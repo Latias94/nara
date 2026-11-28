@@ -4,6 +4,7 @@ use std::{error::Error, io, path::Path};
 
 use nara::{
     app::{FrameCleanup, FrameIntent, FrameIntentSet},
+    audio::AudioBusId,
     ecs::{
         bevy_ecs::schedule::common_conditions::{not, resource_changed, resource_exists},
         schedule::IntoScheduleConfigs,
@@ -20,6 +21,7 @@ use nara::{
 
 use crate::{
     GamePlugin, PilotInput, TITLE, WINDOW_SIZE,
+    audio::MENU_BUS,
     campaign::{Campaign, PROGRESS_SLOT, SaveSnapshot, Sector, resolve_switch},
     scene_roles::register_scene_roles,
     simulation::{ArenaInstance, GameplayActive, gameplay_active},
@@ -201,6 +203,9 @@ fn desktop_app(
     } else {
         app.add_plugins(plugins)?;
     }
+    app.world_mut()?
+        .resource_mut::<AudioMixer>()
+        .add_bus(AudioBusId::new(MENU_BUS))?;
     register_scene_roles(&mut app)?;
     app.insert_resource(world::post_process())?;
     settings::install(app.world_mut()?, settings_store).map_err(|error| error.to_string())?;

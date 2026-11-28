@@ -1,5 +1,6 @@
 use nara::{
     app::RuntimeTimeSettings,
+    audio::AudioBusId,
     ecs::{
         Local, Mut,
         bevy_ecs::{
@@ -14,7 +15,7 @@ use nara::{
 
 use crate::{
     Failure, PilotInput, Round, RoundStatus,
-    audio::MenuSounds,
+    audio::{ARRIVAL_BUS, MENU_BUS, MenuSounds},
     campaign::{Campaign, PendingSector, Sector},
     simulation::{ArenaInstance, GameplayActive},
 };
@@ -49,6 +50,10 @@ impl Screen {
             Self::Settings(_) => Some(Page::Settings),
             Self::Result { cleared } => Some(Page::Result { cleared }),
         }
+    }
+
+    fn pauses_flight_audio(self) -> bool {
+        matches!(self, Self::Paused | Self::Settings(MenuOrigin::Paused))
     }
 }
 
@@ -90,6 +95,18 @@ impl MenuFlow {
         }
         if self.capture.take().is_some() {
             world.resource_mut::<InputCapture>().cancel();
+        }
+        let pause_audio = screen.pauses_flight_audio();
+        if self.screen.pauses_flight_audio() != pause_audio {
+            let mut mixer = world.resource_mut::<AudioMixer>();
+            for bus in [
+                AudioBusId::SFX,
+                AudioBusId::BGM,
+                AudioBusId::VOICE,
+                AudioBusId::new(ARRIVAL_BUS),
+            ] {
+                mixer.set_bus_paused(&bus, pause_audio)?;
+            }
         }
         self.screen = screen;
         self.view = next;
@@ -422,7 +439,7 @@ fn play_menu_sound(world: &mut World, confirm: bool) {
     if let Some(clip) = world.resource::<Assets<AudioClip>>().get(handle).cloned() {
         let _ = world
             .resource_mut::<AudioMixer>()
-            .play_one_shot(&clip, &nara::audio::AudioBusId::SFX);
+            .play_one_shot(&clip, &AudioBusId::new(MENU_BUS));
     }
 }
 

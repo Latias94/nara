@@ -65,6 +65,8 @@ sprite-source-hydration = ["sprites", "image-runtime", "nara_scene/runtime"]
 tilemap-source-hydration = ["tiles", "image-runtime", "nara_scene/runtime"]
 camera-scene = ["runtime", "nara_scene/runtime"]
 wgpu = ["runtime", "material", "dep:bytemuck", "dep:pollster", "dep:wgpu", "nara_render_core/wgpu"]
+gpu-timestamps = ["wgpu", "nara_render_core/gpu-timestamps"]
+debug-draw = ["wgpu", "nara_render_core/debug-draw"]
 winit = ["nara_window/winit", "nara_render_core/winit"]
 desktop-winit = ["wgpu", "winit"]
 

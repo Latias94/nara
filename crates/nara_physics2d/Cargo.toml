@@ -11,6 +11,7 @@ bevy_ecs.workspace = true
 nara_app.workspace = true
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
 nara_core.workspace = true
+nara_physics.workspace = true
 nara_reflect.workspace = true
 nara_scene.workspace = true
 rapier2d.workspace = true

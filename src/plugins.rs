@@ -16,6 +16,8 @@ impl PluginGroup for MinimalPlugins {
         let plugins = plugins.add_default::<nara_scene::ScenePlugin>();
         #[cfg(feature = "runtime-input")]
         let plugins = plugins.add_default::<nara_input::InputPlugin>();
+        #[cfg(feature = "replay")]
+        let plugins = plugins.add_default::<nara_input::replay::FixedInputReplayPlugin>();
         plugins
     }
 }
@@ -163,8 +165,12 @@ impl PluginGroup for DefaultPlugins {
         let plugins = plugins.add_default::<nara_ui::UiPlugin>();
         #[cfg(feature = "render-3d")]
         let plugins = plugins.add_default::<nara_render_3d::Render3dPlugin>();
+        #[cfg(feature = "debug-draw")]
+        let plugins = plugins.add_default::<nara_render::gpu::DebugDrawPlugin>();
         #[cfg(feature = "physics-2d")]
         let plugins = plugins.add_default::<nara_physics2d::Physics2dPlugin>();
+        #[cfg(feature = "physics-3d")]
+        let plugins = plugins.add_default::<nara_physics3d::Physics3dPlugin>();
 
         #[cfg(all(
             feature = "desktop-winit",

@@ -9,7 +9,7 @@ use nara_core::Vec2;
 use nara_physics2d::{
     Collider2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d, GridRect, Physics2dPlugin,
     PhysicsError, PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep,
-    PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers, PlatformerMovement,
+    PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers, PlatformerMovement, RigidBody2d,
     merge_solid_grid_rects,
 };
 use nara_scene::spatial::{ChildOf, Transform2d};
@@ -499,6 +499,195 @@ fn one_way_floor(half_width: f32) -> (Collider2d, Transform2d, CollisionGroups2d
             filters: u32::MAX,
         },
     )
+}
+
+#[test]
+fn platformer_carries_solid_and_one_way_support_velocity_once() {
+    for one_way in [false, true] {
+        let mut app = physics_app();
+        let (shape, transform, mut groups) = one_way_floor(3.0);
+        if !one_way {
+            groups = CollisionGroups2d::ALL;
+        }
+        let platform = app
+            .world_mut()
+            .unwrap()
+            .spawn((RigidBody2d::Kinematic, shape, transform, groups))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform2d>(platform)
+            .unwrap()
+            .translation
+            .x = 0.5;
+        app.step_fixed(STEP).unwrap();
+
+        let character = PlatformerCharacter::new(
+            CIRCLE,
+            PlatformerConfig {
+                one_way_layer: Some(ONE_WAY),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let start = Vec2::new(0.5, 0.26);
+        let idle = move_at(&app, &character, start, Vec2::ZERO);
+        assert!(
+            idle.grounded && (idle.translation - Vec2::X * 0.5).length() < 0.002,
+            "{idle:?}"
+        );
+        let input = Vec2::new(0.2, -0.05);
+        let walking = move_at(&app, &character, start, input);
+        assert!(
+            walking.grounded && (walking.translation - Vec2::X * 0.7).length() < 0.002,
+            "{walking:?}"
+        );
+        assert_eq!(move_at(&app, &character, start, input), walking);
+
+        let jump = move_at(&app, &character, start, Vec2::Y * 0.2);
+        assert!(
+            !jump.grounded && (jump.translation - Vec2::new(0.5, 0.2)).length() < 0.002,
+            "{jump:?}"
+        );
+        let filtered = app
+            .world()
+            .resource::<PhysicsWorld2d>()
+            .move_platformer(
+                &character,
+                PhysicsPose2d::new(start, 0.0),
+                Vec2::ZERO,
+                STEP,
+                PhysicsQueryFilter2d {
+                    exclude: Some(platform),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(filtered, PlatformerMovement::default());
+
+        if one_way {
+            let rise = Vec2::Y * 0.85;
+            let through = move_at(&app, &character, Vec2::new(0.5, -0.5), rise);
+            assert_eq!(through.translation, rise);
+            assert!(!through.grounded && !through.hit_ceiling, "{through:?}");
+        }
+    }
+}
+
+#[test]
+fn platformer_follows_a_lift_in_both_directions() {
+    for lift in [-0.4, 0.4] {
+        let mut app = physics_app();
+        let (shape, transform, groups) = one_way_floor(2.0);
+        let platform = app
+            .world_mut()
+            .unwrap()
+            .spawn((RigidBody2d::Kinematic, shape, transform, groups))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        let character = PlatformerCharacter::new(
+            CIRCLE,
+            PlatformerConfig {
+                one_way_layer: Some(ONE_WAY),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut rider = Vec2::new(0.0, 0.26 + lift);
+        for _ in 0..3 {
+            app.world_mut()
+                .unwrap()
+                .get_mut::<Transform2d>(platform)
+                .unwrap()
+                .translation
+                .y += lift;
+            app.step_fixed(STEP).unwrap();
+            let movement = move_at(&app, &character, rider, Vec2::ZERO);
+            assert!(movement.grounded, "{lift}: {movement:?}");
+            assert!(
+                (movement.translation - Vec2::Y * lift).length() < 0.002,
+                "{lift}: {movement:?}"
+            );
+            rider += movement.translation;
+        }
+    }
+}
+
+#[test]
+fn platformer_carry_can_be_blocked_by_a_wall() {
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    let (shape, transform, groups) = one_way_floor(2.0);
+    let platform = world
+        .spawn((RigidBody2d::Kinematic, shape, transform, groups))
+        .id();
+    world.spawn((
+        Collider2d::Box {
+            half_extents: Vec2::new(0.125, 1.0),
+        },
+        Transform2d::from_xy(1.125, 0.5),
+    ));
+    app.step_fixed(STEP).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform2d>(platform)
+        .unwrap()
+        .translation
+        .x = 0.6;
+    app.step_fixed(STEP).unwrap();
+    let character = PlatformerCharacter::new(
+        CIRCLE,
+        PlatformerConfig {
+            one_way_layer: Some(ONE_WAY),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let movement = move_at(&app, &character, Vec2::new(0.35, 0.26), Vec2::ZERO);
+    assert!(
+        movement.grounded && movement.wall_normal.is_some(),
+        "{movement:?}"
+    );
+    assert!(
+        (movement.translation - Vec2::X * 0.39).length() < 0.002,
+        "{movement:?}"
+    );
+}
+
+#[test]
+fn platformer_inherits_angular_velocity_at_the_support_point() {
+    let mut app = physics_app();
+    let platform = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody2d::Kinematic,
+            Collider2d::Box {
+                half_extents: Vec2::new(2.0, 0.125),
+            },
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let angle = 0.1_f32;
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform2d>(platform)
+        .unwrap()
+        .rotation = angle;
+    app.step_fixed(STEP).unwrap();
+
+    let tangent = Vec2::new(angle.cos(), angle.sin());
+    let normal = tangent.perp();
+    let point = tangent + normal * 0.125;
+    let start = point + normal * 0.26;
+    let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
+    let movement = move_at(&app, &character, start, Vec2::ZERO);
+    assert!(movement.grounded, "{movement:?}");
+    assert!(
+        (movement.translation - point.perp() * angle).length() < 0.002,
+        "{movement:?}"
+    );
 }
 
 #[test]

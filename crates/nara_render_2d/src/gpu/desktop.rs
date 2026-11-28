@@ -49,6 +49,8 @@ pub struct DesktopPresentedFrame {
 pub struct DesktopPresentation {
     latest: Option<DesktopPresentedFrame>,
     last_error: Option<String>,
+    #[cfg(feature = "gpu-timestamps")]
+    gpu_timing: Option<super::GpuFrameTiming>,
 }
 
 impl DesktopPresentation {
@@ -58,6 +60,11 @@ impl DesktopPresentation {
 
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    #[cfg(feature = "gpu-timestamps")]
+    pub const fn latest_gpu_timing(&self) -> Option<super::GpuFrameTiming> {
+        self.gpu_timing
     }
 }
 
@@ -149,11 +156,19 @@ impl DesktopPresentationDriver {
             }
         }
         let mut next_wake = self.retry_at;
-        if let Some(renderer) = &mut self.renderer
-            && !renderer.poll_gpu().map_err(desktop_error)?.is_queue_empty()
-            && let Some(poll) = now.checked_add(GPU_POLL_INTERVAL)
-        {
-            next_wake = Some(next_wake.map_or(poll, |retry| retry.min(poll)));
+        if let Some(renderer) = &mut self.renderer {
+            let polled = renderer.poll_gpu().map_err(desktop_error)?;
+            if !polled.is_queue_empty()
+                && let Some(poll) = now.checked_add(GPU_POLL_INTERVAL)
+            {
+                next_wake = Some(next_wake.map_or(poll, |retry| retry.min(poll)));
+            }
+            #[cfg(feature = "gpu-timestamps")]
+            if let Some(timing) = renderer.latest_gpu_timing() {
+                world
+                    .get_resource_or_init::<DesktopPresentation>()
+                    .gpu_timing = Some(timing);
+            }
         }
         Ok(WinitPresentationProgress {
             next_wake,
@@ -316,6 +331,10 @@ impl DesktopPresentationDriver {
         publish_presented_world_frame(world, packet, Some(WorldInputMapping2d::identity()));
         let mut observation = world.get_resource_or_init::<DesktopPresentation>();
         observation.last_error = None;
+        #[cfg(feature = "gpu-timestamps")]
+        if let Some(timing) = renderer.latest_gpu_timing() {
+            observation.gpu_timing = Some(timing);
+        }
         observation.latest = Some(DesktopPresentedFrame {
             window: id,
             frame_index: index,

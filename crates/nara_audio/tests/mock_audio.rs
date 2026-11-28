@@ -13,11 +13,13 @@ use nara_asset::{
 };
 use nara_audio::{
     AudioBusId, AudioBusMeter, AudioClip, AudioClipError, AudioClipSource, AudioError,
-    AudioFinished, AudioListener, AudioMixer, AudioOutput, AudioPlayback, AudioPlayer, AudioPlugin,
-    AudioPosition2d, PlaybackState, SpatialAudio, cook_audio, setup_audio, update_audio_players,
+    AudioFinished, AudioListener, AudioListener3d, AudioMixer, AudioOutput, AudioPlayback,
+    AudioPlayer, AudioPlugin, AudioPosition2d, PlaybackState, SpatialAudio, SpatialAudio3d,
+    cook_audio, setup_audio, update_audio_players,
 };
-use nara_core::{AssetId, Vec2, vfs::MemoryAssetSource};
+use nara_core::{AssetId, Quat, Vec2, Vec3, vfs::MemoryAssetSource};
 use nara_reflect::{ComponentValue, ComponentValueShape, Schema};
+use nara_scene::spatial::{ChildOf, Spatial3dPlugin, Transform3d};
 
 const CLIP_ID: &str = "0193a100-1111-7000-8000-000000000001";
 const STEP: Duration = Duration::from_millis(20);
@@ -670,6 +672,85 @@ fn mute_interrupts_an_in_progress_fade_to_silence() {
 }
 
 #[test]
+fn bus_and_mixer_pause_freeze_playback_positions_independently() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let clip = tone(200);
+    let sfx = mixer.play_one_shot(&clip, &AudioBusId::SFX).unwrap();
+    let bgm = mixer.play_one_shot(&clip, &AudioBusId::BGM).unwrap();
+    mixer.advance_mock(STEP);
+    let start = sfx.position();
+    assert!(start > Duration::ZERO);
+    assert_eq!(bgm.position(), start);
+
+    mixer.pause_bus(&AudioBusId::SFX).unwrap();
+    mixer.set_bus_muted(&AudioBusId::BGM, true).unwrap();
+    mixer.advance_mock(STEP);
+    assert_eq!(sfx.state(), PlaybackState::Paused);
+    assert_eq!(sfx.position(), start);
+    assert!(bgm.position() > start);
+    assert_silent(mixer.meter_snapshot()[&AudioBusId::MASTER]);
+    let bgm_position = bgm.position();
+
+    mixer.pause_all();
+    let late_bus = AudioBusId::new("late");
+    mixer.add_bus(late_bus.clone()).unwrap();
+    let late = mixer.play_one_shot(&clip, &late_bus).unwrap();
+    let late_start = late.position();
+    mixer.advance_mock(Duration::from_millis(300));
+    assert_eq!(sfx.position(), start);
+    assert_eq!(bgm.position(), bgm_position);
+    assert_eq!(late.position(), late_start);
+    assert_eq!(mixer.bus_paused(&late_bus), Some(true));
+
+    mixer.resume_bus(&AudioBusId::MASTER).unwrap();
+    mixer.advance_mock(STEP);
+    assert_eq!(sfx.position(), start);
+    assert!(bgm.position() > bgm_position);
+    assert!(late.position() > late_start);
+    assert_eq!(mixer.bus_paused(&AudioBusId::SFX), Some(true));
+    assert_eq!(mixer.bus_paused(&late_bus), Some(false));
+
+    mixer.resume_bus(&AudioBusId::SFX).unwrap();
+    mixer.advance_mock(STEP);
+    assert_eq!(sfx.state(), PlaybackState::Playing);
+    assert_eq!(sfx.position() - start, STEP);
+    assert!(matches!(
+        mixer.pause_bus(&AudioBusId::new("missing")),
+        Err(AudioError::UnknownBus(_))
+    ));
+}
+
+#[test]
+fn ecs_pause_survives_bus_resume_and_stop_works_while_globally_paused() {
+    let (mut world, mut schedule) = runtime();
+    let clip = add_tone(&mut world, 200);
+    let entity = world.spawn(AudioPlayer::new(clip)).id();
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 20);
+    let cursor = world.get::<AudioPlayback>(entity).unwrap().position();
+
+    world.resource_mut::<AudioMixer>().pause_all();
+    world.get_mut::<AudioPlayback>(entity).unwrap().pause();
+    advance(&mut world, &mut schedule, 20);
+    world.resource_mut::<AudioMixer>().resume_all();
+    advance(&mut world, &mut schedule, 20);
+    assert_eq!(state(&world, entity), PlaybackState::Paused);
+    assert_eq!(
+        world.get::<AudioPlayback>(entity).unwrap().position(),
+        cursor
+    );
+
+    world.resource_mut::<AudioMixer>().pause_all();
+    world.get_mut::<AudioPlayback>(entity).unwrap().stop();
+    advance(&mut world, &mut schedule, 20);
+    world.resource_mut::<AudioMixer>().resume_all();
+    advance(&mut world, &mut schedule, 20);
+    assert_eq!(state(&world, entity), PlaybackState::Stopped);
+    assert_silent(meter(&world, &AudioBusId::SFX));
+    assert!(world.resource::<Finished>().0.is_empty());
+}
+
+#[test]
 fn moving_listener_and_emitter_change_stereo_levels() {
     let (mut world, mut schedule) = runtime();
     let clip = add_tone(&mut world, 200);
@@ -705,6 +786,67 @@ fn moving_listener_and_emitter_change_stereo_levels() {
     advance(&mut world, &mut schedule, 20);
     assert_silent(meter(&world, &AudioBusId::SFX));
     assert_eq!(state(&world, emitter), PlaybackState::Playing);
+}
+
+#[test]
+fn spatial_3d_uses_propagated_positions_and_listener_orientation() {
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, AudioPlugin::mock()))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world, 1_000);
+    let rig = world
+        .spawn(Transform3d::from_translation(Vec3::Z * 20.0))
+        .id();
+    let listener = world
+        .spawn((AudioListener3d, Transform3d::default(), ChildOf(rig)))
+        .id();
+    let emitter = world
+        .spawn((
+            AudioPlayer::new(clip),
+            SpatialAudio3d {
+                min_distance: 1.0,
+                max_distance: 10.0,
+            },
+            Transform3d::from_translation(Vec3::new(2.0, 0.0, 20.0)),
+        ))
+        .id();
+
+    app.step_fixed(STEP).unwrap();
+    app.step_fixed(STEP).unwrap();
+    let right = meter(app.world(), &AudioBusId::SFX);
+    assert!(right.peak_right > 0.5);
+    assert_level(right.peak_left, 0.0);
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(rig)
+        .unwrap()
+        .rotation = Quat::from_rotation_y(std::f32::consts::PI);
+    app.step_fixed(STEP).unwrap();
+    app.step_fixed(STEP).unwrap();
+    let left = meter(app.world(), &AudioBusId::SFX);
+    assert_level(left.peak_left, right.peak_right);
+    assert_level(left.peak_right, 0.0);
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(emitter)
+        .unwrap()
+        .translation
+        .z = 30.0;
+    app.step_fixed(STEP).unwrap();
+    app.step_fixed(STEP).unwrap();
+    assert_silent(meter(app.world(), &AudioBusId::SFX));
+
+    let world = app.world_mut().unwrap();
+    world.entity_mut(listener).remove::<AudioListener3d>();
+    world.spawn(AudioListener);
+    world.get_mut::<Transform3d>(emitter).unwrap().translation.z = 20.0;
+    app.step_fixed(STEP).unwrap();
+    app.step_fixed(STEP).unwrap();
+    assert_silent(meter(app.world(), &AudioBusId::SFX));
+    assert_eq!(state(app.world(), emitter), PlaybackState::Playing);
 }
 
 #[test]

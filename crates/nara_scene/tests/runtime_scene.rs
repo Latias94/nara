@@ -26,7 +26,8 @@ use nara_core::AssetId;
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, Schema};
 use nara_scene::{
     Name, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
-    SceneLoadState, SceneManager, SceneMember, ScenePlugin, SceneRegistry, SceneUpdateSet,
+    SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePreloadId,
+    SceneRegistry, SceneUpdateSet,
     authoring::{SceneDocument, SceneEntity, SpriteSource},
     cook::{cook_flattened_scene, cook_scene},
     cooked::CookedSceneError,
@@ -147,6 +148,269 @@ fn settle(app: &mut App, instance: SceneInstanceId) -> SceneLoadState {
         }
         assert!(Instant::now() < deadline, "scene did not settle");
         std::thread::yield_now();
+    }
+}
+
+fn settle_preload(app: &mut App, preload: ScenePreloadId) -> SceneLoadProgress {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let progress = app
+            .world()
+            .resource::<SceneManager>()
+            .preload_progress(preload)
+            .unwrap();
+        if matches!(
+            progress,
+            SceneLoadProgress::Ready | SceneLoadProgress::Stale | SceneLoadProgress::Failed(_)
+        ) {
+            return progress.clone();
+        }
+        assert!(Instant::now() < deadline, "scene preload did not settle");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn ready_preloads_activate_as_independent_additive_instances() {
+    let mut app = app(pack(true));
+    let first = FIRST.parse().unwrap();
+    let second = SECOND.parse().unwrap();
+    let world = app.world_mut().unwrap();
+    let main = switch_scene_sync(world, first).unwrap();
+    load_asset_sync::<SceneAsset>(world, second).unwrap();
+    let mut members = world.query::<&SceneMember>();
+    let mut events = world
+        .resource::<Messages<SceneEvent>>()
+        .get_cursor_current();
+    let mut manager = world.resource_mut::<SceneManager>();
+    let left = manager.preload_scene(second);
+    let right = manager.preload_scene(second);
+    assert_eq!(
+        manager.preload_progress(left),
+        Some(&SceneLoadProgress::LoadingScene)
+    );
+    assert!(matches!(
+        manager.add_preloaded_scene(left),
+        Err(SceneError::PreloadNotReady { preload }) if preload == left
+    ));
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<SceneManager>()
+            .preload_progress(left),
+        Some(&SceneLoadProgress::LoadingDependencies {
+            loaded: 0,
+            total: 1
+        })
+    );
+    assert_eq!(settle_preload(&mut app, left), SceneLoadProgress::Ready);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    let manager = world.resource::<SceneManager>();
+    assert_eq!(
+        manager.preload_progress(right),
+        Some(&SceneLoadProgress::Ready)
+    );
+    assert_eq!(manager.main_instance(), Some(main));
+    assert_eq!(world.resource::<Assets<Vec<u8>>>().len(), 1);
+    assert_eq!(
+        members.iter(world).copied().collect::<Vec<_>>(),
+        [SceneMember(main); 2]
+    );
+    assert!(
+        events
+            .read(world.resource::<Messages<SceneEvent>>())
+            .next()
+            .is_none()
+    );
+
+    let mut manager = world.resource_mut::<SceneManager>();
+    let left_instance = manager.add_preloaded_scene(left).unwrap();
+    let right_instance = manager.add_preloaded_scene(right).unwrap();
+    assert!(manager.preload_progress(left).is_none());
+    assert!(manager.entities(left_instance).is_none());
+    assert_eq!(settle(&mut app, left_instance), SceneLoadState::Ready);
+
+    let world = app.world_mut().unwrap();
+    let manager = world.resource::<SceneManager>();
+    let root = |instance| *manager.entities(instance).unwrap().values().next().unwrap();
+    let (main_root, left_root, right_root) =
+        (root(main), root(left_instance), root(right_instance));
+    assert_ne!(left_root, right_root);
+    assert_eq!(world.get::<Sector>(left_root), Some(&Sector { number: 2 }));
+    assert_eq!(world.get::<Sector>(right_root), Some(&Sector { number: 2 }));
+    world.entity_mut(main_root).insert(ChildOf(left_root));
+    world
+        .resource_mut::<SceneManager>()
+        .despawn_scene(left_instance);
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world();
+    let manager = world.resource::<SceneManager>();
+    assert!(manager.state(left_instance).is_none());
+    assert!(world.get_entity(left_root).is_err());
+    assert_eq!(
+        world.get::<SceneMember>(right_root),
+        Some(&SceneMember(right_instance))
+    );
+    assert_eq!(manager.main_instance(), Some(main));
+    assert_eq!(world.get::<Sector>(main_root), Some(&Sector { number: 1 }));
+    assert!(world.get::<ChildOf>(main_root).is_none());
+}
+
+#[test]
+fn cancelling_preloads_and_activations_leaves_the_main_scene_intact() {
+    let mut app = app(pack(true));
+    let world = app.world_mut().unwrap();
+    let main = switch_scene_sync(world, FIRST.parse().unwrap()).unwrap();
+    let mut members = world.query::<&SceneMember>();
+    let second = SECOND.parse().unwrap();
+    let cancelled = world.resource_mut::<SceneManager>().preload_scene(second);
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world_mut().unwrap();
+    let mut manager = world.resource_mut::<SceneManager>();
+    assert!(manager.cancel_preload(cancelled));
+    assert!(manager.preload_progress(cancelled).is_none());
+    assert!(matches!(
+        manager.switch_to_preloaded_scene(cancelled),
+        Err(SceneError::UnknownPreload { preload }) if preload == cancelled
+    ));
+    let missing = manager.preload_scene(MISSING.parse().unwrap());
+    let next = manager.preload_scene(second);
+    let SceneLoadProgress::Failed(message) = settle_preload(&mut app, missing) else {
+        panic!("expected a preload error for the missing asset");
+    };
+    assert!(!message.is_empty());
+    assert_eq!(settle_preload(&mut app, next), SceneLoadProgress::Ready);
+
+    let world = app.world_mut().unwrap();
+    let mut manager = world.resource_mut::<SceneManager>();
+    assert!(matches!(
+        manager.add_preloaded_scene(missing),
+        Err(SceneError::PreloadFailed { message: error, .. }) if error == message
+    ));
+    let candidate = manager.switch_to_preloaded_scene(next).unwrap();
+    manager.despawn_scene(candidate);
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world();
+    let manager = world.resource::<SceneManager>();
+    assert!(manager.state(candidate).is_none());
+    assert_eq!(manager.main_instance(), Some(main));
+    assert_eq!(
+        members.iter(world).copied().collect::<Vec<_>>(),
+        [SceneMember(main); 2]
+    );
+}
+
+#[test]
+fn remount_stales_preloads_and_a_fresh_preload_can_switch_from_authored_source() {
+    let mut app = app(pack(true));
+    let world = app.world_mut().unwrap();
+    let first = FIRST.parse().unwrap();
+    let second = SECOND.parse().unwrap();
+    let main = switch_scene_sync(world, first).unwrap();
+    let mut manager = world.resource_mut::<SceneManager>();
+    let ready = manager.preload_scene(first);
+    let queued = manager.preload_scene(first);
+    let loading = manager.preload_scene(second);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    let mut manager = world.resource_mut::<SceneManager>();
+    assert_eq!(
+        manager.preload_progress(ready),
+        Some(&SceneLoadProgress::Ready)
+    );
+    assert_eq!(
+        manager.preload_progress(loading),
+        Some(&SceneLoadProgress::LoadingScene)
+    );
+    let queued_instance = manager.switch_to_preloaded_scene(queued).unwrap();
+
+    let mut files = MemoryAssetSource::new();
+    let authored = document(3, None)
+        .to_ron_with(schemas().components())
+        .unwrap();
+    files
+        .insert(&asset_id_path(second), authored.as_bytes())
+        .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Source,
+        files,
+        [(second, NpakEntryKind::Scene)],
+    ))
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world_mut().unwrap();
+    let mut manager = world.resource_mut::<SceneManager>();
+    for preload in [ready, loading] {
+        assert_eq!(
+            manager.preload_progress(preload),
+            Some(&SceneLoadProgress::Stale)
+        );
+        assert!(matches!(
+            manager.switch_to_preloaded_scene(preload),
+            Err(SceneError::PreloadStale { .. })
+        ));
+    }
+    let stale_error = SceneError::PreloadStale { scene_id: first }.to_string();
+    assert_eq!(
+        manager.state(queued_instance),
+        Some(&SceneLoadState::Failed(stale_error))
+    );
+    assert_eq!(manager.main_instance(), Some(main));
+    let fresh = manager.preload_scene(second);
+    assert_eq!(settle_preload(&mut app, fresh), SceneLoadProgress::Ready);
+    let next = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .switch_to_preloaded_scene(fresh)
+        .unwrap();
+    assert_eq!(settle(&mut app, next), SceneLoadState::Ready);
+    let world = app.world();
+    let manager = world.resource::<SceneManager>();
+    assert_eq!(manager.main_instance(), Some(next));
+    assert!(manager.state(main).is_none());
+    let root = *manager.entities(next).unwrap().values().next().unwrap();
+    assert_eq!(world.get::<Sector>(root), Some(&Sector { number: 3 }));
+}
+
+#[test]
+fn scene_revision_changes_and_dependency_evictions_stale_ready_preloads() {
+    let second = SECOND.parse().unwrap();
+    let scene_ref = AssetProductRef::primary(second);
+    let image_ref = AssetProductRef::primary(IMAGE.parse().unwrap());
+    for replace_scene in [false, true] {
+        let mut app = app(pack(true));
+        let preload = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<SceneManager>()
+            .preload_scene(second);
+        assert_eq!(settle_preload(&mut app, preload), SceneLoadProgress::Ready);
+
+        let world = app.world_mut().unwrap();
+        let server = world.resource::<AssetServer>();
+        if replace_scene {
+            let handle = server.get_product_handle(scene_ref).unwrap();
+            let mut assets = world.resource_mut::<Assets<SceneAsset>>();
+            let scene = assets.get(handle).unwrap().clone();
+            assets.insert(handle, scene);
+        } else {
+            let handle = server.get_product_handle(image_ref).unwrap();
+            assert!(
+                world
+                    .resource_mut::<Assets<Vec<u8>>>()
+                    .remove(handle)
+                    .is_some()
+            );
+        }
+        assert_eq!(settle_preload(&mut app, preload), SceneLoadProgress::Stale);
     }
 }
 
@@ -613,9 +877,12 @@ fn application_validation_can_reject_a_ready_candidate() {
         .values()
         .next()
         .unwrap();
+    let preload = world.resource_mut::<SceneManager>().preload_scene(second);
+    assert_eq!(settle_preload(&mut app, preload), SceneLoadProgress::Ready);
+    let world = app.world_mut().unwrap();
     let next = world
         .resource_mut::<SceneManager>()
-        .switch_scene_validated(second, |prepared| {
+        .switch_to_preloaded_scene_validated(preload, |prepared| {
             let mut rows = prepared.rows();
             let root = rows.next().unwrap();
             let child = rows.next().unwrap();
@@ -624,7 +891,8 @@ fn application_validation_can_reject_a_ready_candidate() {
             assert_eq!(child.parent(), Some(root.id()));
             assert!(child.get::<Sector>().is_none());
             Err("missing arena role".into())
-        });
+        })
+        .unwrap();
     let message = SceneError::ValidationFailed {
         scene_id: second,
         message: "missing arena role".into(),

@@ -12,6 +12,8 @@ pub mod post_process;
 #[cfg(all(feature = "winit", not(target_family = "wasm")))]
 mod surface;
 mod texture_cache;
+#[cfg(feature = "gpu-timestamps")]
+mod timing;
 mod work;
 
 pub use cache::{
@@ -29,6 +31,8 @@ pub use pass::{
 #[cfg(all(feature = "winit", not(target_family = "wasm")))]
 pub use surface::{DesktopSurface, SurfaceAcquisition, SurfaceError, SurfaceFrame};
 pub use texture_cache::{PooledTextureDescriptor, TextureCache, TextureCacheStats, TextureLease};
+#[cfg(feature = "gpu-timestamps")]
+pub use timing::{GpuFrameTiming, GpuTimestampProfiler};
 pub use work::WgpuNativeWorkStats;
 
 use crate::{Color, Extent2d};

@@ -35,7 +35,7 @@ use nara::{
 
 use crate::{
     Failure, Round, RoundStatus,
-    audio::ARRIVAL_BUS,
+    audio::{ARRIVAL_BUS, MENU_BUS},
     campaign::{Campaign, PROGRESS_SLOT, SaveSnapshot, Sector},
     simulation::ArenaInstance,
 };
@@ -500,6 +500,7 @@ impl Verification {
                         && world.resource::<Round>().elapsed >= before.elapsed,
                     "the rebound pause key did not resume the original round",
                 )?;
+                verify_flight_audio_pause(world, false)?;
                 set_time_scale(world, 8.0)?;
                 self.step = Step::Retry;
             }
@@ -508,6 +509,7 @@ impl Verification {
                     world.resource::<Round>().status() == RoundStatus::Failed(Failure::TimeExpired),
                     "the live round did not exhaust its timer",
                 )?;
+                verify_flight_audio_pause(world, false)?;
                 if press(world, &frame, "retry", 0.5) {
                     self.step = Step::CheckRetry;
                 }
@@ -612,7 +614,8 @@ impl Verification {
         require(
             *instance == world.resource::<ArenaInstance>().0 && before == world.resource::<Round>(),
             "opening and closing settings changed the paused scene, position, shields or time",
-        )
+        )?;
+        verify_flight_audio_pause(world, true)
     }
 
     fn record_steady(&mut self, frame: DesktopPresentedFrame) {
@@ -680,11 +683,25 @@ fn verify_mixer(world: &World, settings: &Settings) -> Result<(), String> {
     let sfx = mixer
         .bus_settings(&AudioBusId::SFX)
         .ok_or("effects bus unavailable")?;
+    let menu = mixer
+        .bus_settings(&AudioBusId::new(MENU_BUS))
+        .ok_or("menu bus unavailable")?;
     require(
         master.volume == settings.master
             && master.muted == settings.muted
-            && sfx.volume == settings.sfx,
+            && sfx.volume == settings.sfx
+            && menu.volume == settings.sfx,
         "the live mixer did not adopt the audio settings",
+    )
+}
+
+fn verify_flight_audio_pause(world: &World, paused: bool) -> Result<(), String> {
+    let mixer = world.resource::<AudioMixer>();
+    require(
+        mixer.bus_paused(&AudioBusId::SFX) == Some(paused)
+            && mixer.bus_paused(&AudioBusId::new(ARRIVAL_BUS)) == Some(paused)
+            && mixer.bus_paused(&AudioBusId::new(MENU_BUS)) == Some(false),
+        "flight audio pause and menu audio did not match the current screen",
     )
 }
 

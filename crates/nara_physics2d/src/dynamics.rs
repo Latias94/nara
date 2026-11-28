@@ -4,6 +4,13 @@ use rapier2d::prelude::{LockedAxes, PhysicsWorld, RigidBody, RigidBodyHandle};
 
 use crate::{PhysicsError, native_vector, nonnegative_finite, scene_vector};
 
+/// Enables continuous collision detection for a dynamic [`crate::RigidBody2d`].
+///
+/// Use it for fast bodies that can cross thin obstacles in one step. Adding or removing the
+/// component changes the setting at the next fixed step.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Ccd2d;
+
 /// Opt-in velocity input and readback for a dynamic body.
 ///
 /// Physics reads the component before the step and writes the resulting velocity back after it.

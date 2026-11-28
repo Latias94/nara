@@ -3,6 +3,8 @@ use std::{f32::consts::TAU, time::Duration};
 use nara::{asset::add_asset, ecs::bevy_ecs::error::Result, prelude::*};
 
 pub(crate) const ARRIVAL_BUS: &str = "arrival";
+#[cfg(feature = "desktop")]
+pub(crate) const MENU_BUS: &str = "menu";
 
 #[derive(Resource)]
 pub(crate) struct Sounds {

@@ -18,6 +18,9 @@
   binding format can use the same runtime API.
 - Put ECS playback, mixer, bus, spatial, and meter types under `nara_audio`. Use `kira` internally
   with a headless mock backend and keep `kira` types out of public APIs and scene data.
+- Run 2D and 3D physics in the fixed simulation stage and publish contacts into one shared queue.
+  The `replay` feature provides a fixed-step input resource and compares a game-supplied digest
+  after each completed step. The `profiling` feature enables app stage and Bevy system spans.
 - Grow `nara_physics2d` from `nara_rapier2d`. Synchronize transforms and collision events in
   `FixedUpdate`. Keep the shared core free of a physics dimension.
 

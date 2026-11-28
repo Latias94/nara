@@ -4,7 +4,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -18,7 +18,7 @@ use kira::{
     },
     info::Info,
     sound::{
-        Region,
+        Region, Sound, SoundData,
         static_sound::{StaticSoundHandle, StaticSoundSettings},
     },
     track::{MainTrackBuilder, TrackBuilder, TrackHandle},
@@ -104,6 +104,9 @@ pub enum AudioError {
     InvalidVolume,
     #[error("pitch must be finite and between 0.25 and 4.0")]
     InvalidPitch,
+    #[cfg(not(target_family = "wasm"))]
+    #[error(transparent)]
+    Stream(#[from] crate::AudioStreamError),
 }
 
 /// Owns audio output and routes sounds through the SFX, BGM, voice, and custom buses.
@@ -112,6 +115,9 @@ pub struct AudioMixer {
     backend: OutputBackend,
     master: BusMix,
     buses: BTreeMap<AudioBusId, Bus>,
+    paused: Arc<AtomicBool>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) bgm: Option<crate::StreamPlayback>,
     device_error: Option<String>,
 }
 
@@ -160,6 +166,9 @@ impl AudioMixer {
             backend,
             master,
             buses: BTreeMap::new(),
+            paused: Arc::default(),
+            #[cfg(not(target_family = "wasm"))]
+            bgm: None,
             device_error: None,
         };
         for bus in [AudioBusId::SFX, AudioBusId::BGM, AudioBusId::VOICE] {
@@ -181,6 +190,7 @@ impl AudioMixer {
 
     /// Renders and discards elapsed mock audio using a fixed sample rate. Device output owns
     /// its clock and ignores this call. Duration shorter than one sample carries into the next call.
+    /// Streaming voices advance when their background decoders have supplied audio.
     pub fn advance_mock(&mut self, elapsed: Duration) {
         self.backend.advance_mock(elapsed);
     }
@@ -202,7 +212,17 @@ impl AudioMixer {
             .backend
             .add_track(builder)
             .map_err(|_| AudioError::BusCapacity)?;
-        self.buses.insert(id, Bus { track, mix });
+        self.buses.insert(
+            id,
+            Bus {
+                track,
+                mix,
+                pause_gate: PauseGate {
+                    mixer: self.paused.clone(),
+                    bus: Arc::default(),
+                },
+            },
+        );
         Ok(())
     }
 
@@ -239,6 +259,53 @@ impl AudioMixer {
         mix.settings.muted = muted;
         mix.apply_gain(enabled, None);
         Ok(())
+    }
+
+    /// Pauses playback on this bus, including sounds started while it is paused.
+    /// The master bus pauses the entire mixer.
+    pub fn pause_bus(&mut self, id: &AudioBusId) -> Result<(), AudioError> {
+        self.set_bus_paused(id, true)
+    }
+
+    /// Clears this bus's pause. A mixer-wide pause or a sound's own pause still applies.
+    /// The master bus clears the mixer-wide pause.
+    pub fn resume_bus(&mut self, id: &AudioBusId) -> Result<(), AudioError> {
+        self.set_bus_paused(id, false)
+    }
+
+    /// Sets the pause requested for this bus. The renderer applies it at the next buffer boundary.
+    pub fn set_bus_paused(&mut self, id: &AudioBusId, paused: bool) -> Result<(), AudioError> {
+        if *id == AudioBusId::MASTER {
+            self.set_paused(paused);
+        } else {
+            let bus = self.sound_bus(id)?;
+            bus.pause_gate.bus.store(paused, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Pauses playback across all buses at its current position.
+    pub fn pause_all(&mut self) {
+        self.set_paused(true);
+    }
+
+    /// Resumes buses whose individual pause is clear.
+    pub fn resume_all(&mut self) {
+        self.set_paused(false);
+    }
+
+    /// Returns whether playback on this bus is paused by either mixer control.
+    #[must_use]
+    pub fn bus_paused(&self, id: &AudioBusId) -> Option<bool> {
+        if *id == AudioBusId::MASTER {
+            Some(self.paused.load(Ordering::Relaxed))
+        } else {
+            self.buses.get(id).map(|bus| bus.pause_gate.is_paused())
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
     }
 
     /// Auditions one or more child buses together. Mute still takes precedence on each bus.
@@ -292,14 +359,8 @@ impl AudioMixer {
         clip: &AudioClip,
         id: &AudioBusId,
         settings: VoiceSettings,
-    ) -> Result<StaticSoundHandle, AudioError> {
-        if *id == AudioBusId::MASTER {
-            return Err(AudioError::MasterIsOutputOnly);
-        }
-        let bus = self
-            .buses
-            .get_mut(id)
-            .ok_or_else(|| AudioError::UnknownBus(id.clone()))?;
+    ) -> Result<RoutedVoice<StaticSoundHandle>, AudioError> {
+        let bus = self.sound_bus(id)?;
         let sound = clip.0.with_settings(
             StaticSoundSettings::new()
                 .volume(decibels(settings.gain))
@@ -307,16 +368,112 @@ impl AudioMixer {
                 .panning(Panning(settings.pan))
                 .loop_region(loop_region(settings.looping)),
         );
-        bus.track.play(sound).map_err(|error| match error {
+        bus.play(sound).map_err(|error| match error {
             PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
             PlaySoundError::IntoSoundError(()) => AudioError::SoundInitialization(id.clone()),
         })
     }
+
+    pub(super) fn sound_bus(&mut self, id: &AudioBusId) -> Result<&mut Bus, AudioError> {
+        if *id == AudioBusId::MASTER {
+            return Err(AudioError::MasterIsOutputOnly);
+        }
+        self.buses
+            .get_mut(id)
+            .ok_or_else(|| AudioError::UnknownBus(id.clone()))
+    }
 }
 
-struct Bus {
+pub(super) struct Bus {
     track: TrackHandle,
     mix: BusMix,
+    pause_gate: PauseGate,
+}
+
+impl Bus {
+    pub(super) fn play<D: SoundData>(
+        &mut self,
+        data: D,
+    ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
+        self.track.play(RoutedSoundData {
+            data,
+            pause_gate: self.pause_gate.clone(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct PauseGate {
+    mixer: Arc<AtomicBool>,
+    bus: Arc<AtomicBool>,
+}
+
+impl PauseGate {
+    fn is_paused(&self) -> bool {
+        self.mixer.load(Ordering::Relaxed) || self.bus.load(Ordering::Relaxed)
+    }
+}
+
+pub(super) struct RoutedVoice<H> {
+    pub(super) handle: H,
+    pause_gate: PauseGate,
+}
+
+impl<H> RoutedVoice<H> {
+    pub(super) fn is_paused(&self) -> bool {
+        self.pause_gate.is_paused()
+    }
+}
+
+struct RoutedSoundData<D> {
+    data: D,
+    pause_gate: PauseGate,
+}
+
+impl<D: SoundData> SoundData for RoutedSoundData<D> {
+    type Error = D::Error;
+    type Handle = RoutedVoice<D::Handle>;
+
+    fn into_sound(self) -> Result<(Box<dyn Sound>, Self::Handle), Self::Error> {
+        let (sound, handle) = self.data.into_sound()?;
+        let voice = RoutedVoice {
+            handle,
+            pause_gate: self.pause_gate.clone(),
+        };
+        let sound = RoutedSound {
+            sound,
+            paused: voice.is_paused(),
+            pause_gate: self.pause_gate,
+        };
+        Ok((Box::new(sound), voice))
+    }
+}
+
+struct RoutedSound {
+    sound: Box<dyn Sound>,
+    pause_gate: PauseGate,
+    paused: bool,
+}
+
+impl Sound for RoutedSound {
+    fn on_start_processing(&mut self) {
+        self.paused = self.pause_gate.is_paused();
+        self.sound.on_start_processing();
+    }
+
+    fn process(&mut self, out: &mut [Frame], dt: f64, info: &Info) {
+        if self.paused {
+            // Apply immediate transport commands, including stop, without advancing the sound.
+            self.sound.process(&mut [], dt, info);
+            out.fill(Frame::ZERO);
+        } else {
+            self.sound.process(out, dt, info);
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.sound.finished()
+    }
 }
 
 struct BusMix {

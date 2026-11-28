@@ -25,8 +25,8 @@ use crate::{
 };
 
 pub use manager::{
-    SceneError, SceneEvent, SceneInstanceId, SceneLoadState, SceneManager, SceneMember,
-    switch_scene_asset_sync, switch_scene_sync,
+    SceneError, SceneEvent, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
+    SceneMember, ScenePreloadId, switch_scene_asset_sync, switch_scene_sync,
 };
 pub use tilemap::{ResolveTilemapAssets, TilemapAsset};
 
@@ -384,7 +384,7 @@ pub struct ScenePlugin;
 
 pub const SCENE_PLUGIN_ID: PluginId = PluginId::new("nara.scene");
 
-/// Advances scene loads and applies ready switches during `TaskUpdate`.
+/// Advances scene preloads and applies scene activations and unloads during `TaskUpdate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub struct SceneUpdateSet;
 

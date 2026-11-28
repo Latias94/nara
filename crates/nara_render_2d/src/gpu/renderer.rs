@@ -153,6 +153,8 @@ pub struct RenderFrameOutput {
 /// Executes ordered scene views, compositing, and overlays into window or image targets.
 pub struct Renderer {
     context: GpuContext,
+    #[cfg(feature = "gpu-timestamps")]
+    timing: Option<super::GpuTimestampProfiler>,
     error_cursor: u64,
     targets: TextureCache,
     resources: GpuFrameResources,
@@ -171,6 +173,8 @@ impl Renderer {
     pub fn new(context: GpuContext) -> Self {
         let resources = GpuFrameResources::new(context.device());
         Self {
+            #[cfg(feature = "gpu-timestamps")]
+            timing: super::GpuTimestampProfiler::new(&context),
             context,
             error_cursor: 0,
             targets: TextureCache::default(),
@@ -207,6 +211,10 @@ impl Renderer {
     /// Services completion callbacks and returns any recorded device error without waiting.
     pub fn poll_gpu(&mut self) -> Result<wgpu::PollStatus, WgpuRenderError> {
         let polled = self.context.device().poll(wgpu::PollType::Poll);
+        #[cfg(feature = "gpu-timestamps")]
+        if let Some(timing) = &mut self.timing {
+            timing.collect();
+        }
         let result = self
             .context
             .check_signal(&mut self.error_cursor)
@@ -215,6 +223,11 @@ impl Renderer {
             self.discard_caches();
         }
         result
+    }
+
+    #[cfg(feature = "gpu-timestamps")]
+    pub fn latest_gpu_timing(&self) -> Option<super::GpuFrameTiming> {
+        self.timing.as_ref()?.latest()
     }
 
     fn discard_caches(&mut self) {
@@ -594,6 +607,13 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("nara_frame"),
                 });
+        #[cfg(feature = "gpu-timestamps")]
+        let timing = jobs.first().and_then(|job| {
+            self.timing
+                .as_ref()?
+                .begin(&mut encoder)
+                .map(|index| (index, job.frame.packet()))
+        });
         self.resources.begin_frame();
         self.passes.begin_frame();
         self.post_process.begin_frame();
@@ -620,9 +640,17 @@ impl Renderer {
                 }
                 return Err(error);
             }
+            #[cfg(feature = "gpu-timestamps")]
+            if let (Some((index, _)), Some(profiler)) = (timing, &self.timing) {
+                profiler.resolve(index, &mut encoder);
+            }
             let commands = encoder.finish();
             self.context.check_signal(&mut self.error_cursor)?;
             let submission = queue.submit([commands]);
+            #[cfg(feature = "gpu-timestamps")]
+            if let (Some((index, packet)), Some(profiler)) = (timing, &mut self.timing) {
+                profiler.submitted(index, packet);
+            }
             submitted = true;
             // Hold each texture even when submission has reported an uncaptured error.
             let scratch: Vec<_> = jobs

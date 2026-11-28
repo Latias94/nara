@@ -1,5 +1,8 @@
 //! Public facade for code-first Nara games.
 
+#[cfg(feature = "debug-draw")]
+pub mod debug_draw;
+
 #[cfg(all(feature = "asset-watch", any(unix, windows)))]
 pub use nara_asset::watch as asset_watch;
 #[cfg(feature = "audio")]
@@ -8,6 +11,8 @@ pub use nara_audio as audio;
 pub use nara_input as input;
 #[cfg(feature = "physics-2d")]
 pub use nara_physics2d as physics2d;
+#[cfg(feature = "physics-3d")]
+pub use nara_physics3d as physics3d;
 #[cfg(any(
     feature = "runtime-2d",
     feature = "presentation-ui",
@@ -46,6 +51,8 @@ pub use plugins::{DefaultPlugins, MinimalPlugins};
 
 #[cfg(feature = "runtime-core")]
 pub mod prelude {
+    #[cfg(feature = "debug-draw")]
+    pub use crate::debug_draw::{self, DebugDraw2d, DebugDraw3d, DebugDrawPlugin};
     pub use crate::{DefaultPlugins, MinimalPlugins};
     pub use nara_app::CoreStage::{
         Extract as RenderExtract, First, FixedUpdate, Last, PostUpdate, PreUpdate, Update,
@@ -62,14 +69,20 @@ pub mod prelude {
     };
     #[cfg(feature = "audio")]
     pub use nara_audio::{
-        AudioClip, AudioClipSource, AudioFinished, AudioListener, AudioMixer, AudioPlayback,
-        AudioPlayer, SpatialAudio,
+        AudioClip, AudioClipSource, AudioFinished, AudioListener, AudioListener3d, AudioMixer,
+        AudioPlayback, AudioPlayer, SpatialAudio, SpatialAudio3d,
     };
+    #[cfg(all(feature = "audio", not(target_family = "wasm")))]
+    pub use nara_audio::{AudioStream, AudioStreamSettings, StreamPlayback};
     #[cfg(feature = "scene-3d")]
     pub use nara_core::{Aabb3d, BoundingSphere, Quat, Ray3d};
     pub use nara_core::{AssetId, Color, Vec2, Vec3};
     pub use nara_ecs::{
         Bundle, Commands, Component, Entity, Query, Res, ResMut, Resource, SystemParam, World,
+    };
+    #[cfg(feature = "replay")]
+    pub use nara_input::replay::{
+        FixedInput, FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog,
     };
     #[cfg(feature = "runtime-input")]
     pub use nara_input::{
@@ -80,13 +93,24 @@ pub mod prelude {
         RadialDeadZone, RebindPolicy, TextInput, TouchInput, TouchPhase,
     };
     #[cfg(feature = "physics-2d")]
+    pub use nara_physics2d::CollisionEvent;
+    #[cfg(feature = "physics-2d")]
     pub use nara_physics2d::{
-        Collider2d, CollisionEvent, CollisionGroups2d, CompoundBox2d, CompoundCollider2d,
-        Damping2d, ExternalForce2d, ExternalImpulse2d, GravityScale2d, LockedAxes2d,
+        Ccd2d, Collider2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d, Damping2d,
+        ExternalForce2d, ExternalImpulse2d, GravityScale2d, Joint2d, JointKind2d, LockedAxes2d,
         Physics2dPlugin, Physics2dSet, PhysicsMaterial2d, PhysicsPose2d, PhysicsQueryFilter2d,
         PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter, PlatformerConfig,
         PlatformerJumpTimers, PlatformerMovement, RigidBody2d, Sensor2d, Teleport2d,
         TopDownCharacter, Velocity2d,
+    };
+    #[cfg(all(feature = "physics-3d", not(feature = "physics-2d")))]
+    pub use nara_physics3d::CollisionEvent;
+    #[cfg(feature = "physics-3d")]
+    pub use nara_physics3d::{
+        Ccd3d, CharacterConfig3d, CharacterController3d, Collider3d, CollisionGroups3d, Damping3d,
+        ExternalForce3d, ExternalImpulse3d, GravityScale3d, Joint3d, JointKind3d, LockedAxes3d,
+        Physics3dPlugin, Physics3dSet, PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d,
+        PhysicsWorld3d, RigidBody3d, Sensor3d, Teleport3d, Velocity3d,
     };
     pub use nara_reflect::{RegisterSchema, Schema};
     #[cfg(feature = "runtime-2d")]
@@ -142,9 +166,9 @@ pub mod prelude {
     };
     #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{
-        RegisterSceneComponent, SceneAsset, SceneEvent, SceneInstanceId, SceneLoadState,
-        SceneManager, SceneMember, ScenePlugin, SceneRegistry, switch_scene_asset_sync,
-        switch_scene_sync,
+        RegisterSceneComponent, SceneAsset, SceneEvent, SceneInstanceId, SceneLoadProgress,
+        SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePreloadId, SceneRegistry,
+        switch_scene_asset_sync, switch_scene_sync,
     };
     #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{

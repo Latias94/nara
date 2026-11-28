@@ -109,6 +109,10 @@ pub enum InputBinding {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    all(feature = "serde", feature = "replay"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum ActionPhase {
     Started,
     Changed,

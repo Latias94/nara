@@ -1,6 +1,8 @@
 //! WGPU rendering into a window attachment or a shared offscreen image.
 
 mod canvas;
+#[cfg(feature = "debug-draw")]
+mod debug;
 #[cfg(all(
     feature = "winit",
     any(
@@ -19,6 +21,8 @@ mod lighting;
 mod renderer;
 #[cfg(feature = "sprite-render")]
 mod sprite_tile;
+#[cfg(feature = "debug-draw")]
+pub use debug::DebugDrawPlugin;
 #[cfg(feature = "sprite-render")]
 pub use lighting::LightPass2d;
 pub use nara_render_core::gpu::post_process::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};

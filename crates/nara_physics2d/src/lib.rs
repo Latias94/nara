@@ -4,6 +4,8 @@
 //! [`CompoundCollider2d`] components. Systems before [`Physics2dSet::Step`] can author kinematic
 //! targets and dynamic inputs. Systems after it can read collision messages, queries, scene
 //! transforms, and dynamic velocities from the latest step.
+//! [`Joint2d`] connects simulated bodies. [`Ccd2d`] enables continuous collision detection for
+//! fast dynamic bodies.
 //!
 //! ```
 //! use std::time::Duration;
@@ -34,6 +36,7 @@
 mod character;
 mod compound;
 mod dynamics;
+mod joint;
 mod platformer;
 mod query;
 mod simulation;
@@ -42,15 +45,8 @@ mod tilemap;
 
 pub mod stateless;
 
-use bevy_ecs::{
-    entity::Entity,
-    message::Messages,
-    prelude::{Component, IntoScheduleConfigs, Message, SystemSet},
-};
-use nara_app::{
-    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
-    PluginId,
-};
+use bevy_ecs::prelude::{Component, IntoScheduleConfigs, SystemSet};
+use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_core::Vec2;
 use nara_reflect::Schema;
 use nara_scene::spatial::{SpatialPropagation, Transform2d, propagate_spatial, register_spatial};
@@ -63,9 +59,11 @@ use thiserror::Error;
 pub use character::CharacterMovement;
 pub use compound::{CompoundBox2d, CompoundCollider2d, GridRect, merge_solid_grid_rects};
 pub use dynamics::{
-    Damping2d, ExternalForce2d, ExternalImpulse2d, GravityScale2d, LockedAxes2d, PhysicsMaterial2d,
-    Velocity2d,
+    Ccd2d, Damping2d, ExternalForce2d, ExternalImpulse2d, GravityScale2d, LockedAxes2d,
+    PhysicsMaterial2d, Velocity2d,
 };
+pub use joint::{Joint2d, JointKind2d};
+pub use nara_physics::CollisionEvent;
 pub use platformer::{
     PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers,
     PlatformerMovement,
@@ -80,14 +78,14 @@ pub const PHYSICS_2D_PLUGIN_ID: PluginId = PluginId::new("nara.physics2d");
 const PHYSICS_2D_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(PHYSICS_2D_PLUGIN_ID, PluginCategory::Runtime);
 
-/// The complete physics boundary within [`FixedUpdateSet::Simulate`].
+/// The complete 2D physics boundary within [`nara_physics::PhysicsStep::TwoD`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
 pub enum Physics2dSet {
     /// Synchronizes ECS inputs, steps physics, and publishes dynamic poses and velocities.
     Step,
 }
 
-/// Installs fixed-step physics and its [`Messages<CollisionEvent>`].
+/// Installs fixed-step physics and the shared [`CollisionEvent`] message stream.
 ///
 /// The plugin handles spatial propagation before and after its fixed step. Games that change
 /// transforms in frame schedules can also run [`propagate_spatial`] in `PostUpdate`.
@@ -100,11 +98,11 @@ impl Plugin for Physics2dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_physics::install_collision_events(app)?;
         app.init_resource::<PhysicsWorld2d>()?
-            .init_resource::<Messages<CollisionEvent>>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
-                Physics2dSet::Step.in_set(FixedUpdateSet::Simulate),
+                Physics2dSet::Step.in_set(nara_physics::PhysicsStep::TwoD),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
@@ -282,6 +280,8 @@ pub struct PhysicsPose2d {
 }
 
 impl PhysicsPose2d {
+    pub const IDENTITY: Self = Self::new(Vec2::ZERO, 0.0);
+
     #[must_use]
     pub const fn new(translation: Vec2, rotation: f32) -> Self {
         Self {
@@ -300,19 +300,6 @@ impl PhysicsPose2d {
     fn from_native(pose: &Pose) -> Self {
         Self::new(scene_vector(pose.translation), pose.rotation.angle())
     }
-}
-
-/// A collider pair began or ended contact or sensor overlap, as reported by the fixed solver.
-///
-/// The entities in each pair are ordered by [`Entity`]. A stopped pair can include despawned
-/// entities. Two static colliders do not produce messages. Contacts reached during integration
-/// can be reported at the next fixed tick. Read with Bevy ECS's `MessageReader<CollisionEvent>` after
-/// [`Physics2dSet::Step`]. The plugin retains messages from the current and previous frame with
-/// fixed ticks. A headless `App::step_fixed` counts as one such frame.
-#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CollisionEvent {
-    Started(Entity, Entity),
-    Stopped(Entity, Entity),
 }
 
 /// An invalid simulation input or spatial query.
@@ -340,6 +327,12 @@ pub enum PhysicsError {
     InvalidDamping,
     #[error("gravity scale must be finite")]
     InvalidGravityScale,
+    #[error("a joint needs two different bodies")]
+    JointSameBody,
+    #[error("joint body {0:?} is absent from the physics world")]
+    JointBodyUnavailable(bevy_ecs::entity::Entity),
+    #[error("a joint needs finite local frames and valid limits or spring coefficients")]
+    InvalidJoint,
     #[error(
         "a ray needs a finite origin, direction, and endpoint, a nonzero direction, and a nonnegative range"
     )]

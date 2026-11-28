@@ -14,6 +14,10 @@ use crate::{
 
 /// One change of an aggregate action value in the current frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    all(feature = "serde", feature = "replay"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct ActionEdge {
     pub seat: InputSeatId,
     pub action: ActionId,
@@ -33,6 +37,47 @@ pub struct ActionState {
 }
 
 impl ActionState {
+    #[cfg(feature = "replay")]
+    pub(crate) fn recorded(&self) -> crate::replay::RecordedActions {
+        crate::replay::RecordedActions {
+            held: self
+                .held
+                .iter()
+                .map(|(key, held)| {
+                    (
+                        key.seat,
+                        key.action.clone(),
+                        key.context.clone(),
+                        held.value,
+                    )
+                })
+                .collect(),
+            edges: self.edges.clone(),
+        }
+    }
+
+    #[cfg(feature = "replay")]
+    pub(crate) fn load_recorded(&mut self, actions: &crate::replay::RecordedActions) {
+        self.held.clear();
+        self.held
+            .extend(actions.held.iter().map(|(seat, action, context, value)| {
+                (
+                    ActionKey {
+                        seat: *seat,
+                        action: action.clone(),
+                        context: context.clone(),
+                    },
+                    HeldAction {
+                        value: *value,
+                        map: Weak::new(),
+                        context: Weak::new(),
+                        contributions: BTreeMap::new(),
+                    },
+                )
+            }));
+        self.edges.clone_from(&actions.edges);
+    }
+
     #[must_use]
     pub fn button(&self, action: &str) -> bool {
         self.for_seat(InputSeatId::PRIMARY).button(action)

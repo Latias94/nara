@@ -1,0 +1,236 @@
+use std::sync::Arc;
+
+use bevy_ecs::component::Component;
+use nara_core::Vec3;
+use nara_scene::spatial::Transform3d;
+use rapier3d::{
+    math::{Pose, Vector},
+    parry::utils::Array2,
+    prelude::{Group, InteractionGroups, InteractionTestMode, SharedShape},
+};
+
+use crate::{PhysicsError, native_vector, nonnegative_finite, positive_finite};
+
+/// One collision shape at the entity's origin, with dimensions in scene units.
+///
+/// A parent can change the world translation. Orientation composes the authored rotations along
+/// the hierarchy. Collider dimensions are independent of the scene's visual scale and shear.
+#[derive(Component, Clone, Debug, PartialEq)]
+#[require(Transform3d)]
+pub enum Collider3d {
+    Cuboid {
+        half_extents: Vec3,
+    },
+    Sphere {
+        radius: f32,
+    },
+    /// `half_height` is half the distance between the cap centers along local Y.
+    CapsuleY {
+        half_height: f32,
+        radius: f32,
+    },
+    /// `half_height` is half the height along local Y.
+    CylinderY {
+        half_height: f32,
+        radius: f32,
+    },
+    /// A closed, convex volume computed from local points.
+    ConvexHull {
+        points: Arc<[Vec3]>,
+    },
+    /// Indexed local triangles. Attach to a static or kinematic body.
+    TriMesh {
+        vertices: Arc<[Vec3]>,
+        indices: Arc<[[u32; 3]]>,
+    },
+    /// A height grid centered on the local XZ plane. Attach to a static or kinematic body.
+    Heightfield {
+        /// Number of samples along Z, at least two.
+        rows: usize,
+        /// Number of samples along X, at least two.
+        columns: usize,
+        /// Heights ordered by Z row, then X column, with exactly `rows * columns` samples.
+        heights: Arc<[f32]>,
+        /// Full width along X, height multiplier along Y, and full depth along Z.
+        scale: Vec3,
+    },
+}
+
+impl Collider3d {
+    pub(super) fn is_concave(&self) -> bool {
+        matches!(self, Self::TriMesh { .. } | Self::Heightfield { .. })
+    }
+
+    pub(super) fn native_shape(&self) -> Result<SharedShape, PhysicsError> {
+        let shape = match self {
+            Self::Cuboid { half_extents } if positive_vector(*half_extents) => {
+                SharedShape::cuboid(half_extents.x, half_extents.y, half_extents.z)
+            }
+            Self::Sphere { radius } if positive_finite(*radius) => SharedShape::ball(*radius),
+            Self::CapsuleY {
+                half_height,
+                radius,
+            } if positive_finite(*half_height) && positive_finite(*radius) => {
+                SharedShape::capsule_y(*half_height, *radius)
+            }
+            Self::CylinderY {
+                half_height,
+                radius,
+            } if positive_finite(*half_height) && positive_finite(*radius) => {
+                SharedShape::cylinder(*half_height, *radius)
+            }
+            Self::ConvexHull { points }
+                if points.len() >= 4 && points.iter().all(|point| point.is_finite()) =>
+            {
+                let points: Vec<_> = points.iter().copied().map(native_vector).collect();
+                SharedShape::convex_hull(&points).ok_or(PhysicsError::InvalidCollider)?
+            }
+            Self::TriMesh { vertices, indices } => trimesh(vertices, indices)?,
+            Self::Heightfield {
+                rows,
+                columns,
+                heights,
+                scale,
+            } => heightfield(*rows, *columns, heights, *scale)?,
+            _ => return Err(PhysicsError::InvalidCollider),
+        };
+        validate_shape_pose(&shape, &Pose::IDENTITY)?;
+        if !self.is_concave() {
+            let mass = shape.mass_properties(1.0);
+            let inertia = mass.principal_inertia();
+            if !positive_finite(mass.mass())
+                || !mass.local_com.is_finite()
+                || !inertia.is_finite()
+                || inertia.min_element() <= 0.0
+            {
+                return Err(PhysicsError::InvalidCollider);
+            }
+        }
+        Ok(shape)
+    }
+}
+
+fn positive_vector(value: Vec3) -> bool {
+    value.is_finite() && value.min_element() > 0.0
+}
+
+fn trimesh(vertices: &[Vec3], indices: &[[u32; 3]]) -> Result<SharedShape, PhysicsError> {
+    if indices.is_empty()
+        || u32::try_from(indices.len()).is_err()
+        || vertices.iter().any(|vertex| !vertex.is_finite())
+    {
+        return Err(PhysicsError::InvalidCollider);
+    }
+    for &[a, b, c] in indices {
+        let [Some(a), Some(b), Some(c)] =
+            [a, b, c].map(|index| vertices.get(index as usize).copied())
+        else {
+            return Err(PhysicsError::InvalidCollider);
+        };
+        if !positive_finite((b - a).cross(c - a).length_squared()) {
+            return Err(PhysicsError::InvalidCollider);
+        }
+    }
+    let vertices = vertices.iter().copied().map(native_vector).collect();
+    SharedShape::trimesh(vertices, indices.to_vec()).map_err(|_| PhysicsError::InvalidCollider)
+}
+
+fn heightfield(
+    rows: usize,
+    columns: usize,
+    heights: &[f32],
+    scale: Vec3,
+) -> Result<SharedShape, PhysicsError> {
+    if rows < 2
+        || columns < 2
+        || rows.checked_mul(columns) != Some(heights.len())
+        || u32::try_from(heights.len()).is_err()
+        || !positive_vector(scale)
+        || heights.iter().any(|height| !(height * scale.y).is_finite())
+    {
+        return Err(PhysicsError::InvalidCollider);
+    }
+    let triangles = ((rows - 1) * (columns - 1)).checked_mul(2);
+    if !triangles.is_some_and(|count| u32::try_from(count).is_ok()) {
+        return Err(PhysicsError::InvalidCollider);
+    }
+    let samples = Array2::from_fn(rows, columns, |z, x| heights[z * columns + x]);
+    Ok(SharedShape::heightfield(samples, native_vector(scale)))
+}
+
+pub(super) fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsError> {
+    let bounds = shape.compute_aabb(pose);
+    let extents = bounds.extents();
+    let required_axes = if shape.is_convex() { 3 } else { 2 };
+    if bounds.mins.is_finite()
+        && bounds.maxs.is_finite()
+        && bounds.center().is_finite()
+        && extents.length_squared().is_finite()
+        && extents.min_element() >= 0.0
+        && extents.cmpgt(Vector::ZERO).bitmask().count_ones() >= required_axes
+    {
+        Ok(())
+    } else {
+        Err(PhysicsError::InvalidCollider)
+    }
+}
+
+/// Collider layer membership and interaction masks. A pair interacts when both masks agree.
+/// A collider without this component uses [`Self::ALL`].
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CollisionGroups3d {
+    pub memberships: u32,
+    pub filters: u32,
+}
+
+impl CollisionGroups3d {
+    /// Participates in and accepts every layer.
+    pub const ALL: Self = Self {
+        memberships: u32::MAX,
+        filters: u32::MAX,
+    };
+
+    pub(super) fn native(self) -> InteractionGroups {
+        InteractionGroups::new(
+            Group::from_bits_retain(self.memberships),
+            Group::from_bits_retain(self.filters),
+            InteractionTestMode::And,
+        )
+    }
+}
+
+impl Default for CollisionGroups3d {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// Detects intersections without generating contact forces.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Sensor3d;
+
+/// Finite, nonnegative friction and restitution for a collider.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct PhysicsMaterial3d {
+    pub friction: f32,
+    pub restitution: f32,
+}
+
+impl Default for PhysicsMaterial3d {
+    fn default() -> Self {
+        Self {
+            friction: 0.5,
+            restitution: 0.0,
+        }
+    }
+}
+
+impl PhysicsMaterial3d {
+    pub(super) fn validate(self) -> Result<(), PhysicsError> {
+        if nonnegative_finite(self.friction) && nonnegative_finite(self.restitution) {
+            Ok(())
+        } else {
+            Err(PhysicsError::InvalidMaterial)
+        }
+    }
+}

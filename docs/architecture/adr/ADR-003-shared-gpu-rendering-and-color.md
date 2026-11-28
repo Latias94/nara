@@ -41,6 +41,9 @@ uniform format. `nara_ui` owns game HUD encoding under its `wgpu` feature.
   presenter also admits window-space overlays without cameras. `RenderPresentationHook` publishes
   input geometry after the matching swapchain presentation. During surface recovery it invalidates
   geometry while preserving input ownership until the next presentation or detachment.
+- The `debug-draw` feature registers a game-side 2D and 3D line overlay. Its clip space follows
+  each extracted view and the fixed-canvas display mapping. The `gpu-timestamps` feature reads
+  submission timing asynchronously when the device supports native timestamp queries.
 - Submit Nara's work before GPUI's sampling pass on the same queue. Pass `WgpuImageOutput` through
   `WgpuAtlas::import_image` as `owner: Arc<_>`. The producer and the sampler keep the image alive
   through their respective `on_submitted_work_done` callbacks. When all pooled targets are in use,

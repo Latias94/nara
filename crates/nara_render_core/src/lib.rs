@@ -1,6 +1,8 @@
 //! Shared render-frame data and GPU resource ownership.
 
 mod canvas;
+#[cfg(feature = "debug-draw")]
+pub mod debug_draw;
 mod error;
 #[cfg(feature = "runtime")]
 pub mod frame;
@@ -21,6 +23,8 @@ pub mod view;
 mod view_id;
 
 pub use canvas::{WorldCanvas, WorldCanvasFrame};
+#[cfg(feature = "debug-draw")]
+pub use debug_draw::{DebugDraw2d, DebugDraw3d, DebugDrawPass};
 pub use error::RenderFramePacketError;
 #[cfg(feature = "runtime")]
 pub use frame::{

@@ -27,7 +27,9 @@ members = [
     "crates/nara_input",
     "crates/nara_material_derive",
     "crates/nara_project",
+    "crates/nara_physics",
     "crates/nara_physics2d",
+    "crates/nara_physics3d",
     "crates/nara_reflect",
     "crates/nara_reflect_derive",
     "crates/nara_render_core",
@@ -54,7 +56,9 @@ nara_ecs_derive = { path = "crates/nara_ecs_derive" }
 nara_editor_core = { path = "crates/nara_editor_core" }
 nara_input = { path = "crates/nara_input" }
 nara_material_derive = { path = "crates/nara_material_derive" }
+nara_physics = { path = "crates/nara_physics" }
 nara_physics2d = { path = "crates/nara_physics2d" }
+nara_physics3d = { path = "crates/nara_physics3d" }
 nara_project = { path = "crates/nara_project", default-features = false }
 nara_reflect = { path = "crates/nara_reflect" }
 nara_reflect_derive = { path = "crates/nara_reflect_derive" }
@@ -94,6 +98,7 @@ uuid = "1.23.4"
 winit = { version = "=0.30.13", path = "vendor/winit" }
 pollster = "0.4"
 rapier2d = { version = "=0.33.0", default-features = false, features = ["dim2", "f32", "std"] }
+rapier3d = { version = "=0.33.0", default-features = false, features = ["dim3", "f32", "std"] }
 proc-macro-crate = "3.5"
 proc-macro2 = "1"
 quote = "1"
@@ -114,6 +119,7 @@ nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 nara_physics2d = { workspace = true, optional = true }
+nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true }
 nara_render = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_3d = { workspace = true, optional = true }
@@ -137,6 +143,10 @@ runtime-core = [
     "dep:nara_scene",
 ]
 parallel-executor = ["runtime-core", "nara_app/parallel-executor"]
+profiling = ["runtime-core", "nara_app/profiling"]
+gpu-timestamps = ["render-wgpu", "nara_render/gpu-timestamps"]
+debug-draw = ["render-wgpu", "nara_render/debug-draw"]
+replay = ["runtime-input", "nara_input/replay"]
 runtime-input = ["runtime-core", "dep:nara_input"]
 runtime-window = ["runtime-core", "dep:nara_window"]
 scene-authoring = ["runtime-core", "nara_scene/authoring"]
@@ -167,6 +177,7 @@ desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_r
 audio = ["runtime-core", "dep:nara_audio"]
 audio-device = ["audio", "nara_audio/device"]
 physics-2d = ["runtime-2d", "dep:nara_physics2d"]
+physics-3d = ["scene-3d", "dep:nara_physics3d"]
 gamepad = ["runtime-input", "nara_input/gamepad"]
 render-wgpu = ["runtime-window", "dep:nara_render", "nara_render/wgpu"]
 serde = [

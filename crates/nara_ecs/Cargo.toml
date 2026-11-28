@@ -12,4 +12,5 @@ nara_ecs_derive.workspace = true
 [features]
 default = []
 parallel-executor = ["bevy_ecs/multi_threaded"]
+profiling = ["bevy_ecs/trace"]
 serde = ["bevy_ecs/serialize"]

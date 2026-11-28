@@ -30,6 +30,8 @@ pub mod diagnostics;
 mod execution;
 mod failure_metadata;
 mod plugin;
+#[cfg(feature = "profiling")]
+pub mod profiling;
 mod runtime;
 mod scaled_time;
 mod states;
@@ -777,6 +779,8 @@ impl App {
         self.check_health()?;
         runtime::execute(|| {
             if let Some(schedule) = self.schedules.get_mut(schedule) {
+                #[cfg(feature = "profiling")]
+                let _profile = profiling::stage_span(&self.world, schedule.label()).entered();
                 schedule.run(&mut self.world);
             }
         })
@@ -795,6 +799,8 @@ impl App {
         let started_at = Instant::now();
         let mut time = time::FrameTime::plan(&self.world, delta, paused, exact_step)?;
         time.start(&mut self.world, started_at);
+        #[cfg(feature = "profiling")]
+        let _profile = profiling::frame_span(&self.world).entered();
         let status = if exact_step.is_some() {
             self.frame_schedule(FrameIntent)?;
             self.transition_states()?;

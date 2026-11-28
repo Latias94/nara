@@ -711,6 +711,56 @@ and both NPAN clips from that archive. DX12 and Vulkan each passed the cross-fad
 GPU skinning, 2D sprite, and shadow readback checks, with 272 shadowed pixels and eight steady
 frames with zero new textures and buffers.
 
+The mixed tile and sprite probe passed after splitting consecutive draws by immediate-data
+layout. A fresh Night Relay export produced a 25,260,032-byte game and a 147,061-byte
+14-entry archive. DX12 and Vulkan passed `--verify-r3` from a separate working directory
+with a system-only `PATH`. Each backend presented eight consecutive 3840 × 2160 frames
+without new textures or buffers.
+
+### Fixed simulation, streamed audio, and runtime tools
+
+Rapier 0.33.0 serves both physics dimensions. 3D adds body lifecycle, collider families, queries,
+character sweeps, joints, and CCD. 2D adds joints, CCD, and moving-platform carry. Both publish
+into one collision message queue in fixed-step order. The capsule landing regression crosses a
+floor and a wall in one sweep. Its contact nudge scales with the sweep margin to avoid a shallow
+recast that lifts the capsule off the floor.
+
+3D audio uses the listener's world pose and orientation. Ogg Vorbis and Opus streams use a bounded
+decode buffer, loop regions with an optional intro, and mixer-owned BGM crossfades. Opus shares the
+Symphonia packet decoder interface with Vorbis. On the Windows default device, streamed Opus produced
+nonzero bus output, held its cursor during a bus pause, and advanced after resume. Night Relay routes
+menu sounds on a separate bus so the pause menu can play cues while flight audio is suspended.
+
+Scene preloads report asset progress before instantiation and recheck mount, scene revision, and
+residency when activated. The game can add an instance or replace the main scene. Fixed input replay
+records resolved actions and checks a game-supplied state digest per tick. Optional tracing spans
+cover frame, stage, and system work. The renderer exposes delayed GPU timestamps by frame identity.
+Debug Draw queues world-space lines for either dimension and can visualize committed colliders,
+merged tile boxes, lights, rays, and reverse-Z frusta.
+
+On Windows, the focused physics, audio, preload, and replay run passed 152 tests. The Night Relay
+suite passed 36 tests. The all-feature workspace and standalone lockfile resolution, dependency
+boundaries, and Wasm core checks passed. DX12 and Vulkan each passed 26 native render probes,
+including the debug overlay pixel and timestamp readback checks. The release PBR demo passed the
+cooked model and native first-present checks on both backends. The rebuilt platformer presented at
+960 × 600 after passing the slope and one-way landing checks.
+
+The release stress scene rendered 578 mesh instances and 577 sprites at 1920 × 1080 on a GeForce
+RTX 4090. After eight warm-up frames, all 120 samples on each backend created zero textures and
+buffers. CPU timings include the runtime update and submission. GPU timings cover the submitted
+render work and exclude presentation.
+
+| Backend | CPU p50 / p99 | GPU p50 / p99 |
+| --- | ---: | ---: |
+| DX12 | 1.666 / 2.250 ms | 0.189 / 0.191 ms |
+| Vulkan | 1.601 / 2.400 ms | 0.194 / 0.196 ms |
+
+The fresh Night Relay export passed the release game-flow probe on DX12 and Vulkan from a
+separate working directory with a system-only `PATH`. The probe checked paused gameplay and audio,
+live menu cues, resuming on the rebound key, and reload of the saved menu volume. Both backends
+presented eight consecutive 3840 × 2160 frames with zero new textures and buffers. The executable
+was 25,377,280 bytes and its 14-entry archive was 147,058 bytes.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

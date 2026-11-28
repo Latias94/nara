@@ -20,6 +20,8 @@ mod gilrs_input;
 mod keys;
 mod physical;
 mod plugin;
+#[cfg(feature = "replay")]
+pub mod replay;
 mod rumble;
 mod state;
 

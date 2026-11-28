@@ -89,11 +89,16 @@ impl MockBackend {
 
         let mut samples = [0.0; BLOCK_FRAMES * 2];
         renderer.on_start_processing();
+        if remaining_frames == 0 {
+            return;
+        }
         while remaining_frames != 0 {
             let count = remaining_frames.min(BLOCK_FRAMES as u128) as usize;
             renderer.process(&mut samples[..count * 2], 2);
             remaining_frames -= count as u128;
         }
+        // Publish playback positions after the last rendered block.
+        renderer.on_start_processing();
     }
 }
 

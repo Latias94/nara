@@ -157,6 +157,12 @@ impl GpuContext {
                 .insert(wgpu::Features::IMMEDIATES);
             requirements.required_limits.max_immediate_size = optional_immediate_size;
         }
+        #[cfg(feature = "gpu-timestamps")]
+        if adapter.features().contains(super::timing::FEATURES) {
+            requirements
+                .required_features
+                .insert(super::timing::FEATURES);
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("nara_render"),

@@ -47,6 +47,9 @@ inspector, prefab overrides, and property animation. Use compact `PackedU16`, `P
   and linear RGBA uniforms. Validate each referenced WGSL fragment against the stock 2D material
   interface before including it in the archive.
 - Let the game own its save snapshots separately from its cooked asset and scene formats.
+- The runtime preloads scenes and their product dependencies through the asset server. A ready
+  preload can activate an additive instance or replace the main scene at the scene update boundary.
+  Activation rechecks the source and resident assets before committing entities.
 
 `nara_scene::authoring` owns compact authoring validation, prefab expansion, and atomic saves.
 Documents carry stable document and entity UUIDs. Component payloads use schema version one by

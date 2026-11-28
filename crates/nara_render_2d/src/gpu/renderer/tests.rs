@@ -37,6 +37,60 @@ fn gpu() -> Renderer {
     )
 }
 
+#[cfg(feature = "debug-draw")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn debug_draw_plugin_records_its_lines_in_a_manual_offscreen_host() {
+    let extent = Extent2d::new(16, 16).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let frame = window_packet(extent, None, Color::BLACK)
+        .with_image_target(image)
+        .unwrap();
+    let mut app = App::new();
+    app.add_plugin(crate::gpu::DebugDrawPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<crate::DebugDraw2d>().line(
+        nara_core::Vec2::new(-0.75, 0.25),
+        nara_core::Vec2::new(0.75, 0.25),
+        Color::WHITE,
+    );
+    let mut renderer = gpu();
+    *renderer.passes_mut() = world.remove_non_send::<RenderPassRegistry>().unwrap();
+    renderer.passes_mut().prepare(world, &frame);
+    let (output, _) = renderer
+        .render_to_image(&RenderInput::capture(world, frame))
+        .unwrap();
+    let context = renderer.context();
+    let pixels = read(
+        context.device(),
+        context.queue(),
+        output.native_texture().unwrap(),
+        extent,
+    );
+    assert!(pixels.iter().filter(|pixel| **pixel == [255; 4]).count() >= 8);
+    assert_eq!(pixels[0], [0, 0, 0, 255]);
+}
+
+#[cfg(feature = "gpu-timestamps")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn native_gpu_timing_carries_the_completed_frame_identity() {
+    let mut renderer = gpu();
+    let features =
+        wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    if !renderer.context().device().features().contains(features) {
+        return;
+    }
+    let (_, input, _) = frame(false);
+    let (_, report) = renderer.render_to_image(&input).unwrap();
+    wait(renderer.context().device(), Some(report.submission));
+    renderer.poll_gpu().unwrap();
+    let timing = renderer.latest_gpu_timing().unwrap();
+    assert_eq!(timing.source, input.packet().source_generation());
+    assert_eq!(timing.frame_index, input.packet().frame_index());
+    assert!(timing.duration < Duration::from_secs(5));
+}
+
 fn frame(canvas: bool) -> (RenderInput, RenderInput, Extent2d) {
     let extent = Extent2d::new(8, 8).unwrap();
     let canvas = canvas.then(|| {

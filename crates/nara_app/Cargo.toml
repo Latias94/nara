@@ -23,6 +23,7 @@ bevy_platform = { version = "=0.20.0", default-features = false, features = ["we
 default = []
 diagnostics = ["dep:nara_core", "dep:tracing"]
 parallel-executor = ["dep:bevy_tasks", "bevy_tasks/multi_threaded", "nara_ecs/parallel-executor"]
+profiling = ["dep:tracing", "nara_ecs/profiling"]
 tasks = ["dep:bevy_tasks", "bevy_tasks/async_executor"]
 
 [dev-dependencies]

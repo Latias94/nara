@@ -78,6 +78,12 @@ cargo run --locked -p nara_project --example cook_pbr_fixture -- pbr.npak
 cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit,scene-cooked -- --verify-cooked pbr.npak
 ```
 
+Run the release stress scene to measure mixed rendering and check steady GPU allocations.
+
+```text
+cargo run --locked --release --example pbr_demo --features render-2d,render-3d,desktop-winit,gpu-timestamps -- --stress
+```
+
 On Linux, audio device support requires the ALSA development headers. Optional gamepad support
 requires the libudev development headers.
 

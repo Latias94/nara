@@ -1,0 +1,16 @@
+[package]
+name = "nara_physics3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Fixed-step 3D physics and spatial queries for Nara games."
+
+[dependencies]
+bevy_ecs.workspace = true
+nara_app.workspace = true
+nara_core.workspace = true
+nara_physics.workspace = true
+nara_scene.workspace = true
+rapier3d.workspace = true
+thiserror.workspace = true

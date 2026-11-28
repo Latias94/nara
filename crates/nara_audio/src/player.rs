@@ -11,12 +11,12 @@ use kira::{
     sound::{PlaybackState as KiraPlaybackState, static_sound::StaticSoundHandle},
 };
 use nara_asset::{AssetStates, Assets, Handle, LoadState};
-use nara_core::Vec2;
-use nara_scene::spatial::GlobalTransform2d;
+use nara_core::{Vec2, Vec3};
+use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d};
 
 use crate::{
     AudioBusId, AudioClip, AudioError, AudioMixer,
-    mixer::{VoiceSettings, decibels, loop_region, tween, validate_volume},
+    mixer::{RoutedVoice, VoiceSettings, decibels, loop_region, tween, validate_volume},
 };
 
 /// A clip and the controls for its ECS-owned playback.
@@ -90,6 +90,13 @@ pub struct AudioPosition2d(pub Vec2);
 #[require(AudioPosition2d)]
 pub struct AudioListener;
 
+/// Marks a 3D listener. Among listeners with valid world poses, the lowest entity ID wins.
+///
+/// Add a scene transform to the listener entity. Its propagated local +X axis defines the right
+/// channel direction.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct AudioListener3d;
+
 /// Adds linear distance attenuation and horizontal panning to an [`AudioPlayer`].
 ///
 /// Inside `min_distance` the sound keeps its full gain. At and beyond `max_distance` it is
@@ -117,6 +124,60 @@ impl SpatialAudio {
             gain: ((max - distance) / (max - min)).clamp(0.0, 1.0),
             pan: (offset.x / max).clamp(-1.0, 1.0),
         }
+    }
+}
+
+/// Adds 3D spatialization to an [`AudioPlayer`] using its scene world transform.
+///
+/// Distance attenuation is linear from `min_distance` to `max_distance`. Stereo panning uses
+/// the direction to the emitter relative to the listener's right axis. Missing or invalid world
+/// poses produce silence. With both spatial components present, this component takes precedence.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct SpatialAudio3d {
+    pub min_distance: f32,
+    pub max_distance: f32,
+}
+
+impl SpatialAudio3d {
+    fn mix(
+        self,
+        emitter: Option<&GlobalTransform3d>,
+        listener: Option<ListenerPose3d>,
+    ) -> SpatialMix {
+        let (Some(emitter), Some(listener)) = (emitter, listener) else {
+            return SpatialMix::SILENT;
+        };
+        let min = self.min_distance;
+        let max = self.max_distance;
+        let offset = emitter.translation() - listener.position;
+        let distance = offset.x.hypot(offset.y).hypot(offset.z);
+        if !distance.is_finite() || !min.is_finite() || !max.is_finite() || min < 0.0 || max <= min
+        {
+            return SpatialMix::SILENT;
+        }
+        let pan = if distance > 0.0 {
+            listener.right.dot(offset / distance).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        SpatialMix {
+            gain: ((max - distance) / (max - min)).clamp(0.0, 1.0),
+            pan,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ListenerPose3d {
+    position: Vec3,
+    right: Vec3,
+}
+
+impl ListenerPose3d {
+    fn from_global(global: &GlobalTransform3d) -> Option<Self> {
+        let position = global.translation();
+        let right = Vec3::from(global.affine().matrix3.x_axis).try_normalize()?;
+        position.is_finite().then_some(Self { position, right })
     }
 }
 
@@ -152,8 +213,8 @@ pub enum PlaybackState {
 /// Transport and status for an [`AudioPlayer`], inserted automatically with the player.
 ///
 /// Transport methods set the next update's command. When called several times between updates,
-/// the last command wins. `Playing` and `Paused` reflect the requested transport while the
-/// audio renderer applies commands at its next processing boundary.
+/// the last command wins. `Paused` also reflects mixer and bus pauses. The audio renderer applies
+/// commands at its next processing boundary.
 #[derive(Component, Default)]
 pub struct AudioPlayback {
     clip: Option<Handle<AudioClip>>,
@@ -167,7 +228,23 @@ pub struct AudioPlayback {
 impl AudioPlayback {
     #[must_use]
     pub fn state(&self) -> PlaybackState {
+        if self.state == PlaybackState::Playing
+            && self
+                .voice
+                .as_ref()
+                .is_some_and(|voice| voice.routed.is_paused())
+        {
+            return PlaybackState::Paused;
+        }
         self.state
+    }
+
+    /// Returns the last published position of the active voice.
+    #[must_use]
+    pub fn position(&self) -> Option<Duration> {
+        self.voice
+            .as_ref()
+            .map(|voice| Duration::from_secs_f64(voice.routed.handle.position()))
     }
 
     #[must_use]
@@ -277,7 +354,7 @@ impl AudioPlayback {
         }
 
         if let Some(voice) = &mut self.voice {
-            let native_state = voice.handle.state();
+            let native_state = voice.routed.handle.state();
             if native_state == KiraPlaybackState::Stopped {
                 self.reset(PlaybackState::Finished);
                 return true;
@@ -308,8 +385,8 @@ impl AudioPlayback {
             let started = player.voice_settings(spatial).and_then(|settings| {
                 mixer
                     .start_sound(clip, &player.bus, settings)
-                    .map(|handle| PlayerVoice {
-                        handle,
+                    .map(|routed| PlayerVoice {
+                        routed,
                         settings,
                         paused: false,
                     })
@@ -335,34 +412,34 @@ enum PlaybackCommand {
 }
 
 struct PlayerVoice {
-    handle: StaticSoundHandle,
+    routed: RoutedVoice<StaticSoundHandle>,
     settings: VoiceSettings,
     paused: bool,
 }
 
 impl PlayerVoice {
     fn update(&mut self, settings: VoiceSettings, paused: bool) {
+        let handle = &mut self.routed.handle;
         if self.paused != paused {
             if paused {
-                self.handle.pause(tween(Duration::ZERO));
+                handle.pause(tween(Duration::ZERO));
             } else {
-                self.handle.resume(tween(Duration::ZERO));
+                handle.resume(tween(Duration::ZERO));
             }
             self.paused = paused;
         }
         let smooth = Tween::default();
         if settings.gain != self.settings.gain {
-            self.handle.set_volume(decibels(settings.gain), smooth);
+            handle.set_volume(decibels(settings.gain), smooth);
         }
         if settings.pitch != self.settings.pitch {
-            self.handle
-                .set_playback_rate(PlaybackRate(f64::from(settings.pitch)), smooth);
+            handle.set_playback_rate(PlaybackRate(f64::from(settings.pitch)), smooth);
         }
         if settings.pan != self.settings.pan {
-            self.handle.set_panning(Panning(settings.pan), smooth);
+            handle.set_panning(Panning(settings.pan), smooth);
         }
         if settings.looping != self.settings.looping {
-            self.handle.set_loop_region(loop_region(settings.looping));
+            handle.set_loop_region(loop_region(settings.looping));
         }
         self.settings = settings;
     }
@@ -370,8 +447,8 @@ impl PlayerVoice {
 
 impl Drop for PlayerVoice {
     fn drop(&mut self) {
-        if self.handle.state() != KiraPlaybackState::Stopped {
-            self.handle.stop(tween(Duration::ZERO));
+        if self.routed.handle.state() != KiraPlaybackState::Stopped {
+            self.routed.handle.stop(tween(Duration::ZERO));
         }
     }
 }
@@ -384,16 +461,24 @@ pub struct AudioFinished {
 }
 
 /// Observes a one-shot. Dropping it leaves the sound playing on its bus.
-pub struct OneShot(StaticSoundHandle);
+pub struct OneShot(RoutedVoice<StaticSoundHandle>);
 
 impl OneShot {
     #[must_use]
     pub fn state(&self) -> PlaybackState {
-        if self.0.state() == KiraPlaybackState::Stopped {
+        if self.0.handle.state() == KiraPlaybackState::Stopped {
             PlaybackState::Finished
+        } else if self.0.is_paused() {
+            PlaybackState::Paused
         } else {
             PlaybackState::Playing
         }
+    }
+
+    /// Returns the last published playback position on the audio clock.
+    #[must_use]
+    pub fn position(&self) -> Duration {
+        Duration::from_secs_f64(self.0.handle.position())
     }
 }
 
@@ -435,6 +520,7 @@ pub fn update_audio_players(
         (Entity, Option<&GlobalTransform2d>, Option<&AudioPosition2d>),
         With<AudioListener>,
     >,
+    listeners_3d: Query<(Entity, &GlobalTransform3d), With<AudioListener3d>>,
     mut players: Query<(
         Entity,
         &AudioPlayer,
@@ -442,6 +528,8 @@ pub fn update_audio_players(
         Option<&SpatialAudio>,
         Option<&GlobalTransform2d>,
         Option<&AudioPosition2d>,
+        Option<&SpatialAudio3d>,
+        Option<&GlobalTransform3d>,
     )>,
 ) {
     let listener = listeners
@@ -451,11 +539,24 @@ pub fn update_audio_players(
         })
         .min_by_key(|(entity, _)| entity.to_bits())
         .map(|(_, position)| position);
+    let listener_3d = listeners_3d
+        .iter()
+        .filter_map(|(entity, global)| {
+            ListenerPose3d::from_global(global).map(|pose| (entity, pose))
+        })
+        .min_by_key(|(entity, _)| entity.to_bits())
+        .map(|(_, pose)| pose);
 
-    for (entity, player, mut playback, spatial, global, position) in &mut players {
-        let spatial = spatial.map_or(SpatialMix::CENTER, |spatial| {
-            spatial.mix(world_position(global, position), listener)
-        });
+    for (entity, player, mut playback, spatial, global, position, spatial_3d, global_3d) in
+        &mut players
+    {
+        let spatial = if let Some(spatial_3d) = spatial_3d {
+            spatial_3d.mix(global_3d, listener_3d)
+        } else {
+            spatial.map_or(SpatialMix::CENTER, |spatial| {
+                spatial.mix(world_position(global, position), listener)
+            })
+        };
         if playback.update(player, spatial, &clips, states.as_deref(), &mut mixer) {
             commands.trigger(AudioFinished {
                 entity,

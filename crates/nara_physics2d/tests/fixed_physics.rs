@@ -10,10 +10,10 @@ use bevy_ecs::{
 use nara_app::{App, CoreStage, FixedTime};
 use nara_core::Vec2;
 use nara_physics2d::{
-    Collider2d, CollisionEvent, CollisionGroups2d, Damping2d, ExternalForce2d, ExternalImpulse2d,
-    GravityScale2d, LockedAxes2d, Physics2dPlugin, Physics2dSet, PhysicsError, PhysicsMaterial2d,
-    PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d, RigidBody2d, Sensor2d, Teleport2d,
-    TopDownCharacter, Velocity2d,
+    Ccd2d, Collider2d, CollisionEvent, CollisionGroups2d, Damping2d, ExternalForce2d,
+    ExternalImpulse2d, GravityScale2d, Joint2d, JointKind2d, LockedAxes2d, Physics2dPlugin,
+    Physics2dSet, PhysicsError, PhysicsMaterial2d, PhysicsPose2d, PhysicsQueryFilter2d,
+    PhysicsWorld2d, RigidBody2d, Sensor2d, Teleport2d, TopDownCharacter, Velocity2d,
 };
 use nara_reflect::{ComponentValue, Schema};
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
@@ -220,6 +220,7 @@ fn collision_messages_survive_every_fixed_tick_of_a_catch_up_frame() {
         .unwrap()
         .spawn((RigidBody2d::Kinematic, CIRCLE))
         .id();
+    let (first, second) = pair(actor, sensor);
     app.add_systems(
         CoreStage::FixedUpdate,
         (move |time: Res<FixedTime>, mut commands: Commands| {
@@ -236,24 +237,298 @@ fn collision_messages_survive_every_fixed_tick_of_a_catch_up_frame() {
         .before(Physics2dSet::Step),
     )
     .unwrap();
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (move |time: Res<FixedTime>, mut events: MessageReader<nara_physics::CollisionEvent>| {
+            let expected = if time.tick() % 2 == 1 {
+                CollisionEvent::Started(first, second)
+            } else {
+                CollisionEvent::Stopped(first, second)
+            };
+            let mut observed = events.read().copied();
+            assert_eq!(observed.next(), Some(expected));
+            assert!(observed.next().is_none());
+        })
+        .in_set(nara_physics::PhysicsStep::ThreeD),
+    )
+    .unwrap();
 
     app.update_with_delta(timestep * 4).unwrap();
-    let (first, second) = pair(actor, sensor);
     let expected = [
         CollisionEvent::Started(first, second),
         CollisionEvent::Stopped(first, second),
         CollisionEvent::Started(first, second),
         CollisionEvent::Stopped(first, second),
     ];
-    let messages = app.world().resource::<Messages<CollisionEvent>>();
-    assert_eq!(
+    let buffered = |app: &App| {
         MessageCursor::default()
-            .read(messages)
+            .read(
+                app.world()
+                    .resource::<Messages<nara_physics::CollisionEvent>>(),
+            )
             .copied()
-            .collect::<Vec<_>>(),
-        expected
-    );
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(buffered(&app), expected);
     assert_eq!(app.world().resource::<CollisionLog>().0, expected);
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(buffered(&app), expected);
+    app.step_fixed(timestep).unwrap();
+    assert_eq!(
+        buffered(&app),
+        [expected.as_slice(), &expected[..1]].concat()
+    );
+    app.step_fixed(timestep).unwrap();
+    assert_eq!(buffered(&app), expected[..2]);
+}
+
+#[test]
+fn ccd_can_be_enabled_and_removed_on_a_live_projectile() {
+    let mut app = physics_app();
+    app.world_mut().unwrap().spawn(Collider2d::Box {
+        half_extents: Vec2::new(0.025, 2.0),
+    });
+    let projectile = app
+        .world_mut()
+        .unwrap()
+        .spawn((RigidBody2d::Dynamic, CIRCLE, GravityScale2d(0.0)))
+        .id();
+    let speed = Velocity2d {
+        linear: Vec2::X * 100.0,
+        angular: 0.0,
+    };
+
+    for ccd in [false, true, false] {
+        let mut entity = app.world_mut().unwrap().entity_mut(projectile);
+        entity.insert((Transform2d::from_xy(-2.0, 0.0), Teleport2d, speed));
+        if ccd {
+            entity.insert(Ccd2d);
+        } else {
+            entity.remove::<Ccd2d>();
+        }
+        app.step_fixed(Duration::from_millis(50)).unwrap();
+        let x = app
+            .world()
+            .get::<Transform2d>(projectile)
+            .unwrap()
+            .translation
+            .x;
+        if ccd {
+            assert!((-1.0..-0.2).contains(&x), "ccd={ccd}, x={x}");
+        } else {
+            assert!(x > 2.0, "ccd={ccd}, x={x}");
+        }
+    }
+}
+
+#[test]
+fn fixed_joint_can_be_replaced_by_a_hinge_and_removed() {
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    let anchor = world.spawn(RigidBody2d::Static).id();
+    let body = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            CIRCLE,
+            Transform2d::from_xy(1.0, 0.0),
+            GravityScale2d(0.0),
+            ExternalForce2d {
+                force: Vec2::Y * 8.0,
+                torque: 0.05,
+            },
+        ))
+        .id();
+    let mut joint = Joint2d::new(anchor, body, JointKind2d::Fixed);
+    joint.first_frame.translation = Vec2::X;
+    let owner = world.spawn(joint).id();
+
+    for _ in 0..15 {
+        app.step_fixed(STEP).unwrap();
+    }
+    let fixed = app.world().get::<Transform2d>(body).unwrap();
+    assert!((fixed.translation - Vec2::X).length() < 0.01, "{fixed:?}");
+    assert!(fixed.rotation.abs() < 0.01, "{fixed:?}");
+
+    joint.kind = JointKind2d::Revolute { limits: None };
+    app.world_mut().unwrap().entity_mut(owner).insert(joint);
+    for _ in 0..15 {
+        app.step_fixed(STEP).unwrap();
+    }
+    let hinged = app.world().get::<Transform2d>(body).unwrap();
+    assert!((hinged.translation - Vec2::X).length() < 0.01, "{hinged:?}");
+    assert!(hinged.rotation > 0.1, "{hinged:?}");
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(owner)
+        .remove::<Joint2d>();
+    for _ in 0..8 {
+        app.step_fixed(STEP).unwrap();
+    }
+    let released = app.world().get::<Transform2d>(body).unwrap();
+    assert!(released.translation.y > 0.1, "{released:?}");
+}
+
+#[test]
+fn prismatic_limits_and_spring_rest_length_constrain_motion() {
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    let anchor = world.spawn(RigidBody2d::Static).id();
+    let slider = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            CIRCLE,
+            GravityScale2d(0.0),
+            ExternalForce2d {
+                force: Vec2::splat(8.0),
+                torque: 0.0,
+            },
+        ))
+        .id();
+    let mut rail = Joint2d::new(
+        anchor,
+        slider,
+        JointKind2d::Prismatic {
+            limits: Some([0.0, 0.75]),
+        },
+    );
+    rail.first_frame.rotation = FRAC_PI_2;
+    rail.second_frame.rotation = FRAC_PI_2;
+    world.entity_mut(slider).insert(rail);
+
+    let spring_anchor = world
+        .spawn((RigidBody2d::Static, Transform2d::from_xy(10.0, 0.0)))
+        .id();
+    let spring_load = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            CIRCLE,
+            Transform2d::from_xy(13.0, 0.0),
+            GravityScale2d(0.0),
+        ))
+        .id();
+    world.spawn(Joint2d::new(
+        spring_anchor,
+        spring_load,
+        JointKind2d::Spring {
+            rest_length: 1.0,
+            stiffness: 40.0,
+            damping: 4.0,
+        },
+    ));
+
+    for _ in 0..60 {
+        app.step_fixed(STEP).unwrap();
+    }
+    let slide = app.world().get::<Transform2d>(slider).unwrap().translation;
+    assert!((slide - Vec2::Y * 0.75).length() < 0.02, "{slide:?}");
+    let load = app
+        .world()
+        .get::<Transform2d>(spring_load)
+        .unwrap()
+        .translation;
+    assert!((load - Vec2::X * 11.0).length() < 0.05, "{load:?}");
+}
+
+#[test]
+fn joints_retry_missing_bodies_and_discard_errors_when_the_owner_despawns() {
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    let anchor = world.spawn_empty().id();
+    let body = world.spawn((RigidBody2d::Dynamic, CIRCLE)).id();
+    let mut joint = Joint2d::new(anchor, anchor, JointKind2d::Fixed);
+    let owner = world.spawn(joint).id();
+    let status = |app: &App| {
+        let physics = app.world().resource::<PhysicsWorld2d>();
+        (physics.contains_joint(owner), physics.joint_error(owner))
+    };
+    let missing_anchor = (false, Some(PhysicsError::JointBodyUnavailable(anchor)));
+
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(status(&app), (false, Some(PhysicsError::JointSameBody)));
+    joint.second = body;
+    app.world_mut().unwrap().entity_mut(owner).insert(joint);
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(status(&app), missing_anchor);
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(anchor)
+        .insert(RigidBody2d::Static);
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(status(&app), (true, None));
+    let invalid = Joint2d {
+        kind: JointKind2d::Prismatic {
+            limits: Some([1.0, -1.0]),
+        },
+        ..joint
+    };
+    app.world_mut().unwrap().entity_mut(owner).insert(invalid);
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(status(&app), (false, Some(PhysicsError::InvalidJoint)));
+    app.world_mut().unwrap().entity_mut(owner).insert(joint);
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(status(&app), (true, None));
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(anchor)
+        .remove::<RigidBody2d>();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(status(&app), missing_anchor);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(anchor)
+        .insert(RigidBody2d::Static);
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(status(&app), (true, None));
+
+    let world = app.world_mut().unwrap();
+    assert!(world.despawn(anchor));
+    let replacement = world.spawn(RigidBody2d::Static).id();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(status(&app), missing_anchor);
+    joint.first = replacement;
+    app.world_mut().unwrap().entity_mut(owner).insert(joint);
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(status(&app), (true, None));
+    assert!(app.world_mut().unwrap().despawn(owner));
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(status(&app), (false, None));
+}
+
+#[test]
+fn changing_joint_contacts_refreshes_an_existing_collider_pair() {
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    let left = world.spawn((RigidBody2d::Kinematic, CIRCLE)).id();
+    let right = world
+        .spawn((
+            RigidBody2d::Kinematic,
+            CIRCLE,
+            Transform2d::from_xy(0.4, 0.0),
+        ))
+        .id();
+    let (first, second) = pair(left, right);
+    app.step_fixed(STEP).unwrap();
+
+    let mut joint = Joint2d::new(left, right, JointKind2d::Fixed);
+    joint.first_frame.translation = Vec2::X * 0.4;
+    let owner = app.world_mut().unwrap().spawn(joint).id();
+    app.step_fixed(STEP).unwrap();
+    joint.contacts_enabled = true;
+    app.world_mut().unwrap().entity_mut(owner).insert(joint);
+    app.step_fixed(STEP).unwrap();
+
+    assert_eq!(
+        app.world().resource::<CollisionLog>().0,
+        [
+            CollisionEvent::Started(first, second),
+            CollisionEvent::Stopped(first, second),
+            CollisionEvent::Started(first, second),
+        ]
+    );
 }
 
 #[test]

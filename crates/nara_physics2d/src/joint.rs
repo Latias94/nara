@@ -1,0 +1,110 @@
+use bevy_ecs::prelude::{Component, Entity};
+use rapier2d::prelude::{GenericJoint, JointAxesMask, JointAxis, SpringJoint};
+
+use crate::{PhysicsError, PhysicsPose2d, nonnegative_finite, positive_finite};
+
+/// Connects two simulated bodies with one constraint. Each entity can own one joint.
+///
+/// The owner can be either endpoint or a separate entity. Physics activates the joint once
+/// both endpoints are admitted and retires it when the component or either body leaves. An
+/// entity with only a collider can serve as a static endpoint.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct Joint2d {
+    pub first: Entity,
+    pub second: Entity,
+    /// Joint anchor and coordinate frame in the first body's local space.
+    pub first_frame: PhysicsPose2d,
+    /// Joint anchor and coordinate frame in the second body's local space.
+    pub second_frame: PhysicsPose2d,
+    pub kind: JointKind2d,
+    /// Whether the connected bodies can generate solid contacts with each other.
+    pub contacts_enabled: bool,
+}
+
+impl Joint2d {
+    /// Creates a joint with identity local frames and solid contacts between endpoints disabled.
+    #[must_use]
+    pub const fn new(first: Entity, second: Entity, kind: JointKind2d) -> Self {
+        Self {
+            first,
+            second,
+            first_frame: PhysicsPose2d::IDENTITY,
+            second_frame: PhysicsPose2d::IDENTITY,
+            kind,
+            contacts_enabled: false,
+        }
+    }
+
+    pub(super) fn native(self) -> Result<GenericJoint, PhysicsError> {
+        let frame1 = self
+            .first_frame
+            .native()
+            .map_err(|_| PhysicsError::InvalidJoint)?;
+        let frame2 = self
+            .second_frame
+            .native()
+            .map_err(|_| PhysicsError::InvalidJoint)?;
+        let mut joint = match self.kind {
+            JointKind2d::Fixed => GenericJoint::new(JointAxesMask::LOCKED_FIXED_AXES),
+            JointKind2d::Revolute { limits } => {
+                limited_joint(JointAxesMask::LOCKED_REVOLUTE_AXES, JointAxis::AngX, limits)?
+            }
+            JointKind2d::Prismatic { limits } => limited_joint(
+                JointAxesMask::LOCKED_PRISMATIC_AXES,
+                JointAxis::LinX,
+                limits,
+            )?,
+            JointKind2d::Spring {
+                rest_length,
+                stiffness,
+                damping,
+            } if positive_finite(rest_length)
+                && positive_finite(stiffness)
+                && nonnegative_finite(damping) =>
+            {
+                SpringJoint::new(rest_length, stiffness, damping).data
+            }
+            JointKind2d::Spring { .. } => return Err(PhysicsError::InvalidJoint),
+        };
+        joint
+            .set_local_frame1(frame1)
+            .set_local_frame2(frame2)
+            .set_contacts_enabled(self.contacts_enabled);
+        Ok(joint)
+    }
+}
+
+/// Degrees of freedom allowed by a [`Joint2d`]. Limits are inclusive `[min, max]` pairs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum JointKind2d {
+    /// Locks translation and rotation between the joint frames.
+    #[default]
+    Fixed,
+    /// Allows rotation around the common anchor, optionally limited in radians.
+    Revolute { limits: Option<[f32; 2]> },
+    /// Allows translation along the frames' local X axes, optionally limited in scene units.
+    Prismatic { limits: Option<[f32; 2]> },
+    /// Pulls or pushes the anchors toward a positive rest distance in scene units.
+    Spring {
+        rest_length: f32,
+        /// Positive spring stiffness.
+        stiffness: f32,
+        /// Nonnegative spring damping.
+        damping: f32,
+    },
+}
+
+fn limited_joint(
+    locked: JointAxesMask,
+    axis: JointAxis,
+    limits: Option<[f32; 2]>,
+) -> Result<GenericJoint, PhysicsError> {
+    let mut joint = GenericJoint::new(locked);
+    if let Some([min, max]) = limits {
+        if !min.is_finite() || !max.is_finite() || min > max {
+            return Err(PhysicsError::InvalidJoint);
+        }
+        joint.set_limits(axis, [min, max]);
+    }
+    Ok(joint)
+}

@@ -24,6 +24,9 @@ use nara::{
 #[cfg(feature = "scene-cooked")]
 #[path = "pbr_demo/cooked.rs"]
 mod cooked;
+#[cfg(all(feature = "render-2d", feature = "gpu-timestamps"))]
+#[path = "pbr_demo/stress.rs"]
+mod stress;
 
 struct DemoMesh {
     name: String,
@@ -40,7 +43,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mode = arguments.next();
     if mode
         .as_deref()
-        .is_some_and(|mode| mode == "--verify" || mode == "--verify-cooked")
+        .is_some_and(|mode| mode == "--verify" || mode == "--verify-cooked" || mode == "--stress")
     {
         app.add_plugins(DefaultPlugins::headless())?
             .add_plugins(RenderPlugin::default())?;
@@ -49,6 +52,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             nara::render::image::ImagePreparePlugin,
             nara::render::sprite_render::SpriteRenderPlugin,
         ))?;
+        if mode.as_deref() == Some(OsStr::new("--stress")) {
+            #[cfg(all(feature = "render-2d", feature = "gpu-timestamps"))]
+            return stress::run(app);
+            #[cfg(not(all(feature = "render-2d", feature = "gpu-timestamps")))]
+            return Err("--stress requires the render-2d and gpu-timestamps features".into());
+        }
         let model = if mode.as_deref() == Some(OsStr::new("--verify-cooked")) {
             #[cfg(feature = "scene-cooked")]
             {
@@ -71,6 +80,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         RenderTarget::PrimaryWindow,
         &procedural_cube()?,
     )?;
+    #[cfg(feature = "debug-draw")]
+    app.world_mut()?.resource_mut::<DebugDraw3d>().aabb(
+        Aabb3d::new(Vec3::splat(-0.7), Vec3::splat(0.7)).expect("valid cube bounds"),
+        Color::WHITE,
+    );
     if mode.as_deref() == Some(OsStr::new("--verify-first-present")) {
         let deadline = Instant::now() + Duration::from_secs(15);
         app.add_systems(

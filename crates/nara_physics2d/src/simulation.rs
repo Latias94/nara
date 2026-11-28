@@ -10,14 +10,14 @@ use nara_core::Vec2;
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
 use rapier2d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ChannelEventCollector, ColliderBuilder, ColliderHandle,
-    ColliderSet, CollisionEvent as RapierCollisionEvent, InteractionGroups, PhysicsWorld,
-    RigidBodyBuilder, RigidBodyHandle, RigidBodyType, SharedShape,
+    ColliderSet, CollisionEvent as RapierCollisionEvent, ImpulseJointHandle, InteractionGroups,
+    PhysicsWorld, RigidBodyBuilder, RigidBodyHandle, RigidBodyType, SharedShape,
 };
 
 use crate::{
-    Collider2d, CollisionEvent, CollisionGroups2d, CompoundBox2d, CompoundCollider2d,
-    ExternalImpulse2d, PhysicsError, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d, Sensor2d,
-    Teleport2d, Velocity2d, dynamics::DynamicsInput, native_vector, scene_vector,
+    Ccd2d, Collider2d, CollisionEvent, CollisionGroups2d, CompoundBox2d, CompoundCollider2d,
+    ExternalImpulse2d, Joint2d, PhysicsError, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d,
+    Sensor2d, Teleport2d, Velocity2d, dynamics::DynamicsInput, native_vector, scene_vector,
     validate_shape_pose,
 };
 
@@ -32,6 +32,8 @@ pub struct PhysicsWorld2d {
     collider_entities: HashMap<ColliderHandle, Entity>,
     removed_colliders: Vec<ColliderHandle>,
     errors: EntityHashMap<PhysicsError>,
+    joints: EntityHashMap<JointEntry>,
+    joint_errors: EntityHashMap<PhysicsError>,
 }
 
 /// Primitive shape data for drawing world-space debug outlines from the last completed step.
@@ -84,6 +86,18 @@ impl PhysicsWorld2d {
     #[must_use]
     pub fn body_error(&self, entity: Entity) -> Option<PhysicsError> {
         self.errors.get(&entity).copied()
+    }
+
+    /// Reports why a joint owner was excluded by the last step. Physics retries it each tick.
+    #[must_use]
+    pub fn joint_error(&self, owner: Entity) -> Option<PhysicsError> {
+        self.joint_errors.get(&owner).copied()
+    }
+
+    /// Whether the joint on this entity is present after the last step.
+    #[must_use]
+    pub fn contains_joint(&self, owner: Entity) -> bool {
+        self.joints.contains_key(&owner)
     }
 
     /// Iterates committed primitive shapes, including sensors. See [`Self::compound_colliders`]
@@ -195,6 +209,10 @@ impl PhysicsWorld2d {
         } else if body.is_fixed() && body.position() != &pose {
             self.native.bodies[entry.handle].set_position(pose, false);
         }
+        let ccd_enabled = body_type.is_dynamic() && input.ccd;
+        if self.native.bodies[entry.handle].is_ccd_enabled() != ccd_enabled {
+            self.native.bodies[entry.handle].enable_ccd(ccd_enabled);
+        }
 
         let mass_changed = type_changed || replacement.is_some();
         if let Some((spec, shape)) = replacement {
@@ -219,6 +237,59 @@ impl PhysicsWorld2d {
             .synchronize(&mut self.native, entry.handle, mass_changed))
     }
 
+    fn synchronize_joints(&mut self, joints: &Query<(Entity, &Joint2d)>) {
+        self.joint_errors.clear();
+        self.joints.retain(|owner, entry| {
+            if joints.contains(*owner) {
+                true
+            } else {
+                entry.retire(&mut self.native);
+                false
+            }
+        });
+
+        for (owner, &joint) in joints {
+            if self.joints.get(&owner).is_some_and(|entry| {
+                entry.spec == joint && self.native.impulse_joints.contains(entry.handle)
+            }) {
+                continue;
+            }
+            if let Some(entry) = self.joints.remove(&owner) {
+                entry.retire(&mut self.native);
+            }
+            match self.insert_joint(joint) {
+                Ok(entry) => {
+                    self.joints.insert(owner, entry);
+                }
+                Err(error) => {
+                    self.joint_errors.insert(owner, error);
+                }
+            }
+        }
+    }
+
+    fn insert_joint(&mut self, joint: Joint2d) -> Result<JointEntry, PhysicsError> {
+        if joint.first == joint.second {
+            return Err(PhysicsError::JointSameBody);
+        }
+        let first = self
+            .body_handle(joint.first)
+            .ok_or(PhysicsError::JointBodyUnavailable(joint.first))?;
+        let second = self
+            .body_handle(joint.second)
+            .ok_or(PhysicsError::JointBodyUnavailable(joint.second))?;
+        let handle = self
+            .native
+            .insert_impulse_joint(first, second, joint.native()?);
+        if !joint.contacts_enabled {
+            refresh_joint_contacts(&mut self.native, [first, second]);
+        }
+        Ok(JointEntry {
+            spec: joint,
+            handle,
+        })
+    }
+
     fn collision_event(&self, event: RapierCollisionEvent) -> Option<CollisionEvent> {
         let first = self.collider_entity(event.collider1())?;
         let second = self.collider_entity(event.collider2())?;
@@ -233,6 +304,32 @@ impl PhysicsWorld2d {
     fn forget_removed_colliders(&mut self) {
         for handle in self.removed_colliders.drain(..) {
             self.collider_entities.remove(&handle);
+        }
+    }
+}
+
+struct JointEntry {
+    spec: Joint2d,
+    handle: ImpulseJointHandle,
+}
+
+impl JointEntry {
+    fn retire(&self, native: &mut PhysicsWorld) {
+        // The native world also removes joints when either body is retired.
+        if let Some(joint) = native.impulse_joints.remove(self.handle, true)
+            && !joint.data.contacts_enabled()
+        {
+            refresh_joint_contacts(native, [joint.body1(), joint.body2()]);
+        }
+    }
+}
+
+fn refresh_joint_contacts(native: &mut PhysicsWorld, bodies: [RigidBodyHandle; 2]) {
+    for handle in bodies {
+        for &collider in native.bodies[handle].colliders() {
+            let collider = &mut native.colliders[collider];
+            // Ask the narrow phase to revisit existing pairs when joint contact filtering changes.
+            collider.set_position(*collider.position());
         }
     }
 }
@@ -272,6 +369,7 @@ pub(super) struct BodyInput {
     groups: Option<&'static CollisionGroups2d>,
     material: Option<&'static PhysicsMaterial2d>,
     dynamics: DynamicsInput,
+    ccd: Has<Ccd2d>,
     parented: Has<ChildOf>,
     sensor: Has<Sensor2d>,
     teleport: Has<Teleport2d>,
@@ -370,6 +468,7 @@ pub(super) fn step_physics(
     time: Res<FixedTime>,
     mut physics: ResMut<PhysicsWorld2d>,
     bodies: Query<BodyInput, BodyFilter>,
+    joints: Query<(Entity, &Joint2d)>,
     mut collisions: ResMut<Messages<CollisionEvent>>,
     mut commands: Commands,
     events: Local<RapierEvents>,
@@ -404,9 +503,7 @@ pub(super) fn step_physics(
         }
     }
 
-    if time.steps_this_frame() == 1 {
-        collisions.update();
-    }
+    physics.synchronize_joints(&joints);
     physics.native.integration_parameters.dt = time.delta().as_secs_f32();
     physics.native.step_with_events(&(), &events.collector);
     collisions.write_batch(

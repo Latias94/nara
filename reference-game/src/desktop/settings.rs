@@ -9,7 +9,7 @@ use nara::{
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
 };
 
-use crate::audio::ARRIVAL_BUS;
+use crate::audio::{ARRIVAL_BUS, MENU_BUS};
 
 mod controls;
 mod snapshot;
@@ -143,6 +143,7 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
             (AudioBusId::MASTER, settings.master),
             (AudioBusId::SFX, settings.sfx),
             (AudioBusId::new(ARRIVAL_BUS), settings.sfx),
+            (AudioBusId::new(MENU_BUS), settings.sfx),
         ] {
             if mixer
                 .bus_settings(&bus)
