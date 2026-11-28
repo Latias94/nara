@@ -49,7 +49,7 @@ pub struct AssetState {
     version: AssetVersion,
     load_state: LoadState,
     published_slot: Option<AssetSlotRevision>,
-    dependencies: Vec<nara_core::AssetId>,
+    dependencies: Vec<crate::AssetProductRef>,
     #[cfg(feature = "runtime")]
     removed_at: u64,
 }
@@ -75,9 +75,9 @@ impl AssetState {
         &self.load_state
     }
 
-    /// Persistent IDs of the byte dependencies read by the loader of the usable version.
+    /// Exact product dependencies recorded for the usable version.
     #[must_use]
-    pub fn dependencies(&self) -> &[nara_core::AssetId] {
+    pub fn dependencies(&self) -> &[crate::AssetProductRef] {
         &self.dependencies
     }
 
@@ -179,7 +179,11 @@ impl AssetStates {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn set_dependencies(&mut self, id: AssetId, dependencies: Vec<nara_core::AssetId>) {
+    pub(crate) fn set_dependencies(
+        &mut self,
+        id: AssetId,
+        dependencies: Vec<crate::AssetProductRef>,
+    ) {
         if let Some(state) = self.state_mut(id) {
             state.dependencies = dependencies;
         }

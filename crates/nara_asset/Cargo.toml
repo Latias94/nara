@@ -16,6 +16,7 @@ ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 uuid.workspace = true
+zstd = { version = "0.13", default-features = false, optional = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 getrandom = { workspace = true, optional = true }
@@ -31,9 +32,9 @@ tempfile = "3.27"
 
 [features]
 default = []
-authoring = ["serde", "dep:getrandom", "dep:ron", "dep:tempfile"]
+authoring = ["serde", "dep:getrandom", "dep:ron", "dep:tempfile", "uuid/v5"]
 cook = ["authoring", "cooked", "dep:image"]
-cooked = ["dep:lz4_flex"]
+cooked = ["dep:lz4_flex", "dep:zstd"]
 hot-reload = ["image-import", "dep:notify"]
 image-import = ["runtime", "dep:image"]
 runtime = ["dep:nara_app", "dep:nara_ecs"]

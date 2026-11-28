@@ -25,20 +25,24 @@ inspector, prefab overrides, and property animation. Use compact `PackedU16`, `P
 
 ## Delivery
 
-- Cook prefabs and overrides into flat `.nscn` data with an `NSCN` header, asset dependency IDs,
+- Cook prefabs and overrides into flat `.nscn` data with an `NSCN` header, asset product keys,
   entity UUID and parent-index rows, and columns keyed by component type. Use compact binary
   payloads and contiguous packed arrays. Instantiate ECS components without an intermediate value tree.
   Derived Schema declares the native Postcard codec in the catalog. A handwritten Schema must
   declare a matching codec before it can be cooked or registered for native loading.
-- NSCN version 2 stores shared animation target scopes when needed. The loader continues to accept
-  version 1 scenes and interprets their track targets as final UUIDs.
+- NSCN version 3 stores exact 32-byte asset product keys and shared animation target scopes.
+  Schema references preserve explicit product selection through RON and Postcard. Re-cook older
+  scene archives to use the new dependency table.
 - NPAN version 2 adds 3D vectors, four-channel vectors, quaternion rotations, and cubic Hermite
   tracks. Unit quaternions use shortest-arc interpolation on eased tracks. Cubic derivatives use
   value units per second, and cubic rotation samples are normalized. Re-cook property animation
   clips to upgrade from version 1.
-- Place cooked assets in a deterministic `.npak` archive with a versioned `NPAK` header and a
-  directory sorted by `AssetId`. Support optional per-entry LZ4 compression and independent reads.
-  Use the same virtual UUID paths for project directories, archives, and in-memory sources.
+- Place cooked products in a deterministic `.npak` archive. The `NPAK` version 2 directory uses
+  a source UUID followed by a product UUID. A nil product UUID selects the primary product.
+  Entries use raw, LZ4, or Zstd blocks and support independent reads. Use `UUID` and `UUID.UUID`
+  as the flat virtual names for primary and auxiliary products in archives and memory sources.
+- Mesh, skeleton, 3D material, and model products use `NMSH`, `NSKL`, `NMAT3`, and `NMDL`.
+  Product links refer to the archive's exact keys. Runtime loading uses format-independent data.
 - Cook PNGs to a binary RGBA8 image value and sprite material descriptors to stable shader UUIDs
   and linear RGBA uniforms. Validate each referenced WGSL fragment against the stock 2D material
   interface before including it in the archive.

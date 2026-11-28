@@ -4,11 +4,12 @@ mod layout;
 
 use std::collections::BTreeMap;
 
+use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
 use nara_core::AssetId;
 use nara_reflect::{
     ComponentCodecError, ComponentSchema, ComponentSchemaVersion, ComponentShapeError,
     ComponentTypeId, ComponentValue, ComponentValueKind, ComponentValueShape,
-    validate_component_value,
+    decode_asset_reference_value, encode_asset_reference_value, validate_component_value,
 };
 use ron::value::RawValue;
 use thiserror::Error;
@@ -104,6 +105,30 @@ pub(super) fn decode_asset(reference: &str, assets: &Assets) -> Result<AssetId, 
         .map_err(|_| CompactValueError::InvalidAssetId(reference.to_owned()))
 }
 
+fn decode_asset_locator(text: &str, assets: &Assets) -> Result<ComponentValue, CompactValueError> {
+    let Some(product) = text.strip_prefix("product:") else {
+        return decode_asset(text, assets).map(ComponentValue::AssetReference);
+    };
+    let invalid = || CompactValueError::InvalidProductReference(text.to_owned());
+    let (source, product) = product.split_once('/').ok_or_else(invalid)?;
+    let source = decode_asset(source, assets)?;
+    let product = if product == "primary" {
+        ImportedProductId::PRIMARY
+    } else {
+        ImportedProductId::parse_subproduct(product).map_err(|_| invalid())?
+    };
+    let reference = AssetProductRef::from_asset_id(source, product);
+    Ok(encode_asset_reference_value(&AssetRef::Product(reference))?)
+}
+
+fn explicit_product(value: &ComponentValue) -> Result<AssetProductRef, CompactValueError> {
+    match decode_asset_reference_value(value) {
+        Ok(AssetRef::Product(reference)) => Ok(reference),
+        Ok(locator) => Err(CompactValueError::InvalidAssetId(locator.to_string())),
+        Err(_) => Err(CompactValueError::InvalidValue(value.kind())),
+    }
+}
+
 pub(super) fn asset_text(id: AssetId, assets: &Assets) -> String {
     assets
         .iter()
@@ -132,6 +157,8 @@ pub enum CompactValueError {
     UnknownAssetAlias(String),
     #[error("expected a non-nil asset UUID or @alias, got {0:?}")]
     InvalidAssetId(String),
+    #[error("expected product:<source>/<primary or product UUID>, got {0:?}")]
+    InvalidProductReference(String),
     #[error("no compact wire representation for opaque {0:?}; declare the element shape")]
     OpaqueShape(ComponentValueKind),
     #[error("schema cannot encode value of kind {0:?} in compact RON")]

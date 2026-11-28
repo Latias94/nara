@@ -88,6 +88,106 @@ fn files(main: &[u8]) -> MemoryAssetSource {
     memory
 }
 
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+#[test]
+fn development_import_shares_a_bundle_and_refreshes_exact_products() {
+    use nara_asset::{
+        AssetMeta, AssetProductRef, ImportContext, ImportError, ImportedBundle, ImportedProduct,
+        ImporterRegistry, load_asset_product_sync, reload_asset_product_sync,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("assets");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("fixture.shape");
+    let meta = format!(r#"AssetMeta(id: "{MAIN}", importer: "fixture.shape", settings: ())"#);
+    std::fs::write(&file, b"alpha").unwrap();
+    std::fs::write(root.join("fixture.shape.meta"), &meta).unwrap();
+    std::fs::write(root.join("suffix.txt"), b" world").unwrap();
+    std::fs::write(
+        root.join("suffix.txt.meta"),
+        format!(r#"AssetMeta(id: "{DEPENDENCY}", importer: "nara.raw", settings: ())"#),
+    )
+    .unwrap();
+    let primary = AssetProductRef::primary(MAIN.parse().unwrap());
+    let meta = AssetMeta::from_ron(meta).unwrap();
+    let aux = ImportContext::new(&meta, "test")
+        .named_subproduct("payload")
+        .unwrap();
+    let imports = Arc::new(AtomicUsize::new(0));
+    let mut registry = ImporterRegistry::new();
+    let calls = Arc::clone(&imports);
+    registry
+        .register_adapter("fixture.shape", "1", move |bytes, context| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            if bytes == b"invalid" {
+                return Err(ImportError::adapter("invalid shape"));
+            }
+            let mut upper = bytes.to_vec();
+            upper.make_ascii_uppercase();
+            ImportedBundle::new(
+                ImportedProduct::new(primary, NpakEntryKind::Raw, bytes.to_vec(), vec![aux]),
+                vec![ImportedProduct::new(
+                    context.named_subproduct("payload")?,
+                    NpakEntryKind::Raw,
+                    upper,
+                    Vec::new(),
+                )],
+            )
+        })
+        .unwrap();
+    let source = RuntimeAssetSource::from_project_dir_with_importers(
+        directory.path(),
+        "assets",
+        registry,
+        "test",
+    )
+    .unwrap();
+    let (mut app, _) = app(source);
+    let world = app.world_mut().unwrap();
+    let first = load_asset_product_sync::<Text>(world, primary).unwrap();
+    let second = load_asset_product_sync::<Text>(world, aux).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(imports.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        world.resource::<Assets<Text>>().get(first).unwrap().0,
+        b"alpha world"
+    );
+    assert_eq!(
+        world.resource::<Assets<Text>>().get(second).unwrap().0,
+        b"ALPHA world"
+    );
+    assert!(
+        world
+            .resource::<AssetStates>()
+            .state(first.id())
+            .unwrap()
+            .dependencies()
+            .contains(&aux)
+    );
+
+    std::fs::write(&file, b"invalid").unwrap();
+    assert!(reload_asset_product_sync::<Text>(world, aux).is_err());
+    assert_eq!(
+        world.resource::<Assets<Text>>().get(second).unwrap().0,
+        b"ALPHA world"
+    );
+    std::fs::write(&file, b"beta").unwrap();
+    assert_eq!(
+        reload_asset_product_sync::<Text>(world, aux).unwrap(),
+        second
+    );
+    assert_eq!(
+        world.resource::<Assets<Text>>().get(first).unwrap().0,
+        b"alpha world"
+    );
+    assert_eq!(
+        world.resource::<Assets<Text>>().get(second).unwrap().0,
+        b"BETA world"
+    );
+    assert_eq!(imports.load(Ordering::Relaxed), 3);
+}
+
 fn request(app: &mut App) -> Handle<Text> {
     app.world_mut()
         .unwrap()
@@ -136,7 +236,9 @@ fn requests_share_a_handle_decode_and_dependency_edges() {
     assert_eq!(state.load_state(), &LoadState::Loaded);
     assert_eq!(
         state.dependencies(),
-        &[DEPENDENCY.parse::<AssetId>().unwrap()]
+        &[nara_asset::AssetProductRef::primary(
+            DEPENDENCY.parse().unwrap()
+        )]
     );
     assert_eq!(
         app.world()

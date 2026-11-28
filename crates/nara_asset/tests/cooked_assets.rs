@@ -3,12 +3,13 @@
 use std::{io, sync::Arc};
 
 use nara_asset::{
+    AssetProductRef, ImportedProductId,
     cooked::{
         MAX_NPAK_ENTRY_BYTES, NpakArchive, NpakCompression, NpakEntryKind, NpakError, NpakInput,
         encode_npak,
     },
     image::{CookedImageError, ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
-    source::{asset_id_path, read_asset},
+    source::{asset_id_path, asset_product_path, read_asset},
 };
 use nara_core::{
     AssetId,
@@ -19,38 +20,112 @@ fn id(value: u128) -> AssetId {
     AssetId::try_from_uuid(uuid::Uuid::from_u128(value)).unwrap()
 }
 
+fn product(source: u128, product: u128) -> AssetProductRef {
+    let product = ImportedProductId::subproduct(uuid::Uuid::from_u128(product)).unwrap();
+    AssetProductRef::from_asset_id(id(source), product)
+}
+
 #[test]
-fn archive_matches_the_fixed_wire_and_sorts_payloads_by_uuid_bytes() {
-    let first = NpakInput::new(id(9), NpakEntryKind::Scene, b"abc", NpakCompression::None);
-    let second = NpakInput::new(id(256), NpakEntryKind::Shader, b"xy", NpakCompression::Lz4);
-    let bytes = encode_npak(&[second, first]).unwrap();
-    assert_eq!(bytes, encode_npak(&[first, second]).unwrap());
-    assert_eq!(
-        &bytes[..31],
-        b"NPAK\x01\x00\x02\x00\x00\x00\x1f\x00\x00\x00\x00\x00\x00\x00\
-          \x68\x00\x00\x00\x00\x00\x00\x00abcxy"
+fn archive_matches_the_fixed_wire_and_sorts_payloads_by_product_key_bytes() {
+    let primary = AssetProductRef::primary(id(9));
+    let skeleton = product(9, 1);
+    let mesh = product(9, 256);
+    let material = product(256, 1);
+    let model_input = NpakInput::new(id(9), NpakEntryKind::Model, b"abc", NpakCompression::None);
+    let skeleton_input = NpakInput::for_product(
+        skeleton,
+        NpakEntryKind::Skeleton,
+        b"q",
+        NpakCompression::Zstd,
     );
-    let first_row = &bytes[31..83];
-    assert_eq!(&first_row[..16], &9u128.to_be_bytes());
-    assert_eq!(&first_row[16..24], &1u64.to_le_bytes());
-    assert_eq!(&first_row[24..32], &26u64.to_le_bytes());
-    assert_eq!(&first_row[32..40], &3u64.to_le_bytes());
-    assert_eq!(&first_row[40..48], &3u64.to_le_bytes());
-    assert_eq!(&first_row[48..52], &0u32.to_le_bytes());
+    let mesh_input = NpakInput::for_product(mesh, NpakEntryKind::Mesh, b"xy", NpakCompression::Lz4);
+    let material_input = NpakInput::for_product(
+        material,
+        NpakEntryKind::Material3d,
+        b"z",
+        NpakCompression::None,
+    );
+    let bytes = encode_npak(&[material_input, mesh_input, model_input, skeleton_input]).unwrap();
+    assert_eq!(
+        bytes,
+        encode_npak(&[model_input, skeleton_input, mesh_input, material_input]).unwrap()
+    );
+    assert_eq!(
+        &bytes[..33],
+        b"NPAK\x02\x00\x04\x00\x00\x00\x21\x00\x00\x00\x00\x00\x00\x00\
+          \x10\x01\x00\x00\x00\x00\x00\x00abcqxyz"
+    );
+    let expected = [
+        (9u128, 0u128, 14u64, 26u64, 3u64),
+        (9, 1, 12, 29, 1),
+        (9, 256, 11, 30, 2),
+        (256, 1, 13, 32, 1),
+    ];
+    assert_eq!(bytes.len(), 33 + expected.len() * 68);
+    for (row, (source, product, kind, offset, len)) in bytes[33..].chunks_exact(68).zip(expected) {
+        assert_eq!(&row[..16], &source.to_be_bytes());
+        assert_eq!(&row[16..32], &product.to_be_bytes());
+        assert_eq!(&row[32..40], &kind.to_le_bytes());
+        assert_eq!(&row[40..48], &offset.to_le_bytes());
+        assert_eq!(&row[48..56], &len.to_le_bytes());
+        assert_eq!(&row[56..64], &len.to_le_bytes());
+        assert_eq!(&row[64..68], &0u32.to_le_bytes());
+    }
 
     let archive = NpakArchive::from_bytes(bytes).unwrap();
-    assert_eq!(archive.entries()[1].compression, NpakCompression::None);
     assert_eq!(
-        archive.read_kind(id(9), NpakEntryKind::Scene).unwrap(),
+        archive
+            .entries()
+            .iter()
+            .map(|entry| entry.reference())
+            .collect::<Vec<_>>(),
+        [primary, skeleton, mesh, material]
+    );
+    assert_eq!(archive.entry(id(9)).unwrap().reference(), primary);
+    assert_eq!(archive.entry_product(mesh).unwrap().id, id(9));
+    assert_eq!(
+        archive.read_kind(id(9), NpakEntryKind::Model).unwrap(),
         b"abc"
     );
+    assert_eq!(archive.read_product(skeleton).unwrap(), b"q");
+    assert_eq!(
+        archive
+            .read_product_kind(mesh, NpakEntryKind::Mesh)
+            .unwrap(),
+        b"xy"
+    );
+    assert_eq!(
+        archive
+            .read_product_kind(material, NpakEntryKind::Material3d)
+            .unwrap(),
+        b"z"
+    );
     assert!(matches!(
-        archive.read_kind(id(9), NpakEntryKind::Material),
-        Err(NpakError::WrongKind { .. })
+        archive.read_product_kind(mesh, NpakEntryKind::Model),
+        Err(NpakError::WrongKind { reference, .. }) if reference == mesh
     ));
     assert!(matches!(
-        encode_npak(&[first, second, first]),
-        Err(NpakError::DuplicateId(duplicate)) if duplicate == id(9)
+        archive.read(id(256)),
+        Err(NpakError::NotFound(reference)) if reference == AssetProductRef::primary(id(256))
+    ));
+    assert!(!archive.exists(&asset_id_path(id(256))));
+    assert_eq!(
+        archive.read_bytes(&asset_product_path(material)).unwrap(),
+        b"z"
+    );
+    assert!(matches!(
+        encode_npak(&[model_input, mesh_input, mesh_input]),
+        Err(NpakError::DuplicateProduct(reference)) if reference == mesh
+    ));
+}
+
+#[test]
+fn archive_requires_v2() {
+    let v1 = b"NPAK\x01\x00\x00\x00\x00\x00\x1a\x00\x00\x00\x00\x00\x00\x00\
+               \x00\x00\x00\x00\x00\x00\x00\x00";
+    assert!(matches!(
+        NpakArchive::from_bytes(v1.as_slice()),
+        Err(NpakError::UnsupportedVersion(1))
     ));
 }
 
@@ -58,26 +133,33 @@ fn archive_matches_the_fixed_wire_and_sorts_payloads_by_uuid_bytes() {
 fn archive_rejects_truncated_unsorted_and_unbounded_directories() {
     let bytes = encode_npak(&[
         NpakInput::new(id(1), NpakEntryKind::Raw, b"1", NpakCompression::None),
-        NpakInput::new(id(2), NpakEntryKind::Raw, b"2", NpakCompression::None),
+        NpakInput::for_product(
+            product(1, 1),
+            NpakEntryKind::Raw,
+            b"2",
+            NpakCompression::None,
+        ),
     ])
     .unwrap();
     let toc = 28;
     let mutations = [
-        (4, 2u16.to_le_bytes().to_vec()),
+        (4, 3u16.to_le_bytes().to_vec()),
         (6, u32::MAX.to_le_bytes().to_vec()),
         (10, u64::MAX.to_le_bytes().to_vec()),
-        (18, 105u64.to_le_bytes().to_vec()),
+        (18, 137u64.to_le_bytes().to_vec()),
         (toc, [0; 16].to_vec()),
-        (toc + 16, 99u64.to_le_bytes().to_vec()),
-        (toc + 24, 0u64.to_le_bytes().to_vec()),
-        (toc + 32, 2u64.to_le_bytes().to_vec()),
+        (toc + 16, 2u128.to_be_bytes().to_vec()),
+        (toc + 32, 99u64.to_le_bytes().to_vec()),
+        (toc + 40, 0u64.to_le_bytes().to_vec()),
+        (toc + 48, 2u64.to_le_bytes().to_vec()),
         (
-            toc + 40,
+            toc + 56,
             (MAX_NPAK_ENTRY_BYTES as u64 + 1).to_le_bytes().to_vec(),
         ),
-        (toc + 48, 2u32.to_le_bytes().to_vec()),
-        (toc + 48, 1u32.to_le_bytes().to_vec()),
-        (toc + 52, 1u128.to_be_bytes().to_vec()),
+        (toc + 64, 3u32.to_le_bytes().to_vec()),
+        (toc + 64, 1u32.to_le_bytes().to_vec()),
+        (toc + 64, 2u32.to_le_bytes().to_vec()),
+        (toc + 68 + 16, [0; 16].to_vec()),
     ];
     for (offset, replacement) in mutations {
         let mut broken = bytes.clone();
@@ -96,24 +178,40 @@ fn archive_rejects_truncated_unsorted_and_unbounded_directories() {
 #[test]
 fn compressed_entries_read_independently_and_share_the_memory_source_namespace() {
     let data = vec![17u8; 4096];
-    let mut bytes = encode_npak(&[
+    let zstd = product(7, 1);
+    let mut inputs = [
         NpakInput::new(id(7), NpakEntryKind::Raw, &data, NpakCompression::Lz4),
+        NpakInput::for_product(zstd, NpakEntryKind::Mesh, &data, NpakCompression::Zstd),
         NpakInput::new(id(8), NpakEntryKind::Raw, b"safe", NpakCompression::None),
-        NpakInput::new(id(9), NpakEntryKind::Raw, b"", NpakCompression::Lz4),
-    ])
-    .unwrap();
+        NpakInput::new(id(9), NpakEntryKind::Raw, b"", NpakCompression::Zstd),
+    ];
+    let mut bytes = encode_npak(&inputs).unwrap();
+    inputs.reverse();
+    assert_eq!(bytes, encode_npak(&inputs).unwrap());
     let shared: Arc<[u8]> = Arc::from(bytes.as_slice());
     let archive = NpakArchive::from_bytes(shared).unwrap();
     let compressed = archive.entry(id(7)).unwrap();
     assert_eq!(compressed.compression, NpakCompression::Lz4);
     assert!(compressed.stored_len < compressed.uncompressed_len);
     assert_eq!(archive.read(id(7)).unwrap(), data);
+    let zstd_entry = archive.entry_product(zstd).unwrap();
+    assert_eq!(zstd_entry.compression, NpakCompression::Zstd);
+    assert!(zstd_entry.stored_len < zstd_entry.uncompressed_len);
+    assert_eq!(archive.read_product(zstd).unwrap(), data);
+    assert_eq!(
+        archive.entry(id(9)).unwrap().compression,
+        NpakCompression::None
+    );
     assert!(archive.read(id(9)).unwrap().is_empty());
 
+    let zstd_path = asset_product_path(zstd);
     let mut memory = MemoryAssetSource::new();
     memory.insert(&asset_id_path(id(8)), b"safe").unwrap();
+    memory.insert(&zstd_path, data.as_slice()).unwrap();
     for source in [&archive as &dyn AssetSource, &memory] {
         assert_eq!(read_asset(source, id(8)).unwrap(), b"safe");
+        assert!(source.exists(&zstd_path));
+        assert_eq!(source.read_bytes(&zstd_path).unwrap(), data);
         assert_eq!(
             read_asset(source, id(1)).unwrap_err().kind(),
             io::ErrorKind::NotFound
@@ -128,6 +226,7 @@ fn compressed_entries_read_independently_and_share_the_memory_source_namespace()
         archive.list_dir(&AssetPath::ROOT).unwrap(),
         [
             asset_id_path(id(7)),
+            zstd_path,
             asset_id_path(id(8)),
             asset_id_path(id(9))
         ]
@@ -136,7 +235,7 @@ fn compressed_entries_read_independently_and_share_the_memory_source_namespace()
 
     let mut impossible = bytes.clone();
     let toc = u64::from_le_bytes(impossible[10..18].try_into().unwrap()) as usize;
-    impossible[toc + 40..toc + 48]
+    impossible[toc + 56..toc + 64]
         .copy_from_slice(&(compressed.stored_len * 255 + 1).to_le_bytes());
     assert!(matches!(
         NpakArchive::from_bytes(impossible),
@@ -150,7 +249,59 @@ fn compressed_entries_read_independently_and_share_the_memory_source_namespace()
         broken.read(id(7)),
         Err(NpakError::Decompress { .. })
     ));
+    assert_eq!(broken.read_product(zstd).unwrap(), data);
     assert_eq!(read_asset(&broken, id(8)).unwrap(), b"safe");
+}
+
+#[test]
+fn zstd_payloads_require_the_declared_output_size_and_a_single_frame() {
+    let reference = product(1, 7);
+    let data = [5; 4096];
+    let bytes = encode_npak(&[NpakInput::for_product(
+        reference,
+        NpakEntryKind::Mesh,
+        &data,
+        NpakCompression::Zstd,
+    )])
+    .unwrap();
+    let toc = u64::from_le_bytes(bytes[10..18].try_into().unwrap()) as usize;
+
+    let mut oversized_claim = bytes.clone();
+    oversized_claim[toc + 56..toc + 64].copy_from_slice(&4097u64.to_le_bytes());
+    let archive = NpakArchive::from_bytes(oversized_claim).unwrap();
+    assert!(matches!(
+        archive.read_product(reference),
+        Err(NpakError::DecodedLength {
+            actual: 4096,
+            expected: 4097,
+            ..
+        })
+    ));
+
+    let mut undersized_claim = bytes.clone();
+    undersized_claim[toc + 56..toc + 64].copy_from_slice(&4095u64.to_le_bytes());
+    let archive = NpakArchive::from_bytes(undersized_claim).unwrap();
+    assert!(matches!(
+        archive.read_product(reference),
+        Err(NpakError::DecompressZstd { .. })
+    ));
+
+    let mut trailing_frame = bytes;
+    let skippable_frame = b"\x50\x2a\x4d\x18\x00\x00\x00\x00";
+    drop(trailing_frame.splice(toc..toc, skippable_frame.iter().copied()));
+    let new_toc = toc + skippable_frame.len();
+    trailing_frame[10..18].copy_from_slice(&(new_toc as u64).to_le_bytes());
+    trailing_frame[new_toc + 48..new_toc + 56]
+        .copy_from_slice(&((new_toc - 26) as u64).to_le_bytes());
+    let archive = NpakArchive::from_bytes(trailing_frame).unwrap();
+    assert!(matches!(
+        archive.read_product_kind(reference, NpakEntryKind::Model),
+        Err(NpakError::WrongKind { .. })
+    ));
+    assert!(matches!(
+        archive.read_product(reference),
+        Err(NpakError::DecompressZstd { .. })
+    ));
 }
 
 #[cfg(any(unix, windows))]
@@ -158,11 +309,14 @@ fn compressed_entries_read_independently_and_share_the_memory_source_namespace()
 fn file_archive_reads_payloads_lazily_from_the_open_file() {
     use nara_asset::cooked::write_npak;
 
+    let reference = product(2, 3);
+    let data = [11; 4096];
     let mut file = tempfile::NamedTempFile::new().unwrap();
     write_npak(
         file.as_file_mut(),
         &[
             NpakInput::new(id(2), NpakEntryKind::Raw, b"keep", NpakCompression::None),
+            NpakInput::for_product(reference, NpakEntryKind::Mesh, &data, NpakCompression::Zstd),
             NpakInput::new(id(3), NpakEntryKind::Raw, b"lost", NpakCompression::None),
         ],
     )
@@ -172,6 +326,7 @@ fn file_archive_reads_payloads_lazily_from_the_open_file() {
         .set_len(archive.entry(id(3)).unwrap().offset)
         .unwrap();
     assert_eq!(archive.read(id(2)).unwrap(), b"keep");
+    assert_eq!(archive.read_product(reference).unwrap(), data);
     assert!(matches!(
         archive.read(id(3)),
         Err(NpakError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof

@@ -14,6 +14,16 @@ pub fn asset_id_path(id: AssetId) -> AssetPath {
     AssetPath::new(id.to_string()).expect("a UUID is a portable filename")
 }
 
+/// Returns a flat virtual filename for an imported product.
+#[must_use]
+pub fn asset_product_path(reference: crate::AssetProductRef) -> AssetPath {
+    match reference.product().as_subproduct() {
+        Some(product) => AssetPath::new(format!("{}.{product}", reference.source_id()))
+            .expect("two UUIDs are a portable filename"),
+        None => asset_id_path(reference.source_id()),
+    }
+}
+
 /// Reads an asset by stable ID using a directory, archive, or memory source.
 pub fn read_asset(source: &dyn AssetSource, id: AssetId) -> io::Result<Vec<u8>> {
     source.read_bytes(&asset_id_path(id))
@@ -62,4 +72,4 @@ pub use project::ProjectAssetSource;
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "runtime")]
-pub use runtime::{RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource};
+pub use runtime::{RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource};

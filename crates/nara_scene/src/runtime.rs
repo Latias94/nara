@@ -13,7 +13,7 @@ use nara_app::{
 };
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetAppExt, AssetError, AssetLoadContext, AssetLoadSet, AssetLoader,
-    NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+    AssetProductRef, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
 };
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{COMPONENT_REGISTRY_PLUGIN_ID, RegisterSchema, Schema};
@@ -30,11 +30,11 @@ pub use manager::{
 };
 pub use tilemap::{ResolveTilemapAssets, TilemapAsset};
 
-/// Validated NSCN bytes with the stable UUIDs required by their component values.
+/// Validated NSCN bytes with the product references required by their component values.
 #[derive(Clone, Debug)]
 pub struct SceneAsset {
     bytes: Arc<[u8]>,
-    dependencies: Arc<[AssetId]>,
+    dependencies: Arc<[AssetProductRef]>,
 }
 
 impl SceneAsset {
@@ -53,7 +53,7 @@ impl SceneAsset {
     }
 
     #[must_use]
-    pub fn asset_dependencies(&self) -> &[AssetId] {
+    pub fn asset_dependencies(&self) -> &[AssetProductRef] {
         &self.dependencies
     }
 }
@@ -135,7 +135,8 @@ impl SceneAssetLoader {
                     expected: "nara.prefab",
                 });
             }
-            parse(&context.read_dependency(id, None)?, &schemas)
+            let bytes = context.read_product_dependency(AssetProductRef::primary(id), None)?;
+            parse(&bytes, &schemas)
         })?;
         Ok(SceneAsset::from_cooked(cooked.bytes)?)
     }
@@ -316,7 +317,7 @@ fn dependency_kind(
     source
         .ok_or(AssetError::MissingRuntimeSource)?
         .backend()
-        .kind(id)
+        .product_kind(AssetProductRef::primary(id))
         .ok_or(AssetError::UnknownRuntimeKind(id))
 }
 

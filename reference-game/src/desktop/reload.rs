@@ -17,7 +17,7 @@ use nara::{
     app::FrameExecutionStart,
     asset::{
         AssetEvents, AssetLoadError, AssetProductRef, AssetStates, ImportedProductId,
-        NpakEntryKind, PreparedAsset, prepare_asset, set_runtime_asset_source,
+        NpakEntryKind, PreparedAsset, prepare_asset_product, set_runtime_asset_source,
     },
     audio::AudioClipLoader,
     ecs::{Mut, bevy_ecs::error::Result as SystemResult, schedule::IntoScheduleConfigs},
@@ -92,7 +92,7 @@ struct ReloadFailure {
 struct ReloadContent {
     assets: RuntimeAssetSource,
     scene: SceneAsset,
-    dependencies: BTreeMap<AssetId, Dependency>,
+    dependencies: BTreeMap<AssetProductRef, Dependency>,
 }
 
 enum Dependency {
@@ -151,62 +151,68 @@ impl ReloadSource {
 fn stage_dependencies(
     source: &RuntimeAssetSource,
     scene: &SceneAsset,
-) -> Result<BTreeMap<AssetId, Dependency>, Box<dyn Error>> {
+) -> Result<BTreeMap<AssetProductRef, Dependency>, Box<dyn Error>> {
     let mut pending: BTreeSet<_> = scene.asset_dependencies().iter().copied().collect();
     let mut dependencies = BTreeMap::new();
-    while let Some(id) = pending.pop_first() {
-        if dependencies.contains_key(&id) {
+    while let Some(reference) = pending.pop_first() {
+        if dependencies.contains_key(&reference) {
             continue;
         }
-        let value = match source.backend().kind(id) {
+        let value = match source.backend().product_kind(reference) {
             Some(NpakEntryKind::Image) => {
-                Dependency::Image(prepare_asset(source, id, &ImageAssetLoader)?)
+                Dependency::Image(prepare_asset_product(source, reference, &ImageAssetLoader)?)
             }
-            Some(NpakEntryKind::Material) => {
-                Dependency::Material(prepare_asset(source, id, &SpriteMaterialLoader)?)
-            }
+            Some(NpakEntryKind::Material) => Dependency::Material(prepare_asset_product(
+                source,
+                reference,
+                &SpriteMaterialLoader,
+            )?),
             Some(NpakEntryKind::Audio) => {
-                Dependency::Audio(prepare_asset(source, id, &AudioClipLoader)?)
+                Dependency::Audio(prepare_asset_product(source, reference, &AudioClipLoader)?)
             }
             Some(NpakEntryKind::TileSet) => {
-                let prepared = prepare_asset(source, id, &TileSetLoader)?;
-                let image = prepared.value().image;
+                let prepared = prepare_asset_product(source, reference, &TileSetLoader)?;
+                let image = AssetProductRef::primary(prepared.value().image);
                 source
                     .backend()
-                    .validate_kind(image, NpakEntryKind::Image)?;
+                    .validate_product_kind(image, NpakEntryKind::Image)?;
                 pending.insert(image);
                 Dependency::TileSet(prepared)
             }
-            Some(NpakEntryKind::SpriteAnimation) => {
-                Dependency::SpriteAnimation(prepare_asset(source, id, &SpriteAnimationLoader)?)
-            }
-            Some(NpakEntryKind::PropertyAnimation) => {
-                Dependency::PropertyAnimation(prepare_asset(source, id, &PropertyAnimationLoader)?)
-            }
+            Some(NpakEntryKind::SpriteAnimation) => Dependency::SpriteAnimation(
+                prepare_asset_product(source, reference, &SpriteAnimationLoader)?,
+            ),
+            Some(NpakEntryKind::PropertyAnimation) => Dependency::PropertyAnimation(
+                prepare_asset_product(source, reference, &PropertyAnimationLoader)?,
+            ),
             kind => {
-                return Err(format!("could not reload dependency {id} with kind {kind:?}").into());
+                return Err(
+                    format!("could not reload dependency {reference} with kind {kind:?}").into(),
+                );
             }
         };
-        dependencies.insert(id, value);
+        dependencies.insert(reference, value);
     }
     Ok(dependencies)
 }
 
 fn validate_scene_dependencies(
     scene: &PreparedScene<'_>,
-    dependencies: &BTreeMap<AssetId, Dependency>,
+    dependencies: &BTreeMap<AssetProductRef, Dependency>,
     appliers: &PropertyAppliers,
 ) -> Result<(), String> {
     for row in scene.rows() {
         if let Some(map) = row.get::<TilemapSource>() {
-            let Some(Dependency::TileSet(tileset)) = dependencies.get(&map.tileset) else {
+            let Some(Dependency::TileSet(tileset)) =
+                dependencies.get(&AssetProductRef::primary(map.tileset))
+            else {
                 return Err(format!("missing staged tileset {}", map.tileset));
             };
             map.validate_tile_indices(tileset.value().tiles.len())
                 .map_err(|error| error.to_string())?;
         }
         if let Some(source) = row.get::<SpriteAnimatorSource>() {
-            let set = match dependencies.get(&source.set) {
+            let set = match dependencies.get(&AssetProductRef::primary(source.set)) {
                 Some(Dependency::SpriteAnimation(set)) => Some(set.value()),
                 _ => None,
             };
@@ -225,7 +231,9 @@ fn validate_scene_dependencies(
             }
         }
         if let Some(source) = row.get::<AnimationSource>() {
-            let Some(Dependency::PropertyAnimation(clip)) = dependencies.get(&source.clip) else {
+            let Some(Dependency::PropertyAnimation(clip)) =
+                dependencies.get(&AssetProductRef::primary(source.clip))
+            else {
                 return Err(format!(
                     "entity {} is missing staged property animation {}",
                     row.id(),
@@ -249,24 +257,26 @@ fn validate_scene_dependencies(
 fn retired_dependencies(
     world: &World,
     previous: Option<&SceneAsset>,
-    staged: &BTreeMap<AssetId, Dependency>,
-) -> Result<BTreeSet<AssetId>, Box<dyn Error>> {
+    staged: &BTreeMap<AssetProductRef, Dependency>,
+) -> BTreeSet<AssetProductRef> {
     let mut retired = BTreeSet::new();
+    let server = world.resource::<AssetServer>();
     let tilesets = world.resource::<Assets<TileSetAsset>>();
-    for &id in previous
+    for &reference in previous
         .into_iter()
         .flat_map(SceneAsset::asset_dependencies)
     {
-        retired.insert(id);
+        retired.insert(reference);
         // The resident tileset still identifies the old atlas before its slot is updated.
-        if let Some(tileset) =
-            primary_handle::<TileSetAsset>(world, id)?.and_then(|handle| tilesets.get(handle))
+        if let Some(tileset) = server
+            .get_product_handle(reference)
+            .and_then(|handle| tilesets.get(handle))
         {
-            retired.insert(tileset.image);
+            retired.insert(AssetProductRef::primary(tileset.image));
         }
     }
-    retired.retain(|id| !staged.contains_key(id));
-    Ok(retired)
+    retired.retain(|reference| !staged.contains_key(reference));
+    retired
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -454,8 +464,7 @@ impl Reload {
             },
         )?;
         let server = world.resource::<AssetServer>();
-        for (id, dependency) in &content.dependencies {
-            let product = AssetProductRef::new((*id).into(), ImportedProductId::PRIMARY)?;
+        for (&product, dependency) in &content.dependencies {
             match dependency {
                 Dependency::Image(_) => server.validate_product_type::<ImageAsset>(product)?,
                 Dependency::Material(_) => {
@@ -472,46 +481,51 @@ impl Reload {
             }
         }
         if scene_changed {
-            let product = AssetProductRef::new(self.active.into(), ImportedProductId::PRIMARY)?;
+            let product = AssetProductRef::primary(self.active);
             server.validate_product_type::<SceneAsset>(product)?;
             content
                 .assets
                 .backend()
-                .validate_kind(self.active, NpakEntryKind::Scene)?;
+                .validate_product_kind(product, NpakEntryKind::Scene)?;
         }
-        let retired = retired_dependencies(world, previous, &content.dependencies)?;
+        let retired = retired_dependencies(world, previous, &content.dependencies);
         set_runtime_asset_source(world, content.assets)?;
         let mut changes = ReloadChanges::default();
-        for (id, dependency) in content.dependencies {
+        for (reference, dependency) in content.dependencies {
             match dependency {
                 Dependency::Image(image) => {
-                    changes.images += usize::from(publish_asset(world, id, image, |old, new| {
-                        old.content_hash() == new.content_hash()
-                    })?);
+                    changes.images +=
+                        usize::from(publish_asset(world, reference, image, |old, new| {
+                            old.content_hash() == new.content_hash()
+                        })?);
                 }
                 Dependency::Material(binding) => {
                     changes.materials +=
-                        usize::from(publish_asset(world, id, binding, |old, new| {
+                        usize::from(publish_asset(world, reference, binding, |old, new| {
                             old.0.uniform_bytes() == new.0.uniform_bytes()
                                 && old.0.generation().shader().digest()
                                     == new.0.generation().shader().digest()
                         })?);
                 }
                 Dependency::Audio(clip) => {
-                    changes.audio +=
-                        usize::from(publish_asset(world, id, clip, AudioClip::same_content)?);
+                    changes.audio += usize::from(publish_asset(
+                        world,
+                        reference,
+                        clip,
+                        AudioClip::same_content,
+                    )?);
                 }
                 Dependency::TileSet(tileset) => {
                     changes.tilesets +=
-                        usize::from(publish_asset(world, id, tileset, PartialEq::eq)?);
+                        usize::from(publish_asset(world, reference, tileset, PartialEq::eq)?);
                 }
                 Dependency::SpriteAnimation(set) => {
                     changes.sprite_animations +=
-                        usize::from(publish_asset(world, id, set, PartialEq::eq)?);
+                        usize::from(publish_asset(world, reference, set, PartialEq::eq)?);
                 }
                 Dependency::PropertyAnimation(clip) => {
                     changes.property_animations +=
-                        usize::from(publish_asset(world, id, clip, PartialEq::eq)?);
+                        usize::from(publish_asset(world, reference, clip, PartialEq::eq)?);
                 }
             }
         }
@@ -520,21 +534,22 @@ impl Reload {
             bind_arena(world, instance, false).map_err(|error| error.to_string())?;
             publish_asset(
                 world,
-                self.active,
+                AssetProductRef::primary(self.active),
                 PreparedAsset::from_value(content.scene.clone()),
                 |_, _| false,
             )?;
         }
-        for id in retired {
-            changes.images += usize::from(retire_asset::<ImageAsset>(world, id)?);
-            changes.materials +=
-                usize::from(retire_asset::<SpriteMaterialBindingAsset>(world, id)?);
-            changes.audio += usize::from(retire_asset::<AudioClip>(world, id)?);
-            changes.tilesets += usize::from(retire_asset::<TileSetAsset>(world, id)?);
+        for reference in retired {
+            changes.images += usize::from(retire_asset::<ImageAsset>(world, reference)?);
+            changes.materials += usize::from(retire_asset::<SpriteMaterialBindingAsset>(
+                world, reference,
+            )?);
+            changes.audio += usize::from(retire_asset::<AudioClip>(world, reference)?);
+            changes.tilesets += usize::from(retire_asset::<TileSetAsset>(world, reference)?);
             changes.sprite_animations +=
-                usize::from(retire_asset::<SpriteAnimationSet>(world, id)?);
+                usize::from(retire_asset::<SpriteAnimationSet>(world, reference)?);
             changes.property_animations +=
-                usize::from(retire_asset::<PropertyAnimationClip>(world, id)?);
+                usize::from(retire_asset::<PropertyAnimationClip>(world, reference)?);
         }
         self.current = Some(content.scene);
         if self.trace && (scene_changed || changes != ReloadChanges::default()) {
@@ -583,11 +598,13 @@ fn primary_handle<T: Asset>(
 
 fn publish_asset<T: Asset>(
     world: &mut World,
-    id: AssetId,
+    reference: AssetProductRef,
     prepared: PreparedAsset<T>,
     unchanged: impl FnOnce(&T, &T) -> bool,
 ) -> Result<bool, Box<dyn Error>> {
-    let handle = world.resource_mut::<AssetServer>().load_id::<T>(id)?;
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .load_product::<T>(reference)?;
     if world
         .resource::<Assets<T>>()
         .get(handle)
@@ -603,8 +620,14 @@ fn publish_asset<T: Asset>(
     Ok(true)
 }
 
-fn retire_asset<T: Asset>(world: &mut World, id: AssetId) -> Result<bool, Box<dyn Error>> {
-    let Some(handle) = primary_handle::<T>(world, id)? else {
+fn retire_asset<T: Asset>(
+    world: &mut World,
+    reference: AssetProductRef,
+) -> Result<bool, Box<dyn Error>> {
+    let Some(handle) = world
+        .resource::<AssetServer>()
+        .get_product_handle::<T>(reference)
+    else {
         return Ok(false);
     };
     let removed = world.resource_scope(|world, mut assets: Mut<Assets<T>>| {
@@ -1303,7 +1326,7 @@ mod tests {
                 .state(material_handle.id())
                 .unwrap()
                 .dependencies(),
-            &[shader]
+            &[nara::asset::AssetProductRef::primary(shader)]
         );
         let image = app
             .world()

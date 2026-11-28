@@ -20,7 +20,7 @@ use crate::{Bytes, ComponentCodecError, PackedF32, PackedI32, PackedU16, PackedU
 /// An identity reference stored in a typed Postcard component payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostcardReference {
-    Asset(AssetId),
+    Asset(AssetProductRef),
     Entity(EntityUuid),
 }
 
@@ -250,7 +250,7 @@ impl PostcardField for BoundingSphere {
 }
 
 macro_rules! uuid_field {
-    ($($native:ty => $reference:ident),+) => {$(
+    ($($native:ty => $reference:expr),+) => {$(
         impl PostcardField for $native {
             const HAS_REFERENCES: bool = true;
 
@@ -267,14 +267,17 @@ macro_rules! uuid_field {
                 &self,
                 visit: &mut dyn FnMut(PostcardReference),
             ) -> Result<(), ComponentCodecError> {
-                visit(PostcardReference::$reference(*self));
+                visit(($reference)(*self));
                 Ok(())
             }
         }
     )+};
 }
 
-uuid_field!(AssetId => Asset, EntityUuid => Entity);
+uuid_field!(
+    AssetId => |id| PostcardReference::Asset(AssetProductRef::primary(id)),
+    EntityUuid => PostcardReference::Entity
+);
 
 #[derive(Deserialize, Serialize)]
 enum AssetLocator<'a> {
@@ -324,17 +327,26 @@ impl PostcardField for AssetRef {
         &self,
         visit: &mut dyn FnMut(PostcardReference),
     ) -> Result<(), ComponentCodecError> {
-        if let Self::StableId(id) = self
-            && let Ok(id) = AssetId::try_from(*id)
-        {
-            visit(PostcardReference::Asset(id));
-            return Ok(());
-        }
-        Err(ComponentCodecError::invalid_field(
+        visit(PostcardReference::Asset(referenced_product(
+            self,
             "<asset-ref>",
-            "a non-nil stable asset UUID",
-        ))
+        )?));
+        Ok(())
     }
+}
+
+fn referenced_product(
+    reference: &AssetRef,
+    field: &str,
+) -> Result<AssetProductRef, ComponentCodecError> {
+    match reference {
+        AssetRef::StableId(id) => AssetId::try_from(*id).ok().map(AssetProductRef::primary),
+        AssetRef::Product(reference) => Some(*reference),
+        AssetRef::Path(_) => None,
+    }
+    .ok_or_else(|| {
+        ComponentCodecError::invalid_field(field, "a non-nil asset UUID or explicit product")
+    })
 }
 
 impl<T: PostcardField> PostcardField for Option<T> {

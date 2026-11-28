@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use bevy_ecs::{component::Component, hierarchy::ChildOf, world::World};
+use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
 use nara_core::{AssetId, Color, DocumentId, EntityUuid, Vec2, vfs::AssetPath};
 use nara_reflect::{
     ComponentCodecError, ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId,
@@ -34,6 +35,13 @@ struct Grid {
 #[schema(crate = "nara_reflect", id = "game.CookedGrid", version = 3)]
 struct IncompatibleGrid {
     enabled: bool,
+}
+
+#[derive(Component, Schema, Debug, PartialEq)]
+#[schema(crate = "nara_reflect", id = "game.ProductRefs", version = 1)]
+struct ProductRefs {
+    implicit: AssetId,
+    explicit: Vec<AssetRef>,
 }
 
 fn id(value: u128) -> EntityUuid {
@@ -125,7 +133,10 @@ fn authored_tilemap_keeps_packed_cells_and_its_tileset_reference_through_cook() 
     let document = document(31, vec![row]);
     let parsed = SceneDocument::parse(&document.to_ron().unwrap()).unwrap();
     let output = cook_flattened_scene(&parsed, &catalog()).unwrap();
-    assert_eq!(output.asset_dependencies, [source.tileset]);
+    assert_eq!(
+        output.asset_dependencies,
+        [AssetProductRef::primary(source.tileset)]
+    );
     let scene = CookedScene::parse(&output.bytes).unwrap();
     let prepared = scene.prepare(&registry()).unwrap();
     let map = prepared
@@ -231,9 +242,9 @@ fn prefab_cook_is_deterministic_and_matches_the_native_authored_components() {
     assert_eq!(output.prefab_dependencies, [asset(220)]);
     assert_eq!(
         output.asset_dependencies,
-        [asset(250), asset(300), asset(500)]
+        [250, 300, 500].map(|id| AssetProductRef::primary(asset(id)))
     );
-    assert_eq!(&output.bytes[..16], b"NSCN\x01\0\0\0\x03\0\0\0\x06\0\0\0");
+    assert_eq!(&output.bytes[..16], b"NSCN\x03\0\0\0\x03\0\0\0\x06\0\0\0");
 
     let cooked = CookedScene::parse(&output.bytes).unwrap();
     assert_eq!(cooked.asset_dependencies(), output.asset_dependencies);
@@ -278,6 +289,74 @@ fn prefab_cook_is_deterministic_and_matches_the_native_authored_components() {
     );
 }
 
+#[test]
+fn cooked_product_keys_keep_source_and_product_identity() {
+    let source_id = asset(500);
+    let product = ImportedProductId::subproduct(Uuid::from_u128(2)).unwrap();
+    let primary = AssetProductRef::primary(source_id);
+    let auxiliary = AssetProductRef::from_asset_id(source_id, product);
+    let other_source = AssetProductRef::from_asset_id(asset(501), product);
+    let expected = ProductRefs {
+        implicit: source_id,
+        explicit: [other_source, primary, auxiliary, auxiliary]
+            .map(AssetRef::Product)
+            .to_vec(),
+    };
+
+    let entity = id(1);
+    let mut row = SceneEntity::new(entity, "Product references");
+    row.set(&expected).unwrap();
+    let mut authored = document(201, vec![row]);
+    authored.assets.insert(
+        "bundle".into(),
+        SceneAsset {
+            id: source_id,
+            hint: AssetPath::new("assets/bundle.glb").unwrap(),
+        },
+    );
+    let schemas =
+        ComponentSchemaCatalog::from_components([ProductRefs::type_schema().unwrap()]).unwrap();
+    let ron = authored.to_ron_with(schemas.components()).unwrap();
+    assert!(ron.contains(r#""product:@bundle/primary""#));
+    assert!(ron.contains(&format!(r#""product:@bundle/{product}""#)));
+    let authored = SceneDocument::parse_with(&ron, schemas.components()).unwrap();
+    let output = cook_flattened_scene(&authored, &schemas).unwrap();
+    let dependencies = [primary, auxiliary, other_source];
+    assert_eq!(output.asset_dependencies, dependencies);
+    let keys = dependencies.map(AssetProductRef::to_bytes).concat();
+    assert_eq!(&output.bytes[36..36 + keys.len()], keys.as_slice());
+
+    let mut registry = registry();
+    registry.register::<ProductRefs>().unwrap();
+    let scene = CookedScene::parse(&output.bytes).unwrap();
+    assert_eq!(scene.asset_dependencies(), dependencies);
+    let mut world = World::new();
+    let spawned = scene.instantiate(&mut world, &registry).unwrap();
+    assert_eq!(world.get::<ProductRefs>(spawned[&entity]), Some(&expected));
+    let entity_count = world.entity_count();
+
+    let mut changed = output.bytes;
+    let sibling = AssetProductRef::from_asset_id(
+        source_id,
+        ImportedProductId::subproduct(Uuid::from_u128(3)).unwrap(),
+    );
+    changed[68..100].copy_from_slice(&sibling.to_bytes());
+    let scene = CookedScene::parse(&changed).unwrap();
+    assert!(matches!(
+        scene.instantiate(&mut world, &registry),
+        Err(CookedSceneError::MissingAssetReference { asset, .. }) if asset == auxiliary
+    ));
+    assert_eq!(world.entity_count(), entity_count);
+
+    changed[68..100].copy_from_slice(&primary.to_bytes());
+    assert!(matches!(
+        CookedScene::parse(&changed),
+        Err(CookedSceneError::Format(
+            "asset product references must be strictly ascending"
+        ))
+    ));
+}
+
 fn two_rows() -> SceneDocument {
     let mut leaf = SceneEntity::new(id(3), "Leaf");
     leaf.parent = Some(id(4));
@@ -296,12 +375,14 @@ fn rejects_broken_headers_identity_tables_and_truncation() {
         );
     }
     let mut changed = bytes.clone();
-    changed[4] = 3;
-    assert!(matches!(
-        CookedScene::parse(&changed),
-        Err(CookedSceneError::UnsupportedVersion(3))
-    ));
-    changed[4] = 1;
+    for version in [1_u16, 2, 4] {
+        changed[4..6].copy_from_slice(&version.to_le_bytes());
+        assert!(matches!(
+            CookedScene::parse(&changed),
+            Err(CookedSceneError::UnsupportedVersion(found)) if found == version
+        ));
+    }
+    changed.copy_from_slice(&bytes);
     changed[6] = 1;
     assert!(matches!(
         CookedScene::parse(&changed),
@@ -318,10 +399,10 @@ fn rejects_broken_headers_identity_tables_and_truncation() {
     changed[first_asset..first_asset + 16].fill(0);
     assert!(matches!(
         CookedScene::parse(&changed),
-        Err(CookedSceneError::Format("nil asset UUID"))
+        Err(CookedSceneError::Format("invalid asset product reference"))
     ));
     changed.copy_from_slice(&bytes);
-    let first_parent = first_asset + 16 + 16;
+    let first_parent = first_asset + 32 + 16;
     changed[first_parent..first_parent + 4].copy_from_slice(&2_i32.to_le_bytes());
     assert!(matches!(
         CookedScene::parse(&changed),
@@ -333,7 +414,7 @@ fn rejects_broken_headers_identity_tables_and_truncation() {
         Err(CookedSceneError::HierarchyCycle(_))
     ));
     changed.copy_from_slice(&bytes);
-    let first_column = first_asset + 16 + 2 * 20;
+    let first_column = first_asset + 32 + 2 * 20;
     changed[first_column + 48..first_column + 52].copy_from_slice(&2_u32.to_le_bytes());
     assert!(matches!(
         CookedScene::parse(&changed),
@@ -345,11 +426,10 @@ fn rejects_broken_headers_identity_tables_and_truncation() {
 
 #[test]
 fn cooked_animation_scopes_require_an_owner_and_allow_unused_maps() {
-    let mut bytes = cook_flattened_scene(&two_rows(), &catalog()).unwrap().bytes;
-    bytes[4..6].copy_from_slice(&2_u16.to_le_bytes());
-    let mut empty = bytes.clone();
-    empty.extend_from_slice(&[0; 8]);
+    let empty = cook_flattened_scene(&two_rows(), &catalog()).unwrap().bytes;
     assert!(CookedScene::parse(&empty).is_ok());
+    let binding_start = empty.len() - 8;
+    let mut bytes = empty[..binding_start].to_vec();
 
     let mut orphan = bytes.clone();
     orphan.extend_from_slice(&1_u32.to_le_bytes());
@@ -368,7 +448,6 @@ fn cooked_animation_scopes_require_an_owner_and_allow_unused_maps() {
         ))
     ));
 
-    let binding_start = empty.len() - 8;
     bytes[binding_start..binding_start + 4].copy_from_slice(&2_u32.to_le_bytes());
     bytes.truncate(bytes.len() - 4);
     bytes.extend_from_slice(&1_u32.to_le_bytes()); // second scope, unused
@@ -437,7 +516,7 @@ fn invalid_typed_payloads_and_incompatible_registries_leave_existing_world_intac
     changed[36..52].copy_from_slice(asset(51).as_uuid().as_bytes());
     let scene = CookedScene::parse(&changed).unwrap();
     assert!(
-        matches!(scene.instantiate(&mut world, &registry()), Err(CookedSceneError::MissingAssetReference { asset: missing, .. }) if missing == asset(500))
+        matches!(scene.instantiate(&mut world, &registry()), Err(CookedSceneError::MissingAssetReference { asset: missing, .. }) if missing == AssetProductRef::primary(asset(500)))
     );
 
     assert_eq!(world.entity_count(), initial_count);
@@ -471,7 +550,7 @@ fn cook_requires_resolved_prefabs_schemas_and_entity_references() {
 
     let empty = document(100, vec![]);
     let output = cook_flattened_scene(&empty, &catalog()).unwrap();
-    assert_eq!(output.bytes.len(), 36);
+    assert_eq!(output.bytes.len(), 44);
     let scene = CookedScene::parse(&output.bytes).unwrap();
     assert!(
         scene

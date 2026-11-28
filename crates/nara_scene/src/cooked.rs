@@ -1,17 +1,19 @@
 //! Reads a flattened NSCN scene and inserts its typed components into Bevy ECS.
 //!
-//! Version 1 uses little-endian integers. Its 32-byte header contains `NSCN`, the `u16` version
+//! Version 3 uses little-endian integers. Its 32-byte header contains `NSCN`, the `u16` version
 //! and flags, the `u32` entity and column counts, and a 16-byte schema-set digest. Flags are zero.
-//! A `u32` dependency count precedes the sorted 16-byte asset IDs. Entities are sorted by UUID
-//! and carry their 16-byte UUID and an `i32` parent index (`-1` for a root).
+//! A `u32` dependency count precedes the sorted 32-byte product references. Each reference
+//! contains the source UUID and the product UUID in byte order, with a nil UUID for the primary
+//! product. Entities are sorted by UUID and carry their 16-byte UUID and an `i32` parent index
+//! (`-1` for a root).
 //! Columns in ascending type-hash order carry a `u64` type hash, 32-byte schema hash, `u32` row
 //! count, and `u32` byte length. Each row contains a `u32` entity index, `u32` payload length, and
 //! a typed Postcard payload, with rows in ascending entity-index order. Entity names use the
 //! built-in `nara.Name` column.
 //!
-//! Version 2 appends animation target bindings. A `u32` scope count precedes each map's
+//! Animation target bindings follow the columns. A `u32` scope count precedes each map's
 //! `u32` entry count and authored/final UUID pairs. A `u32` player count precedes each owner's
-//! UUID, `u32` lookup count, and ordered `u32` scope indices. Version 1 has no bindings.
+//! UUID, `u32` lookup count, and ordered `u32` scope indices.
 //!
 //! The type hash uses the first eight bytes of BLAKE3 over `nara.nscn.component-id.v1\0` followed
 //! by the UTF-8 component ID. The schema-set digest uses the first 16 bytes of BLAKE3 over
@@ -29,7 +31,10 @@ use bevy_ecs::{
     hierarchy::ChildOf,
     world::World,
 };
-use nara_core::{AssetId, EntityUuid};
+use nara_asset::AssetProductRef;
+#[cfg(feature = "runtime")]
+use nara_core::AssetId;
+use nara_core::EntityUuid;
 use nara_reflect::{ComponentCodecError, ComponentRegistryError, ComponentTypeId};
 use thiserror::Error;
 
@@ -44,7 +49,7 @@ use wire::{Column, EntityRow, Reader};
 /// A structurally validated NSCN scene borrowing its component payloads.
 #[derive(Debug)]
 pub struct CookedScene<'a> {
-    assets: Vec<AssetId>,
+    assets: Vec<AssetProductRef>,
     entities: Vec<EntityRow>,
     columns: Vec<Column<'a>>,
     animation_targets: Arc<AnimationTargetBindings>,
@@ -61,7 +66,7 @@ impl<'a> CookedScene<'a> {
             return Err(CookedSceneError::Format("invalid NSCN signature"));
         }
         let version = reader.read_u16()?;
-        if !matches!(version, wire::VERSION_WITHOUT_BINDINGS | wire::VERSION) {
+        if version != wire::VERSION {
             return Err(CookedSceneError::UnsupportedVersion(version));
         }
         let flags = reader.read_u16()?;
@@ -74,11 +79,7 @@ impl<'a> CookedScene<'a> {
         let assets = reader.assets()?;
         let entities = reader.entities(entity_count)?;
         let columns = reader.columns(column_count, entity_count)?;
-        let animation_targets = if version == wire::VERSION {
-            reader.animation_targets(entity_count)?
-        } else {
-            AnimationTargetBindings::default()
-        };
+        let animation_targets = reader.animation_targets(entity_count)?;
         if !animation_targets
             .validate(|owner| entities.binary_search_by_key(&owner, |row| row.id).is_ok())
         {
@@ -105,7 +106,7 @@ impl<'a> CookedScene<'a> {
     }
 
     #[must_use]
-    pub fn asset_dependencies(&self) -> &[AssetId] {
+    pub fn asset_dependencies(&self) -> &[AssetProductRef] {
         &self.assets
     }
 
@@ -374,11 +375,11 @@ pub enum CookedSceneError {
         #[source]
         source: ComponentCodecError,
     },
-    #[error("NSCN component '{component}' on {entity} refers to unlisted asset {asset}")]
+    #[error("NSCN component '{component}' on {entity} refers to unlisted asset product {asset}")]
     MissingAssetReference {
         component: &'static str,
         entity: EntityUuid,
-        asset: AssetId,
+        asset: AssetProductRef,
     },
     #[error("NSCN component '{component}' on {entity} refers to missing entity {target}")]
     MissingEntityReference {

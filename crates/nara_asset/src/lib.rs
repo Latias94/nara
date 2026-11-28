@@ -8,10 +8,13 @@ pub mod cooked;
 mod database;
 mod identity;
 pub mod image;
+#[cfg(feature = "authoring")]
+mod importer;
 mod kind;
 mod load_state;
 #[cfg(feature = "authoring")]
 mod meta;
+pub mod model;
 #[cfg(feature = "runtime")]
 mod plugin;
 mod product_identity;
@@ -37,6 +40,10 @@ pub use database::{
     AssetDatabaseError, AssetRecord, AssetReferenceResolver, AssetSourceKind, ProjectAssetDatabase,
 };
 pub use identity::{AssetId, AssetPath, AssetPathScope, AssetRef};
+#[cfg(feature = "authoring")]
+pub use importer::{
+    AssetImporter, ImportContext, ImportError, ImportedBundle, ImportedProduct, ImporterRegistry,
+};
 pub use kind::NpakEntryKind;
 pub use load_state::{
     AssetEvent, AssetEventKind, AssetEvents, AssetState, AssetStateError, AssetStates,
@@ -57,14 +64,15 @@ pub use reference::AssetReferenceDemand;
 #[cfg(feature = "runtime")]
 pub use runtime::{
     AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoadSet, AssetLoader, AssetLoaderRegistry,
-    PreparedAsset, is_runtime_asset_resident, load_asset_sync, load_dependency_sync, prepare_asset,
-    set_runtime_asset_source,
+    PreparedAsset, is_runtime_asset_resident, load_asset_product_sync, load_asset_sync,
+    load_dependency_sync, load_product_dependency_sync, prepare_asset, prepare_asset_product,
+    reload_asset_product_sync, set_runtime_asset_source,
 };
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use scan::{AssetScanError, AssetScanMode};
 pub use server::{AssetError, AssetServer};
 #[cfg(feature = "runtime")]
-pub use source::{RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource};
+pub use source::{RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource};
 
 /// Selects the export form for source-bound primary products.
 ///

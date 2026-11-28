@@ -173,7 +173,7 @@ fn source_rejects_bad_layout_image_and_excess_definitions() {
 
 #[cfg(feature = "cooked")]
 #[test]
-fn npak_v1_carries_tileset_tag_eight_alongside_existing_kinds() {
+fn npak_v2_carries_tileset_tag_eight_alongside_existing_kinds() {
     use nara_asset::cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak};
 
     let asset = fixture();
@@ -189,7 +189,7 @@ fn npak_v1_carries_tileset_tag_eight_alongside_existing_kinds() {
         ),
     ])
     .unwrap();
-    assert_eq!(&bytes[..6], b"NPAK\x01\0");
+    assert_eq!(&bytes[..6], b"NPAK\x02\0");
     assert_eq!(NpakEntryKind::TileSet as u64, 8);
     let archive = NpakArchive::from_bytes(bytes).unwrap();
     let payload = archive.read_kind(id, NpakEntryKind::TileSet).unwrap();

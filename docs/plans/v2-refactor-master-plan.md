@@ -658,6 +658,22 @@ The native editor rendered the reference scene, round-tripped a Schema edit and 
 and reused the viewport across 60 retained frames with zero new textures or buffers. The external
 game started with the edited shield count and acknowledged Pause, Step, Resume, and Stop.
 
+### Asset products and importer adapters
+
+NPAK v2 and NSCN v3 carry exact product references. Authoring and Postcard preserve the source
+and auxiliary UUIDs. Existing NPAK and NSCN archives require a new Cook. Source importers register
+by the sidecar's importer ID. Cook caches the full bundle atomically and follows each product's
+dependencies. Development mounts can use the same adapters and refresh a product in its existing
+typed handle. The runtime loaders consume format-independent mesh, material, skeleton, and model
+data.
+
+The asset, Schema, scene, and delivery suites passed 365 tests and skipped three. The final 3D
+codec and custom importer rerun passed 14 tests, including both index widths and a scene that
+references an auxiliary mesh. The workspace, Wasm core, independent editor, and dependency checks
+passed, as did all 36 Night Relay desktop tests. A fresh export produced a 14-entry, 147,058-byte
+NPAK v2 archive. The standalone game passed `--verify-r3` on DX12 and Vulkan with eight consecutive
+3840 × 2160 frames with zero new textures or buffers in each run.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

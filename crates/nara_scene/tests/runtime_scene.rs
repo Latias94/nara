@@ -16,10 +16,11 @@ use bevy_ecs::{
 use nara_app::{App, CoreStage};
 use nara_asset::{
     AssetAppExt, AssetEvents, AssetLoadContext, AssetLoadSet, AssetLoader, AssetPlugin,
-    AssetStates, Assets, RuntimeAssetMode, RuntimeAssetSource,
+    AssetProductRef, AssetRef, AssetServer, AssetStates, Assets, ImportedProductId,
+    RuntimeAssetMode, RuntimeAssetSource,
     cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak},
     load_asset_sync,
-    source::{MemoryAssetSource, asset_id_path},
+    source::{MemoryAssetSource, asset_id_path, asset_product_path},
 };
 use nara_core::AssetId;
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, Schema};
@@ -272,6 +273,82 @@ fn missing_scene_or_dependency_keeps_the_main_instance() {
                 .values()
                 .all(|&entity| app.world().get::<Name>(entity).is_some())
         );
+    }
+}
+
+#[test]
+fn switches_preload_exact_products_using_their_own_kinds() {
+    #[derive(Component, Schema)]
+    #[schema(crate = "nara_reflect", id = "fixture.ProductSelections", version = 1)]
+    struct Selections {
+        images: Vec<AssetRef>,
+    }
+
+    let source: AssetId = IMAGE.parse().unwrap();
+    let primary = AssetProductRef::primary(source);
+    let auxiliary = |id| {
+        AssetProductRef::from_asset_id(source, ImportedProductId::parse_subproduct(id).unwrap())
+    };
+    let first = auxiliary("011a8cc0-343a-4b95-8adb-3aa6d81977ed");
+    let second = auxiliary("011a8cc0-343a-4b95-8adb-3aa6d81977ee");
+    let mut document = document(2, None);
+    document.entities[0]
+        .set(&Selections {
+            images: [first, second].map(AssetRef::Product).to_vec(),
+        })
+        .unwrap();
+    let schemas = ComponentSchemaCatalog::from_components([
+        Sector::type_schema().unwrap(),
+        Selections::type_schema().unwrap(),
+    ])
+    .unwrap();
+    let bytes = cook_flattened_scene(&document, &schemas).unwrap().bytes;
+    let scene_id = SECOND.parse().unwrap();
+
+    for asynchronous in [false, true] {
+        let mut files = MemoryAssetSource::new();
+        files
+            .insert(&asset_id_path(scene_id), bytes.as_slice())
+            .unwrap();
+        for (reference, bytes) in [(primary, b"base"), (first, b"left"), (second, b"next")] {
+            files
+                .insert(&asset_product_path(reference), bytes.as_slice())
+                .unwrap();
+        }
+        let mut app = app(RuntimeAssetSource::from_memory_products(
+            RuntimeAssetMode::Cooked,
+            files,
+            [
+                (AssetProductRef::primary(scene_id), NpakEntryKind::Scene),
+                (primary, NpakEntryKind::Raw),
+                (first, NpakEntryKind::Image),
+                (second, NpakEntryKind::Image),
+            ],
+        ));
+        app.register_scene_component::<Selections>().unwrap();
+        let world = app.world_mut().unwrap();
+        let instance = if asynchronous {
+            let instance = world.resource_mut::<SceneManager>().switch_scene(scene_id);
+            assert_eq!(settle(&mut app, instance), SceneLoadState::Ready);
+            instance
+        } else {
+            switch_scene_sync(world, scene_id).unwrap()
+        };
+        let world = app.world();
+        let manager = world.resource::<SceneManager>();
+        assert_eq!(manager.main_instance(), Some(instance));
+        let root = manager.entities(instance).unwrap().values().next().unwrap();
+        assert_eq!(
+            world.get::<Selections>(*root).unwrap().images,
+            [first, second].map(AssetRef::Product)
+        );
+        let server = world.resource::<AssetServer>();
+        let images = world.resource::<Assets<Vec<u8>>>();
+        assert!(server.get_product_handle::<Vec<u8>>(primary).is_none());
+        for (reference, bytes) in [(first, b"left"), (second, b"next")] {
+            let handle = server.get_product_handle(reference).unwrap();
+            assert_eq!(images.get(handle).unwrap().as_slice(), bytes);
+        }
     }
 }
 
@@ -870,7 +947,7 @@ fn dependency_removed_during_preload_keeps_the_main_instance() {
         let next = world.resource_mut::<SceneManager>().switch_scene(second);
         let error = SceneError::DependencyNotResident {
             scene_id: second,
-            id: IMAGE.parse().unwrap(),
+            reference: AssetProductRef::primary(IMAGE.parse().unwrap()),
         };
         assert_eq!(
             settle(&mut app, next),
@@ -993,7 +1070,7 @@ fn source_scene_bakes_prefabs_to_identical_runtime_bytes() {
             .state(handle.id())
             .unwrap()
             .dependencies(),
-        &[PREFAB.parse::<AssetId>().unwrap()]
+        &[AssetProductRef::primary(PREFAB.parse().unwrap())]
     );
     let manager = world.resource::<SceneManager>();
     let entity = *manager.entities(instance).unwrap().values().next().unwrap();

@@ -69,58 +69,6 @@ impl Default for SpriteSource {
     }
 }
 
-// Native layout of SpriteSource columns written before presentation fields were introduced.
-#[cfg(feature = "cooked")]
-#[derive(Component, Schema)]
-#[schema(
-    crate = "nara_reflect",
-    id = "nara.SpriteSource",
-    version = 1,
-    default,
-    alias = "Sprite",
-    component_capabilities(scene, inspect, edit),
-    field_capabilities(scene, inspect, edit)
-)]
-pub(crate) struct LegacySpriteSource {
-    #[schema(alias = "Size")]
-    size: Vec2,
-    #[schema(alias = "Tint", color_srgb)]
-    tint: Color,
-    #[schema(alias = "Layer")]
-    layer: i32,
-    #[schema(alias = "PNG Image")]
-    image: Option<AssetId>,
-    #[schema(alias = "Material")]
-    material: Option<AssetId>,
-}
-
-#[cfg(feature = "cooked")]
-impl Default for LegacySpriteSource {
-    fn default() -> Self {
-        Self {
-            size: Vec2::ONE,
-            tint: Color::WHITE,
-            layer: 0,
-            image: None,
-            material: None,
-        }
-    }
-}
-
-#[cfg(feature = "cooked")]
-impl From<LegacySpriteSource> for SpriteSource {
-    fn from(source: LegacySpriteSource) -> Self {
-        Self {
-            size: source.size,
-            tint: source.tint,
-            layer: source.layer,
-            image: source.image,
-            material: source.material,
-            ..Self::default()
-        }
-    }
-}
-
 /// Starts property animation from a stable scene dependency.
 #[derive(Component, Schema, Clone, Debug, PartialEq, Eq)]
 #[schema(

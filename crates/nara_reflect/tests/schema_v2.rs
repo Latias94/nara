@@ -438,7 +438,7 @@ fn postcard_reads_typed_components_and_rejects_bad_payloads() {
 #[cfg(feature = "postcard")]
 #[test]
 fn exported_schema_writes_the_same_postcard_as_the_native_codec() {
-    use nara_asset::AssetRef;
+    use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
     use nara_reflect::PostcardReference;
 
     #[derive(Component, Schema, Debug, PartialEq)]
@@ -459,6 +459,11 @@ fn exported_schema_writes_the_same_postcard_as_the_native_codec() {
     }
 
     let id = bulk().source;
+    let primary = AssetProductRef::primary(id);
+    let auxiliary = AssetProductRef::from_asset_id(
+        id,
+        ImportedProductId::parse_subproduct("011a8cc0-343a-4b95-8adb-3aa6d81977ed").unwrap(),
+    );
     let expected = Widths {
         int8: -127,
         uint8: 255,
@@ -473,7 +478,12 @@ fn exported_schema_writes_the_same_postcard_as_the_native_codec() {
         stable: Some(id),
         legacy: BTreeMap::from([(
             "parts".to_owned(),
-            vec![None, Some(AssetRef::StableId(id.into()))],
+            vec![
+                None,
+                Some(AssetRef::StableId(id.into())),
+                Some(AssetRef::Product(primary)),
+                Some(AssetRef::Product(auxiliary)),
+            ],
         )]),
     };
     let schema = Widths::type_schema().unwrap();
@@ -487,7 +497,10 @@ fn exported_schema_writes_the_same_postcard_as_the_native_codec() {
     expected
         .visit_postcard_references(&mut |reference| native_refs.push(reference))
         .unwrap();
-    assert_eq!(dynamic_refs, [PostcardReference::Asset(id); 2]);
+    assert_eq!(
+        dynamic_refs,
+        [primary, primary, primary, auxiliary].map(PostcardReference::Asset)
+    );
     assert_eq!(dynamic_refs, native_refs);
     assert_eq!(encoded, expected.encode_postcard().unwrap());
     assert_eq!(Widths::decode_postcard(&encoded).unwrap(), expected);

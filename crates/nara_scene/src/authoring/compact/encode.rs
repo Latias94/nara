@@ -4,8 +4,8 @@ use nara_reflect::{
 use serde::Serialize;
 
 use super::{
-    Assets, CompactValueError, RawRon, asset_text,
-    layout::{Layout, Node, exact_asset_id, math_members},
+    Assets, CompactValueError, RawRon, asset_text, explicit_product,
+    layout::{Layout, Node, math_members},
     make_raw,
 };
 
@@ -92,9 +92,14 @@ impl Writer<'_> {
             (Node::Shape(Shape::EntityRef), ComponentValue::EntityReference(id)) => {
                 self.token(&id.to_string())
             }
-            (Node::Shape(Shape::AssetRef { .. } | Shape::StableAssetRef { .. }), _) => {
-                let id = exact_asset_id(value)?;
-                self.token(&asset_text(id, self.assets))
+            (
+                Node::Shape(Shape::AssetRef { .. } | Shape::StableAssetRef { .. }),
+                ComponentValue::AssetReference(id),
+            ) => self.token(&asset_text(*id, self.assets)),
+            (Node::Shape(Shape::AssetRef { .. }), _) => {
+                let reference = explicit_product(value)?;
+                let source = asset_text(reference.source_id(), self.assets);
+                self.token(&format!("product:{source}/{}", reference.product()))
             }
             (
                 Node::Shape(

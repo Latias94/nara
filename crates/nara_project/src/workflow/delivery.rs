@@ -11,7 +11,10 @@ use std::{
     path::{self, Path, PathBuf},
 };
 
-use nara_asset::{AssetScanError, AssetScanMode, cooked::NpakError};
+use nara_asset::{
+    AssetProductRef, AssetScanError, AssetScanMode, ImportError, ImporterRegistry,
+    cooked::NpakError,
+};
 use nara_core::AssetId;
 use nara_reflect::{ComponentCodecError, ComponentRegistryError, ComponentSchemaCatalog};
 use nara_scene::authoring::prefab::PrefabError;
@@ -77,6 +80,8 @@ pub enum DeliveryError {
     AssetScan(#[from] AssetScanError),
     #[error("asset {0} is not in the project asset database")]
     MissingAsset(AssetId),
+    #[error("the selected source did not import product {0}")]
+    MissingProduct(AssetProductRef),
     #[error("expected {expected} for asset {id} at {path}, found {importer}")]
     AssetImporter {
         id: AssetId,
@@ -95,7 +100,14 @@ pub enum DeliveryError {
     #[error(transparent)]
     Archive(#[from] NpakError),
     #[error(transparent)]
+    Import(#[from] ImportError),
+    #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+/// Builds the stock asset importer registry. A project host may register additional adapters.
+pub fn default_importers() -> Result<ImporterRegistry, ImportError> {
+    assets::importers::registry()
 }
 
 impl DeliveryError {
@@ -118,11 +130,22 @@ impl DeliveryError {
 pub fn cook_project(
     project: &Path,
     trust: ProjectTrust,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    cook_project_with_importers(project, trust, default_importers()?, stop, emit)
+}
+
+/// Bakes a project with the supplied stock and project-specific source importers.
+pub fn cook_project_with_importers(
+    project: &Path,
+    trust: ProjectTrust,
+    importers: ImporterRegistry,
     mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
     let project = project.canonicalize()?;
-    let (profile, mut cooker) = prepare(&project, trust, &mut stop, &mut emit)?;
+    let (profile, mut cooker) = prepare(&project, trust, importers, &mut stop, &mut emit)?;
     let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
     let state = project.join(PROJECT_STATE);
     let archive = state.join(GAME_ARCHIVE);
@@ -139,6 +162,18 @@ pub fn export_project(
     project: &Path,
     output: &Path,
     trust: ProjectTrust,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    export_project_with_importers(project, output, trust, default_importers()?, stop, emit)
+}
+
+/// Exports an executable and cooked products using the supplied source importers.
+pub fn export_project_with_importers(
+    project: &Path,
+    output: &Path,
+    trust: ProjectTrust,
+    importers: ImporterRegistry,
     mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
@@ -158,7 +193,7 @@ pub fn export_project(
     let parent = parent.canonicalize()?;
     let output = parent.join(name);
     let project = project.canonicalize()?;
-    let (profile, mut cooker) = prepare(&project, trust, &mut stop, &mut emit)?;
+    let (profile, mut cooker) = prepare(&project, trust, importers, &mut stop, &mut emit)?;
     let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
     let package = CargoPackage::read(&project)?;
     let binary = package.default_binary();
@@ -205,6 +240,7 @@ pub fn export_project(
 fn prepare(
     project: &Path,
     trust: ProjectTrust,
+    importers: ImporterRegistry,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<(ProjectDelivery, Cooker), DeliveryError> {
@@ -222,7 +258,13 @@ fn prepare(
         ProjectTrust::Trusted => AssetScanMode::Discover,
         ProjectTrust::Untrusted => AssetScanMode::ReadOnly,
     };
-    let cooker = Cooker::open(project, &manifest.paths.assets, scan_mode, project_schemas)?;
+    let cooker = Cooker::open(
+        project,
+        &manifest.paths.assets,
+        scan_mode,
+        project_schemas,
+        importers,
+    )?;
     Ok((profile, cooker))
 }
 

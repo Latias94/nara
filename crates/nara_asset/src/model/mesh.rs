@@ -1,0 +1,284 @@
+use nara_core::{Aabb3d, Vec2, Vec3, Vec4};
+
+use super::{SkeletonAsset, in_unit_interval};
+
+/// Dense mesh vertex indices in the source's chosen width.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Indices {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl Indices {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::U16(indices) => indices.len(),
+            Self::U32(indices) => indices.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        let (short, wide): (&[u16], &[u32]) = match self {
+            Self::U16(indices) => (indices, &[]),
+            Self::U32(indices) => (&[], indices),
+        };
+        short
+            .iter()
+            .map(|&index| u32::from(index))
+            .chain(wide.iter().copied())
+    }
+}
+
+/// Primitive assembly for the index stream and its submeshes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MeshTopology {
+    #[default]
+    TriangleList,
+    LineList,
+    PointList,
+}
+
+impl MeshTopology {
+    const fn stride(self) -> u32 {
+        match self {
+            Self::TriangleList => 3,
+            Self::LineList => 2,
+            Self::PointList => 1,
+        }
+    }
+}
+
+/// A nonempty index interval, aligned to the topology's primitive size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubMeshRange {
+    pub first_index: u32,
+    pub index_count: u32,
+}
+
+/// Four influences into the joint palette of the skeleton used to draw a vertex.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VertexSkin {
+    pub joints: [u16; 4],
+    pub weights: [f32; 4],
+}
+
+/// Optional per-vertex streams. An enabled stream contains one value per position.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct MeshAttributes {
+    /// Unit normals.
+    pub normals: Option<Vec<Vec3>>,
+    /// Unit XYZ tangent and a W handedness of -1 or +1.
+    pub tangents: Option<Vec<Vec4>>,
+    pub tex_coords_0: Option<Vec<Vec2>>,
+    pub tex_coords_1: Option<Vec<Vec2>>,
+    /// Linear RGBA values in the unit interval.
+    pub colors: Option<Vec<Vec4>>,
+    pub skin: Option<Vec<VertexSkin>>,
+}
+
+/// An indexed mesh with validated submeshes and a derived local-space bounding box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshAsset {
+    positions: Vec<Vec3>,
+    indices: Indices,
+    topology: MeshTopology,
+    submeshes: Vec<SubMeshRange>,
+    attributes: MeshAttributes,
+    bounds: Aabb3d,
+}
+
+impl MeshAsset {
+    /// Takes ownership of the streams and validates their shape, values, and indices.
+    pub fn new(
+        positions: Vec<Vec3>,
+        indices: Vec<u32>,
+        attributes: MeshAttributes,
+    ) -> Result<Self, MeshAssetError> {
+        Self::from_streams(
+            positions,
+            Indices::U32(indices),
+            attributes,
+            MeshTopology::TriangleList,
+            Vec::new(),
+        )
+    }
+
+    /// An empty submesh list draws the whole index stream.
+    pub fn from_streams(
+        positions: Vec<Vec3>,
+        indices: Indices,
+        attributes: MeshAttributes,
+        topology: MeshTopology,
+        submeshes: Vec<SubMeshRange>,
+    ) -> Result<Self, MeshAssetError> {
+        let count = positions.len();
+        if count == 0 || u32::try_from(count).is_err() {
+            return Err(MeshAssetError::InvalidVertexCount(count));
+        }
+        let index_count = u32::try_from(indices.len())
+            .map_err(|_| MeshAssetError::InvalidIndexCount(indices.len()))?;
+        let stride = topology.stride();
+        if index_count == 0 || !index_count.is_multiple_of(stride) {
+            return Err(MeshAssetError::InvalidIndexCount(indices.len()));
+        }
+        for (index, vertex) in indices.iter().enumerate() {
+            if vertex as usize >= count {
+                return Err(MeshAssetError::IndexOutOfBounds { index, vertex });
+            }
+        }
+        let mut previous_end = 0;
+        for (slot, range) in submeshes.iter().enumerate() {
+            let end = range.first_index.checked_add(range.index_count);
+            if range.first_index < previous_end
+                || !range.first_index.is_multiple_of(stride)
+                || range.index_count == 0
+                || !range.index_count.is_multiple_of(stride)
+                || end.is_none_or(|end| end > index_count)
+            {
+                return Err(MeshAssetError::InvalidSubmesh(slot));
+            }
+            previous_end = end.expect("validated index range");
+        }
+        let mut min = positions[0];
+        let mut max = min;
+        for (vertex, &position) in positions.iter().enumerate() {
+            if !position.is_finite() {
+                return Err(MeshAssetError::InvalidAttribute {
+                    attribute: "position",
+                    vertex,
+                });
+            }
+            min = min.min(position);
+            max = max.max(position);
+        }
+        let bounds = Aabb3d::new(min, max).ok_or(MeshAssetError::InvalidBounds)?;
+        check_stream("normal", &attributes.normals, count, |v| v.is_normalized())?;
+        check_stream("tangent", &attributes.tangents, count, |v| {
+            v.truncate().is_normalized() && v.w.abs() == 1.0
+        })?;
+        check_stream("UV 0", &attributes.tex_coords_0, count, |v| v.is_finite())?;
+        check_stream("UV 1", &attributes.tex_coords_1, count, |v| v.is_finite())?;
+        check_stream("color", &attributes.colors, count, |v| {
+            v.to_array().into_iter().all(in_unit_interval)
+        })?;
+        check_stream("skin weights", &attributes.skin, count, |v| {
+            v.weights.into_iter().all(in_unit_interval)
+                && (v.weights.iter().sum::<f32>() - 1.0).abs() <= 1e-4
+        })?;
+        Ok(Self {
+            positions,
+            indices,
+            topology,
+            submeshes,
+            attributes,
+            bounds,
+        })
+    }
+
+    #[must_use]
+    pub fn positions(&self) -> &[Vec3] {
+        &self.positions
+    }
+
+    #[must_use]
+    pub fn indices(&self) -> &Indices {
+        &self.indices
+    }
+
+    #[must_use]
+    pub const fn topology(&self) -> MeshTopology {
+        self.topology
+    }
+
+    #[must_use]
+    pub fn submeshes(&self) -> &[SubMeshRange] {
+        &self.submeshes
+    }
+
+    #[must_use]
+    pub const fn attributes(&self) -> &MeshAttributes {
+        &self.attributes
+    }
+
+    #[must_use]
+    pub const fn bounds(&self) -> Aabb3d {
+        self.bounds
+    }
+
+    /// Checks the mesh's skin streams against a resolved skeleton's joint palette.
+    /// All four joint indices are checked because a skinning implementation may fetch zero-weight
+    /// influences as well.
+    pub fn validate_skin(&self, skeleton: &SkeletonAsset) -> Result<(), MeshAssetError> {
+        let skin = self
+            .attributes
+            .skin
+            .as_ref()
+            .ok_or(MeshAssetError::MissingSkin)?;
+        for (vertex, influences) in skin.iter().enumerate() {
+            for joint in influences.joints {
+                if usize::from(joint) >= skeleton.joints().len() {
+                    return Err(MeshAssetError::JointOutOfBounds { vertex, joint });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MeshAssetError {
+    #[error("invalid mesh vertex count {0}")]
+    InvalidVertexCount(usize),
+    #[error("mesh index count {0} must describe complete primitives and fit in a u32")]
+    InvalidIndexCount(usize),
+    #[error("submesh {0} is empty, unordered, overlapping, unaligned, or outside the index stream")]
+    InvalidSubmesh(usize),
+    #[error("mesh index {index} refers to out-of-range vertex {vertex}")]
+    IndexOutOfBounds { index: usize, vertex: u32 },
+    #[error("mesh {attribute} stream has {actual} values, expected {expected}")]
+    AttributeLength {
+        attribute: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("mesh vertex {vertex} has an invalid {attribute}")]
+    InvalidAttribute {
+        attribute: &'static str,
+        vertex: usize,
+    },
+    #[error("mesh bounds must be finite and ordered")]
+    InvalidBounds,
+    #[error("a skinned mesh requires per-vertex skin data")]
+    MissingSkin,
+    #[error("mesh vertex {vertex} refers to out-of-range joint {joint}")]
+    JointOutOfBounds { vertex: usize, joint: u16 },
+}
+
+fn check_stream<T>(
+    attribute: &'static str,
+    stream: &Option<Vec<T>>,
+    expected: usize,
+    valid: impl Fn(&T) -> bool,
+) -> Result<(), MeshAssetError> {
+    if let Some(values) = stream {
+        if values.len() != expected {
+            return Err(MeshAssetError::AttributeLength {
+                attribute,
+                expected,
+                actual: values.len(),
+            });
+        }
+        if let Some(vertex) = values.iter().position(|value| !valid(value)) {
+            return Err(MeshAssetError::InvalidAttribute { attribute, vertex });
+        }
+    }
+    Ok(())
+}

@@ -59,8 +59,8 @@ fn decode_product(value: ComponentValueRef<'_>) -> Result<AssetRef, ()> {
         .map_err(|_| ())
 }
 
-/// Encodes a reference without resolving its target. Exact stable IDs use the same value as
-/// `AssetId` fields. Path and product selections remain available to native locator callers.
+/// Encodes a reference without resolving its target. Source IDs use the same value as `AssetId`
+/// fields. Explicit product selections keep their own representation, including primary products.
 pub fn encode_asset_reference_value(
     reference: &AssetRef,
 ) -> Result<ComponentValue, ComponentCodecError> {

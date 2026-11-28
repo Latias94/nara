@@ -1,15 +1,15 @@
-use nara_asset::AssetRef;
+use nara_asset::AssetProductRef;
 
 use crate::{
     ComponentCodecError, ComponentNumericDomain, ComponentValue, ComponentValueShape, TypeSchema,
-    validate_component_value,
+    decode_asset_reference_value, validate_component_value,
 };
 
-use super::{PostcardReference, write_postcard_field};
+use super::{PostcardReference, referenced_product, write_postcard_field};
 
 impl TypeSchema {
     /// Encodes authored fields in the same order and widths as the native Postcard codec.
-    /// Missing fields use their declared defaults. Asset locators require a stable UUID.
+    /// Missing fields use their declared defaults. Asset locators must identify a product.
     pub fn encode_postcard_value(
         &self,
         value: &ComponentValue,
@@ -71,17 +71,13 @@ fn write_value(
         }
         (Shape::StableAssetRef { .. }, Value::AssetReference(id)) => {
             write_postcard_field(bytes, id, field)?;
-            visit(PostcardReference::Asset(*id));
+            visit(PostcardReference::Asset(AssetProductRef::primary(*id)));
         }
-        (Shape::AssetRef { .. }, Value::AssetReference(id)) => {
-            write_postcard_field(bytes, &AssetRef::StableId((*id).into()), field)?;
-            visit(PostcardReference::Asset(*id));
-        }
-        (Shape::AssetRef { .. }, _) => {
-            return Err(ComponentCodecError::invalid_field(
-                field,
-                "a stable asset UUID",
-            ));
+        (Shape::AssetRef { .. }, value) => {
+            let reference = decode_asset_reference_value(value)?;
+            let product = referenced_product(&reference, field)?;
+            write_postcard_field(bytes, &reference, field)?;
+            visit(PostcardReference::Asset(product));
         }
         (Shape::Optional { .. }, Value::Null) => bytes.push(0),
         (Shape::Optional { value: inner }, value) => {

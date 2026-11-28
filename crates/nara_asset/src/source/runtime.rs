@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 use nara_core::{AssetId, vfs::MemoryAssetSource};
 use nara_ecs::Resource;
 
-use crate::{AssetError, AssetLoadError, AssetPath, NpakEntryKind};
+use crate::{AssetError, AssetLoadError, AssetPath, AssetProductRef, NpakEntryKind};
 
 /// Selects the byte format the runtime loader should decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,7 +12,24 @@ pub enum RuntimeAssetMode {
     Cooked,
 }
 
-/// A shareable byte source indexed by persistent asset UUIDs.
+/// The selected product's bytes, format, and import-time dependencies.
+pub struct RuntimeAssetPayload {
+    pub bytes: Vec<u8>,
+    pub mode: RuntimeAssetMode,
+    pub dependencies: Vec<AssetProductRef>,
+}
+
+impl RuntimeAssetPayload {
+    pub fn new(bytes: Vec<u8>, mode: RuntimeAssetMode) -> Self {
+        Self {
+            bytes,
+            mode,
+            dependencies: Vec::new(),
+        }
+    }
+}
+
+/// A shareable byte source indexed by persistent asset product references.
 pub trait RuntimeAssetBackend: Send + Sync + 'static {
     fn mode(&self) -> RuntimeAssetMode;
 
@@ -21,6 +38,19 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         id: AssetId,
         expected_cooked_kind: Option<NpakEntryKind>,
     ) -> Result<Vec<u8>, AssetLoadError>;
+
+    /// Reads an exact product. A primary-only source may implement `read_asset` alone.
+    fn read_product(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        if !reference.is_primary() {
+            return Err(AssetLoadError::MissingProduct(reference));
+        }
+        self.read_asset(reference.source_id(), expected)
+            .map(|bytes| RuntimeAssetPayload::new(bytes, self.mode()))
+    }
 
     fn resolve_path(&self, _path: &AssetPath) -> Option<AssetId> {
         None
@@ -31,10 +61,28 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         None
     }
 
+    fn product_kind(&self, reference: AssetProductRef) -> Option<NpakEntryKind> {
+        reference
+            .is_primary()
+            .then(|| self.kind(reference.source_id()))
+            .flatten()
+    }
+
     /// Checks a typed request before the server claims a handle. Sources without a type index
     /// can leave format validation to the loader.
     fn validate_kind(&self, id: AssetId, expected: NpakEntryKind) -> Result<(), AssetError> {
         validate_kind(id, expected, self.kind(id))
+    }
+
+    fn validate_product_kind(
+        &self,
+        reference: AssetProductRef,
+        expected: NpakEntryKind,
+    ) -> Result<(), AssetError> {
+        if reference.is_primary() {
+            return self.validate_kind(reference.source_id(), expected);
+        }
+        validate_product_kind(reference, expected, self.product_kind(reference))
     }
 
     #[cfg(feature = "authoring")]
@@ -69,6 +117,21 @@ impl RuntimeAssetSource {
         files: MemoryAssetSource,
         kinds: impl IntoIterator<Item = (AssetId, NpakEntryKind)>,
     ) -> Self {
+        Self::from_memory_products(
+            mode,
+            files,
+            kinds
+                .into_iter()
+                .map(|(id, kind)| (AssetProductRef::primary(id), kind)),
+        )
+    }
+
+    /// Uses [`super::asset_product_path`] for both primary and auxiliary products.
+    pub fn from_memory_products(
+        mode: RuntimeAssetMode,
+        files: MemoryAssetSource,
+        kinds: impl IntoIterator<Item = (AssetProductRef, NpakEntryKind)>,
+    ) -> Self {
         Self::new(MemoryBackend {
             mode,
             files,
@@ -94,6 +157,27 @@ impl RuntimeAssetSource {
         project_root: impl AsRef<std::path::Path>,
         asset_root: &str,
     ) -> Result<Self, AssetLoadError> {
+        Self::open_project(project_root.as_ref(), asset_root, None)
+    }
+
+    /// Opens a project with adapters for source formats that publish cooked products.
+    #[cfg(all(feature = "authoring", any(unix, windows)))]
+    pub fn from_project_dir_with_importers(
+        project_root: impl AsRef<std::path::Path>,
+        asset_root: &str,
+        importers: crate::ImporterRegistry,
+        target: impl Into<String>,
+    ) -> Result<Self, AssetLoadError> {
+        let imports = project_imports::ProjectImports::new(importers, target.into());
+        Self::open_project(project_root.as_ref(), asset_root, Some(imports))
+    }
+
+    #[cfg(all(feature = "authoring", any(unix, windows)))]
+    fn open_project(
+        project_root: &std::path::Path,
+        asset_root: &str,
+        imports: Option<project_imports::ProjectImports>,
+    ) -> Result<Self, AssetLoadError> {
         use crate::{AssetPathScope, AssetScanMode, AssetSourcePath, ProjectAssetDatabase};
         use nara_core::vfs::DirAssetSource;
 
@@ -108,6 +192,7 @@ impl RuntimeAssetSource {
             directory,
             database,
             scope: AssetPathScope::under(asset_root),
+            imports,
         }))
     }
 }
@@ -131,7 +216,7 @@ impl Eq for RuntimeAssetSource {}
 struct MemoryBackend {
     mode: RuntimeAssetMode,
     files: MemoryAssetSource,
-    kinds: BTreeMap<AssetId, NpakEntryKind>,
+    kinds: BTreeMap<AssetProductRef, NpakEntryKind>,
 }
 
 impl RuntimeAssetBackend for MemoryBackend {
@@ -149,7 +234,31 @@ impl RuntimeAssetBackend for MemoryBackend {
     }
 
     fn kind(&self, id: AssetId) -> Option<NpakEntryKind> {
-        self.kinds.get(&id).copied()
+        self.product_kind(AssetProductRef::primary(id))
+    }
+
+    fn product_kind(&self, reference: AssetProductRef) -> Option<NpakEntryKind> {
+        self.kinds.get(&reference).copied()
+    }
+
+    fn read_product(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        use nara_core::vfs::AssetSource;
+        if reference.is_primary() {
+            let bytes = self.read_asset(reference.source_id(), expected)?;
+            return Ok(RuntimeAssetPayload::new(bytes, self.mode));
+        }
+        if let Some(expected) = expected {
+            self.validate_product_kind(reference, expected)?;
+        }
+        let bytes = self
+            .files
+            .read_bytes(&super::asset_product_path(reference))
+            .map_err(|source| AssetLoadError::ReadProduct { reference, source })?;
+        Ok(RuntimeAssetPayload::new(bytes, self.mode))
     }
 }
 
@@ -177,6 +286,37 @@ impl RuntimeAssetBackend for ArchiveBackend {
     fn kind(&self, id: AssetId) -> Option<NpakEntryKind> {
         self.0.entry(id).map(|entry| entry.kind)
     }
+
+    fn product_kind(&self, reference: AssetProductRef) -> Option<NpakEntryKind> {
+        self.0.entry_product(reference).map(|entry| entry.kind)
+    }
+
+    fn read_product(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        let bytes = match expected {
+            Some(kind) => self.0.read_product_kind(reference, kind)?,
+            None => self.0.read_product(reference)?,
+        };
+        Ok(RuntimeAssetPayload::new(bytes, self.mode()))
+    }
+}
+
+fn validate_product_kind(
+    reference: AssetProductRef,
+    expected: NpakEntryKind,
+    actual: Option<NpakEntryKind>,
+) -> Result<(), AssetError> {
+    if let Some(actual) = actual.filter(|&actual| actual != expected) {
+        return Err(AssetError::WrongRuntimeProductKind {
+            reference,
+            expected,
+            actual,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
@@ -184,7 +324,11 @@ struct ProjectBackend {
     directory: nara_core::vfs::DirAssetSource,
     database: crate::ProjectAssetDatabase,
     scope: crate::AssetPathScope,
+    imports: Option<project_imports::ProjectImports>,
 }
+
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+mod project_imports;
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 impl RuntimeAssetBackend for ProjectBackend {
@@ -197,8 +341,6 @@ impl RuntimeAssetBackend for ProjectBackend {
         id: AssetId,
         expected: Option<NpakEntryKind>,
     ) -> Result<Vec<u8>, AssetLoadError> {
-        use std::io::Read;
-
         const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
         let limit = match expected {
             Some(NpakEntryKind::TileSet) => crate::tilemap::MAX_TILESET_SOURCE_BYTES as u64,
@@ -208,23 +350,32 @@ impl RuntimeAssetBackend for ProjectBackend {
             _ => MAX_SOURCE_BYTES,
         };
         check_read_kind(self, id, expected)?;
-        let file = super::ProjectAssetSource::new(&self.directory, &self.database)
-            .open_asset(id)
-            .map_err(|source| AssetLoadError::Read { id, source })?;
-        let mut bytes = Vec::new();
-        file.take(limit + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|source| AssetLoadError::Read { id, source })?;
-        if bytes.len() as u64 > limit {
-            return Err(AssetLoadError::Read {
-                id,
-                source: std::io::Error::new(
-                    std::io::ErrorKind::FileTooLarge,
-                    format!("asset exceeds {limit} bytes"),
-                ),
+        self.read_source(id, limit)
+    }
+
+    fn read_product(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        if let Some(bundle) = self.imported(reference)? {
+            let product = bundle
+                .get(reference)
+                .ok_or(AssetLoadError::MissingProduct(reference))?;
+            if let Some(kind) = expected {
+                validate_product_kind(reference, kind, Some(product.kind))?;
+            }
+            return Ok(RuntimeAssetPayload {
+                bytes: product.bytes.clone(),
+                mode: RuntimeAssetMode::Cooked,
+                dependencies: product.dependencies.clone(),
             });
         }
-        Ok(bytes)
+        if !reference.is_primary() {
+            return Err(AssetLoadError::MissingProduct(reference));
+        }
+        let bytes = self.read_asset(reference.source_id(), expected)?;
+        Ok(RuntimeAssetPayload::new(bytes, self.mode()))
     }
 
     fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {
@@ -261,6 +412,32 @@ impl RuntimeAssetBackend for ProjectBackend {
             return Err(AssetError::UnknownRuntimeKind(id));
         }
         validate_kind(id, expected, actual)
+    }
+
+    fn product_kind(&self, reference: AssetProductRef) -> Option<NpakEntryKind> {
+        if let Ok(Some(bundle)) = self.imported(reference) {
+            return bundle.get(reference).map(|product| product.kind);
+        }
+        reference
+            .is_primary()
+            .then(|| self.kind(reference.source_id()))
+            .flatten()
+    }
+
+    fn validate_product_kind(
+        &self,
+        reference: AssetProductRef,
+        expected: NpakEntryKind,
+    ) -> Result<(), AssetError> {
+        // Typed requests defer source import to their loader job. Validate the result at read time.
+        if self.importer_record(reference).is_some() {
+            return Ok(());
+        }
+        if reference.is_primary() {
+            self.validate_kind(reference.source_id(), expected)
+        } else {
+            Err(AssetError::UnknownRuntimeProductKind(reference))
+        }
     }
 
     fn meta(&self, id: AssetId) -> Option<crate::AssetMeta> {

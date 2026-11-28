@@ -1,0 +1,220 @@
+//! Format-independent CPU data for 3D geometry, rigs, materials, and model hierarchies.
+
+use std::collections::{HashMap, TryReserveError};
+
+use nara_core::Affine3A;
+
+use crate::{AssetProductRef, NpakEntryKind};
+
+#[cfg(feature = "cooked")]
+mod cooked;
+mod material;
+mod mesh;
+#[cfg(all(feature = "runtime", feature = "cooked"))]
+mod runtime_loader;
+mod skeleton;
+#[cfg(test)]
+mod tests;
+
+#[cfg(feature = "cooked")]
+pub use cooked::CookedModelAssetError;
+pub use material::{
+    Material3dAsset, Material3dAssetError, Material3dDescriptor, MaterialAlphaMode,
+    MaterialTexture, TextureUvSet,
+};
+pub use mesh::{
+    Indices, MeshAsset, MeshAssetError, MeshAttributes, MeshTopology, SubMeshRange, VertexSkin,
+};
+#[cfg(all(feature = "runtime", feature = "cooked"))]
+pub use runtime_loader::{
+    Material3dAssetLoader, MeshAssetLoader, ModelAssetLoader, ModelAssetLoaderError,
+    SkeletonAssetLoader, register_model_asset_loaders,
+};
+pub use skeleton::{MAX_SKELETON_JOINTS, SkeletonAsset, SkeletonAssetError, SkeletonJoint};
+
+/// One independently drawable mesh and its optional material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelPrimitive {
+    pub mesh: AssetProductRef,
+    pub material: Option<AssetProductRef>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelNode {
+    /// A display name. Empty and repeated names are allowed.
+    pub name: String,
+    /// Index in [`ModelAsset::nodes`]. `None` denotes a root.
+    pub parent: Option<u32>,
+    pub local_transform: Affine3A,
+    pub primitives: Vec<ModelPrimitive>,
+    /// The joint palette used by this node's skinned mesh primitives.
+    pub skeleton: Option<AssetProductRef>,
+}
+
+/// An ordered forest of model nodes and the logical products they instantiate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelAsset {
+    nodes: Vec<ModelNode>,
+    animation_clips: Vec<AssetProductRef>,
+}
+
+impl ModelAsset {
+    /// Creates a model hierarchy with no animation clips.
+    pub fn new(nodes: Vec<ModelNode>) -> Result<Self, ModelAssetError> {
+        Self::with_animations(nodes, Vec::new())
+    }
+
+    /// Validates the hierarchy and its product links. Node indices, primitive order, and the
+    /// order of distinct animation clips are preserved, including parents stored after children.
+    pub fn with_animations(
+        nodes: Vec<ModelNode>,
+        animation_clips: Vec<AssetProductRef>,
+    ) -> Result<Self, ModelAssetError> {
+        if u32::try_from(nodes.len()).is_err() {
+            return Err(ModelAssetError::TooManyNodes(nodes.len()));
+        }
+        if u32::try_from(animation_clips.len()).is_err() {
+            return Err(ModelAssetError::TooManyAnimationClips(
+                animation_clips.len(),
+            ));
+        }
+        for (index, node) in nodes.iter().enumerate() {
+            if !node.local_transform.is_finite() {
+                return Err(ModelAssetError::NonFiniteTransform { index });
+            }
+            if node.skeleton.is_some() && node.primitives.is_empty() {
+                return Err(ModelAssetError::SkeletonWithoutMesh { index });
+            }
+        }
+        validate_hierarchy(&nodes, |node| node.parent)?;
+
+        let asset = Self {
+            nodes,
+            animation_clips,
+        };
+        let mut kinds = HashMap::new();
+        for (reference, kind) in asset.dependencies() {
+            match kinds.get(&reference).copied() {
+                Some(first) if first != kind => {
+                    return Err(ModelAssetError::ConflictingProductKinds {
+                        reference,
+                        first,
+                        second: kind,
+                    });
+                }
+                Some(NpakEntryKind::PropertyAnimation) => {
+                    return Err(ModelAssetError::DuplicateAnimationClip(reference));
+                }
+                Some(_) => (),
+                None => {
+                    kinds.try_reserve(1)?;
+                    kinds.insert(reference, kind);
+                }
+            }
+        }
+        Ok(asset)
+    }
+
+    #[must_use]
+    pub fn nodes(&self) -> &[ModelNode] {
+        &self.nodes
+    }
+
+    #[must_use]
+    pub fn animation_clips(&self) -> &[AssetProductRef] {
+        &self.animation_clips
+    }
+
+    /// Visits each link with its expected kind in node and primitive order, then clip order.
+    /// A product referenced by multiple primitives or nodes is visited for each occurrence.
+    pub fn dependencies(&self) -> impl Iterator<Item = (AssetProductRef, NpakEntryKind)> + '_ {
+        let node_links = self.nodes.iter().flat_map(|node| {
+            node.skeleton
+                .map(|reference| (reference, NpakEntryKind::Skeleton))
+                .into_iter()
+                .chain(node.primitives.iter().flat_map(|primitive| {
+                    std::iter::once((primitive.mesh, NpakEntryKind::Mesh)).chain(
+                        primitive
+                            .material
+                            .map(|reference| (reference, NpakEntryKind::Material3d)),
+                    )
+                }))
+        });
+        node_links.chain(
+            self.animation_clips
+                .iter()
+                .copied()
+                .map(|reference| (reference, NpakEntryKind::PropertyAnimation)),
+        )
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ModelAssetError {
+    #[error("too many model nodes to index: {0}")]
+    TooManyNodes(usize),
+    #[error("too many model animation clips to index: {0}")]
+    TooManyAnimationClips(usize),
+    #[error("model node {index} has a nonfinite local transform")]
+    NonFiniteTransform { index: usize },
+    #[error("model node {index} assigns a skeleton without a mesh")]
+    SkeletonWithoutMesh { index: usize },
+    #[error("model product '{reference}' is used as both {first:?} and {second:?}")]
+    ConflictingProductKinds {
+        reference: AssetProductRef,
+        first: NpakEntryKind,
+        second: NpakEntryKind,
+    },
+    #[error("model lists animation clip '{0}' more than once")]
+    DuplicateAnimationClip(AssetProductRef),
+    #[error("could not allocate model product validation state: {0}")]
+    Capacity(#[from] TryReserveError),
+    #[error("invalid model hierarchy: {0}")]
+    Hierarchy(#[from] HierarchyError),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum HierarchyError {
+    #[error("row {index} has out-of-range parent index {parent}")]
+    ParentOutOfBounds { index: usize, parent: u32 },
+    #[error("parent chain contains a cycle at row {index}")]
+    Cycle { index: usize },
+    #[error("could not allocate hierarchy validation state: {0}")]
+    Capacity(#[from] TryReserveError),
+}
+
+fn validate_hierarchy<T>(
+    rows: &[T],
+    parent_of: impl Fn(&T) -> Option<u32>,
+) -> Result<(), HierarchyError> {
+    let mut visits = Vec::new();
+    visits.try_reserve_exact(rows.len())?;
+    visits.resize(rows.len(), 0);
+    for start in 0..rows.len() {
+        let chain = start + 1;
+        let mut next = Some(start);
+        while let Some(index) = next {
+            let visit = &mut visits[index];
+            if *visit == chain {
+                return Err(HierarchyError::Cycle { index });
+            }
+            if *visit != 0 {
+                break;
+            }
+            // Marks from earlier walks already lead to roots, so each row is followed once.
+            *visit = chain;
+            next = match parent_of(&rows[index]) {
+                Some(parent) if (parent as usize) < rows.len() => Some(parent as usize),
+                Some(parent) => return Err(HierarchyError::ParentOutOfBounds { index, parent }),
+                None => None,
+            };
+        }
+    }
+    Ok(())
+}
+
+fn in_unit_interval(value: f32) -> bool {
+    (0.0..=1.0).contains(&value)
+}

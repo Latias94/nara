@@ -5,26 +5,24 @@ use std::{
 };
 
 use nara_asset::{
-    AssetMeta, AssetRecord, AssetScanMode, AssetSourcePath, ProjectAssetDatabase,
-    cook::{IMAGE_IMPORTER_VERSION, ImportCache, ImportCacheError, ImportCacheKey, cook_png},
+    AssetMeta, AssetProductRef, AssetRecord, AssetScanMode, AssetSourcePath, ImportContext,
+    ImportedBundle, ImportedProduct, ImporterRegistry, ProjectAssetDatabase,
+    cook::{ImportCache, ImportCacheError, ImportCacheKey},
     cooked::{
-        MAX_NPAK_ENTRY_BYTES, MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError,
-        NpakInput, write_npak,
+        MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError, NpakInput, write_npak,
     },
+    model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset},
     source::ProjectAssetSource,
-    tilemap::{MAX_TILESET_SOURCE_BYTES, TileSetAsset},
+    tilemap::TileSetAsset,
 };
-use nara_audio::{AudioClipSource, AudioCodec, NAUD_HEADER_BYTES, cook_audio, cooked_audio_codec};
-use nara_core::{AssetId, EntityUuid, Vec4, vfs::DirAssetSource};
+use nara_audio::{AudioClipSource, AudioCodec, cooked_audio_codec};
+use nara_core::{AssetId, EntityUuid, vfs::DirAssetSource};
 use nara_reflect::ComponentSchemaCatalog;
 use nara_render::{
-    animation::{
-        MAX_SPRITE_ANIMATION_SOURCE_BYTES, SpriteAnimationSet, validate_sprite_animation_clip,
-    },
+    animation::{SpriteAnimationSet, validate_sprite_animation_clip},
     material::SpriteMaterialAsset,
 };
 use nara_scene::{
-    animation::{MAX_PROPERTY_ANIMATION_SOURCE_BYTES, PropertyAnimationClip},
     authoring::{
         SceneDocument, SpriteSource, TilemapSource, builtin_component_schemas,
         prefab::expand_prefabs,
@@ -35,6 +33,8 @@ use nara_scene::{
 };
 
 use super::{DeliveryError, DeliveryReport, check_stop};
+
+pub(super) mod importers;
 
 const SCENE: &str = "nara.scene";
 const PREFAB: &str = "nara.prefab";
@@ -49,9 +49,6 @@ const PROPERTY_ANIMATION: &str = "nara.property-animation";
 const RAW: &str = "nara.raw";
 
 const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
-const PNG_LIMIT: usize = 16 * 1024 * 1024;
-const SHADER_LIMIT: usize = 1024 * 1024;
-const MATERIAL_LIMIT: usize = 64 * 1024;
 
 pub(super) struct Cooker {
     source: DirAssetSource,
@@ -59,6 +56,7 @@ pub(super) struct Cooker {
     project_schemas: ComponentSchemaCatalog,
     catalog: ComponentSchemaCatalog,
     cache: ImportCache,
+    importers: ImporterRegistry,
     platform: String,
     cache_hits: usize,
     cache_misses: usize,
@@ -82,6 +80,7 @@ struct SceneAssetLinks {
     tilemaps: Vec<TilemapReference>,
     tile_counts: BTreeMap<AssetId, usize>,
     sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
+    product_kinds: Vec<(AssetProductRef, AssetProductRef, NpakEntryKind)>,
 }
 
 impl Cooker {
@@ -90,6 +89,7 @@ impl Cooker {
         asset_root: &str,
         scan_mode: AssetScanMode,
         project_schemas: ComponentSchemaCatalog,
+        importers: ImporterRegistry,
     ) -> Result<Self, DeliveryError> {
         let root = AssetSourcePath::new(asset_root)
             .map_err(|_| super::ProjectCheckError::AssetDirectory(asset_root.to_owned()))?;
@@ -109,6 +109,7 @@ impl Cooker {
             project_schemas,
             catalog,
             cache,
+            importers,
             platform: host_platform(),
             cache_hits: 0,
             cache_misses: 0,
@@ -121,23 +122,40 @@ impl Cooker {
         assets: &[AssetId],
         stop: &mut impl FnMut() -> bool,
     ) -> Result<Pack, DeliveryError> {
-        let mut pending: BTreeSet<_> = scenes.iter().copied().collect();
-        for id in &pending {
+        for id in scenes {
             self.require_importer(*id, SCENE)?;
         }
-        pending.extend(assets.iter().copied());
+        let mut pending: BTreeSet<_> = scenes
+            .iter()
+            .chain(assets)
+            .copied()
+            .map(AssetProductRef::primary)
+            .collect();
+        let mut imported = BTreeSet::new();
         let mut pack = BTreeMap::new();
         let mut links = SceneAssetLinks::default();
-        while let Some(id) = pending.pop_first() {
+        while let Some(reference) = pending.pop_first() {
             check_stop(stop)?;
-            let (payload, dependencies, hit) = self.cook_asset(id, &mut links)?;
-            if hit {
-                self.cache_hits += 1;
-            } else {
-                self.cache_misses += 1;
+            let id = reference.source_id();
+            if imported.insert(id) {
+                let source = self.asset(id)?;
+                let (bundle, hit) = self.cook_asset(source, &mut links)?;
+                for product in bundle.into_products() {
+                    let product_ref = product.reference;
+                    let (payload, dependencies) = self.pack_product(source, product, &mut links)?;
+                    pack.insert(product_ref, payload);
+                    pending.extend(
+                        dependencies
+                            .into_iter()
+                            .filter(|reference| !pack.contains_key(reference)),
+                    );
+                }
+                self.cache_hits += usize::from(hit);
+                self.cache_misses += usize::from(!hit);
             }
-            pack.insert(id, payload);
-            pending.extend(dependencies.into_iter().filter(|id| !pack.contains_key(id)));
+            if !pack.contains_key(&reference) {
+                return Err(DeliveryError::MissingProduct(reference));
+            }
         }
         for map in links.tilemaps {
             let tiles = *links
@@ -155,7 +173,7 @@ impl Cooker {
             check_stop(stop)?;
             let asset = self.asset(id)?;
             let set = pack
-                .get(&id)
+                .get(&AssetProductRef::primary(id))
                 .map(|payload| SpriteAnimationSet::from_cooked(&payload.bytes))
                 .transpose()
                 .map_err(|error| asset.error(error))?;
@@ -168,6 +186,17 @@ impl Cooker {
                 ) {
                     return Err(self.asset(reference.scene)?.error(error));
                 }
+            }
+        }
+        for (owner, product, expected) in links.product_kinds {
+            let actual = pack
+                .get(&product)
+                .ok_or(DeliveryError::MissingProduct(product))?
+                .kind;
+            if actual != expected {
+                return Err(self.asset(owner.source_id())?.error(format!(
+                    "product {owner} expects {product} to have kind {expected:?}, found {actual:?}"
+                )));
             }
         }
         Ok(Pack(pack))
@@ -192,114 +221,114 @@ impl Cooker {
 
     fn cook_asset(
         &self,
-        id: AssetId,
+        asset: Source<'_>,
         links: &mut SceneAssetLinks,
-    ) -> Result<(Payload, Vec<AssetId>, bool), DeliveryError> {
-        let asset = self.asset(id)?;
-        let (kind, bytes, dependencies, hit) = match asset.meta.importer() {
-            SCENE => {
-                let (bytes, dependencies, hit) = self.cook_scene(asset, links)?;
-                (NpakEntryKind::Scene, bytes, dependencies, hit)
+    ) -> Result<(ImportedBundle, bool), DeliveryError> {
+        let importer = asset.meta.importer();
+        // Scene documents need the project Schema catalog and prefab graph before wire encoding.
+        if importer == SCENE {
+            let (bytes, dependencies, hit) = self.cook_scene(asset, links)?;
+            return Ok((
+                ImportedBundle::primary_only(asset.id, NpakEntryKind::Scene, bytes, dependencies),
+                hit,
+            ));
+        }
+        if importer == PREFAB {
+            return Err(asset.error("prefabs are expanded into scenes during Cook"));
+        }
+        if importer == RAW {
+            let path = asset.record.path().as_str().to_ascii_lowercase();
+            if [".ron", ".meta", ".png"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix))
+            {
+                return Err(asset.error("authoring files require a cooked importer"));
             }
-            IMAGE => {
-                let source = self.read(asset, PNG_LIMIT)?;
-                let (bytes, hit) =
-                    self.cached(asset, source, IMAGE_IMPORTER_VERSION, |source| {
-                        cook_png(&source, asset.meta).map_err(|error| asset.error(error))
-                    })?;
-                (NpakEntryKind::Image, bytes, Vec::new(), hit)
+        }
+        let adapter = self
+            .importers
+            .resolve(asset.meta)
+            .map_err(|error| asset.error(error))?;
+        let bytes = self.read(asset, adapter.source_limit())?;
+        let source = ProjectAssetSource::new(&self.source, &self.database);
+        let context = ImportContext::new(asset.meta, &self.platform)
+            .with_source(&source)
+            .with_source_path(asset.record.path());
+        if !adapter.caches_outputs() {
+            let bundle = self
+                .importers
+                .import(&bytes, &context)
+                .map_err(|error| asset.error(error))?;
+            return Ok((bundle, false));
+        }
+        let key = ImportCacheKey::new(
+            &bytes,
+            asset.meta.as_ron().as_bytes(),
+            adapter.version(),
+            &self.platform,
+        );
+        let mut miss = false;
+        let bundle = self
+            .cache
+            .get_or_insert_bundle_with(key, || {
+                miss = true;
+                self.importers.import(&bytes, &context)
+            })
+            .map_err(|error| asset.error(error))?;
+        Ok((bundle, !miss))
+    }
+
+    fn pack_product(
+        &self,
+        asset: Source<'_>,
+        product: ImportedProduct,
+        links: &mut SceneAssetLinks,
+    ) -> Result<(Payload, Vec<AssetProductRef>), DeliveryError> {
+        let ImportedProduct {
+            reference,
+            kind,
+            bytes,
+            mut dependencies,
+        } = product;
+        if asset.meta.importer() == MATERIAL {
+            let material =
+                SpriteMaterialAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            self.require_importer(material.shader(), SHADER)?;
+        }
+        if asset.meta.importer() == TILESET {
+            let tileset = TileSetAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            self.require_importer(tileset.image, IMAGE)?;
+            links
+                .tile_counts
+                .insert(reference.source_id(), tileset.tiles.len());
+        }
+        let linked: Vec<_> = match kind {
+            NpakEntryKind::Mesh => {
+                MeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                Vec::new()
             }
-            MATERIAL => {
-                let source = self.read(asset, MATERIAL_LIMIT)?;
-                let (bytes, hit) =
-                    self.cached(asset, source, "nara.material.nsmt.v1", |source| {
-                        let material = SpriteMaterialAsset::from_ron(asset.utf8(&source)?)
-                            .map_err(|error| asset.error(error))?;
-                        Ok(material.to_cooked().to_vec())
-                    })?;
-                let material =
-                    SpriteMaterialAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
-                self.require_importer(material.shader(), SHADER)?;
-                (NpakEntryKind::Material, bytes, vec![material.shader()], hit)
+            NpakEntryKind::Skeleton => {
+                SkeletonAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                Vec::new()
             }
-            SHADER => {
-                let source = self.read(asset, SHADER_LIMIT)?;
-                let (bytes, hit) =
-                    self.cached(asset, source, "nara.shader.sprite-wgsl.v1", |source| {
-                        let shader = asset.utf8(&source)?;
-                        SpriteMaterialAsset::new(id, Vec4::ONE)
-                            .and_then(|material| material.bind(shader))
-                            .map_err(|error| asset.error(error))?;
-                        Ok(source)
-                    })?;
-                (NpakEntryKind::Shader, bytes, Vec::new(), hit)
-            }
-            AUDIO => {
-                let source = self.read(asset, MAX_NPAK_ENTRY_BYTES - NAUD_HEADER_BYTES)?;
-                let (bytes, hit) = self.cached(asset, source, "nara.audio.naud.v1", |source| {
-                    cook_audio(&source).map_err(|error| asset.error(error))
-                })?;
-                (NpakEntryKind::Audio, bytes, Vec::new(), hit)
-            }
-            FONT => {
-                let source = self.read(asset, nara_ui::text::MAX_FONT_CONTAINER_BYTES)?;
-                let (bytes, hit) = self.cached(asset, source, "nara.font.sfnt.v2", |source| {
-                    nara_ui::FontFace::validate_bytes(&source, 0)
-                        .map_err(|error| asset.error(error))?;
-                    Ok(source)
-                })?;
-                (NpakEntryKind::Font, bytes, Vec::new(), hit)
-            }
-            TILESET => {
-                let source = self.read(asset, MAX_TILESET_SOURCE_BYTES)?;
-                let (bytes, hit) =
-                    self.cached(asset, source, "nara.tileset.ntls.v1", |source| {
-                        TileSetAsset::from_ron(asset.utf8(&source)?)
-                            .and_then(|tileset| tileset.encode_cooked())
-                            .map_err(|error| asset.error(error))
-                    })?;
-                let tileset =
-                    TileSetAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
-                self.require_importer(tileset.image, IMAGE)?;
-                links.tile_counts.insert(id, tileset.tiles.len());
-                (NpakEntryKind::TileSet, bytes, vec![tileset.image], hit)
-            }
-            SPRITE_ANIMATION => {
-                let source = self.read(asset, MAX_SPRITE_ANIMATION_SOURCE_BYTES)?;
-                let (bytes, hit) =
-                    self.cached(asset, source, "nara.sprite-animation.nsan.v1", |source| {
-                        SpriteAnimationSet::from_ron(asset.utf8(&source)?)
-                            .and_then(|asset| asset.encode_cooked())
-                            .map_err(|error| asset.error(error))
-                    })?;
-                (NpakEntryKind::SpriteAnimation, bytes, Vec::new(), hit)
-            }
-            PROPERTY_ANIMATION => {
-                let source = self.read(asset, MAX_PROPERTY_ANIMATION_SOURCE_BYTES)?;
-                let (bytes, hit) =
-                    self.cached(asset, source, "nara.property-animation.npan.v2", |source| {
-                        PropertyAnimationClip::from_ron(asset.utf8(&source)?)
-                            .and_then(|asset| asset.encode_cooked())
-                            .map_err(|error| asset.error(error))
-                    })?;
-                (NpakEntryKind::PropertyAnimation, bytes, Vec::new(), hit)
-            }
-            RAW => {
-                let path = asset.record.path().as_str().to_ascii_lowercase();
-                if [".ron", ".meta", ".png"]
-                    .iter()
-                    .any(|suffix| path.ends_with(suffix))
-                {
-                    return Err(asset.error("authoring files require a cooked importer"));
-                }
-                let source = self.read(asset, MAX_NPAK_ENTRY_BYTES)?;
-                let (bytes, hit) = self.cached(asset, source, "nara.raw.v1", Ok)?;
-                (NpakEntryKind::Raw, bytes, Vec::new(), hit)
-            }
-            PREFAB => return Err(asset.error("prefabs are expanded into scenes during Cook")),
-            importer => return Err(asset.error(format!("no cooker for importer '{importer}'"))),
+            NpakEntryKind::Model => ModelAsset::from_cooked(&bytes)
+                .map_err(|error| asset.error(error))?
+                .dependencies()
+                .collect(),
+            NpakEntryKind::Material3d => Material3dAsset::from_cooked(&bytes)
+                .map_err(|error| asset.error(error))?
+                .dependencies()
+                .collect(),
+            _ => Vec::new(),
         };
-        let lz4 = match kind {
+        for (target, expected) in linked {
+            if target == reference {
+                return Err(asset.error(format!("product {reference} links to itself")));
+            }
+            dependencies.push(target);
+            links.product_kinds.push((reference, target, expected));
+        }
+        let compress = match kind {
             NpakEntryKind::Audio => matches!(
                 cooked_audio_codec(&bytes).map_err(|error| asset.error(error))?,
                 AudioCodec::PcmWav
@@ -307,10 +336,12 @@ impl Cooker {
             NpakEntryKind::Font => true,
             _ => bytes.len() >= 1_024,
         };
-        let compression = if lz4 && bytes.len() <= MAX_NPAK_LZ4_BYTES {
+        let compression = if !compress {
+            NpakCompression::None
+        } else if bytes.len() <= MAX_NPAK_LZ4_BYTES {
             NpakCompression::Lz4
         } else {
-            NpakCompression::None
+            NpakCompression::Zstd
         };
         Ok((
             Payload {
@@ -319,7 +350,6 @@ impl Cooker {
                 compression,
             },
             dependencies,
-            hit,
         ))
     }
 
@@ -327,7 +357,7 @@ impl Cooker {
         &self,
         asset: Source<'_>,
         links: &mut SceneAssetLinks,
-    ) -> Result<(Vec<u8>, Vec<AssetId>, bool), DeliveryError> {
+    ) -> Result<(Vec<u8>, Vec<AssetProductRef>, bool), DeliveryError> {
         let source = self.read(asset, DOCUMENT_LIMIT)?;
         let scene = self.parse_document(asset, &source)?;
         let mut prefab_inputs = BTreeMap::new();
@@ -346,7 +376,7 @@ impl Cooker {
             fingerprint.update(id.as_uuid().as_bytes());
             fingerprint.update(hash.as_bytes());
         }
-        let version = format!("nara.scene.nscn.v2.{}", fingerprint.finalize().to_hex());
+        let version = format!("nara.scene.nscn.v3.{}", fingerprint.finalize().to_hex());
         let (bytes, hit) = self.cached(asset, source, &version, |_| {
             cook_flattened_scene(&expanded.document, &self.catalog)
                 .map(|scene| scene.bytes)
@@ -528,7 +558,7 @@ struct Payload {
     compression: NpakCompression,
 }
 
-pub(super) struct Pack(BTreeMap<AssetId, Payload>);
+pub(super) struct Pack(BTreeMap<AssetProductRef, Payload>);
 
 impl Pack {
     pub(super) fn len(&self) -> usize {
@@ -539,8 +569,8 @@ impl Pack {
         let entries = self
             .0
             .iter()
-            .map(|(&id, payload)| {
-                NpakInput::new(id, payload.kind, &payload.bytes, payload.compression)
+            .map(|(&reference, payload)| {
+                NpakInput::for_product(reference, payload.kind, &payload.bytes, payload.compression)
             })
             .collect::<Vec<_>>();
         write_npak(output, &entries)

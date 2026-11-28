@@ -21,6 +21,8 @@ uniform format. `nara_ui` owns game HUD encoding under its `wgpu` feature.
   lifetimes. `RenderFrameBuilder` groups immutable views by physical destination and orders image
   producers before consumers. Passes sample declared frame images within the same GPU submission.
   Both orthographic 2D and reverse-Z 3D projections use the shared view packet.
+- GPU preparation consumes resolved and decoded product snapshots. Mesh and material identities
+  belong to the asset store, and external model parser types stay in the source importer.
 - The window and offscreen targets use the same 2D renderer. `SpriteTilePass` clears and draws the
   scene. Optional `PostProcess2d` effects composite pooled linear textures into the final
   attachment. An explicit virtual-resolution `WorldCanvas` retains its nearest-sampled composite

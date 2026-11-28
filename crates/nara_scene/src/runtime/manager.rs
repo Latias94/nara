@@ -9,8 +9,8 @@ use bevy_ecs::{
 };
 use nara_asset::{
     AssetError, AssetId as RuntimeId, AssetLoadError, AssetProductRef, AssetServer, AssetStates,
-    Assets, Handle, ImportedProductId, LoadState, NpakEntryKind, RuntimeAssetSource,
-    is_runtime_asset_resident, load_asset_sync, load_dependency_sync, tilemap::TileSetAsset,
+    Assets, Handle, LoadState, NpakEntryKind, RuntimeAssetSource, is_runtime_asset_resident,
+    load_asset_sync, load_product_dependency_sync, tilemap::TileSetAsset,
 };
 use nara_core::{AssetId, EntityUuid};
 use thiserror::Error;
@@ -70,10 +70,16 @@ pub enum SceneError {
     App(#[from] nara_app::PluginError),
     #[error(transparent)]
     Registration(#[from] nara_reflect::SchemaRegistrationError),
-    #[error("scene asset or dependency '{id}' failed: {message}")]
-    LoadFailed { id: AssetId, message: String },
-    #[error("scene '{scene_id}' dependency '{id}' is no longer resident")]
-    DependencyNotResident { scene_id: AssetId, id: AssetId },
+    #[error("scene asset or dependency '{reference}' failed: {message}")]
+    LoadFailed {
+        reference: AssetProductRef,
+        message: String,
+    },
+    #[error("scene '{scene_id}' dependency '{reference}' is no longer resident")]
+    DependencyNotResident {
+        scene_id: AssetId,
+        reference: AssetProductRef,
+    },
     #[error(
         "scene '{scene_id}' entity {entity} SpriteSource.{field} refers to asset '{id}' of kind {actual:?}, expected {expected:?}"
     )]
@@ -134,7 +140,7 @@ type SceneValidator = Box<dyn FnOnce(&PreparedScene<'_>) -> Result<(), String> +
 #[derive(Default)]
 struct PendingScene {
     scene: Option<Handle<SceneAsset>>,
-    prepared: Option<(SceneAsset, Vec<(AssetId, RuntimeId)>)>,
+    prepared: Option<(SceneAsset, Vec<(AssetProductRef, RuntimeId)>)>,
     preload_source: Option<RuntimeAssetSource>,
     validate: Option<SceneValidator>,
 }
@@ -269,10 +275,13 @@ pub fn switch_scene_asset_sync(
         world.get_resource::<RuntimeAssetSource>(),
         None,
     )?;
-    for &id in asset.asset_dependencies() {
-        let handle = load_dependency_sync(world, id)?;
+    for &reference in asset.asset_dependencies() {
+        let handle = load_product_dependency_sync(world, reference)?;
         if !is_runtime_asset_resident(world, handle) {
-            return Err(SceneError::DependencyNotResident { scene_id, id });
+            return Err(SceneError::DependencyNotResident {
+                scene_id,
+                reference,
+            });
         }
     }
     validate_resident_dependencies(world, scene_id, &prepared)?;
@@ -352,14 +361,15 @@ impl PendingScene {
                         .insert(world.resource_mut::<AssetServer>().load_id(scene_id)?),
                 };
                 if !is_runtime_asset_resident(world, handle.id()) {
+                    let reference = AssetProductRef::primary(scene_id);
                     if !scene_requested_now
                         && matches!(
-                            load_state(world, scene_id, handle.id())?,
+                            load_state(world, reference, handle.id())?,
                             Some(LoadState::Loaded | LoadState::Removed)
                         )
                     {
                         return Err(SceneError::LoadFailed {
-                            id: scene_id,
+                            reference,
                             message: "the target scene is no longer resident".into(),
                         });
                     }
@@ -371,22 +381,25 @@ impl PendingScene {
                 let handles = asset
                     .asset_dependencies()
                     .iter()
-                    .map(|&id| Ok((id, server.load_dependency(id)?)))
+                    .map(|&reference| Ok((reference, server.load_product_dependency(reference)?)))
                     .collect::<Result<Vec<_>, AssetError>>()?;
                 self.prepared.insert((asset, handles))
             }
         };
         let total = dependencies.len();
         let mut loaded = 0;
-        for &(id, handle) in dependencies {
+        for &(reference, handle) in dependencies {
             if is_runtime_asset_resident(world, handle) {
                 loaded += 1;
                 continue;
             }
-            match load_state(world, id, handle)? {
+            match load_state(world, reference, handle)? {
                 // A new request can republish an asset that was already removed.
                 Some(LoadState::Loaded | LoadState::Removed) if !just_requested => {
-                    return Err(SceneError::DependencyNotResident { scene_id, id });
+                    return Err(SceneError::DependencyNotResident {
+                        scene_id,
+                        reference,
+                    });
                 }
                 _ => {}
             }
@@ -404,7 +417,7 @@ impl PendingScene {
 
 fn load_state(
     world: &World,
-    id: AssetId,
+    reference: AssetProductRef,
     handle: RuntimeId,
 ) -> Result<Option<&LoadState>, SceneError> {
     match world
@@ -413,7 +426,7 @@ fn load_state(
         .map(|state| state.load_state())
     {
         Some(LoadState::Failed { message }) => Err(SceneError::LoadFailed {
-            id,
+            reference,
             message: message.clone(),
         }),
         state => Ok(state),
@@ -430,7 +443,7 @@ fn resident_scene(
         .get(handle)
         .cloned()
         .ok_or_else(|| SceneError::LoadFailed {
-            id,
+            reference: AssetProductRef::primary(id),
             message: "the published scene is no longer resident".into(),
         })
 }
@@ -464,14 +477,15 @@ fn validate_resident_dependencies(
     prepared: &PreparedScene<'_>,
 ) -> Result<(), SceneError> {
     for (entity, map) in prepared.tilemap_sources() {
-        let id = map.tileset;
-        let reference = AssetProductRef::new(id.into(), ImportedProductId::PRIMARY)
-            .map_err(AssetError::InvalidProductIdentity)?;
+        let reference = AssetProductRef::primary(map.tileset);
         let tileset = world
             .resource::<AssetServer>()
             .get_product_handle(reference)
             .and_then(|handle| world.resource::<Assets<TileSetAsset>>().get(handle))
-            .ok_or(SceneError::DependencyNotResident { scene_id, id })?;
+            .ok_or(SceneError::DependencyNotResident {
+                scene_id,
+                reference,
+            })?;
         map.validate_tile_indices(tileset.tiles.len())
             .map_err(|source| SceneError::Tilemap {
                 scene_id,

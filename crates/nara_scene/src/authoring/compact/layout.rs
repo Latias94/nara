@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 
-use nara_core::AssetId;
 use nara_reflect::{
     ComponentFieldPathSegment, ComponentFieldSchema, ComponentNumericDomain, ComponentSchema,
-    ComponentShapeMember, ComponentValue, ComponentValueShape, decode_asset_reference_value,
+    ComponentShapeMember, ComponentValue, ComponentValueShape,
 };
 
-use super::CompactValueError;
+use super::{CompactValueError, explicit_product};
 
 pub(super) enum Layout<'a> {
     Leaf(&'a ComponentFieldSchema),
@@ -88,24 +87,21 @@ impl<'a> Layout<'a> {
     }
 }
 
-pub(super) fn exact_asset_id(value: &ComponentValue) -> Result<AssetId, CompactValueError> {
-    if let Some(id) = value.as_asset_reference() {
-        return Ok(*id);
-    }
-    Err(match decode_asset_reference_value(value) {
-        Ok(locator) => CompactValueError::InvalidAssetId(locator.to_string()),
-        Err(_) => CompactValueError::InvalidValue(value.kind()),
-    })
-}
-
 fn validate_asset_defaults(
     shape: &ComponentValueShape,
     default: &ComponentValue,
 ) -> Result<(), CompactValueError> {
     use ComponentValueShape as Shape;
     match (shape, default) {
-        (Shape::AssetRef { .. } | Shape::StableAssetRef { .. }, _) => {
-            exact_asset_id(default)?;
+        (
+            Shape::AssetRef { .. } | Shape::StableAssetRef { .. },
+            ComponentValue::AssetReference(_),
+        ) => {}
+        (Shape::AssetRef { .. }, _) => {
+            explicit_product(default)?;
+        }
+        (Shape::StableAssetRef { .. }, _) => {
+            return Err(CompactValueError::InvalidValue(default.kind()));
         }
         (Shape::Optional { value }, default) if *default != ComponentValue::Null => {
             validate_asset_defaults(value, default)?;

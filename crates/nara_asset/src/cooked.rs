@@ -1,11 +1,15 @@
-//! NPAK v1 cooked asset archives.
+//! NPAK v2 cooked asset archives.
 //!
 //! All integers are little-endian. The 26-byte header is `NPAK`, version `u16`, entry count
 //! `u32`, TOC offset `u64`, and TOC length `u64`. The data region follows immediately. Entries
-//! are stored consecutively in lexicographic order of the 16 UUID bytes. The TOC ends at EOF.
-//! Each 52-byte row is UUID bytes, kind `u64`, absolute offset `u64`, stored length `u64`,
-//! uncompressed length `u64`, and flags `u32`. Flags are zero for raw bytes and one for an
-//! independent LZ4 block with no length prefix or dictionary. Zero-length entries are raw.
+//! are stored consecutively in lexicographic order of their 32-byte product keys. Each key
+//! stores the source UUID followed by the product UUID in network byte order. A zero product
+//! UUID selects the primary product. The TOC ends at EOF.
+//! Each 68-byte row stores the key, kind `u64`, absolute offset `u64`, stored length `u64`,
+//! uncompressed length `u64`, and compression `u32`. Compression is zero for raw bytes, one
+//! for a bare LZ4 block, and two for a single standard Zstd frame. Compressed payloads are
+//! independent, dictionary-free, and smaller than their decoded lengths. Zero-length entries
+//! are raw. Re-cook version 1 archives.
 
 use std::{
     borrow::Cow,
@@ -26,16 +30,16 @@ use nara_core::{
     AssetId,
     vfs::{AssetPath, AssetSource},
 };
-use uuid::Uuid;
+use zstd::zstd_safe;
 
-use crate::source::{asset_id_path, check_root_dir, lookup_id};
+use crate::{AssetProductRef, ImportedProductId, source::asset_product_path};
 
 mod write;
 
 pub use crate::NpakEntryKind;
 pub use write::{NpakInput, encode_npak, write_npak};
 
-pub const NPAK_VERSION: u16 = 1;
+pub const NPAK_VERSION: u16 = 2;
 pub const MAX_NPAK_ENTRIES: usize = 262_144;
 pub const MAX_NPAK_ENTRY_BYTES: usize = 256 * 1024 * 1024;
 /// Bounds block length accumulation and output offsets on 32-bit readers as well.
@@ -43,25 +47,7 @@ pub const MAX_NPAK_LZ4_BYTES: usize = 15 * 1024 * 1024;
 
 const MAGIC: &[u8; 4] = b"NPAK";
 const HEADER_BYTES: usize = 26;
-const TOC_ROW_BYTES: usize = 52;
-
-impl NpakEntryKind {
-    fn from_wire(tag: u64) -> Option<Self> {
-        match tag {
-            1 => Some(Self::Scene),
-            2 => Some(Self::Image),
-            3 => Some(Self::Shader),
-            4 => Some(Self::Material),
-            5 => Some(Self::Raw),
-            6 => Some(Self::Audio),
-            7 => Some(Self::Font),
-            8 => Some(Self::TileSet),
-            9 => Some(Self::SpriteAnimation),
-            10 => Some(Self::PropertyAnimation),
-            _ => None,
-        }
-    }
-}
+const TOC_ROW_BYTES: usize = 68;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -69,17 +55,50 @@ pub enum NpakCompression {
     #[default]
     None = 0,
     Lz4 = 1,
+    Zstd = 2,
+}
+
+impl NpakCompression {
+    fn from_wire(tag: u32) -> Option<Self> {
+        match tag {
+            0 => Some(Self::None),
+            1 => Some(Self::Lz4),
+            2 => Some(Self::Zstd),
+            _ => None,
+        }
+    }
+
+    fn valid_lengths(self, stored: u64, uncompressed: u64) -> bool {
+        match self {
+            Self::None => stored == uncompressed,
+            Self::Lz4 => {
+                (1..=MAX_NPAK_LZ4_BYTES as u64).contains(&stored)
+                    && stored < uncompressed
+                    && uncompressed <= stored * 255
+            }
+            Self::Zstd => stored > 0 && stored < uncompressed,
+        }
+    }
 }
 
 /// Checked metadata for one entry in an open archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NpakEntry {
+    /// The source asset ID shared by its primary and auxiliary products.
     pub id: AssetId,
+    product: ImportedProductId,
     pub kind: NpakEntryKind,
     pub offset: u64,
     pub stored_len: u64,
     pub uncompressed_len: u64,
     pub compression: NpakCompression,
+}
+
+impl NpakEntry {
+    #[must_use]
+    pub const fn reference(&self) -> AssetProductRef {
+        AssetProductRef::from_asset_id(self.id, self.product)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -97,39 +116,51 @@ pub enum NpakError {
     TooManyEntries { count: usize },
     #[error("invalid NPAK entry {index}: {reason}")]
     InvalidEntry { index: usize, reason: &'static str },
-    #[error("NPAK contains duplicate asset '{0}'")]
-    DuplicateId(AssetId),
-    #[error("NPAK asset '{id}' exceeds the {MAX_NPAK_ENTRY_BYTES}-byte limit")]
-    EntryTooLarge { id: AssetId },
-    #[error("NPAK does not contain asset '{0}'")]
-    NotFound(AssetId),
-    #[error("NPAK asset '{id}' has kind {actual:?}; expected {expected:?}")]
+    #[error("NPAK contains duplicate product '{0}'")]
+    DuplicateProduct(AssetProductRef),
+    #[error("NPAK product '{reference}' exceeds the {MAX_NPAK_ENTRY_BYTES}-byte limit")]
+    EntryTooLarge { reference: AssetProductRef },
+    #[error("NPAK does not contain product '{0}'")]
+    NotFound(AssetProductRef),
+    #[error("NPAK product '{reference}' has kind {actual:?}, expected {expected:?}")]
     WrongKind {
-        id: AssetId,
+        reference: AssetProductRef,
         expected: NpakEntryKind,
         actual: NpakEntryKind,
     },
-    #[error("could not decompress NPAK asset '{id}': {source}")]
+    #[error("could not decompress LZ4 NPAK product '{reference}': {source}")]
     Decompress {
-        id: AssetId,
+        reference: AssetProductRef,
         source: lz4_flex::block::DecompressError,
     },
-    #[error("NPAK asset '{id}' decoded to {actual} bytes; expected {expected}")]
+    #[error("could not decompress Zstd NPAK product '{reference}': {source}")]
+    DecompressZstd {
+        reference: AssetProductRef,
+        source: io::Error,
+    },
+    #[error("NPAK product '{reference}' decoded to {actual} bytes, expected {expected}")]
     DecodedLength {
-        id: AssetId,
+        reference: AssetProductRef,
         actual: usize,
         expected: usize,
     },
-    #[error("could not compress NPAK asset '{id}': {source}")]
+    #[error("could not compress LZ4 NPAK product '{reference}': {source}")]
     Compress {
-        id: AssetId,
+        reference: AssetProductRef,
         source: lz4_flex::block::CompressError,
+    },
+    #[error("could not compress Zstd NPAK product '{reference}': {source}")]
+    CompressZstd {
+        reference: AssetProductRef,
+        source: io::Error,
     },
     #[error("NPAK output must be empty before writing")]
     NonEmptyOutput,
 }
 
 /// An archive with an eagerly checked TOC and independently readable asset blocks.
+///
+/// Its [`AssetSource`] view exposes every product on a canonical flat virtual path.
 pub struct NpakArchive {
     entries: Vec<NpakEntry>,
     backing: Backing,
@@ -187,32 +218,59 @@ impl NpakArchive {
         })
     }
 
-    /// Returns the checked directory in UUID order without reading any payloads.
+    /// Returns the checked directory in product key order without reading any payloads.
     #[must_use]
     pub fn entries(&self) -> &[NpakEntry] {
         &self.entries
     }
 
-    /// Finds an entry by binary search in the UUID-ordered directory.
+    /// Finds the primary product for a source asset.
     #[must_use]
     pub fn entry(&self, id: AssetId) -> Option<&NpakEntry> {
+        self.entry_product(AssetProductRef::primary(id))
+    }
+
+    /// Finds an exact product by binary search in the checked directory.
+    #[must_use]
+    pub fn entry_product(&self, reference: AssetProductRef) -> Option<&NpakEntry> {
+        let key = reference.to_bytes();
         let position = self
             .entries
-            .binary_search_by_key(&id, |entry| entry.id)
+            .binary_search_by_key(&key, |entry| entry.reference().to_bytes())
             .ok()?;
         self.entries.get(position)
     }
 
+    /// Reads the primary product for a source asset.
     pub fn read(&self, id: AssetId) -> Result<Vec<u8>, NpakError> {
-        self.read_entry(self.entry(id).ok_or(NpakError::NotFound(id))?)
+        self.read_product(AssetProductRef::primary(id))
+    }
+
+    /// Reads the primary product after checking its kind.
+    pub fn read_kind(&self, id: AssetId, kind: NpakEntryKind) -> Result<Vec<u8>, NpakError> {
+        self.read_product_kind(AssetProductRef::primary(id), kind)
+    }
+
+    /// Reads the payload for an exact product.
+    pub fn read_product(&self, reference: AssetProductRef) -> Result<Vec<u8>, NpakError> {
+        let entry = self
+            .entry_product(reference)
+            .ok_or(NpakError::NotFound(reference))?;
+        self.read_entry(entry)
     }
 
     /// Checks the expected kind before reading or decompressing bytes.
-    pub fn read_kind(&self, id: AssetId, kind: NpakEntryKind) -> Result<Vec<u8>, NpakError> {
-        let entry = self.entry(id).ok_or(NpakError::NotFound(id))?;
+    pub fn read_product_kind(
+        &self,
+        reference: AssetProductRef,
+        kind: NpakEntryKind,
+    ) -> Result<Vec<u8>, NpakError> {
+        let entry = self
+            .entry_product(reference)
+            .ok_or(NpakError::NotFound(reference))?;
         if entry.kind != kind {
             return Err(NpakError::WrongKind {
-                id,
+                reference,
                 expected: kind,
                 actual: entry.kind,
             });
@@ -239,30 +297,34 @@ impl NpakArchive {
                 Cow::Owned(bytes)
             }
         };
-        if entry.compression == NpakCompression::None {
-            return match encoded {
-                Cow::Owned(bytes) => Ok(bytes),
-                Cow::Borrowed(bytes) => {
-                    let mut output = Vec::new();
-                    output.try_reserve_exact(bytes.len())?;
-                    output.extend_from_slice(bytes);
-                    Ok(output)
-                }
-            };
-        }
         let expected = entry.uncompressed_len as usize;
+        let reference = entry.reference();
         let mut decoded = Vec::new();
-        resize_bytes(&mut decoded, expected)?;
-        let actual =
-            lz4_flex::block::decompress_into(&encoded, &mut decoded).map_err(|source| {
-                NpakError::Decompress {
-                    id: entry.id,
-                    source,
-                }
-            })?;
+        let actual = match entry.compression {
+            NpakCompression::None => {
+                return match encoded {
+                    Cow::Owned(bytes) => Ok(bytes),
+                    Cow::Borrowed(bytes) => {
+                        decoded.try_reserve_exact(bytes.len())?;
+                        decoded.extend_from_slice(bytes);
+                        Ok(decoded)
+                    }
+                };
+            }
+            NpakCompression::Lz4 => {
+                resize_bytes(&mut decoded, expected)?;
+                lz4_flex::block::decompress_into(&encoded, &mut decoded)
+                    .map_err(|source| NpakError::Decompress { reference, source })?
+            }
+            NpakCompression::Zstd => {
+                resize_bytes(&mut decoded, expected)?;
+                decompress_zstd(&encoded, &mut decoded)
+                    .map_err(|source| NpakError::DecompressZstd { reference, source })?
+            }
+        };
         if actual != expected {
             return Err(NpakError::DecodedLength {
-                id: entry.id,
+                reference,
                 actual,
                 expected,
             });
@@ -273,7 +335,7 @@ impl NpakArchive {
 
 impl AssetSource for NpakArchive {
     fn read_bytes(&self, path: &AssetPath) -> io::Result<Vec<u8>> {
-        let entry = lookup_id(path, |id| self.entry(id))?;
+        let entry = self.entry_at_path(path)?;
         self.read_entry(entry).map_err(|error| match error {
             NpakError::Io(error) => error,
             error @ NpakError::Capacity(_) => io::Error::new(io::ErrorKind::OutOfMemory, error),
@@ -282,16 +344,50 @@ impl AssetSource for NpakArchive {
     }
 
     fn exists(&self, path: &AssetPath) -> bool {
-        path == &AssetPath::ROOT || lookup_id(path, |id| self.entry(id)).is_ok()
+        path == &AssetPath::ROOT || self.entry_at_path(path).is_ok()
     }
 
     fn list_dir(&self, dir: &AssetPath) -> io::Result<Vec<AssetPath>> {
-        check_root_dir(dir, |id| self.entry(id))?;
+        if dir != &AssetPath::ROOT {
+            self.entry_at_path(dir)?;
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
         Ok(self
             .entries
             .iter()
-            .map(|entry| asset_id_path(entry.id))
+            .map(|entry| asset_product_path(entry.reference()))
             .collect())
+    }
+}
+
+impl NpakArchive {
+    fn entry_at_path(&self, path: &AssetPath) -> io::Result<&NpakEntry> {
+        let path = path.as_str();
+        if path.is_empty() {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
+        let (name, child) = path
+            .split_once('/')
+            .map_or((path, false), |(name, _)| (name, true));
+        let (source, product) = name
+            .split_once('.')
+            .map_or((name, None), |(id, product)| (id, Some(product)));
+        let id: AssetId = source.parse().map_err(|_| io::ErrorKind::NotFound)?;
+        if id.as_uuid().hyphenated().encode_lower(&mut [0; 36]) != source {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let product = product
+            .map(ImportedProductId::parse_subproduct)
+            .transpose()
+            .map_err(|_| io::ErrorKind::NotFound)?
+            .unwrap_or(ImportedProductId::PRIMARY);
+        let entry = self
+            .entry_product(AssetProductRef::from_asset_id(id, product))
+            .ok_or(io::ErrorKind::NotFound)?;
+        if child {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(entry)
     }
 }
 
@@ -322,38 +418,39 @@ fn read_toc(reader: &mut (impl Read + Seek), len: u64) -> Result<Vec<NpakEntry>,
     let mut entries = Vec::new();
     entries.try_reserve_exact(count)?;
     let mut next_offset = HEADER_BYTES as u64;
-    let mut previous_id = None;
+    let mut previous_key = None;
     for index in 0..count {
         let row = read_array::<TOC_ROW_BYTES>(&mut reader)?;
         let invalid = |reason| NpakError::InvalidEntry { index, reason };
-        let id = AssetId::try_from_uuid(Uuid::from_bytes(field(&row, 0)))
-            .map_err(|_| invalid("nil UUID"))?;
-        if previous_id.is_some_and(|previous| previous >= id) {
-            return Err(invalid("UUIDs must be strictly increasing"));
+        let key = field(&row, 0);
+        let reference =
+            AssetProductRef::from_bytes(key).map_err(|_| invalid("invalid product key"))?;
+        if previous_key.is_some_and(|previous| previous >= key) {
+            return Err(invalid("product keys must be strictly increasing"));
         }
-        let kind = NpakEntryKind::from_wire(u64::from_le_bytes(field(&row, 16)))
+        let kind = NpakEntryKind::from_wire(u64::from_le_bytes(field(&row, 32)))
             .ok_or_else(|| invalid("unknown entry kind"))?;
-        let offset = u64::from_le_bytes(field(&row, 24));
-        let stored_len = u64::from_le_bytes(field(&row, 32));
-        let uncompressed_len = u64::from_le_bytes(field(&row, 40));
+        let offset = u64::from_le_bytes(field(&row, 40));
+        let stored_len = u64::from_le_bytes(field(&row, 48));
+        let uncompressed_len = u64::from_le_bytes(field(&row, 56));
         if stored_len > MAX_NPAK_ENTRY_BYTES as u64
             || uncompressed_len > MAX_NPAK_ENTRY_BYTES as u64
         {
-            return Err(NpakError::EntryTooLarge { id });
+            return Err(NpakError::EntryTooLarge { reference });
         }
-        let compression = match u32::from_le_bytes(field(&row, 48)) {
-            0 if stored_len == uncompressed_len => NpakCompression::None,
-            1 if valid_lz4_lengths(stored_len, uncompressed_len) => NpakCompression::Lz4,
-            0 | 1 => return Err(invalid("incorrect entry lengths for compression flags")),
-            _ => return Err(invalid("unknown entry flags")),
-        };
+        let compression = NpakCompression::from_wire(u32::from_le_bytes(field(&row, 64)))
+            .ok_or_else(|| invalid("unknown compression"))?;
+        if !compression.valid_lengths(stored_len, uncompressed_len) {
+            return Err(invalid("incorrect entry lengths for compression"));
+        }
         if offset != next_offset || stored_len > toc_offset - next_offset {
             return Err(invalid(
                 "entries must be contiguous and end before the directory",
             ));
         }
         entries.push(NpakEntry {
-            id,
+            id: reference.source_id(),
+            product: reference.product(),
             kind,
             offset,
             stored_len,
@@ -361,7 +458,7 @@ fn read_toc(reader: &mut (impl Read + Seek), len: u64) -> Result<Vec<NpakEntry>,
             compression,
         });
         next_offset += stored_len;
-        previous_id = Some(id);
+        previous_key = Some(key);
     }
     if next_offset != toc_offset {
         return Err(NpakError::InvalidHeader("unused bytes in the data region"));
@@ -369,10 +466,19 @@ fn read_toc(reader: &mut (impl Read + Seek), len: u64) -> Result<Vec<NpakEntry>,
     Ok(entries)
 }
 
-fn valid_lz4_lengths(stored: u64, uncompressed: u64) -> bool {
-    (1..=MAX_NPAK_LZ4_BYTES as u64).contains(&stored)
-        && stored < uncompressed
-        && uncompressed <= stored.saturating_mul(255)
+fn decompress_zstd(encoded: &[u8], decoded: &mut [u8]) -> io::Result<usize> {
+    let invalid =
+        |code| io::Error::new(io::ErrorKind::InvalidData, zstd_safe::get_error_name(code));
+    if !encoded.starts_with(b"\x28\xb5\x2f\xfd")
+        || zstd_safe::find_frame_compressed_size(encoded).map_err(invalid)? != encoded.len()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected one standard Zstd frame",
+        ));
+    }
+    // Single-pass decoding uses the size-checked destination as its history buffer.
+    zstd_safe::decompress(decoded, encoded).map_err(invalid)
 }
 
 fn read_array<const LEN: usize>(reader: &mut impl Read) -> io::Result<[u8; LEN]> {

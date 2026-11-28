@@ -62,11 +62,20 @@ that remain opaque because decoding failed.
 
 An asset alias combines a stable UUID with a portable path hint relative to the asset root. A
 reference such as `"@lamp_texture"` resolves to the alias UUID. A reference can also use a UUID
-string directly. Prefab rows use `prefab` for that reference and may also have `overrides`,
-`added_components`, and `removed_components` fields.
+string directly. An `AssetRef` field can select an explicit product with `"product:@bundle/primary"`
+or `"product:@bundle/011a8cc0-343a-4b95-8adb-3aa6d81977ed"`. The source can also be written as a
+UUID in either form. `AssetId` fields use the UUID or alias form. Prefab rows use `prefab` for the
+source UUID or alias and may also have `overrides`, `added_components`, and `removed_components`
+fields.
 
 `SceneDocument::parse` and `to_ron` work in memory. Native `read` and `write` use UTF-8 files.
 Saving validates the document and atomically replaces the file in its existing parent directory.
 The writer orders entities by UUID, aliases and component IDs lexicographically, and known fields
 by their schema declaration order. Native writes use `Prefab(...)` for `.prefab.ron` paths and
 `Scene(...)` for scene paths.
+
+## Cooked scenes
+
+NSCN version 3 stores dependencies as 32-byte keys containing a source UUID and a product UUID.
+Primary products use a nil product UUID. Re-cook source scenes to replace version 1 and 2 outputs.
+The loader uses each exact key to find its product kind and preload the dependency.

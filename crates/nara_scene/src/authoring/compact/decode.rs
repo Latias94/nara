@@ -10,7 +10,7 @@ use serde::{
 };
 
 use super::{
-    Assets, CompactValueError, RawRon, decode_asset,
+    Assets, CompactValueError, RawRon, decode_asset, decode_asset_locator,
     layout::{Layout, Node, math_members},
 };
 
@@ -74,11 +74,15 @@ impl<'de> DeserializeSeed<'de> for Decode<'_> {
                 .parse()
                 .map(ComponentValue::EntityReference)
                 .map_err(D::Error::custom),
-            Node::Shape(Shape::AssetRef { .. } | Shape::StableAssetRef { .. }) => {
+            Node::Shape(Shape::StableAssetRef { .. }) => {
                 let reference = String::deserialize(deserializer)?;
                 decode_asset(&reference, self.assets)
                     .map(ComponentValue::AssetReference)
                     .map_err(D::Error::custom)
+            }
+            Node::Shape(Shape::AssetRef { .. }) => {
+                let reference = String::deserialize(deserializer)?;
+                decode_asset_locator(&reference, self.assets).map_err(D::Error::custom)
             }
             Node::Shape(Shape::Scalar {
                 numeric_domain: Some(ComponentNumericDomain::F32),

@@ -67,7 +67,18 @@ impl AssetProductRef {
         product: ImportedProductId,
     ) -> Result<Self, AssetProductIdentityError> {
         let source = AssetId::try_from(source).map_err(|_| AssetProductIdentityError::NilSource)?;
-        Ok(Self { source, product })
+        Ok(Self::from_asset_id(source, product))
+    }
+
+    /// Pairs a non-nil source ID with one of its imported products.
+    #[must_use]
+    pub const fn from_asset_id(source: AssetId, product: ImportedProductId) -> Self {
+        Self { source, product }
+    }
+
+    #[must_use]
+    pub const fn primary(source: AssetId) -> Self {
+        Self::from_asset_id(source, ImportedProductId::PRIMARY)
     }
 
     #[must_use]
@@ -76,8 +87,41 @@ impl AssetProductRef {
     }
 
     #[must_use]
+    pub const fn source_id(self) -> AssetId {
+        self.source
+    }
+
+    #[must_use]
     pub const fn product(self) -> ImportedProductId {
         self.product
+    }
+
+    #[must_use]
+    pub const fn is_primary(self) -> bool {
+        self.product.as_subproduct().is_none()
+    }
+
+    /// Encodes two UUIDs in network byte order. A nil product UUID selects the primary product.
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        let (source, product) = bytes.split_at_mut(16);
+        source.copy_from_slice(self.source.as_uuid().as_bytes());
+        if let Some(subproduct) = self.product.as_subproduct() {
+            product.copy_from_slice(subproduct.as_bytes());
+        }
+        bytes
+    }
+
+    /// Decodes a product reference and rejects a nil source UUID.
+    pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, AssetProductIdentityError> {
+        let (source, product) = bytes.split_at(16);
+        let source = Uuid::from_slice(source).expect("source has a fixed UUID length");
+        let product = Uuid::from_slice(product).expect("product has a fixed UUID length");
+        Self::new(
+            StableAssetId::from_uuid(source),
+            ImportedProductId((!product.is_nil()).then_some(product)),
+        )
     }
 }
 

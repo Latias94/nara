@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use nara_core::{AssetId, EntityUuid};
+use nara_asset::AssetProductRef;
+use nara_core::EntityUuid;
 use uuid::Uuid;
 
 use crate::animation::AnimationTargetBindings;
@@ -8,10 +9,10 @@ use crate::animation::AnimationTargetBindings;
 use super::CookedSceneError;
 
 pub(crate) const MAGIC: &[u8; 4] = b"NSCN";
-pub(crate) const VERSION_WITHOUT_BINDINGS: u16 = 1;
-pub(crate) const VERSION: u16 = 2;
+pub(crate) const VERSION: u16 = 3;
 pub(crate) const HEADER_LEN: usize = 32;
 const UUID_LEN: usize = 16;
+const PRODUCT_REF_LEN: usize = 32;
 const ENTITY_ROW_LEN: usize = UUID_LEN + 4;
 const COLUMN_HEADER_LEN: usize = 8 + 32 + 4 + 4;
 const COLUMN_ROW_HEADER_LEN: usize = 4 + 4;
@@ -117,19 +118,19 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    pub(crate) fn assets(&mut self) -> Result<Vec<AssetId>, CookedSceneError> {
+    pub(crate) fn assets(&mut self) -> Result<Vec<AssetProductRef>, CookedSceneError> {
         let count = self.read_u32()? as usize;
-        self.expect_minimum(count, UUID_LEN)?;
+        self.expect_minimum(count, PRODUCT_REF_LEN)?;
         let mut assets = Vec::with_capacity(count);
         for _ in 0..count {
-            let id = AssetId::try_from_uuid(Uuid::from_bytes(self.read_array()?))
-                .map_err(|_| CookedSceneError::Format("nil asset UUID"))?;
-            if assets.last().is_some_and(|previous| *previous >= id) {
+            let reference = AssetProductRef::from_bytes(self.read_array()?)
+                .map_err(|_| CookedSceneError::Format("invalid asset product reference"))?;
+            if assets.last().is_some_and(|previous| *previous >= reference) {
                 return Err(CookedSceneError::Format(
-                    "asset IDs must be strictly ascending",
+                    "asset product references must be strictly ascending",
                 ));
             }
-            assets.push(id);
+            assets.push(reference);
         }
         Ok(assets)
     }

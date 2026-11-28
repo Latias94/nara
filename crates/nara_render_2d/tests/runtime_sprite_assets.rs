@@ -101,7 +101,7 @@ mod loader {
                 .state(handle.id())
                 .unwrap()
                 .dependencies(),
-            &[id(5)]
+            &[nara_asset::AssetProductRef::primary(id(5))]
         );
     }
 

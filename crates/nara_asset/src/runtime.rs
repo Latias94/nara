@@ -17,8 +17,8 @@ use nara_ecs::{
 use crate::{
     ASSET_PLUGIN_ID, Asset, AssetError, AssetEvents, AssetId as RuntimeId, AssetPath,
     AssetPathError, AssetProductRef, AssetServer, AssetStateError, AssetStates, Assets, Handle,
-    ImportedProductId, LoadState, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode,
-    RuntimeAssetSource, StableAssetId, plugin::publish_asset,
+    LoadState, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource,
+    plugin::publish_asset,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -40,47 +40,72 @@ pub enum AssetLoadError {
     Archive(#[from] crate::cooked::NpakError),
     #[error("could not read asset '{id}': {source}")]
     Read { id: AssetId, source: io::Error },
+    #[error("could not read asset product '{reference}': {source}")]
+    ReadProduct {
+        reference: AssetProductRef,
+        source: io::Error,
+    },
+    #[error("the runtime source does not contain asset product '{0}'")]
+    MissingProduct(AssetProductRef),
+    #[cfg(feature = "authoring")]
+    #[error("could not import asset product '{reference}': {source}")]
+    ImportProduct {
+        reference: AssetProductRef,
+        source: crate::ImportError,
+    },
     #[error("asset '{id}' has kind {actual:?}; expected {expected:?}")]
     WrongKind {
         id: AssetId,
         expected: NpakEntryKind,
         actual: NpakEntryKind,
     },
-    #[error("could not decode asset '{id}': {source}")]
+    #[error("could not decode asset product '{reference}': {source}")]
     Decode {
-        id: AssetId,
+        reference: AssetProductRef,
         source: Box<dyn Error + Send + Sync>,
     },
-    #[error("asset '{id}' loader panicked: {message}")]
-    LoaderPanicked { id: AssetId, message: String },
-    #[error("asset '{id}' failed to load: {message}")]
-    PreviouslyFailed { id: AssetId, message: String },
+    #[error("asset product '{reference}' loader panicked: {message}")]
+    LoaderPanicked {
+        reference: AssetProductRef,
+        message: String,
+    },
+    #[error("asset product '{reference}' failed to load: {message}")]
+    PreviouslyFailed {
+        reference: AssetProductRef,
+        message: String,
+    },
     #[error(transparent)]
     Publish(#[from] AssetStateError),
 }
 
 /// Reads all bytes for one load from the same source and records dependency edges.
 pub struct AssetLoadContext<'a> {
-    id: AssetId,
+    reference: AssetProductRef,
+    mode: RuntimeAssetMode,
     backend: &'a dyn RuntimeAssetBackend,
-    dependencies: Vec<AssetId>,
+    dependencies: Vec<AssetProductRef>,
 }
 
 impl AssetLoadContext<'_> {
     #[must_use]
     pub const fn id(&self) -> AssetId {
-        self.id
+        self.reference.source_id()
     }
 
     #[must_use]
-    pub fn mode(&self) -> RuntimeAssetMode {
-        self.backend.mode()
+    pub const fn reference(&self) -> AssetProductRef {
+        self.reference
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> RuntimeAssetMode {
+        self.mode
     }
 
     #[cfg(feature = "authoring")]
     #[must_use]
     pub fn meta(&self) -> Option<crate::AssetMeta> {
-        self.meta_for(self.id)
+        self.meta_for(self.id())
     }
 
     #[cfg(feature = "authoring")]
@@ -95,7 +120,26 @@ impl AssetLoadContext<'_> {
         id: AssetId,
         expected: NpakEntryKind,
     ) -> Result<(), AssetError> {
-        self.backend.validate_kind(id, expected)
+        self.validate_product_dependency_kind(AssetProductRef::primary(id), expected)
+    }
+
+    pub fn validate_product_dependency_kind(
+        &self,
+        reference: AssetProductRef,
+        expected: NpakEntryKind,
+    ) -> Result<(), AssetError> {
+        self.backend.validate_product_kind(reference, expected)
+    }
+
+    /// Records a linked product after validating its known kind. Its bytes load independently.
+    pub fn depend_on_product(
+        &mut self,
+        reference: AssetProductRef,
+        expected: NpakEntryKind,
+    ) -> Result<(), AssetError> {
+        self.validate_product_dependency_kind(reference, expected)?;
+        self.dependencies.push(reference);
+        Ok(())
     }
 
     pub fn read_dependency(
@@ -103,9 +147,18 @@ impl AssetLoadContext<'_> {
         id: AssetId,
         expected_cooked_kind: Option<NpakEntryKind>,
     ) -> Result<Vec<u8>, AssetLoadError> {
-        let bytes = self.backend.read_asset(id, expected_cooked_kind)?;
-        self.dependencies.push(id);
-        Ok(bytes)
+        self.read_product_dependency(AssetProductRef::primary(id), expected_cooked_kind)
+    }
+
+    pub fn read_product_dependency(
+        &mut self,
+        reference: AssetProductRef,
+        expected_cooked_kind: Option<NpakEntryKind>,
+    ) -> Result<Vec<u8>, AssetLoadError> {
+        let payload = self.backend.read_product(reference, expected_cooked_kind)?;
+        self.dependencies.push(reference);
+        self.dependencies.extend(payload.dependencies);
+        Ok(payload.bytes)
     }
 }
 
@@ -130,18 +183,28 @@ pub fn prepare_asset<L: AssetLoader>(
     id: AssetId,
     loader: &L,
 ) -> Result<PreparedAsset<L::Asset>, AssetLoadError> {
+    prepare_asset_product(source, AssetProductRef::primary(id), loader)
+}
+
+/// Decodes an exact product without publishing it.
+pub fn prepare_asset_product<L: AssetLoader>(
+    source: &RuntimeAssetSource,
+    reference: AssetProductRef,
+    loader: &L,
+) -> Result<PreparedAsset<L::Asset>, AssetLoadError> {
     catch_unwind(AssertUnwindSafe(|| {
         let backend = source.backend();
-        let bytes = backend.read_asset(id, AssetLoader::cooked_kind(loader))?;
+        let payload = backend.read_product(reference, AssetLoader::cooked_kind(loader))?;
         let mut context = AssetLoadContext {
-            id,
+            reference,
+            mode: payload.mode,
             backend,
-            dependencies: Vec::new(),
+            dependencies: payload.dependencies,
         };
         let value = loader
-            .load(&bytes, &mut context)
+            .load(&payload.bytes, &mut context)
             .map_err(|source| AssetLoadError::Decode {
-                id,
+                reference,
                 source: Box::new(source),
             })?;
         context.dependencies.sort_unstable();
@@ -162,14 +225,14 @@ pub fn prepare_asset<L: AssetLoader>(
         while let Err(next) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
             panic = next;
         }
-        Err(AssetLoadError::LoaderPanicked { id, message })
+        Err(AssetLoadError::LoaderPanicked { reference, message })
     })
 }
 
 /// A decoded value with the byte dependencies observed while preparing it.
 pub struct PreparedAsset<T> {
     value: T,
-    dependencies: Vec<AssetId>,
+    dependencies: Vec<AssetProductRef>,
 }
 
 impl<T: Asset> PreparedAsset<T> {
@@ -187,7 +250,7 @@ impl<T: Asset> PreparedAsset<T> {
     }
 
     #[must_use]
-    pub fn dependencies(&self) -> &[AssetId] {
+    pub fn dependencies(&self) -> &[AssetProductRef] {
         &self.dependencies
     }
 
@@ -237,7 +300,11 @@ type DecodedAsset = Box<dyn FnOnce(&mut World) -> Result<(), AssetLoadError> + S
 
 trait ErasedLoader: Send + Sync {
     fn cooked_kind(&self) -> Option<NpakEntryKind>;
-    fn request(&self, server: &mut AssetServer, id: AssetId) -> Result<RuntimeId, AssetError>;
+    fn request(
+        &self,
+        server: &mut AssetServer,
+        reference: AssetProductRef,
+    ) -> Result<RuntimeId, AssetError>;
     fn read(
         &self,
         request: Request,
@@ -251,8 +318,12 @@ impl<L: AssetLoader> ErasedLoader for L {
         AssetLoader::cooked_kind(self)
     }
 
-    fn request(&self, server: &mut AssetServer, id: AssetId) -> Result<RuntimeId, AssetError> {
-        server.load_id::<L::Asset>(id).map(Handle::id)
+    fn request(
+        &self,
+        server: &mut AssetServer,
+        reference: AssetProductRef,
+    ) -> Result<RuntimeId, AssetError> {
+        server.load_product::<L::Asset>(reference).map(Handle::id)
     }
 
     fn read(
@@ -260,7 +331,7 @@ impl<L: AssetLoader> ErasedLoader for L {
         request: Request,
         source: &RuntimeAssetSource,
     ) -> Result<DecodedAsset, AssetLoadError> {
-        let prepared = prepare_asset(source, request.id, self)?;
+        let prepared = prepare_asset_product(source, request.reference, self)?;
         Ok(Box::new(move |world| {
             prepared.publish(world, Handle::new(request.handle))
         }))
@@ -275,7 +346,7 @@ impl<L: AssetLoader> ErasedLoader for L {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Request {
-    id: AssetId,
+    reference: AssetProductRef,
     handle: RuntimeId,
     asset_type: TypeId,
     requested_at: u64,
@@ -380,6 +451,14 @@ impl AssetServer {
     /// Requests a persistent UUID and returns its typed handle immediately. Decode errors are
     /// available through [`AssetStates`] after `TaskUpdate` publishes the result.
     pub fn load_id<T: Asset>(&mut self, id: AssetId) -> Result<Handle<T>, AssetError> {
+        self.load_product(AssetProductRef::primary(id))
+    }
+
+    /// Requests one exact product, including the primary product of a source.
+    pub fn load_product<T: Asset>(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<Handle<T>, AssetError> {
         let source = self
             .runtime
             .source
@@ -392,18 +471,15 @@ impl AssetServer {
             .get(&TypeId::of::<T>())
             .ok_or(AssetError::MissingLoader(type_name::<T>()))?;
         if let Some(expected) = loader.0.cooked_kind() {
-            source.backend().validate_kind(id, expected)?;
+            source
+                .backend()
+                .validate_product_kind(reference, expected)?;
         }
-        let product = AssetProductRef::new(
-            StableAssetId::from_uuid(id.as_uuid()),
-            ImportedProductId::PRIMARY,
-        )
-        .map_err(AssetError::InvalidProductIdentity)?;
-        let handle = self.reserve_product(product)?;
+        let handle = self.reserve_product(reference)?;
         self.runtime.requests.insert(
             handle.id(),
             Request {
-                id,
+                reference,
                 handle: handle.id(),
                 asset_type: TypeId::of::<T>(),
                 requested_at: AssetStates::removal_epoch(),
@@ -429,14 +505,28 @@ impl AssetServer {
     /// Requests a persistent dependency using the unique registered loader for its kind.
     /// The returned runtime ID can be queried in [`AssetStates`].
     pub fn load_dependency(&mut self, id: AssetId) -> Result<RuntimeId, AssetError> {
+        self.load_product_dependency(AssetProductRef::primary(id))
+    }
+
+    /// Requests a product using the unique registered loader for its exact kind.
+    pub fn load_product_dependency(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<RuntimeId, AssetError> {
         let kind = self
             .runtime
             .source
             .as_ref()
             .ok_or(AssetError::MissingRuntimeSource)?
             .backend()
-            .kind(id)
-            .ok_or(AssetError::UnknownRuntimeKind(id))?;
+            .product_kind(reference)
+            .ok_or_else(|| {
+                if reference.is_primary() {
+                    AssetError::UnknownRuntimeKind(reference.source_id())
+                } else {
+                    AssetError::UnknownRuntimeProductKind(reference)
+                }
+            })?;
         let mut loaders = self
             .runtime
             .registry
@@ -450,7 +540,7 @@ impl AssetServer {
         if loaders.next().is_some() {
             return Err(AssetError::AmbiguousKindLoader(kind));
         }
-        loader.0.request(self, id)
+        loader.0.request(self, reference)
     }
 }
 
@@ -460,12 +550,43 @@ pub fn load_asset_sync<T: Asset>(
     world: &mut World,
     id: AssetId,
 ) -> Result<Handle<T>, AssetLoadError> {
-    load_sync(world, |server| server.load_id::<T>(id).map(Handle::id)).map(Handle::new)
+    load_asset_product_sync(world, AssetProductRef::primary(id))
+}
+
+/// Publishes a typed product with the same identity used by asynchronous requests.
+pub fn load_asset_product_sync<T: Asset>(
+    world: &mut World,
+    reference: AssetProductRef,
+) -> Result<Handle<T>, AssetLoadError> {
+    load_sync(world, false, |server| {
+        server.load_product::<T>(reference).map(Handle::id)
+    })
+    .map(Handle::new)
+}
+
+/// Refreshes a product from the current source while retaining its last usable value on error.
+pub fn reload_asset_product_sync<T: Asset>(
+    world: &mut World,
+    reference: AssetProductRef,
+) -> Result<Handle<T>, AssetLoadError> {
+    load_sync(world, true, |server| {
+        server.load_product::<T>(reference).map(Handle::id)
+    })
+    .map(Handle::new)
 }
 
 /// Publishes a dependency immediately using the unique loader for its source kind.
 pub fn load_dependency_sync(world: &mut World, id: AssetId) -> Result<RuntimeId, AssetLoadError> {
-    load_sync(world, |server| server.load_dependency(id))
+    load_product_dependency_sync(world, AssetProductRef::primary(id))
+}
+
+pub fn load_product_dependency_sync(
+    world: &mut World,
+    reference: AssetProductRef,
+) -> Result<RuntimeId, AssetLoadError> {
+    load_sync(world, false, |server| {
+        server.load_product_dependency(reference)
+    })
 }
 
 /// Checks that a runtime load still has a usable state and a value in its typed asset storage.
@@ -490,6 +611,7 @@ pub fn is_runtime_asset_resident(world: &World, id: RuntimeId) -> bool {
 
 fn load_sync(
     world: &mut World,
+    refresh: bool,
     request_load: impl FnOnce(&mut AssetServer) -> Result<RuntimeId, AssetError>,
 ) -> Result<RuntimeId, AssetLoadError> {
     if !world.contains_resource::<AssetStates>() || !world.contains_resource::<AssetEvents>() {
@@ -519,11 +641,11 @@ fn load_sync(
             .clone();
         (handle, request, source, loader)
     };
-    if already_settled(world, request, &loader)? {
+    if !refresh && already_settled(world, request, &loader)? {
         return Ok(handle);
     }
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-    let task = pending::take_current(world, handle);
+    let task = pending::take_current(world, handle).filter(|_| !refresh);
     world.resource_mut::<AssetStates>().set_loading(handle);
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     let result = task.map_or_else(
@@ -610,7 +732,7 @@ fn already_settled(
     }
     if let LoadState::Failed { message } = state.load_state() {
         return Err(AssetLoadError::PreviouslyFailed {
-            id: request.id,
+            reference: request.reference,
             message: message.clone(),
         });
     }

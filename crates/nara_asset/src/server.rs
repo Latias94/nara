@@ -48,8 +48,14 @@ pub enum AssetError {
     MissingLoader(&'static str),
     UnresolvedPath(AssetPath),
     UnknownRuntimeKind(nara_core::AssetId),
+    UnknownRuntimeProductKind(AssetProductRef),
     WrongRuntimeKind {
         id: nara_core::AssetId,
+        expected: crate::NpakEntryKind,
+        actual: crate::NpakEntryKind,
+    },
+    WrongRuntimeProductKind {
+        reference: AssetProductRef,
         expected: crate::NpakEntryKind,
         actual: crate::NpakEntryKind,
     },
@@ -125,6 +131,10 @@ impl Display for AssetError {
                 formatter,
                 "the runtime source has no known kind for asset '{id}'"
             ),
+            Self::UnknownRuntimeProductKind(reference) => write!(
+                formatter,
+                "the runtime source has no known kind for product '{reference}'"
+            ),
             Self::WrongRuntimeKind {
                 id,
                 expected,
@@ -132,6 +142,14 @@ impl Display for AssetError {
             } => write!(
                 formatter,
                 "asset '{id}' has kind {actual:?}; expected {expected:?}"
+            ),
+            Self::WrongRuntimeProductKind {
+                reference,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "product '{reference}' has kind {actual:?}; expected {expected:?}"
             ),
             Self::MissingKindLoader(kind) => {
                 write!(formatter, "no asset loader is registered for kind {kind:?}")

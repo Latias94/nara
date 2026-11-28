@@ -5,6 +5,7 @@ use std::{
     fmt::Display,
 };
 
+use nara_asset::AssetProductRef;
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{
     __macro_support::write_postcard_field, ComponentCodecError, ComponentRegistryError,
@@ -28,8 +29,8 @@ use crate::{
 #[derive(Debug)]
 pub struct CookedSceneOutput {
     pub bytes: Vec<u8>,
-    /// Runtime asset references used by the flattened components, in UUID order.
-    pub asset_dependencies: Vec<AssetId>,
+    /// Runtime products used by the flattened components, in source and product UUID order.
+    pub asset_dependencies: Vec<AssetProductRef>,
     /// Source prefabs read during expansion, in UUID order.
     pub prefab_dependencies: Vec<AssetId>,
 }
@@ -189,13 +190,7 @@ fn encode_flattened(
 
     let mut bytes = Vec::new();
     bytes.extend_from_slice(wire::MAGIC);
-    let targets = source.valid_animation_targets();
-    let version = if targets.is_empty() {
-        wire::VERSION_WITHOUT_BINDINGS
-    } else {
-        wire::VERSION
-    };
-    bytes.extend_from_slice(&version.to_le_bytes());
+    bytes.extend_from_slice(&wire::VERSION.to_le_bytes());
     bytes.extend_from_slice(&0_u16.to_le_bytes());
     bytes.extend_from_slice(&(entity_count as u32).to_le_bytes());
     bytes.extend_from_slice(&length(columns.len(), "component columns")?.to_le_bytes());
@@ -207,8 +202,8 @@ fn encode_flattened(
 
     let assets: Vec<_> = assets.into_iter().collect();
     bytes.extend_from_slice(&length(assets.len(), "asset dependencies")?.to_le_bytes());
-    for id in &assets {
-        bytes.extend_from_slice(id.as_uuid().as_bytes());
+    for reference in &assets {
+        bytes.extend_from_slice(&reference.to_bytes());
     }
     for entity in &entities {
         let parent = match entity.parent {
@@ -230,9 +225,7 @@ fn encode_flattened(
         bytes.extend_from_slice(&length(column.bytes.len(), "component column")?.to_le_bytes());
         bytes.extend_from_slice(&column.bytes);
     }
-    if !targets.is_empty() {
-        encode_animation_targets(&mut bytes, &targets)?;
-    }
+    encode_animation_targets(&mut bytes, &source.valid_animation_targets())?;
     Ok(CookedSceneOutput {
         bytes,
         asset_dependencies: assets,
@@ -378,64 +371,4 @@ pub enum CookSceneError {
         component: ComponentTypeId,
         target: EntityUuid,
     },
-}
-
-#[cfg(test)]
-mod tests {
-    use bevy_ecs::world::World;
-    use nara_core::{Color, Vec2};
-    use nara_reflect::ComponentValue;
-
-    use super::*;
-    use crate::{
-        authoring::SceneEntity,
-        components::{LegacySpriteSource, SpriteSource},
-        cooked::{CookedRegistry, CookedScene},
-    };
-
-    #[test]
-    fn legacy_sprite_columns_decode_with_visual_defaults_and_asset_references() {
-        let image = "c6c942a6-406c-4baa-88f4-fb277fbf2482".parse().unwrap();
-        let material = "7ef992f8-8d1b-4c1a-b06d-dfdc5cd6ec1d".parse().unwrap();
-        let id = "1e6a425a-7625-41a7-bf24-07d4f9208dfd".parse().unwrap();
-        let expected = SpriteSource {
-            size: Vec2::new(24.0, 17.0),
-            tint: Color::rgba(0.1, 0.25, 0.5, 0.75),
-            layer: -2,
-            image: Some(image),
-            material: Some(material),
-            ..Default::default()
-        };
-        let ComponentValue::Map(mut fields) = expected.encode_component().unwrap() else {
-            unreachable!();
-        };
-        fields.retain(|field, _| {
-            matches!(
-                field.as_str(),
-                "size" | "tint" | "layer" | "image" | "material"
-            )
-        });
-        let legacy =
-            LegacySpriteSource::decode_component((&ComponentValue::Map(fields)).into()).unwrap();
-        let mut row = SceneEntity::new(id, "Legacy sprite");
-        row.set(&legacy).unwrap();
-        let document = SceneDocument {
-            id: "29428e25-cf68-40f9-96f9-ee04b3033456".parse().unwrap(),
-            assets: BTreeMap::new(),
-            entities: vec![row],
-            animation_targets: Default::default(),
-        };
-        let schemas =
-            ComponentSchemaCatalog::from_components([LegacySpriteSource::type_schema().unwrap()])
-                .unwrap();
-        let compiled = encode_flattened(&document, &schemas).unwrap();
-        assert_eq!(compiled.asset_dependencies, [material, image]);
-
-        let mut registry = CookedRegistry::new();
-        registry.register_builtins().unwrap();
-        let scene = CookedScene::parse(&compiled.bytes).unwrap();
-        let mut world = World::new();
-        let entities = scene.prepare(&registry).unwrap().spawn(&mut world, || ());
-        assert_eq!(world.get::<SpriteSource>(entities[&id]), Some(&expected));
-    }
 }

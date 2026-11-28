@@ -1,21 +1,26 @@
-use std::io::{BufWriter, Cursor, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
+
+use zstd::zstd_safe;
 
 use super::{
-    AssetId, HEADER_BYTES, MAGIC, MAX_NPAK_ENTRIES, MAX_NPAK_ENTRY_BYTES, NPAK_VERSION,
-    NpakCompression, NpakEntry, NpakEntryKind, NpakError, TOC_ROW_BYTES, resize_bytes,
-    valid_lz4_lengths,
+    AssetId, AssetProductRef, HEADER_BYTES, MAGIC, MAX_NPAK_ENTRIES, MAX_NPAK_ENTRY_BYTES,
+    NPAK_VERSION, NpakCompression, NpakEntry, NpakEntryKind, NpakError, TOC_ROW_BYTES,
+    resize_bytes,
 };
+
+const ZSTD_LEVEL: i32 = 3;
 
 /// One borrowed cooked payload and its requested storage encoding.
 #[derive(Debug, Clone, Copy)]
 pub struct NpakInput<'a> {
-    id: AssetId,
+    reference: AssetProductRef,
     kind: NpakEntryKind,
     bytes: &'a [u8],
     compression: NpakCompression,
 }
 
 impl<'a> NpakInput<'a> {
+    /// Supplies the primary product for a source asset.
     #[must_use]
     pub const fn new(
         id: AssetId,
@@ -23,8 +28,19 @@ impl<'a> NpakInput<'a> {
         bytes: &'a [u8],
         compression: NpakCompression,
     ) -> Self {
+        Self::for_product(AssetProductRef::primary(id), kind, bytes, compression)
+    }
+
+    /// Supplies a cooked payload for an exact product.
+    #[must_use]
+    pub const fn for_product(
+        reference: AssetProductRef,
+        kind: NpakEntryKind,
+        bytes: &'a [u8],
+        compression: NpakCompression,
+    ) -> Self {
         Self {
-            id,
+            reference,
             kind,
             bytes,
             compression,
@@ -41,8 +57,9 @@ pub fn encode_npak(entries: &[NpakInput<'_>]) -> Result<Vec<u8>, NpakError> {
 
 /// Streams a deterministic archive into an empty seekable writer.
 ///
-/// UUID order determines both data and directory order. Requested LZ4 is used when it fits
-/// the block limit and shrinks the payload. Raw inputs are written from their borrowed slices.
+/// Product key order determines both data and directory order. Requested compression is used
+/// when the result fits the codec's limits and shrinks the payload. Raw payloads are written
+/// from their borrowed slices.
 /// Use a staging file when publishing to disk because I/O errors can leave partial output.
 pub fn write_npak(
     writer: &mut (impl Write + Seek),
@@ -56,14 +73,16 @@ pub fn write_npak(
     sorted.try_reserve_exact(count)?;
     for entry in entries {
         if entry.bytes.len() > MAX_NPAK_ENTRY_BYTES {
-            return Err(NpakError::EntryTooLarge { id: entry.id });
+            return Err(NpakError::EntryTooLarge {
+                reference: entry.reference,
+            });
         }
         sorted.push(entry);
     }
-    sorted.sort_unstable_by_key(|entry| entry.id);
+    sorted.sort_unstable_by_key(|entry| entry.reference.to_bytes());
     for pair in sorted.windows(2) {
-        if pair[0].id == pair[1].id {
-            return Err(NpakError::DuplicateId(pair[0].id));
+        if pair[0].reference == pair[1].reference {
+            return Err(NpakError::DuplicateProduct(pair[0].reference));
         }
     }
     if writer.seek(SeekFrom::End(0))? != 0 {
@@ -81,7 +100,8 @@ pub fn write_npak(
         writer.write_all(bytes)?;
         let stored_len = bytes.len() as u64;
         toc.push(NpakEntry {
-            id: input.id,
+            id: input.reference.source_id(),
+            product: input.reference.product(),
             kind: input.kind,
             offset,
             stored_len,
@@ -111,31 +131,50 @@ fn encode_payload<'a>(
     input: &NpakInput<'a>,
     scratch: &'a mut Vec<u8>,
 ) -> Result<(&'a [u8], NpakCompression), NpakError> {
-    if input.compression == NpakCompression::Lz4 && !input.bytes.is_empty() {
-        let capacity = lz4_flex::block::get_maximum_output_size(input.bytes.len());
-        if scratch.len() < capacity {
-            resize_bytes(scratch, capacity)?;
-        }
-        let len = lz4_flex::block::compress_into(input.bytes, scratch).map_err(|source| {
-            NpakError::Compress {
-                id: input.id,
-                source,
-            }
-        })?;
-        if valid_lz4_lengths(len as u64, input.bytes.len() as u64) {
-            return Ok((&scratch[..len], NpakCompression::Lz4));
-        }
+    if input.bytes.is_empty() {
+        return Ok((input.bytes, NpakCompression::None));
     }
-    Ok((input.bytes, NpakCompression::None))
+    let reference = input.reference;
+    let len = match input.compression {
+        NpakCompression::None => return Ok((input.bytes, NpakCompression::None)),
+        NpakCompression::Lz4 => {
+            let capacity = lz4_flex::block::get_maximum_output_size(input.bytes.len());
+            if scratch.len() < capacity {
+                resize_bytes(scratch, capacity)?;
+            }
+            lz4_flex::block::compress_into(input.bytes, scratch)
+                .map_err(|source| NpakError::Compress { reference, source })?
+        }
+        NpakCompression::Zstd => {
+            let capacity = zstd_safe::compress_bound(input.bytes.len());
+            if scratch.len() < capacity {
+                resize_bytes(scratch, capacity)?;
+            }
+            zstd_safe::compress(scratch.as_mut_slice(), input.bytes, ZSTD_LEVEL).map_err(
+                |code| NpakError::CompressZstd {
+                    reference,
+                    source: io::Error::other(zstd_safe::get_error_name(code)),
+                },
+            )?
+        }
+    };
+    if input
+        .compression
+        .valid_lengths(len as u64, input.bytes.len() as u64)
+    {
+        Ok((&scratch[..len], input.compression))
+    } else {
+        Ok((input.bytes, NpakCompression::None))
+    }
 }
 
 fn encode_row(entry: &NpakEntry) -> [u8; TOC_ROW_BYTES] {
     let mut row = [0; TOC_ROW_BYTES];
-    row[..16].copy_from_slice(entry.id.as_uuid().as_bytes());
-    row[16..24].copy_from_slice(&(entry.kind as u64).to_le_bytes());
-    row[24..32].copy_from_slice(&entry.offset.to_le_bytes());
-    row[32..40].copy_from_slice(&entry.stored_len.to_le_bytes());
-    row[40..48].copy_from_slice(&entry.uncompressed_len.to_le_bytes());
-    row[48..52].copy_from_slice(&(entry.compression as u32).to_le_bytes());
+    row[..32].copy_from_slice(&entry.reference().to_bytes());
+    row[32..40].copy_from_slice(&(entry.kind as u64).to_le_bytes());
+    row[40..48].copy_from_slice(&entry.offset.to_le_bytes());
+    row[48..56].copy_from_slice(&entry.stored_len.to_le_bytes());
+    row[56..64].copy_from_slice(&entry.uncompressed_len.to_le_bytes());
+    row[64..68].copy_from_slice(&(entry.compression as u32).to_le_bytes());
     row
 }
