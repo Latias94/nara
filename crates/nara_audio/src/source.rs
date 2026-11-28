@@ -10,7 +10,7 @@ use nara_core::AssetId;
 use nara_reflect::Schema;
 
 use crate::{
-    AudioBusId, AudioClip, AudioError, AudioPlayback, AudioPlayer, PlaybackState, SpatialAudio,
+    AudioBusId, AudioClip, AudioError, AudioPlayback, AudioPlayer, SpatialAudio,
     mixer::validate_volume,
 };
 
@@ -101,11 +101,11 @@ pub(super) fn hydrate_audio_sources(
                             .map(|mut playback| std::mem::take(&mut *playback))
                             .unwrap_or_default();
                         entity.remove::<(AudioPlayer, SpatialAudio)>();
-                        if !same_clip {
-                            playback
-                                .fail_clip_switch(AudioError::ClipLoadFailed(error.to_string()));
-                        } else if playback.state() != PlaybackState::Stopped {
-                            playback.fail(AudioError::ClipLoadFailed(error.to_string()));
+                        let error = AudioError::ClipLoadFailed(error.to_string());
+                        if same_clip {
+                            playback.fail_same_clip_request(error);
+                        } else {
+                            playback.fail_clip_switch(error);
                         }
                         entity.insert(playback);
                     });

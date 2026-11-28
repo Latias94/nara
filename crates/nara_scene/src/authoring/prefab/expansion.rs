@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
@@ -7,8 +8,10 @@ use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
 use nara_reflect::{
     ComponentCodecError, ComponentFieldPath, ComponentFieldPathSegment, ComponentSchema,
     ComponentSchemaCatalog, ComponentShapeErrorKind, ComponentTypeId, ComponentValue,
-    ComponentValueShape, validate_component_value,
+    ComponentValueShape, Schema, validate_component_value,
 };
+
+use crate::{animation::AnimationTargetBindings, components::AnimationSource};
 
 use super::{
     super::{
@@ -40,6 +43,7 @@ pub(super) fn expand(
         instance_ids: InstanceEntityIds::default(),
         asset_hints: BTreeMap::new(),
         deferred_overrides: Vec::new(),
+        animation_targets: source.valid_animation_targets().into_owned(),
     };
     expansion.collect_hints(source);
     let outer = Scope {
@@ -51,6 +55,7 @@ pub(super) fn expand(
             .collect(),
         parent: None,
         assets: &source.assets,
+        animation_index: Cell::new(None),
     };
     let mut ordered: Vec<_> = source.entities.iter().collect();
     ordered.sort_unstable_by_key(|entity| entity.id);
@@ -63,6 +68,7 @@ pub(super) fn expand(
             id: source.id,
             assets: source.assets.clone(),
             entities: expansion.entities,
+            animation_targets: expansion.animation_targets,
         },
         provenance: expansion.provenance,
         asset_hints: expansion.asset_hints,
@@ -83,6 +89,7 @@ struct Scope<'a> {
     ids: EntityIds,
     parent: Option<&'a Scope<'a>>,
     assets: &'a BTreeMap<String, SceneAsset>,
+    animation_index: Cell<Option<u32>>,
 }
 
 impl Scope<'_> {
@@ -123,6 +130,33 @@ impl Scope<'_> {
         }
         component
     }
+
+    fn bind_animation(
+        &self,
+        targets: &mut AnimationTargetBindings,
+        entity: EntityUuid,
+        fallback: Option<&Scope<'_>>,
+    ) {
+        if self.parent.is_none() && fallback.is_none() {
+            return;
+        }
+        let order = std::iter::successors(Some(self), |scope| scope.parent)
+            // A final scene UUID already resolves to itself. Keep the scene map when its IDs
+            // must take precedence over a mounted prefab's fallback map.
+            .filter(|scope| scope.parent.is_some() || fallback.is_some())
+            .chain(fallback)
+            .map(|scope| {
+                if let Some(index) = scope.animation_index.get() {
+                    return index;
+                }
+                let index = targets.scopes.len() as u32;
+                targets.scopes.push(scope.ids.clone());
+                scope.animation_index.set(Some(index));
+                index
+            })
+            .collect();
+        targets.players.insert(entity, order);
+    }
 }
 
 struct Mount {
@@ -148,6 +182,7 @@ struct Expansion<'a, F> {
     instance_ids: InstanceEntityIds,
     asset_hints: BTreeMap<AssetId, AssetPath>,
     deferred_overrides: Vec<DeferredPrefabOverride>,
+    animation_targets: AnimationTargetBindings,
 }
 
 impl<F> Expansion<'_, F>
@@ -169,6 +204,9 @@ where
         let mut document = (self.load)(asset)?;
         document.entities.sort_unstable_by_key(|entity| entity.id);
         validate_source(&document)?;
+        if !document.animation_targets.is_empty() {
+            return Err(PrefabError::FlattenedPrefab { asset });
+        }
         let mut roots = document
             .entities
             .iter()
@@ -234,6 +272,13 @@ where
             .iter()
             .map(|(component, record)| (component.clone(), scope.component(record, None)))
             .collect();
+        if entity
+            .components
+            .keys()
+            .any(|component| component.as_str() == AnimationSource::COMPONENT_ID)
+        {
+            scope.bind_animation(&mut self.animation_targets, id, None);
+        }
         self.entities.push(SceneEntity {
             id,
             name: entity.name.clone(),
@@ -272,6 +317,7 @@ where
             ids,
             parent: Some(enclosing),
             assets: &source.document.assets,
+            animation_index: Cell::new(None),
         };
         let start = self.entities.len();
         for entity in &source.document.entities {
@@ -297,6 +343,9 @@ where
         }
         for component in &instance.removed_components {
             root.components.remove(component);
+            if component.as_str() == AnimationSource::COMPONENT_ID {
+                self.animation_targets.players.remove(&mount.id);
+            }
         }
         for (component, record) in entity.components.iter().chain(&instance.added_components) {
             if instance.removed_components.contains(component) {
@@ -314,6 +363,9 @@ where
                 });
             };
             entry.insert(enclosing.component(record, Some(&scope)));
+            if component.as_str() == AnimationSource::COMPONENT_ID {
+                enclosing.bind_animation(&mut self.animation_targets, mount.id, Some(&scope));
+            }
         }
         self.overrides(instance, mount.id, start, enclosing, &scope)?;
         self.instance_ids
@@ -438,6 +490,9 @@ where
                         source: source.into(),
                     },
                 });
+            }
+            if component.as_str() == AnimationSource::COMPONENT_ID {
+                enclosing.bind_animation(&mut self.animation_targets, target_id, Some(prefab));
             }
         }
         Ok(())

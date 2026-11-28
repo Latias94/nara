@@ -261,6 +261,8 @@ pub enum PrefabError {
     },
     #[error("prefab asset {asset} must have exactly one parent-free root, found {roots}")]
     InvalidRootCount { asset: AssetId, roots: usize },
+    #[error("prefab asset {asset} already contains flattened animation bindings")]
+    FlattenedPrefab { asset: AssetId },
     #[error("prefab asset cycle: {}", .chain.iter().map(ToString::to_string).collect::<Vec<_>>().join(" -> "))]
     Cycle { chain: Vec<AssetId> },
     #[error("prefab asset {asset} exceeds the expansion depth limit of {limit}")]

@@ -157,6 +157,7 @@ mod hydration {
 
     use nara_asset::{
         Asset, AssetProductRef, AssetServer, AssetStates, ImportedProductId, LoadState, add_asset,
+        load_asset_sync,
     };
     use nara_core::{Color, Vec2};
     use nara_ecs::{Entity, World};
@@ -222,6 +223,51 @@ mod hydration {
             .get_product_handle::<T>(reference)
             .and_then(|handle| world.resource::<AssetStates>().state(handle.id()))
             .is_some_and(|state| matches!(state.load_state(), LoadState::Failed { .. }))
+    }
+
+    #[test]
+    fn evicted_sprite_image_and_material_reload_from_the_same_mount() {
+        let mut app = headless_app();
+        let world = app.world_mut().unwrap();
+        let image = load_asset_sync::<ImageAsset>(world, id(1)).unwrap();
+        let material_handle = load_asset_sync::<SpriteMaterialBindingAsset>(world, id(3)).unwrap();
+        world
+            .resource_mut::<Assets<SpriteMaterialBindingAsset>>()
+            .insert(
+                material_handle,
+                SpriteMaterialBindingAsset(material(0.75).bind(SHADER).unwrap()),
+            );
+        let entity = world.spawn(source()).id();
+        tick(&mut app);
+        assert_eq!(image_red(app.world(), entity), Some(17));
+        assert_eq!(bound_red(app.world(), entity), Some(0.75));
+
+        let world = app.world_mut().unwrap();
+        assert!(
+            world
+                .resource_mut::<Assets<ImageAsset>>()
+                .remove(image)
+                .is_some()
+        );
+        assert!(
+            world
+                .resource_mut::<Assets<SpriteMaterialBindingAsset>>()
+                .remove(material_handle)
+                .is_some()
+        );
+        for id in [image.id(), material_handle.id()] {
+            assert_eq!(
+                world
+                    .resource::<AssetStates>()
+                    .state(id)
+                    .unwrap()
+                    .load_state(),
+                &LoadState::Loaded
+            );
+        }
+        drive_until(&mut app, |world| {
+            image_red(world, entity) == Some(17) && bound_red(world, entity) == Some(0.25)
+        });
     }
 
     #[test]

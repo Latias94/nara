@@ -4,7 +4,7 @@ mod tilemap;
 use std::sync::Arc;
 
 use bevy_ecs::{
-    prelude::{Messages, ResMut, Resource},
+    prelude::{Component, Messages, ResMut, Resource, World},
     schedule::{IntoScheduleConfigs, SystemSet},
 };
 use nara_app::{
@@ -15,7 +15,7 @@ use nara_asset::{
     ASSET_PLUGIN_ID, AssetAppExt, AssetError, AssetLoadContext, AssetLoadSet, AssetLoader,
     NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
 };
-use nara_core::AssetId;
+use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{COMPONENT_REGISTRY_PLUGIN_ID, RegisterSchema, Schema};
 use thiserror::Error;
 
@@ -183,7 +183,7 @@ impl SceneRegistry {
     pub(crate) fn property_applier(
         &self,
         component: &nara_reflect::ComponentTypeId,
-    ) -> Option<crate::animation::ApplyProperty> {
+    ) -> Option<crate::animation::PrepareSchemaProperty> {
         self.native.property_applier(component)
     }
 
@@ -318,6 +318,31 @@ fn dependency_kind(
         .backend()
         .kind(id)
         .ok_or(AssetError::UnknownRuntimeKind(id))
+}
+
+type SceneDependencyValidator =
+    Box<dyn Fn(&World, &PreparedScene<'_>) -> Result<(), String> + Send + Sync>;
+
+#[derive(Default, Resource)]
+struct SceneDependencyValidators(Vec<SceneDependencyValidator>);
+
+/// Registers a read-only check for a component's resident dependencies before scene activation.
+/// Plugins can register their checks before or after installing [`ScenePlugin`].
+pub fn register_scene_dependency_validator<T: Component>(
+    app: &mut App,
+    validate: fn(&World, EntityUuid, &T) -> Result<(), String>,
+) -> Result<(), PluginError> {
+    let world = app.world_mut()?;
+    world.init_resource::<SceneDependencyValidators>();
+    world
+        .resource_mut::<SceneDependencyValidators>()
+        .0
+        .push(Box::new(move |world, scene| {
+            scene
+                .component_rows::<T>()
+                .try_for_each(|(entity, component)| validate(world, entity, component))
+        }));
+    Ok(())
 }
 
 pub trait RegisterSceneComponent {

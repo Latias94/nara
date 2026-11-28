@@ -65,26 +65,37 @@ pub(super) fn verify_present(app: &mut App, probe: Smoke) -> Result<(), Box<dyn 
             if round.collected() > 0 && pickup_frame.is_none() {
                 *pickup_frame = Some(execution.frame());
             }
+            let frame = observation.latest();
             if Instant::now() >= deadline {
+                let _ = receipt.set(frame);
                 exit.request_exit();
-            } else if let Some(frame) = observation.latest().filter(is_game_frame)
+            } else if let Some(frame) = frame.filter(is_game_frame)
                 && (!require_pickup || pickup_frame.is_some_and(|index| frame.frame_index >= index))
             {
-                let _ = receipt.set(frame);
+                let _ = receipt.set(Some(frame));
                 exit.request_success();
             }
         },
     )?;
     let exit = app.run()?;
-    if let (AppExit::Success, Some(frame)) = (exit, presented.get()) {
+    if let (AppExit::Success, Some(Some(frame))) = (exit, presented.get()) {
         println!(
-            "Night Relay presented {}x{} with {} HUD glyphs",
-            frame.extent.width, frame.extent.height, frame.hud_glyph_primitives,
+            "Night Relay presented {}x{} with {} HUD glyphs and {} world sprite instances",
+            frame.extent.width,
+            frame.extent.height,
+            frame.hud_glyph_primitives,
+            frame.world_sprite_instances,
         );
         if require_pickup {
             println!("Night Relay collected a power cell and presented the updated HUD");
         }
         return Ok(());
+    }
+    if let Some(Some(frame)) = presented.get()
+        && frame.hud_glyph_primitives > 0
+        && frame.world_sprite_instances == 0
+    {
+        return Err("Night Relay presented its HUD without any world sprites".into());
     }
     Err(if require_pickup {
         "the game closed or timed out before picking up a cell and presenting the HUD"
@@ -165,7 +176,9 @@ struct CampaignReceipt {
     peak: f32,
     progress: SaveSnapshot,
     merged_tiles: Option<(usize, usize)>,
+    fade_frames: Option<(u64, u64)>,
     quiet_frames: u32,
+    quiet_buffer_writes: u64,
 }
 
 pub(super) fn verify_campaign(
@@ -233,13 +246,14 @@ pub(super) fn verify_campaign(
                 fail(format!(
                     "campaign verification timed out \
                      (sector={:?}, round={:?}, position={:?}, audio_output={:?}, \
-                      playing={}, arrival_peak={}, unconfirmed_visuals={:?})",
+                      playing={}, arrival_peak={}, steady_zero_frames={}, unconfirmed_visuals={:?})",
                     campaign.sector,
                     round.status(),
                     round.position(),
                     mixer.output(),
                     *playing,
                     *peak,
+                    visuals.as_ref().map_or(0, |visuals| visuals.quiet_frames),
                     visuals.as_ref().map(|visuals| visuals.unconfirmed()),
                 ));
                 return;
@@ -310,7 +324,9 @@ pub(super) fn verify_campaign(
                     peak: *peak,
                     progress: campaign.progress,
                     merged_tiles: visuals.as_ref().and_then(|visuals| visuals.merged_tiles),
+                    fade_frames: visuals.as_ref().and_then(|visuals| visuals.fade_frames()),
                     quiet_frames: visuals.as_ref().map_or(0, |visuals| visuals.quiet_frames),
+                    quiet_buffer_writes: visuals.as_ref().map_or(0, |visuals| visuals.quiet_buffer_writes),
                 }));
                 exit.request_success();
             }
@@ -342,16 +358,21 @@ pub(super) fn verify_campaign(
         let (rectangles, solid) = observation
             .merged_tiles
             .ok_or("Sector 2 tile colliders were not presented")?;
+        let (fade_visible_at, fade_cleared_at) = observation
+            .fade_frames
+            .ok_or("the Sector 2 fade did not appear and clear in presented frames")?;
         println!(
             "NIGHT_RELAY_R2 sectors=2 retired={} audio_output={:?} arrival_peak={:.6} \
              clear_ms={best},{second} save_round_trip=true camera_follow=true camera_shake=true \
              sprite_animation=true property_animation=true gate_tween=true additive_particles=true \
-             bloom=true fade=true merged_tiles={rectangles}/{solid} steady_zero_frames={} \
+             bloom=true fade=true fade_cleared=true fade_frames={fade_visible_at},{fade_cleared_at} \
+             merged_tiles={rectangles}/{solid} steady_zero_frames={} steady_buffer_writes={} \
              presented={}x{} hud_glyphs={}",
             observation.retired,
             observation.output,
             observation.peak,
             observation.quiet_frames,
+            observation.quiet_buffer_writes,
             frame.extent.width,
             frame.extent.height,
             frame.hud_glyph_primitives,

@@ -217,6 +217,19 @@ impl AudioPlayback {
         };
     }
 
+    pub(super) fn fail_same_clip_request(&mut self, error: AudioError) {
+        // Keep the command for the player that will be installed when the clip recovers.
+        match self.command {
+            Some(PlaybackCommand::Stop) => self.reset(PlaybackState::Stopped),
+            Some(PlaybackCommand::Play) => {
+                self.reset(PlaybackState::WaitingForClip);
+                self.fail(error);
+            }
+            _ if self.state != PlaybackState::Stopped => self.fail(error),
+            _ => (),
+        }
+    }
+
     pub(super) fn needs_clip(&self) -> bool {
         match self.command {
             Some(PlaybackCommand::Play) => true,

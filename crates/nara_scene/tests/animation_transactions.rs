@@ -1,0 +1,805 @@
+#![cfg(all(feature = "runtime", feature = "cook"))]
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use bevy_ecs::{component::Component, message::Messages};
+use nara_app::App;
+use nara_asset::{
+    AssetAppExt, AssetError, AssetEvents, AssetLoadError, AssetPlugin, AssetStates, Assets,
+    NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource, add_asset,
+    load_asset_sync,
+    source::{MemoryAssetSource, asset_id_path},
+};
+use nara_core::{AssetId, Color, EntityUuid, Vec2};
+use nara_reflect::{
+    ComponentCodecError, ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId, Schema,
+};
+use nara_scene::{
+    RegisterSceneComponent, SceneManager, ScenePlugin,
+    animation::{
+        AnimationPlayer, AnimationPlugin, Easing, KeyframeValue, PreparedPropertyWrite,
+        PropertyAnimationClip, PropertyAnimationError, PropertyAnimationEvent, PropertyAppliers,
+        PropertyKeyframe, PropertyMarker, PropertyPlaybackMode, PropertyTrack, PropertyWrite,
+        SPRITE_COMPONENT_ID, Tween2d, TweenFinished, TweenPlugin, validate_prepared_animation,
+    },
+    authoring::{SceneDocument, SceneEntity},
+    components::{AnimationSource, Camera2dSource},
+    cook::cook_flattened_scene,
+    cooked::{CookedRegistry, CookedScene},
+    spatial::{Transform2d, Visibility},
+    switch_scene_sync,
+};
+use uuid::Uuid;
+
+const STEP: Duration = Duration::from_millis(10);
+
+#[derive(Component, Default, Schema)]
+#[schema(crate = "nara_reflect", id = "test.AnimatedFields", version = 1)]
+struct AnimatedFields {
+    position: Vec2,
+    u8_value: Option<u8>,
+    u16_value: Option<u16>,
+    u32_value: Option<u32>,
+    u64_value: Option<u64>,
+    nested: Vec<Option<u16>>,
+    #[schema(read_only)]
+    read_only: i32,
+    #[schema(skip)]
+    runtime_value: String,
+}
+
+fn app() -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        ComponentRegistryPlugin,
+        AssetPlugin,
+        ScenePlugin,
+        AnimationPlugin,
+        TweenPlugin,
+    ))
+    .unwrap();
+    app.register_scene_component::<AnimatedFields>().unwrap();
+    app
+}
+
+fn track(
+    component: &str,
+    path: &str,
+    values: impl IntoIterator<Item = (Duration, KeyframeValue)>,
+) -> PropertyTrack {
+    PropertyTrack::new(
+        None,
+        ComponentTypeId::new(component),
+        path.parse().unwrap(),
+        values
+            .into_iter()
+            .map(|(time, value)| PropertyKeyframe {
+                time,
+                value,
+                easing: Easing::Linear,
+            })
+            .collect(),
+    )
+    .unwrap()
+}
+
+fn marked_clip(tracks: Vec<PropertyTrack>) -> PropertyAnimationClip {
+    PropertyAnimationClip::new(
+        STEP * 2,
+        PropertyPlaybackMode::Once,
+        tracks,
+        ["first", "finish"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| PropertyMarker {
+                time: STEP * (index as u32 + 1),
+                name: name.into(),
+            })
+            .collect(),
+    )
+    .unwrap()
+}
+
+fn translation() -> PropertyTrack {
+    track(
+        Transform2d::COMPONENT_ID,
+        "translation.x",
+        [
+            (Duration::ZERO, KeyframeValue::F32(0.0)),
+            (STEP * 2, KeyframeValue::F32(8.0)),
+        ],
+    )
+}
+
+#[derive(Component)]
+struct PresentationReady;
+
+#[test]
+fn waiting_typed_tracks_preserve_player_and_tween_samples_until_ready() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let mut appliers = world.resource_mut::<PropertyAppliers>();
+    for component in [SPRITE_COMPONENT_ID, "test.Presentation"] {
+        appliers.register_prepared(
+            component,
+            |world, entity, _, _| {
+                Ok(if world.get::<PresentationReady>(entity).is_some() {
+                    PreparedPropertyWrite::Unchanged
+                } else {
+                    PreparedPropertyWrite::Waiting
+                })
+            },
+            |_, _, _| Ok(true),
+        );
+    }
+    let clip = add_asset(
+        world,
+        marked_clip(vec![
+            translation(),
+            track(
+                "test.Presentation",
+                "tint",
+                [(Duration::ZERO, KeyframeValue::Color(Color::WHITE))],
+            ),
+        ]),
+    )
+    .unwrap();
+    let player = world
+        .spawn((Transform2d::default(), AnimationPlayer::new(clip)))
+        .id();
+    let tween = world
+        .spawn((
+            Transform2d::default(),
+            Tween2d::new(STEP * 2, Easing::Linear)
+                .with_translation(Vec2::ZERO, Vec2::splat(8.0))
+                .with_tint(Color::WHITE, Color::WHITE),
+        ))
+        .id();
+    let mut events = app
+        .world()
+        .resource::<Messages<PropertyAnimationEvent>>()
+        .get_cursor_current();
+
+    for _ in 0..2 {
+        app.step_fixed(STEP).unwrap();
+        assert_eq!(
+            app.world()
+                .get::<AnimationPlayer>(player)
+                .unwrap()
+                .elapsed(),
+            Duration::ZERO
+        );
+        for entity in [player, tween] {
+            assert_eq!(
+                app.world()
+                    .get::<Transform2d>(entity)
+                    .unwrap()
+                    .translation
+                    .x,
+                0.0
+            );
+        }
+        assert_eq!(events.read(app.world().resource()).count(), 0);
+    }
+    for entity in [player, tween] {
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .insert(PresentationReady);
+    }
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<AnimationPlayer>(player)
+            .unwrap()
+            .elapsed(),
+        STEP
+    );
+    assert!(!app.world().get::<Tween2d>(tween).unwrap().is_finished());
+    for entity in [player, tween] {
+        assert_eq!(
+            app.world()
+                .get::<Transform2d>(entity)
+                .unwrap()
+                .translation
+                .x,
+            4.0
+        );
+    }
+    assert_eq!(
+        events
+            .read(app.world().resource())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [PropertyAnimationEvent::Marker {
+            entity: player,
+            clip,
+            name: "first".into()
+        },]
+    );
+}
+
+#[test]
+fn a_failing_schema_track_keeps_earlier_values_ticks_and_recoverable_markers() {
+    let mut app = app();
+    let make_clip = |end| {
+        marked_clip(vec![
+            translation(),
+            track(
+                AnimatedFields::COMPONENT_ID,
+                "position.x",
+                [
+                    (Duration::ZERO, KeyframeValue::F32(0.0)),
+                    (STEP * 2, KeyframeValue::F32(6.0)),
+                ],
+            ),
+            track(
+                AnimatedFields::COMPONENT_ID,
+                "u8_value",
+                [
+                    (Duration::ZERO, KeyframeValue::I64(4)),
+                    (STEP * 2, KeyframeValue::I64(end)),
+                ],
+            ),
+        ])
+    };
+    let world = app.world_mut().unwrap();
+    let clip = add_asset(world, make_clip(256)).unwrap();
+    let entity = world
+        .spawn((
+            Transform2d::default(),
+            AnimationPlayer::new(clip),
+            AnimatedFields::default(),
+        ))
+        .id();
+    let mut events = app
+        .world()
+        .resource::<Messages<PropertyAnimationEvent>>()
+        .get_cursor_current();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(events.read(app.world().resource()).count(), 1);
+    let tick = app
+        .world()
+        .entity(entity)
+        .get_change_ticks::<AnimatedFields>()
+        .unwrap()
+        .changed;
+
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    let player = world.get::<AnimationPlayer>(entity).unwrap();
+    assert!(matches!(
+        player.error(),
+        Some(PropertyAnimationError::Schema(_))
+    ));
+    assert!(!player.is_playing());
+    assert_eq!(player.elapsed(), STEP);
+    assert_eq!(world.get::<Transform2d>(entity).unwrap().translation.x, 4.0);
+    let fields = world.get::<AnimatedFields>(entity).unwrap();
+    assert_eq!(fields.position.x, 3.0);
+    assert_eq!(fields.u8_value, Some(4));
+    assert_eq!(
+        world
+            .entity(entity)
+            .get_change_ticks::<AnimatedFields>()
+            .unwrap()
+            .changed,
+        tick
+    );
+    assert_eq!(events.read(world.resource()).count(), 0);
+
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<Assets<PropertyAnimationClip>>()
+        .insert(clip, make_clip(5));
+    world.get_mut::<AnimationPlayer>(entity).unwrap().resume();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world().get::<AnimatedFields>(entity).unwrap().u8_value,
+        Some(5)
+    );
+    assert_eq!(
+        events
+            .read(app.world().resource())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            PropertyAnimationEvent::Marker {
+                entity,
+                clip,
+                name: "finish".into()
+            },
+            PropertyAnimationEvent::Completed { entity, clip },
+        ]
+    );
+}
+
+#[test]
+fn schema_tracks_compose_native_fields_and_preserve_skipped_state() {
+    let mut app = app();
+    let mut tracks = vec![
+        track(
+            AnimatedFields::COMPONENT_ID,
+            "position",
+            [(Duration::ZERO, KeyframeValue::Vec2(Vec2::splat(9.0)))],
+        ),
+        track(
+            AnimatedFields::COMPONENT_ID,
+            "position.x",
+            [(Duration::ZERO, KeyframeValue::F32(0.0))],
+        ),
+    ];
+    for path in [
+        "u8_value",
+        "u16_value",
+        "u32_value",
+        "u64_value",
+        "nested[0]",
+    ] {
+        tracks.push(track(
+            AnimatedFields::COMPONENT_ID,
+            path,
+            [(Duration::ZERO, KeyframeValue::I64(7))],
+        ));
+    }
+    let world = app.world_mut().unwrap();
+    let clip = add_asset(world, marked_clip(tracks)).unwrap();
+    let entity = world
+        .spawn((
+            AnimationPlayer::new(clip),
+            AnimatedFields {
+                nested: vec![None],
+                runtime_value: "keep me".into(),
+                ..AnimatedFields::default()
+            },
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let fields = app.world().get::<AnimatedFields>(entity).unwrap();
+    assert_eq!(fields.position, Vec2::new(0.0, 9.0));
+    assert_eq!(fields.runtime_value, "keep me");
+    assert_eq!(fields.u8_value, Some(7));
+    assert_eq!(fields.u16_value, Some(7));
+    assert_eq!(fields.u32_value, Some(7));
+    assert_eq!(fields.u64_value, Some(7));
+    assert_eq!(fields.nested, [Some(7)]);
+}
+
+#[test]
+fn an_equal_read_only_keyframe_reports_an_error_without_marking_the_component_changed() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let clip = add_asset(
+        world,
+        marked_clip(vec![track(
+            AnimatedFields::COMPONENT_ID,
+            "read_only",
+            [(Duration::ZERO, KeyframeValue::I64(0))],
+        )]),
+    )
+    .unwrap();
+    let entity = world
+        .spawn((AnimationPlayer::new(clip), AnimatedFields::default()))
+        .id();
+    let tick = world
+        .entity(entity)
+        .get_change_ticks::<AnimatedFields>()
+        .unwrap()
+        .changed;
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    assert!(
+        matches!(world.get::<AnimationPlayer>(entity).unwrap().error(),
+            Some(PropertyAnimationError::Schema(ComponentCodecError::ReadOnlyField { field })) if field == "read_only"
+        )
+    );
+    assert_eq!(
+        world
+            .entity(entity)
+            .get_change_ticks::<AnimatedFields>()
+            .unwrap()
+            .changed,
+        tick
+    );
+}
+
+#[test]
+fn a_waiting_custom_writer_keeps_time_uncommitted_and_can_retry_its_writes() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<PropertyAppliers>()
+        .register("test.Custom", |world, entity, _, _| {
+            Ok(if world.get::<PresentationReady>(entity).is_some() {
+                PropertyWrite::Applied
+            } else {
+                PropertyWrite::Waiting
+            })
+        });
+    let clip = add_asset(
+        world,
+        marked_clip(vec![
+            translation(),
+            track(
+                "test.Custom",
+                "position",
+                [(Duration::ZERO, KeyframeValue::F32(2.0))],
+            ),
+        ]),
+    )
+    .unwrap();
+    let entity = world
+        .spawn((AnimationPlayer::new(clip), Transform2d::default()))
+        .id();
+    let mut events = app
+        .world()
+        .resource::<Messages<PropertyAnimationEvent>>()
+        .get_cursor_current();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<AnimationPlayer>(entity)
+            .unwrap()
+            .elapsed(),
+        Duration::ZERO
+    );
+    assert_eq!(events.read(app.world().resource()).count(), 0);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .insert(PresentationReady);
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<Transform2d>(entity)
+            .unwrap()
+            .translation
+            .x,
+        4.0
+    );
+    assert_eq!(
+        events
+            .read(app.world().resource())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [PropertyAnimationEvent::Marker {
+            entity,
+            clip,
+            name: "first".into()
+        },]
+    );
+}
+
+#[test]
+fn a_custom_writer_replacing_a_tween_keeps_the_replacement_and_its_timing() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<PropertyAppliers>().register(
+        SPRITE_COMPONENT_ID,
+        |world, entity, _, _| {
+            world.entity_mut(entity).insert(
+                Tween2d::new(STEP, Easing::Linear).with_translation(Vec2::ZERO, Vec2::splat(6.0)),
+            );
+            Ok(PropertyWrite::Applied)
+        },
+    );
+    let entity = world
+        .spawn((
+            Transform2d::default(),
+            Tween2d::new(STEP, Easing::Linear).with_tint(Color::WHITE, Color::WHITE),
+        ))
+        .id();
+    let mut events = app
+        .world()
+        .resource::<Messages<TweenFinished>>()
+        .get_cursor_current();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(events.read(app.world().resource()).count(), 0);
+    assert!(!app.world().get::<Tween2d>(entity).unwrap().is_finished());
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<Transform2d>(entity)
+            .unwrap()
+            .translation
+            .x,
+        6.0
+    );
+    assert_eq!(
+        events
+            .read(app.world().resource())
+            .copied()
+            .collect::<Vec<_>>(),
+        [TweenFinished { entity }]
+    );
+}
+
+fn asset_id(number: u128) -> AssetId {
+    AssetId::try_from_uuid(Uuid::from_u128(number)).unwrap()
+}
+
+fn entity_id(number: u128) -> EntityUuid {
+    EntityUuid::try_from_uuid(Uuid::from_u128(number)).unwrap()
+}
+
+#[test]
+fn source_lifecycle_preserves_manual_playback_and_restarts_a_completed_resident_clip() {
+    let mut app = app();
+    let source = asset_id(1);
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(
+            &asset_id_path(source),
+            marked_clip(vec![translation()]).encode_cooked().unwrap(),
+        )
+        .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        files,
+        [(source, NpakEntryKind::PropertyAnimation)],
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let authored = load_asset_sync::<PropertyAnimationClip>(world, source).unwrap();
+    let manual = add_asset(world, marked_clip(vec![])).unwrap();
+    let source = AnimationSource { clip: source };
+    let attached = world
+        .spawn((
+            Transform2d::default(),
+            source.clone(),
+            AnimationPlayer::new(authored),
+        ))
+        .id();
+    let overridden = world
+        .spawn((
+            Transform2d::default(),
+            source.clone(),
+            AnimationPlayer::new(authored),
+        ))
+        .id();
+    let generated = world.spawn((Transform2d::default(), source)).id();
+    app.step_fixed(STEP).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationPlayer>(overridden)
+        .unwrap()
+        .play(manual);
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<AnimationPlayer>(overridden)
+            .unwrap()
+            .clip(),
+        manual
+    );
+    assert!(
+        !app.world()
+            .get::<AnimationPlayer>(generated)
+            .unwrap()
+            .is_playing()
+    );
+
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<Assets<PropertyAnimationClip>>()
+        .insert(
+            authored,
+            marked_clip(vec![track(
+                Transform2d::COMPONENT_ID,
+                "translation.y",
+                [(Duration::ZERO, KeyframeValue::F32(3.0))],
+            )]),
+        );
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<AnimationPlayer>(generated)
+            .unwrap()
+            .elapsed(),
+        STEP
+    );
+    assert_eq!(
+        app.world()
+            .get::<Transform2d>(generated)
+            .unwrap()
+            .translation
+            .y,
+        3.0
+    );
+    assert_eq!(
+        app.world()
+            .get::<AnimationPlayer>(overridden)
+            .unwrap()
+            .clip(),
+        manual
+    );
+    for entity in [attached, overridden, generated] {
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .remove::<AnimationSource>();
+    }
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world().get::<AnimationPlayer>(attached).unwrap().clip(),
+        authored
+    );
+    assert_eq!(
+        app.world()
+            .get::<AnimationPlayer>(overridden)
+            .unwrap()
+            .clip(),
+        manual
+    );
+    assert!(app.world().get::<AnimationPlayer>(generated).is_none());
+}
+
+struct CountingClipSource {
+    bytes: Vec<u8>,
+    requests: Arc<AtomicUsize>,
+}
+
+impl RuntimeAssetBackend for CountingClipSource {
+    fn mode(&self) -> RuntimeAssetMode {
+        RuntimeAssetMode::Cooked
+    }
+
+    fn read_asset(&self, _: AssetId, _: Option<NpakEntryKind>) -> Result<Vec<u8>, AssetLoadError> {
+        Ok(self.bytes.clone())
+    }
+
+    fn validate_kind(&self, _: AssetId, _: NpakEntryKind) -> Result<(), AssetError> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_removed_slot_is_requested_once_before_task_update_consumes_the_request() {
+    let mut app = app();
+    let id = asset_id(1);
+    let requests = Arc::new(AtomicUsize::new(0));
+    app.set_asset_source(RuntimeAssetSource::new(CountingClipSource {
+        bytes: marked_clip(vec![]).encode_cooked().unwrap(),
+        requests: Arc::clone(&requests),
+    }))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = load_asset_sync::<PropertyAnimationClip>(world, id).unwrap();
+    let entity = world.spawn(AnimationSource { clip: id }).id();
+    app.step_fixed(STEP).unwrap();
+    let before = requests.load(Ordering::Relaxed);
+
+    app.world_mut().unwrap().resource_scope(
+        |world, mut assets: bevy_ecs::change_detection::Mut<Assets<PropertyAnimationClip>>| {
+            world.resource_scope(
+                |world, mut states: bevy_ecs::change_detection::Mut<AssetStates>| {
+                    assert!(
+                        assets
+                            .remove_with_state(
+                                clip,
+                                &mut states,
+                                &mut world.resource_mut::<AssetEvents>()
+                            )
+                            .unwrap()
+                            .is_some()
+                    );
+                },
+            );
+        },
+    );
+    for _ in 0..4 {
+        app.step_fixed(STEP).unwrap();
+        assert_eq!(requests.load(Ordering::Relaxed), before + 1);
+        assert_eq!(
+            app.world()
+                .get::<AnimationPlayer>(entity)
+                .unwrap()
+                .elapsed(),
+            STEP
+        );
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(requests.load(Ordering::Relaxed), before + 1);
+}
+
+fn scene_fixture() -> Vec<u8> {
+    let mut document = SceneDocument::new(asset_id(1).to_string().parse().unwrap());
+    let mut owner = SceneEntity::new(entity_id(1), "Player");
+    owner.set(&Visibility::Visible).unwrap();
+    owner.set(&Camera2dSource::default()).unwrap();
+    let mut child = SceneEntity::new(entity_id(2), "Target");
+    child.parent = Some(owner.id);
+    child.set(&AnimatedFields::default()).unwrap();
+    document.entities.extend([owner, child]);
+    let catalog =
+        ComponentSchemaCatalog::from_components([AnimatedFields::type_schema().unwrap()]).unwrap();
+    cook_flattened_scene(&document, &catalog).unwrap().bytes
+}
+
+#[test]
+fn prepared_validation_checks_native_schema_values_and_rejects_fake_visibility_subfields() {
+    let bytes = scene_fixture();
+    let cooked = CookedScene::parse(&bytes).unwrap();
+    let mut registry = CookedRegistry::new();
+    registry
+        .register_builtins()
+        .unwrap()
+        .register::<AnimatedFields>()
+        .unwrap();
+    let scene = cooked.prepare(&registry).unwrap();
+    let appliers = PropertyAppliers::default();
+    let owner = entity_id(1);
+    assert!(
+        validate_prepared_animation(&scene, owner, &marked_clip(vec![translation()]), &appliers)
+            .is_ok()
+    );
+    let unsigned_clip = |end| {
+        let mut track = track(
+            AnimatedFields::COMPONENT_ID,
+            "u16_value",
+            [
+                (Duration::ZERO, KeyframeValue::I64(2)),
+                (STEP * 2, KeyframeValue::I64(end)),
+            ],
+        );
+        track.target_child = Some(entity_id(2));
+        marked_clip(vec![track])
+    };
+    assert!(validate_prepared_animation(&scene, owner, &unsigned_clip(5), &appliers).is_ok());
+    assert!(validate_prepared_animation(&scene, owner, &unsigned_clip(65_536), &appliers).is_err());
+    let wrong_path = marked_clip(vec![track(
+        Visibility::COMPONENT_ID,
+        "mode.nonexistent",
+        [(Duration::ZERO, KeyframeValue::String("visible".into()))],
+    )]);
+    assert!(
+        matches!(validate_prepared_animation(&scene, owner, &wrong_path, &appliers),
+            Err(PropertyAnimationError::WrongValue(path)) if path.to_string() == "mode.nonexistent"
+        )
+    );
+}
+
+#[test]
+fn a_despawned_scene_row_is_rejected_before_its_custom_writer_can_run() {
+    let mut app = app();
+    let id = asset_id(1);
+    let mut files = MemoryAssetSource::new();
+    files.insert(&asset_id_path(id), scene_fixture()).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        files,
+        [(id, NpakEntryKind::Scene)],
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let instance = switch_scene_sync(world, id).unwrap();
+    let entities = world.resource::<SceneManager>().entities(instance).unwrap();
+    let (owner, child) = (entities[&entity_id(1)], entities[&entity_id(2)]);
+    let mut track = track(
+        "test.Custom",
+        "position",
+        [(Duration::ZERO, KeyframeValue::F32(2.0))],
+    );
+    track.target_child = Some(entity_id(2));
+    let clip = add_asset(world, marked_clip(vec![track])).unwrap();
+    world
+        .resource_mut::<PropertyAppliers>()
+        .register("test.Custom", |_, _, _, _| {
+            panic!("a dead scene row must not reach a custom property callback");
+        });
+    world.entity_mut(owner).insert(AnimationPlayer::new(clip));
+    assert!(world.despawn(child));
+    app.step_fixed(STEP).unwrap();
+    assert!(
+        matches!(app.world().get::<AnimationPlayer>(owner).unwrap().error(),
+            Some(PropertyAnimationError::MissingTarget(id)) if *id == entity_id(2)
+        )
+    );
+}

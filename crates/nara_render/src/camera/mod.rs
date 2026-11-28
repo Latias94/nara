@@ -2,6 +2,8 @@
 
 #[cfg(feature = "camera-scene")]
 mod authored;
+#[cfg(feature = "camera-scene")]
+pub use authored::CameraSourceHydrationSet;
 
 use nara_app::{
     App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, VirtualTime,
@@ -20,7 +22,8 @@ const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(ID, PluginCategory::Render).requires_plugins(&[RENDER_PLUGIN_ID]);
 
 /// Enables rig tracking and shake during view extraction. With `camera-scene` it also hydrates
-/// authored cameras before the spatial pass in `Extract`.
+/// authored cameras in `TaskUpdate` after ready scene switches.
+/// Later source edits update camera fields that still match their last applied values.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CameraRig2dPlugin;
 
@@ -113,7 +116,7 @@ impl CameraRig2d {
     }
 }
 
-/// Seeded view shake. Trauma decays in virtual time and its square scales the displacement.
+/// Seeded view shake. The current trauma squared scales the sample before virtual-time decay.
 /// It can be used on any `Camera2d` with [`CameraRig2dPlugin`] installed.
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
 pub struct CameraShake2d {
@@ -222,12 +225,13 @@ impl CameraRigExtraction<'_, '_> {
         let Ok(mut shake) = self.shakes.get_mut(entity) else {
             return Affine2::IDENTITY;
         };
-        let trauma =
-            (valid_trauma(shake.trauma) - nonnegative(shake.decay) * time.delta_seconds()).max(0.0);
-        if shake.trauma != trauma {
-            shake.trauma = trauma;
+        let trauma = valid_trauma(shake.trauma);
+        let sample = shake.sample(trauma, time.elapsed_seconds());
+        let remaining = (trauma - nonnegative(shake.decay) * time.delta_seconds()).max(0.0);
+        if shake.trauma != remaining {
+            shake.trauma = remaining;
         }
-        shake.sample(trauma, time.elapsed_seconds())
+        sample
     }
 
     pub(crate) fn pose(

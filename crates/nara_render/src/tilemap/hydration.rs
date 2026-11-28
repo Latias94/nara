@@ -4,7 +4,7 @@ use nara_core::AssetId;
 use nara_ecs::{
     Commands, Component, DetectChanges, Entity, Or, Query, Ref, Res, ResMut, With, World,
     bevy_ecs::error::{BevyError, warn},
-    schedule::IntoScheduleConfigs,
+    schedule::{IntoScheduleConfigs, SystemSet},
 };
 use nara_scene::{ResolveTilemapAssets, SCENE_PLUGIN_ID, TilemapAsset, components::TilemapSource};
 
@@ -22,6 +22,10 @@ const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TilemapSourceHydrationPlugin;
 
+/// Builds authored tilemaps in `TaskUpdate` after [`ResolveTilemapAssets`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub struct TilemapSourceHydrationSet;
+
 impl Plugin for TilemapSourceHydrationPlugin {
     fn declaration() -> &'static PluginDeclaration {
         &DECLARATION
@@ -30,7 +34,9 @@ impl Plugin for TilemapSourceHydrationPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.add_systems(
             CoreStage::TaskUpdate,
-            hydrate_tilemaps.after(ResolveTilemapAssets),
+            hydrate_tilemaps
+                .in_set(TilemapSourceHydrationSet)
+                .after(ResolveTilemapAssets),
         )?;
         Ok(())
     }
@@ -140,12 +146,12 @@ fn request_image(
             cached.source_generation = source_generation;
             return Some(handle);
         }
-        let removed = cached.handle.is_some_and(|handle| {
-            states
-                .state(handle.id())
-                .is_some_and(|state| state.load_state() == &LoadState::Removed)
+        let evicted = cached.handle.is_some_and(|handle| {
+            states.state(handle.id()).is_some_and(|state| {
+                matches!(state.load_state(), LoadState::Removed | LoadState::Loaded)
+            })
         });
-        if cached.source_generation == source_generation && !removed {
+        if cached.source_generation == source_generation && !evicted {
             return None;
         }
     }

@@ -1,7 +1,7 @@
 use std::{collections::TryReserveError, time::Duration};
 
 use nara_asset::{AssetLoadContext, AssetLoader, NpakEntryKind, RuntimeAssetMode};
-use nara_core::Vec2;
+use nara_core::{AssetId, EntityUuid, Vec2};
 use thiserror::Error;
 
 use super::{
@@ -12,6 +12,53 @@ use crate::sprite::TextureRegion;
 
 /// Maximum byte length of a `.sanim.ron` document.
 pub const MAX_SPRITE_ANIMATION_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Validates a scene entity's clip reference against its loaded or staged animation set.
+pub fn validate_sprite_animation_clip(
+    entity: EntityUuid,
+    set_id: AssetId,
+    clip: &str,
+    set: Option<&SpriteAnimationSet>,
+) -> Result<(), SpriteAnimationReferenceError> {
+    if clip.is_empty() {
+        return Err(SpriteAnimationReferenceError::EmptyClip { entity, set_id });
+    }
+    let set = set.ok_or_else(|| SpriteAnimationReferenceError::MissingSet {
+        entity,
+        set_id,
+        clip: clip.to_owned(),
+    })?;
+    if set.get(clip).is_none() {
+        return Err(SpriteAnimationReferenceError::UnknownClip {
+            entity,
+            set_id,
+            clip: clip.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// A scene entity refers to an unavailable sprite animation clip.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum SpriteAnimationReferenceError {
+    #[error("entity {entity} references an empty clip (\"\") in sprite animation set '{set_id}'")]
+    EmptyClip { entity: EntityUuid, set_id: AssetId },
+    #[error(
+        "entity {entity} references clip {clip:?} in unavailable sprite animation set '{set_id}'"
+    )]
+    MissingSet {
+        entity: EntityUuid,
+        set_id: AssetId,
+        clip: String,
+    },
+    #[error("entity {entity} references unknown clip {clip:?} in sprite animation set '{set_id}'")]
+    UnknownClip {
+        entity: EntityUuid,
+        set_id: AssetId,
+        clip: String,
+    },
+}
 
 const MAGIC: &[u8; 4] = b"NSAN";
 const VERSION: u16 = 1;

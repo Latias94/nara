@@ -1,25 +1,35 @@
 use nara_app::{App, CoreStage, PluginError};
 use nara_ecs::{
-    Commands, Component, DetectChangesMut, Entity, Or, Query, With, schedule::IntoScheduleConfigs,
+    Commands, Component, DetectChangesMut, Entity, Mut, Or, Query, SystemSet, With,
+    schedule::IntoScheduleConfigs,
 };
-use nara_scene::components::Camera2dSource;
+use nara_scene::{SceneUpdateSet, components::Camera2dSource};
 
-use crate::{Camera2d, runtime::CameraSpatial};
+use crate::Camera2d;
+
+/// Applies authored camera values after ready scene switches in [`CoreStage::TaskUpdate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub struct CameraSourceHydrationSet;
 
 pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
-    app.add_systems(CoreStage::Extract, hydrate_cameras.before(CameraSpatial))?;
+    app.add_systems(
+        CoreStage::TaskUpdate,
+        hydrate_cameras
+            .in_set(CameraSourceHydrationSet)
+            .after(SceneUpdateSet),
+    )?;
     Ok(())
 }
 
-#[derive(Component)]
+#[derive(Clone, Copy, PartialEq, Component)]
 pub(super) struct HydratedCamera2d {
-    source: Camera2dSource,
+    applied: Camera2dSource,
     created_camera: bool,
 }
 
 impl HydratedCamera2d {
     pub(super) fn is_active(&self) -> bool {
-        self.source.active
+        self.applied.active
     }
 }
 
@@ -46,47 +56,56 @@ fn hydrate_cameras(mut commands: Commands, mut sources: CameraSources) {
             continue;
         };
 
-        let previous = tracked.as_ref().map(|tracked| tracked.source);
-        let created_camera = camera.is_none()
-            || tracked
-                .as_ref()
-                .is_some_and(|tracked| tracked.created_camera);
+        let authored = Camera2d {
+            viewport_height: source.viewport_height,
+            clear_color: source.clear_color,
+            order: source.order,
+            ..camera.as_deref().copied().unwrap_or_default()
+        };
+        let mut hydrated = tracked.as_deref().copied().unwrap_or(HydratedCamera2d {
+            applied: source,
+            created_camera: false,
+        });
+        hydrated.applied.active = source.active;
         if let Some(mut camera) = camera {
-            if previous != Some(source) {
-                let mut updated = *camera;
-                if previous
-                    .is_none_or(|previous| previous.viewport_height != source.viewport_height)
-                {
-                    updated.viewport_height = source.viewport_height;
-                }
-                if previous.is_none_or(|previous| previous.clear_color != source.clear_color) {
-                    updated.clear_color = source.clear_color;
-                }
-                if previous.is_none_or(|previous| previous.order != source.order) {
-                    updated.order = source.order;
-                }
-                camera.set_if_neq(updated);
+            if tracked.is_some() {
+                merge_source_field(
+                    camera
+                        .reborrow()
+                        .map_unchanged(|camera| &mut camera.viewport_height),
+                    &mut hydrated.applied.viewport_height,
+                    authored.viewport_height,
+                );
+                merge_source_field(
+                    camera
+                        .reborrow()
+                        .map_unchanged(|camera| &mut camera.clear_color),
+                    &mut hydrated.applied.clear_color,
+                    authored.clear_color,
+                );
+                merge_source_field(
+                    camera.map_unchanged(|camera| &mut camera.order),
+                    &mut hydrated.applied.order,
+                    authored.order,
+                );
+            } else {
+                camera.set_if_neq(authored);
             }
         } else {
-            commands.entity(entity).try_insert(Camera2d {
-                viewport_height: source.viewport_height,
-                clear_color: source.clear_color,
-                order: source.order,
-                ..Camera2d::default()
-            });
+            hydrated.applied = source;
+            hydrated.created_camera = true;
+            commands.entity(entity).try_insert(authored);
         }
         if let Some(mut tracked) = tracked {
-            if previous != Some(source) || tracked.created_camera != created_camera {
-                *tracked = HydratedCamera2d {
-                    source,
-                    created_camera,
-                };
-            }
+            tracked.set_if_neq(hydrated);
         } else {
-            commands.entity(entity).try_insert(HydratedCamera2d {
-                source,
-                created_camera,
-            });
+            commands.entity(entity).try_insert(hydrated);
         }
+    }
+}
+
+fn merge_source_field<T: Copy + PartialEq>(mut current: Mut<'_, T>, applied: &mut T, next: T) {
+    if *current == *applied && current.set_if_neq(next) {
+        *applied = next;
     }
 }

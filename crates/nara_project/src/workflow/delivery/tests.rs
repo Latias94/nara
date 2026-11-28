@@ -141,7 +141,7 @@ fn cook_validates_and_caches_referenced_audio_and_font() {
 }
 
 #[test]
-fn animation_assets_follow_scene_dependencies_and_cook_identically_offline() {
+fn animation_assets_follow_scene_dependencies_and_revalidate_warm_cooks() {
     use nara_scene::{
         authoring::SceneEntity,
         components::{AnimationSource, SpriteAnimatorSource},
@@ -185,7 +185,8 @@ fn animation_assets_follow_scene_dependencies_and_cook_identically_offline() {
         )
         .unwrap();
     }
-    let mut row = SceneEntity::new(ENTRY.parse().unwrap(), "Animated actor");
+    let actor = ENTRY.parse().unwrap();
+    let mut row = SceneEntity::new(actor, "Animated actor");
     row.set(&SpriteAnimatorSource {
         set: frames,
         clip: "idle".into(),
@@ -194,10 +195,11 @@ fn animation_assets_follow_scene_dependencies_and_cook_identically_offline() {
     row.set(&AnimationSource { clip: tracks }).unwrap();
     let mut scene = SceneDocument::new(ENTRY.parse().unwrap());
     scene.entities.push(row);
-    scene.write(root.join("entry.scene.ron")).unwrap();
+    let scene_path = root.join("entry.scene.ron");
+    scene.write(&scene_path).unwrap();
 
-    let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
-    let first = cook();
+    let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+    let first = cook().unwrap();
     assert_eq!((first.assets, first.cache_misses), (3, 3));
     let bytes = fs::read(&first.archive).unwrap();
     let archive = NpakArchive::from_bytes(bytes.clone()).unwrap();
@@ -213,9 +215,41 @@ fn animation_assets_follow_scene_dependencies_and_cook_identically_offline() {
             .unwrap()[..4],
         b"NPAN"
     );
-    let second = cook();
+    let second = cook().unwrap();
     assert_eq!((second.cache_hits, second.cache_misses), (3, 0));
-    assert_eq!(fs::read(second.archive).unwrap(), bytes);
+    assert_eq!(fs::read(&second.archive).unwrap(), bytes);
+
+    let assert_rejected = |diagnostic: &str| {
+        let Err(DeliveryError::Asset { id, message, .. }) = cook() else {
+            panic!("expected a scene asset diagnostic for {diagnostic}");
+        };
+        assert_eq!(id, ENTRY.parse().unwrap());
+        assert!(message.contains(&actor.to_string()), "{message}");
+        assert!(message.contains(&frames.to_string()), "{message}");
+        assert!(message.contains(diagnostic), "{message}");
+        assert_eq!(fs::read(&second.archive).unwrap(), bytes);
+    };
+    scene.entities[0]
+        .set(&SpriteAnimatorSource {
+            set: frames,
+            clip: String::new(),
+        })
+        .unwrap();
+    scene.write(&scene_path).unwrap();
+    assert_rejected(r#"empty clip ("")"#);
+
+    // Restore the cached scene and change only the referenced animation set.
+    scene.entities[0]
+        .set(&SpriteAnimatorSource {
+            set: frames,
+            clip: "idle".into(),
+        })
+        .unwrap();
+    scene.write(&scene_path).unwrap();
+    let frames_path = root.join("actor.sanim.ron");
+    let frames_source = fs::read_to_string(&frames_path).unwrap();
+    fs::write(&frames_path, frames_source.replace("\"idle\"", "\"run\"")).unwrap();
+    assert_rejected(r#"unknown clip "idle""#);
 }
 
 #[test]

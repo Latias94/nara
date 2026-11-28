@@ -235,5 +235,8 @@ fn read_controls(
 }
 
 fn is_game_frame(frame: &DesktopPresentedFrame) -> bool {
-    frame.window == WindowId::PRIMARY && frame.direct_surface && frame.hud_glyph_primitives > 0
+    frame.window == WindowId::PRIMARY
+        && frame.direct_surface
+        && frame.hud_glyph_primitives > 0
+        && frame.world_sprite_instances > 0
 }

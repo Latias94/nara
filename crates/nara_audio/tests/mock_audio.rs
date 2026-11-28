@@ -199,6 +199,76 @@ fn authored_autoplay_recovers_from_request_and_decode_failures_after_remounts() 
 }
 
 #[test]
+fn same_clip_request_error_observes_pending_play_and_stop() {
+    let clip = CLIP_ID.parse().unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, AudioPlugin::mock())).unwrap();
+    let bytes = tone_wav(200);
+    install_clip_source(&mut app, clip, RuntimeAssetMode::Source, &bytes);
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<AudioClip>(world, clip).unwrap();
+    let authored = AudioClipSource {
+        clip,
+        bus: "sfx".to_owned(),
+        volume: 1.0,
+        looping: true,
+        autoplay: true,
+        spatial: false,
+    };
+    let play = world
+        .spawn(AudioClipSource {
+            autoplay: false,
+            ..authored.clone()
+        })
+        .id();
+    let stop = world.spawn(authored).id();
+    world.get_mut::<AudioPlayback>(play).unwrap().stop();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(state(app.world(), play), PlaybackState::Stopped);
+    assert_eq!(state(app.world(), stop), PlaybackState::Playing);
+
+    let world = app.world_mut().unwrap();
+    assert!(
+        world
+            .resource_mut::<Assets<AudioClip>>()
+            .remove(handle)
+            .is_some()
+    );
+    world.get_mut::<AudioPlayback>(play).unwrap().play();
+    world.get_mut::<AudioPlayback>(stop).unwrap().stop();
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        MemoryAssetSource::new(),
+        [(clip, NpakEntryKind::Raw)],
+    ))
+    .unwrap();
+    app.step_fixed(STEP).unwrap();
+    let playback = app.world().get::<AudioPlayback>(play).unwrap();
+    assert_eq!(playback.state(), PlaybackState::Failed);
+    assert!(matches!(
+        playback.error(),
+        Some(AudioError::ClipLoadFailed(_))
+    ));
+    let playback = app.world().get::<AudioPlayback>(stop).unwrap();
+    assert_eq!(playback.state(), PlaybackState::Stopped);
+    assert!(playback.error().is_none());
+
+    install_clip_source(&mut app, clip, RuntimeAssetMode::Source, &bytes);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state(app.world(), play) != PlaybackState::Playing {
+        assert!(
+            Instant::now() < deadline,
+            "the pending play did not recover"
+        );
+        app.step_fixed(STEP).unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        std::thread::yield_now();
+    }
+    assert_eq!(app.world().get::<AudioPlayer>(play).unwrap().clip, handle);
+    assert_eq!(state(app.world(), stop), PlaybackState::Stopped);
+}
+
+#[test]
 fn rejecting_a_clip_switch_allows_the_previous_manual_clip_to_be_selected_again() {
     let clip_id = CLIP_ID.parse().unwrap();
     let bad_id = "0193a100-1111-7000-8000-000000000002".parse().unwrap();

@@ -186,14 +186,15 @@ fn native_dirty_tiles_and_custom_materials_follow_frozen_geometry_and_resource_g
     let new_frame = harness.input(&[first], vec![left, right]);
     let (pixels, changed) = harness.draw(&new_frame);
     assert_eq!(pixels[0], [BLACK, BLACK, BLUE, BLUE]);
-    assert_eq!(changed.created_buffer_calls, 1);
+    assert_eq!(changed.created_buffer_calls, 0);
     assert_eq!(changed.created_texture_calls, 1);
     assert_eq!(changed.issued_buffer_write_calls, 2);
     assert_eq!(changed.issued_texture_write_calls, 1);
 
     let (pixels, loaded_old) = harness.draw(&old_frame);
     assert_eq!(pixels[0], [RED; 4]);
-    assert_eq!(loaded_old.created_texture_calls, 0);
+    assert_no_native_creates(loaded_old);
+    assert_eq!(loaded_old.issued_buffer_write_calls, 2);
     assert_eq!(loaded_old.issued_texture_write_calls, 0);
 }
 
@@ -339,6 +340,10 @@ impl NativeSceneTest {
                 },
             )
             .unwrap();
+        (self.read_pixels(&self.target), report.work)
+    }
+
+    fn read_pixels(&self, target: &wgpu::Texture) -> [[[u8; 4]; 8]; 4] {
         let context = self.renderer.context();
         let device = context.device();
         let stride = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -350,7 +355,7 @@ impl NativeSceneTest {
         });
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
-            self.target.as_image_copy(),
+            target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -359,7 +364,7 @@ impl NativeSceneTest {
                     rows_per_image: None,
                 },
             },
-            self.target.size(),
+            target.size(),
         );
         let submission = context.queue().submit([encoder.finish()]);
         let (ready, completion) = std::sync::mpsc::channel();
@@ -387,6 +392,6 @@ impl NativeSceneTest {
         });
         drop(mapped);
         buffer.unmap();
-        (pixels, report.work)
+        pixels
     }
 }

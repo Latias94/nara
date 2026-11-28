@@ -1,10 +1,15 @@
+use std::collections::BTreeMap;
+
 use nara_core::{AssetId, EntityUuid};
 use uuid::Uuid;
+
+use crate::animation::AnimationTargetBindings;
 
 use super::CookedSceneError;
 
 pub(crate) const MAGIC: &[u8; 4] = b"NSCN";
-pub(crate) const VERSION: u16 = 1;
+pub(crate) const VERSION_WITHOUT_BINDINGS: u16 = 1;
+pub(crate) const VERSION: u16 = 2;
 pub(crate) const HEADER_LEN: usize = 32;
 const UUID_LEN: usize = 16;
 const ENTITY_ROW_LEN: usize = UUID_LEN + 4;
@@ -190,6 +195,61 @@ impl<'a> Reader<'a> {
             columns.push(column);
         }
         Ok(columns)
+    }
+
+    pub(crate) fn animation_targets(
+        &mut self,
+        entity_count: usize,
+    ) -> Result<AnimationTargetBindings, CookedSceneError> {
+        let scope_count = self.read_u32()? as usize;
+        if scope_count > entity_count.saturating_mul(AnimationTargetBindings::MAX_SCOPES_PER_PLAYER)
+        {
+            return Err(CookedSceneError::Format("too many animation target scopes"));
+        }
+        self.expect_minimum(scope_count, 4 + UUID_LEN * 2)?;
+        let mut scopes = Vec::with_capacity(scope_count);
+        for _ in 0..scope_count {
+            let count = self.read_u32()? as usize;
+            if count == 0 {
+                return Err(CookedSceneError::Format("empty animation target scope"));
+            }
+            self.expect_minimum(count, UUID_LEN * 2)?;
+            let mut scope = BTreeMap::new();
+            for _ in 0..count {
+                let local = self.binding_uuid()?;
+                let expanded = self.binding_uuid()?;
+                if scope.insert(local, expanded).is_some() {
+                    return Err(CookedSceneError::Format("duplicate local animation target"));
+                }
+            }
+            scopes.push(scope);
+        }
+        let player_count = self.read_u32()? as usize;
+        if player_count > entity_count {
+            return Err(CookedSceneError::Format("too many animation target owners"));
+        }
+        self.expect_minimum(player_count, UUID_LEN + 4)?;
+        let mut players = BTreeMap::new();
+        for _ in 0..player_count {
+            let owner = self.binding_uuid()?;
+            let count = self.read_u32()? as usize;
+            self.expect_minimum(count, 4)?;
+            if !(1..=AnimationTargetBindings::MAX_SCOPES_PER_PLAYER).contains(&count) {
+                return Err(CookedSceneError::Format("invalid animation scope count"));
+            }
+            let order = (0..count)
+                .map(|_| self.read_u32())
+                .collect::<Result<_, _>>()?;
+            if players.insert(owner, order).is_some() {
+                return Err(CookedSceneError::Format("duplicate animation target owner"));
+            }
+        }
+        Ok(AnimationTargetBindings { scopes, players })
+    }
+
+    fn binding_uuid(&mut self) -> Result<EntityUuid, CookedSceneError> {
+        EntityUuid::try_from_uuid(Uuid::from_bytes(self.read_array()?))
+            .map_err(|_| CookedSceneError::Format("nil UUID in animation bindings"))
     }
 
     pub(crate) fn finish(self) -> Result<(), CookedSceneError> {

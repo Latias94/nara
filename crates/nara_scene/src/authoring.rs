@@ -4,12 +4,16 @@ pub(crate) mod compact;
 pub mod prefab;
 mod wire;
 
+use crate::animation::AnimationTargetBindings;
 pub use crate::components::{
     ColliderSource, SpriteSource, TilemapSource, builtin_component_schemas,
 };
 pub use compact::CompactValueError;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
+};
 #[cfg(any(unix, windows))]
 use std::{
     fs, io,
@@ -31,6 +35,8 @@ pub struct SceneDocument {
     pub id: DocumentId,
     pub assets: BTreeMap<String, SceneAsset>,
     pub entities: Vec<SceneEntity>,
+    /// Runtime lookup data retained when a flattened document is used as a Play snapshot.
+    pub animation_targets: AnimationTargetBindings,
 }
 
 impl SceneDocument {
@@ -40,6 +46,7 @@ impl SceneDocument {
             id,
             assets: BTreeMap::new(),
             entities: Vec::new(),
+            animation_targets: AnimationTargetBindings::default(),
         }
     }
 
@@ -127,6 +134,33 @@ impl SceneDocument {
     ) -> Result<String, SceneDocumentError> {
         self.validate()?;
         wire::encode(self, &compact::Schemas::new(schemas)?, kind)
+    }
+
+    pub(crate) fn valid_animation_targets(&self) -> Cow<'_, AnimationTargetBindings> {
+        if self.animation_targets.is_empty() {
+            return Cow::Borrowed(&self.animation_targets);
+        }
+        let owners = self.animation_owners();
+        if self
+            .animation_targets
+            .validate(|owner| owners.contains(&owner))
+        {
+            return Cow::Borrowed(&self.animation_targets);
+        }
+        // A flattened document remains editable. Removing an entity or its AnimationSource
+        // also removes its derived binding from subsequent snapshots and cooked scenes.
+        let mut current = AnimationTargetBindings::default();
+        current.extend_from(&self.animation_targets, |owner| owners.contains(&owner));
+        Cow::Owned(current)
+    }
+
+    fn animation_owners(&self) -> BTreeSet<EntityUuid> {
+        let animation = ComponentTypeId::new(crate::components::AnimationSource::COMPONENT_ID);
+        self.entities
+            .iter()
+            .filter(|row| row.components.contains_key(&animation))
+            .map(|row| row.id)
+            .collect()
     }
 
     /// Materializes opaque records newly covered by the supplied schemas.
@@ -518,6 +552,8 @@ fn provider_schema<T: Schema>() -> Result<ComponentSchema, SceneComponentError> 
 
 #[derive(Debug, Error)]
 pub enum SceneDocumentError {
+    #[error("invalid flattened animation target bindings")]
+    InvalidAnimationTargets,
     #[cfg(any(unix, windows))]
     #[error("could not access scene document {}: {source}", path.display())]
     Io {

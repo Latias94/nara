@@ -304,12 +304,12 @@ fn ready_asset<'a, T: Asset>(
     let handle = if cached.is_none_or(|request| {
         request.source_generation != source_generation
             || request.handle.is_some_and(|handle| {
-                states
-                    .state(handle.id())
-                    .is_some_and(|state| state.load_state() == &LoadState::Removed)
+                states.state(handle.id()).is_some_and(|state| {
+                    matches!(state.load_state(), LoadState::Removed | LoadState::Loaded)
+                })
             })
     }) {
-        // Keep rejected requests until the reference or mount changes. Removed assets can reload.
+        // A published value may have been removed directly from the typed store.
         let handle = match server.load_id(id) {
             Ok(handle) => Some(handle),
             Err(AssetError::MissingRuntimeSource) => None,

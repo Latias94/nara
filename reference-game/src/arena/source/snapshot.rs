@@ -1,9 +1,15 @@
-use std::{collections::BTreeMap, error::Error};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+};
 
 use nara::{
-    prelude::{AssetId, RuntimeAssetSource},
+    prelude::{AssetId, RuntimeAssetSource, Schema},
     reflect::ComponentValue,
-    scene::authoring::{SceneComponent, SceneDocument, SceneEntity},
+    scene::{
+        authoring::{SceneComponent, SceneDocument, SceneEntity},
+        components::AnimationSource,
+    },
 };
 
 use super::SourceProject;
@@ -80,13 +86,43 @@ fn overlay(
             .map(|row| (row.id, row))
             .collect::<BTreeMap<_, _>>()
     };
-    let disk_rows = std::mem::take(&mut disk.entities)
+    let disk_rows: BTreeMap<_, _> = std::mem::take(&mut disk.entities)
         .into_iter()
         .map(|row| (row.id, row))
         .collect();
-    disk.entities = overlay_map(&index(baseline), &index(initial), disk_rows, overlay_row)
+    let baseline_rows = index(baseline);
+    let snapshot_rows = index(initial);
+    let mut use_snapshot = initial
+        .animation_targets
+        .changed_owners(&baseline.animation_targets);
+    let animation_id = nara::reflect::ComponentTypeId::new(AnimationSource::COMPONENT_ID);
+    for (&id, row) in &snapshot_rows {
+        if !disk_rows.contains_key(&id)
+            || baseline_rows
+                .get(&id)
+                .and_then(|row| row.components.get(&animation_id))
+                != row.components.get(&animation_id)
+        {
+            use_snapshot.insert(id);
+        }
+    }
+    disk.entities = overlay_map(&baseline_rows, &snapshot_rows, disk_rows, overlay_row)
         .into_values()
         .collect();
+    let owners: BTreeSet<_> = disk
+        .entities
+        .iter()
+        .filter(|row| row.components.contains_key(&animation_id))
+        .map(|row| row.id)
+        .collect();
+    let previous = std::mem::take(&mut disk.animation_targets);
+    disk.animation_targets.extend_from(&previous, |owner| {
+        owners.contains(&owner) && !use_snapshot.contains(&owner)
+    });
+    disk.animation_targets
+        .extend_from(&initial.animation_targets, |owner| {
+            owners.contains(&owner) && use_snapshot.contains(&owner)
+        });
     disk
 }
 

@@ -1,10 +1,17 @@
 #![cfg(all(feature = "scene-cook", feature = "physics-2d"))]
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use nara::{
     asset::{
-        NpakEntryKind, RuntimeAssetMode,
+        AssetError, AssetLoadError, AssetStates, LoadState, NpakEntryKind, RuntimeAssetBackend,
+        RuntimeAssetMode,
         image::SamplerDescriptor,
         source::{MemoryAssetSource, asset_id_path},
     },
@@ -166,6 +173,153 @@ fn cooked_tiles_rebuild_only_dirty_render_chunks_and_generate_merged_colliders()
             .count(),
         0
     );
+}
+
+#[test]
+fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
+    struct RequestCounter {
+        source: RuntimeAssetSource,
+        tileset_requests: Arc<AtomicUsize>,
+    }
+
+    impl RuntimeAssetBackend for RequestCounter {
+        fn mode(&self) -> RuntimeAssetMode {
+            self.source.backend().mode()
+        }
+
+        fn read_asset(
+            &self,
+            id: AssetId,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            self.source.backend().read_asset(id, expected)
+        }
+
+        fn validate_kind(&self, id: AssetId, expected: NpakEntryKind) -> Result<(), AssetError> {
+            if expected == NpakEntryKind::TileSet {
+                self.tileset_requests.fetch_add(1, Ordering::Relaxed);
+            }
+            self.source.backend().validate_kind(id, expected)
+        }
+    }
+
+    let tileset_id = "0193f100-2222-7000-8000-000000000032".parse().unwrap();
+    let image_id = "0193f100-2222-7000-8000-000000000033".parse().unwrap();
+    let tileset = TileSetAsset {
+        image: image_id,
+        layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
+        sampler: SamplerDescriptor::NEAREST_CLAMP,
+        tiles: vec![TileDefinition::default()],
+    };
+    let image = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![255; 4],
+    )
+    .unwrap();
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(&asset_id_path(tileset_id), tileset.encode_cooked().unwrap())
+        .unwrap();
+    files
+        .insert(&asset_id_path(image_id), image.encode_cooked().unwrap())
+        .unwrap();
+    let source = RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, files);
+    let tileset_requests = Arc::new(AtomicUsize::new(0));
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::headless()).unwrap();
+    app.set_asset_source(RuntimeAssetSource::new(RequestCounter {
+        source,
+        tileset_requests: tileset_requests.clone(),
+    }))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let tileset = load_asset_sync::<TileSetAsset>(world, tileset_id).unwrap();
+    let image = load_asset_sync::<ImageAsset>(world, image_id).unwrap();
+    let entity = world
+        .spawn(TilemapSource {
+            tileset: tileset_id,
+            tile_size: Vec2::ONE,
+            width: 2,
+            height: 1,
+            origin_x: 0,
+            origin_y: 0,
+            layer: 0,
+            cells: vec![1, 0].into(),
+        })
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let first = TileCoord::new(0, 0);
+    let second = TileCoord::new(1, 0);
+    let has_cell = |app: &App, coord| {
+        app.world()
+            .get::<Tilemap>(entity)
+            .is_some_and(|map| map.get_cell(coord).is_some())
+    };
+    assert!(has_cell(&app, first));
+
+    let drive_until_cell = |app: &mut App, coord| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !has_cell(app, coord) {
+            assert!(Instant::now() < deadline, "tilemap assets did not reload");
+            app.update_with_delta(Duration::ZERO).unwrap();
+            std::thread::yield_now();
+        }
+    };
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Tilemap>(entity).unwrap().sort_key = 42;
+    assert!(
+        world
+            .resource_mut::<Assets<ImageAsset>>()
+            .remove(image)
+            .is_some()
+    );
+    let states = world.resource::<AssetStates>();
+    assert_eq!(
+        states.state(image.id()).unwrap().load_state(),
+        &LoadState::Loaded
+    );
+    world.get_mut::<TilemapSource>(entity).unwrap().cells.0 = vec![0, 1];
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(has_cell(&app, first));
+    drive_until_cell(&mut app, second);
+    assert!(
+        app.world()
+            .resource::<Assets<ImageAsset>>()
+            .get(image)
+            .is_some()
+    );
+
+    let world = app.world_mut().unwrap();
+    assert!(
+        world
+            .resource_mut::<Assets<TileSetAsset>>()
+            .remove(tileset)
+            .is_some()
+    );
+    let states = world.resource::<AssetStates>();
+    assert_eq!(
+        states.state(tileset.id()).unwrap().load_state(),
+        &LoadState::Loaded
+    );
+    world.get_mut::<TilemapSource>(entity).unwrap().cells.0 = vec![1, 0];
+    let before = tileset_requests.load(Ordering::Relaxed);
+    for _ in 0..3 {
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    }
+    assert_eq!(tileset_requests.load(Ordering::Relaxed), before + 1);
+    assert!(has_cell(&app, second));
+    drive_until_cell(&mut app, first);
+    assert!(
+        app.world()
+            .resource::<Assets<TileSetAsset>>()
+            .get(tileset)
+            .is_some()
+    );
+    let map = app.world().get::<Tilemap>(entity).unwrap();
+    assert!(map.get_cell(second).is_none());
+    assert_eq!(map.sort_key, 42);
 }
 
 #[test]

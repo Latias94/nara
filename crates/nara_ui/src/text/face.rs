@@ -1,7 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use thiserror::Error;
-use ttf_parser::{Face, FaceParsingError, name_id};
+use ttf_parser::{Face, FaceParsingError, PlatformId, cmap::Format, name_id};
 
 pub const MAX_FONT_CONTAINER_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_FONT_FACES: usize = 8;
@@ -132,22 +132,26 @@ fn validate_face(bytes: &[u8], face_index: u32) -> Result<String, FontFaceError>
     })?;
     let family_name = preferred_family_name(&parsed).ok_or(FontFaceError::MissingFamilyName)?;
     swash::FontRef::from_index(bytes, face_index as usize).ok_or(FontFaceError::Malformed)?;
-    // Fontique needs a character map to register the face for shaping.
-    if !parsed.tables().cmap.is_some_and(|map| {
-        map.subtables.into_iter().any(|table| {
-            use ttf_parser::cmap::Format;
-
-            matches!(
-                table.format,
-                Format::ByteEncodingTable(_)
-                    | Format::SegmentMappingToDeltaValues(_)
-                    | Format::TrimmedTableMapping(_)
-                    | Format::TrimmedArray(_)
-                    | Format::SegmentedCoverage(_)
-                    | Format::ManyToOneRangeMappings(_)
-            )
-        })
-    }) {
+    // Fontique needs a nominal character map to register the face for shaping.
+    let has_unicode_cmap = parsed.tables().cmap.is_some_and(|map| {
+        (0..map.subtables.len())
+            .filter_map(|index| map.subtables.get(index))
+            .any(|table| {
+                table.is_unicode()
+                    && (table.platform_id != PlatformId::Unicode
+                        || matches!(table.encoding_id, 0..=4 | 6))
+                    && matches!(
+                        table.format,
+                        Format::ByteEncodingTable(_)
+                            | Format::SegmentMappingToDeltaValues(_)
+                            | Format::TrimmedTableMapping(_)
+                            | Format::TrimmedArray(_)
+                            | Format::SegmentedCoverage(_)
+                            | Format::ManyToOneRangeMappings(_)
+                    )
+            })
+    });
+    if !has_unicode_cmap {
         return Err(FontFaceError::Malformed);
     }
     Ok(family_name)

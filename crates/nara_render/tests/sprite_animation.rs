@@ -402,3 +402,303 @@ fn scene_source_applies_clip_changes_and_removes_its_generated_animator() {
     assert!(app.world().get::<SpriteAnimator>(generated).is_none());
     assert!(app.world().get::<SpriteAnimator>(manual).is_some());
 }
+
+#[cfg(feature = "animation-scene")]
+#[test]
+fn scene_sources_reuse_resident_sets_after_remount() {
+    use nara_ecs::IntoScheduleConfigs;
+    use nara_render::animation::SpriteAnimationHydrationSet;
+    use nara_scene::components::SpriteAnimatorSource;
+
+    #[derive(Resource, Default)]
+    struct HydratedHits(usize);
+
+    let id = ANIMATION_ID.parse().unwrap();
+    let bytes = animation_set().encode_cooked().unwrap();
+    let mut app = animation_app();
+    app.init_resource::<HydratedHits>()
+        .unwrap()
+        .add_systems(
+            CoreStage::TaskUpdate,
+            (|animators: Query<&SpriteAnimator>, mut hits: ResMut<HydratedHits>| {
+                hits.0 = animators.iter().filter(|a| a.clip() == "hit").count();
+            })
+            .after(SpriteAnimationHydrationSet),
+        )
+        .unwrap();
+    app.set_asset_source(cooked_source(&[NpakInput::new(
+        id,
+        NpakEntryKind::SpriteAnimation,
+        &bytes,
+        NpakCompression::None,
+    )]))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<SpriteAnimationSet>(world, id).unwrap();
+    let entity = world
+        .spawn(SpriteAnimatorSource {
+            set: id,
+            clip: "walk".into(),
+        })
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SpriteAnimator>(entity)
+        .unwrap()
+        .play("bounce");
+
+    app.set_asset_source(cooked_source(&[NpakInput::new(
+        id,
+        NpakEntryKind::Raw,
+        b"unrelated content",
+        NpakCompression::None,
+    )]))
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let animator = app.world().get::<SpriteAnimator>(entity).unwrap();
+    assert_eq!((animator.set(), animator.clip()), (handle, "bounce"));
+
+    let world = app.world_mut().unwrap();
+    let source = SpriteAnimatorSource {
+        set: id,
+        clip: "hit".into(),
+    };
+    world.entity_mut(entity).insert(source.clone());
+    let late = world.spawn(source).id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<HydratedHits>().0, 2);
+    for entity in [entity, late] {
+        let animator = app.world().get::<SpriteAnimator>(entity).unwrap();
+        assert_eq!((animator.set(), animator.clip()), (handle, "hit"));
+    }
+}
+
+#[cfg(feature = "animation-scene")]
+#[test]
+fn paused_authoring_applies_frames_without_advancing_fixed_playback() {
+    use nara_app::{FixedTime, RuntimeInstance};
+    use nara_asset::PreparedAsset;
+    #[cfg(feature = "sprite-source-hydration")]
+    use nara_render::{image::ImagePlugin, sprite::SpriteSourceHydrationPlugin};
+    use nara_scene::components::SpriteAnimatorSource;
+    #[cfg(feature = "sprite-source-hydration")]
+    use nara_scene::components::SpriteSource;
+
+    let set = |walk_region| {
+        let clip = |index| {
+            let frame = Frame::new(region(index), Duration::from_secs(1))
+                .unwrap()
+                .with_event("first")
+                .unwrap();
+            Clip::new(PlaybackMode::Loop, [frame]).unwrap()
+        };
+        SpriteAnimationSet::new([("walk".into(), clip(walk_region)), ("hit".into(), clip(2))])
+            .unwrap()
+    };
+    let id = ANIMATION_ID.parse().unwrap();
+    let bytes = set(0).encode_cooked().unwrap();
+    let mut app = animation_app();
+    #[cfg(feature = "sprite-source-hydration")]
+    app.add_plugins((ImagePlugin, SpriteSourceHydrationPlugin))
+        .unwrap();
+    app.insert_resource(RuntimeTimeSettings::default().with_paused(true))
+        .unwrap()
+        .set_asset_source(cooked_source(&[NpakInput::new(
+            id,
+            NpakEntryKind::SpriteAnimation,
+            &bytes,
+            NpakCompression::None,
+        )]))
+        .unwrap();
+
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<SpriteAnimationSet>(world, id).unwrap();
+    let mut actor = world.spawn((
+        SpriteAnimatorSource {
+            set: id,
+            clip: "walk".into(),
+        },
+        SpriteAnimator::new(handle, "hit").with_clock(SpriteAnimationClock::Fixed),
+    ));
+    #[cfg(feature = "sprite-source-hydration")]
+    actor.insert(SpriteSource::default());
+    #[cfg(not(feature = "sprite-source-hydration"))]
+    actor.insert(Sprite::from_color(Vec2::ONE, Color::WHITE));
+    let entity = actor.id();
+
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let check_frame = |runtime: &mut RuntimeInstance, index| {
+        let frame = runtime
+            .drive(FixedTime::DEFAULT_TIMESTEP)
+            .unwrap()
+            .frame()
+            .unwrap();
+        assert_eq!(frame.status.fixed_steps, 0);
+        let world = runtime.world();
+        assert_eq!(
+            world.get::<Sprite>(entity).unwrap().texture_region,
+            Some(region(index))
+        );
+        let animator = world.get::<SpriteAnimator>(entity).unwrap();
+        assert_eq!(animator.clock(), SpriteAnimationClock::Fixed);
+        assert_eq!(animator.elapsed(), Duration::ZERO);
+        assert!(
+            world
+                .resource::<Messages<SpriteAnimationEvent>>()
+                .is_empty()
+        );
+    };
+    check_frame(&mut runtime, 0);
+    let replacement = PreparedAsset::from_value(set(1));
+    runtime
+        .apply_command(move |world: &mut nara_ecs::World| {
+            replacement.publish(world, handle).unwrap();
+        })
+        .unwrap();
+    check_frame(&mut runtime, 1);
+    runtime
+        .apply_command(move |world: &mut nara_ecs::World| {
+            world.get_mut::<SpriteAnimatorSource>(entity).unwrap().clip = "hit".into();
+        })
+        .unwrap();
+    check_frame(&mut runtime, 2);
+    runtime.finish().unwrap();
+}
+
+#[cfg(feature = "animation-scene")]
+mod scene_activation {
+    use std::time::Instant;
+
+    use nara_core::EntityUuid;
+    use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog};
+    use nara_scene::{
+        SceneError, SceneEvent, SceneLoadState, SceneManager, ScenePlugin,
+        authoring::{SceneDocument, SceneEntity},
+        components::SpriteAnimatorSource,
+        cook::cook_flattened_scene,
+        switch_scene_sync,
+    };
+
+    use super::*;
+
+    const MAIN_ID: &str = "0193a100-1111-7000-8000-000000000002";
+    const NEXT_ID: &str = "0193a100-1111-7000-8000-000000000003";
+    const ACTOR_ID: &str = "0193a100-1111-7000-8000-000000000004";
+
+    fn scene_bytes(id: &str, source: Option<SpriteAnimatorSource>) -> Vec<u8> {
+        let mut scene = SceneDocument::new(id.parse().unwrap());
+        let mut entity = SceneEntity::new(ACTOR_ID.parse().unwrap(), "Actor");
+        if let Some(source) = source {
+            entity.set(&source).unwrap();
+        }
+        scene.entities.push(entity);
+        cook_flattened_scene(&scene, &ComponentSchemaCatalog::default())
+            .unwrap()
+            .bytes
+    }
+
+    fn rejected_async_switch(app: &mut App, scene_id: AssetId) -> String {
+        let world = app.world_mut().unwrap();
+        let instance = world.resource_mut::<SceneManager>().switch_scene(scene_id);
+        let mut events = world
+            .resource::<Messages<SceneEvent>>()
+            .get_cursor_current();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut waited_for_set = false;
+        loop {
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let world = app.world();
+            let manager = world.resource::<SceneManager>();
+            match manager.state(instance).unwrap() {
+                SceneLoadState::LoadingScene => {}
+                SceneLoadState::LoadingDependencies {
+                    loaded: 0,
+                    total: 1,
+                } => {
+                    waited_for_set = true;
+                }
+                SceneLoadState::Failed(message) => {
+                    assert!(waited_for_set);
+                    assert!(manager.entities(instance).is_none());
+                    assert_eq!(
+                        events
+                            .read(world.resource::<Messages<SceneEvent>>())
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        [SceneEvent::Failed {
+                            instance,
+                            scene_id,
+                            message: message.clone(),
+                        }]
+                    );
+                    return message.clone();
+                }
+                state => panic!("unexpected scene state {state:?}"),
+            }
+            assert!(Instant::now() < deadline, "scene did not settle");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn ready_dependencies_with_invalid_clips_preserve_the_main_scene() {
+        let main_id = MAIN_ID.parse().unwrap();
+        let next_id = NEXT_ID.parse().unwrap();
+        let set_id = ANIMATION_ID.parse().unwrap();
+        let actor_id: EntityUuid = ACTOR_ID.parse().unwrap();
+        let main = scene_bytes(MAIN_ID, None);
+        let set = animation_set().encode_cooked().unwrap();
+        for (clip, diagnostic) in [("", "empty clip"), ("missing", "unknown clip")] {
+            let next = scene_bytes(
+                NEXT_ID,
+                Some(SpriteAnimatorSource {
+                    set: set_id,
+                    clip: clip.into(),
+                }),
+            );
+            let source = cooked_source(&[
+                NpakInput::new(main_id, NpakEntryKind::Scene, &main, NpakCompression::None),
+                NpakInput::new(next_id, NpakEntryKind::Scene, &next, NpakCompression::None),
+                NpakInput::new(
+                    set_id,
+                    NpakEntryKind::SpriteAnimation,
+                    &set,
+                    NpakCompression::None,
+                ),
+            ]);
+            for asynchronous in [false, true] {
+                let mut app = animation_app();
+                app.add_plugins((ComponentRegistryPlugin, ScenePlugin))
+                    .unwrap();
+                app.set_asset_source(source.clone()).unwrap();
+                let world = app.world_mut().unwrap();
+                let original = switch_scene_sync(world, main_id).unwrap();
+                let actor = world.resource::<SceneManager>().entities(original).unwrap()[&actor_id];
+                assert!(world.resource::<Assets<SpriteAnimationSet>>().is_empty());
+
+                let message = if asynchronous {
+                    rejected_async_switch(&mut app, next_id)
+                } else {
+                    let Err(error @ SceneError::DependencyValidationFailed { .. }) =
+                        switch_scene_sync(world, next_id)
+                    else {
+                        panic!("expected invalid clip to reject the synchronous switch");
+                    };
+                    error.to_string()
+                };
+                assert!(message.contains(diagnostic), "{message}");
+                assert!(message.contains(&format!("{clip:?}")), "{message}");
+                for id in [NEXT_ID, ACTOR_ID, ANIMATION_ID] {
+                    assert!(message.contains(id), "{message}");
+                }
+                let world = app.world();
+                assert_eq!(world.resource::<Assets<SpriteAnimationSet>>().len(), 1);
+                let manager = world.resource::<SceneManager>();
+                assert_eq!(manager.main_instance(), Some(original));
+                assert_eq!(manager.entities(original).unwrap()[&actor_id], actor);
+                assert!(world.get_entity(actor).is_ok());
+            }
+        }
+    }
+}

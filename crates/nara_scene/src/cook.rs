@@ -15,6 +15,7 @@ use thiserror::Error;
 
 use crate::{
     Name,
+    animation::AnimationTargetBindings,
     authoring::{
         SceneDocument, SceneDocumentError, TilemapSource, builtin_component_schemas,
         prefab::{PrefabError, expand_prefabs},
@@ -188,7 +189,13 @@ fn encode_flattened(
 
     let mut bytes = Vec::new();
     bytes.extend_from_slice(wire::MAGIC);
-    bytes.extend_from_slice(&wire::VERSION.to_le_bytes());
+    let targets = source.valid_animation_targets();
+    let version = if targets.is_empty() {
+        wire::VERSION_WITHOUT_BINDINGS
+    } else {
+        wire::VERSION
+    };
+    bytes.extend_from_slice(&version.to_le_bytes());
     bytes.extend_from_slice(&0_u16.to_le_bytes());
     bytes.extend_from_slice(&(entity_count as u32).to_le_bytes());
     bytes.extend_from_slice(&length(columns.len(), "component columns")?.to_le_bytes());
@@ -223,11 +230,48 @@ fn encode_flattened(
         bytes.extend_from_slice(&length(column.bytes.len(), "component column")?.to_le_bytes());
         bytes.extend_from_slice(&column.bytes);
     }
+    if !targets.is_empty() {
+        encode_animation_targets(&mut bytes, &targets)?;
+    }
     Ok(CookedSceneOutput {
         bytes,
         asset_dependencies: assets,
         prefab_dependencies: Vec::new(),
     })
+}
+
+fn encode_animation_targets(
+    bytes: &mut Vec<u8>,
+    targets: &AnimationTargetBindings,
+) -> Result<(), CookSceneError> {
+    // Order shared maps by their first use, independent of expansion or snapshot merge order.
+    let mut indices = BTreeMap::new();
+    let mut scopes = Vec::new();
+    for &index in targets.players.values().flatten() {
+        if let Entry::Vacant(entry) = indices.entry(index) {
+            entry.insert(length(scopes.len(), "animation scopes")?);
+            scopes.push(&targets.scopes[index as usize]);
+        }
+    }
+    bytes.extend_from_slice(&length(scopes.len(), "animation scopes")?.to_le_bytes());
+    for scope in scopes {
+        bytes.extend_from_slice(&length(scope.len(), "animation scope entries")?.to_le_bytes());
+        for (local, expanded) in scope {
+            bytes.extend_from_slice(local.as_uuid().as_bytes());
+            bytes.extend_from_slice(expanded.as_uuid().as_bytes());
+        }
+    }
+    bytes.extend_from_slice(
+        &length(targets.players.len(), "animation target owners")?.to_le_bytes(),
+    );
+    for (owner, order) in &targets.players {
+        bytes.extend_from_slice(owner.as_uuid().as_bytes());
+        bytes.extend_from_slice(&length(order.len(), "animation lookup scopes")?.to_le_bytes());
+        for index in order {
+            bytes.extend_from_slice(&indices[index].to_le_bytes());
+        }
+    }
+    Ok(())
 }
 
 fn resolve_schema<'a>(
@@ -379,6 +423,7 @@ mod tests {
             id: "29428e25-cf68-40f9-96f9-ee04b3033456".parse().unwrap(),
             assets: BTreeMap::new(),
             entities: vec![row],
+            animation_targets: Default::default(),
         };
         let schemas =
             ComponentSchemaCatalog::from_components([LegacySpriteSource::type_schema().unwrap()])

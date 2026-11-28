@@ -4,7 +4,7 @@
 
 Replace `bevy_reflect` with `#[derive(Schema)]` for type and field metadata, schema hashes, dynamic
 field access, and RON and binary codecs. A canonical `FieldPath` addresses the same field in the
-inspector, prefab overrides, and future animation. Use compact `PackedU16`, `PackedU32`, `PackedI32`,
+inspector, prefab overrides, and property animation. Use compact `PackedU16`, `PackedU32`, `PackedI32`,
 `PackedF32`, and byte payloads for bulk data.
 
 ## Authoring
@@ -15,6 +15,10 @@ inspector, prefab overrides, and future animation. Use compact `PackedU16`, `Pac
   internal entity references and preserve external ones. Detect cycles during expansion and report
   them as diagnostics. Revert removes an override. Apply changes the prefab and clears the override
   as one editor operation.
+- Resolve animation targets from the scope that authored the animation reference. A prefab reference
+  searches its definition and the enclosing scopes. An added or overridden reference searches the
+  mount's enclosing scopes before the mounted prefab. Direct scene references use final scene UUIDs.
+  Flattened Play snapshots keep these bindings so instances can share a clip and reload its tracks.
 - Preserve unknown component payloads losslessly when a project Schema is unavailable. Show them
   read-only, allow an explicit undoable removal, and round-trip them when unrelated fields change.
   This is the v2 successor to the unknown-component contract in v0 ADR 0090.
@@ -26,6 +30,8 @@ inspector, prefab overrides, and future animation. Use compact `PackedU16`, `Pac
   payloads and contiguous packed arrays. Instantiate ECS components without an intermediate value tree.
   Derived Schema declares the native Postcard codec in the catalog. A handwritten Schema must
   declare a matching codec before it can be cooked or registered for native loading.
+- NSCN version 2 stores shared animation target scopes when needed. The loader continues to accept
+  version 1 scenes and interprets their track targets as final UUIDs.
 - Place cooked assets in a deterministic `.npak` archive with a versioned `NPAK` header and a
   directory sorted by `AssetId`. Support optional per-entry LZ4 compression and independent reads.
   Use the same virtual UUID paths for project directories, archives, and in-memory sources.

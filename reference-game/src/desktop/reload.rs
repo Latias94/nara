@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     future::Future,
     io::{self, Write},
@@ -22,13 +23,24 @@ use nara::{
     ecs::{Mut, bevy_ecs::error::Result as SystemResult, schedule::IntoScheduleConfigs},
     prelude::*,
     render::{
-        animation::SpriteAnimationLoader,
+        animation::{
+            SpriteAnimationHydrationSet, SpriteAnimationLoader, validate_sprite_animation_clip,
+        },
+        camera::CameraSourceHydrationSet,
         image::ImageAssetLoader,
         material::{SpriteMaterialBindingAsset, SpriteMaterialLoader},
-        tilemap::TileSetLoader,
+        sprite::SpriteSourceHydrationSet,
+        tilemap::{TileSetLoader, TilemapSourceHydrationSet},
     },
     render_wgpu::desktop::DesktopPresentation,
-    scene::animation::PropertyAnimationLoader,
+    scene::{
+        ResolveTilemapAssets,
+        animation::{
+            AnimationHydrationSet, PropertyAnimationLoader, PropertyAppliers,
+            validate_prepared_animation,
+        },
+        cooked::PreparedScene,
+    },
     tasks::{Task, io_pool},
 };
 use nara_asset::watch::{AssetWatcher, RELOAD_RETRY_DELAYS, is_transient_reload_error};
@@ -36,6 +48,7 @@ use nara_asset::watch::{AssetWatcher, RELOAD_RETRY_DELAYS, is_transient_reload_e
 use crate::{
     arena::source::{SceneLayers, SourceProject},
     campaign::{Campaign, resolve_switch},
+    scene_roles::Pilot,
     simulation::{bind_arena, validate_arena},
 };
 
@@ -79,7 +92,7 @@ struct ReloadFailure {
 struct ReloadContent {
     assets: RuntimeAssetSource,
     scene: SceneAsset,
-    dependencies: Vec<(AssetId, Dependency)>,
+    dependencies: BTreeMap<AssetId, Dependency>,
 }
 
 enum Dependency {
@@ -138,14 +151,11 @@ impl ReloadSource {
 fn stage_dependencies(
     source: &RuntimeAssetSource,
     scene: &SceneAsset,
-) -> Result<Vec<(AssetId, Dependency)>, Box<dyn Error>> {
-    use std::collections::BTreeSet;
-
+) -> Result<BTreeMap<AssetId, Dependency>, Box<dyn Error>> {
     let mut pending: BTreeSet<_> = scene.asset_dependencies().iter().copied().collect();
-    let mut staged = BTreeSet::new();
-    let mut dependencies = Vec::new();
+    let mut dependencies = BTreeMap::new();
     while let Some(id) = pending.pop_first() {
-        if !staged.insert(id) {
+        if dependencies.contains_key(&id) {
             continue;
         }
         let value = match source.backend().kind(id) {
@@ -177,16 +187,102 @@ fn stage_dependencies(
                 return Err(format!("could not reload dependency {id} with kind {kind:?}").into());
             }
         };
-        dependencies.push((id, value));
+        dependencies.insert(id, value);
     }
     Ok(dependencies)
+}
+
+fn validate_scene_dependencies(
+    scene: &PreparedScene<'_>,
+    dependencies: &BTreeMap<AssetId, Dependency>,
+    appliers: &PropertyAppliers,
+) -> Result<(), String> {
+    for row in scene.rows() {
+        if let Some(map) = row.get::<TilemapSource>() {
+            let Some(Dependency::TileSet(tileset)) = dependencies.get(&map.tileset) else {
+                return Err(format!("missing staged tileset {}", map.tileset));
+            };
+            map.validate_tile_indices(tileset.value().tiles.len())
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(source) = row.get::<SpriteAnimatorSource>() {
+            let set = match dependencies.get(&source.set) {
+                Some(Dependency::SpriteAnimation(set)) => Some(set.value()),
+                _ => None,
+            };
+            let validate_clip = |clip: &str| {
+                validate_sprite_animation_clip(row.id(), source.set, clip, set)
+                    .map_err(|error| error.to_string())
+            };
+            validate_clip(&source.clip)?;
+            if row.get::<Pilot>().is_some() {
+                // The flight controls select both clips regardless of the authored default.
+                for clip in ["idle", "thrust"] {
+                    if source.clip != clip {
+                        validate_clip(clip)?;
+                    }
+                }
+            }
+        }
+        if let Some(source) = row.get::<AnimationSource>() {
+            let Some(Dependency::PropertyAnimation(clip)) = dependencies.get(&source.clip) else {
+                return Err(format!(
+                    "entity {} is missing staged property animation {}",
+                    row.id(),
+                    source.clip,
+                ));
+            };
+            validate_prepared_animation(scene, row.id(), clip.value(), appliers).map_err(
+                |error| {
+                    format!(
+                        "entity {} property animation {}: {error}",
+                        row.id(),
+                        source.clip
+                    )
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn retired_dependencies(
+    world: &World,
+    previous: Option<&SceneAsset>,
+    staged: &BTreeMap<AssetId, Dependency>,
+) -> Result<BTreeSet<AssetId>, Box<dyn Error>> {
+    let mut retired = BTreeSet::new();
+    let tilesets = world.resource::<Assets<TileSetAsset>>();
+    for &id in previous
+        .into_iter()
+        .flat_map(SceneAsset::asset_dependencies)
+    {
+        retired.insert(id);
+        // The resident tileset still identifies the old atlas before its slot is updated.
+        if let Some(tileset) =
+            primary_handle::<TileSetAsset>(world, id)?.and_then(|handle| tilesets.get(handle))
+        {
+            retired.insert(tileset.image);
+        }
+    }
+    retired.retain(|id| !staged.contains_key(id));
+    Ok(retired)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReloadChanges {
+    images: usize,
+    materials: usize,
+    audio: usize,
+    tilesets: usize,
+    sprite_animations: usize,
+    property_animations: usize,
 }
 
 struct ReloadFrame {
     applied: u64,
     scene: bool,
-    images: usize,
-    materials: usize,
+    changes: ReloadChanges,
     reported: AtomicBool,
 }
 
@@ -222,7 +318,12 @@ impl Reload {
                 CoreStage::TaskUpdate,
                 reload_if_changed
                     .after(resolve_switch)
-                    .before(nara::render::sprite::SpriteSourceHydrationSet)
+                    .before(SpriteSourceHydrationSet)
+                    .before(ResolveTilemapAssets)
+                    .before(TilemapSourceHydrationSet)
+                    .before(SpriteAnimationHydrationSet)
+                    .before(AnimationHydrationSet)
+                    .before(CameraSourceHydrationSet)
                     .before(dress_arena),
             )?
             .add_systems(Last, observe_presentation)?;
@@ -247,14 +348,20 @@ impl Reload {
         if frame.frame_index < report.applied || report.reported.swap(true, Ordering::Relaxed) {
             return;
         }
+        let changes = &report.changes;
         let _ = writeln!(
             io::stdout().lock(),
-            "NIGHT_RELAY_RELOAD applied_frame={} presented_frame={} scene={} images={} materials={}",
+            "NIGHT_RELAY_RELOAD applied_frame={} presented_frame={} scene={} images={} materials={} \
+             audio={} tilesets={} sprite_animations={} property_animations={}",
             report.applied,
             frame.frame_index,
             report.scene,
-            report.images,
-            report.materials,
+            changes.images,
+            changes.materials,
+            changes.audio,
+            changes.tilesets,
+            changes.sprite_animations,
+            changes.property_animations,
         );
         let _ = io::stdout().flush();
     }
@@ -335,37 +442,11 @@ impl Reload {
             &content.assets,
             |scene| {
                 validate_arena(scene)?;
-                for row in scene.rows() {
-                    if let Some(map) = row.get::<TilemapSource>() {
-                        let tileset = content
-                            .dependencies
-                            .iter()
-                            .find_map(|(id, dep)| match dep {
-                                Dependency::TileSet(tileset) if *id == map.tileset => {
-                                    Some(tileset.value())
-                                }
-                                _ => None,
-                            })
-                            .ok_or_else(|| format!("missing staged tileset {}", map.tileset))?;
-                        map.validate_tile_indices(tileset.tiles.len())
-                            .map_err(|error| error.to_string())?;
-                    }
-                    if let Some(source) = row.get::<SpriteAnimatorSource>() {
-                        let set = content.dependencies.iter().find_map(|(id, dep)| match dep {
-                            Dependency::SpriteAnimation(set) if *id == source.set => {
-                                Some(set.value())
-                            }
-                            _ => None,
-                        });
-                        if set.and_then(|set| set.get(&source.clip)).is_none() {
-                            return Err(format!(
-                                "animation set {} has no clip '{}'",
-                                source.set, source.clip
-                            ));
-                        }
-                    }
-                }
-                Ok(())
+                validate_scene_dependencies(
+                    scene,
+                    &content.dependencies,
+                    world.resource::<PropertyAppliers>(),
+                )
             },
         )?;
         let server = world.resource::<AssetServer>();
@@ -394,45 +475,39 @@ impl Reload {
                 .backend()
                 .validate_kind(self.active, NpakEntryKind::Scene)?;
         }
-        let retired = previous
-            .into_iter()
-            .flat_map(SceneAsset::asset_dependencies)
-            .filter(|id| {
-                !content
-                    .dependencies
-                    .iter()
-                    .any(|(staged, _)| *staged == **id)
-            })
-            .copied()
-            .collect::<Vec<_>>();
+        let retired = retired_dependencies(world, previous, &content.dependencies)?;
         set_runtime_asset_source(world, content.assets)?;
-        let mut images = 0;
-        let mut materials = 0;
+        let mut changes = ReloadChanges::default();
         for (id, dependency) in content.dependencies {
             match dependency {
                 Dependency::Image(image) => {
-                    images += usize::from(publish_asset(world, id, image, |old, new| {
+                    changes.images += usize::from(publish_asset(world, id, image, |old, new| {
                         old.content_hash() == new.content_hash()
                     })?);
                 }
                 Dependency::Material(binding) => {
-                    materials += usize::from(publish_asset(world, id, binding, |old, new| {
-                        old.0.uniform_bytes() == new.0.uniform_bytes()
-                            && old.0.generation().shader().digest()
-                                == new.0.generation().shader().digest()
-                    })?);
+                    changes.materials +=
+                        usize::from(publish_asset(world, id, binding, |old, new| {
+                            old.0.uniform_bytes() == new.0.uniform_bytes()
+                                && old.0.generation().shader().digest()
+                                    == new.0.generation().shader().digest()
+                        })?);
                 }
                 Dependency::Audio(clip) => {
-                    publish_asset(world, id, clip, |_, _| false)?;
+                    changes.audio +=
+                        usize::from(publish_asset(world, id, clip, AudioClip::same_content)?);
                 }
                 Dependency::TileSet(tileset) => {
-                    publish_asset(world, id, tileset, PartialEq::eq)?;
+                    changes.tilesets +=
+                        usize::from(publish_asset(world, id, tileset, PartialEq::eq)?);
                 }
                 Dependency::SpriteAnimation(set) => {
-                    publish_asset(world, id, set, PartialEq::eq)?;
+                    changes.sprite_animations +=
+                        usize::from(publish_asset(world, id, set, PartialEq::eq)?);
                 }
                 Dependency::PropertyAnimation(clip) => {
-                    publish_asset(world, id, clip, PartialEq::eq)?;
+                    changes.property_animations +=
+                        usize::from(publish_asset(world, id, clip, PartialEq::eq)?);
                 }
             }
         }
@@ -445,22 +520,24 @@ impl Reload {
                 PreparedAsset::from_value(content.scene.clone()),
                 |_, _| false,
             )?;
-            for id in retired {
-                images += usize::from(retire_asset::<ImageAsset>(world, id)?);
-                materials += usize::from(retire_asset::<SpriteMaterialBindingAsset>(world, id)?);
-                retire_asset::<AudioClip>(world, id)?;
-                retire_asset::<TileSetAsset>(world, id)?;
-                retire_asset::<SpriteAnimationSet>(world, id)?;
-                retire_asset::<PropertyAnimationClip>(world, id)?;
-            }
+        }
+        for id in retired {
+            changes.images += usize::from(retire_asset::<ImageAsset>(world, id)?);
+            changes.materials +=
+                usize::from(retire_asset::<SpriteMaterialBindingAsset>(world, id)?);
+            changes.audio += usize::from(retire_asset::<AudioClip>(world, id)?);
+            changes.tilesets += usize::from(retire_asset::<TileSetAsset>(world, id)?);
+            changes.sprite_animations +=
+                usize::from(retire_asset::<SpriteAnimationSet>(world, id)?);
+            changes.property_animations +=
+                usize::from(retire_asset::<PropertyAnimationClip>(world, id)?);
         }
         self.current = Some(content.scene);
-        if self.trace && (scene_changed || images != 0 || materials != 0) {
+        if self.trace && (scene_changed || changes != ReloadChanges::default()) {
             self.report = Some(ReloadFrame {
                 applied: world.resource::<FrameExecutionStart>().frame(),
                 scene: scene_changed,
-                images,
-                materials,
+                changes,
                 reported: AtomicBool::new(false),
             });
         }
@@ -536,16 +613,29 @@ fn retire_asset<T: Asset>(world: &mut World, id: AssetId) -> Result<bool, Box<dy
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{fs, path::Path, thread, time::Duration};
 
-    use nara::scene::components::SpriteSource;
+    use nara::{
+        app::{RuntimeControl, RuntimeControlRequestResult},
+        render::{
+            camera::{CameraRig2d, CameraRig2dPlugin},
+            material::SamplerDescriptor,
+        },
+        scene::{TilemapAsset, authoring::SceneDocument, components::SpriteSource},
+    };
 
     use crate::{
-        GamePlugin, Round, RunRules, arena::source, campaign::Sector,
+        GamePlugin, Round, RunRules,
+        arena::source,
+        campaign::{ARRIVAL_AUDIO, Sector},
+        desktop::world::{ArenaEffects, post_process},
         scene_roles::register_scene_roles,
     };
 
     use super::*;
+
+    const DECK_ATLAS: &str = "0193f100-2222-7000-8000-000000000105";
+    const COURIER_IMAGE: &str = "0193f100-2222-7000-8000-000000000102";
 
     fn staged_project() -> io::Result<tempfile::TempDir> {
         let temporary = tempfile::tempdir()?;
@@ -559,13 +649,26 @@ mod tests {
     }
 
     fn staged_app(root: &Path, snapshot: Option<&Path>) -> Result<(App, Reload), Box<dyn Error>> {
+        let (mut app, reload) = prepare_app(root, snapshot, Sector::One)?;
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP)?;
+        Ok((app, reload))
+    }
+
+    fn prepare_app(
+        root: &Path,
+        snapshot: Option<&Path>,
+        sector: Sector,
+    ) -> Result<(App, Reload), Box<dyn Error>> {
         let mut app = App::new();
         app.add_plugins(DefaultPlugins::headless())?;
         register_scene_roles(&mut app)?;
+        let mut campaign = Campaign::default();
+        campaign.sector = sector;
+        app.insert_resource(campaign)?;
         let watcher = AssetWatcher::new(root.join("assets"))?;
         let assets = RuntimeAssetSource::from_project_dir(root, "assets")?;
         let project = SourceProject::new(&app)?;
-        let active = Sector::One.asset()?;
+        let active = sector.asset()?;
         let document = snapshot
             .map(|path| project.read_snapshot(&assets, path))
             .transpose()?;
@@ -580,7 +683,6 @@ mod tests {
             switch_scene_sync(app.world_mut()?, active)?;
         }
         app.add_plugins(GamePlugin)?;
-        app.step_fixed(FixedTime::DEFAULT_TIMESTEP)?;
         let layers = SceneLayers::capture(&project, &assets, active, document);
         let mut reload = Reload::new(root.to_owned(), project, layers, active, prepared, watcher);
         reload.trace = false;
@@ -685,18 +787,34 @@ mod tests {
         let version = app.world().resource::<AssetStates>().version(handle.id());
         let instance = app.world().resource::<SceneManager>().main_instance();
 
-        fs::write(&motion, original.replace("\"idle\"", "\"different\""))?;
-        let content = reload.source.read_content(reload.active)?;
-        let error = reload
-            .publish(app.world_mut()?, content)
-            .expect_err("accepted a missing clip");
-        assert!(error.to_string().contains("has no clip 'idle'"), "{error}");
-        assert_eq!(app.world().resource::<RuntimeAssetSource>(), &source);
-        assert_eq!(
-            app.world().resource::<AssetStates>().version(handle.id()),
-            version
-        );
+        for clip in ["idle", "thrust"] {
+            fs::write(
+                &motion,
+                original.replace(&format!("\"{clip}\""), "\"different\""),
+            )?;
+            let content = reload.source.read_content(reload.active)?;
+            let error = reload
+                .publish(app.world_mut()?, content)
+                .expect_err("accepted a missing clip");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unknown clip {clip:?}")),
+                "{error}"
+            );
+            assert_eq!(app.world().resource::<RuntimeAssetSource>(), &source);
+            assert_eq!(
+                app.world().resource::<SceneManager>().main_instance(),
+                instance
+            );
+            assert_eq!(
+                app.world().resource::<AssetStates>().version(handle.id()),
+                version
+            );
+        }
 
+        app.update_with_delta(Duration::ZERO)?;
+        reload.trace = true;
         fs::write(&motion, original.replace("110000000", "130000000"))?;
         let content = reload.source.read_content(reload.active)?;
         reload.publish(app.world_mut()?, content)?;
@@ -706,6 +824,17 @@ mod tests {
             version
         );
         assert_eq!(world.resource::<SceneManager>().main_instance(), instance);
+        assert_eq!(
+            reload
+                .report
+                .as_ref()
+                .ok_or("missing sprite animation report")?
+                .changes,
+            ReloadChanges {
+                sprite_animations: 1,
+                ..Default::default()
+            },
+        );
         assert!(
             world
                 .resource::<Assets<SpriteAnimationSet>>()
@@ -714,6 +843,327 @@ mod tests {
                 .get("idle")
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_property_animation_reload_validates_prefab_targets_and_keyframe_types()
+    -> Result<(), Box<dyn Error>> {
+        let temporary = staged_project()?;
+        let motion = temporary.path().join("assets/cell-breathe.anim.ron");
+        let original = fs::read_to_string(&motion)?;
+        let (mut app, mut reload) = staged_app(temporary.path(), None)?;
+        let id = "0193f100-2222-7000-8000-000000000103".parse()?;
+        let handle = primary_handle::<PropertyAnimationClip>(app.world(), id)?
+            .ok_or("missing property animation")?;
+        let source = app.world().resource::<RuntimeAssetSource>().clone();
+        let instance = app.world().resource::<SceneManager>().main_instance();
+        let version = app.world().resource::<AssetStates>().version(handle.id());
+        let missing = "1e6a425a-7625-41a7-bf24-07d4f9208dff";
+        let missing_component = r#"(
+            duration_ns: 1,
+            tracks: [(component: "night-relay.RunRules", path: "move_speed",
+                keyframes: [(time_ns: 0, value: F32(170.0))])],
+        )"#;
+        let with_target = |target: &str| {
+            original.replace(
+                "(component:",
+                &format!("(target_child: Some(\"{target}\"), component:"),
+            )
+        };
+        for (copy, expected) in [
+            (
+                original.replace("path: \"scale\"", "path: \"rotation\""),
+                "rotation",
+            ),
+            (with_target(missing), missing),
+            (missing_component.to_owned(), "night-relay.RunRules"),
+        ] {
+            fs::write(&motion, copy)?;
+            let content = reload.source.read_content(reload.active)?;
+            let error = reload
+                .publish(app.world_mut()?, content)
+                .expect_err("accepted an invalid property track");
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(app.world().resource::<RuntimeAssetSource>(), &source);
+            assert_eq!(
+                app.world().resource::<SceneManager>().main_instance(),
+                instance
+            );
+            assert_eq!(
+                app.world().resource::<AssetStates>().version(handle.id()),
+                version
+            );
+        }
+
+        app.update_with_delta(Duration::ZERO)?;
+        reload.trace = true;
+        fs::write(&motion, with_target("1e6a425a-7625-41a7-bf24-07d4f9208dfd"))?;
+        let content = reload.source.read_content(reload.active)?;
+        reload.publish(app.world_mut()?, content)?;
+        let world = app.world();
+        assert_eq!(world.resource::<SceneManager>().main_instance(), instance);
+        assert_ne!(
+            world.resource::<AssetStates>().version(handle.id()),
+            version
+        );
+        assert_eq!(
+            reload
+                .report
+                .as_ref()
+                .ok_or("missing property animation report")?
+                .changes,
+            ReloadChanges {
+                property_animations: 1,
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_unused_atlas_is_retired_after_a_tileset_change_or_removal() -> Result<(), Box<dyn Error>>
+    {
+        for remove_tileset in [false, true] {
+            let temporary = staged_project()?;
+            let assets = temporary.path().join("assets");
+            let (mut app, mut reload) = prepare_app(temporary.path(), None, Sector::Two)?;
+            let old = load_asset_sync::<ImageAsset>(app.world_mut()?, DECK_ATLAS.parse()?)?;
+            app.update_with_delta(Duration::ZERO)?;
+            let courier = primary_handle::<ImageAsset>(app.world(), COURIER_IMAGE.parse()?)?
+                .ok_or("missing courier image")?;
+            let instance = app.world().resource::<SceneManager>().main_instance();
+            let courier_version = app.world().resource::<AssetStates>().version(courier.id());
+            reload.trace = true;
+
+            if remove_tileset {
+                let scene = assets.join("sector-2.scene.ron");
+                let schemas = nara::reflect::component_registry(app.world())
+                    .ok_or("missing scene schemas")?;
+                let mut document = SceneDocument::read_with(&scene, schemas.components())?;
+                document.entities.retain(|row| row.name != "Arena deck");
+                document.write_with(scene, schemas.components())?;
+            } else {
+                let tileset = assets.join("relay-deck.tileset.ron");
+                fs::write(
+                    &tileset,
+                    fs::read_to_string(&tileset)?.replace(DECK_ATLAS, COURIER_IMAGE),
+                )?;
+            }
+            let content = reload.source.read_content(reload.active)?;
+            reload.publish(app.world_mut()?, content)?;
+
+            let world = app.world();
+            let images = world.resource::<Assets<ImageAsset>>();
+            assert!(images.get(old).is_none());
+            assert!(images.get(courier).is_some());
+            assert_eq!(
+                world.resource::<AssetStates>().version(courier.id()),
+                courier_version
+            );
+            assert_eq!(
+                world.resource::<SceneManager>().main_instance() != instance,
+                remove_tileset
+            );
+            let report = reload.report.as_ref().ok_or("missing tileset report")?;
+            assert_eq!(report.scene, remove_tileset);
+            assert_eq!(
+                report.changes,
+                ReloadChanges {
+                    images: 1,
+                    tilesets: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_audio_only_reload_counts_sample_changes_and_keeps_equal_clips_resident()
+    -> Result<(), Box<dyn Error>> {
+        let temporary = staged_project()?;
+        let audio = temporary.path().join("assets/arrival.wav");
+        let (mut app, mut reload) = prepare_app(temporary.path(), None, Sector::Two)?;
+        load_asset_sync::<ImageAsset>(app.world_mut()?, DECK_ATLAS.parse()?)?;
+        app.update_with_delta(Duration::ZERO)?;
+        let handle = primary_handle::<AudioClip>(app.world(), ARRIVAL_AUDIO.parse()?)?
+            .ok_or("missing arrival audio")?;
+        let version = app.world().resource::<AssetStates>().version(handle.id());
+        let duration = app
+            .world()
+            .resource::<Assets<AudioClip>>()
+            .get(handle)
+            .ok_or("arrival audio was not loaded")?
+            .duration();
+        reload.trace = true;
+
+        let content = reload.source.read_content(reload.active)?;
+        reload.publish(app.world_mut()?, content)?;
+        app.update_with_delta(Duration::ZERO)?;
+        assert_eq!(
+            app.world().resource::<AssetStates>().version(handle.id()),
+            version
+        );
+        assert!(reload.report.is_none());
+
+        // Change a PCM sample while keeping the fixture's format and duration.
+        let mut bytes = fs::read(&audio)?;
+        assert_eq!(&bytes[36..40], b"data");
+        bytes[44] ^= 0x40;
+        fs::write(audio, bytes)?;
+        let content = reload.source.read_content(reload.active)?;
+        reload.publish(app.world_mut()?, content)?;
+        let world = app.world();
+        assert_ne!(
+            world.resource::<AssetStates>().version(handle.id()),
+            version
+        );
+        assert_eq!(
+            world
+                .resource::<Assets<AudioClip>>()
+                .get(handle)
+                .map(AudioClip::duration),
+            Some(duration)
+        );
+        let report = reload.report.as_ref().ok_or("missing audio report")?;
+        assert!(!report.scene);
+        assert_eq!(
+            report.changes,
+            ReloadChanges {
+                audio: 1,
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_paused_runtime_hydrates_the_reloaded_scene_in_its_publication_frame()
+    -> Result<(), Box<dyn Error>> {
+        let temporary = staged_project()?;
+        let scene = temporary.path().join("assets/sector-2.scene.ron");
+        let (mut app, mut reload) = prepare_app(temporary.path(), None, Sector::Two)?;
+        app.add_plugins((RenderPlugin::default(), CameraRig2dPlugin))?
+            .insert_resource(DesktopPresentation::default())?
+            .insert_resource(post_process())?
+            .add_systems(
+                CoreStage::TaskUpdate,
+                dress_arena
+                    .after(resolve_switch)
+                    .after(SpriteSourceHydrationSet),
+            )?;
+        reload.trace = true;
+        reload.install(&mut app)?;
+
+        let mut runtime = RuntimeInstance::start(app)?;
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        runtime.drive(step)?;
+        assert!(matches!(
+            runtime.request_control(RuntimeControl::Pause),
+            RuntimeControlRequestResult::Accepted(_)
+        ));
+        assert_eq!(runtime.drive(Duration::ZERO)?.state(), RuntimeState::Paused);
+        let instance = runtime.world().resource::<SceneManager>().main_instance();
+        let round = runtime.world().resource::<Round>().clone();
+        let tick = runtime.world().resource::<FixedTime>().tick();
+
+        let edited = fs::read_to_string(&scene)?
+            .replace(
+                "\"nara.SpriteSource\": (size: (32.0, 32.0)",
+                "\"nara.SpriteSource\": (size: (34.0, 34.0)",
+            )
+            .replacen("viewport_height: 390.0", "viewport_height: 404.0", 1);
+        fs::write(scene, edited)?;
+        // A due retry exercises the real preparation job and schedule without relying on notify.
+        runtime.apply_command(|world: &mut World| {
+            world.resource_mut::<Reload>().retry = Some(ReloadRetry {
+                at: Instant::now(),
+                attempt: 0,
+            });
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let applied_frame = loop {
+            assert!(Instant::now() < deadline, "paused reload did not publish");
+            if runtime.world().resource::<Reload>().notified() {
+                let frame = runtime.drive(step)?;
+                assert_eq!(frame.state(), RuntimeState::Paused);
+                let status = frame.frame().ok_or("expected a paused frame")?.status;
+                assert_eq!(status.fixed_steps, 0);
+                if runtime.world().resource::<SceneManager>().main_instance() != instance {
+                    break status.frame;
+                }
+            }
+            thread::sleep(Duration::from_millis(3));
+        };
+
+        let world = runtime.world();
+        assert_eq!(world.resource::<Round>(), &round);
+        assert_eq!(world.resource::<FixedTime>().tick(), tick);
+        let report = world
+            .resource::<Reload>()
+            .report
+            .as_ref()
+            .ok_or("missing scene report")?;
+        assert!(report.scene);
+        assert_eq!(report.applied, applied_frame);
+
+        let effects = world.resource::<ArenaEffects>();
+        let pilot = effects.pilot.ok_or("missing dressed courier")?;
+        let sprite = world
+            .get::<Sprite>(pilot)
+            .ok_or("missing hydrated courier sprite")?;
+        assert_eq!(sprite.size, Vec2::splat(34.0));
+        assert!(sprite.material.image.is_some());
+        assert_eq!(sprite.material.sampler, SamplerDescriptor::NEAREST_CLAMP);
+        assert_eq!(
+            sprite.texture_region,
+            Some(TextureRegion::new(Vec2::ZERO, Vec2::new(0.5, 1.0)))
+        );
+        assert_eq!(
+            world.get::<SpriteAnimator>(pilot).map(SpriteAnimator::clip),
+            Some("idle")
+        );
+
+        let camera = effects.camera.ok_or("missing dressed camera")?;
+        assert_eq!(
+            world
+                .get::<Camera2d>(camera)
+                .map(|camera| camera.viewport_height),
+            Some(404.0)
+        );
+        assert_eq!(
+            world.get::<CameraRig2d>(camera).and_then(|rig| rig.target),
+            Some(pilot)
+        );
+
+        let manager = world.resource::<SceneManager>();
+        let entities = manager
+            .entities(manager.main_instance().ok_or("missing new scene")?)
+            .ok_or("missing new scene entities")?;
+        let tilemap = entities
+            .values()
+            .copied()
+            .find(|&entity| world.get::<TilemapSource>(entity).is_some())
+            .ok_or("missing tilemap source")?;
+        assert!(
+            world
+                .get::<TilemapAsset>(tilemap)
+                .and_then(TilemapAsset::ready)
+                .is_some()
+        );
+        assert_eq!(
+            world.get::<Tilemap>(tilemap).map(Tilemap::cell_count),
+            Some(21 * 11)
+        );
+        assert_eq!(
+            entities
+                .values()
+                .filter(|&&entity| world.get::<AnimationPlayer>(entity).is_some())
+                .count(),
+            3
+        );
+        runtime.finish()?;
         Ok(())
     }
 

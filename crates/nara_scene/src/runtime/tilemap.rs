@@ -4,8 +4,8 @@ use bevy_ecs::{
     prelude::{Commands, Component, Entity, Or, Query, Res, ResMut, SystemSet, With, World},
 };
 use nara_asset::{
-    AssetError, AssetServer, AssetSlotRevision, AssetStates, Assets, Handle, LoadState,
-    tilemap::TileSetAsset,
+    AssetError, AssetServer, AssetSlotRevision, AssetStates, AssetVersion, Assets, Handle,
+    LoadState, tilemap::TileSetAsset,
 };
 use nara_core::AssetId;
 
@@ -21,6 +21,7 @@ pub struct TilemapAsset {
     id: AssetId,
     source_generation: u64,
     handle: Option<Handle<TileSetAsset>>,
+    requested_version: Option<AssetVersion>,
     revision: Option<AssetSlotRevision>,
     valid: bool,
 }
@@ -60,30 +61,39 @@ pub(super) fn resolve_tilemap_assets(
             commands.entity(entity).try_remove::<TilemapAsset>();
             continue;
         };
-        let cached = request.as_deref();
+        let cached = request
+            .as_deref()
+            .filter(|request| request.id == source.tileset);
+        let previous = cached.and_then(|request| request.handle);
+        // Multiple fixed ticks can observe the same eviction before TaskUpdate starts the load.
         let reusable = cached.is_some_and(|request| {
-            request.id == source.tileset
-                && (request
-                    .handle
-                    .is_some_and(|handle| assets.get(handle).is_some())
-                    || request.source_generation == source_generation
-                        && !request.handle.is_some_and(|handle| {
-                            states
-                                .state(handle.id())
-                                .is_some_and(|state| state.load_state() == &LoadState::Removed)
-                        }))
+            previous.is_some_and(|handle| assets.get(handle).is_some())
+                || request.source_generation == source_generation
+                    && !previous.is_some_and(|handle| {
+                        states.state(handle.id()).is_some_and(|state| {
+                            matches!(state.load_state(), LoadState::Removed | LoadState::Loaded)
+                                && request.requested_version != Some(state.version())
+                        })
+                    })
         });
-        let handle = if reusable {
-            cached.and_then(|request| request.handle)
+        let (handle, requested_version) = if reusable {
+            (
+                previous,
+                cached.and_then(|request| request.requested_version),
+            )
         } else {
-            match server.load_id(source.tileset) {
+            let handle = match server.load_id(source.tileset) {
                 Ok(handle) => Some(handle),
                 Err(AssetError::MissingRuntimeSource) => None,
                 Err(error) => {
                     report(&mut commands, entity, error.to_string());
                     None
                 }
-            }
+            };
+            (
+                handle,
+                handle.and_then(|handle| states.version(handle.id())),
+            )
         };
         let resident =
             handle.and_then(|handle| Some((assets.get(handle)?, assets.slot_revision(handle))));
@@ -109,6 +119,7 @@ pub(super) fn resolve_tilemap_assets(
             id: source.tileset,
             source_generation,
             handle,
+            requested_version: requested_version.filter(|_| revision.is_none()),
             revision,
             valid,
         };

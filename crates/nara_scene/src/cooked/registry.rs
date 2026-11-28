@@ -12,7 +12,10 @@ use nara_reflect::{
 };
 
 #[cfg(feature = "runtime")]
-use crate::animation::{ApplyProperty, apply_schema_field};
+use crate::animation::{
+    KeyframeValue, PrepareSchemaProperty, PropertyAnimationError, prepare_schema_field,
+    validate_schema_keyframe,
+};
 use crate::{
     Name,
     components::{
@@ -71,7 +74,7 @@ impl CookedRegistry {
                 decode: decode_column::<T>,
                 previous: None,
                 #[cfg(feature = "runtime")]
-                apply_property: apply_schema_field::<T>,
+                prepare_property: prepare_schema_field::<T>,
             },
         );
         Ok(self)
@@ -152,10 +155,10 @@ impl CookedRegistry {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn property_applier(&self, id: &ComponentTypeId) -> Option<ApplyProperty> {
+    pub(crate) fn property_applier(&self, id: &ComponentTypeId) -> Option<PrepareSchemaProperty> {
         let id = id.as_str();
         let entry = self.entries.get(&wire::type_hash(id))?;
-        (entry.component == id).then_some(entry.apply_property)
+        (entry.component == id).then_some(entry.prepare_property)
     }
 }
 
@@ -170,7 +173,7 @@ struct Entry {
     decode: DecodeColumn,
     previous: Option<([u8; 32], DecodeColumn)>,
     #[cfg(feature = "runtime")]
-    apply_property: ApplyProperty,
+    prepare_property: PrepareSchemaProperty,
 }
 
 impl Entry {
@@ -187,6 +190,17 @@ impl Entry {
 
 pub(super) trait ReadyColumn: Any {
     fn insert(self: Box<Self>, world: &mut World, spawned: &[Entity]);
+
+    #[cfg(feature = "runtime")]
+    fn component_id(&self) -> &'static str;
+
+    #[cfg(feature = "runtime")]
+    fn validate_keyframe(
+        &self,
+        index: usize,
+        path: &ComponentFieldPath,
+        value: &KeyframeValue,
+    ) -> Result<(), PropertyAnimationError>;
 
     #[cfg(feature = "runtime")]
     fn audio_clips(&self) -> Option<AudioClipRows<'_>>;
@@ -216,6 +230,25 @@ impl<T: Schema> ReadyColumn for TypedColumn<T> {
                 .into_iter()
                 .map(|(index, component)| (spawned[index], component)),
         );
+    }
+
+    #[cfg(feature = "runtime")]
+    fn component_id(&self) -> &'static str {
+        T::COMPONENT_ID
+    }
+
+    #[cfg(feature = "runtime")]
+    fn validate_keyframe(
+        &self,
+        index: usize,
+        path: &ComponentFieldPath,
+        value: &KeyframeValue,
+    ) -> Result<(), PropertyAnimationError> {
+        let matching = self
+            .0
+            .binary_search_by_key(&index, |(row, _)| *row)
+            .map_err(|_| PropertyAnimationError::MissingComponent(T::COMPONENT_ID))?;
+        validate_schema_keyframe(&self.0[matching].1, path, value)
     }
 
     #[cfg(feature = "runtime")]

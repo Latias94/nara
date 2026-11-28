@@ -11,6 +11,8 @@ use serde::{
     de::{Error, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 
+use crate::animation::AnimationTargetBindings;
+
 use super::{
     PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneDocumentError,
     SceneEntity, UnknownComponent,
@@ -52,11 +54,22 @@ pub(super) fn decode(
         .into_iter()
         .map(|entity| entity.decode(schemas, &input.assets))
         .collect::<Result<_, _>>()?;
-    Ok(SceneDocument {
+    let document = SceneDocument {
         id: input.id,
         assets: input.assets,
         entities,
-    })
+        animation_targets: input.animation_targets.into(),
+    };
+    if !document.animation_targets.is_empty() {
+        let owners = document.animation_owners();
+        if !document
+            .animation_targets
+            .validate(|owner| owners.contains(&owner))
+        {
+            return Err(SceneDocumentError::InvalidAnimationTargets);
+        }
+    }
+    Ok(document)
 }
 
 pub(super) fn encode(
@@ -70,6 +83,7 @@ pub(super) fn encode(
         version: VERSION,
         id: document.id,
         assets: &document.assets,
+        animation_targets: AnimationTargets::from(document.valid_animation_targets().as_ref()),
         entities: entities
             .into_iter()
             .map(|entity| EntityOutput::encode(entity, schemas, &document.assets))
@@ -99,6 +113,8 @@ struct DocumentInput {
     #[serde(default, deserialize_with = "unique_map")]
     assets: BTreeMap<String, SceneAsset>,
     #[serde(default)]
+    animation_targets: AnimationTargets,
+    #[serde(default)]
     entities: Vec<EntityInput>,
 }
 
@@ -123,7 +139,84 @@ struct DocumentOutput<'a> {
     id: DocumentId,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     assets: &'a BTreeMap<String, SceneAsset>,
+    #[serde(skip_serializing_if = "AnimationTargets::is_empty")]
+    animation_targets: AnimationTargets,
     entities: Vec<EntityOutput<'a>>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AnimationTargets {
+    scopes: Vec<TargetScope>,
+    #[serde(deserialize_with = "unique_map")]
+    players: BTreeMap<BindingId, Vec<u32>>,
+}
+
+impl AnimationTargets {
+    fn is_empty(&self) -> bool {
+        self.players.is_empty()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(transparent)]
+struct TargetScope(#[serde(deserialize_with = "unique_map")] BTreeMap<BindingId, BindingId>);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(transparent)]
+struct BindingId(#[serde(with = "uuid_text")] EntityUuid);
+
+impl Display for BindingId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Display::fmt(&self.0, formatter)
+    }
+}
+
+impl From<&AnimationTargetBindings> for AnimationTargets {
+    fn from(value: &AnimationTargetBindings) -> Self {
+        Self {
+            scopes: value
+                .scopes
+                .iter()
+                .map(|scope| {
+                    TargetScope(
+                        scope
+                            .iter()
+                            .map(|(&local, &final_id)| (BindingId(local), BindingId(final_id)))
+                            .collect(),
+                    )
+                })
+                .collect(),
+            players: value
+                .players
+                .iter()
+                .map(|(&owner, order)| (BindingId(owner), order.clone()))
+                .collect(),
+        }
+    }
+}
+
+impl From<AnimationTargets> for AnimationTargetBindings {
+    fn from(value: AnimationTargets) -> Self {
+        Self {
+            scopes: value
+                .scopes
+                .into_iter()
+                .map(|scope| {
+                    scope
+                        .0
+                        .into_iter()
+                        .map(|(local, final_id)| (local.0, final_id.0))
+                        .collect()
+                })
+                .collect(),
+            players: value
+                .players
+                .into_iter()
+                .map(|(owner, order)| (owner.0, order))
+                .collect(),
+        }
+    }
 }
 
 impl Serialize for SceneAsset {

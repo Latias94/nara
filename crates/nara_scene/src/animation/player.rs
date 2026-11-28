@@ -1,35 +1,43 @@
-use std::{collections::HashMap, fmt, time::Duration};
+use std::{borrow::Cow, collections::HashMap, fmt, time::Duration};
 
 use bevy_ecs::{
     change_detection::DetectChangesMut,
     component::{Component, ComponentMutability},
     entity::Entity,
+    error::{BevyError, warn},
     prelude::{
         Commands, Local, Message, Messages, Or, Query, QueryState, Res, ResMut, Resource, With,
         World,
     },
     schedule::{IntoScheduleConfigs, SystemSet},
+    world::EntityWorldMut,
 };
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, FrameCleanup, Plugin, PluginCategory,
     PluginDeclaration, PluginError, PluginId, VirtualTime,
 };
 use nara_asset::{
-    ASSET_PLUGIN_ID, AssetAppExt, AssetLoadSet, AssetServer, AssetStates, Assets, Handle, LoadState,
+    ASSET_PLUGIN_ID, AssetAppExt, AssetError, AssetLoadSet, AssetProductRef, AssetServer,
+    AssetSlotRevision, AssetStates, AssetVersion, Assets, Handle, ImportedProductId, LoadState,
 };
-use nara_core::{AssetId, EntityUuid};
+use nara_core::{AssetId, EntityUuid, Vec2};
 use nara_reflect::{
     __macro_support::PersistentFieldCodec, ComponentCodecError, ComponentFieldPath,
-    ComponentFieldPathSegment, ComponentTypeId, ComponentValue, Schema,
+    ComponentFieldPathSegment, ComponentTypeId, ComponentValue, ComponentValueKind,
+    ComponentValueShape, Schema,
 };
 
 use crate::{
     SceneManager, SceneMember, SceneRegistry, SceneUpdateSet,
-    components::AnimationSource,
+    components::{AnimationSource, Camera2dSource, TilemapSource},
+    cooked::{PreparedScene, PreparedSceneRow},
     spatial::{Transform2d, Visibility},
 };
 
-use super::{KeyframeValue, PropertyAnimationClip, PropertyAnimationLoader, PropertyPlaybackMode};
+use super::{
+    AnimationTargetScope, KeyframeValue, PropertyAnimationClip, PropertyAnimationLoader,
+    PropertyPlaybackMode,
+};
 
 const ID: PluginId = PluginId::new("nara.property-animation");
 const DECLARATION: PluginDeclaration =
@@ -50,6 +58,11 @@ pub enum AnimationSet {
     Fixed,
     Virtual,
 }
+
+/// Hydrates authored players after scene and asset publication in `TaskUpdate`, and before
+/// sampling in the fixed prepare stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
+pub struct AnimationHydrationSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, Message)]
 pub enum PropertyAnimationEvent {
@@ -75,6 +88,11 @@ pub struct AnimationPlayer {
     sampled: bool,
     completed: bool,
     error: Option<PropertyAnimationError>,
+    generated_by_source: bool,
+    following_source: bool,
+    asset_revision: Option<AssetSlotRevision>,
+    // A custom callback can replace or restart this player during a sample.
+    sampling: bool,
 }
 
 impl AnimationPlayer {
@@ -89,11 +107,17 @@ impl AnimationPlayer {
             sampled: false,
             completed: false,
             error: None,
+            generated_by_source: false,
+            following_source: false,
+            asset_revision: None,
+            sampling: false,
         }
     }
 
     pub fn play(&mut self, clip: Handle<PropertyAnimationClip>) {
         self.clip = clip;
+        self.following_source = false;
+        self.asset_revision = None;
         self.restart();
     }
 
@@ -103,6 +127,7 @@ impl AnimationPlayer {
         self.sampled = false;
         self.completed = false;
         self.error = None;
+        self.sampling = false;
     }
 
     pub fn pause(&mut self) {
@@ -143,6 +168,25 @@ impl AnimationPlayer {
     pub const fn error(&self) -> Option<&PropertyAnimationError> {
         self.error.as_ref()
     }
+
+    fn apply_source(&mut self, clip: Handle<PropertyAnimationClip>) {
+        if self.clip != clip {
+            self.play(clip);
+        }
+        if !self.following_source {
+            self.asset_revision = None;
+        }
+        self.following_source = true;
+    }
+
+    fn observe_revision(&mut self, revision: AssetSlotRevision) {
+        if self.asset_revision.is_some() {
+            let paused = !self.playing && !self.completed && self.error.is_none();
+            self.restart();
+            self.playing = !paused;
+        }
+        self.asset_revision = Some(revision);
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -179,18 +223,22 @@ impl Plugin for AnimationPlugin {
             .add_systems(
                 CoreStage::TaskUpdate,
                 hydrate_players
+                    .in_set(AnimationHydrationSet)
                     .after(AssetLoadSet::Publish)
                     .after(SceneUpdateSet),
             )?
             .configure_sets(
                 CoreStage::FixedUpdate,
-                AnimationSet::Fixed.in_set(FixedUpdateSet::Prepare),
+                (
+                    AnimationSet::Fixed.in_set(FixedUpdateSet::Prepare),
+                    AnimationHydrationSet
+                        .in_set(FixedUpdateSet::Prepare)
+                        .before(AnimationSet::Fixed),
+                ),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
-                hydrate_players
-                    .in_set(FixedUpdateSet::Prepare)
-                    .before(AnimationSet::Fixed),
+                hydrate_players.in_set(AnimationHydrationSet),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
@@ -214,6 +262,8 @@ struct AnimationRequest {
     id: AssetId,
     generation: u64,
     handle: Option<Handle<PropertyAnimationClip>>,
+    requested_version: Option<AssetVersion>,
+    applied_clip: Option<Handle<PropertyAnimationClip>>,
 }
 
 type AuthoredPlayers<'w, 's> = Query<
@@ -222,7 +272,7 @@ type AuthoredPlayers<'w, 's> = Query<
     (
         Entity,
         Option<&'static AnimationSource>,
-        Option<&'static AnimationRequest>,
+        Option<&'static mut AnimationRequest>,
         Option<&'static mut AnimationPlayer>,
     ),
     Or<(With<AnimationSource>, With<AnimationRequest>)>,
@@ -236,54 +286,122 @@ fn hydrate_players(
     mut sources: AuthoredPlayers,
 ) {
     let generation = server.runtime_source_generation();
-    for (entity, source, request, player) in &mut sources {
+    for (entity, source, mut cached, player) in &mut sources {
         let Some(source) = source else {
-            if player.as_ref().is_some_and(|player| {
-                request.and_then(|request| request.handle) == Some(player.clip())
-            }) {
-                commands.entity(entity).try_remove::<AnimationPlayer>();
-            }
-            commands.entity(entity).try_remove::<AnimationRequest>();
+            commands
+                .entity(entity)
+                .queue_silenced(|mut entity: EntityWorldMut| {
+                    if entity.contains::<AnimationSource>() {
+                        return;
+                    }
+                    if entity
+                        .get::<AnimationPlayer>()
+                        .is_some_and(|player| player.generated_by_source)
+                    {
+                        entity.remove::<AnimationPlayer>();
+                    }
+                    entity.remove::<AnimationRequest>();
+                });
             continue;
         };
-        let cached = request.filter(|request| source.clip == request.id);
-        let handle = cached.and_then(|request| request.handle);
-        let resident = handle.is_some_and(|handle| assets.get(handle).is_some());
-        let removed = !resident
-            && handle.is_some_and(|handle| {
-                states
-                    .state(handle.id())
-                    .is_some_and(|state| state.load_state() == &LoadState::Removed)
+        let new_request = cached.is_none();
+        let mut next = None;
+        let request = cached
+            .as_mut()
+            .map(|cached| cached.bypass_change_detection())
+            .unwrap_or_else(|| {
+                next.insert(AnimationRequest {
+                    id: source.clip,
+                    generation,
+                    handle: None,
+                    requested_version: None,
+                    applied_clip: None,
+                })
             });
-        let handle = if cached.is_none()
-            || !resident
-                && (removed || cached.is_some_and(|request| request.generation != generation))
+        let same_id = request.id == source.clip;
+        let resident = same_id
+            && request
+                .handle
+                .is_some_and(|handle| assets.get(handle).is_some());
+        let evicted_version = request
+            .handle
+            .and_then(|handle| states.state(handle.id()))
+            .filter(|state| matches!(state.load_state(), LoadState::Loaded | LoadState::Removed))
+            .map(nara_asset::AssetState::version);
+        // Both schedules can see an eviction before TaskUpdate consumes the first request.
+        let refresh = !resident
+            && (!same_id
+                || request.generation != generation
+                || evicted_version
+                    .is_some_and(|version| request.requested_version != Some(version)));
+        // A new request starts with no handle and no prior load attempt.
+        if refresh || new_request {
+            request.handle = resident_clip(&server, &assets, source.clip).or_else(|| match server
+                .load_id(source.clip)
+            {
+                Ok(handle) => Some(handle),
+                Err(AssetError::MissingRuntimeSource) => None,
+                Err(error) => {
+                    commands.queue_handled(
+                        move |_: &mut World| -> Result<(), BevyError> {
+                            Err(BevyError::warning(format!(
+                                "animation source on {entity} could not load its clip: {error}"
+                            )))
+                        },
+                        warn,
+                    );
+                    None
+                }
+            });
+            request.id = source.clip;
+            request.requested_version = request
+                .handle
+                .and_then(|handle| states.version(handle.id()));
+        }
+        request.generation = generation;
+        if let Some(handle) = request
+            .handle
+            .filter(|&handle| assets.get(handle).is_some())
         {
-            let handle = server.load_id(source.clip).ok();
-            commands.entity(entity).try_insert(AnimationRequest {
-                id: source.clip,
-                generation,
-                handle,
-            });
-            handle
-        } else {
-            handle
-        };
-        if let Some(handle) = handle.filter(|&handle| assets.get(handle).is_some()) {
+            request.requested_version = None;
+            let revision = assets.slot_revision(handle);
             if let Some(mut player) = player {
-                if player.clip() != handle {
-                    player.play(handle);
+                if request.applied_clip != Some(handle) {
+                    player.apply_source(handle);
+                }
+                if player.following_source
+                    && player.clip == handle
+                    && player.asset_revision.as_ref() != Some(&revision)
+                {
+                    player.observe_revision(revision);
                 }
             } else {
-                commands
-                    .entity(entity)
-                    .try_insert(AnimationPlayer::new(handle));
+                let mut player = AnimationPlayer::new(handle);
+                player.generated_by_source = true;
+                player.apply_source(handle);
+                player.observe_revision(revision);
+                commands.entity(entity).try_insert_if_new(player);
             }
+            request.applied_clip = Some(handle);
+        }
+        if let Some(next) = next {
+            commands.entity(entity).try_insert(next);
         }
     }
 }
 
-/// A typed writer can handle its supported fields or leave the write to the scene Schema.
+fn resident_clip(
+    server: &AssetServer,
+    assets: &Assets<PropertyAnimationClip>,
+    id: AssetId,
+) -> Option<Handle<PropertyAnimationClip>> {
+    let product = AssetProductRef::new(id.into(), ImportedProductId::PRIMARY).ok()?;
+    server
+        .get_product_handle(product)
+        .filter(|&handle| assets.get(handle).is_some())
+}
+
+/// The result of a custom writer, which can leave an unhandled field to the scene Schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropertyWrite {
     Applied,
@@ -293,6 +411,8 @@ pub enum PropertyWrite {
 }
 
 /// Typed animation field writer, registered under a stable component ID.
+/// A sample containing a custom writer commits its time and events only when all writes succeed.
+/// Custom writers own their component changes and must be safe to retry after `Waiting`.
 pub type ApplyProperty = fn(
     &mut World,
     Entity,
@@ -300,9 +420,45 @@ pub type ApplyProperty = fn(
     &KeyframeValue,
 ) -> Result<PropertyWrite, PropertyAnimationError>;
 
+type CommitProperty = Box<dyn FnOnce(&mut World)>;
+
+/// The result of preparing a typed property write against an immutable world.
+pub enum PreparedPropertyWrite {
+    /// A validated write that only updates the addressed property.
+    Ready(CommitProperty),
+    /// The addressed property already has the requested value.
+    Unchanged,
+    /// The target component has yet to hydrate.
+    Waiting,
+    /// The field is left to the scene Schema.
+    Unhandled,
+}
+
+type PrepareProperty = fn(
+    &World,
+    Entity,
+    &ComponentFieldPath,
+    &KeyframeValue,
+) -> Result<PreparedPropertyWrite, PropertyAnimationError>;
+
+type ValidateProperty = fn(
+    &PreparedSceneRow<'_>,
+    &ComponentFieldPath,
+    &KeyframeValue,
+) -> Result<bool, PropertyAnimationError>;
+
+#[derive(Clone, Copy)]
+enum PropertyApplier {
+    Custom(ApplyProperty),
+    Prepared {
+        prepare: PrepareProperty,
+        validate: ValidateProperty,
+    },
+}
+
 /// Typed field writers registered by runtime plugins. Writers borrow existing track values.
 #[derive(Resource)]
-pub struct PropertyAppliers(HashMap<&'static str, ApplyProperty>);
+pub struct PropertyAppliers(HashMap<&'static str, PropertyApplier>);
 
 impl fmt::Debug for PropertyAppliers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -315,141 +471,399 @@ impl fmt::Debug for PropertyAppliers {
 impl Default for PropertyAppliers {
     fn default() -> Self {
         let mut writers = Self(HashMap::new());
-        writers.register(Transform2d::COMPONENT_ID, transform_property);
-        writers.register(Visibility::COMPONENT_ID, visibility_property);
+        writers.register_prepared(
+            Transform2d::COMPONENT_ID,
+            transform_property,
+            |row, path, value| {
+                validate_typed_property::<Transform2d>(
+                    transform_field(path, value)?.is_some(),
+                    || {
+                        // Both source types require a transform when inserted by Bevy.
+                        row.get::<Transform2d>().is_some()
+                            || row.get::<Camera2dSource>().is_some()
+                            || row.get::<TilemapSource>().is_some()
+                    },
+                )
+            },
+        );
+        writers.register_prepared(
+            Visibility::COMPONENT_ID,
+            visibility_property,
+            |row, path, value| {
+                validate_typed_property::<Visibility>(
+                    visibility_field(path, value)?.is_some(),
+                    || row.get::<Visibility>().is_some(),
+                )
+            },
+        );
         writers
     }
 }
 
 impl PropertyAppliers {
     pub fn register(&mut self, component: &'static str, write: ApplyProperty) {
-        self.0.insert(component, write);
+        self.0.insert(component, PropertyApplier::Custom(write));
+    }
+
+    /// Registers a side-effect-free preparer and a validator for a decoded scene row.
+    /// The validator returns `false` for paths handled by the scene Schema.
+    pub fn register_prepared(
+        &mut self,
+        component: &'static str,
+        prepare: PrepareProperty,
+        validate: ValidateProperty,
+    ) {
+        self.0
+            .insert(component, PropertyApplier::Prepared { prepare, validate });
+    }
+
+    fn get(&self, component: &ComponentTypeId) -> Option<PropertyApplier> {
+        self.0.get(component.as_str()).copied()
     }
 }
 
 /// Component ID for runtime sprite fields supplied by the 2D renderer.
 pub const SPRITE_COMPONENT_ID: &str = "nara.Sprite";
 
-pub(super) fn apply_property(
+/// Validates every track target and keyframe against decoded scene rows before publishing a clip.
+/// Custom `ApplyProperty` writers check their fields at runtime. Their target rows are still
+/// resolved and checked here.
+pub fn validate_prepared_animation(
+    scene: &PreparedScene<'_>,
+    owner: EntityUuid,
+    clip: &PropertyAnimationClip,
+    appliers: &PropertyAppliers,
+) -> Result<(), PropertyAnimationError> {
+    let owner = scene
+        .row(owner)
+        .ok_or(PropertyAnimationError::MissingTarget(owner))?;
+    for track in clip.tracks() {
+        let target = track
+            .target_child
+            .map(|authored| {
+                scene
+                    .row(owner.resolve_animation_target(authored))
+                    .ok_or(PropertyAnimationError::MissingTarget(authored))
+            })
+            .transpose()?;
+        let target = target.as_ref().unwrap_or(&owner);
+        let validate = match appliers.get(&track.component) {
+            Some(PropertyApplier::Custom(_)) => continue,
+            Some(PropertyApplier::Prepared { validate, .. }) => Some(validate),
+            None => None,
+        };
+        for keyframe in track.keyframes() {
+            if let Some(validate) = validate
+                && validate(target, &track.path, &keyframe.value)?
+            {
+                continue;
+            }
+            target.validate_schema_animation(&track.component, &track.path, &keyframe.value)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct PropertySample<'a> {
+    pub(super) target: Option<EntityUuid>,
+    pub(super) component: &'a ComponentTypeId,
+    pub(super) path: &'a ComponentFieldPath,
+    pub(super) value: Cow<'a, KeyframeValue>,
+}
+
+pub(super) fn apply_sample<'a>(
     world: &mut World,
+    owner: Entity,
+    use_authored_scope: bool,
+    samples: impl Iterator<Item = PropertySample<'a>>,
+) -> Result<bool, PropertyAnimationError> {
+    let appliers = world.get_resource::<PropertyAppliers>();
+    let samples: Vec<_> = samples
+        .map(|sample| {
+            let applier = appliers.and_then(|appliers| appliers.get(sample.component));
+            (sample, applier)
+        })
+        .collect();
+    let has_custom = samples
+        .iter()
+        .any(|(_, applier)| matches!(applier, Some(PropertyApplier::Custom(_))));
+    let mut staged = HashMap::new();
+    let mut writes = Vec::new();
+    let mut ready = true;
+    for (sample, applier) in samples {
+        let target = match sample.target {
+            Some(id) => scene_target(world, owner, id, use_authored_scope)?,
+            None if world.get_entity(owner).is_ok() => owner,
+            None => return Ok(false),
+        };
+        // Custom callbacks can change components and registered writers between tracks.
+        let applier = if has_custom {
+            world
+                .get_resource::<PropertyAppliers>()
+                .and_then(|appliers| appliers.get(sample.component))
+        } else {
+            applier
+        };
+        if let Some(PropertyApplier::Custom(write)) = applier {
+            match write(world, target, sample.path, sample.value.as_ref())? {
+                PropertyWrite::Applied => continue,
+                PropertyWrite::Waiting => {
+                    ready = false;
+                    continue;
+                }
+                PropertyWrite::Unhandled => {}
+            }
+        }
+        let prepared = prepare_property(world, target, &sample, applier, &mut staged)?;
+        match prepared {
+            PreparedPropertyWrite::Ready(write) if has_custom => write(world),
+            PreparedPropertyWrite::Ready(write) => writes.push(write),
+            PreparedPropertyWrite::Unchanged | PreparedPropertyWrite::Unhandled => {}
+            PreparedPropertyWrite::Waiting => ready = false,
+        }
+        if has_custom {
+            staged.clear();
+        }
+    }
+    if ready {
+        for write in writes {
+            write(world);
+        }
+    }
+    Ok(ready)
+}
+
+fn prepare_property<'a>(
+    world: &World,
     entity: Entity,
-    component: &ComponentTypeId,
-    path: &ComponentFieldPath,
-    value: &KeyframeValue,
-) -> Result<PropertyWrite, PropertyAnimationError> {
-    let write = world
-        .get_resource::<PropertyAppliers>()
-        .and_then(|writers| writers.0.get(component.as_str()))
-        .copied();
-    if let Some(write) = write {
-        let result = write(world, entity, path, value)?;
-        if result != PropertyWrite::Unhandled {
+    sample: &PropertySample<'a>,
+    applier: Option<PropertyApplier>,
+    staged: &mut HashMap<(Entity, &'a ComponentTypeId), Option<ComponentValue>>,
+) -> Result<PreparedPropertyWrite, PropertyAnimationError> {
+    if let Some(PropertyApplier::Prepared { prepare, .. }) = applier {
+        let result = prepare(world, entity, sample.path, sample.value.as_ref())?;
+        if !matches!(result, PreparedPropertyWrite::Unhandled) {
             return Ok(result);
         }
     }
-    let apply = world
+    let prepare = world
         .get_resource::<SceneRegistry>()
-        .and_then(|registry| registry.property_applier(component))
-        .ok_or_else(|| PropertyAnimationError::MissingApplier(component.clone()))?;
-    apply(world, entity, path, value)
+        .and_then(|registry| registry.property_applier(sample.component))
+        .ok_or_else(|| PropertyAnimationError::MissingApplier(sample.component.clone()))?;
+    let prior = staged.entry((entity, sample.component)).or_default();
+    prepare(world, entity, sample.path, sample.value.as_ref(), prior)
 }
 
-pub(crate) fn apply_schema_field<T: Schema>(
-    world: &mut World,
+pub(crate) type PrepareSchemaProperty = fn(
+    &World,
+    Entity,
+    &ComponentFieldPath,
+    &KeyframeValue,
+    &mut Option<ComponentValue>,
+)
+    -> Result<PreparedPropertyWrite, PropertyAnimationError>;
+
+pub(crate) fn prepare_schema_field<T: Schema>(
+    world: &World,
     entity: Entity,
     path: &ComponentFieldPath,
     value: &KeyframeValue,
-) -> Result<PropertyWrite, PropertyAnimationError> {
-    let value = match value {
+    staged: &mut Option<ComponentValue>,
+) -> Result<PreparedPropertyWrite, PropertyAnimationError> {
+    let component = world
+        .get::<T>(entity)
+        .ok_or(PropertyAnimationError::MissingComponent(T::COMPONENT_ID))?;
+    let schema = T::type_schema()?;
+    let value = schema_value(component, &schema, path, value)?;
+    let Some(write) = component.prepare_field_write(path, value, &schema, staged)? else {
+        return Ok(PreparedPropertyWrite::Unchanged);
+    };
+    Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
+        if T::Mutability::MUTABLE {
+            if let Ok(mut entity) = world.get_entity_mut(entity) {
+                // SAFETY: this branch is only used for a mutable Bevy component.
+                if let Some(mut component) = unsafe { entity.get_mut_assume_mutable::<T>() } {
+                    write(&mut component);
+                }
+            }
+        } else {
+            let _ = world.modify_component(entity, write);
+        }
+    })))
+}
+
+/// Checks one keyframe using the registered Schema and native field codec.
+pub fn validate_schema_keyframe<T: Schema>(
+    component: &T,
+    path: &ComponentFieldPath,
+    value: &KeyframeValue,
+) -> Result<(), PropertyAnimationError> {
+    let schema = T::type_schema()?;
+    let value = schema_value(component, &schema, path, value)?;
+    let _ = component.prepare_field_write(path, value, &schema, &mut None)?;
+    Ok(())
+}
+
+fn schema_value<T: Schema>(
+    component: &T,
+    schema: &nara_reflect::TypeSchema,
+    path: &ComponentFieldPath,
+    value: &KeyframeValue,
+) -> Result<ComponentValue, PropertyAnimationError> {
+    let field = schema
+        .fields()
+        .iter()
+        .find(|field| path.segments().starts_with(field.path().segments()))
+        .ok_or_else(|| ComponentCodecError::missing_field(path.to_string()))?;
+    if field.is_read_only() {
+        return Err(ComponentCodecError::ReadOnlyField {
+            field: field.path().to_string(),
+        }
+        .into());
+    }
+    if let KeyframeValue::I64(value) = value {
+        let relative = &path.segments()[field.path().segments().len()..];
+        let kind = leaf_value_kind(field.shape(), relative);
+        if kind == Some(ComponentValueKind::U64)
+            || kind.is_none() && matches!(component.get_field(path), Ok(ComponentValue::U64(_)))
+        {
+            let value = u64::try_from(*value)
+                .map_err(|_| PropertyAnimationError::WrongValue(path.clone()))?;
+            return Ok(ComponentValue::U64(value));
+        }
+    }
+    Ok(match value {
         KeyframeValue::F32(value) => value.encode(),
         KeyframeValue::Vec2(value) => value.encode(),
         KeyframeValue::Color(value) => value.encode(),
         KeyframeValue::Bool(value) => value.encode(),
         KeyframeValue::I64(value) => value.encode(),
         KeyframeValue::String(value) => value.encode(),
-    }?;
-    let missing = || PropertyAnimationError::MissingComponent(T::COMPONENT_ID);
-    let current = world.get::<T>(entity).ok_or_else(missing)?;
-    let current = current.get_field(path)?;
-    let value = match (&current, value) {
-        (ComponentValue::U64(_), ComponentValue::I64(value)) => ComponentValue::U64(
-            u64::try_from(value).map_err(|_| PropertyAnimationError::WrongValue(path.clone()))?,
-        ),
-        (_, value) => value,
-    };
-    if current == value {
-        return Ok(PropertyWrite::Applied);
-    }
-    if T::Mutability::MUTABLE {
-        let id = world.component_id::<T>().ok_or_else(missing)?;
-        let component = world.get_mut_by_id(entity, id).ok_or_else(missing)?;
-        // SAFETY: `id` was obtained for this exact component type in this world.
-        unsafe { component.with_type::<T>() }.set_field(path, value)?;
-    } else {
-        world
-            .modify_component(entity, |component: &mut T| component.set_field(path, value))
-            .ok()
-            .flatten()
-            .ok_or_else(missing)??;
-    }
-    Ok(PropertyWrite::Applied)
+    }?)
 }
 
-fn transform_property(
-    world: &mut World,
-    entity: Entity,
+fn leaf_value_kind(
+    shape: &ComponentValueShape,
+    path: &[ComponentFieldPathSegment],
+) -> Option<ComponentValueKind> {
+    use ComponentFieldPathSegment::{Field, Index};
+    use ComponentValueShape::{KeyedList, List, Map, Optional, Record};
+    match (shape, path) {
+        (shape, []) => Some(shape.value_kind()),
+        (Optional { value }, path) => leaf_value_kind(value, path),
+        (Record { members }, [Field(name), rest @ ..]) => leaf_value_kind(
+            &members.iter().find(|member| member.name == *name)?.shape,
+            rest,
+        ),
+        (List { item } | KeyedList { item, .. }, [Index(_), rest @ ..]) => {
+            leaf_value_kind(item, rest)
+        }
+        (Map { value }, [Field(_), rest @ ..]) => leaf_value_kind(value, rest),
+        (shape, [Index(_)]) => match shape.value_kind() {
+            ComponentValueKind::PackedU16
+            | ComponentValueKind::PackedU32
+            | ComponentValueKind::Bytes => Some(ComponentValueKind::U64),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn validate_typed_property<T: Schema>(
+    handled: bool,
+    present: impl FnOnce() -> bool,
+) -> Result<bool, PropertyAnimationError> {
+    if handled && !present() {
+        return Err(PropertyAnimationError::MissingComponent(T::COMPONENT_ID));
+    }
+    Ok(handled)
+}
+
+enum TransformField {
+    Translation(Vec2),
+    TranslationX(f32),
+    TranslationY(f32),
+    Rotation(f32),
+    Scale(Vec2),
+    ScaleX(f32),
+    ScaleY(f32),
+    Z(f32),
+}
+
+fn transform_field(
     path: &ComponentFieldPath,
     value: &KeyframeValue,
-) -> Result<PropertyWrite, PropertyAnimationError> {
-    let field = match path.segments() {
-        [ComponentFieldPathSegment::Field(field), ..] => field.as_str(),
-        _ => return Ok(PropertyWrite::Unhandled),
+) -> Result<Option<TransformField>, PropertyAnimationError> {
+    use ComponentFieldPathSegment::Field;
+    let [Field(field), rest @ ..] = path.segments() else {
+        return Ok(None);
     };
-    let mut transform =
-        world
-            .get_mut::<Transform2d>(entity)
-            .ok_or(PropertyAnimationError::MissingComponent(
-                Transform2d::COMPONENT_ID,
-            ))?;
-    let mut next = *transform;
-    match (field, &path.segments()[1..], value) {
-        ("translation", [], KeyframeValue::Vec2(value)) => next.translation = *value,
-        ("rotation", [], KeyframeValue::F32(value)) => next.rotation = *value,
-        ("scale", [], KeyframeValue::Vec2(value)) => next.scale = *value,
-        ("z", [], KeyframeValue::F32(value)) => next.z = *value,
-        (
-            "translation" | "scale",
-            [ComponentFieldPathSegment::Field(axis)],
-            KeyframeValue::F32(value),
-        ) => {
-            let target = if field == "translation" {
-                &mut next.translation
-            } else {
-                &mut next.scale
-            };
-            match axis.as_str() {
-                "x" => target.x = *value,
-                "y" => target.y = *value,
+    let property = match (field.as_str(), rest, value) {
+        ("translation", [], KeyframeValue::Vec2(value)) => TransformField::Translation(*value),
+        ("rotation", [], KeyframeValue::F32(value)) => TransformField::Rotation(*value),
+        ("scale", [], KeyframeValue::Vec2(value)) => TransformField::Scale(*value),
+        ("z", [], KeyframeValue::F32(value)) => TransformField::Z(*value),
+        (field @ ("translation" | "scale"), [Field(axis)], KeyframeValue::F32(value)) => {
+            match (field, axis.as_str()) {
+                ("translation", "x") => TransformField::TranslationX(*value),
+                ("translation", "y") => TransformField::TranslationY(*value),
+                ("scale", "x") => TransformField::ScaleX(*value),
+                ("scale", "y") => TransformField::ScaleY(*value),
                 _ => return Err(PropertyAnimationError::WrongValue(path.clone())),
             }
         }
         ("translation" | "rotation" | "scale" | "z", _, _) => {
             return Err(PropertyAnimationError::WrongValue(path.clone()));
         }
-        _ => return Ok(PropertyWrite::Unhandled),
-    }
-    transform.set_if_neq(next);
-    Ok(PropertyWrite::Applied)
+        _ => return Ok(None),
+    };
+    Ok(Some(property))
 }
 
-fn visibility_property(
-    world: &mut World,
+fn transform_property(
+    world: &World,
     entity: Entity,
     path: &ComponentFieldPath,
     value: &KeyframeValue,
-) -> Result<PropertyWrite, PropertyAnimationError> {
-    if path.top_level_field() != Some("mode") {
-        return Ok(PropertyWrite::Unhandled);
+) -> Result<PreparedPropertyWrite, PropertyAnimationError> {
+    let Some(field) = transform_field(path, value)? else {
+        return Ok(PreparedPropertyWrite::Unhandled);
+    };
+    if world.get::<Transform2d>(entity).is_none() {
+        return Err(PropertyAnimationError::MissingComponent(
+            Transform2d::COMPONENT_ID,
+        ));
+    }
+    Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
+        if let Some(mut transform) = world.get_mut::<Transform2d>(entity) {
+            let mut next = *transform;
+            match field {
+                TransformField::Translation(value) => next.translation = value,
+                TransformField::TranslationX(value) => next.translation.x = value,
+                TransformField::TranslationY(value) => next.translation.y = value,
+                TransformField::Rotation(value) => next.rotation = value,
+                TransformField::Scale(value) => next.scale = value,
+                TransformField::ScaleX(value) => next.scale.x = value,
+                TransformField::ScaleY(value) => next.scale.y = value,
+                TransformField::Z(value) => next.z = value,
+            }
+            transform.set_if_neq(next);
+        }
+    })))
+}
+
+fn visibility_field(
+    path: &ComponentFieldPath,
+    value: &KeyframeValue,
+) -> Result<Option<Visibility>, PropertyAnimationError> {
+    let [ComponentFieldPathSegment::Field(field), rest @ ..] = path.segments() else {
+        return Ok(None);
+    };
+    if field != "mode" {
+        return Ok(None);
+    }
+    if !rest.is_empty() {
+        return Err(PropertyAnimationError::WrongValue(path.clone()));
     }
     let KeyframeValue::String(mode) = value else {
         return Err(PropertyAnimationError::WrongValue(path.clone()));
@@ -460,16 +874,28 @@ fn visibility_property(
         "hidden" => Visibility::Hidden,
         _ => return Err(PropertyAnimationError::WrongValue(path.clone())),
     };
-    let mut visibility =
-        world
-            .get_mut::<Visibility>(entity)
-            .ok_or(PropertyAnimationError::MissingComponent(
-                Visibility::COMPONENT_ID,
-            ))?;
-    if *visibility != next {
-        *visibility = next;
+    Ok(Some(next))
+}
+
+fn visibility_property(
+    world: &World,
+    entity: Entity,
+    path: &ComponentFieldPath,
+    value: &KeyframeValue,
+) -> Result<PreparedPropertyWrite, PropertyAnimationError> {
+    let Some(next) = visibility_field(path, value)? else {
+        return Ok(PreparedPropertyWrite::Unhandled);
+    };
+    if world.get::<Visibility>(entity).is_none() {
+        return Err(PropertyAnimationError::MissingComponent(
+            Visibility::COMPONENT_ID,
+        ));
     }
-    Ok(PropertyWrite::Applied)
+    Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
+        if let Some(mut visibility) = world.get_mut::<Visibility>(entity) {
+            visibility.set_if_neq(next);
+        }
+    })))
 }
 
 type ActivePlayers = QueryState<Entity, With<AnimationPlayer>>;
@@ -532,31 +958,44 @@ fn advance_players(
         if !first && before == after && !completed {
             continue;
         }
+        let use_authored_scope = player.following_source
+            && world.get::<AnimationSource>(entity).is_some()
+            && world
+                .get::<AnimationRequest>(entity)
+                .is_some_and(|request| request.applied_clip == Some(handle));
         let phase = sample_time(after, duration, clip.mode());
-        let applied = clip.tracks().iter().try_fold(true, |ready, track| {
-            let target = track
-                .target_child
-                .map_or(Ok(entity), |id| scene_target(world, entity, id))?;
-            let value = track.sample(phase);
-            apply_property(world, target, &track.component, &track.path, value.as_ref())
-                .map(|result| ready && result == PropertyWrite::Applied)
-        });
-        if matches!(applied, Ok(false)) {
-            continue;
-        }
         let Some(mut player) = world.get_mut::<AnimationPlayer>(entity) else {
             continue;
         };
-        if player.clip != handle {
+        player.bypass_change_detection().sampling = true;
+        let sample = clip.tracks().iter().map(|track| PropertySample {
+            target: track.target_child,
+            component: &track.component,
+            path: &track.path,
+            value: track.sample(phase),
+        });
+        let applied = apply_sample(world, entity, use_authored_scope, sample);
+        let Some(mut player) = world.get_mut::<AnimationPlayer>(entity) else {
             continue;
+        };
+        if !player.sampling {
+            continue;
+        }
+        player.bypass_change_detection().sampling = false;
+        match applied {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                player.error = Some(error);
+                player.playing = false;
+                continue;
+            }
         }
         player.elapsed = after;
         player.sampled = true;
-        player.completed = completed && applied.is_ok();
-        player.playing = !completed && applied.is_ok();
-        player.error = applied.err();
-        if player.error.is_some() {
-            continue;
+        player.completed = completed;
+        if completed {
+            player.playing = false;
         }
         let mut events = world.resource_mut::<Messages<PropertyAnimationEvent>>();
         write_markers(&mut events, entity, handle, &clip, first, before, after);
@@ -572,13 +1011,22 @@ fn advance_players(
 fn scene_target(
     world: &World,
     entity: Entity,
-    target: EntityUuid,
+    authored: EntityUuid,
+    use_authored_scope: bool,
 ) -> Result<Entity, PropertyAnimationError> {
+    let target = if use_authored_scope {
+        world
+            .get::<AnimationTargetScope>(entity)
+            .map_or(authored, |scope| scope.resolve(authored))
+    } else {
+        authored
+    };
     world
         .get::<SceneMember>(entity)
         .and_then(|member| world.get_resource::<SceneManager>()?.entities(member.0))
         .and_then(|entities| entities.get(&target).copied())
-        .ok_or(PropertyAnimationError::MissingTarget(target))
+        .filter(|&resolved| world.get_entity(resolved).is_ok())
+        .ok_or(PropertyAnimationError::MissingTarget(authored))
 }
 
 fn sample_time(elapsed: Duration, duration: Duration, mode: PropertyPlaybackMode) -> Duration {

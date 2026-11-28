@@ -5,6 +5,7 @@ use crate::image::ImagePreparePlugin;
 use crate::particles::{ParticleEmitter2d, ParticleEmitterConfig, ParticlePlugin};
 use crate::sprite::{NineSlice, Sprite, SpriteScaleMode};
 use crate::sprite_render::SpriteRenderPlugin;
+use crate::tilemap::{TileCell, TileIndex, Tilemap};
 use crate::{Camera2d, RenderPlugin};
 
 use super::*;
@@ -133,6 +134,85 @@ fn native_particles_extract_after_fixed_step_and_add_to_the_target() {
             };
             assert_pixel(actual, expected);
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn native_moving_camera_reuses_resident_tile_buffers_through_culling() {
+    let mut harness = NativeSceneTest::new();
+    let mut app = sprite_scene(&harness, Color::BLACK);
+    let world = app.world_mut().unwrap();
+    let (moving_camera, mut camera) = world
+        .query::<(nara_ecs::Entity, &mut Camera2d)>()
+        .single_mut(world)
+        .unwrap();
+    camera.viewport = ViewportRect::new(0, 0, 4, 4);
+    world.spawn((
+        Camera2d {
+            target: harness.logical_target(),
+            viewport: ViewportRect::new(4, 0, 4, 4),
+            viewport_height: 4.0,
+            order: 1,
+            ..Camera2d::default()
+        },
+        Transform2d::from_xy(-0.75, 0.0),
+    ));
+    let mut tilemap = Tilemap::new(Vec2::ONE);
+    let yellow = [255, 255, 0, 255];
+    let colors = [
+        Color::rgb(1.0, 0.0, 0.0),
+        Color::rgb(0.0, 1.0, 0.0),
+        Color::rgb(0.0, 0.0, 1.0),
+        Color::rgb(1.0, 1.0, 0.0),
+    ];
+    // Columns 31 and 32 straddle the chunk boundary. The first camera move reveals column 30.
+    for (x, color) in (30..34).zip(colors) {
+        tilemap.set_cell(
+            TileCoord::new(x, 0),
+            TileCell::new(TileIndex::new(0)).with_color(color),
+        );
+    }
+    world.spawn((tilemap, Transform2d::from_xy(-32.0, -1.0)));
+
+    let mut capture = |harness: &mut NativeSceneTest, x| {
+        app.world_mut()
+            .unwrap()
+            .entity_mut(moving_camera)
+            .insert(Transform2d::from_xy(x, 0.0));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        harness.capture(world, world.resource::<ExtractedViews>())
+    };
+
+    let static_view = [BLACK, RED, GREEN, BLUE];
+    let culled = [GREEN, BLUE, yellow, BLACK];
+    let visible = [RED, GREEN, BLUE, yellow];
+    let input = capture(&mut harness, 1.25);
+    let (pixels, cold) = harness.draw(&input);
+    assert_eq!(pixels, [culled, static_view]);
+    assert_eq!(cold.created_buffer_calls, 4);
+    assert_eq!(cold.issued_buffer_write_calls, 4);
+
+    let input = capture(&mut harness, 0.0);
+    let (pixels, grown) = harness.draw(&input);
+    assert_eq!(pixels, [visible, static_view]);
+    assert_eq!(grown.created_buffer_calls, 1);
+    assert_eq!(grown.issued_buffer_write_calls, 2);
+
+    let input = capture(&mut harness, 1.25);
+    let (first, first_report) = harness.renderer.render_to_image(&input).unwrap();
+    let input = capture(&mut harness, 0.25);
+    let (second, second_report) = harness.renderer.render_to_image(&input).unwrap();
+    for (output, report, expected) in [
+        (first, first_report, culled),
+        (second, second_report, visible),
+    ] {
+        assert_eq!(report.work.created_buffer_calls, 0);
+        assert_eq!(report.work.issued_buffer_write_calls, 2);
+        let pixels = harness.read_pixels(output.native_texture().unwrap());
+        assert_eq!(pixels[2][..4], expected);
+        assert_eq!(pixels[2][4..], static_view);
     }
 }
 

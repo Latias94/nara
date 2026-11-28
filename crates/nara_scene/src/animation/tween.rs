@@ -1,6 +1,7 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use bevy_ecs::{
+    change_detection::DetectChangesMut,
     entity::Entity,
     prelude::{Component, Local, Message, Messages, QueryState, With, World},
     schedule::IntoScheduleConfigs,
@@ -16,7 +17,8 @@ use crate::spatial::Transform2d;
 
 use super::{
     AnimationClock, AnimationSet, Easing, KeyframeValue, PropertyAnimationError, PropertyAppliers,
-    PropertyWrite, SPRITE_COMPONENT_ID, player::apply_property,
+    SPRITE_COMPONENT_ID,
+    player::{PropertySample, apply_sample},
 };
 
 const ID: PluginId = PluginId::new("nara.tween-2d");
@@ -26,7 +28,7 @@ const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory
 /// once. A zero-duration tween writes its final values when its delay ends.
 #[derive(Component)]
 pub struct Tween2d {
-    tracks: Vec<TweenTrack>,
+    tracks: Option<Arc<Vec<TweenTrack>>>,
     duration: Duration,
     delay: Duration,
     elapsed: Duration,
@@ -34,9 +36,12 @@ pub struct Tween2d {
     finished: bool,
     valid: bool,
     error: Option<PropertyAnimationError>,
+    // A custom callback can replace or restart this tween during a sample.
+    sampling: bool,
     pub clock: AnimationClock,
 }
 
+#[derive(Clone)]
 struct TweenTrack {
     component: ComponentTypeId,
     path: ComponentFieldPath,
@@ -48,7 +53,7 @@ impl Tween2d {
     #[must_use]
     pub const fn new(duration: Duration, easing: Easing) -> Self {
         Self {
-            tracks: Vec::new(),
+            tracks: None,
             duration,
             delay: Duration::ZERO,
             elapsed: Duration::ZERO,
@@ -56,6 +61,7 @@ impl Tween2d {
             finished: false,
             valid: true,
             error: None,
+            sampling: false,
             clock: AnimationClock::Fixed,
         }
     }
@@ -126,6 +132,7 @@ impl Tween2d {
     pub fn restart(&mut self) {
         self.elapsed = Duration::ZERO;
         self.finished = false;
+        self.sampling = false;
         if self.valid {
             self.error = None;
         }
@@ -138,29 +145,19 @@ impl Tween2d {
         from: KeyframeValue,
         to: KeyframeValue,
     ) -> Self {
-        if !finite(&from) || !finite(&to) {
+        if !from.is_finite() || !to.is_finite() {
             self.valid = false;
             self.error = Some(PropertyAnimationError::InvalidTweenEndpoints);
             return self;
         }
-        self.tracks.push(TweenTrack {
+        let tracks = self.tracks.get_or_insert_with(Arc::default);
+        Arc::make_mut(tracks).push(TweenTrack {
             component: ComponentTypeId::new(component),
             path: ComponentFieldPath::from_fields([field]),
             from,
             to,
         });
         self
-    }
-}
-
-fn finite(value: &KeyframeValue) -> bool {
-    match *value {
-        KeyframeValue::Vec2(value) => value.is_finite(),
-        KeyframeValue::F32(value) => value.is_finite(),
-        KeyframeValue::Color(color) => [color.r, color.g, color.b, color.a]
-            .into_iter()
-            .all(f32::is_finite),
-        _ => true,
     }
 }
 
@@ -244,25 +241,40 @@ fn advance_tweens(
             active.div_duration_f32(tween.duration)
         };
         let progress = tween.easing.sample(progress);
-        let tracks = std::mem::take(&mut tween.tracks);
-        let applied = tracks.iter().try_fold(true, |ready, track| {
-            let value = track.from.interpolate(&track.to, progress);
-            apply_property(world, entity, &track.component, &track.path, value.as_ref())
-                .map(|result| ready && result == PropertyWrite::Applied)
-        });
-        if let Some(mut tween) = world.get_mut::<Tween2d>(entity) {
-            tween.tracks = tracks;
-            if matches!(applied, Ok(false)) {
+        let tracks = tween.tracks.clone();
+        tween.bypass_change_detection().sampling = true;
+        let samples = tracks
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .map(|track| PropertySample {
+                target: None,
+                component: &track.component,
+                path: &track.path,
+                value: track.from.interpolate(&track.to, progress),
+            });
+        let applied = apply_sample(world, entity, false, samples);
+        let Some(mut tween) = world.get_mut::<Tween2d>(entity) else {
+            continue;
+        };
+        if !tween.sampling {
+            continue;
+        }
+        tween.bypass_change_detection().sampling = false;
+        match applied {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tween.error = Some(error);
                 continue;
             }
-            tween.elapsed = elapsed;
-            tween.finished = finished && applied.is_ok();
-            tween.error = applied.err();
-            if tween.finished {
-                world
-                    .resource_mut::<Messages<TweenFinished>>()
-                    .write(TweenFinished { entity });
-            }
+        }
+        tween.elapsed = elapsed;
+        tween.finished = finished;
+        if finished {
+            world
+                .resource_mut::<Messages<TweenFinished>>()
+                .write(TweenFinished { entity });
         }
     }
 }

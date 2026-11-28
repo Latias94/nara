@@ -7,7 +7,11 @@
 //! Columns in ascending type-hash order carry a `u64` type hash, 32-byte schema hash, `u32` row
 //! count, and `u32` byte length. Each row contains a `u32` entity index, `u32` payload length, and
 //! a typed Postcard payload, with rows in ascending entity-index order. Entity names use the
-//! built-in `nara.Name` column. No other source-document metadata is stored.
+//! built-in `nara.Name` column.
+//!
+//! Version 2 appends animation target bindings. A `u32` scope count precedes each map's
+//! `u32` entry count and authored/final UUID pairs. A `u32` player count precedes each owner's
+//! UUID, `u32` lookup count, and ordered `u32` scope indices. Version 1 has no bindings.
 //!
 //! The type hash uses the first eight bytes of BLAKE3 over `nara.nscn.component-id.v1\0` followed
 //! by the UTF-8 component ID. The schema-set digest uses the first 16 bytes of BLAKE3 over
@@ -16,7 +20,7 @@
 mod registry;
 pub(crate) mod wire;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use bevy_ecs::{
     bundle::{Bundle, NoBundleEffect},
@@ -31,6 +35,10 @@ use thiserror::Error;
 
 pub use registry::CookedRegistry;
 
+use crate::animation::AnimationTargetBindings;
+#[cfg(feature = "runtime")]
+use crate::animation::AnimationTargetScope;
+
 use wire::{Column, EntityRow, Reader};
 
 /// A structurally validated NSCN scene borrowing its component payloads.
@@ -39,6 +47,7 @@ pub struct CookedScene<'a> {
     assets: Vec<AssetId>,
     entities: Vec<EntityRow>,
     columns: Vec<Column<'a>>,
+    animation_targets: Arc<AnimationTargetBindings>,
 }
 
 impl<'a> CookedScene<'a> {
@@ -52,7 +61,7 @@ impl<'a> CookedScene<'a> {
             return Err(CookedSceneError::Format("invalid NSCN signature"));
         }
         let version = reader.read_u16()?;
-        if version != wire::VERSION {
+        if !matches!(version, wire::VERSION_WITHOUT_BINDINGS | wire::VERSION) {
             return Err(CookedSceneError::UnsupportedVersion(version));
         }
         let flags = reader.read_u16()?;
@@ -65,6 +74,18 @@ impl<'a> CookedScene<'a> {
         let assets = reader.assets()?;
         let entities = reader.entities(entity_count)?;
         let columns = reader.columns(column_count, entity_count)?;
+        let animation_targets = if version == wire::VERSION {
+            reader.animation_targets(entity_count)?
+        } else {
+            AnimationTargetBindings::default()
+        };
+        if !animation_targets
+            .validate(|owner| entities.binary_search_by_key(&owner, |row| row.id).is_ok())
+        {
+            return Err(CookedSceneError::Format(
+                "invalid animation target bindings",
+            ));
+        }
         reader.finish()?;
         if digest
             != wire::schema_digest(
@@ -79,6 +100,7 @@ impl<'a> CookedScene<'a> {
             assets,
             entities,
             columns,
+            animation_targets: Arc::new(animation_targets),
         })
     }
 
@@ -108,10 +130,21 @@ impl<'a> CookedScene<'a> {
         &self,
         registry: &CookedRegistry,
     ) -> Result<PreparedScene<'_>, CookedSceneError> {
-        Ok(PreparedScene {
+        let prepared = PreparedScene {
             columns: registry.prepare(self)?,
             entities: &self.entities,
-        })
+            animation_targets: &self.animation_targets,
+        };
+        if !self.animation_targets.validate(|owner| {
+            prepared
+                .row(owner)
+                .is_some_and(|row| row.get::<crate::components::AnimationSource>().is_some())
+        }) {
+            return Err(CookedSceneError::Format(
+                "animation binding owner has no animation source",
+            ));
+        }
+        Ok(prepared)
     }
 
     fn contains_entity(&self, id: EntityUuid) -> bool {
@@ -125,12 +158,20 @@ impl<'a> CookedScene<'a> {
 pub struct PreparedScene<'a> {
     columns: Vec<Box<dyn registry::ReadyColumn>>,
     entities: &'a [EntityRow],
+    animation_targets: &'a Arc<AnimationTargetBindings>,
 }
 
 impl PreparedScene<'_> {
     /// Visits scene rows in UUID order, matching the order of the instantiated entity map.
     pub fn rows(&self) -> impl ExactSizeIterator<Item = PreparedSceneRow<'_>> {
         (0..self.entities.len()).map(move |index| PreparedSceneRow { scene: self, index })
+    }
+
+    /// Looks up a stored row by its final scene UUID.
+    #[must_use]
+    pub fn row(&self, id: EntityUuid) -> Option<PreparedSceneRow<'_>> {
+        let index = self.entities.binary_search_by_key(&id, |row| row.id).ok()?;
+        Some(PreparedSceneRow { scene: self, index })
     }
 
     #[cfg(feature = "runtime")]
@@ -195,6 +236,28 @@ impl PreparedScene<'_> {
             row.parent
                 .map(|parent| (spawned[index], ChildOf(spawned[parent])))
         }));
+        #[cfg(feature = "runtime")]
+        if !self.animation_targets.is_empty() {
+            world.insert_batch(
+                self.entities
+                    .iter()
+                    .zip(&spawned)
+                    .filter_map(|(row, &entity)| {
+                        self.animation_targets
+                            .players
+                            .contains_key(&row.id)
+                            .then(|| {
+                                (
+                                    entity,
+                                    AnimationTargetScope(
+                                        Arc::clone(self.animation_targets),
+                                        row.id,
+                                    ),
+                                )
+                            })
+                    }),
+            );
+        }
         for column in self.columns {
             column.insert(world, &spawned);
         }
@@ -223,6 +286,29 @@ impl<'a> PreparedSceneRow<'a> {
         self.scene.entities[self.index]
             .parent
             .map(|index| self.scene.entities[index].id)
+    }
+
+    /// Resolves a track target relative to the author of the animation reference on this row.
+    #[must_use]
+    pub fn resolve_animation_target(&self, authored: EntityUuid) -> EntityUuid {
+        self.scene.animation_targets.resolve(self.id(), authored)
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn validate_schema_animation(
+        &self,
+        component: &nara_reflect::ComponentTypeId,
+        path: &nara_reflect::ComponentFieldPath,
+        value: &crate::animation::KeyframeValue,
+    ) -> Result<(), crate::animation::PropertyAnimationError> {
+        self.scene
+            .columns
+            .iter()
+            .find(|column| column.component_id() == component.as_str())
+            .ok_or_else(|| {
+                crate::animation::PropertyAnimationError::MissingApplier(component.clone())
+            })?
+            .validate_keyframe(self.index, path, value)
     }
 
     /// Returns a stored component value. Bevy inserts required components during spawning.

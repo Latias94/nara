@@ -394,6 +394,18 @@ fn field_accessors(fields: &[PersistentField], support: &TokenStream2) -> TokenS
             &mut self.#ident, &relative, value, &<Self as #support::Schema>::type_schema()?.fields()[#index],
         ))
     });
+    let preparers = fields.iter().enumerate().map(|(index, field)| {
+        let ident = &field.ident;
+        let id = &field.id;
+        quote!(#id => {
+            let value = <Self as #support::Schema>::prepare_native_field(
+                &self.#ident, &relative, value, &schema.fields()[#index], staged,
+            )?;
+            ::core::result::Result::Ok(value.map(|value| {
+                ::std::boxed::Box::new(move |component: &mut Self| component.#ident = value) as _
+            }))
+        })
+    });
     quote! {
         fn get_field(&self, path: &#support::ComponentFieldPath)
             -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError>
@@ -419,6 +431,23 @@ fn field_accessors(fields: &[PersistentField], support: &TokenStream2) -> TokenS
             let (field, relative) = #support::split_field_path(path)?;
             match field {
                 #(#writers,)*
+                _ => ::core::result::Result::Err(#support::ComponentCodecError::missing_field(field)),
+            }
+        }
+
+        fn prepare_field_write(
+            &self,
+            path: &#support::ComponentFieldPath,
+            value: #support::ComponentValue,
+            schema: &#support::TypeSchema,
+            staged: &mut ::core::option::Option<#support::ComponentValue>,
+        ) -> ::core::result::Result<
+            ::core::option::Option<::std::boxed::Box<dyn ::core::ops::FnOnce(&mut Self)>>,
+            #support::ComponentCodecError,
+        > {
+            let (field, relative) = #support::split_field_path(path)?;
+            match field {
+                #(#preparers,)*
                 _ => ::core::result::Result::Err(#support::ComponentCodecError::missing_field(field)),
             }
         }

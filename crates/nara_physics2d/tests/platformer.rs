@@ -261,6 +261,96 @@ fn platformer_distinguishes_climbable_and_sliding_slopes() {
 }
 
 #[test]
+fn platformer_launch_step_does_not_refresh_coyote_time() {
+    let mut app = physics_app();
+    app.world_mut().unwrap().spawn((
+        Collider2d::Box {
+            half_extents: Vec2::new(2.0, 0.5),
+        },
+        Transform2d::from_xy(0.0, -0.5),
+    ));
+    app.step_fixed(STEP).unwrap();
+    let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
+    let start = Vec2::new(0.0, 0.26);
+    let standing = move_at(&app, &character, start, Vec2::ZERO);
+    assert!(standing.grounded, "{standing:?}");
+    let physics = app.world().resource::<PhysicsWorld2d>();
+
+    for (step, speed) in [(STEP, 0.006), (Duration::from_nanos(8_333_333), 5.0)] {
+        let mut timers = PlatformerJumpTimers::new(step * 4, step * 2);
+        assert!(timers.tick(step, standing.grounded, true));
+        let launch = physics
+            .move_platformer(
+                &character,
+                PhysicsPose2d::new(start, 0.0),
+                Vec2::Y * speed * step.as_secs_f32(),
+                step,
+                PhysicsQueryFilter2d::default(),
+            )
+            .unwrap();
+        assert!(launch.translation.y > 0.0, "{step:?}: {launch:?}");
+        assert!(!launch.grounded, "{step:?}: {launch:?}");
+        assert_eq!(launch.slope_angle, None, "{step:?}: {launch:?}");
+        assert!(!timers.tick(step, launch.grounded, false));
+        assert!(!timers.tick(step, false, true), "{step:?}");
+    }
+}
+
+#[test]
+fn platformer_slope_probe_and_snap_agree_across_repeated_slides() {
+    let mut app = physics_app();
+    app.world_mut().unwrap().spawn((
+        Collider2d::Box {
+            half_extents: Vec2::new(5.0, 0.25),
+        },
+        Transform2d {
+            rotation: FRAC_PI_6,
+            ..Transform2d::IDENTITY
+        },
+    ));
+    app.step_fixed(STEP).unwrap();
+    let character = PlatformerCharacter::new(
+        CIRCLE,
+        PlatformerConfig {
+            snap_to_ground: Some(0.2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tangent = Vec2::new(FRAC_PI_6.cos(), FRAC_PI_6.sin());
+    let normal = Vec2::new(-tangent.y, tangent.x);
+    let mut position = normal * 0.53 + tangent;
+
+    let standing = move_at(&app, &character, position, Vec2::ZERO);
+    assert!(standing.grounded, "{standing:?}");
+    assert!(
+        standing
+            .slope_angle
+            .is_some_and(|angle| (angle - FRAC_PI_6).abs() < 0.02),
+        "{standing:?}"
+    );
+    for _ in 0..6 {
+        let downhill = move_at(&app, &character, position, Vec2::new(-0.24, -0.01));
+        assert!(downhill.translation.y < -0.1, "{downhill:?}");
+        position += downhill.translation;
+        assert!((position.dot(normal) - 0.51).abs() < 0.002, "{position:?}");
+
+        let uphill = move_at(&app, &character, position, Vec2::new(0.2, -0.02));
+        assert!(uphill.translation.y > 0.04, "{uphill:?}");
+        position += uphill.translation;
+        for movement in [downhill, uphill] {
+            assert!(movement.grounded, "{movement:?}");
+            assert!(
+                movement
+                    .slope_angle
+                    .is_some_and(|angle| (angle - FRAC_PI_6).abs() < 0.02),
+                "{movement:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn platformer_steps_up_a_small_solid_ledge() {
     let mut app = physics_app();
     let world = app.world_mut().unwrap();
@@ -395,6 +485,141 @@ fn platformer_jumps_through_one_way_shapes_and_lands_from_above() {
     assert!(
         landing.grounded && (landing.translation.y - 0.615).abs() < 0.005,
         "{landing:?}"
+    );
+}
+
+fn one_way_floor(half_width: f32) -> (Collider2d, Transform2d, CollisionGroups2d) {
+    (
+        Collider2d::Box {
+            half_extents: Vec2::new(half_width, 0.125),
+        },
+        Transform2d::from_xy(0.0, -0.125),
+        CollisionGroups2d {
+            memberships: ONE_WAY,
+            filters: u32::MAX,
+        },
+    )
+}
+
+#[test]
+fn platformer_one_way_top_tolerates_roundoff_but_allows_passage_from_below() {
+    let mut app = physics_app();
+    app.world_mut().unwrap().spawn(one_way_floor(1.0));
+    app.step_fixed(STEP).unwrap();
+    let character = PlatformerCharacter::new(
+        CIRCLE,
+        PlatformerConfig {
+            one_way_layer: Some(ONE_WAY),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fall = Vec2::NEG_Y * 0.05;
+    let start = Vec2::new(0.0, 0.25 - 1.0e-6);
+    let landing = move_at(&app, &character, start, fall);
+    assert!(landing.grounded, "{landing:?}");
+    assert!(landing.translation.y >= -1.0e-6, "{landing:?}");
+    assert!(landing.slope_angle.is_some_and(|angle| angle < 0.01));
+
+    let below = Vec2::new(0.0, 0.23);
+    let passing = move_at(&app, &character, below, fall);
+    assert!(!passing.grounded, "{passing:?}");
+    assert_eq!(passing.translation, fall);
+}
+
+#[test]
+fn platformer_one_way_corner_landing_keeps_round_shapes_supported() {
+    let mut app = physics_app();
+    app.world_mut().unwrap().spawn(one_way_floor(1.0));
+    app.step_fixed(STEP).unwrap();
+    let config = PlatformerConfig {
+        one_way_layer: Some(ONE_WAY),
+        ..Default::default()
+    };
+    let capsule = Collider2d::CapsuleY {
+        half_height: 0.25,
+        radius: 0.25,
+    };
+    for shape in [CIRCLE, capsule] {
+        let character = PlatformerCharacter::new(shape, config).unwrap();
+        let start = Vec2::new(1.1, 1.0);
+        let landing = move_at(&app, &character, start, Vec2::NEG_Y);
+        assert!(landing.grounded, "{shape:?}: {landing:?}");
+        assert_eq!(landing.collision_count, 1, "{shape:?}: {landing:?}");
+        let mut position = start + landing.translation;
+        let support_angle = landing.slope_angle.unwrap();
+        for desired in [Vec2::ZERO, Vec2::NEG_Y * 0.05, Vec2::NEG_Y * 0.05] {
+            let standing = move_at(&app, &character, position, desired);
+            assert!(standing.grounded, "{shape:?}: {standing:?}");
+            assert!(
+                standing.translation.y.abs() < 0.001,
+                "{shape:?}: {standing:?}"
+            );
+            assert!(
+                standing
+                    .slope_angle
+                    .is_some_and(|angle| (angle - support_angle).abs() < 0.02),
+                "{shape:?}: {standing:?}"
+            );
+            position += standing.translation;
+        }
+    }
+}
+
+#[test]
+fn platformer_horizontal_ceiling_deflection_lands_on_one_way() {
+    assert_ceiling_slide_respects_one_way_top(0.0);
+}
+
+#[test]
+fn platformer_lateral_slide_after_landing_respects_one_way_top() {
+    assert_ceiling_slide_respects_one_way_top(-0.65);
+}
+
+fn assert_ceiling_slide_respects_one_way_top(desired_y: f32) {
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    world.spawn(one_way_floor(4.0));
+    world.spawn((
+        Collider2d::Box {
+            half_extents: Vec2::new(4.0, 0.125),
+        },
+        Transform2d {
+            rotation: -FRAC_PI_6,
+            ..Transform2d::from_xy(0.0, 0.95)
+        },
+    ));
+    app.step_fixed(STEP).unwrap();
+    let character = PlatformerCharacter::new(
+        CIRCLE,
+        PlatformerConfig {
+            one_way_layer: Some(ONE_WAY),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let start = Vec2::new(-1.0, 0.58);
+    let landing = move_at(&app, &character, start, Vec2::new(2.0, desired_y));
+    assert!(
+        landing.hit_ceiling && landing.grounded,
+        "{desired_y}: {landing:?}"
+    );
+    assert!(landing.slope_angle.is_some_and(|angle| angle < 0.01));
+    let position = start + landing.translation;
+    assert!(
+        (position.y - 0.26).abs() < 0.002,
+        "{desired_y}: {position:?}"
+    );
+    assert!(
+        (0.25..0.46).contains(&position.x),
+        "{desired_y}: {position:?}"
+    );
+
+    let held = move_at(&app, &character, position, Vec2::new(0.25, -0.05));
+    assert!(
+        held.grounded && held.translation.length() < 0.002,
+        "{desired_y}: {held:?}"
     );
 }
 

@@ -127,7 +127,6 @@ struct TileBufferKey {
 }
 
 struct TileBuffer {
-    revision: u64,
     instances: Vec<QuadInstance>,
     buffer: wgpu::Buffer,
     used_at: u64,
@@ -159,36 +158,52 @@ impl TileBuffers {
                 coord: chunk.change.coord,
             };
             let bytes: &[u8] = bytemuck::cast_slice(&instances);
-            if let Some(entry) = self.resident.get_mut(&key)
-                && entry.revision == chunk.change.revision
-                && bytemuck::cast_slice::<_, u8>(&entry.instances) == bytes
-            {
-                entry.used_at = frame;
-                prepared.insert(chunk, entry.buffer.clone());
-                continue;
-            }
             let size = bytes.len() as u64;
             if size > max_buffer_size {
                 return Err(WgpuRenderError::Capacity(
                     "tile chunk exceeds the device buffer limit",
                 ));
             }
+            // Queue writes follow earlier submissions and precede this submission's draws.
+            // Another revision in the same submission needs a separate buffer.
+            if let Some(entry) = self.resident.get_mut(&key)
+                && entry.used_at != frame
+                && entry.buffer.size() >= size
+            {
+                // Camera movement and culling can change the bytes at the same tile revision.
+                if bytemuck::cast_slice::<_, u8>(&entry.instances) != bytes {
+                    write_tile_instances(ctx, &entry.buffer, bytes);
+                    entry.instances = instances;
+                }
+                entry.used_at = frame;
+                prepared.insert(chunk, entry.buffer.clone());
+                continue;
+            }
+
+            let cache = self
+                .resident
+                .get(&key)
+                .map_or(self.resident.len() < MAX_CACHED_CHUNKS, |entry| {
+                    entry.used_at != frame
+                });
+            let capacity = if cache {
+                size.next_power_of_two().min(max_buffer_size)
+            } else {
+                size
+            };
             let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("nara_tile_chunk_instances"),
-                size,
+                size: capacity,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             ctx.work.created_buffer_calls = ctx.work.created_buffer_calls.saturating_add(1);
-            ctx.queue.write_buffer(&buffer, 0, bytes);
-            ctx.work.issued_buffer_write_calls =
-                ctx.work.issued_buffer_write_calls.saturating_add(1);
+            write_tile_instances(ctx, &buffer, bytes);
             prepared.insert(chunk, buffer.clone());
-            if self.resident.len() < MAX_CACHED_CHUNKS || self.resident.contains_key(&key) {
+            if cache {
                 self.resident.insert(
                     key,
                     TileBuffer {
-                        revision: chunk.change.revision,
                         instances,
                         buffer,
                         used_at: frame,
@@ -198,4 +213,9 @@ impl TileBuffers {
         }
         Ok(prepared)
     }
+}
+
+fn write_tile_instances(ctx: &mut RenderPassContext<'_>, buffer: &wgpu::Buffer, bytes: &[u8]) {
+    ctx.queue.write_buffer(buffer, 0, bytes);
+    ctx.work.issued_buffer_write_calls = ctx.work.issued_buffer_write_calls.saturating_add(1);
 }

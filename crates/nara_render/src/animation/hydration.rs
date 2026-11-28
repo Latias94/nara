@@ -1,23 +1,53 @@
 use nara_app::{App, CoreStage, PluginError};
-use nara_asset::{AssetError, AssetLoadSet, AssetServer, AssetStates, Assets, Handle, LoadState};
-use nara_core::AssetId;
-use nara_ecs::{
-    Commands, Component, Entity, EntityWorldMut, IntoScheduleConfigs, Or, Query, Res, ResMut, With,
-    World,
-    bevy_ecs::error::{BevyError, warn},
+use nara_asset::{
+    AssetError, AssetLoadSet, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates, Assets,
+    Handle, ImportedProductId, LoadState,
 };
-use nara_scene::{SceneUpdateSet, components::SpriteAnimatorSource};
+use nara_core::{AssetId, EntityUuid};
+use nara_ecs::{
+    Commands, Component, DetectChanges, DetectChangesMut, Entity, EntityWorldMut,
+    IntoScheduleConfigs, Or, Query, Res, ResMut, With, World,
+    bevy_ecs::error::{BevyError, warn},
+    schedule::SystemSet,
+};
+use nara_scene::{
+    SceneUpdateSet, components::SpriteAnimatorSource, register_scene_dependency_validator,
+};
 
-use super::{SpriteAnimationSet, SpriteAnimator};
+use super::{SpriteAnimationSet, SpriteAnimator, validate_sprite_animation_clip};
+use crate::sprite::Sprite;
+
+/// Hydrates authored sprite animators and samples their regions in `TaskUpdate`.
+/// Runs after asset publication, scene switches, and authored sprite hydration when installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub struct SpriteAnimationHydrationSet;
 
 pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
-    app.add_systems(
-        CoreStage::TaskUpdate,
-        hydrate_animators
-            .after(AssetLoadSet::Publish)
-            .after(SceneUpdateSet),
-    )?;
-    Ok(())
+    let hydration = hydrate_animators
+        .in_set(SpriteAnimationHydrationSet)
+        .after(AssetLoadSet::Publish)
+        .after(SceneUpdateSet);
+    #[cfg(feature = "sprite-source-hydration")]
+    let hydration = hydration.after(crate::sprite::SpriteSourceHydrationSet);
+    app.add_systems(CoreStage::TaskUpdate, hydration)?;
+    register_scene_dependency_validator(app, validate_resident_clip)
+}
+
+fn animation_set_handle(server: &AssetServer, id: AssetId) -> Option<Handle<SpriteAnimationSet>> {
+    let product = AssetProductRef::new(id.into(), ImportedProductId::PRIMARY).ok()?;
+    server.get_product_handle(product)
+}
+
+fn validate_resident_clip(
+    world: &World,
+    entity: EntityUuid,
+    source: &SpriteAnimatorSource,
+) -> Result<(), String> {
+    let server = world.resource::<AssetServer>();
+    let sets = world.resource::<Assets<SpriteAnimationSet>>();
+    let set = animation_set_handle(server, source.set).and_then(|handle| sets.get(handle));
+    validate_sprite_animation_clip(entity, source.set, &source.clip, set)
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Component)]
@@ -26,6 +56,7 @@ struct AnimatorRequest {
     source_generation: u64,
     handle: Option<Handle<SpriteAnimationSet>>,
     applied_clip: Option<String>,
+    sampled_revision: Option<AssetSlotRevision>,
 }
 
 type AnimatorSources<'w, 's> = Query<
@@ -35,6 +66,7 @@ type AnimatorSources<'w, 's> = Query<
         Entity,
         Option<&'static SpriteAnimatorSource>,
         Option<&'static mut SpriteAnimator>,
+        Option<&'static mut Sprite>,
         Option<&'static mut AnimatorRequest>,
     ),
     Or<(With<SpriteAnimatorSource>, With<AnimatorRequest>)>,
@@ -48,7 +80,7 @@ fn hydrate_animators(
     assets: Res<Assets<SpriteAnimationSet>>,
 ) {
     let source_generation = server.runtime_source_generation();
-    for (entity, source, animator, mut cached) in &mut sources {
+    for (entity, source, mut animator, sprite, mut cached) in &mut sources {
         let Some(source) = source else {
             commands
                 .entity(entity)
@@ -83,24 +115,28 @@ fn hydrate_animators(
                 source_generation,
                 handle: None,
                 applied_clip: None,
+                sampled_revision: None,
             })
         });
         if refresh {
-            let handle = match server.load_id(source.set) {
-                Ok(handle) => Some(handle),
-                Err(AssetError::MissingRuntimeSource) => None,
-                Err(error) => {
-                    commands.queue_handled(
-                        move |_: &mut World| -> Result<(), BevyError> {
-                            Err(BevyError::warning(format!(
-                                "sprite animator source on {entity} could not load its set: {error}"
-                            )))
-                        },
-                        warn,
-                    );
-                    None
-                }
-            };
+            // A remount changes where future loads read. Published sets keep their handles.
+            let handle = animation_set_handle(&server, source.set)
+                .filter(|&handle| assets.get(handle).is_some())
+                .or_else(|| match server.load_id(source.set) {
+                    Ok(handle) => Some(handle),
+                    Err(AssetError::MissingRuntimeSource) => None,
+                    Err(error) => {
+                        commands.queue_handled(
+                            move |_: &mut World| -> Result<(), BevyError> {
+                                Err(BevyError::warning(format!(
+                                    "sprite animator source on {entity} could not load its set: {error}"
+                                )))
+                            },
+                            warn,
+                        );
+                        None
+                    }
+                });
             if request.id != source.set || request.handle != handle {
                 request.applied_clip = None;
             }
@@ -109,20 +145,43 @@ fn hydrate_animators(
             request.handle = handle;
         }
 
+        let mut generated = None;
         if let Some(handle) = request.handle
             && (request.applied_clip.as_deref() != Some(source.clip.as_str()) || animator.is_none())
             && assets
                 .get(handle)
                 .is_some_and(|set| set.get(&source.clip).is_some())
         {
-            if let Some(mut animator) = animator {
+            if let Some(animator) = animator.as_deref_mut() {
                 animator.apply_source(handle, &source.clip);
             } else {
                 let mut animator = SpriteAnimator::new(handle, source.clip.as_str());
                 animator.generated_by_source = true;
-                commands.entity(entity).try_insert_if_new(animator);
+                generated = Some(animator);
             }
             request.applied_clip = Some(source.clip.clone());
+            request.sampled_revision = None;
+        }
+        if request.applied_clip.is_some()
+            && let Some(sprite) = sprite
+            && let Some(animator) = generated.as_ref().or(animator.as_deref())
+        {
+            let revision = assets.slot_revision(animator.set());
+            if (request.sampled_revision.as_ref() != Some(&revision) || sprite.is_added())
+                && let Some(clip) = assets
+                    .get(animator.set())
+                    .and_then(|set| set.get(animator.clip()))
+            {
+                // Synchronize the presented frame while playback schedules may be paused.
+                let region = clip.sample(animator.elapsed()).region;
+                sprite
+                    .map_unchanged(|sprite| &mut sprite.texture_region)
+                    .set_if_neq(Some(region));
+                request.sampled_revision = Some(revision);
+            }
+        }
+        if let Some(animator) = generated {
+            commands.entity(entity).try_insert_if_new(animator);
         }
         if let Some(next) = next {
             commands.entity(entity).try_insert(next);

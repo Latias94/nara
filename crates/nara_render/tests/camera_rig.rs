@@ -241,6 +241,8 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
         app.world().get::<CameraShake2d>(first).unwrap().trauma,
         0.75
     );
+
+    advance(&mut app, 250);
     let remaining_offset = (center(&app, first) - anchor).abs();
     assert!(
         remaining_offset
@@ -248,8 +250,8 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
             .all()
     );
 
-    advance(&mut app, 250);
     advance(&mut app, 125);
+    advance(&mut app, 0);
     for camera in cameras {
         assert_eq!(center(&app, camera), anchor);
         assert_eq!(app.world().get::<Transform2d>(camera), Some(&transform));
@@ -262,6 +264,38 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
             anchor + Vec2::X * 50.0
         );
     }
+}
+
+#[test]
+fn shake_displays_the_full_impulse_before_a_long_frame_consumes_it() {
+    let mut app = app(false);
+    let world = app.world_mut().unwrap();
+    let mut shake = CameraShake2d::default();
+    shake.add_trauma(0.125);
+    let camera = world
+        .spawn((image_camera(100.0), Transform2d::IDENTITY, shake))
+        .id();
+    let reference = world
+        .spawn((
+            image_camera(100.0),
+            Transform2d::IDENTITY,
+            CameraShake2d {
+                decay: 0.0,
+                ..shake
+            },
+        ))
+        .id();
+
+    advance(&mut app, 250);
+    assert_ne!(center(&app, camera), Vec2::ZERO);
+    assert_eq!(view(&app, camera).mapping, view(&app, reference).mapping);
+    assert_eq!(
+        app.world().get::<CameraShake2d>(camera).unwrap().trauma,
+        0.0
+    );
+
+    advance(&mut app, 0);
+    assert_eq!(center(&app, camera), Vec2::ZERO);
 }
 
 #[test]
@@ -296,6 +330,82 @@ fn invalid_effects_and_non_finite_targets_keep_the_camera_renderable() {
         .insert(Transform2d::from_xy(18.5, -3.25));
     advance(&mut app, 0);
     assert_eq!(center(&app, camera), Vec2::new(18.5, -3.25));
+}
+
+#[cfg(feature = "camera-scene")]
+#[test]
+fn authored_camera_reload_hydrates_in_paused_tasks_and_preserves_runtime_fields() {
+    use nara_app::{RuntimeInstance, RuntimeState, RuntimeTimeSettings};
+    use nara_core::Color;
+    use nara_ecs::{Local, Query, schedule::IntoScheduleConfigs};
+    use nara_render::{ViewLoadOp, camera::CameraSourceHydrationSet};
+    use nara_scene::components::Camera2dSource;
+
+    let mut app = app(false);
+    app.insert_resource(RuntimeTimeSettings::default().with_paused(true))
+        .unwrap();
+    let mut initial = image_camera(90.0);
+    initial.clear_color = Some(Color::BLACK);
+    let source = Camera2dSource {
+        viewport_height: 120.0,
+        ..Camera2dSource::default()
+    };
+    let updated = Camera2dSource {
+        viewport_height: 180.0,
+        clear_color: Some(Color::WHITE),
+        order: -4,
+        ..source
+    };
+    let camera = app.world_mut().unwrap().spawn((initial, source)).id();
+    let override_height = 75.0;
+    let expected = Camera2d {
+        viewport_height: override_height,
+        clear_color: updated.clear_color,
+        order: updated.order,
+        ..initial
+    };
+    app.add_systems(
+        CoreStage::TaskUpdate,
+        (
+            (move |mut commands: Commands, mut drove_once: Local<bool>| {
+                if *drove_once {
+                    commands.entity(camera).insert(updated);
+                }
+                *drove_once = true;
+            })
+            .before(CameraSourceHydrationSet),
+            (move |cameras: Query<(&Camera2dSource, &Camera2d)>| {
+                let (source, actual) = cameras.get(camera).unwrap();
+                if *source == updated {
+                    assert_eq!(*actual, expected);
+                } else {
+                    assert_eq!(actual.viewport_height, source.viewport_height);
+                    assert_eq!(actual.clear_color, source.clear_color);
+                }
+            })
+            .after(CameraSourceHydrationSet),
+        ),
+    )
+    .unwrap();
+
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    assert_eq!(runtime.state(), RuntimeState::Paused);
+    runtime.drive(Duration::ZERO).unwrap();
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.get_mut::<Camera2d>(camera).unwrap().viewport_height = override_height;
+            })
+        })
+        .unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    assert_eq!(runtime.world().get::<Camera2d>(camera), Some(&expected));
+    let extracted = &runtime.world().resource::<ExtractedViews>().as_slice()[0];
+    assert_eq!(extracted.camera_entity, camera);
+    assert_eq!(extracted.load, ViewLoadOp::Clear(Color::WHITE));
+    let half_height = expected.viewport_height / 2.0;
+    assert_eq!(extracted.mapping.clip_to_world(Vec2::Y).y, half_height);
+    runtime.finish().unwrap();
 }
 
 #[cfg(feature = "camera-scene")]

@@ -329,6 +329,7 @@ mod tests {
     fn snapshot_resolves_prefabs_from_the_captured_source_cut() {
         use nara_scene::{
             authoring::{PrefabInstance, builtin_component_schemas},
+            components::AnimationSource,
             spatial::Transform2d,
         };
 
@@ -347,7 +348,12 @@ mod tests {
             "a6086d96-7d01-4142-8129-2afa8585b463".parse().unwrap(),
             "Prefab",
         );
+        let authored_root = row.id;
         row.set(&Transform2d::from_xy(20.0, 0.0)).unwrap();
+        row.set(&AnimationSource {
+            clip: "01951a29-2e18-7000-9000-000000000004".parse().unwrap(),
+        })
+        .unwrap();
         prefab.entities.push(row);
         let captured = BTreeMap::from([(asset, prefab)]);
         let mut live = captured.clone();
@@ -362,6 +368,10 @@ mod tests {
         let roundtrip = SceneDocument::parse_with(&saved, catalog.components()).unwrap();
         assert_eq!(roundtrip.entities[0].id, instance);
         assert!(roundtrip.entities[0].prefab.is_none());
+        assert_eq!(
+            roundtrip.animation_targets.resolve(instance, authored_root),
+            instance
+        );
         let pose = roundtrip.entities[0]
             .typed::<Transform2d>()
             .unwrap()

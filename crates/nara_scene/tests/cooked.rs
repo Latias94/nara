@@ -49,6 +49,7 @@ fn document(value: u128, entities: Vec<SceneEntity>) -> SceneDocument {
         id: DocumentId::try_from_uuid(Uuid::from_u128(value)).unwrap(),
         assets: BTreeMap::new(),
         entities,
+        animation_targets: Default::default(),
     }
 }
 
@@ -295,10 +296,10 @@ fn rejects_broken_headers_identity_tables_and_truncation() {
         );
     }
     let mut changed = bytes.clone();
-    changed[4] = 2;
+    changed[4] = 3;
     assert!(matches!(
         CookedScene::parse(&changed),
-        Err(CookedSceneError::UnsupportedVersion(2))
+        Err(CookedSceneError::UnsupportedVersion(3))
     ));
     changed[4] = 1;
     changed[6] = 1;

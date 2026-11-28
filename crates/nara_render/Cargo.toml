@@ -30,6 +30,8 @@ wgpu = { workspace = true, optional = true }
 [dev-dependencies]
 nara_asset = { workspace = true, features = ["cooked"] }
 nara_input.workspace = true
+nara_reflect.workspace = true
+nara_scene = { workspace = true, features = ["cook"] }
 
 [features]
 default = []

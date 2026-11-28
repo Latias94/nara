@@ -20,8 +20,8 @@ pub mod spatial;
 pub use runtime::{
     RegisterSceneComponent, ResolveTilemapAssets, SCENE_PLUGIN_ID, SceneAsset, SceneAssetError,
     SceneAssetLoader, SceneError, SceneEvent, SceneInstanceId, SceneLoadState, SceneManager,
-    SceneMember, ScenePlugin, SceneRegistry, SceneUpdateSet, TilemapAsset, switch_scene_asset_sync,
-    switch_scene_sync,
+    SceneMember, ScenePlugin, SceneRegistry, SceneUpdateSet, TilemapAsset,
+    register_scene_dependency_validator, switch_scene_asset_sync, switch_scene_sync,
 };
 pub use spatial::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet, Visibility};
 

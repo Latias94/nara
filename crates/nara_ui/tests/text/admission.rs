@@ -67,6 +67,25 @@ fn a_face_without_a_character_map_is_rejected_before_publication() {
 }
 
 #[test]
+fn character_map_requires_a_unicode_platform_and_encoding() {
+    let format6: Vec<_> = [6_u16, 12, 0, u16::from(b'A'), 1, 1]
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    for (platform, encoding) in [(0, 5), (0, 7), (1, 0), (3, 0), (3, 2), (3, 10)] {
+        let bytes = font_with_cmap(platform, encoding, &format6);
+        assert_eq!(
+            FontFace::validate_bytes(&bytes, 0),
+            Err(FontFaceError::Malformed)
+        );
+    }
+    for (platform, encoding) in [(0, 3), (3, 1)] {
+        let bytes = font_with_cmap(platform, encoding, &format6);
+        assert_eq!(FontFace::validate_bytes(&bytes, 0), Ok(()));
+    }
+}
+
+#[test]
 fn oversized_font_is_rejected_before_parser_work() {
     let oversized = vec![0; MAX_FONT_CONTAINER_BYTES + 1];
     assert_eq!(
@@ -76,6 +95,25 @@ fn oversized_font_is_rejected_before_parser_work() {
             maximum: MAX_FONT_CONTAINER_BYTES,
         })
     );
+}
+
+fn font_with_cmap(platform: u16, encoding: u16, subtable: &[u8]) -> Vec<u8> {
+    let mut bytes = BUNDLED_BYTES.to_vec();
+    let table_count = usize::from(u16::from_be_bytes(bytes[4..6].try_into().unwrap()));
+    let record = bytes[12..12 + table_count * 16]
+        .chunks_exact_mut(16)
+        .find(|record| &record[..4] == b"cmap")
+        .unwrap();
+    let offset = u32::from_be_bytes(record[8..12].try_into().unwrap()) as usize;
+    let length = 12 + subtable.len();
+    record[12..16].copy_from_slice(&(length as u32).to_be_bytes());
+    let cmap = &mut bytes[offset..offset + length];
+    cmap[..4].copy_from_slice(&[0, 0, 0, 1]);
+    cmap[4..6].copy_from_slice(&platform.to_be_bytes());
+    cmap[6..8].copy_from_slice(&encoding.to_be_bytes());
+    cmap[8..12].copy_from_slice(&12_u32.to_be_bytes());
+    cmap[12..].copy_from_slice(subtable);
+    bytes
 }
 
 fn sha256(bytes: &[u8]) -> String {

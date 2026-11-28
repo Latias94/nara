@@ -21,7 +21,8 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
 }
 
 fn highlight(pixel: vec2i, last: vec2i) -> vec3f {
-    let rgb = max(textureLoad(source, min(pixel, last), 0).rgb, vec3f(0.0));
+    // A scene attachment can yield infinity when a highlight exceeds the f16 range.
+    let rgb = clamp(textureLoad(source, min(pixel, last), 0).rgb, vec3f(0.0), vec3f(65504.0));
     let peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb * (max(peak - settings.bloom_threshold, 0.0) / max(peak, 0.00001));
 }
@@ -75,7 +76,7 @@ fn composite(pixel: vec2i, glow: vec3f) -> vec4f {
     var rgb = scene.rgb + glow * (settings.bloom_intensity * alpha);
     if settings.vignette_intensity > 0.0 {
         let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(textureDimensions(source));
-        let distance = length(uv * 2.0 - vec2f(1.0));
+        let distance = length(uv * 2.0 - vec2f(1.0)) * 0.70710678;
         let width = max(settings.vignette_smoothness, 0.0001);
         rgb *= 1.0 - smoothstep(1.0 - width, 1.0, distance) * settings.vignette_intensity;
     }

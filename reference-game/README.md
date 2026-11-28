@@ -18,7 +18,8 @@ cargo run --features desktop
 ```
 
 Add `-- --verify-first-present` to exit successfully after the primary window presents a frame with
-HUD glyphs. The probe requests exit if that evidence has not arrived within 15 seconds.
+both world sprites and HUD glyphs. The probe requests exit if that evidence has not arrived within
+15 seconds.
 Use `-- --verify-gameplay` to fly the packaged arena's route to the first power cell and wait
 for the resulting HUD to present before exiting.
 
@@ -49,8 +50,10 @@ Both original smoke flags run with in-memory progress.
 Run `game --verify-r2 <save-dir>` for a full replay in a fresh disposable save directory. The
 probe takes a patrol hit to exercise camera shake, restarts, clears both sectors, and reads both
 clear times back from `r2-verification.nsav`. `NIGHT_RELAY_R2` reports the device audio peak,
-presented animation and effects, merged Sector 2 walls, and frames with bloom and additive
-particles that created no new WGPU textures or buffers.
+presented animation and effects, merged Sector 2 walls, and the visible sector fade through its
+completion. The probe requires eight consecutive Sector 2 presentations with tiles, a moving
+camera, bloom, additive particles, and zero explicit Nara texture and buffer creations. Buffer
+uploads are reported separately.
 
 ## Scene and Editor Play
 
@@ -91,13 +94,14 @@ materials still follow their project assets. Play keeps progress in memory and l
 and project assets on disk as supplied by the editor and watcher.
 
 The editor launches `game --editor-play <scene-path>` with piped stdin. It receives
-`NARA_EDITOR ready` after the first game frame with HUD. Send `pause`, `step`, or `resume`, one
+`NARA_EDITOR ready` after the first frame with world sprites and HUD. Send `pause`, `step`, or `resume`, one
 line at a time. The game replies with `NARA_EDITOR paused`, `NARA_EDITOR stepped`, or
 `NARA_EDITOR running` when the runtime applies that control. A step advances one fixed tick while
 paused. The supervisor owns process termination. Closing a piped stdin also retires the game.
 
 Set `NARA_RELOAD_TRACE=1` for measurement. Each changed revision emits `NIGHT_RELAY_RELOAD` with
-its application and native presentation frame indices, plus scene, image, and material changes.
+its application and native presentation frame indices, plus scene, image, material, audio,
+tileset, and animation changes.
 Measure from a source save to receipt of this line after the matching game frame presents.
 
 ## Headless

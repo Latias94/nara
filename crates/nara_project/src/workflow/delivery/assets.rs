@@ -18,7 +18,9 @@ use nara_audio::{AudioClipSource, AudioCodec, NAUD_HEADER_BYTES, cook_audio, coo
 use nara_core::{AssetId, EntityUuid, Vec4, vfs::DirAssetSource};
 use nara_reflect::ComponentSchemaCatalog;
 use nara_render::{
-    animation::{MAX_SPRITE_ANIMATION_SOURCE_BYTES, SpriteAnimationSet},
+    animation::{
+        MAX_SPRITE_ANIMATION_SOURCE_BYTES, SpriteAnimationSet, validate_sprite_animation_clip,
+    },
     material::SpriteMaterialAsset,
 };
 use nara_scene::{
@@ -69,10 +71,17 @@ struct TilemapReference {
     largest_cell: u16,
 }
 
+struct SpriteAnimationReference {
+    scene: AssetId,
+    entity: EntityUuid,
+    clip: String,
+}
+
 #[derive(Default)]
-struct TilemapLinks {
-    maps: Vec<TilemapReference>,
+struct SceneAssetLinks {
+    tilemaps: Vec<TilemapReference>,
     tile_counts: BTreeMap<AssetId, usize>,
+    sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
 }
 
 impl Cooker {
@@ -116,10 +125,10 @@ impl Cooker {
             self.require_importer(*id, SCENE)?;
         }
         let mut pack = BTreeMap::new();
-        let mut tilemaps = TilemapLinks::default();
+        let mut links = SceneAssetLinks::default();
         while let Some(id) = pending.pop_first() {
             check_stop(stop)?;
-            let (payload, dependencies, hit) = self.cook_asset(id, &mut tilemaps)?;
+            let (payload, dependencies, hit) = self.cook_asset(id, &mut links)?;
             if hit {
                 self.cache_hits += 1;
             } else {
@@ -128,8 +137,8 @@ impl Cooker {
             pack.insert(id, payload);
             pending.extend(dependencies.into_iter().filter(|id| !pack.contains_key(id)));
         }
-        for map in tilemaps.maps {
-            let tiles = *tilemaps
+        for map in links.tilemaps {
+            let tiles = *links
                 .tile_counts
                 .get(&map.tileset)
                 .ok_or(DeliveryError::MissingAsset(map.tileset))?;
@@ -138,6 +147,25 @@ impl Cooker {
                     "tilemap on {} selects tile {} from tileset '{}' with {tiles} tiles",
                     map.entity, map.largest_cell, map.tileset
                 )));
+            }
+        }
+        for (id, references) in links.sprite_animations {
+            check_stop(stop)?;
+            let asset = self.asset(id)?;
+            let set = pack
+                .get(&id)
+                .map(|payload| SpriteAnimationSet::from_cooked(&payload.bytes))
+                .transpose()
+                .map_err(|error| asset.error(error))?;
+            for reference in references {
+                if let Err(error) = validate_sprite_animation_clip(
+                    reference.entity,
+                    id,
+                    &reference.clip,
+                    set.as_ref(),
+                ) {
+                    return Err(self.asset(reference.scene)?.error(error));
+                }
             }
         }
         Ok(Pack(pack))
@@ -163,12 +191,12 @@ impl Cooker {
     fn cook_asset(
         &self,
         id: AssetId,
-        tilemaps: &mut TilemapLinks,
+        links: &mut SceneAssetLinks,
     ) -> Result<(Payload, Vec<AssetId>, bool), DeliveryError> {
         let asset = self.asset(id)?;
         let (kind, bytes, dependencies, hit) = match asset.meta.importer() {
             SCENE => {
-                let (bytes, dependencies, hit) = self.cook_scene(asset, &mut tilemaps.maps)?;
+                let (bytes, dependencies, hit) = self.cook_scene(asset, links)?;
                 (NpakEntryKind::Scene, bytes, dependencies, hit)
             }
             IMAGE => {
@@ -231,7 +259,7 @@ impl Cooker {
                 let tileset =
                     TileSetAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 self.require_importer(tileset.image, IMAGE)?;
-                tilemaps.tile_counts.insert(id, tileset.tiles.len());
+                links.tile_counts.insert(id, tileset.tiles.len());
                 (NpakEntryKind::TileSet, bytes, vec![tileset.image], hit)
             }
             SPRITE_ANIMATION => {
@@ -296,7 +324,7 @@ impl Cooker {
     fn cook_scene(
         &self,
         asset: Source<'_>,
-        tilemaps: &mut Vec<TilemapReference>,
+        links: &mut SceneAssetLinks,
     ) -> Result<(Vec<u8>, Vec<AssetId>, bool), DeliveryError> {
         let source = self.read(asset, DOCUMENT_LIMIT)?;
         let scene = self.parse_document(asset, &source)?;
@@ -316,7 +344,7 @@ impl Cooker {
             fingerprint.update(id.as_uuid().as_bytes());
             fingerprint.update(hash.as_bytes());
         }
-        let version = format!("nara.scene.nscn.v1.{}", fingerprint.finalize().to_hex());
+        let version = format!("nara.scene.nscn.v2.{}", fingerprint.finalize().to_hex());
         let (bytes, hit) = self.cached(asset, source, &version, |_| {
             cook_flattened_scene(&expanded.document, &self.catalog)
                 .map(|scene| scene.bytes)
@@ -359,7 +387,7 @@ impl Cooker {
                 .map_err(|error| asset.error(error))?
             {
                 self.require_importer(map.tileset, TILESET)?;
-                tilemaps.push(TilemapReference {
+                links.tilemaps.push(TilemapReference {
                     scene: asset.id,
                     entity: row.id,
                     tileset: map.tileset,
@@ -371,6 +399,15 @@ impl Cooker {
                 .map_err(|error| asset.error(error))?
             {
                 self.require_importer(animation.set, SPRITE_ANIMATION)?;
+                links
+                    .sprite_animations
+                    .entry(animation.set)
+                    .or_default()
+                    .push(SpriteAnimationReference {
+                        scene: asset.id,
+                        entity: row.id,
+                        clip: animation.clip,
+                    });
             }
             if let Some(animation) = row
                 .typed::<AnimationSource>()

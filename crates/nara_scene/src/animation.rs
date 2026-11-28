@@ -3,18 +3,23 @@
 mod clip;
 #[cfg(feature = "runtime")]
 mod player;
+mod targets;
 #[cfg(feature = "runtime")]
 mod tween;
 
 pub use clip::*;
 #[cfg(feature = "runtime")]
 pub use player::{
-    AnimationClock, AnimationPlayer, AnimationPlugin, AnimationSet, ApplyProperty,
-    PropertyAnimationError, PropertyAnimationEvent, PropertyAppliers, PropertyWrite,
-    SPRITE_COMPONENT_ID,
+    AnimationClock, AnimationHydrationSet, AnimationPlayer, AnimationPlugin, AnimationSet,
+    ApplyProperty, PreparedPropertyWrite, PropertyAnimationError, PropertyAnimationEvent,
+    PropertyAppliers, PropertyWrite, SPRITE_COMPONENT_ID, validate_prepared_animation,
+    validate_schema_keyframe,
 };
+pub use targets::AnimationTargetBindings;
+#[cfg(feature = "runtime")]
+pub(crate) use targets::AnimationTargetScope;
 #[cfg(feature = "runtime")]
 pub use tween::{Tween2d, TweenFinished, TweenPlugin};
 
 #[cfg(feature = "runtime")]
-pub(crate) use player::apply_schema_field;
+pub(crate) use player::{PrepareSchemaProperty, prepare_schema_field};

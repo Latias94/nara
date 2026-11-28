@@ -9,7 +9,7 @@ use rapier2d::{
     math::{Pose, Vector},
     parry::{
         bounding_volume::BoundingVolume,
-        query::{ShapeCastHit, ShapeCastOptions, cast_shapes},
+        query::{ShapeCastOptions, cast_shapes, contact},
     },
     prelude::{Collider, QueryPipeline, Shape, SharedShape},
 };
@@ -22,6 +22,9 @@ use crate::{
 
 // Match the controller's minimum upward component for supporting normals.
 const GROUND_DOT: f32 = 1.0e-3;
+// Rapier predicts solid support up to this far beyond the controller's offset.
+const GROUND_PREDICTION: f32 = 0.05;
+const ONE_WAY_EPSILON: f32 = 1.0e-5;
 
 /// Optional automatic traversal of small steps.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -186,8 +189,8 @@ impl PhysicsWorld2d {
         } else {
             queries.with_filter(queries.filter.predicate(&is_solid))
         };
-        let one_way = (layers != 0 && displacement.dot(character.config.up) <= 0.0)
-            .then(|| queries.with_filter(queries.filter.predicate(&is_one_way)));
+        let one_way =
+            (layers != 0).then(|| queries.with_filter(queries.filter.predicate(&is_one_way)));
         let sweep = PlatformerSweep {
             character,
             solids,
@@ -203,91 +206,114 @@ struct PlatformerSweep<'a> {
     one_way: Option<QueryPipeline<'a>>,
 }
 
+#[derive(Clone, Copy)]
+struct GroundHit {
+    time_of_impact: f32,
+    normal: Vector,
+}
+
 impl PlatformerSweep<'_> {
     fn move_shape(&self, pose: Pose, desired: Vector, seconds: f32) -> PlatformerMovement {
         let controller = self.character.controller();
-        let shape = self.character.shape.as_ref();
+        let up = controller.up;
         let mut result = PlatformerMovement::default();
-        let mut previous = Vector::ZERO;
-        let mut landing = None;
-        let descending = self.one_way.is_some() && desired.dot(controller.up) < 0.0;
-        let movement = controller.move_shape(seconds, &self.solids, shape, &pose, desired, |hit| {
-            if descending && landing.is_none() {
-                landing = self.one_way_landing(pose, previous, hit.translation_applied);
-                previous = hit.translation_applied;
-            }
-            if landing.is_none() {
-                result.record_solid(hit.hit.normal1, &controller);
-            }
-        });
-        if descending && landing.is_none() {
-            landing = self.one_way_landing(pose, previous, movement.translation);
+        let (mut translation, landed) =
+            self.sweep_solids(&controller, pose, desired, seconds, &mut result);
+
+        if landed {
+            result.collision_count += 1;
+            let remaining = desired - translation;
+            let lateral = remaining - up * remaining.dot(up);
+            let landing_pose = Pose::from_translation(translation) * pose;
+            // Solid deflection can send the remaining lateral motion back into one-way support.
+            let (slide, _) =
+                self.sweep_solids(&controller, landing_pose, lateral, seconds, &mut result);
+            translation += slide;
         }
 
-        // Land along the path resolved against solid obstacles, then give the remaining lateral
-        // motion back to the controller. One-way geometry supplies support without side walls.
-        let (mut translation, grounded_on_solid) = if let Some(landing) = landing {
-            result.collision_count += 1;
-            let remaining = desired - landing;
-            let lateral = remaining - controller.up * remaining.dot(controller.up);
-            let landing_pose = Pose::from_translation(landing) * pose;
-            let slide = controller.move_shape(
-                seconds,
-                &self.solids,
-                shape,
-                &landing_pose,
-                lateral,
-                |hit| result.record_solid(hit.hit.normal1, &controller),
-            );
-            (landing + slide.translation, slide.grounded)
-        } else {
-            (movement.translation, movement.grounded)
-        };
+        let desired_up = desired.dot(up);
+        let moved_up = translation.dot(up);
+        if !landed && desired_up > 0.0 && moved_up > 0.0 {
+            result.translation = scene_vector(translation);
+            return result;
+        }
 
         let margin = self.character.config.margin;
-        let nudge = controller.normal_nudge_factor;
-        let probe = cast_options(margin + nudge, nudge);
+        let probe = cast_options(margin + controller.normal_nudge_factor, GROUND_PREDICTION);
         let end = Pose::from_translation(translation) * pose;
         let mut ground = self.ground_hit(&end, probe);
-        if ground.is_none()
-            && desired.dot(controller.up) <= 0.0
-            && translation.dot(controller.up) <= 0.0
+        if desired_up <= 0.0
+            && moved_up <= 0.0
             && let Some(snap) = self.character.config.snap_to_ground
             && self.ground_hit(&pose, probe).is_some()
             && let Some(hit) = self.ground_hit(&end, cast_options(margin, snap))
         {
-            translation -= controller.up * hit.time_of_impact;
+            translation -= up * hit.time_of_impact;
             ground = Some(hit);
         }
         result.translation = scene_vector(translation);
-        result.grounded = grounded_on_solid || ground.is_some();
-        result.slope_angle =
-            ground.map(|hit| hit.normal1.dot(controller.up).clamp(0.0, 1.0).acos());
+        result.grounded = ground.is_some();
+        result.slope_angle = ground.map(|hit| hit.normal.dot(up).clamp(0.0, 1.0).acos());
         result
     }
 
+    fn sweep_solids(
+        &self,
+        controller: &KinematicCharacterController,
+        pose: Pose,
+        desired: Vector,
+        seconds: f32,
+        result: &mut PlatformerMovement,
+    ) -> (Vector, bool) {
+        let mut previous = Vector::ZERO;
+        let mut landing = None;
+        let movement = controller.move_shape(
+            seconds,
+            &self.solids,
+            self.character.shape.as_ref(),
+            &pose,
+            desired,
+            |hit| {
+                if landing.is_some() {
+                    return;
+                }
+                landing = self.one_way_landing(pose, previous, hit.translation_applied);
+                previous = hit.translation_applied;
+                if landing.is_none() {
+                    result.record_solid(hit.hit.normal1, controller);
+                }
+            },
+        );
+        match landing.or_else(|| self.one_way_landing(pose, previous, movement.translation)) {
+            Some(landing) => (landing, true),
+            None => (movement.translation, false),
+        }
+    }
+
     fn one_way_landing(&self, origin: Pose, from: Vector, to: Vector) -> Option<Vector> {
+        let queries = self.one_way.as_ref()?;
         let displacement = to - from;
         if displacement.dot(native_vector(self.character.config.up)) >= 0.0 {
             return None;
         }
         let pose = Pose::from_translation(from) * origin;
-        self.cast_one_way(
+        self.cast_support(
+            queries,
             &pose,
             displacement,
             cast_options(self.character.config.margin, 1.0),
+            true,
         )
         .map(|hit| from + displacement * hit.time_of_impact)
     }
 
-    fn ground_hit(&self, pose: &Pose, options: ShapeCastOptions) -> Option<ShapeCastHit> {
+    fn ground_hit(&self, pose: &Pose, options: ShapeCastOptions) -> Option<GroundHit> {
         let up = native_vector(self.character.config.up);
-        let solid = self
-            .solids
-            .cast_shape(pose, -up, self.character.shape.as_ref(), options)
-            .map(|(_, hit)| hit)
-            .filter(|hit| hit.normal1.dot(up) >= GROUND_DOT);
-        let one_way = self.cast_one_way(pose, -up, options);
+        let solid = self.cast_support(&self.solids, pose, -up, options, false);
+        let one_way = self
+            .one_way
+            .as_ref()
+            .and_then(|queries| self.cast_support(queries, pose, -up, options, true));
         match (solid, one_way) {
             (Some(solid), Some(one_way)) if solid.time_of_impact <= one_way.time_of_impact => {
                 Some(solid)
@@ -296,33 +322,44 @@ impl PlatformerSweep<'_> {
         }
     }
 
-    fn cast_one_way(
+    fn cast_support(
         &self,
+        queries: &QueryPipeline,
         pose: &Pose,
         direction: Vector,
         options: ShapeCastOptions,
-    ) -> Option<ShapeCastHit> {
-        let queries = self.one_way.as_ref()?;
+        one_way: bool,
+    ) -> Option<GroundHit> {
         let shape = self.character.shape.as_ref();
         let up = native_vector(self.character.config.up);
-        let feet = shape.as_support_map()?.support_point(pose, -up);
+        let margin = self.character.config.margin;
+        let epsilon = margin.min(ONE_WAY_EPSILON);
+        let feet = if one_way {
+            Some(shape.as_support_map()?.support_point(pose, -up))
+        } else {
+            None
+        };
         let end = Pose::from_translation(direction * options.max_time_of_impact) * *pose;
         let bounds = shape
             .compute_aabb(pose)
             .merged(&shape.compute_aabb(&end))
-            .loosened(options.target_distance);
-        let mut nearest: Option<ShapeCastHit> = None;
-        let mut consider_part = |part_pose: &Pose, part: &dyn Shape| {
-            let Some(top) = part
-                .as_support_map()
-                .map(|part| part.support_point(part_pose, up))
-            else {
-                return;
-            };
-            if (feet - top).dot(up) < 0.0 {
-                return;
+            .loosened(options.target_distance + epsilon);
+        let cast_part = |part_pose: &Pose, part: &dyn Shape| {
+            if let Some(feet) = feet {
+                let top = part.as_support_map()?.support_point(part_pose, up);
+                if (feet - top).dot(up) < -epsilon {
+                    // A rounded foot can rest against the edge with its lowest point below the
+                    // top. Keep that contact while its surfaces are still within the margin.
+                    let contact =
+                        contact(part_pose, part, pose, shape, margin + epsilon).ok()??;
+                    return (contact.dist >= -epsilon && contact.normal1.dot(direction) < 0.0)
+                        .then_some(GroundHit {
+                            time_of_impact: 0.0,
+                            normal: contact.normal1,
+                        });
+                }
             }
-            if let Ok(Some(hit)) = cast_shapes(
+            let hit = cast_shapes(
                 part_pose,
                 Vector::ZERO,
                 part,
@@ -330,13 +367,20 @@ impl PlatformerSweep<'_> {
                 direction,
                 shape,
                 options,
-            ) {
-                let hit = hit.transform1_by(part_pose);
-                if hit.normal1.dot(up) >= GROUND_DOT
-                    && nearest.is_none_or(|previous| hit.time_of_impact < previous.time_of_impact)
-                {
-                    nearest = Some(hit);
-                }
+            )
+            .ok()??;
+            Some(GroundHit {
+                time_of_impact: hit.time_of_impact,
+                normal: part_pose.rotation * hit.normal1,
+            })
+        };
+        let mut nearest: Option<GroundHit> = None;
+        let mut consider_part = |part_pose: &Pose, part: &dyn Shape| {
+            if let Some(hit) = cast_part(part_pose, part)
+                && hit.normal.dot(up) >= GROUND_DOT
+                && nearest.is_none_or(|previous| hit.time_of_impact < previous.time_of_impact)
+            {
+                nearest = Some(hit);
             }
         };
         for (_, collider) in queries.intersect_aabb_conservative(bounds) {

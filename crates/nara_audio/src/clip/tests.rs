@@ -21,6 +21,23 @@ fn wav_preserves_the_payload_and_decoded_frames() {
 }
 
 #[test]
+fn content_equality_compares_decoded_stereo_pcm_and_sample_rate() {
+    let mono = wav(1, 1, 48_000, 16, &[0, 8, 0, 16]);
+    let clip = AudioClip::from_bytes(&mono).unwrap();
+    assert!(clip.same_content(&clip.clone()));
+    assert!(clip.same_content(&AudioClip::from_cooked(&cook_audio(&mono).unwrap()).unwrap()));
+
+    for (rate, samples, equal) in [
+        (48_000, [0, 8, 0, 8, 0, 16, 0, 16], true),
+        (48_000, [0, 8, 0, 8, 0, 16, 0, 17], false),
+        (44_100, [0, 8, 0, 8, 0, 16, 0, 16], false),
+    ] {
+        let other = AudioClip::from_bytes(wav(1, 2, rate, 16, &samples)).unwrap();
+        assert_eq!(clip.same_content(&other), equal);
+    }
+}
+
+#[test]
 fn rejects_invalid_cooked_headers_and_mismatched_payloads() {
     let wav = wav(3, 1, 48_000, 32, &0.25_f32.to_le_bytes());
     let cooked = cook_audio(&wav).unwrap();

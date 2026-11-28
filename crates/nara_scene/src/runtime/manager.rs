@@ -20,7 +20,7 @@ use crate::{
     cooked::{CookedScene, CookedSceneError, PreparedScene},
 };
 
-use super::{SceneAsset, SceneAssetError, SceneRegistry};
+use super::{SceneAsset, SceneAssetError, SceneDependencyValidators, SceneRegistry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SceneInstanceId(u64);
@@ -121,6 +121,8 @@ pub enum SceneError {
         #[source]
         source: TilemapSourceError,
     },
+    #[error("scene '{scene_id}' failed dependency validation: {message}")]
+    DependencyValidationFailed { scene_id: AssetId, message: String },
     #[error("scene '{scene_id}' failed application validation: {message}")]
     ValidationFailed { scene_id: AssetId, message: String },
     #[error("scene '{scene_id}' was cancelled during activation")]
@@ -273,7 +275,7 @@ pub fn switch_scene_asset_sync(
             return Err(SceneError::DependencyNotResident { scene_id, id });
         }
     }
-    validate_resident_tilemaps(world, scene_id, &prepared)?;
+    validate_resident_dependencies(world, scene_id, &prepared)?;
     // A synchronous switch enters the manager only after all fallible preparation succeeds.
     let mut manager = world.resource_mut::<SceneManager>();
     let instance = manager.reserve_instance(scene_id);
@@ -447,7 +449,7 @@ fn instantiate_pending(
         world.get_resource::<RuntimeAssetSource>(),
         request.preload_source.as_ref(),
     )?;
-    validate_resident_tilemaps(world, scene_id, &prepared)?;
+    validate_resident_dependencies(world, scene_id, &prepared)?;
     if let Some(validate) = request.validate {
         validate(&prepared)
             .map_err(|message| SceneError::ValidationFailed { scene_id, message })?;
@@ -456,7 +458,7 @@ fn instantiate_pending(
     Ok(())
 }
 
-fn validate_resident_tilemaps(
+fn validate_resident_dependencies(
     world: &World,
     scene_id: AssetId,
     prepared: &PreparedScene<'_>,
@@ -476,6 +478,12 @@ fn validate_resident_tilemaps(
                 entity,
                 source,
             })?;
+    }
+    if let Some(validators) = world.get_resource::<SceneDependencyValidators>() {
+        for validate in &validators.0 {
+            validate(world, prepared)
+                .map_err(|message| SceneError::DependencyValidationFailed { scene_id, message })?;
+        }
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-use std::{collections::TryReserveError, fmt, io, path::Path, time::Duration};
+use std::{collections::TryReserveError, fmt, io, path::Path, sync::Arc, time::Duration};
 
 use kira::{Frame, sound::static_sound::StaticSoundData};
 use nara_asset::{AssetLoadContext, AssetLoader, NpakEntryKind, RuntimeAssetMode};
@@ -59,6 +59,14 @@ impl AudioClip {
     #[must_use]
     pub fn duration(&self) -> Duration {
         self.0.duration()
+    }
+
+    /// Compares decoded sample rates and stereo PCM, independent of the source encoding.
+    #[must_use]
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.0.sample_rate == other.0.sample_rate
+            && (Arc::ptr_eq(&self.0.frames, &other.0.frames)
+                || self.0.frames.as_ref() == other.0.frames.as_ref())
     }
 }
 

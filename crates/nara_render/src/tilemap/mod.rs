@@ -13,7 +13,7 @@ use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 
 #[cfg(feature = "tilemap-source-hydration")]
-pub use hydration::TilemapSourceHydrationPlugin;
+pub use hydration::{TilemapSourceHydrationPlugin, TilemapSourceHydrationSet};
 
 pub use nara_asset::tilemap::{
     MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TileAtlasLayout, TileAtlasRegion, TileDefinition,

@@ -43,6 +43,8 @@ pub struct DesktopPresentedFrame {
     pub present_mode: wgpu::PresentMode,
     pub direct_surface: bool,
     pub hud_glyph_primitives: u64,
+    /// World sprite and tile instances submitted with this presentation.
+    pub world_sprite_instances: usize,
     pub work: WgpuNativeWorkStats,
 }
 
@@ -302,6 +304,14 @@ impl DesktopPresentationDriver {
         };
         #[cfg(not(feature = "hud-runtime"))]
         let (hud_glyph_primitives, hud_error) = (0, None);
+        #[cfg(feature = "sprite-render")]
+        let world_sprite_instances = input
+            .sprite_batches()
+            .iter()
+            .map(|batch| batch.instances.len())
+            .sum();
+        #[cfg(not(feature = "sprite-render"))]
+        let world_sprite_instances = 0;
         publish_presented_world_frame(world, input.packet(), Some(WorldInputMapping2d::identity()));
         let mut observation = world.get_resource_or_init::<DesktopPresentation>();
         observation.last_error = hud_error;
@@ -313,6 +323,7 @@ impl DesktopPresentationDriver {
             present_mode,
             direct_surface: input.packet().world_canvas().is_none(),
             hud_glyph_primitives,
+            world_sprite_instances,
             work: report.work,
         });
         Ok(FrameProgress::Presented)

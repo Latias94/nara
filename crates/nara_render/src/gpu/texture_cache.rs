@@ -11,7 +11,9 @@ use crate::Extent2d;
 use super::{RenderTargetView, WgpuNativeWorkStats, WgpuRenderError};
 
 const MAX_IDLE_TEXTURES: usize = 24;
-const MAX_IDLE_PIXELS: u64 = 16 * 1024 * 1024;
+// Offscreen Bloom uses a full-size scene and output plus two half-size targets per frame.
+// Two 3840 × 2160 frames need 41,472,000 pixels. One 5120 × 2880 frame needs 36,864,000.
+const MAX_IDLE_PIXELS: u64 = 40 * 1024 * 1024;
 pub(super) const MAX_ACTIVE_TEXTURES: usize = 24;
 
 /// Cumulative checkout statistics for pooled render targets.

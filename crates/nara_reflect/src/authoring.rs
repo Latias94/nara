@@ -53,6 +53,70 @@ pub trait Schema: Component + Sized + 'static {
         Ok(())
     }
 
+    /// Prepares a validated write against this component and any earlier writes in the batch.
+    /// Supply an initially empty `staged` value per component, and commit the returned writes in
+    /// preparation order. Derived schemas update the native field directly so skipped fields survive.
+    #[doc(hidden)]
+    fn prepare_field_write(
+        &self,
+        path: &ComponentFieldPath,
+        value: ComponentValue,
+        schema: &TypeSchema,
+        staged: &mut Option<ComponentValue>,
+    ) -> Result<PreparedFieldWrite<Self>, ComponentCodecError> {
+        let field = schema
+            .fields()
+            .iter()
+            .find(|field| path.segments().starts_with(field.path().segments()))
+            .ok_or_else(|| ComponentCodecError::missing_field(path.to_string()))?;
+        ensure_editable(field, path)?;
+        let mut encoded = match staged.take() {
+            Some(value) => value,
+            None => self.encode_component()?,
+        };
+        let changed = stage_path(&mut encoded, path, value)?;
+        validate_component_value(schema, &encoded)?;
+        let write = if changed {
+            let decoded = Self::decode_component((&encoded).into())?;
+            Some(Box::new(move |component: &mut Self| *component = decoded) as _)
+        } else {
+            None
+        };
+        *staged = Some(encoded);
+        Ok(write)
+    }
+
+    #[doc(hidden)]
+    fn prepare_native_field<T: PersistentFieldCodec>(
+        native: &T,
+        path: &ComponentFieldPath,
+        value: ComponentValue,
+        field: &ComponentFieldSchema,
+        staged: &mut Option<ComponentValue>,
+    ) -> Result<Option<T>, ComponentCodecError> {
+        ensure_editable(field, field.path())?;
+        check_optional_nesting::<T>()?;
+        let ComponentValue::Map(fields) =
+            staged.get_or_insert_with(|| ComponentValue::Map(BTreeMap::new()))
+        else {
+            return Err(ComponentCodecError::Message(
+                "invalid staged field values".into(),
+            ));
+        };
+        let id = field.id().as_str();
+        let mut encoded = match fields.remove(id) {
+            Some(value) => value,
+            None => native.encode()?,
+        };
+        let changed = stage_path(&mut encoded, path, value)?;
+        validate_field_value(field, &encoded)?;
+        let prepared = changed
+            .then(|| T::decode((&encoded).into(), id))
+            .transpose()?;
+        fields.insert(id.to_owned(), encoded);
+        Ok(prepared)
+    }
+
     /// Encodes one complete component payload in declaration order, without field names.
     #[cfg(feature = "postcard")]
     fn encode_postcard(&self) -> Result<Vec<u8>, ComponentCodecError> {
@@ -74,6 +138,20 @@ pub trait Schema: Component + Sized + 'static {
     ) -> Result<(), ComponentCodecError> {
         Err(ComponentCodecError::PostcardUnavailable)
     }
+}
+
+type PreparedFieldWrite<T> = Option<Box<dyn FnOnce(&mut T)>>;
+
+fn stage_path(
+    encoded: &mut ComponentValue,
+    path: &ComponentFieldPath,
+    value: ComponentValue,
+) -> Result<bool, ComponentCodecError> {
+    if encoded.read_path(path)? == value {
+        return Ok(false);
+    }
+    encoded.replace_path(path, value)?;
+    Ok(true)
 }
 
 #[doc(hidden)]
@@ -194,11 +272,18 @@ pub fn update_schema_field<T: PersistentFieldCodec>(
         current
     };
     let field_id = field.id().as_str();
-    field
-        .validate_value(&value)
-        .map_err(|error| ComponentCodecError::invalid_field(field_id, error.to_string()))?;
+    validate_field_value(field, &value)?;
     *native = T::decode((&value).into(), field_id)?;
     Ok(())
+}
+
+fn validate_field_value(
+    field: &ComponentFieldSchema,
+    value: &ComponentValue,
+) -> Result<(), ComponentCodecError> {
+    field
+        .validate_value(value)
+        .map_err(|error| ComponentCodecError::invalid_field(field.id().as_str(), error.to_string()))
 }
 
 fn ensure_editable(
