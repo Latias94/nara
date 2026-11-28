@@ -376,9 +376,39 @@ fn draw_view(
     if draws.is_empty() && view.load == ViewLoadOp::Load {
         return;
     }
+    let mut load = view.load;
+    let mut remaining = draws;
+    loop {
+        // The current WGPU DX12 encoder carries dirty immediate values across pipeline
+        // layouts in one pass. Keep immediate and ordinary layouts in separate passes.
+        let count = remaining.first().map_or(0, |first| {
+            let immediate = first.projection == Projection::TileImmediate;
+            remaining
+                .iter()
+                .take_while(|draw| (draw.projection == Projection::TileImmediate) == immediate)
+                .count()
+        });
+        let (run, next) = remaining.split_at(count);
+        draw_run(ctx, view.viewport, load, view_uniform, immediates, run);
+        if next.is_empty() {
+            break;
+        }
+        load = ViewLoadOp::Load;
+        remaining = next;
+    }
+}
+
+fn draw_run(
+    ctx: &mut RenderPassContext<'_>,
+    viewport: ViewportRect,
+    load: ViewLoadOp,
+    view_uniform: Option<&wgpu::BindGroup>,
+    immediates: Option<&WgpuTileView>,
+    draws: &[Draw],
+) {
     let mut pass = ctx.begin_color_pass(
         "nara_sprite_tile",
-        match view.load {
+        match load {
             ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
             ViewLoadOp::Load => wgpu::LoadOp::Load,
         },
@@ -388,7 +418,7 @@ fn draw_view(
         physical_y,
         physical_width,
         physical_height,
-    } = view.viewport;
+    } = viewport;
     pass.set_viewport(
         physical_x as f32,
         physical_y as f32,

@@ -23,6 +23,34 @@ const BLACK: [u8; 4] = [0, 0, 0, 255];
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn native_immediate_tile_can_be_followed_by_an_ordinary_sprite() {
+    let mut harness = NativeSceneTest::with_optional_immediates(TILE_VIEW_BYTES);
+    let first = view(
+        harness.logical_target(),
+        0,
+        0,
+        ViewLoadOp::Clear(Color::BLACK),
+    );
+    let tile = SpriteInstance::axis_aligned(Vec2::ZERO, Vec2::ONE, Color::rgb(1.0, 0.0, 0.0));
+    let tile_draw = batch(
+        &first,
+        0,
+        tile.color,
+        Some(tile_chunk(&first, 0, 1, [tile])),
+    );
+    let mut sprite = batch(&first, 0, Color::rgb(0.0, 1.0, 0.0), None);
+    sprite.instances[0] = SpriteInstance::axis_aligned(
+        Vec2::new(0.5, 0.0),
+        Vec2::new(0.5, 1.0),
+        Color::rgb(0.0, 1.0, 0.0),
+    );
+    let frame = harness.input(&[first], vec![tile_draw, sprite]);
+    let (pixels, _) = harness.draw(&frame);
+    assert_eq!(pixels[0], [RED, RED, GREEN, GREEN]);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn native_sprite_tile_pass_draws_ordered_views_and_reuses_static_gpu_resources() {
     let mut harness = NativeSceneTest::new();
     let first = view(
