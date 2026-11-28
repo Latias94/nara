@@ -141,6 +141,70 @@ fn cook_validates_and_caches_referenced_audio_and_font() {
 }
 
 #[test]
+fn cook_includes_additional_asset_roots_and_caches_them() {
+    const FONT: &[u8] = include_bytes!("../../../../nara_ui/assets/FiraSans-Regular.ttf");
+    const FONT_ID: &str = "0193a100-1111-7000-8000-000000000031";
+    const LICENSE: &[u8] = b"Fixture font license\n";
+    const LICENSE_ID: &str = "0193a100-1111-7000-8000-000000000032";
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    fixture(project);
+    let root = project.join("assets");
+    for (name, id, importer, bytes) in [
+        ("regular.ttf", FONT_ID, "nara.font", FONT),
+        ("license.txt", LICENSE_ID, "nara.raw", LICENSE),
+    ] {
+        fs::write(root.join(name), bytes).unwrap();
+        fs::write(
+            root.join(format!("{name}.meta")),
+            format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+        )
+        .unwrap();
+    }
+    let manifest_path = project.join("nara.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    fs::write(
+        &manifest_path,
+        format!("{manifest}assets = ['{LICENSE_ID}', '{FONT_ID}', '{MATERIAL}', '{FONT_ID}']\n"),
+    )
+    .unwrap();
+
+    let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+    let first = cook().unwrap();
+    assert_eq!(
+        (first.assets, first.cache_hits, first.cache_misses),
+        (6, 0, 6)
+    );
+    let bytes = fs::read(&first.archive).unwrap();
+    let archive = NpakArchive::from_bytes(bytes.clone()).unwrap();
+    let font = FONT_ID.parse().unwrap();
+    let license = LICENSE_ID.parse().unwrap();
+    assert_eq!(archive.read_kind(font, NpakEntryKind::Font).unwrap(), FONT);
+    assert_eq!(
+        archive.read_kind(license, NpakEntryKind::Raw).unwrap(),
+        LICENSE
+    );
+    assert!(archive.entry(UNUSED.parse().unwrap()).is_none());
+
+    fs::write(
+        &manifest_path,
+        format!("{manifest}assets = ['{FONT_ID}', '{LICENSE_ID}']\n"),
+    )
+    .unwrap();
+    let warm = cook().unwrap();
+    assert_eq!((warm.assets, warm.cache_hits, warm.cache_misses), (6, 6, 0));
+    assert_eq!(fs::read(&warm.archive).unwrap(), bytes);
+
+    fs::write(&manifest_path, manifest.replace(ENTRY, LICENSE_ID)).unwrap();
+    assert!(matches!(
+        cook(),
+        Err(DeliveryError::AssetImporter { id, expected: "nara.scene", .. }) if id == license
+    ));
+    assert_eq!(fs::read(&warm.archive).unwrap(), bytes);
+}
+
+#[test]
 fn animation_assets_follow_scene_dependencies_and_revalidate_warm_cooks() {
     use nara_scene::{
         authoring::SceneEntity,

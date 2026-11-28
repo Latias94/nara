@@ -10,10 +10,12 @@ use nara::{
     save::SaveStore,
 };
 
-use crate::simulation::bind_arena;
+use crate::simulation::{bind_arena, validate_arena};
 
 #[cfg(any(feature = "desktop", test))]
 pub(crate) const ARRIVAL_AUDIO: &str = "0193f100-2222-7000-8000-000000000003";
+#[cfg(feature = "desktop")]
+pub(crate) const PROGRESS_SLOT: &str = "progress";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Sector {
@@ -30,6 +32,13 @@ impl Sector {
         }
         .parse()
     }
+
+    pub const fn number(self) -> u8 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Component, Debug, Default, PartialEq, Eq, Schema)]
@@ -39,10 +48,17 @@ pub(crate) struct SaveSnapshot {
     pub sector_two_best_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingSector {
+    pub instance: SceneInstanceId,
+    pub sector: Sector,
+}
+
 #[derive(Default, Resource)]
 pub(crate) struct Campaign {
     pub sector: Sector,
-    pub pending: Option<SceneInstanceId>,
+    pub pending: Option<PendingSector>,
+    pub switch_failure: Option<String>,
     pub progress: SaveSnapshot,
     save: Option<(SaveStore, &'static str)>,
 }
@@ -50,35 +66,32 @@ pub(crate) struct Campaign {
 impl Campaign {
     #[cfg(feature = "desktop")]
     pub fn persistent() -> Self {
-        const SLOT: &str = "progress";
-
-        match SaveStore::for_app("night-relay").and_then(|store| Self::load(store, SLOT)) {
-            Ok(campaign) => campaign,
+        let store = match SaveStore::for_app("night-relay") {
+            Ok(store) => store,
             Err(error) => {
                 eprintln!("Night Relay could not open its progress save: {error}");
-                Self::default()
+                return Self::default();
             }
-        }
+        };
+        let progress = load_snapshot(&store, PROGRESS_SLOT).unwrap_or_else(|error| {
+            eprintln!("Night Relay could not open its progress save: {error}");
+            SaveSnapshot::default()
+        });
+        Self::from_snapshot(store, PROGRESS_SLOT, progress)
     }
 
     #[cfg(any(feature = "desktop", test))]
     pub fn load(store: SaveStore, slot: &'static str) -> Result<Self, SaveError> {
-        let progress = match store.load_with_backup::<SaveSnapshot>(slot) {
-            Ok(loaded) => {
-                if loaded.recovered {
-                    eprintln!("Night Relay recovered progress from its backup save");
-                }
-                loaded.value
-            }
-            Err(SaveError::NotFound(_)) => SaveSnapshot::default(),
-            Err(error) => return Err(error),
-        };
+        let progress = load_snapshot(&store, slot)?;
+        Ok(Self::from_snapshot(store, slot, progress))
+    }
+
+    #[cfg(any(feature = "desktop", test))]
+    fn from_snapshot(store: SaveStore, slot: &'static str, progress: SaveSnapshot) -> Self {
         let mut campaign = Self::with_save(store, slot);
-        if progress.sector_one_best_ms.is_some() {
-            campaign.sector = Sector::Two;
-        }
         campaign.progress = progress;
-        Ok(campaign)
+        campaign.sector = campaign.latest_unlocked();
+        campaign
     }
 
     #[cfg(any(feature = "desktop", test))]
@@ -87,6 +100,30 @@ impl Campaign {
             save: Some((store, slot)),
             ..Self::default()
         }
+    }
+
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) const fn latest_unlocked(&self) -> Sector {
+        if self.progress.sector_one_best_ms.is_some() {
+            Sector::Two
+        } else {
+            Sector::One
+        }
+    }
+
+    pub(crate) fn request_sector(
+        &mut self,
+        scenes: &mut SceneManager,
+        sector: Sector,
+    ) -> Result<Option<PendingSector>, UuidIdError> {
+        if self.pending.is_some() {
+            return Ok(None);
+        }
+        let instance = scenes.switch_scene_validated(sector.asset()?, validate_arena);
+        let pending = PendingSector { instance, sector };
+        self.pending = Some(pending);
+        self.switch_failure = None;
+        Ok(Some(pending))
     }
 
     pub fn clear(&mut self, elapsed: Duration) {
@@ -106,8 +143,22 @@ impl Campaign {
     }
 }
 
+#[cfg(any(feature = "desktop", test))]
+fn load_snapshot(store: &SaveStore, slot: &str) -> Result<SaveSnapshot, SaveError> {
+    match store.load_with_backup::<SaveSnapshot>(slot) {
+        Ok(loaded) => {
+            if loaded.recovered {
+                eprintln!("Night Relay recovered progress from its backup save");
+            }
+            Ok(loaded.value)
+        }
+        Err(SaveError::NotFound(_)) => Ok(SaveSnapshot::default()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn resolve_switch(world: &mut World) -> SystemResult {
-    let Some(instance) = world
+    let Some(PendingSector { instance, sector }) = world
         .get_resource::<Campaign>()
         .and_then(|campaign| campaign.pending)
     else {
@@ -115,22 +166,30 @@ pub(crate) fn resolve_switch(world: &mut World) -> SystemResult {
     };
     let manager = world.resource::<SceneManager>();
     match manager.state(instance) {
-        None => world.resource_mut::<Campaign>().pending = None,
+        None => finish_failure(world, sector, "the scene request was cancelled".into()),
         Some(SceneLoadState::Failed(message)) => {
-            eprintln!("Night Relay could not enter Sector 2: {message}");
+            let message = message.to_string();
             world.resource_mut::<SceneManager>().despawn_scene(instance);
-            world.resource_mut::<Campaign>().pending = None;
-            discard_rejected_source_scene(world, Sector::Two.asset()?)?;
+            finish_failure(world, sector, message);
+            discard_rejected_source_scene(world, sector.asset()?)?;
         }
         Some(_) if manager.main_instance() == Some(instance) => {
             bind_arena(world, instance, true)?;
             let mut campaign = world.resource_mut::<Campaign>();
-            campaign.sector = Sector::Two;
+            campaign.sector = sector;
             campaign.pending = None;
         }
         Some(_) => {}
     }
     Ok(())
+}
+
+fn finish_failure(world: &mut World, sector: Sector, cause: String) {
+    let message = format!("Could not enter Sector {}: {cause}", sector.number());
+    eprintln!("Night Relay: {message}");
+    let mut campaign = world.resource_mut::<Campaign>();
+    campaign.pending = None;
+    campaign.switch_failure = Some(message);
 }
 
 fn discard_rejected_source_scene(world: &mut World, id: AssetId) -> SystemResult {

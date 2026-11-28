@@ -232,7 +232,8 @@ mod tests {
             .world()
             .resource::<Campaign>()
             .pending
-            .ok_or("switch not requested")?;
+            .ok_or("switch not requested")?
+            .instance;
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.world().resource::<SceneManager>().main_instance() != Some(next) {
             assert!(Instant::now() < deadline, "Sector 2 did not become ready");

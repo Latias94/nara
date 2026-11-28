@@ -118,12 +118,14 @@ impl Cooker {
     pub(super) fn cook(
         &mut self,
         scenes: &[AssetId],
+        assets: &[AssetId],
         stop: &mut impl FnMut() -> bool,
     ) -> Result<Pack, DeliveryError> {
         let mut pending: BTreeSet<_> = scenes.iter().copied().collect();
         for id in &pending {
             self.require_importer(*id, SCENE)?;
         }
+        pending.extend(assets.iter().copied());
         let mut pack = BTreeMap::new();
         let mut links = SceneAssetLinks::default();
         while let Some(id) = pending.pop_first() {

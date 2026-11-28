@@ -4,9 +4,15 @@ Fly through a dark relay station, collect three amber power cells in each sector
 extraction gate before time runs out. Walls block the courier and red patrol drones drain its shields.
 The gate turns green when it has power. Clearing Sector 1 opens Sector 2 and plays its arrival cue.
 
-Use **WASD** or the **arrow keys** to fly, **R** or **Enter** to restart, and **Esc** to quit.
-The desktop game stores each sector's best clear time in `progress.nsav` under the platform's
-`night-relay` user data directory. After clearing Sector 1, the next launch starts in Sector 2.
+Fly with **WASD**, the **arrow keys**, the **left stick**, or the **D-pad**. **R**, **Enter**, and
+the controller's **West** button restart the sector. **Esc** and **Start** pause or resume the
+round. The HUD shows the bindings for the most recently used device.
+
+The title screen offers a new run, sector selection, and settings. Continue launches Sector 2
+after its unlock. Settings are also available from Pause and include volume, display mode, visual
+effects, rumble, keyboard and controller bindings, and the pilot's callsign. The desktop game
+keeps `settings.nsav` and each sector's best times in `progress.nsav` under the platform's
+`night-relay` user data directory.
 
 ## Desktop
 
@@ -35,7 +41,7 @@ cannot set the process working directory. Launches from the repository root also
 Run `nara export reference-game --out <directory> --trusted` from the repository root. Export
 builds the game with `--release --no-default-features --features desktop` and cooks both sectors,
 their expanded prefabs, images, tileset, courier and power-cell animations, gate material and
-shader, and `arrival.wav` into `game.npak`.
+shader, `arrival.wav`, and the callsign fallback fonts with their license into `game.npak`.
 The packaged game opens that archive beside its executable. It can launch from any working
 directory with the executable and archive together. Run `--verify-first-present` for a native smoke.
 Development-capable binaries also prefer a sibling `game.npak` on normal launch. `--editor-play`
@@ -55,6 +61,30 @@ presented animation and effects, merged Sector 2 walls, and the visible sector f
 completion. The probe requires eight consecutive Sector 2 presentations with tiles, a moving
 camera, bloom, additive particles, and zero explicit Nara texture and buffer creations. Buffer
 uploads are reported separately.
+
+Run `game --verify-r3 <save-dir>` from any working directory with the exported executable and a
+fresh disposable save directory. The probe starts on the title screen and exercises the settings
+menu, scrolling, rebinding, callsign composition and cancellation, pause and resume, retry, and
+the two-sector campaign through presented frames. It checks settings and progress on disk and
+reports rumble requests, consecutive steady presentations with zero texture and buffer creations,
+and buffer uploads in the `NIGHT_RELAY_R3` line.
+
+### Callsign font provenance
+
+The title-screen flow uses Fira Sans followed by Noto Sans SC Regular and Noto Sans JP Regular.
+The settings editor, IME preedit, and HUD share this order. Development and standalone builds
+resolve the same asset IDs. `[delivery].assets` lists both fonts and the license so Cook includes
+them when no scene references them.
+
+Both Noto Sans faces are unmodified static OpenType files. The font metadata retains the upstream
+copyright notice, © 2014–2021 Adobe. The license is the upstream SIL Open Font License 1.1 text.
+[Pinned Noto CJK revision](https://github.com/notofonts/noto-cjk/tree/523d033d6cb47f4a80c58a35753646f5c3608a78) · [Bundled license](assets/fonts/NOTO-OFL.txt)
+
+| File | Upstream path | SHA-256 |
+| --- | --- | --- |
+| `NotoSansSC-Regular.otf` | `Sans/SubsetOTF/SC/NotoSansSC-Regular.otf` | `faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9` |
+| `NotoSansJP-Regular.otf` | `Sans/SubsetOTF/JP/NotoSansJP-Regular.otf` | `dff723ba59d57d136764a04b9b2d03205544f7cd785a711442d6d2d085ac5073` |
+| `NOTO-OFL.txt` | `LICENSE` | `6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2` |
 
 ## Scene and Editor Play
 

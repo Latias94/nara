@@ -1,14 +1,14 @@
 //! Winit and WGPU presentation for Night Relay.
 
-use std::{error::Error, path::Path};
+use std::{error::Error, io, path::Path};
 
 use nara::{
-    app::{FrameIntent, FrameIntentSet},
+    app::{FrameCleanup, FrameIntent, FrameIntentSet},
     ecs::{
-        bevy_ecs::{error::Result as SystemResult, schedule::common_conditions::resource_changed},
+        bevy_ecs::schedule::common_conditions::{not, resource_changed, resource_exists},
         schedule::IntoScheduleConfigs,
     },
-    input::{ActionContext, ActionPhase, InputSeatId},
+    input::{ActionPhase, InputBinding},
     prelude::*,
     render::{animation::SpriteAnimationUpdateSet, sprite::SpriteSourceHydrationSet},
     render_wgpu::desktop::DesktopPresentedFrame,
@@ -19,25 +19,40 @@ use nara::{
 
 use crate::{
     GamePlugin, PilotInput, TITLE, WINDOW_SIZE,
-    campaign::{Campaign, SaveSnapshot, Sector, resolve_switch},
+    campaign::{Campaign, PROGRESS_SLOT, SaveSnapshot, Sector, resolve_switch},
     scene_roles::register_scene_roles,
-    simulation::ArenaInstance,
+    simulation::{ArenaInstance, GameplayActive, gameplay_active},
 };
 
 #[cfg(feature = "source")]
 mod editor_play;
+mod fonts;
 mod hud;
+mod menu;
 mod probe;
 #[cfg(feature = "hot-reload")]
 mod reload;
+mod settings;
 mod world;
 
 pub fn run(verify_first_present: bool) -> Result<(), Box<dyn Error>> {
-    run_with_probe(verify_first_present.then_some(probe::Smoke::FirstPresent))
+    if verify_first_present {
+        return run_smoke(probe::Smoke::FirstPresent);
+    }
+    let settings = match SaveStore::for_app("night-relay") {
+        Ok(store) => Some(store),
+        Err(error) => {
+            eprintln!("Night Relay could not open its settings save: {error}");
+            None
+        }
+    };
+    let mut app = title_app(Campaign::persistent(), settings)?;
+    app.run()?;
+    Ok(())
 }
 
 pub fn verify_gameplay() -> Result<(), Box<dyn Error>> {
-    run_with_probe(Some(probe::Smoke::Pickup))
+    run_smoke(probe::Smoke::Pickup)
 }
 
 pub fn verify_r1(save_dir: &Path) -> Result<(), Box<dyn Error>> {
@@ -48,6 +63,21 @@ pub fn verify_r2(save_dir: &Path) -> Result<(), Box<dyn Error>> {
     verify_campaign(save_dir, probe::CampaignRun::BothSectors)
 }
 
+pub fn verify_r3(save_dir: &Path) -> Result<(), Box<dyn Error>> {
+    match std::fs::read_dir(save_dir) {
+        Ok(mut entries) => {
+            if entries.next().transpose()?.is_some() {
+                return Err("use a fresh save directory for game flow verification".into());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let campaign = Campaign::load(SaveStore::in_dir(save_dir), PROGRESS_SLOT)?;
+    let mut app = title_app(campaign, Some(SaveStore::in_dir(save_dir)))?;
+    probe::verify_r3(&mut app, save_dir)
+}
+
 fn verify_campaign(save_dir: &Path, run: probe::CampaignRun) -> Result<(), Box<dyn Error>> {
     let store = SaveStore::in_dir(save_dir);
     match store.load::<SaveSnapshot>(run.save_slot()) {
@@ -55,7 +85,7 @@ fn verify_campaign(save_dir: &Path, run: probe::CampaignRun) -> Result<(), Box<d
         Ok(_) => return Err("use a fresh save directory for campaign verification".into()),
         Err(error) => return Err(error.into()),
     }
-    let mut app = desktop_app(true)?;
+    let mut app = desktop_app(true, None)?;
     app.insert_resource(Campaign::with_save(store, run.save_slot()))?;
     install_archive(
         &mut app,
@@ -65,32 +95,33 @@ fn verify_campaign(save_dir: &Path, run: probe::CampaignRun) -> Result<(), Box<d
     probe::verify_campaign(&mut app, save_dir, run)
 }
 
-fn run_with_probe(probe: Option<probe::Smoke>) -> Result<(), Box<dyn Error>> {
-    let mut app = desktop_app(true)?;
-    let campaign = if probe.is_some() {
-        Campaign::default()
-    } else {
-        Campaign::persistent()
-    };
-    let sector = campaign.sector;
+fn run_smoke(probe: probe::Smoke) -> Result<(), Box<dyn Error>> {
+    let mut app = desktop_app(true, None)?;
+    app.insert_resource(Campaign::default())?;
+    install_current_runtime(&mut app, Sector::One)?;
+    probe::verify_present(&mut app, probe)
+}
+
+fn title_app(
+    mut campaign: Campaign,
+    settings_store: Option<SaveStore>,
+) -> Result<App, Box<dyn Error>> {
+    let mut app = desktop_app(true, settings_store)?;
+    campaign.sector = Sector::One;
     app.insert_resource(campaign)?;
+    install_current_runtime(&mut app, Sector::One)?;
+    fonts::install(app.world_mut()?)?;
+    menu::install(app.world_mut()?).map_err(|error| error.to_string())?;
+    Ok(app)
+}
+
+fn install_current_runtime(app: &mut App, sector: Sector) -> Result<(), Box<dyn Error>> {
     let archive = std::env::current_exe()?.with_file_name("game.npak");
     #[cfg(feature = "source")]
-    let use_source = !archive.try_exists()?;
-    #[cfg(not(feature = "source"))]
-    let use_source = false;
-    if use_source {
-        #[cfg(feature = "source")]
-        install_source(&mut app, None, sector)?;
-    } else {
-        install_archive(&mut app, &archive, sector)?;
+    if !archive.try_exists()? {
+        return install_source(app, None, sector);
     }
-    if let Some(probe) = probe {
-        probe::verify_present(&mut app, probe)?;
-    } else {
-        app.run()?;
-    }
-    Ok(())
+    install_archive(app, &archive, sector)
 }
 
 fn install_archive(app: &mut App, path: &Path, sector: Sector) -> Result<(), Box<dyn Error>> {
@@ -104,7 +135,7 @@ fn install_archive(app: &mut App, path: &Path, sector: Sector) -> Result<(), Box
 
 #[cfg(feature = "source")]
 pub fn run_editor_play(scene_path: &Path) -> Result<(), Box<dyn Error>> {
-    let mut app = desktop_app(false)?;
+    let mut app = desktop_app(false, None)?;
     app.insert_resource(Campaign::default())?;
     install_source(&mut app, Some(scene_path), Sector::One)?;
     editor_play::run(app)
@@ -156,7 +187,10 @@ fn install_source(
     Ok(())
 }
 
-fn desktop_app(process_owned_gamepad: bool) -> Result<App, Box<dyn Error>> {
+fn desktop_app(
+    process_owned_gamepad: bool,
+    settings_store: Option<SaveStore>,
+) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     let plugins = DefaultPlugins::new(TITLE).with_window_size(WINDOW_SIZE.0, WINDOW_SIZE.1);
     if process_owned_gamepad {
@@ -167,17 +201,32 @@ fn desktop_app(process_owned_gamepad: bool) -> Result<App, Box<dyn Error>> {
         app.add_plugins(plugins)?;
     }
     register_scene_roles(&mut app)?;
-    app.insert_resource(world::post_process())?
-        .add_systems(Startup, (bind_controls, (hud::setup, hud::update).chain()))?
-        .add_systems(FrameIntent, read_controls.in_set(FrameIntentSet::Collect))?
+    app.insert_resource(world::post_process())?;
+    settings::install(app.world_mut()?, settings_store).map_err(|error| error.to_string())?;
+    app.add_systems(Startup, (hud::setup, hud::update).chain())?
+        .add_systems(
+            FrameIntent,
+            (menu::route, settings::apply, read_controls)
+                .chain()
+                .in_set(FrameIntentSet::Collect),
+        )?
+        .add_systems(FrameCleanup, menu::save_on_exit)?
         .add_systems(Update, world::update_fade)?
+        .add_systems(
+            CoreStage::PostUpdate,
+            hud::update.run_if(resource_exists::<menu::MenuFlow>),
+        )?
         .add_systems(
             CoreStage::TaskUpdate,
             (
                 world::dress_arena
                     .after(resolve_switch)
                     .after(SpriteSourceHydrationSet),
-                (propagate_spatial, hud::update)
+                menu::settle_scene.after(world::dress_arena),
+                (
+                    propagate_spatial,
+                    hud::update.run_if(not(resource_exists::<menu::MenuFlow>)),
+                )
                     .after(world::dress_arena)
                     .run_if(resource_changed::<ArenaInstance>),
             ),
@@ -187,57 +236,36 @@ fn desktop_app(process_owned_gamepad: bool) -> Result<App, Box<dyn Error>> {
             (
                 world::update_appearance
                     .before(SpatialSet::AfterFixed)
-                    .before(SpriteAnimationUpdateSet),
-                hud::update,
+                    .before(SpriteAnimationUpdateSet)
+                    .run_if(gameplay_active),
+                hud::update.run_if(not(resource_exists::<menu::MenuFlow>)),
             )
                 .in_set(FixedUpdateSet::Finalize),
         )?;
     Ok(app)
 }
 
-fn bind_controls(world: &mut World) -> SystemResult {
-    use AxisDirection::{Negative, Positive};
-    use KeyCode::{
-        ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Enter, Escape, KeyA, KeyD, KeyR, KeyS, KeyW,
-    };
-
-    let horizontal = ActionId::new("move.x")?;
-    let vertical = ActionId::new("move.y")?;
-    let restart = ActionId::new("restart")?;
-    let bindings = [
-        ActionBinding::key_axis(horizontal.clone(), KeyA, Negative),
-        ActionBinding::key_axis(horizontal.clone(), ArrowLeft, Negative),
-        ActionBinding::key_axis(horizontal.clone(), KeyD, Positive),
-        ActionBinding::key_axis(horizontal, ArrowRight, Positive),
-        ActionBinding::key_axis(vertical.clone(), KeyS, Negative),
-        ActionBinding::key_axis(vertical.clone(), ArrowDown, Negative),
-        ActionBinding::key_axis(vertical.clone(), KeyW, Positive),
-        ActionBinding::key_axis(vertical, ArrowUp, Positive),
-        ActionBinding::key(restart.clone(), KeyR),
-        ActionBinding::key(restart, Enter),
-        ActionBinding::key(ActionId::new("quit")?, Escape),
-    ];
-    world.insert_resource(ActionMaps::new(ActionMap::from_bindings(bindings)?));
-    Ok(())
-}
-
 fn read_controls(
     actions: Res<ActionState>,
+    active: Option<Res<GameplayActive>>,
     mut input: ResMut<PilotInput>,
     mut exit: ResMut<AppExitRequests>,
 ) {
-    let actions = actions.for_seat(InputSeatId::PRIMARY);
-    input.movement = actions.axis_2d("move");
-    let gameplay = ActionContext::gameplay();
-    for edge in actions.edges() {
-        if edge.phase != ActionPhase::Started || edge.context != gameplay {
-            continue;
-        }
-        match edge.action.as_str() {
-            "restart" => input.restart = true,
-            "quit" => exit.request_exit(),
-            _ => {}
-        }
+    if active.as_ref().is_some_and(|active| !active.0) {
+        return;
+    }
+    input.movement = actions.axis_2d_with_deadzone("move", RadialDeadZone::default());
+    if actions.just_pressed("restart") {
+        input.restart = true;
+    }
+    if active.is_none()
+        && actions.edges().iter().any(|edge| {
+            edge.action.as_str() == "pause"
+                && edge.phase == ActionPhase::Started
+                && edge.binding == Some(InputBinding::Key(KeyCode::Escape))
+        })
+    {
+        exit.request_exit();
     }
 }
 

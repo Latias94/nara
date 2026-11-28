@@ -113,7 +113,7 @@ impl DeliveryError {
     }
 }
 
-/// Bakes entry scenes and their dependency closure into `.nara/game.npak`.
+/// Bakes entry scenes, additional assets, and their dependency closure into `.nara/game.npak`.
 /// Untrusted Cook reads existing sidecars and Schema caches and only writes project state.
 pub fn cook_project(
     project: &Path,
@@ -123,7 +123,7 @@ pub fn cook_project(
 ) -> Result<DeliveryReport, DeliveryError> {
     let project = project.canonicalize()?;
     let (profile, mut cooker) = prepare(&project, trust, &mut stop, &mut emit)?;
-    let pack = cooker.cook(&profile.scenes, &mut stop)?;
+    let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
     let state = project.join(PROJECT_STATE);
     let archive = state.join(GAME_ARCHIVE);
     let temporary = tempfile::NamedTempFile::new_in(state)?;
@@ -159,7 +159,7 @@ pub fn export_project(
     let output = parent.join(name);
     let project = project.canonicalize()?;
     let (profile, mut cooker) = prepare(&project, trust, &mut stop, &mut emit)?;
-    let pack = cooker.cook(&profile.scenes, &mut stop)?;
+    let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
     let package = CargoPackage::read(&project)?;
     let binary = package.default_binary();
     let features = build_features(&package, binary, &profile.features);
@@ -213,7 +213,7 @@ fn prepare(
     let profile = manifest
         .delivery
         .ok_or(DeliveryError::MissingDeliveryProfile)?;
-    let project_schemas = if profile.scenes.is_empty() {
+    let project_schemas = if profile.scenes.is_empty() && profile.assets.is_empty() {
         ComponentSchemaCatalog::default()
     } else {
         load_schemas(project, &profile, trust, stop, emit)?

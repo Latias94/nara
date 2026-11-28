@@ -1,7 +1,7 @@
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara::{
-    ecs::bevy_ecs::error::Result as SystemResult,
+    ecs::bevy_ecs::{error::Result as SystemResult, message::MessageWriter},
     prelude::*,
     render::{
         camera::{CameraBounds2d, CameraRig2d, CameraShake2d},
@@ -11,6 +11,8 @@ use nara::{
     render_wgpu::{Bloom2d, PostProcess2d, ScreenFade2d},
     scene::components::{Camera2dSource, SpriteSource},
 };
+
+use super::settings::Settings;
 
 use crate::{
     Round, RoundStatus,
@@ -144,7 +146,7 @@ pub(super) fn post_process() -> PostProcess2d {
     }
 }
 
-pub(super) fn update_fade(time: Res<VirtualTime>, mut effects: ResMut<PostProcess2d>) {
+pub(super) fn update_fade(time: Res<RealTime>, mut effects: ResMut<PostProcess2d>) {
     if let Some(fade) = &mut effects.screen_fade {
         fade.alpha -= time.delta_seconds() / FADE_SECONDS;
         if fade.alpha <= 0.0 {
@@ -331,6 +333,11 @@ pub(super) fn update_appearance(
     mut emitters: Query<&mut ParticleEmitter2d>,
     mut shakes: Query<&mut CameraShake2d>,
     mut gates: Query<(&SpriteSource, &mut Sprite, &mut Transform2d)>,
+    (settings, device, mut rumble): (
+        Option<Res<Settings>>,
+        Option<Res<ActiveInputDevice>>,
+        Option<MessageWriter<GamepadRumble>>,
+    ),
 ) -> SystemResult {
     let Some(mut effects) = effects else {
         return Ok(());
@@ -351,23 +358,44 @@ pub(super) fn update_appearance(
         emitter.set_rate(rate)?;
     }
     let shields = round.shields();
-    if shields < effects.shields
+    let damaged = shields < effects.shields;
+    if damaged
+        && settings.as_ref().is_none_or(|settings| settings.shake)
         && let Some(camera) = effects.camera
         && let Ok(mut shake) = shakes.get_mut(camera)
     {
         shake.add_trauma(0.86);
     }
     let collected = round.collected_cells();
+    let mut picked_up_cell = false;
     for (index, &picked_up) in collected.iter().enumerate() {
-        if picked_up
-            && !effects.collected[index]
-            && let Some(cell) = effects.cells[index]
-            && let Ok(mut emitter) = emitters.get_mut(cell)
-        {
-            emitter.emit(16);
+        if picked_up && !effects.collected[index] {
+            picked_up_cell = true;
+            if let Some(cell) = effects.cells[index]
+                && let Ok(mut emitter) = emitters.get_mut(cell)
+            {
+                emitter.emit(16);
+            }
         }
     }
     let powered = round.can_extract();
+    let unlocked_gate = powered && !effects.powered;
+    if settings.is_some_and(|settings| settings.rumble)
+        && let Some(rumble) = &mut rumble
+        && let Some((strong, weak, milliseconds)) =
+            flight_rumble(damaged, picked_up_cell, unlocked_gate)
+    {
+        let gamepad = match device.as_deref().map(ActiveInputDevice::primary) {
+            Some(InputDeviceKind::Gamepad(id)) => Some(id),
+            _ => None,
+        };
+        rumble.write(GamepadRumble::Pulse {
+            gamepad,
+            strong,
+            weak,
+            duration: Duration::from_millis(milliseconds),
+        });
+    }
     if powered != effects.powered
         && let Some(gate) = effects.gate
         && let Ok((source, mut sprite, mut pose)) = gates.get_mut(gate)
@@ -389,4 +417,16 @@ pub(super) fn update_appearance(
     effects.collected = collected;
     effects.powered = powered;
     Ok(())
+}
+
+fn flight_rumble(damaged: bool, pickup: bool, gate: bool) -> Option<(f32, f32, u64)> {
+    if damaged {
+        Some((0.66, 0.27, 175))
+    } else if gate {
+        Some((0.42, 0.58, 200))
+    } else if pickup {
+        Some((0.10, 0.35, 110))
+    } else {
+        None
+    }
 }

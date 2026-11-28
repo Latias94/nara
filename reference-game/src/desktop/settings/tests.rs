@@ -1,0 +1,342 @@
+use std::fs;
+
+use nara::{
+    core::Color,
+    input::{
+        ActionContext, ActionMap, ActionTransform, AxisDeadZone, AxisDirection, GamepadAxis,
+        GamepadButton, InputBinding, InputDeviceKind, KeyCode, MouseButton,
+    },
+    render_wgpu::ScreenFade2d,
+};
+
+use super::*;
+use crate::campaign::SaveSnapshot;
+
+fn key_slot(action: ControlAction) -> BindingSlot {
+    BindingSlot {
+        action,
+        device: BindDevice::Keyboard,
+    }
+}
+
+fn pad_slot(action: ControlAction) -> BindingSlot {
+    BindingSlot {
+        action,
+        device: BindDevice::Gamepad,
+    }
+}
+
+fn primary_map(world: &World) -> &ActionMap {
+    world
+        .resource::<ActionMaps>()
+        .get(InputSeatId::PRIMARY)
+        .unwrap()
+}
+
+#[test]
+fn settings_round_trip_writes_only_dirty_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SaveStore::in_dir(directory.path());
+    let progress = SaveSnapshot {
+        sector_one_best_ms: Some(3_175),
+        sector_two_best_ms: None,
+    };
+    store.save("progress", &progress).unwrap();
+    let progress_path = directory.path().join("progress.nsav");
+    let progress_bytes = fs::read(&progress_path).unwrap();
+    let settings_path = directory.path().join("settings.nsav");
+
+    let mut world = World::new();
+    install(&mut world, Some(store)).unwrap();
+    save(&mut world).unwrap();
+    assert!(!settings_path.exists());
+    {
+        let mut settings = world.resource_mut::<Settings>();
+        settings.master = 0.38;
+        settings.sfx = 0.58;
+        settings.muted = true;
+        settings.borderless = true;
+        settings.bloom = false;
+        settings.shake = false;
+        settings.rumble = false;
+        settings.set_callsign("星の航路");
+        settings
+            .rebind(
+                key_slot(ControlAction::Pause),
+                InputBinding::Key(KeyCode::KeyP),
+            )
+            .unwrap();
+        settings
+            .rebind(
+                pad_slot(ControlAction::Restart),
+                InputBinding::GamepadButton(GamepadButton::North.code()),
+            )
+            .unwrap();
+    }
+    apply(&mut world).unwrap();
+    let expected = world.resource::<Settings>().clone();
+    save(&mut world).unwrap();
+    assert!(settings_path.is_file());
+    save(&mut world).unwrap();
+    assert!(!directory.path().join("settings.nsav.bak").exists());
+    assert_eq!(fs::read(progress_path).unwrap(), progress_bytes);
+
+    let mut reopened = World::new();
+    install(&mut reopened, Some(SaveStore::in_dir(directory.path()))).unwrap();
+    let settings = reopened.resource::<Settings>();
+    assert_eq!(settings, &expected);
+    assert!(
+        settings
+            .prompt(InputDeviceKind::KeyboardMouse)
+            .contains("P  Pause")
+    );
+    assert!(
+        settings
+            .prompt(InputDeviceKind::Gamepad(7))
+            .contains("North  Retry")
+    );
+    assert!(reopened.resource::<PostProcess2d>().bloom.is_none());
+    assert!(primary_map(&reopened).bindings().iter().any(|binding| {
+        binding.action.as_str() == "pause" && binding.input == InputBinding::Key(KeyCode::KeyP)
+    }));
+}
+
+#[test]
+fn failed_save_keeps_the_edit_pending_for_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings_path = directory.path().join("settings.nsav");
+    let mut world = World::new();
+    install(&mut world, Some(SaveStore::in_dir(directory.path()))).unwrap();
+    world.resource_mut::<Settings>().master = 0.25;
+
+    fs::create_dir(&settings_path).unwrap();
+    save(&mut world).unwrap();
+    assert_eq!(world.resource::<Settings>().master, 0.25);
+    fs::remove_dir(&settings_path).unwrap();
+
+    save(&mut world).unwrap();
+    let mut reopened = World::new();
+    install(&mut reopened, Some(SaveStore::in_dir(directory.path()))).unwrap();
+    assert_eq!(reopened.resource::<Settings>().master, 0.25);
+}
+
+#[test]
+fn rebind_uses_primary_slot_swap_and_rebuilds_fallbacks() {
+    use ControlAction::{Down, Left, Pause, Restart, Up};
+
+    let mut settings = Settings::default();
+    let up = key_slot(Up);
+    let down = key_slot(Down);
+    assert_eq!(Pause.label(), "Pause");
+    assert_eq!(
+        settings.pause_bindings(),
+        [
+            InputBinding::Key(KeyCode::Escape),
+            InputBinding::GamepadButton(GamepadButton::Start.code()),
+        ],
+    );
+    let key_s = settings.binding(down);
+    let key_w = settings.binding(up);
+    settings.rebind(up, key_s).unwrap();
+    assert_eq!(settings.binding(up), key_s);
+    assert_eq!(settings.binding(down), key_w);
+
+    let pause = key_slot(Pause);
+    settings.rebind(pause, key_s).unwrap();
+    assert_eq!(settings.binding(pause), key_s);
+    assert_eq!(settings.binding(up), InputBinding::Key(KeyCode::Escape));
+    settings.rebind(up, key_s).unwrap();
+
+    let west = settings.binding(pad_slot(Restart));
+    let dpad_left = settings.binding(pad_slot(Left));
+    settings.rebind(pad_slot(Left), west).unwrap();
+    assert_eq!(settings.binding(pad_slot(Restart)), dpad_left);
+    assert_eq!(settings.binding(down), key_w);
+
+    let defaults = Settings::default().action_map().unwrap();
+    assert!(defaults.bindings().iter().any(|binding| {
+        binding.action.as_str() == "restart" && binding.input == InputBinding::Key(KeyCode::Enter)
+    }));
+    let arrow_down = InputBinding::Key(KeyCode::ArrowDown);
+    let enter = InputBinding::Key(KeyCode::Enter);
+    settings.rebind(up, arrow_down).unwrap();
+    settings.rebind(key_slot(Pause), enter).unwrap();
+    let map = settings.action_map().unwrap();
+    let binding_for = |input| {
+        let indices = map.binding_indices_for_input(input).collect::<Vec<_>>();
+        assert_eq!(indices.len(), 1);
+        map.binding_at(indices[0]).unwrap()
+    };
+    let arrow = binding_for(arrow_down);
+    assert_eq!(arrow.action.as_str(), "move.y");
+    assert_eq!(
+        arrow.transform,
+        ActionTransform::AxisButton {
+            direction: AxisDirection::Positive,
+        },
+    );
+    assert_eq!(binding_for(enter).action.as_str(), "pause");
+    let stick_y = binding_for(InputBinding::GamepadAxis(GamepadAxis::LeftStickY.code()));
+    assert_eq!(stick_y.action.as_str(), "move.y");
+    assert_eq!(
+        stick_y.transform,
+        ActionTransform::Axis {
+            dead_zone: AxisDeadZone::NONE,
+            inverted: false,
+        },
+    );
+
+    settings.reset_bindings();
+    assert_eq!(settings, Settings::default());
+}
+
+#[test]
+fn rejected_captures_keep_prior_edits() {
+    use ControlAction::Up;
+
+    let mut settings = Settings::default();
+    settings
+        .rebind(key_slot(Up), InputBinding::Key(KeyCode::KeyJ))
+        .unwrap();
+    settings.sfx = 0.7;
+    let prior = settings.clone();
+    for (slot, input) in [
+        (key_slot(Up), InputBinding::Mouse(MouseButton::Left)),
+        (
+            key_slot(Up),
+            InputBinding::GamepadButton(GamepadButton::North.code()),
+        ),
+        (key_slot(Up), InputBinding::Key(KeyCode::Escape)),
+        (
+            pad_slot(Up),
+            InputBinding::GamepadButton(GamepadButton::East.code()),
+        ),
+        (pad_slot(Up), InputBinding::GamepadButton(u16::MAX)),
+        (
+            pad_slot(Up),
+            InputBinding::GamepadAxis(GamepadAxis::LeftStickY.code()),
+        ),
+    ] {
+        assert!(settings.rebind(slot, input).is_err());
+        assert_eq!(settings, prior);
+    }
+}
+
+#[test]
+fn apply_updates_live_controls_and_preserves_action_map_contexts() {
+    let mut world = World::new();
+    world.insert_resource(AudioMixer::mock().unwrap());
+    world.init_resource::<Messages<GamepadRumble>>();
+    let primary_window = world.spawn(Window::default()).id();
+    let other_window = world
+        .spawn(Window::default().with_id(WindowId::new(2)))
+        .id();
+    let shake = world
+        .spawn(CameraShake2d {
+            trauma: 0.8,
+            ..Default::default()
+        })
+        .id();
+    let fade = Some(ScreenFade2d {
+        color: Color::BLACK,
+        alpha: 0.5,
+    });
+    world.insert_resource(PostProcess2d {
+        screen_fade: fade,
+        ..Default::default()
+    });
+    install(&mut world, None).unwrap();
+
+    let gameplay = ActionContext::gameplay();
+    let other_seat = InputSeatId::new(9);
+    {
+        let mut maps = world.resource_mut::<ActionMaps>();
+        maps.get_mut(InputSeatId::PRIMARY)
+            .unwrap()
+            .disable_context(&gameplay)
+            .unwrap();
+        maps.insert(other_seat, ActionMap::default()).unwrap();
+    }
+    let prior = primary_map(&world).bindings_handle();
+    let other_map = world
+        .resource::<ActionMaps>()
+        .get(other_seat)
+        .unwrap()
+        .bindings_handle();
+    let mut rumble = world.resource::<Messages<GamepadRumble>>().get_cursor();
+    {
+        let mut settings = world.resource_mut::<Settings>();
+        settings.master = 0.55;
+        settings.sfx = 0.25;
+        settings.muted = true;
+        settings.borderless = true;
+        settings.bloom = false;
+        settings.shake = false;
+        settings.rumble = false;
+    }
+    apply(&mut world).unwrap();
+    assert!(
+        primary_map(&world)
+            .bindings_handle()
+            .shares_owner_with(&prior)
+    );
+    let mixer = world.resource::<AudioMixer>();
+    let master = mixer.bus_settings(&AudioBusId::MASTER).unwrap();
+    assert_eq!(master.volume, 0.55);
+    assert!(master.muted);
+    assert_eq!(mixer.bus_settings(&AudioBusId::SFX).unwrap().volume, 0.25);
+    assert_eq!(
+        world.get::<Window>(primary_window).unwrap().mode,
+        WindowMode::BorderlessFullscreen,
+    );
+    assert_eq!(
+        world.get::<Window>(other_window).unwrap().mode,
+        WindowMode::Windowed,
+    );
+    let effects = world.resource::<PostProcess2d>();
+    assert_eq!(effects.bloom, None);
+    assert_eq!(effects.screen_fade, fade);
+    assert_eq!(world.get::<CameraShake2d>(shake).unwrap().trauma, 0.0);
+    assert!(
+        rumble
+            .read(world.resource::<Messages<GamepadRumble>>())
+            .copied()
+            .eq([GamepadRumble::Stop { gamepad: None }])
+    );
+
+    let mut settings = world.resource_mut::<Settings>();
+    settings.master = f32::NAN;
+    settings.bloom = true;
+    settings
+        .rebind(
+            key_slot(ControlAction::Up),
+            InputBinding::Key(KeyCode::KeyJ),
+        )
+        .unwrap();
+    apply(&mut world).unwrap();
+    assert!(
+        !primary_map(&world)
+            .bindings_handle()
+            .shares_owner_with(&prior)
+    );
+    assert!(!primary_map(&world).is_context_enabled(&gameplay));
+    assert!(
+        world
+            .resource::<ActionMaps>()
+            .get(other_seat)
+            .unwrap()
+            .bindings_handle()
+            .shares_owner_with(&other_map)
+    );
+    assert_eq!(world.resource::<Settings>().master, 0.55);
+    assert_eq!(
+        world.resource::<PostProcess2d>().bloom,
+        super::super::world::post_process().bloom,
+    );
+    assert_eq!(
+        rumble
+            .read(world.resource::<Messages<GamepadRumble>>())
+            .count(),
+        0
+    );
+}

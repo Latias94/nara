@@ -73,18 +73,21 @@ pub enum EditorPlayMode {
     Snapshot,
 }
 
-/// Stable entry scenes and additional Cargo features for standalone export.
+/// Stable asset roots and additional Cargo features for standalone export.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectDelivery {
     /// Entry scene IDs from the corresponding `.scene.ron.meta` files.
-    #[serde(deserialize_with = "scene_ids")]
+    #[serde(deserialize_with = "asset_ids")]
     pub scenes: Vec<AssetId>,
+    /// Additional asset IDs to cook even when no scene refers to them.
+    #[serde(deserialize_with = "asset_ids")]
+    pub assets: Vec<AssetId>,
     /// Features added to the game target's required features with Cargo defaults disabled.
     pub features: Vec<String>,
 }
 
-fn scene_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<AssetId>, D::Error> {
+fn asset_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<AssetId>, D::Error> {
     Vec::<String>::deserialize(deserializer)?
         .iter()
         .map(|value| value.parse().map_err(D::Error::custom))

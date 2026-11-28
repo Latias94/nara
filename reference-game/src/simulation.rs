@@ -41,10 +41,19 @@ impl Plugin for GamePlugin {
                 (advance_round, sync_actors)
                     .chain()
                     .in_set(FixedUpdateSet::Simulate)
-                    .after(Physics2dSet::Step),
+                    .after(Physics2dSet::Step)
+                    .run_if(gameplay_active),
             )?;
         Ok(())
     }
+}
+
+/// Application flow can suspend the game while keeping input and presentation live.
+#[derive(Resource)]
+pub(crate) struct GameplayActive(pub bool);
+
+pub(crate) fn gameplay_active(active: Option<Res<GameplayActive>>) -> bool {
+    active.is_none_or(|active| active.0)
 }
 
 fn setup_error(message: impl ToString) -> PluginError {
@@ -294,8 +303,7 @@ pub(crate) fn advance_round(
         if let Some(mut campaign) = campaign {
             campaign.clear(round.elapsed);
             if campaign.sector == Sector::One {
-                campaign.pending =
-                    Some(scenes.switch_scene_validated(Sector::Two.asset()?, validate_arena));
+                campaign.request_sector(&mut scenes, Sector::Two)?;
             }
         }
     }

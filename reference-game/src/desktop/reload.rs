@@ -643,7 +643,9 @@ mod tests {
         fs::create_dir(&assets_dir)?;
         for file in fs::read_dir(source::test_root().join("assets"))? {
             let file = file?;
-            fs::copy(file.path(), assets_dir.join(file.file_name()))?;
+            if file.file_type()?.is_file() {
+                fs::copy(file.path(), assets_dir.join(file.file_name()))?;
+            }
         }
         Ok(temporary)
     }

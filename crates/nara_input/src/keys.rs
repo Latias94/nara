@@ -1,9 +1,37 @@
-/// A physical keyboard position, using names from W3C `KeyboardEvent.code` and
-/// additional platform codes. The position is independent of the active layout.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum KeyCode {
+macro_rules! physical_key_codes {
+    ($(#[$doc:meta])* $($key:ident),+ $(,)?) => {
+        $(#[$doc])*
+        #[non_exhaustive]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+        pub enum KeyCode {
+            $($key,)+
+        }
+
+        impl KeyCode {
+            /// Returns the stable wire name of this physical key.
+            #[must_use]
+            pub const fn wire_name(self) -> &'static str {
+                match self {
+                    $(Self::$key => stringify!($key),)+
+                }
+            }
+
+            /// Resolves a case-sensitive physical key wire name.
+            #[must_use]
+            pub fn from_wire_name(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($key) => Some(Self::$key),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+physical_key_codes! {
+    /// A physical keyboard position, using names from W3C `KeyboardEvent.code` and
+    /// additional platform codes. The position is independent of the active layout.
     Escape,
     Space,
     Enter,
@@ -200,7 +228,7 @@ pub enum KeyCode {
     Tab,
 }
 
-#[cfg(all(test, feature = "serde"))]
+#[cfg(test)]
 mod tests {
     use super::KeyCode;
 
@@ -213,10 +241,17 @@ mod tests {
             (KeyCode::NumpadMemorySubtract, "NumpadMemorySubtract"),
             (KeyCode::MediaTrackPrevious, "MediaTrackPrevious"),
         ] {
-            let encoded = serde_json::to_string(&key).unwrap();
-            assert_eq!(encoded, format!("\"{name}\""));
-            assert_eq!(serde_json::from_str::<KeyCode>(&encoded).unwrap(), key);
+            assert_eq!(key.wire_name(), name);
+            assert_eq!(KeyCode::from_wire_name(name), Some(key));
+            #[cfg(feature = "serde")]
+            {
+                let encoded = serde_json::to_string(&key).unwrap();
+                assert_eq!(encoded, format!("\"{name}\""));
+                assert_eq!(serde_json::from_str::<KeyCode>(&encoded).unwrap(), key);
+            }
         }
+        assert_eq!(KeyCode::from_wire_name("w"), None);
+        #[cfg(feature = "serde")]
         assert!(serde_json::from_str::<KeyCode>(r#"{"Character":"w"}"#).is_err());
     }
 }

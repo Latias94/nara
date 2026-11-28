@@ -23,6 +23,23 @@ impl Sounds {
     }
 }
 
+#[cfg(feature = "desktop")]
+#[derive(Resource)]
+pub(crate) struct MenuSounds {
+    pub(crate) focus: Handle<AudioClip>,
+    pub(crate) confirm: Handle<AudioClip>,
+}
+
+#[cfg(feature = "desktop")]
+impl MenuSounds {
+    pub(crate) fn register(world: &mut World) -> Result<Self> {
+        Ok(Self {
+            focus: add_clip(world, &[(659.25, 23)])?,
+            confirm: add_clip(world, &[(587.33, 29), (880.0, 42)])?,
+        })
+    }
+}
+
 fn add_clip(world: &mut World, notes: &[(f32, u16)]) -> Result<Handle<AudioClip>> {
     let clip = AudioClip::from_bytes(waveform(notes))?;
     Ok(add_asset(world, clip)?)

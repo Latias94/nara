@@ -1,0 +1,479 @@
+use nara::{
+    app::RuntimeTimeSettings,
+    ecs::{
+        Local, Mut,
+        bevy_ecs::{
+            error::Result as SystemResult,
+            message::{MessageCursor, Messages},
+        },
+    },
+    input::{InputSeatId, InputWindowId},
+    prelude::*,
+    ui::{UiActionEvent, UiWidgetEvent},
+};
+
+use crate::{
+    Failure, PilotInput, Round, RoundStatus,
+    audio::MenuSounds,
+    campaign::{Campaign, PendingSector, Sector},
+    simulation::{ArenaInstance, GameplayActive},
+};
+
+use super::settings::{self, BindingSlot, Settings};
+
+mod view;
+
+use view::{Page, SettingControl, View};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuOrigin {
+    Title,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Screen {
+    Title,
+    Playing,
+    Paused,
+    Settings(MenuOrigin),
+    Result { cleared: bool },
+}
+
+impl Screen {
+    fn page(self) -> Option<Page> {
+        match self {
+            Self::Title => Some(Page::Title),
+            Self::Playing => None,
+            Self::Paused => Some(Page::Paused),
+            Self::Settings(_) => Some(Page::Settings),
+            Self::Result { cleared } => Some(Page::Result { cleared }),
+        }
+    }
+}
+
+#[derive(Resource)]
+pub(super) struct MenuFlow {
+    pub(super) screen: Screen,
+    view: Option<View>,
+    pub(super) pending: Option<PendingSector>,
+    pub(super) capture: Option<BindingSlot>,
+    note: String,
+    sync_view: bool,
+    clock: FlightClock,
+}
+
+impl MenuFlow {
+    fn new() -> Self {
+        Self {
+            screen: Screen::Title,
+            view: None,
+            pending: None,
+            capture: None,
+            note: String::new(),
+            sync_view: false,
+            clock: FlightClock::default(),
+        }
+    }
+
+    fn show(&mut self, world: &mut World, screen: Screen, note: String) -> SystemResult {
+        let campaign = world.resource::<Campaign>();
+        let unlocked = campaign.latest_unlocked() == Sector::Two;
+        let selected = usize::from(unlocked);
+        let settings = world.resource::<Settings>().clone();
+        let next = screen
+            .page()
+            .map(|page| View::mount(world, page, &settings, unlocked, selected, &note))
+            .transpose()?;
+        if let Some(previous) = self.view.take() {
+            world.despawn(previous.root());
+        }
+        if self.capture.take().is_some() {
+            world.resource_mut::<InputCapture>().cancel();
+        }
+        self.screen = screen;
+        self.view = next;
+        self.note = note;
+        self.sync_view = false;
+        self.clock.set_playing(world, screen == Screen::Playing)?;
+        Ok(())
+    }
+
+    fn set_note(&mut self, note: impl Into<String>) {
+        self.note = note.into();
+        self.sync_view = true;
+    }
+
+    fn request_sector(&mut self, world: &mut World, sector: Sector) -> SystemResult {
+        if self.pending.is_none() {
+            let pending = world.resource_scope(|world, mut campaign: Mut<Campaign>| {
+                campaign.request_sector(&mut world.resource_mut::<SceneManager>(), sector)
+            })?;
+            if let Some(pending) = pending {
+                self.pending = Some(pending);
+                self.set_note(format!("Entering Sector {}…", sector.number()));
+            }
+        }
+        Ok(())
+    }
+
+    fn settle_scene(&mut self, world: &mut World) -> SystemResult {
+        let campaign = world.resource::<Campaign>();
+        if campaign.pending.is_some() {
+            return Ok(());
+        }
+        if let Some(pending) = self.pending.take() {
+            if world.resource::<ArenaInstance>().0 == pending.instance
+                && campaign.sector == pending.sector
+            {
+                self.show(world, Screen::Playing, String::new())?;
+            } else {
+                let note = campaign
+                    .switch_failure
+                    .clone()
+                    .unwrap_or_else(|| "Could not enter the selected sector.".into());
+                self.set_note(note);
+            }
+            return self.refresh_view(world);
+        }
+        if self.screen != Screen::Playing {
+            return Ok(());
+        }
+        let round = world.resource::<Round>();
+        let (cleared, note) = match round.status() {
+            RoundStatus::Running => return Ok(()),
+            RoundStatus::Escaped => {
+                let note = campaign.switch_failure.clone().unwrap_or_else(|| {
+                    format!(
+                        "Both relay sectors cleared. Flight time {:0.2}s.",
+                        round.elapsed.as_secs_f32()
+                    )
+                });
+                (true, note)
+            }
+            RoundStatus::Failed(Failure::ShieldDepleted) => {
+                (false, "The courier lost its shields.".into())
+            }
+            RoundStatus::Failed(Failure::TimeExpired) => {
+                (false, "The extraction window expired.".into())
+            }
+        };
+        self.show(world, Screen::Result { cleared }, note)
+    }
+
+    fn read_capture(&mut self, world: &mut World) {
+        let Some(slot) = self.capture else { return };
+        let Some(result) = world.resource_mut::<InputCapture>().take_result() else {
+            return;
+        };
+        self.capture = None;
+        match result {
+            InputCaptureResult::Captured(input) => {
+                let result = world.resource_mut::<Settings>().rebind(slot, input);
+                match result {
+                    Ok(()) => self.set_note("Binding updated."),
+                    Err(error) => self.set_note(error.to_string()),
+                }
+            }
+            InputCaptureResult::Cancelled => self.set_note("Rebinding cancelled."),
+        }
+    }
+
+    fn widget(&mut self, world: &mut World, event: UiWidgetEvent) -> SystemResult {
+        let Some(view) = &self.view else {
+            return Ok(());
+        };
+        if !in_view(world, view.root(), event.target()) {
+            return Ok(());
+        }
+        match event {
+            UiWidgetEvent::Focused { .. } => play_menu_sound(world, false),
+            UiWidgetEvent::Clicked { .. } => play_menu_sound(world, true),
+            _ => {}
+        }
+        if !matches!(self.screen, Screen::Settings(_)) {
+            return Ok(());
+        }
+        let Some(control) = view.setting(event.target()) else {
+            return Ok(());
+        };
+        let mut settings = world.resource_mut::<Settings>();
+        match (control, event) {
+            (SettingControl::Master, UiWidgetEvent::SliderChanged { value, .. }) => {
+                settings.master = value
+            }
+            (SettingControl::Sfx, UiWidgetEvent::SliderChanged { value, .. }) => {
+                settings.sfx = value
+            }
+            (SettingControl::Muted, UiWidgetEvent::Toggled { checked, .. }) => {
+                settings.muted = checked
+            }
+            (SettingControl::WindowMode, UiWidgetEvent::OptionChanged { selected, .. }) => {
+                settings.borderless = selected == 1
+            }
+            (SettingControl::Bloom, UiWidgetEvent::Toggled { checked, .. }) => {
+                settings.bloom = checked
+            }
+            (SettingControl::Shake, UiWidgetEvent::Toggled { checked, .. }) => {
+                settings.shake = checked
+            }
+            (SettingControl::Rumble, UiWidgetEvent::Toggled { checked, .. }) => {
+                settings.rumble = checked
+            }
+            (SettingControl::Callsign, UiWidgetEvent::TextChanged { value, .. }) => {
+                settings.set_callsign(&value)
+            }
+            (SettingControl::Callsign, UiWidgetEvent::TextSubmitted { value, .. }) => {
+                settings.set_callsign(&value);
+                settings::save(world)?;
+            }
+            _ => return Ok(()),
+        }
+        self.sync_view = true;
+        Ok(())
+    }
+
+    fn action(&mut self, world: &mut World, event: UiActionEvent) -> SystemResult {
+        let Some(view) = &self.view else {
+            return Ok(());
+        };
+        if !in_view(world, view.root(), event.target()) {
+            return Ok(());
+        }
+        let action = event.action().as_str();
+        if action == "quit" {
+            world.resource_mut::<AppExitRequests>().request_exit();
+            return Ok(());
+        }
+        if self.pending.is_some() {
+            return Ok(());
+        }
+        match (self.screen, action) {
+            (Screen::Title, "continue") => {
+                let sector = world.resource::<Campaign>().latest_unlocked();
+                self.request_sector(world, sector)?;
+            }
+            (Screen::Title, "new-run") => self.request_sector(world, Sector::One)?,
+            (Screen::Title, "launch-sector") => {
+                let sector = if view.selected_sector(world) == 0 {
+                    Sector::One
+                } else if world.resource::<Campaign>().latest_unlocked() == Sector::Two {
+                    Sector::Two
+                } else {
+                    self.set_note("Clear Sector 1 to unlock Sector 2.");
+                    return Ok(());
+                };
+                self.request_sector(world, sector)?;
+            }
+            (Screen::Title, "settings") => {
+                self.show(world, Screen::Settings(MenuOrigin::Title), String::new())?
+            }
+            (Screen::Paused, "settings") => {
+                self.show(world, Screen::Settings(MenuOrigin::Paused), String::new())?
+            }
+            (Screen::Paused, "resume") => self.show(world, Screen::Playing, String::new())?,
+            (Screen::Paused | Screen::Result { cleared: false }, "retry") => {
+                let sector = world.resource::<Campaign>().sector;
+                self.request_sector(world, sector)?;
+            }
+            (Screen::Paused | Screen::Result { .. }, "title") => {
+                self.show(world, Screen::Title, String::new())?
+            }
+            (Screen::Settings(origin), "back") => {
+                settings::save(world)?;
+                let screen = match origin {
+                    MenuOrigin::Title => Screen::Title,
+                    MenuOrigin::Paused => Screen::Paused,
+                };
+                self.show(world, screen, String::new())?;
+            }
+            (Screen::Settings(_), "reset-defaults") => {
+                world.resource_mut::<Settings>().reset_bindings();
+                self.set_note("Default bindings restored.");
+            }
+            (Screen::Settings(_), "rebind") if self.capture.is_none() => {
+                if let Some(slot) = view.binding(event.target()) {
+                    world
+                        .resource_mut::<InputCapture>()
+                        .begin_button_capture(InputWindowId::PRIMARY, InputSeatId::PRIMARY);
+                    self.capture = Some(slot);
+                    self.set_note("Press a new control. Escape or B cancels.");
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn refresh_view(&mut self, world: &mut World) -> SystemResult {
+        if std::mem::take(&mut self.sync_view)
+            && let Some(view) = &self.view
+        {
+            let settings = world.resource::<Settings>().clone();
+            view.sync(world, &settings, &self.note, self.capture)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn install(world: &mut World) -> SystemResult {
+    let sounds = MenuSounds::register(world)?;
+    world.insert_resource(sounds);
+    let mut flow = MenuFlow::new();
+    flow.show(world, Screen::Title, String::new())?;
+    world.insert_resource(flow);
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct MenuReaders {
+    widget: MessageCursor<UiWidgetEvent>,
+    actions: MessageCursor<UiActionEvent>,
+}
+
+pub(super) fn route(world: &mut World, mut readers: Local<MenuReaders>) -> SystemResult {
+    if !world.contains_resource::<MenuFlow>() {
+        return Ok(());
+    }
+    let widget = readers
+        .widget
+        .read(world.resource::<Messages<UiWidgetEvent>>())
+        .cloned()
+        .collect::<Vec<_>>();
+    let actions = readers
+        .actions
+        .read(world.resource::<Messages<UiActionEvent>>())
+        .cloned()
+        .collect::<Vec<_>>();
+    world.resource_scope(|world, mut flow: Mut<MenuFlow>| {
+        flow.read_capture(world);
+        let initial = flow.screen;
+        for event in widget {
+            flow.widget(world, event)?;
+        }
+        for event in actions {
+            flow.action(world, event)?;
+        }
+        if initial == Screen::Playing
+            && flow.screen == Screen::Playing
+            && world.resource::<Campaign>().pending.is_none()
+            && world.resource::<ActionState>().just_pressed("pause")
+        {
+            flow.show(world, Screen::Paused, String::new())?;
+        }
+        flow.refresh_view(world)
+    })
+}
+
+pub(super) fn settle_scene(world: &mut World) -> SystemResult {
+    if world.contains_resource::<MenuFlow>() {
+        world.resource_scope(|world, mut flow: Mut<MenuFlow>| flow.settle_scene(world))?;
+    }
+    Ok(())
+}
+
+pub(super) fn save_on_exit(world: &mut World) -> SystemResult {
+    if world.resource::<AppExitRequests>().requested().is_some() {
+        settings::save(world)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct FlightClock {
+    suspended_scale: Option<f32>,
+}
+
+impl FlightClock {
+    fn set_playing(&mut self, world: &mut World, playing: bool) -> SystemResult {
+        world.insert_resource(GameplayActive(playing));
+        let mut time = world.resource_mut::<RuntimeTimeSettings>();
+        if playing {
+            if let Some(scale) = self.suspended_scale.take() {
+                time.set_time_scale(scale)?;
+            }
+        } else if self.suspended_scale.is_none() {
+            // Keep the desktop host running so its menu can collect input without fixed ticks.
+            self.suspended_scale = Some(time.time_scale());
+            time.set_time_scale(0.0)?;
+            *world.resource_mut::<PilotInput>() = PilotInput::default();
+        }
+        Ok(())
+    }
+}
+
+fn in_view(world: &World, root: Entity, mut target: Entity) -> bool {
+    while target != root {
+        let Some(parent) = world.get::<ChildOf>(target) else {
+            return false;
+        };
+        target = parent.parent();
+    }
+    true
+}
+
+fn play_menu_sound(world: &mut World, confirm: bool) {
+    let sounds = world.resource::<MenuSounds>();
+    let handle = if confirm {
+        sounds.confirm
+    } else {
+        sounds.focus
+    };
+    if let Some(clip) = world.resource::<Assets<AudioClip>>().get(handle).cloned() {
+        let _ = world
+            .resource_mut::<AudioMixer>()
+            .play_one_shot(&clip, &nara::audio::AudioBusId::SFX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use nara::app::{FrameIntent, FrameIntentSet, RuntimeInstance, RuntimeState};
+    use nara::ecs::schedule::IntoScheduleConfigs;
+
+    use super::*;
+
+    #[test]
+    fn menu_clock_stops_fixed_ticks_without_pausing_the_host_or_input() {
+        let mut app = App::new();
+        app.insert_resource(PilotInput::default()).unwrap();
+        let mut clock = FlightClock::default();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<RuntimeTimeSettings>()
+            .set_time_scale(1.5)
+            .unwrap();
+        clock.set_playing(world, false).unwrap();
+        clock.set_playing(world, false).unwrap();
+        app.add_systems(
+            FrameIntent,
+            (move |world: &mut World| {
+                if world.resource::<RealTime>().frame == 2 {
+                    clock.set_playing(world, true).unwrap();
+                }
+            })
+            .in_set(FrameIntentSet::Collect),
+        )
+        .unwrap();
+        let mut runtime = RuntimeInstance::start(app).unwrap();
+        assert_eq!(runtime.state(), RuntimeState::Running);
+        let elapsed = Duration::from_millis(34);
+        runtime.drive(elapsed).unwrap();
+        assert!(!runtime.world().resource::<GameplayActive>().0);
+        assert_eq!(runtime.world().resource::<FixedTime>().tick(), 0);
+        runtime.drive(elapsed).unwrap();
+        assert!(runtime.world().resource::<GameplayActive>().0);
+        assert_eq!(
+            runtime
+                .world()
+                .resource::<RuntimeTimeSettings>()
+                .time_scale(),
+            1.5
+        );
+        assert_eq!(runtime.world().resource::<FixedTime>().tick(), 0);
+        runtime.drive(elapsed).unwrap();
+        assert!(runtime.world().resource::<FixedTime>().tick() > 0);
+    }
+}

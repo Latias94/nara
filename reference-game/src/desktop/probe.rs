@@ -24,7 +24,10 @@ use crate::{
 
 use super::is_game_frame;
 
+mod game_flow;
 mod visuals;
+
+pub(super) use game_flow::verify_r3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CampaignRun {
@@ -122,7 +125,14 @@ fn install_route(app: &mut App, pickup_only: bool, run: CampaignRun) -> Result<(
                round: Res<Round>,
                campaign: Res<Campaign>,
                rules: Single<&RunRules>,
-               time: Res<FixedTime>| {
+               time: Res<FixedTime>,
+               game_flow: Option<Res<game_flow::ScriptedRoute>>| {
+            if let Some(game_flow) = game_flow {
+                if !game_flow.0 {
+                    return;
+                }
+                progress.took_impact = true;
+            }
             input.movement = Vec2::ZERO;
             if round.status() != RoundStatus::Running || pickup_only && round.collected() != 0 {
                 return;
