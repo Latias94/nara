@@ -4,15 +4,15 @@ use nara_app::App;
 use nara_ecs::bevy_ecs::{hierarchy::ChildOf, message::Messages};
 use nara_input::{
     ButtonTransitionPhase::{Pressed, Released},
-    InputEdge, InputPlugin, InputPointerId, InputSeatId, InputWindowId,
+    InputEdge, InputPlugin, InputPointerId, InputSeatId, InputWindowEvent, InputWindowId,
 };
 
 use crate::{
     FontFace, UiLayer, UiPlugin, UiRoot, UiSize, UiStyle, UiSurfaceContentTransform,
     UiSurfaceEndpoint, UiSurfaceId, UiSurfaceSlot, UiWidgetEvent, install_ui_surface,
     kernel::UiPaintPrimitive,
-    presentation::{publish_presented_frame, ui_surface_window_input},
-    set_ui_fallback_fonts, ui_candidate_frame,
+    presentation::{clear_presented_ui_frame, publish_presented_frame, ui_surface_window_input},
+    set_ui_fallback_fonts, ui_candidate_frame, update_ui_surface_slot,
 };
 
 use super::*;
@@ -128,6 +128,117 @@ fn preedit_uses_the_configured_fallback_and_commit_adds_the_text_once() {
     );
     assert_eq!(app.world().get::<UiTextInput>(field).unwrap().value, "中文");
     assert!(!editor(&app, field).is_composing());
+}
+
+#[test]
+fn altgr_text_is_inserted_without_running_control_shortcuts() {
+    let (mut app, field, _) = setup("Fly");
+    let modifier = |key, phase| InputEdgeKind::Key { key, phase };
+    drive(
+        &mut app,
+        key(KeyCode::End)
+            .into_iter()
+            .chain([
+                modifier(KeyCode::ControlLeft, Pressed),
+                modifier(KeyCode::AltRight, Pressed),
+            ])
+            .chain([
+                modifier(KeyCode::KeyA, Pressed),
+                InputEdgeKind::Text("ą".into()),
+                modifier(KeyCode::KeyA, Released),
+                modifier(KeyCode::AltRight, Released),
+                modifier(KeyCode::ControlLeft, Released),
+            ]),
+    );
+    assert_eq!(app.world().get::<UiTextInput>(field).unwrap().value, "Flyą");
+
+    drive(
+        &mut app,
+        [modifier(KeyCode::ControlLeft, Pressed)]
+            .into_iter()
+            .chain(key(KeyCode::KeyA))
+            .chain([modifier(KeyCode::ControlLeft, Released)]),
+    );
+    assert_eq!(editor(&app, field).selection_bytes(), 0.."Flyą".len());
+}
+
+#[test]
+fn resize_and_display_retry_keep_composition_routable_without_a_presented_caret() {
+    let (mut app, field, _) = setup("Fly");
+    drive(
+        &mut app,
+        key(KeyCode::End).into_iter().chain([preedit("中")]),
+    );
+    present(&mut app, 2);
+    let intent = |app: &App| ui_surface_window_input(app.world(), surface()).unwrap();
+    assert!(intent(&app).ime_candidate_rect.is_some());
+
+    let transform =
+        UiSurfaceContentTransform::direct(UiSize::new(220.0, 100.0).unwrap(), 1.5).unwrap();
+    let endpoint = UiSurfaceEndpoint::new(WINDOW, InputSeatId::PRIMARY, InputPointerId::PRIMARY);
+    update_ui_surface_slot(app.world_mut().unwrap(), surface(), endpoint, transform).unwrap();
+    assert!(intent(&app).ime_enabled);
+    assert!(intent(&app).ime_candidate_rect.is_none());
+    drive(&mut app, [preedit("文")]);
+    assert_eq!(editor(&app, field).display_text(), "Fly文");
+    assert_eq!(editor(&app, field).text(), "Fly");
+    assert!(intent(&app).ime_candidate_rect.is_none());
+    present(&mut app, 3);
+    assert!(intent(&app).ime_candidate_rect.is_some());
+
+    clear_presented_ui_frame(app.world_mut().unwrap(), surface());
+    assert!(intent(&app).ime_enabled);
+    assert!(intent(&app).ime_candidate_rect.is_none());
+    drive(
+        &mut app,
+        [InputEdgeKind::Ime(ImeEventKind::Commit("文".into()))],
+    );
+    assert_eq!(
+        app.world().get::<UiTextInput>(field).unwrap().value,
+        "Fly文"
+    );
+    assert!(!editor(&app, field).is_composing());
+    assert!(intent(&app).ime_candidate_rect.is_none());
+    present(&mut app, 4);
+    assert!(intent(&app).ime_candidate_rect.is_some());
+
+    drive(&mut app, [preedit("中")]);
+    clear_presented_ui_frame(app.world_mut().unwrap(), surface());
+    drive(
+        &mut app,
+        [InputEdgeKind::Window(InputWindowEvent::Focused(false))],
+    );
+    assert!(!intent(&app).ime_enabled);
+    assert!(!editor(&app, field).is_composing());
+    assert_eq!(editor(&app, field).text(), "Fly文");
+}
+
+#[test]
+fn a_font_change_keeps_the_next_ime_commit_and_undo() {
+    let (mut app, field, _) = setup("Fly");
+    drive(
+        &mut app,
+        key(KeyCode::End).into_iter().chain([preedit("中")]),
+    );
+    set_ui_fallback_fonts(app.world_mut().unwrap(), Vec::new()).unwrap();
+    drive(
+        &mut app,
+        [InputEdgeKind::Ime(ImeEventKind::Commit("中".into()))],
+    );
+    assert_eq!(editor(&app, field).text(), "Fly中");
+
+    let control = |phase| InputEdgeKind::Key {
+        key: KeyCode::ControlLeft,
+        phase,
+    };
+    drive(
+        &mut app,
+        [control(Pressed)]
+            .into_iter()
+            .chain(key(KeyCode::KeyZ))
+            .chain([control(Released)]),
+    );
+    assert_eq!(editor(&app, field).text(), "Fly");
 }
 
 #[test]

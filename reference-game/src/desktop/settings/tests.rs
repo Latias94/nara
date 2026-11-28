@@ -10,7 +10,7 @@ use nara::{
 };
 
 use super::*;
-use crate::campaign::SaveSnapshot;
+use crate::{audio::ARRIVAL_BUS, campaign::SaveSnapshot};
 
 fn key_slot(action: ControlAction) -> BindingSlot {
     BindingSlot {
@@ -142,9 +142,15 @@ fn rebind_uses_primary_slot_swap_and_rebuilds_fallbacks() {
     assert_eq!(settings.binding(down), key_w);
 
     let pause = key_slot(Pause);
+    assert!(settings.rebind(pause, key_s).is_err());
+    assert_eq!(settings.binding(up), key_s);
+    assert_eq!(settings.binding(pause), InputBinding::Key(KeyCode::Escape));
+    settings
+        .rebind(pause, InputBinding::Key(KeyCode::KeyP))
+        .unwrap();
     settings.rebind(pause, key_s).unwrap();
     assert_eq!(settings.binding(pause), key_s);
-    assert_eq!(settings.binding(up), InputBinding::Key(KeyCode::Escape));
+    assert_eq!(settings.binding(up), InputBinding::Key(KeyCode::KeyP));
     settings.rebind(up, key_s).unwrap();
 
     let west = settings.binding(pad_slot(Restart));
@@ -160,7 +166,6 @@ fn rebind_uses_primary_slot_swap_and_rebuilds_fallbacks() {
     let arrow_down = InputBinding::Key(KeyCode::ArrowDown);
     let enter = InputBinding::Key(KeyCode::Enter);
     settings.rebind(up, arrow_down).unwrap();
-    settings.rebind(key_slot(Pause), enter).unwrap();
     let map = settings.action_map().unwrap();
     let binding_for = |input| {
         let indices = map.binding_indices_for_input(input).collect::<Vec<_>>();
@@ -175,7 +180,7 @@ fn rebind_uses_primary_slot_swap_and_rebuilds_fallbacks() {
             direction: AxisDirection::Positive,
         },
     );
-    assert_eq!(binding_for(enter).action.as_str(), "pause");
+    assert_eq!(binding_for(enter).action.as_str(), "restart");
     let stick_y = binding_for(InputBinding::GamepadAxis(GamepadAxis::LeftStickY.code()));
     assert_eq!(stick_y.action.as_str(), "move.y");
     assert_eq!(
@@ -192,7 +197,7 @@ fn rebind_uses_primary_slot_swap_and_rebuilds_fallbacks() {
 
 #[test]
 fn rejected_captures_keep_prior_edits() {
-    use ControlAction::Up;
+    use ControlAction::{Pause, Up};
 
     let mut settings = Settings::default();
     settings
@@ -216,6 +221,19 @@ fn rejected_captures_keep_prior_edits() {
             pad_slot(Up),
             InputBinding::GamepadAxis(GamepadAxis::LeftStickY.code()),
         ),
+        (key_slot(Pause), InputBinding::Key(KeyCode::Tab)),
+        (key_slot(Pause), InputBinding::Key(KeyCode::ArrowUp)),
+        (key_slot(Pause), InputBinding::Key(KeyCode::Enter)),
+        (key_slot(Pause), InputBinding::Key(KeyCode::NumpadEnter)),
+        (key_slot(Pause), InputBinding::Key(KeyCode::Space)),
+        (
+            pad_slot(Pause),
+            InputBinding::GamepadButton(GamepadButton::DPadLeft.code()),
+        ),
+        (
+            pad_slot(Pause),
+            InputBinding::GamepadButton(GamepadButton::South.code()),
+        ),
     ] {
         assert!(settings.rebind(slot, input).is_err());
         assert_eq!(settings, prior);
@@ -225,7 +243,10 @@ fn rejected_captures_keep_prior_edits() {
 #[test]
 fn apply_updates_live_controls_and_preserves_action_map_contexts() {
     let mut world = World::new();
-    world.insert_resource(AudioMixer::mock().unwrap());
+    let arrival = AudioBusId::new(ARRIVAL_BUS);
+    let mut mixer = AudioMixer::mock().unwrap();
+    mixer.add_bus(arrival.clone()).unwrap();
+    world.insert_resource(mixer);
     world.init_resource::<Messages<GamepadRumble>>();
     let primary_window = world.spawn(Window::default()).id();
     let other_window = world
@@ -285,6 +306,7 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
     assert_eq!(master.volume, 0.55);
     assert!(master.muted);
     assert_eq!(mixer.bus_settings(&AudioBusId::SFX).unwrap().volume, 0.25);
+    assert_eq!(mixer.bus_settings(&arrival).unwrap().volume, 0.25);
     assert_eq!(
         world.get::<Window>(primary_window).unwrap().mode,
         WindowMode::BorderlessFullscreen,

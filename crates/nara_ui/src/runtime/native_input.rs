@@ -19,32 +19,39 @@ pub enum UiCursorHint {
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct UiWindowInput {
     pub cursor: UiCursorHint,
+    /// A live text focus can keep IME enabled while the surface awaits its next presentation.
     pub ime_enabled: bool,
+    /// Geometry from the currently presented frame, when available.
     pub ime_candidate_rect: Option<UiRect>,
 }
 
-/// Reads the current focus and hover using only geometry from the last accepted presentation.
+/// Reads live text focus and native geometry from the current presentation.
 /// A window without a UI surface has no UI-owned native input intent.
 pub fn ui_surface_window_input(world: &World, surface: UiSurfaceId) -> Option<UiWindowInput> {
     let surface = state(world).ok()?.surfaces.get(&surface)?;
     let mut intent = UiWindowInput::default();
-    let Some((_, frame)) = &surface.presented else {
+    let Some(accepted) = surface.presentation.last_frame() else {
         return Some(intent);
     };
-    let Some(bindings) = &frame.bindings else {
+    let Some(bindings) = &accepted.bindings else {
         return Some(intent);
     };
+    let geometry = surface
+        .presentation
+        .frame()
+        .filter(|_| surface.interaction.geometry_is_current());
     let text_target = |target: &UiTarget| {
         target.binding.kind == UiTargetKind::TextInput
             || (world.get::<UiImeCaret>(target.binding.entity).is_some()
                 && bindings.projected.ime_carets.contains_key(&target.key))
     };
-    if let Some(target) = surface
-        .interaction
-        .captured_target()
-        .into_iter()
-        .chain(surface.interaction.hovered.as_ref())
-        .find(|target| live_target(world, frame, target))
+    if let Some(frame) = geometry
+        && let Some(target) = surface
+            .interaction
+            .captured_target()
+            .into_iter()
+            .chain(surface.interaction.hovered.as_ref())
+            .find(|target| live_target(world, frame, target))
     {
         intent.cursor = if text_target(target) {
             UiCursorHint::Text
@@ -53,16 +60,14 @@ pub fn ui_surface_window_input(world: &World, surface: UiSurfaceId) -> Option<Ui
         };
     }
     if let Some(target) = &surface.interaction.focused
-        && live_target(world, frame, target)
+        && live_target(world, accepted, target)
         && text_target(target)
     {
         intent.ime_enabled = true;
-        intent.ime_candidate_rect = bindings
-            .projected
-            .ime_carets
-            .get(&target.key)
-            .copied()
-            .and_then(|caret| client_caret_rect(frame, target, caret));
+        intent.ime_candidate_rect = geometry.and_then(|frame| {
+            let caret = *bindings.projected.ime_carets.get(&target.key)?;
+            client_caret_rect(frame, target, caret)
+        });
     }
     Some(intent)
 }

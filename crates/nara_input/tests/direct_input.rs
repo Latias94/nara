@@ -313,10 +313,14 @@ fn send(app: &mut App, seat: InputSeatId, kinds: impl IntoIterator<Item = InputE
 }
 
 fn pad_axis(gamepad: u64, value: f32) -> InputEdgeKind {
+    gamepad_axis(gamepad, GamepadAxis::LeftStickX, value)
+}
+
+fn gamepad_axis(gamepad: u64, axis: GamepadAxis, value: f32) -> InputEdgeKind {
     InputEdgeKind::Gamepad {
         gamepad,
         kind: GamepadInputKind::Axis {
-            axis: GamepadAxis::LeftStickX,
+            axis,
             value: AxisValue::new(value).unwrap(),
         },
     }
@@ -408,6 +412,86 @@ fn capture_waits_for_the_opening_control_and_consumes_text_for_the_whole_batch()
 }
 
 #[test]
+fn button_capture_waits_for_the_opening_button_through_analog_drift() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    let mut app = test_app([]);
+    let seat = InputSeatId::PRIMARY;
+    let trigger = |phase| InputEdgeKind::Gamepad {
+        gamepad: 1,
+        kind: GamepadInputKind::Button {
+            button: GamepadButton::LeftTrigger,
+            phase,
+        },
+    };
+    send(
+        &mut app,
+        seat,
+        [
+            trigger(Pressed),
+            gamepad_axis(1, GamepadAxis::LeftZ, 0.8),
+            pad_axis(1, -0.6),
+        ],
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<InputCapture>()
+        .begin_button_capture(InputWindowId::PRIMARY, seat);
+    send(
+        &mut app,
+        seat,
+        [
+            gamepad_axis(1, GamepadAxis::LeftZ, 0.23),
+            key(KeyCode::KeyA, Pressed),
+            trigger(Released),
+            key(KeyCode::KeyD, Pressed),
+        ],
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<InputCapture>()
+            .take_result(),
+        Some(InputCaptureResult::Captured(InputBinding::Key(
+            KeyCode::KeyD,
+        )))
+    );
+}
+
+#[test]
+fn axis_capture_requires_a_fresh_activation_only_on_the_selected_axis() {
+    let mut app = test_app([]);
+    let seat = InputSeatId::PRIMARY;
+    let window = InputWindowId::PRIMARY;
+    send(
+        &mut app,
+        seat,
+        [gamepad_axis(1, GamepadAxis::LeftZ, 0.7), pad_axis(1, 0.8)],
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<InputCapture>()
+        .begin_axis_capture(window, seat);
+    send(&mut app, seat, [pad_axis(1, 0.9)]);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().resource::<InputCapture>().blocks_ime(window));
+
+    send(&mut app, seat, [pad_axis(1, 0.23), pad_axis(1, 0.85)]);
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<InputCapture>()
+            .take_result(),
+        Some(InputCaptureResult::Captured(InputBinding::GamepadAxis(
+            GamepadAxis::LeftStickX.code(),
+        )))
+    );
+}
+
+#[test]
 fn captured_axis_stays_consumed_until_recenter_or_disconnect() {
     let seat = InputSeatId::PRIMARY;
     let mut app = test_app([ActionBinding::gamepad_axis(
@@ -487,6 +571,53 @@ fn capture_consumes_escape_and_cancels_on_window_focus_loss() {
 }
 
 #[test]
+fn focus_loss_cancels_the_capture_candidate_and_fences_its_frame_edges() {
+    use ButtonTransitionPhase::Pressed;
+    let mut app = test_app([
+        ActionBinding::key(action("candidate"), KeyCode::KeyD),
+        ActionBinding::key(action("continue"), KeyCode::KeyW),
+    ]);
+    let seat = InputSeatId::PRIMARY;
+    let window = InputWindowId::PRIMARY;
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<InputCapture>()
+        .begin_button_capture(window, seat);
+    send(
+        &mut app,
+        seat,
+        [
+            key(KeyCode::KeyD, Pressed),
+            key(KeyCode::KeyW, Pressed),
+            InputEdgeKind::Window(InputWindowEvent::Focused(false)),
+            InputEdgeKind::Window(InputWindowEvent::Focused(true)),
+            key(KeyCode::KeyW, Pressed),
+        ],
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    assert_eq!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<InputCapture>()
+            .take_result(),
+        Some(InputCaptureResult::Cancelled)
+    );
+    let world = app.world();
+    assert!(!world.resource::<InputCapture>().blocks_ime(window));
+    assert!(world.resource::<ActionState>().button("continue"));
+    assert_eq!(
+        world
+            .resource::<Seen>()
+            .actions
+            .iter()
+            .map(|edge| (edge.action.as_str(), edge.phase))
+            .collect::<Vec<_>>(),
+        [("continue", ActionPhase::Started)]
+    );
+}
+
+#[test]
 fn active_device_uses_meaningful_pointer_and_stick_motion_per_seat() {
     let primary = InputSeatId::PRIMARY;
     let secondary = InputSeatId::new(2);
@@ -518,6 +649,63 @@ fn active_device_uses_meaningful_pointer_and_stick_motion_per_seat() {
     assert_eq!(device.primary(), InputDeviceKind::KeyboardMouse);
     assert_eq!(device.for_seat(secondary), InputDeviceKind::Gamepad(8));
     send(&mut app, primary, [pad_axis(7, 0.03), pad_axis(7, 0.1)]);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().resource::<ActiveInputDevice>().primary(),
+        InputDeviceKind::KeyboardMouse
+    );
+}
+
+#[test]
+fn stick_recentering_does_not_take_back_the_active_device() {
+    use ButtonTransitionPhase::Pressed;
+    let mut app = test_app([]);
+    let seat = InputSeatId::PRIMARY;
+    send(&mut app, seat, [pad_axis(7, 0.9)]);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    send(
+        &mut app,
+        seat,
+        [key(KeyCode::Space, Pressed), pad_axis(7, 0.65)],
+    );
+    for value in [0.4, 0.2, 0.14, 0.16] {
+        send(&mut app, seat, [pad_axis(7, value)]);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world().resource::<ActiveInputDevice>().primary(),
+            InputDeviceKind::KeyboardMouse
+        );
+    }
+    send(&mut app, seat, [pad_axis(7, -0.6)]);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().resource::<ActiveInputDevice>().primary(),
+        InputDeviceKind::Gamepad(7)
+    );
+}
+
+#[test]
+fn gamepad_takeover_rebases_pointer_motion_at_the_latest_position() {
+    let mut app = test_app([]);
+    let seat = InputSeatId::PRIMARY;
+    let pointer = |x| InputEdgeKind::PointerMoved {
+        pointer: InputPointerId::PRIMARY,
+        position: Vec2::new(x, 0.0),
+    };
+    send(
+        &mut app,
+        seat,
+        [pointer(100.0), pointer(103.0), pad_axis(7, 0.7)],
+    );
+    for x in [104.0, 102.0, 106.0] {
+        send(&mut app, seat, [pointer(x)]);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world().resource::<ActiveInputDevice>().primary(),
+            InputDeviceKind::Gamepad(7)
+        );
+    }
+    send(&mut app, seat, [pointer(107.0)]);
     app.update_with_delta(Duration::ZERO).unwrap();
     assert_eq!(
         app.world().resource::<ActiveInputDevice>().primary(),

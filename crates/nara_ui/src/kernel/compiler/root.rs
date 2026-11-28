@@ -23,6 +23,8 @@ use crate::kernel::mesh::MeshCounts;
 use crate::kernel::tree::UiNodeText;
 use crate::text::{TextEngine, TextLayoutError, TextRect};
 
+const IME_UNDERLINE_HEIGHT: f32 = 2.0;
+
 #[derive(Clone, Debug)]
 pub(super) struct CompiledRoot {
     pub(super) visual: Arc<RootVisual>,
@@ -310,12 +312,8 @@ pub(super) fn compile_root(
                 UiResolvedBorder::new(border.width(), color)
             });
             if brush.is_some() || border.is_some() {
-                // Intersect image paint at the scissor so a clipped edge cannot rescale its UVs.
-                let paint_bounds = if matches!(&brush, Some(UiResolvedBrush::Image { .. })) {
-                    environment.snap_unclipped(rect).unwrap_or(physical_rect)
-                } else {
-                    physical_rect
-                };
+                // Keep the original shape and image mapping when the scissor cuts through it.
+                let paint_bounds = environment.snap_unclipped(rect).unwrap_or(physical_rect);
                 paint_entries.push(RootOrdered::new(
                     order.clone(),
                     UiPaintPrimitive::Rect {
@@ -448,15 +446,17 @@ pub(super) fn compile_root(
                     let palette = theme.palette();
                     let [r, g, b, a] = palette.accent.components();
                     let selection = UiColor::rgba(r, g, b, a * 0.35);
+                    let underlines = editing.composition.iter().map(|rect| TextRect {
+                        y0: (rect.y1 - IME_UNDERLINE_HEIGHT).max(rect.y0),
+                        ..*rect
+                    });
                     let segments = editing
                         .selection
                         .iter()
-                        .map(|rect| (2, rect, selection))
+                        .map(|rect| (2, *rect, selection))
                         .chain(
-                            editing
-                                .composition
-                                .iter()
-                                .chain(&editing.caret)
+                            underlines
+                                .chain(editing.caret)
                                 .map(|rect| (4, rect, palette.focus)),
                         );
                     for (fragment, segment, color) in segments {

@@ -476,6 +476,108 @@ fn scene_sources_reuse_resident_sets_after_remount() {
 
 #[cfg(feature = "animation-scene")]
 #[test]
+fn scene_animator_reloads_an_evicted_set_and_refreshes_a_paused_frame() {
+    verify_evicted_set_reload(true);
+    verify_evicted_set_reload(false);
+}
+
+#[cfg(feature = "animation-scene")]
+fn verify_evicted_set_reload(load_with_server: bool) {
+    use std::time::Instant;
+
+    use nara_asset::{
+        AssetProductRef, AssetServer, AssetStates, AssetVersion, ImportedProductId, LoadState,
+    };
+    use nara_scene::components::SpriteAnimatorSource;
+
+    let id: AssetId = ANIMATION_ID.parse().unwrap();
+    let mount = |bytes: &[u8]| {
+        cooked_source(&[NpakInput::new(
+            id,
+            NpakEntryKind::SpriteAnimation,
+            bytes,
+            NpakCompression::None,
+        )])
+    };
+    let original = animation_set().encode_cooked().unwrap();
+    let frame = Frame::new(region(3), Duration::from_secs(1)).unwrap();
+    let walk = Clip::new(PlaybackMode::Loop, [frame]).unwrap();
+    let replacement = SpriteAnimationSet::new([("walk".into(), walk)])
+        .unwrap()
+        .encode_cooked()
+        .unwrap();
+    let mut app = animation_app();
+    app.set_asset_source(mount(&original)).unwrap();
+    let world = app.world_mut().unwrap();
+    let handle = if load_with_server {
+        load_asset_sync::<SpriteAnimationSet>(world, id).unwrap()
+    } else {
+        let product = AssetProductRef::new(id.into(), ImportedProductId::PRIMARY).unwrap();
+        let handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_product(product)
+            .unwrap();
+        world
+            .resource_mut::<Assets<SpriteAnimationSet>>()
+            .insert(handle, animation_set());
+        handle
+    };
+    let entity = world
+        .spawn((
+            SpriteAnimatorSource {
+                set: id,
+                clip: "walk".into(),
+            },
+            Sprite::from_color(Vec2::ONE, Color::WHITE),
+            SpriteAnimator::new(handle, "walk").with_clock(SpriteAnimationClock::Fixed),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.step_fixed(Duration::from_nanos(3)).unwrap();
+    let world = app.world_mut().unwrap();
+    world.get_mut::<SpriteAnimator>(entity).unwrap().pause();
+
+    app.set_asset_source(mount(&replacement)).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let texture_region = |app: &App| app.world().get::<Sprite>(entity).unwrap().texture_region;
+    assert_eq!(texture_region(&app), Some(region(1)));
+    let world = app.world_mut().unwrap();
+    assert!(
+        world
+            .resource_mut::<Assets<SpriteAnimationSet>>()
+            .remove(handle)
+            .is_some()
+    );
+    let state = world.resource::<AssetStates>().state(handle.id());
+    assert_eq!(
+        state.map(|state| state.load_state()),
+        load_with_server.then_some(&LoadState::Loaded)
+    );
+    let version = state.map_or(AssetVersion::ZERO, |state| state.version());
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(texture_region(&app), Some(region(1)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while texture_region(&app) != Some(region(3)) {
+        assert!(
+            Instant::now() < deadline,
+            "evicted animation set did not reload"
+        );
+        app.update_with_delta(Duration::ZERO).unwrap();
+        std::thread::yield_now();
+    }
+    let world = app.world();
+    let animator = world.get::<SpriteAnimator>(entity).unwrap();
+    assert_eq!((animator.set(), animator.clip()), (handle, "walk"));
+    assert_eq!(animator.elapsed(), Duration::from_nanos(3));
+    assert!(!animator.is_playing());
+    let state = world.resource::<AssetStates>().state(handle.id()).unwrap();
+    assert_eq!(state.load_state(), &LoadState::Loaded);
+    assert_eq!(state.version().raw(), version.raw() + 1);
+}
+
+#[cfg(feature = "animation-scene")]
+#[test]
 fn paused_authoring_applies_frames_without_advancing_fixed_playback() {
     use nara_app::{FixedTime, RuntimeInstance};
     use nara_asset::PreparedAsset;

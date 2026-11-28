@@ -18,13 +18,21 @@ pub(super) fn initial_fullscreen(
             let monitor = primary_monitor.ok_or_else(|| {
                 AppRunError::runner("exclusive fullscreen requires an available primary monitor")
             })?;
-            exclusive_fullscreen(window, &monitor).map(Some)
+            let extent = PhysicalSize::new(
+                window.resolution.physical_width,
+                window.resolution.physical_height,
+            );
+            exclusive_fullscreen(extent, &monitor).map(Some)
         }
     }
 }
 
-pub(super) fn runtime_fullscreen(window: &Window, native: &WinitWindow) -> Option<Fullscreen> {
-    match window.mode {
+pub(super) fn runtime_fullscreen(
+    mode: WindowMode,
+    extent: PhysicalSize<u32>,
+    native: &WinitWindow,
+) -> Option<Fullscreen> {
+    match mode {
         WindowMode::Windowed => None,
         WindowMode::BorderlessFullscreen => Some(Fullscreen::Borderless(None)),
         WindowMode::Fullscreen => {
@@ -35,23 +43,52 @@ pub(super) fn runtime_fullscreen(window: &Window, native: &WinitWindow) -> Optio
             {
                 return Some(Fullscreen::Borderless(None));
             }
+            let extent = if extent.width == 0 || extent.height == 0 {
+                native.inner_size()
+            } else {
+                extent
+            };
             let exclusive = native
                 .current_monitor()
                 .or_else(|| native.primary_monitor())
-                .and_then(|monitor| exclusive_fullscreen(window, &monitor).ok());
+                .and_then(|monitor| exclusive_fullscreen(extent, &monitor).ok());
             Some(exclusive.unwrap_or(Fullscreen::Borderless(None)))
         }
     }
 }
 
+pub(super) fn apply_fullscreen(native: &WinitWindow, fullscreen: Option<Fullscreen>) {
+    #[cfg(target_os = "windows")]
+    let fullscreen = if matches!(
+        (native.fullscreen(), &fullscreen),
+        (
+            Some(Fullscreen::Borderless(_)),
+            Some(Fullscreen::Exclusive(_))
+        ) | (
+            Some(Fullscreen::Exclusive(_)),
+            Some(Fullscreen::Borderless(_))
+        )
+    ) {
+        let fullscreen = match fullscreen {
+            Some(Fullscreen::Borderless(None)) => {
+                Some(Fullscreen::Borderless(native.current_monitor()))
+            }
+            fullscreen => fullscreen,
+        };
+        // Winit saves the current placement on every Win32 fullscreen entry. Restore the
+        // windowed placement before entering the next fullscreen mode on the owner thread.
+        native.set_fullscreen(None);
+        fullscreen
+    } else {
+        fullscreen
+    };
+    native.set_fullscreen(fullscreen);
+}
+
 fn exclusive_fullscreen(
-    window: &Window,
+    extent: PhysicalSize<u32>,
     monitor: &MonitorHandle,
 ) -> Result<Fullscreen, AppRunError> {
-    let extent = PhysicalSize::new(
-        window.resolution.physical_width,
-        window.resolution.physical_height,
-    );
     let modes: Vec<_> = monitor.video_modes().collect();
     let index = select_exclusive_mode(
         extent,

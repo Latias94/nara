@@ -1,7 +1,39 @@
 use std::{sync::atomic::AtomicUsize, time::Duration};
 
 use super::*;
-use crate::{ButtonInput, GamepadInput, GamepadRumble, InputPlugin, KeyCode};
+use crate::{ButtonInput, GamepadAxis, GamepadInput, GamepadRumble, InputPlugin, KeyCode};
+
+#[test]
+fn native_analog_triggers_publish_zero_at_rest_and_keep_their_full_range() {
+    let code = gilrs::Button::LeftTrigger.to_nec().unwrap();
+    for (axis, mapped) in [
+        (Axis::LeftZ, GamepadAxis::LeftZ),
+        (Axis::RightZ, GamepadAxis::RightZ),
+    ] {
+        for (raw, expected) in [
+            (-1.0, 0.0),
+            (-127.0 / 128.0, 0.0),
+            (-63.0 / 64.0, 1.0 / 128.0),
+            (0.0, 0.5),
+            (1.0, 1.0),
+        ] {
+            assert_eq!(
+                gamepad_sample(EventType::AxisChanged(axis, raw, code), true),
+                Some(GamepadInputKind::Axis {
+                    axis: mapped,
+                    value: AxisValue::new(expected).unwrap(),
+                })
+            );
+        }
+        assert_eq!(
+            gamepad_sample(EventType::AxisChanged(axis, 0.0, code), false),
+            Some(GamepadInputKind::Axis {
+                axis: mapped,
+                value: AxisValue::ZERO,
+            })
+        );
+    }
+}
 
 #[test]
 fn failed_native_start_keeps_keyboard_and_synthetic_gamepad_input() {

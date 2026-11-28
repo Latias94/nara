@@ -140,8 +140,8 @@ fn editing_decoration_follows_the_glyph_origin_clip_order_and_paint_budget() {
             vec![segment(0.0, 0.0, 14.0, 13.0)],
             Some(segment(14.0, 0.0, 15.0, 14.0)),
             vec![
-                segment(8.0, 12.0, 14.0, 13.0),
-                segment(80.0, 12.0, 90.0, 13.0),
+                segment(8.0, 0.0, 14.0, 13.0),
+                segment(80.0, 0.0, 90.0, 13.0),
             ],
         );
     let field = UiNode::new(
@@ -188,7 +188,10 @@ fn editing_decoration_follows_the_glyph_origin_clip_order_and_paint_budget() {
     let [red, green, blue, alpha] = theme.palette().accent.components();
     assert_eq!(color.components(), [red, green, blue, alpha * 0.35]);
     assert_eq!(selection.rect().origin(), UiPoint::new(11.0, 17.0));
-    assert_eq!(underline.rect().origin(), UiPoint::new(19.0, 29.0));
+    assert_eq!(
+        underline.rect(),
+        UiRect::from_origin_size(19.0, 28.0, 6.0, 2.0).unwrap()
+    );
     assert_eq!(caret.rect().origin(), UiPoint::new(25.0, 17.0));
 
     let limits = UiLimits::default().with_max_paint_primitives(4).unwrap();

@@ -260,6 +260,14 @@ fn authored_animation_targets_survive_scene_loading_cook_and_play_snapshots() {
         assert_eq!(player(101), player(102));
         let shared = player(101);
         let new_target = entities[&target_path(101, &[entity_id(21), entity_id(13)])];
+        let owner = entities[&target_path(101, &[entity_id(21), entity_id(12)])];
+        let other_owner = entities[&target_path(102, &[entity_id(21), entity_id(12)])];
+        let scoped_target = entities[&target_path(101, &[entity_id(21), entity_id(11)])];
+        let scene_target = entities[&entity_id(11)];
+        let override_handle = world
+            .get::<AnimationPlayer>(entities[&target_path(103, &[entity_id(12)])])
+            .unwrap()
+            .clip();
         app.step_fixed(STEP).unwrap();
         app.world_mut()
             .unwrap()
@@ -276,6 +284,46 @@ fn authored_animation_targets_survive_scene_loading_cook_and_play_snapshots() {
                 .translation
                 .x,
             7.0
+        );
+
+        let world = app.world_mut().unwrap();
+        let manual = add_asset(
+            world,
+            PropertyAnimationClip::from_ron(&clip_ron(11, 12.0)).unwrap(),
+        )
+        .unwrap();
+        world
+            .get_mut::<AnimationPlayer>(owner)
+            .unwrap()
+            .play(manual);
+        world.get_mut::<AnimationSource>(other_owner).unwrap().clip = override_clip;
+        app.step_fixed(STEP).unwrap();
+        let world = app.world();
+        let x = |entity| world.get::<Transform2d>(entity).unwrap().translation.x;
+        assert_eq!(x(scoped_target), 12.0);
+        assert_eq!(x(scene_target), 9.0);
+        assert_eq!(
+            world.get::<AnimationPlayer>(other_owner).unwrap().clip(),
+            override_handle
+        );
+
+        let world = app.world_mut().unwrap();
+        for entity in [owner, other_owner] {
+            world.entity_mut(entity).remove::<AnimationSource>();
+        }
+        app.step_fixed(STEP).unwrap();
+        let world = app.world();
+        assert!(world.get::<AnimationPlayer>(other_owner).is_none());
+        let player = world.get::<AnimationPlayer>(owner).unwrap();
+        assert_eq!(player.clip(), manual);
+        assert_eq!(player.elapsed(), STEP * 2);
+        assert_eq!(
+            world
+                .get::<Transform2d>(scene_target)
+                .unwrap()
+                .translation
+                .x,
+            9.0
         );
     }
 }

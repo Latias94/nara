@@ -344,6 +344,44 @@ fn rejects_broken_headers_identity_tables_and_truncation() {
 }
 
 #[test]
+fn cooked_animation_scopes_require_an_owner_and_allow_unused_maps() {
+    let mut bytes = cook_flattened_scene(&two_rows(), &catalog()).unwrap().bytes;
+    bytes[4..6].copy_from_slice(&2_u16.to_le_bytes());
+    let mut empty = bytes.clone();
+    empty.extend_from_slice(&[0; 8]);
+    assert!(CookedScene::parse(&empty).is_ok());
+
+    let mut orphan = bytes.clone();
+    orphan.extend_from_slice(&1_u32.to_le_bytes());
+    orphan.extend_from_slice(&[0; 8]); // empty scope and no owners
+    assert!(CookedScene::parse(&orphan).is_err());
+
+    bytes.extend_from_slice(&1_u32.to_le_bytes()); // one scope
+    bytes.extend_from_slice(&1_u32.to_le_bytes()); // one UUID pair
+    bytes.extend_from_slice(Uuid::from_u128(1).as_bytes());
+    bytes.extend_from_slice(Uuid::from_u128(3).as_bytes());
+    bytes.extend_from_slice(&0_u32.to_le_bytes()); // no owners
+    assert!(matches!(
+        CookedScene::parse(&bytes),
+        Err(CookedSceneError::Format(
+            "animation target scopes have no owners"
+        ))
+    ));
+
+    let binding_start = empty.len() - 8;
+    bytes[binding_start..binding_start + 4].copy_from_slice(&2_u32.to_le_bytes());
+    bytes.truncate(bytes.len() - 4);
+    bytes.extend_from_slice(&1_u32.to_le_bytes()); // second scope, unused
+    bytes.extend_from_slice(Uuid::from_u128(2).as_bytes());
+    bytes.extend_from_slice(Uuid::from_u128(4).as_bytes());
+    bytes.extend_from_slice(&1_u32.to_le_bytes()); // one owner
+    bytes.extend_from_slice(Uuid::from_u128(3).as_bytes());
+    bytes.extend_from_slice(&1_u32.to_le_bytes()); // one lookup
+    bytes.extend_from_slice(&0_u32.to_le_bytes()); // first scope
+    assert!(CookedScene::parse(&bytes).is_ok());
+}
+
+#[test]
 fn invalid_typed_payloads_and_incompatible_registries_leave_existing_world_intact() {
     let output = cook_flattened_scene(&two_rows(), &catalog()).unwrap();
     let mut world = World::new();

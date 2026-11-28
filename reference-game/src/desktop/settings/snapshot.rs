@@ -75,7 +75,10 @@ fn decode_keyboard(value: &str) -> Option<[KeyCode; CONTROL_COUNT]> {
     for key in &mut keys {
         *key = KeyCode::from_wire_name(names.next()?)?;
     }
-    (names.next().is_none() && Bindings::valid_keyboard(&keys)).then_some(keys)
+    if names.next().is_some() {
+        return None;
+    }
+    Bindings::recover_keyboard(keys)
 }
 
 fn decode_gamepad(value: &[u16]) -> Option<[GamepadButton; CONTROL_COUNT]> {
@@ -84,7 +87,7 @@ fn decode_gamepad(value: &[u16]) -> Option<[GamepadButton; CONTROL_COUNT]> {
     for (button, &code) in buttons.iter_mut().zip(codes) {
         *button = GamepadButton::from_code(code)?;
     }
-    Bindings::valid_gamepad(&buttons).then_some(buttons)
+    Bindings::recover_gamepad(buttons)
 }
 
 #[cfg(test)]
@@ -111,5 +114,22 @@ mod tests {
         let loaded = snapshot.into_settings();
         assert_eq!(loaded.bindings.keyboard[0], KeyCode::KeyJ);
         assert_eq!(loaded.bindings.gamepad, Bindings::DEFAULT.gamepad);
+    }
+
+    #[test]
+    fn saved_pause_conflicts_are_repaired_without_resetting_other_edits() {
+        let mut snapshot = SettingsSnapshot::from(&Settings::default());
+        snapshot.keyboard = "Escape KeyJ KeyA KeyD KeyR Enter".into();
+        snapshot.gamepad.0[0] = GamepadButton::Start.code();
+        snapshot.gamepad.0[5] = GamepadButton::DPadUp.code();
+        snapshot.gamepad.0[4] = GamepadButton::North.code();
+
+        let loaded = snapshot.into_settings();
+        assert_eq!(loaded.bindings.keyboard[0], KeyCode::Enter);
+        assert_eq!(loaded.bindings.keyboard[1], KeyCode::KeyJ);
+        assert_eq!(loaded.bindings.keyboard[5], KeyCode::Escape);
+        assert_eq!(loaded.bindings.gamepad[0], GamepadButton::DPadUp);
+        assert_eq!(loaded.bindings.gamepad[4], GamepadButton::North);
+        assert_eq!(loaded.bindings.gamepad[5], GamepadButton::Start);
     }
 }

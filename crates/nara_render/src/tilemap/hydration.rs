@@ -1,5 +1,5 @@
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_asset::{AssetServer, AssetSlotRevision, AssetStates, Assets, Handle, LoadState};
+use nara_asset::{AssetServer, AssetSlotRevision, AssetStates, Assets, Handle};
 use nara_core::AssetId;
 use nara_ecs::{
     Commands, Component, DetectChanges, Entity, Or, Query, Ref, Res, ResMut, With, World,
@@ -146,11 +146,9 @@ fn request_image(
             cached.source_generation = source_generation;
             return Some(handle);
         }
-        let evicted = cached.handle.is_some_and(|handle| {
-            states.state(handle.id()).is_some_and(|state| {
-                matches!(state.load_state(), LoadState::Removed | LoadState::Loaded)
-            })
-        });
+        let evicted = cached
+            .handle
+            .is_some_and(|handle| states.missing_asset_load_version(handle.id()).is_some());
         if cached.source_generation == source_generation && !evicted {
             return None;
         }

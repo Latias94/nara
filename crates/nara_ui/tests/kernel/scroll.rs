@@ -1,9 +1,10 @@
 use nara_ui::{
     kernel::{
-        UiAuthoringSnapshot, UiAuthoringSnapshotBuilder, UiColorRole, UiCompiler, UiEnvironment,
-        UiFrame, UiInteraction, UiKey, UiLayer, UiLayoutFact, UiLocalKey, UiNode, UiOverflow,
-        UiPoint, UiRect, UiRoot, UiRootKey, UiRootStatus, UiScrollOptions, UiSemanticRole,
-        UiSemantics, UiStyle, UiSurfaceId, UiTheme, UiVisual,
+        UiAuthoringSnapshot, UiAuthoringSnapshotBuilder, UiBorder, UiBrush, UiColorRole,
+        UiCompiler, UiEnvironment, UiFrame, UiInteraction, UiKey, UiLayer, UiLayoutFact,
+        UiLocalKey, UiNode, UiOverflow, UiPaintPrimitive, UiPoint, UiRect, UiRoot, UiRootKey,
+        UiRootStatus, UiScrollOptions, UiSemanticRole, UiSemantics, UiStyle, UiSurfaceId, UiTheme,
+        UiVisual,
     },
     text::bundled_font_face,
 };
@@ -134,6 +135,42 @@ fn fully_clipped_focus_targets_keep_their_full_rect_and_can_be_revealed() {
     assert!(revealed.hit_test(UiPoint::new(20.0, 49.0)).is_none());
     assert_eq!(revealed.semantics().len(), 1);
     assert_eq!(revealed.semantics()[0].key(), last.key());
+}
+
+#[test]
+fn scroll_edges_clip_a_bordered_child_without_moving_its_painted_edges() {
+    let viewport = UiNode::new(UiStyle::absolute(0.0, 0.0, 56.0, 40.0))
+        .with_key(key("viewport"))
+        .with_scroll(UiScrollOptions::new([0.0, 24.0], false))
+        .with_child(
+            control("child", UiStyle::absolute(4.0, 8.0, 48.0, 72.0)).with_visual(
+                UiVisual::role(UiColorRole::Panel)
+                    .with_border(UiBorder::new(1.0, UiBrush::Role(UiColorRole::Focus)).unwrap()),
+            ),
+        );
+    let root = UiRoot::new(root_key(), UiLayer::Base, UiStyle::fill()).with_child(viewport);
+    let environment = environment();
+    let frame = compiler()
+        .compile(&snapshot(1, root), environment, UiTheme::default())
+        .unwrap();
+    let [
+        UiPaintPrimitive::Rect {
+            physical_rect,
+            clip_rect,
+            border: Some(_),
+            ..
+        },
+    ] = frame.paint()
+    else {
+        panic!("expected a bordered scroll child");
+    };
+    assert_eq!((physical_rect.min_y(), physical_rect.max_y()), (-20, 70));
+    assert_eq!(*clip_rect, Some(rect(0.0, 0.0, 56.0, 40.0)));
+    let clip = environment.physical_clip_rect(*clip_rect).unwrap();
+    assert_eq!((clip.min_y(), clip.max_y()), (0, 50));
+    let hit = frame.hit_test(UiPoint::new(20.0, 1.0)).unwrap();
+    assert_eq!(Some(hit.key()), layout(&frame, "child").key());
+    assert!(frame.hit_test(UiPoint::new(20.0, 41.0)).is_none());
 }
 
 #[test]

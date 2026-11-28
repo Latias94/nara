@@ -225,6 +225,11 @@ impl<'a> Reader<'a> {
             scopes.push(scope);
         }
         let player_count = self.read_u32()? as usize;
+        if player_count == 0 && scope_count != 0 {
+            return Err(CookedSceneError::Format(
+                "animation target scopes have no owners",
+            ));
+        }
         if player_count > entity_count {
             return Err(CookedSceneError::Format("too many animation target owners"));
         }

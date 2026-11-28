@@ -18,7 +18,7 @@ use nara_app::{
 };
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetAppExt, AssetError, AssetLoadSet, AssetProductRef, AssetServer,
-    AssetSlotRevision, AssetStates, AssetVersion, Assets, Handle, ImportedProductId, LoadState,
+    AssetSlotRevision, AssetStates, AssetVersion, Assets, Handle, ImportedProductId,
 };
 use nara_core::{AssetId, EntityUuid, Vec2};
 use nara_reflect::{
@@ -114,8 +114,11 @@ impl AnimationPlayer {
         }
     }
 
+    /// Starts the selected clip from zero and gives playback ownership to the caller.
+    /// Track UUIDs still resolve through the entity's authored scope when present.
     pub fn play(&mut self, clip: Handle<PropertyAnimationClip>) {
         self.clip = clip;
+        self.generated_by_source = false;
         self.following_source = false;
         self.asset_revision = None;
         self.restart();
@@ -170,10 +173,12 @@ impl AnimationPlayer {
     }
 
     fn apply_source(&mut self, clip: Handle<PropertyAnimationClip>) {
-        if self.clip != clip {
-            self.play(clip);
+        let changed_clip = self.clip != clip;
+        if changed_clip {
+            self.clip = clip;
+            self.restart();
         }
-        if !self.following_source {
+        if changed_clip || !self.following_source {
             self.asset_revision = None;
         }
         self.following_source = true;
@@ -325,9 +330,7 @@ fn hydrate_players(
                 .is_some_and(|handle| assets.get(handle).is_some());
         let evicted_version = request
             .handle
-            .and_then(|handle| states.state(handle.id()))
-            .filter(|state| matches!(state.load_state(), LoadState::Loaded | LoadState::Removed))
-            .map(nara_asset::AssetState::version);
+            .and_then(|handle| states.missing_asset_load_version(handle.id()));
         // Both schedules can see an eviction before TaskUpdate consumes the first request.
         let refresh = !resident
             && (!same_id
@@ -356,7 +359,7 @@ fn hydrate_players(
             request.id = source.clip;
             request.requested_version = request
                 .handle
-                .and_then(|handle| states.version(handle.id()));
+                .and_then(|handle| states.missing_asset_load_version(handle.id()));
         }
         request.generation = generation;
         if let Some(handle) = request
@@ -411,8 +414,9 @@ pub enum PropertyWrite {
 }
 
 /// Typed animation field writer, registered under a stable component ID.
-/// A sample containing a custom writer commits its time and events only when all writes succeed.
-/// Custom writers own their component changes and must be safe to retry after `Waiting`.
+/// A sample that uses custom writers applies tracks in order, so callbacks can observe earlier
+/// writes. Returning `Waiting` stops the sample at that track. Earlier writes remain visible and
+/// must be safe to retry. Time and events commit after every track succeeds.
 pub type ApplyProperty = fn(
     &mut World,
     Entity,
@@ -574,63 +578,52 @@ pub(super) struct PropertySample<'a> {
 pub(super) fn apply_sample<'a>(
     world: &mut World,
     owner: Entity,
-    use_authored_scope: bool,
     samples: impl Iterator<Item = PropertySample<'a>>,
 ) -> Result<bool, PropertyAnimationError> {
-    let appliers = world.get_resource::<PropertyAppliers>();
-    let samples: Vec<_> = samples
-        .map(|sample| {
-            let applier = appliers.and_then(|appliers| appliers.get(sample.component));
-            (sample, applier)
-        })
-        .collect();
-    let has_custom = samples
-        .iter()
-        .any(|(_, applier)| matches!(applier, Some(PropertyApplier::Custom(_))));
+    let samples: Vec<_> = samples.collect();
+    let has_custom = world
+        .get_resource::<PropertyAppliers>()
+        .is_some_and(|appliers| {
+            samples.iter().any(|sample| {
+                matches!(
+                    appliers.get(sample.component),
+                    Some(PropertyApplier::Custom(_))
+                )
+            })
+        });
     let mut staged = HashMap::new();
     let mut writes = Vec::new();
-    let mut ready = true;
-    for (sample, applier) in samples {
+    for sample in samples {
         let target = match sample.target {
-            Some(id) => scene_target(world, owner, id, use_authored_scope)?,
+            Some(id) => scene_target(world, owner, id)?,
             None if world.get_entity(owner).is_ok() => owner,
             None => return Ok(false),
         };
         // Custom callbacks can change components and registered writers between tracks.
-        let applier = if has_custom {
-            world
-                .get_resource::<PropertyAppliers>()
-                .and_then(|appliers| appliers.get(sample.component))
-        } else {
-            applier
-        };
+        let applier = world
+            .get_resource::<PropertyAppliers>()
+            .and_then(|appliers| appliers.get(sample.component));
         if let Some(PropertyApplier::Custom(write)) = applier {
             match write(world, target, sample.path, sample.value.as_ref())? {
                 PropertyWrite::Applied => continue,
-                PropertyWrite::Waiting => {
-                    ready = false;
-                    continue;
-                }
+                PropertyWrite::Waiting => return Ok(false),
                 PropertyWrite::Unhandled => {}
             }
         }
-        let prepared = prepare_property(world, target, &sample, applier, &mut staged)?;
-        match prepared {
+        match prepare_property(world, target, &sample, applier, &mut staged)? {
             PreparedPropertyWrite::Ready(write) if has_custom => write(world),
             PreparedPropertyWrite::Ready(write) => writes.push(write),
             PreparedPropertyWrite::Unchanged | PreparedPropertyWrite::Unhandled => {}
-            PreparedPropertyWrite::Waiting => ready = false,
+            PreparedPropertyWrite::Waiting => return Ok(false),
         }
         if has_custom {
             staged.clear();
         }
     }
-    if ready {
-        for write in writes {
-            write(world);
-        }
+    for write in writes {
+        write(world);
     }
-    Ok(ready)
+    Ok(true)
 }
 
 fn prepare_property<'a>(
@@ -958,11 +951,6 @@ fn advance_players(
         if !first && before == after && !completed {
             continue;
         }
-        let use_authored_scope = player.following_source
-            && world.get::<AnimationSource>(entity).is_some()
-            && world
-                .get::<AnimationRequest>(entity)
-                .is_some_and(|request| request.applied_clip == Some(handle));
         let phase = sample_time(after, duration, clip.mode());
         let Some(mut player) = world.get_mut::<AnimationPlayer>(entity) else {
             continue;
@@ -974,7 +962,7 @@ fn advance_players(
             path: &track.path,
             value: track.sample(phase),
         });
-        let applied = apply_sample(world, entity, use_authored_scope, sample);
+        let applied = apply_sample(world, entity, sample);
         let Some(mut player) = world.get_mut::<AnimationPlayer>(entity) else {
             continue;
         };
@@ -1012,15 +1000,10 @@ fn scene_target(
     world: &World,
     entity: Entity,
     authored: EntityUuid,
-    use_authored_scope: bool,
 ) -> Result<Entity, PropertyAnimationError> {
-    let target = if use_authored_scope {
-        world
-            .get::<AnimationTargetScope>(entity)
-            .map_or(authored, |scope| scope.resolve(authored))
-    } else {
-        authored
-    };
+    let target = world
+        .get::<AnimationTargetScope>(entity)
+        .map_or(authored, |scope| scope.resolve(authored));
     world
         .get::<SceneMember>(entity)
         .and_then(|member| world.get_resource::<SceneManager>()?.entities(member.0))

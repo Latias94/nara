@@ -84,12 +84,12 @@ pub(crate) fn prepare_text_inputs(
         {
             state.editor = TextEditor::new(&mut engine.0, &input.value, TEXT_SIZE).ok();
             state.scroll_x = 0.0;
-        } else if let Some(editor) = &mut state.editor {
-            if !editor.uses_engine(&engine.0) && editor.reconfigure_fonts(&mut engine.0).is_err() {
-                state.editor = None;
-                continue;
-            }
-            if !input.enabled && editor.is_composing() {
+        } else {
+            state.sync_fonts(&mut engine.0);
+            if let Some(editor) = &mut state.editor
+                && !input.enabled
+                && editor.is_composing()
+            {
                 let _ = editor.edit(&mut engine.0, &TextEdit::CancelComposition);
             }
         }
@@ -104,7 +104,7 @@ pub(crate) fn edit_text_input(
     kind: &InputEdgeKind,
     modifiers: TextInputModifiers,
     local_pointer: Option<UiPoint>,
-    field_width: f32,
+    field_width: Option<f32>,
 ) -> TextInputOutcome {
     world.resource_scope(|world, mut engine: Mut<UiTextEngine>| {
         let mut fields = world.query::<(&UiNode, &mut UiTextInput, &mut TextInputState)>();
@@ -130,6 +130,7 @@ pub(crate) fn edit_text_input(
             blur: matches!(command, EditorCommand::Blur),
             ..Default::default()
         };
+        state.sync_fonts(&mut engine.0);
         let Some(editor) = &mut state.editor else {
             return outcome;
         };
@@ -152,7 +153,9 @@ pub(crate) fn edit_text_input(
             }
             _ => {}
         }
-        state.field_width = field_width;
+        if let Some(width) = field_width {
+            state.field_width = width;
+        }
         state.reveal_caret(padding.left() + padding.right());
         outcome
     })
@@ -160,9 +163,11 @@ pub(crate) fn edit_text_input(
 
 pub(crate) fn cancel_text_input(world: &mut World, entity: Entity) {
     world.resource_scope(|world, mut engine: Mut<UiTextEngine>| {
-        if let Some(editor) = world
-            .get_mut::<TextInputState>(entity)
-            .and_then(|state| state.into_inner().editor.as_mut())
+        let Some(mut state) = world.get_mut::<TextInputState>(entity) else {
+            return;
+        };
+        state.sync_fonts(&mut engine.0);
+        if let Some(editor) = &mut state.editor
             && editor.is_composing()
         {
             let _ = editor.edit(&mut engine.0, &TextEdit::CancelComposition);
@@ -171,6 +176,15 @@ pub(crate) fn cancel_text_input(world: &mut World, entity: Entity) {
 }
 
 impl TextInputState {
+    fn sync_fonts(&mut self, engine: &mut TextEngine) {
+        if let Some(editor) = &mut self.editor
+            && !editor.uses_engine(engine)
+            && editor.reconfigure_fonts(engine).is_err()
+        {
+            self.editor = None;
+        }
+    }
+
     fn reveal_caret(&mut self, horizontal_padding: f32) {
         let width = self.field_width - horizontal_padding;
         if !width.is_finite() || width <= 0.0 {
@@ -270,6 +284,9 @@ fn command(
             return Some(EditorCommand::Submit);
         }
         InputEdgeKind::Text(text) if !control => TextEdit::Insert(text.clone()),
+        InputEdgeKind::Text(_) | InputEdgeKind::Ime(ImeEventKind::Enabled) => {
+            return Some(EditorCommand::Consume);
+        }
         InputEdgeKind::Ime(ImeEventKind::Preedit { text, cursor }) => TextEdit::Preedit {
             text: text.clone(),
             cursor: *cursor,

@@ -7,8 +7,8 @@ use nara_ecs::{
 };
 use nara_input::{
     ActionBinding, ActionId, ActionMap, ActionMaps, ActionState, ButtonTransitionPhase as Phase,
-    InputEdge, InputEdgeKind, InputPlugin, InputPointerId, InputSeatId, InputWindowEvent,
-    InputWindowId, KeyCode, MouseButton,
+    InputEdge, InputEdgeKind, InputFrame, InputPlugin, InputPointerId, InputSeatId,
+    InputWindowEvent, InputWindowId, KeyCode, MouseButton,
 };
 
 use crate::{
@@ -73,6 +73,22 @@ fn app(font: FontFace) -> App {
 
 fn default_app() -> App {
     app(crate::text::bundled_font_face().unwrap())
+}
+
+#[derive(Default, Resource)]
+struct ObservedConsumption(Vec<bool>);
+
+fn observe_consumption(app: &mut App) {
+    app.init_resource::<ObservedConsumption>().unwrap();
+    app.add_systems(
+        CoreStage::Update,
+        |input: Res<InputFrame>, mut observed: ResMut<ObservedConsumption>| {
+            observed.0 = (0..input.edges().len())
+                .map(|index| input.is_consumed(index))
+                .collect();
+        },
+    )
+    .unwrap();
 }
 
 fn frame(runtime: &RuntimeInstance) -> Arc<UiFrame> {
@@ -199,7 +215,8 @@ fn native_ime_uses_only_the_presented_caret_and_preserves_focus_during_dpi_chang
         update_ui_surface_slot(world, surface(), endpoint(), new_transform)
     })
     .unwrap();
-    assert!(!read(&runtime).ime_enabled);
+    assert!(read(&runtime).ime_enabled);
+    assert!(read(&runtime).ime_candidate_rect.is_none());
     runtime.drive(Duration::ZERO).unwrap();
     let next = frame(&runtime);
     submit(&mut runtime, &next, 3);
@@ -251,6 +268,70 @@ fn code_first_children_paint_the_configured_font_and_reuse_an_unchanged_frame() 
     let (presented, retained) = latest_presented_ui_frame(runtime.world(), surface()).unwrap();
     assert_eq!(presented, receipt);
     assert!(Arc::ptr_eq(&compiled, &retained));
+    runtime.finish().unwrap();
+}
+
+#[test]
+fn fallback_font_changes_keep_frame_revisions_monotonic() {
+    let fallback = FontFace::from_bytes(
+        include_bytes!("../../tests/text/fixtures/FiraMono-Medium.ttf").to_vec(),
+        0,
+    )
+    .unwrap();
+    let mut app = default_app();
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(UiRoot::default()).id();
+    let label = world
+        .spawn((ChildOf(root), UiText::new("Ready", 18.0).unwrap()))
+        .id();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let initial = frame(&runtime);
+    submit(&mut runtime, &initial, 1);
+    in_world(&mut runtime, |world| {
+        world
+            .entity_mut(label)
+            .insert(UiText::new("Go", 18.0).unwrap());
+    });
+    runtime.drive(Duration::ZERO).unwrap();
+    let mut previous = frame(&runtime);
+    submit(&mut runtime, &previous, 2);
+
+    for (epoch, fallbacks) in [(3, vec![fallback]), (4, Vec::new())] {
+        in_world(&mut runtime, |world| {
+            set_ui_fallback_fonts(world, fallbacks)
+        })
+        .unwrap();
+        assert!(matches!(
+            in_world(&mut runtime, |world| publish_presented_frame(
+                world, &previous, epoch
+            )),
+            Err(UiAdapterError::FrameSuperseded)
+        ));
+        runtime.drive(Duration::ZERO).unwrap();
+        let current = frame(&runtime);
+        assert!(current.revision() > previous.revision());
+        assert!(current.environment().font_revision() > previous.environment().font_revision());
+        submit(&mut runtime, &current, epoch);
+        previous = current;
+    }
+
+    let primary = ui_font_face(runtime.world()).unwrap().clone();
+    assert!(
+        in_world(&mut runtime, |world| set_ui_fallback_fonts(
+            world,
+            vec![primary]
+        ))
+        .is_err()
+    );
+    in_world(&mut runtime, |world| {
+        set_ui_fallback_fonts(world, Vec::new())
+    })
+    .unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    assert!(Arc::ptr_eq(&frame(&runtime), &previous));
+    let (_, presented) = latest_presented_ui_frame(runtime.world(), surface()).unwrap();
+    assert!(Arc::ptr_eq(&presented, &previous));
     runtime.finish().unwrap();
 }
 
@@ -322,6 +403,67 @@ fn ordered_pointer_input_uses_the_accepted_layout_and_consumes_the_gameplay_pres
 }
 
 #[test]
+fn pointer_release_follows_press_ownership_when_the_hit_changes() {
+    let mut app = default_app();
+    observe_consumption(&mut app);
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(UiRoot::default()).id();
+    let target = button(world, root, 12.0);
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let accepted = frame(&runtime);
+    submit(&mut runtime, &accepted, 1);
+
+    let outside = [180.0, 85.0];
+    let inside = [30.0, 48.0];
+    input(&mut runtime, WINDOW, [mouse(Phase::Pressed, outside)]);
+    runtime.drive(Duration::ZERO).unwrap();
+    assert!(runtime.world().resource::<GameplayFire>().0);
+    input(&mut runtime, WINDOW, [mouse(Phase::Released, inside)]);
+    runtime.drive(Duration::ZERO).unwrap();
+    assert_eq!(runtime.world().resource::<ObservedConsumption>().0, [false]);
+    assert!(!runtime.world().resource::<GameplayFire>().0);
+
+    input(
+        &mut runtime,
+        WINDOW,
+        [
+            mouse(Phase::Pressed, inside),
+            mouse(Phase::Released, outside),
+        ],
+    );
+    runtime.drive(Duration::ZERO).unwrap();
+    assert_eq!(
+        runtime.world().resource::<ObservedConsumption>().0,
+        [true, true]
+    );
+
+    input(&mut runtime, WINDOW, [mouse(Phase::Pressed, inside)]);
+    runtime.drive(Duration::ZERO).unwrap();
+    let mut actions = runtime
+        .world()
+        .resource::<Messages<UiActionEvent>>()
+        .get_cursor_current();
+    in_world(&mut runtime, |world| {
+        world
+            .entity_mut(target)
+            .insert(UiNode::new(UiStyle::absolute(112.0, 12.0, 68.0, 34.0)));
+    });
+    runtime.drive(Duration::ZERO).unwrap();
+    let moved = frame(&runtime);
+    submit(&mut runtime, &moved, 2);
+    input(
+        &mut runtime,
+        WINDOW,
+        [mouse(Phase::Released, [140.0, 48.0])],
+    );
+    runtime.drive(Duration::ZERO).unwrap();
+    assert_eq!(runtime.world().resource::<ObservedConsumption>().0, [true]);
+    assert_eq!(actions.read(runtime.world().resource()).count(), 0);
+    runtime.finish().unwrap();
+}
+
+#[test]
 fn losing_the_display_clears_hits_until_the_candidate_is_presented_again() {
     let mut app = default_app();
     let world = app.world_mut().unwrap();
@@ -338,6 +480,10 @@ fn losing_the_display_clears_hits_until_the_candidate_is_presented_again() {
     in_world(&mut runtime, |world| {
         clear_presented_ui_frame(world, surface());
         assert!(latest_presented_ui_frame(world, surface()).is_none());
+        assert!(matches!(
+            publish_presented_frame(world, &presented, 1),
+            Err(UiAdapterError::StalePresentation)
+        ));
         assert!(Arc::ptr_eq(
             &ui_candidate_frame(world, surface()).unwrap().unwrap(),
             &presented

@@ -1,7 +1,7 @@
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{
     AssetError, AssetLoadSet, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates, Assets,
-    Handle, ImportedProductId, LoadState,
+    Handle, ImportedProductId,
 };
 use nara_core::{AssetId, EntityUuid};
 use nara_ecs::{
@@ -103,9 +103,8 @@ fn hydrate_animators(
             request.id != source.set
                 || request.source_generation != source_generation
                 || request.handle.is_some_and(|handle| {
-                    states
-                        .state(handle.id())
-                        .is_some_and(|state| state.load_state() == &LoadState::Removed)
+                    assets.get(handle).is_none()
+                        && states.missing_asset_load_version(handle.id()).is_some()
                 })
         });
         let mut next = None;

@@ -710,14 +710,8 @@ impl WinitSession {
             ));
         }
         if !app.initial_visibility {
+            app.initial_visibility = true;
             app.sync_window_controls()?;
-        }
-        app.initial_visibility = true;
-        if let Some((window_id, fullscreen)) = app.deferred_fullscreen.take() {
-            app.platform_windows
-                .get(&window_id)
-                .expect("reveal validated the original window")
-                .set_fullscreen(Some(fullscreen));
         }
         for window in app.platform_windows.values() {
             window.set_visible(true);
@@ -988,7 +982,6 @@ struct WinitApp {
     frame_requested: bool,
     paused_frame_complete: bool,
     initial_visibility: bool,
-    deferred_fullscreen: Option<(WindowId, winit::window::Fullscreen)>,
     window_controls: Option<NativeWindowControls>,
     exit: AppExit,
     primary_failure: Option<AppRunError>,
@@ -1040,7 +1033,6 @@ impl WinitApp {
             frame_requested: true,
             paused_frame_complete: false,
             initial_visibility: true,
-            deferred_fullscreen: None,
             window_controls: None,
             exit: AppExit::Success,
             primary_failure,
@@ -1148,7 +1140,6 @@ impl WinitApp {
             .insert(platform_window.id(), window_id);
         self.platform_windows
             .insert(window_id, platform_window.clone());
-        self.deferred_fullscreen = deferred_fullscreen.map(|mode| (window_id, mode));
         self.backend_windows
             .insert(
                 window_id,
@@ -1156,7 +1147,12 @@ impl WinitApp {
             )
             .map_err(|_| AppRunError::runner("native window target is already registered"))?;
         self.owned_window_ids.insert(window_id);
-        self.window_controls = Some(NativeWindowControls::new(window_id, entity, window.mode));
+        self.window_controls = Some(NativeWindowControls::new(
+            window_id,
+            entity,
+            window.mode,
+            deferred_fullscreen,
+        ));
         self.input_focused = platform_window.has_focus();
         if self.input_installed() {
             self.submit_input(
@@ -1676,7 +1672,6 @@ impl WinitApp {
             WinitShutdownState::Running => {
                 self.shutdown = WinitShutdownState::Retiring;
                 self.retire_window_controls();
-                self.deferred_fullscreen = None;
                 self.presentation_next_wake = None;
                 self.retirement_deadline = Some(
                     now.checked_add(self.native_retirement_budget)

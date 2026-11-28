@@ -64,27 +64,28 @@ uploads are reported separately.
 
 Run `game --verify-r3 <save-dir>` from any working directory with the exported executable and a
 fresh disposable save directory. The probe starts on the title screen and exercises the settings
-menu, scrolling, rebinding, callsign composition and cancellation, pause and resume, retry, and
-the two-sector campaign through presented frames. It checks settings and progress on disk and
-reports rumble requests, consecutive steady presentations with zero texture and buffer creations,
-and buffer uploads in the `NIGHT_RELAY_R3` line.
+menu, Bloom toggle, scrolling, rebinding, callsign composition and cancellation, pause and resume,
+retry, and the two-sector campaign through presented frames. It checks settings and progress on
+disk and reports rumble requests, consecutive steady presentations with zero texture and buffer
+creations, and buffer uploads in the `NIGHT_RELAY_R3` line.
 
 ### Callsign font provenance
 
-The title-screen flow uses Fira Sans followed by Noto Sans SC Regular and Noto Sans JP Regular.
-The settings editor, IME preedit, and HUD share this order. Development and standalone builds
-resolve the same asset IDs. `[delivery].assets` lists both fonts and the license so Cook includes
-them when no scene references them.
+The title-screen flow uses Fira Sans followed by bundled Noto Sans SC and JP subsets totaling
+79,212 bytes. The subsets cover the verification callsigns, hiragana, and katakana. Other CJK
+characters may display missing glyphs. The settings editor, IME preedit, and HUD share this fallback
+order. Development and standalone builds resolve the same asset IDs. `[delivery].assets` includes
+both fonts and their license in Cook.
 
-Both Noto Sans faces are unmodified static OpenType files. The font metadata retains the upstream
-copyright notice, © 2014–2021 Adobe. The license is the upstream SIL Open Font License 1.1 text.
+FontTools 4.61.1 generated both static OpenType subsets from the pinned upstream files using
+`python -m fontTools.subset`, `--name-IDs=*`, and the Unicode selections below. The font metadata
+retains the upstream copyright notice, © 2014–2021 Adobe.
 [Pinned Noto CJK revision](https://github.com/notofonts/noto-cjk/tree/523d033d6cb47f4a80c58a35753646f5c3608a78) · [Bundled license](assets/fonts/NOTO-OFL.txt)
 
-| File | Upstream path | SHA-256 |
+| Subset | Upstream path | `--unicodes` |
 | --- | --- | --- |
-| `NotoSansSC-Regular.otf` | `Sans/SubsetOTF/SC/NotoSansSC-Regular.otf` | `faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9` |
-| `NotoSansJP-Regular.otf` | `Sans/SubsetOTF/JP/NotoSansJP-Regular.otf` | `dff723ba59d57d136764a04b9b2d03205544f7cd785a711442d6d2d085ac5073` |
-| `NOTO-OFL.txt` | `LICENSE` | `6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2` |
+| `NotoSansSC-Callsign.otf` | `Sans/SubsetOTF/SC/NotoSansSC-Regular.otf` | `U+4E2D,U+591C,U+661F,U+7EE7,U+822A,U+8DEF,U+95F4,U+98DE` |
+| `NotoSansJP-Callsign.otf` | `Sans/SubsetOTF/JP/NotoSansJP-Regular.otf` | `U+3000-3002,U+3041-3096,U+3099-309F,U+30A0-30FF,U+20BB7` |
 
 ## Scene and Editor Play
 

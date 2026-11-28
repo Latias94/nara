@@ -138,6 +138,17 @@ impl UiCompiler {
         }
     }
 
+    #[cfg(feature = "runtime")]
+    pub(crate) fn replace_text_engine(&mut self, text_engine: TextEngine) {
+        self.text_engine = text_engine;
+        self.text_layout_cache = TextLayoutCache::new(
+            self.limits.max_nodes,
+            self.max_text_work_bytes,
+            self.max_shaped_glyphs,
+        );
+        self.cache = RootCache::default();
+    }
+
     /// Compiles all roots independently and publishes one immutable cross-projection frame.
     pub fn compile(
         &mut self,

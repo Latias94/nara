@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use nara_app::RealTime;
 use nara_ecs::{Entity, Mut, World, bevy_ecs::message::Message};
@@ -73,11 +73,28 @@ impl UiActionEvent {
     }
 }
 
+/// Returns whether the built-in UI uses this key to move focus or activate a widget.
+pub fn is_focus_action_key(key: KeyCode) -> bool {
+    matches!(
+        keyboard_command(key, false),
+        Some(FocusCommand::Cycle { .. } | FocusCommand::Move(_) | FocusCommand::Activate)
+    )
+}
+
+/// Returns whether the built-in UI uses this button to move focus or activate a widget.
+pub fn is_focus_action_button(button: GamepadButton) -> bool {
+    matches!(
+        gamepad_command(button),
+        Some(FocusCommand::Move(_) | FocusCommand::Activate)
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct SurfaceInteraction {
     pub(crate) focused: Option<UiTarget>,
     pub(crate) hovered: Option<UiTarget>,
     pressed: Option<UiPress>,
+    owns_left_press: bool,
     pub(crate) adjusting: bool,
     pub(crate) mode: UiFocusMode,
     capture: Option<PointerCapture>,
@@ -88,6 +105,8 @@ pub(crate) struct SurfaceInteraction {
     blurred: bool,
     shift: [bool; 2],
     control: [bool; 2],
+    alt_right: bool,
+    text_keys: BTreeSet<KeyCode>,
     modal_root: Option<UiRootKey>,
     stick: LeftStick,
 }
@@ -97,7 +116,7 @@ impl SurfaceInteraction {
         self.cancel_pointer();
         self.pending_focus = None;
         self.adjusting = false;
-        self.stick = LeftStick::default();
+        self.stick.disarm();
         self.awaiting_extent = false;
         self.awaiting_scale = false;
     }
@@ -107,6 +126,10 @@ impl SurfaceInteraction {
         self.hovered = None;
         self.pressed = None;
         self.capture = None;
+    }
+
+    pub(crate) fn geometry_is_current(&self) -> bool {
+        !self.awaiting_extent && !self.awaiting_scale
     }
 
     pub(crate) fn show_focus_ring(&self) -> bool {
@@ -123,7 +146,12 @@ impl SurfaceInteraction {
         self.capture.as_ref().map(|capture| &capture.target)
     }
 
-    fn set_focus(&mut self, world: &mut World, surface_id: UiSurfaceId, focus: Option<UiTarget>) {
+    pub(crate) fn set_focus(
+        &mut self,
+        world: &mut World,
+        surface_id: UiSurfaceId,
+        focus: Option<UiTarget>,
+    ) {
         if self.focused == focus {
             return;
         }
@@ -131,6 +159,9 @@ impl SurfaceInteraction {
             cancel_text_input(world, entity);
         }
         self.focused = focus;
+        if self.adjusting {
+            self.stick.disarm();
+        }
         self.adjusting = false;
         if let Some(target) = &self.focused {
             let _ = world.write_message(UiWidgetEvent::Focused {
@@ -157,6 +188,7 @@ impl SurfaceInteraction {
         if self.focused.as_ref().is_some_and(|target| {
             focus::accepted_focus(world, frame, target).is_none_or(|fact| !fact.is_visible())
         }) {
+            self.stick.disarm();
             self.set_focus(world, frame.environment().surface_id(), None);
         }
     }
@@ -166,15 +198,12 @@ impl SurfaceInteraction {
         self.awaiting_scale = false;
         if self.modal_root.as_ref() != frame.active_modal_root() {
             self.modal_root = frame.active_modal_root().cloned();
-            self.stick = LeftStick::default();
+            self.stick.disarm();
         }
         self.validate_focus(world, frame);
         self.validate_pointer(world, frame);
         let surface_id = frame.environment().surface_id();
-        let hover = self
-            .pointer
-            .and_then(|point| pointer::hover_target(world, frame, point));
-        self.set_hover(world, surface_id, hover);
+        self.refresh_hover(world, frame);
         if let Some(pending) = self.pending_focus.take()
             && let Some(fact) = focus::accepted_focus(world, frame, &pending)
         {
@@ -204,6 +233,9 @@ impl SurfaceInteraction {
                 self.blurred = true;
                 self.shift = [false; 2];
                 self.control = [false; 2];
+                self.alt_right = false;
+                self.owns_left_press = false;
+                self.text_keys.clear();
             }
             InputEdgeKind::Window(InputWindowEvent::Focused(true)) => self.blurred = false,
             InputEdgeKind::Window(InputWindowEvent::Resized { logical_size }) => {
@@ -213,15 +245,23 @@ impl SurfaceInteraction {
                 let reported = logical_size * transform.platform_scale_factor();
                 self.awaiting_extent = (reported.x - physical.width()).abs() > 0.5
                     || (reported.y - physical.height()).abs() > 0.5;
+                if self.awaiting_extent {
+                    self.stick.disarm();
+                }
             }
             InputEdgeKind::Window(InputWindowEvent::ScaleFactorChanged { scale_factor }) => {
                 self.cancel_pointer();
                 self.awaiting_scale =
                     scale_factor as f32 != slot.transform().platform_scale_factor();
+                if self.awaiting_scale {
+                    self.stick.disarm();
+                }
             }
             InputEdgeKind::PointerLeft { pointer } if pointer == slot.endpoint().pointer() => {
                 self.pointer = None;
-                self.hovered = None;
+                if self.capture.is_none() {
+                    self.hovered = None;
+                }
                 self.pressed = None;
             }
             InputEdgeKind::PointerButton {
@@ -231,7 +271,9 @@ impl SurfaceInteraction {
                 ..
             } if consumed && pointer == slot.endpoint().pointer() => {
                 self.pressed = None;
-                self.capture = None;
+                if self.capture.take().is_some() {
+                    self.hovered = None;
+                }
             }
             InputEdgeKind::Key { key, phase } => {
                 let down = phase == Pressed && !consumed;
@@ -240,6 +282,7 @@ impl SurfaceInteraction {
                     KeyCode::ShiftRight => self.shift[1] = down,
                     KeyCode::ControlLeft => self.control[0] = down,
                     KeyCode::ControlRight => self.control[1] = down,
+                    KeyCode::AltRight => self.alt_right = down,
                     _ => {}
                 }
             }
@@ -247,13 +290,7 @@ impl SurfaceInteraction {
                 gamepad,
                 kind: GamepadInputKind::Disconnected,
             } => {
-                self.stick.reset_owner(gamepad);
-            }
-            InputEdgeKind::Gamepad {
-                gamepad,
-                kind: GamepadInputKind::Axis { axis, .. },
-            } if consumed && LeftStick::is_navigation_axis(axis) => {
-                self.stick.reset_owner(gamepad);
+                self.stick.reset_device(gamepad);
             }
             _ => {}
         }
@@ -261,7 +298,9 @@ impl SurfaceInteraction {
 
     fn edit_text(
         &mut self,
-        route: &mut Route<'_, '_>,
+        world: &mut World,
+        surface_id: UiSurfaceId,
+        frame: Option<&UiFrame>,
         kind: &InputEdgeKind,
         point: Option<UiPoint>,
     ) -> bool {
@@ -272,51 +311,50 @@ impl SurfaceInteraction {
         else {
             return false;
         };
-        let Some(layout) = layout(route.frame, &focus.key) else {
-            return false;
-        };
+        let rect = frame.and_then(|frame| layout(frame, &focus.key).map(UiLayoutFact::rect));
         let target = focus.binding.entity;
-        let rect = layout.rect();
-        let pointer = point.map(|point| {
+        let pointer = point.zip(rect).map(|(point, rect)| {
             UiPoint::new(point.x() - rect.origin().x(), point.y() - rect.origin().y())
         });
         let modifiers = TextInputModifiers {
             shift: self.shift.iter().any(|down| *down),
-            control: self.control.iter().any(|down| *down),
+            // Windows can report a synthetic Control press as part of AltGr.
+            control: !self.alt_right && self.control.iter().any(|down| *down),
         };
         let outcome = edit_text_input(
-            route.world,
+            world,
             target,
             kind,
             modifiers,
             pointer,
-            rect.size().width(),
+            rect.map(|rect| rect.size().width()),
         );
-        let surface_id = route.surface_id();
         if (outcome.changed || outcome.submitted)
-            && let Some(value) = route
-                .world
+            && let Some(value) = world
                 .get::<UiTextInput>(target)
                 .map(|field| field.value.clone())
         {
             if outcome.changed {
-                route.emit(UiWidgetEvent::TextChanged {
+                let _ = world.write_message(UiWidgetEvent::TextChanged {
                     target,
                     surface_id,
                     value: value.clone(),
                 });
             }
             if outcome.submitted {
-                route.emit(UiWidgetEvent::TextSubmitted {
+                let _ = world.write_message(UiWidgetEvent::TextSubmitted {
                     target,
                     surface_id,
                     value,
                 });
             }
         }
+        if outcome.submitted || outcome.blur {
+            self.stick.disarm();
+        }
         if outcome.blur {
             self.pending_focus = None;
-            self.set_focus(route.world, surface_id, None);
+            self.set_focus(world, surface_id, None);
         }
         if outcome.handled {
             match kind {
@@ -328,12 +366,49 @@ impl SurfaceInteraction {
         outcome.handled
     }
 
-    fn route_navigation(
+    fn route_focused_text(
         &mut self,
-        route: &mut Route<'_, '_>,
+        world: &mut World,
+        surface_id: UiSurfaceId,
+        frame: Option<&UiFrame>,
         kind: &InputEdgeKind,
-        now: Duration,
+        sequence: &mut u64,
     ) -> bool {
+        if self.text_focus().is_none() {
+            return false;
+        }
+        let key = match *kind {
+            InputEdgeKind::Key {
+                key,
+                phase: Pressed,
+            } => {
+                self.text_keys.insert(key);
+                Some(key)
+            }
+            InputEdgeKind::Text(_) | InputEdgeKind::Ime(_) | InputEdgeKind::Gamepad { .. } => None,
+            _ => return false,
+        };
+        if !(self.pending_focus.is_some() && is_confirmation(kind))
+            && self.edit_text(world, surface_id, frame, kind, None)
+        {
+            return true;
+        }
+        if matches!(
+            key,
+            Some(KeyCode::Tab | KeyCode::ArrowUp | KeyCode::ArrowDown)
+        ) && let Some(frame) = frame
+        {
+            let mut route = Route {
+                world,
+                frame,
+                sequence,
+            };
+            self.route_navigation(&mut route, kind);
+        }
+        key.is_some()
+    }
+
+    fn route_navigation(&mut self, route: &mut Route<'_, '_>, kind: &InputEdgeKind) -> bool {
         match *kind {
             InputEdgeKind::Key {
                 key,
@@ -354,27 +429,6 @@ impl SurfaceInteraction {
             } => gamepad_command(button).is_some_and(|command| {
                 self.focus_command(route, command, UiActivationSource::Gamepad)
             }),
-            InputEdgeKind::Gamepad {
-                gamepad,
-                kind: GamepadInputKind::Axis { axis, value },
-            } if LeftStick::is_navigation_axis(axis) => {
-                if focus::focus_targets(route.world, route.frame)
-                    .next()
-                    .is_none()
-                {
-                    self.stick.reset_owner(gamepad);
-                    return false;
-                }
-                let was_active = self.stick.is_active(gamepad);
-                if let Some(direction) = self.stick.sample(gamepad, axis, value.get(), now) {
-                    self.focus_command(
-                        route,
-                        FocusCommand::Move(direction),
-                        UiActivationSource::Gamepad,
-                    );
-                }
-                self.stick.is_active(gamepad) || was_active
-            }
             _ => false,
         }
     }
@@ -477,12 +531,14 @@ pub(crate) fn route_input(world: &mut World) {
     world.resource_scope(|world, mut runtime: Mut<UiRuntimeState>| {
         let mut sequence = runtime.action_sequence;
         for surface in runtime.input_surfaces() {
-            if let Some((_, frame)) = &surface.presented {
+            if let Some(frame) = surface.presentation.last_frame() {
                 surface.interaction.validate_focus(world, frame);
+            }
+            if let Some(frame) = surface.presentation.frame() {
                 surface.interaction.validate_pointer(world, frame);
             }
             if capture_takes_input(world, surface.slot) {
-                surface.interaction.stick = LeftStick::default();
+                surface.interaction.stick.disarm();
             }
         }
         world.resource_scope(|world, mut input: Mut<InputFrame>| {
@@ -493,28 +549,35 @@ pub(crate) fn route_input(world: &mut World) {
                     continue;
                 };
                 let consumed = input.is_consumed(index);
-                if route_edge(world, surface, &edge.kind, consumed, now, &mut sequence) {
+                let handled = route_edge(world, surface, &edge.kind, consumed, now, &mut sequence);
+                if surface
+                    .interaction
+                    .pair_pointer_release(surface.slot, &edge.kind, handled)
+                {
                     input.consume(index);
                 }
             }
         });
         for surface in runtime.input_surfaces() {
+            surface.interaction.stick.finish_input_batch();
             if capture_takes_input(world, surface.slot) || surface.interaction.blurred {
                 continue;
             }
-            if let Some((_, frame)) = &surface.presented
-                && let Some((command, source)) = surface.interaction.stick.repeat(now)
+            if let Some(frame) = surface.presentation.frame()
+                && surface.interaction.geometry_is_current()
+                && let Some(direction) = surface.interaction.stick.repeat(now)
             {
                 let mut route = Route {
                     world,
                     frame,
                     sequence: &mut sequence,
                 };
-                if !surface
-                    .interaction
-                    .focus_command(&mut route, command, source)
-                {
-                    surface.interaction.stick = LeftStick::default();
+                if !surface.interaction.focus_command(
+                    &mut route,
+                    FocusCommand::Move(direction),
+                    UiActivationSource::Gamepad,
+                ) {
+                    surface.interaction.stick.disarm();
                 }
             }
         }
@@ -539,10 +602,55 @@ fn route_edge(
     let interaction = &mut surface.interaction;
     let slot = surface.slot;
     interaction.maintain(world, slot, kind, consumed);
+    let frame = surface.presentation.frame();
+    let geometry = frame.filter(|_| interaction.geometry_is_current());
+    if let InputEdgeKind::Gamepad {
+        gamepad,
+        kind: GamepadInputKind::Axis { axis, value },
+    } = *kind
+        && LeftStick::is_navigation_axis(axis)
+    {
+        // Keep observing axes while gameplay or rebinding owns them so opening a menu cannot
+        // turn an already deflected stick into a UI gesture.
+        let active = !consumed && !interaction.blurred;
+        let was_navigating = interaction.stick.is_active(gamepad);
+        let available = active
+            && !capture_takes_input(world, slot)
+            && geometry.is_some_and(|frame| focus::focus_bindings(world, frame).next().is_some());
+        let direction = interaction
+            .stick
+            .sample(gamepad, axis, value.get(), now, available);
+        if let (Some(frame), Some(direction)) = (geometry, direction) {
+            interaction.focus_command(
+                &mut Route {
+                    world,
+                    frame,
+                    sequence,
+                },
+                FocusCommand::Move(direction),
+                UiActivationSource::Gamepad,
+            );
+        }
+        return active
+            && ((available && (was_navigating || interaction.stick.is_active(gamepad)))
+                || frame.is_some_and(UiFrame::blocks_unhandled_input));
+    }
+    let text_release = match *kind {
+        InputEdgeKind::Key {
+            key,
+            phase: Released,
+        } => interaction.text_keys.remove(&key),
+        _ => false,
+    };
     if consumed || interaction.blurred {
         return false;
     }
-    let Some((_, frame)) = &surface.presented else {
+    if text_release
+        || interaction.route_focused_text(world, slot.surface_id(), geometry, kind, sequence)
+    {
+        return true;
+    }
+    let Some(frame) = frame else {
         return false;
     };
     let mut route = Route {
@@ -550,19 +658,6 @@ fn route_edge(
         frame,
         sequence,
     };
-    let confirm_pending = interaction.pending_focus.is_some() && is_confirmation(kind);
-    if !confirm_pending
-        && matches!(
-            kind,
-            InputEdgeKind::Key { .. }
-                | InputEdgeKind::Gamepad { .. }
-                | InputEdgeKind::Text(_)
-                | InputEdgeKind::Ime(_)
-        )
-        && interaction.edit_text(&mut route, kind, None)
-    {
-        return true;
-    }
     if interaction.cancel_adjustment(kind) {
         return true;
     }
@@ -570,13 +665,14 @@ fn route_edge(
         interaction.mode = source.into();
         interaction.pending_focus = None;
         interaction.pressed = None;
-        interaction.capture = None;
-        interaction.stick = LeftStick::default();
+        if interaction.capture.take().is_some() {
+            interaction.refresh_hover(route.world, frame);
+        }
+        interaction.stick.disarm();
         return true;
     }
-    let pointer_geometry_current = !interaction.awaiting_extent && !interaction.awaiting_scale;
-    (pointer_geometry_current && interaction.route_pointer(&mut route, slot, kind))
-        || interaction.route_navigation(&mut route, kind, now)
+    (geometry.is_some() && interaction.route_pointer(&mut route, slot, kind))
+        || (geometry.is_some() && interaction.route_navigation(&mut route, kind))
         || (frame.blocks_unhandled_input()
             && matches!(
                 kind,

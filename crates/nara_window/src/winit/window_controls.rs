@@ -1,12 +1,13 @@
 use nara_ecs::{Entity, World};
 use nara_input::{ImeEventKind, InputCapture, InputEdgeKind, InputWindowId};
 use winit::{
-    dpi::{LogicalPosition, LogicalSize},
-    window::CursorIcon as WinitCursorIcon,
+    dpi::{LogicalPosition, LogicalSize, PhysicalSize},
+    window::{CursorIcon as WinitCursorIcon, Fullscreen},
 };
 
 use crate::{
-    CursorIcon, CursorOptions, Window, WindowId, WindowImeRect, WindowImeState, WindowMode,
+    CursorIcon, CursorOptions, Window, WindowCursorHint, WindowId, WindowImeRect, WindowImeState,
+    WindowMode,
 };
 
 use super::{AppRunError, WinitApp, WinitWindow, window_mode};
@@ -17,18 +18,30 @@ pub(super) struct NativeWindowControls {
     entity: Entity,
     pub(super) close_pending: bool,
     requested_mode: WindowMode,
+    pending_mode: Option<ModeRequest>,
     cursor: CursorOptions,
     ime_allowed: Option<bool>,
     ime_area: Option<WindowImeRect>,
 }
 
+enum ModeRequest {
+    Startup(Fullscreen),
+    Live(PhysicalSize<u32>),
+}
+
 impl NativeWindowControls {
-    pub(super) fn new(id: WindowId, entity: Entity, requested_mode: WindowMode) -> Self {
+    pub(super) fn new(
+        id: WindowId,
+        entity: Entity,
+        requested_mode: WindowMode,
+        deferred_fullscreen: Option<Fullscreen>,
+    ) -> Self {
         Self {
             id,
             entity,
             close_pending: false,
             requested_mode,
+            pending_mode: deferred_fullscreen.map(ModeRequest::Startup),
             cursor: CursorOptions::default(),
             ime_allowed: None,
             ime_area: None,
@@ -105,21 +118,33 @@ impl WinitApp {
         if let Some((entity, window)) = target {
             controls.entity = entity;
             if window.mode != controls.requested_mode {
-                let fullscreen = window_mode::runtime_fullscreen(window, native);
                 controls.requested_mode = window.mode;
-                if self.initial_visibility {
-                    native.set_fullscreen(fullscreen);
-                } else {
-                    self.deferred_fullscreen = fullscreen.map(|mode| (controls.id, mode));
-                }
-                controls.invalidate_ime_area();
+                controls.pending_mode = Some(ModeRequest::Live(PhysicalSize::new(
+                    window.resolution.physical_width,
+                    window.resolution.physical_height,
+                )));
             }
         }
+        // A minimized Win32 window cannot update its fullscreen styles. Restoration wakes
+        // the runner through the native resize or focus event.
+        if self.initial_visibility
+            && let Some(request) = controls
+                .pending_mode
+                .take_if(|_| native.is_minimized() != Some(true))
+        {
+            let fullscreen = match request {
+                ModeRequest::Startup(fullscreen) => Some(fullscreen),
+                ModeRequest::Live(extent) => {
+                    window_mode::runtime_fullscreen(controls.requested_mode, extent, native)
+                }
+            };
+            window_mode::apply_fullscreen(native, fullscreen);
+            controls.invalidate_ime_area();
+        }
 
-        let cursor = target
-            .and_then(|(entity, _)| world.get::<CursorOptions>(entity))
-            .copied()
-            .unwrap_or_default();
+        let cursor = target.map_or_else(CursorOptions::default, |(entity, _)| {
+            cursor_options(world, entity)
+        });
         if cursor.icon != controls.cursor.icon {
             native.set_cursor(native_cursor(cursor.icon));
         }
@@ -168,6 +193,7 @@ impl WinitApp {
         if let Some(controls) = self.window_controls.as_mut()
             && let Some(native) = self.platform_windows.get(&controls.id)
         {
+            controls.pending_mode = None;
             controls.apply_ime(native, false, None);
             if !controls.cursor.visible {
                 native.set_cursor_visible(true);
@@ -235,6 +261,21 @@ fn cancel_and_detach_win32_ime(native: &WinitWindow) {
     }
 }
 
+fn cursor_options(world: &World, entity: Entity) -> CursorOptions {
+    let mut cursor = world
+        .get::<CursorOptions>(entity)
+        .copied()
+        .unwrap_or_default();
+    cursor.icon = match world.get::<WindowCursorHint>(entity) {
+        Some(WindowCursorHint::Text) => CursorIcon::Text,
+        Some(WindowCursorHint::Pointer) if cursor.icon == CursorIcon::Default => {
+            CursorIcon::Pointer
+        }
+        _ => cursor.icon,
+    };
+    cursor
+}
+
 fn native_cursor(icon: CursorIcon) -> WinitCursorIcon {
     match icon {
         CursorIcon::Default => WinitCursorIcon::Default,
@@ -267,6 +308,50 @@ fn valid_ime_area(area: WindowImeRect, scale_factor: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_cursor_hint_overrides_the_shape_until_the_presenter_clears_it() {
+        let mut world = World::new();
+        let cursor = CursorOptions {
+            icon: CursorIcon::Grab,
+            visible: false,
+        };
+        let entity = world.spawn((Window::default(), cursor)).id();
+        assert_eq!(cursor_options(&world, entity), cursor);
+
+        world.entity_mut(entity).insert(WindowCursorHint::Pointer);
+        assert_eq!(cursor_options(&world, entity), cursor);
+
+        world.entity_mut(entity).insert(WindowCursorHint::Text);
+        assert_eq!(
+            cursor_options(&world, entity),
+            CursorOptions {
+                icon: CursorIcon::Text,
+                ..cursor
+            }
+        );
+        let next = CursorOptions {
+            icon: CursorIcon::Grabbing,
+            visible: true,
+        };
+        world.entity_mut(entity).insert(next);
+        assert_eq!(
+            cursor_options(&world, entity),
+            CursorOptions {
+                icon: CursorIcon::Text,
+                ..next
+            }
+        );
+        assert_eq!(world.get::<CursorOptions>(entity), Some(&next));
+
+        world.entity_mut(entity).insert(WindowCursorHint::Inherit);
+        assert_eq!(cursor_options(&world, entity), next);
+
+        let default = world
+            .spawn((Window::default(), WindowCursorHint::Pointer))
+            .id();
+        assert_eq!(cursor_options(&world, default).icon, CursorIcon::Pointer);
+    }
 
     #[test]
     fn candidate_area_requires_finite_geometry_and_representable_physical_bounds() {

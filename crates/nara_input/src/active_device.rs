@@ -12,6 +12,7 @@ use crate::{
 };
 
 const POINTER_ACTIVITY_DISTANCE: f32 = 4.0;
+const AXIS_ACTIVITY_MAGNITUDE: f32 = 0.3;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum InputDeviceKind {
@@ -24,8 +25,23 @@ pub enum InputDeviceKind {
 #[derive(Debug, Default, Resource)]
 pub struct ActiveInputDevice {
     seats: BTreeMap<InputSeatId, (InputWindowId, InputDeviceKind)>,
-    pointer_anchors: BTreeMap<(InputWindowId, InputSeatId, InputPointerId), Vec2>,
+    pointer_motion: BTreeMap<(InputWindowId, InputSeatId, InputPointerId), PointerMotion>,
     axis_anchors: BTreeMap<(InputWindowId, InputSeatId, u64, GamepadAxis), f32>,
+}
+
+#[derive(Debug)]
+struct PointerMotion {
+    anchor: Vec2,
+    latest: Vec2,
+}
+
+impl PointerMotion {
+    fn new(position: Vec2) -> Self {
+        Self {
+            anchor: position,
+            latest: position,
+        }
+    }
 }
 
 impl ActiveInputDevice {
@@ -45,7 +61,7 @@ impl ActiveInputDevice {
     pub(crate) fn observe(&mut self, edge: &InputEdge) {
         let InputEdge { window, seat, .. } = *edge;
         if let Some(loss) = ControlLoss::from_edge(edge) {
-            self.pointer_anchors.retain(|&(window, seat, pointer), _| {
+            self.pointer_motion.retain(|&(window, seat, pointer), _| {
                 !loss.affects_device(window, seat, Device::Pointer(pointer))
             });
             self.axis_anchors.retain(|&(window, seat, gamepad, _), _| {
@@ -61,20 +77,21 @@ impl ActiveInputDevice {
                 ..
             } => {
                 if let Some(position) = position {
-                    self.pointer_anchors
-                        .insert((window, seat, pointer), position);
+                    self.pointer_motion
+                        .insert((window, seat, pointer), PointerMotion::new(position));
                 }
                 InputDeviceKind::KeyboardMouse
             }
             InputEdgeKind::PointerMoved { pointer, position } => {
-                let anchor = self
-                    .pointer_anchors
+                let motion = self
+                    .pointer_motion
                     .entry((window, seat, pointer))
-                    .or_insert(position);
-                if anchor.distance_squared(position) < POINTER_ACTIVITY_DISTANCE.powi(2) {
+                    .or_insert_with(|| PointerMotion::new(position));
+                motion.latest = position;
+                if motion.anchor.distance_squared(position) < POINTER_ACTIVITY_DISTANCE.powi(2) {
                     return;
                 }
-                *anchor = position;
+                motion.anchor = position;
                 InputDeviceKind::KeyboardMouse
             }
             InputEdgeKind::Gamepad {
@@ -87,18 +104,24 @@ impl ActiveInputDevice {
             } => {
                 let key = (window, seat, gamepad, axis);
                 let value = value.get();
-                if value.abs() <= GAMEPAD_NEUTRAL {
+                let magnitude = value.abs();
+                if magnitude <= GAMEPAD_NEUTRAL {
                     self.axis_anchors.remove(&key);
                     return;
                 }
-                if self
-                    .axis_anchors
-                    .get(&key)
-                    .is_some_and(|last| (value - last).abs() < GAMEPAD_NEUTRAL)
+                let anchor = self.axis_anchors.entry(key).or_default();
+                if value * *anchor < 0.0 {
+                    *anchor = 0.0;
+                }
+                if magnitude < anchor.abs() {
+                    *anchor = value;
+                    return;
+                }
+                if magnitude < AXIS_ACTIVITY_MAGNITUDE || magnitude - anchor.abs() < GAMEPAD_NEUTRAL
                 {
                     return;
                 }
-                self.axis_anchors.insert(key, value);
+                *anchor = value;
                 InputDeviceKind::Gamepad(gamepad)
             }
             InputEdgeKind::Gamepad {
@@ -112,6 +135,15 @@ impl ActiveInputDevice {
             }
             _ => return,
         };
+        if matches!(device, InputDeviceKind::Gamepad(_))
+            && self.for_seat(seat) == InputDeviceKind::KeyboardMouse
+        {
+            for (&(_, player, _), motion) in &mut self.pointer_motion {
+                if player == seat {
+                    motion.anchor = motion.latest;
+                }
+            }
+        }
         self.seats.insert(seat, (window, device));
     }
 }

@@ -202,9 +202,13 @@ pub(crate) fn bind_arena(
 }
 
 fn setup_sounds(world: &mut World) -> SystemResult {
-    world
-        .resource_mut::<AudioMixer>()
-        .add_bus(AudioBusId::new(ARRIVAL_BUS))?;
+    let mut mixer = world.resource_mut::<AudioMixer>();
+    let effects = mixer
+        .bus_settings(&AudioBusId::SFX)
+        .ok_or("Night Relay requires the sound effects bus")?;
+    let arrival = AudioBusId::new(ARRIVAL_BUS);
+    mixer.add_bus(arrival.clone())?;
+    mixer.set_bus_volume(&arrival, effects.volume)?;
     let sounds = Sounds::register(world)?;
     world.insert_resource(sounds);
     Ok(())

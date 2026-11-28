@@ -280,6 +280,54 @@ fn slider_drag_keeps_its_accepted_track_and_live_range_until_release_or_modal_ex
 }
 
 #[test]
+fn slider_capture_holds_hover_until_release_even_across_presentation() {
+    let mut app = default_app();
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(UiRoot::default()).id();
+    let slider = world.spawn((ChildOf(root), UiSlider::default())).id();
+    let field = world.spawn((ChildOf(root), UiTextInput::default())).id();
+    set_position(world, slider, [20.0, 20.0, 80.0, 28.0]);
+    set_position(world, field, [110.0, 20.0, 75.0, 28.0]);
+    let mut runtime = started(app);
+    advance(&mut runtime, [mouse(Phase::Pressed, [40.0, 55.0])]);
+    let mut events = runtime
+        .world()
+        .resource::<Messages<UiWidgetEvent>>()
+        .get_cursor_current();
+
+    advance(&mut runtime, [pointer_move([140.0, 30.0])]);
+    let dragging = frame(&runtime);
+    assert_eq!(
+        dragging
+            .hit_test(UiPoint::new(140.0, 30.0))
+            .map(|hit| hit.key()),
+        Some(&key(root, field)),
+    );
+    submit(&mut runtime, &dragging, 2);
+    assert!(!events.read(runtime.world().resource()).any(|event| {
+        matches!(event, UiWidgetEvent::Hovered { target, .. } if *target == field)
+    }));
+    assert_eq!(
+        ui_surface_window_input(runtime.world(), surface())
+            .unwrap()
+            .cursor,
+        UiCursorHint::Pointer
+    );
+
+    advance(&mut runtime, [mouse(Phase::Released, [140.0, 55.0])]);
+    assert!(events.read(runtime.world().resource()).any(|event| {
+        matches!(event, UiWidgetEvent::Hovered { target, .. } if *target == field)
+    }));
+    assert_eq!(
+        ui_surface_window_input(runtime.world(), surface())
+            .unwrap()
+            .cursor,
+        UiCursorHint::Text
+    );
+    runtime.finish().unwrap();
+}
+
+#[test]
 fn option_arrows_wrap_using_live_options_and_the_presented_geometry() {
     let mut app = default_app();
     let world = app.world_mut().unwrap();
@@ -342,6 +390,85 @@ fn option_arrows_wrap_using_live_options_and_the_presented_geometry() {
 }
 
 #[test]
+fn directional_focus_visits_the_adjacent_row_before_keeping_the_column() {
+    let mut app = default_app();
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(UiRoot::new(UiLayer::Modal)).id();
+    let [first, middle, last_left, last_right] = [
+        [10.0, 8.0, 56.0, 20.0],
+        [116.0, 34.0, 50.0, 18.0],
+        [10.0, 58.0, 56.0, 24.0],
+        [116.0, 60.0, 50.0, 20.0],
+    ]
+    .map(|bounds| {
+        let entity = world
+            .spawn((ChildOf(root), UiToggle::new("Row", false)))
+            .id();
+        set_position(world, entity, bounds);
+        entity
+    });
+    let mut runtime = started(app);
+    advance(&mut runtime, press_key(KeyCode::Tab));
+    assert_eq!(focused(&runtime), Some(first));
+    advance(&mut runtime, press_key(KeyCode::ArrowDown));
+    assert_eq!(focused(&runtime), Some(middle));
+    for (direction, expected) in [
+        (GamepadButton::DPadDown, last_right),
+        (GamepadButton::DPadLeft, last_left),
+        (GamepadButton::DPadUp, middle),
+    ] {
+        advance(&mut runtime, press_pad(direction));
+        assert_eq!(focused(&runtime), Some(expected));
+    }
+    runtime.finish().unwrap();
+}
+
+#[test]
+fn stick_drift_and_held_deflections_do_not_navigate_new_pages() {
+    use GamepadAxis::{LeftStickX as X, LeftStickY as Y};
+
+    let mut runtime = started(default_app());
+    advance(&mut runtime, [stick(X, 0.89), stick(Y, -0.72)]);
+    let (modal, first) = in_world(&mut runtime, |world| {
+        let modal = world.spawn(UiRoot::new(UiLayer::Modal)).id();
+        (modal, button(world, modal, 12.0))
+    });
+    runtime.drive(Duration::ZERO).unwrap();
+    let menu = frame(&runtime);
+    submit(&mut runtime, &menu, 2);
+
+    for edges in [
+        [stick(X, 0.92), stick(Y, -0.84)],
+        [stick(X, 0.0), stick(Y, -0.78)],
+        [stick(Y, 0.0), stick(X, 0.62)],
+    ] {
+        advance(&mut runtime, edges);
+        assert_eq!(focused(&runtime), None);
+    }
+    advance(&mut runtime, [stick(X, 0.0)]);
+    advance(&mut runtime, [stick(X, 0.84)]);
+    assert_eq!(focused(&runtime), Some(first));
+
+    let next = in_world(&mut runtime, |world| {
+        assert!(world.despawn(modal));
+        let modal = world.spawn(UiRoot::new(UiLayer::Modal)).id();
+        button(world, modal, 12.0)
+    });
+    runtime.drive(Duration::ZERO).unwrap();
+    let page = frame(&runtime);
+    submit(&mut runtime, &page, 3);
+    advance(&mut runtime, [stick(X, 0.87)]);
+    runtime.drive(Duration::from_millis(500)).unwrap();
+    assert_eq!(focused(&runtime), None);
+    advance(&mut runtime, [stick(X, 0.2), stick(Y, -0.9)]);
+    assert_eq!(focused(&runtime), None);
+    advance(&mut runtime, [stick(Y, 0.0)]);
+    advance(&mut runtime, [stick(X, 0.87)]);
+    assert_eq!(focused(&runtime), Some(next));
+    runtime.finish().unwrap();
+}
+
+#[test]
 fn stick_uses_wall_time_hysteresis_and_adjustment_does_not_move_focus() {
     let mut app = default_app();
     let world = app.world_mut().unwrap();
@@ -364,6 +491,7 @@ fn stick_uses_wall_time_hysteresis_and_adjustment_does_not_move_focus() {
     let value = |runtime: &RuntimeInstance| runtime.world().get::<UiSlider>(slider).unwrap().value;
     advance(&mut runtime, press_pad(GamepadButton::DPadDown));
     assert_eq!(focused(&runtime), Some(slider));
+    advance(&mut runtime, [stick(GamepadAxis::LeftStickX, 0.83)]);
     advance(
         &mut runtime,
         press_pad(GamepadButton::South)
@@ -371,6 +499,9 @@ fn stick_uses_wall_time_hysteresis_and_adjustment_does_not_move_focus() {
             .chain(press_pad(GamepadButton::DPadRight)),
     );
     assert_eq!(value(&runtime), 1.0);
+    runtime.drive(Duration::from_millis(350)).unwrap();
+    assert_eq!(value(&runtime), 1.0);
+    advance(&mut runtime, [stick(GamepadAxis::LeftStickX, 0.0)]);
     advance(
         &mut runtime,
         [
@@ -560,6 +691,58 @@ fn pending_reveal_blocks_submission_from_the_previous_text_focus() {
     let revealed = frame(&runtime);
     submit(&mut runtime, &revealed, 2);
     assert_eq!(focused(&runtime), Some(second));
+    runtime.finish().unwrap();
+}
+
+#[test]
+fn focused_text_owns_key_presses_and_their_releases_after_tab() {
+    let mut app = default_app();
+    observe_consumption(&mut app);
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(UiRoot::default()).id();
+    let field = world.spawn((ChildOf(root), UiTextInput::default())).id();
+    set_position(world, field, [10.0, 10.0, 100.0, 30.0]);
+    let next = world
+        .spawn((ChildOf(root), UiToggle::new("Next", false)))
+        .id();
+    set_position(world, next, [10.0, 50.0, 100.0, 25.0]);
+    let mut runtime = started(app);
+    advance(&mut runtime, press_key(KeyCode::Tab));
+    assert_eq!(focused(&runtime), Some(field));
+
+    let physical_key = |phase| InputEdgeKind::Key {
+        key: KeyCode::KeyW,
+        phase,
+    };
+    advance(
+        &mut runtime,
+        [
+            physical_key(Phase::Pressed),
+            InputEdgeKind::Text("w".into()),
+        ],
+    );
+    assert_eq!(
+        runtime.world().resource::<ObservedConsumption>().0,
+        [true, true]
+    );
+    assert_eq!(
+        runtime.world().get::<UiTextInput>(field).unwrap().value,
+        "w"
+    );
+
+    advance(&mut runtime, press_key(KeyCode::Tab));
+    assert_eq!(focused(&runtime), Some(next));
+    assert_eq!(
+        runtime.world().resource::<ObservedConsumption>().0,
+        [true, true]
+    );
+    advance(&mut runtime, [physical_key(Phase::Released)]);
+    assert_eq!(runtime.world().resource::<ObservedConsumption>().0, [true]);
+    advance(&mut runtime, press_key(KeyCode::KeyW));
+    assert_eq!(
+        runtime.world().resource::<ObservedConsumption>().0,
+        [false, false]
+    );
     runtime.finish().unwrap();
 }
 

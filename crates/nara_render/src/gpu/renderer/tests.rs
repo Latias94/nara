@@ -424,7 +424,7 @@ fn copy_to_readback(
     texture: &wgpu::Texture,
     extent: Extent2d,
 ) -> (wgpu::Buffer, wgpu::SubmissionIndex) {
-    let row_stride = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let row_stride = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: u64::from(row_stride) * u64::from(extent.height),
@@ -454,6 +454,7 @@ fn read_pixels(
     submission: wgpu::SubmissionIndex,
     extent: Extent2d,
 ) -> Vec<[u8; 4]> {
+    let row_stride = (buffer.size() / u64::from(extent.height)) as usize;
     let (mapped, received) = mpsc::channel();
     buffer
         .slice(..)
@@ -469,7 +470,7 @@ fn read_pixels(
         .slice(..)
         .get_mapped_range()
         .unwrap()
-        .chunks_exact(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
+        .chunks_exact(row_stride)
         .flat_map(|row| row[..extent.width as usize * 4].chunks_exact(4))
         .map(|pixel| pixel.try_into().unwrap())
         .collect()

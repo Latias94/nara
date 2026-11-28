@@ -1,7 +1,5 @@
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_asset::{
-    Asset, AssetError, AssetLoadSet, AssetServer, AssetStates, Assets, Handle, LoadState,
-};
+use nara_asset::{Asset, AssetError, AssetLoadSet, AssetServer, AssetStates, Assets, Handle};
 use nara_core::AssetId;
 use nara_ecs::{
     Commands, Component, DetectChangesMut, Entity, EntityCommands, EntityWorldMut, Mut, Or, Query,
@@ -303,11 +301,9 @@ fn ready_asset<'a, T: Asset>(
     }
     let handle = if cached.is_none_or(|request| {
         request.source_generation != source_generation
-            || request.handle.is_some_and(|handle| {
-                states.state(handle.id()).is_some_and(|state| {
-                    matches!(state.load_state(), LoadState::Removed | LoadState::Loaded)
-                })
-            })
+            || request
+                .handle
+                .is_some_and(|handle| states.missing_asset_load_version(handle.id()).is_some())
     }) {
         // A published value may have been removed directly from the typed store.
         let handle = match server.load_id(id) {

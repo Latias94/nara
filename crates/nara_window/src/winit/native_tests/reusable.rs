@@ -321,7 +321,6 @@ fn hidden_fullscreen_is_deferred_until_the_original_window_is_revealed() {
         assert_eq!(native.is_visible(), Some(false));
         assert!(!native.has_focus());
         assert!(native.fullscreen().is_none());
-        assert!(app.deferred_fullscreen.is_some());
         native.id()
     };
     session.reveal().unwrap();
@@ -331,7 +330,6 @@ fn hidden_fullscreen_is_deferred_until_the_original_window_is_revealed() {
         assert_eq!(native.id(), native_id);
         assert!(native.fullscreen().is_some());
         assert_eq!(native.is_visible(), Some(true));
-        assert!(app.deferred_fullscreen.is_none());
     }
     session.request_close();
     assert_eq!(session.execute(), WinitRunProgress::Retired);

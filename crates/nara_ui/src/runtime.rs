@@ -60,6 +60,8 @@ pub enum UiAdapterError {
     FrameSuperseded,
     #[error("presentation epoch or frame revision predates the last accepted frame")]
     StalePresentation,
+    #[error("UI font revision is exhausted")]
+    FontRevisionExhausted,
     #[error(transparent)]
     Environment(#[from] UiEnvironmentError),
     #[error(transparent)]
@@ -124,17 +126,43 @@ struct Candidate {
     frame: Arc<UiFrame>,
 }
 
+#[derive(Default)]
+pub(crate) struct SurfacePresentation {
+    last: Option<(UiPresentationReceipt, Arc<UiFrame>)>,
+    geometry_valid: bool,
+}
+
+impl SurfacePresentation {
+    fn current(&self) -> Option<&(UiPresentationReceipt, Arc<UiFrame>)> {
+        self.last.as_ref().filter(|_| self.geometry_valid)
+    }
+
+    pub(crate) fn frame(&self) -> Option<&UiFrame> {
+        self.current().map(|(_, frame)| frame.as_ref())
+    }
+
+    // The previous presentation can still attest to an existing focus while geometry is rebuilt.
+    pub(crate) fn last_frame(&self) -> Option<&UiFrame> {
+        self.last.as_ref().map(|(_, frame)| frame.as_ref())
+    }
+}
+
 pub(crate) struct Surface {
     pub(crate) slot: UiSurfaceSlot,
     availability: UiSurfaceAvailability,
     producer: Arc<()>,
     compiler: UiCompiler,
     candidate: Option<Candidate>,
-    pub(crate) presented: Option<(UiPresentationReceipt, Arc<UiFrame>)>,
+    pub(crate) presentation: SurfacePresentation,
     pub(crate) interaction: SurfaceInteraction,
 }
 
 impl Surface {
+    fn clear_geometry(&mut self) {
+        self.presentation.geometry_valid = false;
+        self.interaction.clear_geometry();
+    }
+
     fn set_slot(
         &mut self,
         slot: UiSurfaceSlot,
@@ -145,15 +173,15 @@ impl Surface {
             && self.availability.is_active()
             && slot.endpoint() == self.slot.endpoint()
         {
-            self.interaction.clear_geometry();
+            self.clear_geometry();
         } else {
             displaced = self.interaction.text_focus();
             self.interaction = SurfaceInteraction::default();
+            self.presentation = SurfacePresentation::default();
         }
         self.slot = slot;
         self.availability = availability;
         self.candidate = None;
-        self.presented = None;
         displaced
     }
 
@@ -201,6 +229,7 @@ impl Surface {
 #[derive(Resource)]
 pub(crate) struct UiRuntimeState {
     fonts: Vec<FontFace>,
+    font_generation: u64,
     surfaces: BTreeMap<UiSurfaceId, Surface>,
     retired: BTreeSet<UiSurfaceId>,
     source_revision: u64,
@@ -211,6 +240,7 @@ impl UiRuntimeState {
     pub(crate) fn new(font: FontFace) -> Self {
         Self {
             fonts: vec![font],
+            font_generation: 1,
             surfaces: BTreeMap::new(),
             retired: BTreeSet::new(),
             source_revision: 0,
@@ -321,6 +351,7 @@ pub fn install_ui_surface(world: &mut World, slot: UiSurfaceSlot) -> Result<(), 
     }
     runtime.ensure_window_available(id, slot.endpoint())?;
     let compiler = UiCompiler::with_fonts(runtime.fonts.clone(), limits)?;
+    let slot = slot.with_font_generation(runtime.font_generation);
     runtime.surfaces.insert(
         id,
         Surface {
@@ -329,7 +360,7 @@ pub fn install_ui_surface(world: &mut World, slot: UiSurfaceSlot) -> Result<(), 
             producer: Arc::new(()),
             compiler,
             candidate: None,
-            presented: None,
+            presentation: SurfacePresentation::default(),
             interaction: SurfaceInteraction::default(),
         },
     );
@@ -482,7 +513,13 @@ pub fn latest_presented_ui_frame(
     world: &World,
     id: UiSurfaceId,
 ) -> Option<(UiPresentationReceipt, Arc<UiFrame>)> {
-    state(world).ok()?.surfaces.get(&id)?.presented.clone()
+    state(world)
+        .ok()?
+        .surfaces
+        .get(&id)?
+        .presentation
+        .current()
+        .cloned()
 }
 
 /// Publishes the exact frame already drawn by the backend. A compiled candidate alone never
@@ -500,6 +537,7 @@ pub fn publish_presented_frame(
         let surface = runtime.surface_mut(receipt.surface_id())?;
         if !surface.availability.is_active()
             || frame.environment().slot_generation().get() != surface.slot.slot_generation()
+            || frame.environment().font_revision().get() != surface.slot.font_generation()
             || !frame
                 .bindings
                 .as_ref()
@@ -507,27 +545,45 @@ pub fn publish_presented_frame(
         {
             return Err(UiAdapterError::FrameSuperseded);
         }
-        if surface.presented.as_ref().is_some_and(|(previous, _)| {
-            previous.presentation_epoch() >= epoch
-                || previous.frame_revision() > receipt.frame_revision()
-        }) {
+        if surface
+            .presentation
+            .last
+            .as_ref()
+            .is_some_and(|(previous, _)| {
+                previous.presentation_epoch() >= epoch
+                    || previous.frame_revision() > receipt.frame_revision()
+            })
+        {
             return Err(UiAdapterError::StalePresentation);
         }
         surface.interaction.reconcile(world, frame);
-        surface.presented = Some((receipt, Arc::clone(frame)));
+        surface.presentation = SurfacePresentation {
+            last: Some((receipt, Arc::clone(frame))),
+            geometry_valid: true,
+        };
         Ok(receipt)
     })
 }
 
 /// Invalidates hit geometry when the presenter loses or replaces a display target.
-/// The compiled candidate remains available for the next presentation.
+/// The compiled candidate and live text focus remain available during the presentation gap.
 pub fn clear_presented_ui_frame(world: &mut World, id: UiSurfaceId) {
     if let Ok(mut runtime) = state_mut(world)
         && let Ok(surface) = runtime.surface_mut(id)
     {
-        surface.presented = None;
-        surface.interaction.clear_geometry();
+        surface.clear_geometry();
     }
+}
+
+/// Releases focus and cancels preedit after this surface's UI leaves the display.
+/// Releases for keys already consumed by the UI still belong to the UI.
+pub fn withdraw_presented_ui_frame(world: &mut World, id: UiSurfaceId) {
+    world.try_resource_scope(|world, mut runtime: Mut<UiRuntimeState>| {
+        if let Ok(surface) = runtime.surface_mut(id) {
+            surface.clear_geometry();
+            surface.interaction.set_focus(world, id, None);
+        }
+    });
 }
 
 fn state(world: &World) -> Result<&UiRuntimeState, UiAdapterError> {

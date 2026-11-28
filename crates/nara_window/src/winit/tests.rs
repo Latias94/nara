@@ -344,7 +344,7 @@ fn canceled_native_close_reopens_the_focused_input_endpoint() {
     let mut state = platform_app(start_runtime(app));
     let (entity, window) = configured_window_target(&state.runtime).unwrap();
     let id = window.id;
-    state.window_controls = Some(NativeWindowControls::new(id, entity, window.mode));
+    state.window_controls = Some(NativeWindowControls::new(id, entity, window.mode, None));
     state
         .handle_mapped_window_event(id, WinitWindowEvent::CloseRequested)
         .unwrap();

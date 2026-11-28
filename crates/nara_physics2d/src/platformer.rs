@@ -1,5 +1,5 @@
 use std::{
-    f32::consts::{FRAC_PI_2, FRAC_PI_4},
+    f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4},
     time::Duration,
 };
 
@@ -24,6 +24,8 @@ use crate::{
 const GROUND_DOT: f32 = 1.0e-3;
 // Rapier predicts solid support up to this far beyond the controller's offset.
 const GROUND_PREDICTION: f32 = 0.05;
+// One-way support is limited to normals within 45 degrees of up.
+const ONE_WAY_GROUND_DOT: f32 = FRAC_1_SQRT_2;
 const ONE_WAY_EPSILON: f32 = 1.0e-5;
 
 /// Optional automatic traversal of small steps.
@@ -167,7 +169,8 @@ impl PhysicsWorld2d {
     ///
     /// `displacement` is a world displacement already integrated over `delta`. Apply the result
     /// once. The filter can exclude the character's entity and select compatible groups. One-way
-    /// shapes support descent and ground probes from above each part's top along `up`.
+    /// shapes support descent and ground probes from above each part's top along `up`. Lateral
+    /// motion can follow an existing rounded corner contact.
     pub fn move_platformer(
         &self,
         character: &PlatformerCharacter,
@@ -210,6 +213,25 @@ struct PlatformerSweep<'a> {
 struct GroundHit {
     time_of_impact: f32,
     normal: Vector,
+    rise_to_top: f32,
+}
+
+enum SweepMovement {
+    Complete(Vector),
+    Landed {
+        translation: Vector,
+        remaining: Vector,
+        normal: Vector,
+        rise_to_top: f32,
+    },
+}
+
+impl SweepMovement {
+    fn translation(self) -> Vector {
+        match self {
+            Self::Complete(translation) | Self::Landed { translation, .. } => translation,
+        }
+    }
 }
 
 impl PlatformerSweep<'_> {
@@ -217,19 +239,41 @@ impl PlatformerSweep<'_> {
         let controller = self.character.controller();
         let up = controller.up;
         let mut result = PlatformerMovement::default();
-        let (mut translation, landed) =
-            self.sweep_solids(&controller, pose, desired, seconds, &mut result);
-
-        if landed {
-            result.collision_count += 1;
-            let remaining = desired - translation;
-            let lateral = remaining - up * remaining.dot(up);
-            let landing_pose = Pose::from_translation(translation) * pose;
-            // Solid deflection can send the remaining lateral motion back into one-way support.
-            let (slide, _) =
-                self.sweep_solids(&controller, landing_pose, lateral, seconds, &mut result);
-            translation += slide;
-        }
+        let movement = self.sweep_solids(&controller, pose, desired, seconds, &mut result);
+        let (mut translation, landed) = match movement {
+            SweepMovement::Complete(translation) => (translation, false),
+            SweepMovement::Landed {
+                translation,
+                remaining,
+                normal,
+                rise_to_top,
+            } => {
+                let lateral = remaining.reject_from_normalized(up);
+                // Follow the corner tangent until the feet clear the platform's top.
+                let tangent = lateral - normal * lateral.dot(normal).min(0.0);
+                let rise = tangent.dot(up);
+                let fraction = if rise > rise_to_top {
+                    rise_to_top / rise
+                } else {
+                    1.0
+                };
+                let climb = tangent * fraction;
+                let landing_pose = Pose::from_translation(translation) * pose;
+                // Solid deflection can send the slide back into one-way support.
+                let climbed = self
+                    .sweep_solids(&controller, landing_pose, climb, seconds, &mut result)
+                    .translation();
+                let mut translation = translation + climbed;
+                if fraction < 1.0 && climbed.dot(up) + ONE_WAY_EPSILON >= rise_to_top {
+                    let top_pose = Pose::from_translation(translation) * pose;
+                    let across = lateral - climb.reject_from_normalized(up);
+                    translation += self
+                        .sweep_solids(&controller, top_pose, across, seconds, &mut result)
+                        .translation();
+                }
+                (translation, true)
+            }
+        };
 
         let desired_up = desired.dot(up);
         let moved_up = translation.dot(up);
@@ -264,7 +308,7 @@ impl PlatformerSweep<'_> {
         desired: Vector,
         seconds: f32,
         result: &mut PlatformerMovement,
-    ) -> (Vector, bool) {
+    ) -> SweepMovement {
         let mut previous = Vector::ZERO;
         let mut landing = None;
         let movement = controller.move_shape(
@@ -277,34 +321,57 @@ impl PlatformerSweep<'_> {
                 if landing.is_some() {
                     return;
                 }
-                landing = self.one_way_landing(pose, previous, hit.translation_applied);
+                landing = self.one_way_landing(
+                    pose,
+                    previous,
+                    hit.translation_applied,
+                    hit.translation_remaining,
+                );
                 previous = hit.translation_applied;
                 if landing.is_none() {
                     result.record_solid(hit.hit.normal1, controller);
                 }
             },
         );
-        match landing.or_else(|| self.one_way_landing(pose, previous, movement.translation)) {
-            Some(landing) => (landing, true),
-            None => (movement.translation, false),
+        let landing = landing
+            .or_else(|| self.one_way_landing(pose, previous, movement.translation, Vector::ZERO));
+        if let Some(landing) = landing {
+            result.collision_count += 1;
+            landing
+        } else {
+            SweepMovement::Complete(movement.translation)
         }
     }
 
-    fn one_way_landing(&self, origin: Pose, from: Vector, to: Vector) -> Option<Vector> {
+    fn one_way_landing(
+        &self,
+        origin: Pose,
+        from: Vector,
+        to: Vector,
+        remaining_after_segment: Vector,
+    ) -> Option<SweepMovement> {
         let queries = self.one_way.as_ref()?;
         let displacement = to - from;
-        if displacement.dot(native_vector(self.character.config.up)) >= 0.0 {
+        let up = native_vector(self.character.config.up);
+        if displacement == Vector::ZERO || displacement.dot(up) > 0.0 {
             return None;
         }
         let pose = Pose::from_translation(from) * origin;
-        self.cast_support(
+        let hit = self.cast_support(
             queries,
             &pose,
             displacement,
             cast_options(self.character.config.margin, 1.0),
             true,
-        )
-        .map(|hit| from + displacement * hit.time_of_impact)
+        )?;
+        let travelled = displacement * hit.time_of_impact;
+        Some(SweepMovement::Landed {
+            translation: from + travelled,
+            // The rest of this segment and Rapier's remaining motion already account for solids.
+            remaining: displacement - travelled + remaining_after_segment,
+            normal: hit.normal,
+            rise_to_top: hit.rise_to_top,
+        })
     }
 
     fn ground_hit(&self, pose: &Pose, options: ShapeCastOptions) -> Option<GroundHit> {
@@ -332,6 +399,13 @@ impl PlatformerSweep<'_> {
     ) -> Option<GroundHit> {
         let shape = self.character.shape.as_ref();
         let up = native_vector(self.character.config.up);
+        let descending = direction.dot(up) < 0.0;
+        let motion_epsilon = direction.length() * ONE_WAY_EPSILON;
+        let min_ground_dot = if one_way {
+            ONE_WAY_GROUND_DOT
+        } else {
+            GROUND_DOT
+        };
         let margin = self.character.config.margin;
         let epsilon = margin.min(ONE_WAY_EPSILON);
         let feet = if one_way {
@@ -345,20 +419,30 @@ impl PlatformerSweep<'_> {
             .merged(&shape.compute_aabb(&end))
             .loosened(options.target_distance + epsilon);
         let cast_part = |part_pose: &Pose, part: &dyn Shape| {
-            if let Some(feet) = feet {
+            let feet_above_top = if let Some(feet) = feet {
                 let top = part.as_support_map()?.support_point(part_pose, up);
-                if (feet - top).dot(up) < -epsilon {
+                let height = (feet - top).dot(up);
+                if height < -epsilon {
                     // A rounded foot can rest against the edge with its lowest point below the
                     // top. Keep that contact while its surfaces are still within the margin.
                     let contact =
                         contact(part_pose, part, pose, shape, margin + epsilon).ok()??;
-                    return (contact.dist >= -epsilon && contact.normal1.dot(direction) < 0.0)
+                    return (contact.dist >= -epsilon
+                        && contact.normal1.dot(direction) < -motion_epsilon)
                         .then_some(GroundHit {
                             time_of_impact: 0.0,
                             normal: contact.normal1,
+                            rise_to_top: margin - height,
                         });
                 }
-            }
+                // Lateral movement can keep an existing edge contact and pass other sides.
+                if !descending {
+                    return None;
+                }
+                Some(height)
+            } else {
+                None
+            };
             let hit = cast_shapes(
                 part_pose,
                 Vector::ZERO,
@@ -372,12 +456,15 @@ impl PlatformerSweep<'_> {
             Some(GroundHit {
                 time_of_impact: hit.time_of_impact,
                 normal: part_pose.rotation * hit.normal1,
+                rise_to_top: feet_above_top.map_or(0.0, |height| {
+                    (margin - height - direction.dot(up) * hit.time_of_impact).max(0.0)
+                }),
             })
         };
         let mut nearest: Option<GroundHit> = None;
         let mut consider_part = |part_pose: &Pose, part: &dyn Shape| {
             if let Some(hit) = cast_part(part_pose, part)
-                && hit.normal.dot(up) >= GROUND_DOT
+                && hit.normal.dot(up) >= min_ground_dot
                 && nearest.is_none_or(|previous| hit.time_of_impact < previous.time_of_impact)
             {
                 nearest = Some(hit);

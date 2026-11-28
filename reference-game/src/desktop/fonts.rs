@@ -44,8 +44,9 @@ mod tests {
     #[test]
     fn cooked_callsign_fonts_shape_and_rasterize_chinese_and_japanese() {
         let project = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let sc = fs::read(project.join("assets/fonts/NotoSansSC-Regular.otf")).unwrap();
-        let jp = fs::read(project.join("assets/fonts/NotoSansJP-Regular.otf")).unwrap();
+        let sc = fs::read(project.join("assets/fonts/NotoSansSC-Callsign.otf")).unwrap();
+        let jp = fs::read(project.join("assets/fonts/NotoSansJP-Callsign.otf")).unwrap();
+        assert!(sc.len() + jp.len() < 100_000);
         let fonts = [(NOTO_SANS_SC, sc.as_slice()), (NOTO_SANS_JP, jp.as_slice())];
         let entries = fonts.map(|(id, bytes)| {
             NpakInput::new(
@@ -73,7 +74,7 @@ mod tests {
         let mut engine = TextEngine::with_fonts(cooked, TextLimits::default()).unwrap();
         for (sample, expected_face) in [
             ("夜间中继", Some(sc)),
-            ("ひらがなカタカナ", None),
+            ("ひらがなカタカナ", Some(jp)),
             ("𠮷", Some(jp)),
         ] {
             let request = TextLayoutRequest::new(sample, 24.0).unwrap();

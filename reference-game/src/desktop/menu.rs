@@ -432,6 +432,7 @@ mod tests {
 
     use nara::app::{FrameIntent, FrameIntentSet, RuntimeInstance, RuntimeState};
     use nara::ecs::schedule::IntoScheduleConfigs;
+    use nara::render_wgpu::{PostProcess2d, ScreenFade2d};
 
     use super::*;
 
@@ -439,6 +440,17 @@ mod tests {
     fn menu_clock_stops_fixed_ticks_without_pausing_the_host_or_input() {
         let mut app = App::new();
         app.insert_resource(PilotInput::default()).unwrap();
+        let fade = Some(ScreenFade2d {
+            color: Color::BLACK,
+            alpha: 1.0,
+        });
+        app.insert_resource(PostProcess2d {
+            screen_fade: fade,
+            ..Default::default()
+        })
+        .unwrap();
+        app.add_systems(Update, super::super::world::update_fade)
+            .unwrap();
         let mut clock = FlightClock::default();
         let world = app.world_mut().unwrap();
         world
@@ -463,8 +475,21 @@ mod tests {
         runtime.drive(elapsed).unwrap();
         assert!(!runtime.world().resource::<GameplayActive>().0);
         assert_eq!(runtime.world().resource::<FixedTime>().tick(), 0);
+        assert_eq!(
+            runtime.world().resource::<PostProcess2d>().screen_fade,
+            fade
+        );
         runtime.drive(elapsed).unwrap();
         assert!(runtime.world().resource::<GameplayActive>().0);
+        assert!(
+            runtime
+                .world()
+                .resource::<PostProcess2d>()
+                .screen_fade
+                .unwrap()
+                .alpha
+                < 1.0
+        );
         assert_eq!(
             runtime
                 .world()

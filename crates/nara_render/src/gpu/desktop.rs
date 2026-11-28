@@ -338,7 +338,7 @@ impl DesktopPresentationDriver {
     ) -> Result<u64, AppRunError> {
         let next = hud.map(|hud| hud.frame.environment().surface_id());
         if self.hud_surface != next {
-            self.clear_hud(world);
+            self.detach_hud(world);
         }
         let Some(hud) = hud else { return Ok(0) };
         let receipt = nara_ui::presentation::publish_presented_frame(world, &hud.frame, index)
@@ -348,16 +348,30 @@ impl DesktopPresentationDriver {
     }
 
     #[cfg(feature = "hud-runtime")]
-    fn clear_hud(&mut self, world: &mut World) {
-        if let Some(surface) = self.hud_surface.take() {
+    fn clear_hud(&self, world: &mut World) {
+        if let Some(surface) = self.hud_surface {
             nara_ui::presentation::clear_presented_ui_frame(world, surface);
         }
     }
 
-    fn clear_display(&mut self, world: &mut World) {
+    #[cfg(feature = "hud-runtime")]
+    fn detach_hud(&mut self, world: &mut World) {
+        if let Some(surface) = self.hud_surface.take() {
+            nara_ui::presentation::withdraw_presented_ui_frame(world, surface);
+            sync_window_input(world, None);
+        }
+    }
+
+    fn clear_display(&self, world: &mut World) {
         clear_presented_world_frame(world);
         #[cfg(feature = "hud-runtime")]
         self.clear_hud(world);
+    }
+
+    fn detach_display(&mut self, world: &mut World) {
+        clear_presented_world_frame(world);
+        #[cfg(feature = "hud-runtime")]
+        self.detach_hud(world);
     }
 
     fn discard_surface(&mut self, world: &mut World) -> Result<(), AppRunError> {
@@ -370,25 +384,24 @@ impl DesktopPresentationDriver {
 }
 
 #[cfg(feature = "hud-runtime")]
-fn sync_window_input(world: &mut World, surface: nara_ui::UiSurfaceId) {
+fn sync_window_input(world: &mut World, surface: Option<nara_ui::UiSurfaceId>) {
     use nara_ecs::{DetectChangesMut, Entity, With};
     use nara_ui::presentation::{UiCursorHint, ui_surface_window_input};
-    use nara_window::{CursorIcon, CursorOptions, WindowImeRect, WindowImeState};
+    use nara_window::{WindowCursorHint, WindowImeRect, WindowImeState};
 
     let Ok(entity) = world.query_filtered::<Entity, With<Window>>().single(world) else {
         return;
     };
-    let intent = ui_surface_window_input(world, surface).unwrap_or_default();
+    let intent = surface
+        .and_then(|surface| ui_surface_window_input(world, surface))
+        .unwrap_or_default();
     let mut window = world.entity_mut(entity);
-    if let Some(mut cursor) = window.get_mut::<CursorOptions>() {
-        let icon = match intent.cursor {
-            UiCursorHint::Default => CursorIcon::Default,
-            UiCursorHint::Pointer => CursorIcon::Pointer,
-            UiCursorHint::Text => CursorIcon::Text,
-        };
-        if cursor.icon != icon {
-            cursor.icon = icon;
-        }
+    if let Some(mut cursor) = window.get_mut::<WindowCursorHint>() {
+        cursor.set_if_neq(match intent.cursor {
+            UiCursorHint::Default => WindowCursorHint::Inherit,
+            UiCursorHint::Pointer => WindowCursorHint::Pointer,
+            UiCursorHint::Text => WindowCursorHint::Text,
+        });
     }
     if let Some(mut ime) = window.get_mut::<WindowImeState>() {
         let candidate_rect = intent.ime_candidate_rect.map(|rect| {
@@ -419,8 +432,6 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
             .with_driver_scope(|scope| {
                 let live = matches!(scope.state(), RuntimeState::Running | RuntimeState::Paused);
                 scope.with_world_mut(|world| {
-                    #[cfg(feature = "hud-runtime")]
-                    let previous_hud = self.hud_surface;
                     let progress = if live {
                         self.maintain_frame(world, handles, generation, now)
                     } else {
@@ -433,11 +444,11 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                                 .renderer
                                 .as_ref()
                                 .is_some_and(|renderer| renderer.context().is_lost());
-                        self.clear_display(world);
+                        self.detach_display(world);
                     }
                     #[cfg(feature = "hud-runtime")]
-                    if let Some(surface) = self.hud_surface.or(previous_hud) {
-                        sync_window_input(world, surface);
+                    if self.hud_surface.is_some() {
+                        sync_window_input(world, self.hud_surface);
                     }
                     progress
                 })
@@ -489,7 +500,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         }
         if runtime.state() != RuntimeState::Stopped {
             let withdrawn = runtime
-                .with_driver_scope(|scope| scope.with_world_mut(|world| self.clear_display(world)))
+                .with_driver_scope(|scope| scope.with_world_mut(|world| self.detach_display(world)))
                 .map_err(desktop_error)
                 .and_then(|outcome| match outcome.post_operation_fault {
                     Some(fault) => Err(AppRunError::managed_runtime_fault(&fault)),

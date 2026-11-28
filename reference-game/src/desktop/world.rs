@@ -18,7 +18,7 @@ use crate::{
     Round, RoundStatus,
     arena::{Actor, Arena, CELL_COUNT, SceneActor},
     campaign::{Campaign, Sector},
-    simulation::{ArenaInstance, sync_actors},
+    simulation::{ArenaInstance, GameplayActive, gameplay_active, sync_actors},
 };
 
 const BACKGROUND: Color = Color::rgb(0.009, 0.015, 0.026);
@@ -146,8 +146,14 @@ pub(super) fn post_process() -> PostProcess2d {
     }
 }
 
-pub(super) fn update_fade(time: Res<RealTime>, mut effects: ResMut<PostProcess2d>) {
-    if let Some(fade) = &mut effects.screen_fade {
+pub(super) fn update_fade(
+    time: Res<RealTime>,
+    active: Option<Res<GameplayActive>>,
+    mut effects: ResMut<PostProcess2d>,
+) {
+    if gameplay_active(active)
+        && let Some(fade) = &mut effects.screen_fade
+    {
         fade.alpha -= time.delta_seconds() / FADE_SECONDS;
         if fade.alpha <= 0.0 {
             effects.screen_fade = None;

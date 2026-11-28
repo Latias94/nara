@@ -58,6 +58,7 @@ standard_controls! {
 
 standard_controls! {
     /// Portable normalized gamepad axes. The positive Y direction follows Gilrs mappings.
+    /// Trigger axes `LeftZ` and `RightZ` use `0.0` at rest and `1.0` when fully pressed.
     GamepadAxis {
         LeftStickX = 0,
         LeftStickY = 1,

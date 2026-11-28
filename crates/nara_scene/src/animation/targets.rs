@@ -20,19 +20,21 @@ impl AnimationTargetBindings {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.players.is_empty()
+        self.scopes.is_empty() && self.players.is_empty()
     }
 
     pub(crate) fn validate(&self, contains: impl Fn(EntityUuid) -> bool) -> bool {
-        self.players.iter().all(|(&owner, order)| {
-            contains(owner)
-                && (1..=Self::MAX_SCOPES_PER_PLAYER).contains(&order.len())
-                && order.iter().all(|&index| {
-                    self.scopes
-                        .get(index as usize)
-                        .is_some_and(|scope| !scope.is_empty())
-                })
-        })
+        if self.players.is_empty() {
+            return self.scopes.is_empty();
+        }
+        self.scopes.iter().all(|scope| !scope.is_empty())
+            && self.players.iter().all(|(&owner, order)| {
+                contains(owner)
+                    && (1..=Self::MAX_SCOPES_PER_PLAYER).contains(&order.len())
+                    && order
+                        .iter()
+                        .all(|&index| (index as usize) < self.scopes.len())
+            })
     }
 
     /// Resolve a target using the scope of `owner`, falling back to a final scene UUID.

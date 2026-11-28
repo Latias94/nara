@@ -410,69 +410,142 @@ fn an_equal_read_only_keyframe_reports_an_error_without_marking_the_component_ch
 }
 
 #[test]
-fn a_waiting_custom_writer_keeps_time_uncommitted_and_can_retry_its_writes() {
+fn waiting_stops_later_writes_in_mixed_samples() {
+    #[derive(Component)]
+    struct LaterWrite;
+
+    for wait_in_custom in [false, true] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let mut appliers = world.resource_mut::<PropertyAppliers>();
+        if wait_in_custom {
+            appliers.register("before.Blocked", |world, entity, _, _| {
+                Ok(if world.get::<PresentationReady>(entity).is_some() {
+                    PropertyWrite::Applied
+                } else {
+                    PropertyWrite::Waiting
+                })
+            });
+        } else {
+            appliers.register_prepared(
+                "before.Blocked",
+                |world, entity, _, _| {
+                    Ok(if world.get::<PresentationReady>(entity).is_some() {
+                        PreparedPropertyWrite::Unchanged
+                    } else {
+                        PreparedPropertyWrite::Waiting
+                    })
+                },
+                |_, _, _| Ok(true),
+            );
+        }
+        appliers.register("test.Later", |world, entity, _, _| {
+            world.entity_mut(entity).insert(LaterWrite);
+            Ok(PropertyWrite::Applied)
+        });
+        let position = |component| {
+            track(
+                component,
+                "position",
+                [(Duration::ZERO, KeyframeValue::F32(2.0))],
+            )
+        };
+        let clip = add_asset(
+            world,
+            marked_clip(vec![
+                translation(),
+                position("before.Blocked"),
+                position("test.Later"),
+            ]),
+        )
+        .unwrap();
+        let entity = world
+            .spawn((AnimationPlayer::new(clip), Transform2d::default()))
+            .id();
+        let changed = world
+            .entity(entity)
+            .get_change_ticks::<Transform2d>()
+            .unwrap()
+            .changed;
+        let mut events = world
+            .resource::<Messages<PropertyAnimationEvent>>()
+            .get_cursor_current();
+
+        app.step_fixed(STEP).unwrap();
+        let world = app.world();
+        assert_eq!(
+            world.get::<AnimationPlayer>(entity).unwrap().elapsed(),
+            Duration::ZERO
+        );
+        assert_eq!(world.get::<Transform2d>(entity).unwrap().translation.x, 0.0);
+        assert_eq!(
+            world
+                .entity(entity)
+                .get_change_ticks::<Transform2d>()
+                .unwrap()
+                .changed,
+            changed
+        );
+        assert!(world.get::<LaterWrite>(entity).is_none());
+        assert_eq!(events.read(world.resource()).count(), 0);
+
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .insert(PresentationReady);
+        app.step_fixed(STEP).unwrap();
+        let world = app.world();
+        assert_eq!(
+            world.get::<AnimationPlayer>(entity).unwrap().elapsed(),
+            STEP
+        );
+        assert_eq!(world.get::<Transform2d>(entity).unwrap().translation.x, 4.0);
+        assert!(world.get::<LaterWrite>(entity).is_some());
+        assert_eq!(
+            events.read(world.resource()).cloned().collect::<Vec<_>>(),
+            [PropertyAnimationEvent::Marker {
+                entity,
+                clip,
+                name: "first".into(),
+            }]
+        );
+    }
+}
+
+#[test]
+fn custom_writer_observes_and_preserves_preceding_schema_updates() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     world
         .resource_mut::<PropertyAppliers>()
         .register("test.Custom", |world, entity, _, _| {
-            Ok(if world.get::<PresentationReady>(entity).is_some() {
-                PropertyWrite::Applied
-            } else {
-                PropertyWrite::Waiting
-            })
+            let mut fields = world.get_mut::<AnimatedFields>(entity).unwrap();
+            fields.position.y = fields.position.x * 3.0;
+            Ok(PropertyWrite::Applied)
         });
     let clip = add_asset(
         world,
         marked_clip(vec![
-            translation(),
+            track(
+                AnimatedFields::COMPONENT_ID,
+                "position.x",
+                [(Duration::ZERO, KeyframeValue::F32(2.0))],
+            ),
             track(
                 "test.Custom",
                 "position",
-                [(Duration::ZERO, KeyframeValue::F32(2.0))],
+                [(Duration::ZERO, KeyframeValue::F32(0.0))],
             ),
         ]),
     )
     .unwrap();
     let entity = world
-        .spawn((AnimationPlayer::new(clip), Transform2d::default()))
+        .spawn((AnimatedFields::default(), AnimationPlayer::new(clip)))
         .id();
-    let mut events = app
-        .world()
-        .resource::<Messages<PropertyAnimationEvent>>()
-        .get_cursor_current();
     app.step_fixed(STEP).unwrap();
     assert_eq!(
-        app.world()
-            .get::<AnimationPlayer>(entity)
-            .unwrap()
-            .elapsed(),
-        Duration::ZERO
-    );
-    assert_eq!(events.read(app.world().resource()).count(), 0);
-    app.world_mut()
-        .unwrap()
-        .entity_mut(entity)
-        .insert(PresentationReady);
-    app.step_fixed(STEP).unwrap();
-    assert_eq!(
-        app.world()
-            .get::<Transform2d>(entity)
-            .unwrap()
-            .translation
-            .x,
-        4.0
-    );
-    assert_eq!(
-        events
-            .read(app.world().resource())
-            .cloned()
-            .collect::<Vec<_>>(),
-        [PropertyAnimationEvent::Marker {
-            entity,
-            clip,
-            name: "first".into()
-        },]
+        app.world().get::<AnimatedFields>(entity).unwrap().position,
+        Vec2::new(2.0, 6.0)
     );
 }
 

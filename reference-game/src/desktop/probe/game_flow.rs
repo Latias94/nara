@@ -35,6 +35,7 @@ use nara::{
 
 use crate::{
     Failure, Round, RoundStatus,
+    audio::ARRIVAL_BUS,
     campaign::{Campaign, PROGRESS_SLOT, SaveSnapshot, Sector},
     simulation::ArenaInstance,
 };
@@ -66,6 +67,7 @@ enum Step {
     Title,
     AdjustSettings,
     WindowMode,
+    DisableBloom,
     Rebind,
     Capture,
     Callsign,
@@ -170,7 +172,7 @@ pub(in crate::desktop) fn verify_r3(app: &mut App, save_dir: &Path) -> Result<()
     verify_reopened(reopened.world_mut()?, &receipt.settings)?;
     reopened.finish()?;
     println!(
-        "NIGHT_RELAY_R3 title=true settings=true callsign={} ime_commit=true ime_cancel=true scroll=true rebind=true pause_resume=true retry=true sector_select=true automatic_advance=true settings_round_trip=true progress_round_trip=true rumble_pulses={} steady_zero_frames={} steady_buffer_writes={} title_world_instances={} playing_world_instances={} presented={}x{}",
+        "NIGHT_RELAY_R3 title=true settings=true bloom_disabled=true callsign={} ime_commit=true ime_cancel=true scroll=true rebind=true pause_resume=true retry=true sector_select=true automatic_advance=true settings_round_trip=true progress_round_trip=true rumble_pulses={} steady_zero_frames={} steady_buffer_writes={} title_world_instances={} playing_world_instances={} presented={}x{}",
         receipt.settings.callsign,
         receipt.rumble_pulses,
         receipt.quiet_frames,
@@ -263,6 +265,7 @@ impl Verification {
 
         match self.step {
             Step::Title if screen == Screen::Title => {
+                verify_arrival_bus(world, world.resource::<Settings>())?;
                 self.title_world_instances = presented.world_sprite_instances;
                 if self.focus_menu_control(world, &frame, "settings") {
                     pad(world, GamepadButton::South);
@@ -289,14 +292,32 @@ impl Verification {
                     "settings controls did not apply both volume sliders and mute",
                 )?;
                 verify_mixer(world, settings)?;
+                verify_arrival_bus(world, settings)?;
                 if press(world, &frame, "window-mode", 0.94) {
+                    self.step = Step::DisableBloom;
+                }
+            }
+            Step::DisableBloom => {
+                require(
+                    world.resource::<Settings>().borderless,
+                    "window mode picker did not select borderless",
+                )?;
+                require(
+                    world.resource::<Settings>().bloom
+                        && world.resource::<PostProcess2d>().bloom.is_some(),
+                    "Bloom was inactive before toggling the setting",
+                )?;
+                if press(world, &frame, "bloom", 0.5) {
                     self.step = Step::Rebind;
+                } else {
+                    scroll(world, &frame, -3.0);
                 }
             }
             Step::Rebind => {
                 require(
-                    world.resource::<Settings>().borderless,
-                    "window mode picker did not select borderless",
+                    !world.resource::<Settings>().bloom
+                        && world.resource::<PostProcess2d>().bloom.is_none(),
+                    "the Bloom toggle did not disable the live effect",
                 )?;
                 if press(world, &frame, "rebind-pause-keyboard", 0.5) {
                     require(
@@ -621,6 +642,7 @@ fn verify_reopened(world: &mut World, expected: &Settings) -> Result<(), String>
             && saved.callsign == CALLSIGN
             && saved.borderless
             && saved.muted
+            && !saved.bloom
             && saved.binding(PAUSE) == InputBinding::Key(KeyCode::KeyP),
         "a fresh app did not load the non-default settings",
     )?;
@@ -635,7 +657,7 @@ fn verify_reopened(world: &mut World, expected: &Settings) -> Result<(), String>
     verify_mixer(world, expected)?;
     let effects = world.resource::<PostProcess2d>();
     require(
-        effects.bloom.is_some() == expected.bloom,
+        effects.bloom.is_none(),
         "persisted bloom state was not applied",
     )?;
     let map = world
@@ -663,6 +685,16 @@ fn verify_mixer(world: &World, settings: &Settings) -> Result<(), String> {
             && master.muted == settings.muted
             && sfx.volume == settings.sfx,
         "the live mixer did not adopt the audio settings",
+    )
+}
+
+fn verify_arrival_bus(world: &World, settings: &Settings) -> Result<(), String> {
+    require(
+        world
+            .resource::<AudioMixer>()
+            .bus_settings(&AudioBusId::new(ARRIVAL_BUS))
+            .is_some_and(|arrival| arrival.volume == settings.sfx),
+        "the arrival bus did not adopt the effects volume",
     )
 }
 

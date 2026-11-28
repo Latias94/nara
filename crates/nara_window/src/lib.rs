@@ -186,6 +186,18 @@ impl Default for CursorOptions {
     }
 }
 
+/// A transient cursor shape requested by the presented UI. Visibility follows [`CursorOptions`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "runtime", derive(Component))]
+pub enum WindowCursorHint {
+    #[default]
+    Inherit,
+    /// Use a pointer when the game requests the default shape.
+    Pointer,
+    /// Use a text cursor until the presenter clears the hint.
+    Text,
+}
+
 /// An IME candidate exclusion area in logical pixels, relative to the client area's top left.
 /// Coordinates must be finite and the size must be nonnegative.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -225,7 +237,10 @@ pub enum PresentMode {
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "runtime", derive(Component))]
-#[cfg_attr(feature = "runtime", require(CursorOptions, WindowImeState))]
+#[cfg_attr(
+    feature = "runtime",
+    require(CursorOptions, WindowCursorHint, WindowImeState)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Window {
     pub id: WindowId,

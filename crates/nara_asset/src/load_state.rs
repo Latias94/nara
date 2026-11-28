@@ -108,6 +108,19 @@ impl AssetStates {
         self.state(id).map(AssetState::version)
     }
 
+    /// Returns the version eligible for a load when the typed store has no resident value.
+    /// A value inserted directly into the store can be evicted before any load record exists.
+    #[must_use]
+    pub fn missing_asset_load_version(&self, id: AssetId) -> Option<AssetVersion> {
+        match self.state(id) {
+            None => Some(AssetVersion::ZERO),
+            Some(state) => match state.load_state() {
+                LoadState::Loaded | LoadState::Removed => Some(state.version()),
+                LoadState::Loading | LoadState::Failed { .. } => None,
+            },
+        }
+    }
+
     #[must_use]
     pub fn published_slot_revision(&self, id: AssetId) -> Option<&AssetSlotRevision> {
         self.state(id)?.published_slot.as_ref()

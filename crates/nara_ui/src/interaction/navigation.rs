@@ -1,10 +1,8 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use nara_input::{GamepadAxis, GamepadButton, KeyCode};
 
-use super::UiActivationSource;
-
-const STICK_ENGAGE: f32 = 0.55;
+const STICK_ENGAGE: f32 = 0.70;
 const STICK_RELEASE: f32 = 0.35;
 const STICK_SWITCH_MARGIN: f32 = 0.10;
 const INITIAL_REPEAT: Duration = Duration::from_millis(350);
@@ -76,9 +74,21 @@ pub(super) fn gamepad_command(button: GamepadButton) -> Option<FocusCommand> {
 
 #[derive(Default)]
 pub(super) struct LeftStick {
-    owner: Option<u64>,
-    sample: [f32; 2],
-    held: Option<(Direction, Duration)>,
+    samples: BTreeMap<u64, StickSample>,
+    held: Option<HeldStick>,
+}
+
+#[derive(Default)]
+struct StickSample {
+    axes: [f32; 2],
+    needs_center: bool,
+}
+
+#[derive(Clone, Copy)]
+struct HeldStick {
+    gamepad: u64,
+    direction: Direction,
+    repeat_at: Duration,
 }
 
 impl LeftStick {
@@ -87,13 +97,27 @@ impl LeftStick {
     }
 
     pub(super) fn is_active(&self, gamepad: u64) -> bool {
-        self.owner == Some(gamepad) && self.held.is_some()
+        self.held.is_some_and(|held| held.gamepad == gamepad)
     }
 
-    pub(super) fn reset_owner(&mut self, gamepad: u64) {
-        if self.owner == Some(gamepad) {
-            *self = Self::default();
+    pub(super) fn disarm(&mut self) {
+        self.held = None;
+        for sample in self.samples.values_mut() {
+            sample.needs_center = true;
         }
+    }
+
+    pub(super) fn reset_device(&mut self, gamepad: u64) {
+        self.samples.remove(&gamepad);
+        if self.is_active(gamepad) {
+            self.held = None;
+        }
+    }
+
+    pub(super) fn finish_input_batch(&mut self) {
+        // Native backends can deliver a controller reading one axis at a time.
+        self.samples
+            .retain(|_, sample| sample.axes.iter().any(|value| value.abs() > STICK_RELEASE));
     }
 
     pub(super) fn sample(
@@ -102,19 +126,13 @@ impl LeftStick {
         axis: GamepadAxis,
         value: f32,
         now: Duration,
+        available: bool,
     ) -> Option<Direction> {
+        let was_active = self.is_active(gamepad);
+        let sample = self.samples.entry(gamepad).or_default();
         let is_vertical = axis == GamepadAxis::LeftStickY;
-        if self.owner != Some(gamepad) {
-            if self.held.is_some() && value.abs() < STICK_ENGAGE {
-                return None;
-            }
-            *self = Self {
-                owner: Some(gamepad),
-                ..Self::default()
-            };
-        }
-        self.sample[usize::from(is_vertical)] = if is_vertical { -value } else { value };
-        let [horizontal, vertical] = self.sample;
+        sample.axes[usize::from(is_vertical)] = if is_vertical { -value } else { value };
+        let [horizontal, vertical] = sample.axes;
         let dominant = if horizontal.abs() >= vertical.abs() {
             if horizontal < 0.0 {
                 Direction::Left
@@ -126,9 +144,25 @@ impl LeftStick {
         } else {
             Direction::Down
         };
-        let strength = dominant.strength(self.sample);
-        if let Some((previous, _)) = self.held {
-            let previous_strength = previous.strength(self.sample);
+        let strength = dominant.strength(sample.axes);
+        if strength <= STICK_RELEASE {
+            if was_active {
+                self.held = None;
+            }
+            return None;
+        }
+        if !available {
+            sample.needs_center = true;
+            if was_active {
+                self.held = None;
+            }
+            return None;
+        }
+        if sample.needs_center {
+            return None;
+        }
+        if let Some(previous) = self.held.filter(|held| held.gamepad == gamepad) {
+            let previous_strength = previous.direction.strength(sample.axes);
             if previous_strength >= STICK_RELEASE
                 && (strength < STICK_ENGAGE || strength < previous_strength + STICK_SWITCH_MARGIN)
             {
@@ -136,19 +170,30 @@ impl LeftStick {
             }
         }
         if strength < STICK_ENGAGE {
-            self.held = None;
+            if was_active {
+                self.held = None;
+            }
             return None;
         }
-        self.held = Some((dominant, now.saturating_add(INITIAL_REPEAT)));
+        if let Some(previous) = self.held.filter(|held| held.gamepad != gamepad)
+            && let Some(sample) = self.samples.get_mut(&previous.gamepad)
+        {
+            sample.needs_center = true;
+        }
+        self.held = Some(HeldStick {
+            gamepad,
+            direction: dominant,
+            repeat_at: now.saturating_add(INITIAL_REPEAT),
+        });
         Some(dominant)
     }
 
-    pub(super) fn repeat(&mut self, now: Duration) -> Option<(FocusCommand, UiActivationSource)> {
-        let (direction, deadline) = self.held?;
-        if now < deadline {
+    pub(super) fn repeat(&mut self, now: Duration) -> Option<Direction> {
+        let held = self.held.as_mut()?;
+        if now < held.repeat_at {
             return None;
         }
-        self.held = Some((direction, now.saturating_add(CONTINUOUS_REPEAT)));
-        Some((FocusCommand::Move(direction), UiActivationSource::Gamepad))
+        held.repeat_at = now.saturating_add(CONTINUOUS_REPEAT);
+        Some(held.direction)
     }
 }

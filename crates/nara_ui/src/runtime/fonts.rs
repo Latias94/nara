@@ -2,7 +2,7 @@ use nara_ecs::World;
 
 use crate::{
     FontFace,
-    kernel::{UiCompileError, UiCompiler, UiLimits},
+    kernel::UiCompileError,
     text::{TextEngine, TextLimits},
     text_input::UiTextEngine,
 };
@@ -29,19 +29,24 @@ pub fn set_ui_fallback_fonts(
     if fonts == runtime.fonts {
         return Ok(());
     }
+    let generation = runtime
+        .font_generation
+        .checked_add(1)
+        .ok_or(UiAdapterError::FontRevisionExhausted)?;
     let engine = TextEngine::with_fonts(fonts.clone(), TextLimits::default())
         .map_err(UiCompileError::from)?;
-    let compilers = (0..runtime.surfaces.len())
-        .map(|_| UiCompiler::with_fonts(fonts.clone(), UiLimits::default()))
-        .collect::<Result<Vec<_>, _>>()?;
+    let surface_engines = (0..runtime.surfaces.len())
+        .map(|_| TextEngine::with_fonts(fonts.clone(), TextLimits::default()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(UiCompileError::from)?;
     let mut runtime = state_mut(world)?;
     runtime.fonts = fonts;
-    for (surface, compiler) in runtime.surfaces.values_mut().zip(compilers) {
-        surface.compiler = compiler;
-        surface.producer = std::sync::Arc::new(());
+    runtime.font_generation = generation;
+    for (surface, text_engine) in runtime.surfaces.values_mut().zip(surface_engines) {
+        surface.compiler.replace_text_engine(text_engine);
+        surface.slot = surface.slot.with_font_generation(generation);
         surface.candidate = None;
-        surface.presented = None;
-        surface.interaction.clear_geometry();
+        surface.clear_geometry();
     }
     world.insert_resource(UiTextEngine(engine));
     Ok(())

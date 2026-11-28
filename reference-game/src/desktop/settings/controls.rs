@@ -1,9 +1,12 @@
 use std::{error::Error, fmt};
 
-use nara::input::{
-    ActionBinding, ActionContext, ActionId, ActionIdError, ActionMap, ActionMapError,
-    ActionTransform, AxisDeadZone, AxisDirection, GamepadAxis, GamepadButton, InputBinding,
-    InputDeviceKind, KeyCode, RebindPolicy,
+use nara::{
+    input::{
+        ActionBinding, ActionContext, ActionId, ActionIdError, ActionMap, ActionMapError,
+        ActionTransform, AxisDeadZone, AxisDirection, GamepadAxis, GamepadButton, InputBinding,
+        InputDeviceKind, KeyCode, RebindPolicy,
+    },
+    ui::{is_focus_action_button, is_focus_action_key},
 };
 
 use super::Settings;
@@ -119,6 +122,7 @@ pub(in crate::desktop) enum BindingError {
     UnknownGamepadButton(u16),
     ReservedEscape,
     ReservedEast,
+    ReservedForUi,
     ActionId(ActionIdError),
     Map(ActionMapError),
 }
@@ -128,11 +132,12 @@ impl fmt::Display for BindingError {
         match self {
             Self::WrongDevice => formatter.write_str("Use a key or button on the selected device."),
             Self::UnknownGamepadButton(code) => write!(formatter, "Unknown gamepad button {code}."),
-            Self::ReservedEscape => {
-                formatter.write_str("Escape is reserved for cancelling capture.")
-            }
+            Self::ReservedEscape => formatter.write_str("Escape can only be assigned to Pause."),
             Self::ReservedEast => {
                 formatter.write_str("Gamepad East is reserved for cancelling capture.")
+            }
+            Self::ReservedForUi => {
+                formatter.write_str("Choose a Pause binding outside the menu controls.")
             }
             Self::ActionId(error) => fmt::Display::fmt(error, formatter),
             Self::Map(error) => fmt::Display::fmt(error, formatter),
@@ -191,13 +196,25 @@ impl Bindings {
 
     fn set(&mut self, slot: BindingSlot, input: InputBinding) -> Result<(), BindingError> {
         let index = slot.action.index();
+        let is_pause = slot.action == ControlAction::Pause;
         match (slot.device, input) {
-            (BindDevice::Keyboard, InputBinding::Key(key)) => self.keyboard[index] = key,
+            (BindDevice::Keyboard, InputBinding::Key(key)) => {
+                if key == KeyCode::Escape && !is_pause {
+                    return Err(BindingError::ReservedEscape);
+                }
+                if is_pause && is_focus_action_key(key) {
+                    return Err(BindingError::ReservedForUi);
+                }
+                self.keyboard[index] = key;
+            }
             (BindDevice::Gamepad, InputBinding::GamepadButton(code)) => {
                 let button = GamepadButton::from_code(code)
                     .ok_or(BindingError::UnknownGamepadButton(code))?;
                 if button == GamepadButton::East {
                     return Err(BindingError::ReservedEast);
+                }
+                if is_pause && is_focus_action_button(button) {
+                    return Err(BindingError::ReservedForUi);
                 }
                 self.gamepad[index] = button;
             }
@@ -206,12 +223,39 @@ impl Bindings {
         Ok(())
     }
 
-    pub(super) fn valid_keyboard(keys: &[KeyCode; CONTROL_COUNT]) -> bool {
-        distinct(keys)
+    pub(super) fn recover_keyboard(
+        mut keys: [KeyCode; CONTROL_COUNT],
+    ) -> Option<[KeyCode; CONTROL_COUNT]> {
+        if !distinct(&keys) {
+            return None;
+        }
+        let pause = ControlAction::Pause.index();
+        if let Some(escape) = keys.iter().position(|&key| key == KeyCode::Escape) {
+            keys.swap(pause, escape);
+        } else if is_focus_action_key(keys[pause]) {
+            keys[pause] = KeyCode::Escape;
+        }
+        Some(keys)
     }
 
-    pub(super) fn valid_gamepad(buttons: &[GamepadButton; CONTROL_COUNT]) -> bool {
-        distinct(buttons) && !buttons.contains(&GamepadButton::East)
+    pub(super) fn recover_gamepad(
+        mut buttons: [GamepadButton; CONTROL_COUNT],
+    ) -> Option<[GamepadButton; CONTROL_COUNT]> {
+        if !distinct(&buttons) || buttons.contains(&GamepadButton::East) {
+            return None;
+        }
+        let pause = ControlAction::Pause.index();
+        if is_focus_action_button(buttons[pause]) {
+            if let Some(start) = buttons
+                .iter()
+                .position(|&button| button == GamepadButton::Start)
+            {
+                buttons.swap(pause, start);
+            } else {
+                buttons[pause] = GamepadButton::Start;
+            }
+        }
+        Some(buttons)
     }
 
     fn primary_bindings(&self) -> Result<Vec<ActionBinding>, ActionIdError> {
@@ -287,10 +331,6 @@ impl Settings {
         if self.binding(slot) == input {
             return Ok(());
         }
-        if input == InputBinding::Key(KeyCode::Escape) {
-            return Err(BindingError::ReservedEscape);
-        }
-
         let mut candidate = self.bindings;
         candidate.set(slot, input)?;
 

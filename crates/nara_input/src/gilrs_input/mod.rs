@@ -14,7 +14,7 @@ use std::{
 };
 
 use gilrs::{
-    EventType, Filter, Gamepad, Gilrs, GilrsBuilder,
+    Axis, EventType, Filter, Gamepad, Gilrs, GilrsBuilder,
     ev::filter::{axis_dpad_to_button, deadzone},
 };
 use nara_app::{
@@ -343,7 +343,7 @@ fn update_route(
     device.emitted_route = device.route;
 }
 
-fn gamepad_sample(event: EventType) -> Option<GamepadInputKind> {
+fn gamepad_sample(event: EventType, analog_trigger: bool) -> Option<GamepadInputKind> {
     match event {
         EventType::ButtonPressed(button, _) => Some(GamepadInputKind::Button {
             button: button_from_native(button)?,
@@ -353,10 +353,24 @@ fn gamepad_sample(event: EventType) -> Option<GamepadInputKind> {
             button: button_from_native(button)?,
             phase: ButtonTransitionPhase::Released,
         }),
-        EventType::AxisChanged(axis, value, _) => Some(GamepadInputKind::Axis {
-            axis: axis_from_native(axis)?,
-            value: AxisValue::new(value).ok()?,
-        }),
+        EventType::AxisChanged(axis, value, _) => {
+            let value = AxisValue::new(value).ok()?;
+            let value = if analog_trigger {
+                let normalized = (value.get() + 1.0) * 0.5;
+                // Gilrs offsets the bottom sample by one step for odd native spans such as 255.
+                if normalized <= 1.0 / 256.0 {
+                    AxisValue::ZERO
+                } else {
+                    AxisValue::new(normalized).ok()?
+                }
+            } else {
+                value
+            };
+            Some(GamepadInputKind::Axis {
+                axis: axis_from_native(axis)?,
+                value,
+            })
+        }
         _ => None,
     }
 }
@@ -394,10 +408,21 @@ fn poll_native(
             }
             break;
         };
-        let Some(event) = Some(raw)
-            .filter_ev(&axis_dpad_to_button, gilrs)
-            .filter_ev(&deadzone, gilrs)
-        else {
+        // Gilrs centers native axes on zero, including analog triggers whose rest is -1.
+        // A button mapped to the same axis already reports 0 on release.
+        let analog_trigger = matches!(
+            raw.event,
+            EventType::AxisChanged(Axis::LeftZ | Axis::RightZ, _, code)
+                if gilrs.gamepad(raw.id).deadzone(code).is_some()
+        );
+        let event = if analog_trigger {
+            Some(raw)
+        } else {
+            Some(raw)
+                .filter_ev(&axis_dpad_to_button, gilrs)
+                .filter_ev(&deadzone, gilrs)
+        };
+        let Some(event) = event else {
             continue;
         };
         gilrs.update(&event);
@@ -438,7 +463,7 @@ fn poll_native(
                 }
             }
             sample => {
-                if let Some(kind) = gamepad_sample(sample)
+                if let Some(kind) = gamepad_sample(sample, analog_trigger)
                     && let Some(device) = devices
                         .devices
                         .iter()

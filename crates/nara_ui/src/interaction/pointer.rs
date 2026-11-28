@@ -14,7 +14,6 @@ use crate::{
 use super::{
     Route, SurfaceInteraction, UiActivationSource, UiTarget, UiTargetKind, accepted_target,
     live_target,
-    navigation::LeftStick,
     scroll::{self, ScrollbarAxis},
 };
 
@@ -42,6 +41,29 @@ enum Drag {
 }
 
 impl SurfaceInteraction {
+    // Keep the matching release when presentation changes cancel a click or drag.
+    pub(super) fn pair_pointer_release(
+        &mut self,
+        slot: UiSurfaceSlot,
+        kind: &InputEdgeKind,
+        handled: bool,
+    ) -> bool {
+        if let InputEdgeKind::PointerButton {
+            pointer,
+            button: MouseButton::Left,
+            phase,
+            ..
+        } = *kind
+            && pointer == slot.endpoint().pointer()
+        {
+            match phase {
+                Pressed => self.owns_left_press = handled,
+                Released => return std::mem::take(&mut self.owns_left_press) || handled,
+            }
+        }
+        handled
+    }
+
     pub(crate) fn pressed_target(&self) -> Option<&UiTarget> {
         self.pressed.as_ref().map(|press| &press.target)
     }
@@ -65,6 +87,7 @@ impl SurfaceInteraction {
                 }
         }) {
             self.capture = None;
+            self.hovered = None;
         }
     }
 
@@ -107,17 +130,17 @@ impl SurfaceInteraction {
                 position,
             } if pointer == primary => {
                 let point = position.and_then(authored);
-                let was_pressed = self.pressed.is_some() || self.capture.is_some();
                 match phase {
                     Pressed => {
                         self.use_pointer(route, point);
                         self.pointer_down(route, kind, point)
                     }
                     Released => {
-                        if was_pressed || point.is_some() {
+                        let handled = self.pointer_up(route, point, position.and_then(unclipped));
+                        if handled || position.is_some() {
                             self.use_pointer(route, point);
                         }
-                        self.pointer_up(route, point, position.and_then(unclipped))
+                        handled
                     }
                 }
             }
@@ -160,12 +183,20 @@ impl SurfaceInteraction {
 
     fn use_pointer(&mut self, route: &mut Route<'_, '_>, position: Option<UiPoint>) {
         self.mode = UiFocusMode::Pointer;
-        self.stick = LeftStick::default();
+        self.stick.disarm();
         self.adjusting = false;
         self.pointer = position;
-        let hovered = position.and_then(|point| hover_target(route.world, route.frame, point));
-        let surface_id = route.surface_id();
-        self.set_hover(route.world, surface_id, hovered);
+        self.refresh_hover(route.world, route.frame);
+    }
+
+    pub(super) fn refresh_hover(&mut self, world: &mut World, frame: &UiFrame) {
+        let hovered = if let Some(capture) = &self.capture {
+            Some(capture.target.clone())
+        } else {
+            self.pointer
+                .and_then(|point| hover_target(world, frame, point))
+        };
+        self.set_hover(world, frame.environment().surface_id(), hovered);
     }
 
     fn pointer_down(
@@ -218,7 +249,13 @@ impl SurfaceInteraction {
                 self.capture = Some(capture);
             }
             UiTargetKind::TextInput => {
-                self.edit_text(route, edge, Some(point));
+                self.edit_text(
+                    route.world,
+                    surface_id,
+                    Some(route.frame),
+                    edge,
+                    Some(point),
+                );
                 self.pressed = Some(UiPress {
                     target,
                     hit: hit.clone(),
@@ -253,10 +290,11 @@ impl SurfaceInteraction {
             }
             return true;
         }
-        let press = self.pressed.take();
-        let hit = point.and_then(|point| first_hit(route.world, route.frame, point));
-        let handled = press.is_some() || self.hovered.is_some();
-        if let (Some(press), Some((hit, target)), Some(point)) = (press, hit, point)
+        let Some(press) = self.pressed.take() else {
+            return false;
+        };
+        if let Some(point) = point
+            && let Some((hit, target)) = first_hit(route.world, route.frame, point)
             && hit == &press.hit
             && target == press.target
             && scroll::thumb_hit(route.world, route.frame, &target, point).is_none()
@@ -277,7 +315,7 @@ impl SurfaceInteraction {
                 _ => route.activate(&target, UiActivationSource::Pointer),
             }
         }
-        handled
+        true
     }
 }
 

@@ -528,6 +528,27 @@ fn platformer_one_way_top_tolerates_roundoff_but_allows_passage_from_below() {
 }
 
 #[test]
+fn platformer_passes_the_side_of_a_one_way_corner() {
+    let mut app = physics_app();
+    app.world_mut().unwrap().spawn(one_way_floor(1.0));
+    app.step_fixed(STEP).unwrap();
+    let character = PlatformerCharacter::new(
+        CIRCLE,
+        PlatformerConfig {
+            one_way_layer: Some(ONE_WAY),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let fall = Vec2::NEG_Y * 1.25;
+    let movement = move_at(&app, &character, Vec2::new(1.25, 1.0), fall);
+    assert_eq!(movement.translation, fall);
+    assert_eq!(movement.collision_count, 0, "{movement:?}");
+    assert!(!movement.grounded, "{movement:?}");
+}
+
+#[test]
 fn platformer_one_way_corner_landing_keeps_round_shapes_supported() {
     let mut app = physics_app();
     app.world_mut().unwrap().spawn(one_way_floor(1.0));
@@ -564,6 +585,71 @@ fn platformer_one_way_corner_landing_keeps_round_shapes_supported() {
             position += standing.translation;
         }
     }
+}
+
+#[test]
+fn platformer_moves_inward_over_one_way_corners_without_overlapping() {
+    let mut app = physics_app();
+    app.world_mut().unwrap().spawn(one_way_floor(1.0));
+    app.step_fixed(STEP).unwrap();
+    let config = PlatformerConfig {
+        one_way_layer: Some(ONE_WAY),
+        ..Default::default()
+    };
+    let capsule = Collider2d::CapsuleY {
+        half_height: 0.25,
+        radius: 0.25,
+    };
+    for (shape, half_height) in [(CIRCLE, 0.0), (capsule, 0.25)] {
+        let character = PlatformerCharacter::new(shape, config).unwrap();
+        let start = Vec2::new(1.28, 1.0 + half_height);
+        let landing = move_at(&app, &character, start, Vec2::new(-0.36, -1.5));
+        let end = start + landing.translation;
+        assert!(landing.grounded && end.x < 1.0, "{shape:?}: {landing:?}");
+        assert!(end.y - half_height >= 0.259, "{shape:?}: {end:?}");
+
+        let edge = Vec2::new(1.15, start.y);
+        let landing = move_at(&app, &character, edge, Vec2::NEG_Y);
+        let edge = edge + landing.translation;
+        let inward = move_at(&app, &character, edge, Vec2::NEG_X * 0.5);
+        let end = edge + inward.translation;
+        assert!(inward.grounded && end.x < 1.0, "{shape:?}: {inward:?}");
+        assert!((end.x - 0.65).abs() < 0.002, "{shape:?}: {end:?}");
+        assert!(
+            (end.y - half_height - 0.26).abs() < 0.002,
+            "{shape:?}: {end:?}"
+        );
+    }
+}
+
+#[test]
+fn platformer_one_way_landing_does_not_restore_motion_blocked_by_a_wall() {
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    world.spawn(one_way_floor(4.0));
+    world.spawn((
+        Collider2d::Box {
+            half_extents: Vec2::new(0.125, 0.35),
+        },
+        Transform2d::from_xy(1.125, 0.95),
+    ));
+    app.step_fixed(STEP).unwrap();
+    let character = PlatformerCharacter::new(
+        CIRCLE,
+        PlatformerConfig {
+            one_way_layer: Some(ONE_WAY),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let start = Vec2::new(0.0, 2.0);
+    let landing = move_at(&app, &character, start, Vec2::new(2.0, -3.0));
+    let end = start + landing.translation;
+    assert!(
+        landing.grounded && landing.wall_normal.is_some(),
+        "{landing:?}"
+    );
+    assert!((end - Vec2::new(0.74, 0.26)).length() < 0.002, "{end:?}");
 }
 
 #[test]

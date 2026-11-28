@@ -189,6 +189,108 @@ fn native_live_window_mode_round_trip_preserves_queued_geometry() {
 }
 
 #[test]
+#[ignore = "requires an interactive Windows desktop with exclusive video modes; run in its own nextest process"]
+fn native_fullscreen_mode_switches_restore_windowed_bounds() {
+    use WindowMode::{BorderlessFullscreen, Fullscreen as Exclusive, Windowed};
+
+    with_live_window(|session, entity| {
+        let window = native_window(session);
+        let initial_position = window.outer_position().unwrap();
+        let initial_extent = window.inner_size();
+        let monitor = window.current_monitor().unwrap();
+        let extent = monitor.size();
+        assert!(monitor.video_modes().any(|mode| mode.size() == extent));
+
+        for mode in [
+            BorderlessFullscreen,
+            Exclusive,
+            Windowed,
+            Exclusive,
+            BorderlessFullscreen,
+            Windowed,
+        ] {
+            session
+                .apply_command(move |world: &mut World| {
+                    let mut window = world.get_mut::<Window>(entity).unwrap();
+                    window.mode = mode;
+                    if mode == Exclusive {
+                        window.resolution.physical_width = extent.width;
+                        window.resolution.physical_height = extent.height;
+                    }
+                })
+                .unwrap();
+            poll_until(session, |session| {
+                let native = native_window(session);
+                match mode {
+                    Windowed => {
+                        native.fullscreen().is_none()
+                            && native.inner_size() == initial_extent
+                            && native.outer_position().ok() == Some(initial_position)
+                    }
+                    BorderlessFullscreen => {
+                        matches!(native.fullscreen(), Some(Fullscreen::Borderless(_)))
+                            && native.inner_size() == extent
+                    }
+                    Exclusive => {
+                        matches!(native.fullscreen(), Some(Fullscreen::Exclusive(_)))
+                            && native.inner_size() == extent
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop; run in its own nextest process"]
+fn native_minimized_mode_request_applies_after_restore() {
+    with_live_window(|session, entity| {
+        let window = native_window(session);
+        let initial_position = window.outer_position().unwrap();
+        let initial_extent = window.inner_size();
+        session
+            .apply_command(move |world: &mut World| {
+                world.get_mut::<Window>(entity).unwrap().mode = WindowMode::BorderlessFullscreen;
+            })
+            .unwrap();
+        poll_until(session, |session| {
+            let native = native_window(session);
+            matches!(native.fullscreen(), Some(Fullscreen::Borderless(_)))
+                && native.inner_size() == native.current_monitor().unwrap().size()
+        });
+
+        native_window(session).set_minimized(true);
+        poll_until(session, |session| {
+            native_window(session).is_minimized() == Some(true)
+        });
+        session
+            .apply_command(move |world: &mut World| {
+                world.get_mut::<Window>(entity).unwrap().mode = WindowMode::Windowed;
+            })
+            .unwrap();
+        assert_eq!(session.poll(Duration::ZERO), WinitRunProgress::Running);
+        let window = native_window(session);
+        assert_eq!(window.is_minimized(), Some(true));
+        assert!(matches!(
+            window.fullscreen(),
+            Some(Fullscreen::Borderless(_))
+        ));
+
+        window.set_minimized(false);
+        poll_until(session, |session| {
+            let native = native_window(session);
+            let window = session.runtime().world().get::<Window>(entity).unwrap();
+            native.is_minimized() == Some(false)
+                && native.fullscreen().is_none()
+                && native.inner_size() == initial_extent
+                && native.outer_position().ok() == Some(initial_position)
+                && window.resolution.physical_width == initial_extent.width
+                && window.resolution.physical_height == initial_extent.height
+        });
+    });
+}
+
+#[test]
 #[ignore = "requires an interactive Windows desktop and an available native IME; run in its own nextest process"]
 fn native_ime_candidate_area_follows_live_intent_and_capture() {
     assert_ne!(

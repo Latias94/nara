@@ -33,7 +33,9 @@ pub use components::{
     UiTheme, UiVisual,
 };
 #[cfg(feature = "runtime")]
-pub use interaction::{UiActionEvent, UiActivationSource};
+pub use interaction::{
+    UiActionEvent, UiActivationSource, is_focus_action_button, is_focus_action_key,
+};
 #[cfg(feature = "runtime")]
 pub use plugin::{FontFaceLoader, UI_PLUGIN_DECLARATION, UI_PLUGIN_ID, UiPlugin, plugin};
 #[cfg(feature = "runtime")]
@@ -62,7 +64,7 @@ pub use widgets::{
 pub mod presentation {
     pub use crate::runtime::{
         UiCursorHint, UiWindowInput, clear_presented_ui_frame, publish_presented_frame,
-        ui_font_face, ui_font_faces, ui_surface_window_input,
+        ui_font_face, ui_font_faces, ui_surface_window_input, withdraw_presented_ui_frame,
     };
 }
 

@@ -9,6 +9,8 @@ use nara::{
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
 };
 
+use crate::audio::ARRIVAL_BUS;
+
 mod controls;
 mod snapshot;
 #[cfg(test)]
@@ -140,6 +142,7 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
         for (bus, volume) in [
             (AudioBusId::MASTER, settings.master),
             (AudioBusId::SFX, settings.sfx),
+            (AudioBusId::new(ARRIVAL_BUS), settings.sfx),
         ] {
             if mixer
                 .bus_settings(&bus)

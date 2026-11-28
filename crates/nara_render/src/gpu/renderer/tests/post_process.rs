@@ -161,6 +161,30 @@ fn vignette_transition_reaches_the_corners() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn vignette_bounds_hdr_before_attenuating_it() {
+    let extent = Extent2d::new(512, 512).unwrap();
+    let mut world = World::new();
+    world.insert_resource(PostProcess2d {
+        vignette: Some(Vignette2d {
+            intensity: 1.0,
+            smoothness: 1.0,
+        }),
+        ..Default::default()
+    });
+    let mut renderer = gpu();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let [bounded, overflowing] = [65_504.0, f32::INFINITY].map(|red| {
+        let packet = window_packet(extent, None, Color::rgb(red, 0.0, 0.0));
+        target
+            .draw(&mut renderer, &RenderInput::capture(&world, packet))
+            .0[0]
+    });
+    assert!((1..255).contains(&bounded[0]), "{bounded:?}");
+    assert_eq!(overflowing, bounded);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
     let context = gpu().context().clone();
     let sample_extent = Extent2d::new(1, 1).unwrap();

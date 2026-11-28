@@ -253,7 +253,7 @@ fn advance_tweens(
                 path: &track.path,
                 value: track.from.interpolate(&track.to, progress),
             });
-        let applied = apply_sample(world, entity, false, samples);
+        let applied = apply_sample(world, entity, samples);
         let Some(mut tween) = world.get_mut::<Tween2d>(entity) else {
             continue;
         };

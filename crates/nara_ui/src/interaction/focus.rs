@@ -4,14 +4,14 @@ use nara_input::{
 };
 
 use crate::{
-    kernel::{UiFocusFact, UiFrame, UiRect},
+    kernel::{UiFocusFact, UiFrame, UiPoint, UiRect},
     widgets::{UiFocusMode, UiOptionPicker, UiSlider, UiToggle, UiWidgetEvent},
 };
 
 use super::{
-    Route, SurfaceInteraction, UiActivationSource, UiTarget, UiTargetKind, accepted_target,
-    live_target,
-    navigation::{Direction, FocusCommand, LeftStick},
+    Route, SurfaceInteraction, UiActivationSource, UiTarget, UiTargetBinding, UiTargetKind,
+    accepted_binding, live_target,
+    navigation::{Direction, FocusCommand},
     scroll,
 };
 
@@ -30,6 +30,9 @@ impl SurfaceInteraction {
             FocusCommand::Clear => {
                 let handled = self.focused.is_some() || self.pending_focus.is_some();
                 self.pending_focus = None;
+                if handled {
+                    self.stick.disarm();
+                }
                 let surface_id = route.surface_id();
                 self.set_focus(route.world, surface_id, None);
                 handled
@@ -81,7 +84,10 @@ impl SurfaceInteraction {
         let target = match self.focused.clone() {
             Some(target) => target,
             None if route.frame.blocks_unhandled_input() => {
-                let Some((fact, target)) = focus_targets(route.world, route.frame).next() else {
+                let Some((fact, target)) = focus_bindings(route.world, route.frame)
+                    .next()
+                    .map(focus_target)
+                else {
                     return false;
                 };
                 if !fact.is_visible() {
@@ -92,6 +98,7 @@ impl SurfaceInteraction {
             }
             None => return false,
         };
+        self.stick.disarm();
         if source == UiActivationSource::Gamepad && adjustable(&target.binding.kind) {
             self.adjusting = true;
         } else {
@@ -120,7 +127,7 @@ impl SurfaceInteraction {
             _ => return false,
         };
         self.adjusting = false;
-        self.stick = LeftStick::default();
+        self.stick.disarm();
         true
     }
 }
@@ -218,14 +225,24 @@ pub(super) fn accepted_focus<'a>(
         .find(|fact| fact.enabled() && fact.key() == &target.key)
 }
 
-pub(super) fn focus_targets<'a, 'world>(
+pub(super) fn focus_bindings<'a, 'world>(
     world: &'world World,
     frame: &'a UiFrame,
-) -> impl Iterator<Item = (&'a UiFocusFact, UiTarget)> + use<'a, 'world> {
+) -> impl Iterator<Item = (&'a UiFocusFact, &'a UiTargetBinding)> + use<'a, 'world> {
     frame.focus_order().iter().filter_map(move |fact| {
         fact.enabled().then_some(())?;
-        Some((fact, accepted_target(world, frame, fact.key())?))
+        Some((fact, accepted_binding(world, frame, fact.key())?))
     })
+}
+
+fn focus_target<'a>(
+    (fact, binding): (&'a UiFocusFact, &UiTargetBinding),
+) -> (&'a UiFocusFact, UiTarget) {
+    let target = UiTarget {
+        key: fact.key().clone(),
+        binding: binding.clone(),
+    };
+    (fact, target)
 }
 
 fn cyclic_focus<'a>(
@@ -234,9 +251,12 @@ fn cyclic_focus<'a>(
     current: Option<&UiTarget>,
     previous: bool,
 ) -> Option<(&'a UiFocusFact, UiTarget)> {
-    let targets: Vec<_> = focus_targets(world, frame).collect();
-    let index =
-        current.and_then(|current| targets.iter().position(|(_, target)| target == current));
+    let targets: Vec<_> = focus_bindings(world, frame).collect();
+    let index = current.and_then(|current| {
+        targets
+            .iter()
+            .position(|&(fact, binding)| fact.key() == &current.key && binding == &current.binding)
+    });
     let last = targets.len().checked_sub(1)?;
     let next = match (index, previous) {
         (Some(0) | None, true) => last,
@@ -244,7 +264,7 @@ fn cyclic_focus<'a>(
         (Some(index), false) if index < last => index + 1,
         _ => 0,
     };
-    targets.into_iter().nth(next)
+    targets.get(next).copied().map(focus_target)
 }
 
 fn directional_focus<'a>(
@@ -254,29 +274,63 @@ fn directional_focus<'a>(
     direction: Direction,
 ) -> Option<(&'a UiFocusFact, UiTarget)> {
     let Some(origin) = current.and_then(|current| accepted_focus(world, frame, current)) else {
-        return focus_targets(world, frame).next();
+        return focus_bindings(world, frame).next().map(focus_target);
     };
-    let [origin_x, origin_y] = center(origin.rect());
-    let direction = direction.vector();
-    focus_targets(world, frame)
-        .filter_map(|(fact, target)| {
-            let [x, y] = center(fact.rect());
-            let [delta_x, delta_y] = [x - origin_x, y - origin_y];
-            let ahead = delta_x * direction[0] + delta_y * direction[1];
-            if ahead <= 0.0 {
-                return None;
-            }
-            let sideways = delta_x * direction[1] - delta_y * direction[0];
-            Some((ahead * ahead + 4.0 * sideways * sideways, fact, target))
+    let [dx, dy] = direction.vector();
+    let [origin_start, origin_end] = projected_span(origin.rect(), [dx, dy]);
+    let origin_center = origin_start.midpoint(origin_end);
+    let candidates = || {
+        focus_bindings(world, frame).filter_map(move |(fact, binding)| {
+            let [near, far] = projected_span(fact.rect(), [dx, dy]);
+            (near.midpoint(far) > origin_center).then_some(([near, far], fact, binding))
         })
-        .min_by(|left, right| left.0.total_cmp(&right.0))
-        .map(|(_, fact, target)| (fact, target))
+    };
+
+    // Choose the first row or column ahead, then prefer alignment within that band. Controls
+    // that overlap the origin along the travel axis are a fallback for staggered layouts.
+    let band_order = |[near, far]: [f32; 2]| {
+        let overlaps = near < origin_end;
+        (overlaps, if overlaps { near.midpoint(far) } else { near })
+    };
+    let [near, far] = candidates()
+        .map(|(span, _, _)| (band_order(span), span))
+        .min_by(
+            |((left_overlaps, left_distance), _), ((right_overlaps, right_distance), _)| {
+                left_overlaps
+                    .cmp(right_overlaps)
+                    .then(left_distance.total_cmp(right_distance))
+            },
+        )?
+        .1;
+    let band_center = near.midpoint(far);
+    let band_overlaps_origin = near < origin_end;
+    let across = [dy, -dx];
+    let [start, finish] = projected_span(origin.rect(), across);
+    let alignment = |rect| {
+        let [near, far] = projected_span(rect, across);
+        let gap = (near - finish).max(start - far).max(0.0);
+        (gap, (near.midpoint(far) - start.midpoint(finish)).abs())
+    };
+    candidates()
+        .filter(|([low, high], _, _)| {
+            (*low < origin_end) == band_overlaps_origin
+                && *low <= band_center
+                && band_center < *high
+        })
+        .map(|(_, fact, binding)| (alignment(fact.rect()), fact, binding))
+        .min_by(
+            |((left_gap, left_offset), _, _), ((right_gap, right_offset), _, _)| {
+                left_gap
+                    .total_cmp(right_gap)
+                    .then(left_offset.total_cmp(right_offset))
+            },
+        )
+        .map(|(_, fact, binding)| focus_target((fact, binding)))
 }
 
-fn center(rect: UiRect) -> [f32; 2] {
-    let origin = rect.origin();
-    [
-        origin.x() + rect.size().width() * 0.5,
-        origin.y() + rect.size().height() * 0.5,
-    ]
+fn projected_span(rect: UiRect, [x, y]: [f32; 2]) -> [f32; 2] {
+    let project = |point: UiPoint| point.x() * x + point.y() * y;
+    let first = project(rect.origin());
+    let last = project(rect.max());
+    [first.min(last), first.max(last)]
 }

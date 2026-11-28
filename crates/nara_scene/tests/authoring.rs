@@ -131,6 +131,46 @@ fn rejects_legacy_documents_invalid_identity_and_duplicate_keys() {
 }
 
 #[test]
+fn animation_scope_validation_allows_a_subset_of_nonempty_maps() {
+    let source = |scopes: &str, players: &str| {
+        format!(
+            r#"Scene(
+                version: 1,
+                id: "{DOCUMENT}",
+                animation_targets: (scopes: {scopes}, players: {players}),
+                entities: [(id: "{ROOT}", name: "Player", components: {{
+                    "nara.AnimationSource": (clip: "{IMAGE}"),
+                }})],
+            )"#,
+        )
+    };
+    let scope = format!(r#"{{"{CHILD}": "{ROOT}"}}"#);
+    let players = format!(r#"{{"{ROOT}": [0]}}"#);
+    assert!(SceneDocument::parse(&source("[]", "{}")).is_ok());
+    let unused = format!(r#"{{"{EXTERNAL}": "{ROOT}"}}"#);
+    let subset = SceneDocument::parse(&source(&format!("[{scope}, {unused}]"), &players)).unwrap();
+    assert_eq!(
+        subset
+            .animation_targets
+            .resolve(entity_id(ROOT), entity_id(EXTERNAL)),
+        entity_id(EXTERNAL)
+    );
+    let saved = subset.to_ron().unwrap();
+    assert!(saved.contains(EXTERNAL));
+    assert_eq!(SceneDocument::parse(&saved).unwrap(), subset);
+    for invalid in [
+        source("[{}]", "{}"),
+        source(&format!("[{scope}]"), "{}"),
+        source(&format!("[{scope}, {{}}]"), &players),
+    ] {
+        assert!(matches!(
+            SceneDocument::parse(&invalid),
+            Err(SceneDocumentError::InvalidAnimationTargets)
+        ));
+    }
+}
+
+#[test]
 fn validates_unique_entities_and_closed_acyclic_hierarchy() {
     let mut document = SceneDocument::new(document_id());
     document.entities = vec![

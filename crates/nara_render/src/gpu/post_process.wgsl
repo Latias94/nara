@@ -14,6 +14,8 @@ struct Settings {
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var bloom: texture_2d<f32>;
 
+const HALF_FLOAT_MAX = 65504.0;
+
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     let positions = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
@@ -22,7 +24,7 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
 
 fn highlight(pixel: vec2i, last: vec2i) -> vec3f {
     // A scene attachment can yield infinity when a highlight exceeds the f16 range.
-    let rgb = clamp(textureLoad(source, min(pixel, last), 0).rgb, vec3f(0.0), vec3f(65504.0));
+    let rgb = clamp(textureLoad(source, min(pixel, last), 0).rgb, vec3f(0.0), vec3f(HALF_FLOAT_MAX));
     let peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb * (max(peak - settings.bloom_threshold, 0.0) / max(peak, 0.00001));
 }
@@ -72,8 +74,10 @@ fn world_pixel(position: vec2f) -> vec2i {
 fn composite(pixel: vec2i, glow: vec3f) -> vec4f {
     let scene = textureLoad(source, pixel, 0);
     let alpha = clamp(scene.a, 0.0, 1.0);
+    let scene_rgb = clamp(scene.rgb, vec3f(-HALF_FLOAT_MAX), vec3f(HALF_FLOAT_MAX));
+    let glow_rgb = clamp(glow, vec3f(0.0), vec3f(HALF_FLOAT_MAX));
     // Glow adds light to covered pixels. Retain scene coverage for downstream composition.
-    var rgb = scene.rgb + glow * (settings.bloom_intensity * alpha);
+    var rgb = scene_rgb + glow_rgb * (settings.bloom_intensity * alpha);
     if settings.vignette_intensity > 0.0 {
         let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(textureDimensions(source));
         let distance = length(uv * 2.0 - vec2f(1.0)) * 0.70710678;

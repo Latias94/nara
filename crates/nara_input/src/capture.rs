@@ -34,8 +34,9 @@ enum CaptureKind {
 struct Request {
     endpoint: Endpoint,
     kind: CaptureKind,
-    waiting: BTreeSet<SeatControl>,
+    opening_buttons: BTreeSet<SeatControl>,
     takeover: bool,
+    pending_result: Option<InputCaptureResult>,
 }
 
 /// The active rebinding operation and the controls it has consumed until release or recentering.
@@ -78,20 +79,20 @@ impl InputCapture {
     }
 
     fn begin(&mut self, endpoint: Endpoint, kind: CaptureKind) {
-        let waiting = self
+        let opening_buttons = self
             .held
             .iter()
             .filter(|&(&(seat, control), sample)| {
-                (control.window, seat) == endpoint
-                    && !matches!(sample, Sample::Axis(value) if value.get().abs() < AXIS_ACTIVATION)
+                (control.window, seat) == endpoint && matches!(sample, Sample::Button(Pressed))
             })
             .map(|(&address, _)| address)
             .collect();
         self.request = Some(Request {
             endpoint,
             kind,
-            waiting,
+            opening_buttons,
             takeover: true,
+            pending_result: None,
         });
         self.result = None;
     }
@@ -107,7 +108,7 @@ impl InputCapture {
                     self.cancel();
                 } else {
                     request
-                        .waiting
+                        .opening_buttons
                         .retain(|&(seat, control)| !loss.affects(seat, control));
                 }
             }
@@ -143,16 +144,19 @@ impl InputCapture {
             return was_suppressed;
         };
         if !active {
-            request.waiting.remove(&address);
+            request.opening_buttons.remove(&address);
             return true;
         }
         self.suppressed.insert(address);
+        if request.pending_result.is_some() {
+            return true;
+        }
 
         let is_cancel = matches!(control.binding, InputBinding::Key(KeyCode::Escape))
             || control.binding == InputBinding::GamepadButton(GamepadButton::East.code());
         if is_cancel && previous.is_none() {
-            self.cancel();
-        } else if request.waiting.is_empty()
+            request.pending_result = Some(InputCaptureResult::Cancelled);
+        } else if request.opening_buttons.is_empty()
             && match (request.kind, sample) {
                 (CaptureKind::Button, Sample::Button(Pressed)) => previous.is_none(),
                 (CaptureKind::Axis, Sample::Axis(value)) => {
@@ -162,8 +166,7 @@ impl InputCapture {
                 _ => false,
             }
         {
-            self.request = None;
-            self.result = Some(InputCaptureResult::Captured(control.binding));
+            request.pending_result = Some(InputCaptureResult::Captured(control.binding));
         }
         true
     }
@@ -212,6 +215,15 @@ pub(crate) fn capture_input(
         if !text_blocked {
             messages.write(&frame.edges()[index]);
         }
+    }
+    // A window loss in this batch can cancel a selection before it reaches the caller.
+    if let Some(result) = capture
+        .request
+        .as_ref()
+        .and_then(|request| request.pending_result)
+    {
+        capture.request = None;
+        capture.result = Some(result);
     }
     if let Some((window, seat)) = blocked_text
         && physical.cancel_composition(window, seat)

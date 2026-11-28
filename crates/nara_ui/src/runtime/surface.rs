@@ -42,6 +42,7 @@ pub struct UiSurfaceSlot {
     endpoint: UiSurfaceEndpoint,
     transform: UiSurfaceContentTransform,
     generation: u64,
+    font_generation: u64,
 }
 
 impl UiSurfaceSlot {
@@ -55,6 +56,7 @@ impl UiSurfaceSlot {
             endpoint,
             transform,
             generation: 1,
+            font_generation: 1,
         };
         slot.environment(1)?;
         Ok(slot)
@@ -89,7 +91,12 @@ impl UiSurfaceSlot {
     }
 
     pub const fn font_generation(self) -> u64 {
-        1
+        self.font_generation
+    }
+
+    pub(super) fn with_font_generation(mut self, font_generation: u64) -> Self {
+        self.font_generation = font_generation;
+        self
     }
 
     pub(super) fn environment(

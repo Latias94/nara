@@ -585,6 +585,34 @@ tooling job had a cache miss. These workflow and job times include setup and tes
 [Earlier Verify](https://github.com/Latias94/open-gpui/actions/runs/46026905673) ·
 [Review Verify](https://github.com/Latias94/open-gpui/actions/runs/46044324386)
 
+## Post-v2 runtime verification
+
+### Night Relay UI and runtime stabilization
+
+The focused Windows 11 suite passed 722 tests on Rust 1.95.0, with 45 tests skipped in the
+default run. It covers asset loading, input capture, UI focus, scrolling and text composition,
+property and sprite animation, scene loading, 2D platformer collision, and desktop presentation.
+Five native Win32 probes passed for window-mode changes, minimize and restore, IME, and posted
+key releases. Six offscreen post-process probes passed on each of DX12 and Vulkan. They cover
+finite HDR compositing, readback pixels, and steady-state allocation reuse.
+
+The workspace check with all features and targets, the Wasm `runtime-core` check, the independent
+editor workspace check, and the dependency boundary check passed. `platformer_demo --verify`
+presented at 960 × 600 and verified slope traversal and one-way landing.
+
+Night Relay keeps its font asset IDs and bundles 79,212 bytes of Noto CJK subsets, plus their
+license. The callsign probes exercise those glyphs through source loading and cooked font entries.
+[Font coverage and provenance](../../reference-game/README.md#callsign-font-provenance)
+
+The Windows standalone export contains a 24,464,896-byte executable and a 146,774-byte archive
+with 14 assets. On an RTX 4090, the executable ran from clean directories with a system-only
+`PATH` on DX12 and Vulkan. The title-to-campaign probe applied and reopened non-default settings,
+including disabled Bloom, verified IME commit and cancellation, and passed eight consecutive
+3840 × 2160 presentations with zero new Nara textures or buffers on each backend. Those frames
+issued 33 buffer writes. The DX12 campaign probe also exercised device audio and completed both
+sectors with 101 steady presentations that created zero textures and buffers. All 36 reference-game
+tests passed with the desktop feature enabled.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |
