@@ -1,9 +1,12 @@
 use nara_ui::kernel::{
-    UiAlign, UiAuthoringSnapshotBuilder, UiCompiler, UiDimension, UiEdges, UiEnvironment, UiLayer,
-    UiLocalKey, UiNode, UiPaintPrimitive, UiPreparedText, UiRoot, UiRootKey, UiStyle, UiSurfaceId,
+    UiAlign, UiAuthoringSnapshotBuilder, UiColorRole, UiCompileError, UiCompiler, UiDimension,
+    UiEdges, UiEnvironment, UiLayer, UiLimits, UiLocalKey, UiNode, UiOverflow, UiPaintPrimitive,
+    UiPoint, UiPreparedText, UiRect, UiResolvedBrush, UiRoot, UiRootKey, UiStyle, UiSurfaceId,
     UiText, UiTextOverflow, UiTheme,
 };
-use nara_ui::text::{TextEditor, TextEngine, TextLimits, TextTypography, bundled_font_face};
+use nara_ui::text::{
+    TextEditor, TextEngine, TextLimits, TextRect, TextTypography, bundled_font_face,
+};
 
 #[test]
 fn ordinary_and_prepared_text_share_typography_measurement_baselines_and_request_identity() {
@@ -123,4 +126,78 @@ fn ordinary_and_prepared_text_share_typography_measurement_baselines_and_request
             );
         }
     }
+}
+
+#[test]
+fn editing_decoration_follows_the_glyph_origin_clip_order_and_paint_budget() {
+    let font = bundled_font_face().unwrap();
+    let mut engine = TextEngine::new(font.clone(), TextLimits::default()).unwrap();
+    let editor = TextEditor::new(&mut engine, "Relay", 14.0).unwrap();
+    let segment = |x0, y0, x1, y1| TextRect { x0, y0, x1, y1 };
+    let text = UiPreparedText::new(editor.paint_snapshot())
+        .with_draw_offset(UiPoint::new(-5.0, 2.0))
+        .with_editing_decoration(
+            vec![segment(0.0, 0.0, 14.0, 13.0)],
+            Some(segment(14.0, 0.0, 15.0, 14.0)),
+            vec![
+                segment(8.0, 12.0, 14.0, 13.0),
+                segment(80.0, 12.0, 90.0, 13.0),
+            ],
+        );
+    let field = UiNode::new(
+        UiStyle::absolute(4.0, 3.0, 50.0, 23.0).with_padding(UiEdges::all(2.0).unwrap()),
+    )
+    .with_key(UiLocalKey::runtime("field", "pilot").unwrap())
+    .with_prepared_text(text);
+    let group =
+        UiNode::new(UiStyle::absolute(10.0, 10.0, 34.0, 32.0).with_overflow(UiOverflow::Clip))
+            .with_child(field);
+    let root = UiRoot::new(
+        UiRootKey::runtime("test", "editor").unwrap(),
+        UiLayer::Base,
+        UiStyle::fill(),
+    )
+    .with_child(group)
+    .with_visual(nara_ui::kernel::UiVisual::role(UiColorRole::Panel));
+    let snapshot = UiAuthoringSnapshotBuilder::new(1)
+        .with_root(root)
+        .build()
+        .unwrap();
+    let environment =
+        UiEnvironment::new(UiSurfaceId::new(1).unwrap(), 100.0, 60.0, 1.0, 1, 1, 1, 1).unwrap();
+    let theme = UiTheme::default();
+    let mut compiler = UiCompiler::new(font.clone(), Default::default()).unwrap();
+    let frame = compiler.compile(&snapshot, environment, theme).unwrap();
+    let [_, selection, glyphs, underline, caret] = frame.paint() else {
+        panic!("expected background, selection, glyphs, underline and caret");
+    };
+    assert!(matches!(glyphs, UiPaintPrimitive::Text { .. }));
+    assert_eq!(glyphs.rect().origin(), UiPoint::new(11.0, 17.0));
+    let text_clip = UiRect::from_origin_size(16.0, 15.0, 28.0, 19.0).unwrap();
+    for primitive in [selection, glyphs, underline, caret] {
+        assert_eq!(primitive.clip_rect(), Some(text_clip));
+        assert_eq!(primitive.key(), glyphs.key());
+    }
+    let UiPaintPrimitive::Rect {
+        brush: Some(UiResolvedBrush::Solid(color)),
+        ..
+    } = selection
+    else {
+        panic!("expected solid selection paint");
+    };
+    let [red, green, blue, alpha] = theme.palette().accent.components();
+    assert_eq!(color.components(), [red, green, blue, alpha * 0.35]);
+    assert_eq!(selection.rect().origin(), UiPoint::new(11.0, 17.0));
+    assert_eq!(underline.rect().origin(), UiPoint::new(19.0, 29.0));
+    assert_eq!(caret.rect().origin(), UiPoint::new(25.0, 17.0));
+
+    let limits = UiLimits::default().with_max_paint_primitives(4).unwrap();
+    let mut bounded = UiCompiler::new(font, limits).unwrap();
+    assert!(matches!(
+        bounded.compile(&snapshot, environment, theme),
+        Err(UiCompileError::LogicalPaintLimitExceeded {
+            actual: 5,
+            maximum: 4
+        })
+    ));
 }

@@ -13,6 +13,12 @@ impl RootOrder {
             fragment_index,
         }
     }
+
+    pub(super) fn after_descendants(mut self) -> Self {
+        // This level follows every validated child z-index in the stacking context.
+        self.stacking_path.push((i32::MAX, usize::MAX));
+        self
+    }
 }
 
 #[derive(Clone, Debug)]

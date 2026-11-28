@@ -7,7 +7,9 @@ use nara_ecs::{ResMut, bevy_ecs::message::Messages, schedule::IntoScheduleConfig
 use nara_input::InputSet;
 
 use crate::{
-    FontFace, FontFaceError, UiActionEvent, UiAdapterDiagnostics, interaction, runtime, text,
+    FontFace, FontFaceError, UiActionEvent, UiAdapterDiagnostics, UiWidgetEvent, interaction,
+    runtime, text,
+    text_input::{UiTextEngine, prepare_text_inputs},
 };
 
 /// Installs code-first UI layout and routes input against accepted layouts.
@@ -55,9 +57,18 @@ impl Plugin for UiPlugin {
                 message: error.to_string(),
             })?,
         };
+        let engine =
+            text::TextEngine::new(font.clone(), text::TextLimits::default()).map_err(|error| {
+                PluginError::SetupFailed {
+                    plugin: UI_PLUGIN_ID,
+                    message: error.to_string(),
+                }
+            })?;
         app.insert_resource(runtime::UiRuntimeState::new(font))?
+            .insert_resource(UiTextEngine(engine))?
             .init_resource::<UiAdapterDiagnostics>()?
             .init_resource::<Messages<UiActionEvent>>()?
+            .init_resource::<Messages<UiWidgetEvent>>()?
             .add_systems(
                 CoreStage::First,
                 interaction::route_input.in_set(InputSet::RouteUi),
@@ -66,8 +77,11 @@ impl Plugin for UiPlugin {
                 FrameIntent,
                 interaction::route_input.in_set(InputSet::RouteUi),
             )?
-            .add_systems(CoreStage::Extract, runtime::compile_ui_frames)?
-            .add_systems(FrameCleanup, advance_actions)?;
+            .add_systems(
+                CoreStage::Extract,
+                (prepare_text_inputs, runtime::compile_ui_frames).chain(),
+            )?
+            .add_systems(FrameCleanup, advance_events)?;
         Ok(())
     }
 
@@ -102,6 +116,10 @@ impl AssetLoader for FontFaceLoader {
     }
 }
 
-fn advance_actions(mut actions: ResMut<Messages<UiActionEvent>>) {
+fn advance_events(
+    mut actions: ResMut<Messages<UiActionEvent>>,
+    mut widgets: ResMut<Messages<UiWidgetEvent>>,
+) {
     actions.update();
+    widgets.update();
 }

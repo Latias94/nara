@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::kernel::{
     UiActionId, UiKey, UiLimits, UiLimitsError, UiLocalKey, UiMesh, UiPreparedText, UiRevision,
-    UiRootDiagnostic, UiRootKey, UiStyle, UiStyleError, UiText, UiVisual,
+    UiRootDiagnostic, UiRootKey, UiScrollOptions, UiStyle, UiStyleError, UiText, UiVisual,
     limits::UiSnapshotProfile, mesh::MeshCounts,
 };
 
@@ -176,6 +176,7 @@ pub struct UiNode {
     pub(crate) text: Option<UiNodeText>,
     pub(crate) interaction: UiInteraction,
     pub(crate) semantics: Option<UiSemantics>,
+    pub(crate) scroll: Option<UiScrollOptions>,
     pub(crate) children: Vec<Self>,
 }
 
@@ -226,6 +227,7 @@ impl UiNode {
                 enabled: false,
             },
             semantics: None,
+            scroll: None,
             children: Vec::new(),
         }
     }
@@ -270,6 +272,14 @@ impl UiNode {
         self
     }
 
+    /// Clips and offsets descendants without moving this node's viewport.
+    /// The node needs a stable key and contains its descendants' stacking order.
+    #[must_use]
+    pub const fn with_scroll(mut self, options: UiScrollOptions) -> Self {
+        self.scroll = Some(options);
+        self
+    }
+
     #[must_use]
     pub fn with_semantics(mut self, semantics: UiSemantics) -> Self {
         self.semantics = Some(semantics);
@@ -286,6 +296,13 @@ impl UiNode {
     pub fn with_children(mut self, children: impl IntoIterator<Item = Self>) -> Self {
         self.children.extend(children);
         self
+    }
+
+    pub(crate) fn requires_key(&self) -> bool {
+        self.interaction.requires_key()
+            || self.semantics.is_some()
+            || self.text.is_some()
+            || self.scroll.is_some()
     }
 }
 
@@ -339,6 +356,13 @@ impl UiRoot {
     #[must_use]
     pub const fn with_interaction(mut self, interaction: UiInteraction) -> Self {
         self.node.interaction = interaction;
+        self
+    }
+
+    /// Clips and offsets descendants within the root's fixed viewport.
+    #[must_use]
+    pub const fn with_scroll(mut self, options: UiScrollOptions) -> Self {
+        self.node.scroll = Some(options);
         self
     }
 
@@ -665,9 +689,7 @@ fn validate_root(root: &UiRoot, limits: UiLimits) -> Result<(), UiRootDiagnostic
                 return Err(UiRootDiagnostic::DuplicateNodeKey { key: key.clone() });
             }
         }
-        let requires_key =
-            node.interaction.requires_key() || node.semantics.is_some() || node.text.is_some();
-        if requires_key && key.is_none() {
+        if node.requires_key() && key.is_none() {
             return Err(UiRootDiagnostic::MissingRequiredKey { structural_index });
         }
         structural_index = structural_index.saturating_add(1);

@@ -6,6 +6,7 @@ mod geometry;
 mod identity;
 mod limits;
 mod mesh;
+mod scroll;
 mod style;
 mod tree;
 
@@ -25,10 +26,12 @@ pub use identity::{
 };
 pub use limits::{UiLimits, UiLimitsError};
 pub use mesh::{UiMesh, UiMeshError, UiMeshVertex};
+pub use scroll::{UiScrollFact, UiScrollOptions, UiScrollbarFact};
 pub use style::{
     UiAlign, UiBorder, UiBrush, UiColor, UiColorRole, UiCornerRadii, UiDimension, UiEdges,
-    UiFlexDirection, UiJustify, UiOverflow, UiPositionMode, UiPreparedText, UiRevision, UiStyle,
-    UiStyleError, UiText, UiTextAlignment, UiTextOverflow, UiTheme, UiThemePalette, UiVisual,
+    UiFlexDirection, UiFlexWrap, UiImageRegion, UiJustify, UiNineSlice, UiOverflow, UiPositionMode,
+    UiPreparedText, UiRevision, UiStyle, UiStyleError, UiText, UiTextAlignment, UiTextOverflow,
+    UiTheme, UiThemePalette, UiVisual,
 };
 pub use tree::{
     UiAuthoringError, UiAuthoringSnapshot, UiAuthoringSnapshotBuilder, UiInteraction, UiLayer,

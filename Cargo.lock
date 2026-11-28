@@ -2293,6 +2293,7 @@ dependencies = [
  "icu_segmenter",
  "nara_app",
  "nara_asset",
+ "nara_core",
  "nara_ecs",
  "nara_input",
  "parley",

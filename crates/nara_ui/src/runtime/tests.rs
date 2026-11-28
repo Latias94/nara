@@ -12,11 +12,13 @@ use nara_input::{
 };
 
 use crate::{
-    UiActionEvent, UiActivationSource, UiButton, UiLayer, UiNode, UiPlugin, UiRoot, UiRuntimeKey,
-    UiSafeAreaInsets, UiSize, UiStyle, UiText, kernel::UiPaintPrimitive,
+    UiActionEvent, UiActivationSource, UiButton, UiImeCaret, UiLayer, UiNode, UiPlugin, UiRoot,
+    UiRuntimeKey, UiSafeAreaInsets, UiSize, UiStyle, UiText, kernel::UiPaintPrimitive,
 };
 
 use super::*;
+
+mod widgets;
 
 const WINDOW: InputWindowId = InputWindowId::PRIMARY;
 
@@ -74,9 +76,15 @@ fn default_app() -> App {
 }
 
 fn frame(runtime: &RuntimeInstance) -> Arc<UiFrame> {
-    ui_candidate_frame(runtime.world(), surface())
+    let world = runtime.world();
+    ui_candidate_frame(world, surface())
         .unwrap()
-        .unwrap()
+        .unwrap_or_else(|| {
+            panic!(
+                "no UI candidate: {:?}",
+                world.resource::<UiAdapterDiagnostics>().as_slice()
+            )
+        })
 }
 
 fn in_world<T>(runtime: &mut RuntimeInstance, operation: impl FnOnce(&mut World) -> T) -> T {

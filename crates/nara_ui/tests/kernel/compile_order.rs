@@ -1,6 +1,7 @@
 use nara_ui::kernel::{
-    UiAuthoringSnapshotBuilder, UiCompiler, UiDimension, UiEdges, UiEnvironment, UiFlexDirection,
-    UiImageId, UiInteraction, UiLayer, UiLocalKey, UiNode, UiOverflow, UiPoint, UiResolvedBrush,
+    UiAlign, UiAuthoringSnapshotBuilder, UiCompiler, UiCornerRadii, UiDimension, UiEdges,
+    UiEnvironment, UiFlexDirection, UiFlexWrap, UiImageId, UiImageRegion, UiInteraction, UiLayer,
+    UiLocalKey, UiNineSlice, UiNode, UiOverflow, UiPoint, UiPositionMode, UiRect, UiResolvedBrush,
     UiRoot, UiRootKey, UiRootStatus, UiStyle, UiSurfaceId, UiTheme, UiVisual,
 };
 use nara_ui::text::bundled_font_face;
@@ -319,6 +320,122 @@ fn nested_flex_and_absolute_layout_share_one_logical_tree() {
 }
 
 #[test]
+fn style_limits_margins_alignment_and_far_insets_reach_taffy() {
+    let first = UiNode::new(
+        UiStyle::flex()
+            .with_width(UiDimension::Px(4.0))
+            .with_min_width(UiDimension::Percent(0.25))
+            .with_height(UiDimension::Px(80.0))
+            .with_max_height(UiDimension::Px(24.0))
+            .with_margin(UiEdges::new(5.0, 7.0, 3.0, 4.0).unwrap())
+            .with_align_self(UiAlign::End),
+    );
+    let second = UiNode::new(
+        UiStyle::flex()
+            .with_width(UiDimension::Px(150.0))
+            .with_max_width(UiDimension::Px(100.0))
+            .with_height(UiDimension::Px(2.0))
+            .with_min_height(UiDimension::Px(12.0))
+            .with_margin(UiEdges::new(4.0, 0.0, 5.0, 0.0).unwrap()),
+    );
+    let anchored = UiNode::new(
+        UiStyle::flex()
+            .with_position_mode(UiPositionMode::Absolute)
+            .with_width(UiDimension::Px(20.0))
+            .with_height(UiDimension::Px(10.0))
+            .with_right(UiDimension::Percent(0.1))
+            .with_bottom(UiDimension::Px(8.0)),
+    );
+    let snapshot = UiAuthoringSnapshotBuilder::new(1)
+        .with_root(
+            UiRoot::new(
+                root_key("box"),
+                UiLayer::Base,
+                UiStyle::fill().with_align_items(UiAlign::Start),
+            )
+            .with_children([first, second, anchored]),
+        )
+        .build()
+        .unwrap();
+    let frame = compiler()
+        .compile(&snapshot, environment(1.0), UiTheme::default())
+        .unwrap();
+    assert!(frame.diagnostics().is_empty());
+    assert_eq!(frame.layouts().len(), 4);
+    for (entry, [left, top, width, height]) in frame.layouts()[1..].iter().zip([
+        [143.0, 3.0, 50.0, 24.0],
+        [4.0, 36.0, 100.0, 12.0],
+        [160.0, 82.0, 20.0, 10.0],
+    ]) {
+        assert_eq!(
+            Some(entry.rect()),
+            UiRect::from_origin_size(left, top, width, height)
+        );
+    }
+}
+
+#[test]
+fn explicit_flex_wrap_moves_the_second_item_to_a_new_line() {
+    let mut compiler = compiler();
+    for (wrap, origin) in [
+        (UiFlexWrap::NoWrap, UiPoint::new(65.0, 0.0)),
+        (UiFlexWrap::Wrap, UiPoint::new(0.0, 15.0)),
+    ] {
+        let style = UiStyle::flex()
+            .with_width(UiDimension::Px(100.0))
+            .with_height(UiDimension::Px(25.0))
+            .with_flex_direction(UiFlexDirection::Row)
+            .with_align_items(UiAlign::Start)
+            .with_flex_wrap(wrap)
+            .with_gap(5.0);
+        let item = UiStyle::flex()
+            .with_width(UiDimension::Px(60.0))
+            .with_height(UiDimension::Px(10.0))
+            .with_flex_shrink(0.0);
+        let snapshot = UiAuthoringSnapshotBuilder::new(1)
+            .with_root(
+                UiRoot::new(root_key("wrap"), UiLayer::Base, style)
+                    .with_children([UiNode::new(item), UiNode::new(item)]),
+            )
+            .build()
+            .unwrap();
+        let frame = compiler
+            .compile(&snapshot, environment(1.0), UiTheme::default())
+            .unwrap();
+        assert_eq!(frame.layouts().len(), 3);
+        assert_eq!(frame.layouts()[1].rect().origin(), UiPoint::default());
+        assert_eq!(frame.layouts()[2].rect().origin(), origin);
+    }
+}
+
+#[test]
+fn invalid_size_limits_and_insets_are_rejected_before_layout() {
+    let invalid = [
+        UiStyle::fill().with_min_width(UiDimension::Px(-1.0)),
+        UiStyle::fill().with_max_height(UiDimension::Percent(1.2)),
+        UiStyle::fill().with_right(UiDimension::Px(f32::INFINITY)),
+        UiStyle::fill().with_bottom(UiDimension::Px(f32::NAN)),
+    ];
+    let mut builder = UiAuthoringSnapshotBuilder::new(1);
+    for (index, style) in invalid.into_iter().enumerate() {
+        builder = builder.with_root(UiRoot::new(
+            root_key(&format!("invalid-{index}")),
+            UiLayer::Base,
+            style,
+        ));
+    }
+    let frame = compiler()
+        .compile(
+            &builder.build().unwrap(),
+            environment(1.0),
+            UiTheme::default(),
+        )
+        .unwrap();
+    assert_eq!(frame.diagnostics().len(), invalid.len());
+    assert!(frame.layouts().is_empty());
+}
+
+#[test]
 fn typed_layers_override_input_sequence() {
     let colored = |name, layer, color| {
         UiRoot::new(root_key(name), layer, UiStyle::fill()).with_visual(UiVisual::solid(
@@ -405,13 +522,19 @@ fn ancestor_stacking_context_orders_its_subtree_as_one_unit() {
 #[test]
 fn image_brush_retains_backend_neutral_identity() {
     let image = UiImageId::new("project://ui/terminal-panel").unwrap();
+    let region = UiImageRegion::new(0.25, 0.5, 0.75, 1.0).unwrap();
+    let slice = UiNineSlice::new(1.0, 4.0, 3.0, 2.0).unwrap();
+    let radii = UiCornerRadii::new(1.0, 2.0, 3.0, 4.0).unwrap();
     let snapshot = UiAuthoringSnapshotBuilder::new(1)
         .with_root(
             UiRoot::new(root_key("root"), UiLayer::Base, UiStyle::fill()).with_visual(
                 UiVisual::image(
                     image.clone(),
                     nara_ui::kernel::UiColor::rgba(1.0, 1.0, 1.0, 1.0),
-                ),
+                )
+                .with_image_region(region)
+                .with_nine_slice(slice)
+                .with_radii(radii),
             ),
         )
         .build()
@@ -421,11 +544,33 @@ fn image_brush_retains_backend_neutral_identity() {
         .compile(&snapshot, environment(1.0), UiTheme::default())
         .unwrap();
     let nara_ui::kernel::UiPaintPrimitive::Rect {
-        brush: Some(UiResolvedBrush::Image { image: actual, .. }),
+        brush:
+            Some(UiResolvedBrush::Image {
+                image: actual,
+                region: actual_region,
+                slice: actual_slice,
+                ..
+            }),
+        radii: actual_radii,
         ..
     } = &frame.paint()[0]
     else {
         panic!("expected an image-backed rect primitive");
     };
     assert_eq!(actual, &image);
+    assert_eq!(*actual_region, Some(region));
+    assert_eq!(*actual_slice, Some(slice));
+    assert_eq!(actual_radii.values(), [1.0, 2.0, 3.0, 4.0]);
+}
+
+#[test]
+fn rounded_corners_image_regions_and_slice_borders_validate_independently() {
+    assert!(UiCornerRadii::new(0.0, 1.0, -1.0, 0.0).is_err());
+    assert!(UiCornerRadii::new(0.0, f32::INFINITY, 1.0, 0.0).is_err());
+    assert!(UiImageRegion::new(0.25, 0.0, 0.25, 1.0).is_err());
+    assert!(UiImageRegion::new(0.0, 0.0, 1.01, 1.0).is_err());
+    assert!(UiImageRegion::new(0.0, 1.0, 1.0, 0.0).is_err());
+    assert!(UiImageRegion::new(f32::NAN, 0.0, 1.0, 1.0).is_err());
+    assert!(UiNineSlice::new(1.0, f32::INFINITY, 0.0, 0.0).is_err());
+    assert!(UiNineSlice::new(1.0, 0.0, 0.0, -1.0).is_err());
 }

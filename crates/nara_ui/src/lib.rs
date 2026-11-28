@@ -13,13 +13,17 @@ mod plugin;
 mod primary_surface_metrics;
 #[cfg(feature = "runtime")]
 mod runtime;
+#[cfg(feature = "runtime")]
+mod text_input;
+#[cfg(feature = "runtime")]
+mod widgets;
 
 pub use kernel::{
     UiActionId, UiAlign, UiBorder, UiBrush, UiColor, UiColorRole, UiCornerRadii, UiDimension,
-    UiEdges, UiFlexDirection, UiImageId, UiJustify, UiLayer, UiOverflow, UiPositionMode,
-    UiPresentationReceipt, UiSafeAreaInsets, UiSemanticRole, UiSize, UiStyle, UiStyleError,
-    UiSurfaceContentTransform, UiSurfaceContentTransformError, UiSurfaceId, UiTextAlignment,
-    UiTextOverflow, UiThemePalette,
+    UiEdges, UiFlexDirection, UiFlexWrap, UiImageId, UiImageRegion, UiJustify, UiLayer,
+    UiNineSlice, UiOverflow, UiPositionMode, UiPresentationReceipt, UiSafeAreaInsets,
+    UiSemanticRole, UiSize, UiStyle, UiStyleError, UiSurfaceContentTransform,
+    UiSurfaceContentTransformError, UiSurfaceId, UiTextAlignment, UiTextOverflow, UiThemePalette,
 };
 pub use text::{FontFace, FontFaceError};
 
@@ -35,12 +39,22 @@ pub use plugin::{FontFaceLoader, UI_PLUGIN_DECLARATION, UI_PLUGIN_ID, UiPlugin, 
 #[cfg(feature = "runtime")]
 pub use primary_surface_metrics::UiPrimarySurfaceMetrics;
 #[cfg(feature = "runtime")]
+pub use runtime::set_ui_fallback_fonts;
+#[cfg(feature = "runtime")]
 pub use runtime::{
     UiAdapterDiagnostics, UiAdapterError, UiSurfaceAvailability, UiSurfaceEndpoint,
     UiSurfaceRetirement, UiSurfaceSlot, UiSurfaceSlotError, UiSurfaceSlotSnapshot,
     UiSurfaceSuspension, UiSurfaceSuspensionReason, active_ui_surface_slots, install_ui_surface,
     latest_presented_ui_frame, restore_ui_surface, retire_ui_surface, suspend_ui_surface,
-    ui_candidate_frame, ui_candidate_frames, ui_surface_slot_snapshots, update_ui_surface_slot,
+    ui_candidate_frame, ui_candidate_frames, ui_surface_focus_mode, ui_surface_slot_snapshots,
+    update_ui_surface_slot,
+};
+#[cfg(feature = "runtime")]
+pub use text_input::UiTextInput;
+#[cfg(feature = "runtime")]
+pub use widgets::{
+    UiBackAction, UiFocusMode, UiOptionPicker, UiProgressBar, UiScrollAxis, UiScrollView, UiSlider,
+    UiToggle, UiWidgetEvent,
 };
 
 /// Font and publication data for presenters of compiled frames.
@@ -48,7 +62,7 @@ pub use runtime::{
 pub mod presentation {
     pub use crate::runtime::{
         UiCursorHint, UiWindowInput, clear_presented_ui_frame, publish_presented_frame,
-        ui_font_face, ui_surface_window_input,
+        ui_font_face, ui_font_faces, ui_surface_window_input,
     };
 }
 
@@ -56,11 +70,13 @@ pub mod presentation {
 #[cfg(feature = "runtime")]
 pub mod prelude {
     pub use crate::{
-        UiActionEvent, UiActionId, UiActivationSource, UiAlign, UiBorder, UiBrush, UiButton,
-        UiButtonVisuals, UiColor, UiColorRole, UiCornerRadii, UiDimension, UiEdges,
-        UiFlexDirection, UiImageId, UiJustify, UiLayer, UiNode, UiOverflow, UiPlugin,
-        UiPositionMode, UiRoot, UiRuntimeKey, UiSemanticRole, UiSemantics, UiStyle, UiText,
-        UiTextAlignment, UiTextOverflow, UiTheme, UiThemePalette, UiVisual,
+        UiActionEvent, UiActionId, UiActivationSource, UiAlign, UiBackAction, UiBorder, UiBrush,
+        UiButton, UiButtonVisuals, UiColor, UiColorRole, UiCornerRadii, UiDimension, UiEdges,
+        UiFlexDirection, UiFlexWrap, UiFocusMode, UiImageId, UiImageRegion, UiJustify, UiLayer,
+        UiNineSlice, UiNode, UiOptionPicker, UiOverflow, UiPlugin, UiPositionMode, UiProgressBar,
+        UiRoot, UiRuntimeKey, UiScrollAxis, UiScrollView, UiSemanticRole, UiSemantics, UiSlider,
+        UiStyle, UiText, UiTextAlignment, UiTextInput, UiTextOverflow, UiTheme, UiThemePalette,
+        UiToggle, UiVisual, UiWidgetEvent,
     };
 }
 

@@ -1,10 +1,11 @@
 use crate::{
     UiImeCaret, UiSurfaceId,
+    interaction::live_target,
     kernel::{UiFrame, UiRect},
 };
 use nara_ecs::World;
 
-use super::{UiTarget, state};
+use super::{UiTarget, UiTargetKind, state};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum UiCursorHint {
@@ -33,24 +34,35 @@ pub fn ui_surface_window_input(world: &World, surface: UiSurfaceId) -> Option<Ui
     let Some(bindings) = &frame.bindings else {
         return Some(intent);
     };
-    let live_caret = |target: &UiTarget| {
-        world.get::<UiImeCaret>(target.binding.entity)?;
-        bindings.ime_carets.get(&target.key).copied()
+    let text_target = |target: &UiTarget| {
+        target.binding.kind == UiTargetKind::TextInput
+            || (world.get::<UiImeCaret>(target.binding.entity).is_some()
+                && bindings.projected.ime_carets.contains_key(&target.key))
     };
-    if let Some(target) = &surface.interaction.hovered
-        && world.get_entity(target.binding.entity).is_ok()
+    if let Some(target) = surface
+        .interaction
+        .captured_target()
+        .into_iter()
+        .chain(surface.interaction.hovered.as_ref())
+        .find(|target| live_target(world, frame, target))
     {
-        intent.cursor = if live_caret(target).is_some() {
+        intent.cursor = if text_target(target) {
             UiCursorHint::Text
         } else {
             UiCursorHint::Pointer
         };
     }
     if let Some(target) = &surface.interaction.focused
-        && let Some(caret) = live_caret(target)
+        && live_target(world, frame, target)
+        && text_target(target)
     {
         intent.ime_enabled = true;
-        intent.ime_candidate_rect = client_caret_rect(frame, target, caret);
+        intent.ime_candidate_rect = bindings
+            .projected
+            .ime_carets
+            .get(&target.key)
+            .copied()
+            .and_then(|caret| client_caret_rect(frame, target, caret));
     }
     Some(intent)
 }

@@ -30,10 +30,9 @@ impl HudFrame {
     #[must_use]
     pub fn capture_surface(world: &World, surface: UiSurfaceId) -> Option<Self> {
         let frame = nara_ui::ui_candidate_frame(world, surface).ok()??;
-        let fonts = nara_ui::presentation::ui_font_face(world)
-            .cloned()
-            .into_iter()
-            .collect();
+        let fonts = nara_ui::presentation::ui_font_faces(world)
+            .unwrap_or_default()
+            .to_vec();
         let referenced = frame
             .paint()
             .iter()

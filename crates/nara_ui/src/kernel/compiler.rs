@@ -333,6 +333,7 @@ impl UiCompiler {
                         &compiled.visual,
                         candidate.layer,
                         candidate.ordinal,
+                        true,
                     );
                     bind_interactive(
                         &mut hits,
@@ -350,6 +351,7 @@ impl UiCompiler {
                         visual,
                         candidate.layer,
                         candidate.ordinal,
+                        false,
                     );
                 }
                 CandidateBody::Absent => {}
@@ -549,11 +551,12 @@ fn bind_visual(
     visual: &RootVisual,
     layer: UiLayer,
     root_ordinal: usize,
+    published: bool,
 ) {
     for entry in &visual.layouts {
         layouts.push(FrameOrdered::new(
             FrameOrder::bind(layer, root_ordinal, &entry.order),
-            entry.value.bind(layer),
+            entry.value.bind(layer, published),
         ));
     }
     for entry in &visual.paint {

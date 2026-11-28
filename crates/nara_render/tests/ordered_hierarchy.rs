@@ -242,6 +242,123 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
     assert_eq!(report.hud.unwrap().unwrap().glyph_count, 2);
 }
 
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn hud_nine_slice_samples_atlas_patches_and_collapses_small_targets() {
+    use nara_ui::{kernel as ui, text::bundled_font_face};
+
+    let colors = [
+        [[255, 0, 0, 255], [0, 0, 0, 255], [0, 255, 0, 255]],
+        [[255, 255, 255, 255], [255, 255, 0, 255], [0, 255, 255, 255]],
+        [[255, 0, 255, 255], [0, 255, 0, 255], [255, 255, 255, 255]],
+    ];
+    let mut pixels = Vec::new();
+    for y in 0..16_usize {
+        for x in 0..16_usize {
+            // Copy one texel of edge padding around the subregion for linear filtering.
+            let color = if (3..11).contains(&x) && (3..11).contains(&y) {
+                colors[(y.clamp(4, 9) - 4) / 2][(x.clamp(4, 9) - 4) / 2]
+            } else {
+                [64, 64, 64, 255]
+            };
+            pixels.extend(color);
+        }
+    }
+    let image = ImageAsset::new(
+        ImageExtent::new(16, 16),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        pixels,
+    )
+    .unwrap();
+    let id = ui::UiImageId::new("test://hud/native-atlas").unwrap();
+    let region = ui::UiImageRegion::new(0.25, 0.25, 0.625, 0.625).unwrap();
+    let visual = ui::UiVisual::image(id.clone(), UiColor::rgba(1.0, 1.0, 1.0, 1.0))
+        .with_image_region(region);
+    let sliced = visual
+        .clone()
+        .with_nine_slice(ui::UiNineSlice::new(2.0, 2.0, 2.0, 2.0).unwrap());
+    let snapshot = ui::UiAuthoringSnapshotBuilder::new(1)
+        .with_root(
+            ui::UiRoot::new(
+                ui::UiRootKey::runtime("native", "hud-nine-slice").unwrap(),
+                ui::UiLayer::Base,
+                UiStyle::fill(),
+            )
+            .with_children([
+                ui::UiNode::new(UiStyle::absolute(4.0, 4.0, 22.0, 20.0))
+                    .with_visual(sliced.clone()),
+                ui::UiNode::new(UiStyle::absolute(31.0, 4.0, 2.0, 2.0)).with_visual(sliced),
+                ui::UiNode::new(UiStyle::absolute(-4.0, 32.0, 6.0, 6.0)).with_visual(visual),
+            ]),
+        )
+        .build()
+        .unwrap();
+    let extent = Extent2d::new(SIZE, SIZE).unwrap();
+    let environment = ui::UiEnvironment::new(
+        UiSurfaceId::new(1).unwrap(),
+        SIZE as f32,
+        SIZE as f32,
+        1.0,
+        1,
+        1,
+        1,
+        1,
+    )
+    .unwrap();
+    let frame = ui::UiCompiler::new(bundled_font_face().unwrap(), Default::default())
+        .unwrap()
+        .compile(&snapshot, environment, ui::UiTheme::default())
+        .unwrap();
+    assert!(frame.diagnostics().is_empty(), "{:?}", frame.diagnostics());
+    let hud = HudFrame::new(frame, [(id, image)]);
+    let runtime = RuntimeInstance::start(App::new()).unwrap();
+    let input = capture_image(&runtime, extent).with_hud(hud);
+
+    let context = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let device = context.device().clone();
+    let queue = context.queue().clone();
+    let mut renderer = Renderer::new(context);
+    let (output, report) = renderer.render_to_image(&input).unwrap();
+    assert!(report.hud.unwrap().is_some());
+    assert_eq!(report.work.issued_texture_write_calls, 1);
+    let size = wgpu::Extent3d {
+        width: SIZE,
+        height: SIZE,
+        depth_or_array_layers: 1,
+    };
+    let pixels = readback(&device, &queue, output.native_texture().unwrap(), size);
+    let pixel = |x: u32, y: u32| &pixels[(y * ROW_BYTES + x * 4) as usize..][..4];
+    for (row, y) in [4, 13, 23].into_iter().enumerate() {
+        for (column, x) in [5, 14, 25].into_iter().enumerate() {
+            assert_near(pixel(x, y), colors[row][column]);
+        }
+    }
+    for (x, y, row, column) in [(31, 4, 0, 0), (32, 4, 0, 2), (31, 5, 2, 0), (32, 5, 2, 2)] {
+        assert_near(pixel(x, y), colors[row][column]);
+    }
+    assert_near(pixel(33, 5), [0, 0, 255, 255]);
+    assert_near(pixel(0, 34), colors[1][2]);
+    assert_near(pixel(1, 34), colors[1][2]);
+    assert_near(pixel(2, 34), [0, 0, 255, 255]);
+
+    drop(output);
+    let (output, warm) = renderer.render_to_image(&input).unwrap();
+    assert!(warm.hud.unwrap().is_some());
+    assert_eq!(warm.work.created_texture_calls, 0);
+    assert_eq!(warm.work.created_buffer_calls, 0);
+    assert_eq!(warm.work.issued_texture_write_calls, 0);
+    assert_eq!(
+        readback(&device, &queue, output.native_texture().unwrap(), size),
+        pixels
+    );
+    runtime.finish().unwrap();
+}
+
 fn fallback_hud(environment: nara_ui::kernel::UiEnvironment) -> HudFrame {
     use nara_ui::{FontFace, kernel as ui, text::bundled_font_face};
 

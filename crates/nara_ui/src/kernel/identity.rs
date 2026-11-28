@@ -36,6 +36,11 @@ impl UiKeyAtom {
 enum UiIdentity {
     #[cfg(feature = "runtime")]
     Entity(u64),
+    #[cfg(feature = "runtime")]
+    WidgetFragment {
+        entity: u64,
+        slot: u8,
+    },
     Named {
         domain: UiKeyAtom,
         local: UiKeyAtom,
@@ -54,6 +59,8 @@ impl UiIdentity {
         match self {
             #[cfg(feature = "runtime")]
             Self::Entity(_) => 1 + size_of::<u64>(),
+            #[cfg(feature = "runtime")]
+            Self::WidgetFragment { .. } => 1 + size_of::<u64>() + size_of::<u8>(),
             Self::Named { domain, local } => 5 + domain.as_str().len() + local.as_str().len(),
         }
     }
@@ -100,6 +107,11 @@ impl UiLocalKey {
     #[cfg(feature = "runtime")]
     pub(crate) fn entity(bits: u64) -> Self {
         Self(Arc::new(UiIdentity::Entity(bits)))
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn widget_fragment(entity: u64, slot: u8) -> Self {
+        Self(Arc::new(UiIdentity::WidgetFragment { entity, slot }))
     }
 
     fn encoded_len(&self) -> usize {

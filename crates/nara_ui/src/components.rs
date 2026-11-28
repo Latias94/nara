@@ -1,7 +1,7 @@
 use crate::kernel::{
     UiActionId, UiAuthoringError, UiBorder, UiBrush, UiColor, UiColorRole, UiCornerRadii,
-    UiImageId, UiKeyError, UiLayer, UiRect, UiSemanticRole, UiStyle, UiStyleError, UiTextAlignment,
-    UiTextOverflow, UiThemePalette,
+    UiImageId, UiImageRegion, UiKeyError, UiLayer, UiNineSlice, UiRect, UiSemanticRole, UiStyle,
+    UiStyleError, UiTextAlignment, UiTextOverflow, UiThemePalette,
 };
 use nara_asset::Handle;
 use nara_asset::image::ImageAsset;
@@ -104,6 +104,20 @@ impl UiVisual {
             ),
             image_asset: Some(handle),
         }
+    }
+
+    /// Selects a region of the image background without changing its asset binding.
+    #[must_use]
+    pub fn with_image_region(mut self, region: UiImageRegion) -> Self {
+        self.visual = self.visual.with_image_region(region);
+        self
+    }
+
+    /// Stretches the image background while preserving its source borders where space allows.
+    #[must_use]
+    pub fn with_nine_slice(mut self, slice: UiNineSlice) -> Self {
+        self.visual = self.visual.with_nine_slice(slice);
+        self
     }
 
     #[must_use]

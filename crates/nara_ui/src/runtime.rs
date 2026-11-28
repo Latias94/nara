@@ -10,16 +10,19 @@ use thiserror::Error;
 use crate::interaction::SurfaceInteraction;
 use crate::kernel::{
     UiAuthoringSnapshot, UiCompileError, UiCompiler, UiEnvironmentError, UiFrame, UiKey, UiLimits,
-    UiPoint, UiPresentationReceipt, UiRect, UiSurfaceContentTransform, UiSurfaceId,
+    UiPresentationReceipt, UiRect, UiRootKey, UiSurfaceContentTransform, UiSurfaceId,
 };
-use crate::{FontFace, UiActionId, UiImeCaret, UiRoot, UiTheme};
+use crate::{FontFace, UiActionId, UiRoot, UiTheme, widgets::UiFocusMode};
 
+mod fonts;
 mod native_input;
 mod projection;
 mod surface;
 #[cfg(test)]
 mod tests;
+mod widget_projection;
 
+pub use fonts::{set_ui_fallback_fonts, ui_font_faces};
 pub use native_input::{UiCursorHint, UiWindowInput, ui_surface_window_input};
 pub use surface::{
     UiSurfaceAvailability, UiSurfaceEndpoint, UiSurfaceRetirement, UiSurfaceSlot,
@@ -66,22 +69,53 @@ pub enum UiAdapterError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UiButtonBinding {
+pub(crate) enum UiTargetKind {
+    Button(UiActionId),
+    Toggle,
+    Slider,
+    OptionPicker,
+    TextInput,
+    ScrollView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UiTargetBinding {
     pub(crate) entity: Entity,
-    pub(crate) action: UiActionId,
+    pub(crate) kind: UiTargetKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UiTarget {
     pub(crate) key: UiKey,
-    pub(crate) binding: UiButtonBinding,
+    pub(crate) binding: UiTargetBinding,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct ProjectedBindings {
+    targets: BTreeMap<UiKey, UiTargetBinding>,
+    scroll_parents: BTreeMap<UiKey, UiKey>,
+    ime_carets: BTreeMap<UiKey, UiRect>,
+    back_roots: BTreeMap<UiRootKey, Entity>,
 }
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct UiFrameBindings {
     producer: Arc<()>,
-    pub(crate) buttons: BTreeMap<UiKey, UiButtonBinding>,
-    ime_carets: BTreeMap<UiKey, UiRect>,
+    projected: ProjectedBindings,
+}
+
+impl UiFrameBindings {
+    pub(crate) fn target(&self, key: &UiKey) -> Option<&UiTargetBinding> {
+        self.projected.targets.get(key)
+    }
+
+    pub(crate) fn back_root(&self, key: &UiRootKey) -> Option<Entity> {
+        self.projected.back_roots.get(key).copied()
+    }
+
+    pub(crate) fn scroll_parent(&self, key: &UiKey) -> Option<&UiKey> {
+        self.projected.scroll_parents.get(key)
+    }
 }
 
 struct Candidate {
@@ -101,19 +135,26 @@ pub(crate) struct Surface {
 }
 
 impl Surface {
-    fn set_slot(&mut self, slot: UiSurfaceSlot, availability: UiSurfaceAvailability) {
+    fn set_slot(
+        &mut self,
+        slot: UiSurfaceSlot,
+        availability: UiSurfaceAvailability,
+    ) -> Option<Entity> {
+        let mut displaced = None;
         if availability.is_active()
             && self.availability.is_active()
             && slot.endpoint() == self.slot.endpoint()
         {
             self.interaction.clear_geometry();
         } else {
+            displaced = self.interaction.text_focus();
             self.interaction = SurfaceInteraction::default();
         }
         self.slot = slot;
         self.availability = availability;
         self.candidate = None;
         self.presented = None;
+        displaced
     }
 
     fn compile(
@@ -123,16 +164,8 @@ impl Surface {
         revision: u64,
         theme: UiTheme,
     ) -> Result<(), String> {
-        let (source, buttons) = projection::project(world, roots, revision, &self.interaction)
+        let (source, projected) = projection::project(world, roots, revision, &self.interaction)
             .map_err(|error| error.to_string())?;
-        let ime_carets = buttons
-            .iter()
-            .filter_map(|(key, binding)| {
-                world
-                    .get::<UiImeCaret>(binding.entity)
-                    .map(|caret| (key.clone(), caret.0))
-            })
-            .collect();
         let environment = self
             .slot
             .environment(theme.revision().get())
@@ -140,9 +173,11 @@ impl Surface {
         if self.candidate.as_ref().is_some_and(|current| {
             current.theme == theme
                 && current.source.same_tree(&source)
-                && current.frame.bindings.as_ref().is_some_and(|bindings| {
-                    bindings.buttons == buttons && bindings.ime_carets == ime_carets
-                })
+                && current
+                    .frame
+                    .bindings
+                    .as_ref()
+                    .is_some_and(|bindings| bindings.projected == projected)
         }) {
             return Ok(());
         }
@@ -152,8 +187,7 @@ impl Surface {
             .map_err(|error| error.to_string())?;
         frame.bindings = Some(UiFrameBindings {
             producer: Arc::clone(&self.producer),
-            buttons,
-            ime_carets,
+            projected,
         });
         self.candidate = Some(Candidate {
             source,
@@ -162,17 +196,11 @@ impl Surface {
         });
         Ok(())
     }
-
-    pub(crate) fn authored_pointer(&self, logical: [f32; 2]) -> Option<UiPoint> {
-        self.slot
-            .transform()
-            .platform_logical_to_authored(UiPoint::new(logical[0], logical[1]))
-    }
 }
 
 #[derive(Resource)]
 pub(crate) struct UiRuntimeState {
-    font: FontFace,
+    fonts: Vec<FontFace>,
     surfaces: BTreeMap<UiSurfaceId, Surface>,
     retired: BTreeSet<UiSurfaceId>,
     source_revision: u64,
@@ -182,7 +210,7 @@ pub(crate) struct UiRuntimeState {
 impl UiRuntimeState {
     pub(crate) fn new(font: FontFace) -> Self {
         Self {
-            font,
+            fonts: vec![font],
             surfaces: BTreeMap::new(),
             retired: BTreeSet::new(),
             source_revision: 0,
@@ -223,6 +251,12 @@ impl UiRuntimeState {
                 && endpoint.window() == window
                 && seat.is_none_or(|seat| endpoint.seat() == seat)
         })
+    }
+
+    pub(crate) fn input_surfaces(&mut self) -> impl Iterator<Item = &mut Surface> {
+        self.surfaces
+            .values_mut()
+            .filter(|surface| surface.availability.is_active())
     }
 }
 
@@ -286,7 +320,7 @@ pub fn install_ui_surface(world: &mut World, slot: UiSurfaceSlot) -> Result<(), 
         return Err(UiAdapterError::SurfaceLimitExceeded);
     }
     runtime.ensure_window_available(id, slot.endpoint())?;
-    let compiler = UiCompiler::new(runtime.font.clone(), limits)?;
+    let compiler = UiCompiler::with_fonts(runtime.fonts.clone(), limits)?;
     runtime.surfaces.insert(
         id,
         Surface {
@@ -314,13 +348,19 @@ pub fn update_ui_surface_slot(
     if !surface.availability.is_active() {
         return Err(UiAdapterError::SurfaceSuspended(id));
     }
-    if surface.slot.endpoint() != endpoint || surface.slot.transform() != transform {
+    let displaced = if surface.slot.endpoint() != endpoint || surface.slot.transform() != transform
+    {
         surface.set_slot(
             surface.slot.advance(endpoint, transform)?,
             UiSurfaceAvailability::Active,
-        );
-    }
-    Ok(surface.slot)
+        )
+    } else {
+        None
+    };
+    let slot = surface.slot;
+    drop(runtime);
+    cancel_displaced_text(world, displaced);
+    Ok(slot)
 }
 
 pub fn suspend_ui_surface(
@@ -336,7 +376,9 @@ pub fn suspend_ui_surface(
     let previous = surface.slot;
     let slot = previous.advance(previous.endpoint(), previous.transform())?;
     let availability = UiSurfaceAvailability::Suspended(reason);
-    surface.set_slot(slot, availability);
+    let displaced = surface.set_slot(slot, availability);
+    drop(runtime);
+    cancel_displaced_text(world, displaced);
     Ok(Some(UiSurfaceSuspension {
         previous_slot_generation: previous.slot_generation(),
         snapshot: UiSurfaceSlotSnapshot { slot, availability },
@@ -356,7 +398,9 @@ pub fn restore_ui_surface(
         return Err(UiAdapterError::SurfaceAlreadyActive(id));
     }
     let slot = surface.slot.advance(endpoint, transform)?;
-    surface.set_slot(slot, UiSurfaceAvailability::Active);
+    let displaced = surface.set_slot(slot, UiSurfaceAvailability::Active);
+    drop(runtime);
+    cancel_displaced_text(world, displaced);
     Ok(slot)
 }
 
@@ -370,8 +414,11 @@ pub fn retire_ui_surface(
     };
     let slot = surface.slot;
     let retirement_generation = slot.next_generation()?;
+    let displaced = surface.interaction.text_focus();
     runtime.surfaces.remove(&id);
     runtime.retired.insert(id);
+    drop(runtime);
+    cancel_displaced_text(world, displaced);
     Ok(Some(UiSurfaceRetirement {
         slot,
         retirement_generation,
@@ -421,7 +468,13 @@ pub fn ui_candidate_frames(world: &World) -> Result<Vec<Arc<UiFrame>>, UiAdapter
 /// Returns the font used by the runtime's surface compilers.
 #[must_use]
 pub fn ui_font_face(world: &World) -> Option<&FontFace> {
-    Some(&state(world).ok()?.font)
+    state(world).ok()?.fonts.first()
+}
+
+/// Returns the interaction modality for the installed surface.
+#[must_use]
+pub fn ui_surface_focus_mode(world: &World, id: UiSurfaceId) -> Option<UiFocusMode> {
+    Some(state(world).ok()?.surfaces.get(&id)?.interaction.mode)
 }
 
 /// Returns the single accepted layout used to route this surface's input.
@@ -442,26 +495,28 @@ pub fn publish_presented_frame(
     let receipt = frame
         .presentation_receipt(epoch)
         .ok_or(UiAdapterError::StalePresentation)?;
-    let mut runtime = state_mut(world)?;
-    let surface = runtime.surface_mut(receipt.surface_id())?;
-    if !surface.availability.is_active()
-        || frame.environment().slot_generation().get() != surface.slot.slot_generation()
-        || !frame
-            .bindings
-            .as_ref()
-            .is_some_and(|bindings| Arc::ptr_eq(&surface.producer, &bindings.producer))
-    {
-        return Err(UiAdapterError::FrameSuperseded);
-    }
-    if surface.presented.as_ref().is_some_and(|(previous, _)| {
-        previous.presentation_epoch() >= epoch
-            || previous.frame_revision() > receipt.frame_revision()
-    }) {
-        return Err(UiAdapterError::StalePresentation);
-    }
-    surface.interaction.reconcile(frame);
-    surface.presented = Some((receipt, Arc::clone(frame)));
-    Ok(receipt)
+    state(world)?;
+    world.resource_scope(|world, mut runtime: Mut<UiRuntimeState>| {
+        let surface = runtime.surface_mut(receipt.surface_id())?;
+        if !surface.availability.is_active()
+            || frame.environment().slot_generation().get() != surface.slot.slot_generation()
+            || !frame
+                .bindings
+                .as_ref()
+                .is_some_and(|bindings| Arc::ptr_eq(&surface.producer, &bindings.producer))
+        {
+            return Err(UiAdapterError::FrameSuperseded);
+        }
+        if surface.presented.as_ref().is_some_and(|(previous, _)| {
+            previous.presentation_epoch() >= epoch
+                || previous.frame_revision() > receipt.frame_revision()
+        }) {
+            return Err(UiAdapterError::StalePresentation);
+        }
+        surface.interaction.reconcile(world, frame);
+        surface.presented = Some((receipt, Arc::clone(frame)));
+        Ok(receipt)
+    })
 }
 
 /// Invalidates hit geometry when the presenter loses or replaces a display target.
@@ -485,4 +540,10 @@ fn state_mut(world: &mut World) -> Result<Mut<'_, UiRuntimeState>, UiAdapterErro
     world
         .get_resource_mut()
         .ok_or(UiAdapterError::RuntimeUnavailable)
+}
+
+fn cancel_displaced_text(world: &mut World, displaced: Option<Entity>) {
+    if let Some(entity) = displaced {
+        crate::text_input::cancel_text_input(world, entity);
+    }
 }

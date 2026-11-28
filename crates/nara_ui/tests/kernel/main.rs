@@ -3,6 +3,7 @@ mod compile_order;
 mod failure_atomic;
 mod frame_snapshot;
 mod mesh;
+mod scroll;
 mod surface_transform;
 mod text_budget;
 mod typography;

@@ -1,16 +1,16 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use taffy::{
-    AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage,
+    AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
     LengthPercentageAuto, Overflow, Point as TaffyPoint, Position, Rect as TaffyRect,
     Size as TaffySize, Style as TaffyStyle,
 };
 
 use crate::kernel::{
-    UiAlign, UiDimension, UiEnvironment, UiFlexDirection, UiFocusFact, UiHitRegion, UiJustify,
-    UiKey, UiLimits, UiNode, UiOverflow, UiPaintPrimitive, UiPoint, UiPositionMode, UiRect,
-    UiResolvedBorder, UiRoot, UiRootDiagnostic, UiRootKey, UiSemanticNode, UiSemanticRole, UiStyle,
-    UiTextOverflow, UiTheme,
+    UiAlign, UiColor, UiDimension, UiEnvironment, UiFlexDirection, UiFlexWrap, UiFocusFact,
+    UiHitRegion, UiJustify, UiKey, UiLimits, UiNode, UiOverflow, UiPaintPrimitive, UiPoint,
+    UiPositionMode, UiRect, UiResolvedBorder, UiResolvedBrush, UiRoot, UiRootDiagnostic, UiRootKey,
+    UiScrollFact, UiSemanticNode, UiSemanticRole, UiTextOverflow, UiTheme,
 };
 
 use super::{
@@ -109,18 +109,15 @@ pub(super) fn compile_root(
     let mut semantic_entries = Vec::new();
     let mut shaped_glyphs = 0usize;
     let mut mesh_counts = MeshCounts::default();
-    let mut origins = vec![UiPoint::new(0.0, 0.0); flat.len()];
-    let mut clips = vec![ClipState::Unclipped; flat.len()];
-    let mut style_visibility = vec![false; flat.len()];
+    let mut geometry: Vec<NodeGeometry> = Vec::with_capacity(flat.len());
     let mut semantic_ancestors = vec![None; flat.len()];
 
     for (index, node) in flat.iter().enumerate() {
         let semantic_parent = node.parent.and_then(|parent| semantic_ancestors[parent]);
         semantic_ancestors[index] = semantic_parent;
         let layout = &layouts[index];
-        let parent_origin = node
-            .parent
-            .map_or(UiPoint::new(0.0, 0.0), |parent| origins[parent]);
+        let parent = node.parent.map(|parent| &geometry[parent]);
+        let parent_origin = parent.map_or(UiPoint::default(), |parent| parent.child_origin);
         let origin = UiPoint::new(
             parent_origin.x() + layout.location.x,
             parent_origin.y() + layout.location.y,
@@ -136,13 +133,9 @@ pub(super) fn compile_root(
                 message: "Taffy produced non-finite or negative geometry".to_owned(),
             })
         })?;
-        origins[index] = origin;
-        let inherited_clip = node
-            .parent
-            .map_or(ClipState::Unclipped, |parent| clips[parent]);
-        let parent_style_visible = node.parent.is_none_or(|parent| style_visibility[parent]);
+        let inherited_clip = parent.map_or(ClipState::Unclipped, |parent| parent.child_clip);
+        let parent_style_visible = parent.is_none_or(|parent| parent.style_visible);
         let style_visible = parent_style_visible && node.node.style.visible;
-        style_visibility[index] = style_visible;
         let clipped = inherited_clip.intersect(rect);
         let node_visible =
             style_visible && !rect.size().is_empty() && !matches!(clipped, ClipState::Empty);
@@ -167,11 +160,35 @@ pub(super) fn compile_root(
             None
         };
         let physical_rect = physical_rect.unwrap_or_default();
-        clips[index] = if node.node.style.overflow == UiOverflow::Clip {
-            clipped
-        } else {
-            inherited_clip
-        };
+        let inside_scroll = parent.is_some_and(|parent| parent.inside_scroll);
+        let scroll_options = node.node.scroll;
+        let (offset, max_offset) = scroll_options.map_or(([0.0; 2], [0.0; 2]), |options| {
+            options.resolve_offsets([layout.scroll_width(), layout.scroll_height()])
+        });
+        let scroll = scroll_options
+            .zip(visible_bounds)
+            .map(|(options, (viewport, _))| UiScrollFact {
+                viewport,
+                full_viewport: rect,
+                offset,
+                max_offset,
+                show_scrollbar: options.show_scrollbar(),
+            });
+        let clips_children =
+            scroll_options.is_some() || node.node.style.overflow == UiOverflow::Clip;
+        geometry.push(NodeGeometry {
+            rect,
+            child_origin: UiPoint::new(origin.x() - offset[0], origin.y() - offset[1]),
+            child_clip: if clips_children {
+                clipped
+            } else {
+                inherited_clip
+            },
+            style_visible,
+            clips_children,
+            inside_scroll: inside_scroll || scroll_options.is_some(),
+            scroll,
+        });
 
         let order = root_order(node, 0);
         layout_entries.push(RootOrdered::new(
@@ -187,8 +204,29 @@ pub(super) fn compile_root(
                 visible: node_visible,
                 visible_on_surface: visible_bounds.is_some(),
                 interaction: node.node.interaction,
+                scroll,
             },
         ));
+
+        if style_visible && !rect.size().is_empty() && node.node.interaction.focusable {
+            let scroll_parent = if inside_scroll {
+                focus_scroll_parent(&flat, &geometry, node.parent, rect).cloned()
+            } else {
+                None
+            };
+            if visible_bounds.is_some() || scroll_parent.is_some() {
+                focus_entries.push(RootOrdered::new(
+                    root_order(node, u8::MAX),
+                    UiFocusFact {
+                        key: node.key.clone().expect("required focus key is validated"),
+                        rect,
+                        visible_rect: visible_bounds.map_or(UiRect::default(), |(rect, _)| rect),
+                        enabled: node.node.interaction.enabled,
+                        scroll_parent,
+                    },
+                ));
+            }
+        }
 
         let content_rect = (node.node.text.is_some() || node.node.mesh.is_some())
             .then(|| {
@@ -266,19 +304,24 @@ pub(super) fn compile_root(
                 .as_ref()
                 .map(|background| background.resolve(theme));
             let border = visual.border.as_ref().map(|border| {
-                let crate::kernel::UiResolvedBrush::Solid(color) = border.brush().resolve(theme)
-                else {
+                let UiResolvedBrush::Solid(color) = border.brush().resolve(theme) else {
                     unreachable!("image brushes are not admitted for borders")
                 };
                 UiResolvedBorder::new(border.width(), color)
             });
             if brush.is_some() || border.is_some() {
+                // Intersect image paint at the scissor so a clipped edge cannot rescale its UVs.
+                let paint_bounds = if matches!(&brush, Some(UiResolvedBrush::Image { .. })) {
+                    environment.snap_unclipped(rect).unwrap_or(physical_rect)
+                } else {
+                    physical_rect
+                };
                 paint_entries.push(RootOrdered::new(
                     order.clone(),
                     UiPaintPrimitive::Rect {
                         key: node.key.clone(),
                         rect,
-                        physical_rect,
+                        physical_rect: paint_bounds,
                         clip_rect: inherited_clip.rect(),
                         brush,
                         border,
@@ -286,6 +329,32 @@ pub(super) fn compile_root(
                     },
                 ));
                 ensure_paint_capacity(budget.used_paint, paint_entries.len(), budget.max_paint)?;
+            }
+        }
+        if let Some(scroll) = scroll {
+            for bar in [scroll.horizontal(), scroll.vertical()]
+                .into_iter()
+                .flatten()
+            {
+                let palette = theme.palette();
+                for (fragment, rect, color) in [
+                    (0, bar.track(), palette.panel),
+                    (1, bar.thumb(), palette.secondary_text),
+                ] {
+                    if let Some(primitive) =
+                        clipped_solid_rect(node, environment, rect, scroll.viewport(), color)
+                    {
+                        paint_entries.push(RootOrdered::new(
+                            root_order(node, fragment).after_descendants(),
+                            primitive,
+                        ));
+                        ensure_paint_capacity(
+                            budget.used_paint,
+                            paint_entries.len(),
+                            budget.max_paint,
+                        )?;
+                    }
+                }
             }
         }
         if let (Some(mesh), Some(content_rect)) = (&node.node.mesh, content_rect) {
@@ -352,15 +421,15 @@ pub(super) fn compile_root(
                 }
                 shaped_glyphs = shaped_glyphs.saturating_add(text_layout.glyphs().len());
                 paint_entries.push(RootOrdered::new(
-                    root_order(node, 2),
+                    root_order(node, 3),
                     UiPaintPrimitive::Text {
                         key: node.key.clone(),
                         rect: draw_rect,
                         physical_rect: environment.snap(draw_rect),
                         clip_rect: text_clip.rect(),
                         color: match text.brush().resolve(theme) {
-                            crate::kernel::UiResolvedBrush::Solid(color) => color,
-                            crate::kernel::UiResolvedBrush::Image { .. } => {
+                            UiResolvedBrush::Solid(color) => color,
+                            UiResolvedBrush::Image { .. } => {
                                 return Err(RootCompileError::Local(
                                     UiRootDiagnostic::InvalidStyle {
                                         message: "text brushes cannot reference images".to_owned(),
@@ -372,6 +441,43 @@ pub(super) fn compile_root(
                     },
                 ));
                 ensure_paint_capacity(budget.used_paint, paint_entries.len(), budget.max_paint)?;
+                if let UiNodeText::Prepared(text) = text
+                    && let Some(editing) = &text.editing
+                    && let Some(clip) = text_clip.rect()
+                {
+                    let palette = theme.palette();
+                    let [r, g, b, a] = palette.accent.components();
+                    let selection = UiColor::rgba(r, g, b, a * 0.35);
+                    let segments = editing
+                        .selection
+                        .iter()
+                        .map(|rect| (2, rect, selection))
+                        .chain(
+                            editing
+                                .composition
+                                .iter()
+                                .chain(&editing.caret)
+                                .map(|rect| (4, rect, palette.focus)),
+                        );
+                    for (fragment, segment, color) in segments {
+                        if let Some(rect) = UiRect::from_origin_size(
+                            draw_rect.origin().x() + segment.x0,
+                            draw_rect.origin().y() + segment.y0,
+                            segment.x1 - segment.x0,
+                            segment.y1 - segment.y0,
+                        ) && let Some(primitive) =
+                            clipped_solid_rect(node, environment, rect, clip, color)
+                        {
+                            paint_entries
+                                .push(RootOrdered::new(root_order(node, fragment), primitive));
+                            ensure_paint_capacity(
+                                budget.used_paint,
+                                paint_entries.len(),
+                                budget.max_paint,
+                            )?;
+                        }
+                    }
+                }
             }
         }
         let Some((visible_rect, visible_physical_rect)) = visible_bounds else {
@@ -397,17 +503,6 @@ pub(super) fn compile_root(
                     clip_rect: inherited_clip.rect(),
                     minimum,
                     maximum,
-                    enabled: node.node.interaction.enabled,
-                },
-            ));
-        }
-        if node.node.interaction.focusable {
-            focus_entries.push(RootOrdered::new(
-                root_order(node, u8::MAX),
-                UiFocusFact {
-                    key: node.key.clone().expect("required focus key is validated"),
-                    rect,
-                    visible_rect,
                     enabled: node.node.interaction.enabled,
                 },
             ));
@@ -469,6 +564,60 @@ pub(super) fn compile_root(
         hits: hit_entries,
         focus: focus_entries,
         semantics: semantic_entries,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct NodeGeometry {
+    rect: UiRect,
+    child_origin: UiPoint,
+    child_clip: ClipState,
+    style_visible: bool,
+    clips_children: bool,
+    inside_scroll: bool,
+    scroll: Option<UiScrollFact>,
+}
+
+fn focus_scroll_parent<'a>(
+    flat: &'a [FlatNode<'_>],
+    geometry: &[NodeGeometry],
+    mut parent: Option<usize>,
+    mut reveal_rect: UiRect,
+) -> Option<&'a UiKey> {
+    while let Some(index) = parent {
+        let ancestor = &geometry[index];
+        if ancestor
+            .scroll
+            .is_some_and(|scroll| scroll.max_offset() != [0.0; 2] && scroll.can_reveal(reveal_rect))
+        {
+            return flat[index].key.as_ref();
+        }
+        if ancestor.clips_children {
+            // An outer scroll moves this clip and its contents together.
+            reveal_rect = reveal_rect.intersect(ancestor.rect)?;
+        }
+        parent = flat[index].parent;
+    }
+    None
+}
+
+fn clipped_solid_rect(
+    node: &FlatNode<'_>,
+    environment: UiEnvironment,
+    rect: UiRect,
+    clip: UiRect,
+    color: UiColor,
+) -> Option<UiPaintPrimitive> {
+    let physical_rect = environment.physical_rect(rect)?;
+    physical_rect.intersect(environment.physical_clip_rect(Some(clip))?)?;
+    Some(UiPaintPrimitive::Rect {
+        key: node.key.clone(),
+        rect,
+        physical_rect,
+        clip_rect: Some(clip),
+        brush: Some(UiResolvedBrush::Solid(color)),
+        border: None,
+        radii: Default::default(),
     })
 }
 
@@ -590,9 +739,7 @@ fn visit_node<'a>(
             message: format!("key exceeds {} encoded bytes", limits.max_key_bytes),
         });
     }
-    let requires_key =
-        node.interaction.requires_key() || node.semantics.is_some() || node.text.is_some();
-    if requires_key && key.is_none() {
+    if node.requires_key() && key.is_none() {
         return Err(UiRootDiagnostic::MissingRequiredKey {
             structural_index: nodes.len(),
         });
@@ -605,7 +752,7 @@ fn visit_node<'a>(
 
     let index = nodes.len();
     let mut child_stacking = stacking_ancestors.clone();
-    if node.style.stacking_context {
+    if node.style.stacking_context || node.scroll.is_some() {
         child_stacking.push((node.style.z_index, index));
     }
     nodes.push(FlatNode {
@@ -639,7 +786,8 @@ fn root_order(node: &FlatNode<'_>, fragment_index: u8) -> RootOrder {
     RootOrder::new(stacking_path, fragment_index)
 }
 
-pub(super) fn taffy_style(style: UiStyle, is_root: bool, environment: UiEnvironment) -> TaffyStyle {
+pub(super) fn taffy_style(node: &UiNode, is_root: bool, environment: UiEnvironment) -> TaffyStyle {
+    let style = node.style;
     let width = if is_root && style.width == UiDimension::Auto {
         Dimension::length(environment.logical_size().width())
     } else {
@@ -650,9 +798,13 @@ pub(super) fn taffy_style(style: UiStyle, is_root: bool, environment: UiEnvironm
     } else {
         dimension(style.height)
     };
-    let overflow = match style.overflow {
-        UiOverflow::Visible => Overflow::Visible,
-        UiOverflow::Clip => Overflow::Clip,
+    let overflow = if node.scroll.is_some() {
+        Overflow::Hidden
+    } else {
+        match style.overflow {
+            UiOverflow::Visible => Overflow::Visible,
+            UiOverflow::Clip => Overflow::Clip,
+        }
     };
     TaffyStyle {
         display: if style.visible {
@@ -666,27 +818,37 @@ pub(super) fn taffy_style(style: UiStyle, is_root: bool, environment: UiEnvironm
         },
         inset: TaffyRect {
             left: inset(style.left),
-            right: LengthPercentageAuto::auto(),
+            right: inset(style.right),
             top: inset(style.top),
-            bottom: LengthPercentageAuto::auto(),
+            bottom: inset(style.bottom),
         },
         size: TaffySize { width, height },
+        min_size: TaffySize {
+            width: dimension(style.min_width),
+            height: dimension(style.min_height),
+        },
+        max_size: TaffySize {
+            width: dimension(style.max_width),
+            height: dimension(style.max_height),
+        },
         padding: TaffyRect {
             left: LengthPercentage::length(style.padding.left()),
             right: LengthPercentage::length(style.padding.right()),
             top: LengthPercentage::length(style.padding.top()),
             bottom: LengthPercentage::length(style.padding.bottom()),
         },
+        margin: TaffyRect {
+            left: LengthPercentageAuto::length(style.margin.left()),
+            right: LengthPercentageAuto::length(style.margin.right()),
+            top: LengthPercentageAuto::length(style.margin.top()),
+            bottom: LengthPercentageAuto::length(style.margin.bottom()),
+        },
         gap: TaffySize {
             width: LengthPercentage::length(style.gap),
             height: LengthPercentage::length(style.gap),
         },
-        align_items: Some(match style.align_items {
-            UiAlign::Start => AlignItems::Start,
-            UiAlign::Center => AlignItems::Center,
-            UiAlign::End => AlignItems::End,
-            UiAlign::Stretch => AlignItems::Stretch,
-        }),
+        align_items: Some(align(style.align_items)),
+        align_self: style.align_self.map(align),
         justify_content: Some(match style.justify_content {
             UiJustify::Start => JustifyContent::Start,
             UiJustify::Center => JustifyContent::Center,
@@ -697,6 +859,10 @@ pub(super) fn taffy_style(style: UiStyle, is_root: bool, environment: UiEnvironm
             UiFlexDirection::Row => FlexDirection::Row,
             UiFlexDirection::Column => FlexDirection::Column,
         },
+        flex_wrap: match style.flex_wrap {
+            UiFlexWrap::NoWrap => FlexWrap::NoWrap,
+            UiFlexWrap::Wrap => FlexWrap::Wrap,
+        },
         flex_grow: style.flex_grow,
         flex_shrink: style.flex_shrink,
         overflow: TaffyPoint {
@@ -704,6 +870,15 @@ pub(super) fn taffy_style(style: UiStyle, is_root: bool, environment: UiEnvironm
             y: overflow,
         },
         ..Default::default()
+    }
+}
+
+fn align(value: UiAlign) -> AlignItems {
+    match value {
+        UiAlign::Start => AlignItems::Start,
+        UiAlign::Center => AlignItems::Center,
+        UiAlign::End => AlignItems::End,
+        UiAlign::Stretch => AlignItems::Stretch,
     }
 }
 
@@ -751,7 +926,8 @@ enum ClipState {
 impl ClipState {
     fn intersect(self, rect: UiRect) -> Self {
         match self {
-            Self::Unclipped => Self::Rect(rect),
+            Self::Unclipped if !rect.size().is_empty() => Self::Rect(rect),
+            Self::Unclipped => Self::Empty,
             Self::Rect(clip) => clip.intersect(rect).map_or(Self::Empty, Self::Rect),
             Self::Empty => Self::Empty,
         }

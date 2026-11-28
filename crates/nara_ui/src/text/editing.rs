@@ -1,7 +1,10 @@
 use std::{collections::VecDeque, num::NonZeroUsize, ops::Range, sync::OnceLock};
 
 use icu_segmenter::GraphemeClusterSegmenter;
-use parley::{BoundingBox, editing::PlainEditor};
+use parley::{
+    Affinity, BoundingBox,
+    editing::{Cursor, PlainEditor, Selection},
+};
 use thiserror::Error;
 
 use super::{
@@ -139,6 +142,7 @@ struct EditorGeometry {
     selection: TextSelection,
     caret: Option<TextRect>,
     selection_rects: Vec<TextRect>,
+    composition_rects: Vec<TextRect>,
     ime_area: TextRect,
 }
 
@@ -154,6 +158,24 @@ impl EditorGeometry {
             .into_iter()
             .map(|(rect, _)| TextRect::from_parley(rect))
             .collect::<Result<Vec<_>, _>>()?;
+        let composition_rects =
+            if let (Some(range), Some(layout)) = (editor.raw_compose(), editor.try_layout()) {
+                let cursor = |offset| {
+                    let affinity = if offset == editor.raw_text().len() {
+                        Affinity::Upstream
+                    } else {
+                        Affinity::Downstream
+                    };
+                    Cursor::from_byte_index(layout, offset, affinity)
+                };
+                Selection::new(cursor(range.start), cursor(range.end))
+                    .geometry(layout)
+                    .into_iter()
+                    .map(|(rect, _)| TextRect::from_parley(rect))
+                    .collect::<Result<_, _>>()?
+            } else {
+                Vec::new()
+            };
         let mut ime_area = editor.ime_cursor_area();
         if editor.raw_text().is_empty() {
             ime_area.x1 = 3.0 * 0.6 * f64::from(typography.logical_size());
@@ -165,6 +187,7 @@ impl EditorGeometry {
             },
             caret,
             selection_rects,
+            composition_rects,
             ime_area: TextRect::from_parley(ime_area)?,
         })
     }
@@ -445,6 +468,17 @@ impl TextEditor {
     #[must_use]
     pub fn selection_rects(&self) -> &[TextRect] {
         &self.geometry.selection_rects
+    }
+
+    /// Exact local geometry of the preedit text, excluding the candidate window's padding.
+    #[must_use]
+    pub fn composition_rects(&self) -> &[TextRect] {
+        &self.geometry.composition_rects
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn uses_engine(&self, engine: &TextEngine) -> bool {
+        self.limits == engine.limits && engine.font_ids().eq(self.font_ids.iter().copied())
     }
 
     /// Layout-derived candidate exclusion area; native placement is the caller's responsibility.

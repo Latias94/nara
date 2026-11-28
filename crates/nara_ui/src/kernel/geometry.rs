@@ -373,6 +373,15 @@ impl UiSurfaceContentTransform {
         rect: UiRect,
         policy: UiSnapPolicy,
     ) -> Option<UiPhysicalRect> {
+        self.snap_authored_rect(rect, policy)
+            .filter(|rect| !rect.is_empty())
+    }
+
+    pub(crate) fn snap_authored_rect(
+        self,
+        rect: UiRect,
+        policy: UiSnapPolicy,
+    ) -> Option<UiPhysicalRect> {
         let max = rect.max();
         let min_x =
             self.physical_content_origin.x() + rect.origin().x() * self.content_scale_factor;
@@ -381,7 +390,6 @@ impl UiSurfaceContentTransform {
         let max_x = self.physical_content_origin.x() + max.x() * self.content_scale_factor;
         let max_y = self.physical_content_origin.y() + max.y() * self.content_scale_factor;
         UiPhysicalRect::snap_physical_edges(min_x, min_y, max_x, max_y, policy)
-            .filter(|rect| !rect.is_empty())
     }
 
     pub(crate) fn authored_bounds(self) -> UiRect {

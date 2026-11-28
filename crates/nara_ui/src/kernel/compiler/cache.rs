@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use crate::kernel::{
     UiEnvironment, UiInteraction, UiKey, UiLayer, UiLayoutFact, UiPaintPrimitive, UiPhysicalRect,
-    UiRect, UiRootKey,
+    UiRect, UiRootKey, UiScrollFact,
 };
 
 use super::order::RootOrdered;
@@ -20,10 +20,11 @@ pub(super) struct RootLayoutFact {
     pub(super) visible: bool,
     pub(super) visible_on_surface: bool,
     pub(super) interaction: UiInteraction,
+    pub(super) scroll: Option<UiScrollFact>,
 }
 
 impl RootLayoutFact {
-    pub(super) fn bind(&self, layer: UiLayer) -> UiLayoutFact {
+    pub(super) fn bind(&self, layer: UiLayer, published: bool) -> UiLayoutFact {
         UiLayoutFact {
             key: self.key.clone(),
             root_key: self.root_key.clone(),
@@ -35,7 +36,12 @@ impl RootLayoutFact {
             clip_rect: self.clip_rect,
             visible: self.visible,
             visible_on_surface: self.visible_on_surface,
-            interaction: self.interaction,
+            interaction: if published {
+                self.interaction
+            } else {
+                UiInteraction::default()
+            },
+            scroll: if published { self.scroll } else { None },
         }
     }
 }

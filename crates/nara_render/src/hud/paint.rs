@@ -1,8 +1,9 @@
 use std::{collections::HashMap, ops::Range};
 
-use nara_asset::image::{ImageAsset, ImageContentHash};
+use nara_asset::image::{ImageAsset, ImageContentHash, ImageExtent};
 use nara_ui::kernel::{
-    UiEnvironment, UiImageId, UiMesh, UiPaintPrimitive, UiPhysicalRect, UiRect, UiResolvedBrush,
+    UiEnvironment, UiImageId, UiImageRegion, UiMesh, UiNineSlice, UiPaintPrimitive, UiPhysicalRect,
+    UiRect, UiResolvedBrush,
 };
 use thiserror::Error;
 
@@ -15,6 +16,7 @@ use super::{
 
 #[cfg(test)]
 mod geometry_tests;
+mod slice;
 #[cfg(test)]
 mod typography_tests;
 
@@ -146,23 +148,35 @@ impl Geometry {
                         .values()
                         .map(|radius| (radius * place.scale).min(half_limit));
                     if let Some(brush) = brush {
-                        let (texture, color) = match brush {
-                            UiResolvedBrush::Solid(color) => (Texture::White, color.components()),
-                            UiResolvedBrush::Image { image, tint } => {
-                                (self.image(hud, image)?, tint.components())
-                            }
+                        let mut quad = Quad {
+                            bounds,
+                            radii,
+                            ..Quad::default()
                         };
-                        self.quad(
-                            place,
-                            clip,
-                            Quad {
-                                bounds,
-                                color,
-                                texture,
-                                radii,
-                                ..Quad::default()
-                            },
-                        )?;
+                        match brush {
+                            UiResolvedBrush::Solid(color) => {
+                                quad.color = color.components();
+                                self.quad(place, clip, quad)?;
+                            }
+                            UiResolvedBrush::Image {
+                                image,
+                                tint,
+                                region,
+                                slice,
+                            } => {
+                                let (texture, extent) = self.image(hud, image)?;
+                                quad.texture = texture;
+                                quad.color = tint.components();
+                                quad.uv = region.unwrap_or(UiImageRegion::FULL).uv();
+                                if let Some(slice) =
+                                    slice.filter(|slice| *slice != UiNineSlice::default())
+                                {
+                                    self.image_slices(place, clip, quad, extent, slice)?;
+                                } else {
+                                    self.quad(place, clip, quad)?;
+                                }
+                            }
+                        }
                     }
                     if let Some(border) = border.filter(|border| border.width() > 0.0) {
                         self.quad(
@@ -218,7 +232,11 @@ impl Geometry {
         Ok(())
     }
 
-    fn image(&mut self, hud: &HudFrame, id: &UiImageId) -> Result<Texture, PaintError> {
+    fn image(
+        &mut self,
+        hud: &HudFrame,
+        id: &UiImageId,
+    ) -> Result<(Texture, ImageExtent), PaintError> {
         let image = hud
             .image(id)
             .ok_or_else(|| PaintError::MissingImage(id.clone()))?;
@@ -229,7 +247,7 @@ impl Geometry {
             }
             self.images.insert(hash, image.clone());
         }
-        Ok(Texture::Image(hash))
+        Ok((Texture::Image(hash), image.extent()))
     }
 
     fn quad(&mut self, place: Projection, clip: Scissor, quad: Quad) -> Result<(), PaintError> {

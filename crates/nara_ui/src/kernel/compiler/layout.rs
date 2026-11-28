@@ -29,7 +29,7 @@ pub(super) fn compute_layout(
             .map(|(index, node)| LayoutNode {
                 node: node.node,
                 children: &node.children,
-                style: taffy_style(node.node.style, index == 0, environment),
+                style: taffy_style(node.node, index == 0, environment),
                 cache: Cache::new(),
                 layout: Layout::new(),
             })

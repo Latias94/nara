@@ -19,9 +19,9 @@ impl UiSurfaceId {
 }
 
 use crate::kernel::{
-    UiActionId, UiColor, UiCornerRadii, UiImageId, UiInteraction, UiKey, UiLayer, UiMesh,
-    UiPhysicalRect, UiPoint, UiRect, UiRevision, UiRootKey, UiSemanticRole, UiSize, UiSnapPolicy,
-    UiSurfaceContentTransform,
+    UiActionId, UiColor, UiCornerRadii, UiImageId, UiImageRegion, UiInteraction, UiKey, UiLayer,
+    UiMesh, UiNineSlice, UiPhysicalRect, UiPoint, UiRect, UiRevision, UiRootKey, UiScrollFact,
+    UiSemanticRole, UiSize, UiSnapPolicy, UiSurfaceContentTransform,
 };
 use crate::text::TextLayout;
 
@@ -223,6 +223,11 @@ impl UiEnvironment {
         self.physical_rect(rect).unwrap_or_default()
     }
 
+    pub(crate) fn snap_unclipped(self, rect: UiRect) -> Option<UiPhysicalRect> {
+        self.content_transform
+            .snap_authored_rect(rect, self.snap_policy)
+    }
+
     #[must_use]
     pub fn physical_rect(self, rect: UiRect) -> Option<UiPhysicalRect> {
         self.content_transform
@@ -279,7 +284,12 @@ pub struct UiResolvedBorder {
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiResolvedBrush {
     Solid(UiColor),
-    Image { image: UiImageId, tint: UiColor },
+    Image {
+        image: UiImageId,
+        tint: UiColor,
+        region: Option<UiImageRegion>,
+        slice: Option<UiNineSlice>,
+    },
 }
 
 impl UiResolvedBorder {
@@ -312,6 +322,7 @@ pub struct UiLayoutFact {
     pub(crate) visible: bool,
     pub(crate) visible_on_surface: bool,
     pub(crate) interaction: UiInteraction,
+    pub(crate) scroll: Option<UiScrollFact>,
 }
 
 impl UiLayoutFact {
@@ -361,10 +372,16 @@ impl UiLayoutFact {
         self.visible
     }
 
-    /// Returns the exact immutable input declaration that produced this layout fact.
+    /// Returns the published interaction declaration. Retained layouts carry the default.
     #[must_use]
     pub const fn interaction(&self) -> UiInteraction {
         self.interaction
+    }
+
+    /// Returns the scroll geometry of a currently visible, successfully compiled viewport.
+    #[must_use]
+    pub const fn scroll(&self) -> Option<&UiScrollFact> {
+        self.scroll.as_ref()
     }
 }
 
@@ -374,6 +391,7 @@ pub enum UiPaintPrimitive {
     Rect {
         key: Option<UiKey>,
         rect: UiRect,
+        /// Snapped paint destination. Images retain their full extent for UV mapping.
         physical_rect: UiPhysicalRect,
         clip_rect: Option<UiRect>,
         brush: Option<UiResolvedBrush>,
@@ -474,6 +492,7 @@ pub struct UiFocusFact {
     pub(crate) rect: UiRect,
     pub(crate) visible_rect: UiRect,
     pub(crate) enabled: bool,
+    pub(crate) scroll_parent: Option<UiKey>,
 }
 
 impl UiFocusFact {
@@ -488,8 +507,21 @@ impl UiFocusFact {
         self.rect
     }
 
+    /// Returns the clipped allocation, empty when no part of the target was visible.
+    #[must_use]
     pub const fn visible_rect(&self) -> UiRect {
         self.visible_rect
+    }
+
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        !self.visible_rect.size().is_empty()
+    }
+
+    /// Returns the nearest usable scroll viewport that can expose this target.
+    #[must_use]
+    pub const fn scroll_parent(&self) -> Option<&UiKey> {
+        self.scroll_parent.as_ref()
     }
 
     #[must_use]
@@ -686,8 +718,8 @@ impl UiFrame {
         &self.hits
     }
 
-    /// Returns focus entries with visible physical bounds, including disabled controls that can
-    /// retain focus identity.
+    /// Returns visible focus entries and clipped entries that a scroll viewport can reveal.
+    /// Disabled controls can retain their identity. Check visibility before activating a target.
     #[must_use]
     pub fn focus_order(&self) -> &[UiFocusFact] {
         &self.focus

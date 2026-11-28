@@ -10,6 +10,7 @@ blake3.workspace = true
 icu_segmenter.workspace = true
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true }
+nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 parley.workspace = true
@@ -27,6 +28,7 @@ runtime = [
     "dep:nara_app",
     "dep:nara_asset",
     "nara_asset/runtime",
+    "dep:nara_core",
     "dep:nara_ecs",
     "dep:nara_input",
 ]
