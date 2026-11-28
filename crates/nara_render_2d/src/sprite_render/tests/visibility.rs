@@ -57,12 +57,8 @@ fn clip_culling_retains_f32_vertex_cancellation_inside_an_exactly_offscreen_boun
         Vec2::new(6.0, 0.5),
         Vec2::new(67_108_856.0, 0.0),
     );
-    let projected = crate::sprite_render::queue::project_sprite_to_view_with_uv(
-        &clip_view(),
-        &sprite,
-        TextureUvRect::FULL,
-    )
-    .unwrap();
+    let projected =
+        crate::sprite_render::queue::project_sprite(clip_view().mapping_2d().unwrap(), &sprite);
     let exact_left = f64::from(projected.center.x)
         - f64::from(projected.x_axis.x).abs()
         - f64::from(projected.y_axis.x).abs();
@@ -358,14 +354,19 @@ fn direct_tile_changes_are_reobserved_even_after_dirty_chunks_are_cleared() {
             .total_instances(),
         0
     );
+    let extracted = runtime.world().resource::<ExtractedSprites>();
+    let (&replacement_revision, replacement_geometry, _) =
+        extracted.tile_chunk(0, &extracted.as_slice()[0]).unwrap();
+    assert_eq!(replacement_geometry[0].center, Vec2::new(10.5, 0.5));
+    let replacement_geometry = Arc::clone(replacement_geometry);
+
     runtime.drive(Duration::ZERO).unwrap();
-    assert_eq!(
-        runtime
-            .world()
-            .resource::<SpriteBatches>()
-            .total_instances(),
-        1
-    );
+    let batches = runtime.world().resource::<SpriteBatches>();
+    assert_eq!(batches.total_instances(), 1);
+    let moved = batches.as_slice()[0].tile_chunk.as_ref().unwrap();
+    assert_eq!(moved.change, replacement_revision);
+    assert!(!Arc::ptr_eq(&moved.geometry, &replacement_geometry));
+    assert_eq!(moved.geometry[0].center, Vec2::splat(0.5));
     assert_eq!(
         runtime.world().resource::<QueuedSpriteItems>().as_slice()[0]
             .instance

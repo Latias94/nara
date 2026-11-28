@@ -11,8 +11,8 @@ use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMappi
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{
-    AmbientLight, DirectionalLight, Mesh3d, PointLight, ProceduralSky, SkinnedMesh, Skybox,
-    SpotLight, StandardMaterial, resolve_image_product,
+    AmbientLight, DirectionalLight, Mesh3d, MeshSkin3d, PointLight, ProceduralSky, SkinnedMesh,
+    Skybox, SpotLight, StandardMaterial, resolve_image_product,
 };
 
 use super::{
@@ -93,6 +93,7 @@ pub(super) struct Scene {
     pub(super) ambient: Vec3,
     pub(super) shadow_light: Option<usize>,
     environments: EnvironmentCache,
+    skin_palette: Vec<Mat4>,
 }
 
 pub(super) struct Background {
@@ -161,7 +162,8 @@ impl Scene {
             if !visibility.get() || !determinant.is_finite() || determinant == 0.0 {
                 continue;
             }
-            let normal = model.inverse().transpose();
+            let model_inverse = model.inverse();
+            let normal = model_inverse.transpose();
             if !normal.is_finite() {
                 continue;
             }
@@ -186,17 +188,25 @@ impl Scene {
             });
 
             let local_bounds = mesh.0.bounds();
-            let skin = world
-                .get::<SkinnedMesh>(entity)
-                .filter(|_| mesh.0.attributes().skin.is_some());
-            let skin_offset = self.joints.len() as u32;
-            let skin_count = skin.map_or(0, |skin| skin.joint_matrices().len() as u32);
-            let bounds = if let Some(skin) = skin {
-                self.joints
-                    .extend(skin.joint_matrices().iter().map(Mat4::to_cols_array_2d));
-                skinned_bounds(local_bounds, transform.affine(), skin.joint_matrices())
+            let palette: &[Mat4] = if mesh.0.attributes().skin.is_none() {
+                &[]
+            } else if let Some(binding) = world.get::<MeshSkin3d>(entity) {
+                binding.write_palette(world, model_inverse, &mut self.skin_palette);
+                self.skin_palette.as_slice()
             } else {
+                world
+                    .get::<SkinnedMesh>(entity)
+                    .map(SkinnedMesh::joint_matrices)
+                    .unwrap_or_default()
+            };
+            let skin_offset = self.joints.len() as u32;
+            let skin_count = palette.len() as u32;
+            self.joints
+                .extend(palette.iter().map(Mat4::to_cols_array_2d));
+            let bounds = if palette.is_empty() {
                 local_bounds.transformed(transform.affine())
+            } else {
+                skinned_bounds(local_bounds, transform.affine(), palette)
             };
 
             self.draws.push(Draw {

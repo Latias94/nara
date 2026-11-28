@@ -67,3 +67,7 @@ workflow = [
 name = "nara"
 path = "src/bin/nara.rs"
 required-features = ["workflow"]
+
+[[example]]
+name = "cook_pbr_fixture"
+required-features = ["delivery"]

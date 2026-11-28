@@ -254,7 +254,8 @@ fn authored_animation_targets_survive_scene_loading_cook_and_play_snapshots() {
         let new_target = entities[&target_path(101, &[entity_id(21), entity_id(13)])];
         let owner = entities[&target_path(101, &[entity_id(21), entity_id(12)])];
         let other_owner = entities[&target_path(102, &[entity_id(21), entity_id(12)])];
-        let scoped_target = entities[&target_path(101, &[entity_id(21), entity_id(11)])];
+        let scoped_id = target_path(101, &[entity_id(21), entity_id(11)]);
+        let scoped_target = entities[&scoped_id];
         let scene_target = entities[&entity_id(11)];
         let override_handle = world
             .get::<AnimationPlayer>(entities[&target_path(103, &[entity_id(12)])])
@@ -317,6 +318,40 @@ fn authored_animation_targets_survive_scene_loading_cook_and_play_snapshots() {
                 .x,
             9.0
         );
+
+        let world = app.world_mut().unwrap();
+        let direct_track = PropertyTrack::new(
+            Some(scoped_id),
+            ComponentTypeId::new(Transform2d::COMPONENT_ID),
+            "translation.x".parse().unwrap(),
+            vec![PropertyKeyframe::new(
+                Duration::ZERO,
+                KeyframeValue::F32(20.0),
+                Easing::Linear,
+            )],
+        )
+        .unwrap();
+        let direct = add_asset(
+            world,
+            PropertyAnimationClip::new(
+                STEP * 2,
+                PropertyPlaybackMode::Once,
+                vec![direct_track],
+                vec![],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        world
+            .get_mut::<AnimationPlayer>(owner)
+            .unwrap()
+            .play_weighted([(manual, 1.0), (direct, 1.0)])
+            .unwrap();
+        app.step_fixed(STEP).unwrap();
+        let world = app.world();
+        let x = |entity| world.get::<Transform2d>(entity).unwrap().translation.x;
+        assert_eq!(x(scoped_target), 16.0);
+        assert_eq!(x(scene_target), 9.0);
     }
 }
 

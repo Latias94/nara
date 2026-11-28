@@ -90,6 +90,21 @@ impl GpuContext {
         ))
     }
 
+    /// Requests a native device and enables the given immediate byte limit when supported.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn request_with_optional_immediates(
+        instance: wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'_>>,
+        immediate_size: u32,
+    ) -> Result<Self, WgpuRenderError> {
+        pollster::block_on(Self::request_device(
+            instance,
+            compatible_surface,
+            GpuDeviceRequirements::default(),
+            immediate_size,
+        ))
+    }
+
     pub async fn request_async(
         instance: wgpu::Instance,
         compatible_surface: Option<&wgpu::Surface<'_>>,
@@ -106,6 +121,15 @@ impl GpuContext {
         instance: wgpu::Instance,
         compatible_surface: Option<&wgpu::Surface<'_>>,
         requirements: GpuDeviceRequirements,
+    ) -> Result<Self, WgpuRenderError> {
+        Self::request_device(instance, compatible_surface, requirements, 0).await
+    }
+
+    async fn request_device(
+        instance: wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'_>>,
+        mut requirements: GpuDeviceRequirements,
+        optional_immediate_size: u32,
     ) -> Result<Self, WgpuRenderError> {
         let force_fallback_adapter = match std::env::var("NARA_WGPU_FORCE_FALLBACK").as_deref() {
             Ok("1") => true,
@@ -124,6 +148,15 @@ impl GpuContext {
             })
             .await
             .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
+        if optional_immediate_size > requirements.required_limits.max_immediate_size
+            && adapter.features().contains(wgpu::Features::IMMEDIATES)
+            && adapter.limits().max_immediate_size >= optional_immediate_size
+        {
+            requirements
+                .required_features
+                .insert(wgpu::Features::IMMEDIATES);
+            requirements.required_limits.max_immediate_size = optional_immediate_size;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("nara_render"),

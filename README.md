@@ -71,6 +71,13 @@ The [PBR demo](examples/pbr_demo.rs) draws a 3D scene and a 2D sprite into one t
 cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit
 ```
 
+Cook the small skinned fixture to exercise the archive and animation paths in the same demo.
+
+```text
+cargo run --locked -p nara_project --example cook_pbr_fixture -- pbr.npak
+cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit,scene-cooked -- --verify-cooked pbr.npak
+```
+
 On Linux, audio device support requires the ALSA development headers. Optional gamepad support
 requires the libudev development headers.
 

@@ -214,9 +214,15 @@ impl DesktopPresentationDriver {
                 }
             };
             if self.renderer.is_none() {
-                let context =
-                    GpuContext::request(instance, Some(&surface.handle)).map_err(desktop_error)?;
-                let mut renderer = Renderer::new(context);
+                #[cfg(feature = "sprite-render")]
+                let context = GpuContext::request_with_optional_immediates(
+                    instance,
+                    Some(&surface.handle),
+                    super::sprite_tile::TILE_VIEW_BYTES,
+                );
+                #[cfg(not(feature = "sprite-render"))]
+                let context = GpuContext::request(instance, Some(&surface.handle));
+                let mut renderer = Renderer::new(context.map_err(desktop_error)?);
                 if let Some(passes) = world.remove_non_send::<RenderPassRegistry>() {
                     *renderer.passes_mut() = passes;
                 }

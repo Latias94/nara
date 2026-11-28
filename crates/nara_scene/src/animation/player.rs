@@ -39,6 +39,11 @@ use super::{
     PropertyPlaybackMode,
 };
 
+mod blend;
+mod playback;
+
+use playback::Playback;
+
 const ID: PluginId = PluginId::new("nara.property-animation");
 const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(ID, PluginCategory::Runtime).requires_plugins(&[ASSET_PLUGIN_ID]);
@@ -80,13 +85,10 @@ pub enum PropertyAnimationEvent {
 /// Plays a property animation on this entity and other rows in its scene instance.
 #[derive(Component)]
 pub struct AnimationPlayer {
-    clip: Handle<PropertyAnimationClip>,
+    playback: Playback,
     pub clock: AnimationClock,
-    elapsed: Duration,
     speed: f32,
     playing: bool,
-    sampled: bool,
-    completed: bool,
     error: Option<PropertyAnimationError>,
     generated_by_source: bool,
     following_source: bool,
@@ -99,13 +101,10 @@ impl AnimationPlayer {
     #[must_use]
     pub const fn new(clip: Handle<PropertyAnimationClip>) -> Self {
         Self {
-            clip,
+            playback: Playback::new(clip),
             clock: AnimationClock::Fixed,
-            elapsed: Duration::ZERO,
             speed: 1.0,
             playing: true,
-            sampled: false,
-            completed: false,
             error: None,
             generated_by_source: false,
             following_source: false,
@@ -117,20 +116,63 @@ impl AnimationPlayer {
     /// Starts the selected clip from zero and gives playback ownership to the caller.
     /// Track UUIDs still resolve through the entity's authored scope when present.
     pub fn play(&mut self, clip: Handle<PropertyAnimationClip>) {
-        self.clip = clip;
+        self.playback = Playback::new(clip);
+        self.start_manual_playback();
+    }
+
+    /// Starts the supplied clips from zero and gives playback ownership to the caller.
+    /// Positive weights are normalized per field over the clips that animate it. Discrete
+    /// values use the highest weight, with ties going to the first supplied clip. Zero
+    /// weights are ignored. Weights must be finite and nonnegative, with at least one
+    /// positive weight and a distinct handle for each positive entry.
+    ///
+    /// A mix of multiple clips requires prepared property writers. Successful samples
+    /// emit events in clip order. Each clip uses its own playback mode and the player
+    /// stops once all clips have completed. Invalid weights leave playback unchanged.
+    pub fn play_weighted(
+        &mut self,
+        clips: impl IntoIterator<Item = (Handle<PropertyAnimationClip>, f32)>,
+    ) -> Result<(), PropertyAnimationError> {
+        self.playback = Playback::weighted(clips)?;
+        self.start_manual_playback();
+        Ok(())
+    }
+
+    /// Linearly transfers the current clip weights to `clip` over the given duration.
+    /// An already active destination keeps its time. A new clip starts at zero. A fade
+    /// interrupted by a new destination starts at the last applied weights. A request
+    /// for the sole clip or the current fade destination keeps the current playback.
+    ///
+    /// This takes playback ownership and starts playback, like [`Self::play`]. Clip
+    /// clocks and fade progress use the selected clock and playback speed. Pause or an
+    /// unavailable contributing clip holds the current sample. Only positive weights
+    /// contribute, so a field holds its last value after its last writer fades out.
+    /// Fades require prepared property writers. Zero duration calls [`Self::play`].
+    pub fn cross_fade_to(&mut self, clip: Handle<PropertyAnimationClip>, duration: Duration) {
+        if duration.is_zero() {
+            self.play(clip);
+        } else if self.playback.cross_fade_to(clip, duration) {
+            self.start_manual_playback();
+        }
+    }
+
+    /// Resets each configured clip and any active fade to its start.
+    pub fn restart(&mut self) {
+        self.playback.restart();
+        self.start_playback();
+    }
+
+    fn start_playback(&mut self) {
+        self.playing = true;
+        self.error = None;
+        self.sampling = false;
+    }
+
+    fn start_manual_playback(&mut self) {
         self.generated_by_source = false;
         self.following_source = false;
         self.asset_revision = None;
-        self.restart();
-    }
-
-    pub fn restart(&mut self) {
-        self.elapsed = Duration::ZERO;
-        self.playing = true;
-        self.sampled = false;
-        self.completed = false;
-        self.error = None;
-        self.sampling = false;
+        self.start_playback();
     }
 
     pub fn pause(&mut self) {
@@ -138,7 +180,7 @@ impl AnimationPlayer {
     }
 
     pub fn resume(&mut self) {
-        if !self.completed {
+        if !self.playback.completed() {
             self.playing = true;
             self.error = None;
         }
@@ -152,14 +194,16 @@ impl AnimationPlayer {
         Ok(())
     }
 
+    /// Returns the sole clip, the first positive-weight clip, or the fade destination.
     #[must_use]
     pub const fn clip(&self) -> Handle<PropertyAnimationClip> {
-        self.clip
+        self.playback.clip()
     }
 
+    /// Returns the last committed elapsed time of the clip reported by [`Self::clip`].
     #[must_use]
     pub const fn elapsed(&self) -> Duration {
-        self.elapsed
+        self.playback.elapsed()
     }
 
     #[must_use]
@@ -173,10 +217,10 @@ impl AnimationPlayer {
     }
 
     fn apply_source(&mut self, clip: Handle<PropertyAnimationClip>) {
-        let changed_clip = self.clip != clip;
+        let changed_clip = !self.playback.is_single_clip(clip);
         if changed_clip {
-            self.clip = clip;
-            self.restart();
+            self.playback = Playback::new(clip);
+            self.start_playback();
         }
         if changed_clip || !self.following_source {
             self.asset_revision = None;
@@ -186,7 +230,7 @@ impl AnimationPlayer {
 
     fn observe_revision(&mut self, revision: AssetSlotRevision) {
         if self.asset_revision.is_some() {
-            let paused = !self.playing && !self.completed && self.error.is_none();
+            let paused = !self.playing && !self.playback.completed() && self.error.is_none();
             self.restart();
             self.playing = !paused;
         }
@@ -198,6 +242,14 @@ impl AnimationPlayer {
 pub enum PropertyAnimationError {
     #[error("animation speed must be finite and nonnegative")]
     InvalidSpeed,
+    #[error("animation blend weights must be finite and nonnegative")]
+    InvalidWeight,
+    #[error("an animation blend requires at least one positive weight")]
+    EmptyBlend,
+    #[error("positive animation blend entries must use distinct clips")]
+    DuplicateBlendClip,
+    #[error("animation blending requires a prepared property applier for '{0}'")]
+    UnpreparedBlendApplier(ComponentTypeId),
     #[error("the animation target {0} is absent from this scene instance")]
     MissingTarget(EntityUuid),
     #[error("the animation target does not have component '{0}'")]
@@ -373,7 +425,7 @@ fn hydrate_players(
                     player.apply_source(handle);
                 }
                 if player.following_source
-                    && player.clip == handle
+                    && player.clip() == handle
                     && player.asset_revision.as_ref() != Some(&revision)
                 {
                     player.observe_revision(revision);
@@ -568,8 +620,8 @@ pub fn validate_prepared_animation(
     Ok(())
 }
 
-pub(super) struct PropertySample<'a> {
-    pub(super) target: Option<EntityUuid>,
+pub(super) struct PropertySample<'a, T = Option<EntityUuid>> {
+    pub(super) target: T,
     pub(super) component: &'a ComponentTypeId,
     pub(super) path: &'a ComponentFieldPath,
     pub(super) value: Cow<'a, KeyframeValue>,
@@ -591,19 +643,39 @@ pub(super) fn apply_sample<'a>(
                 )
             })
         });
+    apply_properties(
+        world,
+        samples.into_iter(),
+        has_custom,
+        |world, target| match target {
+            Some(id) => scene_target(world, owner, id).map(|(_, entity)| Some(entity)),
+            None => Ok(world.get_entity(owner).ok().map(|_| owner)),
+        },
+    )
+}
+
+fn apply_properties<'a, T: Copy>(
+    world: &mut World,
+    samples: impl Iterator<Item = PropertySample<'a, T>>,
+    immediate: bool,
+    resolve_target: impl Fn(&World, T) -> Result<Option<Entity>, PropertyAnimationError>,
+) -> Result<bool, PropertyAnimationError> {
     let mut staged = HashMap::new();
     let mut writes = Vec::new();
     for sample in samples {
-        let target = match sample.target {
-            Some(id) => scene_target(world, owner, id)?,
-            None if world.get_entity(owner).is_ok() => owner,
-            None => return Ok(false),
+        let Some(target) = resolve_target(world, sample.target)? else {
+            return Ok(false);
         };
         // Custom callbacks can change components and registered writers between tracks.
         let applier = world
             .get_resource::<PropertyAppliers>()
             .and_then(|appliers| appliers.get(sample.component));
         if let Some(PropertyApplier::Custom(write)) = applier {
+            if !immediate {
+                return Err(PropertyAnimationError::UnpreparedBlendApplier(
+                    sample.component.clone(),
+                ));
+            }
             match write(world, target, sample.path, sample.value.as_ref())? {
                 PropertyWrite::Applied => continue,
                 PropertyWrite::Waiting => return Ok(false),
@@ -611,12 +683,12 @@ pub(super) fn apply_sample<'a>(
             }
         }
         match prepare_property(world, target, &sample, applier, &mut staged)? {
-            PreparedPropertyWrite::Ready(write) if has_custom => write(world),
+            PreparedPropertyWrite::Ready(write) if immediate => write(world),
             PreparedPropertyWrite::Ready(write) => writes.push(write),
             PreparedPropertyWrite::Unchanged | PreparedPropertyWrite::Unhandled => {}
             PreparedPropertyWrite::Waiting => return Ok(false),
         }
-        if has_custom {
+        if immediate {
             staged.clear();
         }
     }
@@ -626,10 +698,10 @@ pub(super) fn apply_sample<'a>(
     Ok(true)
 }
 
-fn prepare_property<'a>(
+fn prepare_property<'a, T>(
     world: &World,
     entity: Entity,
-    sample: &PropertySample<'a>,
+    sample: &PropertySample<'a, T>,
     applier: Option<PropertyApplier>,
     staged: &mut HashMap<(Entity, &'a ComponentTypeId), Option<ComponentValue>>,
 ) -> Result<PreparedPropertyWrite, PropertyAnimationError> {
@@ -934,42 +1006,18 @@ fn advance_players(
         if !player.playing || player.clock != clock {
             continue;
         }
-        let handle = player.clip;
-        let Some(clip) = world
-            .resource::<Assets<PropertyAnimationClip>>()
-            .get(handle)
-            .cloned()
-        else {
-            continue;
-        };
-        let duration = clip.duration();
-        let before = player.elapsed;
-        let first = !player.sampled;
-        let delta = before.saturating_add(
+        let scaled_delta =
             Duration::try_from_secs_f64(delta.as_secs_f64() * f64::from(player.speed))
-                .unwrap_or(Duration::MAX),
-        );
-        let after = if clip.mode() == PropertyPlaybackMode::Once {
-            delta.min(duration)
-        } else {
-            delta
-        };
-        let completed = clip.mode() == PropertyPlaybackMode::Once && after == duration;
-        if !first && before == after && !completed {
+                .unwrap_or(Duration::MAX);
+        let assets = world.resource::<Assets<PropertyAnimationClip>>();
+        let Some(step) = player.playback.step(assets, scaled_delta) else {
             continue;
-        }
-        let phase = sample_time(after, duration, clip.mode());
+        };
         let Some(mut player) = world.get_mut::<AnimationPlayer>(entity) else {
             continue;
         };
         player.bypass_change_detection().sampling = true;
-        let sample = clip.tracks().iter().map(|track| PropertySample {
-            target: track.target_child,
-            component: &track.component,
-            path: &track.path,
-            value: track.sample(phase),
-        });
-        let applied = apply_sample(world, entity, sample);
+        let applied = step.apply(world, entity);
         let Some(mut player) = world.get_mut::<AnimationPlayer>(entity) else {
             continue;
         };
@@ -986,20 +1034,14 @@ fn advance_players(
                 continue;
             }
         }
-        player.elapsed = after;
-        player.sampled = true;
-        player.completed = completed;
-        if completed {
+        step.commit(&mut player.playback);
+        if player.playback.completed() {
             player.playing = false;
         }
-        let mut events = world.resource_mut::<Messages<PropertyAnimationEvent>>();
-        write_markers(&mut events, entity, handle, &clip, first, before, after);
-        if completed {
-            events.write(PropertyAnimationEvent::Completed {
-                entity,
-                clip: handle,
-            });
-        }
+        step.write_events(
+            &mut world.resource_mut::<Messages<PropertyAnimationEvent>>(),
+            entity,
+        );
     }
 }
 
@@ -1007,7 +1049,7 @@ fn scene_target(
     world: &World,
     entity: Entity,
     authored: EntityUuid,
-) -> Result<Entity, PropertyAnimationError> {
+) -> Result<(EntityUuid, Entity), PropertyAnimationError> {
     let target = world
         .get::<AnimationTargetScope>(entity)
         .map_or(authored, |scope| scope.resolve(authored));
@@ -1016,6 +1058,7 @@ fn scene_target(
         .and_then(|member| world.get_resource::<SceneManager>()?.entities(member.0))
         .and_then(|entities| entities.get(&target).copied())
         .filter(|&resolved| world.get_entity(resolved).is_ok())
+        .map(|resolved| (target, resolved))
         .ok_or(PropertyAnimationError::MissingTarget(authored))
 }
 

@@ -96,7 +96,7 @@ jobs:
           --test schema_registration --test kernel --test text --test clip --test sprite_animation --test generation_workflow
           --test spatial_presentation --test editor_session --test project_authoring --test compact_asset_reference --test authoring
           --test prefab --test schema_v2 --test project_asset_database --test compact_float_defaults --test derive_ui
-          --test cooked --test cooked_assets --test tileset --test property_animation_clip --test animation_runtime --test animation_transactions
+          --test cooked --test cooked_assets --test tileset --test property_animation_clip --test animation_runtime --test animation_transactions --test animation_blending
           --test camera_rig --test particles --test import_cache --test import_image --test runtime_loading
           --test runtime_sprite_assets --test runtime_scene --test scene_physics
           --features nara/scene-cook,nara/physics-2d,nara_asset/tasks,nara_asset/cook,nara_asset/image-import,nara_asset/hot-reload,nara_input/gamepad,nara_project/delivery,nara_scene/cook,nara_scene/runtime,nara_scene/save,nara_reflect/serde,nara_reflect/postcard,nara_render_2d/animation,nara_render_2d/material-authoring,nara_render_2d/sprite-render,nara_render_2d/sprite-source-hydration,nara_ui/runtime
@@ -117,12 +117,14 @@ jobs:
           cargo nextest run --locked -p nara -p nara_render_2d --lib --test ordered_hierarchy
           --features nara/render-wgpu,nara/presentation-ui,nara/presentation-2d,nara_render_2d/desktop-winit --run-ignored only
           --no-tests fail --no-fail-fast --test-threads 1
-      - name: Verify mixed 2D and 3D rendering on software Vulkan
+      - name: Cook and verify mixed 2D and 3D rendering on software Vulkan
         if: runner.os == 'Linux'
         env:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
-        run: cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit -- --verify
+        run: |
+          cargo run --locked -p nara_project --example cook_pbr_fixture -- "$RUNNER_TEMP/nara-pbr.npak"
+          cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit,scene-cooked -- --verify-cooked "$RUNNER_TEMP/nara-pbr.npak"
       - name: Test the editor overlay on software Vulkan
         if: runner.os == 'Linux'
         env:

@@ -2,12 +2,31 @@
 
 use std::time::Duration;
 
-use crate::{CapturedRenderTime, ExtractedView};
+use crate::{CapturedRenderTime, ExtractedView, ViewMapping2d};
 use bytemuck::{Pod, Zeroable};
 use nara_app::{RealTime, RenderTime, RuntimeTimeSettings, VirtualTime};
 
 pub(crate) const VIEW_UNIFORM_BYTES: u64 = crate::material::__STOCK_VIEW_UNIFORM_BYTES as u64;
 const TIME_PERIOD_SECONDS: u64 = 3_600;
+
+/// Compact world-to-clip affine for the tile vertex stage.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct WgpuTileView {
+    linear: [f32; 4],
+    translation: [f32; 4],
+}
+
+impl From<ViewMapping2d> for WgpuTileView {
+    fn from(mapping: ViewMapping2d) -> Self {
+        let [[xx, xy, _], [yx, yy, _], [tx, ty, _]] =
+            mapping.world_to_clip_matrix().to_cols_array_2d();
+        Self {
+            linear: [xx, xy, yx, yy],
+            translation: [tx, ty, 0.0, 0.0],
+        }
+    }
+}
 
 /// Exact WGSL `NaraView` storage, captured before native preparation.
 ///

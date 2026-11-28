@@ -137,7 +137,8 @@ impl TextureUvRect {
 #[derive(Debug, Default, Clone, PartialEq, Resource)]
 pub struct ExtractedSprites {
     sprites: Vec<ExtractedSprite>,
-    tile_chunks: BTreeMap<(Entity, TileChunkCoord), DirtyTileChunk>,
+    tile_chunks: BTreeMap<(Entity, TileChunkCoord), (DirtyTileChunk, Arc<[SpriteInstance]>)>,
+    tile_offsets: Vec<usize>,
 }
 
 impl ExtractedSprites {
@@ -148,19 +149,73 @@ impl ExtractedSprites {
     pub(crate) fn clear(&mut self) {
         self.sprites.clear();
         self.tile_chunks.clear();
+        self.tile_offsets.clear();
     }
 
-    pub(crate) fn add_tile_chunks(
+    pub(super) fn capture_tile_chunks(
         &mut self,
         entity: Entity,
-        chunks: impl Iterator<Item = DirtyTileChunk>,
+        start: usize,
+        revisions: impl Iterator<Item = DirtyTileChunk>,
+        previous: &Self,
     ) {
-        self.tile_chunks
-            .extend(chunks.map(|chunk| ((entity, chunk.coord), chunk)));
+        if start == self.sprites.len() {
+            return;
+        }
+        self.tile_offsets.resize(self.sprites.len(), 0);
+        let mut cells = BTreeMap::<TileChunkCoord, Vec<usize>>::new();
+        for (offset, sprite) in self.sprites[start..].iter().enumerate() {
+            if let ExtractedSpriteKind::TilemapCell { coord, .. } = sprite.kind {
+                cells.entry(coord.chunk()).or_default().push(start + offset);
+            }
+        }
+        for change in revisions {
+            let Some(mut indices) = cells.remove(&change.coord) else {
+                continue;
+            };
+            // A visible run can use a single instance range whenever its cells stay adjacent
+            // in painter order. Each cell in this chunk has the same layer, Z and sort key.
+            indices.sort_unstable_by(|&left, &right| {
+                super::queue::compare_world_sort_y(
+                    self.sprites[left].world_sort_y,
+                    self.sprites[right].world_sort_y,
+                )
+                .then_with(|| left.cmp(&right))
+            });
+            for (offset, &index) in indices.iter().enumerate() {
+                self.tile_offsets[index] = offset;
+            }
+            let instances = indices
+                .iter()
+                .map(|&index| SpriteInstance::from_world(&self.sprites[index]));
+            let key = (entity, change.coord);
+            // Local revisions can repeat on replacement and do not track transforms or atlas
+            // changes. Reuse the immutable geometry identity while the world vertices agree.
+            let geometry = previous
+                .tile_chunks
+                .get(&key)
+                .filter(|(_, geometry)| {
+                    geometry.len() == indices.len()
+                        && geometry
+                            .iter()
+                            .zip(instances.clone())
+                            .all(|(old, new)| old.vertex_bits() == new.vertex_bits())
+                })
+                .map_or_else(|| instances.collect(), |(_, geometry)| Arc::clone(geometry));
+            self.tile_chunks.insert(key, (change, geometry));
+        }
     }
 
-    pub(crate) fn tile_chunk(&self, entity: Entity, coord: TileCoord) -> Option<DirtyTileChunk> {
-        self.tile_chunks.get(&(entity, coord.chunk())).copied()
+    pub(super) fn tile_chunk(
+        &self,
+        index: usize,
+        sprite: &ExtractedSprite,
+    ) -> Option<(&DirtyTileChunk, &Arc<[SpriteInstance]>, usize)> {
+        let ExtractedSpriteKind::TilemapCell { coord, .. } = sprite.kind else {
+            return None;
+        };
+        let (change, geometry) = self.tile_chunks.get(&(sprite.entity, coord.chunk()))?;
+        Some((change, geometry, self.tile_offsets[index]))
     }
 
     #[must_use]
@@ -189,6 +244,36 @@ pub struct SpriteInstance {
 }
 
 impl SpriteInstance {
+    fn from_world(sprite: &ExtractedSprite) -> Self {
+        Self {
+            center: sprite.world_center,
+            x_axis: sprite.world_x_axis,
+            y_axis: sprite.world_y_axis,
+            color: sprite.color,
+            uv: sprite.texture_region,
+        }
+    }
+
+    fn vertex_bits(self) -> [u32; 14] {
+        [
+            self.center.x,
+            self.center.y,
+            self.x_axis.x,
+            self.x_axis.y,
+            self.y_axis.x,
+            self.y_axis.y,
+            self.color.r,
+            self.color.g,
+            self.color.b,
+            self.color.a,
+            self.uv.min.x,
+            self.uv.min.y,
+            self.uv.size.x,
+            self.uv.size.y,
+        ]
+        .map(f32::to_bits)
+    }
+
     #[must_use]
     pub const fn axis_aligned(center: Vec2, half_size: Vec2, color: Color) -> Self {
         Self {
@@ -226,12 +311,24 @@ pub struct QueuedSpriteItem {
     pub tile_chunk: Option<SpriteTileChunk>,
 }
 
-/// Source revision and View identity of clip-space instances from one tile chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// The beginning of a visible run in one immutable world-space tile chunk.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpriteTileChunk {
     pub view: RenderViewId,
     pub entity: Entity,
     pub change: DirtyTileChunk,
+    pub(crate) geometry: Arc<[SpriteInstance]>,
+    pub(crate) first_instance: usize,
+}
+
+impl SpriteTileChunk {
+    pub(super) fn is_followed_by(&self, count: usize, next: &Self) -> bool {
+        self.view == next.view
+            && self.entity == next.entity
+            && self.change == next.change
+            && Arc::ptr_eq(&self.geometry, &next.geometry)
+            && self.first_instance.checked_add(count) == Some(next.first_instance)
+    }
 }
 
 /// One material binding and its exact Image versions frozen during Extract.
@@ -307,6 +404,7 @@ pub struct SpriteBatch {
     pub material: SpriteMaterialKey,
     pub image: Option<PreparedImageSnapshot>,
     pub material_extension: Option<Arc<PreparedMaterial2d>>,
+    /// Visible clip-space quads. Resident tiles reference their world-space geometry separately.
     pub instances: Vec<SpriteInstance>,
     pub tile_chunk: Option<SpriteTileChunk>,
 }

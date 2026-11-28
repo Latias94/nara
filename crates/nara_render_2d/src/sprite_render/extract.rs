@@ -170,9 +170,7 @@ pub(crate) fn extract_sprites(
             scratch.stats.missing_tilesets = scratch.stats.missing_tilesets.saturating_add(1);
             continue;
         }
-        scratch
-            .sprites
-            .add_tile_chunks(entity, tilemap.chunk_revisions());
+        let first_cell = scratch.sprites.len();
         let mut context = TilemapExtractionContext::new(entity, tilemap, tileset, global);
         for (coord, cell) in tilemap.cells() {
             let source_order = scratch.sprites.len() as u64;
@@ -188,6 +186,12 @@ pub(crate) fn extract_sprites(
             scratch.stats.extracted_tile_cells =
                 scratch.stats.extracted_tile_cells.saturating_add(1);
         }
+        scratch.sprites.capture_tile_chunks(
+            entity,
+            first_cell,
+            tilemap.chunk_revisions(),
+            &extracted,
+        );
     }
 
     std::mem::swap(&mut *extracted, &mut scratch.sprites);

@@ -14,9 +14,13 @@ mod canvas;
     )
 ))]
 pub mod desktop;
+#[cfg(feature = "sprite-render")]
+mod lighting;
 mod renderer;
 #[cfg(feature = "sprite-render")]
 mod sprite_tile;
+#[cfg(feature = "sprite-render")]
+pub use lighting::LightPass2d;
 pub use nara_render_core::gpu::post_process::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};
 pub use nara_render_core::gpu::*;
 pub use renderer::{RenderFrameOutput, RenderInput, RenderReport, Renderer};

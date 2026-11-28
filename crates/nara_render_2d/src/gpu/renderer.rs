@@ -27,8 +27,10 @@ const SCENE_PASS: PassId = PassId("nara.scene");
 const COMPOSITE_PASS: PassId = PassId("nara.composite");
 
 const SCENE_COLOR: ResourceId = ResourceId("scene.color");
+const LIGHT_LAYER: ResourceId = ResourceId("scene.light_layer");
 const BLOOM_SCRATCH: [ResourceId; 2] = [ResourceId("bloom.a"), ResourceId("bloom.b")];
 const COMPOSITED_COLOR: ResourceId = ResourceId("composited.color");
+const MAX_SCENE_TARGETS: usize = 4;
 
 /// Immutable CPU geometry and resource snapshots for a single destination.
 #[derive(Clone)]
@@ -39,6 +41,8 @@ pub struct RenderInput {
     hdr: Option<HdrSettings>,
     #[cfg(feature = "sprite-render")]
     sprites: crate::sprite_render::SpriteBatches,
+    #[cfg(feature = "sprite-render")]
+    lighting: Option<crate::lighting::LightingSnapshot2d>,
 }
 
 impl RenderInput {
@@ -65,6 +69,19 @@ impl RenderInput {
                     HdrSettings::default()
                 }
             });
+        let needs_hdr = has_3d || hdr.needs_tone_mapping() || post_process.is_active();
+        #[cfg(feature = "sprite-render")]
+        let lighting = if packet
+            .views()
+            .iter()
+            .any(|view| view.mapping_2d().is_some())
+        {
+            crate::lighting::capture_lighting_2d(world)
+        } else {
+            None
+        };
+        #[cfg(feature = "sprite-render")]
+        let needs_hdr = needs_hdr || lighting.is_some();
         Self {
             clear: world
                 .get_resource::<ClearColor>()
@@ -72,12 +89,14 @@ impl RenderInput {
                 .unwrap_or_default()
                 .0,
             post_process,
-            hdr: (has_3d || hdr.needs_tone_mapping() || post_process.is_active()).then_some(hdr),
+            hdr: needs_hdr.then_some(hdr),
             #[cfg(feature = "sprite-render")]
             sprites: world
                 .get_resource::<crate::sprite_render::SpriteBatches>()
                 .cloned()
                 .unwrap_or_default(),
+            #[cfg(feature = "sprite-render")]
+            lighting,
             packet,
         }
     }
@@ -94,6 +113,11 @@ impl RenderInput {
     #[must_use]
     pub const fn post_process(&self) -> PostProcess2d {
         self.post_process
+    }
+
+    #[cfg(feature = "sprite-render")]
+    pub(super) fn lighting(&self) -> Option<&crate::lighting::LightingSnapshot2d> {
+        self.lighting.as_ref()
     }
 
     #[cfg(feature = "sprite-render")]
@@ -311,7 +335,7 @@ impl Renderer {
             };
             self.validate_extent(input, extent)?;
             let plan = self.compile_frame_plan(input)?;
-            let mut slots = [None; 3];
+            let mut slots = [None; MAX_SCENE_TARGETS];
             for (index, &descriptor) in plan.slot_descriptors().iter().enumerate() {
                 let slot = scratch
                     .iter()
@@ -423,7 +447,7 @@ impl Renderer {
         let plan = self.compile_frame_plan(frame)?;
         self.targets
             .check_available(plan.slot_descriptors().len() + usize::from(image_output))?;
-        let mut leases = [None, None, None];
+        let mut leases = std::array::from_fn(|_| None);
         for (slot, &descriptor) in leases.iter_mut().zip(plan.slot_descriptors()) {
             *slot = Some(self.targets.acquire(&self.context, descriptor, work)?);
         }
@@ -435,10 +459,15 @@ impl Renderer {
         frame: &RenderInput,
     ) -> Result<Arc<CompiledRenderGraph<PooledTextureDescriptor>>, WgpuRenderError> {
         let canvas = frame.packet.world_canvas();
+        #[cfg(feature = "sprite-render")]
+        let lighting = frame.lighting().is_some();
+        #[cfg(not(feature = "sprite-render"))]
+        let lighting = false;
         let key = FramePlanKey {
             extent: canvas.map_or(frame.packet.target().extent(), |canvas| canvas.extent()),
             canvas: canvas.is_some(),
             hdr: frame.hdr.is_some(),
+            lighting,
             bloom: frame
                 .hdr
                 .filter(|_| frame.post_process.has_bloom())
@@ -500,7 +529,12 @@ impl Renderer {
             match *pass {
                 SCENE_PASS => {
                     #[cfg(feature = "sprite-render")]
-                    self.scene.execute(&mut context, frame, &mut self.passes)?;
+                    self.scene.execute(
+                        &mut context,
+                        frame,
+                        &mut self.passes,
+                        attachment(LIGHT_LAYER),
+                    )?;
                     #[cfg(not(feature = "sprite-render"))]
                     {
                         let views = frame.packet.views();
@@ -632,6 +666,7 @@ struct FramePlanKey {
     extent: Extent2d,
     canvas: bool,
     hdr: bool,
+    lighting: bool,
     bloom: Option<BloomMode>,
 }
 
@@ -679,13 +714,25 @@ impl FramePlanKey {
         } else {
             graph.import(SCENE_COLOR);
         }
-        graph.add_pass(SCENE_PASS, &[], &[SCENE_COLOR], &[]);
+        let scene_outputs = [SCENE_COLOR, LIGHT_LAYER];
+        if self.lighting {
+            graph.transient(
+                LIGHT_LAYER,
+                PooledTextureDescriptor::target(self.extent, PostProcessPass::FORMAT),
+            );
+        }
+        graph.add_pass(
+            SCENE_PASS,
+            &[],
+            &scene_outputs[..1 + usize::from(self.lighting)],
+            &[],
+        );
         passes.append_overlays(&mut graph, color);
         Ok(graph.compile()?)
     }
 }
 
-struct SceneTargets([Option<Arc<TextureLease>>; 3]);
+struct SceneTargets([Option<Arc<TextureLease>>; MAX_SCENE_TARGETS]);
 
 impl SceneTargets {
     fn discard(&self) {

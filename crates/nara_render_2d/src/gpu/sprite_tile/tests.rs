@@ -26,12 +26,25 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
         ),
         view(RenderTarget::PrimaryWindow, 1, 4, ViewLoadOp::Load),
     ];
-    let chunk = tile_chunk(&views[0], 0, 1);
+    let world_quads = [
+        SpriteInstance::axis_aligned(Vec2::ZERO, Vec2::ONE, Color::WHITE),
+        SpriteInstance::axis_aligned(Vec2::ZERO, Vec2::ONE, Color::BLACK),
+    ];
+    let chunk = tile_chunk(&views[0], 0, 1, world_quads);
+    let second_run = SpriteTileChunk {
+        first_instance: 1,
+        ..chunk.clone()
+    };
+    let other_view = SpriteTileChunk {
+        view: views[1].id,
+        ..chunk.clone()
+    };
     let batches = [
-        batch(&views[0], 0, Color::WHITE, Some(chunk)),
+        batch(&views[0], 0, Color::WHITE, Some(chunk.clone())),
         batch(&views[1], 1, Color::WHITE, None),
         batch(&views[0], 0, Color::BLACK, None),
-        batch(&views[0], 0, Color::BLACK, Some(chunk)),
+        batch(&views[0], 0, Color::BLACK, Some(second_run)),
+        batch(&views[1], 1, Color::WHITE, Some(other_view)),
     ];
     let geometry = FrameGeometry::collect(
         &views,
@@ -46,7 +59,11 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
     assert_eq!(first[1].instances, 1..2);
     assert_eq!(first[2].instances, 1..2);
     assert_eq!(geometry.views[1].batches[0].instances, 0..1);
-    assert_eq!(geometry.chunks[&chunk].len(), 2);
+    assert_eq!(geometry.views[1].batches[1].instances, 0..1);
+    assert!(Arc::ptr_eq(
+        &chunk.geometry,
+        &batches[4].tile_chunk.as_ref().unwrap().geometry
+    ));
     assert_eq!(geometry.dynamic.len(), 2);
 
     let mut foreign_chunk = batches[0].clone();
@@ -54,6 +71,12 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
     foreign_chunk.view_order = views[1].order;
     assert!(matches!(
         FrameGeometry::collect(&views, [(foreign_chunk.view_index, &foreign_chunk)]),
+        Err(WgpuRenderError::InvalidTarget(_))
+    ));
+    let mut overrun = batches[3].clone();
+    overrun.instances.push(world_quads[0]);
+    assert!(matches!(
+        FrameGeometry::collect(&views, [(overrun.view_index, &overrun)]),
         Err(WgpuRenderError::InvalidTarget(_))
     ));
 }
@@ -93,8 +116,14 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
         binding,
         textures: Vec::new(),
     });
+    let quad = SpriteInstance::axis_aligned(Vec2::ZERO, Vec2::ONE, Color::WHITE);
     let mut batches = [
-        batch(&views[0], 0, Color::WHITE, None),
+        batch(
+            &views[0],
+            0,
+            Color::WHITE,
+            Some(tile_chunk(&views[0], 0, 1, [quad])),
+        ),
         batch(&views[1], 1, Color::WHITE, None),
     ];
     for batch in &mut batches {
@@ -105,7 +134,7 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
         batches.iter().map(|batch| (batch.view_index, batch)),
     )
     .unwrap();
-    let bytes = pack_uniforms(&mut geometry, &views, None, 256).unwrap();
+    let bytes = pack_uniforms(&mut geometry, &views, None, Projection::TileImmediate, 256).unwrap();
     let [first, second] = &geometry.views[..] else {
         panic!("two test views")
     };
@@ -149,7 +178,12 @@ fn view(target: RenderTarget, order: i32, x: u32, load: ViewLoadOp) -> Extracted
     }
 }
 
-fn tile_chunk(view: &ExtractedView, x: i32, revision: u64) -> SpriteTileChunk {
+fn tile_chunk(
+    view: &ExtractedView,
+    x: i32,
+    revision: u64,
+    geometry: impl Into<Arc<[SpriteInstance]>>,
+) -> SpriteTileChunk {
     SpriteTileChunk {
         view: view.id,
         entity: nara_ecs::Entity::PLACEHOLDER,
@@ -157,6 +191,8 @@ fn tile_chunk(view: &ExtractedView, x: i32, revision: u64) -> SpriteTileChunk {
             coord: TileCoord::new(x, 0).chunk(),
             revision,
         },
+        geometry: geometry.into(),
+        first_instance: 0,
     }
 }
 

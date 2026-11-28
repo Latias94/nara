@@ -33,6 +33,9 @@ uniform format. `nara_ui` owns game HUD encoding under its `wgpu` feature.
 - Targets with 3D views default to ACES and multiscale bloom when bloom is enabled. `HdrSettings`
   selects the tone mapper and bloom filter for either dimension. A `Material3d` shader extends
   stock PBR color while retaining the mesh pipeline's coverage, depth, and shadow rules.
+- 2D lighting composites a premultiplied sprite and tile layer into each 2D view before HDR.
+  World-space tile buffers follow tile and transform revisions. Native 2D view projection uses
+  immediate data when supported and a view uniform on devices without that capability.
 - HUDs and editor gizmos register overlays that load and update final color after compositing.
   A desktop plugin can install an overlay in the world registry during configuration. The desktop
   presenter also admits window-space overlays without cameras. `RenderPresentationHook` publishes

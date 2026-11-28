@@ -8,6 +8,8 @@ pub mod animation;
 pub mod camera;
 #[cfg(feature = "wgpu")]
 pub mod gpu;
+#[cfg(feature = "sprite-render")]
+pub mod lighting;
 #[cfg(feature = "material")]
 pub mod material;
 #[cfg(feature = "sprites")]

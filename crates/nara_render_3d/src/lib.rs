@@ -5,11 +5,13 @@ mod components;
 pub mod geometry;
 mod gpu;
 mod material;
+mod skin;
 
 pub use camera::{Camera3d, Projection3d};
 pub use components::*;
 pub use gpu::Gpu3dPass;
 pub use material::{Material3d, Material3dShaderError};
+pub use skin::{MeshSkin3d, MeshSkinError};
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::model::register_model_asset_loaders;

@@ -108,12 +108,24 @@ fn native_dirty_tiles_and_custom_materials_follow_frozen_geometry_and_resource_g
         0,
         ViewLoadOp::Clear(Color::BLACK),
     );
-    let mut left = batch(&first, 0, Color::WHITE, Some(tile_chunk(&first, 0, 1)));
-    let mut right = batch(&first, 0, Color::WHITE, Some(tile_chunk(&first, 32, 1)));
-    left.instances[0] =
+    let left_quad =
         SpriteInstance::axis_aligned(Vec2::new(-0.5, 0.0), Vec2::new(0.5, 1.0), Color::WHITE);
-    right.instances[0] =
+    let right_quad =
         SpriteInstance::axis_aligned(Vec2::new(0.5, 0.0), Vec2::new(0.5, 1.0), Color::WHITE);
+    let mut left = batch(
+        &first,
+        0,
+        Color::WHITE,
+        Some(tile_chunk(&first, 0, 1, [left_quad])),
+    );
+    let mut right = batch(
+        &first,
+        0,
+        Color::WHITE,
+        Some(tile_chunk(&first, 32, 1, [right_quad])),
+    );
+    left.instances[0] = left_quad;
+    right.instances[0] = right_quad;
 
     let mut images = Assets::default();
     let mut states = AssetStates::default();
@@ -164,8 +176,8 @@ fn native_dirty_tiles_and_custom_materials_follow_frozen_geometry_and_resource_g
     assert_no_native_creates(warm);
     assert_eq!(warm.issued_buffer_write_calls, 1);
 
-    left.tile_chunk = Some(tile_chunk(&first, 0, 2));
     left.instances[0].color = Color::BLACK;
+    left.tile_chunk = Some(tile_chunk(&first, 0, 2, [left.instances[0]]));
     let green = publish_pixel(
         &mut images,
         &mut states,
@@ -261,9 +273,14 @@ impl NativeSceneTest {
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
     fn new() -> Self {
+        Self::with_optional_immediates(0)
+    }
+
+    fn with_optional_immediates(immediate_size: u32) -> Self {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let context = GpuContext::request(instance, None).unwrap();
+        let context =
+            GpuContext::request_with_optional_immediates(instance, None, immediate_size).unwrap();
         let target = context.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("sprite_tile_readback"),
             size: wgpu::Extent3d {

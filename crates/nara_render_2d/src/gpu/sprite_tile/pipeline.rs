@@ -6,17 +6,49 @@ use crate::gpu::{
 use crate::material::{
     __STOCK_QUAD_SHADER_SOURCE, AlphaMode2d, Material2dDeclaration, Material2dGeneration,
 };
-use crate::sprite_render::batching::PreparedMaterial2d;
+use crate::sprite_render::batching::{PreparedMaterial2d, SpriteBatch};
 
-use super::{geometry::vertex_layout, view_uniform::VIEW_UNIFORM_BYTES};
+use super::{TILE_VIEW_BYTES, geometry::vertex_layout, view_uniform::VIEW_UNIFORM_BYTES};
 
 const MAX_CACHED_PIPELINES: usize = 64;
 const MAX_CACHED_UNIFORM_BINDINGS: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Projection {
+    Clip,
+    TileUniform,
+    TileImmediate,
+}
+
+impl Projection {
+    pub(super) fn for_tiles(device: &wgpu::Device) -> Self {
+        if device.features().contains(wgpu::Features::IMMEDIATES)
+            && device.limits().max_immediate_size >= TILE_VIEW_BYTES
+        {
+            Self::TileImmediate
+        } else {
+            Self::TileUniform
+        }
+    }
+
+    pub(super) fn for_batch(self, batch: &SpriteBatch) -> Self {
+        if batch.tile_chunk.is_some() {
+            self
+        } else {
+            Self::Clip
+        }
+    }
+
+    pub(super) fn needs_view_uniform(self, custom_material: bool) -> bool {
+        custom_material || self == Self::TileUniform
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PipelineKey {
     format: wgpu::TextureFormat,
     alpha: AlphaMode2d,
+    projection: Projection,
     material: Option<([u8; 32], [u8; 32])>,
 }
 
@@ -28,6 +60,7 @@ pub(super) struct Pipeline {
 #[derive(Default)]
 pub(super) struct Pipelines {
     pub(super) view_layout: Option<wgpu::BindGroupLayout>,
+    tile_vertex: Option<wgpu::ShaderModule>,
     entries: Option<RenderPipelineCache<PipelineKey, Option<wgpu::BindGroupLayout>>>,
 }
 
@@ -37,13 +70,18 @@ impl Pipelines {
         device: &wgpu::Device,
         texture_layout: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
-        alpha: AlphaMode2d,
-        material: Option<&Material2dGeneration>,
+        batch: &SpriteBatch,
+        projection: Projection,
         frame: u64,
     ) -> Result<Pipeline, WgpuRenderError> {
+        let material = batch
+            .material_extension
+            .as_ref()
+            .map(|material| material.binding.generation());
         let key = PipelineKey {
             format,
-            alpha,
+            alpha: batch.material.alpha_mode,
+            projection,
             material: material.map(|generation| {
                 (
                     generation.shader().digest(),
@@ -56,22 +94,41 @@ impl Pipelines {
             .entries
             .get_or_insert_with(|| RenderPipelineCache::new(device, MAX_CACHED_PIPELINES));
         let (native, material_layout) = entries.get_or_try_create(key, frame, |device| {
-            let Some(generation) = material else {
-                return Ok(create_pipeline(device, texture_layout, key, None));
-            };
-            validate_device(generation.declaration(), &device.limits())?;
-            let view_layout = self.view_layout.get_or_insert_with(|| {
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("nara_scene_view"),
-                    entries: &[uniform_layout_entry(
-                        VIEW_UNIFORM_BYTES,
-                        wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    )],
+            if let Some(generation) = material {
+                validate_device(generation.declaration(), &device.limits())?;
+            }
+            let view_layout = projection.needs_view_uniform(material.is_some()).then(|| {
+                &*self.view_layout.get_or_insert_with(|| {
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("nara_scene_view"),
+                        entries: &[uniform_layout_entry(
+                            VIEW_UNIFORM_BYTES,
+                            wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        )],
+                    })
                 })
             });
-            validate_custom_pipeline(device, || {
-                create_pipeline(device, texture_layout, key, Some((generation, view_layout)))
-            })
+            // Each native scene selects one tile vertex module for its device.
+            let tile_vertex = (projection != Projection::Clip).then(|| {
+                &*self
+                    .tile_vertex
+                    .get_or_insert_with(|| create_tile_vertex(device, projection))
+            });
+            let create = || {
+                create_pipeline(
+                    device,
+                    texture_layout,
+                    key,
+                    material,
+                    view_layout,
+                    tile_vertex,
+                )
+            };
+            if material.is_some() {
+                validate_custom_pipeline(device, create)
+            } else {
+                Ok(create())
+            }
         })?;
         Ok(Pipeline {
             native,
@@ -84,11 +141,13 @@ fn create_pipeline(
     device: &wgpu::Device,
     texture_layout: &wgpu::BindGroupLayout,
     key: PipelineKey,
-    material: Option<(&Material2dGeneration, &wgpu::BindGroupLayout)>,
+    material: Option<&Material2dGeneration>,
+    view_layout: Option<&wgpu::BindGroupLayout>,
+    tile_vertex: Option<&wgpu::ShaderModule>,
 ) -> (wgpu::RenderPipeline, Option<wgpu::BindGroupLayout>) {
     const STOCK_FRAGMENT: &str = "\nfn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> { return sampled * tint; }";
     let source = match material {
-        Some((generation, _)) => Cow::Borrowed(generation.shader().source()),
+        Some(generation) => Cow::Borrowed(generation.shader().source()),
         None => Cow::Owned([__STOCK_QUAD_SHADER_SOURCE, STOCK_FRAGMENT].concat()),
     };
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -96,23 +155,27 @@ fn create_pipeline(
         source: wgpu::ShaderSource::Wgsl(source),
     });
     let material_layout =
-        material.map(|(generation, _)| material_layout(device, generation.declaration()));
-    let layouts = [
-        Some(texture_layout),
-        material_layout.as_ref(),
-        material.map(|(_, layout)| layout),
-    ];
+        material.map(|generation| material_layout(device, generation.declaration()));
+    let layouts = [Some(texture_layout), material_layout.as_ref(), view_layout];
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("nara_sprite_tile"),
-        bind_group_layouts: &layouts[..if material.is_some() { 3 } else { 1 }],
-        immediate_size: 0,
+        bind_group_layouts: &layouts[..if view_layout.is_some() { 3 } else { 1 }],
+        immediate_size: if key.projection == Projection::TileImmediate {
+            TILE_VIEW_BYTES
+        } else {
+            0
+        },
     });
     let native = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("nara_sprite_tile"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
+            module: tile_vertex.unwrap_or(&shader),
+            entry_point: Some(if tile_vertex.is_some() {
+                "vs_tile"
+            } else {
+                "vs_main"
+            }),
             compilation_options: Default::default(),
             buffers: &[Some(vertex_layout())],
         },
@@ -147,6 +210,43 @@ fn create_pipeline(
         cache: None,
     });
     (native, material_layout)
+}
+
+fn create_tile_vertex(device: &wgpu::Device, projection: Projection) -> wgpu::ShaderModule {
+    const IMMEDIATE_VIEW: &str = r"
+struct TileView {
+    linear: vec4<f32>,
+    translation: vec4<f32>,
+};
+
+var<immediate> tile_view: TileView;
+
+fn tile_projection() -> mat3x2<f32> {
+    return mat3x2<f32>(tile_view.linear.xy, tile_view.linear.zw, tile_view.translation.xy);
+}
+";
+    const UNIFORM_VIEW: &str = r"
+// The leading matrix of the same View uniform that custom fragments use.
+struct TileView {
+    world_to_clip: mat3x3<f32>,
+};
+
+@group(2) @binding(0) var<uniform> tile_view: TileView;
+
+fn tile_projection() -> mat3x2<f32> {
+    let m = tile_view.world_to_clip;
+    return mat3x2<f32>(m[0].xy, m[1].xy, m[2].xy);
+}
+";
+    let view = if projection == Projection::TileImmediate {
+        IMMEDIATE_VIEW
+    } else {
+        UNIFORM_VIEW
+    };
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("nara_tile_vertex"),
+        source: wgpu::ShaderSource::Wgsl([view, include_str!("tile_vertex.wgsl")].concat().into()),
+    })
 }
 
 fn material_layout(

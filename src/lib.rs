@@ -99,6 +99,8 @@ pub mod prelude {
     pub use nara_render::image::{
         ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePlugin,
     };
+    #[cfg(feature = "presentation-2d")]
+    pub use nara_render::lighting::{LightOccluder2d, Lighting2d, PointLight2d};
     #[cfg(all(feature = "runtime-2d", feature = "scene-cooked"))]
     pub use nara_render::sprite::SpriteSourceHydrationPlugin;
     #[cfg(feature = "runtime-2d")]
@@ -125,8 +127,9 @@ pub mod prelude {
     pub use nara_render::{ClearColor, RenderPlugin, WorldCanvas, WorldPointer};
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
-        AmbientLight, Camera3d, DirectionalLight, Material3d, Mesh3d, PointLight, ProceduralSky,
-        Projection3d, Render3dPlugin, SkinnedMesh, Skybox, SpotLight, StandardMaterial,
+        AmbientLight, Camera3d, DirectionalLight, Material3d, Mesh3d, MeshSkin3d, PointLight,
+        ProceduralSky, Projection3d, Render3dPlugin, SkinnedMesh, Skybox, SpotLight,
+        StandardMaterial,
     };
     pub use nara_scene::Name;
     pub use nara_scene::spatial::{

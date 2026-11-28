@@ -140,7 +140,31 @@ fn native_particles_extract_after_fixed_step_and_add_to_the_target() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn native_moving_camera_reuses_resident_tile_buffers_through_culling() {
-    let mut harness = NativeSceneTest::new();
+    let harness = NativeSceneTest::with_optional_immediates(TILE_VIEW_BYTES);
+    let context = harness.renderer.context();
+    let adapter = context.adapter();
+    let supported = adapter.features().contains(wgpu::Features::IMMEDIATES)
+        && adapter.limits().max_immediate_size >= TILE_VIEW_BYTES;
+    let enabled = Projection::for_tiles(context.device()) == Projection::TileImmediate;
+    assert_eq!(enabled, supported);
+    if matches!(
+        adapter.get_info().backend,
+        wgpu::Backend::Dx12 | wgpu::Backend::Vulkan
+    ) {
+        assert!(enabled, "DX12 and Vulkan must exercise the immediate path");
+    }
+    camera_pan_probe(harness, u64::from(!enabled));
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn native_buffered_tile_view_pans_without_rewriting_chunk_instances() {
+    let harness = NativeSceneTest::new();
+    assert!(Projection::for_tiles(harness.renderer.context().device()) == Projection::TileUniform);
+    camera_pan_probe(harness, 1);
+}
+
+fn camera_pan_probe(mut harness: NativeSceneTest, view_writes: u64) {
     let mut app = sprite_scene(&harness, Color::BLACK);
     let world = app.world_mut().unwrap();
     let (moving_camera, mut camera) = world
@@ -148,16 +172,18 @@ fn native_moving_camera_reuses_resident_tile_buffers_through_culling() {
         .single_mut(world)
         .unwrap();
     camera.viewport = ViewportRect::new(0, 0, 4, 4);
-    world.spawn((
-        Camera2d {
-            target: harness.logical_target(),
-            viewport: ViewportRect::new(4, 0, 4, 4),
-            viewport_height: 4.0,
-            order: 1,
-            ..Camera2d::default()
-        },
-        Transform2d::from_xy(-0.75, 0.0),
-    ));
+    let second_camera = world
+        .spawn((
+            Camera2d {
+                target: harness.logical_target(),
+                viewport: ViewportRect::new(4, 0, 4, 4),
+                viewport_height: 4.0,
+                order: 1,
+                ..Camera2d::default()
+            },
+            Transform2d::from_xy(1.75, 0.0),
+        ))
+        .id();
     let mut tilemap = Tilemap::new(Vec2::ONE);
     let yellow = [255, 255, 0, 255];
     let colors = [
@@ -166,7 +192,7 @@ fn native_moving_camera_reuses_resident_tile_buffers_through_culling() {
         Color::rgb(0.0, 0.0, 1.0),
         Color::rgb(1.0, 1.0, 0.0),
     ];
-    // Columns 31 and 32 straddle the chunk boundary. The first camera move reveals column 30.
+    // Columns 31 and 32 straddle the chunk boundary. Neither view initially queues column 30.
     for (x, color) in (30..34).zip(colors) {
         tilemap.set_cell(
             TileCoord::new(x, 0),
@@ -175,41 +201,60 @@ fn native_moving_camera_reuses_resident_tile_buffers_through_culling() {
     }
     world.spawn((tilemap, Transform2d::from_xy(-32.0, -1.0)));
 
-    let mut capture = |harness: &mut NativeSceneTest, x| {
-        app.world_mut()
-            .unwrap()
-            .entity_mut(moving_camera)
-            .insert(Transform2d::from_xy(x, 0.0));
+    let mut capture = |harness: &mut NativeSceneTest, first_x, second_x| {
+        let world = app.world_mut().unwrap();
+        for (camera, x) in [(moving_camera, first_x), (second_camera, second_x)] {
+            world
+                .entity_mut(camera)
+                .insert(Transform2d::from_xy(x, 0.0));
+        }
         app.update_with_delta(Duration::ZERO).unwrap();
         let world = app.world();
         harness.capture(world, world.resource::<ExtractedViews>())
     };
 
-    let static_view = [BLACK, RED, GREEN, BLUE];
+    let static_view = [BLUE, yellow, BLACK, BLACK];
     let culled = [GREEN, BLUE, yellow, BLACK];
     let visible = [RED, GREEN, BLUE, yellow];
-    let input = capture(&mut harness, 1.25);
+    let input = capture(&mut harness, 1.25, 1.75);
+    assert_eq!(
+        input
+            .sprite_batches()
+            .map(|batch| batch.instances.len())
+            .sum::<usize>(),
+        6
+    );
     let (pixels, cold) = harness.draw(&input);
     assert_eq!(pixels, [culled, static_view]);
-    assert_eq!(cold.created_buffer_calls, 4);
-    assert_eq!(cold.issued_buffer_write_calls, 4);
+    assert_eq!(cold.created_buffer_calls, 2 + 2 * view_writes);
+    assert_eq!(cold.issued_buffer_write_calls, 2 + view_writes);
 
-    let input = capture(&mut harness, 0.0);
-    let (pixels, grown) = harness.draw(&input);
+    let input = capture(&mut harness, 0.0, 1.75);
+    assert_eq!(
+        input
+            .sprite_batches()
+            .map(|batch| batch.instances.len())
+            .sum::<usize>(),
+        7
+    );
+    let (pixels, warm) = harness.draw(&input);
     assert_eq!(pixels, [visible, static_view]);
-    assert_eq!(grown.created_buffer_calls, 1);
-    assert_eq!(grown.issued_buffer_write_calls, 2);
+    assert_no_native_creates(warm);
+    assert_eq!(warm.issued_buffer_write_calls, view_writes);
 
-    let input = capture(&mut harness, 1.25);
-    let (first, first_report) = harness.renderer.render_to_image(&input).unwrap();
-    let input = capture(&mut harness, 0.25);
-    let (second, second_report) = harness.renderer.render_to_image(&input).unwrap();
-    for (output, report, expected) in [
-        (first, first_report, culled),
-        (second, second_report, visible),
-    ] {
+    for _ in 0..3 {
+        let input = capture(&mut harness, 50.0, 50.0);
+        assert_eq!(input.sprite_batches().count(), 0);
+        let (pixels, offscreen) = harness.draw(&input);
+        assert_eq!(pixels, [[BLACK; 4]; 2]);
+        assert_eq!(offscreen, WgpuNativeWorkStats::default());
+    }
+
+    for (x, expected) in [(1.25, culled), (0.25, visible)] {
+        let input = capture(&mut harness, x, 1.75);
+        let (output, report) = harness.renderer.render_to_image(&input).unwrap();
         assert_eq!(report.work.created_buffer_calls, 0);
-        assert_eq!(report.work.issued_buffer_write_calls, 2);
+        assert_eq!(report.work.issued_buffer_write_calls, view_writes);
         let pixels = harness.read_pixels(output.native_texture().unwrap());
         assert_eq!(pixels[2][..4], expected);
         assert_eq!(pixels[2][4..], static_view);

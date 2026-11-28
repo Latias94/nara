@@ -2,12 +2,16 @@
 
 use std::{
     error::Error,
-    sync::mpsc,
+    ffi::OsStr,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
 use nara::{
-    asset::model::{Material3dAsset, Material3dDescriptor},
+    asset::model::{
+        Material3dAsset, Material3dDescriptor, MeshAsset, SkeletonAsset, SkeletonJoint, VertexSkin,
+    },
+    core::Affine3A,
     prelude::*,
     render::{ExtractedViews, RenderFrameBuilder},
     render_wgpu::{
@@ -17,9 +21,27 @@ use nara::{
     render3d::geometry,
 };
 
+#[cfg(feature = "scene-cooked")]
+#[path = "pbr_demo/cooked.rs"]
+mod cooked;
+
+struct DemoMesh {
+    name: String,
+    mesh: Arc<MeshAsset>,
+    material: Arc<Material3dAsset>,
+    skeleton: Arc<SkeletonAsset>,
+    #[cfg(feature = "scene-cooked")]
+    animation: Option<[Handle<nara::scene::animation::PropertyAnimationClip>; 2]>,
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut app = App::new();
-    if std::env::args_os().any(|argument| argument == "--verify") {
+    let mut arguments = std::env::args_os().skip(1);
+    let mode = arguments.next();
+    if mode
+        .as_deref()
+        .is_some_and(|mode| mode == "--verify" || mode == "--verify-cooked")
+    {
         app.add_plugins(DefaultPlugins::headless())?
             .add_plugins(RenderPlugin::default())?;
         #[cfg(feature = "render-2d")]
@@ -27,12 +49,29 @@ fn main() -> Result<(), Box<dyn Error>> {
             nara::render::image::ImagePreparePlugin,
             nara::render::sprite_render::SpriteRenderPlugin,
         ))?;
-        return verify(app);
+        let model = if mode.as_deref() == Some(OsStr::new("--verify-cooked")) {
+            #[cfg(feature = "scene-cooked")]
+            {
+                let path = arguments
+                    .next()
+                    .ok_or("expected an NPAK archive after --verify-cooked")?;
+                cooked::load(&mut app, std::path::Path::new(&path))?
+            }
+            #[cfg(not(feature = "scene-cooked"))]
+            return Err("--verify-cooked requires the scene-cooked feature".into());
+        } else {
+            procedural_cube()?
+        };
+        return verify(app, &model);
     }
 
     app.add_plugins(DefaultPlugins::new("Nara PBR"))?;
-    setup_scene(app.world_mut()?, RenderTarget::PrimaryWindow)?;
-    if std::env::args_os().any(|argument| argument == "--verify-first-present") {
+    setup_scene(
+        app.world_mut()?,
+        RenderTarget::PrimaryWindow,
+        &procedural_cube()?,
+    )?;
+    if mode.as_deref() == Some(OsStr::new("--verify-first-present")) {
         let deadline = Instant::now() + Duration::from_secs(15);
         app.add_systems(
             Last,
@@ -54,7 +93,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn setup_scene(world: &mut World, target: RenderTarget) -> Result<(), Box<dyn Error>> {
+fn setup_scene(
+    world: &mut World,
+    target: RenderTarget,
+    model: &DemoMesh,
+) -> Result<Entity, Box<dyn Error>> {
     world.insert_resource(PostProcess2d {
         bloom: Some(Bloom2d {
             threshold: 1.05,
@@ -82,18 +125,17 @@ fn setup_scene(world: &mut World, target: RenderTarget) -> Result<(), Box<dyn Er
             ..Default::default()
         },
     ));
-    world.spawn((
-        Mesh3d(geometry::cuboid(Vec3::splat(1.3))?),
-        StandardMaterial(Material3dAsset::new(Material3dDescriptor {
-            base_color: Color::rgb(1.0, 0.22, 0.06),
-            roughness: 0.28,
-            metallic: 0.35,
-            emissive: Vec3::new(1.55, 0.18, 0.01),
-            ..Default::default()
-        })?.into()),
+    let cube = world.spawn((
+        Name::new(model.name.clone()),
+        Mesh3d(Arc::clone(&model.mesh)),
+        StandardMaterial(Arc::clone(&model.material)),
         Material3d::from_wgsl("fn material_color(input: MaterialInput) -> vec3f { return input.shaded_color * vec3f(0.95, 1.1, 1.0); }")?,
         Transform3d::default(),
-    ));
+    )).id();
+    let joint = world.spawn((Transform3d::default(), ChildOf(cube))).id();
+    world
+        .entity_mut(cube)
+        .insert(MeshSkin3d::new(Arc::clone(&model.skeleton), vec![joint])?);
     world.spawn((
         Mesh3d(geometry::plane(Vec2::splat(8.0))?),
         StandardMaterial(
@@ -137,10 +179,50 @@ fn setup_scene(world: &mut World, target: RenderTarget) -> Result<(), Box<dyn Er
             Transform2d::from_translation(Vec2::new(1.24, 0.65)),
         ));
     }
-    Ok(())
+    Ok(joint)
 }
 
-fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
+fn procedural_cube() -> Result<DemoMesh, Box<dyn Error>> {
+    let cuboid = geometry::cuboid(Vec3::splat(1.3))?;
+    let mut streams = cuboid.attributes().clone();
+    streams.skin = Some(vec![
+        VertexSkin {
+            joints: [0; 4],
+            weights: [1.0, 0.0, 0.0, 0.0]
+        };
+        cuboid.positions().len()
+    ]);
+    let mesh = MeshAsset::from_streams(
+        cuboid.positions().to_vec(),
+        cuboid.indices().clone(),
+        streams,
+        cuboid.topology(),
+        Vec::new(),
+    )?;
+    let skeleton = SkeletonAsset::new(vec![SkeletonJoint {
+        name: "Cube joint".into(),
+        parent: None,
+        inverse_bind: Affine3A::IDENTITY,
+        local_transform: Affine3A::IDENTITY,
+    }])?;
+    mesh.validate_skin(&skeleton)?;
+    Ok(DemoMesh {
+        name: "Cube".into(),
+        mesh: Arc::new(mesh),
+        skeleton: Arc::new(skeleton),
+        material: Arc::new(Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::rgb(1.0, 0.22, 0.06),
+            roughness: 0.28,
+            metallic: 0.35,
+            emissive: Vec3::new(1.55, 0.18, 0.01),
+            ..Default::default()
+        })?),
+        #[cfg(feature = "scene-cooked")]
+        animation: None,
+    })
+}
+
+fn verify(mut app: App, model: &DemoMesh) -> Result<(), Box<dyn Error>> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let context = GpuContext::request(instance, None)?;
@@ -150,7 +232,7 @@ fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
     let world = app.world_mut()?;
     world.resource_mut::<RenderImageTargets>().insert(image);
-    setup_scene(world, RenderTarget::Image(image.image()))?;
+    let joint = setup_scene(world, RenderTarget::Image(image.image()), model)?;
     *renderer.passes_mut() = world
         .remove_non_send::<RenderPassRegistry>()
         .ok_or("missing render pass registry")?;
@@ -210,7 +292,7 @@ fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
             )?;
             let shadow_texels = pixels
                 .iter()
-                .zip(unshadowed)
+                .zip(&unshadowed)
                 .filter(|(shadow, lit)| {
                     u16::from(lit[0]) >= u16::from(shadow[0]) + 5
                         && u16::from(lit[1]) >= u16::from(shadow[1]) + 5
@@ -222,8 +304,32 @@ fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
                 )
                 .into());
             }
+            let moved = move_joint(&mut runtime, joint, model)?;
+            let skinned = read_image(
+                &context,
+                &render_images(&mut renderer, &runtime, index + 2)?,
+                extent,
+            )?;
+            let new_position = runtime
+                .world()
+                .resource::<ExtractedViews>()
+                .as_slice()
+                .iter()
+                .find_map(|view| view.world_to_viewport_3d(moved))
+                .ok_or("missing 3D projection for the skinned model")?;
+            let moved_pixel = *skinned
+                .get((new_position.y as u32 * extent.width + new_position.x as u32) as usize)
+                .ok_or("the skinned model moved outside the probe image")?;
+            let original_pixel =
+                skinned[((extent.height / 2) * extent.width + extent.width / 2) as usize];
+            if moved_pixel[0] < 150
+                || moved_pixel[0] <= moved_pixel[1]
+                || u16::from(original_pixel[0]) + 30 >= u16::from(center[0])
+            {
+                return Err(format!("joint translation left incorrect pixels: moved {moved_pixel:?}, original {original_pixel:?}").into());
+            }
             println!(
-                "{:?} {}: PBR center {center:?}, sky {sky:?}, {shadow_texels} shadowed pixels, 8 steady allocation-free frames",
+                "{:?} {}: PBR center {center:?}, sky {sky:?}, skinned {moved_pixel:?}, {shadow_texels} shadowed pixels, 8 steady allocation-free frames",
                 adapter.backend, adapter.name
             );
         } else {
@@ -236,6 +342,29 @@ fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     renderer.check_errors()?;
     runtime.finish()?;
     Ok(())
+}
+
+fn move_joint(
+    runtime: &mut RuntimeInstance,
+    joint: Entity,
+    model: &DemoMesh,
+) -> Result<Vec3, Box<dyn Error>> {
+    #[cfg(feature = "scene-cooked")]
+    if let Some(clip) = model.animation {
+        return cooked::animate(runtime, joint, clip);
+    }
+    let _ = model;
+    let moved = Vec3::new(1.55, 0.0, 0.0);
+    runtime.with_driver_scope(|scope| {
+        scope.with_world_mut(|world| {
+            world
+                .get_mut::<Transform3d>(joint)
+                .expect("demo joint exists")
+                .translation = moved;
+        })
+    })?;
+    runtime.drive(Duration::from_millis(17))?;
+    Ok(moved)
 }
 
 fn render_images(

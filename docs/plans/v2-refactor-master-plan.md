@@ -692,6 +692,25 @@ zero buffers on each backend. The DX12 offscreen run also passed with the 3D-onl
 `platformer_demo --verify` presented at 960 × 600 and completed the slope and one-way checks.
 The dependency boundary check passed.
 
+### Animation blending, 2D lighting, and cooked model playback
+
+Property animation blends samples by resolved entity, component, and field path before
+committing writes. Cross-fades use the player's clock and hold their progress while a contributing
+clip is unavailable. `MeshSkin3d` derives a mesh-local palette from completed joint transforms.
+2D point lights and bounded rectangular blockers affect each view's transparent sprite and tile
+layer before the shared composite. Persistent tile geometry uses world space and is shared across
+views. Camera motion alone issues no buffer writes for stock tile views on DX12 and Vulkan with
+WGPU immediate data enabled. Other devices can upload one view uniform without rewriting the
+tile instances.
+
+The combined DX12 rendering, scene, and animation run passed 229 tests. The Vulkan GPU run
+passed 20 tests, and the Night Relay desktop feature suite passed 36. The lighting pixel probe
+verified occlusion and steady resource reuse. A project importer cooked seven products
+into a 1,473-byte NPAK archive. The runtime loaded the model, mesh, material, image, skeleton,
+and both NPAN clips from that archive. DX12 and Vulkan each passed the cross-fade pose,
+GPU skinning, 2D sprite, and shadow readback checks, with 272 shadowed pixels and eight steady
+frames with zero new textures and buffers.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

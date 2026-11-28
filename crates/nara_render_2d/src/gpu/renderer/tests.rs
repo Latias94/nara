@@ -23,6 +23,8 @@ use crate::gpu::RenderPass;
 const EDITOR_PASS: PassId = PassId("test.editor");
 
 mod batch;
+#[cfg(feature = "sprite-render")]
+mod lighting;
 mod post_process;
 
 fn gpu() -> Renderer {

@@ -1,0 +1,368 @@
+use std::{collections::HashSet, time::Duration};
+
+use bevy_ecs::{entity::Entity, message::Messages, world::World};
+use nara_asset::{Assets, Handle};
+
+use super::{
+    PropertyAnimationClip, PropertyAnimationError, PropertyAnimationEvent, PropertyPlaybackMode,
+    PropertySample, apply_sample, blend::apply_blend, sample_time, write_markers,
+};
+
+pub(super) enum Playback {
+    Single(ClipState),
+    Blended(Blend),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ClipState {
+    clip: Handle<PropertyAnimationClip>,
+    elapsed: Duration,
+    sampled: bool,
+    completed: bool,
+}
+
+impl ClipState {
+    const fn new(clip: Handle<PropertyAnimationClip>) -> Self {
+        Self {
+            clip,
+            elapsed: Duration::ZERO,
+            sampled: false,
+            completed: false,
+        }
+    }
+}
+
+pub(super) struct Blend {
+    clips: Vec<WeightedClip>,
+    fade: Option<Fade>,
+}
+
+struct WeightedClip {
+    state: ClipState,
+    weight: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Fade {
+    destination: usize,
+    duration: Duration,
+    elapsed: Duration,
+}
+
+impl Fade {
+    fn weight(self, index: usize, base: f64) -> f64 {
+        let duration = self.duration.as_secs_f64();
+        let remaining = (self.duration - self.elapsed).as_secs_f64() / duration;
+        let weighted_base = base * remaining;
+        if index == self.destination {
+            weighted_base + self.elapsed.as_secs_f64() / duration
+        } else {
+            weighted_base
+        }
+    }
+}
+
+impl Playback {
+    pub(super) const fn new(clip: Handle<PropertyAnimationClip>) -> Self {
+        Self::Single(ClipState::new(clip))
+    }
+
+    pub(super) fn weighted(
+        clips: impl IntoIterator<Item = (Handle<PropertyAnimationClip>, f32)>,
+    ) -> Result<Self, PropertyAnimationError> {
+        let mut handles = HashSet::new();
+        let mut weighted = Vec::new();
+        for (clip, weight) in clips {
+            if !weight.is_finite() || weight < 0.0 {
+                return Err(PropertyAnimationError::InvalidWeight);
+            }
+            if weight == 0.0 {
+                continue;
+            }
+            if !handles.insert(clip) {
+                return Err(PropertyAnimationError::DuplicateBlendClip);
+            }
+            weighted.push(WeightedClip {
+                state: ClipState::new(clip),
+                weight: f64::from(weight),
+            });
+        }
+        match weighted.as_slice() {
+            [] => return Err(PropertyAnimationError::EmptyBlend),
+            [only] => return Ok(Self::Single(only.state)),
+            _ => {}
+        }
+        let total: f64 = weighted.iter().map(|clip| clip.weight).sum();
+        for clip in &mut weighted {
+            clip.weight /= total;
+        }
+        Ok(Self::Blended(Blend {
+            clips: weighted,
+            fade: None,
+        }))
+    }
+
+    pub(super) fn cross_fade_to(
+        &mut self,
+        clip: Handle<PropertyAnimationClip>,
+        duration: Duration,
+    ) -> bool {
+        let already_selected = match self {
+            Self::Single(state) => state.clip == clip,
+            Self::Blended(blend) => blend
+                .fade
+                .is_some_and(|fade| blend.clips[fade.destination].state.clip == clip),
+        };
+        if already_selected {
+            return false;
+        }
+
+        let mut clips = match std::mem::replace(self, Self::new(clip)) {
+            Self::Single(state) => vec![WeightedClip { state, weight: 1.0 }],
+            Self::Blended(mut blend) => {
+                if let Some(fade) = blend.fade {
+                    for (index, clip) in blend.clips.iter_mut().enumerate() {
+                        clip.weight = fade.weight(index, clip.weight);
+                    }
+                    blend.clips.retain(|clip| clip.weight > 0.0);
+                }
+                blend.clips
+            }
+        };
+        let destination = clips
+            .iter()
+            .position(|entry| entry.state.clip == clip)
+            .unwrap_or_else(|| {
+                clips.push(WeightedClip {
+                    state: ClipState::new(clip),
+                    weight: 0.0,
+                });
+                clips.len() - 1
+            });
+        *self = Self::Blended(Blend {
+            clips,
+            fade: Some(Fade {
+                destination,
+                duration,
+                elapsed: Duration::ZERO,
+            }),
+        });
+        true
+    }
+
+    pub(super) fn restart(&mut self) {
+        match self {
+            Self::Single(state) => *state = ClipState::new(state.clip),
+            Self::Blended(blend) => {
+                for clip in &mut blend.clips {
+                    clip.state = ClipState::new(clip.state.clip);
+                }
+                if let Some(fade) = &mut blend.fade {
+                    fade.elapsed = Duration::ZERO;
+                }
+            }
+        }
+    }
+
+    const fn primary(&self) -> &ClipState {
+        match self {
+            Self::Single(state) => state,
+            Self::Blended(blend) => {
+                let index = match blend.fade {
+                    Some(fade) => fade.destination,
+                    None => 0,
+                };
+                &blend.clips.as_slice()[index].state
+            }
+        }
+    }
+
+    pub(super) const fn clip(&self) -> Handle<PropertyAnimationClip> {
+        self.primary().clip
+    }
+
+    pub(super) const fn elapsed(&self) -> Duration {
+        self.primary().elapsed
+    }
+
+    pub(super) fn is_single_clip(&self, clip: Handle<PropertyAnimationClip>) -> bool {
+        matches!(self, Self::Single(state) if state.clip == clip)
+    }
+
+    pub(super) fn completed(&self) -> bool {
+        match self {
+            Self::Single(state) => state.completed,
+            Self::Blended(blend) => {
+                blend.fade.is_none() && blend.clips.iter().all(|clip| clip.state.completed)
+            }
+        }
+    }
+
+    pub(super) fn step(
+        &self,
+        assets: &Assets<PropertyAnimationClip>,
+        delta: Duration,
+    ) -> Option<PlaybackStep> {
+        let Self::Blended(blend) = self else {
+            let step = ClipStep::new(*self.primary(), assets, delta)?;
+            return step.changed().then_some(PlaybackStep::Single(step));
+        };
+        let mut changed = false;
+        let fade = blend.fade.map(|mut fade| {
+            let elapsed = fade.elapsed.saturating_add(delta).min(fade.duration);
+            changed = elapsed != fade.elapsed;
+            fade.elapsed = elapsed;
+            fade
+        });
+        let mut clips = Vec::with_capacity(blend.clips.len());
+        for (index, clip) in blend.clips.iter().enumerate() {
+            let weight = fade.map_or(clip.weight, |fade| fade.weight(index, clip.weight));
+            if weight == 0.0 {
+                continue;
+            }
+            let step = ClipStep::new(clip.state, assets, delta)?;
+            changed |= step.changed();
+            clips.push(WeightedStep {
+                index,
+                weight,
+                step,
+            });
+        }
+        changed.then_some(PlaybackStep::Blended(BlendStep { clips, fade }))
+    }
+}
+
+pub(super) enum PlaybackStep {
+    Single(ClipStep),
+    Blended(BlendStep),
+}
+
+pub(super) struct BlendStep {
+    clips: Vec<WeightedStep>,
+    fade: Option<Fade>,
+}
+
+struct WeightedStep {
+    index: usize,
+    weight: f64,
+    step: ClipStep,
+}
+
+impl PlaybackStep {
+    pub(super) fn apply(
+        &self,
+        world: &mut World,
+        entity: Entity,
+    ) -> Result<bool, PropertyAnimationError> {
+        match self {
+            Self::Single(step) => apply_sample(world, entity, step.samples()),
+            Self::Blended(step) => apply_blend(
+                world,
+                entity,
+                step.clips.iter().map(|clip| (clip.weight, &clip.step)),
+            ),
+        }
+    }
+
+    pub(super) fn commit(&self, playback: &mut Playback) {
+        match (self, &mut *playback) {
+            (Self::Single(step), _) => *playback = Playback::Single(step.after),
+            (Self::Blended(step), Playback::Blended(blend)) => {
+                for clip in &step.clips {
+                    blend.clips[clip.index].state = clip.step.after;
+                }
+                blend.fade = step.fade;
+                if let Some(fade) = step.fade
+                    && fade.elapsed == fade.duration
+                {
+                    *playback = Playback::Single(blend.clips[fade.destination].state);
+                }
+            }
+            (Self::Blended(_), Playback::Single(_)) => {}
+        }
+    }
+
+    pub(super) fn write_events(
+        &self,
+        events: &mut Messages<PropertyAnimationEvent>,
+        entity: Entity,
+    ) {
+        match self {
+            Self::Single(step) => step.write_events(events, entity),
+            Self::Blended(step) => {
+                for clip in &step.clips {
+                    clip.step.write_events(events, entity);
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct ClipStep {
+    clip: PropertyAnimationClip,
+    before: ClipState,
+    after: ClipState,
+}
+
+impl ClipStep {
+    fn new(
+        before: ClipState,
+        assets: &Assets<PropertyAnimationClip>,
+        delta: Duration,
+    ) -> Option<Self> {
+        let clip = assets.get(before.clip)?.clone();
+        let mut elapsed = before.elapsed.saturating_add(delta);
+        let once = clip.mode() == PropertyPlaybackMode::Once;
+        if once {
+            elapsed = elapsed.min(clip.duration());
+        }
+        let after = ClipState {
+            elapsed,
+            sampled: true,
+            completed: once && elapsed == clip.duration(),
+            ..before
+        };
+        Some(Self {
+            clip,
+            before,
+            after,
+        })
+    }
+
+    fn changed(&self) -> bool {
+        !self.before.sampled
+            || self.before.elapsed != self.after.elapsed
+            || self.before.completed != self.after.completed
+    }
+
+    pub(super) fn samples(&self) -> impl Iterator<Item = PropertySample<'_>> {
+        let phase = sample_time(self.after.elapsed, self.clip.duration(), self.clip.mode());
+        self.clip.tracks().iter().map(move |track| PropertySample {
+            target: track.target_child,
+            component: &track.component,
+            path: &track.path,
+            value: track.sample(phase),
+        })
+    }
+
+    fn write_events(&self, events: &mut Messages<PropertyAnimationEvent>, entity: Entity) {
+        if !self.changed() {
+            return;
+        }
+        write_markers(
+            events,
+            entity,
+            self.before.clip,
+            &self.clip,
+            !self.before.sampled,
+            self.before.elapsed,
+            self.after.elapsed,
+        );
+        if self.after.completed && !self.before.completed {
+            events.write(PropertyAnimationEvent::Completed {
+                entity,
+                clip: self.before.clip,
+            });
+        }
+    }
+}
