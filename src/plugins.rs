@@ -262,7 +262,7 @@ mod desktop {
                 install_ui_surface(app.world_mut()?, slot).map_err(setup_error)?;
                 app.add_systems(
                     CoreStage::First,
-                    nara_render::hud::sync_surface_metrics
+                    nara_ui::hud::sync_surface_metrics
                         .after(nara_window::WindowSet::ApplyEvents)
                         .before(InputSet::RouteUi),
                 )?;
@@ -308,5 +308,10 @@ fn desktop_plugins_can_disable_the_builtin_ui() {
     .unwrap();
     app.update_with_delta(std::time::Duration::ZERO).unwrap();
     assert!(!app.has_plugin(nara_ui::UI_PLUGIN_ID));
+    assert!(
+        app.world()
+            .get_non_send::<nara_render::gpu::RenderPassRegistry>()
+            .is_none()
+    );
     assert!(app.has_plugin(nara_window::WINDOW_PLUGIN_ID));
 }

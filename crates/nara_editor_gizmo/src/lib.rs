@@ -12,9 +12,10 @@ use std::{
 };
 
 use nara_core::{Color, Vec2};
-use nara_render::{
+use nara_render_core::{
     RenderViewId,
-    gpu::{PassAttachments, RenderPass, RenderPassContext, WgpuRenderError},
+    gpu::{RenderPass, RenderPassContext, RenderPassRegistry, WgpuRenderError},
+    graph::{GraphError, PassId},
 };
 
 use geometry::{Instance, ProjectedView};
@@ -120,7 +121,7 @@ impl OverlayState {
 }
 
 /// Blends world-space overlay geometry over the renderer's final blendable color attachment.
-/// Install it with [`nara_render::gpu::Renderer::set_editor_overlay`].
+/// Register it on the render host's [`RenderPassRegistry`].
 pub struct EditorOverlayPass {
     state: OverlayState,
     instances: Vec<Instance>,
@@ -129,6 +130,12 @@ pub struct EditorOverlayPass {
 }
 
 impl EditorOverlayPass {
+    const ID: PassId = PassId("nara.editor.gizmo");
+
+    pub fn register(self, passes: &mut RenderPassRegistry) -> Result<(), GraphError> {
+        passes.register_overlay(Self::ID, self)
+    }
+
     /// Creates a pass and its frame publisher.
     #[must_use]
     pub fn new() -> (Self, OverlayState) {
@@ -149,16 +156,12 @@ impl EditorOverlayPass {
 }
 
 impl RenderPass for EditorOverlayPass {
-    fn attachments(&self) -> PassAttachments {
-        PassAttachments::OVERLAY
-    }
-
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
         let frame = self.state.snapshot();
         if frame.grid.is_none() && frame.primitives.is_empty() {
             return Ok(());
         }
-        let packet = context.frame.packet();
+        let packet = context.frame;
         let view = match frame.view {
             Some(id) => packet.views().iter().find(|view| view.id == id),
             None => packet.views().last(),

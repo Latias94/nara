@@ -142,7 +142,7 @@ fn repeated_scene_switches_release_unused_native_textures() {
             .unwrap()
             .unwrap();
             let input = RenderInput::capture(world, packet);
-            assert_eq!(input.sprite_batches().len(), 1);
+            assert_eq!(input.sprite_batches().count(), 1);
             let (output, report) = renderer.render_to_image(&input).unwrap();
             drop(output);
             texture_creates += report.work.created_texture_calls;
@@ -171,7 +171,7 @@ fn repeated_scene_switches_release_unused_native_textures() {
         let sampled_images = report
             .allocations
             .iter()
-            .filter(|allocation| allocation.name == "nara_sampled_scene_image")
+            .filter(|allocation| allocation.name == "nara_sampled_image")
             .count();
         assert_eq!(
             sampled_images, 1,

@@ -1,0 +1,327 @@
+use nara_core::{Color, Mat3, Mat4, Ray3d, Vec2, Vec3};
+use nara_ecs::{Entity, Resource};
+
+use crate::{CapturedRenderTime, RenderTarget, RenderViewId, ViewportRect, WorldCanvas};
+
+/// One validated invertible affine camera/projection mapping, shared by drawing and picking.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewMapping2d {
+    world_to_clip: Mat3,
+    clip_to_world: Mat3,
+}
+
+impl ViewMapping2d {
+    #[must_use]
+    pub fn orthographic(
+        world_from_camera: Mat3,
+        viewport_height: f32,
+        viewport: ViewportRect,
+    ) -> Option<Self> {
+        let half_extents = orthographic_half_extents(viewport_height, viewport)?;
+        Self::from_orthographic_half_extents(world_from_camera, half_extents)
+    }
+
+    pub fn from_orthographic_half_extents(
+        world_from_camera: Mat3,
+        half_extents: Vec2,
+    ) -> Option<Self> {
+        let determinant = world_from_camera.determinant();
+        if !world_from_camera.is_finite() || !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let projection = Mat3::from_scale(half_extents.recip());
+        let world_to_clip = projection * world_from_camera.inverse();
+        let clip_to_world = world_from_camera * Mat3::from_scale(half_extents);
+        let determinant = world_to_clip.determinant();
+        (world_to_clip.is_finite()
+            && clip_to_world.is_finite()
+            && determinant.is_finite()
+            && determinant != 0.0)
+            .then_some(Self {
+                world_to_clip,
+                clip_to_world,
+            })
+    }
+
+    #[must_use]
+    pub fn world_to_clip(self, point: Vec2) -> Vec2 {
+        self.world_to_clip.transform_point2(point)
+    }
+
+    #[must_use]
+    pub fn world_vector_to_clip(self, vector: Vec2) -> Vec2 {
+        self.world_to_clip.transform_vector2(vector)
+    }
+
+    #[must_use]
+    pub fn clip_to_world(self, point: Vec2) -> Vec2 {
+        self.clip_to_world.transform_point2(point)
+    }
+
+    /// Returns the captured affine world-to-clip projection for uniform packing.
+    #[must_use]
+    pub const fn world_to_clip_matrix(self) -> Mat3 {
+        self.world_to_clip
+    }
+
+    /// Returns the captured inverse projection for uniform packing.
+    #[must_use]
+    pub const fn clip_to_world_matrix(self) -> Mat3 {
+        self.clip_to_world
+    }
+}
+
+pub fn orthographic_half_extents(viewport_height: f32, viewport: ViewportRect) -> Option<Vec2> {
+    if !viewport_height.is_finite() || viewport_height <= 0.0 || viewport.extent().is_empty() {
+        return None;
+    }
+    let half_height = f64::from(viewport_height) * 0.5;
+    let half_width =
+        half_height * f64::from(viewport.physical_width) / f64::from(viewport.physical_height);
+    let extents = Vec2::new(half_width as f32, half_height as f32);
+    (extents.is_finite() && extents.min_element() > 0.0).then_some(extents)
+}
+
+/// Invertible projective mapping using WGPU's reverse-Z depth range from one to zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewMapping3d {
+    world_to_clip: Mat4,
+    clip_to_world: Mat4,
+}
+
+impl ViewMapping3d {
+    #[must_use]
+    pub fn new(world_to_clip: Mat4) -> Option<Self> {
+        let determinant = world_to_clip.determinant();
+        if !world_to_clip.is_finite() || !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let clip_to_world = world_to_clip.inverse();
+        clip_to_world.is_finite().then_some(Self {
+            world_to_clip,
+            clip_to_world,
+        })
+    }
+
+    #[must_use]
+    pub const fn world_to_clip_matrix(self) -> Mat4 {
+        self.world_to_clip
+    }
+
+    #[must_use]
+    pub const fn clip_to_world_matrix(self) -> Mat4 {
+        self.clip_to_world
+    }
+
+    /// Returns normalized device coordinates for a point in front of the camera.
+    #[must_use]
+    pub fn project(self, point: Vec3) -> Option<Vec3> {
+        let clip = self.world_to_clip * point.extend(1.0);
+        if clip.w <= 0.0 || !clip.is_finite() {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        ndc.is_finite().then_some(ndc)
+    }
+
+    /// Starts on the near plane and supports both finite and infinite far planes.
+    #[must_use]
+    pub fn ray(self, clip: Vec2) -> Option<Ray3d> {
+        let near = self.clip_to_world * clip.extend(1.0).extend(1.0);
+        let far = self.clip_to_world * clip.extend(0.0).extend(1.0);
+        let origin = near.truncate() / near.w;
+        // The far plane can be at infinity, in which case far.w is zero.
+        let direction = far.truncate() - origin * far.w;
+        Ray3d::new(origin, direction)
+    }
+}
+
+/// A view's spatial mapping, independent of its destination and pass order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ViewMapping {
+    TwoD(ViewMapping2d),
+    ThreeD(ViewMapping3d),
+}
+
+impl From<ViewMapping2d> for ViewMapping {
+    fn from(mapping: ViewMapping2d) -> Self {
+        Self::TwoD(mapping)
+    }
+}
+
+impl From<ViewMapping3d> for ViewMapping {
+    fn from(mapping: ViewMapping3d) -> Self {
+        Self::ThreeD(mapping)
+    }
+}
+
+/// Color attachment operation. A clear affects the entire target, including outside the viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ViewLoadOp {
+    Clear(Color),
+    Load,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExtractedView {
+    pub id: RenderViewId,
+    pub camera_entity: Entity,
+    pub target: RenderTarget,
+    pub viewport: ViewportRect,
+    pub mapping: ViewMapping,
+    pub order: i32,
+    pub load: ViewLoadOp,
+}
+
+impl ExtractedView {
+    #[must_use]
+    pub const fn mapping_2d(&self) -> Option<ViewMapping2d> {
+        match self.mapping {
+            ViewMapping::TwoD(mapping) => Some(mapping),
+            ViewMapping::ThreeD(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn mapping_3d(&self) -> Option<ViewMapping3d> {
+        match self.mapping {
+            ViewMapping::TwoD(_) => None,
+            ViewMapping::ThreeD(mapping) => Some(mapping),
+        }
+    }
+
+    #[must_use]
+    pub fn world_to_viewport(&self, point: Vec2) -> Option<Vec2> {
+        Some(viewport_clip_to_physical(
+            self.viewport,
+            self.mapping_2d()?.world_to_clip(point),
+        ))
+    }
+
+    #[must_use]
+    pub fn viewport_to_world(&self, point: Vec2) -> Option<Vec2> {
+        let clip = viewport_physical_to_clip(self.viewport, point)?;
+        Some(self.mapping_2d()?.clip_to_world(clip))
+    }
+
+    /// Projects a 3D point to physical pixels and reverse-Z depth.
+    #[must_use]
+    pub fn world_to_viewport_3d(&self, point: Vec3) -> Option<Vec3> {
+        let clip = self.mapping_3d()?.project(point)?;
+        Some(viewport_clip_to_physical(self.viewport, clip.truncate()).extend(clip.z))
+    }
+
+    #[must_use]
+    pub fn viewport_to_ray(&self, point: Vec2) -> Option<Ray3d> {
+        self.mapping_3d()?
+            .ray(viewport_physical_to_clip(self.viewport, point)?)
+    }
+}
+
+/// Converts target physical pixels to clip space without clamping points outside the viewport.
+#[must_use]
+pub fn viewport_physical_to_clip(viewport: ViewportRect, point: Vec2) -> Option<Vec2> {
+    if !point.is_finite() || viewport.physical_width == 0 || viewport.physical_height == 0 {
+        return None;
+    }
+    let local = point - Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
+    Some(Vec2::new(
+        local.x / viewport.physical_width as f32 * 2.0 - 1.0,
+        1.0 - local.y / viewport.physical_height as f32 * 2.0,
+    ))
+}
+
+#[must_use]
+pub fn viewport_clip_to_physical(viewport: ViewportRect, clip: Vec2) -> Vec2 {
+    Vec2::new(
+        viewport.physical_x as f32 + (clip.x + 1.0) * 0.5 * viewport.physical_width as f32,
+        viewport.physical_y as f32 + (1.0 - clip.y) * 0.5 * viewport.physical_height as f32,
+    )
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Resource)]
+pub struct ExtractedViews {
+    views: Vec<ExtractedView>,
+    world_canvas: Option<WorldCanvas>,
+    captured_time: Option<CapturedRenderTime>,
+}
+
+impl ExtractedViews {
+    pub fn clear(&mut self) {
+        self.views.clear();
+        self.world_canvas = None;
+        self.captured_time = None;
+    }
+    /// Appends a manually supplied view. The caller owns consistency with the explicit frame
+    /// builder configuration and retains its identity with the View owner across captures;
+    /// ordinary extraction publishes its configuration atomically instead. Appending a manual
+    /// view invalidates the captured time sample for the entire collection.
+    pub fn push(&mut self, view: ExtractedView) {
+        self.views.push(view);
+        self.captured_time = None;
+    }
+    pub fn replace(
+        &mut self,
+        candidate: &mut Vec<ExtractedView>,
+        world_canvas: Option<WorldCanvas>,
+        captured_time: CapturedRenderTime,
+    ) {
+        std::mem::swap(&mut self.views, candidate);
+        self.world_canvas = world_canvas;
+        self.captured_time = Some(captured_time);
+    }
+    /// The original Extract sample, unavailable for cleared or manually supplied views.
+    #[must_use]
+    pub const fn captured_time(&self) -> Option<CapturedRenderTime> {
+        self.captured_time
+    }
+    /// Exact canvas configuration used to derive this extracted camera projection.
+    /// First-party capture must use this value rather than a subsequently changed resource.
+    #[must_use]
+    pub const fn world_canvas(&self) -> Option<WorldCanvas> {
+        self.world_canvas
+    }
+    #[must_use]
+    pub fn as_slice(&self) -> &[ExtractedView] {
+        &self.views
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.views.is_empty()
+    }
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.views.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reverse_z_perspective_projects_physical_pixels_and_unprojects_infinite_rays() {
+        let projection =
+            nara_core::camera::rh::proj::directx::perspective_infinite_reverse(1.0, 2.0, 0.25);
+        let mapping = ViewMapping3d::new(projection).unwrap();
+        let view = ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: Entity::PLACEHOLDER,
+            target: RenderTarget::PrimaryWindow,
+            viewport: ViewportRect::new(25, 30, 200, 100).unwrap(),
+            mapping: mapping.into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        };
+        let pixel = view
+            .world_to_viewport_3d(Vec3::new(0.0, 0.0, -0.25))
+            .unwrap();
+        assert_eq!(pixel, Vec3::new(125.0, 80.0, 1.0));
+        let ray = view.viewport_to_ray(pixel.truncate()).unwrap();
+        assert_eq!(ray.origin(), Vec3::new(0.0, 0.0, -0.25));
+        assert_eq!(ray.direction(), Vec3::NEG_Z);
+        assert!(view.world_to_viewport(Vec2::ZERO).is_none());
+        assert!(view.world_to_viewport_3d(Vec3::Z).is_none());
+        assert!(ViewMapping3d::new(Mat4::ZERO).is_none());
+    }
+}

@@ -1,0 +1,29 @@
+[package]
+name = "nara_render_core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+nara_app = { workspace = true, optional = true }
+nara_asset.workspace = true
+nara_core.workspace = true
+nara_ecs = { workspace = true, optional = true }
+nara_window.workspace = true
+pollster = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+wgpu = { workspace = true, optional = true }
+
+[features]
+default = []
+runtime = ["dep:nara_app", "dep:nara_ecs", "nara_asset/runtime", "nara_window/runtime"]
+serde = ["dep:serde", "nara_asset/serde", "nara_core/serde", "nara_window/serde"]
+image = []
+image-runtime = ["image", "runtime"]
+image-import = ["image-runtime", "nara_asset/image-import"]
+render-prepare = ["image"]
+wgpu = ["runtime", "dep:pollster", "dep:wgpu"]
+winit = ["wgpu", "nara_window/winit"]

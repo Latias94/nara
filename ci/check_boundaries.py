@@ -96,6 +96,8 @@ if __name__ == "__main__":
         "--manifest-path", "reference-game/Cargo.toml", "--no-default-features", "--features", "desktop",
     )
     check_dependencies("nara_project", re.compile(rf"{editor}|^(?:wgpu|winit)$"), "--all-features")
+    for renderer in ("nara_render_core", "nara_render_2d"):
+        check_dependencies(renderer, re.compile(r"^nara_ui$"), "--all-features")
     check_dependencies(
         "nara_editor_core",
         re.compile(rf"{editor}|(?:wgpu|winit|dockspace)(?:[-_]|$)"),

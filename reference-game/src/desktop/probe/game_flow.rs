@@ -46,7 +46,7 @@ use super::super::{
     menu::{MenuFlow, MenuOrigin, Screen},
     settings::{BindDevice, BindingSlot, ControlAction, Settings},
 };
-use super::{CampaignRun, install_route, is_game_frame};
+use super::{CampaignRun, install_route, presented_game};
 
 const GAMEPAD: u64 = 43;
 const CALLSIGN: &str = "Relay-夜航";
@@ -699,8 +699,11 @@ fn verify_arrival_bus(world: &World, settings: &Settings) -> Result<(), String> 
 }
 
 fn accepted(world: &World, previous: u64) -> Option<(DesktopPresentedFrame, Arc<UiFrame>)> {
-    let present = world.resource::<DesktopPresentation>().latest()?;
-    if present.frame_index <= previous || !is_game_frame(&present) {
+    let (present, _) = presented_game(
+        world.resource::<DesktopPresentation>(),
+        world.get_resource(),
+    )?;
+    if present.frame_index <= previous {
         return None;
     }
     let (receipt, frame) = latest_presented_ui_frame(world, UiSurfaceId::new(1)?)?;

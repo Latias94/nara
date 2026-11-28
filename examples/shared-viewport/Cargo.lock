@@ -2789,7 +2789,7 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
- "nara_render",
+ "nara_render_2d",
  "nara_scene",
  "open-gpui",
  "open-gpui-platform",
@@ -2862,7 +2862,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nara_render"
+name = "nara_render_2d"
 version = "0.1.0"
 dependencies = [
  "blake3",
@@ -2875,11 +2875,27 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_material_derive",
+ "nara_render_core",
  "nara_scene",
  "nara_window",
  "pollster 0.4.0",
  "thiserror 2.0.21",
  "uuid",
+ "wgpu",
+]
+
+[[package]]
+name = "nara_render_core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_window",
+ "pollster 0.4.0",
+ "thiserror 2.0.21",
  "wgpu",
 ]
 

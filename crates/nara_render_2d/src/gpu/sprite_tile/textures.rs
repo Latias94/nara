@@ -1,0 +1,88 @@
+use std::collections::HashMap;
+
+use crate::gpu::{
+    GpuFrameResources, RenderPassContext, WgpuRenderError, sampler_layout_entry,
+    texture_layout_entry,
+};
+use crate::image::{ImageContentHash, PreparedImageSnapshot};
+use crate::material::SamplerDescriptor;
+
+const MAX_CACHED_IMAGES: usize = 1024;
+
+pub(super) struct SpriteTextureCache {
+    pub(super) layout: wgpu::BindGroupLayout,
+    bindings: HashMap<Option<ImageContentHash>, ImageBindings>,
+}
+
+struct ImageBindings {
+    view: wgpu::TextureView,
+    bindings: HashMap<SamplerDescriptor, wgpu::BindGroup>,
+}
+
+impl SpriteTextureCache {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_scene_texture"),
+            entries: &[texture_layout_entry(0), sampler_layout_entry(1)],
+        });
+        Self {
+            layout,
+            bindings: HashMap::new(),
+        }
+    }
+
+    pub(super) fn prune(&mut self, resources: &GpuFrameResources) {
+        self.bindings
+            .retain(|hash, image| resources.resident_image(*hash) == Some(&image.view));
+    }
+
+    pub(super) fn view(
+        ctx: &mut RenderPassContext<'_>,
+        snapshot: &PreparedImageSnapshot,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        ctx.sampled_prepared_image(snapshot.resource())
+    }
+
+    pub(super) fn bind(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        snapshot: Option<&PreparedImageSnapshot>,
+        sampler: SamplerDescriptor,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let hash = snapshot.map(|image| image.resource().content_hash());
+        let view = match snapshot {
+            Some(snapshot) => Self::view(ctx, snapshot)?,
+            None => ctx.white_image()?,
+        };
+        if self.bindings.len() == MAX_CACHED_IMAGES && !self.bindings.contains_key(&hash) {
+            self.bindings
+                .retain(|key, image| ctx.resident_image(*key) == Some(&image.view));
+        }
+        let image = self.bindings.entry(hash).or_insert_with(|| ImageBindings {
+            view: view.clone(),
+            bindings: HashMap::new(),
+        });
+        if image.view != view {
+            image.view = view;
+            image.bindings.clear();
+        }
+        let binding = image.bindings.entry(sampler).or_insert_with(|| {
+            let sampler = ctx.image_sampler(sampler);
+            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nara_scene_texture"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&image.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            })
+        });
+        Ok(binding.clone())
+    }
+}

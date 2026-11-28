@@ -52,7 +52,7 @@ use crate::{
     simulation::{bind_arena, validate_arena},
 };
 
-use super::{is_game_frame, world::dress_arena};
+use super::{DesktopHudPresentation, presented_game, world::dress_arena};
 
 #[derive(Resource)]
 pub(super) struct Reload {
@@ -340,9 +340,13 @@ impl Reload {
         )
     }
 
-    pub fn observe(&self, presentation: &DesktopPresentation) {
+    pub fn observe(
+        &self,
+        presentation: &DesktopPresentation,
+        hud: Option<&DesktopHudPresentation>,
+    ) {
         let Some(report) = &self.report else { return };
-        let Some(frame) = presentation.latest().filter(is_game_frame) else {
+        let Some((frame, _)) = presented_game(presentation, hud) else {
             return;
         };
         if frame.frame_index < report.applied || report.reported.swap(true, Ordering::Relaxed) {
@@ -561,8 +565,12 @@ fn reload_if_changed(world: &mut World) -> SystemResult {
     Ok(())
 }
 
-fn observe_presentation(presentation: Res<DesktopPresentation>, reload: Res<Reload>) {
-    reload.observe(&presentation);
+fn observe_presentation(
+    presentation: Res<DesktopPresentation>,
+    hud: Option<Res<DesktopHudPresentation>>,
+    reload: Res<Reload>,
+) {
+    reload.observe(&presentation, hud.as_deref());
 }
 
 fn primary_handle<T: Asset>(

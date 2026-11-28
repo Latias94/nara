@@ -30,7 +30,8 @@ members = [
     "crates/nara_physics2d",
     "crates/nara_reflect",
     "crates/nara_reflect_derive",
-    "crates/nara_render",
+    "crates/nara_render_core",
+    "crates/nara_render_2d",
     "crates/nara_scene",
     "crates/nara_ui",
     "crates/nara_window",
@@ -56,7 +57,8 @@ nara_physics2d = { path = "crates/nara_physics2d" }
 nara_project = { path = "crates/nara_project", default-features = false }
 nara_reflect = { path = "crates/nara_reflect" }
 nara_reflect_derive = { path = "crates/nara_reflect_derive" }
-nara_render = { path = "crates/nara_render" }
+nara_render = { package = "nara_render_2d", path = "crates/nara_render_2d" }
+nara_render_core = { path = "crates/nara_render_core" }
 nara_scene = { path = "crates/nara_scene" }
 nara_ui = { path = "crates/nara_ui", default-features = false }
 nara_window = { path = "crates/nara_window" }
@@ -149,8 +151,9 @@ runtime-2d = [
     "nara_render/tiles",
 ]
 presentation-2d = ["runtime-2d", "nara_render/sprite-render"]
+render-2d = ["presentation-2d", "render-wgpu"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_ui"]
-presentation-ui = ["runtime-ui", "dep:nara_render", "nara_render/hud-runtime"]
+presentation-ui = ["runtime-ui", "dep:nara_render", "nara_render/image-runtime", "nara_ui/wgpu"]
 asset-authoring = ["runtime-core", "nara_asset/authoring"]
 asset-cooked = ["runtime-core", "nara_asset/cooked"]
 asset-image-import = ["runtime-core", "nara_asset/image-import", "nara_render?/image-import"]

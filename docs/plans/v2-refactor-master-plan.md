@@ -628,6 +628,36 @@ and a cubic quaternion curve through a zero of its component polynomial. The Sch
 fixtures, workspace build, Wasm `runtime-core,scene-3d` build, independent editor build, dependency
 boundary check, and all 36 reference-game desktop tests passed on Windows.
 
+### Shared render core and overlay presentation
+
+`nara_render_core` owns the view protocol, GPU resources, and render graph. `nara_render_2d`
+uses that graph for scene drawing and compositing. Its multi-target entry point submits ordered
+image and window destinations together, shares compatible scratch attachments between targets,
+and exposes produced textures to declared consumers. The view packet carries both affine 2D
+and reverse-Z 3D projections.
+
+The game HUD and editor gizmos register through the common overlay API. The HUD publishes its
+own input geometry and presentation evidence after swapchain presentation. A surface retry
+invalidates geometry while retaining text focus and preedit. A presented frame without a HUD
+withdraws its input ownership.
+
+On Windows, the rendering and facade suite passed 348 tests. DX12 and Vulkan each passed 22
+native probes, including a same-submission image-to-window sample, zero warmed-up texture and
+buffer creations, scene texture retirement, HUD pixel readback, and editor gizmos. The desktop
+reference-game suite passed 36 tests, and the independent editor workspace compiled with all
+features and targets. The shared-viewport example, Wasm `runtime-core,scene-3d` check, and
+dependency boundaries also passed. `platformer_demo --verify` presented at 960 × 600 and
+confirmed slope traversal and one-way landing.
+
+A fresh standalone Night Relay export produced a 24,712,704-byte executable and a 146,775-byte
+archive with 14 assets. `--verify-r3` ran from a separate working directory with a system-only
+`PATH` on both DX12 and Vulkan. Both runs passed the settings, IME, and campaign checks and drew
+eight consecutive 3840 × 2160 presentations with zero new textures or buffers.
+
+The native editor rendered the reference scene, round-tripped a Schema edit and docking layout,
+and reused the viewport across 60 retained frames with zero new textures or buffers. The external
+game started with the edited shield count and acknowledged Pause, Step, Resume, and Stop.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

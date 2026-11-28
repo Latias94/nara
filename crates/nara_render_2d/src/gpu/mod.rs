@@ -1,0 +1,25 @@
+//! WGPU rendering into a window attachment or a shared offscreen image.
+
+mod canvas;
+#[cfg(all(
+    feature = "winit",
+    any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )
+))]
+pub mod desktop;
+mod post_process;
+mod renderer;
+#[cfg(feature = "sprite-render")]
+mod sprite_tile;
+pub use nara_render_core::gpu::*;
+pub use post_process::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};
+pub use renderer::{RenderFrameOutput, RenderInput, RenderReport, Renderer};
+#[cfg(feature = "sprite-render")]
+pub use sprite_tile::SpriteTilePass;

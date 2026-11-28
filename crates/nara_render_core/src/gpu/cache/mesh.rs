@@ -1,0 +1,173 @@
+use std::hash::Hash;
+
+use super::{CacheEntries, RenderPassContext, WgpuRenderError, require_device};
+
+/// Tightly packed vertices and optional tightly packed indices for one mesh.
+pub struct GpuMeshUpload<'a> {
+    pub vertices: &'a [u8],
+    pub vertex_stride: wgpu::BufferAddress,
+    pub indices: Option<(&'a [u8], wgpu::IndexFormat)>,
+}
+
+/// Immutable GPU buffers and draw counts for one mesh.
+#[derive(Clone, Debug)]
+pub struct GpuMesh {
+    pub vertex_buffer: wgpu::Buffer,
+    pub vertex_count: u32,
+    pub indices: Option<GpuMeshIndexBuffer>,
+}
+
+/// An index buffer and the metadata required to bind and draw it.
+#[derive(Clone, Debug)]
+pub struct GpuMeshIndexBuffer {
+    pub buffer: wgpu::Buffer,
+    pub format: wgpu::IndexFormat,
+    pub count: u32,
+}
+
+/// Bounded, device-local residency for immutable vertex and index buffers.
+///
+/// Keys must distinguish edits to the vertex and index data and their formats. A content digest
+/// or a mesh identity paired with its source generation and revision can serve as the key.
+pub struct GpuMeshCache<K> {
+    device: wgpu::Device,
+    meshes: CacheEntries<K, GpuMesh>,
+}
+
+impl<K: Clone + Eq + Hash> GpuMeshCache<K> {
+    /// A zero capacity disables retention.
+    pub fn new(device: &wgpu::Device, capacity: usize) -> Self {
+        Self {
+            device: device.clone(),
+            meshes: CacheEntries::new(capacity),
+        }
+    }
+
+    /// Uploads buffers on a miss and marks the mesh as used in `frame`.
+    pub fn get_or_upload(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        key: K,
+        upload: GpuMeshUpload<'_>,
+        frame: u64,
+    ) -> Result<GpuMesh, WgpuRenderError> {
+        require_device(&self.device, ctx.device)?;
+        self.meshes
+            .get_or_try_create(key, frame, || upload_mesh(ctx, upload))
+    }
+
+    /// Releases cache-owned handles to meshes outside the given frame window.
+    pub fn prune(&mut self, frame: u64, grace_frames: u64) {
+        self.meshes
+            .entries
+            .retain(|_, (_, used_at)| frame.saturating_sub(*used_at) <= grace_frames);
+    }
+}
+
+fn upload_mesh(
+    ctx: &mut RenderPassContext<'_>,
+    upload: GpuMeshUpload<'_>,
+) -> Result<GpuMesh, WgpuRenderError> {
+    const VERTICES: &str = "nara_mesh_vertices";
+    const INDICES: &str = "nara_mesh_indices";
+
+    let limits = ctx.device.limits();
+    if upload.vertex_stride > u64::from(limits.max_vertex_buffer_array_stride) {
+        return Err(WgpuRenderError::Capacity("mesh vertex stride"));
+    }
+    if !upload.vertex_stride.is_multiple_of(wgpu::VERTEX_ALIGNMENT) {
+        return Err(WgpuRenderError::Validation(
+            "mesh vertex stride must be aligned to four bytes".into(),
+        ));
+    }
+    let vertex = buffer_layout(
+        upload.vertices,
+        upload.vertex_stride,
+        limits.max_buffer_size,
+        VERTICES,
+    )?;
+    let indices = upload
+        .indices
+        .map(|(bytes, format)| {
+            buffer_layout(
+                bytes,
+                u64::from(format.byte_size()),
+                limits.max_buffer_size,
+                INDICES,
+            )
+            .map(|layout| (bytes, format, layout))
+        })
+        .transpose()?;
+
+    let vertex_buffer = create_buffer(
+        ctx,
+        VERTICES,
+        wgpu::BufferUsages::VERTEX,
+        vertex.size,
+        upload.vertices,
+    )?;
+    let indices = indices
+        .map(|(bytes, format, layout)| {
+            let buffer =
+                create_buffer(ctx, INDICES, wgpu::BufferUsages::INDEX, layout.size, bytes)?;
+            Ok::<_, WgpuRenderError>(GpuMeshIndexBuffer {
+                buffer,
+                format,
+                count: layout.count,
+            })
+        })
+        .transpose()?;
+    Ok(GpuMesh {
+        vertex_buffer,
+        vertex_count: vertex.count,
+        indices,
+    })
+}
+
+struct BufferLayout {
+    count: u32,
+    size: u64,
+}
+
+fn buffer_layout(
+    bytes: &[u8],
+    stride: u64,
+    limit: u64,
+    label: &'static str,
+) -> Result<BufferLayout, WgpuRenderError> {
+    let len = bytes.len() as u64;
+    if len == 0 || stride == 0 || !len.is_multiple_of(stride) {
+        return Err(WgpuRenderError::Validation(format!(
+            "{label}: expected nonempty, tightly packed elements"
+        )));
+    }
+    let count = u32::try_from(len / stride).map_err(|_| WgpuRenderError::Capacity(label))?;
+    let size = len
+        .checked_next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+        .filter(|size| *size <= limit)
+        .ok_or(WgpuRenderError::Capacity(label))?;
+    Ok(BufferLayout { count, size })
+}
+
+fn create_buffer(
+    ctx: &mut RenderPassContext<'_>,
+    label: &str,
+    usage: wgpu::BufferUsages,
+    size: u64,
+    bytes: &[u8],
+) -> Result<wgpu::Buffer, WgpuRenderError> {
+    let buffer = ctx.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage,
+        mapped_at_creation: true,
+    });
+    {
+        let mut mapped = buffer.get_mapped_range_mut(..).map_err(|error| {
+            WgpuRenderError::Validation(format!("{label}: mesh upload map: {error}"))
+        })?;
+        mapped.slice(..bytes.len()).copy_from_slice(bytes);
+    }
+    buffer.unmap();
+    Ok(buffer)
+}

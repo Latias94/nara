@@ -1,5 +1,7 @@
 //! Code-first game UI, Taffy layout, and Parley/Swash text.
 
+#[cfg(feature = "wgpu")]
+pub mod hud;
 pub mod kernel;
 pub mod text;
 

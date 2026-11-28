@@ -15,7 +15,7 @@ use nara::{
 
 use crate::{
     campaign::{Campaign, Sector},
-    desktop::{is_game_frame, world::ArenaEffects},
+    desktop::{DesktopHudPresentation, presented_game, world::ArenaEffects},
 };
 
 const CUES: [&str; 7] = [
@@ -181,8 +181,9 @@ impl Evidence {
 }
 
 pub(super) fn observe(
-    (presentation, time, effects, campaign): (
+    (presentation, hud, time, effects, campaign): (
         Res<DesktopPresentation>,
+        Option<Res<DesktopHudPresentation>>,
         Res<FrameExecutionStart>,
         Res<ArenaEffects>,
         Res<Campaign>,
@@ -206,23 +207,27 @@ pub(super) fn observe(
 ) {
     // Desktop presentation of an extracted frame is reported after Last has run.
     evidence.confirm_present(
-        presentation
-            .latest()
-            .filter(is_game_frame)
-            .map(|frame| (frame.frame_index, frame.work)),
+        presented_game(&presentation, hud.as_deref())
+            .map(|(frame, _)| (frame.frame_index, frame.work)),
     );
 
-    let view = views.as_slice().iter().enumerate().find(|(_, view)| {
-        Some(view.camera_entity) == effects.camera
-            && view.target.window_id(None) == Some(WindowId::PRIMARY)
-    });
+    let view = views
+        .as_slice()
+        .iter()
+        .enumerate()
+        .find_map(|(index, view)| {
+            let mapping = view.mapping_2d()?;
+            (Some(view.camera_entity) == effects.camera
+                && view.target.window_id(None) == Some(WindowId::PRIMARY))
+            .then_some((index, view, mapping))
+        });
     let camera_follow =
-        view.is_some_and(|(_, view)| view.mapping.clip_to_world(Vec2::ZERO).x > 30.0);
-    let camera_shake = view.is_some_and(|(_, view)| {
+        view.is_some_and(|(_, _, mapping)| mapping.clip_to_world(Vec2::ZERO).x > 30.0);
+    let camera_shake = view.is_some_and(|(_, view, mapping)| {
         shakes
             .get(view.camera_entity)
             .is_ok_and(|shake| shake.trauma > 0.0)
-            && view.mapping.clip_to_world_matrix().x_axis.y.abs() > 0.1
+            && mapping.clip_to_world_matrix().x_axis.y.abs() > 0.1
     });
     let mut courier = false;
     let mut breathing = false;
@@ -233,7 +238,7 @@ pub(super) fn observe(
     for sprite in sprites
         .as_slice()
         .iter()
-        .filter(|sprite| view.is_some_and(|(index, _)| sprite.view_index == index))
+        .filter(|sprite| view.is_some_and(|(index, _, _)| sprite.view_index == index))
     {
         if Some(sprite.entity) == effects.pilot {
             courier |= sprite.image.is_some() && sprite.instance.uv.min.x == 0.5;
@@ -288,9 +293,9 @@ pub(super) fn observe(
     };
     let sector_two = view
         .filter(|_| campaign.sector == Sector::Two)
-        .map(|(_, view)| SectorTwoSample {
+        .map(|(_, view, mapping)| SectorTwoSample {
             camera: view.camera_entity,
-            camera_center: view.mapping.clip_to_world(Vec2::ZERO),
+            camera_center: mapping.clip_to_world(Vec2::ZERO),
             tilemap_with_bloom_and_particles: tilemap.is_some()
                 && (tail || sparks)
                 && post

@@ -1,0 +1,73 @@
+[package]
+name = "nara_render_2d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+bytemuck = { workspace = true, optional = true }
+encase = { workspace = true, optional = true }
+glam = { workspace = true, optional = true, features = ["encase-012"] }
+naga = { workspace = true, optional = true }
+nara_app = { workspace = true, optional = true }
+nara_asset.workspace = true
+nara_core.workspace = true
+nara_ecs = { workspace = true, optional = true }
+nara_material_derive = { workspace = true, optional = true }
+nara_render_core.workspace = true
+nara_scene = { workspace = true, optional = true }
+nara_window.workspace = true
+pollster = { workspace = true, optional = true }
+ron = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+uuid = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+nara_asset = { workspace = true, features = ["cooked"] }
+nara_input.workspace = true
+nara_reflect.workspace = true
+nara_scene = { workspace = true, features = ["cook"] }
+
+[features]
+default = []
+runtime = [
+    "dep:nara_app",
+    "dep:nara_ecs",
+    "dep:nara_scene",
+    "nara_asset/runtime",
+    "nara_window/runtime",
+    "nara_render_core/runtime",
+]
+serde = [
+    "dep:serde",
+    "nara_asset/serde",
+    "nara_core/serde",
+    "nara_window/serde",
+    "nara_render_core/serde",
+]
+image = ["nara_render_core/image"]
+image-runtime = ["image", "runtime", "nara_render_core/image-runtime"]
+image-import = ["image-runtime", "nara_render_core/image-import"]
+render-prepare = ["image", "nara_render_core/render-prepare"]
+material = ["image", "dep:encase", "dep:glam", "dep:naga", "dep:nara_ecs", "dep:nara_material_derive", "dep:uuid"]
+material-authoring = ["material", "dep:ron", "dep:serde"]
+sprites = ["runtime", "image", "material"]
+tiles = ["runtime", "image", "material"]
+animation = ["sprites"]
+animation-authoring = ["animation", "dep:ron", "dep:serde"]
+animation-scene = ["animation", "nara_scene/runtime"]
+sprite-render = ["sprites", "tiles", "image-runtime", "render-prepare"]
+sprite-source-hydration = ["sprites", "image-runtime", "nara_scene/runtime"]
+tilemap-source-hydration = ["tiles", "image-runtime", "nara_scene/runtime"]
+camera-scene = ["runtime", "nara_scene/runtime"]
+wgpu = ["runtime", "material", "dep:bytemuck", "dep:pollster", "dep:wgpu", "nara_render_core/wgpu"]
+winit = ["nara_window/winit", "nara_render_core/winit"]
+desktop-winit = ["wgpu", "winit"]
+
+[[test]]
+name = "generation_workflow"
+required-features = ["material"]

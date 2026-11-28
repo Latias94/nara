@@ -11,9 +11,10 @@ use nara::{
     input::{ActionPhase, InputBinding},
     prelude::*,
     render::{animation::SpriteAnimationUpdateSet, sprite::SpriteSourceHydrationSet},
-    render_wgpu::desktop::DesktopPresentedFrame,
+    render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
     save::{SaveError, SaveStore},
     scene::spatial::propagate_spatial,
+    ui::hud::DesktopHudPresentation,
     window::WindowId,
 };
 
@@ -269,9 +270,27 @@ fn read_controls(
     }
 }
 
-fn is_game_frame(frame: &DesktopPresentedFrame) -> bool {
+fn presented_hud_glyphs(
+    frame: &DesktopPresentedFrame,
+    hud: Option<&DesktopHudPresentation>,
+) -> u64 {
+    hud.and_then(|hud| hud.latest)
+        .filter(|hud| hud.window == frame.window && hud.frame_index == frame.frame_index)
+        .map_or(0, |hud| hud.glyph_count)
+}
+
+fn is_game_frame(frame: &DesktopPresentedFrame, glyphs: u64) -> bool {
     frame.window == WindowId::PRIMARY
         && frame.direct_surface
-        && frame.hud_glyph_primitives > 0
+        && glyphs > 0
         && frame.world_sprite_instances > 0
+}
+
+fn presented_game(
+    presentation: &DesktopPresentation,
+    hud: Option<&DesktopHudPresentation>,
+) -> Option<(DesktopPresentedFrame, u64)> {
+    let frame = presentation.latest()?;
+    let glyphs = presented_hud_glyphs(&frame, hud);
+    is_game_frame(&frame, glyphs).then_some((frame, glyphs))
 }

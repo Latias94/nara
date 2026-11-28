@@ -1,6 +1,6 @@
 use nara_core::{Color, Mat3};
 use nara_ecs::Entity;
-use nara_render::{RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect};
+use nara_render_core::{RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect};
 
 use super::*;
 
@@ -11,7 +11,9 @@ fn view(extent: Extent2d, camera: Mat3, height: f32) -> ExtractedView {
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::PrimaryWindow,
         viewport,
-        mapping: ViewMapping2d::orthographic(camera, height, viewport).unwrap(),
+        mapping: ViewMapping2d::orthographic(camera, height, viewport)
+            .unwrap()
+            .into(),
         order: 0,
         load: ViewLoadOp::Clear(Color::BLACK),
     }
@@ -46,7 +48,7 @@ fn projection_matches_the_extracted_view_at_large_world_coordinates() {
     let point = center + Vec2::new(1.25, -0.5);
     assert_eq!(
         projection.project_point(point),
-        view.world_to_viewport(point),
+        view.world_to_viewport(point).unwrap(),
     );
 }
 

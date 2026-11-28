@@ -1,0 +1,308 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::graph::topological_order;
+
+use super::*;
+
+/// A consumer reads a texture produced by an earlier target in the same submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderTargetDependency {
+    pub producer: Handle<RenderImage2d>,
+    pub consumer: RenderTarget,
+}
+
+/// Immutable destinations and their execution order for one render submission.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderFrame(Vec<RenderFramePacket>);
+
+impl RenderFrame {
+    #[must_use]
+    pub fn packets(&self) -> &[RenderFramePacket] {
+        &self.0
+    }
+}
+
+/// Routes a shared extraction to explicit physical targets and checks texture dependencies.
+pub struct RenderFrameBuilder<'a> {
+    source: RenderFrameSourceGeneration,
+    index: u64,
+    views: &'a ExtractedViews,
+    primary: Option<WindowId>,
+    targets: Vec<Destination>,
+    dependencies: Vec<RenderTargetDependency>,
+}
+
+struct Destination {
+    target: RenderFrameTarget,
+    world_canvas: Option<WorldCanvas>,
+    draw_without_views: bool,
+}
+
+impl<'a> RenderFrameBuilder<'a> {
+    pub fn new(source: RenderFrameSourceGeneration, index: u64, views: &'a ExtractedViews) -> Self {
+        Self {
+            source,
+            index,
+            views,
+            primary: None,
+            targets: Vec::new(),
+            dependencies: Vec::new(),
+        }
+    }
+
+    pub fn primary_window(&mut self, window: Option<WindowId>) {
+        self.primary = window;
+    }
+
+    pub fn add_window(&mut self, window: &Window, draw_without_views: bool) {
+        self.targets.push(Destination {
+            target: RenderFrameTarget::Window(RenderWindowPacket {
+                id: window.id,
+                resolution: window.resolution,
+                present_mode: window.present_mode,
+            }),
+            world_canvas: self.views.world_canvas(),
+            draw_without_views,
+        });
+    }
+
+    pub fn add_image(&mut self, image: RenderImagePacket) {
+        self.targets.push(Destination {
+            target: RenderFrameTarget::Image(image),
+            world_canvas: None,
+            draw_without_views: true,
+        });
+    }
+
+    pub fn add_dependency(&mut self, dependency: RenderTargetDependency) {
+        self.dependencies.push(dependency);
+    }
+
+    pub fn build(self) -> Result<RenderFrame, RenderFramePacketError> {
+        let mut target_indices = HashMap::with_capacity(self.targets.len());
+        for (index, target) in self.targets.iter().enumerate() {
+            let target = target.target.logical_id();
+            if target_indices.insert(target, index).is_some() {
+                return Err(RenderFramePacketError::DuplicateTarget { target });
+            }
+        }
+        let mut grouped_views: Vec<(Vec<ExtractedView>, Vec<usize>)> = (0..self.targets.len())
+            .map(|_| Default::default())
+            .collect();
+        let mut ids = HashSet::with_capacity(self.views.len());
+        for (index, &view) in self.views.as_slice().iter().enumerate() {
+            if !ids.insert(view.id) {
+                return Err(RenderFramePacketError::DuplicateViewId { id: view.id });
+            }
+            let target = view.target.canonical(self.primary);
+            let Some(&target_index) = target_indices.get(&target) else {
+                return Err(RenderFramePacketError::MissingTarget { target });
+            };
+            grouped_views[target_index].0.push(view);
+            grouped_views[target_index].1.push(index);
+        }
+
+        let mut packets = Vec::with_capacity(self.targets.len());
+        let mut packet_indices = HashMap::with_capacity(self.targets.len());
+        for (destination, (views, extraction_indices)) in
+            self.targets.into_iter().zip(grouped_views)
+        {
+            let target = destination.target;
+            if target.extent().is_empty() || views.is_empty() && !destination.draw_without_views {
+                continue;
+            }
+            validate_views(&views)?;
+            let canvas = if views.is_empty() {
+                None
+            } else {
+                destination.world_canvas
+            };
+            let world_canvas = validate_geometry(target, canvas, &views)?;
+            let logical_target = target.logical_id();
+            packet_indices.insert(logical_target, packets.len());
+            packets.push(Some(RenderFramePacket {
+                source_generation: self.source,
+                frame_index: self.index,
+                target,
+                logical_target,
+                adapted_from_window: None,
+                views: views.into(),
+                extraction_indices: Some(extraction_indices.into()),
+                image_inputs: Arc::default(),
+                world_canvas,
+                captured_time: self.views.captured_time(),
+            }));
+        }
+        let mut successors = vec![Vec::new(); packets.len()];
+        let mut inputs = vec![Vec::new(); packets.len()];
+        let index_for = |target| {
+            packet_indices
+                .get(&target)
+                .copied()
+                .ok_or(RenderFramePacketError::MissingTarget { target })
+        };
+        for dependency in self.dependencies {
+            let target = dependency.consumer.canonical(self.primary);
+            if !target_indices.contains_key(&target) {
+                return Err(RenderFramePacketError::MissingTarget { target });
+            }
+            let producer = index_for(RenderTarget::Image(dependency.producer))?;
+            let Some(&consumer) = packet_indices.get(&target) else {
+                continue;
+            };
+            if !inputs[consumer].contains(&dependency.producer) {
+                inputs[consumer].push(dependency.producer);
+                successors[producer].push(consumer);
+            }
+        }
+        let order = topological_order(&successors, inputs.iter().map(Vec::len).collect()).map_err(
+            |cycle| RenderFramePacketError::TargetCycle {
+                targets: cycle
+                    .into_iter()
+                    .map(|index| packets[index].as_ref().unwrap().logical_target)
+                    .collect(),
+            },
+        )?;
+        Ok(RenderFrame(
+            order
+                .into_iter()
+                .map(|index| {
+                    let mut packet = packets[index]
+                        .take()
+                        .expect("each target occurs once in the order");
+                    packet.image_inputs = std::mem::take(&mut inputs[index]).into();
+                    packet
+                })
+                .collect(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_core::{Color, Mat3};
+    use nara_ecs::Entity;
+    use nara_window::WindowResolution;
+
+    use crate::{Extent2d, RenderViewId, ViewMapping2d, ViewportRect};
+
+    use super::*;
+
+    #[test]
+    fn views_route_to_targets_and_dependencies_order_reverse_declarations() {
+        let extent = Extent2d::new(32, 32).unwrap();
+        let producer = RenderImage2d::allocate_handle().unwrap();
+        let image = RenderImagePacket::new(producer, extent).unwrap();
+        let mut window = Window::new("test", WindowResolution::new(32, 32));
+        window.id = WindowId::new(7);
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        let first = ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: Entity::PLACEHOLDER,
+            target: RenderTarget::PrimaryWindow,
+            viewport,
+            mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        };
+        let mut views = ExtractedViews::default();
+        views.push(first);
+        views.push(ExtractedView {
+            id: first.id.subview(1),
+            target: RenderTarget::Image(producer),
+            ..first
+        });
+        views.push(ExtractedView {
+            id: first.id.subview(2),
+            order: 1,
+            load: ViewLoadOp::Load,
+            ..first
+        });
+        let mut builder = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            3,
+            &views,
+        );
+        builder.primary_window(Some(window.id));
+        builder.add_window(&window, false);
+        builder.add_image(image);
+        builder.add_dependency(RenderTargetDependency {
+            producer,
+            consumer: RenderTarget::PrimaryWindow,
+        });
+        let frame = builder.build().unwrap();
+        let [offscreen, onscreen] = frame.packets() else {
+            panic!("expected both destinations")
+        };
+        assert_eq!(offscreen.target(), RenderFrameTarget::Image(image));
+        assert_eq!(onscreen.source_window(), Some(window.id));
+        assert_eq!(onscreen.image_inputs(), [producer]);
+        assert_eq!(onscreen.local_view_index(0), Some(0));
+        assert_eq!(onscreen.local_view_index(1), None);
+        assert_eq!(onscreen.local_view_index(2), Some(1));
+
+        window.resolution = WindowResolution::new(0, 0);
+        let mut suspended = RenderFrameBuilder::new(onscreen.source_generation(), 4, &views);
+        suspended.primary_window(Some(window.id));
+        suspended.add_window(&window, false);
+        suspended.add_image(image);
+        suspended.add_dependency(RenderTargetDependency {
+            producer,
+            consumer: RenderTarget::PrimaryWindow,
+        });
+        let frame = suspended.build().unwrap();
+        assert_eq!(frame.packets().len(), 1);
+        assert_eq!(frame.packets()[0].target(), RenderFrameTarget::Image(image));
+    }
+
+    #[test]
+    fn rejects_cycles_and_undeclared_image_dependencies() {
+        let views = ExtractedViews::default();
+        let extent = Extent2d::new(1, 1).unwrap();
+        let left = RenderImage2d::allocate_handle().unwrap();
+        let right = RenderImage2d::allocate_handle().unwrap();
+        let create = || {
+            RenderFrameBuilder::new(
+                RenderFrameSourceGeneration::try_acquire().unwrap(),
+                1,
+                &views,
+            )
+        };
+        let mut builder = create();
+        builder.add_image(RenderImagePacket::new(left, extent).unwrap());
+        builder.add_dependency(RenderTargetDependency {
+            producer: right,
+            consumer: RenderTarget::Image(left),
+        });
+        assert_eq!(
+            builder.build(),
+            Err(RenderFramePacketError::MissingTarget {
+                target: RenderTarget::Image(right)
+            })
+        );
+        let mut builder = create();
+        for image in [left, right] {
+            builder.add_image(RenderImagePacket::new(image, extent).unwrap());
+        }
+        builder.add_dependency(RenderTargetDependency {
+            producer: left,
+            consumer: RenderTarget::Image(right),
+        });
+        builder.add_dependency(RenderTargetDependency {
+            producer: right,
+            consumer: RenderTarget::Image(left),
+        });
+        assert_eq!(
+            builder.build(),
+            Err(RenderFramePacketError::TargetCycle {
+                targets: vec![
+                    RenderTarget::Image(left),
+                    RenderTarget::Image(right),
+                    RenderTarget::Image(left)
+                ],
+            })
+        );
+    }
+}

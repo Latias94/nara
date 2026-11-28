@@ -1,6 +1,9 @@
 use bytemuck::{Pod, Zeroable};
 use nara_core::Vec2;
-use nara_render::{Extent2d, ExtractedView, WorldCanvasFrame};
+use nara_render_core::{
+    Extent2d, ExtractedView, ViewMapping2d, ViewportRect, WorldCanvasFrame,
+    viewport_clip_to_physical,
+};
 
 use crate::{OverlayFrame, OverlayGrid, OverlayPrimitive, OverlayStroke};
 
@@ -30,7 +33,8 @@ impl Instance {
 }
 
 pub(super) struct ProjectedView {
-    view: ExtractedView,
+    viewport: ViewportRect,
+    mapping: ViewMapping2d,
     raster_offset: Vec2,
     raster_scale: Vec2,
     pixels_per_clip: Vec2,
@@ -74,7 +78,8 @@ impl ProjectedView {
             return None;
         }
         Some(Self {
-            view: *view,
+            viewport,
+            mapping: view.mapping_2d()?,
             raster_offset,
             raster_scale,
             pixels_per_clip: size * Vec2::new(0.5, -0.5),
@@ -89,11 +94,13 @@ impl ProjectedView {
     }
 
     fn project_point(&self, point: Vec2) -> Vec2 {
-        self.raster_offset + self.view.world_to_viewport(point) * self.raster_scale
+        self.raster_offset
+            + viewport_clip_to_physical(self.viewport, self.mapping.world_to_clip(point))
+                * self.raster_scale
     }
 
     fn project_vector(&self, vector: Vec2) -> Vec2 {
-        self.view.mapping.world_vector_to_clip(vector) * self.pixels_per_clip
+        self.mapping.world_vector_to_clip(vector) * self.pixels_per_clip
     }
 
     pub(super) fn collect(&self, frame: &OverlayFrame, instances: &mut Vec<Instance>) {
@@ -273,7 +280,7 @@ impl Geometry<'_> {
             Vec2::ONE,
             Vec2::new(-1.0, 1.0),
         ];
-        let mapping = self.projection.view.mapping;
+        let mapping = self.projection.mapping;
         let Some([min, max]) = bounds(corners.map(|point| mapping.clip_to_world(point))) else {
             return;
         };

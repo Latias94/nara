@@ -449,19 +449,13 @@ fn extracted_camera_matches_logical_picking_after_dpi_rounding() {
         let physical = Vec2::new(extent.width as f32, extent.height as f32);
         for point in [Vec2::ZERO, Vec2::new(45.0, 29.0), Vec2::new(-80.0, -52.0)] {
             let expected = camera.world_to_panel(WorldPoint(point)).unwrap().0;
-            let actual = view.world_to_viewport(point) / physical * camera.panel_size().as_vec2();
+            let viewport = view.world_to_viewport(point).unwrap();
+            let actual = viewport / physical * camera.panel_size().as_vec2();
             assert!(
                 (expected - actual).length() < 0.0002,
                 "{scale}: {expected} != {actual}"
             );
-            assert!(
-                (view
-                    .viewport_to_world(view.world_to_viewport(point))
-                    .unwrap()
-                    - point)
-                    .length()
-                    < 0.0002
-            );
+            assert!((view.viewport_to_world(viewport).unwrap() - point).length() < 0.0002);
         }
     }
 }

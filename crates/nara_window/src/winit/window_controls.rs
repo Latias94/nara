@@ -285,6 +285,33 @@ fn native_cursor(icon: CursorIcon) -> WinitCursorIcon {
         CursorIcon::Grabbing => WinitCursorIcon::Grabbing,
         CursorIcon::EwResize => WinitCursorIcon::EwResize,
         CursorIcon::NsResize => WinitCursorIcon::NsResize,
+        CursorIcon::ContextMenu => WinitCursorIcon::ContextMenu,
+        CursorIcon::Help => WinitCursorIcon::Help,
+        CursorIcon::Progress => WinitCursorIcon::Progress,
+        CursorIcon::Wait => WinitCursorIcon::Wait,
+        CursorIcon::Cell => WinitCursorIcon::Cell,
+        CursorIcon::Crosshair => WinitCursorIcon::Crosshair,
+        CursorIcon::VerticalText => WinitCursorIcon::VerticalText,
+        CursorIcon::Alias => WinitCursorIcon::Alias,
+        CursorIcon::Copy => WinitCursorIcon::Copy,
+        CursorIcon::Move => WinitCursorIcon::Move,
+        CursorIcon::NoDrop => WinitCursorIcon::NoDrop,
+        CursorIcon::NotAllowed => WinitCursorIcon::NotAllowed,
+        CursorIcon::EResize => WinitCursorIcon::EResize,
+        CursorIcon::NResize => WinitCursorIcon::NResize,
+        CursorIcon::NeResize => WinitCursorIcon::NeResize,
+        CursorIcon::NwResize => WinitCursorIcon::NwResize,
+        CursorIcon::SResize => WinitCursorIcon::SResize,
+        CursorIcon::SeResize => WinitCursorIcon::SeResize,
+        CursorIcon::SwResize => WinitCursorIcon::SwResize,
+        CursorIcon::WResize => WinitCursorIcon::WResize,
+        CursorIcon::NeswResize => WinitCursorIcon::NeswResize,
+        CursorIcon::NwseResize => WinitCursorIcon::NwseResize,
+        CursorIcon::ColResize => WinitCursorIcon::ColResize,
+        CursorIcon::RowResize => WinitCursorIcon::RowResize,
+        CursorIcon::AllScroll => WinitCursorIcon::AllScroll,
+        CursorIcon::ZoomIn => WinitCursorIcon::ZoomIn,
+        CursorIcon::ZoomOut => WinitCursorIcon::ZoomOut,
     }
 }
 
@@ -308,6 +335,26 @@ fn valid_ime_area(area: WindowImeRect, scale_factor: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_cursor_maps_standard_shapes_to_winit_equivalents() {
+        for (icon, expected) in [
+            (CursorIcon::Move, WinitCursorIcon::Move),
+            (CursorIcon::NotAllowed, WinitCursorIcon::NotAllowed),
+            (CursorIcon::Crosshair, WinitCursorIcon::Crosshair),
+            (CursorIcon::NeswResize, WinitCursorIcon::NeswResize),
+            (CursorIcon::NwseResize, WinitCursorIcon::NwseResize),
+            (CursorIcon::ColResize, WinitCursorIcon::ColResize),
+            (CursorIcon::RowResize, WinitCursorIcon::RowResize),
+            (CursorIcon::Wait, WinitCursorIcon::Wait),
+        ] {
+            assert_eq!(
+                native_cursor(icon),
+                expected,
+                "unexpected Winit cursor for {icon:?}"
+            );
+        }
+    }
 
     #[test]
     fn text_cursor_hint_overrides_the_shape_until_the_presenter_clears_it() {

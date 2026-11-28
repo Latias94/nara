@@ -50,6 +50,20 @@ impl Plugin for UiPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         register_font_loader(app)?;
+        #[cfg(feature = "wgpu")]
+        {
+            use nara_render_core::gpu::RenderPassRegistry;
+
+            let world = app.world_mut()?;
+            world.init_non_send::<RenderPassRegistry>();
+            world
+                .non_send_mut::<RenderPassRegistry>()
+                .register_overlay(crate::hud::HUD_PASS, crate::hud::HudPass::default())
+                .map_err(|error| PluginError::SetupFailed {
+                    plugin: UI_PLUGIN_ID,
+                    message: error.to_string(),
+                })?;
+        }
         let font = match &self.font {
             Some(font) => font.clone(),
             None => text::bundled_font_face().map_err(|error| PluginError::SetupFailed {

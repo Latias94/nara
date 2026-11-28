@@ -18,10 +18,6 @@ const WAIT: Duration = Duration::from_secs(5);
 struct PassProbe(Rc<RefCell<EditorOverlayPass>>);
 
 impl RenderPass for PassProbe {
-    fn attachments(&self) -> PassAttachments {
-        self.0.borrow().attachments()
-    }
-
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
         self.0.borrow_mut().execute(context)
     }
@@ -49,7 +45,8 @@ fn overlay_composites_antialiased_world_shapes_on_srgb_targets() {
     let (pass, state) = EditorOverlayPass::new();
     let pass = Rc::new(RefCell::new(pass));
     renderer
-        .set_editor_overlay(Some(Box::new(PassProbe(pass.clone()))))
+        .passes_mut()
+        .register_overlay(EditorOverlayPass::ID, PassProbe(pass.clone()))
         .unwrap();
 
     let extent = Extent2d::new(128, 96).unwrap();
@@ -68,7 +65,9 @@ fn overlay_composites_antialiased_world_shapes_on_srgb_targets() {
     let camera = Mat3::from_translation(Vec2::new(7.25, -3.0)) * Mat3::from_angle(0.27);
     let selected = ExtractedView {
         order: 1,
-        mapping: ViewMapping2d::orthographic(camera, 28.0, viewport).unwrap(),
+        mapping: ViewMapping2d::orthographic(camera, 28.0, viewport)
+            .unwrap()
+            .into(),
         ..view(target, viewport, ViewLoadOp::Load)
     };
     let mut views = ExtractedViews::default();
@@ -225,7 +224,8 @@ fn overlay_reuses_host_uploads_and_rebuilds_after_device_loss() {
     let (pass, state) = EditorOverlayPass::new();
     let pass = Rc::new(RefCell::new(pass));
     initial_renderer
-        .set_editor_overlay(Some(Box::new(PassProbe(pass.clone()))))
+        .passes_mut()
+        .register_overlay(EditorOverlayPass::ID, PassProbe(pass.clone()))
         .unwrap();
 
     let extent = Extent2d::new(64, 64).unwrap();
@@ -298,7 +298,8 @@ fn overlay_reuses_host_uploads_and_rebuilds_after_device_loss() {
 
     let mut recovered = renderer();
     recovered
-        .set_editor_overlay(Some(Box::new(PassProbe(pass.clone()))))
+        .passes_mut()
+        .register_overlay(EditorOverlayPass::ID, PassProbe(pass.clone()))
         .unwrap();
     let (output, rebuilt) = recovered.render_to_image(&input).unwrap();
     assert_eq!(pass.borrow().pipelines.len(), 1);
@@ -336,7 +337,8 @@ fn view(target: RenderTarget, viewport: ViewportRect, load: ViewLoadOp) -> Extra
             viewport.physical_height as f32,
             viewport,
         )
-        .unwrap(),
+        .unwrap()
+        .into(),
         order: 0,
         load,
     }

@@ -1,0 +1,393 @@
+use crate::gpu::{Bloom2d, ScreenFade2d, Vignette2d};
+
+use super::*;
+
+#[cfg(feature = "sprite-render")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn post_process_pixels_and_steady_state_allocations() {
+    use nara_core::Vec2;
+
+    use crate::material::{AlphaMode2d, SamplerDescriptor};
+    use crate::sprite_render::{
+        SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance, SpriteMaterialKey,
+    };
+
+    let extent = Extent2d::new(17, 17).unwrap();
+    let packet = window_packet(extent, None, Color::rgba(0.125, 0.125, 0.125, 0.5));
+    let mut highlight = SpriteBatch {
+        view_index: 0,
+        view_order: 0,
+        target: packet.logical_target(),
+        kind: SpriteBatchKind::Sprite,
+        layer: 0,
+        sort_key: 0,
+        material: SpriteMaterialKey {
+            sampler: SamplerDescriptor::NEAREST_CLAMP,
+            alpha_mode: AlphaMode2d::Blend,
+        },
+        image: None,
+        material_extension: None,
+        instances: vec![SpriteInstance::axis_aligned(
+            Vec2::ZERO,
+            Vec2::splat(1.0 / 17.0),
+            Color::rgb(4.0, 0.125, 0.125),
+        )],
+        tile_chunk: None,
+    };
+    let mut sprites = SpriteBatches::default();
+    sprites.replace(vec![highlight.clone()]);
+    let mut world = World::new();
+    world.insert_resource(sprites);
+    let absent = RenderInput::capture(&world, packet.clone());
+    let bloom = Bloom2d {
+        threshold: 1.0,
+        intensity: 4.0,
+        radius: 8.0,
+    };
+    world.insert_resource(PostProcess2d {
+        bloom: Some(Bloom2d {
+            intensity: 0.0,
+            ..bloom
+        }),
+        vignette: Some(Vignette2d {
+            intensity: 0.0,
+            smoothness: 0.5,
+        }),
+        screen_fade: Some(ScreenFade2d {
+            color: Color::WHITE,
+            alpha: 0.0,
+        }),
+    });
+    let zero = RenderInput::capture(&world, packet.clone());
+    world.insert_resource(PostProcess2d {
+        bloom: Some(bloom),
+        ..Default::default()
+    });
+    let active = RenderInput::capture(&world, packet.clone());
+    world.resource_mut::<PostProcess2d>().bloom = Some(Bloom2d {
+        radius: 0.0,
+        ..bloom
+    });
+    let local = RenderInput::capture(&world, packet.clone());
+    world.resource_mut::<PostProcess2d>().bloom = Some(Bloom2d {
+        intensity: 0.0002,
+        ..bloom
+    });
+    highlight.instances[0].color = Color::rgb(65_504.0, 20_000.0, 0.125);
+    world
+        .resource_mut::<SpriteBatches>()
+        .replace(vec![highlight.clone()]);
+    let bounded_hdr = RenderInput::capture(&world, packet.clone());
+    highlight.instances[0].color.r = 100_000.0;
+    world
+        .resource_mut::<SpriteBatches>()
+        .replace(vec![highlight]);
+    let overflowing_hdr = RenderInput::capture(&world, packet);
+    assert_eq!(absent.post_process(), PostProcess2d::default());
+    assert!(!zero.post_process().is_active());
+    assert_eq!(active.post_process().bloom, Some(bloom));
+
+    let mut renderer = gpu();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let (baseline, cold_direct) = target.draw(&mut renderer, &absent);
+    let (zero_pixels, warm_direct) = target.draw(&mut renderer, &zero);
+    assert_eq!(zero_pixels, baseline);
+    assert_no_native_creates(warm_direct.work);
+    assert_eq!(
+        warm_direct.work.issued_buffer_write_calls,
+        cold_direct.work.issued_buffer_write_calls,
+    );
+    assert_eq!(renderer.texture_cache_stats(), TextureCacheStats::default());
+    assert_eq!(baseline[8 * 17 + 8][0], 255);
+
+    let (blurred, cold) = target.draw(&mut renderer, &active);
+    assert_eq!(cold.work.created_texture_calls, 3);
+    let (unblurred, warm) = target.draw(&mut renderer, &local);
+    assert_no_native_creates(warm.work);
+    for index in [8 * 17 + 4, 4 * 17 + 8] {
+        assert_eq!(unblurred[index], baseline[index]);
+        assert!(blurred[index][0] > baseline[index][0] + 8);
+        assert_eq!(blurred[index][3], baseline[index][3]);
+    }
+    for _ in 0..3 {
+        let (pixels, report) = target.draw(&mut renderer, &active);
+        assert_eq!(pixels, blurred);
+        assert_no_native_creates(report.work);
+    }
+    let cache = renderer.texture_cache_stats();
+    let (disabled_again, report) = target.draw(&mut renderer, &zero);
+    assert_eq!(disabled_again, baseline);
+    assert_eq!(renderer.texture_cache_stats(), cache);
+    assert_no_native_creates(report.work);
+
+    let (bounded, _) = target.draw(&mut renderer, &bounded_hdr);
+    let (overflowing, _) = target.draw(&mut renderer, &overflowing_hdr);
+    for index in [8 * 17 + 4, 4 * 17 + 8] {
+        assert!(bounded[index][0] > baseline[index][0] + 8);
+        assert_eq!(overflowing[index], bounded[index]);
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn vignette_transition_reaches_the_corners() {
+    let extent = Extent2d::new(17, 17).unwrap();
+    let packet = window_packet(extent, None, Color::rgba(1.0, 1.0, 1.0, 0.5));
+    let mut world = World::new();
+    world.insert_resource(PostProcess2d {
+        vignette: Some(Vignette2d {
+            intensity: 1.0,
+            smoothness: 0.5,
+        }),
+        ..Default::default()
+    });
+    let input = RenderInput::capture(&world, packet);
+    let mut renderer = gpu();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let (pixels, _) = target.draw(&mut renderer, &input);
+    let corner = pixels[0];
+    let near_corner = pixels[17 + 1];
+    assert!(corner[0] > 0 && corner[0] < near_corner[0]);
+    assert!(near_corner[0].abs_diff(36) <= 1);
+    assert!(
+        pixels[8 * 17 + 8]
+            .into_iter()
+            .all(|channel| channel.abs_diff(128) <= 1)
+    );
+    assert_eq!(corner, pixels[17 * 17 - 1]);
+    assert!(corner[3].abs_diff(128) <= 1);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn vignette_bounds_hdr_before_attenuating_it() {
+    let extent = Extent2d::new(512, 512).unwrap();
+    let mut world = World::new();
+    world.insert_resource(PostProcess2d {
+        vignette: Some(Vignette2d {
+            intensity: 1.0,
+            smoothness: 1.0,
+        }),
+        ..Default::default()
+    });
+    let mut renderer = gpu();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let [bounded, overflowing] = [65_504.0, f32::INFINITY].map(|red| {
+        let packet = window_packet(extent, None, Color::rgb(red, 0.0, 0.0));
+        target
+            .draw(&mut renderer, &RenderInput::capture(&world, packet))
+            .0[0]
+    });
+    assert!((1..255).contains(&bounded[0]), "{bounded:?}");
+    assert_eq!(overflowing, bounded);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
+    let context = gpu().context().clone();
+    let sample_extent = Extent2d::new(1, 1).unwrap();
+    for (width, height, frames) in [(3840, 2160, 2), (5120, 2880, 1)] {
+        let extent = Extent2d::new(width, height).unwrap();
+        let packet = window_packet(extent, None, Color::rgb(0.5, 0.0, 0.0));
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let mut world = World::new();
+        world.insert_resource(PostProcess2d {
+            bloom: Some(Bloom2d {
+                threshold: 0.25,
+                intensity: 1.0,
+                radius: 8.0,
+            }),
+            ..Default::default()
+        });
+        let input = RenderInput::capture(&world, packet.with_image_target(image).unwrap());
+        let mut renderer = Renderer::new(context.clone());
+
+        for expected_creates in [4, 0] {
+            let mut intermediate_leases = Vec::new();
+            let mut outputs = Vec::new();
+            for frame in 0..frames {
+                let (output, report) = renderer.render_to_image(&input).unwrap();
+                assert_eq!(
+                    report.work.created_texture_calls, expected_creates,
+                    "{width}x{height} frame {frame}"
+                );
+                if frame + 1 < frames {
+                    wait(context.device(), Some(report.submission));
+                    // Keep the first working set leased even if its producer finishes before
+                    // the next render polls WGPU.
+                    let mut work = WgpuNativeWorkStats::default();
+                    intermediate_leases
+                        .push(renderer.prepare_frame(&input, false, &mut work).unwrap().1);
+                    assert_eq!(work.created_texture_calls, 0);
+                }
+                outputs.push(output);
+            }
+            for held in outputs.windows(2) {
+                assert_ne!(held[0].native_texture(), held[1].native_texture());
+            }
+            for output in outputs {
+                let (readback, sampled) = copy_to_readback(
+                    context.device(),
+                    context.queue(),
+                    output.native_texture().unwrap(),
+                    sample_extent,
+                );
+                context.queue().on_submitted_work_done(move || drop(output));
+                let pixel = read_pixels(context.device(), readback, sampled, sample_extent)[0];
+                assert!(pixel[0].abs_diff(225) <= 1 && pixel[1..] == [0, 0, 255]);
+            }
+            drop(intermediate_leases);
+            wait(context.device(), None);
+            assert_eq!(
+                renderer.texture_cache_stats().idle,
+                frames * 4,
+                "{width}x{height}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn post_process_preserves_canvas_and_leased_image_targets() {
+    const MAX_ACTIVE_TEXTURES: usize = crate::gpu::TextureCache::MAX_ACTIVE;
+
+    let mut renderer = gpu();
+    let context = renderer.context().clone();
+    let (window, image, extent) = frame(true);
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Bgra8UnormSrgb);
+    let mut world = World::new();
+    world.insert_resource(PostProcess2d {
+        vignette: Some(Vignette2d {
+            intensity: 1.0,
+            smoothness: 0.5,
+        }),
+        screen_fade: Some(ScreenFade2d {
+            color: Color::rgba(0.0, 1.0, 0.0, 0.5),
+            alpha: 0.5,
+        }),
+        ..Default::default()
+    });
+    let window = RenderInput::capture(&world, window.packet().clone());
+    let effects = RenderInput::capture(&world, image.packet().clone());
+    let (pixels, cold) = target.draw(&mut renderer, &window);
+    assert_eq!(cold.work.created_texture_calls, 1);
+    assert_eq!(pixels[0], [0, 0, 255, 255]);
+    let interior = pixels[2 * 8 + 2];
+    for index in [2 * 8 + 3, 3 * 8 + 2, 3 * 8 + 3] {
+        assert_eq!(pixels[index], interior);
+    }
+    assert!(interior[0].abs_diff(120) <= 1);
+    assert!(interior[1].abs_diff(137) <= 1);
+    assert_eq!(interior[2..], [0, 112]);
+    let edge = pixels[2 * 8];
+    assert!(edge[0] < interior[0]);
+    assert_eq!(edge[1..], interior[1..]);
+
+    let (output, report) = renderer.render_to_image(&effects).unwrap();
+    assert_eq!(report.work.created_texture_calls, 1);
+    assert_eq!(report.work.created_buffer_calls, 0);
+    assert_eq!(renderer.texture_cache_stats().idle, 0);
+    let read_output = |output: &WgpuImageOutput| {
+        read(
+            context.device(),
+            context.queue(),
+            output.native_texture().unwrap(),
+            extent,
+        )
+    };
+    assert_eq!(read_output(&output), pixels);
+    assert_eq!(renderer.texture_cache_stats().idle, 1);
+
+    let plain = frame(false).1;
+    let mut held = Vec::new();
+    for _ in 0..MAX_ACTIVE_TEXTURES - 2 {
+        held.push(renderer.render_to_image(&plain).unwrap().0);
+    }
+    wait(context.device(), None);
+    let cache = renderer.texture_cache_stats();
+    assert!(matches!(
+        renderer.render_to_image(&effects),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+    assert_eq!(renderer.texture_cache_stats(), cache);
+    drop(held.pop());
+    let (reused, report) = renderer.render_to_image(&effects).unwrap();
+    assert_no_native_creates(report.work);
+    assert_ne!(reused.native_texture(), output.native_texture());
+    assert_eq!(read_output(&reused), pixels);
+    assert_eq!(read_output(&output), pixels);
+
+    context.device().destroy();
+    assert!(matches!(
+        renderer.check_errors(),
+        Err(WgpuRenderError::DeviceLost)
+    ));
+    assert!(output.native_texture().is_none());
+    assert!(reused.native_texture().is_none());
+}
+
+struct ReadbackTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    extent: Extent2d,
+}
+
+impl ReadbackTarget {
+    fn new(renderer: &Renderer, extent: Extent2d, format: wgpu::TextureFormat) -> Self {
+        let texture = renderer
+            .context()
+            .device()
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("post_process_readback"),
+                size: size(extent),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        let view = texture.create_view(&Default::default());
+        Self {
+            texture,
+            view,
+            extent,
+        }
+    }
+
+    fn draw(&self, renderer: &mut Renderer, frame: &RenderInput) -> (Vec<[u8; 4]>, RenderReport) {
+        let format = self.texture.format();
+        let report = renderer
+            .render_to_view(
+                frame,
+                RenderTargetView {
+                    view: &self.view,
+                    format,
+                    extent: self.extent,
+                },
+            )
+            .unwrap();
+        let context = renderer.context();
+        let mut pixels = read(
+            context.device(),
+            context.queue(),
+            &self.texture,
+            self.extent,
+        );
+        if format == wgpu::TextureFormat::Bgra8UnormSrgb {
+            for pixel in &mut pixels {
+                pixel.swap(0, 2);
+            }
+        }
+        (pixels, report)
+    }
+}
+
+fn assert_no_native_creates(work: WgpuNativeWorkStats) {
+    assert_eq!(work.created_texture_calls, 0);
+    assert_eq!(work.created_buffer_calls, 0);
+}

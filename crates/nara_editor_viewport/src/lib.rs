@@ -15,13 +15,14 @@ use nara_core::{Affine2, AssetId, EntityUuid, Vec2, vfs::DirAssetSource};
 use nara_editor_core::viewport::{PickCandidate2D, ViewportCamera2D};
 use nara_editor_gizmo::{EditorOverlayPass, OverlayFrame, OverlayState, OverlayStroke};
 use nara_render::{
+    gpu::Renderer, material::SpriteMaterialAssetError, sprite_render::SpriteRenderStats,
+};
+use nara_render_core::{
     Extent2d, RenderFramePacketError,
     gpu::{
-        GpuContext, GpuDeviceErrors, Renderer, TextureCacheStats, WgpuImageOutput,
-        WgpuNativeWorkStats, WgpuRenderError,
+        GpuContext, GpuDeviceErrors, TextureCacheStats, WgpuImageOutput, WgpuNativeWorkStats,
+        WgpuRenderError,
     },
-    material::SpriteMaterialAssetError,
-    sprite_render::SpriteRenderStats,
 };
 use nara_scene::authoring::{SceneComponentError, SceneDocument, SceneDocumentError};
 use open_gpui::{
@@ -163,7 +164,8 @@ impl EditorViewport {
             Arc::new(NaraDeviceErrors(Arc::clone(shared.errors()))),
         ));
         let (pass, overlay) = EditorOverlayPass::new();
-        renderer.set_editor_overlay(Some(Box::new(pass)))?;
+        pass.register(renderer.passes_mut())
+            .map_err(WgpuRenderError::from)?;
         Ok(Self {
             scene: PreviewScene::new()?,
             renderer,

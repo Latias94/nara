@@ -7,17 +7,22 @@ license.workspace = true
 
 [dependencies]
 blake3.workspace = true
+bytemuck = { workspace = true, optional = true }
+guillotiere = { workspace = true, optional = true }
 icu_segmenter.workspace = true
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true }
 nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
+nara_render_core = { workspace = true, optional = true, features = ["wgpu"] }
+nara_window = { workspace = true, optional = true, features = ["runtime"] }
 parley.workspace = true
 swash.workspace = true
 taffy.workspace = true
 thiserror.workspace = true
 ttf-parser.workspace = true
+wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
 sha2 = "0.10"
@@ -31,4 +36,12 @@ runtime = [
     "dep:nara_core",
     "dep:nara_ecs",
     "dep:nara_input",
+]
+wgpu = [
+    "runtime",
+    "dep:bytemuck",
+    "dep:guillotiere",
+    "dep:nara_render_core",
+    "dep:nara_window",
+    "dep:wgpu",
 ]

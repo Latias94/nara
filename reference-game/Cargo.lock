@@ -1961,7 +1961,7 @@ dependencies = [
  "nara_input",
  "nara_physics2d",
  "nara_reflect",
- "nara_render",
+ "nara_render_2d",
  "nara_scene",
  "nara_ui",
  "nara_window",
@@ -2121,28 +2121,43 @@ dependencies = [
 ]
 
 [[package]]
-name = "nara_render"
+name = "nara_render_2d"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "bytemuck",
  "encase",
  "glam 0.33.12",
- "guillotiere",
  "naga",
  "nara_app",
  "nara_asset",
  "nara_core",
  "nara_ecs",
  "nara_material_derive",
+ "nara_render_core",
  "nara_scene",
- "nara_ui",
  "nara_window",
  "pollster",
  "ron",
  "serde",
  "thiserror 2.0.18",
  "uuid",
+ "wgpu",
+]
+
+[[package]]
+name = "nara_render_core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_window",
+ "pollster",
+ "serde",
+ "thiserror 2.0.18",
  "wgpu",
 ]
 
@@ -2167,17 +2182,22 @@ name = "nara_ui"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytemuck",
+ "guillotiere",
  "icu_segmenter",
  "nara_app",
  "nara_asset",
  "nara_core",
  "nara_ecs",
  "nara_input",
+ "nara_render_core",
+ "nara_window",
  "parley",
  "swash",
  "taffy",
  "thiserror 2.0.18",
  "ttf-parser",
+ "wgpu",
 ]
 
 [[package]]

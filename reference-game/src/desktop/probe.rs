@@ -12,6 +12,7 @@ use nara::{
     prelude::*,
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
     save::SaveStore,
+    ui::hud::DesktopHudPresentation,
 };
 
 use crate::{
@@ -22,7 +23,7 @@ use crate::{
     simulation::advance_round,
 };
 
-use super::is_game_frame;
+use super::{is_game_frame, presented_game, presented_hud_glyphs};
 
 mod game_flow;
 mod visuals;
@@ -61,6 +62,7 @@ pub(super) fn verify_present(app: &mut App, probe: Smoke) -> Result<(), Box<dyn 
     app.add_systems(
         Last,
         move |observation: Res<DesktopPresentation>,
+              hud: Option<Res<DesktopHudPresentation>>,
               execution: Res<FrameExecutionStart>,
               round: Res<Round>,
               mut pickup_frame: Local<Option<u64>>,
@@ -68,34 +70,35 @@ pub(super) fn verify_present(app: &mut App, probe: Smoke) -> Result<(), Box<dyn 
             if round.collected() > 0 && pickup_frame.is_none() {
                 *pickup_frame = Some(execution.frame());
             }
-            let frame = observation.latest();
+            let frame = observation.latest().map(|frame| {
+                let glyphs = presented_hud_glyphs(&frame, hud.as_deref());
+                (frame, glyphs)
+            });
             if Instant::now() >= deadline {
                 let _ = receipt.set(frame);
                 exit.request_exit();
-            } else if let Some(frame) = frame.filter(is_game_frame)
+            } else if let Some((frame, glyphs)) =
+                frame.filter(|(frame, glyphs)| is_game_frame(frame, *glyphs))
                 && (!require_pickup || pickup_frame.is_some_and(|index| frame.frame_index >= index))
             {
-                let _ = receipt.set(Some(frame));
+                let _ = receipt.set(Some((frame, glyphs)));
                 exit.request_success();
             }
         },
     )?;
     let exit = app.run()?;
-    if let (AppExit::Success, Some(Some(frame))) = (exit, presented.get()) {
+    if let (AppExit::Success, Some(Some((frame, glyphs)))) = (exit, presented.get()) {
         println!(
             "Night Relay presented {}x{} with {} HUD glyphs and {} world sprite instances",
-            frame.extent.width,
-            frame.extent.height,
-            frame.hud_glyph_primitives,
-            frame.world_sprite_instances,
+            frame.extent.width, frame.extent.height, glyphs, frame.world_sprite_instances,
         );
         if require_pickup {
             println!("Night Relay collected a power cell and presented the updated HUD");
         }
         return Ok(());
     }
-    if let Some(Some(frame)) = presented.get()
-        && frame.hud_glyph_primitives > 0
+    if let Some(Some((frame, glyphs))) = presented.get()
+        && *glyphs > 0
         && frame.world_sprite_instances == 0
     {
         return Err("Night Relay presented its HUD without any world sprites".into());
@@ -182,6 +185,7 @@ fn install_route(app: &mut App, pickup_only: bool, run: CampaignRun) -> Result<(
 struct CampaignReceipt {
     retired: usize,
     frame: DesktopPresentedFrame,
+    hud_glyphs: u64,
     output: AudioOutput,
     peak: f32,
     progress: SaveSnapshot,
@@ -217,8 +221,9 @@ pub(super) fn verify_campaign(
     let receipt = Arc::clone(&result);
     app.add_systems(
         Last,
-        (move |(present, execution, mixer): (
+        (move |(present, hud, execution, mixer): (
             Res<DesktopPresentation>,
+            Option<Res<DesktopHudPresentation>>,
             Res<FrameExecutionStart>,
             Res<AudioMixer>,
         ),
@@ -324,12 +329,13 @@ pub(super) fn verify_campaign(
                 && (!complete
                     || round.status() == RoundStatus::Escaped
                         && visuals.as_ref().is_some_and(|visuals| visuals.complete()))
-                && let Some(frame) = present.latest().filter(is_game_frame)
+                && let Some((frame, hud_glyphs)) = presented_game(&present, hud.as_deref())
                 && frame.frame_index >= cleared_at.unwrap_or(frame_index)
             {
                 let _ = receipt.set(Ok(CampaignReceipt {
                     retired: old.len(),
                     frame,
+                    hud_glyphs,
                     output,
                     peak: *peak,
                     progress: campaign.progress,
@@ -385,7 +391,7 @@ pub(super) fn verify_campaign(
             observation.quiet_buffer_writes,
             frame.extent.width,
             frame.extent.height,
-            frame.hud_glyph_primitives,
+            observation.hud_glyphs,
         );
     } else if saved.sector_two_best_ms.is_some() {
         return Err("the Sector 1 probe unexpectedly saved a Sector 2 clear".into());
@@ -398,7 +404,7 @@ pub(super) fn verify_campaign(
             observation.peak,
             frame.extent.width,
             frame.extent.height,
-            frame.hud_glyph_primitives,
+            observation.hud_glyphs,
         );
     }
     if observation.output != AudioOutput::Device {

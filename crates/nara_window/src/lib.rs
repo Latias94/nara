@@ -156,7 +156,9 @@ pub enum WindowMode {
     Fullscreen,
 }
 
-/// Native pointer shape for a window's client area.
+/// Standard CSS cursor shape for a window's client area.
+///
+/// The desktop backend and platform cursor theme determine its appearance.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum CursorIcon {
     #[default]
@@ -167,6 +169,33 @@ pub enum CursorIcon {
     Grabbing,
     EwResize,
     NsResize,
+    ContextMenu,
+    Help,
+    Progress,
+    Wait,
+    Cell,
+    Crosshair,
+    VerticalText,
+    Alias,
+    Copy,
+    Move,
+    NoDrop,
+    NotAllowed,
+    EResize,
+    NResize,
+    NeResize,
+    NwResize,
+    SResize,
+    SeResize,
+    SwResize,
+    WResize,
+    NeswResize,
+    NwseResize,
+    ColResize,
+    RowResize,
+    AllScroll,
+    ZoomIn,
+    ZoomOut,
 }
 
 /// Per-window pointer appearance. The default cursor is visible.
