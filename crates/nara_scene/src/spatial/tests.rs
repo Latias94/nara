@@ -17,6 +17,101 @@ fn schedule() -> Schedule {
 }
 
 #[test]
+fn mixed_hierarchy_composes_each_dimension_and_updates_reparented_branches() {
+    use bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+    use nara_core::{Quat, Vec3};
+
+    use super::{GlobalTransform3d, Spatial3dPlugin, Transform3d};
+
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, Spatial3dPlugin)).unwrap();
+    let strict = || ScheduleBuildSettings {
+        ambiguity_detection: LogLevel::Error,
+        ..Default::default()
+    };
+    app.set_schedule_build_settings(StartupStage::Scene, strict())
+        .unwrap();
+    app.set_schedule_build_settings(CoreStage::FixedUpdate, strict())
+        .unwrap();
+    app.set_schedule_build_settings(CoreStage::PostUpdate, strict())
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let parent = world
+        .spawn((
+            Transform3d {
+                translation: Vec3::new(2.0, 3.0, 4.0),
+                rotation: Quat::from_xyzw(0.0, 0.0, 1.0, 1.0),
+                scale: Vec3::new(2.0, 3.0, -4.0),
+            },
+            Transform2d::from_xy(10.0, 0.0),
+            Visibility::Hidden,
+        ))
+        .id();
+    let relay = world
+        .spawn((Transform2d::from_xy(2.0, 0.0), ChildOf(parent)))
+        .id();
+    let child = world
+        .spawn((
+            Transform3d::from_translation(Vec3::new(1.0, 2.0, 3.0)),
+            Transform2d::from_xy(1.0, 0.0),
+            ChildOf(relay),
+        ))
+        .id();
+    let other = world
+        .spawn(Transform3d::from_translation(Vec3::Z * 20.0))
+        .id();
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let translation = |app: &App| {
+        app.world()
+            .get::<GlobalTransform3d>(child)
+            .unwrap()
+            .translation()
+    };
+    assert!(translation(&app).abs_diff_eq(Vec3::new(-4.0, 5.0, -8.0), 1e-5));
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform2d>(child)
+            .unwrap()
+            .translation(),
+        Vec2::X * 13.0
+    );
+    assert!(!app.world().get::<InheritedVisibility>(child).unwrap().get());
+    let tick = |app: &App| {
+        app.world()
+            .entity(other)
+            .get_ref::<GlobalTransform3d>()
+            .unwrap()
+            .last_changed()
+    };
+    let initial_tick = tick(&app);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(relay)
+        .insert(ChildOf(other));
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    assert_eq!(translation(&app), Vec3::new(1.0, 2.0, 23.0));
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform2d>(child)
+            .unwrap()
+            .translation(),
+        Vec2::X * 3.0
+    );
+    assert!(app.world().get::<InheritedVisibility>(child).unwrap().get());
+    app.world_mut()
+        .unwrap()
+        .entity_mut(other)
+        .remove::<Transform3d>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(translation(&app), Vec3::new(1.0, 2.0, 3.0));
+    assert_ne!(tick(&app), initial_tick);
+    let removed_tick = tick(&app);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(tick(&app), removed_tick);
+}
+
+#[test]
 fn required_components_compose_affine_depth_and_visibility_through_a_bare_node() {
     let mut world = World::new();
     let root = world

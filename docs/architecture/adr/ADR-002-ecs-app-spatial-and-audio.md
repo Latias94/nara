@@ -6,9 +6,12 @@
   observers, and `ChildOf`/`Children`. Use thin `bevy_tasks 0.20` pools for `Future`-based work.
 - Provide `App`, plugins, schedules, `Time`, and graceful `AppExit`. Support both `App::run` and a
   deterministic headless fixed step. Keep a configurable fixed-step catch-up policy.
-- Put `Transform2d` and `GlobalTransform2d` in `nara_scene`. Make both ECS components and require
-  `GlobalTransform2d` when inserting `Transform2d`. Propagate changes along the hierarchy only
-  through affected branches, including reparented subtrees. Keep room for a parallel 3D transform.
+- Configure nested plugin groups before planning dependencies. Group order settles the order of
+  independent plugins. The app ages registered messages at frame cleanup and applies state
+  transitions before fixed simulation in frame updates and exact steps.
+- Keep 2D and 3D local and global transforms in `nara_scene`. A local transform requires its
+  corresponding global component. Both dimensions use the same changed-branch algorithm over
+  `ChildOf` and inherited visibility. The root `scene-3d` feature installs the 3D spatial pass.
 - Put W3C physical key codes, text, mouse, wheel, touch, and lightweight `ActionMap` in `nara_input`.
   Offer optional `gilrs` gamepad support. Remove `nara_gameplay` and its untyped command queues.
   Code-first games install bindings directly and read actions in their systems. A future authored

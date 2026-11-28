@@ -18,7 +18,7 @@ for implementation order and phase gates. The `legacy/v0-imgui-reference` tag pr
 
 | Layer | Owners |
 | --- | --- |
-| Headless core | `nara_core` owns math, linear color, durable identity values, VFS, and diagnostic data. `nara_ecs` exposes Bevy ECS. `nara_app` owns plugins, schedules, fixed steps, task pools, and runtime diagnostics. `nara_reflect` and its derive crate own Schema and field access. `nara_asset` owns typed asset storage, loading, and hot reload. `nara_scene` owns 2D transforms and the source scene table. |
+| Headless core | `nara_core` owns math, linear color, durable identity values, VFS, and diagnostic data. `nara_ecs` exposes Bevy ECS. `nara_app` owns plugins, schedules, game states, fixed steps, task pools, and runtime diagnostics. `nara_reflect` and its derive crate own Schema and field access. `nara_asset` owns typed asset storage, loading, and hot reload. `nara_scene` owns 2D and 3D transforms and the source scene table. |
 | Game runtime | `nara_input` owns physical input and action mapping. `nara_render` and its material derive crate own WGPU passes, textures, materials, sprites, animation, tilemaps, and HUD presentation. `nara_ui` owns game layout, text, widgets, and HUD paint data. `nara_audio` owns the game audio API. `nara_physics2d` owns Rapier integration. `nara_window` owns the standalone Winit runner. |
 | Game facade | Root `nara` exposes `DefaultPlugins` and `prelude` with a target of fewer than 1,000 lines. |
 | Workflow and editor | `nara_project` owns the `nara` CLI, Schema discovery, supervised Play, Cook, and Export. `nara_editor_core` owns synchronous editing, selection, gestures, Undo, drafts, and registry. `nara_editor_gizmo` draws world-space overlays. `nara_editor_viewport` passes Nara's leased texture to Open-GPUI. `nara_editor` owns the docked shell and its Design Kit styling. |
@@ -42,7 +42,7 @@ lists the six framework packages.
 
 ## Extension seams
 
-1. A dimension-independent core allows `Transform3d` and `nara_physics3d` alongside the 2D modules.
+1. `Transform3d` uses the shared scene hierarchy and supplies world poses to future 3D rendering and physics.
 2. `RenderPass` attachment declarations allow a dependency-ordered render graph when 3D passes need it.
 3. Canonical `FieldPath` access allows keyframe animation and tweens to address Schema properties.
 4. UUID asset identity and target-aware cooking allow additional storage and compression profiles.

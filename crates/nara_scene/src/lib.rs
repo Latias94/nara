@@ -1,4 +1,4 @@
-//! Scene data and 2D spatial propagation over the Bevy hierarchy.
+//! Scene data and spatial propagation over the Bevy hierarchy.
 
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod animation;

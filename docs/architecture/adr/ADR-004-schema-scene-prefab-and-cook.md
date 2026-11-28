@@ -32,6 +32,10 @@ inspector, prefab overrides, and property animation. Use compact `PackedU16`, `P
   declare a matching codec before it can be cooked or registered for native loading.
 - NSCN version 2 stores shared animation target scopes when needed. The loader continues to accept
   version 1 scenes and interprets their track targets as final UUIDs.
+- NPAN version 2 adds 3D vectors, four-channel vectors, quaternion rotations, and cubic Hermite
+  tracks. Unit quaternions use shortest-arc interpolation on eased tracks. Cubic derivatives use
+  value units per second, and cubic rotation samples are normalized. Re-cook property animation
+  clips to upgrade from version 1.
 - Place cooked assets in a deterministic `.npak` archive with a versioned `NPAK` header and a
   directory sorted by `AssetId`. Support optional per-entry LZ4 compression and independent reads.
   Use the same virtual UUID paths for project directories, archives, and in-memory sources.

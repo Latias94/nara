@@ -233,6 +233,8 @@ pub enum PluginPlanError {
     DeclarationPanicked,
     #[error("plugin group {group} contains itself")]
     GroupCycle { group: &'static str },
+    #[error("plugin group has no member of type {target}")]
+    MissingGroupTarget { target: &'static str },
     #[error("plugin {plugin} factory panicked")]
     FactoryPanicked { plugin: PluginId },
 }
@@ -358,20 +360,112 @@ impl PluginDefinition {
     }
 }
 
-enum PluginInput {
-    Value(fn() -> &'static PluginDeclaration, Arc<dyn Plugin>),
+enum PluginMember {
+    Value {
+        plugin_type: TypeId,
+        declaration: fn() -> &'static PluginDeclaration,
+        plugin: Arc<dyn Plugin>,
+    },
     Definition(PluginDefinition),
+}
+
+impl PluginMember {
+    fn from_value<P: Plugin>(plugin: P) -> Self {
+        Self::Value {
+            plugin_type: TypeId::of::<P>(),
+            declaration: P::declaration,
+            plugin: Arc::new(plugin),
+        }
+    }
+
+    fn plugin_type(&self) -> TypeId {
+        match self {
+            Self::Value { plugin_type, .. } => *plugin_type,
+            Self::Definition(definition) => definition.key.plugin_type,
+        }
+    }
+
+    fn declare(self) -> PendingPlugin {
+        let declaration = match &self {
+            Self::Value { declaration, .. } => declaration(),
+            Self::Definition(definition) => (definition.declaration)(),
+        };
+        PendingPlugin {
+            entry: PluginPlanEntry(declaration),
+            member: self,
+        }
+    }
+}
+
+enum PluginInput {
+    Member(PluginMember),
     Group(
         TypeId,
         &'static str,
         Box<dyn FnOnce() -> PluginGroupBuilder>,
     ),
+    Builder(PluginGroupBuilder),
+    Edit {
+        target: TypeId,
+        target_name: &'static str,
+        edit: GroupEdit,
+    },
+}
+
+enum GroupEdit {
+    Set(PluginMember),
+    Disable,
+    Insert { member: PluginMember, after: bool },
+}
+
+impl GroupEdit {
+    fn apply(
+        self,
+        members: &mut Vec<PluginMember>,
+        target: TypeId,
+        target_name: &'static str,
+    ) -> Result<(), PluginPlanError> {
+        let matches_target = |member: &PluginMember| member.plugin_type() == target;
+        let missing_target = PluginPlanError::MissingGroupTarget {
+            target: target_name,
+        };
+        match self {
+            Self::Set(member) => {
+                let mut replacement = Some(member);
+                members.retain_mut(|current| {
+                    if matches_target(current) {
+                        let Some(member) = replacement.take() else {
+                            return false;
+                        };
+                        *current = member;
+                    }
+                    true
+                });
+                if replacement.is_some() {
+                    return Err(missing_target);
+                }
+            }
+            Self::Disable => members.retain(|member| !matches_target(member)),
+            Self::Insert { member, after } => {
+                let index = members
+                    .iter()
+                    .position(matches_target)
+                    .ok_or(missing_target)?;
+                members.insert(index + usize::from(after), member);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub trait PluginGroup: Sized + 'static {
     fn build(self) -> PluginGroupBuilder;
 }
 
+/// Collects plugins and nested groups for [`App::add_plugins`].
+///
+/// Edits apply in builder order to earlier members, including members of nested groups.
+/// The dependency planner uses member order to choose among plugins with satisfied dependencies.
 #[derive(Default)]
 pub struct PluginGroupBuilder(Vec<PluginInput>);
 
@@ -382,7 +476,7 @@ impl PluginGroupBuilder {
 
     pub fn add<P: Plugin>(mut self, plugin: P) -> Self {
         self.0
-            .push(PluginInput::Value(P::declaration, Arc::new(plugin)));
+            .push(PluginInput::Member(PluginMember::from_value(plugin)));
         self
     }
 
@@ -391,7 +485,8 @@ impl PluginGroupBuilder {
     }
 
     pub fn add_definition(mut self, definition: PluginDefinition) -> Self {
-        self.0.push(PluginInput::Definition(definition));
+        self.0
+            .push(PluginInput::Member(PluginMember::Definition(definition)));
         self
     }
 
@@ -401,6 +496,47 @@ impl PluginGroupBuilder {
             type_name::<G>(),
             Box::new(move || group.build()),
         ));
+        self
+    }
+
+    /// Replaces every member of the same plugin type with this value at the first matching position.
+    ///
+    /// A missing target yields [`PluginPlanError::MissingGroupTarget`] when adding the group.
+    pub fn set<P: Plugin>(self, plugin: P) -> Self {
+        self.edit::<P>(GroupEdit::Set(PluginMember::from_value(plugin)))
+    }
+
+    /// Removes every member of type `P`. A missing member is accepted.
+    pub fn disable<P: Plugin>(self) -> Self {
+        self.edit::<P>(GroupEdit::Disable)
+    }
+
+    /// Inserts `plugin` before the first member of type `Target`.
+    ///
+    /// A missing target yields [`PluginPlanError::MissingGroupTarget`] when adding the group.
+    pub fn add_before<Target: Plugin>(self, plugin: impl Plugin) -> Self {
+        self.edit::<Target>(GroupEdit::Insert {
+            member: PluginMember::from_value(plugin),
+            after: false,
+        })
+    }
+
+    /// Inserts `plugin` after the first member of type `Target`.
+    ///
+    /// A missing target yields [`PluginPlanError::MissingGroupTarget`] when adding the group.
+    pub fn add_after<Target: Plugin>(self, plugin: impl Plugin) -> Self {
+        self.edit::<Target>(GroupEdit::Insert {
+            member: PluginMember::from_value(plugin),
+            after: true,
+        })
+    }
+
+    fn edit<Target: Plugin>(mut self, edit: GroupEdit) -> Self {
+        self.0.push(PluginInput::Edit {
+            target: TypeId::of::<Target>(),
+            target_name: type_name::<Target>(),
+            edit,
+        });
         self
     }
 }
@@ -435,7 +571,8 @@ impl Plugins<PluginDefinition> for PluginDefinition {
 
 impl Plugins<PluginGroupBuilder> for PluginGroupBuilder {
     fn collect(self, mut plugins: PluginGroupBuilder) -> PluginGroupBuilder {
-        plugins.0.extend(self.0);
+        // Preserve this builder's edit scope when collecting it alongside other inputs.
+        plugins.0.push(PluginInput::Builder(self));
         plugins
     }
 }
@@ -475,28 +612,23 @@ pub(crate) struct InstalledPlugin {
     key: Option<DefinitionKey>,
 }
 
-enum Materializer {
-    Value(Arc<dyn Plugin>),
-    Definition(PluginDefinition),
-}
-
 struct PendingPlugin {
     entry: PluginPlanEntry,
-    materializer: Materializer,
+    member: PluginMember,
 }
 
 impl PendingPlugin {
     fn key(&self) -> Option<&DefinitionKey> {
-        match &self.materializer {
-            Materializer::Definition(definition) => Some(&definition.key),
-            Materializer::Value(_) => None,
+        match &self.member {
+            PluginMember::Definition(definition) => Some(&definition.key),
+            PluginMember::Value { .. } => None,
         }
     }
 
     fn prepare(self) -> Result<InstalledPlugin, AddPluginsError> {
-        let (plugin, key) = match self.materializer {
-            Materializer::Value(plugin) => (plugin, None),
-            Materializer::Definition(definition) => {
+        let (plugin, key) = match self.member {
+            PluginMember::Value { plugin, .. } => (plugin, None),
+            PluginMember::Definition(definition) => {
                 let plugin = catch_unwind(AssertUnwindSafe(|| (definition.factory)()))
                     .map_err(|_| PluginPlanError::FactoryPanicked {
                         plugin: self.entry.plugin_id(),
@@ -515,32 +647,30 @@ impl PendingPlugin {
 
 fn expand(
     inputs: PluginGroupBuilder,
-    pending: &mut Vec<PendingPlugin>,
     groups: &mut Vec<TypeId>,
-) -> Result<(), PluginPlanError> {
+) -> Result<Vec<PluginMember>, PluginPlanError> {
+    let mut members = Vec::new();
     for input in inputs.0 {
-        let (declaration, materializer) = match input {
-            PluginInput::Value(declare, plugin) => (declare(), Materializer::Value(plugin)),
-            PluginInput::Definition(definition) => (
-                (definition.declaration)(),
-                Materializer::Definition(definition),
-            ),
+        match input {
+            PluginInput::Member(member) => members.push(member),
             PluginInput::Group(group, name, build) => {
                 if groups.contains(&group) {
                     return Err(PluginPlanError::GroupCycle { group: name });
                 }
                 groups.push(group);
-                expand(build(), pending, groups)?;
+                let expanded = expand(build(), groups);
                 groups.pop();
-                continue;
+                members.extend(expanded?);
             }
-        };
-        pending.push(PendingPlugin {
-            entry: PluginPlanEntry(declaration),
-            materializer,
-        });
+            PluginInput::Builder(builder) => members.extend(expand(builder, groups)?),
+            PluginInput::Edit {
+                target,
+                target_name,
+                edit,
+            } => edit.apply(&mut members, target, target_name)?,
+        }
     }
-    Ok(())
+    Ok(members)
 }
 
 pub(crate) fn prepare<M>(
@@ -548,12 +678,8 @@ pub(crate) fn prepare<M>(
     installed: &[InstalledPlugin],
 ) -> Result<Vec<InstalledPlugin>, AddPluginsError> {
     let pending = catch_unwind(AssertUnwindSafe(|| {
-        let mut pending = Vec::new();
-        expand(
-            inputs.collect(PluginGroupBuilder::new()),
-            &mut pending,
-            &mut Vec::new(),
-        )?;
+        let members = expand(inputs.collect(PluginGroupBuilder::new()), &mut Vec::new())?;
+        let pending: Vec<_> = members.into_iter().map(PluginMember::declare).collect();
         Ok::<_, PluginPlanError>(pending)
     }))
     .map_err(|_| PluginPlanError::DeclarationPanicked)??;

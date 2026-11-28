@@ -11,7 +11,7 @@ use super::{
     Easing, KeyframeValue, MAX_KEYFRAMES, MAX_MARKERS, MAX_PATH_BYTES,
     MAX_PROPERTY_ANIMATION_SOURCE_BYTES, MAX_TRACKS, PropertyAnimationClip,
     PropertyAnimationClipError, PropertyKeyframe, PropertyMarker, PropertyPlaybackMode,
-    PropertyTrack, check_limit,
+    PropertyTangents, PropertyTrack, check_limit,
 };
 
 #[derive(Deserialize)]
@@ -44,6 +44,8 @@ struct KeyframeSource {
     value: KeyframeValue,
     #[serde(default)]
     easing: Easing,
+    #[serde(default)]
+    tangents: Option<Box<PropertyTangents>>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +99,7 @@ impl PropertyAnimationClip {
                             time: Duration::from_nanos(keyframe.time_ns),
                             value: keyframe.value,
                             easing: keyframe.easing,
+                            tangents: keyframe.tangents,
                         })
                         .collect(),
                 )

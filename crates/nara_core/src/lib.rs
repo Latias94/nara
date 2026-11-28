@@ -1,13 +1,16 @@
 //! Shared engine primitives that are independent from ECS and rendering.
 
 pub mod diagnostic;
+mod geometry;
 pub mod identity;
 pub mod limits;
 pub mod source;
 pub mod vfs;
 
 pub use diagnostic::{Diagnostic, DiagnosticSeverity, SourceLoc};
-pub use glam::{Affine2, Affine3A, IVec2, Mat3, Mat4, Quat, UVec2, Vec2, Vec3, Vec4};
+pub use geometry::{Aabb3d, BoundingSphere, Ray3d};
+pub use glam::camera;
+pub use glam::{Affine2, Affine3A, IVec2, IVec3, Mat3, Mat4, Quat, UVec2, UVec3, Vec2, Vec3, Vec4};
 pub use identity::{AssetId, DocumentId, EntityUuid, UuidIdError};
 pub use limits::{ByteLimit, DepthLimit, ItemLimit, TimeLimit};
 pub use source::{SourceUniverseId, SourceUniverseIdError};

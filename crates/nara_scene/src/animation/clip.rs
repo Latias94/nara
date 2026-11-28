@@ -1,6 +1,6 @@
 use std::{borrow::Cow, f64::consts::FRAC_PI_2, mem, sync::Arc, time::Duration};
 
-use nara_core::{Color, EntityUuid, UuidIdError, Vec2};
+use nara_core::{Color, EntityUuid, Quat, UuidIdError, Vec2, Vec3, Vec4};
 use nara_reflect::{
     ComponentFieldPath, ComponentFieldPathParseError, ComponentFieldPathSegment, ComponentTypeId,
     ComponentTypeIdError,
@@ -9,6 +9,7 @@ use thiserror::Error;
 
 #[cfg(feature = "cooked")]
 mod cooked;
+mod interpolation;
 #[cfg(feature = "runtime")]
 mod loader;
 #[cfg(feature = "authoring")]
@@ -92,10 +93,14 @@ pub enum KeyframeValue {
     Bool(bool),
     I64(i64),
     String(String),
+    Vec3(Vec3),
+    Vec4(Vec4),
+    Quat(Quat),
 }
 
 impl KeyframeValue {
     /// Interpolates scalar, vector, and linear RGBA channels at normalized progress.
+    /// Unit quaternions use shortest-arc spherical interpolation.
     /// Discrete or unmatched variants hold the start value until progress reaches one.
     /// NaN progress selects the start value.
     #[must_use]
@@ -118,6 +123,22 @@ impl KeyframeValue {
             (Self::Vec2(start), Self::Vec2(end)) => {
                 Self::Vec2(Vec2::new(lerp(start.x, end.x), lerp(start.y, end.y)))
             }
+            (Self::Vec3(start), Self::Vec3(end)) => Self::Vec3(Vec3::new(
+                lerp(start.x, end.x),
+                lerp(start.y, end.y),
+                lerp(start.z, end.z),
+            )),
+            (Self::Vec4(start), Self::Vec4(end)) => Self::Vec4(Vec4::new(
+                lerp(start.x, end.x),
+                lerp(start.y, end.y),
+                lerp(start.z, end.z),
+                lerp(start.w, end.w),
+            )),
+            (Self::Quat(start), Self::Quat(end))
+                if start.is_normalized() && end.is_normalized() =>
+            {
+                Self::Quat(start.slerp(*end, progress as f32))
+            }
             (Self::Color(start), Self::Color(end)) => Self::Color(Color::rgba(
                 lerp(start.r, end.r),
                 lerp(start.g, end.g),
@@ -133,6 +154,9 @@ impl KeyframeValue {
         match self {
             Self::F32(value) => value.is_finite(),
             Self::Vec2(value) => value.is_finite(),
+            Self::Vec3(value) => value.is_finite(),
+            Self::Vec4(value) => value.is_finite(),
+            Self::Quat(value) => value.is_finite(),
             Self::Color(Color { r, g, b, a }) => [*r, *g, *b, *a].into_iter().all(f32::is_finite),
             Self::Bool(_) | Self::I64(_) | Self::String(_) => true,
         }
@@ -152,6 +176,39 @@ pub struct PropertyKeyframe {
     pub time: Duration,
     pub value: KeyframeValue,
     pub easing: Easing,
+    pub tangents: Option<Box<PropertyTangents>>,
+}
+
+/// Incoming and outgoing cubic derivatives in value units per second.
+/// The variants match the sampled value, using `Vec4` for quaternion derivatives.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct PropertyTangents {
+    pub incoming: KeyframeValue,
+    pub outgoing: KeyframeValue,
+}
+
+impl PropertyKeyframe {
+    #[must_use]
+    pub const fn new(time: Duration, value: KeyframeValue, easing: Easing) -> Self {
+        Self {
+            time,
+            value,
+            easing,
+            tangents: None,
+        }
+    }
+
+    /// Supplies the derivatives for a cubic track. Every key in the track must have tangents.
+    #[must_use]
+    pub fn with_tangents(mut self, incoming: KeyframeValue, outgoing: KeyframeValue) -> Self {
+        self.tangents = Some(Box::new(PropertyTangents { incoming, outgoing }));
+        self
+    }
 }
 
 /// A homogeneous, nonempty sequence of keyframes for one component field.
@@ -188,6 +245,18 @@ impl PropertyTrack {
             }
             if !keyframe.value.is_finite() {
                 return Err(PropertyAnimationClipError::NonFiniteValue(index));
+            }
+            if matches!(keyframe.value, KeyframeValue::Quat(value) if !value.is_normalized()) {
+                return Err(PropertyAnimationClipError::NonUnitRotation(index));
+            }
+            if keyframe.tangents.is_some() != first.tangents.is_some()
+                || keyframe.tangents.as_ref().is_some_and(|tangents| {
+                    keyframe.easing != Easing::Linear
+                        || !interpolation::valid_tangent(&keyframe.value, &tangents.incoming)
+                        || !interpolation::valid_tangent(&keyframe.value, &tangents.outgoing)
+                })
+            {
+                return Err(PropertyAnimationClipError::InvalidTangents(index));
             }
             check_limit(
                 "keyframe string bytes",
@@ -230,7 +299,20 @@ impl PropertyTrack {
         {
             return Cow::Borrowed(&start.value);
         }
-        let progress = (time - start.time).as_secs_f64() / (end.time - start.time).as_secs_f64();
+        let seconds = (end.time - start.time).as_secs_f64();
+        let progress = (time - start.time).as_secs_f64() / seconds;
+        if let (Some(start_tangents), Some(end_tangents)) = (&start.tangents, &end.tangents)
+            && let Some(value) = interpolation::cubic_sample(
+                &start.value,
+                &end.value,
+                &start_tangents.outgoing,
+                &end_tangents.incoming,
+                progress,
+                seconds,
+            )
+        {
+            return Cow::Owned(value);
+        }
         start
             .value
             .interpolate_between(&end.value, start.easing.factor(progress))
@@ -402,6 +484,10 @@ pub enum PropertyAnimationClipError {
     MixedValues(usize),
     #[error("property keyframe at index {0} contains a nonfinite value")]
     NonFiniteValue(usize),
+    #[error("property keyframe at index {0} requires a unit quaternion")]
+    NonUnitRotation(usize),
+    #[error("property keyframe at index {0} has missing or invalid cubic tangents")]
+    InvalidTangents(usize),
     #[error("property animation field path must start with a field")]
     InvalidPath,
     #[error("property animation contains duplicate track targets")]

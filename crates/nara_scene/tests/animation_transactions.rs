@@ -79,11 +79,7 @@ fn track(
         path.parse().unwrap(),
         values
             .into_iter()
-            .map(|(time, value)| PropertyKeyframe {
-                time,
-                value,
-                easing: Easing::Linear,
-            })
+            .map(|(time, value)| PropertyKeyframe::new(time, value, Easing::Linear))
             .collect(),
     )
     .unwrap()

@@ -5,7 +5,10 @@ mod dynamic;
 use std::collections::BTreeMap;
 
 use nara_asset::{AssetProductRef, AssetRef, ImportedProductId, StableAssetId};
-use nara_core::{AssetId, Color, EntityUuid, Vec2, Vec3, Vec4};
+use nara_core::{
+    Aabb3d, Affine3A, AssetId, BoundingSphere, Color, EntityUuid, IVec3, Mat3, Mat4, Quat, Ray3d,
+    UVec3, Vec2, Vec3, Vec4,
+};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     ser::{SerializeMap, SerializeSeq},
@@ -189,6 +192,62 @@ math_field!(Vec2, new, x, y);
 math_field!(Vec3, new, x, y, z);
 math_field!(Vec4, new, x, y, z, w);
 math_field!(Color, rgba, r, g, b, a);
+math_field!(IVec3, new, x, y, z);
+math_field!(UVec3, new, x, y, z);
+math_field!(Quat, from_xyzw, x, y, z, w);
+math_field!(Mat3, from_cols, x_axis, y_axis, z_axis);
+math_field!(Mat4, from_cols, x_axis, y_axis, z_axis, w_axis);
+
+impl PostcardField for Affine3A {
+    fn write<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (
+            WriteField(&Mat3::from(self.matrix3)),
+            WriteField(&Vec3::from(self.translation)),
+        )
+            .serialize(serializer)
+    }
+
+    fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (ReadField(linear), ReadField(translation)) = Deserialize::deserialize(deserializer)?;
+        Ok(Self::from_mat3_translation(linear, translation))
+    }
+}
+
+impl PostcardField for Ray3d {
+    fn write<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        [WriteField(&self.origin()), WriteField(&self.direction())].serialize(serializer)
+    }
+
+    fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let [ReadField(origin), ReadField(direction)] = Deserialize::deserialize(deserializer)?;
+        Self::new(origin, direction)
+            .ok_or_else(|| serde::de::Error::custom("expected a ray with nonzero direction"))
+    }
+}
+
+impl PostcardField for Aabb3d {
+    fn write<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        [WriteField(&self.min()), WriteField(&self.max())].serialize(serializer)
+    }
+
+    fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let [ReadField(min), ReadField(max)] = Deserialize::deserialize(deserializer)?;
+        Self::new(min, max)
+            .ok_or_else(|| serde::de::Error::custom("expected ordered bounding box corners"))
+    }
+}
+
+impl PostcardField for BoundingSphere {
+    fn write<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (WriteField(&self.center()), WriteField(&self.radius())).serialize(serializer)
+    }
+
+    fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (ReadField(center), ReadField(radius)) = Deserialize::deserialize(deserializer)?;
+        Self::new(center, radius)
+            .ok_or_else(|| serde::de::Error::custom("expected a nonnegative sphere radius"))
+    }
+}
 
 macro_rules! uuid_field {
     ($($native:ty => $reference:ident),+) => {$(

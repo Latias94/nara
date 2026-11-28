@@ -1,14 +1,21 @@
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    any::type_name,
+    cell::Cell,
+    rc::Rc,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use nara_app::{
     AddPluginsError, App, AppExit, AppExitRequests, CoreStage, FixedCatchUpPolicy, FixedTime,
     FixedUpdateSet, FrameCleanup, FrameIntent, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginGroup, PluginGroupBuilder, PluginId, PluginPlanError,
-    PluginSchemaProviderId, RealTime, RenderTime, RuntimeCandidateRetirementState,
-    RuntimeCloseContext, RuntimeCloseParticipant, RuntimeCloseParticipantError,
-    RuntimeCloseParticipantId, RuntimeClosePolicy, RuntimeCloseProgress, RuntimeControl,
-    RuntimeControlRequestResult, RuntimeFault, RuntimeFaultKind, RuntimeFaultReporter,
-    RuntimeInstance, RuntimeState, RuntimeTimeSettings, StartupStage,
+    PluginPreflightContext, PluginSchemaProviderId, RealTime, RenderTime,
+    RuntimeCandidateRetirementState, RuntimeCloseContext, RuntimeCloseParticipant,
+    RuntimeCloseParticipantError, RuntimeCloseParticipantId, RuntimeClosePolicy,
+    RuntimeCloseProgress, RuntimeControl, RuntimeControlRequestResult, RuntimeFault,
+    RuntimeFaultKind, RuntimeFaultReporter, RuntimeInstance, RuntimeState, RuntimeTimeSettings,
+    StartupStage,
 };
 use nara_ecs::{Commands, Res, ResMut, Resource, World, schedule::IntoScheduleConfigs};
 
@@ -175,10 +182,18 @@ impl PluginGroup for SourceGroup {
 fn plugin_groups_share_defaults_and_install_schema_providers_first() {
     let mut app = App::new();
     app.init_resource::<Trace>().unwrap();
-    assert!(matches!(
-        app.add_plugin(Dependent),
-        Err(AddPluginsError::Plan(PluginPlanError::MissingSchema { .. }))
-    ));
+    let disabled = PluginGroupBuilder::new()
+        .add(Dependent)
+        .add_group(SourceGroup)
+        .disable::<Source>();
+    assert_eq!(
+        app.add_plugins(disabled).err(),
+        Some(AddPluginsError::Plan(PluginPlanError::MissingSchema {
+            plugin: DEPENDENT,
+            required: SCHEMA,
+        }))
+    );
+    assert!(app.installed_plugins().next().is_none());
     assert!(app.world().resource::<Trace>().0.is_empty());
     app.add_plugins((Dependent, SourceGroup, SourceGroup))
         .unwrap();
@@ -189,6 +204,178 @@ fn plugin_groups_share_defaults_and_install_schema_providers_first() {
             .collect::<Vec<_>>(),
         [SOURCE, DEPENDENT]
     );
+}
+
+const SETTINGS: PluginId = PluginId::new("test.settings");
+const BEFORE_SETTINGS: PluginId = PluginId::new("test.before-settings");
+const AFTER_SETTINGS: PluginId = PluginId::new("test.after-settings");
+static SETTINGS_DECLARATIONS: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_PREFLIGHTS: AtomicUsize = AtomicUsize::new(0);
+
+struct GroupSettings(&'static str);
+
+impl Default for GroupSettings {
+    fn default() -> Self {
+        panic!("the replaced default was constructed")
+    }
+}
+
+impl Plugin for GroupSettings {
+    fn declaration() -> &'static PluginDeclaration {
+        const DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(SETTINGS, PluginCategory::Core);
+        SETTINGS_DECLARATIONS.fetch_add(1, Ordering::Relaxed);
+        &DECLARATION
+    }
+
+    fn preflight(&self, context: &PluginPreflightContext<'_>) -> Result<(), PluginError> {
+        assert_eq!(
+            context
+                .entries()
+                .iter()
+                .map(|entry| entry.plugin_id())
+                .collect::<Vec<_>>(),
+            [BEFORE_SETTINGS, SETTINGS, AFTER_SETTINGS, SOURCE, DEPENDENT]
+        );
+        SETTINGS_PREFLIGHTS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.world_mut()?.resource_mut::<Trace>().0.push(self.0);
+        Ok(())
+    }
+}
+
+struct DisabledMember;
+
+impl Default for DisabledMember {
+    fn default() -> Self {
+        panic!("the disabled default was constructed")
+    }
+}
+
+impl Plugin for DisabledMember {
+    fn declaration() -> &'static PluginDeclaration {
+        panic!("the disabled member was declared")
+    }
+
+    fn build(&self, _: &mut App) -> Result<(), PluginError> {
+        panic!("the disabled member was built")
+    }
+}
+
+struct SettingsGroup;
+
+impl PluginGroup for SettingsGroup {
+    fn build(self) -> PluginGroupBuilder {
+        PluginGroupBuilder::new()
+            .add_default::<GroupSettings>()
+            .add_default::<DisabledMember>()
+    }
+}
+
+struct SettingsNeighbor<const AFTER: bool>;
+
+impl<const AFTER: bool> Plugin for SettingsNeighbor<AFTER> {
+    fn declaration() -> &'static PluginDeclaration {
+        const BEFORE_DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(BEFORE_SETTINGS, PluginCategory::Core);
+        const AFTER_DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(AFTER_SETTINGS, PluginCategory::Core);
+        if AFTER {
+            &AFTER_DECLARATION
+        } else {
+            &BEFORE_DECLARATION
+        }
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        let event = if AFTER { "after" } else { "before" };
+        app.world_mut()?.resource_mut::<Trace>().0.push(event);
+        Ok(())
+    }
+}
+
+#[test]
+fn group_edits_resolve_nested_members_before_declaration_and_preflight() {
+    let mut app = App::new();
+    app.init_resource::<Trace>().unwrap();
+    app.add_plugins(
+        PluginGroupBuilder::new()
+            .add(Dependent)
+            .add_group(SettingsGroup)
+            .add_default::<Source>()
+            .add_group(SettingsGroup)
+            .add_before::<GroupSettings>(SettingsNeighbor::<false>)
+            .set(GroupSettings("intermediate"))
+            .set(GroupSettings("configured"))
+            .disable::<DisabledMember>()
+            .add_after::<GroupSettings>(SettingsNeighbor::<true>),
+    )
+    .unwrap();
+
+    assert_eq!(SETTINGS_DECLARATIONS.load(Ordering::Relaxed), 1);
+    assert_eq!(SETTINGS_PREFLIGHTS.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        app.world().resource::<Trace>().0,
+        ["before", "configured", "after", "source", "dependent"]
+    );
+}
+
+#[test]
+fn group_edits_are_scoped_to_their_builder() {
+    let mut app = App::new();
+    app.init_resource::<Trace>().unwrap();
+    for edit in [
+        PluginGroupBuilder::new().set(Source),
+        PluginGroupBuilder::new().add_before::<Source>(Dependent),
+        PluginGroupBuilder::new().add_after::<Source>(Dependent),
+    ] {
+        assert_eq!(
+            app.add_plugins((SourceGroup, edit)).err(),
+            Some(AddPluginsError::Plan(PluginPlanError::MissingGroupTarget {
+                target: type_name::<Source>(),
+            }))
+        );
+        assert!(app.installed_plugins().next().is_none());
+        assert!(app.world().resource::<Trace>().0.is_empty());
+    }
+
+    app.add_plugins((
+        SourceGroup,
+        PluginGroupBuilder::new().disable::<Source>(),
+        Dependent,
+    ))
+    .unwrap();
+    assert_eq!(app.world().resource::<Trace>().0, ["source", "dependent"]);
+}
+
+struct RecursiveGroup;
+struct NestedRecursiveGroup;
+
+impl PluginGroup for RecursiveGroup {
+    fn build(self) -> PluginGroupBuilder {
+        PluginGroupBuilder::new().add_group(NestedRecursiveGroup)
+    }
+}
+
+impl PluginGroup for NestedRecursiveGroup {
+    fn build(self) -> PluginGroupBuilder {
+        PluginGroupBuilder::new().add_group(RecursiveGroup)
+    }
+}
+
+#[test]
+fn nested_group_cycles_are_rejected_before_installation() {
+    let mut app = App::new();
+    assert_eq!(
+        app.add_plugins((SourceGroup, RecursiveGroup)).err(),
+        Some(AddPluginsError::Plan(PluginPlanError::GroupCycle {
+            group: type_name::<RecursiveGroup>(),
+        }))
+    );
+    assert!(app.installed_plugins().next().is_none());
 }
 
 struct LocalOwner {

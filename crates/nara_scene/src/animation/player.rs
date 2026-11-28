@@ -31,7 +31,7 @@ use crate::{
     SceneManager, SceneMember, SceneRegistry, SceneUpdateSet,
     components::{AnimationSource, Camera2dSource, TilemapSource},
     cooked::{PreparedScene, PreparedSceneRow},
-    spatial::{Transform2d, Visibility},
+    spatial::{Transform2d, Transform3d, Visibility},
 };
 
 use super::{
@@ -642,6 +642,10 @@ fn prepare_property<'a>(
     let prepare = world
         .get_resource::<SceneRegistry>()
         .and_then(|registry| registry.property_applier(sample.component))
+        .or_else(|| {
+            (sample.component.as_str() == Transform3d::COMPONENT_ID)
+                .then_some(prepare_schema_field::<Transform3d> as PrepareSchemaProperty)
+        })
         .ok_or_else(|| PropertyAnimationError::MissingApplier(sample.component.clone()))?;
     let prior = staged.entry((entity, sample.component)).or_default();
     prepare(world, entity, sample.path, sample.value.as_ref(), prior)
@@ -728,6 +732,9 @@ fn schema_value<T: Schema>(
     Ok(match value {
         KeyframeValue::F32(value) => value.encode(),
         KeyframeValue::Vec2(value) => value.encode(),
+        KeyframeValue::Vec3(value) => value.encode(),
+        KeyframeValue::Vec4(value) => value.encode(),
+        KeyframeValue::Quat(value) => value.encode(),
         KeyframeValue::Color(value) => value.encode(),
         KeyframeValue::Bool(value) => value.encode(),
         KeyframeValue::I64(value) => value.encode(),

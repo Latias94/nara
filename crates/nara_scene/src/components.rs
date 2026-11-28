@@ -9,7 +9,7 @@ use nara_reflect::{
 };
 use thiserror::Error;
 
-pub use crate::spatial::{Transform2d, Visibility};
+pub use crate::spatial::{Transform2d, Transform3d, Visibility};
 mod camera;
 pub use camera::Camera2dSource;
 
@@ -360,6 +360,7 @@ impl Visibility {
 pub fn builtin_component_schemas() -> Result<Vec<ComponentSchema>, ComponentCodecError> {
     Ok(vec![
         schema_with_initial::<Transform2d>()?,
+        schema_with_initial::<Transform3d>()?,
         schema_with_initial::<Visibility>()?,
         schema_with_initial::<SpriteSource>()?,
         schema_with_initial::<ColliderSource>()?,

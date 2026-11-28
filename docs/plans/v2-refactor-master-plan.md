@@ -613,6 +613,21 @@ issued 33 buffer writes. The DX12 campaign probe also exercised device audio and
 sectors with 101 steady presentations that created zero textures and buffers. All 36 reference-game
 tests passed with the desktop feature enabled.
 
+### Application and shared 3D spatial foundation
+
+Plugin groups support ordered replacement, disabling, and relative insertion within nested
+groups. Desktop defaults allow the built-in UI plugin to be disabled. App-owned message queues
+advance during frame cleanup, and game states transition before simulation in normal and exact
+frames. The opt-in 3D spatial pass shares the 2D hierarchy algorithm and updates only affected
+branches. The 3D Schema path supports transformed bounds, matrix and rotation values, and cooked
+property animation. Property animation archives now require NPAN version 2.
+
+The combined foundation suite passed 173 tests and skipped three. A follow-up scene run passed
+50 tests and skipped one after exercising strict mixed-dimension scheduling, code-first animation,
+and a cubic quaternion curve through a zero of its component polynomial. The Schema diagnostic
+fixtures, workspace build, Wasm `runtime-core,scene-3d` build, independent editor build, dependency
+boundary check, and all 36 reference-game desktop tests passed on Windows.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

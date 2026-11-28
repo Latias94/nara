@@ -1,9 +1,11 @@
 //! Native component and field codecs.
 
+mod math;
+
 use std::collections::BTreeMap;
 
 use nara_asset::AssetRef;
-use nara_core::{AssetId, Color, EntityUuid, Vec2, Vec3, Vec4};
+use nara_core::{AssetId, Color, EntityUuid};
 use nara_ecs::Component;
 
 use crate::{
@@ -458,36 +460,6 @@ impl PersistentFieldCodec for u64 {
     }
 }
 
-macro_rules! vector_codec {
-    ($native:ty, $($axis:ident),+) => {
-        impl PersistentFieldCodec for $native {
-            const HAS_ASSET_REFERENCES: bool = false;
-
-            fn value_shape() -> ComponentValueShape {
-                ComponentValueShape::record([
-                    $((stringify!($axis).to_owned(), f32::value_shape())),+
-                ])
-            }
-
-            fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
-                let axes = [$(stringify!($axis)),+];
-                if !value.as_map().is_some_and(|members| members.len() == axes.len()) {
-                    return Err(ComponentCodecError::invalid_field(field, "a closed vector record"));
-                }
-                Ok(Self::new($(decode_f32_component(value, field, stringify!($axis))?),+))
-            }
-
-            fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
-                Ok(ComponentValue::map([$((stringify!($axis), self.$axis.encode()?)),+]))
-            }
-        }
-    };
-}
-
-vector_codec!(Vec2, x, y);
-vector_codec!(Vec3, x, y, z);
-vector_codec!(Vec4, x, y, z, w);
-
 impl PersistentFieldCodec for Color {
     const HAS_ASSET_REFERENCES: bool = false;
     const EDITOR_HINT: Option<ComponentFieldEditorHint> =
@@ -717,7 +689,7 @@ mod private {
     use std::collections::BTreeMap;
 
     use nara_asset::AssetRef;
-    use nara_core::{AssetId, Color, EntityUuid, Vec2, Vec3, Vec4};
+    use nara_core::{AssetId, Color, EntityUuid};
 
     use crate::{Bytes, PackedF32, PackedI32, PackedU16, PackedU32};
 
@@ -735,9 +707,6 @@ mod private {
     impl Sealed for u16 {}
     impl Sealed for u32 {}
     impl Sealed for u64 {}
-    impl Sealed for Vec2 {}
-    impl Sealed for Vec3 {}
-    impl Sealed for Vec4 {}
     impl Sealed for Color {}
     impl Sealed for EntityUuid {}
     impl Sealed for AssetId {}

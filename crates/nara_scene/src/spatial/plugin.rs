@@ -1,10 +1,13 @@
-use bevy_ecs::schedule::{IntoScheduleConfigs, SystemSet};
+use bevy_ecs::{
+    schedule::{IntoScheduleConfigs, ScheduleConfigs, SystemSet},
+    system::ScheduleSystem,
+};
 use nara_app::{
     App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
     PluginId, StartupStage,
 };
 
-use super::{propagate_spatial, register_spatial};
+use super::{propagate_spatial, propagate_spatial_3d, register_spatial, register_spatial_3d};
 
 pub const SPATIAL_PLUGIN_ID: PluginId = PluginId::new("nara.scene.spatial");
 const SPATIAL_PLUGIN_DECLARATION: PluginDeclaration =
@@ -21,6 +24,9 @@ pub enum SpatialSet {
     PostUpdate,
 }
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, SystemSet)]
+struct Spatial2dPass(SpatialSet);
+
 /// Updates ECS transforms and visibility around simulation and before render extraction.
 #[derive(Default)]
 pub struct SpatialPlugin;
@@ -32,29 +38,57 @@ impl Plugin for SpatialPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         register_spatial(app.world_mut()?);
-        app.add_systems(
-            StartupStage::Scene,
-            propagate_spatial.in_set(SpatialSet::Startup),
-        )?
-        .configure_sets(
-            CoreStage::FixedUpdate,
-            SpatialSet::BeforeFixed
-                .after(FixedUpdateSet::Prepare)
-                .before(FixedUpdateSet::Simulate),
-        )?
-        .add_systems(
-            CoreStage::FixedUpdate,
-            (
-                propagate_spatial.in_set(SpatialSet::BeforeFixed),
-                propagate_spatial
-                    .in_set(SpatialSet::AfterFixed)
-                    .in_set(FixedUpdateSet::Finalize),
-            ),
-        )?
-        .add_systems(
-            CoreStage::PostUpdate,
-            propagate_spatial.in_set(SpatialSet::PostUpdate),
-        )?;
-        Ok(())
+        install_pass(app, |phase| propagate_spatial.in_set(Spatial2dPass(phase)))
     }
+}
+
+pub const SPATIAL_3D_PLUGIN_ID: PluginId = PluginId::new("nara.scene.spatial-3d");
+
+/// Installs the 3D propagation pass in the shared spatial schedule sets.
+#[derive(Default)]
+pub struct Spatial3dPlugin;
+
+impl Plugin for Spatial3dPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        const DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(SPATIAL_3D_PLUGIN_ID, PluginCategory::Core);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        register_spatial_3d(app.world_mut()?);
+        install_pass(app, |phase| {
+            propagate_spatial_3d.after(Spatial2dPass(phase))
+        })
+    }
+}
+
+fn install_pass(
+    app: &mut App,
+    propagate: impl Fn(SpatialSet) -> ScheduleConfigs<ScheduleSystem>,
+) -> Result<(), PluginError> {
+    app.add_systems(
+        StartupStage::Scene,
+        propagate(SpatialSet::Startup).in_set(SpatialSet::Startup),
+    )?
+    .configure_sets(
+        CoreStage::FixedUpdate,
+        SpatialSet::BeforeFixed
+            .after(FixedUpdateSet::Prepare)
+            .before(FixedUpdateSet::Simulate),
+    )?
+    .add_systems(
+        CoreStage::FixedUpdate,
+        (
+            propagate(SpatialSet::BeforeFixed).in_set(SpatialSet::BeforeFixed),
+            propagate(SpatialSet::AfterFixed)
+                .in_set(SpatialSet::AfterFixed)
+                .in_set(FixedUpdateSet::Finalize),
+        ),
+    )?
+    .add_systems(
+        CoreStage::PostUpdate,
+        propagate(SpatialSet::PostUpdate).in_set(SpatialSet::PostUpdate),
+    )?;
+    Ok(())
 }

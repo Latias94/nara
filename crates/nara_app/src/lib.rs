@@ -1,12 +1,18 @@
 //! Application startup, frame schedules, and runtime ownership.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    any::TypeId,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use bevy_platform::time::Instant;
 use nara_ecs::{
     Resource, World,
     bevy_ecs::{
         error::FallbackErrorHandler,
+        message::{Message, MessageRegistry, message_update_system},
         observer::{IntoObserver, Observer},
         schedule::{
             InternedScheduleLabel, InternedSystemSet, ScheduleBuildSettings, Schedules,
@@ -26,6 +32,7 @@ mod failure_metadata;
 mod plugin;
 mod runtime;
 mod scaled_time;
+mod states;
 #[cfg(feature = "tasks")]
 pub mod tasks;
 mod time;
@@ -51,6 +58,7 @@ pub use runtime::{
     RuntimeValidator, RuntimeWorldAccessError,
 };
 pub use scaled_time::ScaledTimeRemainder;
+pub use states::{NextState, OnEnter, OnExit, State, StateTransition, States};
 pub use time::{
     FixedCatchUpPolicy, FixedTime, FixedTimeError, FrameExecutionStart, RealTime, RenderTime,
     RuntimeFrameStatus, RuntimeTimeContinuation, RuntimeTimeContinuationError,
@@ -136,7 +144,11 @@ fn built_in_schedules() -> impl Iterator<Item = InternedScheduleLabel> {
         .into_iter()
         .map(|stage| stage.intern())
         .chain(CoreStage::ALL.into_iter().map(|stage| stage.intern()))
-        .chain([FrameIntent.intern(), FrameCleanup.intern()])
+        .chain([
+            FrameIntent.intern(),
+            StateTransition.intern(),
+            FrameCleanup.intern(),
+        ])
 }
 
 fn is_built_in_schedule(label: InternedScheduleLabel) -> bool {
@@ -306,6 +318,8 @@ pub struct App {
     close: runtime::Close,
     plugins: Vec<plugin::InstalledPlugin>,
     schedules: Schedules,
+    message_types: HashSet<TypeId>,
+    state_drivers: Vec<states::StateDriver>,
     validators: Vec<(PluginId, Arc<RuntimeValidator>)>,
     observers: Vec<Observer>,
     final_deferred: HashMap<InternedScheduleLabel, bool>,
@@ -361,6 +375,8 @@ impl App {
             close: runtime::Close::default(),
             plugins: Vec::new(),
             schedules,
+            message_types: HashSet::new(),
+            state_drivers: Vec::new(),
             validators: Vec::new(),
             observers: Vec::new(),
             final_deferred: HashMap::new(),
@@ -409,7 +425,8 @@ impl App {
         self.drive_headless(delta, None)
     }
 
-    /// Runs one fixed tick and the intent and cleanup schedules. Any elapsed-time debt is preserved.
+    /// Runs one fixed tick with intent, state transitions, and frame cleanup.
+    /// Any elapsed-time debt is preserved.
     pub fn step_fixed(&mut self, delta: Duration) -> Result<AppFrameOutcome, AppRunError> {
         if delta.is_zero() {
             return Err(FixedTimeError::ZeroStep.into());
@@ -444,6 +461,20 @@ impl App {
 
     pub fn init_resource<R: Resource + FromWorld>(&mut self) -> Result<&mut Self, PluginError> {
         self.world_mut()?.init_resource::<R>();
+        Ok(self)
+    }
+
+    /// Registers a message resource and advances its buffers during frame cleanup.
+    pub fn add_message<M: Message>(&mut self) -> Result<&mut Self, PluginError> {
+        self.check_configuration()?;
+        let first = self.message_types.is_empty();
+        if self.message_types.insert(TypeId::of::<M>()) {
+            MessageRegistry::register_message::<M>(&mut self.world);
+            if first {
+                self.schedules
+                    .add_systems(FrameCleanup, message_update_system);
+            }
+        }
         Ok(self)
     }
 
@@ -722,6 +753,7 @@ impl App {
             self.run_schedule(stage)
                 .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         }
+        self.enter_initial_states()?;
         time::FrameTime::plan(&self.world, Duration::ZERO, false, None)
             .map_err(|error| self.reporter.record(RuntimeFault::app(error.into())))
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
@@ -765,12 +797,14 @@ impl App {
         time.start(&mut self.world, started_at);
         let status = if exact_step.is_some() {
             self.frame_schedule(FrameIntent)?;
+            self.transition_states()?;
             self.frame_schedule(CoreStage::FixedUpdate)?;
             time.settle(&mut self.world)?
         } else {
             let mut status = RuntimeFrameStatus::default();
             for stage in CoreStage::ALL {
                 if stage == CoreStage::FixedUpdate {
+                    self.transition_states()?;
                     for _ in 0..time.steps {
                         time.fixed.consume_tick();
                         *time::get_mut::<FixedTime>(&mut self.world)? = time.fixed;

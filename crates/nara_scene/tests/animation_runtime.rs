@@ -12,7 +12,7 @@ use nara_asset::{
     add_asset,
     source::{MemoryAssetSource, asset_id_path},
 };
-use nara_core::{AssetId, EntityUuid, Vec2};
+use nara_core::{AssetId, EntityUuid, Quat, Vec2, Vec3};
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId, Schema};
 use nara_scene::{
     RegisterSceneComponent, SceneManager, ScenePlugin,
@@ -25,7 +25,7 @@ use nara_scene::{
     components::AnimationSource,
     cook::{cook_flattened_scene, cook_scene},
     cooked::{CookedScene, CookedSceneError},
-    spatial::{Transform2d, Visibility},
+    spatial::{GlobalTransform3d, Spatial3dPlugin, Transform2d, Transform3d, Visibility},
     switch_scene_sync,
 };
 use uuid::Uuid;
@@ -46,16 +46,8 @@ struct AnimationTarget {
 
 fn keys(from: KeyframeValue, to: KeyframeValue) -> Vec<PropertyKeyframe> {
     vec![
-        PropertyKeyframe {
-            time: Duration::ZERO,
-            value: from,
-            easing: Easing::Linear,
-        },
-        PropertyKeyframe {
-            time: STEP * 2,
-            value: to,
-            easing: Easing::Linear,
-        },
+        PropertyKeyframe::new(Duration::ZERO, from, Easing::Linear),
+        PropertyKeyframe::new(STEP * 2, to, Easing::Linear),
     ]
 }
 
@@ -344,6 +336,7 @@ fn an_authored_clip_runs_on_fixed_time_and_addresses_a_custom_child_field() {
     child.parent = Some(root.id);
     root.set(&AnimationSource { clip: asset }).unwrap();
     root.set(&Transform2d::default()).unwrap();
+    root.set(&Transform3d::default()).unwrap();
     root.set(&Visibility::Visible).unwrap();
     child
         .set(&AnimationTarget {
@@ -396,6 +389,26 @@ fn an_authored_clip_runs_on_fixed_time_and_addresses_a_custom_child_field() {
                 ),
             )
             .unwrap(),
+            PropertyTrack::new(
+                None,
+                ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                "translation".parse().unwrap(),
+                keys(
+                    KeyframeValue::Vec3(Vec3::ZERO),
+                    KeyframeValue::Vec3(Vec3::Z * 6.0),
+                ),
+            )
+            .unwrap(),
+            PropertyTrack::new(
+                None,
+                ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                "rotation".parse().unwrap(),
+                keys(
+                    KeyframeValue::Quat(Quat::IDENTITY),
+                    KeyframeValue::Quat(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+                ),
+            )
+            .unwrap(),
         ],
         vec![PropertyMarker {
             time: STEP,
@@ -415,6 +428,7 @@ fn an_authored_clip_runs_on_fixed_time_and_addresses_a_custom_child_field() {
         AssetPlugin,
         ScenePlugin,
         AnimationPlugin,
+        Spatial3dPlugin,
     ))
     .unwrap();
     app.register_scene_component::<AnimationTarget>().unwrap();
@@ -443,6 +457,16 @@ fn an_authored_clip_runs_on_fixed_time_and_addresses_a_custom_child_field() {
         app.world().get::<Transform2d>(root).unwrap().translation,
         Vec2::splat(4.0)
     );
+    let global = app.world().get::<GlobalTransform3d>(root).unwrap();
+    assert_eq!(global.translation(), Vec3::Z * 3.0);
+    assert!(global.affine().transform_vector3(Vec3::X).abs_diff_eq(
+        Vec3::new(
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+            0.0
+        ),
+        1.0e-5,
+    ));
     assert_eq!(
         app.world().get::<AnimationTarget>(child).unwrap().position,
         Vec2::new(2.5, 11.0)
@@ -474,6 +498,44 @@ fn an_authored_clip_runs_on_fixed_time_and_addresses_a_custom_child_field() {
     assert!(!player.is_playing());
     assert!(
         matches!(events.read(app.world().resource::<Messages<PropertyAnimationEvent>>()).next(), Some(PropertyAnimationEvent::Completed { entity, .. }) if *entity == root)
+    );
+}
+
+#[test]
+fn code_first_animation_drives_transform3d_without_scene_loading() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, AnimationPlugin, Spatial3dPlugin))
+        .unwrap();
+    let clip = PropertyAnimationClip::new(
+        STEP * 2,
+        PropertyPlaybackMode::Once,
+        vec![
+            PropertyTrack::new(
+                None,
+                ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                "translation".parse().unwrap(),
+                keys(
+                    KeyframeValue::Vec3(Vec3::ZERO),
+                    KeyframeValue::Vec3(Vec3::Z * 6.0),
+                ),
+            )
+            .unwrap(),
+        ],
+        vec![],
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let handle = add_asset(world, clip).unwrap();
+    let entity = world
+        .spawn((Transform3d::default(), AnimationPlayer::new(handle)))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform3d>(entity)
+            .unwrap()
+            .translation(),
+        Vec3::Z * 3.0
     );
 }
 

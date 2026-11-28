@@ -1,13 +1,23 @@
-//! Local 2D spatial components and their derived world-space values.
+//! Local spatial components and their derived world-space values.
 
+mod frustum;
 mod plugin;
 mod propagation;
 #[cfg(test)]
 mod tests;
+mod transform3d;
 
 pub use bevy_ecs::hierarchy::{ChildOf, Children};
-pub use plugin::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet};
-pub use propagation::{SpatialPropagation, propagate_spatial, register_spatial};
+pub use frustum::{Frustum, ViewVisibility};
+pub use nara_core::{Aabb3d, BoundingSphere};
+pub use plugin::{
+    SPATIAL_3D_PLUGIN_ID, SPATIAL_PLUGIN_ID, Spatial3dPlugin, SpatialPlugin, SpatialSet,
+};
+pub use propagation::{
+    SpatialPropagation, SpatialPropagation3d, propagate_spatial, propagate_spatial_3d,
+    register_spatial, register_spatial_3d,
+};
+pub use transform3d::{GlobalTransform3d, Transform3d};
 
 use bevy_ecs::component::Component;
 use nara_core::{Affine2, Mat3, Vec2};
@@ -146,7 +156,7 @@ pub enum Visibility {
     Hidden,
 }
 
-/// Effective visibility through the hierarchy, maintained by [`propagate_spatial`].
+/// Effective visibility through the hierarchy, maintained during spatial propagation.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InheritedVisibility(bool);
 

@@ -277,7 +277,7 @@ impl Cooker {
             PROPERTY_ANIMATION => {
                 let source = self.read(asset, MAX_PROPERTY_ANIMATION_SOURCE_BYTES)?;
                 let (bytes, hit) =
-                    self.cached(asset, source, "nara.property-animation.npan.v1", |source| {
+                    self.cached(asset, source, "nara.property-animation.npan.v2", |source| {
                         PropertyAnimationClip::from_ron(asset.utf8(&source)?)
                             .and_then(|asset| asset.encode_cooked())
                             .map_err(|error| asset.error(error))

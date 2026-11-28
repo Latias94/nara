@@ -10,6 +10,8 @@ impl PluginGroup for MinimalPlugins {
             .add_default::<nara_app::diagnostics::DiagnosticsPlugin>()
             .add_default::<nara_asset::AssetPlugin>()
             .add_default::<nara_scene::SpatialPlugin>();
+        #[cfg(feature = "scene-3d")]
+        let plugins = plugins.add_default::<nara_scene::spatial::Spatial3dPlugin>();
         #[cfg(feature = "scene-cooked")]
         let plugins = plugins.add_default::<nara_scene::ScenePlugin>();
         #[cfg(feature = "runtime-input")]
@@ -229,7 +231,7 @@ mod desktop {
 
         const ID: PluginId = PluginId::new("nara.primary-ui-surface");
         const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime)
-            .requires_plugins(&[nara_ui::UI_PLUGIN_ID, nara_window::WINDOW_PLUGIN_ID]);
+            .requires_plugins(&[nara_window::WINDOW_PLUGIN_ID]);
         struct PrimaryUi(UiPrimarySurfaceMetrics);
 
         impl Plugin for PrimaryUi {
@@ -237,7 +239,14 @@ mod desktop {
                 &DECLARATION
             }
 
-            fn build(&self, app: &mut App) -> Result<(), PluginError> {
+            fn build(&self, _app: &mut App) -> Result<(), PluginError> {
+                Ok(())
+            }
+
+            fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+                if !app.has_plugin(nara_ui::UI_PLUGIN_ID) {
+                    return Ok(());
+                }
                 let endpoint = UiSurfaceEndpoint::new(
                     InputWindowId::new(nara_window::WindowId::PRIMARY.get()),
                     InputSeatId::PRIMARY,
@@ -279,4 +288,25 @@ mod desktop {
             )
         }
     }
+}
+
+#[cfg(all(
+    test,
+    feature = "desktop-winit",
+    feature = "render-wgpu",
+    feature = "presentation-ui",
+    not(target_family = "wasm")
+))]
+#[test]
+fn desktop_plugins_can_disable_the_builtin_ui() {
+    let mut app = nara_app::App::new();
+    app.add_plugins(
+        DefaultPlugins::new("No HUD")
+            .build()
+            .disable::<nara_ui::UiPlugin>(),
+    )
+    .unwrap();
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    assert!(!app.has_plugin(nara_ui::UI_PLUGIN_ID));
+    assert!(app.has_plugin(nara_window::WINDOW_PLUGIN_ID));
 }

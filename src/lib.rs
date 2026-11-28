@@ -51,8 +51,9 @@ pub mod prelude {
     pub use nara_app::StartupStage::Scene as Startup;
     pub use nara_app::{
         AddPluginsError, App, AppExit, AppExitRequests, AppRunError, CoreStage, FixedTime,
-        FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginGroup,
-        PluginId, RealTime, RuntimeInstance, RuntimeState, StartupStage, VirtualTime,
+        FixedUpdateSet, NextState, OnEnter, OnExit, Plugin, PluginCategory, PluginDeclaration,
+        PluginError, PluginGroup, PluginId, RealTime, RuntimeInstance, RuntimeState, StartupStage,
+        State, StateTransition, States, VirtualTime,
     };
     pub use nara_asset::{
         Asset, AssetAppExt, AssetServer, Assets, Handle, RuntimeAssetSource, load_asset_sync,
@@ -62,6 +63,8 @@ pub mod prelude {
         AudioClip, AudioClipSource, AudioFinished, AudioListener, AudioMixer, AudioPlayback,
         AudioPlayer, SpatialAudio,
     };
+    #[cfg(feature = "scene-3d")]
+    pub use nara_core::{Aabb3d, BoundingSphere, Quat, Ray3d};
     pub use nara_core::{AssetId, Color, Vec2, Vec3};
     pub use nara_ecs::{
         Bundle, Commands, Component, Entity, Query, Res, ResMut, Resource, SystemParam, World,
@@ -115,6 +118,10 @@ pub mod prelude {
     pub use nara_scene::spatial::{
         ChildOf, Children, GlobalTransform2d, InheritedVisibility, SpatialPlugin, SpatialSet,
         Transform2d, Visibility,
+    };
+    #[cfg(feature = "scene-3d")]
+    pub use nara_scene::spatial::{
+        Frustum, GlobalTransform3d, Spatial3dPlugin, Transform3d, ViewVisibility,
     };
     #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{

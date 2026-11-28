@@ -1,6 +1,6 @@
 use bevy_ecs::{
     change_detection::{ContiguousRef, DetectChanges, DetectChangesMut, Ref, Tick},
-    component::Component,
+    component::{Component, Mutable},
     entity::{Entity, EntityHashMap, EntityHashSet},
     entity_disabling::Disabled,
     lifecycle::{RemovedComponentReader, RemovedComponents},
@@ -10,23 +10,64 @@ use bevy_ecs::{
     world::World,
 };
 
-use super::{ChildOf, Children, GlobalTransform2d, InheritedVisibility, Transform2d, Visibility};
+use super::{
+    ChildOf, Children, GlobalTransform2d, GlobalTransform3d, InheritedVisibility, Transform2d,
+    Transform3d, Visibility,
+};
 
 /// Installs the world-owned change cursors for [`propagate_spatial`].
 ///
 /// Register once per world before running propagation. Repeated registration is safe, and
 /// the first propagation also initializes spatial entities already in the world.
 pub fn register_spatial(world: &mut World) {
-    world.init_resource::<DirtySpatial>();
+    world.init_resource::<DirtySpatial<Transform2d>>();
 }
 
 /// System parameter for [`propagate_spatial`].
 #[derive(SystemParam)]
 pub struct SpatialPropagation<'w, 's> {
-    transforms: SpatialEdits<'w, 's, Transform2d>,
+    dimension: DimensionPropagation<'w, 's, Transform2d>,
+}
+
+/// Installs the world-owned change cursors for [`propagate_spatial_3d`].
+pub fn register_spatial_3d(world: &mut World) {
+    world.init_resource::<DirtySpatial<Transform3d>>();
+}
+
+/// System parameter for [`propagate_spatial_3d`].
+#[derive(SystemParam)]
+pub struct SpatialPropagation3d<'w, 's> {
+    dimension: DimensionPropagation<'w, 's, Transform3d>,
+}
+
+trait LocalTransform: Component + Copy + Default {
+    type Global: Component<Mutability = Mutable> + Copy + Default + PartialEq;
+
+    fn compose(&self, parent: Self::Global) -> Self::Global;
+}
+
+impl LocalTransform for Transform2d {
+    type Global = GlobalTransform2d;
+
+    fn compose(&self, parent: GlobalTransform2d) -> GlobalTransform2d {
+        GlobalTransform2d(parent.0 * self.affine(), parent.1 + self.z)
+    }
+}
+
+impl LocalTransform for Transform3d {
+    type Global = GlobalTransform3d;
+
+    fn compose(&self, parent: GlobalTransform3d) -> GlobalTransform3d {
+        GlobalTransform3d(parent.0 * self.affine())
+    }
+}
+
+#[derive(SystemParam)]
+struct DimensionPropagation<'w, 's, T: LocalTransform> {
+    transforms: SpatialEdits<'w, 's, T>,
     visibility: SpatialEdits<'w, 's, Visibility>,
     parents: SpatialEdits<'w, 's, ChildOf>,
-    removed_transforms: RemovedComponents<'w, 's, Transform2d>,
+    removed_transforms: RemovedComponents<'w, 's, T>,
     removed_visibility: RemovedComponents<'w, 's, Visibility>,
     removed_parents: RemovedComponents<'w, 's, ChildOf>,
     outputs: Query<
@@ -34,15 +75,18 @@ pub struct SpatialPropagation<'w, 's> {
         's,
         Entity,
         (
-            Or<(With<GlobalTransform2d>, With<InheritedVisibility>)>,
+            Or<(
+                With<<T as LocalTransform>::Global>,
+                With<InheritedVisibility>,
+            )>,
             Allow<Disabled>,
         ),
     >,
-    nodes: Query<'w, 's, SpatialNode, Allow<Disabled>>,
-    derived: Query<'w, 's, DerivedSpatial, Allow<Disabled>>,
-    dirty: ResMut<'w, DirtySpatial>,
+    nodes: Query<'w, 's, SpatialNode<T>, Allow<Disabled>>,
+    derived: Query<'w, 's, DerivedSpatial<<T as LocalTransform>::Global>, Allow<Disabled>>,
+    dirty: ResMut<'w, DirtySpatial<T>>,
     ticks: SystemChangeTick,
-    work: Local<'s, PropagationWork>,
+    work: Local<'s, PropagationWork<T>>,
 }
 
 /// Updates derived spatial values for changed branches of the native Bevy hierarchy.
@@ -51,7 +95,16 @@ pub struct SpatialPropagation<'w, 's> {
 /// resulting globals. Multiple schedules may run this system on the same world. Entities without
 /// a local transform or visibility pass through the corresponding parent value. Cyclic branches
 /// keep their previous results until their relationships are repaired.
-pub fn propagate_spatial(mut spatial: SpatialPropagation) {
+pub fn propagate_spatial(spatial: SpatialPropagation) {
+    propagate_dimension(spatial.dimension);
+}
+
+/// Updates 3D transforms and visibility for changed branches of the native Bevy hierarchy.
+pub fn propagate_spatial_3d(spatial: SpatialPropagation3d) {
+    propagate_dimension(spatial.dimension);
+}
+
+fn propagate_dimension<T: LocalTransform>(mut spatial: DimensionPropagation<T>) {
     let now = spatial.ticks.this_run();
     let state = &mut *spatial.dirty;
     let dirty = &mut state.entities;
@@ -83,11 +136,11 @@ pub fn propagate_spatial(mut spatial: SpatialPropagation) {
             continue;
         };
         let current = parent.with_local(node.transform, node.visibility);
-        if let Ok(mut derived) = spatial.derived.get_mut(entity) {
-            if let Some(global) = &mut derived.global {
+        if let Ok((global, visibility)) = spatial.derived.get_mut(entity) {
+            if let Some(mut global) = global {
                 global.set_if_neq(current.global);
             }
-            if let Some(visibility) = &mut derived.visibility {
+            if let Some(mut visibility) = visibility {
                 visibility.set_if_neq(current.visibility);
             }
         }
@@ -101,29 +154,26 @@ pub fn propagate_spatial(mut spatial: SpatialPropagation) {
 }
 
 #[derive(Resource, Default)]
-struct DirtySpatial {
+struct DirtySpatial<T: Component> {
     entities: EntityHashSet,
     last_pass: Option<Tick>,
-    removed_transforms: RemovedComponentReader<Transform2d>,
+    removed_transforms: RemovedComponentReader<T>,
     removed_visibility: RemovedComponentReader<Visibility>,
     removed_parents: RemovedComponentReader<ChildOf>,
 }
 
 #[derive(QueryData)]
-struct SpatialNode {
-    entity: Entity,
+struct SpatialNode<T: Component> {
     parent: Option<&'static ChildOf>,
     children: Option<&'static Children>,
-    transform: Option<&'static Transform2d>,
+    transform: Option<&'static T>,
     visibility: Option<&'static Visibility>,
 }
 
-#[derive(QueryData)]
-#[query_data(mutable)]
-struct DerivedSpatial {
-    global: Option<&'static mut GlobalTransform2d>,
-    visibility: Option<&'static mut InheritedVisibility>,
-}
+type DerivedSpatial<G> = (
+    Option<&'static mut G>,
+    Option<&'static mut InheritedVisibility>,
+);
 
 type SpatialEdits<'w, 's, T> = Query<'w, 's, (Entity, Ref<'static, T>, Has<Disabled>)>;
 
@@ -174,16 +224,18 @@ fn queue_changed<T: Component>(
 }
 
 #[derive(Clone, Copy, Default)]
-struct SpatialValue {
-    global: GlobalTransform2d,
+struct SpatialValue<G> {
+    global: G,
     visibility: InheritedVisibility,
 }
 
-impl SpatialValue {
-    fn with_local(self, transform: Option<&Transform2d>, visibility: Option<&Visibility>) -> Self {
-        let global = transform.map_or(self.global, |local| {
-            GlobalTransform2d(self.global.0 * local.affine(), self.global.1 + local.z)
-        });
+impl<G: Copy> SpatialValue<G> {
+    fn with_local<T: LocalTransform<Global = G>>(
+        self,
+        transform: Option<&T>,
+        visibility: Option<&Visibility>,
+    ) -> Self {
+        let global = transform.map_or(self.global, |local| local.compose(self.global));
         let visibility = match visibility.copied().unwrap_or_default() {
             Visibility::Inherited => self.visibility,
             Visibility::Visible => InheritedVisibility::VISIBLE,
@@ -194,25 +246,25 @@ impl SpatialValue {
 }
 
 #[derive(Clone, Copy)]
-enum AncestorState {
+enum AncestorState<G> {
     Visiting,
-    Clean(SpatialValue),
+    Clean(SpatialValue<G>),
     Dirty,
     Cyclic,
 }
 
 #[derive(Default)]
-struct PropagationWork {
-    ancestors: EntityHashMap<AncestorState>,
-    path: Vec<(Entity, Option<Transform2d>, Option<Visibility>)>,
-    branches: Vec<(Entity, SpatialValue)>,
+struct PropagationWork<T: LocalTransform> {
+    ancestors: EntityHashMap<AncestorState<T::Global>>,
+    path: Vec<(Entity, Option<T>, Option<Visibility>)>,
+    branches: Vec<(Entity, SpatialValue<T::Global>)>,
 }
 
-impl PropagationWork {
+impl<T: LocalTransform> PropagationWork<T> {
     fn find_branches(
         &mut self,
         dirty: &EntityHashSet,
-        nodes: &Query<SpatialNode, Allow<Disabled>>,
+        nodes: &Query<SpatialNode<T>, Allow<Disabled>>,
     ) {
         for &entity in dirty {
             let mut cursor = Some(entity);

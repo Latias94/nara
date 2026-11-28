@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, ptr, time::Duration};
 
-use nara_core::{Color, Vec2};
+use nara_core::{Color, Quat, Vec2, Vec3, Vec4};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId};
 use nara_scene::animation::{
     Easing, KeyframeValue, PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe,
@@ -32,17 +32,13 @@ const SOURCE: &str = r#"PropertyAnimationClip(
 )"#;
 
 #[cfg(feature = "cooked")]
-const NPAN_BOOL_CLIP: &[u8] = b"NPAN\x01\x00\x01\x00\x09\0\0\0\0\0\0\0\x01\0\x01\0\
-    \x00\x09\x00game.Gate\x04\x00open\x03\x01\0\0\0\
+const NPAN_BOOL_CLIP: &[u8] = b"NPAN\x02\x00\x01\x00\x09\0\0\0\0\0\0\0\x01\0\x01\0\
+    \x00\x09\x00game.Gate\x04\x00open\x03\x00\x01\0\0\0\
     \x02\0\0\0\0\0\0\0\x00\x01\
     \x09\0\0\0\0\0\0\0\x03\0end";
 
 fn key(time_ns: u64, value: KeyframeValue, easing: Easing) -> PropertyKeyframe {
-    PropertyKeyframe {
-        time: Duration::from_nanos(time_ns),
-        value,
-        easing,
-    }
+    PropertyKeyframe::new(Duration::from_nanos(time_ns), value, easing)
 }
 
 fn marker(time_ns: u64, name: &str) -> PropertyMarker {
@@ -189,6 +185,86 @@ fn interpolation_keeps_finite_extremes_and_borrows_discrete_values() {
 }
 
 #[test]
+fn rotation_tracks_take_the_short_arc_and_normalize_cubic_samples() {
+    let from = Quat::IDENTITY;
+    let to = -Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    let expected = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+    let midpoint = Duration::from_millis(500);
+    let start = key(0, KeyframeValue::Quat(from), Easing::Linear);
+    let end = key(1_000_000_000, KeyframeValue::Quat(to), Easing::Linear);
+    let linear = track("rotation", vec![start.clone(), end.clone()]);
+    let KeyframeValue::Quat(sample) = *linear.sample(midpoint) else {
+        panic!("expected rotation")
+    };
+    assert!(sample.abs_diff_eq(expected, 1e-6));
+
+    let zero = KeyframeValue::Vec4(Vec4::ZERO);
+    let cubic = track(
+        "rotation",
+        vec![
+            start.with_tangents(zero.clone(), zero.clone()),
+            key(1_000_000_000, KeyframeValue::Quat(-to), Easing::Linear)
+                .with_tangents(zero.clone(), zero),
+        ],
+    );
+    let KeyframeValue::Quat(sample) = *cubic.sample(midpoint) else {
+        panic!("expected rotation")
+    };
+    assert!(sample.abs_diff_eq(expected, 1e-6));
+    assert!(sample.is_normalized());
+
+    let zero = KeyframeValue::Vec4(Vec4::ZERO);
+    let crosses_zero = track(
+        "rotation",
+        vec![
+            key(0, KeyframeValue::Quat(Quat::IDENTITY), Easing::Linear).with_tangents(
+                zero.clone(),
+                KeyframeValue::Vec4(Vec4::new(0.0, 0.0, -4.0, -4.0)),
+            ),
+            key(
+                1_000_000_000,
+                KeyframeValue::Quat(Quat::from_xyzw(0.0, 0.0, 1.0, 0.0)),
+                Easing::Linear,
+            )
+            .with_tangents(zero.clone(), zero),
+        ],
+    );
+    let KeyframeValue::Quat(limit) = *crosses_zero.sample(midpoint) else {
+        panic!("expected rotation")
+    };
+    let expected = Quat::from_xyzw(0.0, 0.0, 5.0, -1.0).normalize();
+    assert!(limit.dot(expected).abs() >= 1.0 - 1e-6);
+}
+
+#[cfg(all(feature = "authoring", feature = "cooked"))]
+#[test]
+fn cubic_spline_source_and_npan_store_derivatives_in_seconds() {
+    let source = r#"(
+        duration_ns: 2000000000,
+        tracks: [(
+            component: "nara.Transform3d", path: "translation",
+            keyframes: [
+                (time_ns: 0, value: Vec3((0.0, 0.0, 0.0)), tangents: Some((
+                    incoming: Vec3((0.0, 0.0, 0.0)), outgoing: Vec3((8.0, 0.0, 0.0)),
+                ))),
+                (time_ns: 2000000000, value: Vec3((2.0, 4.0, 6.0)), tangents: Some((
+                    incoming: Vec3((0.0, 0.0, 0.0)), outgoing: Vec3((0.0, 0.0, 0.0)),
+                ))),
+            ],
+        )],
+    )"#;
+    let clip = PropertyAnimationClip::from_ron(source).unwrap();
+    let bytes = clip.encode_cooked().unwrap();
+    assert_eq!(&bytes[..6], b"NPAN\x02\x00");
+    let decoded = PropertyAnimationClip::from_cooked(&bytes).unwrap();
+    assert_eq!(decoded, clip);
+    assert_eq!(
+        decoded.tracks()[0].sample(Duration::from_secs(1)).as_ref(),
+        &KeyframeValue::Vec3(Vec3::new(3.0, 2.0, 3.0)),
+    );
+}
+
+#[test]
 fn tracks_reject_invalid_paths_times_and_values() {
     let make = |keys| {
         PropertyTrack::new(
@@ -331,7 +407,7 @@ fn keyframe_budget_applies_across_the_clip() {
 
 #[cfg(feature = "cooked")]
 #[test]
-fn npan_v1_matches_the_wire_and_preserves_all_value_types() {
+fn npan_v2_matches_the_wire_and_preserves_all_value_types() {
     let golden = PropertyAnimationClip::new(
         Duration::from_nanos(9),
         PropertyPlaybackMode::Loop,
@@ -355,6 +431,9 @@ fn npan_v1_matches_the_wire_and_preserves_all_value_types() {
         KeyframeValue::String("café".into()),
         KeyframeValue::Bool(false),
         KeyframeValue::I64(i64::MIN),
+        KeyframeValue::Vec3(Vec3::new(1.0, 2.0, 3.0)),
+        KeyframeValue::Vec4(Vec4::ONE),
+        KeyframeValue::Quat(Quat::IDENTITY),
     ]
     .into_iter()
     .enumerate()
@@ -407,11 +486,12 @@ fn npan_rejects_truncation_unknown_tags_and_invalid_extents() {
         (20, 2),
         (23, 255),
         (34, b'.'),
-        (38, 6),
-        (41, 2),
-        (51, 11),
-        (52, 2),
-        (53, 10),
+        (38, 9),
+        (39, 2),
+        (42, 2),
+        (52, 11),
+        (53, 2),
+        (54, 10),
     ];
     for (offset, value) in mutations {
         let mut broken = NPAN_BOOL_CLIP.to_vec();
@@ -422,10 +502,10 @@ fn npan_rejects_truncation_unknown_tags_and_invalid_extents() {
         );
     }
     let mut wrong_version = NPAN_BOOL_CLIP.to_vec();
-    wrong_version[4] = 2;
+    wrong_version[4] = 1;
     assert!(matches!(
         PropertyAnimationClip::from_cooked(&wrong_version),
-        Err(PropertyAnimationClipError::UnsupportedVersion(2))
+        Err(PropertyAnimationClipError::UnsupportedVersion(1))
     ));
 
     let mut noncanonical_path = NPAN_BOOL_CLIP.to_vec();
@@ -439,7 +519,7 @@ fn npan_rejects_truncation_unknown_tags_and_invalid_extents() {
 
     let mut nonfinite = NPAN_BOOL_CLIP.to_vec();
     nonfinite[38] = 0;
-    nonfinite.splice(52..53, f32::NAN.to_le_bytes());
+    nonfinite.splice(53..54, f32::NAN.to_le_bytes());
     assert!(matches!(
         PropertyAnimationClip::from_cooked(&nonfinite),
         Err(PropertyAnimationClipError::NonFiniteValue(0))

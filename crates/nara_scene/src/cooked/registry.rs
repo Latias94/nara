@@ -20,7 +20,7 @@ use crate::{
     Name,
     components::{
         AnimationSource, Camera2dSource, ColliderSource, LegacySpriteSource, SpriteAnimatorSource,
-        SpriteSource, TilemapSource, Transform2d, Visibility,
+        SpriteSource, TilemapSource, Transform2d, Transform3d, Visibility,
     },
 };
 
@@ -86,6 +86,7 @@ impl CookedRegistry {
         builtins
             .register::<Name>()?
             .register::<Transform2d>()?
+            .register::<Transform3d>()?
             .register::<Visibility>()?
             .register::<SpriteSource>()?
             .register::<ColliderSource>()?

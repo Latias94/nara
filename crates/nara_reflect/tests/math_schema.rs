@@ -1,4 +1,6 @@
-use nara_core::Vec2;
+use nara_core::{
+    Aabb3d, Affine3A, BoundingSphere, IVec3, Mat3, Mat4, Quat, Ray3d, UVec3, Vec2, Vec3,
+};
 use nara_ecs::Component;
 use nara_reflect::{
     ComponentFieldPath, ComponentNumericDomain, ComponentValue, ComponentValueKind,
@@ -98,4 +100,231 @@ fn persistent_vec2_and_vector_items_reject_missing_extra_and_out_of_domain_membe
             assert!(MotionPath::decode_component((&candidate).into()).is_err());
         }
     }
+}
+
+#[derive(Component, Schema, Debug, PartialEq)]
+#[schema(id = "math.SpatialSample", version = 1)]
+struct SpatialSample {
+    cell: IVec3,
+    size: UVec3,
+    rotation: Quat,
+    matrix3: Mat3,
+    matrix4: Mat4,
+    affine: Affine3A,
+    ray: Ray3d,
+    bounds: Aabb3d,
+    sphere: BoundingSphere,
+}
+
+fn spatial_sample() -> SpatialSample {
+    let matrix3 = Mat3::from_cols(
+        Vec3::new(1.0, 2.0, 3.0),
+        Vec3::new(4.0, 5.0, 6.0),
+        Vec3::new(7.0, 8.0, 9.0),
+    );
+    SpatialSample {
+        cell: IVec3::new(i32::MIN, -3, i32::MAX),
+        size: UVec3::new(0, u32::MAX, 1),
+        rotation: Quat::from_xyzw(0.25, -0.5, 0.75, 1.0),
+        matrix3,
+        matrix4: Mat4::from_cols_array(&[
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+        ]),
+        affine: Affine3A::from_mat3_translation(matrix3, Vec3::new(-3.0, 7.0, 9.0)),
+        ray: Ray3d::new(Vec3::ONE, Vec3::new(2.0, 3.0, 5.0)).unwrap(),
+        bounds: Aabb3d::new(Vec3::new(-1.0, -2.0, -3.0), Vec3::new(4.0, 5.0, 6.0)).unwrap(),
+        sphere: BoundingSphere::new(Vec3::new(3.0, 2.0, 1.0), 2.5).unwrap(),
+    }
+}
+
+#[test]
+fn spatial_schema_round_trips_closed_records() {
+    let schema = SpatialSample::type_schema().unwrap();
+    let records: &[(&str, &[&str])] = &[
+        ("cell", &["x", "y", "z"]),
+        ("size", &["x", "y", "z"]),
+        ("rotation", &["x", "y", "z", "w"]),
+        ("matrix3", &["x_axis", "y_axis", "z_axis"]),
+        ("matrix4", &["x_axis", "y_axis", "z_axis", "w_axis"]),
+        ("affine", &["linear", "translation"]),
+        ("ray", &["origin", "direction"]),
+        ("bounds", &["min", "max"]),
+        ("sphere", &["center", "radius"]),
+    ];
+    for &(id, names) in records {
+        let field = schema
+            .fields()
+            .iter()
+            .find(|field| field.id().as_str() == id)
+            .unwrap();
+        let ComponentValueShape::Record { members } = field.shape() else {
+            panic!("expected a record for {id}");
+        };
+        let member_names: Vec<_> = members.iter().map(|member| member.name.as_str()).collect();
+        assert_eq!(member_names.as_slice(), names, "{id}");
+    }
+
+    let sample = spatial_sample();
+    let encoded = sample.encode_component().unwrap();
+    validate_component_value(&schema, &encoded).unwrap();
+    assert_eq!(
+        SpatialSample::decode_component((&encoded).into()).unwrap(),
+        sample
+    );
+
+    #[cfg(feature = "serde")]
+    {
+        let ron = ron::to_string(&encoded).unwrap();
+        let parsed: ComponentValue = ron::from_str(&ron).unwrap();
+        assert_eq!(parsed, encoded);
+        assert_eq!(
+            SpatialSample::decode_component((&parsed).into()).unwrap(),
+            sample
+        );
+    }
+}
+
+#[test]
+fn spatial_schema_rejects_invalid_records_and_edits() {
+    let mut sample = spatial_sample();
+    let original = sample.encode_component().unwrap();
+    let ComponentValue::Map(mut axes) = original.field("rotation").unwrap().clone() else {
+        panic!("expected quaternion coordinates");
+    };
+    axes.remove("w");
+    let missing_axis = ComponentValue::Map(axes.clone());
+    axes.insert("q".into(), ComponentValue::f64(1.0).unwrap());
+    let unknown_axis = ComponentValue::Map(axes);
+
+    let zero = ComponentValue::f64(0.0).unwrap();
+    for (path, replacement) in [
+        ("rotation", missing_axis),
+        ("rotation", unknown_axis),
+        ("cell.x", ComponentValue::I64(i64::from(i32::MAX) + 1)),
+        ("size.y", ComponentValue::U64(u64::from(u32::MAX) + 1)),
+        ("size.z", ComponentValue::I64(-1)),
+        ("matrix3.y_axis.x", ComponentValue::f64(f64::MAX).unwrap()),
+        ("bounds.min.x", ComponentValue::f64(10.0).unwrap()),
+        ("sphere.radius", ComponentValue::f64(-1.0).unwrap()),
+        (
+            "ray.direction",
+            ComponentValue::map([("x", zero.clone()), ("y", zero.clone()), ("z", zero)]),
+        ),
+    ] {
+        let path: ComponentFieldPath = path.parse().unwrap();
+        let mut invalid = original.clone();
+        invalid.replace_path(&path, replacement.clone()).unwrap();
+        assert!(
+            SpatialSample::decode_component((&invalid).into()).is_err(),
+            "{path}"
+        );
+        assert!(sample.set_field(&path, replacement).is_err(), "{path}");
+        assert_eq!(sample, spatial_sample());
+    }
+}
+
+#[cfg(feature = "postcard")]
+#[test]
+fn spatial_schema_writes_the_same_postcard_as_native_fields() {
+    let sample = spatial_sample();
+    let schema = SpatialSample::type_schema().unwrap();
+    let authored = sample.encode_component().unwrap();
+    let native = sample.encode_postcard().unwrap();
+    assert_eq!(schema.encode_postcard_value(&authored).unwrap(), native);
+    assert_eq!(SpatialSample::decode_postcard(&native).unwrap(), sample);
+}
+
+#[cfg(feature = "postcard")]
+#[test]
+fn spatial_postcard_rejects_invalid_geometry_and_nonfinite_floats() {
+    use nara_reflect::__macro_support::read_postcard_field;
+
+    let ray = postcard::to_stdvec(&[0.0_f32; 6]).unwrap();
+    assert!(read_postcard_field::<Ray3d>(&mut ray.as_slice(), "ray").is_err());
+    let bounds = postcard::to_stdvec(&[1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+    assert!(read_postcard_field::<Aabb3d>(&mut bounds.as_slice(), "bounds").is_err());
+    let sphere = postcard::to_stdvec(&[0.0_f32, 0.0, 0.0, -1.0]).unwrap();
+    assert!(read_postcard_field::<BoundingSphere>(&mut sphere.as_slice(), "sphere").is_err());
+    let rotation = postcard::to_stdvec(&[f32::NAN, 0.0, 0.0, 1.0]).unwrap();
+    assert!(read_postcard_field::<Quat>(&mut rotation.as_slice(), "rotation").is_err());
+    let affine = postcard::to_stdvec(&[f32::INFINITY; 12]).unwrap();
+    assert!(read_postcard_field::<Affine3A>(&mut affine.as_slice(), "affine").is_err());
+
+    let invalid = SpatialSample {
+        matrix4: Mat4::NAN,
+        ..spatial_sample()
+    };
+    assert!(invalid.encode_component().is_err());
+    assert!(invalid.encode_postcard().is_err());
+}
+
+#[test]
+fn spatial_primitives_validate_their_inputs() {
+    let origin = Vec3::new(2.0, 3.0, 4.0);
+    let ray = Ray3d::new(origin, Vec3::new(0.0, -8.0, 0.0)).unwrap();
+    assert_eq!(ray.origin(), origin);
+    assert_eq!(ray.direction(), Vec3::NEG_Y);
+    assert_eq!(ray.point_at(2.0), Vec3::new(2.0, 1.0, 4.0));
+    assert!(Ray3d::new(origin, Vec3::ZERO).is_none());
+    assert!(Ray3d::new(Vec3::NAN, Vec3::X).is_none());
+    assert!(Ray3d::new(origin, Vec3::splat(f32::INFINITY)).is_none());
+    let subnormal = Vec3::new(f32::from_bits(1), 0.0, 0.0);
+    assert_eq!(Ray3d::new(origin, subnormal).unwrap().direction(), Vec3::X);
+    let huge = Ray3d::new(origin, Vec3::splat(f32::MAX)).unwrap();
+    assert!(huge.direction().is_normalized());
+
+    let bounds = spatial_sample().bounds;
+    assert_eq!(bounds.center(), Vec3::splat(1.5));
+    assert_eq!(bounds.half_extents(), Vec3::new(2.5, 3.5, 4.5));
+    assert!(bounds.contains(bounds.min()));
+    assert!(bounds.contains(bounds.max()));
+    assert!(!bounds.contains(Vec3::splat(7.0)));
+    assert!(Aabb3d::new(Vec3::ONE, Vec3::ZERO).is_none());
+    assert!(Aabb3d::new(Vec3::ZERO, Vec3::NAN).is_none());
+
+    assert_eq!(BoundingSphere::new(origin, 0.0).unwrap().radius(), 0.0);
+    assert!(BoundingSphere::new(Vec3::NAN, 1.0).is_none());
+    assert!(BoundingSphere::new(origin, -1.0).is_none());
+    assert!(BoundingSphere::new(origin, f32::INFINITY).is_none());
+}
+
+#[test]
+fn affine_bounds_enclose_corners_and_round_outward() {
+    let bounds = spatial_sample().bounds;
+    let transform = Affine3A::from_mat3_translation(
+        Mat3::from_cols(
+            Vec3::new(-2.0, 0.3, 0.5),
+            Vec3::new(0.9, 1.0, 0.4),
+            Vec3::new(0.0, 1.6, 2.0),
+        ),
+        Vec3::new(5.0, -0.8, 9.0),
+    );
+    let transformed = bounds.transformed(transform).unwrap();
+    let (min, max) = (bounds.min(), bounds.max());
+    for x in [min.x, max.x] {
+        for y in [min.y, max.y] {
+            for z in [min.z, max.z] {
+                assert!(transformed.contains(transform.transform_point3(Vec3::new(x, y, z))));
+            }
+        }
+    }
+
+    let point = Aabb3d::new(Vec3::ONE, Vec3::ONE).unwrap();
+    let offset = Affine3A::from_translation(Vec3::splat(0.5 * f32::EPSILON));
+    let shifted = point.transformed(offset).unwrap();
+    assert_eq!(shifted.min(), Vec3::ONE);
+    assert_eq!(shifted.max(), Vec3::splat(1.0_f32.next_up()));
+
+    let wide = Aabb3d::new(Vec3::splat(-f32::MAX), Vec3::splat(f32::MAX)).unwrap();
+    assert_eq!(wide.half_extents(), Vec3::splat(f32::MAX));
+    assert_eq!(wide.transformed(Affine3A::IDENTITY), Some(wide));
+    assert!(
+        wide.transformed(Affine3A::from_scale(Vec3::splat(2.0)))
+            .is_none()
+    );
+    assert!(
+        bounds
+            .transformed(Affine3A::from_translation(Vec3::NAN))
+            .is_none()
+    );
 }

@@ -1,36 +1,39 @@
 use std::{str, time::Duration};
 
-use nara_core::{Color, EntityUuid, Vec2};
+use nara_core::{Color, EntityUuid, Quat, Vec2, Vec3, Vec4};
 use nara_reflect::{ComponentFieldPath, ComponentTypeId};
 use uuid::Uuid;
 
 use super::{
     Easing, KeyframeValue, MAX_KEYFRAMES, MAX_MARKER_BYTES, MAX_MARKERS, MAX_PATH_BYTES,
     MAX_STRING_BYTES, MAX_TRACKS, PropertyAnimationClip, PropertyAnimationClipError,
-    PropertyKeyframe, PropertyMarker, PropertyPlaybackMode, PropertyTrack, check_limit,
+    PropertyKeyframe, PropertyMarker, PropertyPlaybackMode, PropertyTangents, PropertyTrack,
+    check_limit,
 };
 
 const MAGIC: [u8; 4] = *b"NPAN";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const MAX_COOKED_BYTES: usize = 16 * 1024 * 1024;
 const KEYFRAME_HEADER_BYTES: usize = 9;
-const MIN_TRACK_BYTES: usize = 10 + KEYFRAME_HEADER_BYTES + 1;
+const MIN_TRACK_BYTES: usize = 11 + KEYFRAME_HEADER_BYTES + 1;
 const MIN_MARKER_BYTES: usize = 11;
 
 use PropertyAnimationClipError::InvalidCooked;
 
 impl PropertyAnimationClip {
-    /// Encodes deterministic NPAN v1. All numbers are little-endian and all times are `u64`
+    /// Encodes deterministic NPAN v2. All numbers are little-endian and all times are `u64`
     /// nanoseconds. Text is a `u16` byte length followed by UTF-8.
     ///
     /// The header stores `NPAN`, a `u16` version, a mode tag (`Once`, `Loop`, `PingPong`), a
     /// reserved zero byte, the duration, and `u16` track and marker counts. Each track stores a
     /// target tag (0 for self or 1 followed by 16 UUID bytes), the component ID and canonical
-    /// relative path as text, one value tag (`F32`, `Vec2`, `Color`, `Bool`, `I64`, `String`),
-    /// and a `u32` keyframe count. A keyframe contains a time, an easing tag in `Easing`
-    /// declaration order, and a typed value. Vectors store XY and colors store linear RGBA.
-    /// Booleans store a single 0 or 1 byte. Markers store a time and a name as text. Enum tags
-    /// are zero-based `u8` values in the listed order.
+    /// relative path as text, a value tag, an interpolation byte (0 for eased, 1 for cubic), and
+    /// a `u32` keyframe count. Value tags are `F32`, `Vec2`, `Color`, `Bool`, `I64`, `String`,
+    /// `Vec3`, `Vec4`, and `Quat`. Each keyframe stores time, an `Easing` tag, and its value.
+    /// Cubic keyframes then store incoming and outgoing derivatives in the same layout.
+    /// Vectors and quaternions store their channels in XYZW order. Colors store linear RGBA.
+    /// Booleans use a single 0 or 1 byte. Markers store a time and a name as text. Enum tags are
+    /// zero-based `u8` values in the listed order.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, PropertyAnimationClipError> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&MAGIC);
@@ -48,11 +51,16 @@ impl PropertyAnimationClip {
             write_text(&mut bytes, &track.path.to_string());
             let keyframes = track.keyframes();
             bytes.push(ValueKind::of(&keyframes[0].value) as u8);
+            bytes.push(u8::from(keyframes[0].tangents.is_some()));
             bytes.extend_from_slice(&(keyframes.len() as u32).to_le_bytes());
             for keyframe in keyframes {
                 write_time(&mut bytes, keyframe.time);
                 bytes.push(keyframe.easing as u8);
                 write_value(&mut bytes, &keyframe.value);
+                if let Some(tangents) = &keyframe.tangents {
+                    write_value(&mut bytes, &tangents.incoming);
+                    write_value(&mut bytes, &tangents.outgoing);
+                }
             }
         }
         for marker in self.markers() {
@@ -63,7 +71,7 @@ impl PropertyAnimationClip {
         Ok(bytes)
     }
 
-    /// Reads exactly one validated NPAN v1 clip in canonical track and marker order.
+    /// Reads exactly one validated NPAN v2 clip in canonical track and marker order.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, PropertyAnimationClipError> {
         check_limit("cooked bytes", bytes.len(), MAX_COOKED_BYTES)?;
         let mut reader = Reader(bytes);
@@ -145,16 +153,22 @@ enum ValueKind {
     Bool = 3,
     I64 = 4,
     String = 5,
+    Vec3 = 6,
+    Vec4 = 7,
+    Quat = 8,
 }
 
 impl ValueKind {
-    const TAGS: [Self; 6] = [
+    const TAGS: [Self; 9] = [
         Self::F32,
         Self::Vec2,
         Self::Color,
         Self::Bool,
         Self::I64,
         Self::String,
+        Self::Vec3,
+        Self::Vec4,
+        Self::Quat,
     ];
 
     fn of(value: &KeyframeValue) -> Self {
@@ -165,6 +179,9 @@ impl ValueKind {
             KeyframeValue::Bool(_) => Self::Bool,
             KeyframeValue::I64(_) => Self::I64,
             KeyframeValue::String(_) => Self::String,
+            KeyframeValue::Vec3(_) => Self::Vec3,
+            KeyframeValue::Vec4(_) => Self::Vec4,
+            KeyframeValue::Quat(_) => Self::Quat,
         }
     }
 
@@ -172,22 +189,32 @@ impl ValueKind {
         match self {
             Self::F32 => 4,
             Self::Vec2 | Self::I64 => 8,
-            Self::Color => 16,
+            Self::Vec3 => 12,
+            Self::Color | Self::Vec4 | Self::Quat => 16,
             Self::Bool => 1,
             Self::String => 2,
+        }
+    }
+
+    fn tangent_kind(self) -> Option<Self> {
+        match self {
+            Self::Quat => Some(Self::Vec4),
+            Self::Bool | Self::I64 | Self::String => None,
+            continuous => Some(continuous),
         }
     }
 
     fn read(self, reader: &mut Reader<'_>) -> Result<KeyframeValue, PropertyAnimationClipError> {
         Ok(match self {
             Self::F32 => KeyframeValue::F32(reader.float()?),
-            Self::Vec2 => KeyframeValue::Vec2(Vec2::new(reader.float()?, reader.float()?)),
-            Self::Color => KeyframeValue::Color(Color::rgba(
-                reader.float()?,
-                reader.float()?,
-                reader.float()?,
-                reader.float()?,
-            )),
+            Self::Vec2 => KeyframeValue::Vec2(Vec2::from_array(reader.floats()?)),
+            Self::Vec3 => KeyframeValue::Vec3(Vec3::from_array(reader.floats()?)),
+            Self::Vec4 => KeyframeValue::Vec4(Vec4::from_array(reader.floats()?)),
+            Self::Quat => KeyframeValue::Quat(Quat::from_array(reader.floats()?)),
+            Self::Color => {
+                let [r, g, b, a] = reader.floats()?;
+                KeyframeValue::Color(Color::rgba(r, g, b, a))
+            }
             Self::Bool => KeyframeValue::Bool(match reader.byte()? {
                 0 => false,
                 1 => true,
@@ -222,18 +249,33 @@ fn read_track(
         return Err(InvalidCooked("noncanonical field path"));
     }
     let kind = read_tag(reader, &ValueKind::TAGS, "unknown value type")?;
+    let tangent_kind = match reader.byte()? {
+        0 => None,
+        1 => Some(
+            kind.tangent_kind()
+                .ok_or(InvalidCooked("discrete cubic track"))?,
+        ),
+        _ => return Err(InvalidCooked("unknown track interpolation")),
+    };
     let count = u32::from_le_bytes(reader.array()?) as usize;
     check_limit("track keyframes", count, MAX_KEYFRAMES)?;
     *total_keyframes += count;
     check_limit("clip keyframes", *total_keyframes, MAX_KEYFRAMES)?;
-    reader.expect_bytes(count * (KEYFRAME_HEADER_BYTES + kind.minimum_bytes()))?;
+    let tangent_bytes = tangent_kind.map_or(0, |kind| 2 * kind.minimum_bytes());
+    reader.expect_bytes(count * (KEYFRAME_HEADER_BYTES + kind.minimum_bytes() + tangent_bytes))?;
     let mut keyframes = Vec::with_capacity(count);
     for _ in 0..count {
-        keyframes.push(PropertyKeyframe {
-            time: reader.time()?,
-            easing: read_tag(reader, &EASINGS, "unknown easing")?,
-            value: kind.read(reader)?,
-        });
+        let time = reader.time()?;
+        let easing = read_tag(reader, &EASINGS, "unknown easing")?;
+        let value = kind.read(reader)?;
+        let mut key = PropertyKeyframe::new(time, value, easing);
+        if let Some(kind) = tangent_kind {
+            key.tangents = Some(Box::new(PropertyTangents {
+                incoming: kind.read(reader)?,
+                outgoing: kind.read(reader)?,
+            }));
+        }
+        keyframes.push(key);
     }
     PropertyTrack::new(target_child, component, path, keyframes)
 }
@@ -250,19 +292,20 @@ fn write_text(bytes: &mut Vec<u8>, text: &str) {
 fn write_value(bytes: &mut Vec<u8>, value: &KeyframeValue) {
     match value {
         KeyframeValue::F32(value) => bytes.extend_from_slice(&value.to_le_bytes()),
-        KeyframeValue::Vec2(value) => {
-            for channel in value.to_array() {
-                bytes.extend_from_slice(&channel.to_le_bytes());
-            }
-        }
-        KeyframeValue::Color(Color { r, g, b, a }) => {
-            for channel in [r, g, b, a] {
-                bytes.extend_from_slice(&channel.to_le_bytes());
-            }
-        }
+        KeyframeValue::Vec2(value) => write_floats(bytes, value.to_array()),
+        KeyframeValue::Vec3(value) => write_floats(bytes, value.to_array()),
+        KeyframeValue::Vec4(value) => write_floats(bytes, value.to_array()),
+        KeyframeValue::Quat(value) => write_floats(bytes, value.to_array()),
+        KeyframeValue::Color(Color { r, g, b, a }) => write_floats(bytes, [*r, *g, *b, *a]),
         KeyframeValue::Bool(value) => bytes.push(u8::from(*value)),
         KeyframeValue::I64(value) => bytes.extend_from_slice(&value.to_le_bytes()),
         KeyframeValue::String(value) => write_text(bytes, value),
+    }
+}
+
+fn write_floats<const N: usize>(bytes: &mut Vec<u8>, values: [f32; N]) {
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
     }
 }
 
@@ -299,6 +342,14 @@ impl<'a> Reader<'a> {
 
     fn float(&mut self) -> Result<f32, PropertyAnimationClipError> {
         Ok(f32::from_le_bytes(self.array()?))
+    }
+
+    fn floats<const N: usize>(&mut self) -> Result<[f32; N], PropertyAnimationClipError> {
+        let mut result = [0.0; N];
+        for item in &mut result {
+            *item = self.float()?;
+        }
+        Ok(result)
     }
 
     fn text(

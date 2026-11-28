@@ -1,0 +1,147 @@
+use std::{any::TypeId, fmt::Debug, hash::Hash};
+
+use nara_ecs::{Resource, schedule::ScheduleLabel};
+
+use crate::{App, AppRunError, PluginError};
+
+/// A value that can label a game state and its lifecycle schedules.
+pub trait States: Clone + Debug + Eq + Hash + Send + Sync + 'static {}
+
+impl<S: Clone + Debug + Eq + Hash + Send + Sync + 'static> States for S {}
+
+/// The published state for one state type.
+#[derive(Debug, Resource)]
+pub struct State<S: States>(S);
+
+impl<S: States> State<S> {
+    #[must_use]
+    pub const fn get(&self) -> &S {
+        &self.0
+    }
+}
+
+/// A pending change applied at the next state transition boundary.
+#[derive(Debug, Resource)]
+pub struct NextState<S: States>(Option<S>);
+
+impl<S: States> Default for NextState<S> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<S: States> NextState<S> {
+    /// Replaces the pending state change.
+    pub fn set(&mut self, next: S) {
+        self.0 = Some(next);
+    }
+
+    /// Cancels a pending state change.
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// Runs after startup for the initial value and after `State` changes to this value.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ScheduleLabel)]
+pub struct OnEnter<S: States>(pub S);
+
+/// Runs before `State` changes away from this value.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ScheduleLabel)]
+pub struct OnExit<S: States>(pub S);
+
+/// Prepares state changes once per frame before fixed simulation, including exact steps.
+/// After this schedule, the app applies pending changes in state registration order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ScheduleLabel)]
+pub struct StateTransition;
+
+pub(crate) struct StateDriver {
+    state_type: TypeId,
+    enter_initial: fn(&mut App) -> Result<(), AppRunError>,
+    apply_pending: fn(&mut App) -> Result<(), AppRunError>,
+}
+
+impl App {
+    /// Installs `S::default()` unless this state type is already initialized.
+    pub fn init_state<S: States + Default>(&mut self) -> Result<&mut Self, PluginError> {
+        self.check_configuration()?;
+        if !self.world.contains_resource::<State<S>>() {
+            self.install_state(S::default());
+        }
+        Ok(self)
+    }
+
+    /// Sets the initial state before startup and clears a previously queued change.
+    pub fn insert_state<S: States>(&mut self, initial: S) -> Result<&mut Self, PluginError> {
+        self.check_configuration()?;
+        self.install_state(initial);
+        Ok(self)
+    }
+
+    fn install_state<S: States>(&mut self, initial: S) {
+        let state_type = TypeId::of::<S>();
+        if !self
+            .state_drivers
+            .iter()
+            .any(|driver| driver.state_type == state_type)
+        {
+            self.state_drivers.push(StateDriver {
+                state_type,
+                enter_initial: enter_initial::<S>,
+                apply_pending: apply_pending::<S>,
+            });
+        }
+        self.world.insert_resource(State(initial));
+        self.world.insert_resource(NextState::<S>::default());
+    }
+
+    pub(crate) fn enter_initial_states(&mut self) -> Result<(), AppRunError> {
+        for index in 0..self.state_drivers.len() {
+            (self.state_drivers[index].enter_initial)(self)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transition_states(&mut self) -> Result<(), AppRunError> {
+        if self
+            .schedules
+            .get(StateTransition)
+            .is_some_and(|schedule| schedule.systems_len() != 0)
+        {
+            self.frame_schedule(StateTransition)?;
+        }
+        for index in 0..self.state_drivers.len() {
+            (self.state_drivers[index].apply_pending)(self)?;
+        }
+        Ok(())
+    }
+}
+
+fn enter_initial<S: States>(app: &mut App) -> Result<(), AppRunError> {
+    if let Some(state) = app.world.get_resource::<State<S>>() {
+        app.frame_schedule(OnEnter(state.0.clone()))?;
+    }
+    Ok(())
+}
+
+fn apply_pending<S: States>(app: &mut App) -> Result<(), AppRunError> {
+    let Some(next) = app
+        .world
+        .get_resource_mut::<NextState<S>>()
+        .and_then(|mut pending| {
+            pending.0.as_ref()?;
+            pending.0.take()
+        })
+    else {
+        return Ok(());
+    };
+    let Some(current) = app.world.get_resource::<State<S>>() else {
+        return Ok(());
+    };
+    if current.0 == next {
+        return Ok(());
+    }
+    app.frame_schedule(OnExit(current.0.clone()))?;
+    app.world.insert_resource(State(next.clone()));
+    app.frame_schedule(OnEnter(next))
+}
