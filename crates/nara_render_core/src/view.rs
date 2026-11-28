@@ -1,7 +1,70 @@
 use nara_core::{Color, Mat3, Mat4, Ray3d, Vec2, Vec3};
-use nara_ecs::{Entity, Resource};
+use nara_ecs::{Entity, Resource, SystemSet};
+use nara_window::{Window, WindowId};
 
-use crate::{CapturedRenderTime, RenderTarget, RenderViewId, ViewportRect, WorldCanvas};
+use crate::{
+    CapturedRenderTime, Extent2d, RenderImageTargets, RenderTarget, RenderViewId, ViewportRect,
+    WorldCanvas,
+};
+
+/// Schedule order for renderers that contribute views and systems that consume completed views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub enum RenderExtractSet {
+    AdditionalViews,
+    Views,
+}
+
+/// Additional render views merged and ordered with the host's scene views during Extract.
+#[derive(Debug, Default, Resource)]
+pub struct AdditionalViews(pub Vec<ExtractedView>);
+
+/// Resolves a camera's viewport against its window raster or registered image extent.
+/// A manual offscreen host can supply an explicit viewport without registering a destination.
+pub fn resolve_viewport<'a>(
+    target: RenderTarget,
+    viewport: Option<ViewportRect>,
+    primary: Option<WindowId>,
+    windows: impl IntoIterator<Item = &'a Window>,
+    canvas: Option<WorldCanvas>,
+    images: Option<&RenderImageTargets>,
+) -> Option<ViewportRect> {
+    let extent = match target {
+        RenderTarget::Image(handle) => images
+            .and_then(|images| images.get(handle))
+            .map(|image| image.extent()),
+        target => {
+            let id = target.window_id(primary)?;
+            let resolution = windows
+                .into_iter()
+                .find(|window| window.id == id)
+                .map(|window| window.resolution);
+            if resolution.is_some_and(|resolution| resolution.is_zero_sized()) {
+                return None;
+            }
+            resolution.map(|resolution| {
+                canvas.map_or(
+                    Extent2d {
+                        width: resolution.physical_width,
+                        height: resolution.physical_height,
+                    },
+                    WorldCanvas::extent,
+                )
+            })
+        }
+    };
+    match (extent, viewport) {
+        (Some(extent), Some(rect)) => ViewportRect::new(
+            rect.physical_x,
+            rect.physical_y,
+            rect.physical_width
+                .min(extent.width.saturating_sub(rect.physical_x)),
+            rect.physical_height
+                .min(extent.height.saturating_sub(rect.physical_y)),
+        ),
+        (Some(extent), None) => ViewportRect::from_extent(extent),
+        (None, viewport) => viewport.filter(|viewport| !viewport.extent().is_empty()),
+    }
+}
 
 /// One validated invertible affine camera/projection mapping, shared by drawing and picking.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -143,6 +206,12 @@ pub enum ViewMapping {
     ThreeD(ViewMapping3d),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ViewDimension {
+    TwoD,
+    ThreeD,
+}
+
 impl From<ViewMapping2d> for ViewMapping {
     fn from(mapping: ViewMapping2d) -> Self {
         Self::TwoD(mapping)
@@ -174,6 +243,14 @@ pub struct ExtractedView {
 }
 
 impl ExtractedView {
+    #[must_use]
+    pub const fn dimension(&self) -> ViewDimension {
+        match self.mapping {
+            ViewMapping::TwoD(_) => ViewDimension::TwoD,
+            ViewMapping::ThreeD(_) => ViewDimension::ThreeD,
+        }
+    }
+
     #[must_use]
     pub const fn mapping_2d(&self) -> Option<ViewMapping2d> {
         match self.mapping {
@@ -243,6 +320,7 @@ pub fn viewport_clip_to_physical(viewport: ViewportRect, clip: Vec2) -> Vec2 {
 pub struct ExtractedViews {
     views: Vec<ExtractedView>,
     world_canvas: Option<WorldCanvas>,
+    image_targets: RenderImageTargets,
     captured_time: Option<CapturedRenderTime>,
 }
 
@@ -250,6 +328,7 @@ impl ExtractedViews {
     pub fn clear(&mut self) {
         self.views.clear();
         self.world_canvas = None;
+        self.image_targets = RenderImageTargets::default();
         self.captured_time = None;
     }
     /// Appends a manually supplied view. The caller owns consistency with the explicit frame
@@ -264,10 +343,12 @@ impl ExtractedViews {
         &mut self,
         candidate: &mut Vec<ExtractedView>,
         world_canvas: Option<WorldCanvas>,
+        image_targets: &RenderImageTargets,
         captured_time: CapturedRenderTime,
     ) {
         std::mem::swap(&mut self.views, candidate);
         self.world_canvas = world_canvas;
+        self.image_targets.clone_from(image_targets);
         self.captured_time = Some(captured_time);
     }
     /// The original Extract sample, unavailable for cleared or manually supplied views.
@@ -280,6 +361,11 @@ impl ExtractedViews {
     #[must_use]
     pub const fn world_canvas(&self) -> Option<WorldCanvas> {
         self.world_canvas
+    }
+    /// Image destinations and dependencies captured with these camera projections.
+    #[must_use]
+    pub const fn image_targets(&self) -> &RenderImageTargets {
+        &self.image_targets
     }
     #[must_use]
     pub fn as_slice(&self) -> &[ExtractedView] {

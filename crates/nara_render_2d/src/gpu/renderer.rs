@@ -14,16 +14,17 @@ use nara_window::WindowId;
 use super::{
     GpuContext, GpuFrameResources, PooledTextureDescriptor, PostProcess2d, RenderPassContext,
     RenderPassRegistry, RenderTargetView, TextureCache, TextureCacheStats, TextureLease,
-    WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
-    canvas::CanvasPipelines,
-    post_process::{PostProcessInput, PostProcessPass},
+    WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError, canvas::CanvasPipelines,
+};
+use nara_render_core::gpu::post_process::{
+    BloomInput, BloomMode, HdrSettings, PostProcessInput, PostProcessPass, ToneMapping,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 
-const SCENE_PASS: PassId = PassId("nara.2d.scene");
-const COMPOSITE_PASS: PassId = PassId("nara.2d.composite");
+const SCENE_PASS: PassId = PassId("nara.scene");
+const COMPOSITE_PASS: PassId = PassId("nara.composite");
 
 const SCENE_COLOR: ResourceId = ResourceId("scene.color");
 const BLOOM_SCRATCH: [ResourceId; 2] = [ResourceId("bloom.a"), ResourceId("bloom.b")];
@@ -35,6 +36,7 @@ pub struct RenderInput {
     packet: RenderFramePacket,
     clear: Color,
     post_process: PostProcess2d,
+    hdr: Option<HdrSettings>,
     #[cfg(feature = "sprite-render")]
     sprites: crate::sprite_render::SpriteBatches,
 }
@@ -42,16 +44,35 @@ pub struct RenderInput {
 impl RenderInput {
     /// Freezes the extracted frame after the game's render preparation schedules have run.
     pub fn capture(world: &World, packet: RenderFramePacket) -> Self {
+        let post_process = world
+            .get_resource::<PostProcess2d>()
+            .copied()
+            .unwrap_or_default();
+        let has_3d = packet
+            .views()
+            .iter()
+            .any(|view| view.mapping_3d().is_some());
+        let hdr = world
+            .get_resource::<HdrSettings>()
+            .copied()
+            .unwrap_or_else(|| {
+                if has_3d {
+                    HdrSettings {
+                        tone_mapping: ToneMapping::Aces,
+                        bloom: BloomMode::MipChain,
+                    }
+                } else {
+                    HdrSettings::default()
+                }
+            });
         Self {
             clear: world
                 .get_resource::<ClearColor>()
                 .copied()
                 .unwrap_or_default()
                 .0,
-            post_process: world
-                .get_resource::<PostProcess2d>()
-                .copied()
-                .unwrap_or_default(),
+            post_process,
+            hdr: (has_3d || hdr.needs_tone_mapping() || post_process.is_active()).then_some(hdr),
             #[cfg(feature = "sprite-render")]
             sprites: world
                 .get_resource::<crate::sprite_render::SpriteBatches>()
@@ -105,7 +126,7 @@ pub struct RenderFrameOutput {
     pub images: Vec<(RenderImagePacket, WgpuImageOutput)>,
 }
 
-/// Executes 2D scene drawing, compositing, and the registered overlays for both target kinds.
+/// Executes ordered scene views, compositing, and overlays into window or image targets.
 pub struct Renderer {
     context: GpuContext,
     error_cursor: u64,
@@ -382,7 +403,7 @@ impl Renderer {
                 .world_canvas()
                 .is_some_and(|canvas| too_large(canvas.extent()))
         {
-            return Err(WgpuRenderError::Capacity("2D attachment size"));
+            return Err(WgpuRenderError::Capacity("scene attachment size"));
         }
         Ok(())
     }
@@ -414,16 +435,18 @@ impl Renderer {
         frame: &RenderInput,
     ) -> Result<Arc<CompiledRenderGraph<PooledTextureDescriptor>>, WgpuRenderError> {
         let canvas = frame.packet.world_canvas();
-        let effects = frame.post_process();
         let key = FramePlanKey {
             extent: canvas.map_or(frame.packet.target().extent(), |canvas| canvas.extent()),
             canvas: canvas.is_some(),
-            effects: effects.is_active(),
-            bloom: effects.has_bloom(),
+            hdr: frame.hdr.is_some(),
+            bloom: frame
+                .hdr
+                .filter(|_| frame.post_process.has_bloom())
+                .map(|hdr| hdr.bloom),
         };
         if let Some((_, graph)) = self.plans.iter().find(|(previous, graph)| {
             *previous == key
-                && graph.pass_order()[1 + usize::from(key.canvas || key.effects)..]
+                && graph.pass_order()[1 + usize::from(key.canvas || key.hdr)..]
                     .iter()
                     .copied()
                     .eq(self.passes.overlay_ids())
@@ -452,21 +475,14 @@ impl Renderer {
             scene_targets,
         } = job;
         let target = *target;
-        let attachment = |id| {
+        let lease = |id| {
             plan.slot(id)
                 .and_then(|slot| scene_targets.0[slot].as_deref())
-                .map(TextureLease::target)
         };
+        let attachment = |id| lease(id).map(TextureLease::target);
         let scene_target = attachment(SCENE_COLOR).unwrap_or(target);
-        let post_process = frame.post_process().is_active().then(|| PostProcessInput {
-            scene: scene_target,
-            bloom: attachment(BLOOM_SCRATCH[0])
-                .zip(attachment(BLOOM_SCRATCH[1]))
-                .map(|(a, b)| [a, b]),
-        });
         let mut context = RenderPassContext::new(
-            self.context.device(),
-            self.context.queue(),
+            &self.context,
             encoder,
             scene_target,
             frame.packet(),
@@ -484,25 +500,42 @@ impl Renderer {
             match *pass {
                 SCENE_PASS => {
                     #[cfg(feature = "sprite-render")]
-                    self.scene.execute(&mut context, frame)?;
+                    self.scene.execute(&mut context, frame, &mut self.passes)?;
                     #[cfg(not(feature = "sprite-render"))]
-                    context.clear(
-                        frame
-                            .packet
-                            .views()
-                            .iter()
-                            .rev()
-                            .find_map(|view| match view.load {
-                                ViewLoadOp::Clear(color) => Some(color),
-                                ViewLoadOp::Load => None,
-                            })
-                            .unwrap_or(frame.clear),
-                    );
+                    {
+                        let views = frame.packet.views();
+                        if views.is_empty() {
+                            context.clear(frame.clear);
+                        }
+                        for view in views {
+                            if view.mapping_2d().is_none() {
+                                self.passes.execute_view(&mut context, view)?;
+                            } else if let ViewLoadOp::Clear(clear) = view.load {
+                                context.clear(clear);
+                            }
+                        }
+                    }
                 }
                 COMPOSITE_PASS => {
-                    if let Some(input) = post_process {
-                        self.post_process
-                            .execute(&mut context, input, frame.post_process())?;
+                    if let Some(hdr) = frame.hdr {
+                        let bloom = match hdr.bloom {
+                            BloomMode::Classic => attachment(BLOOM_SCRATCH[0])
+                                .zip(attachment(BLOOM_SCRATCH[1]))
+                                .map(|(a, b)| BloomInput::Classic([a, b])),
+                            BloomMode::MipChain => lease(BLOOM_SCRATCH[0])
+                                .and_then(TextureLease::texture)
+                                .map(BloomInput::MipChain),
+                        };
+                        let input = PostProcessInput {
+                            scene: scene_target,
+                            bloom,
+                        };
+                        self.post_process.execute(
+                            &mut context,
+                            input,
+                            frame.post_process(),
+                            hdr,
+                        )?;
                     } else if let Some(canvas) = frame.packet.world_canvas() {
                         self.canvas
                             .composite(&mut context, scene_target.view, canvas)?;
@@ -529,6 +562,7 @@ impl Renderer {
                 });
         self.resources.begin_frame();
         self.passes.begin_frame();
+        self.post_process.begin_frame();
         #[cfg(feature = "sprite-render")]
         self.scene
             .begin_frame(self.context.device(), &self.resources);
@@ -538,6 +572,7 @@ impl Renderer {
             }
             self.encode(job, images, &mut encoder, &mut work)
         });
+        let mut submitted = false;
         let rendered = (|| {
             let queue = self.context.queue();
             if let Err(error) = encoded {
@@ -554,6 +589,7 @@ impl Renderer {
             let commands = encoder.finish();
             self.context.check_signal(&mut self.error_cursor)?;
             let submission = queue.submit([commands]);
+            submitted = true;
             // Hold each texture even when submission has reported an uncaptured error.
             let scratch: Vec<_> = jobs
                 .iter()
@@ -567,7 +603,7 @@ impl Renderer {
             self.context.check_signal(&mut self.error_cursor)?;
             Ok(RenderReport { submission, work })
         })();
-        self.resources.end_frame();
+        self.resources.end_frame(self.context.queue(), submitted);
         if rendered.is_err() {
             self.passes.begin_frame();
             for job in jobs {
@@ -595,8 +631,8 @@ struct RenderJob<'a> {
 struct FramePlanKey {
     extent: Extent2d,
     canvas: bool,
-    effects: bool,
-    bloom: bool,
+    hdr: bool,
+    bloom: Option<BloomMode>,
 }
 
 impl FramePlanKey {
@@ -606,8 +642,8 @@ impl FramePlanKey {
     ) -> Result<CompiledRenderGraph<PooledTextureDescriptor>, WgpuRenderError> {
         let mut graph = RenderGraph::new();
         let mut color = SCENE_COLOR;
-        if self.effects || self.canvas {
-            let format = if self.effects {
+        if self.hdr || self.canvas {
+            let format = if self.hdr {
                 PostProcessPass::FORMAT
             } else {
                 WgpuImageOutput::FORMAT
@@ -618,17 +654,26 @@ impl FramePlanKey {
             );
             graph.import(COMPOSITED_COLOR);
             let writes = [COMPOSITED_COLOR, BLOOM_SCRATCH[0], BLOOM_SCRATCH[1]];
-            let mut count = 1;
-            if self.effects && self.bloom {
-                let half = Extent2d {
-                    width: self.extent.width.div_ceil(2),
-                    height: self.extent.height.div_ceil(2),
-                };
-                for id in BLOOM_SCRATCH {
-                    graph.transient(id, PooledTextureDescriptor::target(half, format));
+            let count = match self.bloom {
+                None => 1,
+                Some(BloomMode::Classic) => {
+                    let half = Extent2d {
+                        width: self.extent.width.div_ceil(2),
+                        height: self.extent.height.div_ceil(2),
+                    };
+                    for id in BLOOM_SCRATCH {
+                        graph.transient(id, PooledTextureDescriptor::target(half, format));
+                    }
+                    3
                 }
-                count = writes.len();
-            }
+                Some(BloomMode::MipChain) => {
+                    graph.transient(
+                        BLOOM_SCRATCH[0],
+                        PostProcessPass::bloom_texture_descriptor(self.extent),
+                    );
+                    2
+                }
+            };
             graph.add_pass(COMPOSITE_PASS, &[SCENE_COLOR], &writes[..count], &[]);
             color = COMPOSITED_COLOR;
         } else {

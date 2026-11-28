@@ -1,49 +1,13 @@
 use std::collections::HashMap;
 
+use nara_render_core::gpu::post_process::CanvasViewport;
+
 use crate::WorldCanvasFrame;
 
 use super::{RenderPassContext, WgpuRenderError, premultiplied_clear_color};
 
 #[derive(Default)]
 pub(super) struct CanvasPipelines(HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>);
-
-#[derive(Clone, Copy)]
-pub(super) struct CanvasViewport {
-    pub(super) edges: [f32; 4],
-}
-
-impl CanvasViewport {
-    pub(super) fn new(canvas: WorldCanvasFrame) -> Self {
-        let mapping = canvas.mapping();
-        let rect = mapping.content_rect();
-        let scale = mapping.pixels_per_point();
-        let min = rect.min.map(|point| point * scale);
-        let max = rect.max.map(|point| point * scale);
-        Self {
-            edges: [min[0], min[1], max[0], max[1]],
-        }
-    }
-
-    pub(super) fn apply(self, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        // Draw the integer pixel centers covered by the fractional canvas rectangle.
-        let [left, top, right, bottom] = self.edges.map(|edge| (edge - 0.5).ceil().max(0.0) as u32);
-        if right <= left || bottom <= top {
-            return false;
-        }
-        let width = right - left;
-        let height = bottom - top;
-        pass.set_viewport(
-            left as f32,
-            top as f32,
-            width as f32,
-            height as f32,
-            0.0,
-            1.0,
-        );
-        pass.set_scissor_rect(left, top, width, height);
-        true
-    }
-}
 
 impl CanvasPipelines {
     pub(super) fn composite(
@@ -60,7 +24,7 @@ impl CanvasPipelines {
         let uniform = context.upload_buffer(
             "nara_canvas_rect",
             wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&viewport.edges),
+            bytemuck::bytes_of(&viewport.edges()),
         )?;
         let binding = context
             .device

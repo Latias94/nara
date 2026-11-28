@@ -32,6 +32,7 @@ members = [
     "crates/nara_reflect_derive",
     "crates/nara_render_core",
     "crates/nara_render_2d",
+    "crates/nara_render_3d",
     "crates/nara_scene",
     "crates/nara_ui",
     "crates/nara_window",
@@ -59,6 +60,7 @@ nara_reflect = { path = "crates/nara_reflect" }
 nara_reflect_derive = { path = "crates/nara_reflect_derive" }
 nara_render = { package = "nara_render_2d", path = "crates/nara_render_2d" }
 nara_render_core = { path = "crates/nara_render_core" }
+nara_render_3d = { path = "crates/nara_render_3d" }
 nara_scene = { path = "crates/nara_scene" }
 nara_ui = { path = "crates/nara_ui", default-features = false }
 nara_window = { path = "crates/nara_window" }
@@ -114,6 +116,7 @@ nara_input = { workspace = true, optional = true }
 nara_physics2d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true }
 nara_render = { workspace = true, optional = true, features = ["runtime"] }
+nara_render_3d = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
 nara_ui = { workspace = true, optional = true, features = ["runtime"] }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
@@ -152,6 +155,7 @@ runtime-2d = [
 ]
 presentation-2d = ["runtime-2d", "nara_render/sprite-render"]
 render-2d = ["presentation-2d", "render-wgpu"]
+render-3d = ["scene-3d", "render-wgpu", "nara_render/image-runtime", "dep:nara_render_3d"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_ui"]
 presentation-ui = ["runtime-ui", "dep:nara_render", "nara_render/image-runtime", "nara_ui/wgpu"]
 asset-authoring = ["runtime-core", "nara_asset/authoring"]
@@ -185,6 +189,10 @@ required-features = ["scene-cooked", "physics-2d", "presentation-2d", "desktop-w
 [[example]]
 name = "windowed_clear"
 required-features = ["desktop-winit", "render-wgpu"]
+
+[[example]]
+name = "pbr_demo"
+required-features = ["desktop-winit", "render-3d"]
 
 [[example]]
 name = "headless_server"

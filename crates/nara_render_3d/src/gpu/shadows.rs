@@ -1,0 +1,211 @@
+use nara_asset::model::MeshTopology;
+use nara_core::{Aabb3d, Affine3A, Mat4, Vec2, Vec3, Vec4, camera::rh::view::look_to_mat4};
+use nara_render_core::{Extent2d, gpu::PooledTextureDescriptor};
+use nara_scene::spatial::Frustum;
+
+use super::{
+    material::Alpha,
+    pipeline::DEPTH_FORMAT,
+    scene::{Camera, Draw, Scene, ViewData},
+};
+
+pub(super) const CASCADE_COUNT: usize = 3;
+const SHADOW_DISTANCE: f32 = 128.0;
+const SHADOW_RESOLUTION: u32 = 1024;
+// Match the receiver transition interval in the shader.
+const CASCADE_OVERLAP: f32 = 0.10;
+
+pub(super) struct Cascades {
+    pub(super) matrices: [Mat4; CASCADE_COUNT],
+    splits: [f32; CASCADE_COUNT],
+    light: usize,
+}
+
+impl Cascades {
+    pub(super) fn new(scene: &Scene, camera: Camera, resolution: u32) -> Option<Self> {
+        let light = scene.shadow_light?;
+        if !scene.draws.iter().any(|draw| casts_shadow(scene, draw)) {
+            return None;
+        }
+        let [x, y, z, _] = scene.lights[light].direction_outer;
+        let light_direction = Vec3::new(x, y, z);
+        let up = if light_direction.y.abs() < 0.95 {
+            Vec3::Y
+        } else {
+            Vec3::Z
+        };
+        let light_from_world = look_to_mat4(Vec3::ZERO, light_direction, up);
+        let light_transform = Affine3A::from_mat4(light_from_world);
+        let caster_bounds: Vec<_> = scene
+            .draws
+            .iter()
+            .filter_map(|draw| {
+                casts_shadow(scene, draw)
+                    .then_some(draw.bounds)??
+                    .transformed(light_transform)
+            })
+            .collect();
+
+        let far_center_clip = camera.mapping.clip_to_world_matrix().w_axis;
+        let far_center = far_center_clip.truncate() / far_center_clip.w;
+        let finite_far = camera.distance(far_center);
+        let last = if finite_far.is_finite() && finite_far > 0.0 {
+            finite_far.min(SHADOW_DISTANCE)
+        } else {
+            SHADOW_DISTANCE
+        };
+        if last <= 0.0 {
+            return None;
+        }
+
+        let near = camera.distance(camera.eye.truncate()).abs().max(0.01);
+        let splits = std::array::from_fn(|i| {
+            let fraction = (i + 1) as f32 / CASCADE_COUNT as f32;
+            let linear = last * fraction;
+            if camera.eye.w == 0.0 || i + 1 == CASCADE_COUNT {
+                linear
+            } else {
+                let logarithmic = near * ((1.0 + last / near).powf(fraction) - 1.0);
+                0.35 * linear + 0.65 * logarithmic
+            }
+        });
+        let rays = [
+            Vec2::NEG_ONE,
+            Vec2::new(-1.0, 1.0),
+            Vec2::new(1.0, -1.0),
+            Vec2::ONE,
+        ]
+        .map(|corner| camera.mapping.ray(corner));
+        let [Some(a), Some(b), Some(c), Some(d)] = rays else {
+            return None;
+        };
+        let rays = [a, b, c, d];
+        let mut matrices = [Mat4::IDENTITY; CASCADE_COUNT];
+        for (index, matrix) in matrices.iter_mut().enumerate() {
+            let start = if index == 0 {
+                0.0
+            } else {
+                let prior = if index == 1 { 0.0 } else { splits[index - 2] };
+                splits[index - 1] * (1.0 - CASCADE_OVERLAP) + prior * CASCADE_OVERLAP
+            };
+            let end = splits[index];
+            let mut corners = [Vec3::ZERO; 8];
+            for (corner, ray) in rays.into_iter().enumerate() {
+                let rate = ray.direction().dot(camera.depth_axis);
+                if rate <= 0.0 {
+                    return None;
+                }
+                let origin = camera.distance(ray.origin());
+                corners[corner] = ray.point_at((start - origin) / rate);
+                corners[corner + 4] = ray.point_at((end - origin) / rate);
+            }
+            *matrix = fit_cascade(corners, light_from_world, &caster_bounds, resolution)?;
+        }
+        Some(Self {
+            matrices,
+            splits,
+            light,
+        })
+    }
+
+    pub(super) fn write_view(&self, data: &mut ViewData, camera: Camera) {
+        data.shadow_matrices = self.matrices.map(|matrix| matrix.to_cols_array_2d());
+        data.shadow_splits[..CASCADE_COUNT].copy_from_slice(&self.splits);
+        data.shadow_depth_axis = camera
+            .depth_axis
+            .extend(-camera.near_center.dot(camera.depth_axis))
+            .to_array();
+        data.counts[2] = self.light as u32 + 1;
+    }
+}
+
+pub(super) fn casts_shadow(scene: &Scene, draw: &Draw) -> bool {
+    scene.materials[draw.material].alpha != Alpha::Blend
+        && draw.mesh.0.topology() == MeshTopology::TriangleList
+}
+
+pub(super) fn resolution(device: &wgpu::Device) -> u32 {
+    SHADOW_RESOLUTION.min(device.limits().max_texture_dimension_2d)
+}
+
+pub(super) fn descriptor(resolution: u32, active: bool) -> PooledTextureDescriptor {
+    let side = if active { resolution } else { 1 };
+    let layers = if active { CASCADE_COUNT as u32 } else { 1 };
+    PooledTextureDescriptor {
+        size: wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: layers,
+        },
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..PooledTextureDescriptor::target(
+            Extent2d {
+                width: side,
+                height: side,
+            },
+            DEPTH_FORMAT,
+        )
+    }
+}
+
+fn fit_cascade(
+    corners: [Vec3; 8],
+    light_from_world: Mat4,
+    caster_bounds: &[Aabb3d],
+    resolution: u32,
+) -> Option<Mat4> {
+    let center: Vec3 = corners.iter().map(|&corner| corner * 0.125).sum();
+    let radius = corners
+        .iter()
+        .map(|corner| corner.distance(center))
+        .fold(0.0, f32::max);
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    // Quantize the footprint and snap its center to shadow texels to reduce camera-motion shimmer.
+    let radius = (radius * 16.0).ceil() / 16.0;
+    // Leave two texels around the snapped footprint for the comparison filter.
+    let radius = radius / (1.0 - 4.0 / resolution as f32);
+    let texel = 2.0 * radius / resolution as f32;
+    let center = light_from_world.transform_point3(center);
+    let center_xy = (center.truncate() / texel).round() * texel;
+    let min_xy = center_xy - Vec2::splat(radius);
+    let max_xy = center_xy + Vec2::splat(radius);
+
+    let light_depth = |point| light_from_world.transform_point3(point).z;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for point in corners {
+        let depth = light_depth(point);
+        min_z = min_z.min(depth);
+        max_z = max_z.max(depth);
+    }
+    for bounds in caster_bounds {
+        if bounds.max().truncate().cmpge(min_xy).all()
+            && bounds.min().truncate().cmple(max_xy).all()
+        {
+            // Include casters outside the camera frustum when they are between the light and a receiver.
+            max_z = max_z.max(bounds.max().z);
+        }
+    }
+    let margin = (radius * 0.02).max(0.05);
+    min_z -= margin;
+    max_z += margin;
+    let inverse_depth = (max_z - min_z).recip();
+    let xy_scale = radius.recip();
+    let clip_from_light = Mat4::from_cols(
+        Vec4::new(xy_scale, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, xy_scale, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, inverse_depth, 0.0),
+        Vec4::new(
+            -center_xy.x * xy_scale,
+            -center_xy.y * xy_scale,
+            -min_z * inverse_depth,
+            1.0,
+        ),
+    );
+    let matrix = clip_from_light * light_from_world;
+    Frustum::from_clip_matrix(matrix)?;
+    Some(matrix)
+}

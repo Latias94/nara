@@ -11,6 +11,54 @@ pub struct RenderTargetDependency {
     pub consumer: RenderTarget,
 }
 
+/// Offscreen destinations and same-frame sampling dependencies owned by the game.
+/// Register a destination before extraction to let cameras use its physical extent.
+#[derive(Debug, Default, Clone, PartialEq, Eq, nara_ecs::Resource)]
+pub struct RenderImageTargets {
+    images: Vec<RenderImagePacket>,
+    dependencies: Vec<RenderTargetDependency>,
+}
+
+impl RenderImageTargets {
+    /// Registers an image or changes the extent of an existing image handle.
+    pub fn insert(&mut self, image: RenderImagePacket) {
+        if let Some(previous) = self
+            .images
+            .iter_mut()
+            .find(|entry| entry.image() == image.image())
+        {
+            *previous = image;
+        } else {
+            self.images.push(image);
+        }
+    }
+
+    pub fn get(&self, image: Handle<RenderImage2d>) -> Option<RenderImagePacket> {
+        self.images
+            .iter()
+            .copied()
+            .find(|entry| entry.image() == image)
+    }
+
+    /// Removes an image and its incoming and outgoing dependencies.
+    pub fn remove(&mut self, image: Handle<RenderImage2d>) {
+        self.images.retain(|entry| entry.image() != image);
+        self.dependencies.retain(|dependency| {
+            dependency.producer != image && dependency.consumer != RenderTarget::Image(image)
+        });
+    }
+
+    pub fn add_dependency(&mut self, dependency: RenderTargetDependency) {
+        if !self.dependencies.contains(&dependency) {
+            self.dependencies.push(dependency);
+        }
+    }
+
+    pub fn remove_dependency(&mut self, dependency: RenderTargetDependency) {
+        self.dependencies.retain(|entry| *entry != dependency);
+    }
+}
+
 /// Immutable destinations and their execution order for one render submission.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderFrame(Vec<RenderFramePacket>);
@@ -76,6 +124,14 @@ impl<'a> RenderFrameBuilder<'a> {
 
     pub fn add_dependency(&mut self, dependency: RenderTargetDependency) {
         self.dependencies.push(dependency);
+    }
+
+    /// Adds the game's registered image targets and sampling dependencies.
+    pub fn add_image_targets(&mut self, targets: &RenderImageTargets) {
+        for &image in &targets.images {
+            self.add_image(image);
+        }
+        self.dependencies.extend_from_slice(&targets.dependencies);
     }
 
     pub fn build(self) -> Result<RenderFrame, RenderFramePacketError> {

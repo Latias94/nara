@@ -140,7 +140,11 @@ impl DefaultPlugins {
 impl PluginGroup for DefaultPlugins {
     fn build(self) -> PluginGroupBuilder {
         let plugins = PluginGroupBuilder::new().add_group(MinimalPlugins);
-        #[cfg(any(feature = "runtime-2d", feature = "presentation-ui"))]
+        #[cfg(any(
+            feature = "runtime-2d",
+            feature = "render-3d",
+            feature = "presentation-ui"
+        ))]
         let plugins = plugins.add_default::<nara_render::image::ImagePlugin>();
         #[cfg(feature = "scene-cooked")]
         let plugins = plugins
@@ -157,6 +161,8 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_render::sprite::SpritePropertyAnimationPlugin>();
         #[cfg(feature = "runtime-ui")]
         let plugins = plugins.add_default::<nara_ui::UiPlugin>();
+        #[cfg(feature = "render-3d")]
+        let plugins = plugins.add_default::<nara_render_3d::Render3dPlugin>();
         #[cfg(feature = "physics-2d")]
         let plugins = plugins.add_default::<nara_physics2d::Physics2dPlugin>();
 

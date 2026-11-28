@@ -8,6 +8,7 @@ mod error;
 mod frame_buffer;
 mod output;
 mod pass;
+pub mod post_process;
 #[cfg(all(feature = "winit", not(target_family = "wasm")))]
 mod surface;
 mod texture_cache;
@@ -23,7 +24,7 @@ pub use frame_buffer::FrameRingBuffer;
 pub use output::WgpuImageOutput;
 pub use pass::{
     GpuFrameResources, RenderPass, RenderPassContext, RenderPassRegistry, RenderPresentationHook,
-    begin_color_pass, sampler_layout_entry, texture_layout_entry,
+    RenderViewPass, begin_color_pass, sampler_layout_entry, texture_layout_entry,
 };
 #[cfg(all(feature = "winit", not(target_family = "wasm")))]
 pub use surface::{DesktopSurface, SurfaceAcquisition, SurfaceError, SurfaceFrame};

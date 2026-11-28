@@ -2889,6 +2889,7 @@ name = "nara_render_core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytemuck",
  "nara_app",
  "nara_asset",
  "nara_core",

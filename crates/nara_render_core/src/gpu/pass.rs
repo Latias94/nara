@@ -1,3 +1,5 @@
+use std::{collections::HashMap, sync::Arc};
+
 use nara_asset::{
     Handle,
     image::{ImageAsset, ImageContentHash, SamplerDescriptor},
@@ -6,13 +8,14 @@ use nara_ecs::World;
 use nara_window::WindowId;
 
 use crate::{
-    Color, RenderFramePacket, RenderImage2d, RenderImagePacket,
+    Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderImagePacket, ViewDimension,
     graph::{GraphError, PassId, RenderGraph, ResourceId},
 };
 
 use super::{
-    FrameRingBuffer, GpuImageCache, RenderTargetView, SamplerCache, WgpuImageOutput,
-    WgpuNativeWorkStats, WgpuRenderError,
+    FrameRingBuffer, GpuContext, GpuImageCache, PooledTextureDescriptor, RenderTargetView,
+    SamplerCache, TextureCache, TextureLease, WgpuImageOutput, WgpuNativeWorkStats,
+    WgpuRenderError,
 };
 
 /// Records GPU commands into the renderer's current frame encoder.
@@ -31,6 +34,21 @@ pub trait RenderPass {
     }
 
     /// Drops device-bound caches (such as pipelines or bind groups) after device loss.
+    fn clear_caches(&mut self) {}
+}
+
+/// Draws one world view into the scene raster before post-processing and overlays.
+pub trait RenderViewPass {
+    fn begin_frame(&mut self) {}
+
+    fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
+
+    fn execute(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+    ) -> Result<(), WgpuRenderError>;
+
     fn clear_caches(&mut self) {}
 }
 
@@ -61,9 +79,39 @@ pub trait RenderPresentationHook {
 #[derive(Default)]
 pub struct RenderPassRegistry {
     overlays: Vec<(PassId, Box<dyn RenderPass>)>,
+    views: HashMap<ViewDimension, Box<dyn RenderViewPass>>,
 }
 
 impl RenderPassRegistry {
+    pub fn register_view_pass(
+        &mut self,
+        dimension: ViewDimension,
+        pass: impl RenderViewPass + 'static,
+    ) -> Result<(), WgpuRenderError> {
+        if self.views.contains_key(&dimension) {
+            return Err(WgpuRenderError::InvalidTarget(
+                "a view pass already owns this projection dimension",
+            ));
+        }
+        self.views.insert(dimension, Box::new(pass));
+        Ok(())
+    }
+
+    pub fn execute_view(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+    ) -> Result<(), WgpuRenderError> {
+        let pass = self
+            .views
+            .get_mut(&view.dimension())
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "no renderer was registered for the view projection",
+            ))?;
+        context.resources.transient_scope += 1;
+        pass.execute(context, view)
+    }
+
     pub fn register_overlay(
         &mut self,
         id: PassId,
@@ -100,12 +148,18 @@ impl RenderPassRegistry {
     }
 
     pub fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
+        for pass in self.views.values_mut() {
+            pass.prepare(world, frame);
+        }
         for (_, pass) in &mut self.overlays {
             pass.prepare(world, frame);
         }
     }
 
     pub fn begin_frame(&mut self) {
+        for pass in self.views.values_mut() {
+            pass.begin_frame();
+        }
         for (_, pass) in &mut self.overlays {
             pass.begin_frame();
         }
@@ -119,10 +173,14 @@ impl RenderPassRegistry {
         let (_, pass) = self.overlays.iter_mut().find(|(key, _)| *key == id).ok_or(
             WgpuRenderError::InvalidTarget("unregistered overlay in the frame plan"),
         )?;
+        context.resources.transient_scope += 1;
         pass.execute(context)
     }
 
     pub fn clear_caches(&mut self) {
+        for pass in self.views.values_mut() {
+            pass.clear_caches();
+        }
         for (_, pass) in &mut self.overlays {
             pass.clear_caches();
         }
@@ -170,6 +228,9 @@ pub struct GpuFrameResources {
     images: GpuImageCache,
     samplers: SamplerCache,
     frame: u64,
+    transient_pool: TextureCache,
+    transients: Vec<(Arc<TextureLease>, u64)>,
+    transient_scope: u64,
 }
 
 impl GpuFrameResources {
@@ -179,6 +240,9 @@ impl GpuFrameResources {
             images: GpuImageCache::new(device, "nara_sampled_image", 1024),
             samplers: SamplerCache::new(device),
             frame: 0,
+            transient_pool: TextureCache::default(),
+            transients: Vec::new(),
+            transient_scope: 0,
         }
     }
 
@@ -187,10 +251,16 @@ impl GpuFrameResources {
         self.images
             .retain(|_, used_at| self.frame.saturating_sub(used_at) <= 3);
         self.uploads.begin_frame();
+        self.transient_scope = 0;
     }
 
-    pub fn end_frame(&mut self) {
+    /// Releases scratch attachments after the submission completes or the encoder is discarded.
+    pub fn end_frame(&mut self, queue: &wgpu::Queue, submitted: bool) {
         self.uploads.end_frame();
+        let transients = std::mem::take(&mut self.transients);
+        if submitted && !transients.is_empty() {
+            queue.on_submitted_work_done(move || drop(transients));
+        }
     }
 
     pub fn resident_image(&self, hash: Option<ImageContentHash>) -> Option<&wgpu::TextureView> {
@@ -200,6 +270,7 @@ impl GpuFrameResources {
 
 /// Shared attachments and GPU services for encoding one pass.
 pub struct RenderPassContext<'a> {
+    gpu: &'a GpuContext,
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
     pub encoder: &'a mut wgpu::CommandEncoder,
@@ -212,17 +283,18 @@ pub struct RenderPassContext<'a> {
 
 impl<'a> RenderPassContext<'a> {
     pub fn new(
-        device: &'a wgpu::Device,
-        queue: &'a wgpu::Queue,
+        gpu: &'a GpuContext,
         encoder: &'a mut wgpu::CommandEncoder,
         target: RenderTargetView<'a>,
         frame: &'a RenderFramePacket,
         work: &'a mut WgpuNativeWorkStats,
         resources: &'a mut GpuFrameResources,
     ) -> Self {
+        resources.transient_scope += 1;
         Self {
-            device,
-            queue,
+            gpu,
+            device: gpu.device(),
+            queue: gpu.queue(),
             encoder,
             target,
             frame,
@@ -230,6 +302,30 @@ impl<'a> RenderPassContext<'a> {
             work,
             resources,
         }
+    }
+
+    /// Borrows a scratch texture exclusive to the current pass or view.
+    /// Record its entire lifetime before returning. Later passes can reuse it.
+    pub fn transient_texture(
+        &mut self,
+        descriptor: PooledTextureDescriptor,
+    ) -> Result<Arc<TextureLease>, WgpuRenderError> {
+        let scope = self.resources.transient_scope;
+        if let Some((lease, last_scope)) = self
+            .resources
+            .transients
+            .iter_mut()
+            .find(|(lease, last_scope)| *last_scope != scope && lease.descriptor() == descriptor)
+        {
+            *last_scope = scope;
+            return Ok(Arc::clone(lease));
+        }
+        let lease = self
+            .resources
+            .transient_pool
+            .acquire(self.gpu, descriptor, self.work)?;
+        self.resources.transients.push((Arc::clone(&lease), scope));
+        Ok(lease)
     }
 
     /// Makes the frame's image outputs available to later targets through declared dependencies.

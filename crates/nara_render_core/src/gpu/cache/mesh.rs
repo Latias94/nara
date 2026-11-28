@@ -43,6 +43,13 @@ impl<K: Clone + Eq + Hash> GpuMeshCache<K> {
         }
     }
 
+    /// Returns an existing mesh from this cache's device and marks it used in `frame`.
+    pub fn resident(&mut self, key: &K, frame: u64) -> Option<GpuMesh> {
+        let (mesh, used_at) = self.meshes.entries.get_mut(key)?;
+        *used_at = frame;
+        Some(mesh.clone())
+    }
+
     /// Uploads buffers on a miss and marks the mesh as used in `frame`.
     pub fn get_or_upload(
         &mut self,

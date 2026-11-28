@@ -4,7 +4,8 @@
 
 `nara_render_core` owns the WGPU device and texture contracts, immutable view and frame data,
 GPU resource caches, and render graph. `nara_render_2d` owns camera extraction, sprites, sprite
-animation, materials, and tilemaps. Keep material validation in Naga and use `encase` for its
+animation, materials, and tilemaps. `nara_render_3d` owns 3D camera extraction, mesh drawing,
+materials, lights, and shadows. Keep 2D material validation in Naga and use `encase` for its
 uniform format. `nara_ui` owns game HUD encoding under its `wgpu` feature.
 
 ## Device and frames
@@ -20,13 +21,18 @@ uniform format. `nara_ui` owns game HUD encoding under its `wgpu` feature.
 - `RenderGraph` orders pass dependencies and allocates compatible transients across disjoint
   lifetimes. `RenderFrameBuilder` groups immutable views by physical destination and orders image
   producers before consumers. Passes sample declared frame images within the same GPU submission.
-  Both orthographic 2D and reverse-Z 3D projections use the shared view packet.
+  The desktop runner admits the game's `RenderImageTargets` alongside the window. Cameras with
+  orthographic 2D and reverse-Z 3D projections share the view packet and execute in camera order.
 - GPU preparation consumes resolved and decoded product snapshots. Mesh and material identities
   belong to the asset store, and external model parser types stay in the source importer.
-- The window and offscreen targets use the same 2D renderer. `SpriteTilePass` clears and draws the
-  scene. Optional `PostProcess2d` effects composite pooled linear textures into the final
-  attachment. An explicit virtual-resolution `WorldCanvas` retains its nearest-sampled composite
-  and letterbox when effects are enabled.
+- Window and offscreen targets use the same host. `SpriteTilePass` draws the 2D views and a
+  registered `RenderViewPass` draws the 3D views. Each registered pass completes the lifetime of
+  its scratch attachments before yielding to the next pass. The shared HDR composite applies tone
+  mapping and optional bloom before overlays. An explicit virtual-resolution `WorldCanvas` retains
+  its nearest-sampled composite and letterbox when effects are enabled.
+- Targets with 3D views default to ACES and multiscale bloom when bloom is enabled. `HdrSettings`
+  selects the tone mapper and bloom filter for either dimension. A `Material3d` shader extends
+  stock PBR color while retaining the mesh pipeline's coverage, depth, and shadow rules.
 - HUDs and editor gizmos register overlays that load and update final color after compositing.
   A desktop plugin can install an overlay in the world registry during configuration. The desktop
   presenter also admits window-space overlays without cameras. `RenderPresentationHook` publishes

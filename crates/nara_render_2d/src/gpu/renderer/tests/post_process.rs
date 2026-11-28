@@ -1,3 +1,7 @@
+#[cfg(feature = "sprite-render")]
+use nara_render_core::gpu::post_process::BloomMode;
+use nara_render_core::gpu::post_process::{HdrSettings, ToneMapping};
+
 use crate::gpu::{Bloom2d, ScreenFade2d, Vignette2d};
 
 use super::*;
@@ -127,6 +131,105 @@ fn post_process_pixels_and_steady_state_allocations() {
         assert!(bounded[index][0] > baseline[index][0] + 8);
         assert_eq!(overflowing[index], bounded[index]);
     }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn hdr_tone_mapping_uses_straight_color_and_preserves_coverage() {
+    let extent = Extent2d::new(1, 1).unwrap();
+    let mut world = World::new();
+    let mut renderer = gpu();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let [aces, agx] = [ToneMapping::Aces, ToneMapping::AgX].map(|tone_mapping| {
+        world.insert_resource(HdrSettings {
+            tone_mapping,
+            ..Default::default()
+        });
+        let [opaque, translucent, transparent] = [1.0, 0.5, 0.0].map(|alpha| {
+            let packet = window_packet(extent, None, Color::rgba(2.0, 2.0, 2.0, alpha));
+            let input = RenderInput::capture(&world, packet);
+            target.draw(&mut renderer, &input).0[0]
+        });
+        assert_eq!(opaque[3], 255);
+        assert!(translucent[3].abs_diff(128) <= 1);
+        assert_eq!(transparent, [0; 4]);
+        for channel in 0..3 {
+            assert!((1..255).contains(&opaque[channel]));
+            let half_coverage = opaque[channel].div_ceil(2);
+            assert!(translucent[channel].abs_diff(half_coverage) <= 1);
+        }
+        opaque
+    });
+    assert_ne!(aces, agx);
+}
+
+#[cfg(feature = "sprite-render")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mip_bloom_spreads_light_and_reuses_its_single_scratch_texture() {
+    use nara_core::Vec2;
+
+    use crate::material::{AlphaMode2d, SamplerDescriptor};
+    use crate::sprite_render::{
+        SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance, SpriteMaterialKey,
+    };
+
+    let extent = Extent2d::new(17, 17).unwrap();
+    let packet = window_packet(extent, None, Color::rgba(0.125, 0.125, 0.125, 0.5));
+    let mut sprites = SpriteBatches::default();
+    sprites.replace(vec![SpriteBatch {
+        view_index: 0,
+        view_order: 0,
+        target: packet.logical_target(),
+        kind: SpriteBatchKind::Sprite,
+        layer: 0,
+        sort_key: 0,
+        material: SpriteMaterialKey {
+            sampler: SamplerDescriptor::NEAREST_CLAMP,
+            alpha_mode: AlphaMode2d::Blend,
+        },
+        image: None,
+        material_extension: None,
+        instances: vec![SpriteInstance::axis_aligned(
+            Vec2::ZERO,
+            Vec2::splat(1.0 / 17.0),
+            Color::rgb(256.0, 0.125, 0.125),
+        )],
+        tile_chunk: None,
+    }]);
+    let mut world = World::new();
+    world.insert_resource(sprites);
+    let without_bloom = RenderInput::capture(&world, packet.clone());
+    world.insert_resource(HdrSettings {
+        bloom: BloomMode::MipChain,
+        ..Default::default()
+    });
+    let [local, wide] = [0.0, 16.0].map(|radius| {
+        world.insert_resource(PostProcess2d {
+            bloom: Some(Bloom2d {
+                threshold: 1.0,
+                intensity: 1.0,
+                radius,
+            }),
+            ..Default::default()
+        });
+        RenderInput::capture(&world, packet.clone())
+    });
+
+    let mut renderer = gpu();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    target.draw(&mut renderer, &without_bloom);
+    let (local, cold) = target.draw(&mut renderer, &local);
+    assert_eq!(cold.work.created_texture_calls, 2);
+    let (spread, warm) = target.draw(&mut renderer, &wide);
+    assert_no_native_creates(warm.work);
+    for index in [8 * 17 + 3, 3 * 17 + 8] {
+        assert!(spread[index][0] > local[index][0]);
+        assert_eq!(spread[index][1..], local[index][1..]);
+    }
+    let (repeated, warm) = target.draw(&mut renderer, &wide);
+    assert_eq!(spread, repeated);
+    assert_no_native_creates(warm.work);
 }
 
 #[test]

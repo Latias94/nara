@@ -2029,6 +2029,7 @@ dependencies = [
  "nara_physics2d",
  "nara_reflect",
  "nara_render_2d",
+ "nara_render_3d",
  "nara_scene",
  "nara_ui",
  "nara_window",
@@ -2269,10 +2270,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_render_3d"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "naga",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_render_core",
+ "nara_scene",
+ "nara_window",
+ "thiserror 2.0.18",
+ "wgpu",
+]
+
+[[package]]
 name = "nara_render_core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytemuck",
  "nara_app",
  "nara_asset",
  "nara_core",

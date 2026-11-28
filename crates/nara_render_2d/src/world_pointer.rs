@@ -151,7 +151,7 @@ impl PresentedWorldFrame {
                 (u64::from(viewport.physical_x) + u64::from(viewport.physical_width)) as f32,
                 (u64::from(viewport.physical_y) + u64::from(viewport.physical_height)) as f32,
             );
-            matches_view(view) && contains(raster_point, min, max)
+            view.mapping_2d().is_some() && matches_view(view) && contains(raster_point, min, max)
         })?;
         view.viewport_to_world(raster_point)
             .filter(|point| point.is_finite())

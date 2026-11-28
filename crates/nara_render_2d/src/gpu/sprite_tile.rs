@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::gpu::{
-    GpuFrameResources, RenderInput, RenderPassContext, WgpuRenderError, premultiplied_clear_color,
+    GpuFrameResources, RenderInput, RenderPassContext, RenderPassRegistry, WgpuRenderError,
+    premultiplied_clear_color,
 };
 use crate::sprite_render::batching::SpriteBatch;
 use crate::{CapturedRenderTime, ExtractedView, ViewLoadOp, ViewportRect};
@@ -44,6 +45,7 @@ impl SpriteTilePass {
         &mut self,
         ctx: &mut RenderPassContext<'_>,
         frame: &RenderInput,
+        passes: &mut RenderPassRegistry,
     ) -> Result<(), WgpuRenderError> {
         let packet = ctx.frame;
         let views = packet.views();
@@ -68,7 +70,11 @@ impl SpriteTilePass {
         let mut geometry = FrameGeometry::collect(views, frame.indexed_sprite_batches())?;
         if geometry.views.iter().all(|view| view.batches.is_empty()) {
             for view in views {
-                draw_view(ctx, view, None, &[]);
+                if view.mapping_2d().is_some() {
+                    draw_view(ctx, view, None, &[]);
+                } else {
+                    passes.execute_view(ctx, view)?;
+                }
             }
             return Ok(());
         }
@@ -108,6 +114,10 @@ impl SpriteTilePass {
                 .prepare(ctx, packet.source_generation(), frame, geometry.chunks)?;
 
         for (view, geometry) in views.iter().zip(geometry.views) {
+            if view.mapping_2d().is_none() {
+                passes.execute_view(ctx, view)?;
+                continue;
+            }
             let draws = geometry
                 .batches
                 .into_iter()

@@ -1,0 +1,300 @@
+//! A stock PBR scene with both a desktop runner and an offscreen verification mode.
+
+use std::{
+    error::Error,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use nara::{
+    asset::model::{Material3dAsset, Material3dDescriptor},
+    prelude::*,
+    render::{ExtractedViews, RenderFrameBuilder},
+    render_wgpu::{
+        Bloom2d, GpuContext, PostProcess2d, RenderFrameOutput, RenderPassRegistry, Renderer,
+        desktop::DesktopPresentation, wgpu,
+    },
+    render3d::geometry,
+};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut app = App::new();
+    if std::env::args_os().any(|argument| argument == "--verify") {
+        app.add_plugins(DefaultPlugins::headless())?
+            .add_plugins(RenderPlugin::default())?;
+        #[cfg(feature = "render-2d")]
+        app.add_plugins((
+            nara::render::image::ImagePreparePlugin,
+            nara::render::sprite_render::SpriteRenderPlugin,
+        ))?;
+        return verify(app);
+    }
+
+    app.add_plugins(DefaultPlugins::new("Nara PBR"))?;
+    setup_scene(app.world_mut()?, RenderTarget::PrimaryWindow)?;
+    if std::env::args_os().any(|argument| argument == "--verify-first-present") {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        app.add_systems(
+            Last,
+            move |presentation: Res<DesktopPresentation>, mut exit: ResMut<AppExitRequests>| {
+                if presentation.latest().is_some() {
+                    exit.request_success();
+                } else if Instant::now() >= deadline {
+                    exit.request_exit();
+                }
+            },
+        )?;
+        if app.run()? != AppExit::Success {
+            return Err("the PBR window closed or timed out before its first presentation".into());
+        }
+        println!("First PBR window frame presented");
+    } else {
+        app.run()?;
+    }
+    Ok(())
+}
+
+fn setup_scene(world: &mut World, target: RenderTarget) -> Result<(), Box<dyn Error>> {
+    world.insert_resource(PostProcess2d {
+        bloom: Some(Bloom2d {
+            threshold: 1.05,
+            intensity: 0.2,
+            radius: 3.0,
+        }),
+        ..Default::default()
+    });
+    world.spawn((
+        Camera3d {
+            target,
+            ..Default::default()
+        },
+        Transform3d {
+            translation: Vec3::new(1.45, 1.15, 4.5),
+            rotation: Quat::from_rotation_y(0.31) * Quat::from_rotation_x(-0.24),
+            ..Default::default()
+        },
+        Skybox {
+            procedural: Some(ProceduralSky {
+                zenith: Color::rgb(0.015, 0.045, 0.24),
+                horizon: Color::rgb(0.07, 0.14, 0.31),
+                ground: Color::rgb(0.20, 0.16, 0.13),
+            }),
+            ..Default::default()
+        },
+    ));
+    world.spawn((
+        Mesh3d(geometry::cuboid(Vec3::splat(1.3))?),
+        StandardMaterial(Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::rgb(1.0, 0.22, 0.06),
+            roughness: 0.28,
+            metallic: 0.35,
+            emissive: Vec3::new(1.55, 0.18, 0.01),
+            ..Default::default()
+        })?.into()),
+        Material3d::from_wgsl("fn material_color(input: MaterialInput) -> vec3f { return input.shaded_color * vec3f(0.95, 1.1, 1.0); }")?,
+        Transform3d::default(),
+    ));
+    world.spawn((
+        Mesh3d(geometry::plane(Vec2::splat(8.0))?),
+        StandardMaterial(
+            Material3dAsset::new(Material3dDescriptor {
+                base_color: Color::rgb(0.36, 0.37, 0.34),
+                roughness: 0.7,
+                ..Default::default()
+            })?
+            .into(),
+        ),
+        Transform3d::from_translation(-0.65 * Vec3::Y),
+    ));
+    world.spawn((
+        DirectionalLight {
+            intensity: 2.2,
+            shadows_enabled: true,
+            ..Default::default()
+        },
+        Transform3d {
+            rotation: Quat::from_rotation_y(-1.95) * Quat::from_rotation_x(-0.65),
+            ..Default::default()
+        },
+    ));
+    world.spawn(AmbientLight {
+        intensity: 0.25,
+        ..Default::default()
+    });
+    #[cfg(feature = "render-2d")]
+    {
+        world.spawn((
+            Camera2d {
+                target,
+                viewport_height: 2.0,
+                order: 1,
+                ..Default::default()
+            },
+            Transform2d::default(),
+        ));
+        world.spawn((
+            Sprite::from_color(Vec2::new(0.36, 0.22), Color::rgb(0.02, 1.2, 0.04)),
+            Transform2d::from_translation(Vec2::new(1.24, 0.65)),
+        ));
+    }
+    Ok(())
+}
+
+fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let context = GpuContext::request(instance, None)?;
+    let adapter = context.adapter().get_info();
+    let mut renderer = Renderer::new(context.clone());
+    let extent = Extent2d::new(256, 144).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
+    let world = app.world_mut()?;
+    world.resource_mut::<RenderImageTargets>().insert(image);
+    setup_scene(world, RenderTarget::Image(image.image()))?;
+    *renderer.passes_mut() = world
+        .remove_non_send::<RenderPassRegistry>()
+        .ok_or("missing render pass registry")?;
+    let mut runtime = RuntimeInstance::start(app)?;
+    for index in 1..=10 {
+        runtime.drive(Duration::from_millis(17))?;
+        let output = render_images(&mut renderer, &runtime, index)?;
+        if index > 2
+            && (output.report.work.created_texture_calls != 0
+                || output.report.work.created_buffer_calls != 0)
+        {
+            return Err(format!(
+                "steady PBR frame {index} allocated resources: {:?}",
+                output.report.work
+            )
+            .into());
+        }
+        if index == 10 {
+            let pixels = read_image(&context, &output, extent)?;
+            let pixel = |x: u32, y: u32| pixels[(y * extent.width + x) as usize];
+            let (center, sky) = (pixel(extent.width / 2, extent.height / 2), pixel(2, 2));
+            if !(center[0] > 150
+                && center[0] > center[1]
+                && center[1] > center[2]
+                && center[3] == 255
+                && sky[2] > sky[1]
+                && sky[1] > sky[0]
+                && sky[3] == 255)
+            {
+                return Err(
+                    format!("unexpected PBR pixels: center {center:?}, sky {sky:?}").into(),
+                );
+            }
+            #[cfg(feature = "render-2d")]
+            {
+                let sprite = pixel(217, 25);
+                let [red, green, blue, alpha] = sprite.map(u16::from);
+                if !(green > 150 && green > red + 40 && green > blue + 40 && alpha == 255) {
+                    return Err(
+                        format!("unexpected 2D sprite over the 3D image: {sprite:?}").into(),
+                    );
+                }
+            }
+            drop(output);
+            runtime.with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    for mut light in world.query::<&mut DirectionalLight>().iter_mut(world) {
+                        light.shadows_enabled = false;
+                    }
+                })
+            })?;
+            runtime.drive(Duration::from_millis(17))?;
+            let unshadowed = read_image(
+                &context,
+                &render_images(&mut renderer, &runtime, index + 1)?,
+                extent,
+            )?;
+            let shadow_texels = pixels
+                .iter()
+                .zip(unshadowed)
+                .filter(|(shadow, lit)| {
+                    u16::from(lit[0]) >= u16::from(shadow[0]) + 5
+                        && u16::from(lit[1]) >= u16::from(shadow[1]) + 5
+                })
+                .count();
+            if shadow_texels < 8 {
+                return Err(format!(
+                    "expected a visible cascade shadow, found {shadow_texels} shadowed pixels"
+                )
+                .into());
+            }
+            println!(
+                "{:?} {}: PBR center {center:?}, sky {sky:?}, {shadow_texels} shadowed pixels, 8 steady allocation-free frames",
+                adapter.backend, adapter.name
+            );
+        } else {
+            context.device().poll(wgpu::PollType::Wait {
+                submission_index: Some(output.report.submission),
+                timeout: Some(Duration::from_secs(10)),
+            })?;
+        }
+    }
+    renderer.check_errors()?;
+    runtime.finish()?;
+    Ok(())
+}
+
+fn render_images(
+    renderer: &mut Renderer,
+    runtime: &RuntimeInstance,
+    index: u64,
+) -> Result<RenderFrameOutput, Box<dyn Error>> {
+    let world = runtime.world();
+    let views = world.resource::<ExtractedViews>();
+    let mut frame = RenderFrameBuilder::new(runtime.generation().into(), index, views);
+    frame.add_image_targets(views.image_targets());
+    Ok(renderer.render_frame(world, &frame.build()?, &[])?)
+}
+
+fn read_image(
+    context: &GpuContext,
+    output: &RenderFrameOutput,
+    extent: Extent2d,
+) -> Result<Vec<[u8; 4]>, Box<dyn Error>> {
+    let [(_, image)] = output.images.as_slice() else {
+        return Err("expected one rendered image".into());
+    };
+    let texture = image.native_texture().ok_or("image lease has no texture")?;
+    let row = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = context.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pbr demo readback"),
+        size: u64::from(row) * u64::from(extent.height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = context.device().create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    let submission = context.queue().submit([encoder.finish()]);
+    let (sender, receiver) = mpsc::channel();
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+    context.device().poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: Some(Duration::from_secs(10)),
+    })?;
+    receiver.recv_timeout(Duration::from_secs(5))??;
+    let bytes = buffer.slice(..).get_mapped_range()?;
+    Ok(bytes
+        .chunks_exact(row as usize)
+        .flat_map(|row| row[..extent.width as usize * 4].chunks_exact(4))
+        .map(|pixel| pixel.try_into().unwrap())
+        .collect())
+}

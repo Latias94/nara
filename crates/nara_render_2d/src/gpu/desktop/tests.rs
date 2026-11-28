@@ -1,7 +1,10 @@
 use nara_scene::spatial::{SpatialPlugin, Transform2d};
 use nara_window::{WindowPlugin, WindowResolution};
 
-use crate::{Camera2d, RenderFrameTarget, RenderPlugin, WorldCanvas};
+use crate::{
+    Camera2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
+    RenderPlugin, RenderTarget, RenderTargetDependency, WorldCanvas,
+};
 
 use super::*;
 
@@ -37,9 +40,12 @@ fn capture_keeps_world_canvas_and_surface_at_distinct_extents() {
         .iter_entities()
         .find_map(|entity| entity.get::<Window>())
         .unwrap();
-    let packet = capture_window_packet(world, runtime.generation(), 1, window, None)
+    let frame = capture_desktop_frame(world, runtime.generation(), 1, window, None)
         .unwrap()
         .unwrap();
+    let [packet] = frame.packets() else {
+        panic!("expected one window")
+    };
 
     assert!(matches!(packet.target(), RenderFrameTarget::Window(target) if target.id == window.id));
     assert_eq!(packet.target().extent(), Extent2d::new(1152, 768).unwrap());
@@ -66,7 +72,7 @@ fn camera_free_capture_uses_window_space_for_any_overlay() {
         .find_map(|entity| entity.get::<Window>())
         .unwrap();
     assert!(
-        capture_window_packet(world, runtime.generation(), 1, window, None)
+        capture_desktop_frame(world, runtime.generation(), 1, window, None)
             .unwrap()
             .is_none()
     );
@@ -74,11 +80,65 @@ fn camera_free_capture_uses_window_space_for_any_overlay() {
     passes
         .register_overlay(nara_render_core::graph::PassId("test.overlay"), Overlay)
         .unwrap();
-    let packet = capture_window_packet(world, runtime.generation(), 1, window, Some(&passes))
+    let frame = capture_desktop_frame(world, runtime.generation(), 1, window, Some(&passes))
         .unwrap()
         .unwrap();
+    let [packet] = frame.packets() else {
+        panic!("expected one window")
+    };
     assert!(packet.views().is_empty());
     assert_eq!(packet.target().extent(), Extent2d::new(1152, 768).unwrap());
+}
+
+#[test]
+fn desktop_capture_orders_registered_image_before_its_window_consumer() {
+    let mut runtime = desktop_runtime(None, true);
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let extent = Extent2d::new(48, 32).unwrap();
+    let image_packet = RenderImagePacket::new(image, extent).unwrap();
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                let mut targets = world.resource_mut::<RenderImageTargets>();
+                targets.insert(image_packet);
+                targets.add_dependency(RenderTargetDependency {
+                    producer: image,
+                    consumer: RenderTarget::PrimaryWindow,
+                });
+                world.spawn((
+                    Camera2d {
+                        target: RenderTarget::Image(image),
+                        ..Default::default()
+                    },
+                    Transform2d::default(),
+                ));
+            })
+        })
+        .unwrap();
+    runtime.drive(Duration::from_millis(16)).unwrap();
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                let resized =
+                    RenderImagePacket::new(image, Extent2d::new(24, 16).unwrap()).unwrap();
+                world.resource_mut::<RenderImageTargets>().insert(resized);
+            })
+        })
+        .unwrap();
+    let world = runtime.world();
+    let window = world
+        .iter_entities()
+        .find_map(|entity| entity.get::<Window>())
+        .unwrap();
+    let frame = capture_desktop_frame(world, runtime.generation(), 1, window, None)
+        .unwrap()
+        .unwrap();
+    let [producer, consumer] = frame.packets() else {
+        panic!("expected image and window")
+    };
+    assert_eq!(producer.target(), RenderFrameTarget::Image(image_packet));
+    assert_eq!(producer.views()[0].viewport.extent(), extent);
+    assert_eq!(consumer.image_inputs(), &[image]);
 }
 
 #[test]

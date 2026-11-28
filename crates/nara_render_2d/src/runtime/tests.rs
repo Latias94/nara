@@ -6,12 +6,12 @@ use nara_app::{
 use nara_core::Vec2;
 use nara_ecs::{Commands, bevy_ecs::entity_disabling::Disabled};
 use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform2d, Visibility};
-use nara_window::{WindowPlugin, WindowResolution};
+use nara_window::{WindowId, WindowPlugin, WindowResolution};
 
 use super::*;
 use crate::{
-    MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderFramePacketError, RenderFrameTarget,
-    RenderImage2d, RenderImagePacket, RenderTarget, build_image_render_frame_packet,
+    Extent2d, MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderFramePacketError, RenderFrameTarget,
+    RenderImage2d, RenderImagePacket, RenderTarget, ViewportRect, build_image_render_frame_packet,
     build_render_frame_packet, build_render_frame_packet_with_world_canvas,
 };
 

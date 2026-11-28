@@ -17,17 +17,14 @@ use nara_window::{
 };
 
 use crate::{
-    Extent2d, ExtractedViews, RENDER_PLUGIN_ID, RenderFramePacket, RenderFramePacketError,
-    RenderWindowPacket, WorldInputMapping2d, build_render_frame_packet_with_world_canvas,
-    runtime_integration::{
-        build_window_overlay_frame_packet, clear_presented_world_frame,
-        publish_presented_world_frame,
-    },
+    Extent2d, ExtractedViews, RENDER_PLUGIN_ID, RenderFrame, RenderFrameBuilder,
+    RenderFramePacketError, RenderFrameTarget, WorldInputMapping2d,
+    runtime_integration::{clear_presented_world_frame, publish_presented_world_frame},
 };
 
 use super::{
-    DesktopSurface, GpuContext, RenderInput, RenderPassRegistry, RenderTargetView, Renderer,
-    SurfaceAcquisition, WgpuNativeWorkStats, WgpuRenderError,
+    DesktopSurface, GpuContext, RenderPassRegistry, RenderTargetView, Renderer, SurfaceAcquisition,
+    WgpuNativeWorkStats, WgpuRenderError,
 };
 
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -188,13 +185,11 @@ impl DesktopPresentationDriver {
             .as_ref()
             .map(Renderer::passes)
             .or_else(|| world.get_non_send::<RenderPassRegistry>());
-        let Some(packet) = capture_window_packet(world, generation, index, window, passes)
+        let Some(frame) = capture_desktop_frame(world, generation, index, window, passes)
             .map_err(desktop_error)?
         else {
             return Ok(FrameProgress::Skipped);
         };
-        let extent = packet.target().extent();
-
         if self
             .surface
             .as_ref()
@@ -235,6 +230,15 @@ impl DesktopPresentationDriver {
                 "desktop surface or renderer was not initialized",
             ));
         };
+        let Some(packet) = frame.packets().iter().find(|packet| {
+            matches!(packet.target(), RenderFrameTarget::Window(window) if window.id == id)
+        }) else {
+            return match renderer.render_frame(world, &frame, &[]) {
+                Ok(_) => Ok(FrameProgress::Skipped),
+                Err(error) => frame_error(world, error),
+            };
+        };
+        let extent = packet.target().extent();
         match surface.configure(renderer.context(), extent, requested_mode) {
             Ok(true) => renderer.check_errors().map_err(desktop_error)?,
             Ok(false) => {}
@@ -272,8 +276,6 @@ impl DesktopPresentationDriver {
         let format = acquired.format();
         let present_mode = acquired.present_mode();
         let surface_generation = surface.generation();
-        let input = RenderInput::capture(world, packet);
-        renderer.passes_mut().prepare(world, input.packet());
         let view = acquired
             .texture
             .texture
@@ -281,23 +283,14 @@ impl DesktopPresentationDriver {
                 format: Some(format),
                 ..Default::default()
             });
-        let report = match renderer.render_to_view(
-            &input,
-            RenderTargetView {
-                view: &view,
-                format,
-                extent,
-            },
-        ) {
-            Ok(report) => report,
-            Err(WgpuRenderError::TargetsBusy) => return Ok(FrameProgress::Retry),
-            Err(error @ (WgpuRenderError::Device(_) | WgpuRenderError::DeviceLost)) => {
-                return Err(desktop_error(error));
-            }
-            Err(error) => {
-                record_error(world, error);
-                return Ok(FrameProgress::Skipped);
-            }
+        let attachment = RenderTargetView {
+            view: &view,
+            format,
+            extent,
+        };
+        let report = match renderer.render_frame(world, &frame, &[(id, attachment)]) {
+            Ok(output) => output.report,
+            Err(error) => return frame_error(world, error),
         };
         drop(view);
         renderer.context().queue().present(acquired.texture);
@@ -305,16 +298,16 @@ impl DesktopPresentationDriver {
 
         renderer
             .passes_mut()
-            .on_presented(world, input.packet())
+            .on_presented(world, packet)
             .map_err(desktop_error)?;
         #[cfg(feature = "sprite-render")]
-        let world_sprite_instances = input
+        let world_sprite_instances = super::RenderInput::capture(world, packet.clone())
             .sprite_batches()
             .map(|batch| batch.instances.len())
             .sum();
         #[cfg(not(feature = "sprite-render"))]
         let world_sprite_instances = 0;
-        publish_presented_world_frame(world, input.packet(), Some(WorldInputMapping2d::identity()));
+        publish_presented_world_frame(world, packet, Some(WorldInputMapping2d::identity()));
         let mut observation = world.get_resource_or_init::<DesktopPresentation>();
         observation.last_error = None;
         observation.latest = Some(DesktopPresentedFrame {
@@ -323,7 +316,7 @@ impl DesktopPresentationDriver {
             surface_generation,
             extent,
             present_mode,
-            direct_surface: input.packet().world_canvas().is_none(),
+            direct_surface: packet.world_canvas().is_none(),
             world_sprite_instances,
             work: report.work,
         });
@@ -449,38 +442,37 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
     }
 }
 
-fn capture_window_packet(
+fn capture_desktop_frame(
     world: &World,
     generation: RuntimeGeneration,
     index: u64,
     window: &Window,
     passes: Option<&RenderPassRegistry>,
-) -> Result<Option<RenderFramePacket>, RenderFramePacketError> {
+) -> Result<Option<RenderFrame>, RenderFramePacketError> {
     let Some(views) = world.get_resource::<ExtractedViews>() else {
         return Ok(None);
     };
-    if views.is_empty() && passes.is_some_and(RenderPassRegistry::has_overlays) {
-        return Ok(build_window_overlay_frame_packet(
-            generation,
-            index,
-            RenderWindowPacket {
-                id: window.id,
-                resolution: window.resolution,
-                present_mode: window.present_mode,
-            },
-            views.captured_time(),
-        ));
-    }
-    build_render_frame_packet_with_world_canvas(
-        generation,
-        index,
+    let mut builder = RenderFrameBuilder::new(generation.into(), index, views);
+    builder.primary_window(
         world
             .get_resource::<PrimaryWindowId>()
             .map(|primary| primary.0),
-        [window],
-        views,
-        views.world_canvas(),
-    )
+    );
+    builder.add_window(window, passes.is_some_and(RenderPassRegistry::has_overlays));
+    builder.add_image_targets(views.image_targets());
+    let frame = builder.build()?;
+    Ok((!frame.packets().is_empty()).then_some(frame))
+}
+
+fn frame_error(world: &mut World, error: WgpuRenderError) -> Result<FrameProgress, AppRunError> {
+    match error {
+        WgpuRenderError::TargetsBusy => Ok(FrameProgress::Retry),
+        WgpuRenderError::Device(_) | WgpuRenderError::DeviceLost => Err(desktop_error(error)),
+        _ => {
+            record_error(world, error);
+            Ok(FrameProgress::Skipped)
+        }
+    }
 }
 
 fn desktop_error(error: impl Display) -> AppRunError {

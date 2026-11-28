@@ -25,8 +25,9 @@ pub use error::RenderFramePacketError;
 #[cfg(feature = "runtime")]
 pub use frame::{
     MAX_VIEWS_PER_TARGET, RenderFrame, RenderFrameBuilder, RenderFramePacket,
-    RenderFrameSourceGeneration, RenderTargetDependency, build_image_render_frame_packet,
-    build_render_frame_packet, build_render_frame_packet_with_world_canvas,
+    RenderFrameSourceGeneration, RenderImageTargets, RenderTargetDependency,
+    build_image_render_frame_packet, build_render_frame_packet,
+    build_render_frame_packet_with_world_canvas,
 };
 pub use nara_core::Color;
 pub use prepare::{
@@ -41,7 +42,7 @@ pub use target::{
 pub use time::CapturedRenderTime;
 #[cfg(feature = "runtime")]
 pub use view::{
-    ExtractedView, ExtractedViews, ViewLoadOp, ViewMapping, ViewMapping2d, ViewMapping3d,
-    viewport_clip_to_physical, viewport_physical_to_clip,
+    ExtractedView, ExtractedViews, ViewDimension, ViewLoadOp, ViewMapping, ViewMapping2d,
+    ViewMapping3d, viewport_clip_to_physical, viewport_physical_to_clip,
 };
 pub use view_id::RenderViewId;

@@ -1,14 +1,14 @@
 # Nara v2 architecture
 
-Nara builds a Rust-first, 2D desktop engine with a standalone game runtime and a separate editor.
+Nara builds a Rust-first game engine with a standalone desktop game runtime and a separate editor.
 This overview describes the target architecture. Follow the [master plan](../plans/v2-refactor-master-plan.md)
 for implementation order and phase gates. The `legacy/v0-imgui-reference` tag preserves v0 history.
 
 ## Products
 
-- **Game** runs on Winit with `nara_render_2d` drawing directly to the swapchain. The scene clears
-  the target and registered overlays load it after compositing. `nara_ui` supplies the built-in HUD
-  overlay. Shipping games link neither editor tooling nor Open-GPUI.
+- **Game** runs on Winit with ordered 2D and 3D views drawing into shared window and image targets.
+  Registered overlays load the target after compositing. `nara_ui` supplies the built-in HUD
+  overlay. Shipping games run independently of editor tooling and Open-GPUI.
 - **Editor** uses Open-GPUI Mode A for desktop windows, events, IME, AccessKit, and floating
   `dockspace` panes. A single WGPU device and queue serve the UI and Nara viewport passes. The
   editor imports pooled viewport textures without copying them. The standalone game launched by Play
@@ -19,7 +19,7 @@ for implementation order and phase gates. The `legacy/v0-imgui-reference` tag pr
 | Layer | Owners |
 | --- | --- |
 | Headless core | `nara_core` owns math, linear color, durable identity values, VFS, and diagnostic data. `nara_ecs` exposes Bevy ECS. `nara_app` owns plugins, schedules, game states, fixed steps, task pools, and runtime diagnostics. `nara_reflect` and its derive crate own Schema and field access. `nara_asset` owns typed asset storage, loading, and hot reload. `nara_scene` owns 2D and 3D transforms and the source scene table. |
-| Game runtime | `nara_input` owns physical input and action mapping. `nara_render_core` owns render graphs, view and frame capture, WGPU devices, GPU caches, and output leases. `nara_render_2d` owns cameras, materials, sprites, animation, and tilemaps. `nara_ui` owns game layout, text, widgets, and the optional WGPU HUD overlay. `nara_audio` owns the game audio API. `nara_physics2d` owns Rapier integration. `nara_window` owns the standalone Winit runner. |
+| Game runtime | `nara_input` owns physical input and action mapping. `nara_render_core` owns render graphs, view and frame capture, WGPU devices, GPU caches, HDR compositing, and output leases. `nara_render_2d` owns 2D cameras, materials, sprites, animation, and tilemaps. `nara_render_3d` owns 3D cameras, mesh instances, PBR materials, skinning, and lights. `nara_ui` owns game layout, text, widgets, and the optional WGPU HUD overlay. `nara_audio` owns the game audio API. `nara_physics2d` owns Rapier integration. `nara_window` owns the standalone Winit runner. |
 | Game facade | Root `nara` exposes `DefaultPlugins` and `prelude` with a target of fewer than 1,000 lines. |
 | Workflow and editor | `nara_project` owns the `nara` CLI, Schema discovery, supervised Play, Cook, and Export. `nara_editor_core` owns synchronous editing, selection, gestures, Undo, drafts, and registry. `nara_editor_gizmo` draws world-space overlays. `nara_editor_viewport` passes Nara's leased texture to Open-GPUI. `nara_editor` owns the docked shell and its Design Kit styling. |
 
@@ -42,7 +42,7 @@ lists the six framework packages.
 
 ## Extension seams
 
-1. `Transform3d` uses the shared scene hierarchy and supplies world poses to future 3D rendering and physics.
+1. `Transform3d` uses the shared scene hierarchy and supplies world poses to 3D rendering and simulation.
 2. `RenderGraph` schedules declared resource dependencies and reuses transient storage. Renderers
    share frame capture and register overlays through `RenderPassRegistry`.
 3. Canonical `FieldPath` access allows keyframe animation and tweens to address Schema properties.

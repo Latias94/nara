@@ -64,6 +64,13 @@ replay a slope climb and one-way landing and exit after the window presents the 
 cargo run --locked --example platformer_demo --features scene-cooked,physics-2d,presentation-2d,desktop-winit,render-wgpu
 ```
 
+The [PBR demo](examples/pbr_demo.rs) draws a 3D scene and a 2D sprite into one target. Add
+`-- --verify` for offscreen pixel, shadow, and steady-state allocation checks.
+
+```text
+cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit
+```
+
 On Linux, audio device support requires the ALSA development headers. Optional gamepad support
 requires the libudev development headers.
 

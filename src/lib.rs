@@ -17,6 +17,8 @@ pub use nara_physics2d as physics2d;
 pub use nara_render as render;
 #[cfg(feature = "render-wgpu")]
 pub use nara_render::gpu as render_wgpu;
+#[cfg(feature = "render-3d")]
+pub use nara_render_3d as render3d;
 #[cfg(all(feature = "save", any(unix, windows)))]
 pub use nara_scene::save;
 #[cfg(feature = "runtime-ui")]
@@ -89,7 +91,11 @@ pub mod prelude {
     pub use nara_reflect::{RegisterSchema, Schema};
     #[cfg(feature = "runtime-2d")]
     pub use nara_render::animation::{SpriteAnimationEvent, SpriteAnimationSet, SpriteAnimator};
-    #[cfg(any(feature = "runtime-2d", feature = "presentation-ui"))]
+    #[cfg(any(
+        feature = "runtime-2d",
+        feature = "render-3d",
+        feature = "presentation-ui"
+    ))]
     pub use nara_render::image::{
         ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePlugin,
     };
@@ -107,13 +113,21 @@ pub mod prelude {
         feature = "presentation-ui",
         feature = "render-wgpu"
     ))]
-    pub use nara_render::{Camera2d, RenderImage2d, RenderTarget};
+    pub use nara_render::{
+        Camera2d, Extent2d, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderTarget,
+        RenderTargetDependency,
+    };
     #[cfg(any(
         feature = "presentation-2d",
         feature = "presentation-ui",
         feature = "render-wgpu"
     ))]
     pub use nara_render::{ClearColor, RenderPlugin, WorldCanvas, WorldPointer};
+    #[cfg(feature = "render-3d")]
+    pub use nara_render_3d::{
+        AmbientLight, Camera3d, DirectionalLight, Material3d, Mesh3d, PointLight, ProceduralSky,
+        Projection3d, Render3dPlugin, SkinnedMesh, Skybox, SpotLight, StandardMaterial,
+    };
     pub use nara_scene::Name;
     pub use nara_scene::spatial::{
         ChildOf, Children, GlobalTransform2d, InheritedVisibility, SpatialPlugin, SpatialSet,

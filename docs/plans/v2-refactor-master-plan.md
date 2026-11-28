@@ -674,6 +674,24 @@ passed, as did all 36 Night Relay desktop tests. A fresh export produced a 14-en
 NPAK v2 archive. The standalone game passed `--verify-r3` on DX12 and Vulkan with eight consecutive
 3840 × 2160 frames with zero new textures or buffers in each run.
 
+### 3D views and shared HDR
+
+The desktop host orders reverse-Z 3D and orthographic 2D views in one raster. Camera extents
+and the game-owned `RenderImageTargets` table are captured together. Image producers and
+consumers submit together, and presentation hooks observe the matching window packet. The
+`nara_render_3d` pass draws metallic-roughness materials, animated joint palettes, sky and
+indirect light, and one three-cascade directional shadow per view. Both renderers use the
+shared HDR composite. Existing 2D scenes keep their default color and bloom response.
+
+On Windows, the combined facade and renderer suite passed 169 DX12 tests. The 18 Vulkan GPU
+fixtures passed. `pbr_demo` presented a native desktop frame on both backends. Its 256 × 144
+offscreen run on the GeForce RTX 4090 read a PBR foreground, a procedural sky, and a 2D sprite
+from the same image. Disabling the shadow light brightened 1,226 pixels by at least five codes
+in red and green on both backends. Eight consecutive warmed frames created zero textures and
+zero buffers on each backend. The DX12 offscreen run also passed with the 3D-only feature set.
+`platformer_demo --verify` presented at 960 × 600 and completed the slope and one-way checks.
+The dependency boundary check passed.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

@@ -11,25 +11,24 @@ use nara_ecs::{
 use nara_scene::spatial::{
     GlobalTransform2d, InheritedVisibility, SPATIAL_PLUGIN_ID, propagate_spatial,
 };
-use nara_window::{PrimaryWindowId, Window, WindowId};
+use nara_window::{PrimaryWindowId, Window};
 
 use crate::{
-    Camera2d, CapturedRenderTime, Color, Extent2d, ExtractedView, ExtractedViews, RenderViewId,
-    ViewLoadOp, ViewMapping2d, ViewportRect, WorldCanvas, camera::CameraRigExtraction, frame,
-    view::orthographic_half_extents, world_pointer,
+    Camera2d, CapturedRenderTime, Color, ExtractedView, ExtractedViews, RenderImageTargets,
+    RenderViewId, ViewLoadOp, ViewMapping2d, WorldCanvas,
+    camera::CameraRigExtraction,
+    frame,
+    view::{AdditionalViews, orthographic_half_extents, resolve_viewport},
+    world_pointer,
 };
+
+use nara_render_core::view::RenderExtractSet;
 
 /// Frame capture and presentation hooks for desktop and other renderer hosts.
 pub mod runtime_integration {
-    pub use super::RenderExtractSet;
     pub use crate::frame::build_window_overlay_frame_packet;
     pub use crate::world_pointer::{clear_presented_world_frame, publish_presented_world_frame};
-}
-
-/// Ordering for systems that consume camera views in [`CoreStage::Extract`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
-pub enum RenderExtractSet {
-    Views,
+    pub use nara_render_core::view::RenderExtractSet;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
@@ -88,8 +87,13 @@ impl Plugin for RenderPlugin {
         }
         app.init_resource::<ClearColor>()?;
         app.init_resource::<ExtractedViews>()?;
+        app.init_resource::<RenderImageTargets>()?;
         app.init_resource::<ExtractedViewScratch>()?;
         app.init_resource::<CameraViewLifetimes>()?;
+        app.configure_sets(
+            CoreStage::Extract,
+            (RenderExtractSet::AdditionalViews, RenderExtractSet::Views).chain(),
+        )?;
         app.add_systems(
             CoreStage::First,
             world_pointer::invalidate_window_presentation
@@ -167,6 +171,8 @@ enum RenderViewExtractionError {
 #[derive(SystemParam)]
 struct ViewExtraction<'w, 's> {
     extracted_views: ResMut<'w, ExtractedViews>,
+    additional_views: Option<Res<'w, AdditionalViews>>,
+    image_targets: Res<'w, RenderImageTargets>,
     scratch: ResMut<'w, ExtractedViewScratch>,
     lifetimes: Res<'w, CameraViewLifetimes>,
     clear_color: Res<'w, ClearColor>,
@@ -199,6 +205,8 @@ fn extract_views(
         .map_err(BevyError::error)?;
     let ViewExtraction {
         mut extracted_views,
+        additional_views,
+        image_targets,
         mut scratch,
         lifetimes,
         clear_color,
@@ -215,6 +223,9 @@ fn extract_views(
     let canvas = canvas.as_deref().copied();
     let primary_window_id = primary_window_id.map(|resource| resource.0);
     scratch.0.clear();
+    if let Some(views) = additional_views {
+        scratch.0.extend_from_slice(&views.0);
+    }
 
     for (entity, camera, global, visibility) in &cameras {
         let shake = rigs.advance_shake(entity, &virtual_time);
@@ -230,8 +241,14 @@ fn extract_views(
             .copied()
             .ok_or(RenderViewExtractionError::IdentityUnavailable { entity })
             .map_err(BevyError::error)?;
-        let Some(viewport) = viewport_for_camera(camera, primary_window_id, &windows, canvas)
-        else {
+        let Some(viewport) = resolve_viewport(
+            camera.target,
+            camera.viewport,
+            primary_window_id,
+            &windows,
+            canvas,
+            Some(&image_targets),
+        ) else {
             continue;
         };
         let base = global.matrix();
@@ -290,7 +307,7 @@ fn extract_views(
         }
     }
     let time = CapturedRenderTime::new(*real_time, *virtual_time, *render_time, *time_settings);
-    extracted_views.replace(&mut scratch.0, canvas, time);
+    extracted_views.replace(&mut scratch.0, canvas, &image_targets, time);
     Ok(())
 }
 
@@ -306,46 +323,6 @@ fn validate_camera_transform(
         return Err(RenderViewExtractionError::SingularTransform { entity });
     }
     Ok(())
-}
-
-fn viewport_for_camera(
-    camera: &Camera2d,
-    primary_window_id: Option<WindowId>,
-    windows: &Query<&Window>,
-    canvas: Option<WorldCanvas>,
-) -> Option<ViewportRect> {
-    let resolution = camera.target.window_id(primary_window_id).and_then(|id| {
-        windows
-            .iter()
-            .find(|window| window.id == id)
-            .map(|window| window.resolution)
-    });
-    let Some(resolution) = resolution else {
-        return camera.viewport;
-    };
-    if resolution.is_zero_sized() {
-        return None;
-    }
-    let extent = canvas.map_or(
-        Extent2d {
-            width: resolution.physical_width,
-            height: resolution.physical_height,
-        },
-        WorldCanvas::extent,
-    );
-    let Some(viewport) = camera.viewport else {
-        return ViewportRect::from_extent(extent);
-    };
-    ViewportRect::new(
-        viewport.physical_x,
-        viewport.physical_y,
-        viewport
-            .physical_width
-            .min(extent.width.saturating_sub(viewport.physical_x)),
-        viewport
-            .physical_height
-            .min(extent.height.saturating_sub(viewport.physical_y)),
-    )
 }
 
 #[cfg(test)]

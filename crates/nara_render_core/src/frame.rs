@@ -15,7 +15,7 @@ use crate::{
 };
 
 mod batch;
-pub use batch::{RenderFrame, RenderFrameBuilder, RenderTargetDependency};
+pub use batch::{RenderFrame, RenderFrameBuilder, RenderImageTargets, RenderTargetDependency};
 
 /// Maximum number of world views in one frame for a target.
 pub const MAX_VIEWS_PER_TARGET: usize = 16;
