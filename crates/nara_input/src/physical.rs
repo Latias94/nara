@@ -4,9 +4,9 @@ use nara_core::Vec2;
 use nara_ecs::{ResMut, Resource, bevy_ecs::message::Messages};
 
 use crate::{
-    ButtonTransitionPhase, GamepadInputKind, InputEdge, InputEdgeKind, InputFrame, InputPointerId,
-    InputSeatId, InputWindowEvent, InputWindowId, KeyCode, MouseButton,
-    devices::{DeviceMessageWriters, WindowSamples},
+    ActiveInputDevice, ButtonTransitionPhase, GamepadInputKind, InputEdge, InputEdgeKind,
+    InputFrame, InputPointerId, InputSeatId, InputWindowEvent, InputWindowId, KeyCode, MouseButton,
+    devices::WindowSamples,
 };
 
 type Endpoint = (InputWindowId, InputSeatId);
@@ -184,6 +184,12 @@ pub(crate) struct PhysicalInput {
     samples: WindowSamples,
 }
 
+impl PhysicalInput {
+    pub(crate) fn cancel_composition(&mut self, window: InputWindowId, seat: InputSeatId) -> bool {
+        self.samples.cancel_composition((window, seat))
+    }
+}
+
 pub(crate) fn project_input(
     mut incoming: ResMut<Messages<InputEdge>>,
     mut physical: ResMut<PhysicalInput>,
@@ -191,7 +197,7 @@ pub(crate) fn project_input(
     mut keyboard: ResMut<ButtonInput<KeyCode>>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     mut pointers: ResMut<PointerState>,
-    mut messages: DeviceMessageWriters,
+    mut active: ResMut<ActiveInputDevice>,
 ) {
     if frame.projected {
         return;
@@ -292,15 +298,17 @@ pub(crate) fn project_input(
                 None
             }
         };
-        messages.write(&edge);
+        if !matches!(edge.kind, InputEdgeKind::PointerMoved { .. })
+            || !physical.blurred.contains(&edge.window)
+        {
+            active.observe(&edge);
+        }
         frame.edges.push(edge);
         let Some(loss) = loss else {
             continue;
         };
         let mut emit = |seat, kind| {
-            let edge = InputEdge::new(endpoint.0, seat, kind);
-            messages.write(&edge);
-            frame.edges.push(edge);
+            frame.edges.push(InputEdge::new(endpoint.0, seat, kind));
         };
         let affected = |(owner, pointer): ButtonOwner| {
             owner.0 == endpoint.0

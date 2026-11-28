@@ -10,15 +10,17 @@ use thiserror::Error;
 use crate::interaction::SurfaceInteraction;
 use crate::kernel::{
     UiAuthoringSnapshot, UiCompileError, UiCompiler, UiEnvironmentError, UiFrame, UiKey, UiLimits,
-    UiPoint, UiPresentationReceipt, UiSurfaceContentTransform, UiSurfaceId,
+    UiPoint, UiPresentationReceipt, UiRect, UiSurfaceContentTransform, UiSurfaceId,
 };
-use crate::{FontFace, UiActionId, UiRoot, UiTheme};
+use crate::{FontFace, UiActionId, UiImeCaret, UiRoot, UiTheme};
 
+mod native_input;
 mod projection;
 mod surface;
 #[cfg(test)]
 mod tests;
 
+pub use native_input::{UiCursorHint, UiWindowInput, ui_surface_window_input};
 pub use surface::{
     UiSurfaceAvailability, UiSurfaceEndpoint, UiSurfaceRetirement, UiSurfaceSlot,
     UiSurfaceSlotError, UiSurfaceSlotSnapshot, UiSurfaceSuspension, UiSurfaceSuspensionReason,
@@ -79,6 +81,7 @@ pub(crate) struct UiTarget {
 pub(crate) struct UiFrameBindings {
     producer: Arc<()>,
     pub(crate) buttons: BTreeMap<UiKey, UiButtonBinding>,
+    ime_carets: BTreeMap<UiKey, UiRect>,
 }
 
 struct Candidate {
@@ -99,11 +102,18 @@ pub(crate) struct Surface {
 
 impl Surface {
     fn set_slot(&mut self, slot: UiSurfaceSlot, availability: UiSurfaceAvailability) {
+        if availability.is_active()
+            && self.availability.is_active()
+            && slot.endpoint() == self.slot.endpoint()
+        {
+            self.interaction.clear_geometry();
+        } else {
+            self.interaction = SurfaceInteraction::default();
+        }
         self.slot = slot;
         self.availability = availability;
         self.candidate = None;
         self.presented = None;
-        self.interaction = SurfaceInteraction::default();
     }
 
     fn compile(
@@ -115,6 +125,14 @@ impl Surface {
     ) -> Result<(), String> {
         let (source, buttons) = projection::project(world, roots, revision, &self.interaction)
             .map_err(|error| error.to_string())?;
+        let ime_carets = buttons
+            .iter()
+            .filter_map(|(key, binding)| {
+                world
+                    .get::<UiImeCaret>(binding.entity)
+                    .map(|caret| (key.clone(), caret.0))
+            })
+            .collect();
         let environment = self
             .slot
             .environment(theme.revision().get())
@@ -122,11 +140,9 @@ impl Surface {
         if self.candidate.as_ref().is_some_and(|current| {
             current.theme == theme
                 && current.source.same_tree(&source)
-                && current
-                    .frame
-                    .bindings
-                    .as_ref()
-                    .is_some_and(|bindings| bindings.buttons == buttons)
+                && current.frame.bindings.as_ref().is_some_and(|bindings| {
+                    bindings.buttons == buttons && bindings.ime_carets == ime_carets
+                })
         }) {
             return Ok(());
         }
@@ -137,6 +153,7 @@ impl Surface {
         frame.bindings = Some(UiFrameBindings {
             producer: Arc::clone(&self.producer),
             buttons,
+            ime_carets,
         });
         self.candidate = Some(Candidate {
             source,
@@ -454,7 +471,7 @@ pub fn clear_presented_ui_frame(world: &mut World, id: UiSurfaceId) {
         && let Ok(surface) = runtime.surface_mut(id)
     {
         surface.presented = None;
-        surface.interaction = SurfaceInteraction::default();
+        surface.interaction.clear_geometry();
     }
 }
 

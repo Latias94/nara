@@ -1,0 +1,286 @@
+use nara_ecs::{Entity, World};
+use nara_input::{ImeEventKind, InputCapture, InputEdgeKind, InputWindowId};
+use winit::{
+    dpi::{LogicalPosition, LogicalSize},
+    window::CursorIcon as WinitCursorIcon,
+};
+
+use crate::{
+    CursorIcon, CursorOptions, Window, WindowId, WindowImeRect, WindowImeState, WindowMode,
+};
+
+use super::{AppRunError, WinitApp, WinitWindow, window_mode};
+
+/// Control state for the session's original target. Native ownership stays with the runner.
+pub(super) struct NativeWindowControls {
+    pub(super) id: WindowId,
+    entity: Entity,
+    pub(super) close_pending: bool,
+    requested_mode: WindowMode,
+    cursor: CursorOptions,
+    ime_allowed: Option<bool>,
+    ime_area: Option<WindowImeRect>,
+}
+
+impl NativeWindowControls {
+    pub(super) fn new(id: WindowId, entity: Entity, requested_mode: WindowMode) -> Self {
+        Self {
+            id,
+            entity,
+            close_pending: false,
+            requested_mode,
+            cursor: CursorOptions::default(),
+            ime_allowed: None,
+            ime_area: None,
+        }
+    }
+
+    pub(super) fn invalidate_ime_area(&mut self) {
+        self.ime_area = None;
+    }
+
+    fn window<'w>(&self, world: &'w World) -> Option<(Entity, &'w Window)> {
+        if let Some(window) = world.get::<Window>(self.entity)
+            && window.id == self.id
+        {
+            return Some((self.entity, window));
+        }
+        // The runtime can replace its ECS representation while the native target stays alive.
+        world.iter_entities().find_map(|entity| {
+            entity
+                .get::<Window>()
+                .filter(|window| window.id == self.id)
+                .map(|window| (entity.id(), window))
+        })
+    }
+
+    fn apply_ime(
+        &mut self,
+        native: &WinitWindow,
+        allowed: bool,
+        area: Option<WindowImeRect>,
+    ) -> bool {
+        let disabled = self.ime_allowed == Some(true) && !allowed;
+        if self.ime_allowed != Some(allowed) {
+            self.ime_allowed = Some(allowed);
+            native.set_ime_allowed(allowed);
+            #[cfg(target_os = "windows")]
+            if !allowed {
+                cancel_and_detach_win32_ime(native);
+            }
+        }
+        let area = area.filter(|_| allowed);
+        if self.ime_area != area {
+            self.ime_area = area.filter(|area| valid_ime_area(*area, native.scale_factor()));
+            if let Some(area) = self.ime_area {
+                let [x, y] = area.position;
+                let [width, height] = area.size;
+                native.set_ime_cursor_area(
+                    LogicalPosition::new(x, y),
+                    LogicalSize::new(width, height),
+                );
+            }
+        }
+        disabled
+    }
+}
+
+impl WinitApp {
+    pub(super) fn sync_window_controls(&mut self) -> Result<(), AppRunError> {
+        if !self.is_healthy_live() || !self.native_resumed {
+            return Ok(());
+        }
+        let Some(controls) = self.window_controls.as_mut() else {
+            return Ok(());
+        };
+        let Some(native) = self.platform_windows.get(&controls.id) else {
+            return Ok(());
+        };
+        if !self.backend_windows.is_surface_target_active(controls.id) {
+            return self.sync_window_ime();
+        }
+
+        let world = self.runtime.world();
+        let target = controls.window(world);
+        if let Some((entity, window)) = target {
+            controls.entity = entity;
+            if window.mode != controls.requested_mode {
+                let fullscreen = window_mode::runtime_fullscreen(window, native);
+                controls.requested_mode = window.mode;
+                if self.initial_visibility {
+                    native.set_fullscreen(fullscreen);
+                } else {
+                    self.deferred_fullscreen = fullscreen.map(|mode| (controls.id, mode));
+                }
+                controls.invalidate_ime_area();
+            }
+        }
+
+        let cursor = target
+            .and_then(|(entity, _)| world.get::<CursorOptions>(entity))
+            .copied()
+            .unwrap_or_default();
+        if cursor.icon != controls.cursor.icon {
+            native.set_cursor(native_cursor(cursor.icon));
+        }
+        if cursor.visible != controls.cursor.visible {
+            native.set_cursor_visible(cursor.visible);
+        }
+        controls.cursor = cursor;
+        self.sync_window_ime()
+    }
+
+    pub(super) fn sync_window_ime(&mut self) -> Result<(), AppRunError> {
+        if !self.is_healthy_live() {
+            return Ok(());
+        }
+        let Some(controls) = self.window_controls.as_mut() else {
+            return Ok(());
+        };
+        let id = controls.id;
+        let Some(native) = self.platform_windows.get(&id) else {
+            return Ok(());
+        };
+        let world = self.runtime.world();
+        let intent = controls
+            .window(world)
+            .and_then(|(entity, _)| world.get::<WindowImeState>(entity))
+            .copied()
+            .unwrap_or_default();
+        let allowed = intent.enabled
+            && self.native_resumed
+            && self.input_focused
+            && !controls.close_pending
+            && !world
+                .get_resource::<InputCapture>()
+                .is_some_and(|capture| capture.blocks_ime(InputWindowId::new(id.get())))
+            && self.backend_windows.is_surface_target_active(id);
+        let disabled = controls.apply_ime(native, allowed, intent.candidate_rect);
+        if disabled && self.input_focused && !controls.close_pending {
+            // Some backends drop the native context without sending a Disabled event. Input
+            // projection deduplicates this notification if the backend also sends one.
+            self.submit_input(id, InputEdgeKind::Ime(ImeEventKind::Disabled))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn retire_window_controls(&mut self) {
+        if let Some(controls) = self.window_controls.as_mut()
+            && let Some(native) = self.platform_windows.get(&controls.id)
+        {
+            controls.apply_ime(native, false, None);
+            if !controls.cursor.visible {
+                native.set_cursor_visible(true);
+            }
+        }
+    }
+
+    pub(super) fn accepts_native_ime(&self, id: WindowId) -> bool {
+        self.window_controls
+            .as_ref()
+            .is_none_or(|controls| controls.id != id || controls.ime_allowed == Some(true))
+    }
+
+    pub(super) fn accepts_focused_input(&self, id: WindowId) -> bool {
+        self.input_focused && !self.window_close_pending(id)
+    }
+
+    pub(super) fn window_close_pending(&self, id: WindowId) -> bool {
+        self.window_controls
+            .as_ref()
+            .is_some_and(|controls| controls.id == id && controls.close_pending)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn cancel_and_detach_win32_ime(native: &WinitWindow) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::{
+            Input::{
+                Ime::{
+                    CPS_CANCEL, ImmAssociateContextEx, ImmGetContext, ImmNotifyIME,
+                    ImmReleaseContext, NI_COMPOSITIONSTR,
+                },
+                KeyboardAndMouse::GetFocus,
+            },
+            WindowsAndMessaging::{GetSystemMetrics, SM_IMMENABLED},
+        },
+    };
+
+    let Ok(handle) = native.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as HWND;
+    // Winit disables IME events and disassociates child windows via IACE_CHILDREN. The top-level
+    // HWND needs its own disassociation. Cancel only while this HWND owns the thread's focus.
+    // SAFETY: This runs on the native session thread while the original HWND is live. Release the
+    // acquired context before detaching it.
+    unsafe {
+        if GetSystemMetrics(SM_IMMENABLED) == 0 {
+            return;
+        }
+        if GetFocus() == hwnd {
+            let context = ImmGetContext(hwnd);
+            if !context.is_null() {
+                ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                ImmReleaseContext(hwnd, context);
+            }
+        }
+        ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
+    }
+}
+
+fn native_cursor(icon: CursorIcon) -> WinitCursorIcon {
+    match icon {
+        CursorIcon::Default => WinitCursorIcon::Default,
+        CursorIcon::Pointer => WinitCursorIcon::Pointer,
+        CursorIcon::Text => WinitCursorIcon::Text,
+        CursorIcon::Grab => WinitCursorIcon::Grab,
+        CursorIcon::Grabbing => WinitCursorIcon::Grabbing,
+        CursorIcon::EwResize => WinitCursorIcon::EwResize,
+        CursorIcon::NsResize => WinitCursorIcon::NsResize,
+    }
+}
+
+fn valid_ime_area(area: WindowImeRect, scale_factor: f64) -> bool {
+    // The Win32 backend adds the rounded physical origin and extent as signed integers.
+    let minimum = f64::from(i32::MIN);
+    let maximum = f64::from(i32::MAX);
+    area.position
+        .into_iter()
+        .zip(area.size)
+        .all(|(origin, size)| {
+            let origin = (f64::from(origin) * scale_factor).round();
+            let extent = (f64::from(size) * scale_factor).round();
+            size >= 0.0
+                && (minimum..=maximum).contains(&origin)
+                && (0.0..=maximum).contains(&extent)
+                && origin + extent <= maximum
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_area_requires_finite_geometry_and_representable_physical_bounds() {
+        assert!(valid_ime_area(
+            WindowImeRect::new([-0.5, 40.0], [0.0, 18.0]),
+            1.25,
+        ));
+        for area in [
+            WindowImeRect::new([f32::NAN, 0.0], [1.0, 2.0]),
+            WindowImeRect::new([0.0, 0.0], [1.0, f32::INFINITY]),
+            WindowImeRect::new([0.0, 0.0], [-0.01, 2.0]),
+            WindowImeRect::new([1.0e9, 0.0], [1.0e9, 2.0]),
+        ] {
+            assert!(!valid_ime_area(area, 1.25), "unexpected area: {area:?}");
+        }
+    }
+}

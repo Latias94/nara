@@ -5,8 +5,8 @@ use winit::event::{ElementState, Ime, MouseScrollDelta, TouchPhase as WinitTouch
 use super::{AppRunError, WindowId, WinitApp, WinitWindowEvent};
 
 impl WinitApp {
-    fn accepts_device_input(&self) -> bool {
-        self.input_installed() && self.input_focused
+    fn accepts_device_input(&self, window_id: WindowId) -> bool {
+        self.input_installed() && self.accepts_focused_input(window_id)
     }
 
     pub(super) fn apply_text_input(
@@ -16,7 +16,7 @@ impl WinitApp {
         text: Option<&str>,
         is_synthetic: bool,
     ) -> Result<(), AppRunError> {
-        if !self.accepts_device_input() || is_synthetic || state != ElementState::Pressed {
+        if !self.accepts_device_input(window_id) || is_synthetic || state != ElementState::Pressed {
             return Ok(());
         }
         let Some(text) = text.filter(|text| !text.is_empty()) else {
@@ -31,7 +31,7 @@ impl WinitApp {
         window_id: WindowId,
         event: WinitWindowEvent,
     ) -> Result<(), AppRunError> {
-        if !self.accepts_device_input() {
+        if !self.accepts_device_input(window_id) {
             return Ok(());
         }
         let scale = self
@@ -40,6 +40,9 @@ impl WinitApp {
             .map_or(1.0, |window| window.scale_factor());
         let kind = match event {
             WinitWindowEvent::Ime(ime) => {
+                if ime != Ime::Disabled && !self.accepts_native_ime(window_id) {
+                    return Ok(());
+                }
                 let kind = match ime {
                     Ime::Enabled => ImeEventKind::Enabled,
                     Ime::Preedit(text, cursor) => ImeEventKind::Preedit { text, cursor },

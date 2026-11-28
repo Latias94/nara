@@ -11,6 +11,7 @@ The desktop game stores each sector's best clear time in `progress.nsav` under t
 ## Desktop
 
 From the project directory, run the Winit/WGPU game with audio and the in-game HUD.
+Linux builds require `libudev-dev` and `pkg-config` for the native gamepad backend.
 
 ```sh
 cd reference-game

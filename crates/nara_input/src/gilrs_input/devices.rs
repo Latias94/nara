@@ -43,6 +43,7 @@ pub struct GilrsDevice {
     pub(crate) route: Option<GamepadRoute>,
     pub(crate) emitted_route: Option<GamepadRoute>,
     pub(crate) native: gilrs::GamepadId,
+    pub(crate) supports_rumble: bool,
 }
 
 impl GilrsDevice {
@@ -64,6 +65,12 @@ impl GilrsDevice {
     #[must_use]
     pub const fn route(&self) -> Option<GamepadRoute> {
         self.route
+    }
+
+    /// Whether force feedback is enabled and Gilrs reports a two-motor effect for this device.
+    #[must_use]
+    pub const fn supports_rumble(&self) -> bool {
+        self.supports_rumble
     }
 }
 
@@ -91,10 +98,25 @@ impl Error for GamepadAssignmentError {}
 pub struct GilrsDevices {
     pub(crate) owner: Arc<()>,
     pub(crate) devices: Vec<GilrsDevice>,
-    pub(crate) closed: bool,
+    pub(super) state: InventoryState,
+    pub(super) capacity_warned: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InventoryState {
+    Pending,
+    Unavailable,
+    Active,
+    Closed,
 }
 
 impl GilrsDevices {
+    /// Whether the native backend started successfully, even if no controller is connected yet.
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        self.state == InventoryState::Active
+    }
+
     #[must_use]
     pub fn connected(&self) -> &[GilrsDevice] {
         &self.devices
@@ -120,7 +142,7 @@ impl GilrsDevices {
         if !Arc::ptr_eq(&self.owner, &token.owner) {
             return Err(GamepadAssignmentError::ForeignToken);
         }
-        if self.closed {
+        if self.state == InventoryState::Closed {
             return Err(GamepadAssignmentError::Closed);
         }
         let device = self

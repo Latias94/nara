@@ -6,9 +6,11 @@ writes `InputEdge` messages automatically. A headless host can write the same me
 
 Install `ActionMaps::new(ActionMap::from_bindings(bindings)?)` as a resource for a single-seat game.
 Read `ActionState::button`, `axis`, or `axis_2d` in `FixedUpdate`. The two-dimensional accessor
-reads `<action>.x` and `<action>.y`. On a frame with several fixed ticks, held values are the same
-in every tick. Read ordered actions once per frame after `InputSet::ResolveActions` in `PreUpdate`,
-or in `FrameIntentSet::Collect` to include exact steps. Use `ActionState::for_seat` for other seats.
+reads `<action>.x` and `<action>.y`. Use `axis_2d_with_deadzone` for a circular dead zone and response
+curve. On a frame with several fixed ticks, held values are the same in every tick. Read ordered
+actions or `just_pressed` and `just_released` once per frame after `InputSet::ResolveActions` in
+`PreUpdate`, or in `FrameIntentSet::Collect` to include exact steps. Use `ActionState::for_seat` for
+other seats, `ActiveInputDevice` for control prompts, and `ActionBuffer` for single-use press timing.
 
 UI adapters inspect `InputFrame::edges()` in `InputSet::RouteUi` and call `consume(index)` for an
 edge the UI handles. Register the routing system in `First` and `FrameIntent` to cover frame updates
@@ -26,12 +28,23 @@ This RON definition binds Space to `jump`.
 )
 ```
 
+To edit a binding, start a window-and-seat scoped `InputCapture` from the rebind control. Read its
+result and pass the selected slot, the original `ActionBinding`, the captured input, and a
+`RebindPolicy` to `ActionMap::rebind`. A successful change releases actions held by the previous
+configuration during the next resolution. Read fresh slots after each edit.
+
 ## Native gamepads
 
-Enable `nara_input/gamepad` and install `GilrsInputPlugin::default()` after `InputPlugin` on Linux,
-macOS, or Windows. Linux builds require the libudev development package and `pkg-config`. By default,
-each controller maps to the first standalone window and primary seat. Use `GilrsDevices` to assign
-or unassign a connected controller. Bind controls with `GamepadButton::code()` and `GamepadAxis::code()`.
-Controller polling runs before input projection in `First`. Games that wait for explicit frame
-requests need to continue driving frames while controller input is enabled. See the
+With `nara/gamepad`, desktop `DefaultPlugins` installs reusable Windows Gaming Input on Windows.
+To specify native setup yourself, use `.without_gamepad()` and add `GilrsInputPlugin` after
+`InputPlugin`. Standalone games on Linux, macOS, or Windows can select `process_owned(true)` to
+enable the pinned Gilrs force-feedback worker. The process-owned backend relies on process exit
+for final worker shutdown. Linux builds require `libudev-dev` and `pkg-config`.
+
+The default route is the first window and primary seat. Use `GilrsDevices` to check availability
+and assign controllers, `GamepadButton::code()` and `GamepadAxis::code()` for bindings, and
+`Messages<GamepadRumble>` to request pulses or stops. Failed native initialization keeps keyboard,
+mouse, and synthetic input available. Polling runs once before projection in ordinary frames and
+in exact fixed steps. Games that wait for explicit frame requests need to continue driving frames
+while controller input is enabled. See the
 [third-party notice](THIRD-PARTY-NOTICES.md) for controller mapping credits.

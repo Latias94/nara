@@ -1,6 +1,6 @@
 use crate::kernel::{
     UiActionId, UiAuthoringError, UiBorder, UiBrush, UiColor, UiColorRole, UiCornerRadii,
-    UiImageId, UiKeyError, UiLayer, UiSemanticRole, UiStyle, UiStyleError, UiTextAlignment,
+    UiImageId, UiKeyError, UiLayer, UiRect, UiSemanticRole, UiStyle, UiStyleError, UiTextAlignment,
     UiTextOverflow, UiThemePalette,
 };
 use nara_asset::Handle;
@@ -56,6 +56,11 @@ impl Default for UiNode {
         Self::new(UiStyle::fill())
     }
 }
+
+/// IME exclusion geometry relative to the top-left corner of a focusable editor's node.
+/// The candidate area becomes available to the native host when that layout presents.
+#[derive(Debug, Clone, Copy, PartialEq, Component)]
+pub struct UiImeCaret(pub UiRect);
 
 /// Optional background, border and corner radii for a UI node.
 #[derive(Debug, Clone, PartialEq, Component)]

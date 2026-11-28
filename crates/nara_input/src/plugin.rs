@@ -1,14 +1,16 @@
 use nara_app::{App, CoreStage, FrameCleanup, FrameIntent, FrameIntentSet, Plugin, PluginError};
 use nara_ecs::{
-    ResMut,
+    Res, ResMut,
     bevy_ecs::message::Messages,
     schedule::{IntoScheduleConfigs, SystemSet},
 };
 
 use crate::{
-    ActionMaps, ActionState, ButtonInput, GamepadInput, ImeEvent, InputEdge, InputFrame, KeyCode,
-    MouseButton, MouseWheel, PointerState, TextInput, TouchInput,
+    ActionMaps, ActionState, ActiveInputDevice, ButtonInput, GamepadInput, GamepadRumble, ImeEvent,
+    InputCapture, InputEdge, InputFrame, KeyCode, MouseButton, MouseWheel, PointerState, TextInput,
+    TouchInput,
     actions::resolve_actions,
+    capture::capture_input,
     physical::{PhysicalInput, project_input},
 };
 
@@ -16,6 +18,8 @@ use crate::{
 pub enum InputSet {
     /// Reads queued ingress during `First`; producers may run before this set.
     ProjectInput,
+    /// Handles scoped rebinding and publishes projected device messages before UI routing.
+    CaptureInput,
     /// Routes `InputFrame` before gameplay resolution. Exact steps route in `FrameIntent`.
     RouteUi,
     /// Resolves gameplay actions in `PreUpdate`, before `FrameIntent` and `FixedUpdate`.
@@ -37,6 +41,8 @@ impl Plugin for InputPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<ActionMaps>()?;
         app.init_resource::<InputFrame>()?;
+        app.init_resource::<InputCapture>()?;
+        app.init_resource::<ActiveInputDevice>()?;
         app.init_resource::<PhysicalInput>()?;
         app.init_resource::<ActionState>()?;
         app.init_resource::<ButtonInput<KeyCode>>()?;
@@ -48,14 +54,21 @@ impl Plugin for InputPlugin {
         app.init_resource::<Messages<MouseWheel>>()?;
         app.init_resource::<Messages<TouchInput>>()?;
         app.init_resource::<Messages<GamepadInput>>()?;
+        app.init_resource::<Messages<GamepadRumble>>()?;
         app.configure_sets(
             CoreStage::First,
-            (InputSet::ProjectInput, InputSet::RouteUi).chain(),
+            (
+                InputSet::ProjectInput,
+                InputSet::CaptureInput,
+                InputSet::RouteUi,
+            )
+                .chain(),
         )?
         .configure_sets(
             FrameIntent,
             (
                 InputSet::ProjectInput,
+                InputSet::CaptureInput,
                 InputSet::RouteUi,
                 InputSet::ResolveActions,
             )
@@ -64,16 +77,24 @@ impl Plugin for InputPlugin {
         )?
         .add_systems(
             CoreStage::First,
-            project_input.in_set(InputSet::ProjectInput),
+            (
+                project_input.in_set(InputSet::ProjectInput),
+                capture_input.in_set(InputSet::CaptureInput),
+            ),
         )?
         .add_systems(
             CoreStage::PreUpdate,
             resolve_actions.in_set(InputSet::ResolveActions),
         )?
-        .add_systems(FrameIntent, project_input.in_set(InputSet::ProjectInput))?
         .add_systems(
             FrameIntent,
-            resolve_actions.in_set(InputSet::ResolveActions),
+            (
+                project_input
+                    .in_set(InputSet::ProjectInput)
+                    .run_if(needs_input_projection),
+                capture_input.in_set(InputSet::CaptureInput),
+                resolve_actions.in_set(InputSet::ResolveActions),
+            ),
         )?
         .add_systems(
             FrameCleanup,
@@ -83,7 +104,11 @@ impl Plugin for InputPlugin {
     }
 }
 
-fn clear_frame(
+pub(crate) fn needs_input_projection(frame: Res<InputFrame>) -> bool {
+    !frame.projected
+}
+
+pub(crate) fn clear_frame(
     mut frame: ResMut<InputFrame>,
     mut actions: ResMut<ActionState>,
     mut keyboard: ResMut<ButtonInput<KeyCode>>,
@@ -101,10 +126,12 @@ fn advance_messages(
     mut wheel: ResMut<Messages<MouseWheel>>,
     mut touch: ResMut<Messages<TouchInput>>,
     mut gamepad: ResMut<Messages<GamepadInput>>,
+    mut rumble: ResMut<Messages<GamepadRumble>>,
 ) {
     text.update();
     ime.update();
     wheel.update();
     touch.update();
     gamepad.update();
+    rumble.update();
 }

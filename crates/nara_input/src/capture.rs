@@ -1,0 +1,224 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use nara_ecs::{ResMut, Resource};
+
+use crate::{
+    ActionState,
+    ButtonTransitionPhase::Pressed,
+    GamepadButton, ImeEventKind, InputBinding, InputEdge, InputEdgeKind, InputFrame, InputSeatId,
+    InputWindowId, KeyCode,
+    axis::GAMEPAD_NEUTRAL,
+    control::{Control, ControlLoss, Sample},
+    devices::DeviceMessageWriters,
+    physical::PhysicalInput,
+};
+
+const AXIS_ACTIVATION: f32 = 0.5;
+
+type Endpoint = (InputWindowId, InputSeatId);
+type SeatControl = (InputSeatId, Control);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputCaptureResult {
+    Captured(InputBinding),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureKind {
+    Button,
+    Axis,
+}
+
+#[derive(Debug)]
+struct Request {
+    endpoint: Endpoint,
+    kind: CaptureKind,
+    waiting: BTreeSet<SeatControl>,
+    takeover: bool,
+}
+
+/// The active rebinding operation and the controls it has consumed until release or recentering.
+/// There is one operation at a time, scoped to exactly one window and seat.
+#[derive(Debug, Default, Resource)]
+pub struct InputCapture {
+    request: Option<Request>,
+    result: Option<InputCaptureResult>,
+    held: BTreeMap<SeatControl, Sample>,
+    suppressed: BTreeSet<SeatControl>,
+}
+
+impl InputCapture {
+    pub fn begin_button_capture(&mut self, window: InputWindowId, seat: InputSeatId) {
+        self.begin((window, seat), CaptureKind::Button);
+    }
+
+    pub fn begin_axis_capture(&mut self, window: InputWindowId, seat: InputSeatId) {
+        self.begin((window, seat), CaptureKind::Axis);
+    }
+
+    /// Cancels the active operation, keeping any consumed controls suppressed until release.
+    pub fn cancel(&mut self) -> bool {
+        if self.request.take().is_none() {
+            return false;
+        }
+        self.result = Some(InputCaptureResult::Cancelled);
+        true
+    }
+
+    pub fn take_result(&mut self) -> Option<InputCaptureResult> {
+        self.result.take()
+    }
+
+    #[must_use]
+    pub fn blocks_ime(&self, window: InputWindowId) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|request| request.endpoint.0 == window)
+    }
+
+    fn begin(&mut self, endpoint: Endpoint, kind: CaptureKind) {
+        let waiting = self
+            .held
+            .iter()
+            .filter(|&(&(seat, control), sample)| {
+                (control.window, seat) == endpoint
+                    && !matches!(sample, Sample::Axis(value) if value.get().abs() < AXIS_ACTIVATION)
+            })
+            .map(|(&address, _)| address)
+            .collect();
+        self.request = Some(Request {
+            endpoint,
+            kind,
+            waiting,
+            takeover: true,
+        });
+        self.result = None;
+    }
+
+    fn route(&mut self, edge: &InputEdge) -> bool {
+        if let Some(loss) = ControlLoss::from_edge(edge) {
+            self.held
+                .retain(|&(seat, control), _| !loss.affects(seat, control));
+            self.suppressed
+                .retain(|&(seat, control)| !loss.affects(seat, control));
+            if let Some(request) = &mut self.request {
+                if matches!(loss, ControlLoss::Window(window) if window == request.endpoint.0) {
+                    self.cancel();
+                } else {
+                    request
+                        .waiting
+                        .retain(|&(seat, control)| !loss.affects(seat, control));
+                }
+            }
+            return false;
+        }
+
+        let endpoint = (edge.window, edge.seat);
+        let request = self
+            .request
+            .as_mut()
+            .filter(|request| request.endpoint == endpoint);
+        let Some((control, sample)) = Control::sample(edge) else {
+            return request.is_some()
+                && matches!(
+                    edge.kind,
+                    InputEdgeKind::Wheel { .. } | InputEdgeKind::Touch { .. }
+                );
+        };
+        let address = (edge.seat, control);
+        let active = match sample {
+            Sample::Button(phase) => phase == Pressed,
+            Sample::Axis(value) => value.get().abs() > GAMEPAD_NEUTRAL,
+        };
+        let (previous, was_suppressed) = if active {
+            (
+                self.held.insert(address, sample),
+                self.suppressed.contains(&address),
+            )
+        } else {
+            (self.held.remove(&address), self.suppressed.remove(&address))
+        };
+        let Some(request) = request else {
+            return was_suppressed;
+        };
+        if !active {
+            request.waiting.remove(&address);
+            return true;
+        }
+        self.suppressed.insert(address);
+
+        let is_cancel = matches!(control.binding, InputBinding::Key(KeyCode::Escape))
+            || control.binding == InputBinding::GamepadButton(GamepadButton::East.code());
+        if is_cancel && previous.is_none() {
+            self.cancel();
+        } else if request.waiting.is_empty()
+            && match (request.kind, sample) {
+                (CaptureKind::Button, Sample::Button(Pressed)) => previous.is_none(),
+                (CaptureKind::Axis, Sample::Axis(value)) => {
+                    value.get().abs() >= AXIS_ACTIVATION
+                        && !matches!(previous, Some(Sample::Axis(last)) if last.get().abs() >= AXIS_ACTIVATION)
+                }
+                _ => false,
+            }
+        {
+            self.request = None;
+            self.result = Some(InputCaptureResult::Captured(control.binding));
+        }
+        true
+    }
+}
+
+pub(crate) fn capture_input(
+    mut frame: ResMut<InputFrame>,
+    mut capture: ResMut<InputCapture>,
+    mut physical: ResMut<PhysicalInput>,
+    mut actions: ResMut<ActionState>,
+    mut messages: DeviceMessageWriters,
+) {
+    if frame.resolved {
+        return;
+    }
+    let capture = &mut *capture;
+    let blocked_text = capture.request.as_ref().map(|request| request.endpoint);
+    if let Some(request) = &mut capture.request
+        && std::mem::take(&mut request.takeover)
+    {
+        let (window, seat) = request.endpoint;
+        capture.suppressed.extend(
+            capture
+                .held
+                .keys()
+                .copied()
+                .filter(|(player, control)| (control.window, *player) == (window, seat)),
+        );
+        actions.release(|player, control| (control.window, player) == (window, seat));
+    }
+    for index in 0..frame.edges().len() {
+        let edge = &frame.edges()[index];
+        let text_blocked = blocked_text == Some((edge.window, edge.seat))
+            && matches!(
+                edge.kind,
+                InputEdgeKind::Text(_)
+                    | InputEdgeKind::Ime(
+                        ImeEventKind::Enabled
+                            | ImeEventKind::Preedit { .. }
+                            | ImeEventKind::Commit(_)
+                    )
+            );
+        if capture.route(edge) || text_blocked {
+            frame.consume(index);
+        }
+        if !text_blocked {
+            messages.write(&frame.edges()[index]);
+        }
+    }
+    if let Some((window, seat)) = blocked_text
+        && physical.cancel_composition(window, seat)
+    {
+        let disabled = InputEdge::new(window, seat, InputEdgeKind::Ime(ImeEventKind::Disabled));
+        messages.write(&disabled);
+        frame.edges.push(disabled);
+        frame.consumed.push(false);
+    }
+}

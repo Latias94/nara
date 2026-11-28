@@ -68,9 +68,11 @@ pub mod prelude {
     };
     #[cfg(feature = "runtime-input")]
     pub use nara_input::{
-        ActionBinding, ActionId, ActionMap, ActionMaps, ActionState, AxisDirection, ButtonInput,
-        GamepadAxis, GamepadInput, GamepadInputKind, ImeEvent, ImeEventKind, KeyCode, MouseButton,
-        MouseWheel, MouseWheelUnit, PointerState, TextInput, TouchInput, TouchPhase,
+        ActionBinding, ActionBuffer, ActionId, ActionMap, ActionMaps, ActionState,
+        ActiveInputDevice, AxisDirection, ButtonInput, GamepadAxis, GamepadButton, GamepadInput,
+        GamepadInputKind, GamepadRumble, ImeEvent, ImeEventKind, InputCapture, InputCaptureResult,
+        InputDeviceKind, KeyCode, MouseButton, MouseWheel, MouseWheelUnit, PointerState,
+        RadialDeadZone, RebindPolicy, TextInput, TouchInput, TouchPhase,
     };
     #[cfg(feature = "physics-2d")]
     pub use nara_physics2d::{

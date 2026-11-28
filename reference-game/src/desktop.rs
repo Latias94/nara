@@ -55,7 +55,7 @@ fn verify_campaign(save_dir: &Path, run: probe::CampaignRun) -> Result<(), Box<d
         Ok(_) => return Err("use a fresh save directory for campaign verification".into()),
         Err(error) => return Err(error.into()),
     }
-    let mut app = desktop_app()?;
+    let mut app = desktop_app(true)?;
     app.insert_resource(Campaign::with_save(store, run.save_slot()))?;
     install_archive(
         &mut app,
@@ -66,7 +66,7 @@ fn verify_campaign(save_dir: &Path, run: probe::CampaignRun) -> Result<(), Box<d
 }
 
 fn run_with_probe(probe: Option<probe::Smoke>) -> Result<(), Box<dyn Error>> {
-    let mut app = desktop_app()?;
+    let mut app = desktop_app(true)?;
     let campaign = if probe.is_some() {
         Campaign::default()
     } else {
@@ -104,7 +104,7 @@ fn install_archive(app: &mut App, path: &Path, sector: Sector) -> Result<(), Box
 
 #[cfg(feature = "source")]
 pub fn run_editor_play(scene_path: &Path) -> Result<(), Box<dyn Error>> {
-    let mut app = desktop_app()?;
+    let mut app = desktop_app(false)?;
     app.insert_resource(Campaign::default())?;
     install_source(&mut app, Some(scene_path), Sector::One)?;
     editor_play::run(app)
@@ -156,9 +156,16 @@ fn install_source(
     Ok(())
 }
 
-fn desktop_app() -> Result<App, Box<dyn Error>> {
+fn desktop_app(process_owned_gamepad: bool) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins::new(TITLE).with_window_size(WINDOW_SIZE.0, WINDOW_SIZE.1))?;
+    let plugins = DefaultPlugins::new(TITLE).with_window_size(WINDOW_SIZE.0, WINDOW_SIZE.1);
+    if process_owned_gamepad {
+        app.add_plugins(plugins.without_gamepad())?;
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        app.add_plugin(nara::input::GilrsInputPlugin::process_owned(true))?;
+    } else {
+        app.add_plugins(plugins)?;
+    }
     register_scene_roles(&mut app)?;
     app.insert_resource(world::post_process())?
         .add_systems(Startup, (bind_controls, (hud::setup, hud::update).chain()))?

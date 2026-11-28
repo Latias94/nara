@@ -6,7 +6,8 @@ use nara_ecs::Resource;
 use crate::{
     ActionBinding, ActionContext, ActionMapBindings, ActionMapBuilder, ActionMapDefinition,
     ActionMapError, ActionMapLimitKind, ActionMapLimits, InputBinding, InputSeatId,
-    MAX_ACTION_CONTEXTS, definition::check_limit,
+    MAX_ACTION_CONTEXTS,
+    definition::{RebindPolicy, check_limit},
 };
 
 /// Independently mutable context and mapping state for one seat. It is deliberately not cloneable
@@ -198,11 +199,43 @@ impl ActionMap {
     }
 
     /// Installs an already compiled definition and starts a new mapping lifetime, including when
-    /// the same bindings return. Candidate compilation can fail without touching this state.
+    /// the same bindings return. Existing context flags follow their names. New contexts use
+    /// their declared defaults.
     pub fn replace_bindings(&mut self, bindings: ActionMapBindings) {
-        self.enabled = enabled_contexts(&bindings);
+        self.enabled = bindings
+            .definition()
+            .contexts()
+            .iter()
+            .map(
+                |entry| match self.definition().context_index(&entry.context) {
+                    Some(slot) => self.enabled[slot].clone(),
+                    None => entry.enabled.then(|| Arc::new(())),
+                },
+            )
+            .collect();
         self.bindings = bindings;
         self.revision = Arc::new(());
+    }
+
+    /// Compiles and installs a rebind while preserving the current context flags.
+    ///
+    /// See [`ActionMapDefinition::rebind`] for slot selection and conflict rules. A successful
+    /// change releases the old mapping's held actions during the next input resolution.
+    /// Selecting the current input leaves the active mapping and its held actions in place.
+    pub fn rebind(
+        &mut self,
+        slot: usize,
+        expected: &ActionBinding,
+        input: InputBinding,
+        policy: RebindPolicy,
+    ) -> Result<(), ActionMapError> {
+        if input == expected.input {
+            self.definition().rebind_target(slot, expected)?;
+            return Ok(());
+        }
+        let candidate = self.definition().rebind(slot, expected, input, policy)?;
+        self.replace_bindings(candidate.into_bindings());
+        Ok(())
     }
 
     pub fn disable_context(&mut self, context: &ActionContext) -> Result<bool, ActionMapError> {

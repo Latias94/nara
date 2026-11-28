@@ -5,7 +5,8 @@ use crate::{AxisValue, ButtonTransitionPhase, InputSeatId, InputWindowId};
 macro_rules! standard_controls {
     ($(#[$doc:meta])* $control:ident { $($name:ident = $code:literal),+ $(,)? }) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
         #[repr(u16)]
         pub enum $control {
             $($name = $code,)+

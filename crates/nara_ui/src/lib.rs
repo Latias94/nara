@@ -25,7 +25,8 @@ pub use text::{FontFace, FontFaceError};
 
 #[cfg(feature = "runtime")]
 pub use components::{
-    UiButton, UiButtonVisuals, UiNode, UiRoot, UiRuntimeKey, UiSemantics, UiText, UiTheme, UiVisual,
+    UiButton, UiButtonVisuals, UiImeCaret, UiNode, UiRoot, UiRuntimeKey, UiSemantics, UiText,
+    UiTheme, UiVisual,
 };
 #[cfg(feature = "runtime")]
 pub use interaction::{UiActionEvent, UiActivationSource};
@@ -45,7 +46,10 @@ pub use runtime::{
 /// Font and publication data for presenters of compiled frames.
 #[cfg(feature = "runtime")]
 pub mod presentation {
-    pub use crate::runtime::{clear_presented_ui_frame, publish_presented_frame, ui_font_face};
+    pub use crate::runtime::{
+        UiCursorHint, UiWindowInput, clear_presented_ui_frame, publish_presented_frame,
+        ui_font_face, ui_surface_window_input,
+    };
 }
 
 /// Components and styling for game HUDs.

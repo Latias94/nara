@@ -8,8 +8,8 @@ use nara_ecs::{Res, ResMut, Resource};
 
 use crate::{
     ActionContext, ActionId, ActionMaps, ActionPhase, ActionValue, ActionValueKind, AxisValue,
-    GamepadInputKind, InputBinding, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
-    InputWindowEvent, InputWindowId,
+    InputBinding, InputFrame, InputSeatId, RadialDeadZone,
+    control::{Control, ControlLoss, Sample},
 };
 
 /// One change of an aggregate action value in the current frame.
@@ -46,6 +46,22 @@ impl ActionState {
     #[must_use]
     pub fn axis_2d(&self, action: &str) -> Vec2 {
         self.for_seat(InputSeatId::PRIMARY).axis_2d(action)
+    }
+
+    #[must_use]
+    pub fn axis_2d_with_deadzone(&self, action: &str, dead_zone: RadialDeadZone) -> Vec2 {
+        self.for_seat(InputSeatId::PRIMARY)
+            .axis_2d_with_deadzone(action, dead_zone)
+    }
+
+    #[must_use]
+    pub fn just_pressed(&self, action: &str) -> bool {
+        self.for_seat(InputSeatId::PRIMARY).just_pressed(action)
+    }
+
+    #[must_use]
+    pub fn just_released(&self, action: &str) -> bool {
+        self.for_seat(InputSeatId::PRIMARY).just_released(action)
     }
 
     #[must_use]
@@ -102,6 +118,23 @@ impl ActionSeat<'_> {
     }
 
     #[must_use]
+    pub fn axis_2d_with_deadzone(&self, action: &str, dead_zone: RadialDeadZone) -> Vec2 {
+        dead_zone.apply(self.axis_2d(action))
+    }
+
+    /// Reports a gameplay action starting in the current frame.
+    #[must_use]
+    pub fn just_pressed(&self, action: &str) -> bool {
+        self.has_gameplay_edge(action, ActionPhase::Started)
+    }
+
+    /// Reports a gameplay action ending in the current frame.
+    #[must_use]
+    pub fn just_released(&self, action: &str) -> bool {
+        self.has_gameplay_edge(action, ActionPhase::Released)
+    }
+
+    #[must_use]
     pub fn value(&self, action: &ActionId, context: &ActionContext) -> Option<ActionValue> {
         self.state.held.iter().find_map(|(key, held)| {
             (key.seat == self.seat && &key.action == action && &key.context == context)
@@ -114,6 +147,14 @@ impl ActionSeat<'_> {
             .edges
             .iter()
             .filter(|edge| edge.seat == self.seat)
+    }
+
+    fn has_gameplay_edge(&self, action: &str, phase: ActionPhase) -> bool {
+        self.edges().any(|edge| {
+            edge.phase == phase
+                && edge.action.as_str() == action
+                && edge.context.as_str() == ActionContext::GAMEPLAY_NAME
+        })
     }
 
     fn gameplay_value(&self, action: &str) -> Option<ActionValue> {
@@ -134,20 +175,6 @@ struct ActionKey {
     seat: InputSeatId,
     context: ActionContext,
     action: ActionId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Device {
-    Keyboard,
-    Pointer(InputPointerId),
-    Gamepad(u64),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Control {
-    window: InputWindowId,
-    device: Device,
-    binding: InputBinding,
 }
 
 #[derive(Debug)]
@@ -233,7 +260,7 @@ impl ActionState {
         });
     }
 
-    fn release(&mut self, matches: impl Fn(InputSeatId, Control) -> bool) {
+    pub(crate) fn release(&mut self, matches: impl Fn(InputSeatId, Control) -> bool) {
         self.held.retain(|key, held| {
             let count = held.contributions.len();
             held.contributions
@@ -314,12 +341,6 @@ impl ActionState {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Sample {
-    Button(crate::ButtonTransitionPhase),
-    Axis(AxisValue),
-}
-
 pub(crate) fn resolve_actions(
     mut frame: ResMut<InputFrame>,
     maps: Res<ActionMaps>,
@@ -331,85 +352,10 @@ pub(crate) fn resolve_actions(
     frame.resolved = true;
     state.reconcile(&maps);
     for (index, edge) in frame.edges().iter().enumerate() {
-        let (device, binding, sample) = match edge.kind {
-            InputEdgeKind::Key { key, phase } => (
-                Device::Keyboard,
-                InputBinding::Key(key),
-                Sample::Button(phase),
-            ),
-            InputEdgeKind::PointerButton {
-                pointer,
-                button,
-                phase,
-                ..
-            } => (
-                Device::Pointer(pointer),
-                InputBinding::Mouse(button),
-                Sample::Button(phase),
-            ),
-            InputEdgeKind::Gamepad {
-                gamepad,
-                kind: GamepadInputKind::Button { button, phase },
-            } => (
-                Device::Gamepad(gamepad),
-                InputBinding::GamepadButton(button.code()),
-                Sample::Button(phase),
-            ),
-            InputEdgeKind::Gamepad {
-                gamepad,
-                kind: GamepadInputKind::Axis { axis, value },
-            } => (
-                Device::Gamepad(gamepad),
-                InputBinding::GamepadAxis(axis.code()),
-                Sample::Axis(value),
-            ),
-            InputEdgeKind::Gamepad {
-                gamepad,
-                kind: GamepadInputKind::Disconnected,
-            } => {
-                state.release(|seat, control| {
-                    seat == edge.seat
-                        && control.window == edge.window
-                        && control.device == Device::Gamepad(gamepad)
-                });
-                continue;
-            }
-            InputEdgeKind::Window(
-                InputWindowEvent::Focused(false)
-                | InputWindowEvent::CloseRequested
-                | InputWindowEvent::SurfaceRetired,
-            ) => {
-                state.release(|_, control| control.window == edge.window);
-                continue;
-            }
-            InputEdgeKind::Window(
-                InputWindowEvent::Resized { .. } | InputWindowEvent::ScaleFactorChanged { .. },
-            ) => {
-                state.release(|_, control| {
-                    control.window == edge.window && matches!(control.device, Device::Pointer(_))
-                });
-                continue;
-            }
-            InputEdgeKind::PointerLeft { pointer } => {
-                state.release(|seat, control| {
-                    seat == edge.seat
-                        && control.window == edge.window
-                        && control.device == Device::Pointer(pointer)
-                });
-                continue;
-            }
-            _ => continue,
-        };
-        state.apply(
-            &maps,
-            edge.seat,
-            Control {
-                window: edge.window,
-                device,
-                binding,
-            },
-            sample,
-            frame.is_consumed(index),
-        );
+        if let Some((control, sample)) = Control::sample(edge) {
+            state.apply(&maps, edge.seat, control, sample, frame.is_consumed(index));
+        } else if let Some(loss) = ControlLoss::from_edge(edge) {
+            state.release(|seat, control| loss.affects(seat, control));
+        }
     }
 }

@@ -1,6 +1,11 @@
 use crate::{Window, WindowMode};
 use nara_app::AppRunError;
-use winit::{dpi::PhysicalSize, monitor::MonitorHandle, window::Fullscreen};
+use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use winit::{
+    dpi::PhysicalSize,
+    monitor::MonitorHandle,
+    window::{Fullscreen, Window as WinitWindow},
+};
 
 pub(super) fn initial_fullscreen(
     window: &Window,
@@ -13,22 +18,50 @@ pub(super) fn initial_fullscreen(
             let monitor = primary_monitor.ok_or_else(|| {
                 AppRunError::runner("exclusive fullscreen requires an available primary monitor")
             })?;
-            let extent = PhysicalSize::new(
-                window.resolution.physical_width,
-                window.resolution.physical_height,
-            );
-            let modes: Vec<_> = monitor.video_modes().collect();
-            let index = select_exclusive_mode(
-                extent,
-                modes.iter().map(|mode| VideoModeDescription {
-                    extent: mode.size(),
-                    refresh_rate_millihertz: mode.refresh_rate_millihertz(),
-                    bit_depth: mode.bit_depth(),
-                }),
-            )?;
-            Ok(Some(Fullscreen::Exclusive(modes[index].clone())))
+            exclusive_fullscreen(window, &monitor).map(Some)
         }
     }
+}
+
+pub(super) fn runtime_fullscreen(window: &Window, native: &WinitWindow) -> Option<Fullscreen> {
+    match window.mode {
+        WindowMode::Windowed => None,
+        WindowMode::BorderlessFullscreen => Some(Fullscreen::Borderless(None)),
+        WindowMode::Fullscreen => {
+            // Wayland advertises video modes for outputs but ignores exclusive requests.
+            if native
+                .display_handle()
+                .is_ok_and(|handle| matches!(handle.as_raw(), RawDisplayHandle::Wayland(_)))
+            {
+                return Some(Fullscreen::Borderless(None));
+            }
+            let exclusive = native
+                .current_monitor()
+                .or_else(|| native.primary_monitor())
+                .and_then(|monitor| exclusive_fullscreen(window, &monitor).ok());
+            Some(exclusive.unwrap_or(Fullscreen::Borderless(None)))
+        }
+    }
+}
+
+fn exclusive_fullscreen(
+    window: &Window,
+    monitor: &MonitorHandle,
+) -> Result<Fullscreen, AppRunError> {
+    let extent = PhysicalSize::new(
+        window.resolution.physical_width,
+        window.resolution.physical_height,
+    );
+    let modes: Vec<_> = monitor.video_modes().collect();
+    let index = select_exclusive_mode(
+        extent,
+        modes.iter().map(|mode| VideoModeDescription {
+            extent: mode.size(),
+            refresh_rate_millihertz: mode.refresh_rate_millihertz(),
+            bit_depth: mode.bit_depth(),
+        }),
+    )?;
+    Ok(Fullscreen::Exclusive(modes[index].clone()))
 }
 
 #[derive(Debug, Clone, Copy)]

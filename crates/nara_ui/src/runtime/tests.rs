@@ -149,6 +149,68 @@ fn button(world: &mut World, parent: Entity, left: f32) -> Entity {
 }
 
 #[test]
+fn native_ime_uses_only_the_presented_caret_and_preserves_focus_during_dpi_changes() {
+    let mut app = default_app();
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(UiRoot::default()).id();
+    let editor = button(world, root, 10.0);
+    let caret = |x| UiImeCaret(UiRect::from_origin_size(x, 3.0, 1.0, 16.0).unwrap());
+    world.entity_mut(editor).insert(caret(2.0));
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let compiled = frame(&runtime);
+    submit(&mut runtime, &compiled, 1);
+    input(&mut runtime, WINDOW, click([30.0, 50.0]));
+    runtime.drive(Duration::ZERO).unwrap();
+
+    let read =
+        |runtime: &RuntimeInstance| ui_surface_window_input(runtime.world(), surface()).unwrap();
+    let first = read(&runtime);
+    assert_eq!(first.cursor, UiCursorHint::Text);
+    assert!(first.ime_enabled);
+    assert_eq!(
+        first.ime_candidate_rect,
+        UiRect::from_origin_size(12.0, 40.0, 1.0, 16.0)
+    );
+
+    in_world(&mut runtime, |world| {
+        world.entity_mut(editor).insert(caret(19.0));
+    });
+    runtime.drive(Duration::ZERO).unwrap();
+    let next = frame(&runtime);
+    assert_eq!(read(&runtime), first);
+    submit(&mut runtime, &next, 2);
+    assert_eq!(
+        read(&runtime).ime_candidate_rect,
+        UiRect::from_origin_size(29.0, 40.0, 1.0, 16.0)
+    );
+
+    let new_transform =
+        UiSurfaceContentTransform::direct(transform().authored_logical_size(), 1.5).unwrap();
+    in_world(&mut runtime, |world| {
+        update_ui_surface_slot(world, surface(), endpoint(), new_transform)
+    })
+    .unwrap();
+    assert!(!read(&runtime).ime_enabled);
+    runtime.drive(Duration::ZERO).unwrap();
+    let next = frame(&runtime);
+    submit(&mut runtime, &next, 3);
+    assert_eq!(
+        read(&runtime).ime_candidate_rect,
+        UiRect::from_origin_size(29.0, 15.0, 1.0, 16.0)
+    );
+
+    input(
+        &mut runtime,
+        WINDOW,
+        [InputEdgeKind::Window(InputWindowEvent::Focused(false))],
+    );
+    runtime.drive(Duration::ZERO).unwrap();
+    assert_eq!(read(&runtime), UiWindowInput::default());
+    runtime.finish().unwrap();
+}
+
+#[test]
 fn code_first_children_paint_the_configured_font_and_reuse_an_unchanged_frame() {
     let font = FontFace::from_bytes(
         include_bytes!("../../tests/text/fixtures/FiraMono-Medium.ttf").to_vec(),

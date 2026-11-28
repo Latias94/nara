@@ -1,5 +1,5 @@
 use super::*;
-use crate::{WindowEvents, WindowPlugin};
+use crate::{WindowCloseRequests, WindowEvents, WindowPlugin};
 use nara_app::{App, CoreStage, RuntimeClosePolicy, RuntimeFaultKind};
 use nara_ecs::{Res, ResMut, Resource, schedule::IntoScheduleConfigs};
 use nara_input::{
@@ -329,6 +329,48 @@ fn window_input_activation_without_input_plugin_keeps_input_optional() {
     state
         .apply_focus_driver_event(WindowId::PRIMARY, true)
         .unwrap();
+    finish_unit_app(state);
+}
+
+#[test]
+fn canceled_native_close_reopens_the_focused_input_endpoint() {
+    let mut app = window_app();
+    app.add_plugin(InputPlugin).unwrap();
+    app.add_systems(
+        CoreStage::Update,
+        |mut close: ResMut<WindowCloseRequests>| close.cancel(WindowId::PRIMARY),
+    )
+    .unwrap();
+    let mut state = platform_app(start_runtime(app));
+    let (entity, window) = configured_window_target(&state.runtime).unwrap();
+    let id = window.id;
+    state.window_controls = Some(NativeWindowControls::new(id, entity, window.mode));
+    state
+        .handle_mapped_window_event(id, WinitWindowEvent::CloseRequested)
+        .unwrap();
+    state.apply_focus_driver_event(id, true).unwrap();
+    let key = raw_key_event(WinitKeyCode::Enter, ElementState::Pressed);
+    assert!(
+        !state
+            .apply_physical_keyboard_driver_event(key.clone(), false)
+            .unwrap()
+    );
+
+    state.run_frame_transition(Duration::ZERO);
+    assert!(state.is_healthy_live());
+    assert!(
+        state
+            .apply_physical_keyboard_driver_event(key, false)
+            .unwrap()
+    );
+    state.run_frame_transition(Duration::ZERO);
+    assert!(
+        state
+            .runtime
+            .world()
+            .resource::<ButtonInput<KeyCode>>()
+            .pressed(KeyCode::Enter)
+    );
     finish_unit_app(state);
 }
 

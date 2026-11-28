@@ -27,6 +27,13 @@ pub struct DefaultPlugins {
         not(target_family = "wasm")
     ))]
     window: Option<nara_window::Window>,
+    #[cfg(all(
+        feature = "desktop-winit",
+        feature = "render-wgpu",
+        feature = "gamepad",
+        windows
+    ))]
+    gamepad: bool,
 }
 
 impl Default for DefaultPlugins {
@@ -51,6 +58,13 @@ impl DefaultPlugins {
                 not(target_family = "wasm")
             ))]
             window: Some(nara_window::Window::new(title, Default::default())),
+            #[cfg(all(
+                feature = "desktop-winit",
+                feature = "render-wgpu",
+                feature = "gamepad",
+                windows
+            ))]
+            gamepad: true,
         }
     }
 
@@ -63,7 +77,36 @@ impl DefaultPlugins {
                 not(target_family = "wasm")
             ))]
             window: None,
+            #[cfg(all(
+                feature = "desktop-winit",
+                feature = "render-wgpu",
+                feature = "gamepad",
+                windows
+            ))]
+            gamepad: false,
         }
+    }
+
+    /// Leaves native gamepad setup to the caller. Synthetic input remains available.
+    pub const fn without_gamepad(self) -> Self {
+        #[cfg(all(
+            feature = "desktop-winit",
+            feature = "render-wgpu",
+            feature = "gamepad",
+            windows
+        ))]
+        {
+            let mut plugins = self;
+            plugins.gamepad = false;
+            plugins
+        }
+        #[cfg(not(all(
+            feature = "desktop-winit",
+            feature = "render-wgpu",
+            feature = "gamepad",
+            windows
+        )))]
+        self
     }
 
     /// Sets the initial width and height for a desktop run.
@@ -121,6 +164,12 @@ impl PluginGroup for DefaultPlugins {
             not(target_family = "wasm")
         ))]
         if let Some(window) = self.window {
+            #[cfg(all(feature = "gamepad", windows))]
+            let plugins = if self.gamepad {
+                plugins.add_default::<nara_input::GilrsInputPlugin>()
+            } else {
+                plugins
+            };
             #[cfg(feature = "audio")]
             let plugins = plugins
                 .add_default::<nara_audio::AudioPlugin<{ cfg!(feature = "audio-device") }>>();

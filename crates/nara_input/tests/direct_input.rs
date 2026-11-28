@@ -2,12 +2,16 @@ use std::time::Duration;
 
 use nara_app::{App, CoreStage, FrameIntent, RuntimeInstance};
 use nara_core::Vec2;
-use nara_ecs::{Res, ResMut, Resource, World, schedule::IntoScheduleConfigs};
+use nara_ecs::{
+    Res, ResMut, Resource, World, bevy_ecs::message::Messages, schedule::IntoScheduleConfigs,
+};
 use nara_input::{
-    ActionBinding, ActionContext, ActionEdge, ActionId, ActionMap, ActionMaps, ActionPhase,
-    ActionState, AxisDirection, ButtonInput, ButtonTransitionPhase, GamepadButton,
-    GamepadInputKind, InputEdge, InputEdgeKind, InputFrame, InputPlugin, InputPointerId,
-    InputSeatId, InputSet, InputWindowEvent, InputWindowId, KeyCode, MouseButton,
+    ActionBinding, ActionBuffer, ActionContext, ActionEdge, ActionId, ActionMap, ActionMaps,
+    ActionPhase, ActionState, ActiveInputDevice, AxisDeadZone, AxisDirection, AxisValue,
+    ButtonInput, ButtonTransitionPhase, GamepadAxis, GamepadButton, GamepadInputKind, ImeEvent,
+    ImeEventKind, InputBinding, InputCapture, InputCaptureResult, InputDeviceKind, InputEdge,
+    InputEdgeKind, InputFrame, InputPlugin, InputPointerId, InputSeatId, InputSet,
+    InputWindowEvent, InputWindowId, KeyCode, MouseButton, RadialDeadZone, TextInput,
 };
 
 #[derive(Default, Resource)]
@@ -299,4 +303,245 @@ fn replacing_a_map_or_restarting_its_context_clears_old_holds() {
         ActionPhase::Released
     );
     runtime.finish().unwrap();
+}
+
+fn send(app: &mut App, seat: InputSeatId, kinds: impl IntoIterator<Item = InputEdgeKind>) {
+    let world = app.world_mut().unwrap();
+    for kind in kinds {
+        world.write_message(InputEdge::new(InputWindowId::PRIMARY, seat, kind));
+    }
+}
+
+fn pad_axis(gamepad: u64, value: f32) -> InputEdgeKind {
+    InputEdgeKind::Gamepad {
+        gamepad,
+        kind: GamepadInputKind::Axis {
+            axis: GamepadAxis::LeftStickX,
+            value: AxisValue::new(value).unwrap(),
+        },
+    }
+}
+
+#[test]
+fn capture_waits_for_the_opening_control_and_consumes_text_for_the_whole_batch() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    let primary = InputSeatId::PRIMARY;
+    let secondary = InputSeatId::new(2);
+    let window = InputWindowId::PRIMARY;
+    let bindings = [
+        ActionBinding::key(action("open"), KeyCode::Enter),
+        ActionBinding::key(action("move"), KeyCode::KeyD),
+    ];
+    let mut app = test_app(bindings.clone());
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<ActionMaps>()
+        .insert(secondary, ActionMap::from_bindings(bindings).unwrap())
+        .unwrap();
+    send(
+        &mut app,
+        primary,
+        [
+            key(KeyCode::Enter, Pressed),
+            InputEdgeKind::Ime(ImeEventKind::Preedit {
+                text: "未".into(),
+                cursor: None,
+            }),
+        ],
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().resource::<ActionState>().button("open"));
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<InputCapture>()
+        .begin_button_capture(window, primary);
+    send(&mut app, primary, [key(KeyCode::KeyA, Pressed)]);
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    assert!(app.world().resource::<InputCapture>().blocks_ime(window));
+    assert!(!app.world().resource::<ActionState>().button("open"));
+    let ime = app.world().resource::<Messages<ImeEvent>>();
+    assert!(
+        ime.get_cursor()
+            .read(ime)
+            .any(|event| { event.seat == primary && event.kind == ImeEventKind::Disabled })
+    );
+
+    send(
+        &mut app,
+        primary,
+        [
+            InputEdgeKind::Text("before".into()),
+            key(KeyCode::Enter, Released),
+            key(KeyCode::KeyD, Pressed),
+            InputEdgeKind::Ime(ImeEventKind::Commit("after".into())),
+        ],
+    );
+    send(
+        &mut app,
+        secondary,
+        [
+            key(KeyCode::KeyD, Pressed),
+            InputEdgeKind::Text("other seat".into()),
+        ],
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let actions = app.world().resource::<ActionState>();
+    assert!(!actions.button("move"));
+    assert!(actions.for_seat(secondary).button("move"));
+    let text = app.world().resource::<Messages<TextInput>>();
+    assert_eq!(
+        text.get_cursor()
+            .read(text)
+            .map(|event| (event.seat, event.text.as_str()))
+            .collect::<Vec<_>>(),
+        [(secondary, "other seat")],
+    );
+    let mut capture = app.world_mut().unwrap().resource_mut::<InputCapture>();
+    assert_eq!(
+        capture.take_result(),
+        Some(InputCaptureResult::Captured(InputBinding::Key(
+            KeyCode::KeyD
+        ))),
+    );
+    assert!(!capture.blocks_ime(window));
+}
+
+#[test]
+fn captured_axis_stays_consumed_until_recenter_or_disconnect() {
+    let seat = InputSeatId::PRIMARY;
+    let mut app = test_app([ActionBinding::gamepad_axis(
+        action("move.x"),
+        GamepadAxis::LeftStickX.code(),
+        AxisDeadZone::NONE,
+        false,
+    )]);
+    for recenter in [
+        pad_axis(1, 0.12),
+        InputEdgeKind::Gamepad {
+            gamepad: 1,
+            kind: GamepadInputKind::Disconnected,
+        },
+    ] {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<InputCapture>()
+            .begin_axis_capture(InputWindowId::PRIMARY, seat);
+        send(&mut app, seat, [pad_axis(1, 0.35), pad_axis(1, 0.85)]);
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        assert_eq!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<InputCapture>()
+                .take_result(),
+            Some(InputCaptureResult::Captured(InputBinding::GamepadAxis(
+                GamepadAxis::LeftStickX.code(),
+            ))),
+        );
+        send(&mut app, seat, [pad_axis(1, 0.65), pad_axis(1, 0.23)]);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(app.world().resource::<ActionState>().axis("move.x"), 0.0);
+        send(&mut app, seat, [recenter, pad_axis(1, 0.7)]);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(app.world().resource::<ActionState>().axis("move.x"), 0.7);
+        send(&mut app, seat, [pad_axis(1, 0.0)]);
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+}
+
+#[test]
+fn capture_consumes_escape_and_cancels_on_window_focus_loss() {
+    use ButtonTransitionPhase::Pressed;
+    let seat = InputSeatId::PRIMARY;
+    let window = InputWindowId::PRIMARY;
+    let mut app = test_app([ActionBinding::key(action("pause"), KeyCode::Escape)]);
+    for kind in [
+        key(KeyCode::Escape, Pressed),
+        InputEdgeKind::Window(InputWindowEvent::Focused(false)),
+    ] {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<InputCapture>()
+            .begin_button_capture(window, seat);
+        send(&mut app, seat, [kind]);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(!app.world().resource::<ActionState>().button("pause"));
+        assert_eq!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<InputCapture>()
+                .take_result(),
+            Some(InputCaptureResult::Cancelled),
+        );
+    }
+    send(
+        &mut app,
+        seat,
+        [
+            InputEdgeKind::Window(InputWindowEvent::Focused(true)),
+            key(KeyCode::Escape, Pressed),
+        ],
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().resource::<ActionState>().button("pause"));
+}
+
+#[test]
+fn active_device_uses_meaningful_pointer_and_stick_motion_per_seat() {
+    let primary = InputSeatId::PRIMARY;
+    let secondary = InputSeatId::new(2);
+    let pointer = |x| InputEdgeKind::PointerMoved {
+        pointer: InputPointerId::PRIMARY,
+        position: Vec2::new(x, 0.0),
+    };
+    let mut app = test_app([]);
+    send(&mut app, primary, [pointer(100.0), pad_axis(7, 0.6)]);
+    send(&mut app, secondary, [pad_axis(8, 0.5)]);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().resource::<ActiveInputDevice>().primary(),
+        InputDeviceKind::Gamepad(7)
+    );
+    send(
+        &mut app,
+        primary,
+        [pointer(101.0), pointer(102.0), pad_axis(7, 0.62)],
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().resource::<ActiveInputDevice>().primary(),
+        InputDeviceKind::Gamepad(7)
+    );
+    send(&mut app, primary, [pointer(104.0), pad_axis(7, 0.64)]);
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    let device = app.world().resource::<ActiveInputDevice>();
+    assert_eq!(device.primary(), InputDeviceKind::KeyboardMouse);
+    assert_eq!(device.for_seat(secondary), InputDeviceKind::Gamepad(8));
+    send(&mut app, primary, [pad_axis(7, 0.03), pad_axis(7, 0.1)]);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().resource::<ActiveInputDevice>().primary(),
+        InputDeviceKind::KeyboardMouse
+    );
+}
+
+#[test]
+fn radial_response_and_action_buffer_have_deterministic_boundaries() {
+    let dead_zone = RadialDeadZone {
+        inner: 0.125,
+        outer: 0.875,
+        curve: 2.0,
+    };
+    assert_eq!(dead_zone.apply(Vec2::new(0.125, 0.0)), Vec2::ZERO);
+    assert_eq!(dead_zone.apply(Vec2::new(0.0, -0.5)), Vec2::new(0.0, -0.25));
+    let diagonal = dead_zone.apply(Vec2::ONE);
+    assert!((diagonal.length() - 1.0).abs() < 1e-6 && diagonal.x == diagonal.y);
+
+    let mut buffer = ActionBuffer::default();
+    buffer.record("jump", Duration::from_millis(100));
+    buffer.record("dash", Duration::from_millis(50));
+    buffer.tick(Duration::from_millis(50));
+    assert!(!buffer.consume("dash"));
+    assert!(buffer.consume("jump"));
+    assert!(!buffer.consume("jump"));
 }

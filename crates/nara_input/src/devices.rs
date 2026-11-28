@@ -82,6 +82,10 @@ pub(crate) struct WindowSamples {
 }
 
 impl WindowSamples {
+    pub(crate) fn cancel_composition(&mut self, endpoint: Endpoint) -> bool {
+        self.composing.remove(&endpoint).is_some()
+    }
+
     pub(crate) fn accept(&mut self, edge: &mut InputEdge) -> bool {
         let endpoint = (edge.window, edge.seat);
         match &mut edge.kind {

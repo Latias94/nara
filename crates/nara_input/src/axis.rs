@@ -2,6 +2,48 @@
 
 use std::{error::Error, fmt};
 
+use nara_core::Vec2;
+
+pub(crate) const GAMEPAD_NEUTRAL: f32 = 0.15;
+
+/// A continuous circular dead zone and response curve for two-axis controls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RadialDeadZone {
+    pub inner: f32,
+    pub outer: f32,
+    pub curve: f32,
+}
+
+impl Default for RadialDeadZone {
+    fn default() -> Self {
+        Self {
+            inner: GAMEPAD_NEUTRAL,
+            outer: 0.95,
+            curve: 1.0,
+        }
+    }
+}
+
+impl RadialDeadZone {
+    /// Remaps magnitude to `[0, 1]` while preserving direction. Invalid settings and samples
+    /// produce neutral input. A curve of 1 is linear, and larger values soften initial motion.
+    #[must_use]
+    pub fn apply(self, value: Vec2) -> Vec2 {
+        let magnitude = value.length();
+        if !magnitude.is_finite()
+            || !self.curve.is_finite()
+            || self.curve <= 0.0
+            || !(0.0..self.outer).contains(&self.inner)
+            || self.outer > 1.0
+            || magnitude <= self.inner
+        {
+            return Vec2::ZERO;
+        }
+        let remapped = ((magnitude - self.inner) / (self.outer - self.inner)).min(1.0);
+        (value / magnitude) * remapped.powf(self.curve)
+    }
+}
+
 /// The reason a scalar axis value or dead-zone threshold was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AxisValueError {

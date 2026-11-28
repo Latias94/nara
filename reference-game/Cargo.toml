@@ -29,6 +29,7 @@ desktop = [
     "nara/presentation-2d",
     "nara/presentation-ui",
     "nara/desktop-winit",
+    "nara/gamepad",
     "nara/render-wgpu",
     "nara/scene-cooked",
     "nara_asset/cooked",

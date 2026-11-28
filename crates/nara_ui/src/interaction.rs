@@ -66,6 +66,12 @@ pub(crate) struct SurfaceInteraction {
 }
 
 impl SurfaceInteraction {
+    pub(crate) fn clear_geometry(&mut self) {
+        self.cancel_pointer();
+        self.awaiting_extent = false;
+        self.awaiting_scale = false;
+    }
+
     fn cancel_pointer(&mut self) {
         self.pointer = None;
         self.hovered = None;

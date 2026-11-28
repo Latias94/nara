@@ -1,15 +1,22 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
+use nara_app::{App, CoreStage};
 use nara_core::{ByteLimit, ItemLimit};
+use nara_ecs::{Res, ResMut, Resource, schedule::IntoScheduleConfigs};
 use nara_input::{
-    ActionBinding, ActionContext, ActionContextDefinition, ActionId, ActionIdError, ActionMap,
-    ActionMapBindings, ActionMapBuilder, ActionMapDefinition, ActionMapError, ActionMapLimitKind,
-    ActionMapLimits, ActionTransform, ActionValueKind, AxisDeadZone, AxisDirection, InputBinding,
-    KeyCode, MAX_ACTION_BINDINGS, MAX_ACTION_CONTEXTS, MAX_ACTION_IDENTIFIER_BYTES,
-    MAX_BINDINGS_PER_INPUT, MouseButton,
+    ActionBinding, ActionContext, ActionContextDefinition, ActionEdge, ActionId, ActionIdError,
+    ActionMap, ActionMapBindings, ActionMapBuilder, ActionMapDefinition, ActionMapError,
+    ActionMapLimitKind, ActionMapLimits, ActionMaps, ActionPhase, ActionState, ActionTransform,
+    ActionValue, ActionValueKind, AxisDeadZone, AxisDirection, ButtonTransitionPhase, InputBinding,
+    InputEdge, InputEdgeKind, InputPlugin, InputSeatId, InputSet, KeyCode, MAX_ACTION_BINDINGS,
+    MAX_ACTION_CONTEXTS, MAX_ACTION_IDENTIFIER_BYTES, MAX_BINDINGS_PER_INPUT, MouseButton,
+    RebindPolicy,
 };
 
 #[cfg(feature = "serde")]
@@ -49,6 +56,290 @@ fn sample_definition(limits: ActionMapLimits) -> Result<ActionMapDefinition, Act
         builder.bind(binding)?;
     }
     builder.compile()
+}
+
+#[test]
+fn rebind_replace_removes_only_bindings_to_the_requested_input_in_its_context() {
+    let gameplay = ActionContext::gameplay();
+    let menu = ActionContext::new("menu").unwrap();
+    let movement = ActionId::new("move.y").unwrap();
+    let bindings = [
+        ActionBinding::key_axis(movement.clone(), KeyCode::KeyS, AxisDirection::Negative),
+        ActionBinding::key_axis(movement.clone(), KeyCode::KeyW, AxisDirection::Positive),
+        ActionBinding::key_axis(movement.clone(), KeyCode::ArrowUp, AxisDirection::Positive),
+        ActionBinding::key(ActionId::new("restart").unwrap(), KeyCode::KeyS),
+        ActionBinding::key(ActionId::new("select").unwrap(), KeyCode::KeyS)
+            .with_context(menu.clone()),
+        ActionBinding::key_axis(movement, KeyCode::ArrowDown, AxisDirection::Negative),
+    ];
+    let mut builder = ActionMapBuilder::new(ActionMapLimits::default());
+    builder.declare_context(gameplay, true).unwrap();
+    builder.declare_context(menu, false).unwrap();
+    for binding in &bindings {
+        builder.bind(binding.clone()).unwrap();
+    }
+    let original = builder.compile().unwrap();
+    let input = bindings[0].input;
+    let candidate = original
+        .rebind(1, &bindings[1], input, RebindPolicy::Replace)
+        .unwrap();
+    let mut rebound = bindings[1].clone();
+    rebound.input = input;
+    assert_eq!(
+        candidate.bindings(),
+        [
+            rebound,
+            bindings[2].clone(),
+            bindings[4].clone(),
+            bindings[5].clone(),
+        ]
+    );
+    assert_eq!(candidate.contexts(), original.contexts());
+    assert_eq!(original.bindings(), bindings);
+}
+
+#[test]
+fn rebind_swap_keeps_opposite_axis_transforms_and_preserves_other_slots() {
+    let movement = ActionId::new("move.y").unwrap();
+    let up = ActionBinding::key_axis(movement.clone(), KeyCode::KeyW, AxisDirection::Positive);
+    let down = ActionBinding::key_axis(movement.clone(), KeyCode::KeyS, AxisDirection::Negative);
+    let alternate = ActionBinding::key_axis(movement, KeyCode::ArrowUp, AxisDirection::Positive);
+    let shared = ActionBinding::key(ActionId::new("boost").unwrap(), KeyCode::KeyW);
+    let mut map =
+        ActionMap::from_bindings([up.clone(), down.clone(), alternate.clone(), shared.clone()])
+            .unwrap();
+
+    map.rebind(0, &up, down.input, RebindPolicy::Swap).unwrap();
+    let mut swapped_up = up;
+    let mut swapped_down = down;
+    std::mem::swap(&mut swapped_up.input, &mut swapped_down.input);
+    assert_eq!(
+        map.bindings(),
+        [
+            swapped_up.clone(),
+            swapped_down.clone(),
+            alternate.clone(),
+            shared.clone(),
+        ]
+    );
+
+    let free = InputBinding::GamepadButton(0);
+    map.rebind(0, &swapped_up, free, RebindPolicy::Swap)
+        .unwrap();
+    swapped_up.input = free;
+    assert_eq!(
+        map.bindings(),
+        [swapped_up, swapped_down, alternate, shared]
+    );
+}
+
+#[test]
+fn rebind_allow_duplicate_shares_inputs_across_actions_and_swap_rejects_ambiguity() {
+    let movement = ActionId::new("move.y").unwrap();
+    let up = ActionBinding::key_axis(movement.clone(), KeyCode::KeyW, AxisDirection::Positive);
+    let down = ActionBinding::key_axis(movement.clone(), KeyCode::KeyS, AxisDirection::Negative);
+    let mut restart = ActionBinding::key(ActionId::new("restart").unwrap(), KeyCode::KeyR);
+    let mut map = ActionMap::from_bindings([up.clone(), down.clone(), restart.clone()]).unwrap();
+
+    map.rebind(2, &restart, down.input, RebindPolicy::AllowDuplicate)
+        .unwrap();
+    restart.input = down.input;
+    assert_eq!(map.bindings(), [up.clone(), down.clone(), restart]);
+    assert_eq!(
+        map.binding_indices_for_input(down.input)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+
+    let shared = map.bindings_handle();
+    assert_eq!(
+        map.rebind(0, &up, down.input, RebindPolicy::AllowDuplicate),
+        Err(ActionMapError::DuplicateBinding {
+            action: movement,
+            context: ActionContext::gameplay(),
+            input: down.input,
+        })
+    );
+    assert_eq!(
+        map.rebind(0, &up, down.input, RebindPolicy::Swap),
+        Err(ActionMapError::AmbiguousSwap {
+            context: ActionContext::gameplay(),
+            input: down.input,
+        })
+    );
+    let unchanged = shared
+        .definition()
+        .rebind(1, &down, down.input, RebindPolicy::Replace)
+        .unwrap();
+    assert_eq!(unchanged.bindings(), shared.definition().bindings());
+    assert!(shared.shares_owner_with(&map.bindings_handle()));
+}
+
+#[test]
+fn rebind_rejects_invalid_slots_transforms_and_fanout_without_changing_the_map() {
+    let limits = ActionMapLimits::default().with_bindings_per_input(ItemLimit::new(2).unwrap());
+    let original = sample_definition(limits).unwrap().into_bindings();
+    let mut map = ActionMap::new(
+        original.clone(),
+        ByteLimit::new(ActionMap::required_state_bytes()).unwrap(),
+    )
+    .unwrap();
+    let gameplay = ActionContext::gameplay();
+    let menu = ActionContext::new("menu").unwrap();
+    map.disable_context(&gameplay).unwrap();
+    map.enable_context(&menu).unwrap();
+    let key = &original.definition().bindings()[0];
+    let mouse = &original.definition().bindings()[1];
+
+    assert_eq!(
+        map.rebind(3, mouse, key.input, RebindPolicy::AllowDuplicate),
+        Err(ActionMapError::MissingBindingSlot(3))
+    );
+    assert_eq!(
+        map.rebind(1, key, key.input, RebindPolicy::AllowDuplicate),
+        Err(ActionMapError::StaleBindingSlot(1))
+    );
+    assert_eq!(
+        map.rebind(1, mouse, key.input, RebindPolicy::AllowDuplicate),
+        Err(ActionMapError::LimitExceeded {
+            kind: ActionMapLimitKind::BindingsPerInput,
+            required: 3,
+            limit: 2,
+        })
+    );
+    let axis_input = InputBinding::GamepadAxis(0);
+    assert_eq!(
+        map.rebind(1, mouse, axis_input, RebindPolicy::Replace),
+        Err(ActionMapError::InvalidTransform {
+            action: mouse.action.clone(),
+            context: gameplay.clone(),
+            input: axis_input,
+            transform: ActionTransform::Button,
+        })
+    );
+    assert!(original.shares_owner_with(&map.bindings_handle()));
+    assert!(!map.is_context_enabled(&gameplay));
+    assert!(map.is_context_enabled(&menu));
+}
+
+#[test]
+fn rebind_and_replace_bindings_preserve_runtime_context_flags_by_name() {
+    let original = sample_definition(ActionMapLimits::default())
+        .unwrap()
+        .into_bindings();
+    let mut map = ActionMap::new(
+        original.clone(),
+        ByteLimit::new(ActionMap::required_state_bytes()).unwrap(),
+    )
+    .unwrap();
+    let gameplay = ActionContext::gameplay();
+    let menu = ActionContext::new("menu").unwrap();
+    map.disable_context(&gameplay).unwrap();
+    map.enable_context(&menu).unwrap();
+    map.rebind(
+        2,
+        &original.definition().bindings()[2],
+        InputBinding::Mouse(MouseButton::Left),
+        RebindPolicy::Swap,
+    )
+    .unwrap();
+    assert_eq!(
+        map.definition().contexts(),
+        original.definition().contexts()
+    );
+    assert_eq!(map.bindings()[1], original.definition().bindings()[1]);
+    assert_eq!(map.bindings()[2].input, map.bindings()[1].input);
+    assert!(!map.is_context_enabled(&gameplay));
+    assert!(map.is_context_enabled(&menu));
+
+    let overlay = ActionContext::new("overlay").unwrap();
+    let debug = ActionContext::new("debug").unwrap();
+    let mut replacement = ActionMapBuilder::new(ActionMapLimits::default());
+    for (context, enabled) in [
+        (&menu, false),
+        (&overlay, true),
+        (&gameplay, true),
+        (&debug, false),
+    ] {
+        replacement
+            .declare_context(context.clone(), enabled)
+            .unwrap();
+    }
+    map.replace_bindings(replacement.compile().unwrap().into_bindings());
+    assert!(!map.is_context_enabled(&gameplay));
+    assert!(map.is_context_enabled(&menu));
+    assert!(map.is_context_enabled(&overlay));
+    assert!(!map.is_context_enabled(&debug));
+}
+
+#[test]
+fn changed_rebind_releases_the_old_held_action_in_a_normal_frame() {
+    #[derive(Default, Resource)]
+    struct ResolvedEdges(Vec<ActionEdge>);
+
+    let binding = ActionBinding::key(ActionId::new("jump").unwrap(), KeyCode::Space);
+    let map = ActionMap::from_bindings([binding.clone()]).unwrap();
+    let mut app = App::new();
+    app.add_plugin(InputPlugin).unwrap();
+    app.insert_resource(ActionMaps::new(map)).unwrap();
+    app.init_resource::<ResolvedEdges>().unwrap();
+    let observe = |state: Res<ActionState>, mut edges: ResMut<ResolvedEdges>| {
+        edges.0.clear();
+        edges.0.extend_from_slice(state.edges());
+    };
+    app.add_systems(
+        CoreStage::PreUpdate,
+        observe.after(InputSet::ResolveActions),
+    )
+    .unwrap();
+    let press = |app: &mut App, key| {
+        app.world_mut()
+            .unwrap()
+            .write_message(InputEdge::primary(InputEdgeKind::Key {
+                key,
+                phase: ButtonTransitionPhase::Pressed,
+            }));
+        app.update_with_delta(Duration::ZERO).unwrap();
+    };
+    let rebind = |app: &mut App, input| {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<ActionMaps>()
+            .get_mut(InputSeatId::PRIMARY)
+            .unwrap()
+            .rebind(0, &binding, input, RebindPolicy::Replace)
+    };
+
+    press(&mut app, KeyCode::Space);
+    assert!(app.world().resource::<ActionState>().button("jump"));
+    assert!(rebind(&mut app, InputBinding::GamepadAxis(0)).is_err());
+    rebind(&mut app, binding.input).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().resource::<ActionState>().button("jump"));
+    assert!(app.world().resource::<ResolvedEdges>().0.is_empty());
+
+    let new_input = InputBinding::Key(KeyCode::KeyJ);
+    rebind(&mut app, new_input).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(!app.world().resource::<ActionState>().button("jump"));
+    assert_eq!(
+        app.world().resource::<ResolvedEdges>().0,
+        [ActionEdge {
+            seat: InputSeatId::PRIMARY,
+            action: binding.action.clone(),
+            context: binding.context.clone(),
+            phase: ActionPhase::Released,
+            value: ActionValue::released(),
+            binding: None,
+        }]
+    );
+
+    press(&mut app, KeyCode::KeyJ);
+    assert!(app.world().resource::<ActionState>().button("jump"));
+    let observed = &app.world().resource::<ResolvedEdges>().0;
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].phase, ActionPhase::Started);
+    assert_eq!(observed[0].binding, Some(new_input));
 }
 
 #[test]

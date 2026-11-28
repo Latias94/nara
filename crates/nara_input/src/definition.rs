@@ -132,6 +132,19 @@ pub enum ActionMapLimitKind {
     RuntimeStateBytes,
 }
 
+/// How rebinding handles other bindings to the requested input in the selected context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebindPolicy {
+    /// Remove every other binding to the requested input in that context.
+    Replace,
+    /// Exchange inputs with the one conflicting slot, or move to a free input.
+    /// Multiple conflicting slots cause an error.
+    /// Existing uses of the old input remain subject to normal compilation rules.
+    Swap,
+    /// Share the input across actions. Each action still has at most one binding to that input.
+    AllowDuplicate,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionMapError {
     LimitExceeded {
@@ -141,6 +154,12 @@ pub enum ActionMapError {
     },
     DuplicateContext(ActionContext),
     UnknownContext(ActionContext),
+    MissingBindingSlot(usize),
+    StaleBindingSlot(usize),
+    AmbiguousSwap {
+        context: ActionContext,
+        input: InputBinding,
+    },
     DuplicateBinding {
         action: ActionId,
         context: ActionContext,
@@ -171,6 +190,12 @@ impl fmt::Display for ActionMapError {
             } => write!(f, "action map {kind:?} requires {required}, limit {limit}"),
             Self::DuplicateContext(context) => write!(f, "duplicate action context {context}"),
             Self::UnknownContext(context) => write!(f, "undeclared action context {context}"),
+            Self::MissingBindingSlot(slot) => write!(f, "missing action binding slot {slot}"),
+            Self::StaleBindingSlot(slot) => write!(f, "action binding slot {slot} changed"),
+            Self::AmbiguousSwap { context, input } => write!(
+                f,
+                "cannot swap {input:?} in context {context} because several slots use it"
+            ),
             Self::DuplicateBinding {
                 action,
                 context,
@@ -223,6 +248,7 @@ struct CompiledActionMap {
     bindings: Box<[ActionBinding]>,
     by_input: Box<[(InputBinding, usize)]>,
     context_slots: Box<[usize]>,
+    limits: ActionMapLimits,
     cost: ActionMapCompileCost,
 }
 
@@ -298,6 +324,78 @@ impl ActionMapDefinition {
     #[must_use]
     pub fn cost(&self) -> ActionMapCompileCost {
         self.data.cost
+    }
+
+    /// Compiles a new definition using this definition's admission limits.
+    ///
+    /// Pass a zero-based slot from [`Self::bindings`] and the binding observed at that slot.
+    /// Only the physical input changes on the selected slot. A swap keeps each slot's transform.
+    /// Selecting the current input produces an equivalent definition for any policy.
+    /// Surviving bindings retain their order. `Replace` can shift indices when it removes
+    /// conflicting slots, so read the new slots after each edit.
+    pub fn rebind(
+        &self,
+        slot: usize,
+        expected: &ActionBinding,
+        input: InputBinding,
+        policy: RebindPolicy,
+    ) -> Result<Self, ActionMapError> {
+        let selected = self.rebind_target(slot, expected)?;
+        let changing_input = selected.input != input;
+        let swap = if changing_input && policy == RebindPolicy::Swap {
+            let mut conflicts = self
+                .indices_for_input(input)
+                .filter(|&index| self.bindings()[index].context == selected.context);
+            let first = conflicts.next();
+            if conflicts.next().is_some() {
+                return Err(ActionMapError::AmbiguousSwap {
+                    context: selected.context.clone(),
+                    input,
+                });
+            }
+            first
+        } else {
+            None
+        };
+        let remove_conflicts = changing_input && policy == RebindPolicy::Replace;
+
+        let mut builder = ActionMapBuilder::new(self.data.limits);
+        for context in self.contexts() {
+            builder.declare_context(context.context.clone(), context.enabled)?;
+        }
+        for (index, binding) in self.bindings().iter().enumerate() {
+            let candidate_input = if index == slot {
+                input
+            } else if Some(index) == swap {
+                selected.input
+            } else if remove_conflicts
+                && binding.input == input
+                && binding.context == selected.context
+            {
+                continue;
+            } else {
+                binding.input
+            };
+            let mut candidate = binding.clone();
+            candidate.input = candidate_input;
+            builder.bind(candidate)?;
+        }
+        builder.compile()
+    }
+
+    pub(crate) fn rebind_target(
+        &self,
+        slot: usize,
+        expected: &ActionBinding,
+    ) -> Result<&ActionBinding, ActionMapError> {
+        let current = self
+            .bindings()
+            .get(slot)
+            .ok_or(ActionMapError::MissingBindingSlot(slot))?;
+        if current != expected {
+            return Err(ActionMapError::StaleBindingSlot(slot));
+        }
+        Ok(current)
     }
 
     #[must_use]
@@ -537,6 +635,7 @@ impl ActionMapBuilder {
                 bindings: self.bindings.into_boxed_slice(),
                 by_input: by_input.into_boxed_slice(),
                 context_slots,
+                limits: self.limits,
                 cost,
             }),
         })

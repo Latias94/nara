@@ -1,15 +1,27 @@
-//! Native controller polling for standalone desktop games.
+//! Native controller polling for desktop games.
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    fmt,
+    io::{self, Write},
+    panic::catch_unwind,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 use gilrs::{
-    EventType, Filter, GamepadId, Gilrs, GilrsBuilder,
+    EventType, Filter, Gamepad, Gilrs, GilrsBuilder,
     ev::filter::{axis_dpad_to_button, deadzone},
 };
 use nara_app::{
-    App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
-    RuntimeCloseContext, RuntimeCloseParticipant, RuntimeCloseParticipantError,
-    RuntimeCloseParticipantId, RuntimeCloseProgress, RuntimeFaultDetail,
+    App, CoreStage, FrameCleanup, FrameIntent, FrameIntentSet, Plugin, PluginCategory,
+    PluginDeclaration, PluginError, PluginId, RuntimeCloseContext, RuntimeCloseParticipant,
+    RuntimeCloseParticipantError, RuntimeCloseParticipantId, RuntimeCloseProgress,
+    RuntimeFaultDetail, StartupStage,
 };
 use nara_ecs::{
     NonSendMut, ResMut,
@@ -20,46 +32,163 @@ use nara_ecs::{
 use crate::{
     AxisValue, ButtonTransitionPhase, GamepadInputKind, INPUT_PLUGIN_ID, InputEdge, InputEdgeKind,
     InputSeatId, InputSet, InputWindowId,
+    actions::resolve_actions,
+    plugin::{clear_frame, needs_input_projection},
 };
 
 mod controls;
 mod devices;
+mod rumble;
+#[cfg(test)]
+mod tests;
 
 use controls::{axis_from_native, button_from_native};
+use devices::InventoryState;
 pub use devices::{
     GamepadAssignmentError, GamepadRoute, GilrsDevice, GilrsDeviceToken, GilrsDevices,
 };
+use rumble::{FF_CLOSE_GRACE, NativeRumble, apply_native_rumble};
 
 pub const GILRS_INPUT_PLUGIN_ID: PluginId = PluginId::new("nara.gilrs");
 const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(GILRS_INPUT_PLUGIN_ID, PluginCategory::Input)
         .requires_plugins(&[INPUT_PLUGIN_ID]);
+const MAX_DEVICES: usize = 64;
+const PRIMARY_ROUTE: GamepadRoute = GamepadRoute::new(InputWindowId::PRIMARY, InputSeatId::PRIMARY);
+static PROCESS_BACKEND_CLAIMED: AtomicBool = AtomicBool::new(false);
 
-/// Polls Gilrs before input projection. The default assigns controllers to the primary game seat.
+/// Polls Gilrs before input projection. The default is reusable Windows Gaming Input
+/// with the primary game seat assigned and force feedback disabled.
 #[derive(Debug, Clone, Copy)]
 pub struct GilrsInputPlugin {
     pub default_route: Option<GamepadRoute>,
     pub max_devices: usize,
     pub max_events_per_frame: usize,
+    ownership: BackendOwnership,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BackendOwnership {
+    Reusable,
+    Process { force_feedback: bool },
 }
 
 impl GilrsInputPlugin {
+    /// Configures reusable Windows Gaming Input with a custom initial route. On Linux and macOS,
+    /// this configuration leaves the native backend unavailable.
     #[must_use]
     pub const fn new(default_route: Option<GamepadRoute>) -> Self {
         Self {
             default_route,
             max_devices: 16,
             max_events_per_frame: 256,
+            ownership: BackendOwnership::Reusable,
         }
+    }
+
+    /// Selects the desktop backend for a standalone application process. Use it once per process.
+    /// The pinned Gilrs force-feedback worker and the Linux and macOS input workers rely on
+    /// process exit for final shutdown. Set `force_feedback` to enable rumble on capable devices.
+    /// Gilrs rounds native pulses to its 50 ms tick with a minimum of two ticks.
+    #[must_use]
+    pub const fn process_owned(force_feedback: bool) -> Self {
+        Self {
+            ownership: BackendOwnership::Process { force_feedback },
+            ..Self::new(Some(PRIMARY_ROUTE))
+        }
+    }
+
+    const fn force_feedback(self) -> bool {
+        matches!(
+            self.ownership,
+            BackendOwnership::Process {
+                force_feedback: true
+            }
+        )
+    }
+
+    fn install(
+        self,
+        app: &mut App,
+        open: impl Fn(BackendOwnership) -> Result<Gilrs, String> + Send + Sync + 'static,
+    ) -> Result<(), PluginError> {
+        let setup = |message: String| PluginError::SetupFailed {
+            plugin: GILRS_INPUT_PLUGIN_ID,
+            message,
+        };
+        if !(1..=MAX_DEVICES).contains(&self.max_devices)
+            || !(1..=4096).contains(&self.max_events_per_frame)
+        {
+            return Err(setup(
+                "Gilrs requires 1..=64 devices and 1..=4096 events per frame".into(),
+            ));
+        }
+        let owner = Arc::new(());
+        let devices = GilrsDevices {
+            owner: Arc::clone(&owner),
+            devices: Vec::new(),
+            state: InventoryState::Pending,
+            capacity_warned: false,
+        };
+        let native = NativeGilrs(Rc::new(RefCell::new(Native {
+            gilrs: None,
+            owner,
+            next_id: 1,
+            started: false,
+            config: self,
+            rumble: NativeRumble::default(),
+            close_after: None,
+        })));
+        app.register_close_participant(
+            RuntimeCloseParticipantId::new("nara.gilrs.native"),
+            native.clone(),
+        )?;
+        app.insert_resource(devices)?;
+        app.world_mut()?.insert_non_send(native);
+        app.add_systems(
+            StartupStage::Platform,
+            move |native: NonSendMut<NativeGilrs>, devices: ResMut<GilrsDevices>| {
+                initialize_native(native, devices, &open)
+            },
+        )?
+        .add_systems(
+            CoreStage::First,
+            poll_native
+                .before(InputSet::ProjectInput)
+                .run_if(needs_input_projection),
+        )?
+        .add_systems(
+            FrameIntent,
+            poll_native
+                .in_set(FrameIntentSet::Prepare)
+                .before(InputSet::ProjectInput)
+                .run_if(needs_input_projection),
+        )?;
+        if self.force_feedback() {
+            app.add_systems(
+                FrameCleanup,
+                apply_native_rumble
+                    .after(resolve_actions)
+                    .before(clear_frame),
+            )?;
+        }
+        Ok(())
     }
 }
 
 impl Default for GilrsInputPlugin {
     fn default() -> Self {
-        Self::new(Some(GamepadRoute::new(
-            InputWindowId::PRIMARY,
-            InputSeatId::PRIMARY,
-        )))
+        Self::new(Some(PRIMARY_ROUTE))
+    }
+}
+
+impl Plugin for GilrsInputPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        self.install(app, open_native)
     }
 }
 
@@ -69,78 +198,101 @@ struct Native {
     next_id: u64,
     started: bool,
     config: GilrsInputPlugin,
+    rumble: NativeRumble,
+    close_after: Option<Instant>,
 }
 
 #[derive(Clone)]
 struct NativeGilrs(Rc<RefCell<Native>>);
 
-impl Plugin for GilrsInputPlugin {
-    fn declaration() -> &'static PluginDeclaration {
-        &DECLARATION
-    }
-
-    fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        let setup = |message: String| PluginError::SetupFailed {
-            plugin: GILRS_INPUT_PLUGIN_ID,
-            message,
-        };
-        if !(1..=64).contains(&self.max_devices) || !(1..=4096).contains(&self.max_events_per_frame)
-        {
-            return Err(setup(
-                "Gilrs requires 1..=64 devices and 1..=4096 events per frame".into(),
-            ));
+fn open_native(ownership: BackendOwnership) -> Result<Gilrs, String> {
+    let force_feedback = match ownership {
+        BackendOwnership::Reusable if cfg!(windows) => false,
+        BackendOwnership::Reusable => {
+            return Err("the native backend requires process ownership on this platform".into());
         }
-        let gilrs = GilrsBuilder::new()
-            .with_force_feedback(false)
+        BackendOwnership::Process { force_feedback } => {
+            if PROCESS_BACKEND_CLAIMED.swap(true, Ordering::Relaxed) {
+                return Err("a process-owned native backend was already started".into());
+            }
+            force_feedback
+        }
+    };
+    // Native handler registration and worker creation can panic inside Gilrs.
+    catch_unwind(|| {
+        GilrsBuilder::new()
+            .with_force_feedback(force_feedback)
             .with_default_filters(false)
             .set_update_state(false)
             .build()
-            .map_err(|error| setup(error.to_string()))?;
-        let owner = Arc::new(());
-        let mut devices = GilrsDevices {
-            owner: Arc::clone(&owner),
-            devices: Vec::new(),
-            closed: false,
-        };
-        let mut next_id = 1;
-        for (id, gamepad) in gilrs.gamepads() {
-            connect(&mut devices, self, &mut next_id, id, gamepad.name())
-                .map_err(|error| setup(error.into()))?;
-        }
-        let native = NativeGilrs(Rc::new(RefCell::new(Native {
-            gilrs: Some(gilrs),
-            owner,
-            next_id,
-            started: false,
-            config: *self,
-        })));
-        app.register_close_participant(
-            RuntimeCloseParticipantId::new("nara.gilrs.native"),
-            native.clone(),
-        )?;
-        app.insert_resource(devices)?;
-        app.world_mut()?.insert_non_send(native);
-        app.add_systems(CoreStage::First, poll_native.before(InputSet::ProjectInput))?;
-        Ok(())
+            .map_err(|error| error.to_string())
+    })
+    .map_err(|_| "Gilrs panicked during initialization".to_owned())?
+}
+
+fn initialize_native(
+    native: NonSendMut<NativeGilrs>,
+    mut devices: ResMut<GilrsDevices>,
+    open: impl FnOnce(BackendOwnership) -> Result<Gilrs, String>,
+) -> Result<(), BevyError> {
+    let Native {
+        gilrs,
+        owner,
+        config,
+        next_id,
+        ..
+    } = &mut *native.0.borrow_mut();
+    if !Arc::ptr_eq(owner, &devices.owner) {
+        return Err(fault("Native gamepad inventory was replaced"));
     }
+    if devices.state != InventoryState::Pending {
+        return Ok(());
+    }
+    match open(config.ownership) {
+        Ok(backend) => {
+            for (_, gamepad) in backend.gamepads().take(config.max_devices + 1) {
+                connect(&mut devices, config, next_id, gamepad).map_err(fault)?;
+            }
+            *gilrs = Some(backend);
+            devices.state = InventoryState::Active;
+        }
+        Err(error) => {
+            devices.state = InventoryState::Unavailable;
+            warn(format_args!("native gamepad input unavailable: {error}"));
+        }
+    }
+    Ok(())
+}
+
+fn warn(message: fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "nara_input: warning: {message}");
+}
+
+fn fault(summary: &'static str) -> BevyError {
+    RuntimeFaultDetail::new("gilrs.input", summary, "nara_input")
+        .expect("static Gilrs fault metadata is valid")
+        .into_bevy_error()
 }
 
 fn connect(
     devices: &mut GilrsDevices,
     config: &GilrsInputPlugin,
     next_id: &mut u64,
-    native: GamepadId,
-    name: &str,
-) -> Result<usize, &'static str> {
+    gamepad: Gamepad<'_>,
+) -> Result<Option<usize>, &'static str> {
+    let native = gamepad.id();
     if let Some(index) = devices
         .devices
         .iter()
         .position(|device| device.native == native)
     {
-        return Ok(index);
+        return Ok(Some(index));
     }
     if devices.devices.len() >= config.max_devices {
-        return Err("Native gamepad device capacity was exceeded");
+        if !std::mem::replace(&mut devices.capacity_warned, true) {
+            warn(format_args!("native gamepad device capacity was exceeded"));
+        }
+        return Ok(None);
     }
     let serial = *next_id;
     *next_id = next_id
@@ -151,12 +303,13 @@ fn connect(
             owner: Arc::clone(&devices.owner),
             serial,
         },
-        name: name.chars().take(128).collect(),
+        name: gamepad.name().chars().take(128).collect(),
         route: config.default_route,
         emitted_route: None,
         native,
+        supports_rumble: config.force_feedback() && gamepad.is_ff_supported(),
     });
-    Ok(devices.devices.len() - 1)
+    Ok(Some(devices.devices.len() - 1))
 }
 
 fn send(
@@ -172,11 +325,16 @@ fn send(
     ));
 }
 
-fn update_route(output: &mut Messages<InputEdge>, device: &mut GilrsDevice) {
+fn update_route(
+    output: &mut Messages<InputEdge>,
+    device: &mut GilrsDevice,
+    rumble: &mut NativeRumble,
+) {
     if device.route == device.emitted_route {
         return;
     }
     if let Some(route) = device.emitted_route {
+        rumble.stop(device.id());
         send(output, route, device.id(), GamepadInputKind::Disconnected);
     }
     if let Some(route) = device.route {
@@ -214,28 +372,25 @@ fn poll_native(
         next_id,
         started,
         config,
+        rumble,
+        ..
     } = &mut *native.0.borrow_mut();
-    let fault = |summary| {
-        RuntimeFaultDetail::new("gilrs.input", summary, "nara_input")
-            .expect("static Gilrs fault metadata is valid")
-            .into_bevy_error()
-    };
-    let gilrs = gilrs
-        .as_mut()
-        .ok_or_else(|| fault("Native gamepad polling has ended"))?;
     if !Arc::ptr_eq(owner, &devices.owner) {
         return Err(fault("Native gamepad inventory was replaced"));
     }
+    let Some(gilrs) = gilrs.as_mut() else {
+        return Ok(());
+    };
     if !*started {
         for device in &mut devices.devices {
-            update_route(&mut output, device);
+            update_route(&mut output, device, rumble);
         }
         *started = true;
     }
     for _ in 0..config.max_events_per_frame {
         let Some(raw) = gilrs.next_event() else {
             for device in &mut devices.devices {
-                update_route(&mut output, device);
+                update_route(&mut output, device, rumble);
             }
             break;
         };
@@ -248,15 +403,12 @@ fn poll_native(
         gilrs.update(&event);
         match event.event {
             EventType::Connected => {
-                let index = connect(
-                    &mut devices,
-                    config,
-                    next_id,
-                    event.id,
-                    gilrs.gamepad(event.id).name(),
-                )
-                .map_err(fault)?;
-                update_route(&mut output, &mut devices.devices[index]);
+                if let Some(gamepad) = gilrs.connected_gamepad(event.id)
+                    && let Some(index) =
+                        connect(&mut devices, config, next_id, gamepad).map_err(fault)?
+                {
+                    update_route(&mut output, &mut devices.devices[index], rumble);
+                }
             }
             EventType::Disconnected => {
                 if let Some(index) = devices
@@ -265,6 +417,7 @@ fn poll_native(
                     .position(|device| device.native == event.id)
                 {
                     let device = devices.devices.remove(index);
+                    rumble.stop(device.id());
                     if let Some(route) = device.emitted_route {
                         send(
                             &mut output,
@@ -272,6 +425,15 @@ fn poll_native(
                             device.id(),
                             GamepadInputKind::Disconnected,
                         );
+                    }
+                    if devices.capacity_warned
+                        && let Some((_, waiting)) = gilrs.gamepads().find(|(id, _)| {
+                            !devices.devices.iter().any(|device| device.native == *id)
+                        })
+                        && let Some(index) =
+                            connect(&mut devices, config, next_id, waiting).map_err(fault)?
+                    {
+                        update_route(&mut output, &mut devices.devices[index], rumble);
                     }
                 }
             }
@@ -298,36 +460,33 @@ impl RuntimeCloseParticipant for NativeGilrs {
         context: &mut RuntimeCloseContext<'_>,
     ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
         let mut native = self.0.borrow_mut();
-        drop(native.gilrs.take());
         if let Ok(Some(mut devices)) = context.get_resource_mut::<GilrsDevices>()
             && Arc::ptr_eq(&devices.owner, &native.owner)
         {
             devices.devices.clear();
-            devices.closed = true;
+            devices.state = InventoryState::Closed;
         }
+        if native.rumble.close() {
+            native.close_after = Some(Instant::now() + FF_CLOSE_GRACE);
+            return Ok(RuntimeCloseProgress::Pending);
+        }
+        drop(native.gilrs.take());
         Ok(RuntimeCloseProgress::Complete)
     }
 
     fn poll_close(
         &mut self,
-        context: &mut RuntimeCloseContext<'_>,
+        _context: &mut RuntimeCloseContext<'_>,
     ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
-        self.begin_close(context)
+        let mut native = self.0.borrow_mut();
+        if native
+            .close_after
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            return Ok(RuntimeCloseProgress::Pending);
+        }
+        native.close_after = None;
+        drop(native.gilrs.take());
+        Ok(RuntimeCloseProgress::Complete)
     }
-}
-
-#[cfg(all(test, windows))]
-#[test]
-#[ignore = "requires Windows Gaming Input on the host"]
-fn native_gilrs_initializes_and_closes_on_its_owner() {
-    use std::time::Duration;
-
-    use nara_app::RuntimeInstance;
-
-    let mut app = App::new();
-    app.add_plugin(crate::InputPlugin).unwrap();
-    app.add_plugin(GilrsInputPlugin::default()).unwrap();
-    let mut runtime = RuntimeInstance::start(app).unwrap();
-    runtime.drive(Duration::ZERO).unwrap();
-    runtime.finish().unwrap();
 }
