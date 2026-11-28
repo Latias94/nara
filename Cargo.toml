@@ -206,6 +206,10 @@ name = "pbr_demo"
 required-features = ["desktop-winit", "render-3d"]
 
 [[example]]
+name = "external_ui_smoke"
+required-features = ["desktop-winit", "presentation-ui", "render-wgpu"]
+
+[[example]]
 name = "headless_server"
 required-features = ["runtime-core"]
 

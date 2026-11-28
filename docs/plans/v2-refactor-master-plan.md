@@ -757,9 +757,47 @@ render work and exclude presentation.
 
 The fresh Night Relay export passed the release game-flow probe on DX12 and Vulkan from a
 separate working directory with a system-only `PATH`. The probe checked paused gameplay and audio,
-live menu cues, resuming on the rebound key, and reload of the saved menu volume. Both backends
+an active menu bus, resuming on the rebound key, and reload of the saved menu volume. Both backends
 presented eight consecutive 3840 × 2160 frames with zero new textures and buffers. The executable
 was 25,377,280 bytes and its 14-entry archive was 147,058 bytes.
+
+### Platform qualification and external adapters
+
+All 27 Nara packages and their local lock entries resolve to 0.1.0. The four Nara lockfiles and
+the companion Open-GPUI lockfile use one WGPU package identity at the accepted revision. The
+dependency and source boundary check passed. Rustdoc built the facade and seven runtime crates
+with all features and broken links treated as errors. `docs/` contains 14 active Markdown documents.
+
+The external UI contract fixture uses only the public facade. It replaces the built-in UI
+plugin, registers an overlay with no cameras, and verifies draw order by reading the composited
+pixels. A deliberately rejected first frame leaves the scene action, cursor, and IME state
+untouched. After a native present, the fixture publishes geometry and window controls, consumes
+the pointer action, and passes an unrelated key to the game. DX12, Vulkan, and WSL2 software
+Vulkan under Xvfb passed.
+
+The PBR fixture's source adapter drove both Cook and Export through the public project API.
+Its Windows export contains a 13,974,016-byte runtime executable and a seven-product, 1,473-byte
+archive. From a separate working directory with a system-only `PATH`, DX12 and Vulkan each loaded
+the mesh, material, texture, skeleton, and two clips and passed PBR, shadow, and skinned animation
+readbacks. Each backend then rendered eight frames with zero new textures and buffers. The archive
+matched the standalone Cook output byte for byte.
+
+Ubuntu 26.04 under WSL2 passed the locked all-feature, all-target workspace check with the ALSA
+and libudev build dependencies. Its software Vulkan adapter, llvmpipe, verified the mixed cooked
+scene with 273 shadowed pixels and eight consecutive frames without GPU buffer or texture creation.
+A WSLg window reached its first presentation. The focused headless test run passed 150 tests
+with one ignored test. A local workspace check completed in 218 seconds using the existing
+target directory.
+
+The `wasm32-unknown-unknown` core check passed with and without input, replay, and profiling.
+An Apple Silicon cross-check passed for the 3D scene facade, CoreAudio bindings, and Gilrs
+using BLAKE3's pure Rust configuration. The full PBR cross-check requires a macOS C toolchain
+for Zstd and is covered by the macOS workspace job once that job runs.
+
+Release sign-off still requires the intended external model importer and UI framework sources,
+Linux hardware with PipeWire and evdev, and macOS hardware with Metal, CoreAudio, and
+GameController. The hosted workflow includes a macOS compile matrix entry. A current hosted cold
+run is needed to measure the 15-minute target.
 
 ## Open-GPUI packages
 

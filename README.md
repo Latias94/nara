@@ -78,10 +78,25 @@ cargo run --locked -p nara_project --example cook_pbr_fixture -- pbr.npak
 cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit,scene-cooked -- --verify-cooked pbr.npak
 ```
 
+Use the same fixture importer to export a standalone game into a new directory.
+
+```text
+cargo run --locked -p nara_project --example cook_pbr_fixture -- --export pbr-dist
+./pbr-dist/pbr-demo --verify-cooked pbr-dist/game.npak
+```
+
+On Windows the executable is `pbr-demo.exe`.
+
 Run the release stress scene to measure mixed rendering and check steady GPU allocations.
 
 ```text
 cargo run --locked --release --example pbr_demo --features render-2d,render-3d,desktop-winit,gpu-timestamps -- --stress
+```
+
+Verify the external UI contract in a native window.
+
+```text
+cargo run --locked --example external_ui_smoke --features desktop-winit,presentation-ui,render-wgpu
 ```
 
 On Linux, audio device support requires the ALSA development headers. Optional gamepad support

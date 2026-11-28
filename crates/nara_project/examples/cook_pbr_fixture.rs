@@ -1,6 +1,12 @@
-//! A small importer adapter for the PBR demo's cooked-asset verification mode.
+//! Cook or export the PBR demo with a project-side importer adapter.
 
-use std::{error::Error, fs, io, path::PathBuf, time::Duration};
+use std::{
+    error::Error,
+    ffi::OsStr,
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedBundle, ImportedProduct, NpakEntryKind,
@@ -12,9 +18,10 @@ use nara_asset::{
     },
 };
 use nara_core::{Affine3A, Vec2, Vec3};
+use nara_project::play::BuildEvent;
 use nara_project::workflow::{
     ProjectTrust,
-    delivery::{cook_project_with_importers, default_importers},
+    delivery::{cook_project_with_importers, default_importers, export_project_with_importers},
 };
 use nara_reflect::{ComponentFieldPath, ComponentTypeId};
 use nara_scene::animation::{
@@ -26,10 +33,18 @@ const FIXTURE_ID: &str = "c5d71085-21ca-49da-9f43-b059e2a9550d";
 const IMPORTER: &str = "example.skinned-quad";
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let destination = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .ok_or("usage: cook_pbr_fixture <output.npak>")?;
+    const USAGE: &str = "usage: cook_pbr_fixture <output.npak> | --export <output-directory>";
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next().ok_or(USAGE)?;
+    let export = first == OsStr::new("--export");
+    let destination = PathBuf::from(if export {
+        args.next().ok_or(USAGE)?
+    } else {
+        first
+    });
+    if args.next().is_some() {
+        return Err(USAGE.into());
+    }
     let project = tempfile::tempdir()?;
     fs::write(
         project.path().join("nara.toml"),
@@ -50,6 +65,34 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut importers = default_importers()?;
     importers.register_limited_adapter(IMPORTER, "2", 4096, import_quad)?;
+    if export {
+        write_fixture_manifest(project.path())?;
+        let report = export_project_with_importers(
+            project.path(),
+            &destination,
+            ProjectTrust::Trusted,
+            importers,
+            || false,
+            |event| match event {
+                BuildEvent::Output(line) => eprintln!("{}", line.text),
+                BuildEvent::Diagnostic { diagnostic, .. } => {
+                    if let Some(rendered) = diagnostic.rendered {
+                        eprint!("{rendered}");
+                    } else {
+                        eprintln!("{}: {}", diagnostic.level, diagnostic.message);
+                    }
+                }
+            },
+        )?;
+        println!(
+            "Exported {} products ({} bytes) to {}",
+            report.assets,
+            report.bytes,
+            destination.display()
+        );
+        return Ok(());
+    }
+
     let report = cook_project_with_importers(
         project.path(),
         ProjectTrust::Untrusted,
@@ -73,6 +116,44 @@ fn main() -> Result<(), Box<dyn Error>> {
         report.bytes,
         destination.display()
     );
+    Ok(())
+}
+
+fn write_fixture_manifest(project: &Path) -> Result<(), Box<dyn Error>> {
+    let engine = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .ok_or("expected nara_project inside the Nara repository")?;
+    let example = serde_json::to_string(&engine.join("examples/pbr_demo.rs"))?;
+    let nara = serde_json::to_string(engine)?;
+    fs::write(
+        project.join("Cargo.toml"),
+        format!(
+            r#"
+[package]
+name = "pbr-demo"
+version = "0.1.0"
+edition = "2024"
+default-run = "pbr-demo"
+publish = false
+
+[features]
+render-2d = ["nara/render-2d"]
+scene-cooked = ["nara/scene-cooked"]
+debug-draw = ["nara/debug-draw"]
+gpu-timestamps = ["nara/gpu-timestamps"]
+
+[dependencies]
+nara = {{ path = {nara}, default-features = false, features = ["render-3d", "desktop-winit"] }}
+
+[[bin]]
+name = "pbr-demo"
+path = {example}
+required-features = ["render-2d", "scene-cooked"]
+"#
+        ),
+    )?;
+    fs::copy(engine.join("Cargo.lock"), project.join("Cargo.lock"))?;
     Ok(())
 }
 
