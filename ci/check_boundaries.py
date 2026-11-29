@@ -80,6 +80,7 @@ if __name__ == "__main__":
     model_parser = r"baozi(?:[-_]|$)|nara_import_baozi$"
     fret = r"fret(?:[-_]|$)"
     shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$|{model_parser}|{fret}")
+    export_assets = re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image|block_compression)$")
     check_dependencies("nara", re.compile(rf"{editor}|ctrlc$|{model_parser}|{fret}"), "--all-features")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):
         check_dependencies(
@@ -92,7 +93,7 @@ if __name__ == "__main__":
         "physics-2d,audio-device,presentation-2d,presentation-ui,desktop-winit,render-wgpu",
     )
     check_dependencies(
-        "nara", re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image)$"),
+        "nara", export_assets,
         "--no-default-features", "--features", "desktop-winit,render-3d,scene-cooked",
     )
     check_dependencies(
@@ -100,7 +101,7 @@ if __name__ == "__main__":
         "--features", "desktop",
     )
     check_dependencies(
-        "nara-reference-game", re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image)$"),
+        "nara-reference-game", export_assets,
         "--manifest-path", "reference-game/Cargo.toml", "--no-default-features", "--features", "desktop",
     )
     check_dependencies(

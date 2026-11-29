@@ -1,0 +1,327 @@
+use std::{sync::Arc, time::Duration};
+
+use nara_asset::model::{
+    Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes, VertexSkin,
+};
+use nara_core::{Color, Mat4, Vec3, Vec4};
+use nara_ecs::World;
+use nara_render_core::{
+    Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
+    build_image_render_frame_packet,
+    gpu::{
+        GpuContext, RenderInput, RenderPass, RenderPassContext, Renderer, WgpuRenderError,
+        post_process::HdrSettings,
+    },
+    graph::PassId,
+};
+use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+
+use crate::{
+    Camera3d, DirectionalLight, Gpu3dPass, Material3d, Mesh3d, PointLight, Projection3d,
+    SkinnedMesh, StandardMaterial,
+};
+
+use super::{DEPTH_FORMAT, MsaaSamples};
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
+    let mut world = World::new();
+    world.insert_resource(HdrSettings::default());
+    add_quad(&mut world, 0.6, MaterialAlphaMode::Blend, Vec3::ONE);
+    add_quad(&mut world, -0.2, MaterialAlphaMode::Blend, Vec3::Y);
+    add_quad(
+        &mut world,
+        0.8,
+        MaterialAlphaMode::Mask { cutoff: 0.5 },
+        Vec3::Y,
+    );
+    add_quad(&mut world, 0.4, MaterialAlphaMode::Blend, Vec3::X);
+    add_quad(&mut world, 0.0, MaterialAlphaMode::Opaque, Vec3::Z);
+
+    let extent = Extent2d::new(32, 16).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let target = RenderTarget::Image(image.image());
+    let camera = world.spawn(Camera3d::default()).id();
+    let prior_camera = world.spawn(Camera3d::default()).id();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 2.0,
+        near: 0.1,
+        far: 10.0,
+    };
+    let viewport = ViewportRect::new(8, 0, 16, 16).unwrap();
+    let full_raster = ViewportRect::from_extent(extent).unwrap();
+    let prior = ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: prior_camera,
+        target,
+        order: -1,
+        viewport: full_raster,
+        mapping: projection
+            .view_mapping(Mat4::from_translation(Vec3::Z * -2.0), full_raster)
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Clear(Color::rgb(1.0, 1.0, 0.0)),
+    };
+    let view = ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target,
+        order: 0,
+        viewport,
+        mapping: projection
+            .view_mapping(Mat4::from_translation(Vec3::Z * 2.0), viewport)
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Load,
+    };
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    println!(
+        "3D prepass readback on {:?}",
+        gpu.adapter().get_info().backend
+    );
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .unwrap();
+    renderer
+        .passes_mut()
+        .register_view_overlay(
+            ViewDimension::ThreeD,
+            PassId("test.3d_depth_overlay"),
+            DepthOverlay {
+                view: view.id,
+                pipeline: None,
+            },
+        )
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let stride = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let readback = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nara_3d_prepass_readback"),
+        size: u64::from(stride * extent.height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let cases = [
+        (MsaaSamples::Off, ViewLoadOp::Load, [255, 255, 0, 255]),
+        (MsaaSamples::X4, ViewLoadOp::Clear(Color::WHITE), [255; 4]),
+        (MsaaSamples::X4, ViewLoadOp::Load, [255, 255, 0, 255]),
+        (MsaaSamples::X4, ViewLoadOp::Load, [255, 255, 0, 255]),
+    ];
+    for (index, (samples, load, outside)) in cases.into_iter().enumerate() {
+        if index == 1 {
+            world.spawn((
+                DirectionalLight {
+                    shadows_enabled: true,
+                    ..Default::default()
+                },
+                GlobalTransform3d::IDENTITY,
+            ));
+            world.spawn((
+                PointLight {
+                    shadows_enabled: true,
+                    ..Default::default()
+                },
+                GlobalTransform3d::IDENTITY,
+            ));
+        }
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        let mut views = ExtractedViews::default();
+        views.push(prior);
+        views.push(ExtractedView { load, ..view });
+        let frame = build_image_render_frame_packet(generation, index as u64, &views, image)
+            .unwrap()
+            .unwrap();
+        let input = RenderInput::capture(&world, frame);
+        let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+        assert_eq!(report.world_instances(input.packet().target()), 5);
+        if index == cases.len() - 1 {
+            assert_eq!(report.work.created_texture_calls, 0);
+            assert_eq!(report.work.created_buffer_calls, 0);
+        }
+        let mut encoder = gpu.device().create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            output.native_texture().unwrap().as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    bytes_per_row: Some(stride),
+                    ..Default::default()
+                },
+            },
+            wgpu::Extent3d {
+                width: extent.width,
+                height: extent.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = gpu.queue().submit([encoder.finish()]);
+        let (mapped, received) = std::sync::mpsc::channel();
+        let bytes = readback.slice(..);
+        bytes.map_async(wgpu::MapMode::Read, move |result| {
+            mapped.send(result).unwrap()
+        });
+        let timeout = Duration::from_secs(10);
+        gpu.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(timeout),
+            })
+            .unwrap();
+        received.recv_timeout(timeout).unwrap().unwrap();
+        let read = bytes.get_mapped_range().unwrap();
+        let pixel = |x: usize, y: usize| &read[(stride as usize * y + x * 4)..][..4];
+        assert_eq!(pixel(0, 7), outside, "{samples:?}, {load:?}");
+        assert_eq!(pixel(20, 7), [0, 255, 0, 255], "{samples:?}, {load:?}");
+        assert_eq!(pixel(11, 4), [255, 0, 255, 255], "{samples:?}, {load:?}");
+        assert_eq!(pixel(20, 4), [0, 255, 0, 255], "{samples:?}, {load:?}");
+        let left = pixel(11, 7);
+        assert!(
+            left.iter()
+                .zip([225, 188, 225, 255])
+                .all(|(&actual, expected)| actual.abs_diff(expected) <= 3),
+            "{samples:?}, {load:?}: {left:?}",
+        );
+        drop(read);
+        readback.unmap();
+    }
+    renderer.check_errors().unwrap();
+}
+
+struct DepthOverlay {
+    view: RenderViewId,
+    pipeline: Option<wgpu::RenderPipeline>,
+}
+
+impl RenderPass for DepthOverlay {
+    fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        let view = *context
+            .active_view()
+            .expect("graph scheduled a view overlay");
+        let depth = context
+            .view_depth()
+            .expect("3D view supplies overlay depth");
+        assert_eq!(depth.view.texture().sample_count(), 1);
+        assert_eq!(depth.format, DEPTH_FORMAT);
+        assert_eq!(depth.extent, context.target.extent);
+        if view.id != self.view {
+            return Ok(());
+        }
+        let pipeline = self.pipeline.get_or_insert_with(|| {
+            let shader = context.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(
+                    r#"
+                    @vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+                        let positions = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+                        return vec4f(positions[index], 0.85, 1.0);
+                    }
+                    @fragment fn fs() -> @location(0) vec4f {
+                        return vec4f(1.0, 0.0, 1.0, 1.0);
+                    }
+                    "#.into(),
+                ),
+            });
+            context.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: context.target.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+        let mut pass = context
+            .begin_color_pass_with_view_depth("3D prepass depth probe", wgpu::LoadOp::Load)
+            .expect("overlay depth is read-only");
+        pass.set_scissor_rect(view.viewport.physical_x, 4, view.viewport.physical_width, 1);
+        pass.set_pipeline(pipeline);
+        pass.draw(0..3, 0..1);
+        Ok(())
+    }
+}
+
+fn add_quad(world: &mut World, depth: f32, alpha: MaterialAlphaMode, color: Vec3) {
+    let masked = matches!(alpha, MaterialAlphaMode::Mask { .. });
+    let offset = if masked { Vec3::NEG_X } else { Vec3::ZERO };
+    let mesh = MeshAsset::new(
+        [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            .map(|(x, y)| Vec3::new(x, y, depth) + offset)
+            .to_vec(),
+        vec![0, 1, 2, 0, 2, 3],
+        MeshAttributes {
+            colors: masked.then(|| vec![Vec4::ZERO, Vec4::ONE, Vec4::ONE, Vec4::ZERO]),
+            skin: masked.then(|| {
+                vec![
+                    VertexSkin {
+                        joints: [0; 4],
+                        weights: [1.0, 0.0, 0.0, 0.0]
+                    };
+                    4
+                ]
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let material = Material3dAsset::new(Material3dDescriptor {
+        alpha_mode: alpha,
+        base_color: Color::rgba(
+            1.0,
+            1.0,
+            1.0,
+            if alpha == MaterialAlphaMode::Blend {
+                0.5
+            } else {
+                1.0
+            },
+        ),
+        ..Default::default()
+    })
+    .unwrap();
+    let [red, green, blue] = color.to_array();
+    let shader = Material3d::from_wgsl(&format!(
+        "fn material_color(input: MaterialInput) -> vec3f {{ return vec3f({red:.1}, {green:.1}, {blue:.1}); }}"
+    ))
+    .unwrap();
+    let mut entity = world.spawn((
+        Mesh3d(Arc::new(mesh)),
+        StandardMaterial(Arc::new(material)),
+        shader,
+        GlobalTransform3d::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    if masked {
+        entity.insert(SkinnedMesh::new(vec![Mat4::from_translation(Vec3::X)]).unwrap());
+    }
+}

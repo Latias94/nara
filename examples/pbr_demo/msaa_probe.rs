@@ -28,6 +28,19 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
     world.resource_mut::<RenderImageTargets>().insert(image);
     let target = RenderTarget::Image(image.image());
+    #[cfg(feature = "render-2d")]
+    for (order, clear_color) in [(-1, Some(Color::rgb(0.0, 0.0, 0.32))), (1, None)] {
+        world.spawn((
+            Camera2d {
+                target,
+                clear_color,
+                order,
+                ..Default::default()
+            },
+            Transform2d::default(),
+        ));
+    }
+    #[cfg(not(feature = "render-2d"))]
     world.spawn((
         Camera3d {
             target,

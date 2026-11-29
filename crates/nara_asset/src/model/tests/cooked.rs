@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::image::AnisotropyClamp;
 use CookedModelAssetError::InvalidCooked;
 
 fn check_envelope<T>(
@@ -170,12 +171,16 @@ fn nmat3_round_trips_material_slots_and_alpha_modes() {
         ..Material3dDescriptor::default()
     })
     .unwrap();
-    for asset in [opaque, material(), blend] {
+    let mut textured = material().descriptor().clone();
+    let base_color = textured.base_color_texture.as_mut().unwrap();
+    base_color.sampler.anisotropy_clamp = AnisotropyClamp::MAX;
+    let textured = Material3dAsset::new(textured).unwrap();
+    for asset in [opaque, textured, blend] {
         let bytes = asset.encode_cooked().unwrap();
         let decoded = Material3dAsset::from_cooked(&bytes).unwrap();
         assert_eq!(decoded, asset);
         assert_eq!(decoded.encode_cooked().unwrap(), bytes);
-        check_envelope(&bytes, b"NMAT3", 1, Material3dAsset::from_cooked);
+        check_envelope(&bytes, b"NMAT3", 2, Material3dAsset::from_cooked);
     }
 }
 
@@ -192,6 +197,8 @@ fn nmat3_rejects_invalid_texture_tags_references_and_factors() {
         (FIRST_SAMPLER - 1, 2),
         (FIRST_SAMPLER, 2),
         (FIRST_SAMPLER + 3, 3),
+        (FIRST_SAMPLER + 5, 0),
+        (FIRST_SAMPLER + 5, 17),
     ] {
         let mut invalid = bytes.clone();
         invalid[offset] = tag;
@@ -202,6 +209,13 @@ fn nmat3_rejects_invalid_texture_tags_references_and_factors() {
     }
 
     let mut invalid = bytes.clone();
+    invalid[5..7].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        Material3dAsset::from_cooked(&invalid),
+        Err(CookedModelAssetError::UnsupportedVersion(1))
+    ));
+
+    invalid.clone_from(&bytes);
     invalid[FIRST_IMAGE..][..16].fill(0);
     assert!(matches!(
         Material3dAsset::from_cooked(&invalid),

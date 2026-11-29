@@ -21,18 +21,21 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
   Reuse frame buffers with `FrameRingBuffer`.
   Rebuild `DirtyTileChunk` GPU data only for affected chunks. Keep synchronous pipeline validation
   out of frame submission and return device failures through the normal surface lifecycle.
-- `RenderGraph` orders pass dependencies and allocates compatible transients across disjoint
-  lifetimes. `RenderFrameBuilder` groups immutable views by physical destination and orders image
-  producers before consumers. Passes sample declared frame images within the same GPU submission.
-  The desktop runner admits the game's `RenderImageTargets` alongside the window. Cameras with
-  orthographic 2D and reverse-Z 3D projections share the view packet and execute in camera order.
+- `RenderGraph` compiles a pass sequence for each physical destination. Each in-place update
+  writes a new logical version of the same attachment and waits for readers of its previous
+  version. Separate attachments with identical descriptors share a slot only when their
+  lifetimes do not overlap. Scratch textures with `COPY_DST` stay exclusive within a
+  submission because queue uploads run before the encoded passes. `RenderFrameBuilder`
+  groups views by destination and orders image
+  producers before consumers. All destinations record into one encoder and sample declared
+  frame images in the same submission. The game can render to both its window and image targets.
 - GPU preparation consumes resolved and decoded product snapshots. Mesh and material identities
   belong to the asset store, and external model parser types stay in the source importer.
-- Window and offscreen targets use the same host. The 2D and 3D plugins each register a
-  `RenderViewPass` for their dimension. Each registered pass completes the lifetime of
-  its scratch attachments before yielding to the next pass. The shared HDR composite applies tone
-  mapping and optional bloom before overlays. An explicit virtual-resolution `WorldCanvas` retains
-  its nearest-sampled composite and letterbox when effects are enabled.
+- Window and offscreen targets use the same host. The 2D and 3D plugins declare the nodes and
+  attachments of each `RenderViewPass`. Cameras execute in packet order, including each view's
+  overlays. Lighting and bloom record as graph nodes, and the composite applies tone mapping
+  before screen overlays. An explicit virtual-resolution `WorldCanvas` retains its nearest
+  sampling and letterboxing when effects are enabled.
 - Targets with 3D views default to ACES and multiscale bloom when bloom is enabled. `HdrSettings`
   selects the tone mapper and bloom filter for either dimension. A `Material3d` shader extends
   stock PBR color with optional typed `MaterialParameters` and retains the mesh pipeline's coverage,
@@ -42,6 +45,9 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
   a shared BRDF lookup texture and an analytic procedural fallback. Directional lights use
   stabilized cascades. Shadowed point and spot lights share one reverse-Z tile atlas. Compatible
   unskinned opaque and masked instances share draws within each camera's visibility set.
+  An opaque and masked reverse-Z prepass supplies depth to shading, ordered translucency,
+  and overlays. IBL bake scratch belongs to the graph, while cached environment products
+  belong to the 3D renderer.
 - 2D lighting composites a premultiplied sprite and tile layer into each 2D view before HDR.
   It reuses per-view uniform buffers and bindings, and considers only blockers intersecting each
   light's circle. World-space tile buffers follow tile and transform revisions. Native 2D view

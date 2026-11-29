@@ -931,6 +931,34 @@ raw WGPU probes still panic in 30.0.2 if a surface is destroyed with an acquired
 Nara borrows the surface for the lifetime of each acquired frame and presents or discards it
 before surface release or reconfiguration.
 
+### Texture mipmaps and compiled GPU passes
+
+NIMG v2 stores tightly packed mip levels and supports BC4, BC5, and BC7. The Baozi importer
+bakes separate texture products by sampling role and preserves explicit base-level-only
+sampling. Color averages run in linear light and tangent-space normals are renormalized.
+Devices without BC support expand the cooked blocks at upload time. NMAT3 and NTLS v2
+retain mip selection and the bounded anisotropy clamp. Older products need to be re-cooked.
+
+Each destination runs a compiled graph in the frame's single encoder and submission. The graph
+orders 3D cascades, local shadows, depth, opaque and transparent draws, MSAA seed and depth
+resolve, 2D sprites and tiles, lighting, individual Bloom steps, compositing, and overlays.
+In-place attachment versions wait for previous readers. Unrelated attachments share a slot
+only when their complete descriptors match and their lifetimes are disjoint. The graph owns
+scratch attachment leases through submission, including the radiance intermediate on a cold
+IBL bake. Screen overlays also run with no cameras.
+
+On Windows 11 with a GeForce RTX 4090, both DX12 and Vulkan sampled all four test mip levels
+of BC4, BC5, and sRGB BC7 with native compression and on a separate device with BC disabled.
+The backends agreed on depth-masked skinned geometry and ordered transparency, including a
+four-sample subviewport. Both passed the PBR, local-shadow, IBL, and mixed-camera MSAA
+probes. The mixed-camera probe preserved preceding pixels and found 82 antialiased edge
+pixels. Both Fret probes matched 13,608 HUD pixels across the PBR and zero-camera cases.
+The window probes also verified Fret's IME handoff after presentation. A two-overlay readback
+confirmed that queue uploads no longer overwrite another overlay's scratch texture before execution.
+The native PBR and Fret probes retained their eight-frame zero-allocation checks.
+The locked Windows workspace passed 1,184 regular tests. The dependency checks passed
+and confirmed that the block encoder is absent from exported game builds.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

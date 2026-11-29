@@ -45,9 +45,13 @@ inspector, prefab overrides, and property animation. Use compact `PackedU16`, `P
   Product links refer to the archive's exact keys. NMDL version 2 gives each model node an
   animation target UUID and maps each skin palette slot to its model node. Re-cook NMDL version 1
   products. Runtime loading uses format-independent data.
-- Cook PNGs to a binary RGBA8 image value and sprite material descriptors to stable shader UUIDs
-  and linear RGBA uniforms. Validate each referenced WGSL fragment against the stock 2D material
-  interface before including it in the archive.
+- Cook image products to NIMG v2 with an explicit mip count and tightly packed levels. PNGs
+  default to RGBA8 and can opt into mip generation. Model textures use a role-appropriate
+  filter and may use BC7, BC5, or BC4 when the base extent is block-aligned. A device without
+  BC support expands those formats during upload. NMAT3 and NTLS version 2 preserve the sampler's
+  mip selection and 1×–16× anisotropy limit. Re-cook NIMG, NMAT3, and NTLS version 1 products.
+- Cook sprite material descriptors to stable shader UUIDs and linear RGBA uniforms. Validate each
+  referenced WGSL fragment against the stock 2D material interface before including it in the archive.
 - Let the game own its save snapshots separately from its cooked asset and scene formats.
 - The runtime preloads scenes and their product dependencies through the asset server. A ready
   preload can activate an additive instance or replace the main scene at the scene update boundary.

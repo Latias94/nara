@@ -14,11 +14,11 @@ use nara_window::{Window, WindowResolution};
 use crate::{
     ExtractedView, ExtractedViews, RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId,
     ViewLoadOp, ViewMapping2d, ViewportRect, WorldCanvas,
-    build_render_frame_packet_with_world_canvas,
+    build_render_frame_packet_with_world_canvas, graph::PassId,
 };
 
 use super::*;
-use crate::gpu::{RenderPass, TextureCache};
+use crate::gpu::{GraphPass, RenderPass, TextureCache, ViewGraph};
 
 const EDITOR_PASS: PassId = PassId("test.editor");
 
@@ -402,23 +402,152 @@ fn offscreen_targets_apply_backpressure_until_a_lease_returns() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn overlays_can_upload_to_distinct_scratch_textures_in_one_submission() {
+    struct UploadScratch {
+        x: u32,
+        pixel: [u8; 4],
+    }
+
+    impl RenderPass for UploadScratch {
+        fn scratch_textures(
+            &self,
+            _: Extent2d,
+            format: wgpu::TextureFormat,
+        ) -> Vec<PooledTextureDescriptor> {
+            vec![PooledTextureDescriptor {
+                usage: wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                ..PooledTextureDescriptor::target(Extent2d::new(1, 1).unwrap(), format)
+            }]
+        }
+
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            let scratch = context
+                .scratch_texture(0)?
+                .texture
+                .ok_or(WgpuRenderError::DeviceLost)?;
+            context.write_texture(
+                scratch.as_image_copy(),
+                &self.pixel,
+                Default::default(),
+                scratch.size(),
+            );
+            context.encoder.copy_texture_to_texture(
+                scratch.as_image_copy(),
+                wgpu::TexelCopyTextureInfo {
+                    origin: wgpu::Origin3d {
+                        x: self.x,
+                        y: 0,
+                        z: 0,
+                    },
+                    ..context.target.view.texture().as_image_copy()
+                },
+                scratch.size(),
+            );
+            Ok(())
+        }
+    }
+
+    let mut renderer = gpu();
+    let extent = Extent2d::new(2, 1).unwrap();
+    let world = World::new();
+    let input = RenderInput::capture(&world, window_packet(extent, None, Color::BLACK));
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    for (id, overlay) in [
+        (PassId("test.red"), UploadScratch { x: 0, pixel: red }),
+        (PassId("test.green"), UploadScratch { x: 1, pixel: green }),
+    ] {
+        renderer.passes_mut().register_overlay(id, overlay).unwrap();
+    }
+    let gpu = renderer.context().clone();
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("overlay upload readback"),
+        size: size(extent),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let report = renderer
+        .render_to_view(
+            &world,
+            &input,
+            RenderTargetView {
+                view: &view,
+                extent,
+                format: texture.format(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        read(gpu.device(), gpu.queue(), &texture, extent),
+        [red, green]
+    );
+    assert_eq!(report.work.created_texture_calls, 2);
+    let warm = renderer
+        .render_to_view(
+            &world,
+            &input,
+            RenderTargetView {
+                view: &view,
+                extent,
+                format: texture.format(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        read(gpu.device(), gpu.queue(), &texture, extent),
+        [red, green]
+    );
+    assert_eq!(warm.work.created_texture_calls, 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
     use std::{cell::Cell, rc::Rc};
 
     struct ScratchView;
     impl crate::gpu::RenderViewPass for ScratchView {
-        fn execute(
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            _: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let color = graph.next_version(graph.scene_color());
+            let depth = graph.transient(
+                "test.depth",
+                PooledTextureDescriptor {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    ..PooledTextureDescriptor::target(
+                        graph.extent(),
+                        wgpu::TextureFormat::Depth32Float,
+                    )
+                },
+            );
+            graph.add_pass(PassId("test.scratch"), 0, &[], &[color, depth]);
+            graph.set_scene_color(color);
+            Ok(())
+        }
+
+        fn record(
             &mut self,
             context: &mut RenderPassContext<'_>,
             _: &ExtractedView,
+            _: u8,
+            pass: GraphPass<'_>,
         ) -> Result<(), WgpuRenderError> {
-            context.transient_texture(PooledTextureDescriptor {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                ..PooledTextureDescriptor::target(
-                    context.target.extent,
-                    wgpu::TextureFormat::Depth32Float,
-                )
-            })?;
+            assert_eq!(
+                pass.write(1)?.target.format,
+                wgpu::TextureFormat::Depth32Float
+            );
             context.clear(Color::BLACK);
             Ok(())
         }
@@ -484,18 +613,27 @@ fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
 fn oversized_submissions_report_capacity_even_with_an_empty_pool() {
     struct ScratchTextures;
     impl crate::gpu::RenderViewPass for ScratchTextures {
-        fn execute(
-            &mut self,
-            context: &mut RenderPassContext<'_>,
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
             _: &ExtractedView,
         ) -> Result<(), WgpuRenderError> {
-            let descriptor = PooledTextureDescriptor::target(
-                context.target.extent,
-                wgpu::TextureFormat::Rgba16Float,
-            );
-            for _ in 0..TextureCache::MAX_ACTIVE {
-                context.transient_texture(descriptor)?;
-            }
+            let descriptor =
+                PooledTextureDescriptor::target(graph.extent(), wgpu::TextureFormat::Rgba16Float);
+            let writes: Vec<_> = (0..TextureCache::MAX_ACTIVE)
+                .map(|_| graph.transient("test.over_budget", descriptor))
+                .collect();
+            graph.add_pass(PassId("test.over_budget"), 0, &[], &writes);
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+            _: u8,
+            _: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
             Ok(())
         }
     }

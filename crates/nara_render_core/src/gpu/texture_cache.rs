@@ -62,6 +62,12 @@ impl PooledTextureDescriptor {
         self
     }
 
+    /// `COPY_DST` allows queue writes, which run before the whole submission.
+    /// These textures may be reused after completion, not within the same submission.
+    pub(super) fn can_alias(&self) -> bool {
+        !self.usage.contains(wgpu::TextureUsages::COPY_DST)
+    }
+
     fn resolved_view_dimension(self) -> wgpu::TextureViewDimension {
         use wgpu::{TextureDimension, TextureViewDimension};
 

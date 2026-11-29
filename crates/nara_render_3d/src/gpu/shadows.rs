@@ -139,21 +139,19 @@ pub(super) fn resolution(device: &wgpu::Device) -> u32 {
     SHADOW_RESOLUTION.min(device.limits().max_texture_dimension_2d)
 }
 
-pub(super) fn descriptor(resolution: u32, active: bool) -> PooledTextureDescriptor {
-    let side = if active { resolution } else { 1 };
-    let layers = if active { CASCADE_COUNT as u32 } else { 1 };
+pub(super) fn descriptor(resolution: u32) -> PooledTextureDescriptor {
     PooledTextureDescriptor {
         size: wgpu::Extent3d {
-            width: side,
-            height: side,
-            depth_or_array_layers: layers,
+            width: resolution,
+            height: resolution,
+            depth_or_array_layers: CASCADE_COUNT as u32,
         },
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..PooledTextureDescriptor::target(
             Extent2d {
-                width: side,
-                height: side,
+                width: resolution,
+                height: resolution,
             },
             DEPTH_FORMAT,
         )

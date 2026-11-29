@@ -5,28 +5,20 @@ use nara_window::WindowId;
 
 use crate::{
     ClearColor, Color, Extent2d, RenderFrame, RenderFramePacket, RenderFrameTarget,
-    RenderImagePacket, ViewDimension,
-    graph::{CompiledRenderGraph, PassId, RenderGraph, ResourceId},
+    RenderImagePacket, ViewDimension, ViewLoadOp,
 };
 
 use super::{
     GpuContext, GpuFrameResources, PooledTextureDescriptor, PostProcess2d, RenderPassContext,
-    RenderPassRegistry, RenderTargetView, TextureCacheStats, TextureLease, WgpuImageOutput,
-    WgpuNativeWorkStats, WgpuRenderError,
+    RenderPassRegistry, RenderTargetView, TextureCacheStats, WgpuImageOutput, WgpuNativeWorkStats,
+    WgpuRenderError,
     canvas::CanvasPipelines,
-    post_process::{
-        BloomInput, BloomMode, HdrSettings, PostProcessInput, PostProcessPass, ToneMapping,
-    },
+    frame_graph::{FrameDeclaration, FrameNode, FramePlan, GraphBindings},
+    post_process::{BloomMode, HdrSettings, PostProcessPass, ToneMapping},
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
-
-const SCENE_PASS: PassId = PassId("nara.scene");
-const COMPOSITE_PASS: PassId = PassId("nara.composite");
-const SCENE_COLOR: ResourceId = ResourceId("scene.color");
-const BLOOM_SCRATCH: [ResourceId; 2] = [ResourceId("bloom.a"), ResourceId("bloom.b")];
-const COMPOSITED_COLOR: ResourceId = ResourceId("composited.color");
 
 /// Immutable view packet and target-wide rendering settings for one destination.
 #[derive(Clone)]
@@ -120,16 +112,13 @@ pub struct Renderer {
     resources: GpuFrameResources,
     canvas: CanvasPipelines,
     post_process: PostProcessPass,
-    plans: Vec<(
-        FramePlanKey,
-        Arc<CompiledRenderGraph<PooledTextureDescriptor>>,
-    )>,
+    plans: Vec<Arc<FramePlan>>,
     passes: RenderPassRegistry,
 }
 
 impl Renderer {
     pub fn new(context: GpuContext) -> Self {
-        let resources = GpuFrameResources::new(context.device());
+        let resources = GpuFrameResources::new(&context);
         Self {
             #[cfg(feature = "gpu-timestamps")]
             timing: super::GpuTimestampProfiler::new(&context),
@@ -307,32 +296,24 @@ impl Renderer {
     fn compile_frame_plan(
         &mut self,
         frame: &RenderInput,
+        format: wgpu::TextureFormat,
         hdr: Option<HdrSettings>,
-    ) -> Result<Arc<CompiledRenderGraph<PooledTextureDescriptor>>, WgpuRenderError> {
-        let canvas = frame.packet.world_canvas();
-        let key = FramePlanKey {
-            extent: canvas.map_or(frame.packet.target().extent(), |canvas| canvas.extent()),
-            canvas: canvas.is_some(),
-            hdr: hdr.is_some(),
-            bloom: hdr
-                .filter(|_| frame.post_process.has_bloom())
-                .map(|hdr| hdr.bloom),
-        };
-        if let Some((_, graph)) = self.plans.iter().find(|(previous, graph)| {
-            *previous == key
-                && graph.pass_order()[1 + usize::from(key.canvas || key.hdr)..]
-                    .iter()
-                    .copied()
-                    .eq(self.passes.overlay_ids())
-        }) {
-            return Ok(Arc::clone(graph));
+    ) -> Result<Arc<FramePlan>, WgpuRenderError> {
+        let declaration =
+            FrameDeclaration::new(frame, self.context.device(), format, hdr, &self.passes)?;
+        if let Some(plan) = self
+            .plans
+            .iter()
+            .find(|plan| plan.declaration == declaration)
+        {
+            return Ok(Arc::clone(plan));
         }
-        let graph = Arc::new(key.compile(&self.passes)?);
+        let plan = Arc::new(declaration.compile()?);
         if self.plans.len() == 8 {
             self.plans.remove(0);
         }
-        self.plans.push((key, Arc::clone(&graph)));
-        Ok(graph)
+        self.plans.push(Arc::clone(&plan));
+        Ok(plan)
     }
 
     fn record_target(
@@ -346,18 +327,14 @@ impl Renderer {
     ) -> Result<usize, WgpuRenderError> {
         let needs_hdr = self.passes.prepare_views(world, frame.packet());
         let hdr = frame.hdr.or_else(|| needs_hdr.then(HdrSettings::default));
-        let plan = self.compile_frame_plan(frame, hdr)?;
+        let format = target.map_or(WgpuImageOutput::FORMAT, |target| target.format);
+        let plan = self.compile_frame_plan(frame, format, hdr)?;
+        let descriptors = plan.graph.slot_descriptors();
         self.resources
-            .check_available(plan.slot_descriptors(), usize::from(target.is_none()))?;
-        self.resources.next_scope();
-        let scratch = plan
-            .slot_descriptors()
-            .iter()
-            .map(|&descriptor| {
-                self.resources
-                    .transient_texture(&self.context, descriptor, work)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .check_available(descriptors, usize::from(target.is_none()))?;
+        let slots = self
+            .resources
+            .graph_textures(&self.context, descriptors, work)?;
         let output = if target.is_none() {
             let RenderFrameTarget::Image(packet) = frame.packet.target() else {
                 return Err(WgpuRenderError::InvalidTarget(
@@ -376,9 +353,12 @@ impl Renderer {
         let target = target
             .or_else(|| output.as_ref().and_then(|(_, output)| output.target()))
             .ok_or(WgpuRenderError::DeviceLost)?;
-        let lease = |id| plan.slot(id).map(|slot| &*scratch[slot]);
-        let attachment = |id| lease(id).map(TextureLease::target);
-        let scene_target = attachment(SCENE_COLOR).unwrap_or(target);
+        let bindings = GraphBindings {
+            graph: &plan.graph,
+            slots: &slots,
+            output: target,
+        };
+        let scene_target = plan.scene_target(bindings);
         let mut context = RenderPassContext::new(
             &self.context,
             encoder,
@@ -389,47 +369,68 @@ impl Renderer {
         )
         .with_frame_images(images);
 
+        self.post_process.begin_target();
         let recorded = (|| {
-            for pass in plan.pass_order() {
-                context.target = if *pass == SCENE_PASS {
-                    scene_target
-                } else {
-                    target
-                };
-                match *pass {
-                    SCENE_PASS => {
-                        if frame.packet.views().is_empty() {
-                            context.clear(frame.clear);
-                        }
-                        for view in frame.packet.views() {
-                            self.passes.execute_view(&mut context, view)?;
-                        }
+            let views = frame.packet.views();
+            for compiled in plan.graph.passes() {
+                let pass = bindings.pass(compiled);
+                match compiled.node {
+                    FrameNode::Clear(view) => {
+                        let view = view.map(|index| views[index]);
+                        let clear = match view.map(|view| view.load) {
+                            Some(ViewLoadOp::Clear(clear)) => clear,
+                            _ => frame.clear,
+                        };
+                        context.set_node(pass.write(0)?.target, view, None, None);
+                        context.clear(clear);
                     }
-                    COMPOSITE_PASS => {
-                        if let Some(hdr) = hdr {
-                            let bloom = match hdr.bloom {
-                                BloomMode::Classic => attachment(BLOOM_SCRATCH[0])
-                                    .zip(attachment(BLOOM_SCRATCH[1]))
-                                    .map(|(a, b)| BloomInput::Classic([a, b])),
-                                BloomMode::MipChain => lease(BLOOM_SCRATCH[0])
-                                    .and_then(TextureLease::texture)
-                                    .map(BloomInput::MipChain),
-                            };
-                            self.post_process.execute(
+                    FrameNode::View { view, step } => {
+                        context.set_node(scene_target, Some(views[view]), None, None);
+                        self.passes
+                            .record_view(&mut context, &views[view], step, pass)?;
+                    }
+                    FrameNode::ViewOverlay {
+                        view,
+                        overlay,
+                        depth,
+                    } => {
+                        let depth = depth
+                            .then(|| pass.read(1).map(|depth| depth.target))
+                            .transpose()?;
+                        context.set_node(
+                            pass.write(0)?.target,
+                            Some(views[view]),
+                            depth,
+                            Some(pass),
+                        );
+                        self.passes.record_overlay(overlay, true, &mut context)?;
+                    }
+                    FrameNode::PostProcess(step) => {
+                        context.set_node(target, None, None, None);
+                        self.post_process.record(
+                            &mut context,
+                            step,
+                            pass,
+                            frame.post_process(),
+                            hdr.ok_or(WgpuRenderError::InvalidTarget(
+                                "missing HDR settings in frame plan",
+                            ))?,
+                        )?;
+                    }
+                    FrameNode::Canvas => {
+                        context.set_node(pass.write(0)?.target, None, None, None);
+                        if let Some(canvas) = frame.packet.world_canvas() {
+                            self.canvas.composite(
                                 &mut context,
-                                PostProcessInput {
-                                    scene: scene_target,
-                                    bloom,
-                                },
-                                frame.post_process(),
-                                hdr,
+                                pass.read(0)?.target.view,
+                                canvas,
                             )?;
-                        } else if let Some(canvas) = frame.packet.world_canvas() {
-                            self.canvas
-                                .composite(&mut context, scene_target.view, canvas)?;
                         }
                     }
-                    overlay => self.passes.execute(overlay, &mut context)?,
+                    FrameNode::Overlay(overlay) => {
+                        context.set_node(pass.write(0)?.target, None, None, Some(pass));
+                        self.passes.record_overlay(overlay, false, &mut context)?;
+                    }
                 }
             }
             Ok(context.world_instances)
@@ -538,63 +539,5 @@ impl Renderer {
             report: rendered?,
             images,
         })
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FramePlanKey {
-    extent: Extent2d,
-    canvas: bool,
-    hdr: bool,
-    bloom: Option<BloomMode>,
-}
-
-impl FramePlanKey {
-    fn compile(
-        self,
-        passes: &RenderPassRegistry,
-    ) -> Result<CompiledRenderGraph<PooledTextureDescriptor>, WgpuRenderError> {
-        let mut graph = RenderGraph::new();
-        let mut color = SCENE_COLOR;
-        if self.hdr || self.canvas {
-            let format = if self.hdr {
-                PostProcessPass::FORMAT
-            } else {
-                WgpuImageOutput::FORMAT
-            };
-            graph.transient(
-                SCENE_COLOR,
-                PooledTextureDescriptor::target(self.extent, format),
-            );
-            graph.import(COMPOSITED_COLOR);
-            let writes = [COMPOSITED_COLOR, BLOOM_SCRATCH[0], BLOOM_SCRATCH[1]];
-            let count = match self.bloom {
-                None => 1,
-                Some(BloomMode::Classic) => {
-                    let half = Extent2d {
-                        width: self.extent.width.div_ceil(2),
-                        height: self.extent.height.div_ceil(2),
-                    };
-                    for id in BLOOM_SCRATCH {
-                        graph.transient(id, PooledTextureDescriptor::target(half, format));
-                    }
-                    3
-                }
-                Some(BloomMode::MipChain) => {
-                    graph.transient(
-                        BLOOM_SCRATCH[0],
-                        PostProcessPass::bloom_texture_descriptor(self.extent),
-                    );
-                    2
-                }
-            };
-            graph.add_pass(COMPOSITE_PASS, &[SCENE_COLOR], &writes[..count], &[]);
-            color = COMPOSITED_COLOR;
-        } else {
-            graph.import(SCENE_COLOR);
-        }
-        graph.add_pass(SCENE_PASS, &[], &[SCENE_COLOR], &[]);
-        passes.append_overlays(&mut graph, color);
-        Ok(graph.compile()?)
     }
 }

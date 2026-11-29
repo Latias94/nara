@@ -20,6 +20,7 @@ use super::{
 };
 
 pub(super) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const DEPTH_SHADER: &str = include_str!("depth.wgsl");
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct MeshPipeline {
@@ -63,6 +64,7 @@ enum PipelineKind {
         Option<[u8; 32]>,
     ),
     Sky(wgpu::TextureFormat, MsaaSamples),
+    Depth(MeshPipeline, MsaaSamples),
     Shadow(MeshPipeline),
 }
 
@@ -71,15 +73,19 @@ pub(super) struct Pipelines {
     mesh_pipeline_layout: wgpu::PipelineLayout,
     parameterized_mesh_layout: wgpu::PipelineLayout,
     sky_pipeline_layout: wgpu::PipelineLayout,
+    depth_pipeline_layout: wgpu::PipelineLayout,
+    masked_depth_pipeline_layout: wgpu::PipelineLayout,
     shadow_pipeline_layout: wgpu::PipelineLayout,
     masked_shadow_pipeline_layout: wgpu::PipelineLayout,
     pub(super) view_layout: wgpu::BindGroupLayout,
+    pub(super) depth_view_layout: wgpu::BindGroupLayout,
     pub(super) geometry_layout: wgpu::BindGroupLayout,
     pub(super) material_layout: wgpu::BindGroupLayout,
     pub(super) parameter_layout: wgpu::BindGroupLayout,
     pub(super) shadow_camera_layout: wgpu::BindGroupLayout,
     pub(super) shadow_sampler: wgpu::Sampler,
     entries: RenderPipelineCache<PipelineKind>,
+    depth_entries: RenderPipelineCache<PipelineKind>,
 }
 
 impl Pipelines {
@@ -115,6 +121,14 @@ impl Pipelines {
                 brdf,
                 ibl_sampler,
             ],
+        );
+        let depth_view_layout = layout(
+            "nara_3d_depth_view",
+            &[buffer_entry::<ViewData>(
+                0,
+                VERTEX,
+                wgpu::BufferBindingType::Uniform,
+            )],
         );
         let geometry_layout = layout(
             "nara_3d_geometry",
@@ -184,22 +198,21 @@ impl Pipelines {
             bind_group_layouts: &[Some(&view_layout)],
             immediate_size: 0,
         });
+        let depth_only_layout = |label, camera, masked| {
+            let layouts = [Some(camera), Some(&geometry_layout), Some(&material_layout)];
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &layouts[..2 + usize::from(masked)],
+                immediate_size: 0,
+            })
+        };
+        let depth_pipeline_layout = depth_only_layout("nara_3d_depth", &depth_view_layout, false);
+        let masked_depth_pipeline_layout =
+            depth_only_layout("nara_3d_depth_mask", &depth_view_layout, true);
         let shadow_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("nara_3d_shadow"),
-                bind_group_layouts: &[Some(&shadow_camera_layout), Some(&geometry_layout)],
-                immediate_size: 0,
-            });
+            depth_only_layout("nara_3d_shadow", &shadow_camera_layout, false);
         let masked_shadow_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("nara_3d_shadow_mask"),
-                bind_group_layouts: &[
-                    Some(&shadow_camera_layout),
-                    Some(&geometry_layout),
-                    Some(&material_layout),
-                ],
-                immediate_size: 0,
-            });
+            depth_only_layout("nara_3d_shadow_mask", &shadow_camera_layout, true);
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nara_3d_shadow_compare"),
             compare: Some(wgpu::CompareFunction::GreaterEqual),
@@ -209,22 +222,26 @@ impl Pipelines {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_3d_pbr"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(STOCK_SHADER)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned([STOCK_SHADER, DEPTH_SHADER].concat())),
         });
         Self {
             shader,
             mesh_pipeline_layout,
             parameterized_mesh_layout,
             sky_pipeline_layout,
+            depth_pipeline_layout,
+            masked_depth_pipeline_layout,
             shadow_pipeline_layout,
             masked_shadow_pipeline_layout,
             view_layout,
+            depth_view_layout,
             geometry_layout,
             material_layout,
             parameter_layout,
             shadow_camera_layout,
             shadow_sampler,
             entries: RenderPipelineCache::new(device, 128),
+            depth_entries: RenderPipelineCache::new(device, 48),
         }
     }
 
@@ -260,13 +277,27 @@ impl Pipelines {
         self.get(PipelineKind::Shadow(key), frame, None)
     }
 
+    pub(super) fn depth(
+        &mut self,
+        key: MeshPipeline,
+        samples: MsaaSamples,
+        frame: u64,
+    ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
+        self.get(PipelineKind::Depth(key, samples), frame, None)
+    }
+
     fn get(
         &mut self,
         kind: PipelineKind,
         frame: u64,
         custom: Option<&Material3d>,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
-        let (pipeline, ()) = self.entries.get_or_try_create(kind, frame, |device| {
+        let entries = if matches!(kind, PipelineKind::Depth(..)) {
+            &mut self.depth_entries
+        } else {
+            &mut self.entries
+        };
+        let (pipeline, ()) = entries.get_or_try_create(kind, frame, |device| {
             let (layout, vertex, fragment, primitive, write, compare, target) = match kind {
                 PipelineKind::Mesh(key, format, _, _) => (
                     if custom.and_then(Material3d::uniform_data).is_some() {
@@ -281,8 +312,12 @@ impl Pipelines {
                         Alpha::Blend => "fs_blend",
                     }),
                     key.primitive(),
-                    key.alpha != Alpha::Blend,
-                    wgpu::CompareFunction::GreaterEqual,
+                    false,
+                    if key.alpha == Alpha::Blend {
+                        wgpu::CompareFunction::GreaterEqual
+                    } else {
+                        wgpu::CompareFunction::Equal
+                    },
                     Some(color_target(format, key.alpha == Alpha::Blend)),
                 ),
                 PipelineKind::Sky(format, _) => (
@@ -293,6 +328,19 @@ impl Pipelines {
                     false,
                     wgpu::CompareFunction::Always,
                     Some(color_target(format, true)),
+                ),
+                PipelineKind::Depth(key, _) => (
+                    if key.alpha == Alpha::Mask {
+                        &self.masked_depth_pipeline_layout
+                    } else {
+                        &self.depth_pipeline_layout
+                    },
+                    "vs_mesh",
+                    (key.alpha == Alpha::Mask).then_some("fs_depth_mask"),
+                    key.primitive(),
+                    true,
+                    wgpu::CompareFunction::GreaterEqual,
+                    None,
                 ),
                 PipelineKind::Shadow(key) => (
                     if key.alpha == Alpha::Mask {
@@ -312,7 +360,9 @@ impl Pipelines {
             let has_color = target.is_some();
             let targets = [target];
             let samples = match kind {
-                PipelineKind::Mesh(_, _, samples, _) | PipelineKind::Sky(_, samples) => samples,
+                PipelineKind::Mesh(_, _, samples, _)
+                | PipelineKind::Sky(_, samples)
+                | PipelineKind::Depth(_, samples) => samples,
                 PipelineKind::Shadow(_) => MsaaSamples::Off,
             };
             let create = |shader: &wgpu::ShaderModule| {
@@ -373,6 +423,38 @@ impl Pipelines {
             Ok((pipeline, ()))
         })?;
         Ok(pipeline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    use super::*;
+
+    #[test]
+    fn masked_depth_shader_validates_with_invariant_mesh_position() {
+        let source = [STOCK_SHADER, DEPTH_SHADER].concat();
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        let mesh = module
+            .entry_points
+            .iter()
+            .find(|entry| entry.name == "vs_mesh")
+            .unwrap();
+        let output = mesh.function.result.as_ref().unwrap();
+        let naga::TypeInner::Struct { members, .. } = &module.types[output.ty].inner else {
+            panic!("the mesh vertex entry must return its raster varyings");
+        };
+        assert!(members.iter().any(|member| matches!(
+            member.binding,
+            Some(naga::Binding::BuiltIn(naga::BuiltIn::Position {
+                invariant: true
+            }))
+        )));
     }
 }
 

@@ -7,7 +7,7 @@ use baozi::{
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use nara_asset::{
     AssetImporter, AssetMeta, AssetSourcePath, ImportedBundle,
-    image::ImageAsset,
+    image::{ImageAsset, ImageFormat},
     model::{MeshAsset, ModelAsset, ModelPrimitive},
 };
 use nara_core::Vec4;
@@ -19,9 +19,13 @@ const PIXELS: [u8; 8] = [96, 144, 192, 128, 192, 144, 96, 255];
 const OBJ: &[u8] = b"mtllib mats/palette.mtl\nusemtl paint\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";
 
 fn png() -> Vec<u8> {
+    encode_png(&PIXELS, 1, 2)
+}
+
+fn encode_png(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     PngEncoder::new(&mut bytes)
-        .write_image(&PIXELS, 1, 2, ExtendedColorType::Rgba8)
+        .write_image(pixels, width, height, ExtendedColorType::Rgba8)
         .unwrap();
     bytes
 }
@@ -125,7 +129,7 @@ fn ply_uses_the_runtime_default_with_vertex_colors() {
     );
 }
 
-fn gltf() -> ImportReport {
+fn gltf(image: &[u8]) -> ImportReport {
     let json = br#"{
       "asset": {"version": "2.0"},
       "extensionsUsed": ["KHR_materials_emissive_strength"],
@@ -150,8 +154,8 @@ fn gltf() -> ImportReport {
         {"bufferView":3,"componentType":5126,"type":"VEC4","count":3}
       ],
       "images": [{"uri":"unused.png"},{"uri":"shared.png","mimeType":"image/png"}],
-      "samplers": [{"minFilter":9986,"magFilter":9729,"wrapS":33648,"wrapT":33071}],
-      "textures": [{"source":1,"sampler":0},{"source":1}],
+      "samplers": [{"minFilter":9986,"magFilter":9729,"wrapS":33648,"wrapT":33071},{"minFilter":9729}],
+      "textures": [{"source":1,"sampler":0},{"source":1,"sampler":1}],
       "materials": [{},{
         "name":"Surface",
         "pbrMetallicRoughness": {
@@ -182,7 +186,7 @@ fn gltf() -> ImportReport {
         &[
             ("mesh.gltf", json),
             ("mesh.bin", &buffer),
-            ("shared.png", &png()),
+            ("shared.png", image),
         ],
     )
 }
@@ -202,8 +206,8 @@ fn obj(map_options: &str) -> ImportReport {
 }
 
 #[test]
-fn gltf_image_is_shared_by_transfer_and_preserves_the_five_slots() {
-    let report = gltf();
+fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
+    let report = gltf(&encode_png(&[128, 128, 255, 128].repeat(16), 4, 4));
     let meta = meta();
     let ctx = ImportContext::new(&meta, "pc");
     let mut products = Vec::new();
@@ -222,7 +226,7 @@ fn gltf_image_is_shared_by_transfer_and_preserves_the_five_slots() {
             .filter_map(|p| p.effective_material())
             .all(|m| refs.contains_key(&m.id()))
     );
-    assert_eq!(products.len(), 4);
+    assert_eq!(products.len(), 6);
     assert_eq!(product(selected).kind, NpakEntryKind::Material3d);
     assert_eq!(
         Material3dAsset::from_cooked(&product(implicit).bytes)
@@ -245,31 +249,40 @@ fn gltf_image_is_shared_by_transfer_and_preserves_the_five_slots() {
     let mr = d.metallic_roughness_texture.unwrap();
     let normal = d.normal_texture.unwrap();
     assert_eq!(base.image, d.emissive_texture.unwrap().image);
-    assert_eq!(mr.image, d.occlusion_texture.unwrap().image);
-    assert_eq!(mr.image, normal.image);
-    assert_ne!(base.image, mr.image);
     assert_eq!(base.uv_set, TextureUvSet::Uv0);
     assert_eq!(normal.uv_set, TextureUvSet::Uv1);
     assert_eq!(normal.sampler.address_mode_u, AddressMode::Repeat);
+    assert_eq!(normal.sampler.mipmap_filter, MipmapFilterMode::BaseOnly);
     assert_eq!(
         base.sampler,
         SamplerDescriptor {
             min_filter: FilterMode::Nearest,
             mag_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Linear,
             address_mode_u: AddressMode::MirrorRepeat,
             address_mode_v: AddressMode::ClampToEdge,
+            ..SamplerDescriptor::LINEAR_CLAMP
         }
     );
-    assert_eq!(product(selected).dependencies.len(), 2);
-    for (image_ref, color) in [
-        (base.image, ImageColorSpace::Srgb),
-        (mr.image, ImageColorSpace::Linear),
+    assert_eq!(product(selected).dependencies.len(), 4);
+    for (image_ref, color, format) in [
+        (base.image, ImageColorSpace::Srgb, ImageFormat::Bc7),
+        (mr.image, ImageColorSpace::Linear, ImageFormat::Bc7),
+        (normal.image, ImageColorSpace::Linear, ImageFormat::Bc5),
+        (
+            d.occlusion_texture.unwrap().image,
+            ImageColorSpace::Linear,
+            ImageFormat::Bc4,
+        ),
     ] {
         assert!(product(selected).dependencies.contains(&image_ref));
         let image = ImageAsset::from_cooked(&product(image_ref).bytes).unwrap();
         assert_eq!(image.color_space(), color);
-        assert_eq!(image.pixels(), PIXELS);
+        assert_eq!(image.format(), format);
+        assert_eq!(image.mip_level_count(), 3);
+        let tail = image.mips().last().unwrap();
+        assert_eq!((tail.extent.width, tail.extent.height), (1, 1));
+        assert_eq!(tail.bytes.len(), format.bytes_per_block() as usize);
     }
 }
 
@@ -303,6 +316,8 @@ fn obj_uses_rough_diffuse_and_the_mtl_qualified_image() {
         .unwrap();
     let image = ImageAsset::from_cooked(&image.bytes).unwrap();
     assert_eq!(image.color_space(), ImageColorSpace::Srgb);
+    assert_eq!(image.format(), ImageFormat::Rgba8);
+    assert_eq!(image.mip_level_count(), 2);
     assert_eq!(image.pixels(), PIXELS);
 }
 

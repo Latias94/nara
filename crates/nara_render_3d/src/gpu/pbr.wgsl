@@ -73,6 +73,7 @@ const DIRECTIONAL: u32 = 0u;
 const SPOT: u32 = 2u;
 const HAS_NORMAL_MAP: u32 = 1u;
 const REFLECTED_TRANSFORM: u32 = 2u;
+const TWO_CHANNEL_NORMAL_MAP: u32 = 4u;
 const SKY_PROCEDURAL: u32 = 2u;
 const SKY_HDR: u32 = 3u;
 
@@ -120,7 +121,7 @@ fn skin(vertex: Vertex, draw: DrawData) -> mat4x4<f32> {
 }
 
 struct Varyings {
-    @builtin(position) position: vec4<f32>,
+    @invariant @builtin(position) position: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) tangent: vec4<f32>,
@@ -176,9 +177,12 @@ fn surface_normals(input: Varyings, draw: DrawData, front: bool) -> SurfaceNorma
     let uv = select_uv(input.uv0, input.uv1, draw.uv_mask, 2u);
     let du = dpdx(uv);
     let dv = dpdy(uv);
-    let texture_normal = textureSample(normal_image, normal_sampler, uv).xyz * 2.0 - 1.0;
+    var texture_normal = textureSample(normal_image, normal_sampler, uv).xyz * 2.0 - 1.0;
     if (draw.flags & HAS_NORMAL_MAP) == 0u {
         return SurfaceNormals(n, geometric);
+    }
+    if (draw.flags & TWO_CHANNEL_NORMAL_MAP) != 0u {
+        texture_normal.z = sqrt(max(0.0, 1.0 - dot(texture_normal.xy, texture_normal.xy)));
     }
 
     // Asset tangents are defined for UV0. Derive the basis for UV1 or absent tangents.

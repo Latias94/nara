@@ -31,9 +31,12 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
     use nara_ecs::{Entity, World};
     use nara_render_core::{
         Color, Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
-        RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
-        build_image_render_frame_packet,
-        gpu::{GpuContext, RenderInput, RenderPass, Renderer, WgpuNativeWorkStats},
+        RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewMapping2d,
+        ViewportRect, build_image_render_frame_packet,
+        gpu::{
+            GpuContext, GraphPass, RenderInput, RenderViewPass, Renderer, ViewGraph,
+            WgpuNativeWorkStats,
+        },
         graph::PassId,
     };
 
@@ -46,7 +49,7 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
         first_frame: bool,
     }
 
-    impl RenderPass for Probe {
+    impl RenderViewPass for Probe {
         fn begin_frame(&mut self) {
             self.cache.begin_frame();
         }
@@ -55,10 +58,32 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
             self.cache.abort_frame();
         }
 
-        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-            let maps = self
-                .cache
-                .resolve(context, Some(IblSource::Ldr(&self.image)))?;
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            _view: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            if self.cache.needs_bake(IblSource::Ldr(&self.image)) {
+                let scratch = graph.transient("test.ibl_radiance", radiance_descriptor());
+                graph.add_pass(PassId("test.ibl_bake"), 0, &[], &[scratch]);
+            }
+            graph.add_pass(PassId("test.ibl_readback"), 1, &[], &[]);
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            _view: &ExtractedView,
+            step: u8,
+            pass: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            let source = IblSource::Ldr(&self.image);
+            if step == 0 {
+                let scratch = pass.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
+                return self.cache.bake(context, source, scratch);
+            }
+            let maps = self.cache.bindings(context, Some(source))?;
             if std::mem::take(&mut self.first_frame) {
                 return Err(WgpuRenderError::InvalidTarget(REJECT));
             }
@@ -96,8 +121,8 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_overlay(
-            PassId("test.ibl_bake"),
+        .register_view_pass(
+            ViewDimension::TwoD,
             Probe {
                 cache: IblCache::default(),
                 image: ImageAsset::new(

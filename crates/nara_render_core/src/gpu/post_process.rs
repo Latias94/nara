@@ -8,11 +8,14 @@ use std::collections::HashMap;
 
 use nara_ecs::Resource;
 
-use crate::{Extent2d, WorldCanvasFrame};
+use crate::{
+    Extent2d, WorldCanvasFrame,
+    graph::{PassId, PassIndex, RenderGraph, ResourceId},
+};
 
 use super::{
-    PooledTextureDescriptor, RenderPassContext, RenderTargetView, WgpuRenderError,
-    premultiplied_clear_color,
+    GraphPass, PooledTextureDescriptor, RenderPassContext, RenderTargetView, WgpuRenderError,
+    frame_graph::FrameNode, premultiplied_clear_color,
 };
 use bloom::BloomPipelines;
 use effects_2d::{nonnegative, unit};
@@ -57,115 +60,81 @@ pub enum BloomMode {
     MipChain,
 }
 
-/// Scratch attachments leased by the host through the GPU submission.
-#[derive(Clone, Copy)]
-pub enum BloomInput<'a> {
-    /// Two half-resolution HDR targets, rounded up for odd scene extents.
-    /// Each view must be a sampled and renderable 2D view of its own single-layer,
-    /// single-mip, single-sample [`PostProcessPass::FORMAT`] texture.
-    Classic([RenderTargetView<'a>; 2]),
-    /// A texture matching [`PostProcessPass::bloom_texture_descriptor`].
-    MipChain(&'a wgpu::Texture),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PostProcessStep {
+    Bloom(BloomStep),
+    Composite(Option<BloomMode>),
 }
 
-/// The scene and scratch attachments supplied by the host's render graph.
-#[derive(Clone, Copy)]
-pub struct PostProcessInput<'a> {
-    pub scene: RenderTargetView<'a>,
-    /// Scratch is required when [`PostProcess2d::has_bloom`] is true.
-    pub bloom: Option<BloomInput<'a>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BloomStep {
+    Extract(BloomMode),
+    Horizontal,
+    Vertical,
+    Downsample { fine_mip: u32 },
+    Upsample { fine_mip: u32 },
 }
 
-/// Composites a linear scene into the final color attachment before overlays.
 #[derive(Default)]
-pub struct PostProcessPass {
+pub(super) struct PostProcessPass {
     native: Option<NativePostProcess>,
 }
 
 impl PostProcessPass {
-    pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+    pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-    /// Describes the single transient texture used by [`BloomMode::MipChain`].
-    #[must_use]
-    pub fn bloom_texture_descriptor(scene: Extent2d) -> PooledTextureDescriptor {
-        const MAX_BLOOM_MIPS: u32 = 6;
+    /// The mip depth bucket used to reuse graphs across fractional radius changes.
+    pub(super) fn bloom_mip_steps(extent: Extent2d, radius: f32) -> u32 {
+        bloom::mip_depth(extent, clamped_bloom_radius(extent, radius)).ceil() as u32
+    }
 
-        let mut descriptor = PooledTextureDescriptor::target(bloom_extent(scene), Self::FORMAT);
-        descriptor.mip_level_count = descriptor
-            .size
-            .max_mips(descriptor.dimension)
-            .min(MAX_BLOOM_MIPS);
-        descriptor
+    pub(super) fn declare(
+        graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+        scene: ResourceId,
+        output: ResourceId,
+        extent: Extent2d,
+        after: &[PassIndex],
+        bloom: Option<(BloomMode, f32)>,
+    ) {
+        let mut reads = [scene; 2];
+        let (read_count, composite_after) = if let Some((mode, radius)) = bloom {
+            reads[1] = bloom::declare(graph, scene, extent, after, mode, radius);
+            (2, &[][..])
+        } else {
+            (1, after)
+        };
+        graph.add_pass(
+            PassId("nara.composite"),
+            FrameNode::PostProcess(PostProcessStep::Composite(bloom.map(|(mode, _)| mode))),
+            &reads[..read_count],
+            &[output],
+            composite_after,
+        );
     }
 
     /// Ages cached bindings once per submission, including frames that skip this pass.
-    pub fn begin_frame(&mut self) {
+    pub(super) fn begin_frame(&mut self) {
         if let Some(native) = &mut self.native {
             native.bindings.begin_frame();
         }
     }
 
-    /// Records bloom and the final composite into the host's encoder.
-    pub fn execute(
+    pub(super) fn begin_target(&mut self) {
+        if let Some(native) = &mut self.native {
+            native.target = None;
+        }
+    }
+
+    pub(super) fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        input: PostProcessInput<'_>,
+        step: PostProcessStep,
+        pass: GraphPass<'_>,
         effects: PostProcess2d,
         hdr: HdrSettings,
     ) -> Result<(), WgpuRenderError> {
-        let target = context.target;
-        if input.scene.extent.is_empty() || target.extent.is_empty() {
-            return Err(WgpuRenderError::InvalidTarget("empty post-process extent"));
-        }
-        let scratch = match (effects.has_bloom(), hdr.bloom, input.bloom) {
-            (false, _, _) => None,
-            (true, BloomMode::Classic, Some(scratch @ BloomInput::Classic(attachments))) => {
-                validate_classic_bloom(input.scene, target, attachments)?;
-                Some(scratch)
-            }
-            (true, BloomMode::MipChain, Some(scratch @ BloomInput::MipChain(texture))) => {
-                if !matches_bloom_texture(
-                    texture,
-                    Self::bloom_texture_descriptor(input.scene.extent),
-                ) {
-                    return Err(WgpuRenderError::InvalidTarget("invalid bloom mip texture"));
-                }
-                Some(scratch)
-            }
-            _ => {
-                return Err(WgpuRenderError::InvalidTarget(
-                    "missing scratch for the selected bloom mode",
-                ));
-            }
-        };
-
-        let canvas = context.frame.world_canvas();
-        let viewport = canvas.map(CanvasViewport::new);
-        let rect = viewport.map_or(
-            [
-                0.0,
-                0.0,
-                target.extent.width as f32,
-                target.extent.height as f32,
-            ],
-            CanvasViewport::edges,
-        );
-        let clear = canvas.map_or(wgpu::Color::TRANSPARENT, |canvas| {
-            premultiplied_clear_color(canvas.bar_color())
-        });
-        let settings = Settings::new(
-            effects,
-            hdr.tone_mapping,
-            input.scene.extent,
-            rect,
-            target.format,
-        );
-        let uniform = context.upload_buffer(
-            "nara_post_process_settings",
-            wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&settings),
-        )?;
-
+        let source = pass.read(0)?;
+        let output = pass.write(0)?;
         let device = context.device;
         if self
             .native
@@ -177,104 +146,110 @@ impl PostProcessPass {
         let native = self
             .native
             .get_or_insert_with(|| NativePostProcess::new(device));
-        let scene = native.bindings.texture(device, input.scene.view);
-        let uniform = native.bindings.uniform(device, &uniform);
-        let bloom = scratch.map(|scratch| {
-            native
-                .bloom
-                .get_or_insert_with(|| {
-                    BloomPipelines::new(device, &native.shader, &native.bindings.layouts)
-                })
-                .record(
+        if matches!(
+            step,
+            PostProcessStep::Bloom(BloomStep::Extract(_)) | PostProcessStep::Composite(None)
+        ) {
+            native.target = Some(TargetSettings::upload(
+                context,
+                &mut native.bindings,
+                source.target.extent,
+                effects,
+                hdr,
+            )?);
+        }
+        match step {
+            PostProcessStep::Bloom(step) => {
+                let settings = native
+                    .target
+                    .as_ref()
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "missing post-process target settings",
+                    ))?;
+                native.bloom.record(
                     context,
                     &native.shader,
                     &mut native.bindings,
-                    scratch,
-                    [&scene, &uniform],
-                    settings.bloom_radius,
+                    step,
+                    [source, output],
+                    settings,
                 )
-        });
-        let composite = native
-            .composites
-            .entry((target.format, bloom.is_some()))
-            .or_insert_with(|| {
-                let (layout, entry_point) = if bloom.is_some() {
-                    (
-                        &native.bindings.layouts.composite_bloom,
-                        "fs_composite_bloom",
-                    )
-                } else {
-                    (&native.bindings.layouts.with_settings, "fs_composite")
-                };
-                FullscreenPipeline::new(
-                    device,
-                    &native.shader,
-                    layout,
-                    target.format,
-                    "nara_post_composite",
-                    ["vs_main", entry_point],
-                    None,
+            }
+            PostProcessStep::Composite(mode) => {
+                let bloom = mode
+                    .map(|mode| {
+                        bloom::bind_result(device, &mut native.bindings, pass.read(1)?, mode)
+                    })
+                    .transpose()?;
+                record_composite(
+                    context,
+                    native,
+                    source.target,
+                    output.target,
+                    bloom.as_ref(),
                 )
-            });
-
-        let mut pass = composite.begin(context.encoder, target.view, wgpu::LoadOp::Clear(clear));
-        if viewport.is_none_or(|viewport| viewport.apply(&mut pass)) {
-            if let Some(bloom) = &bloom {
-                composite.draw(&mut pass, &[&scene, &uniform, bloom]);
-            } else {
-                composite.draw(&mut pass, &[&scene, &uniform]);
             }
         }
-        Ok(())
     }
 }
 
-fn bloom_extent(scene: Extent2d) -> Extent2d {
-    Extent2d {
-        width: scene.width.div_ceil(2),
-        height: scene.height.div_ceil(2),
-    }
-}
-
-fn validate_classic_bloom(
+fn record_composite(
+    context: &mut RenderPassContext<'_>,
+    native: &mut NativePostProcess,
     scene: RenderTargetView<'_>,
     target: RenderTargetView<'_>,
-    attachments: [RenderTargetView<'_>; 2],
+    bloom: Option<&wgpu::BindGroup>,
 ) -> Result<(), WgpuRenderError> {
-    let extent = bloom_extent(scene.extent);
-    let descriptor = PooledTextureDescriptor::target(extent, PostProcessPass::FORMAT);
-    let textures = attachments.map(|attachment| attachment.view.texture());
-    for (attachment, texture) in attachments.into_iter().zip(textures) {
-        if attachment.extent != extent
-            || attachment.format != descriptor.format
-            || !matches_bloom_texture(texture, descriptor)
-        {
-            return Err(WgpuRenderError::InvalidTarget(
-                "invalid classic bloom attachment",
-            ));
-        }
-    }
-
-    if textures[0] == textures[1]
-        || textures
-            .into_iter()
-            .any(|texture| texture == scene.view.texture() || texture == target.view.texture())
+    let settings = native
+        .target
+        .as_ref()
+        .ok_or(WgpuRenderError::InvalidTarget(
+            "missing post-process target settings",
+        ))?;
+    let device = context.device;
+    let scene = native.bindings.texture(device, scene.view);
+    let composite = native
+        .composites
+        .entry((target.format, bloom.is_some()))
+        .or_insert_with(|| {
+            let (layout, entry_point) = if bloom.is_some() {
+                (
+                    &native.bindings.layouts.composite_bloom,
+                    "fs_composite_bloom",
+                )
+            } else {
+                (&native.bindings.layouts.with_settings, "fs_composite")
+            };
+            FullscreenPipeline::new(
+                device,
+                &native.shader,
+                layout,
+                target.format,
+                "nara_post_composite",
+                ["vs_main", entry_point],
+                None,
+            )
+        });
+    let mut pass = composite.begin(
+        context.encoder,
+        target.view,
+        wgpu::LoadOp::Clear(settings.clear),
+    );
+    if settings
+        .viewport
+        .is_none_or(|viewport| viewport.apply(&mut pass))
     {
-        return Err(WgpuRenderError::InvalidTarget(
-            "classic bloom attachments must use distinct textures",
-        ));
+        if let Some(bloom) = bloom {
+            composite.draw(&mut pass, &[&scene, &settings.uniform, bloom]);
+        } else {
+            composite.draw(&mut pass, &[&scene, &settings.uniform]);
+        }
     }
     Ok(())
 }
 
-fn matches_bloom_texture(texture: &wgpu::Texture, descriptor: PooledTextureDescriptor) -> bool {
-    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-    texture.size() == descriptor.size
-        && texture.format() == descriptor.format
-        && texture.dimension() == descriptor.dimension
-        && texture.sample_count() == descriptor.sample_count
-        && texture.mip_level_count() == descriptor.mip_level_count
-        && texture.usage().contains(usage)
+fn clamped_bloom_radius(scene: Extent2d, radius: f32) -> f32 {
+    nonnegative(radius).min(scene.width.max(scene.height) as f32)
 }
 
 const HALF_FLOAT_MAX: f32 = 65_504.0;
@@ -312,7 +287,6 @@ impl Settings {
             ]
         });
         let bloom = effects.bloom;
-        let max_radius = scene.width.max(scene.height) as f32;
         let vignette = effects.vignette;
         // Float outputs can carry the headroom of the linear scene raster.
         let rgb_limit = match format.remove_srgb_suffix() {
@@ -329,7 +303,7 @@ impl Settings {
             bloom_intensity: bloom.map_or(0.0, |bloom| {
                 nonnegative(bloom.intensity).min(HALF_FLOAT_MAX)
             }),
-            bloom_radius: bloom.map_or(0.0, |bloom| nonnegative(bloom.radius).min(max_radius)),
+            bloom_radius: bloom.map_or(0.0, |bloom| clamped_bloom_radius(scene, bloom.radius)),
             vignette_intensity: vignette.map_or(0.0, |vignette| unit(vignette.intensity)),
             vignette_smoothness: vignette.map_or(0.0, |vignette| unit(vignette.smoothness)),
             rgb_limit,
@@ -339,12 +313,66 @@ impl Settings {
     }
 }
 
+struct TargetSettings {
+    uniform: wgpu::BindGroup,
+    mip_depth: f32,
+    viewport: Option<CanvasViewport>,
+    clear: wgpu::Color,
+}
+
+impl TargetSettings {
+    fn upload(
+        context: &mut RenderPassContext<'_>,
+        bindings: &mut PostProcessBindings,
+        scene_extent: Extent2d,
+        effects: PostProcess2d,
+        hdr: HdrSettings,
+    ) -> Result<Self, WgpuRenderError> {
+        let target = context.target;
+        if scene_extent.is_empty() || target.extent.is_empty() {
+            return Err(WgpuRenderError::InvalidTarget("empty post-process extent"));
+        }
+        let canvas = context.frame.world_canvas();
+        let viewport = canvas.map(CanvasViewport::new);
+        let rect = viewport.map_or(
+            [
+                0.0,
+                0.0,
+                target.extent.width as f32,
+                target.extent.height as f32,
+            ],
+            CanvasViewport::edges,
+        );
+        let clear = canvas.map_or(wgpu::Color::TRANSPARENT, |canvas| {
+            premultiplied_clear_color(canvas.bar_color())
+        });
+        let settings = Settings::new(effects, hdr.tone_mapping, scene_extent, rect, target.format);
+        let buffer = context.upload_buffer(
+            "nara_post_process_settings",
+            wgpu::BufferUsages::UNIFORM,
+            bytemuck::bytes_of(&settings),
+        )?;
+        let mip_depth = if hdr.bloom == BloomMode::MipChain && effects.has_bloom() {
+            bloom::mip_depth(scene_extent, settings.bloom_radius)
+        } else {
+            0.0
+        };
+        Ok(Self {
+            uniform: bindings.uniform(context.device, &buffer),
+            mip_depth,
+            viewport,
+            clear,
+        })
+    }
+}
+
 struct NativePostProcess {
     device: wgpu::Device,
     shader: wgpu::ShaderModule,
-    bloom: Option<BloomPipelines>,
+    bloom: BloomPipelines,
     composites: HashMap<(wgpu::TextureFormat, bool), FullscreenPipeline>,
     bindings: PostProcessBindings,
+    target: Option<TargetSettings>,
 }
 
 impl NativePostProcess {
@@ -355,9 +383,10 @@ impl NativePostProcess {
                 label: Some("nara_post_process"),
                 source: wgpu::ShaderSource::Wgsl(include_str!("post_process.wgsl").into()),
             }),
-            bloom: None,
+            bloom: BloomPipelines::default(),
             composites: HashMap::new(),
             bindings: PostProcessBindings::new(device),
+            target: None,
         }
     }
 }
@@ -408,14 +437,130 @@ impl CanvasViewport {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::GpuContext;
+    use crate::graph::CompiledRenderGraph;
 
+    fn declare_test_graph(
+        bloom: Option<(BloomMode, f32)>,
+    ) -> RenderGraph<PooledTextureDescriptor, FrameNode> {
+        let mut graph = RenderGraph::new();
+        let scene = graph.import("test.scene");
+        let output = graph.import("test.output");
+        let extent = Extent2d::new(17, 9).unwrap();
+        PostProcessPass::declare(&mut graph, scene, output, extent, &[], bloom);
+        graph
+    }
+
+    fn steps(
+        graph: &CompiledRenderGraph<PooledTextureDescriptor, FrameNode>,
+    ) -> impl Iterator<Item = FrameNode> {
+        graph.passes().iter().map(|pass| pass.node)
+    }
+
+    #[test]
+    fn classic_bloom_graph_pings_and_pongs_two_slots() {
+        use BloomStep::{Extract, Horizontal, Vertical};
+        use PostProcessStep::{Bloom, Composite};
+
+        let graph = declare_test_graph(Some((BloomMode::Classic, 8.0)))
+            .compile()
+            .unwrap();
+        assert!(
+            steps(&graph).eq([
+                Bloom(Extract(BloomMode::Classic)),
+                Bloom(Horizontal),
+                Bloom(Vertical),
+                Composite(Some(BloomMode::Classic)),
+            ]
+            .map(FrameNode::PostProcess))
+        );
+        let [extract, horizontal, vertical, composite] = graph.passes() else {
+            panic!("unexpected classic bloom graph");
+        };
+        let first = graph.slot(extract.writes[0]).unwrap();
+        let second = graph.slot(horizontal.writes[0]).unwrap();
+        assert_eq!(graph.slot_descriptors().len(), 2);
+        assert_ne!(first, second);
+        assert_eq!(graph.slot(vertical.writes[0]), Some(first));
+        assert_eq!(composite.reads[1], vertical.writes[0]);
+    }
+
+    #[test]
+    fn mip_bloom_graph_uses_one_compatible_slot_across_depths() {
+        use BloomStep::{Downsample, Extract, Upsample};
+        use PostProcessStep::{Bloom, Composite};
+
+        let local = declare_test_graph(Some((BloomMode::MipChain, 0.0)))
+            .compile()
+            .unwrap();
+        let wide = declare_test_graph(Some((BloomMode::MipChain, 6.0)));
+        assert_eq!(wide, declare_test_graph(Some((BloomMode::MipChain, 7.0))));
+        let wide = wide.compile().unwrap();
+        assert_eq!(wide.slot_descriptors(), local.slot_descriptors());
+        assert_eq!(wide.slot_descriptors().len(), 1);
+        assert_eq!(wide.slot_descriptors()[0].mip_level_count, 4);
+        assert!(
+            steps(&local).eq([
+                Bloom(Extract(BloomMode::MipChain)),
+                Composite(Some(BloomMode::MipChain))
+            ]
+            .map(FrameNode::PostProcess))
+        );
+        assert!(
+            steps(&wide).eq([
+                Bloom(Extract(BloomMode::MipChain)),
+                Bloom(Downsample { fine_mip: 0 }),
+                Bloom(Downsample { fine_mip: 1 }),
+                Bloom(Upsample { fine_mip: 1 }),
+                Bloom(Upsample { fine_mip: 0 }),
+                Composite(Some(BloomMode::MipChain)),
+            ]
+            .map(FrameNode::PostProcess))
+        );
+        let (composite, levels) = wide.passes().split_last().unwrap();
+        assert!(
+            levels
+                .iter()
+                .all(|pass| wide.slot(pass.writes[0]) == Some(0))
+        );
+        assert_eq!(wide.slot(composite.reads[1]), Some(0));
+        assert_eq!(composite.reads[1], levels.last().unwrap().writes[0]);
+    }
+
+    #[test]
+    fn post_process_waits_for_a_final_view_without_a_color_write() {
+        let extent = Extent2d::new(17, 9).unwrap();
+        for bloom in [None, Some((BloomMode::Classic, 8.0))] {
+            let mut graph = RenderGraph::new();
+            let scene = graph.import("test.scene");
+            let output = graph.import("test.output");
+            let signal = graph.transient(
+                "test.view.signal",
+                PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba8Unorm),
+            );
+            let prepare_view = FrameNode::View { view: 0, step: 0 };
+            let finish_view = FrameNode::View { view: 0, step: 1 };
+            let last = graph.add_pass(PassId("test.finish"), finish_view, &[signal], &[], &[]);
+            PostProcessPass::declare(&mut graph, scene, output, extent, &[last], bloom);
+            graph.add_pass(PassId("test.prepare"), prepare_view, &[], &[signal], &[]);
+
+            let compiled = graph.compile().unwrap();
+            let mut nodes = steps(&compiled);
+            assert_eq!(nodes.next(), Some(prepare_view));
+            assert_eq!(nodes.next(), Some(finish_view));
+            assert!(matches!(nodes.next(), Some(FrameNode::PostProcess(_))));
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     #[ignore = "requires a native WGPU adapter"]
     fn classic_bloom_checks_metadata_backing_textures_and_aliases() {
+        use crate::gpu::GpuContext;
+        use bloom::validate_classic_bloom;
+
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
             None,
@@ -446,10 +591,6 @@ mod tests {
             extent: scene_extent,
             format,
         };
-        let target = RenderTargetView {
-            view: &view(texture(scene_extent, attachment)),
-            ..scene
-        };
         let first = RenderTargetView {
             view: &view(texture(half, sampled)),
             extent: half,
@@ -459,7 +600,8 @@ mod tests {
             view: &view(texture(half, sampled)),
             ..first
         };
-        assert!(validate_classic_bloom(scene, target, [first, second]).is_ok());
+        assert!(validate_classic_bloom(scene, first, half).is_ok());
+        assert!(validate_classic_bloom(first, second, half).is_ok());
 
         let wrong_metadata = RenderTargetView {
             extent: scene_extent,
@@ -475,7 +617,7 @@ mod tests {
         };
         for invalid in [wrong_metadata, wrong_texture_size, missing_usage] {
             assert!(matches!(
-                validate_classic_bloom(scene, target, [first, invalid]),
+                validate_classic_bloom(scene, invalid, half),
                 Err(WgpuRenderError::InvalidTarget(
                     "invalid classic bloom attachment"
                 ))
@@ -487,13 +629,11 @@ mod tests {
             ..first
         };
         assert_ne!(first.view, aliased.view);
-        for (target, attachments) in [(target, [first, aliased]), (second, [first, second])] {
-            assert!(matches!(
-                validate_classic_bloom(scene, target, attachments),
-                Err(WgpuRenderError::InvalidTarget(
-                    "classic bloom attachments must use distinct textures"
-                ))
-            ));
-        }
+        assert!(matches!(
+            validate_classic_bloom(first, aliased, half),
+            Err(WgpuRenderError::InvalidTarget(
+                "classic bloom attachments must use distinct textures"
+            ))
+        ));
     }
 }

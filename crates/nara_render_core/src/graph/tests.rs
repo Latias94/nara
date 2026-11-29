@@ -1,5 +1,9 @@
 use super::*;
 
+fn pass_order<D, N>(compiled: &CompiledRenderGraph<D, N>) -> Vec<PassId> {
+    compiled.passes().iter().map(|pass| pass.id).collect()
+}
+
 #[test]
 fn schedules_forward_references_and_preserves_ready_pass_order() {
     let (setup, scene, post, present, independent) = (
@@ -9,75 +13,73 @@ fn schedules_forward_references_and_preserves_ready_pass_order() {
         PassId("present"),
         PassId("independent"),
     );
-    let (color, output) = (ResourceId("color"), ResourceId("output"));
-    let mut graph = RenderGraph::new();
-    graph.add_pass(present, &[output], &[], &[post]);
-    graph.add_pass(post, &[color], &[output], &[]);
-    graph.add_pass(scene, &[], &[color], &[setup]);
-    graph.add_pass(setup, &[], &[], &[]);
-    graph.add_pass(independent, &[], &[], &[]);
-    graph.transient(color, ());
-    graph.import(output);
+    let mut graph = RenderGraph::<()>::new();
+    let color = graph.transient("color", ());
+    let output = graph.import("output");
+    graph.add_pass(present, (), &[output], &[], &[]);
+    graph.add_pass(post, (), &[color], &[output], &[]);
+    let setup_index = graph.add_pass(setup, (), &[], &[], &[]);
+    graph.add_pass(scene, (), &[], &[color], &[setup_index]);
+    graph.add_pass(independent, (), &[], &[], &[]);
 
     let compiled = graph.compile().unwrap();
     assert_eq!(
-        compiled.pass_order(),
-        &[setup, scene, post, present, independent]
+        pass_order(&compiled),
+        [setup, scene, post, present, independent]
     );
     assert_eq!(compiled.slot(color), Some(0));
     assert_eq!(compiled.slot(output), None);
 }
 
 #[test]
-fn schedules_two_targets_and_an_in_place_overlay_in_one_graph() {
-    let offscreen = ResourceId("offscreen");
-    let surface_scene = ResourceId("surface.scene");
-    let surface_hud = ResourceId("surface.hud");
-    let atlas = ResourceId("atlas");
+fn schedules_a_previous_version_reader_before_the_in_place_overlay() {
     let draw_offscreen = PassId("draw_offscreen");
     let draw_surface = PassId("draw_surface");
     let capture_scene = PassId("capture_scene");
     let draw_hud = PassId("draw_hud");
-    let mut graph = RenderGraph::<()>::new();
-    for resource in [offscreen, surface_scene, surface_hud, atlas] {
-        graph.import(resource);
-    }
-    graph.add_pass(draw_hud, &[surface_scene], &[surface_hud], &[capture_scene]);
-    graph.add_pass(draw_surface, &[offscreen], &[surface_scene], &[]);
-    graph.add_pass(draw_offscreen, &[atlas], &[offscreen], &[]);
-    graph.add_pass(capture_scene, &[surface_scene], &[], &[]);
+    let mut graph = RenderGraph::<&str>::new();
+    let offscreen = graph.import("offscreen");
+    let surface_scene = graph.transient("surface", "hdr");
+    let surface_hud = graph.next_version(surface_scene);
+    let atlas = graph.import("atlas");
+    graph.add_pass(draw_hud, (), &[surface_scene], &[surface_hud], &[]);
+    graph.add_pass(draw_surface, (), &[offscreen], &[surface_scene], &[]);
+    graph.add_pass(draw_offscreen, (), &[atlas], &[offscreen], &[]);
+    graph.add_pass(capture_scene, (), &[surface_scene], &[], &[]);
 
     let compiled = graph.compile().unwrap();
     assert_eq!(
-        compiled.pass_order(),
-        &[draw_offscreen, draw_surface, capture_scene, draw_hud]
+        pass_order(&compiled),
+        [draw_offscreen, draw_surface, capture_scene, draw_hud]
     );
-    assert!(compiled.slot_descriptors().is_empty());
+    assert_eq!(compiled.slot_descriptors(), &["hdr"]);
+    assert_eq!(compiled.slot(surface_scene), Some(0));
+    assert_eq!(compiled.slot(surface_hud), Some(0));
 }
 
 #[test]
 fn shares_slots_by_descriptor_after_last_use() {
-    let first = ResourceId("first");
-    let overlapping = ResourceId("overlapping");
-    let last_pass_output = ResourceId("last_pass_output");
-    let reused = ResourceId("reused");
-    let different = ResourceId("different");
-    let unused = ResourceId("unused");
     let write_first = PassId("write_first");
     let write_overlapping = PassId("write_overlapping");
     let last_read = PassId("last_read");
     let write_later = PassId("write_later");
-    let mut graph = RenderGraph::new();
-    graph.transient(reused, "rgba8");
-    graph.transient(first, "rgba8");
-    graph.transient(overlapping, "rgba8");
-    graph.transient(last_pass_output, "rgba8");
-    graph.transient(different, "rgba16");
-    graph.transient(unused, "rgba8");
-    graph.add_pass(write_later, &[], &[reused, different], &[last_read]);
-    graph.add_pass(write_overlapping, &[first], &[overlapping], &[]);
-    graph.add_pass(last_read, &[first, overlapping], &[last_pass_output], &[]);
-    graph.add_pass(write_first, &[], &[first], &[]);
+    let mut graph = RenderGraph::<&str>::new();
+    let reused = graph.transient("reused", "rgba8");
+    let first = graph.transient("first", "rgba8");
+    let overlapping = graph.transient("overlapping", "rgba8");
+    let last_pass_output = graph.transient("last_pass_output", "rgba8");
+    let different = graph.transient("different", "rgba16");
+    let unused = graph.transient("unused", "rgba8");
+    graph.add_pass(write_overlapping, (), &[first], &[overlapping], &[]);
+    let last = graph.add_pass(
+        last_read,
+        (),
+        &[first, overlapping],
+        &[last_pass_output],
+        &[],
+    );
+    graph.add_pass(write_later, (), &[], &[reused, different], &[last]);
+    graph.add_pass(write_first, (), &[], &[first], &[]);
 
     let compiled = graph.compile().unwrap();
     assert_eq!(compiled.slot(first), Some(0));
@@ -95,10 +97,10 @@ fn shares_slots_by_descriptor_after_last_use() {
 #[test]
 fn rejects_undeclared_reads_and_writes() {
     let pass = PassId("pass");
-    let missing = [ResourceId("missing")];
+    let missing = [ResourceId(0, "missing")];
     for (reads, writes) in [(&missing[..], &[][..]), (&[][..], &missing[..])] {
         let mut graph = RenderGraph::<()>::new();
-        graph.add_pass(pass, reads, writes, &[]);
+        graph.add_pass(pass, (), reads, writes, &[]);
 
         assert_eq!(
             graph.compile().unwrap_err(),
@@ -113,9 +115,9 @@ fn rejects_undeclared_reads_and_writes() {
 #[test]
 fn rejects_an_undeclared_explicit_dependency() {
     let pass = PassId("pass");
-    let after = PassId("missing");
+    let after = PassIndex(1);
     let mut graph = RenderGraph::<()>::new();
-    graph.add_pass(pass, &[], &[], &[after]);
+    graph.add_pass(pass, (), &[], &[], &[after]);
 
     assert_eq!(
         graph.compile().unwrap_err(),
@@ -126,10 +128,9 @@ fn rejects_an_undeclared_explicit_dependency() {
 #[test]
 fn rejects_a_transient_read_without_a_producer() {
     let pass = PassId("pass");
-    let resource = ResourceId("transient");
-    let mut graph = RenderGraph::new();
-    graph.transient(resource, ());
-    graph.add_pass(pass, &[resource], &[], &[]);
+    let mut graph = RenderGraph::<()>::new();
+    let resource = graph.transient("transient", ());
+    graph.add_pass(pass, (), &[resource], &[], &[]);
 
     assert_eq!(
         graph.compile().unwrap_err(),
@@ -141,11 +142,10 @@ fn rejects_a_transient_read_without_a_producer() {
 fn rejects_multiple_writers_of_an_imported_version() {
     let first = PassId("scene");
     let second = PassId("hud");
-    let resource = ResourceId("surface");
     let mut graph = RenderGraph::<()>::new();
-    graph.import(resource);
-    graph.add_pass(first, &[], &[resource], &[]);
-    graph.add_pass(second, &[], &[resource], &[first]);
+    let resource = graph.import("surface");
+    let first_index = graph.add_pass(first, (), &[], &[resource], &[]);
+    graph.add_pass(second, (), &[], &[resource], &[first_index]);
 
     assert_eq!(
         graph.compile().unwrap_err(),
@@ -158,23 +158,34 @@ fn rejects_multiple_writers_of_an_imported_version() {
 }
 
 #[test]
-fn rejects_duplicate_declarations() {
-    let pass = PassId("pass");
-    let resource = ResourceId("resource");
-    let mut graph = RenderGraph::<()>::new();
-    graph.add_pass(pass, &[], &[], &[]);
-    graph.add_pass(pass, &[], &[], &[]);
-    assert_eq!(
-        graph.compile().unwrap_err(),
-        GraphError::DuplicatePass(pass)
-    );
+fn repeated_labels_preserve_distinct_view_instances_and_order() {
+    let overlay = PassId("overlay");
+    let render = PassId("render");
+    let mut graph = RenderGraph::<(), usize>::new();
+    let scene = graph.transient("color", ());
+    let first_draw = graph.next_version(scene);
+    let first_overlay = graph.next_version(first_draw);
+    let second_draw = graph.next_version(first_overlay);
+    let second_overlay = graph.next_version(second_draw);
+    graph.add_pass(render, 2, &[], &[second_draw], &[]);
+    graph.add_pass(overlay, 3, &[second_draw], &[second_overlay], &[]);
+    graph.add_pass(overlay, 1, &[first_draw], &[first_overlay], &[]);
+    graph.add_pass(render, 0, &[], &[first_draw], &[]);
+    let compiled = graph.compile().unwrap();
+    assert_eq!(pass_order(&compiled), [render, overlay, render, overlay]);
+    assert!(compiled.passes().iter().map(|pass| pass.node).eq(0..4));
+    assert_eq!(compiled.slot_descriptors(), &[()]);
+}
 
-    let mut graph = RenderGraph::new();
-    graph.import(resource);
-    graph.transient(resource, ());
+#[test]
+fn rejects_branched_versions_that_would_overwrite_the_same_attachment() {
+    let mut graph = RenderGraph::<()>::new();
+    let root = graph.import("color");
+    graph.next_version(root);
+    graph.next_version(root);
     assert_eq!(
         graph.compile().unwrap_err(),
-        GraphError::DuplicateResource(resource)
+        GraphError::BranchedVersion(root)
     );
 }
 
@@ -183,12 +194,11 @@ fn reports_the_dependency_cycle_without_downstream_passes() {
     let scene = PassId("scene");
     let post = PassId("post");
     let downstream = PassId("downstream");
-    let color = ResourceId("color");
-    let mut graph = RenderGraph::new();
-    graph.transient(color, ());
-    graph.add_pass(downstream, &[], &[], &[post]);
-    graph.add_pass(scene, &[], &[color], &[post]);
-    graph.add_pass(post, &[color], &[], &[]);
+    let mut graph = RenderGraph::<()>::new();
+    let color = graph.transient("color", ());
+    let post_index = graph.add_pass(post, (), &[color], &[], &[]);
+    graph.add_pass(downstream, (), &[], &[], &[post_index]);
+    graph.add_pass(scene, (), &[], &[color], &[post_index]);
 
     assert_eq!(
         graph.compile().unwrap_err(),

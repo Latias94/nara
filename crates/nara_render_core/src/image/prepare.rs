@@ -6,7 +6,6 @@ use std::{
 use crate::{
     RenderResourceContentHash, RenderResourceKey, RenderResourceKind, RenderResourceSnapshot,
 };
-use nara_asset::image::ImagePixels;
 use nara_asset::{AssetSlotRevision, AssetStates, AssetVersion, Assets, Handle};
 
 use crate::image::{ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat};
@@ -14,45 +13,33 @@ use crate::image::{ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, I
 #[cfg(all(feature = "image-runtime", feature = "render-prepare"))]
 pub(crate) mod runtime;
 
-#[derive(Clone)]
-pub struct PreparedImageResource {
-    extent: ImageExtent,
-    format: ImageFormat,
-    color_space: ImageColorSpace,
-    content_hash: ImageContentHash,
-    pixels: ImagePixels,
-}
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreparedImageResource(ImageAsset);
 
 impl PreparedImageResource {
     #[must_use]
     pub fn from_image(image: &ImageAsset) -> Self {
-        Self {
-            extent: image.extent(),
-            format: image.format(),
-            color_space: image.color_space(),
-            content_hash: image.content_hash(),
-            pixels: image.shared_pixels(),
-        }
+        Self(image.clone())
     }
 
     #[must_use]
     pub const fn extent(&self) -> ImageExtent {
-        self.extent
+        self.0.extent()
     }
 
     #[must_use]
     pub const fn format(&self) -> ImageFormat {
-        self.format
+        self.0.format()
     }
 
     #[must_use]
     pub const fn color_space(&self) -> ImageColorSpace {
-        self.color_space
+        self.0.color_space()
     }
 
     #[must_use]
     pub const fn content_hash(&self) -> ImageContentHash {
-        self.content_hash
+        self.0.content_hash()
     }
 
     #[must_use]
@@ -62,7 +49,13 @@ impl PreparedImageResource {
 
     #[must_use]
     pub fn pixels(&self) -> &[u8] {
-        self.pixels.as_slice()
+        self.0.pixels()
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[cfg(all(feature = "wgpu", feature = "render-prepare"))]
+    pub(crate) fn image(&self) -> &ImageAsset {
+        &self.0
     }
 }
 
@@ -70,26 +63,14 @@ impl Debug for PreparedImageResource {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PreparedImageResource")
-            .field("extent", &self.extent)
-            .field("format", &self.format)
-            .field("color_space", &self.color_space)
-            .field("content_hash", &self.content_hash)
+            .field("extent", &self.extent())
+            .field("format", &self.format())
+            .field("color_space", &self.color_space())
+            .field("content_hash", &self.content_hash())
             .field("pixel_len", &self.pixel_len())
             .finish()
     }
 }
-
-impl PartialEq for PreparedImageResource {
-    fn eq(&self, other: &Self) -> bool {
-        self.extent == other.extent
-            && self.format == other.format
-            && self.color_space == other.color_space
-            && self.content_hash == other.content_hash
-            && self.pixels == other.pixels
-    }
-}
-
-impl Eq for PreparedImageResource {}
 
 /// Exact immutable prepared image value retained by a render packet.
 ///

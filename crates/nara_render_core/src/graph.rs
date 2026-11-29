@@ -1,51 +1,53 @@
 //! CPU-side pass scheduling and transient resource allocation.
 //!
-//! Each resource ID names one logical version. To load and update an imported attachment in
-//! place, bind two IDs to the same attachment, read the previous version, and write the next.
-//! Use an explicit `after` dependency to finish any other reads of the previous version before
-//! overwriting it. The caller owns imported bindings and transient leases.
+//! Each resource ID names one logical version. Updating an attachment in place writes its
+//! next version. The compiler keeps versions in the same physical slot and orders the update
+//! after all readers of the previous version. The caller owns imported bindings and leases.
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    fmt,
-};
+use std::{collections::BTreeSet, fmt};
 
 #[cfg(test)]
 mod tests;
 
-/// A named pass that the renderer can dispatch.
+/// A registration name and diagnostic label. Multiple instances can share a label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PassId(pub &'static str);
 
-/// A named version of a logical resource.
+/// A version of an attachment, local to the graph that declared it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ResourceId(pub &'static str);
+pub struct ResourceId(usize, &'static str);
+
+/// A pass instance, local to the graph that declared it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PassIndex(usize);
 
 /// Pass and resource declarations for one command sequence.
-pub struct RenderGraph<D = ()> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct RenderGraph<D = (), N = ()> {
     resources: Vec<Resource<D>>,
-    passes: Vec<Pass>,
+    passes: Vec<Pass<N>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct Resource<D> {
-    id: ResourceId,
+    label: &'static str,
+    previous: Option<ResourceId>,
     descriptor: Option<D>,
 }
 
-struct Pass {
-    id: PassId,
-    reads: Vec<ResourceId>,
-    writes: Vec<ResourceId>,
-    after: Vec<PassId>,
+#[derive(Debug, PartialEq, Eq)]
+struct Pass<N> {
+    record: CompiledPass<N>,
+    after: Vec<PassIndex>,
 }
 
-impl<D> Default for RenderGraph<D> {
+impl<D, N> Default for RenderGraph<D, N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<D> RenderGraph<D> {
+impl<D, N> RenderGraph<D, N> {
     pub fn new() -> Self {
         Self {
             resources: Vec::new(),
@@ -54,39 +56,59 @@ impl<D> RenderGraph<D> {
     }
 
     /// Declares a caller-owned attachment. Reads use its initial contents when there is no writer.
-    pub fn import(&mut self, id: ResourceId) {
-        self.resources.push(Resource {
-            id,
-            descriptor: None,
-        });
+    pub fn import(&mut self, label: &'static str) -> ResourceId {
+        self.resource(label, None, None)
     }
 
     /// Declares a temporary resource whose descriptor encodes physical slot compatibility.
-    pub fn transient(&mut self, id: ResourceId, descriptor: D) {
+    pub fn transient(&mut self, label: &'static str, descriptor: D) -> ResourceId {
+        self.resource(label, Some(descriptor), None)
+    }
+
+    /// Declares the next version of an attachment. A pass must write it before it is read.
+    pub fn next_version(&mut self, previous: ResourceId) -> ResourceId {
+        self.resource(previous.1, None, Some(previous))
+    }
+
+    fn resource(
+        &mut self,
+        label: &'static str,
+        descriptor: Option<D>,
+        previous: Option<ResourceId>,
+    ) -> ResourceId {
+        let id = ResourceId(self.resources.len(), label);
         self.resources.push(Resource {
-            id,
-            descriptor: Some(descriptor),
+            label,
+            previous,
+            descriptor,
         });
+        id
     }
 
     /// Declares a pass and its dependencies. References may point to later declarations.
     pub fn add_pass(
         &mut self,
         id: PassId,
+        node: N,
         reads: &[ResourceId],
         writes: &[ResourceId],
-        after: &[PassId],
-    ) {
+        after: &[PassIndex],
+    ) -> PassIndex {
+        let index = PassIndex(self.passes.len());
         self.passes.push(Pass {
-            id,
-            reads: reads.to_vec(),
-            writes: writes.to_vec(),
+            record: CompiledPass {
+                id,
+                node,
+                reads: reads.to_vec(),
+                writes: writes.to_vec(),
+            },
             after: after.to_vec(),
         });
+        index
     }
 }
 
-impl<D: Eq> RenderGraph<D> {
+impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
     /// Orders passes and assigns transient slots. Ready passes run in declaration order.
     ///
     /// A transient occupies its slot from its writer through its last use, inclusive.
@@ -95,39 +117,67 @@ impl<D: Eq> RenderGraph<D> {
     ///
     /// # Errors
     ///
-    /// Returns [`GraphError`] for duplicate IDs, undeclared dependencies, missing or conflicting
-    /// producers, or dependency cycles.
-    pub fn compile(self) -> Result<CompiledRenderGraph<D>, GraphError> {
-        let mut resource_indices = HashMap::with_capacity(self.resources.len());
-        for (index, resource) in self.resources.iter().enumerate() {
-            if resource_indices.insert(resource.id, index).is_some() {
-                return Err(GraphError::DuplicateResource(resource.id));
-            }
-        }
-
-        let order = self.schedule(&resource_indices)?;
-        Ok(self.allocate_slots(&order, &resource_indices))
+    /// Returns [`GraphError`] for invalid versions, undeclared dependencies, missing or
+    /// conflicting producers, or dependency cycles.
+    pub fn compile(&self) -> Result<CompiledRenderGraph<D, N>, GraphError> {
+        self.compile_with_reuse(|_| true)
     }
 
-    fn schedule(
+    /// Compiles a graph while keeping attachments with non-ordered producers in exclusive slots.
+    pub(crate) fn compile_with_reuse(
         &self,
-        resource_indices: &HashMap<ResourceId, usize>,
-    ) -> Result<Vec<usize>, GraphError> {
-        let mut pass_indices = HashMap::with_capacity(self.passes.len());
-        for (index, pass) in self.passes.iter().enumerate() {
-            if pass_indices.insert(pass.id, index).is_some() {
-                return Err(GraphError::DuplicatePass(pass.id));
-            }
-        }
+        can_reuse: impl Fn(&D) -> bool,
+    ) -> Result<CompiledRenderGraph<D, N>, GraphError> {
+        let roots = self.attachment_roots()?;
+        let order = self.schedule()?;
+        Ok(self.allocate_slots(&order, &roots, can_reuse))
+    }
 
-        let resource_index = |pass, resource| {
-            resource_indices
-                .get(&resource)
-                .copied()
-                .ok_or(GraphError::UndeclaredResource { pass, resource })
+    fn attachment_roots(&self) -> Result<Vec<usize>, GraphError> {
+        let mut roots = Vec::with_capacity(self.resources.len());
+        let mut versioned = vec![false; self.resources.len()];
+        for (index, entry) in self.resources.iter().enumerate() {
+            let root = if let Some(previous) = entry.previous {
+                let Some(root) = roots
+                    .get(previous.0)
+                    .copied()
+                    .filter(|_| self.contains(previous))
+                else {
+                    return Err(GraphError::InvalidPreviousVersion(previous));
+                };
+                if std::mem::replace(&mut versioned[previous.0], true) {
+                    return Err(GraphError::BranchedVersion(previous));
+                }
+                root
+            } else {
+                index
+            };
+            roots.push(root);
+        }
+        Ok(roots)
+    }
+
+    fn contains(&self, id: ResourceId) -> bool {
+        self.resources
+            .get(id.0)
+            .is_some_and(|resource| resource.label == id.1)
+    }
+
+    fn schedule(&self) -> Result<Vec<usize>, GraphError> {
+        let resource_index = |pass, resource: ResourceId| {
+            if self.contains(resource) {
+                Ok(resource.0)
+            } else {
+                Err(GraphError::UndeclaredResource { pass, resource })
+            }
         };
         let mut producers: Vec<Option<usize>> = vec![None; self.resources.len()];
-        for (pass_index, pass) in self.passes.iter().enumerate() {
+        let mut readers = vec![Vec::new(); self.resources.len()];
+        for (pass_index, entry) in self.passes.iter().enumerate() {
+            let pass = &entry.record;
+            for &resource in &pass.reads {
+                readers[resource_index(pass.id, resource)?].push(pass_index);
+            }
             for &resource in &pass.writes {
                 let index = resource_index(pass.id, resource)?;
                 if let Some(first) = producers[index]
@@ -135,7 +185,7 @@ impl<D: Eq> RenderGraph<D> {
                 {
                     return Err(GraphError::MultipleProducers {
                         resource,
-                        first: self.passes[first].id,
+                        first: self.passes[first].record.id,
                         second: pass.id,
                     });
                 }
@@ -146,24 +196,47 @@ impl<D: Eq> RenderGraph<D> {
         let mut successors = vec![Vec::new(); self.passes.len()];
         let mut indegrees = vec![0; self.passes.len()];
         let mut dependencies = Vec::new();
-        for (pass_index, pass) in self.passes.iter().enumerate() {
+        for (pass_index, entry) in self.passes.iter().enumerate() {
+            let pass = &entry.record;
             for &resource in &pass.reads {
-                let index = resource_index(pass.id, resource)?;
+                let index = resource.0;
                 if let Some(producer) = producers[index] {
                     dependencies.push(producer);
-                } else if self.resources[index].descriptor.is_some() {
+                } else if self.resources[index].descriptor.is_some()
+                    || self.resources[index].previous.is_some()
+                {
                     return Err(GraphError::MissingProducer {
                         pass: pass.id,
                         resource,
                     });
                 }
             }
-            for &after in &pass.after {
-                let dependency = pass_indices.get(&after).ok_or(GraphError::UndeclaredPass {
-                    pass: pass.id,
-                    after,
-                })?;
-                dependencies.push(*dependency);
+            for &resource in &pass.writes {
+                let mut previous = self.resources[resource.0].previous;
+                while let Some(version) = previous {
+                    dependencies.extend(
+                        readers[version.0]
+                            .iter()
+                            .copied()
+                            .filter(|&read| read != pass_index),
+                    );
+                    if let Some(writer) = producers[version.0] {
+                        if writer != pass_index {
+                            dependencies.push(writer);
+                        }
+                        break;
+                    }
+                    previous = self.resources[version.0].previous;
+                }
+            }
+            for &after in &entry.after {
+                if after.0 >= self.passes.len() {
+                    return Err(GraphError::UndeclaredPass {
+                        pass: pass.id,
+                        after,
+                    });
+                }
+                dependencies.push(after.0);
             }
             dependencies.sort_unstable();
             dependencies.dedup();
@@ -176,53 +249,64 @@ impl<D: Eq> RenderGraph<D> {
         topological_order(&successors, indegrees).map_err(|cycle| GraphError::Cycle {
             passes: cycle
                 .into_iter()
-                .map(|index| self.passes[index].id)
+                .map(|index| self.passes[index].record.id)
                 .collect(),
         })
     }
 
     fn allocate_slots(
-        mut self,
+        &self,
         order: &[usize],
-        resource_indices: &HashMap<ResourceId, usize>,
-    ) -> CompiledRenderGraph<D> {
+        roots: &[usize],
+        can_reuse: impl Fn(&D) -> bool,
+    ) -> CompiledRenderGraph<D, N> {
         let mut last_uses = vec![0; self.resources.len()];
         for (step, &pass_index) in order.iter().enumerate() {
-            let pass = &self.passes[pass_index];
+            let pass = &self.passes[pass_index].record;
             for resource in pass.reads.iter().chain(&pass.writes) {
-                last_uses[resource_indices[resource]] = step;
+                last_uses[roots[resource.0]] = step;
             }
         }
 
-        let mut slots = HashMap::new();
+        let mut slots = vec![None; self.resources.len()];
         let mut slot_descriptors = Vec::new();
         let mut slot_last_uses = Vec::new();
         for (step, &pass_index) in order.iter().enumerate() {
-            for &resource in &self.passes[pass_index].writes {
-                let index = resource_indices[&resource];
-                let Some(descriptor) = self.resources[index].descriptor.take() else {
+            for resource in &self.passes[pass_index].record.writes {
+                let index = roots[resource.0];
+                if slots[index].is_some() {
+                    continue;
+                }
+                let Some(descriptor) = self.resources[index].descriptor.as_ref() else {
                     continue;
                 };
-                let available = slot_descriptors
-                    .iter()
-                    .zip(&slot_last_uses)
-                    .position(|(key, end)| *end < step && key == &descriptor);
+                let available = can_reuse(descriptor)
+                    .then(|| {
+                        slot_descriptors
+                            .iter()
+                            .zip(&slot_last_uses)
+                            .position(|(key, end)| *end < step && key == descriptor)
+                    })
+                    .flatten();
                 let slot = if let Some(slot) = available {
                     slot_last_uses[slot] = last_uses[index];
                     slot
                 } else {
                     let slot = slot_descriptors.len();
-                    slot_descriptors.push(descriptor);
+                    slot_descriptors.push(descriptor.clone());
                     slot_last_uses.push(last_uses[index]);
                     slot
                 };
-                slots.insert(resource, slot);
+                slots[index] = Some(slot);
             }
         }
 
         CompiledRenderGraph {
-            pass_order: order.iter().map(|&index| self.passes[index].id).collect(),
-            slots,
+            passes: order
+                .iter()
+                .map(|&index| self.passes[index].record.clone())
+                .collect(),
+            slots: roots.iter().map(|&root| slots[root]).collect(),
             slot_descriptors,
         }
     }
@@ -282,23 +366,32 @@ fn dependency_cycle(
     }
 }
 
+/// A pass instance and its ordered attachment bindings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledPass<N> {
+    pub id: PassId,
+    pub node: N,
+    pub reads: Vec<ResourceId>,
+    pub writes: Vec<ResourceId>,
+}
+
 /// The command order and transient bindings used to execute a graph.
 #[derive(Debug)]
-pub struct CompiledRenderGraph<D> {
-    pass_order: Vec<PassId>,
-    slots: HashMap<ResourceId, usize>,
+pub struct CompiledRenderGraph<D, N = ()> {
+    passes: Vec<CompiledPass<N>>,
+    slots: Vec<Option<usize>>,
     slot_descriptors: Vec<D>,
 }
 
-impl<D> CompiledRenderGraph<D> {
-    /// Returns the IDs in command recording order.
-    pub fn pass_order(&self) -> &[PassId] {
-        &self.pass_order
+impl<D, N> CompiledRenderGraph<D, N> {
+    /// Returns the pass instances in command recording order.
+    pub fn passes(&self) -> &[CompiledPass<N>] {
+        &self.passes
     }
 
     /// Returns the physical slot index for a transient used by the graph.
     pub fn slot(&self, resource: ResourceId) -> Option<usize> {
-        self.slots.get(&resource).copied()
+        self.slots.get(resource.0).copied().flatten()
     }
 
     /// Returns the allocation descriptor for each slot, in slot index order.
@@ -311,10 +404,11 @@ impl<D> CompiledRenderGraph<D> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GraphError {
     DuplicatePass(PassId),
-    DuplicateResource(ResourceId),
+    InvalidPreviousVersion(ResourceId),
+    BranchedVersion(ResourceId),
     UndeclaredPass {
         pass: PassId,
-        after: PassId,
+        after: PassIndex,
     },
     UndeclaredResource {
         pass: PassId,
@@ -339,23 +433,32 @@ impl fmt::Display for GraphError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DuplicatePass(pass) => write!(f, "duplicate render pass {:?}", pass.0),
-            Self::DuplicateResource(resource) => {
-                write!(f, "duplicate render resource {:?}", resource.0)
+            Self::InvalidPreviousVersion(resource) => {
+                write!(
+                    f,
+                    "undeclared previous render resource version {resource:?}"
+                )
+            }
+            Self::BranchedVersion(resource) => {
+                write!(
+                    f,
+                    "render resource version {resource:?} has multiple successors"
+                )
             }
             Self::UndeclaredPass { pass, after } => write!(
                 f,
-                "render pass {:?} must run after undeclared pass {:?}",
-                pass.0, after.0
+                "render pass {:?} must run after undeclared pass {after:?}",
+                pass.0
             ),
             Self::UndeclaredResource { pass, resource } => write!(
                 f,
-                "render pass {:?} uses undeclared resource {:?}",
-                pass.0, resource.0
+                "render pass {:?} uses undeclared resource {resource:?}",
+                pass.0
             ),
             Self::MissingProducer { pass, resource } => write!(
                 f,
-                "render pass {:?} reads transient resource {:?} without a producer",
-                pass.0, resource.0
+                "render pass {:?} reads resource version {resource:?} without a producer",
+                pass.0
             ),
             Self::MultipleProducers {
                 resource,
@@ -363,8 +466,8 @@ impl fmt::Display for GraphError {
                 second,
             } => write!(
                 f,
-                "render resource {:?} has multiple producers {:?} and {:?}",
-                resource.0, first.0, second.0
+                "render resource version {resource:?} has multiple producers {:?} and {:?}",
+                first.0, second.0
             ),
             Self::Cycle { passes } => {
                 f.write_str("render pass dependency cycle")?;

@@ -144,8 +144,11 @@ impl GpuContext {
             .await
             .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
         let optional_immediate_size = requirements.optional_immediate_size;
+        let supported_features = adapter.features();
+        requirements.required_features |=
+            supported_features & wgpu::Features::TEXTURE_COMPRESSION_BC;
         if optional_immediate_size > requirements.required_limits.max_immediate_size
-            && adapter.features().contains(wgpu::Features::IMMEDIATES)
+            && supported_features.contains(wgpu::Features::IMMEDIATES)
             && adapter.limits().max_immediate_size >= optional_immediate_size
         {
             requirements
@@ -154,7 +157,7 @@ impl GpuContext {
             requirements.required_limits.max_immediate_size = optional_immediate_size;
         }
         #[cfg(feature = "gpu-timestamps")]
-        if adapter.features().contains(super::timing::FEATURES) {
+        if supported_features.contains(super::timing::FEATURES) {
             requirements
                 .required_features
                 .insert(super::timing::FEATURES);

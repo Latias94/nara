@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, io::Cursor};
 
 use baozi::{
-    ImageRef, ProvenanceKindRef, SourceObjectKind, SourceObjectLocatorRef, ValidatedScene,
+    ImageRef, ProvenanceKindRef, SourceObjectKind, SourceObjectLocatorRef, TextureRole,
+    ValidatedScene,
 };
 use image::{
     ColorType, DynamicImage, ImageDecoder, Limits, RgbaImage,
@@ -11,7 +12,7 @@ use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
     image::{
         CookedImageError, ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent,
-        ImageFormat,
+        ImageFormat, ImageMipFilter,
     },
 };
 
@@ -27,8 +28,74 @@ pub(super) struct Images<'scene>(BTreeMap<String, ImageVariants<'scene>>);
 
 struct ImageVariants<'scene> {
     source: ImageRef<'scene>,
-    srgb: Option<AssetProductRef>,
-    linear: Option<AssetProductRef>,
+    products: BTreeMap<ImageProfile, AssetProductRef>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ImageProfile {
+    Srgb,
+    Linear,
+    Normal,
+    Occlusion,
+}
+
+impl ImageProfile {
+    pub(super) fn for_binding(role: TextureRole, color_space: ImageColorSpace) -> Self {
+        match (role, color_space) {
+            (TextureRole::Normal, _) => Self::Normal,
+            (TextureRole::Occlusion, _) => Self::Occlusion,
+            (_, ImageColorSpace::Srgb) => Self::Srgb,
+            (_, ImageColorSpace::Linear) => Self::Linear,
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Srgb => "srgb",
+            Self::Linear => "linear",
+            Self::Normal => "normal",
+            Self::Occlusion => "occlusion",
+        }
+    }
+
+    fn bake(self, extent: ImageExtent, pixels: Vec<u8>) -> Result<ImageAsset, ImageError> {
+        let color_space = match self {
+            Self::Srgb => ImageColorSpace::Srgb,
+            _ => ImageColorSpace::Linear,
+        };
+        let filter = match self {
+            Self::Normal => ImageMipFilter::Normal,
+            _ => ImageMipFilter::Color,
+        };
+        let image = ImageAsset::new(extent, ImageFormat::Rgba8, color_space, pixels)?
+            .generate_mips(filter)?;
+        if !extent.width.is_multiple_of(4) || !extent.height.is_multiple_of(4) {
+            return Ok(image);
+        }
+        let format = match self {
+            Self::Normal
+                if image
+                    .pixels()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(reconstructible) =>
+            {
+                ImageFormat::Bc5
+            }
+            Self::Occlusion => ImageFormat::Bc4,
+            _ => ImageFormat::Bc7,
+        };
+        Ok(image.compress(format)?)
+    }
+}
+
+fn reconstructible([red, green, blue, _]: &[u8; 4]) -> bool {
+    let signed = |code: u8| f32::from(code) * (2.0 / 255.0) - 1.0;
+    let xx = signed(*red);
+    let yy = signed(*green);
+    let zz = signed(*blue);
+    zz >= 0.0 && ((1.0 - xx * xx - yy * yy).max(0.0).sqrt() - zz).abs() <= 8.0 / 255.0
 }
 
 impl<'scene> Images<'scene> {
@@ -37,23 +104,18 @@ impl<'scene> Images<'scene> {
         scene: &ValidatedScene,
         ctx: &ImportContext<'_>,
         source: ImageRef<'scene>,
-        color_space: ImageColorSpace,
+        profile: ImageProfile,
     ) -> Result<AssetProductRef, ImportError> {
         let identity = image_identity(scene, source)?;
         let variants = self.0.entry(identity.clone()).or_insert(ImageVariants {
             source,
-            srgb: None,
-            linear: None,
+            products: BTreeMap::new(),
         });
-        let (tag, slot) = match color_space {
-            ImageColorSpace::Srgb => ("srgb", &mut variants.srgb),
-            ImageColorSpace::Linear => ("linear", &mut variants.linear),
-        };
-        if let Some(reference) = *slot {
-            return Ok(reference);
+        if let Some(reference) = variants.products.get(&profile) {
+            return Ok(*reference);
         }
-        let reference = ctx.named_subproduct(&format!("image:{tag}:{identity}"))?;
-        *slot = Some(reference);
+        let reference = ctx.named_subproduct(&format!("image:{}:{identity}", profile.tag()))?;
+        variants.products.insert(profile, reference);
         Ok(reference)
     }
 
@@ -72,20 +134,14 @@ impl ImageVariants<'_> {
         let rgba = decode(self.source.encoded_bytes(), self.source.media_type())?;
         let extent = ImageExtent::new(rgba.width(), rgba.height());
         let mut pixels = rgba.into_raw();
-        let mut variants = [
-            (self.srgb, ImageColorSpace::Srgb),
-            (self.linear, ImageColorSpace::Linear),
-        ]
-        .into_iter()
-        .filter_map(|(reference, color)| reference.map(|reference| (reference, color)))
-        .peekable();
-        while let Some((reference, color_space)) = variants.next() {
+        let mut variants = self.products.into_iter().peekable();
+        while let Some((profile, reference)) = variants.next() {
             let pixels = if variants.peek().is_some() {
                 pixels.clone()
             } else {
                 std::mem::take(&mut pixels)
             };
-            let asset = ImageAsset::new(extent, ImageFormat::Rgba8, color_space, pixels)?;
+            let asset = profile.bake(extent, pixels)?;
             products.push(ImportedProduct::new(
                 reference,
                 NpakEntryKind::Image,
@@ -226,6 +282,15 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_normal_with_negative_z_retains_three_channels() {
+        let image = ImageProfile::Normal
+            .bake(ImageExtent::new(4, 4), [128, 128, 0, 255].repeat(16))
+            .unwrap();
+        assert_eq!(image.format(), ImageFormat::Bc7);
+        assert_eq!(image.mip_level_count(), 3);
+    }
 
     #[test]
     fn jpeg_decodes_to_opaque_rgba_and_checks_the_declared_format() {

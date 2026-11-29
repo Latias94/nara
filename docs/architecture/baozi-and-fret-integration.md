@@ -34,6 +34,18 @@ preserves Baozi's typed failure and adds its format detail fields to the diagnos
 Nara. [Geometry conversion](../../crates/nara_import_baozi/src/geometry.rs)
 · [Material conversion](../../crates/nara_import_baozi/src/appearance.rs)
 
+### Texture roles and mipmaps
+
+A glTF image can back several material slots. The adapter shares color products only when
+their transfer function matches and emits separate normal and occlusion products even when
+they point to the same source image. Color filtering averages in linear light, and normal
+filtering renormalizes vectors. On block-aligned images the bake uses BC7 for color or general
+data, BC4 for red-channel occlusion, and BC5 for normals whose positive Z can be reconstructed
+from XY. Other normals keep all three channels. Unaligned images retain RGBA8 mip chains.
+An explicit glTF minification mode without mipmapping still samples only the base level.
+[Image baking](../../crates/nara_import_baozi/src/appearance/images.rs)
+· [Sampler mapping](../../crates/nara_import_baozi/src/appearance.rs)
+
 ### Baozi interface that would help
 
 The adapter derives material and image product keys from the glTF object index. It currently
@@ -57,7 +69,9 @@ Fret can upload instance data when it prepares an unchanged, nonempty draw list.
 retains Fret's prepared pass state until the draw revision, surface, or attachment format
 changes. DX12 and Vulkan each presented eight steady frames with zero instance and atlas
 upload bytes, zero Nara buffer and texture creations, and zero net growth in Fret's native
-buffer and texture counters. [Overlay](../../examples/fret-bridge/src/overlay.rs)
+buffer and texture counters. The bridge kept the same registration contract when Nara
+split the renderer into graph nodes. Both backends revalidated the PBR and zero-camera
+paths. [Overlay](../../examples/fret-bridge/src/overlay.rs)
 
 ### Input and IME
 

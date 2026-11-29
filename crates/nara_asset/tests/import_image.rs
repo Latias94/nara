@@ -47,10 +47,6 @@ fn png_import_obeys_source_color_profile_in_development_and_cook() {
         }
     }
     assert!(matches!(
-        decode_png_source(&encoded, &sidecar("nara.image", "(mipmaps: true)")),
-        Err(ImageImportError::UnsupportedMipmaps)
-    ));
-    assert!(matches!(
         decode_png_source(&encoded, &sidecar("nara.image", "(sgrb: false)")),
         Err(ImageImportError::Settings(_))
     ));
@@ -58,4 +54,28 @@ fn png_import_obeys_source_color_profile_in_development_and_cook() {
         decode_png_source(&encoded, &sidecar("nara.raw", "()")),
         Err(ImageImportError::WrongImporter(_))
     ));
+}
+
+#[test]
+fn png_import_accepts_mipmapped_assets_without_changing_base_pixels() {
+    let pixels = [
+        0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+    ];
+    let mut encoded = Vec::new();
+    PngEncoder::new(&mut encoded)
+        .write_image(&pixels, 2, 2, ExtendedColorType::Rgba8)
+        .unwrap();
+    let meta = sidecar("nara.image", "(mipmaps: true)");
+    let image = decode_png_source(&encoded, &meta).unwrap();
+    assert_eq!(image.pixels(), pixels);
+    assert_eq!(image.mip_level_count(), 2);
+    assert_eq!(image.mips().nth(1).unwrap().bytes, [188, 188, 188, 255]);
+    #[cfg(feature = "cook")]
+    assert_eq!(
+        nara_asset::image::ImageAsset::from_cooked(
+            &nara_asset::cook::cook_png(&encoded, &meta).unwrap()
+        )
+        .unwrap(),
+        image
+    );
 }

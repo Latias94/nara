@@ -7,7 +7,7 @@ use nara_render_core::{
     gpu::{PooledTextureDescriptor, WgpuRenderError},
 };
 
-use super::pipeline::DEPTH_FORMAT;
+use super::{pipeline::DEPTH_FORMAT, scene::Scene, shadows};
 
 const TILE_SIDE: u32 = 512;
 const MAX_TILES_PER_AXIS: u32 = 8;
@@ -33,6 +33,24 @@ pub(super) struct AtlasLayout {
 }
 
 impl AtlasLayout {
+    pub(super) fn for_scene(
+        scene: &Scene,
+        device: &wgpu::Device,
+    ) -> Result<Option<Self>, WgpuRenderError> {
+        if scene.local_shadow_tile_count == 0
+            || !scene
+                .draws
+                .iter()
+                .any(|draw| shadows::casts_shadow(scene, draw))
+        {
+            return Ok(None);
+        }
+        Self::new(
+            scene.local_shadow_tile_count,
+            device.limits().max_texture_dimension_2d,
+        )
+    }
+
     pub(super) fn new(
         tile_count: u32,
         max_dimension: u32,
@@ -66,19 +84,10 @@ impl AtlasLayout {
     }
 }
 
-pub(super) fn descriptor(layout: Option<AtlasLayout>) -> PooledTextureDescriptor {
+pub(super) fn descriptor(layout: AtlasLayout) -> PooledTextureDescriptor {
     PooledTextureDescriptor {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        ..PooledTextureDescriptor::target(
-            layout.map_or(
-                Extent2d {
-                    width: 1,
-                    height: 1,
-                },
-                |atlas| atlas.extent,
-            ),
-            DEPTH_FORMAT,
-        )
+        ..PooledTextureDescriptor::target(layout.extent, DEPTH_FORMAT)
     }
 }
 
@@ -157,7 +166,7 @@ mod tests {
     fn atlas_packs_point_faces_and_spots_without_overlapping_tiles() {
         let count = POINT_FACE_COUNT * 2 + 1;
         let atlas = AtlasLayout::new(count, 4096).unwrap().unwrap();
-        let descriptor = descriptor(Some(atlas));
+        let descriptor = descriptor(atlas);
         assert_eq!(descriptor.size.width, 4 * TILE_SIDE);
         assert_eq!(descriptor.size.height, 4 * TILE_SIDE);
         assert_eq!(descriptor.size.depth_or_array_layers, 1);

@@ -1,13 +1,94 @@
-use std::{collections::HashMap, ops::Range};
+use std::{cell::OnceCell, collections::HashMap, ops::Range};
 
-use nara_render_core::gpu::WgpuRenderError;
+use nara_render_core::{RenderFramePacket, RenderViewId, gpu::WgpuRenderError};
 use nara_scene::spatial::Frustum;
 
 use super::{
     material::Alpha,
     mesh::MeshKey,
     scene::{Camera, Scene},
+    shadows::Cascades,
 };
+
+#[derive(Default)]
+pub(super) struct ViewDraws {
+    views: HashMap<RenderViewId, ViewBatches>,
+    pub(super) instances: Vec<u32>,
+    capacity_error: Option<&'static str>,
+}
+
+impl ViewDraws {
+    pub(super) fn prepare(&mut self, scene: &Scene, frame: &RenderFramePacket) {
+        self.views.clear();
+        self.instances.clear();
+        self.capacity_error = self.capture(scene, frame).err();
+    }
+
+    fn capture(&mut self, scene: &Scene, frame: &RenderFramePacket) -> Result<(), &'static str> {
+        for view in frame.views() {
+            let Some(camera) = view.mapping_3d().and_then(Camera::new) else {
+                continue;
+            };
+            let Some(frustum) = Frustum::from_clip_matrix(camera.mapping.world_to_clip_matrix())
+            else {
+                continue;
+            };
+            let batches = append_view_batches(scene, camera, frustum, &mut self.instances)?;
+            let transparent = batches.partition_point(|batch| {
+                scene.materials[scene.draws[batch.draw].material].alpha != Alpha::Blend
+            });
+            self.views
+                .try_reserve(1)
+                .map_err(|_| "3D view draw lists")?;
+            self.views.insert(
+                view.id,
+                ViewBatches {
+                    camera,
+                    batches,
+                    transparent,
+                    cascades: OnceCell::new(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn view(&self, id: RenderViewId) -> Result<&ViewBatches, WgpuRenderError> {
+        if let Some(error) = self.capacity_error {
+            return Err(WgpuRenderError::Capacity(error));
+        }
+        self.views.get(&id).ok_or(WgpuRenderError::InvalidTarget(
+            "3D pass requires a valid 3D projection and frustum",
+        ))
+    }
+}
+
+pub(super) struct ViewBatches {
+    pub(super) camera: Camera,
+    batches: Vec<DrawBatch>,
+    transparent: usize,
+    cascades: OnceCell<Option<Cascades>>,
+}
+
+impl ViewBatches {
+    pub(super) fn is_empty(&self) -> bool {
+        self.batches.is_empty()
+    }
+
+    pub(super) fn opaque(&self) -> &[DrawBatch] {
+        &self.batches[..self.transparent]
+    }
+
+    pub(super) fn transparent(&self) -> &[DrawBatch] {
+        &self.batches[self.transparent..]
+    }
+
+    pub(super) fn cascades(&self, scene: &Scene, resolution: u32) -> Option<&Cascades> {
+        self.cascades
+            .get_or_init(|| Cascades::new(scene, self.camera, resolution))
+            .as_ref()
+    }
+}
 
 pub(super) struct DrawBatch {
     pub(super) draw: usize,
@@ -21,12 +102,12 @@ struct BatchKey<'a> {
     reflected: bool,
 }
 
-pub(super) fn append_view_batches(
+fn append_view_batches(
     scene: &Scene,
     camera: Camera,
     frustum: Frustum,
     draw_indices: &mut Vec<u32>,
-) -> Result<Vec<DrawBatch>, WgpuRenderError> {
+) -> Result<Vec<DrawBatch>, &'static str> {
     let mut visible: Vec<_> = scene
         .draws
         .iter()
@@ -69,8 +150,8 @@ pub(super) fn append_view_batches(
 fn append_batches<K: Eq + std::hash::Hash>(
     visible: impl ExactSizeIterator<Item = (usize, Option<K>)>,
     draw_indices: &mut Vec<u32>,
-) -> Result<Vec<DrawBatch>, WgpuRenderError> {
-    const CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D draw instances");
+) -> Result<Vec<DrawBatch>, &'static str> {
+    const CAPACITY: &str = "3D draw instances";
     let start = u32::try_from(draw_indices.len()).map_err(|_| CAPACITY)?;
     let count = u32::try_from(visible.len()).map_err(|_| CAPACITY)?;
     let end = start.checked_add(count).ok_or(CAPACITY)?;

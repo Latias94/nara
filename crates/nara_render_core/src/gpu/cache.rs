@@ -1,22 +1,26 @@
-use std::{collections::HashMap, hash::Hash};
+use std::{borrow::Cow, collections::HashMap, hash::Hash};
 
 use nara_asset::image::{
     AddressMode, FilterMode, ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent,
-    ImageFormat, SamplerDescriptor,
+    ImageFormat, MipmapFilterMode, SamplerDescriptor,
 };
 
 use super::{GpuContext, RenderPassContext, WgpuNativeWorkStats, WgpuRenderError};
 
+mod bc;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod image_tests;
 mod mesh;
 pub use mesh::{GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload};
 
-/// Device-local residency for immutable, single-mip sampled images.
+/// Device-local residency for immutable sampled images.
 ///
 /// The content digest includes the extent, format, color space, and pixels. Different asset
 /// revisions can share an upload when those match. Returned views retain their textures even
 /// after eviction. Treat the backing textures as read-only and let WGPU release them when the
 /// last handle and GPU use are gone.
 pub struct GpuImageCache {
+    instance: wgpu::Instance,
     device: wgpu::Device,
     label: &'static str,
     images: CacheEntries<ImageContentHash, wgpu::TextureView>,
@@ -26,18 +30,22 @@ pub struct GpuImageCache {
 impl GpuImageCache {
     /// `capacity` counts asset views, with zero disabling their retention. The lazily uploaded
     /// white fallback has its own slot.
-    pub fn new(device: &wgpu::Device, label: &'static str, capacity: usize) -> Self {
+    pub fn new(context: &GpuContext, label: &'static str, capacity: usize) -> Self {
         Self {
-            device: device.clone(),
+            instance: context.instance().clone(),
+            device: context.device().clone(),
             label,
             images: CacheEntries::new(capacity),
             white: None,
         }
     }
 
-    /// Checks that `device` owns the cached handles.
-    pub fn check_device(&self, device: &wgpu::Device) -> Result<(), WgpuRenderError> {
-        require_device(&self.device, device)
+    /// Checks instance and device identity before returning device-local views.
+    pub fn check_device(&self, context: &GpuContext) -> Result<(), WgpuRenderError> {
+        if self.instance != *context.instance() {
+            return Err(different_device());
+        }
+        require_device(&self.device, context.device())
     }
 
     /// Releases cached asset and fallback views. The cache stays bound to its original device.
@@ -54,15 +62,12 @@ impl GpuImageCache {
         image: &ImageAsset,
         frame: u64,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        self.get_or_upload(
-            context,
-            work,
-            image.content_hash(),
-            image.extent(),
-            image_format(image.format(), image.color_space()),
-            image.pixels(),
-            frame,
-        )
+        self.check_device(context)?;
+        let label = self.label;
+        self.images
+            .get_or_try_create(image.content_hash(), frame, || {
+                upload_image(context, work, label, image)
+            })
     }
 
     /// Resolves the pixels captured by a render packet independently of current asset storage.
@@ -74,15 +79,7 @@ impl GpuImageCache {
         image: &crate::image::PreparedImageResource,
         frame: u64,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        self.get_or_upload(
-            context,
-            work,
-            image.content_hash(),
-            image.extent(),
-            image_format(image.format(), image.color_space()),
-            image.pixels(),
-            frame,
-        )
+        self.view(context, work, image.image(), frame)
     }
 
     /// Returns or uploads the one-texel linear white fallback, retained until the cache clears.
@@ -92,18 +89,18 @@ impl GpuImageCache {
         work: &mut WgpuNativeWorkStats,
         _frame: u64,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        self.check_device(context.device())?;
+        self.check_device(context)?;
         if let Some(white) = &self.white {
             return Ok(white.clone());
         }
-        let white = upload_image(
-            context,
-            work,
-            self.label,
+        let image = ImageAsset::new(
             ImageExtent::new(1, 1),
-            wgpu::TextureFormat::Rgba8Unorm,
-            &[255; 4],
-        )?;
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255; 4],
+        )
+        .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
+        let white = upload_image(context, work, self.label, &image)?;
         self.white = Some(white.clone());
         Ok(white)
     }
@@ -121,74 +118,92 @@ impl GpuImageCache {
     pub fn retain(&mut self, mut keep: impl FnMut(Option<ImageContentHash>, u64) -> bool) {
         self.images.retain(|hash, frame| keep(Some(*hash), frame));
     }
-
-    fn get_or_upload(
-        &mut self,
-        context: &GpuContext,
-        work: &mut WgpuNativeWorkStats,
-        hash: ImageContentHash,
-        extent: ImageExtent,
-        format: wgpu::TextureFormat,
-        pixels: &[u8],
-        frame: u64,
-    ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        self.check_device(context.device())?;
-        let label = self.label;
-        self.images.get_or_try_create(hash, frame, || {
-            upload_image(context, work, label, extent, format, pixels)
-        })
-    }
 }
 
 fn upload_image(
     context: &GpuContext,
     work: &mut WgpuNativeWorkStats,
     label: &'static str,
-    extent: ImageExtent,
-    format: wgpu::TextureFormat,
-    pixels: &[u8],
+    image: &ImageAsset,
 ) -> Result<wgpu::TextureView, WgpuRenderError> {
-    let ImageExtent { width, height } = extent;
-    let maximum = context.device().limits().max_texture_dimension_2d;
-    let row_bytes = width
-        .checked_mul(4)
-        .filter(|_| width != 0 && height != 0 && width <= maximum && height <= maximum)
-        .ok_or(WgpuRenderError::Capacity(label))?;
-    if u64::from(row_bytes) * u64::from(height) != pixels.len() as u64 {
-        return Err(WgpuRenderError::Validation(format!(
-            "{label}: invalid RGBA payload"
-        )));
+    let device = context.device();
+    let ImageExtent { width, height } = image.extent();
+    if width.max(height) > device.limits().max_texture_dimension_2d {
+        return Err(WgpuRenderError::Capacity(label));
     }
-    let size = wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
+    let bc = device
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+    let format = image_format(image.format(), image.color_space(), bc);
+    let block_bytes = format.block_copy_size(None).expect("sampled color format");
+    let (block_width, block_height) = format.block_dimensions();
+    let copy_extent = |extent: ImageExtent| {
+        wgpu::Extent3d {
+            width: extent.width,
+            height: extent.height,
+            depth_or_array_layers: 1,
+        }
+        .physical_size(format)
     };
-    let texture = super::pass::create_sampled_texture(context.device(), label, size, format);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: copy_extent(image.extent()),
+        mip_level_count: image.mip_level_count(),
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
     work.created_texture_calls += 1;
-    context.queue().write_texture(
-        texture.as_image_copy(),
-        pixels,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(row_bytes),
-            rows_per_image: Some(height),
-        },
-        size,
-    );
-    work.issued_texture_write_calls += 1;
+    for (level, mip) in image.mips().enumerate() {
+        let bytes = if !bc && image.format() != ImageFormat::Rgba8 {
+            Cow::Owned(bc::expand(image.format(), mip)?)
+        } else {
+            Cow::Borrowed(mip.bytes)
+        };
+        let size = copy_extent(mip.extent);
+        context.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                mip_level: level as u32,
+                ..texture.as_image_copy()
+            },
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.width / block_width * block_bytes),
+                rows_per_image: Some(size.height / block_height),
+            },
+            size,
+        );
+        work.issued_texture_write_calls += 1;
+    }
     Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
 }
 
-fn image_format(format: ImageFormat, color_space: ImageColorSpace) -> wgpu::TextureFormat {
-    match (format, color_space) {
-        (ImageFormat::Rgba8, ImageColorSpace::Linear) => wgpu::TextureFormat::Rgba8Unorm,
-        (ImageFormat::Rgba8, ImageColorSpace::Srgb) => wgpu::TextureFormat::Rgba8UnormSrgb,
+fn image_format(
+    format: ImageFormat,
+    color_space: ImageColorSpace,
+    bc: bool,
+) -> wgpu::TextureFormat {
+    match (format, bc) {
+        (ImageFormat::Bc4, true) => wgpu::TextureFormat::Bc4RUnorm,
+        (ImageFormat::Bc4, false) => wgpu::TextureFormat::R8Unorm,
+        (ImageFormat::Bc5, true) => wgpu::TextureFormat::Bc5RgUnorm,
+        (ImageFormat::Bc5, false) => wgpu::TextureFormat::Rg8Unorm,
+        (ImageFormat::Bc7, true) => match color_space {
+            ImageColorSpace::Linear => wgpu::TextureFormat::Bc7RgbaUnorm,
+            ImageColorSpace::Srgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+        },
+        (ImageFormat::Bc7, false) | (ImageFormat::Rgba8, _) => match color_space {
+            ImageColorSpace::Linear => wgpu::TextureFormat::Rgba8Unorm,
+            ImageColorSpace::Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+        },
     }
 }
 
-/// Device-local samplers keyed by Nara's asset sampler descriptor.
-/// The descriptor has 72 possible values, which bounds the cache.
+/// Device-local samplers keyed by the asset descriptor with effective anisotropy.
+/// Only all-linear filters admit more than one clamp, bounding the cache at 243 entries.
 pub struct SamplerCache {
     device: wgpu::Device,
     entries: HashMap<SamplerDescriptor, wgpu::Sampler>,
@@ -213,7 +228,16 @@ impl SamplerCache {
     }
 
     pub fn get_or_create(&mut self, descriptor: SamplerDescriptor) -> &wgpu::Sampler {
+        let descriptor = SamplerDescriptor {
+            anisotropy_clamp: descriptor.effective_anisotropy_clamp(),
+            ..descriptor
+        };
         self.entries.entry(descriptor).or_insert_with(|| {
+            let (mipmap_filter, lod_max_clamp) = match descriptor.mipmap_filter {
+                MipmapFilterMode::BaseOnly => (wgpu::MipmapFilterMode::Nearest, 0.0),
+                MipmapFilterMode::Nearest => (wgpu::MipmapFilterMode::Nearest, 32.0),
+                MipmapFilterMode::Linear => (wgpu::MipmapFilterMode::Linear, 32.0),
+            };
             let filter = |mode| match mode {
                 FilterMode::Nearest => wgpu::FilterMode::Nearest,
                 FilterMode::Linear => wgpu::FilterMode::Linear,
@@ -229,13 +253,63 @@ impl SamplerCache {
                 address_mode_v: address(descriptor.address_mode_v),
                 mag_filter: filter(descriptor.mag_filter),
                 min_filter: filter(descriptor.min_filter),
-                mipmap_filter: match descriptor.mipmap_filter {
-                    FilterMode::Nearest => wgpu::MipmapFilterMode::Nearest,
-                    FilterMode::Linear => wgpu::MipmapFilterMode::Linear,
-                },
+                mipmap_filter,
+                lod_max_clamp,
+                anisotropy_clamp: u16::from(descriptor.anisotropy_clamp.get()),
                 ..Default::default()
             })
         })
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod sampler_tests {
+    use nara_asset::image::AnisotropyClamp;
+
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn sampler_cache_uses_only_effective_anisotropy() {
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap();
+        let mut cache = SamplerCache::new(gpu.device());
+        let linear = SamplerDescriptor::LINEAR_CLAMP;
+        let anisotropic = SamplerDescriptor {
+            anisotropy_clamp: AnisotropyClamp::MAX,
+            ..linear
+        };
+        let sampler = cache.get_or_create(anisotropic).clone();
+        assert_ne!(cache.get_or_create(linear), &sampler);
+        assert_eq!(cache.get_or_create(anisotropic), &sampler);
+
+        for mixed in [
+            SamplerDescriptor {
+                min_filter: FilterMode::Nearest,
+                ..linear
+            },
+            SamplerDescriptor {
+                mag_filter: FilterMode::Nearest,
+                ..linear
+            },
+            SamplerDescriptor {
+                mipmap_filter: MipmapFilterMode::Nearest,
+                ..linear
+            },
+        ] {
+            let baseline = cache.get_or_create(mixed).clone();
+            assert_eq!(
+                cache.get_or_create(SamplerDescriptor {
+                    anisotropy_clamp: AnisotropyClamp::MAX,
+                    ..mixed
+                }),
+                &baseline,
+            );
+        }
+        gpu.check_signal(&mut 0).unwrap();
     }
 }
 
@@ -349,10 +423,12 @@ fn require_device(expected: &wgpu::Device, actual: &wgpu::Device) -> Result<(), 
     if expected == actual {
         Ok(())
     } else {
-        Err(WgpuRenderError::Validation(
-            "GPU cache belongs to a different device".into(),
-        ))
+        Err(different_device())
     }
+}
+
+fn different_device() -> WgpuRenderError {
+    WgpuRenderError::Validation("GPU cache belongs to a different device".into())
 }
 
 #[cfg(test)]
@@ -405,7 +481,7 @@ mod tests {
         });
 
         for capacity in [0, 1] {
-            let mut cache = GpuImageCache::new(gpu.device(), "nara_image_cache_test", capacity);
+            let mut cache = GpuImageCache::new(&gpu, "nara_image_cache_test", capacity);
             let mut work = WgpuNativeWorkStats::default();
             let white = cache.white_view(&gpu, &mut work, 1).unwrap();
             cache.view(&gpu, &mut work, &red, 1).unwrap();

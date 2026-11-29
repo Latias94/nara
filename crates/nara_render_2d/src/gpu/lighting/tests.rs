@@ -41,8 +41,7 @@ mod native {
 
     use nara_ecs::Entity;
     use nara_render_core::gpu::{
-        GpuContext, GpuFrameResources, PooledTextureDescriptor, WgpuNativeWorkStats,
-        begin_color_pass,
+        GpuContext, GpuFrameResources, WgpuNativeWorkStats, begin_color_pass,
     };
 
     use crate::{
@@ -55,7 +54,7 @@ mod native {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
-    fn lighting_bindings_reuse_pool_views_and_isolate_captures_and_layouts() {
+    fn lighting_bindings_reuse_views_and_isolate_captures_and_layouts() {
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
             None,
@@ -124,9 +123,19 @@ mod native {
         world.resource_mut::<Lighting2d>().ambient = Color::rgb(0.0, 1.0, 0.0);
         let bright_green = capture_lighting_2d(&world).unwrap();
 
-        let mut resources = GpuFrameResources::new(device);
+        let mut resources = GpuFrameResources::new(&gpu);
         let mut lighting = LightPass2d::default();
-        let mut pooled_view = None;
+        let source = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: targets[0].size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SOURCE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let source_view = source.create_view(&Default::default());
         let mut draw = |lighting: &mut LightPass2d,
                         encoder: &mut wgpu::CommandEncoder,
                         target_index: usize,
@@ -147,18 +156,15 @@ mod native {
                 &mut work,
                 &mut resources,
             );
-            let lease = ctx
-                .transient_texture(PooledTextureDescriptor::target(extent, SOURCE_FORMAT))
-                .unwrap();
-            let mut source = lease.target();
-            let first = pooled_view.get_or_insert_with(|| source.view.clone());
-            assert_eq!(&*first, source.view);
-            let alias =
-                alias_source_view.then(|| source.view.texture().create_view(&Default::default()));
+            let alias = alias_source_view.then(|| source.create_view(&Default::default()));
             if let Some(alias) = &alias {
-                assert_ne!(alias, source.view);
-                source.view = alias;
+                assert_ne!(alias, &source_view);
             }
+            let source = RenderTargetView {
+                view: alias.as_ref().unwrap_or(&source_view),
+                format: SOURCE_FORMAT,
+                extent,
+            };
             ctx.clear(Color::TRANSPARENT);
             begin_color_pass(ctx.encoder, source.view, LABEL, wgpu::LoadOp::Clear(tint));
             lighting.execute(&mut ctx, view, source, snapshot).unwrap();
@@ -195,7 +201,6 @@ mod native {
                 alias,
             )
         });
-        assert_eq!(cold.created_texture_calls, 1);
         assert_eq!(cold.created_buffer_calls, 1);
         assert_eq!(cold.issued_buffer_write_calls, 1);
         assert_eq!(warm, first);

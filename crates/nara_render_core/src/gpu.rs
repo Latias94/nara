@@ -22,6 +22,7 @@ pub mod desktop;
 mod device;
 mod error;
 mod frame_buffer;
+mod frame_graph;
 mod output;
 mod pass;
 pub mod post_process;
@@ -42,6 +43,7 @@ pub use debug::DebugDrawPlugin;
 pub use device::{GpuContext, GpuDeviceErrors, GpuDeviceRequirements, validate_custom_pipeline};
 pub use error::WgpuRenderError;
 pub use frame_buffer::FrameRingBuffer;
+pub use frame_graph::{GraphPass, GraphTexture, ViewGraph};
 pub use output::WgpuImageOutput;
 pub use pass::{
     GpuFrameResources, RenderPass, RenderPassContext, RenderPassRegistry, RenderPresentationHook,

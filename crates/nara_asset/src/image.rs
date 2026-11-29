@@ -8,6 +8,8 @@ mod cooked;
 mod decode;
 #[cfg(all(feature = "image-import", any(unix, windows)))]
 mod load;
+#[cfg(any(feature = "image-import", feature = "mip-bake"))]
+mod mipmap;
 #[cfg(feature = "runtime")]
 mod plugin;
 #[cfg(feature = "runtime")]
@@ -30,9 +32,9 @@ pub use source_import::{
     ImageImportError, ImageImportFilter, ImageImportSettings, decode_png_source,
 };
 
-#[cfg(any(feature = "cooked", feature = "image-import"))]
+#[cfg(any(feature = "cooked", feature = "image-import", feature = "mip-bake"))]
 const MAX_IMPORT_DIMENSION: u32 = 16_384;
-#[cfg(any(feature = "cooked", feature = "image-import"))]
+#[cfg(any(feature = "cooked", feature = "image-import", feature = "mip-bake"))]
 const MAX_IMPORT_PIXELS: u64 = 16_777_216;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -46,38 +48,131 @@ pub enum FilterMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum MipmapFilterMode {
+    Nearest,
+    Linear,
+    BaseOnly,
+}
+
+impl MipmapFilterMode {
+    pub(crate) const fn tag(self) -> u8 {
+        match self {
+            Self::Nearest => 0,
+            Self::Linear => 1,
+            Self::BaseOnly => 2,
+        }
+    }
+
+    pub(crate) const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Nearest),
+            1 => Some(Self::Linear),
+            2 => Some(Self::BaseOnly),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum AddressMode {
     ClampToEdge,
     Repeat,
     MirrorRepeat,
 }
 
+/// A requested anisotropy limit from 1× (off) to 16×.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(into = "u8", try_from = "u8"))]
+pub struct AnisotropyClamp(u8);
+
+impl AnisotropyClamp {
+    pub const OFF: Self = Self(1);
+    pub const MAX: Self = Self(16);
+
+    /// Rejects values outside `1..=16`.
+    pub const fn new(value: u8) -> Result<Self, InvalidAnisotropyClamp> {
+        if value >= Self::OFF.0 && value <= Self::MAX.0 {
+            Ok(Self(value))
+        } else {
+            Err(InvalidAnisotropyClamp(value))
+        }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for AnisotropyClamp {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+
+impl TryFrom<u8> for AnisotropyClamp {
+    type Error = InvalidAnisotropyClamp;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<AnisotropyClamp> for u8 {
+    fn from(clamp: AnisotropyClamp) -> Self {
+        clamp.get()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("sampler anisotropy clamp must be in 1..=16, found {0}")]
+pub struct InvalidAnisotropyClamp(u8);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SamplerDescriptor {
     pub min_filter: FilterMode,
     pub mag_filter: FilterMode,
-    pub mipmap_filter: FilterMode,
+    pub mipmap_filter: MipmapFilterMode,
     pub address_mode_u: AddressMode,
     pub address_mode_v: AddressMode,
+    /// Requested anisotropy. It is used only when all three filters are linear.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub anisotropy_clamp: AnisotropyClamp,
 }
 
 impl SamplerDescriptor {
     pub const LINEAR_CLAMP: Self = Self {
         min_filter: FilterMode::Linear,
         mag_filter: FilterMode::Linear,
-        mipmap_filter: FilterMode::Linear,
+        mipmap_filter: MipmapFilterMode::Linear,
         address_mode_u: AddressMode::ClampToEdge,
         address_mode_v: AddressMode::ClampToEdge,
+        anisotropy_clamp: AnisotropyClamp::OFF,
     };
 
     pub const NEAREST_CLAMP: Self = Self {
         min_filter: FilterMode::Nearest,
         mag_filter: FilterMode::Nearest,
-        mipmap_filter: FilterMode::Nearest,
+        mipmap_filter: MipmapFilterMode::Nearest,
         address_mode_u: AddressMode::ClampToEdge,
         address_mode_v: AddressMode::ClampToEdge,
+        anisotropy_clamp: AnisotropyClamp::OFF,
     };
+
+    /// Returns the limit allowed by these filters without changing the authored descriptor.
+    #[must_use]
+    pub const fn effective_anisotropy_clamp(self) -> AnisotropyClamp {
+        match (self.min_filter, self.mag_filter, self.mipmap_filter) {
+            (FilterMode::Linear, FilterMode::Linear, MipmapFilterMode::Linear) => {
+                self.anisotropy_clamp
+            }
+            _ => AnisotropyClamp::OFF,
+        }
+    }
 }
 
 impl Default for SamplerDescriptor {
@@ -91,6 +186,37 @@ impl Default for SamplerDescriptor {
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum ImageFormat {
     Rgba8,
+    Bc4,
+    Bc5,
+    Bc7,
+}
+
+impl ImageFormat {
+    #[must_use]
+    pub const fn block_width(self) -> u32 {
+        match self {
+            Self::Rgba8 => 1,
+            Self::Bc4 | Self::Bc5 | Self::Bc7 => 4,
+        }
+    }
+
+    #[must_use]
+    pub const fn bytes_per_block(self) -> u32 {
+        match self {
+            Self::Rgba8 => 4,
+            Self::Bc4 => 8,
+            Self::Bc5 | Self::Bc7 => 16,
+        }
+    }
+
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Rgba8 => 1,
+            Self::Bc4 => 2,
+            Self::Bc5 => 3,
+            Self::Bc7 => 4,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +225,22 @@ pub enum ImageFormat {
 pub enum ImageColorSpace {
     Srgb,
     Linear,
+}
+
+impl ImageColorSpace {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Srgb => 1,
+            Self::Linear => 2,
+        }
+    }
+}
+
+/// Selects what the mip filter averages across source texels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageMipFilter {
+    Color,
+    Normal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +261,20 @@ impl ImageExtent {
     pub const fn pixel_count(self) -> u64 {
         self.width as u64 * self.height as u64
     }
+
+    #[must_use]
+    pub fn mip_level_count(self) -> u32 {
+        if self.width == 0 || self.height == 0 {
+            return 0;
+        }
+        u32::BITS - self.width.max(self.height).leading_zeros()
+    }
+
+    #[must_use]
+    pub fn mip_extent(self, level: u32) -> Option<Self> {
+        (level < self.mip_level_count())
+            .then(|| Self::new((self.width >> level).max(1), (self.height >> level).max(1)))
+    }
 }
 
 /// A hash of the image descriptor and its pixels, for renderer caching.
@@ -135,33 +291,39 @@ impl ImageContentHash {
         extent: ImageExtent,
         format: ImageFormat,
         color: ImageColorSpace,
+        mip_level_count: u32,
         pixels: &[u8],
     ) -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"nara.image.content.v1\0");
+        hasher.update(b"nara.image.content.v2\0");
         hasher.update(&extent.width.to_le_bytes());
         hasher.update(&extent.height.to_le_bytes());
-        hasher.update(&[match format {
-            ImageFormat::Rgba8 => 1,
-        }]);
-        hasher.update(&[match color {
-            ImageColorSpace::Srgb => 1,
-            ImageColorSpace::Linear => 2,
-        }]);
+        hasher.update(&[format.tag(), color.tag()]);
+        hasher.update(&mip_level_count.to_le_bytes());
         hasher.update(pixels);
         Self(*hasher.finalize().as_bytes())
     }
 }
 
-/// Shared immutable pixel bytes for a renderer snapshot.
+/// Shared immutable bytes for the base mip level.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ImagePixels(Arc<Vec<u8>>);
+pub struct ImagePixels {
+    packed: Arc<Vec<u8>>,
+    base_len: usize,
+}
 
 impl ImagePixels {
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        self.0.as_slice()
+        &self.packed[..self.base_len]
     }
+}
+
+/// A mip level's logical extent and tightly packed bytes in the parent image's format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageMip<'a> {
+    pub extent: ImageExtent,
+    pub bytes: &'a [u8],
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -169,19 +331,31 @@ pub struct ImageAsset {
     extent: ImageExtent,
     format: ImageFormat,
     color_space: ImageColorSpace,
+    mip_level_count: u32,
     content_hash: ImageContentHash,
     pixels: ImagePixels,
 }
 
 impl ImageAsset {
-    /// Takes ownership of tightly packed CPU pixels for a procedural image.
+    /// Takes ownership of the tightly packed base level of a procedural image.
     pub fn new(
         extent: ImageExtent,
         format: ImageFormat,
         color_space: ImageColorSpace,
         pixels: Vec<u8>,
     ) -> Result<Self, ImageAssetCreateError> {
-        let expected = pixel_byte_len(extent, format)?;
+        Self::with_mips(extent, format, color_space, 1, pixels)
+    }
+
+    /// Takes ownership of tightly packed mip levels in order from the base to the smallest.
+    pub fn with_mips(
+        extent: ImageExtent,
+        format: ImageFormat,
+        color_space: ImageColorSpace,
+        mip_level_count: u32,
+        pixels: Vec<u8>,
+    ) -> Result<Self, ImageAssetCreateError> {
+        let expected = payload_byte_len(extent, format, color_space, mip_level_count)?;
         if pixels.len() != expected {
             return Err(ImageAssetCreateError::PixelLengthMismatch {
                 extent,
@@ -193,8 +367,18 @@ impl ImageAsset {
             extent,
             format,
             color_space,
-            content_hash: ImageContentHash::compute(extent, format, color_space, &pixels),
-            pixels: ImagePixels(Arc::new(pixels)),
+            mip_level_count,
+            content_hash: ImageContentHash::compute(
+                extent,
+                format,
+                color_space,
+                mip_level_count,
+                &pixels,
+            ),
+            pixels: ImagePixels {
+                packed: Arc::new(pixels),
+                base_len: mip_byte_len(extent, format)?,
+            },
         })
     }
 
@@ -219,6 +403,23 @@ impl ImageAsset {
     }
 
     #[must_use]
+    pub const fn mip_level_count(&self) -> u32 {
+        self.mip_level_count
+    }
+
+    pub fn mips(&self) -> impl ExactSizeIterator<Item = ImageMip<'_>> {
+        let mut remaining = self.pixels.packed.as_slice();
+        (0..self.mip_level_count).map(move |level| {
+            let extent = self.extent.mip_extent(level).expect("validated mip count");
+            let len = mip_byte_len(extent, self.format).expect("validated mip length");
+            let (bytes, next) = remaining.split_at(len);
+            remaining = next;
+            ImageMip { extent, bytes }
+        })
+    }
+
+    /// Returns the tightly packed base level. For BC images these are encoded blocks.
+    #[must_use]
     pub fn pixels(&self) -> &[u8] {
         self.pixels.as_slice()
     }
@@ -227,20 +428,116 @@ impl ImageAsset {
     pub fn shared_pixels(&self) -> ImagePixels {
         self.pixels.clone()
     }
+
+    #[cfg(any(feature = "image-import", feature = "mip-bake"))]
+    pub fn generate_mips(self, filter: ImageMipFilter) -> Result<Self, ImageAssetCreateError> {
+        if self.format != ImageFormat::Rgba8
+            || (filter == ImageMipFilter::Normal && self.color_space != ImageColorSpace::Linear)
+        {
+            return Err(ImageAssetCreateError::InvalidMipSource);
+        }
+        self.validate_bake_extent()?;
+        let count = self.extent.mip_level_count();
+        if count == 1 {
+            return Ok(self);
+        }
+        let mut bytes = Vec::with_capacity(payload_byte_len(
+            self.extent,
+            self.format,
+            self.color_space,
+            count,
+        )?);
+        bytes.extend_from_slice(self.pixels());
+        let mut previous = 0;
+        for level in 0..count - 1 {
+            let extent = self.extent.mip_extent(level).expect("validated mip count");
+            let mip = mipmap::downsample_rgba8(
+                extent,
+                &bytes[previous..],
+                self.color_space,
+                filter == ImageMipFilter::Normal,
+            );
+            previous = bytes.len();
+            bytes.extend_from_slice(&mip);
+        }
+        Self::with_mips(self.extent, self.format, self.color_space, count, bytes)
+    }
+
+    #[cfg(feature = "mip-bake")]
+    pub fn compress(self, format: ImageFormat) -> Result<Self, ImageAssetCreateError> {
+        if self.format == format {
+            return Ok(self);
+        }
+        if self.format != ImageFormat::Rgba8 {
+            return Err(ImageAssetCreateError::InvalidMipSource);
+        }
+        self.validate_bake_extent()?;
+        let capacity =
+            payload_byte_len(self.extent, format, self.color_space, self.mip_level_count)?;
+        let mut bytes = Vec::with_capacity(capacity);
+        for mip in self.mips() {
+            bytes.extend_from_slice(&mipmap::encode_blocks(mip.extent, mip.bytes, format));
+        }
+        Self::with_mips(
+            self.extent,
+            format,
+            self.color_space,
+            self.mip_level_count,
+            bytes,
+        )
+    }
+
+    #[cfg(any(feature = "image-import", feature = "mip-bake"))]
+    fn validate_bake_extent(&self) -> Result<(), ImageAssetCreateError> {
+        if self.extent.width > MAX_IMPORT_DIMENSION
+            || self.extent.height > MAX_IMPORT_DIMENSION
+            || self.extent.pixel_count() > MAX_IMPORT_PIXELS
+        {
+            return Err(ImageAssetCreateError::MipExtentLimit {
+                extent: self.extent,
+            });
+        }
+        Ok(())
+    }
 }
 
-fn pixel_byte_len(
+fn mip_byte_len(extent: ImageExtent, format: ImageFormat) -> Result<usize, ImageAssetCreateError> {
+    let block = format.block_width();
+    let blocks = u64::from(extent.width.div_ceil(block)) * u64::from(extent.height.div_ceil(block));
+    blocks
+        .checked_mul(u64::from(format.bytes_per_block()))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or(ImageAssetCreateError::ByteLengthOverflow { extent })
+}
+
+fn payload_byte_len(
     extent: ImageExtent,
     format: ImageFormat,
+    color: ImageColorSpace,
+    mip_level_count: u32,
 ) -> Result<usize, ImageAssetCreateError> {
     if extent.width == 0 || extent.height == 0 {
         return Err(ImageAssetCreateError::ZeroExtent { extent });
     }
-    match format {
-        ImageFormat::Rgba8 => extent.pixel_count().checked_mul(4),
+    let block = format.block_width();
+    if !extent.width.is_multiple_of(block) || !extent.height.is_multiple_of(block) {
+        return Err(ImageAssetCreateError::UnalignedBase { extent, format });
     }
-    .and_then(|bytes| usize::try_from(bytes).ok())
-    .ok_or(ImageAssetCreateError::ByteLengthOverflow { extent })
+    if color == ImageColorSpace::Srgb && matches!(format, ImageFormat::Bc4 | ImageFormat::Bc5) {
+        return Err(ImageAssetCreateError::InvalidColor { format, color });
+    }
+    if !(1..=extent.mip_level_count()).contains(&mip_level_count) {
+        return Err(ImageAssetCreateError::InvalidMipCount {
+            extent,
+            count: mip_level_count,
+        });
+    }
+    (0..mip_level_count).try_fold(0_usize, |total, level| {
+        let mip = extent.mip_extent(level).expect("validated mip count");
+        total
+            .checked_add(mip_byte_len(mip, format)?)
+            .ok_or(ImageAssetCreateError::ByteLengthOverflow { extent })
+    })
 }
 
 impl fmt::Debug for ImageAsset {
@@ -250,6 +547,7 @@ impl fmt::Debug for ImageAsset {
             .field("extent", &self.extent)
             .field("format", &self.format)
             .field("color_space", &self.color_space)
+            .field("mip_level_count", &self.mip_level_count)
             .field("content_hash", &self.content_hash)
             .finish_non_exhaustive()
     }
@@ -259,12 +557,28 @@ impl fmt::Debug for ImageAsset {
 pub enum ImageAssetCreateError {
     #[error("image extent must be non-zero, got {extent:?}")]
     ZeroExtent { extent: ImageExtent },
-    #[error("image extent {extent:?} overflows the RGBA byte length")]
+    #[error("image extent {extent:?} overflows the packed byte length")]
     ByteLengthOverflow { extent: ImageExtent },
-    #[error("image extent {extent:?} requires {expected} RGBA bytes, got {actual}")]
+    #[error("image extent {extent:?} requires {expected} packed bytes, got {actual}")]
     PixelLengthMismatch {
         extent: ImageExtent,
         expected: usize,
         actual: usize,
     },
+    #[error("image extent {extent:?} does not align to the {format:?} block size")]
+    UnalignedBase {
+        extent: ImageExtent,
+        format: ImageFormat,
+    },
+    #[error("image format {format:?} does not support {color:?} sampling")]
+    InvalidColor {
+        format: ImageFormat,
+        color: ImageColorSpace,
+    },
+    #[error("image extent {extent:?} cannot hold {count} mip levels")]
+    InvalidMipCount { extent: ImageExtent, count: u32 },
+    #[error("mip generation exceeds the import size limits at {extent:?}")]
+    MipExtentLimit { extent: ImageExtent },
+    #[error("texture baking requires RGBA8 input with linear channels for normals")]
+    InvalidMipSource,
 }

@@ -1,0 +1,255 @@
+use nara_render_core::gpu::{GraphPass, RenderPassContext, RenderTargetView, WgpuRenderError};
+
+use crate::MsaaSamples;
+
+use super::{
+    DeviceData, DrawPass, ViewRecord, begin_depth_pass, color_load, pipeline::DEPTH_FORMAT,
+    scene::Background, set_viewport,
+};
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "raster_tests.rs"]
+mod tests;
+
+impl DeviceData {
+    pub(super) fn record_depth(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let batches = record.batches.opaque();
+        let depth = graph.write(0)?.target;
+        let view = record
+            .data
+            .depth_view(context.device, &self.pipelines, record.view.id)?;
+        self.prepare_commands(context, record, batches, DrawPass::Depth(record.samples))?;
+        let mut pass = begin_depth_pass(context.encoder, "nara_3d_depth_prepass", depth.view);
+        set_viewport(&mut pass, record.view.viewport);
+        pass.set_bind_group(0, &view, &[]);
+        pass.set_bind_group(1, &record.data.geometry, &[]);
+        for (command, batch) in self.commands.iter().zip(batches) {
+            command.draw(&mut pass, record.scene, batch.instances.clone(), None);
+        }
+        drop(pass);
+        self.commands.clear();
+        Ok(())
+    }
+
+    pub(super) fn record_opaque(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let has_draws = !record.batches.is_empty();
+        let has_csm = has_draws && !record.data.cascades(record.view.id).is_empty();
+        let has_atlas = has_draws && record.data.local_atlas.is_some();
+        let csm = has_csm.then(|| graph.read(1)).transpose()?;
+        let atlas = has_atlas
+            .then(|| graph.read(1 + usize::from(has_csm)))
+            .transpose()?;
+        let maps = match (csm, atlas) {
+            (Some(csm), Some(atlas)) => [csm.target.view, atlas.target.view],
+            (csm, atlas) => {
+                let fallback = self
+                    .shadow_fallback
+                    .get_or_insert_with(|| ShadowFallback::new(context));
+                [
+                    csm.map_or(&fallback.cascades, |texture| texture.target.view),
+                    atlas.map_or(&fallback.atlas, |texture| texture.target.view),
+                ]
+            }
+        };
+        let ibl = self
+            .ibl
+            .bindings(context, record.background.and_then(Background::ibl_source))?;
+        let bindings = record.data.view(
+            context,
+            &self.pipelines,
+            &mut self.images,
+            record.background.and_then(|sky| sky.image.as_ref()),
+            record.view.id,
+            maps,
+            &ibl,
+        )?;
+        let transparent = !record.batches.transparent().is_empty();
+        let attachments = ColorAttachments::new(
+            graph,
+            record.samples == MsaaSamples::X4 && !transparent,
+            color_load(record.view.load),
+        )?;
+        let sky = record
+            .background
+            .is_some()
+            .then(|| {
+                self.pipelines
+                    .sky(attachments.color.format, record.samples, record.frame)
+            })
+            .transpose()?;
+        self.record_color(
+            context,
+            record,
+            attachments,
+            &bindings,
+            ColorLayer::Opaque(sky.as_ref()),
+        )?;
+        self.color_bindings = transparent.then_some(bindings);
+        Ok(())
+    }
+
+    pub(super) fn record_transparent(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let bindings = self
+            .color_bindings
+            .take()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "3D transparent pass requires its opaque pass bindings",
+            ))?;
+        let attachments =
+            ColorAttachments::new(graph, record.samples == MsaaSamples::X4, wgpu::LoadOp::Load)?;
+        self.record_color(
+            context,
+            record,
+            attachments,
+            &bindings,
+            ColorLayer::Transparent,
+        )
+    }
+
+    fn record_color(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        attachments: ColorAttachments<'_>,
+        bindings: &wgpu::BindGroup,
+        layer: ColorLayer<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let (batches, label) = match layer {
+            ColorLayer::Opaque(_) => (record.batches.opaque(), "nara_3d_opaque_sky"),
+            ColorLayer::Transparent => (record.batches.transparent(), "nara_3d_transparent"),
+        };
+        self.prepare_commands(
+            context,
+            record,
+            batches,
+            DrawPass::Scene(attachments.color.format, record.samples),
+        )?;
+        let mut pass = attachments.begin(context.encoder, label);
+        set_viewport(&mut pass, record.view.viewport);
+        pass.set_bind_group(0, bindings, &[]);
+        if let ColorLayer::Opaque(Some(sky)) = layer {
+            pass.set_pipeline(sky);
+            pass.draw(0..3, 0..1);
+        }
+        pass.set_bind_group(1, &record.data.geometry, &[]);
+        for (command, batch) in self.commands.iter().zip(batches) {
+            command.draw(
+                &mut pass,
+                record.scene,
+                batch.instances.clone(),
+                record
+                    .data
+                    .parameters(record.scene.draws[batch.draw].material),
+            );
+        }
+        drop(pass);
+        self.commands.clear();
+        context.record_world_instances(batches.iter().map(|batch| batch.instances.len()).sum());
+        Ok(())
+    }
+}
+
+enum ColorLayer<'a> {
+    Opaque(Option<&'a wgpu::RenderPipeline>),
+    Transparent,
+}
+
+struct ColorAttachments<'a> {
+    color: RenderTargetView<'a>,
+    resolve: Option<&'a wgpu::TextureView>,
+    depth: &'a wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+}
+
+impl<'a> ColorAttachments<'a> {
+    fn new(
+        graph: GraphPass<'a>,
+        resolve: bool,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> Result<Self, WgpuRenderError> {
+        Ok(Self {
+            color: graph.write(0)?.target,
+            resolve: resolve
+                .then(|| graph.write(1))
+                .transpose()?
+                .map(|texture| texture.target.view),
+            depth: graph.read(0)?.target.view,
+            load,
+        })
+    }
+
+    fn begin<'encoder>(
+        self,
+        encoder: &'encoder mut wgpu::CommandEncoder,
+        label: &str,
+    ) -> wgpu::RenderPass<'encoder> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: self.color.view,
+                depth_slice: None,
+                resolve_target: self.resolve,
+                ops: wgpu::Operations {
+                    load: self.load,
+                    store: if self.resolve.is_some() {
+                        wgpu::StoreOp::Discard
+                    } else {
+                        wgpu::StoreOp::Store
+                    },
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: self.depth,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        })
+    }
+}
+
+pub(super) struct ShadowFallback {
+    cascades: wgpu::TextureView,
+    atlas: wgpu::TextureView,
+}
+
+impl ShadowFallback {
+    fn new(context: &mut RenderPassContext<'_>) -> Self {
+        let depth = context.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nara_3d_shadow_fallback"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Self {
+            cascades: depth.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            }),
+            atlas: depth.create_view(&wgpu::TextureViewDescriptor::default()),
+        }
+    }
+}

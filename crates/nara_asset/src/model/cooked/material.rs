@@ -1,29 +1,31 @@
 use nara_core::{Color, Vec3};
 
 use crate::{
-    image::{AddressMode, FilterMode, SamplerDescriptor},
+    image::{AddressMode, AnisotropyClamp, FilterMode, MipmapFilterMode, SamplerDescriptor},
     model::{
         Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, TextureUvSet,
     },
 };
 
-use super::{CookedModelAssetError, InvalidCooked, Reader, header, write_floats};
+use super::{CookedModelAssetError, InvalidCooked, Reader, write_floats};
 
 const MAGIC: &[u8] = b"NMAT3";
+const VERSION: u16 = 2;
 
 impl Material3dAsset {
-    /// Encodes NMAT3 v1. After the magic and little-endian `u16` version, the factors are
+    /// Encodes NMAT3 v2. After the magic and little-endian `u16` version, the factors are
     /// little-endian `f32` in descriptor order (linear base RGBA, metallic, roughness,
     /// linear emissive RGB, normal scale, and occlusion strength). The next bytes are the
     /// alpha tag (0 opaque, 1 mask followed by a cutoff `f32`, 2 blend), the double-sided
     /// boolean, and five texture options in descriptor order. Each texture uses a 0/1
     /// presence byte and, when present, a 32-byte product, UV tag (0 or 1), three filter
-    /// tags (min, mag, mip), and two address tags (U, V). Filters are 0 nearest or 1 linear.
-    /// Address modes are 0 clamp, 1 repeat, and 2 mirror repeat.
+    /// tags (min, mag, mip), two address tags (U, V), and an anisotropy clamp byte (1–16).
+    /// Filters are 0 nearest or 1 linear, and mip 2 samples only the base level.
+    /// Addresses are 0 clamp, 1 repeat, and 2 mirror repeat.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, CookedModelAssetError> {
         let descriptor = self.descriptor();
         let Color { r, g, b, a } = descriptor.base_color;
-        let mut bytes = header(MAGIC);
+        let mut bytes = [MAGIC, &VERSION.to_le_bytes()].concat();
         write_floats(
             &mut bytes,
             [r, g, b, a, descriptor.metallic, descriptor.roughness],
@@ -51,9 +53,10 @@ impl Material3dAsset {
         Ok(bytes)
     }
 
-    /// Decodes one NMAT3 v1 material and validates its factors and texture references.
+    /// Decodes one NMAT3 v2 material and validates its factors, samplers, and texture references.
+    /// Re-cook v1 products before loading them.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedModelAssetError> {
-        let mut reader = Reader::open(bytes, MAGIC)?;
+        let mut reader = Reader::open_version(bytes, MAGIC, VERSION)?;
         let [r, g, b, a, metallic, roughness] = reader.floats()?;
         let emissive = Vec3::from_array(reader.floats()?);
         let [normal_scale, occlusion_strength] = reader.floats()?;
@@ -92,15 +95,16 @@ fn write_texture(bytes: &mut Vec<u8>, texture: MaterialTexture) {
         u8::from(texture.uv_set == TextureUvSet::Uv1),
         u8::from(sampler.min_filter == FilterMode::Linear),
         u8::from(sampler.mag_filter == FilterMode::Linear),
-        u8::from(sampler.mipmap_filter == FilterMode::Linear),
+        sampler.mipmap_filter.tag(),
         address_tag(sampler.address_mode_u),
         address_tag(sampler.address_mode_v),
+        sampler.anisotropy_clamp.get(),
     ]);
 }
 
 fn read_texture(reader: &mut Reader<'_>) -> Result<MaterialTexture, CookedModelAssetError> {
     let image = reader.product()?;
-    let [uv, min, mag, mip, u, v] = reader.array()?;
+    let [uv, min, mag, mip, u, v, anisotropy] = reader.array()?;
     let uv_set = match uv {
         0 => TextureUvSet::Uv0,
         1 => TextureUvSet::Uv1,
@@ -112,9 +116,12 @@ fn read_texture(reader: &mut Reader<'_>) -> Result<MaterialTexture, CookedModelA
         sampler: SamplerDescriptor {
             min_filter: read_filter(min)?,
             mag_filter: read_filter(mag)?,
-            mipmap_filter: read_filter(mip)?,
+            mipmap_filter: MipmapFilterMode::from_tag(mip)
+                .ok_or(InvalidCooked("unknown mipmap filter"))?,
             address_mode_u: read_address(u)?,
             address_mode_v: read_address(v)?,
+            anisotropy_clamp: AnisotropyClamp::new(anisotropy)
+                .map_err(|_| InvalidCooked("invalid sampler anisotropy clamp"))?,
         },
     })
 }

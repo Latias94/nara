@@ -376,8 +376,8 @@ fn image_payload_needs_no_png_decoder_and_checks_its_extent_and_exact_length() {
     .unwrap();
     let bytes = image.encode_cooked().unwrap();
     assert_eq!(
-        &bytes[..16],
-        b"NIMG\x01\x00\x01\x02\x01\x00\x00\x00\x01\x00\x00\x00"
+        &bytes[..20],
+        b"NIMG\x02\x00\x01\x02\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00"
     );
     assert_eq!(ImageAsset::from_cooked(&bytes).unwrap(), image);
     assert!(ImageAsset::from_cooked(&bytes[..19]).is_err());
@@ -390,4 +390,40 @@ fn image_payload_needs_no_png_decoder_and_checks_its_extent_and_exact_length() {
         ImageAsset::from_cooked(&oversized),
         Err(CookedImageError::ExtentLimit { .. })
     ));
+}
+
+#[test]
+fn image_payload_round_trips_bc_blocks_and_rejects_bad_mip_metadata() {
+    let extent = ImageExtent::new(12, 8);
+    for (format, block_len) in [
+        (ImageFormat::Bc4, 8),
+        (ImageFormat::Bc5, 16),
+        (ImageFormat::Bc7, 16),
+    ] {
+        let mut data = Vec::new();
+        for (value, block_count) in [(3, 6), (5, 2), (7, 1), (9, 1)] {
+            data.extend(std::iter::repeat_n(value, block_count * block_len));
+        }
+        let image =
+            ImageAsset::with_mips(extent, format, ImageColorSpace::Linear, 4, data).unwrap();
+        let packed = image.encode_cooked().unwrap();
+        let levels: Vec<_> = image
+            .mips()
+            .map(|mip| (mip.extent, mip.bytes.len(), mip.bytes[0]))
+            .collect();
+        assert_eq!(
+            levels,
+            vec![
+                (extent, 6 * block_len, 3),
+                (ImageExtent::new(6, 4), 2 * block_len, 5),
+                (ImageExtent::new(3, 2), block_len, 7),
+                (ImageExtent::new(1, 1), block_len, 9),
+            ]
+        );
+        assert_eq!(ImageAsset::from_cooked(&packed).unwrap(), image);
+        assert!(ImageAsset::from_cooked(&packed[..packed.len() - 1]).is_err());
+        let mut invalid = packed;
+        invalid[16..20].copy_from_slice(&5_u32.to_le_bytes());
+        assert!(ImageAsset::from_cooked(&invalid).is_err());
+    }
 }

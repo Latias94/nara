@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 blake3.workspace = true
+block_compression = { version = "=0.11.0", default-features = false, features = ["bc15", "bc7"], optional = true }
 image = { workspace = true, optional = true }
 lz4_flex = { version = "0.13", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"], optional = true }
 nara_app = { workspace = true, optional = true }
@@ -45,10 +46,11 @@ tempfile = "3.27"
 [features]
 default = []
 authoring = ["serde", "dep:getrandom", "dep:ron", "dep:rustix", "dep:tempfile", "dep:windows-sys", "uuid/v5"]
-cook = ["authoring", "cooked", "dep:image"]
+cook = ["authoring", "cooked", "dep:image", "mip-bake"]
 cooked = ["dep:lz4_flex", "dep:zstd"]
 hot-reload = ["image-import", "dep:notify"]
 image-import = ["runtime", "dep:image"]
+mip-bake = ["dep:block_compression"]
 runtime = ["dep:nara_app", "dep:nara_ecs"]
 serde = ["dep:serde", "nara_core/serde"]
 tasks = ["runtime", "nara_app/tasks"]

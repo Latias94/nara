@@ -1,5 +1,5 @@
 use nara_asset::{
-    image::{AddressMode, FilterMode, SamplerDescriptor},
+    image::{AddressMode, AnisotropyClamp, FilterMode, MipmapFilterMode, SamplerDescriptor},
     tilemap::{
         MAX_TILESET_TILES, TileAtlasLayout, TileDefinition, TileSetAsset, TileSetAssetError,
     },
@@ -26,9 +26,10 @@ fn fixture() -> TileSetAsset {
         sampler: SamplerDescriptor {
             min_filter: FilterMode::Nearest,
             mag_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Nearest,
+            mipmap_filter: MipmapFilterMode::BaseOnly,
             address_mode_u: AddressMode::Repeat,
             address_mode_v: AddressMode::MirrorRepeat,
+            anisotropy_clamp: AnisotropyClamp::MAX,
         },
         tiles: vec![
             TileDefinition {
@@ -49,7 +50,7 @@ fn fixture() -> TileSetAsset {
 fn cooked_tileset_matches_the_wire_and_reencodes_identically() {
     let asset = fixture();
     let bytes = asset.encode_cooked().unwrap();
-    assert_eq!(&bytes[..12], b"NTLS\x01\0\0\x01\0\x01\x02\0");
+    assert_eq!(&bytes[..12], b"NTLS\x02\0\0\x01\x02\x01\x02\x10");
     assert_eq!(&bytes[12..28], asset.image.as_uuid().as_bytes());
     assert_eq!(&bytes[60..64], &3u32.to_le_bytes());
     assert_eq!(
@@ -74,8 +75,10 @@ fn cooked_tileset_rejects_short_trailing_and_malformed_data() {
     let mutations = [
         (0, vec![0]),
         (6, vec![2]),
+        (8, vec![3]),
         (10, vec![3]),
-        (11, vec![1]),
+        (11, vec![0]),
+        (11, vec![17]),
         (12, vec![0; 16]),
         (28, 0u32.to_le_bytes().to_vec()),
         (36, f32::NAN.to_le_bytes().to_vec()),
@@ -93,12 +96,14 @@ fn cooked_tileset_rejects_short_trailing_and_malformed_data() {
         );
     }
 
-    let mut wrong_version = bytes;
-    wrong_version[4..6].copy_from_slice(&2u16.to_le_bytes());
-    assert!(matches!(
-        TileSetAsset::from_cooked(&wrong_version),
-        Err(TileSetAssetError::UnsupportedVersion(2)),
-    ));
+    for version in [1u16, 3] {
+        let mut wrong_version = bytes.clone();
+        wrong_version[4..6].copy_from_slice(&version.to_le_bytes());
+        assert!(matches!(
+            TileSetAsset::from_cooked(&wrong_version),
+            Err(TileSetAssetError::UnsupportedVersion(found)) if found == version,
+        ));
+    }
 }
 
 #[test]
@@ -141,6 +146,40 @@ fn source_reads_a_minimal_tileset_and_cooks_its_defaults() {
     );
     let bytes = asset.encode_cooked().unwrap();
     assert_eq!(TileSetAsset::from_cooked(&bytes).unwrap(), asset);
+}
+
+#[cfg(feature = "authoring")]
+#[test]
+fn source_sampler_defaults_and_validates_the_anisotropy_clamp() {
+    let read = |field: &str| {
+        let source = SOURCE.replace(
+            "tiles:",
+            &format!(
+                "sampler: (min_filter: linear, mag_filter: linear, mipmap_filter: linear, \
+                 address_mode_u: repeat, address_mode_v: clamp_to_edge{field}), tiles:"
+            ),
+        );
+        TileSetAsset::from_ron(&source)
+    };
+    let default = read("").unwrap();
+    assert_eq!(default.sampler.anisotropy_clamp, AnisotropyClamp::OFF);
+
+    let asset = read(", anisotropy_clamp: 8").unwrap();
+    assert_eq!(asset.sampler.anisotropy_clamp.get(), 8);
+    let ron = ron::ser::to_string(&asset.sampler).unwrap();
+    assert_eq!(
+        ron::from_str::<SamplerDescriptor>(&ron).unwrap(),
+        asset.sampler
+    );
+    let cooked = asset.encode_cooked().unwrap();
+    assert_eq!(TileSetAsset::from_cooked(&cooked).unwrap(), asset);
+
+    for invalid in [0, 17] {
+        assert!(matches!(
+            read(&format!(", anisotropy_clamp: {invalid}")),
+            Err(TileSetAssetError::Ron(_))
+        ));
+    }
 }
 
 #[cfg(feature = "authoring")]

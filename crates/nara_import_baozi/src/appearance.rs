@@ -12,7 +12,7 @@ use baozi::{
 };
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
-    image::{AddressMode, FilterMode, ImageColorSpace, SamplerDescriptor},
+    image::{AddressMode, FilterMode, ImageColorSpace, MipmapFilterMode, SamplerDescriptor},
     model::{
         Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, TextureUvSet,
     },
@@ -22,6 +22,8 @@ use nara_core::{Color, Vec3};
 mod images;
 #[cfg(test)]
 mod tests;
+
+use images::ImageProfile;
 
 pub(super) fn encode(
     scene: &ValidatedScene,
@@ -80,7 +82,12 @@ pub(super) fn encode(
                 _ => return Err(texture_error("role is unsupported for this shading model")),
             };
             *slot = Some(MaterialTexture {
-                image: images.request(scene, ctx, binding.texture().image(), color_space)?,
+                image: images.request(
+                    scene,
+                    ctx,
+                    binding.texture().image(),
+                    ImageProfile::for_binding(role, color_space),
+                )?,
                 sampler,
                 uv_set,
             });
@@ -326,10 +333,10 @@ fn sampler(state: SamplerState) -> Result<SamplerDescriptor, &'static str> {
         TextureAddressMode::ClampToBorder => Err("ClampToBorder addressing is unsupported"),
         _ => Err("unsupported address mode"),
     };
-    // Cooked images only contain LOD 0. None samples that level with either mip filter.
     let mipmap_filter = match state.mipmap() {
-        MipmapFilter::None | MipmapFilter::Nearest => FilterMode::Nearest,
-        MipmapFilter::Linear => FilterMode::Linear,
+        MipmapFilter::None => MipmapFilterMode::BaseOnly,
+        MipmapFilter::Nearest => MipmapFilterMode::Nearest,
+        MipmapFilter::Linear => MipmapFilterMode::Linear,
         _ => return Err("unsupported mipmap filter"),
     };
     Ok(SamplerDescriptor {
@@ -338,6 +345,7 @@ fn sampler(state: SamplerState) -> Result<SamplerDescriptor, &'static str> {
         mipmap_filter,
         address_mode_u: address(state.address_u())?,
         address_mode_v: address(state.address_v())?,
+        ..SamplerDescriptor::LINEAR_CLAMP
     })
 }
 

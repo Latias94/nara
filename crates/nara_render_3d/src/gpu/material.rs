@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use nara_asset::{
-    image::{ImageAsset, ImageContentHash, SamplerDescriptor},
+    image::{ImageAsset, ImageContentHash, ImageFormat, SamplerDescriptor},
     model::{Material3dDescriptor, MaterialAlphaMode, MaterialTexture, TextureUvSet},
 };
 use nara_ecs::World;
@@ -67,8 +67,15 @@ impl MaterialImages {
         })
     }
 
-    pub(super) fn has_normal_map(&self) -> bool {
-        self.0[2].image.is_some()
+    pub(super) fn normal_map_flags(&self) -> u32 {
+        const HAS_NORMAL_MAP: u32 = 1;
+        const TWO_CHANNEL_NORMAL_MAP: u32 = 4;
+
+        match self.0[2].image.as_ref().map(ImageAsset::format) {
+            Some(ImageFormat::Bc5) => HAS_NORMAL_MAP | TWO_CHANNEL_NORMAL_MAP,
+            Some(_) => HAS_NORMAL_MAP,
+            None => 0,
+        }
     }
 }
 

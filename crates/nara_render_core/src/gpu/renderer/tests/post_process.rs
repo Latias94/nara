@@ -168,10 +168,25 @@ fn install_highlight(renderer: &mut Renderer, color: Color) -> std::rc::Rc<std::
 
     struct Highlight(Rc<Cell<Color>>);
     impl RenderViewPass for Highlight {
-        fn execute(
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            view: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let previous = graph.scene_color();
+            let color = graph.next_version(previous);
+            let input = matches!(view.load, ViewLoadOp::Load).then_some(previous);
+            graph.add_pass(PassId("test.highlight"), 0, input.as_slice(), &[color]);
+            graph.set_scene_color(color);
+            Ok(())
+        }
+
+        fn record(
             &mut self,
             context: &mut RenderPassContext<'_>,
             view: &ExtractedView,
+            _: u8,
+            _: GraphPass<'_>,
         ) -> Result<(), WgpuRenderError> {
             let color = self.0.get();
             let shader = context
@@ -330,14 +345,18 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
                     // Keep the first working set leased even if its producer finishes before
                     // the next render polls WGPU.
                     let mut work = WgpuNativeWorkStats::default();
-                    let plan = renderer.compile_frame_plan(&input, input.hdr).unwrap();
-                    intermediate_leases.extend(plan.slot_descriptors().iter().map(|&descriptor| {
-                        renderer
-                            .resources
-                            .textures
-                            .acquire(&context, descriptor, &mut work)
-                            .unwrap()
-                    }));
+                    let plan = renderer
+                        .compile_frame_plan(&input, WgpuImageOutput::FORMAT, input.hdr)
+                        .unwrap();
+                    intermediate_leases.extend(plan.graph.slot_descriptors().iter().map(
+                        |&descriptor| {
+                            renderer
+                                .resources
+                                .textures
+                                .acquire(&context, descriptor, &mut work)
+                                .unwrap()
+                        },
+                    ));
                     assert_eq!(work.created_texture_calls, 0);
                 }
                 outputs.push(output);

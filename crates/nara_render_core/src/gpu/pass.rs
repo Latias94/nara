@@ -8,15 +8,15 @@ use nara_ecs::World;
 use nara_window::WindowId;
 
 use crate::{
-    Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderImagePacket, ViewDimension,
-    ViewLoadOp,
-    graph::{GraphError, PassId, RenderGraph, ResourceId},
+    Color, Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderImagePacket,
+    ViewDimension,
+    graph::{GraphError, PassId},
 };
 
 use super::{
-    FrameRingBuffer, GpuContext, GpuImageCache, PooledTextureDescriptor, RenderTargetView,
-    SamplerCache, TextureCache, TextureLease, WgpuImageOutput, WgpuNativeWorkStats,
-    WgpuRenderError,
+    FrameRingBuffer, GpuContext, GpuImageCache, GraphPass, GraphTexture, PooledTextureDescriptor,
+    RenderTargetView, SamplerCache, TextureCache, TextureLease, ViewGraph, WgpuImageOutput,
+    WgpuNativeWorkStats, WgpuRenderError,
 };
 
 /// Records GPU commands into the renderer's current frame encoder.
@@ -29,6 +29,17 @@ pub trait RenderPass {
 
     /// Captures immutable input for the destination that the host is about to render.
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
+
+    /// Declares scratch textures used only by this overlay's node, in binding order.
+    /// Textures with `COPY_DST` are isolated from other nodes in the same submission so
+    /// queue uploads cannot replace data before an earlier node consumes it.
+    fn scratch_textures(
+        &self,
+        _extent: Extent2d,
+        _format: wgpu::TextureFormat,
+    ) -> Vec<PooledTextureDescriptor> {
+        Vec::new()
+    }
 
     /// The renderer submits the encoder after every pass succeeds.
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError>;
@@ -54,10 +65,14 @@ pub trait RenderViewPass {
         false
     }
 
-    fn execute(
+    fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError>;
+
+    fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
+        step: u8,
+        pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError>;
 
     fn clear_caches(&mut self) {}
@@ -109,38 +124,41 @@ impl RenderPassRegistry {
         Ok(())
     }
 
-    pub fn execute_view(
+    pub(super) fn view_renderer(&self, dimension: ViewDimension) -> Option<&dyn RenderViewPass> {
+        self.views.get(&dimension).map(Box::as_ref)
+    }
+
+    pub(super) fn view_overlays(
+        &self,
+        dimension: ViewDimension,
+    ) -> impl Iterator<Item = (usize, PassId, &dyn RenderPass)> {
+        self.view_overlays
+            .iter()
+            .enumerate()
+            .filter(move |(_, (target, _, _))| *target == dimension)
+            .map(|(index, (_, id, pass))| (index, *id, pass.as_ref()))
+    }
+
+    pub(super) fn screen_overlays(&self) -> impl Iterator<Item = (usize, PassId, &dyn RenderPass)> {
+        self.overlays
+            .iter()
+            .enumerate()
+            .map(|(index, (id, pass))| (index, *id, pass.as_ref()))
+    }
+
+    pub(super) fn record_view(
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
+        step: u8,
+        bindings: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        context.resources.next_scope();
-        let dimension = view.dimension();
-        context.active_view = Some(*view);
-        context.has_view_overlays = self
-            .view_overlays
-            .iter()
-            .any(|(overlay, _, _)| *overlay == dimension);
-        let result = (|| {
-            if let Some(pass) = self.views.get_mut(&dimension) {
-                pass.execute(context, view)?;
-            } else if let ViewLoadOp::Clear(color) = view.load {
-                context.clear(color);
-            }
-            for (_, _, pass) in self
-                .view_overlays
-                .iter_mut()
-                .filter(|(overlay, _, _)| *overlay == dimension)
-            {
-                context.resources.next_scope();
-                pass.execute(context)?;
-            }
-            Ok(())
-        })();
-        context.active_view = None;
-        context.view_depth = None;
-        context.has_view_overlays = false;
-        result
+        self.views
+            .get_mut(&view.dimension())
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "unregistered renderer in the frame plan",
+            ))?
+            .record(context, view, step, bindings)
     }
 
     pub fn register_overlay(
@@ -193,16 +211,6 @@ impl RenderPassRegistry {
 
     pub fn overlay_ids(&self) -> impl Iterator<Item = PassId> + '_ {
         self.overlays.iter().map(|(id, _)| *id)
-    }
-
-    /// Adds in-place updates of an imported color attachment to the graph.
-    pub fn append_overlays<D>(&self, graph: &mut RenderGraph<D>, mut color: ResourceId) {
-        for pass in self.overlay_ids() {
-            let next = ResourceId(pass.0);
-            graph.import(next);
-            graph.add_pass(pass, &[color], &[next], &[]);
-            color = next;
-        }
     }
 
     /// Captures overlays for a manually managed destination.
@@ -289,15 +297,20 @@ impl RenderPassRegistry {
         Ok(())
     }
 
-    pub fn execute(
+    pub(super) fn record_overlay(
         &mut self,
-        id: PassId,
+        index: usize,
+        for_view: bool,
         context: &mut RenderPassContext<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let (_, pass) = self.overlays.iter_mut().find(|(key, _)| *key == id).ok_or(
-            WgpuRenderError::InvalidTarget("unregistered overlay in the frame plan"),
-        )?;
-        context.resources.next_scope();
+        let pass = if for_view {
+            self.view_overlays.get_mut(index).map(|(_, _, pass)| pass)
+        } else {
+            self.overlays.get_mut(index).map(|(_, pass)| pass)
+        }
+        .ok_or(WgpuRenderError::InvalidTarget(
+            "unregistered overlay in the frame plan",
+        ))?;
         pass.execute(context)
     }
 
@@ -358,21 +371,19 @@ pub struct GpuFrameResources {
     samplers: SamplerCache,
     frame: u64,
     pub(super) textures: TextureCache,
-    transients: Vec<(Arc<TextureLease>, u64)>,
-    transient_scope: u64,
+    transients: Vec<Arc<TextureLease>>,
     image_outputs: usize,
 }
 
 impl GpuFrameResources {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(context: &GpuContext) -> Self {
         Self {
             uploads: FrameRingBuffer::default(),
-            images: GpuImageCache::new(device, "nara_sampled_image", 1024),
-            samplers: SamplerCache::new(device),
+            images: GpuImageCache::new(context, "nara_sampled_image", 1024),
+            samplers: SamplerCache::new(context.device()),
             frame: 0,
             textures: TextureCache::default(),
             transients: Vec::new(),
-            transient_scope: 0,
             image_outputs: 0,
         }
     }
@@ -382,7 +393,6 @@ impl GpuFrameResources {
         self.images
             .retain(|_, used_at| self.frame.saturating_sub(used_at) <= 3);
         self.uploads.begin_frame();
-        self.transient_scope = 0;
         self.image_outputs = 0;
     }
 
@@ -397,7 +407,7 @@ impl GpuFrameResources {
     pub(super) fn end_frame(&mut self, queue: &wgpu::Queue, submitted: bool, success: bool) {
         self.uploads.end_frame();
         if !success {
-            for (lease, _) in &self.transients {
+            for lease in &self.transients {
                 lease.discard();
             }
         }
@@ -409,10 +419,6 @@ impl GpuFrameResources {
         }
     }
 
-    pub(super) fn next_scope(&mut self) {
-        self.transient_scope += 1;
-    }
-
     pub(super) fn check_available(
         &self,
         descriptors: &[PooledTextureDescriptor],
@@ -421,8 +427,8 @@ impl GpuFrameResources {
         let mut reusable: Vec<_> = self
             .transients
             .iter()
-            .filter(|(lease, _)| Arc::strong_count(lease) == 1)
-            .map(|(lease, _)| lease.descriptor())
+            .filter(|lease| Arc::strong_count(lease) == 1 && lease.descriptor().can_alias())
+            .map(|lease| lease.descriptor())
             .collect();
         let mut needed = outputs;
         for descriptor in descriptors {
@@ -458,26 +464,33 @@ impl GpuFrameResources {
         Ok(lease)
     }
 
-    pub(super) fn transient_texture(
+    pub(super) fn graph_textures(
         &mut self,
         gpu: &GpuContext,
-        descriptor: PooledTextureDescriptor,
+        descriptors: &[PooledTextureDescriptor],
         work: &mut WgpuNativeWorkStats,
-    ) -> Result<Arc<TextureLease>, WgpuRenderError> {
-        let descriptor = descriptor.normalized();
-        let scope = self.transient_scope;
-        if let Some((lease, last_scope)) = self.transients.iter_mut().find(|(lease, last_scope)| {
-            *last_scope != scope
-                && Arc::strong_count(lease) == 1
-                && lease.descriptor() == descriptor
-        }) {
-            *last_scope = scope;
-            return Ok(Arc::clone(lease));
+    ) -> Result<Vec<Arc<TextureLease>>, WgpuRenderError> {
+        let mut slots = Vec::with_capacity(descriptors.len());
+        for descriptor in descriptors {
+            let descriptor = descriptor.normalized();
+            let reusable = descriptor
+                .can_alias()
+                .then(|| {
+                    self.transients.iter().find(|lease| {
+                        Arc::strong_count(lease) == 1 && lease.descriptor() == descriptor
+                    })
+                })
+                .flatten();
+            let lease = if let Some(lease) = reusable {
+                Arc::clone(lease)
+            } else {
+                let lease = self.textures.acquire(gpu, descriptor, work)?;
+                self.transients.push(Arc::clone(&lease));
+                lease
+            };
+            slots.push(lease);
         }
-        self.check_submission_capacity(1)?;
-        let lease = self.textures.acquire(gpu, descriptor, work)?;
-        self.transients.push((Arc::clone(&lease), scope));
-        Ok(lease)
+        Ok(slots)
     }
 }
 
@@ -495,8 +508,8 @@ pub struct RenderPassContext<'a> {
     resources: &'a mut GpuFrameResources,
     pub(super) world_instances: usize,
     active_view: Option<ExtractedView>,
-    view_depth: Option<Arc<TextureLease>>,
-    has_view_overlays: bool,
+    view_depth: Option<RenderTargetView<'a>>,
+    overlay: Option<GraphPass<'a>>,
 }
 
 impl<'a> RenderPassContext<'a> {
@@ -508,7 +521,6 @@ impl<'a> RenderPassContext<'a> {
         work: &'a mut WgpuNativeWorkStats,
         resources: &'a mut GpuFrameResources,
     ) -> Self {
-        resources.next_scope();
         Self {
             gpu,
             adapter: gpu.adapter(),
@@ -523,18 +535,31 @@ impl<'a> RenderPassContext<'a> {
             world_instances: 0,
             active_view: None,
             view_depth: None,
-            has_view_overlays: false,
+            overlay: None,
         }
     }
 
-    /// Borrows a scratch texture exclusive to the current pass or view.
-    /// Record its entire lifetime before returning. Later passes can reuse it.
-    pub fn transient_texture(
+    /// Returns an overlay scratch attachment declared by [`RenderPass::scratch_textures`].
+    pub fn scratch_texture(&self, index: usize) -> Result<GraphTexture<'a>, WgpuRenderError> {
+        self.overlay
+            .zip(index.checked_add(1))
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "no overlay scratch at this index",
+            ))
+            .and_then(|(pass, index)| pass.write(index))
+    }
+
+    pub(super) fn set_node(
         &mut self,
-        descriptor: PooledTextureDescriptor,
-    ) -> Result<Arc<TextureLease>, WgpuRenderError> {
-        self.resources
-            .transient_texture(self.gpu, descriptor, self.work)
+        target: RenderTargetView<'a>,
+        view: Option<ExtractedView>,
+        depth: Option<RenderTargetView<'a>>,
+        overlay: Option<GraphPass<'a>>,
+    ) {
+        self.target = target;
+        self.active_view = view;
+        self.view_depth = depth;
+        self.overlay = overlay;
     }
 
     /// Makes the frame's image outputs available to later targets through declared dependencies.
@@ -593,18 +618,9 @@ impl<'a> RenderPassContext<'a> {
         self.active_view.as_ref()
     }
 
-    pub fn has_view_overlays(&self) -> bool {
-        self.has_view_overlays
-    }
-
-    /// Publishes the stored depth attachment for overlays of the current world view.
-    pub fn publish_view_depth(&mut self, depth: Arc<TextureLease>) {
-        self.view_depth = Some(depth);
-    }
-
     /// Borrows the current view's depth attachment. The stock 3D pass uses reverse Z.
     pub fn view_depth(&self) -> Option<RenderTargetView<'_>> {
-        self.view_depth.as_deref().map(TextureLease::target)
+        self.view_depth
     }
 
     pub fn image_sampler(&mut self, descriptor: SamplerDescriptor) -> wgpu::Sampler {
@@ -625,7 +641,7 @@ impl<'a> RenderPassContext<'a> {
         label: &str,
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> Option<wgpu::RenderPass<'_>> {
-        let depth = self.view_depth.as_ref()?.target();
+        let depth = self.view_depth?;
         Some(self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[color_attachment(self.target.view, load)],
@@ -683,6 +699,8 @@ impl<'a> RenderPassContext<'a> {
         create_sampled_texture(self.device, label, size, format)
     }
 
+    /// Schedules a queue upload before the submission's recorded passes. Upload once per
+    /// destination subresource, or use an encoder copy when an update must run between passes.
     pub fn write_texture(
         &mut self,
         target: wgpu::TexelCopyTextureInfo<'_>,

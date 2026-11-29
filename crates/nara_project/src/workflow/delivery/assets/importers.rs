@@ -79,7 +79,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     register(
         &mut importers,
         TILESET,
-        "nara.tileset.ntls.v1",
+        "nara.tileset.ntls.v2",
         MAX_TILESET_SOURCE_BYTES,
         NpakEntryKind::TileSet,
         |bytes, _| {

@@ -284,7 +284,7 @@ impl Scene {
                 skin_offset,
                 skin_count,
                 uv_mask: images.uv_mask(),
-                flags: u32::from(images.has_normal_map()) | (u32::from(determinant < 0.0) << 1),
+                flags: images.normal_map_flags() | (u32::from(determinant < 0.0) << 1),
             });
         }
     }

@@ -20,6 +20,19 @@ const STORAGE: wgpu::TextureUsages = wgpu::TextureUsages::STORAGE_BINDING;
 const OUTPUT: wgpu::TextureUsages = SAMPLED.union(STORAGE).union(wgpu::TextureUsages::COPY_SRC);
 const BAKE_SHADER: &str = include_str!("ibl_bake.wgsl");
 
+pub(super) const fn radiance_descriptor() -> PooledTextureDescriptor {
+    PooledTextureDescriptor {
+        size: square(CUBE_SIZE, CUBE_LAYERS),
+        dimension: wgpu::TextureDimension::D2,
+        view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+        view_aspect: wgpu::TextureAspect::All,
+        format: FORMAT,
+        usage: OUTPUT,
+        sample_count: 1,
+        mip_level_count: CUBE_MIPS,
+    }
+}
+
 pub(super) const VIEW_LAYOUT_ENTRIES: [wgpu::BindGroupLayoutEntry; 4] = [
     cube_layout_entry(9),
     cube_layout_entry(10),
@@ -123,7 +136,45 @@ impl IblCache {
         }
     }
 
-    pub(super) fn resolve(
+    pub(super) fn needs_bake(&self, source: IblSource<'_>) -> bool {
+        let key = source.key();
+        !self
+            .entries
+            .iter()
+            .any(|entry| !entry.pending && entry.key == key)
+    }
+
+    pub(super) fn bake(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        source: IblSource<'_>,
+        radiance: &wgpu::Texture,
+    ) -> Result<(), WgpuRenderError> {
+        let key = source.key();
+        if self.entries.iter().any(|entry| entry.key == key) {
+            return Ok(());
+        }
+        let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
+        let baker = self.baker.get_or_insert_with(|| Baker::new(context.device));
+        let maps = baker.bake(context, source, &sampler, radiance)?;
+        if self.entries.len() == 2 * CACHE_CAPACITY
+            && let Some(oldest_pending) = self.entries.iter().position(|entry| entry.pending)
+        {
+            self.entries.remove(oldest_pending);
+        }
+        self.entries.push_back(CacheEntry {
+            key,
+            maps,
+            pending: true,
+        });
+        self.lut.get_or_insert_with(|| Lut {
+            view: baker.bake_lut(context),
+            pending: true,
+        });
+        Ok(())
+    }
+
+    pub(super) fn bindings(
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: Option<IblSource<'_>>,
@@ -138,31 +189,19 @@ impl IblCache {
             });
         };
         let key = source.key();
-        let baker = self.baker.get_or_insert_with(|| Baker::new(context.device));
-        let maps = if let Some(index) = self.entries.iter().position(|entry| entry.key == key)
-            && let Some(entry) = self.entries.remove(index)
-        {
-            let maps = entry.maps.clone();
-            self.entries.push_back(entry);
-            maps
-        } else {
-            let maps = baker.bake(context, source, &sampler)?;
-            if self.entries.len() == 2 * CACHE_CAPACITY
-                && let Some(oldest_pending) = self.entries.iter().position(|entry| entry.pending)
-            {
-                self.entries.remove(oldest_pending);
-            }
-            self.entries.push_back(CacheEntry {
-                key,
-                maps: maps.clone(),
-                pending: true,
-            });
-            maps
-        };
-        let lut = self.lut.get_or_insert_with(|| Lut {
-            view: baker.bake_lut(context),
-            pending: true,
-        });
+        let entry = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == key)
+            .and_then(|index| self.entries.remove(index))
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "3D environment must be baked before shading",
+            ))?;
+        let maps = entry.maps.clone();
+        self.entries.push_back(entry);
+        let lut = self.lut.as_ref().ok_or(WgpuRenderError::InvalidTarget(
+            "3D environment is missing its BRDF lookup",
+        ))?;
         Ok(IblBindings {
             maps,
             brdf_lut: lut.view.clone(),
@@ -202,18 +241,8 @@ impl Baker {
         context: &mut RenderPassContext<'_>,
         source: IblSource<'_>,
         sampler: &wgpu::Sampler,
+        radiance: &wgpu::Texture,
     ) -> Result<EnvironmentViews, WgpuRenderError> {
-        let scratch = context.transient_texture(PooledTextureDescriptor {
-            size: square(CUBE_SIZE, CUBE_LAYERS),
-            dimension: wgpu::TextureDimension::D2,
-            view_dimension: Some(wgpu::TextureViewDimension::D2Array),
-            view_aspect: wgpu::TextureAspect::All,
-            format: FORMAT,
-            usage: OUTPUT,
-            sample_count: 1,
-            mip_level_count: CUBE_MIPS,
-        })?;
-        let radiance = scratch.texture().ok_or(WgpuRenderError::DeviceLost)?;
         let base = storage_view(radiance, wgpu::TextureViewDimension::D2Array, 0);
         match source {
             IblSource::Hdr(map) => {

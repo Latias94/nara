@@ -3,11 +3,12 @@ use std::{collections::VecDeque, mem::size_of};
 use bytemuck::{Pod, Zeroable};
 
 use crate::{
-    ExtractedView, MAX_VIEWS_PER_TARGET, RenderViewId, ViewMapping2d, ViewportRect,
+    ExtractedView, MAX_VIEWS_PER_TARGET, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
     lighting::{LightingSnapshot2d, MAX_LIGHT_OCCLUDERS, MAX_POINT_LIGHTS},
 };
 
 use super::{RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError};
+use nara_render_core::gpu::premultiplied_clear_color;
 
 const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LABEL: &str = "nara_2d_lighting";
@@ -41,7 +42,7 @@ impl LightPass2d {
         *self = Self::default();
     }
 
-    /// Loads `context.target` and blends the lit source over it within `view.viewport`.
+    /// Clears or loads `context.target` as requested and blends the lit layer within `view.viewport`.
     ///
     /// `source` is a distinct, single-sampled `Rgba16Float` texture with the same raster extent.
     /// The host clears it to transparent and draws the view's 2D geometry before calling this pass.
@@ -95,7 +96,11 @@ impl LightPass2d {
         let binding = self
             .bindings
             .bind(context, view.id, data, source.view, &layout)?;
-        let mut pass = context.begin_color_pass(LABEL, wgpu::LoadOp::Load);
+        let load = match view.load {
+            ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
+            ViewLoadOp::Load => wgpu::LoadOp::Load,
+        };
+        let mut pass = context.begin_color_pass(LABEL, load);
         pass.set_viewport(
             physical_x as f32,
             physical_y as f32,

@@ -2,7 +2,7 @@ use serde::Deserialize;
 
 use crate::{AssetMeta, meta::IMAGE_IMPORTER};
 
-use super::{ImageAsset, ImageColorSpace, ImageDecodeError};
+use super::{ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageDecodeError, ImageMipFilter};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum ImageImportFilter {
@@ -18,7 +18,7 @@ pub struct ImageImportSettings {
     pub srgb: bool,
     /// Sampling preference for authoring. Materials choose their sampler at draw time.
     pub filter: ImageImportFilter,
-    /// The RGBA8 profile accepts only a single mip level.
+    /// Generate the mip chain by averaging linear-light RGB and linear alpha.
     pub mipmaps: bool,
 }
 
@@ -60,8 +60,8 @@ pub enum ImageImportError {
     WrongImporter(String),
     #[error("invalid image import settings: {0}")]
     Settings(#[from] ron::error::SpannedError),
-    #[error("the RGBA8 image profile does not support generated mipmaps")]
-    UnsupportedMipmaps,
+    #[error(transparent)]
+    Mipmaps(#[from] ImageAssetCreateError),
     #[error(transparent)]
     Decode(#[from] ImageDecodeError),
     #[cfg(feature = "cook")]
@@ -72,8 +72,9 @@ pub enum ImageImportError {
 /// Interprets a PNG using its `nara.image` sidecar, shared by authoring and Cook.
 pub fn decode_png_source(bytes: &[u8], meta: &AssetMeta) -> Result<ImageAsset, ImageImportError> {
     let settings = ImageImportSettings::from_meta(meta)?;
+    let image = ImageAsset::from_png(bytes, settings.color_space())?;
     if settings.mipmaps {
-        return Err(ImageImportError::UnsupportedMipmaps);
+        return Ok(image.generate_mips(ImageMipFilter::Color)?);
     }
-    Ok(ImageAsset::from_png(bytes, settings.color_space())?)
+    Ok(image)
 }
