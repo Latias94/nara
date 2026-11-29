@@ -138,7 +138,7 @@ raw-window-handle.workspace = true
 default = ["runtime-core", "runtime-input", "runtime-window"]
 headless = ["runtime-core", "replay"]
 2d = ["physics-2d", "render-2d"]
-3d = ["physics-3d", "render-3d"]
+3d = ["physics-3d", "render-3d", "runtime-input"]
 full-2d = ["2d", "audio-device", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
 full-3d = ["3d", "audio-device", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
 runtime-core = [
@@ -177,7 +177,7 @@ presentation-2d = ["runtime-2d", "nara_render_2d/sprite-render"]
 render-2d = ["presentation-2d", "render-wgpu"]
 render-3d = ["scene-3d", "render-wgpu", "nara_render_core/image-runtime", "dep:nara_render_3d"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_ui"]
-presentation-ui = ["runtime-ui", "dep:nara_render_core", "nara_render_core/image-runtime", "nara_ui/wgpu"]
+presentation-ui = ["runtime-ui", "render-wgpu", "nara_render_core/image-runtime", "nara_ui/wgpu"]
 asset-authoring = ["runtime-core", "nara_asset/authoring"]
 asset-cooked = ["runtime-core", "nara_asset/cooked"]
 asset-image-import = ["runtime-core", "nara_asset/image-import", "nara_render_core?/image-import"]
@@ -218,7 +218,7 @@ required-features = ["desktop-winit", "render-3d"]
 
 [[example]]
 name = "external_ui_smoke"
-required-features = ["desktop-winit", "presentation-ui", "render-wgpu"]
+required-features = ["desktop-winit", "presentation-ui"]
 
 [[example]]
 name = "headless_server"

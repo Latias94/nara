@@ -49,7 +49,7 @@ pub enum StarterError {
 /// `package` starts with an ASCII letter and uses ASCII letters, digits, `-`, or `_`.
 /// `nara` and the `nara_` prefix are reserved for the engine. `destination` must have an
 /// existing parent and must not exist. The generated workspace uses absolute local dependency
-/// paths and the checkout's Cargo patches. This operation writes source files without running Cargo.
+/// paths and the checkout's Winit patch. This operation writes source files without running Cargo.
 pub fn create_project(
     destination: &Path,
     package: &str,
@@ -154,8 +154,6 @@ fn cargo_manifest(package: &str, checkout: &Path) -> Result<String, StarterError
         schema_binary = toml_string(SCHEMA_BINARY),
         desktop_feature = toml_string(DESKTOP_FEATURE),
         checkout = toml_path(&checkout)?,
-        wgpu_git = toml_string(field("patch.crates-io.wgpu.git")?),
-        wgpu_rev = toml_string(field("patch.crates-io.wgpu.rev")?),
         winit_path = toml_path(&winit_path)?,
     ))
 }

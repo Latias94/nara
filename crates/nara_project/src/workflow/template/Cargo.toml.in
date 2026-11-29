@@ -38,5 +38,4 @@ path = "src/bin/nara_schema.rs"
 required-features = ["schema"]
 
 [patch.crates-io]
-wgpu = {{ git = {wgpu_git}, rev = {wgpu_rev} }}
 winit = {{ path = {winit_path} }}

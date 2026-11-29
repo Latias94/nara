@@ -29,7 +29,6 @@ edition = "2024"
 rust-version = "1.95"
 
 [patch.crates-io]
-wgpu = { git = "https://example.com/wgpu", rev = "pinned-revision" }
 winit = { path = "vendor/winit" }
 "#,
     )
@@ -38,7 +37,7 @@ winit = { path = "vendor/winit" }
 }
 
 #[test]
-fn starter_uses_the_checkout_patch_sources_and_a_code_first_manifest() {
+fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     let temp = tempfile::tempdir().unwrap();
     let checkout = temp.path().join("engine with spaces");
     let project = temp.path().join("my-game");
@@ -54,7 +53,7 @@ fn starter_uses_the_checkout_patch_sources_and_a_code_first_manifest() {
         patches["winit"]["path"].as_str(),
         checkout.join("vendor/winit").to_str()
     );
-    assert_eq!(patches["wgpu"]["rev"].as_str(), Some("pinned-revision"));
+    assert!(patches.get("wgpu").is_none());
     assert_eq!(cargo["dependencies"].as_table().unwrap().len(), 1);
     let desktop = cargo["features"]["desktop"].as_array().unwrap();
     let source = cargo["features"]["source"].as_array().unwrap();
@@ -85,6 +84,21 @@ fn starter_uses_the_checkout_patch_sources_and_a_code_first_manifest() {
     assert!(manifest.window.is_none());
     assert_eq!(manifest.editor.play, EditorPlayMode::External);
     assert_eq!(manifest.delivery.unwrap().scenes.len(), 1);
+}
+
+#[test]
+fn starter_works_with_the_live_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("my-game");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    create_project(&project, "my-game", &checkout).unwrap();
+
+    let cargo: toml::Value =
+        toml::from_str(&fs::read_to_string(project.join("Cargo.toml")).unwrap()).unwrap();
+    let patches = cargo["patch"]["crates-io"].as_table().unwrap();
+    assert_eq!(patches.len(), 1);
+    assert!(patches.contains_key("winit"));
+    super::check_project(&project).unwrap();
 }
 
 #[test]

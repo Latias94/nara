@@ -106,9 +106,15 @@ if __name__ == "__main__":
         "--no-default-features", "--features", "headless",
     )
     for profile, other in (("2d", "3d"), ("3d", "2d")):
-        opposite = re.compile(rf"{export_assets.pattern}|^nara_(?:render_|physics){other}$")
-        for feature in (profile, f"full-{profile}"):
-            check_dependencies("nara", opposite, "--no-default-features", "--features", feature)
+        opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other})$"
+        desktop = rf"^(?:winit|nara_ui|nara_audio|{native_devices})$"
+        check_dependencies(
+            "nara", re.compile(rf"{opposite}|{desktop}"),
+            "--no-default-features", "--features", profile,
+        )
+        check_dependencies(
+            "nara", re.compile(opposite), "--no-default-features", "--features", f"full-{profile}",
+        )
     check_dependencies("nara", re.compile(rf"{editor}|ctrlc$|{model_parser}|{fret}"), "--all-features")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):
         check_dependencies(
