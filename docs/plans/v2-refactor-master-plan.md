@@ -1104,6 +1104,11 @@ workspace features and targets. Workspace Rustdoc generated the `debug_draw` fac
 strict intra-doc links. The generated starter passed its manifest and sidecar check, compiled in
 source and cooked modes, and resolved one crates.io WGPU package at `30.0.2` across targets.
 
+All 20 hosted jobs passed at `8afd90c` in 5 minutes 56 seconds from workflow creation. The new
+workspace Rustdoc job verified all 10 doctests in 5 minutes 6 seconds. Workspace Clippy finished
+in 1 minute 50 seconds with a restored cache. The hosted macOS workspace passed 19 native
+gamepad and CoreHaptics state tests. [Nara CI](https://github.com/Latias94/nara/actions/runs/46285829528)
+
 Release sign-off requires native Linux hardware results, macOS hardware results for Metal,
 CoreAudio, GameController, and physical CoreHaptics output, and a timed cold hosted run of
 the release candidate. Tag `v0.1.0` after those gates pass.
