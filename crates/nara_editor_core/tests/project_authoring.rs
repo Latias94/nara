@@ -1,6 +1,6 @@
 #![cfg(any(unix, windows))]
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, error::Error as _, fs, path::Path};
 
 use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
 use nara_editor_core::{
@@ -13,8 +13,8 @@ use nara_reflect::{
     ComponentValueKind,
 };
 use nara_scene::authoring::{
-    PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneEntity,
-    builtin_component_schemas,
+    PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneDocumentError,
+    SceneEntity, builtin_component_schemas, prefab::PrefabError,
 };
 
 fn project() -> tempfile::TempDir {
@@ -470,9 +470,39 @@ fn prefab_publish_checks_overrides_in_the_already_saved_scene() {
         .components
         .insert(type_id, tiles(vec![7]));
     let expected = BTreeMap::from([(id, source)]);
+    let error = project
+        .write_prefab(id, &shortened, &expected, &catalog)
+        .unwrap_err();
+    assert!(matches!(error, ProjectError::PrefabDependent(_)));
+    assert!(error.to_string().contains("saved.scene.ron"));
     assert!(matches!(
-        project.write_prefab(id, &shortened, &expected, &catalog),
-        Err(ProjectError::PrefabDependent { .. }),
+        error
+            .source()
+            .and_then(|source| source.downcast_ref::<PrefabError>()),
+        Some(PrefabError::Override { .. }),
     ));
     assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn prefab_reload_exposes_the_authored_document_error() {
+    let directory = project();
+    let path = directory.path().join("assets/piece.prefab.ron");
+    document(1).write(&path).unwrap();
+    let id = "01951a29-2e18-7000-9000-000000000001".parse().unwrap();
+    sidecar(&path, id, "nara.prefab");
+    let project = EditorProject::open(directory.path()).unwrap();
+    fs::write(&path, "Prefab(").unwrap();
+    let mut scene = document(2);
+    scene.entities[0].prefab = Some(PrefabInstance::new(id));
+
+    let error = project.reload_prefabs(&scene, &[]).unwrap_err();
+    assert!(matches!(error, ProjectError::AuthoredDocument(_)));
+    assert!(error.to_string().contains("piece.prefab.ron"));
+    assert!(matches!(
+        error
+            .source()
+            .and_then(|source| source.downcast_ref::<SceneDocumentError>()),
+        Some(SceneDocumentError::Parse(_)),
+    ));
 }

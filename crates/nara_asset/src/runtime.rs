@@ -987,9 +987,9 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     not(target_arch = "wasm32")
 ))]
 pub(crate) fn invalidate_pending_project_imports(world: &mut World) {
-    world
-        .resource_mut::<pending::PendingLoads>()
-        .bump_watch_epoch();
+    if let Some(mut pending) = world.get_resource_mut::<pending::PendingLoads>() {
+        pending.bump_watch_epoch();
+    }
 }
 
 fn update_loads(world: &mut World) {

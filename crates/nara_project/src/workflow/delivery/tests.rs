@@ -33,6 +33,127 @@ const UNUSED: &str = "0193a100-1111-7000-8000-000000000006";
 const VALID_SHADER: &str = "fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> { return sampled * tint * material_parameters.color; }";
 
 #[test]
+fn cook_supplies_uuid_source_to_uncached_path_independent_importers() {
+    use nara_asset::{AssetImporter, ImportContext, ImportError, ImportedBundle};
+
+    struct UncachedImporter {
+        dependency: AssetId,
+        replaced_sidecar: Option<PathBuf>,
+    }
+
+    impl AssetImporter for UncachedImporter {
+        fn id(&self) -> &str {
+            "fixture.uncached"
+        }
+
+        fn version(&self) -> &str {
+            "1"
+        }
+
+        fn caches_outputs(&self) -> bool {
+            false
+        }
+
+        fn uses_source_path(&self) -> bool {
+            self.replaced_sidecar.is_some()
+        }
+
+        fn import(
+            &self,
+            bytes: &[u8],
+            ctx: &ImportContext<'_>,
+        ) -> Result<ImportedBundle, ImportError> {
+            if let Some(path) = &self.replaced_sidecar {
+                fs::write(
+                    path,
+                    format!(
+                        r#"AssetMeta(id: "{}", importer: "nara.raw", settings: ())"#,
+                        ctx.source_id(),
+                    ),
+                )
+                .map_err(ImportError::adapter)?;
+            }
+            let mut payload = bytes.to_vec();
+            payload.extend_from_slice(&ctx.read_source(self.dependency)?);
+            Ok(ImportedBundle::primary_only(
+                ctx.source_id(),
+                NpakEntryKind::Raw,
+                payload,
+                vec![AssetProductRef::primary(self.dependency)],
+            ))
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path();
+    let asset: AssetId = "0193a100-1111-7000-8000-000000000081".parse().unwrap();
+    let dependency: AssetId = "0193a100-1111-7000-8000-000000000082".parse().unwrap();
+    fs::write(
+        project.join("nara.toml"),
+        format!(
+            "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\nassets = ['{asset}']\n"
+        ),
+    )
+    .unwrap();
+    let root = project.join("assets");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("entry.txt"), b"entry:").unwrap();
+    for (name, id, importer) in [
+        ("entry.txt", asset, "fixture.uncached"),
+        ("dependency.txt", dependency, "nara.raw"),
+    ] {
+        fs::write(
+            root.join(format!("{name}.meta")),
+            format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+        )
+        .unwrap();
+    }
+    let importers = |replaced_sidecar| {
+        let mut importers = default_importers().unwrap();
+        importers
+            .register(UncachedImporter {
+                dependency,
+                replaced_sidecar,
+            })
+            .unwrap();
+        importers
+    };
+    let path_independent = importers(None);
+
+    for bytes in [b"first", b"later"] {
+        fs::write(root.join("dependency.txt"), bytes).unwrap();
+        let report = cook_project_with_importers(
+            project,
+            ProjectTrust::Untrusted,
+            path_independent.clone(),
+            || false,
+            |_| {},
+        )
+        .unwrap();
+        let archive = NpakArchive::from_bytes(fs::read(report.archive).unwrap()).unwrap();
+        assert_eq!(
+            archive.read(asset).unwrap(),
+            [b"entry:", bytes.as_slice()].concat()
+        );
+        assert_eq!(archive.read(dependency).unwrap(), bytes);
+    }
+
+    let error = cook_project_with_importers(
+        project,
+        ProjectTrust::Untrusted,
+        importers(Some(root.join("dependency.txt.meta"))),
+        || false,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        DeliveryError::Asset { id, message, .. }
+            if id == asset && message.contains("sidecar identity changed since discovery"),
+    ));
+}
+
+#[test]
 fn custom_importer_cooks_all_products_and_follows_exact_dependencies() {
     use nara_asset::{
         AssetRef, ImportedBundle, ImportedProduct,

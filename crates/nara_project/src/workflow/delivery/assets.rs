@@ -304,8 +304,12 @@ impl Cooker {
             .map_err(|error| asset.error(error))?;
         let bytes = self.read(asset, adapter.source_limit())?;
         let source = ProjectAssetSource::new(&self.source, &self.database);
-        let context = ImportContext::new(asset.meta, &self.platform)
-            .with_project_source(&source, self.scope.clone());
+        let context = ImportContext::new(asset.meta, &self.platform);
+        let context = if adapter.uses_source_path() {
+            context.with_project_source(&source, self.scope.clone())
+        } else {
+            context.with_source(&source)
+        };
         self.cache
             .get_or_import_bundle(&self.importers, &bytes, &context)
             .map_err(|error| asset.error(error))

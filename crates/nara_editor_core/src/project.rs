@@ -74,22 +74,32 @@ pub enum ProjectError {
         #[source]
         source: io::Error,
     },
-    #[error("applying the override would leave '{}' invalid: {source}", path.display())]
-    PrefabDependent {
-        path: PathBuf,
-        #[source]
-        source: Box<PrefabError>,
-    },
-    #[error("could not check authored document '{}': {source}", path.display())]
-    AuthoredDocument {
-        path: PathBuf,
-        #[source]
-        source: Box<SceneDocumentError>,
-    },
+    #[error(transparent)]
+    PrefabDependent(Box<PrefabDependentError>),
+    #[error(transparent)]
+    AuthoredDocument(Box<AuthoredDocumentError>),
     #[error(transparent)]
     Scene(#[from] SceneDocumentError),
     #[error(transparent)]
     Document(#[from] EditorError),
+}
+
+/// A saved document that would become invalid after a prefab override is applied.
+#[derive(Debug, Error)]
+#[error("applying the override would leave '{}' invalid: {source}", path.display())]
+pub struct PrefabDependentError {
+    pub path: PathBuf,
+    #[source]
+    pub source: PrefabError,
+}
+
+/// An authored source that could not be read or validated.
+#[derive(Debug, Error)]
+#[error("could not check authored document '{}': {source}", path.display())]
+pub struct AuthoredDocumentError {
+    pub path: PathBuf,
+    #[source]
+    pub source: SceneDocumentError,
 }
 
 /// An opened project's tooling manifest, asset root, and saved editor entry scene.
@@ -513,9 +523,8 @@ impl EditorProject {
         while let Some(id) = pending.pop() {
             if let std::collections::btree_map::Entry::Vacant(entry) = prefabs.entry(id) {
                 let path = self.prefab_path(&self.database, id)?;
-                let prefab = read(&path).map_err(|source| ProjectError::AuthoredDocument {
-                    path,
-                    source: Box::new(source),
+                let prefab = read(&path).map_err(|source| {
+                    ProjectError::AuthoredDocument(Box::new(AuthoredDocumentError { path, source }))
                 })?;
                 pending.extend(prefab_references(&prefab));
                 entry.insert(prefab);
@@ -551,10 +560,10 @@ impl EditorProject {
             };
             let dependent_path = self.indexed_document_path(&index, asset)?;
             let source = read_editor_source(&dependent_path, schemas).map_err(|source| {
-                ProjectError::AuthoredDocument {
+                ProjectError::AuthoredDocument(Box::new(AuthoredDocumentError {
                     path: dependent_path.clone(),
-                    source: Box::new(source),
-                }
+                    source,
+                }))
             })?;
             for target in prefab_references(&source) {
                 dependents.entry(target).or_default().push(asset);
@@ -596,9 +605,11 @@ impl EditorProject {
                     .map(|(_, _, source)| source.clone())
                     .ok_or(ProjectError::MissingPrefab(target))
             })
-            .map_err(|source| ProjectError::PrefabDependent {
-                path: dependent_path.clone(),
-                source: Box::new(source),
+            .map_err(|source| {
+                ProjectError::PrefabDependent(Box::new(PrefabDependentError {
+                    path: dependent_path.clone(),
+                    source,
+                }))
             })?;
         }
         Ok(prefab.write_with(path, schemas)?)

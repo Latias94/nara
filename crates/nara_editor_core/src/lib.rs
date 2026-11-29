@@ -20,4 +20,7 @@ pub use inspector::{
 };
 pub use models::{ConsoleModel, HierarchyModel, HierarchyRow, SelectionMode, SelectionState};
 #[cfg(any(unix, windows))]
-pub use project::{AssetBrowserModel, AssetEntry, AssetKind, EditorProject, ProjectError};
+pub use project::{
+    AssetBrowserModel, AssetEntry, AssetKind, AuthoredDocumentError, EditorProject,
+    PrefabDependentError, ProjectError,
+};
