@@ -3,9 +3,11 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{
     ComponentValue, ComponentValueKind, ComponentValueShape, decode_asset_reference_value,
+    encode_asset_reference_value,
 };
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -351,6 +353,22 @@ fn scalar_text(shape: &ComponentValueShape, value: &ComponentValue) -> String {
 }
 
 pub fn parse_scalar(shape: &ComponentValueShape, text: &str) -> Result<ComponentValue, String> {
+    if matches!(shape, ComponentValueShape::AssetRef { .. })
+        && let Some(reference) = text.trim().strip_prefix("product:")
+    {
+        let invalid = || "Expected product:<source UUID>/<product UUID or primary>".to_owned();
+        let (source, product) = reference.split_once('/').ok_or_else(invalid)?;
+        let source = source.parse::<AssetId>().map_err(|_| invalid())?;
+        let product = if product == "primary" {
+            ImportedProductId::PRIMARY
+        } else {
+            ImportedProductId::parse_subproduct(product).map_err(|_| invalid())?
+        };
+        return encode_asset_reference_value(&AssetRef::product(AssetProductRef::from_asset_id(
+            source, product,
+        )))
+        .map_err(|error| error.to_string());
+    }
     if matches!(
         shape,
         ComponentValueShape::AssetRef { .. } | ComponentValueShape::StableAssetRef { .. }
@@ -484,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn asset_reference_drafts_round_trip_only_exact_ids() {
+    fn asset_reference_drafts_preserve_source_and_explicit_product_ids() {
         use nara_reflect::AssetReferenceDemand::Immediate;
 
         let source = "cc91a0c8-e2b4-42ae-9d78-3481b9f34d65";
@@ -499,11 +517,28 @@ mod tests {
             assert_eq!(parse_scalar(&shape, &format!(" {source} ")).unwrap(), value);
             for text in [
                 "bundle.json",
-                "product:cc91a0c8-e2b4-42ae-9d78-3481b9f34d65/primary",
+                "product:cc91a0c8-e2b4-42ae-9d78-3481b9f34d65/00000000-0000-0000-0000-000000000000",
                 "00000000-0000-0000-0000-000000000000",
             ] {
                 assert!(parse_scalar(&shape, text).is_err(), "{text}");
             }
+        }
+
+        let asset = ComponentValueShape::asset_ref(Immediate);
+        let stable = ComponentValueShape::stable_asset_ref(Immediate);
+        for product in ["primary", "d9ebd8af-99ad-5d17-9ad4-4a4bbd06c18d"] {
+            let text = format!("product:{source}/{product}");
+            let value = parse_scalar(&asset, &text).unwrap();
+            let reference = decode_asset_reference_value(&value)
+                .unwrap()
+                .as_product()
+                .unwrap();
+            assert_eq!(reference.source_id().to_string(), source);
+            assert_eq!(reference.product().to_string(), product);
+            let draft = ValueDraft::from_value(&asset, Some(&value));
+            assert_eq!(draft.copy_text(), text);
+            assert_eq!(draft.value(&asset).unwrap(), value);
+            assert!(parse_scalar(&stable, &text).is_err());
         }
     }
 }

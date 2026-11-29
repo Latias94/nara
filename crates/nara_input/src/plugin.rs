@@ -1,4 +1,6 @@
-use nara_app::{App, CoreStage, FrameCleanup, FrameIntent, FrameIntentSet, Plugin, PluginError};
+use nara_app::{
+    App, CoreStage, FrameCleanup, FrameCleanupSet, FrameIntent, FrameIntentSet, Plugin, PluginError,
+};
 use nara_ecs::{
     Res, ResMut,
     bevy_ecs::message::Messages,
@@ -49,12 +51,12 @@ impl Plugin for InputPlugin {
         app.init_resource::<ButtonInput<MouseButton>>()?;
         app.init_resource::<PointerState>()?;
         app.init_resource::<Messages<InputEdge>>()?;
-        app.init_resource::<Messages<TextInput>>()?;
-        app.init_resource::<Messages<ImeEvent>>()?;
-        app.init_resource::<Messages<MouseWheel>>()?;
-        app.init_resource::<Messages<TouchInput>>()?;
-        app.init_resource::<Messages<GamepadInput>>()?;
-        app.init_resource::<Messages<GamepadRumble>>()?;
+        app.add_message::<TextInput>()?;
+        app.add_message::<ImeEvent>()?;
+        app.add_message::<MouseWheel>()?;
+        app.add_message::<TouchInput>()?;
+        app.add_message::<GamepadInput>()?;
+        app.add_message::<GamepadRumble>()?;
         app.configure_sets(
             CoreStage::First,
             (
@@ -98,7 +100,9 @@ impl Plugin for InputPlugin {
         )?
         .add_systems(
             FrameCleanup,
-            (resolve_actions, clear_frame, advance_messages).chain(),
+            (resolve_actions, clear_frame)
+                .chain()
+                .in_set(FrameCleanupSet::Prepare),
         )?;
         Ok(())
     }
@@ -118,20 +122,4 @@ pub(crate) fn clear_frame(
     actions.clear_edges();
     keyboard.clear_transitions();
     mouse.clear_transitions();
-}
-
-fn advance_messages(
-    mut text: ResMut<Messages<TextInput>>,
-    mut ime: ResMut<Messages<ImeEvent>>,
-    mut wheel: ResMut<Messages<MouseWheel>>,
-    mut touch: ResMut<Messages<TouchInput>>,
-    mut gamepad: ResMut<Messages<GamepadInput>>,
-    mut rumble: ResMut<Messages<GamepadRumble>>,
-) {
-    text.update();
-    ime.update();
-    wheel.update();
-    touch.update();
-    gamepad.update();
-    rumble.update();
 }

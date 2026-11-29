@@ -138,7 +138,7 @@ fn register(
     + Sync
     + 'static,
 ) -> Result<(), ImportError> {
-    registry.register_limited_adapter(id, version, limit, move |bytes, ctx| {
+    registry.register_limited_path_independent_adapter(id, version, limit, move |bytes, ctx| {
         let (bytes, dependencies) = convert(bytes, ctx)?;
         Ok(ImportedBundle::primary_only(
             ctx.source_id(),

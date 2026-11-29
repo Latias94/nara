@@ -5,6 +5,7 @@ use std::{
 };
 
 use bevy_ecs::{entity::Entity, world::World};
+use nara_core::{Color, Quat, Vec4};
 use nara_reflect::ComponentFieldPath;
 
 use super::{
@@ -35,7 +36,14 @@ pub(super) fn apply_blend<'a>(
         for (key, (entity, value)) in clip_fields {
             match fields.entry(key) {
                 Entry::Vacant(field) => {
-                    field.insert((entity, BlendValue { value, weight }));
+                    field.insert((
+                        entity,
+                        BlendValue {
+                            value,
+                            weight,
+                            samples: Samples::One,
+                        },
+                    ));
                 }
                 Entry::Occupied(mut field) => field.get_mut().1.add(key.2, value, weight)?,
             }
@@ -48,7 +56,7 @@ pub(super) fn apply_blend<'a>(
             target,
             component,
             path,
-            value: field.value,
+            value: field.finish(),
         });
     apply_properties(world, samples, false, |_, target| Ok(Some(target)))
 }
@@ -56,6 +64,13 @@ pub(super) fn apply_blend<'a>(
 struct BlendValue<'a> {
     value: Cow<'a, KeyframeValue>,
     weight: f64,
+    samples: Samples,
+}
+
+enum Samples {
+    One,
+    RotationPair { second: Quat, weight: f64 },
+    Sum([f64; 4]),
 }
 
 impl<'a> BlendValue<'a> {
@@ -68,19 +83,95 @@ impl<'a> BlendValue<'a> {
         if discriminant(self.value.as_ref()) != discriminant(value.as_ref()) {
             return Err(PropertyAnimationError::WrongValue(path.clone()));
         }
-        if matches!(
-            value.as_ref(),
-            KeyframeValue::Bool(_) | KeyframeValue::I64(_) | KeyframeValue::String(_)
-        ) {
-            if weight > self.weight {
-                self.value = value;
-                self.weight = weight;
+        match value.as_ref() {
+            KeyframeValue::Bool(_) | KeyframeValue::I64(_) | KeyframeValue::String(_) => {
+                if weight > self.weight {
+                    self.value = value;
+                    self.weight = weight;
+                }
             }
-        } else {
-            self.weight += weight;
-            let progress = (weight / self.weight) as f32;
-            self.value = Cow::Owned(self.value.interpolate(&value, progress).into_owned());
+            KeyframeValue::Quat(second) if matches!(self.samples, Samples::One) => {
+                self.samples = Samples::RotationPair {
+                    second: *second,
+                    weight,
+                };
+            }
+            value => self.accumulate(value, weight),
         }
         Ok(())
+    }
+
+    fn accumulate(&mut self, next: &KeyframeValue, weight: f64) {
+        // Keep the first rotation as the hemisphere reference and singular-sum fallback.
+        let reference = channels(&self.value).as_dvec4();
+        let rotation = matches!(next, KeyframeValue::Quat(_));
+        let aligned = |value: Vec4| {
+            let value = value.as_dvec4();
+            if rotation && reference.dot(value) < 0.0 {
+                -value
+            } else {
+                value
+            }
+        };
+        let sum = match self.samples {
+            Samples::One => reference * self.weight,
+            Samples::RotationPair {
+                second,
+                weight: second_weight,
+            } => {
+                reference * self.weight
+                    + aligned(Vec4::from_array(second.to_array())) * second_weight
+            }
+            Samples::Sum(sum) => sum.into(),
+        };
+        self.samples = Samples::Sum((sum + aligned(channels(next)) * weight).to_array());
+        self.weight += weight;
+    }
+
+    fn finish(self) -> Cow<'a, KeyframeValue> {
+        use KeyframeValue as Value;
+
+        let channels = match self.samples {
+            Samples::One => return self.value,
+            Samples::RotationPair { second, weight } => {
+                let progress = (weight / (self.weight + weight)) as f32;
+                let end = Value::Quat(second);
+                return Cow::Owned(self.value.interpolate(&end, progress).into_owned());
+            }
+            Samples::Sum(channels) => channels,
+        };
+        let mut sum = Vec4::ZERO.as_dvec4();
+        *sum.as_mut() = channels;
+        let value = if matches!(self.value.as_ref(), Value::Quat(_)) {
+            let Some(unit) = sum.try_normalize() else {
+                return self.value;
+            };
+            unit.as_vec4()
+        } else {
+            (sum / self.weight).as_vec4()
+        };
+        Cow::Owned(match self.value.as_ref() {
+            Value::F32(_) => Value::F32(value.x),
+            Value::Vec2(_) => Value::Vec2(value.truncate().truncate()),
+            Value::Vec3(_) => Value::Vec3(value.truncate()),
+            Value::Vec4(_) => Value::Vec4(value),
+            Value::Quat(_) => Value::Quat(Quat::from_array(value.to_array())),
+            Value::Color(_) => Value::Color(Color::rgba(value.x, value.y, value.z, value.w)),
+            _ => return self.value,
+        })
+    }
+}
+
+fn channels(value: &KeyframeValue) -> Vec4 {
+    use KeyframeValue as Value;
+
+    match value {
+        Value::F32(value) => Vec4::new(*value, 0.0, 0.0, 0.0),
+        Value::Vec2(value) => value.extend(0.0).extend(0.0),
+        Value::Vec3(value) => value.extend(0.0),
+        Value::Vec4(value) => *value,
+        Value::Quat(value) => Vec4::from_array(value.to_array()),
+        Value::Color(Color { r, g, b, a }) => Vec4::new(*r, *g, *b, *a),
+        Value::Bool(_) | Value::I64(_) | Value::String(_) => unreachable!("discrete key"),
     }
 }

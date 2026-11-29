@@ -6,7 +6,7 @@ use std::{
 use nara_core::{AssetId, DocumentId, EntityUuid};
 use nara_reflect::{
     ComponentCapability, ComponentFieldPath, ComponentSchema, ComponentTypeId, ComponentValue,
-    validate_component_value,
+    decode_asset_reference_value, validate_component_value,
 };
 use nara_scene::authoring::{
     PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneEntity,
@@ -705,6 +705,12 @@ fn visit_assets(value: &ComponentValue, visit: &mut impl FnMut(AssetId)) {
     match value {
         ComponentValue::AssetReference(id) => visit(*id),
         ComponentValue::Map(items) => {
+            if let Ok(reference) = decode_asset_reference_value(value)
+                && let Some(product) = reference.as_product()
+            {
+                visit(product.source_id());
+                return;
+            }
             for item in items.values() {
                 visit_assets(item, visit);
             }
@@ -715,5 +721,33 @@ fn visit_assets(value: &ComponentValue, visit: &mut impl FnMut(AssetId)) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
+    use nara_reflect::encode_asset_reference_value;
+
+    use super::*;
+
+    #[test]
+    fn nested_product_references_copy_the_source_alias_to_the_prefab() {
+        let mut scene = SceneDocument::new("bcbaa580-417c-4e5b-93ba-dcbe4686c58c".parse().unwrap());
+        let source = "26c27aed-2c06-44ce-9432-3317fb04f8d4".parse().unwrap();
+        let product =
+            ImportedProductId::parse_subproduct("27ce4674-75a9-5770-9a32-cffda4f71946").unwrap();
+        let reference = AssetRef::product(AssetProductRef::from_asset_id(source, product));
+        let selection =
+            ComponentValue::List(vec![encode_asset_reference_value(&reference).unwrap()]);
+        let alias = SceneAsset {
+            id: source,
+            hint: nara_core::vfs::AssetPath::new("robot.glb").unwrap(),
+        };
+        scene.assets.insert("r".into(), alias.clone());
+        let mut prefab =
+            SceneDocument::new("bae91b8d-27b2-4291-962f-7f452ad9b5e4".parse().unwrap());
+        copy_asset_aliases(&mut prefab, &scene, &selection);
+        assert_eq!(prefab.assets.values().collect::<Vec<_>>(), [&alias]);
     }
 }

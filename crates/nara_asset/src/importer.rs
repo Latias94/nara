@@ -1,7 +1,7 @@
 //! Source importers shared by project Cook and development asset sources.
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     error::Error,
     io, iter,
     sync::Arc,
@@ -15,7 +15,17 @@ use crate::{
     NpakEntryKind,
 };
 
-const DEFAULT_SOURCE_LIMIT: usize = 256 * 1024 * 1024;
+#[cfg(any(unix, windows))]
+use crate::{AssetPathScope, source::ProjectAssetSource};
+
+#[cfg(any(unix, windows))]
+pub(crate) mod project_dependencies;
+#[cfg(any(unix, windows))]
+pub use project_dependencies::ImportDependencyIo;
+#[cfg(all(any(unix, windows), any(feature = "cook", feature = "runtime")))]
+use project_dependencies::{DependencyManifest, DependencyRecorder};
+
+pub(crate) const DEFAULT_SOURCE_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Converts a source asset into the products it publishes for one target.
 pub trait AssetImporter: Send + Sync + 'static {
@@ -25,13 +35,24 @@ pub trait AssetImporter: Send + Sync + 'static {
     /// Stable cache version. Change it whenever the same inputs can produce a different bundle.
     fn version(&self) -> &str;
 
+    /// Filename suffixes used to choose this importer for newly discovered sources.
+    fn extensions(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Whether this adapter needs the source path or scoped companion access. Returning `false`
+    /// gives the adapter a path-free context and permits cache reuse after the source moves.
+    fn uses_source_path(&self) -> bool {
+        true
+    }
+
     /// Maximum source bytes to read before calling the importer. The default is 256 MiB.
     fn source_limit(&self) -> usize {
         DEFAULT_SOURCE_LIMIT
     }
 
-    /// Whether the bundle depends only on the source bytes, sidecar, version, and target.
-    /// Callers skip the shared cache for importers that return `false`.
+    /// Whether all inputs are available to the persistent import cache. Use the scoped companion
+    /// reader to track external project files, and return `false` for untracked inputs.
     fn caches_outputs(&self) -> bool {
         true
     }
@@ -42,13 +63,15 @@ pub trait AssetImporter: Send + Sync + 'static {
 }
 
 /// The sidecar, target, and optional UUID-addressed source available to an importer.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ImportContext<'a> {
     source_id: AssetId,
     meta: &'a AssetMeta,
     target: &'a str,
     source: DependencySource<'a>,
     source_path: Option<&'a AssetSourcePath>,
+    #[cfg(any(unix, windows))]
+    project: Option<ImportDependencyIo>,
 }
 
 #[derive(Clone, Copy)]
@@ -68,6 +91,8 @@ impl<'a> ImportContext<'a> {
             target,
             source: DependencySource::Unavailable,
             source_path: None,
+            #[cfg(any(unix, windows))]
+            project: None,
         }
     }
 
@@ -78,10 +103,28 @@ impl<'a> ImportContext<'a> {
         self
     }
 
-    /// Attaches the project's logical source path for diagnostics. The cache key omits it.
+    /// Attaches the project's logical source path for diagnostics and contextual cache keys.
     #[must_use]
     pub fn with_source_path(mut self, path: &'a AssetSourcePath) -> Self {
         self.source_path = Some(path);
+        self
+    }
+
+    /// Attaches a project catalogue snapshot and grants companion access within `scope`.
+    /// The entry's catalogue record supplies its logical path.
+    #[cfg(any(unix, windows))]
+    #[must_use]
+    pub fn with_project_source(
+        mut self,
+        source: &ProjectAssetSource<'a>,
+        scope: AssetPathScope,
+    ) -> Self {
+        if let Some(record) = source.record(self.source_id) {
+            self.source_path = Some(record.path());
+            self.project = ImportDependencyIo::new(source, scope, record.path());
+        } else {
+            self.project = None;
+        }
         self
     }
 
@@ -105,6 +148,49 @@ impl<'a> ImportContext<'a> {
         self.source_path
     }
 
+    /// Resolves a portable path relative to the entry file. Parent segments may walk up to the
+    /// selected asset root. Failed lookups disable reuse of this import's bundle.
+    #[cfg(any(unix, windows))]
+    pub fn resolve_relative_path(&self, rel: &str) -> Result<AssetId, ImportError> {
+        let project = self.project.as_ref().ok_or(ImportError::NoProjectSource)?;
+        project
+            .resolve_relative(rel)
+            .map_err(|source| ImportError::ResolveDependency {
+                path: rel.to_owned(),
+                source,
+            })
+    }
+
+    /// Reads a registered companion within the scope and records its content and sidecar.
+    /// The read must fit both `limit` and the project companion limit (256 MiB).
+    #[cfg(any(unix, windows))]
+    pub fn read_dependency_source(
+        &self,
+        id: AssetId,
+        limit: usize,
+    ) -> Result<Vec<u8>, ImportError> {
+        let project = self.project.as_ref().ok_or(ImportError::NoProjectSource)?;
+        project
+            .read_id(id, limit.min(DEFAULT_SOURCE_LIMIT))
+            .map_err(|source| ImportError::ReadDependency { id, source })
+    }
+
+    /// Clones the scoped reader for parsers that require owned, unwind-safe I/O.
+    #[cfg(any(unix, windows))]
+    #[must_use]
+    pub fn dependency_io(&self) -> Option<ImportDependencyIo> {
+        self.project.clone()
+    }
+
+    #[cfg(all(any(unix, windows), any(feature = "cook", feature = "runtime")))]
+    pub(crate) fn dependencies_match(&self, manifest: &DependencyManifest) -> bool {
+        manifest.is_empty()
+            || self
+                .project
+                .as_ref()
+                .is_some_and(|project| project.matches(manifest))
+    }
+
     /// Derives a subproduct UUIDv5 from the source UUID and the exact bytes of a stable name.
     /// Use an intrinsic name that survives edits and reordering.
     pub fn named_subproduct(&self, name: &str) -> Result<AssetProductRef, ImportError> {
@@ -121,7 +207,15 @@ impl<'a> ImportContext<'a> {
     pub fn read_source(&self, id: AssetId) -> Result<Vec<u8>, ImportError> {
         let source = match self.source {
             DependencySource::Available(source) => source,
-            DependencySource::Unavailable => return Err(ImportError::NoDependencySource(id)),
+            DependencySource::Unavailable => {
+                #[cfg(any(unix, windows))]
+                if let Some(project) = &self.project {
+                    return project
+                        .read_id(id, usize::MAX)
+                        .map_err(|source| ImportError::ReadDependency { id, source });
+                }
+                return Err(ImportError::NoDependencySource(id));
+            }
             DependencySource::CacheableImporter => {
                 return Err(ImportError::CachedDependencyRead(id));
             }
@@ -254,6 +348,7 @@ impl ImportedBundle {
 #[derive(Clone, Default)]
 pub struct ImporterRegistry {
     importers: BTreeMap<String, Arc<dyn AssetImporter>>,
+    extensions: BTreeMap<String, String>,
 }
 
 impl ImporterRegistry {
@@ -277,6 +372,29 @@ impl ImporterRegistry {
         }
         match self.importers.entry(id.to_owned()) {
             Entry::Vacant(entry) => {
+                let mut extensions = BTreeSet::new();
+                for &suffix in importer.extensions() {
+                    let extension = suffix.strip_prefix('.').unwrap_or(suffix);
+                    if !extension.split('.').all(|part| {
+                        !part.is_empty()
+                            && part.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+                            })
+                    }) {
+                        return Err(ImportError::InvalidImporterExtension(suffix.to_owned()));
+                    }
+                    let extension = extension.to_ascii_lowercase();
+                    if let Some(existing) = self.extensions.get(&extension) {
+                        return Err(ImportError::DuplicateImporterExtension {
+                            extension,
+                            existing: existing.clone(),
+                            requested: id.to_owned(),
+                        });
+                    }
+                    extensions.insert(extension);
+                }
+                self.extensions
+                    .extend(extensions.into_iter().map(|suffix| (suffix, id.to_owned())));
                 entry.insert(Arc::new(importer));
                 Ok(())
             }
@@ -312,6 +430,40 @@ impl ImporterRegistry {
             id: id.into(),
             version: version.into(),
             source_limit,
+            uses_source_path: true,
+            import,
+        })
+    }
+
+    /// Registers a byte adapter whose result can be reused when the source moves.
+    pub fn register_path_independent_adapter(
+        &mut self,
+        id: impl Into<String>,
+        version: impl Into<String>,
+        import: impl Fn(&[u8], &ImportContext<'_>) -> Result<ImportedBundle, ImportError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), ImportError> {
+        self.register_limited_path_independent_adapter(id, version, DEFAULT_SOURCE_LIMIT, import)
+    }
+
+    /// Registers a path-independent byte adapter with a format-specific source byte limit.
+    pub fn register_limited_path_independent_adapter(
+        &mut self,
+        id: impl Into<String>,
+        version: impl Into<String>,
+        source_limit: usize,
+        import: impl Fn(&[u8], &ImportContext<'_>) -> Result<ImportedBundle, ImportError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), ImportError> {
+        self.register(Adapter {
+            id: id.into(),
+            version: version.into(),
+            source_limit,
+            uses_source_path: false,
             import,
         })
     }
@@ -319,6 +471,21 @@ impl ImporterRegistry {
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&dyn AssetImporter> {
         self.importers.get(id).map(Arc::as_ref)
+    }
+
+    /// Selects the longest registered suffix of a logical filename, ignoring ASCII case.
+    #[must_use]
+    pub fn importer_for_path(&self, path: &AssetSourcePath) -> Option<&str> {
+        let name = path.as_str().rsplit('/').next()?;
+        let name = name.to_ascii_lowercase();
+        let mut suffix = name.as_str();
+        while let Some((_, extension)) = suffix.split_once('.') {
+            if let Some(id) = self.extensions.get(extension) {
+                return Some(id);
+            }
+            suffix = extension;
+        }
+        None
     }
 
     /// Looks up the sidecar's importer so callers can retrieve its cache version.
@@ -333,17 +500,17 @@ impl ImporterRegistry {
         bytes: &[u8],
         ctx: &ImportContext<'_>,
     ) -> Result<ImportedBundle, ImportError> {
-        let importer = self.resolve(ctx.meta())?;
-        let limit = importer.source_limit();
-        if bytes.len() > limit {
-            return Err(ImportError::SourceTooLarge {
-                actual: bytes.len(),
-                limit,
-            });
-        }
-        let mut ctx = *ctx;
+        let importer = self.resolve_for_input(ctx.meta(), bytes.len())?;
+        let mut ctx = ctx.clone();
         if importer.caches_outputs() {
             ctx.source = DependencySource::CacheableImporter;
+        }
+        if !importer.uses_source_path() {
+            ctx.source_path = None;
+            #[cfg(any(unix, windows))]
+            {
+                ctx.project = None;
+            }
         }
         let bundle = importer.import(bytes, &ctx)?;
         if bundle.source_id() != ctx.source_id() {
@@ -354,12 +521,42 @@ impl ImporterRegistry {
         }
         Ok(bundle)
     }
+
+    pub(crate) fn resolve_for_input(
+        &self,
+        meta: &AssetMeta,
+        len: usize,
+    ) -> Result<&dyn AssetImporter, ImportError> {
+        let importer = self.resolve(meta)?;
+        let limit = importer.source_limit();
+        if len > limit {
+            return Err(ImportError::SourceTooLarge { actual: len, limit });
+        }
+        Ok(importer)
+    }
+
+    #[cfg(all(any(unix, windows), any(feature = "cook", feature = "runtime")))]
+    pub(crate) fn import_with_dependencies(
+        &self,
+        bytes: &[u8],
+        ctx: &ImportContext<'_>,
+    ) -> Result<(ImportedBundle, Option<DependencyManifest>), ImportError> {
+        let mut ctx = ctx.clone();
+        let recorder = DependencyRecorder::default();
+        if let Some(project) = &mut ctx.project {
+            project.record_to(recorder.clone());
+        }
+        let result = self.import(bytes, &ctx);
+        let dependencies = recorder.finish();
+        result.map(|bundle| (bundle, dependencies))
+    }
 }
 
 struct Adapter<F> {
     id: String,
     version: String,
     source_limit: usize,
+    uses_source_path: bool,
     import: F,
 }
 
@@ -377,6 +574,10 @@ where
 
     fn source_limit(&self) -> usize {
         self.source_limit
+    }
+
+    fn uses_source_path(&self) -> bool {
+        self.uses_source_path
     }
 
     fn import(&self, bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
@@ -397,6 +598,16 @@ pub enum ImportError {
     EmptyImporterVersion(String),
     #[error("asset importer '{0}' is already registered")]
     DuplicateImporter(String),
+    #[error("invalid asset importer extension '{0}'")]
+    InvalidImporterExtension(String),
+    #[error(
+        "extension '{extension}' is already registered by '{existing}', requested by '{requested}'"
+    )]
+    DuplicateImporterExtension {
+        extension: String,
+        existing: String,
+        requested: String,
+    },
     #[error("source has {actual} bytes, exceeding the importer's {limit}-byte limit")]
     SourceTooLarge { actual: usize, limit: usize },
     #[error("a subproduct name must be nonempty")]
@@ -411,6 +622,10 @@ pub enum ImportError {
     DuplicateProduct(AssetProductRef),
     #[error("no dependency source is available to read asset '{0}'")]
     NoDependencySource(AssetId),
+    #[error("no scoped project source is available for this import")]
+    NoProjectSource,
+    #[error("could not resolve companion asset '{path}': {source}")]
+    ResolveDependency { path: String, source: io::Error },
     #[error("importers that read dependency source '{0}' must opt out of shared caching")]
     CachedDependencyRead(AssetId),
     #[error("could not read dependency source '{id}': {source}")]

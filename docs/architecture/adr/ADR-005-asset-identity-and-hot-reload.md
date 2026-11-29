@@ -10,11 +10,13 @@
   product. A source adapter can derive an auxiliary UUIDv5 from stable intrinsic names.
 - Use upstream `notify` under the optional `hot-reload` feature. Retire `vendor/notify`. Reload changed
   source scenes, prefabs, shaders, materials, and textures in the editor and development Play session.
-- Register byte importers by sidecar importer ID. An importer emits a primary product plus
-  auxiliary products, each with an exact product dependency list. Key single-file bundle caching
-  under `.nara/cache/` by source bytes, sidecar bytes, importer version, and target platform.
-  Importers that read external source files opt out of bundle caching. Cook traverses product
-  dependencies across sources and publishes one archive.
+- Register byte importers by sidecar importer ID and use registered filename suffixes for discovery.
+  An importer emits a primary product plus auxiliary products with exact product dependencies.
+  Key bundle caching under `.nara/cache/` by source bytes, sidecar bytes, importer version, target,
+  and the logical path for path-dependent importers. An asset-root-scoped reader records each
+  companion's registered path, UUID, sidecar hash, and content hash when read. Revalidate these
+  inputs before reusing the bundle. Importers with untracked inputs opt out of persistent caching.
+  Cook traverses product dependencies across sources and publishes one archive.
 - A development source can mount the same adapters and load the resulting products through the
   cooked runtime loaders. A reload stages an individual product before replacing its published
   value and retains its existing handle.

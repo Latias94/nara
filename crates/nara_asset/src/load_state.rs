@@ -84,6 +84,12 @@ impl AssetState {
     pub(crate) fn set_load_state(&mut self, load_state: LoadState) {
         self.load_state = load_state;
     }
+
+    #[cfg(feature = "runtime")]
+    fn clear_publication(&mut self) {
+        self.published_slot = None;
+        self.dependencies.clear();
+    }
 }
 
 #[derive(Debug, Default)]
@@ -116,6 +122,7 @@ impl AssetStates {
             None => Some(AssetVersion::ZERO),
             Some(state) => match state.load_state() {
                 LoadState::Loaded | LoadState::Removed => Some(state.version()),
+                LoadState::Failed { .. } if state.published_slot.is_some() => Some(state.version()),
                 LoadState::Loading | LoadState::Failed { .. } => None,
             },
         }
@@ -165,17 +172,18 @@ impl AssetStates {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn set_loading(&mut self, id: AssetId) {
-        self.states
-            .entry(id)
-            .or_insert_with(|| AssetState {
-                version: AssetVersion::ZERO,
-                load_state: LoadState::Loading,
-                published_slot: None,
-                dependencies: Vec::new(),
-                removed_at: 0,
-            })
-            .set_load_state(LoadState::Loading);
+    pub(crate) fn set_loading(&mut self, id: AssetId, resident: bool) {
+        let state = self.states.entry(id).or_insert_with(|| AssetState {
+            version: AssetVersion::ZERO,
+            load_state: LoadState::Loading,
+            published_slot: None,
+            dependencies: Vec::new(),
+            removed_at: 0,
+        });
+        if !resident {
+            state.clear_publication();
+        }
+        state.set_load_state(LoadState::Loading);
     }
 
     #[cfg(feature = "runtime")]
@@ -190,11 +198,15 @@ impl AssetStates {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn reset_unpublished_failures(&mut self) {
-        for state in self.states.values_mut() {
-            if state.published_slot.is_none()
-                && matches!(state.load_state, LoadState::Failed { .. })
+    pub(crate) fn reset_unpublished_failures(
+        &mut self,
+        mut is_resident: impl FnMut(AssetId) -> bool,
+    ) {
+        for (&id, state) in &mut self.states {
+            if matches!(state.load_state, LoadState::Failed { .. })
+                && (state.published_slot.is_none() || !is_resident(id))
             {
+                state.clear_publication();
                 state.set_load_state(LoadState::Removed);
             }
         }

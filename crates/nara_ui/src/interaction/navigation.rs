@@ -146,6 +146,7 @@ impl LeftStick {
         };
         let strength = dominant.strength(sample.axes);
         if strength <= STICK_RELEASE {
+            sample.needs_center = false;
             if was_active {
                 self.held = None;
             }

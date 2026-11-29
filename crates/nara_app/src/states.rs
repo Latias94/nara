@@ -50,15 +50,22 @@ pub struct OnEnter<S: States>(pub S);
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ScheduleLabel)]
 pub struct OnExit<S: States>(pub S);
 
-/// Prepares state changes once per frame before fixed simulation, including exact steps.
+/// Prepares state changes before fixed simulation on unpaused frames and exact steps.
 /// After this schedule, the app applies pending changes in state registration order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ScheduleLabel)]
 pub struct StateTransition;
 
 pub(crate) struct StateDriver {
     state_type: TypeId,
+    schedule_types: [TypeId; 2],
     enter_initial: fn(&mut App) -> Result<(), AppRunError>,
     apply_pending: fn(&mut App) -> Result<(), AppRunError>,
+}
+
+impl StateDriver {
+    pub(crate) fn owns_schedule_type(&self, label_type: TypeId) -> bool {
+        self.schedule_types.contains(&label_type)
+    }
 }
 
 impl App {
@@ -87,6 +94,7 @@ impl App {
         {
             self.state_drivers.push(StateDriver {
                 state_type,
+                schedule_types: [TypeId::of::<OnEnter<S>>(), TypeId::of::<OnExit<S>>()],
                 enter_initial: enter_initial::<S>,
                 apply_pending: apply_pending::<S>,
             });

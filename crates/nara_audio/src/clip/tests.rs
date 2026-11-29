@@ -13,6 +13,7 @@ fn wav_preserves_the_payload_and_decoded_frames() {
         assert_eq!(&cooked[..NAUD_HEADER_BYTES], expected_header);
         assert_eq!(&cooked[NAUD_HEADER_BYTES..], wav);
         assert_eq!(cooked_audio_codec(&cooked).unwrap(), AudioCodec::PcmWav);
+        assert_eq!(validate_cooked_audio(&cooked).unwrap(), AudioCodec::PcmWav);
         assert_eq!(
             AudioClip::from_cooked(&cooked).unwrap().0,
             AudioClip::from_bytes(&wav).unwrap().0
@@ -46,6 +47,14 @@ fn rejects_invalid_cooked_headers_and_mismatched_payloads() {
     assert!(cooked_audio_codec(&header[..header.len() - 1]).is_err());
     assert!(AudioClip::from_cooked(header).is_err());
     assert!(AudioClip::from_cooked(&cooked[..cooked.len() - 1]).is_err());
+    assert!(validate_cooked_audio(header).is_err());
+
+    let mut nonfinite = cooked.clone();
+    *nonfinite.last_chunk_mut::<4>().unwrap() = f32::NAN.to_le_bytes();
+    assert!(matches!(
+        validate_cooked_audio(&nonfinite),
+        Err(AudioClipError::NonFiniteSamples)
+    ));
 
     for (offset, bytes) in [
         (0, b"bad!".as_slice()),
@@ -126,6 +135,10 @@ fn vorbis_round_trips_and_rejects_missing_or_corrupt_pages() {
         .collect();
     let cooked = cook_audio(&ogg).unwrap();
     assert_eq!(cooked_audio_codec(&cooked).unwrap(), AudioCodec::OggVorbis);
+    assert_eq!(
+        validate_cooked_audio(&cooked).unwrap(),
+        AudioCodec::OggVorbis
+    );
     assert_eq!(&cooked[8..14], b"\x40\x1f\0\0\x01\0");
     assert_eq!(&cooked[NAUD_HEADER_BYTES..], ogg);
     assert_eq!(
@@ -137,7 +150,7 @@ fn vorbis_round_trips_and_rejects_missing_or_corrupt_pages() {
         let mut mismatched = cooked.clone();
         mismatched[16..24].copy_from_slice(&frame_count.to_le_bytes());
         assert!(matches!(
-            AudioClip::from_cooked(&mismatched),
+            validate_cooked_audio(&mismatched),
             Err(AudioClipError::InvalidCooked(_))
         ));
     }

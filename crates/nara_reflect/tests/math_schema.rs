@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use nara_core::{
     Aabb3d, Affine3A, BoundingSphere, IVec3, Mat3, Mat4, Quat, Ray3d, UVec3, Vec2, Vec3,
 };
@@ -113,6 +115,8 @@ struct SpatialSample {
     affine: Affine3A,
     ray: Ray3d,
     bounds: Aabb3d,
+    probes: Vec<Option<Ray3d>>,
+    regions: BTreeMap<String, Aabb3d>,
     sphere: BoundingSphere,
 }
 
@@ -122,6 +126,8 @@ fn spatial_sample() -> SpatialSample {
         Vec3::new(4.0, 5.0, 6.0),
         Vec3::new(7.0, 8.0, 9.0),
     );
+    let ray = Ray3d::new(Vec3::ONE, Vec3::new(2.0, 3.0, 5.0)).unwrap();
+    let bounds = Aabb3d::new(Vec3::new(-1.0, -2.0, -3.0), Vec3::new(4.0, 5.0, 6.0)).unwrap();
     SpatialSample {
         cell: IVec3::new(i32::MIN, -3, i32::MAX),
         size: UVec3::new(0, u32::MAX, 1),
@@ -131,8 +137,10 @@ fn spatial_sample() -> SpatialSample {
             1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
         ]),
         affine: Affine3A::from_mat3_translation(matrix3, Vec3::new(-3.0, 7.0, 9.0)),
-        ray: Ray3d::new(Vec3::ONE, Vec3::new(2.0, 3.0, 5.0)).unwrap(),
-        bounds: Aabb3d::new(Vec3::new(-1.0, -2.0, -3.0), Vec3::new(4.0, 5.0, 6.0)).unwrap(),
+        ray,
+        bounds,
+        probes: vec![None, Some(ray)],
+        regions: BTreeMap::from([("main".into(), bounds)]),
         sphere: BoundingSphere::new(Vec3::new(3.0, 2.0, 1.0), 2.5).unwrap(),
     }
 }
@@ -187,6 +195,7 @@ fn spatial_schema_round_trips_closed_records() {
 #[test]
 fn spatial_schema_rejects_invalid_records_and_edits() {
     let mut sample = spatial_sample();
+    let schema = SpatialSample::type_schema().unwrap();
     let original = sample.encode_component().unwrap();
     let ComponentValue::Map(mut axes) = original.field("rotation").unwrap().clone() else {
         panic!("expected quaternion coordinates");
@@ -196,7 +205,8 @@ fn spatial_schema_rejects_invalid_records_and_edits() {
     axes.insert("q".into(), ComponentValue::f64(1.0).unwrap());
     let unknown_axis = ComponentValue::Map(axes);
 
-    let zero = ComponentValue::f64(0.0).unwrap();
+    let zero_direction =
+        ComponentValue::map(["x", "y", "z"].map(|axis| (axis, ComponentValue::f64(0.0).unwrap())));
     for (path, replacement) in [
         ("rotation", missing_axis),
         ("rotation", unknown_axis),
@@ -205,15 +215,21 @@ fn spatial_schema_rejects_invalid_records_and_edits() {
         ("size.z", ComponentValue::I64(-1)),
         ("matrix3.y_axis.x", ComponentValue::f64(f64::MAX).unwrap()),
         ("bounds.min.x", ComponentValue::f64(10.0).unwrap()),
+        ("regions.main.max.y", ComponentValue::f64(-3.0).unwrap()),
         ("sphere.radius", ComponentValue::f64(-1.0).unwrap()),
-        (
-            "ray.direction",
-            ComponentValue::map([("x", zero.clone()), ("y", zero.clone()), ("z", zero)]),
-        ),
+        ("ray.direction", zero_direction.clone()),
+        ("probes[1].direction", zero_direction),
+        ("ray.origin.z", ComponentValue::f64(f64::MAX).unwrap()),
     ] {
         let path: ComponentFieldPath = path.parse().unwrap();
         let mut invalid = original.clone();
         invalid.replace_path(&path, replacement.clone()).unwrap();
+        assert!(
+            validate_component_value(&schema, &invalid).is_err(),
+            "{path}"
+        );
+        #[cfg(feature = "postcard")]
+        assert!(schema.encode_postcard_value(&invalid).is_err(), "{path}");
         assert!(
             SpatialSample::decode_component((&invalid).into()).is_err(),
             "{path}"
@@ -223,15 +239,86 @@ fn spatial_schema_rejects_invalid_records_and_edits() {
     }
 }
 
+#[cfg(feature = "serde")]
+#[test]
+fn exported_schema_catalog_preserves_geometry_constraints() {
+    use nara_reflect::{__macro_support::PersistentFieldCodec, ComponentSchemaCatalog};
+
+    let catalog =
+        ComponentSchemaCatalog::from_components([SpatialSample::type_schema().unwrap()]).unwrap();
+    let json = catalog.to_json_string().unwrap();
+    let imported = ComponentSchemaCatalog::from_json_bytes(json.as_bytes()).unwrap();
+    assert_eq!(imported, catalog);
+
+    let schema = &imported.components()[0];
+    let mut legacy = schema.clone();
+    let vector_pair = |names: [&str; 2]| {
+        ComponentValueShape::record(names.map(|name| (name.to_owned(), Vec3::value_shape())))
+    };
+    let ray = vector_pair(["origin", "direction"]);
+    let bounds = vector_pair(["min", "max"]);
+    for field in &mut legacy.fields {
+        field.shape = match field.id().as_str() {
+            "ray" => ray.clone(),
+            "bounds" => bounds.clone(),
+            "probes" => ComponentValueShape::list(ComponentValueShape::optional(ray.clone())),
+            "regions" => ComponentValueShape::map(bounds.clone()),
+            _ => continue,
+        };
+    }
+    assert_ne!(schema.schema_hash(), legacy.schema_hash());
+    #[cfg(feature = "postcard")]
+    assert_eq!(schema.postcard_schema_hash(), legacy.postcard_schema_hash());
+
+    let mut reversed = spatial_sample().encode_component().unwrap();
+    reversed
+        .replace_path(
+            &"bounds.min.x".parse().unwrap(),
+            ComponentValue::f64(10.0).unwrap(),
+        )
+        .unwrap();
+    assert!(validate_component_value(schema, &reversed).is_err());
+    validate_component_value(&legacy, &reversed).unwrap();
+}
+
 #[cfg(feature = "postcard")]
 #[test]
 fn spatial_schema_writes_the_same_postcard_as_native_fields() {
-    let sample = spatial_sample();
+    use nara_reflect::__macro_support::PersistentFieldCodec;
+
     let schema = SpatialSample::type_schema().unwrap();
-    let authored = sample.encode_component().unwrap();
-    let native = sample.encode_postcard().unwrap();
-    assert_eq!(schema.encode_postcard_value(&authored).unwrap(), native);
-    assert_eq!(SpatialSample::decode_postcard(&native).unwrap(), sample);
+    let mut sample = spatial_sample();
+    for direction in [
+        Vec3::new(2.0, 3.0, 5.0),
+        Vec3::splat(f32::MAX),
+        Vec3::new(f32::from_bits(1), f32::from_bits(2), -0.0),
+    ] {
+        sample.ray = Ray3d::new(sample.ray.origin(), direction).unwrap();
+        sample.probes[1] = Some(sample.ray);
+        let mut authored = sample.encode_component().unwrap();
+        let native = sample.encode_postcard().unwrap();
+        assert_eq!(schema.encode_postcard_value(&authored).unwrap(), native);
+
+        for path in ["ray.direction", "probes[1].direction"] {
+            authored
+                .replace_path(&path.parse().unwrap(), direction.encode().unwrap())
+                .unwrap();
+        }
+        validate_component_value(&schema, &authored).unwrap();
+        assert_eq!(
+            SpatialSample::decode_component((&authored).into()).unwrap(),
+            sample
+        );
+        let encoded = schema.encode_postcard_value(&authored).unwrap();
+        assert_eq!(encoded, native);
+        assert_eq!(
+            SpatialSample::decode_postcard(&encoded)
+                .unwrap()
+                .encode_postcard()
+                .unwrap(),
+            native
+        );
+    }
 }
 
 #[cfg(feature = "postcard")]
@@ -240,6 +327,8 @@ fn spatial_postcard_rejects_invalid_geometry_and_nonfinite_floats() {
     use nara_reflect::__macro_support::read_postcard_field;
 
     let ray = postcard::to_stdvec(&[0.0_f32; 6]).unwrap();
+    assert!(read_postcard_field::<Ray3d>(&mut ray.as_slice(), "ray").is_err());
+    let ray = postcard::to_stdvec(&[f32::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0]).unwrap();
     assert!(read_postcard_field::<Ray3d>(&mut ray.as_slice(), "ray").is_err());
     let bounds = postcard::to_stdvec(&[1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
     assert!(read_postcard_field::<Aabb3d>(&mut bounds.as_slice(), "bounds").is_err());

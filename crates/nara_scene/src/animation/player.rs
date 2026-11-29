@@ -41,6 +41,8 @@ use super::{
 
 mod blend;
 mod playback;
+#[cfg(test)]
+mod tests;
 
 use playback::Playback;
 
@@ -125,6 +127,8 @@ impl AnimationPlayer {
     /// values use the highest weight, with ties going to the first supplied clip. Zero
     /// weights are ignored. Weights must be finite and nonnegative, with at least one
     /// positive weight and a distinct handle for each positive entry.
+    /// Two rotations use shortest-arc spherical interpolation. Three or more use a
+    /// normalized weighted sum aligned to the hemisphere of the first rotation.
     ///
     /// A mix of multiple clips requires prepared property writers. Successful samples
     /// emit events in clip order. Each clip uses its own playback mode and the player
@@ -142,6 +146,7 @@ impl AnimationPlayer {
     /// An already active destination keeps its time. A new clip starts at zero. A fade
     /// interrupted by a new destination starts at the last applied weights. A request
     /// for the sole clip or the current fade destination keeps the current playback.
+    /// Redirecting to the only contributing clip continues it as a single clip.
     ///
     /// This takes playback ownership and starts playback, like [`Self::play`]. Clip
     /// clocks and fade progress use the selected clock and playback speed. Pause or an
@@ -153,6 +158,7 @@ impl AnimationPlayer {
             self.play(clip);
         } else if self.playback.cross_fade_to(clip, duration) {
             self.start_manual_playback();
+            self.playing = !self.playback.completed();
         }
     }
 

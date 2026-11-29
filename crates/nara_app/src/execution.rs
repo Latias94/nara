@@ -1,4 +1,6 @@
-use nara_ecs::bevy_ecs::schedule::Schedules;
+#[cfg(all(feature = "parallel-executor", not(target_arch = "wasm32")))]
+use nara_ecs::bevy_ecs::schedule::MultiThreadedExecutor;
+use nara_ecs::bevy_ecs::schedule::{Schedule, SingleThreadedExecutor};
 use thiserror::Error;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +21,7 @@ pub enum ExecutionProfileError {
 }
 
 impl ExecutionProfile {
-    pub(crate) fn install(self, _schedules: &mut Schedules) -> Result<(), ExecutionProfileError> {
+    pub(crate) fn validate(self) -> Result<(), ExecutionProfileError> {
         if self == Self::Serial {
             return Ok(());
         }
@@ -30,19 +32,21 @@ impl ExecutionProfile {
         #[cfg(all(feature = "parallel-executor", not(target_arch = "wasm32")))]
         {
             use bevy_tasks::{ComputeTaskPool, TaskPoolBuilder};
-            use nara_ecs::bevy_ecs::schedule::MultiThreadedExecutor;
 
             let pool = ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().build());
             if pool.thread_num() == 0 {
                 return Err(ExecutionProfileError::EmptyComputePool);
             }
-            for (_, schedule) in _schedules
-                .iter_mut()
-                .filter(|(_, schedule)| crate::is_built_in_schedule(schedule.label()))
-            {
-                schedule.set_executor(MultiThreadedExecutor::new());
-            }
             Ok(())
         }
+    }
+
+    pub(crate) fn configure_executor(self, schedule: &mut Schedule) {
+        #[cfg(all(feature = "parallel-executor", not(target_arch = "wasm32")))]
+        if self == Self::Parallel {
+            schedule.set_executor(MultiThreadedExecutor::new());
+            return;
+        }
+        schedule.set_executor(SingleThreadedExecutor::new());
     }
 }

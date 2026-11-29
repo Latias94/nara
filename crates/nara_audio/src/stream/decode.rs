@@ -20,6 +20,7 @@ use symphonia_opus::OpusDecoder;
 
 use super::{AudioStreamError, AudioStreamFormat};
 
+const VORBIS_PREROLL: usize = 8_192; // One maximum-size Vorbis block to restore overlap.
 const OPUS_PREROLL: usize = 3_840; // 80 ms at the Ogg Opus granule rate of 48 kHz.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,20 +163,26 @@ impl StreamDecoder {
             if audio.spec().rate() != self.info.sample_rate || audio.num_planes() != channels {
                 return Err(decode_error("audio format changed during decoding"));
             }
-            let frame_count = audio.frames();
             audio.copy_to_vec_interleaved(&mut self.samples);
-            let trim_start = packet.trim_start.get() as usize;
             let samples = if opus {
                 // The Vorbis decoder applies packet trims itself. The Opus decoder leaves
                 // the demuxer's pre-skip and end trim to the caller.
-                let end = frame_count.saturating_sub(packet.trim_end.get() as usize);
-                self.samples
-                    .get(trim_start * channels..end * channels)
+                let sample_count = |frames| {
+                    usize::try_from(frames)
+                        .ok()
+                        .and_then(|frames| frames.checked_mul(channels))
+                };
+                let start = sample_count(packet.trim_start.get());
+                let end = sample_count(packet.trim_end.get())
+                    .and_then(|trim| self.samples.len().checked_sub(trim));
+                start
+                    .zip(end)
+                    .and_then(|(start, end)| self.samples.get(start..end))
                     .ok_or_else(|| decode_error("invalid Opus packet trim"))?
             } else {
                 self.samples.as_slice()
             };
-            let timestamp = packet.pts.get().saturating_add(trim_start as i64);
+            let timestamp = packet.pts.saturating_add(packet.trim_start).get();
             let skipped = self
                 .first_playable_timestamp
                 .saturating_sub(timestamp)
@@ -227,18 +234,20 @@ impl StreamDecoder {
             return Err(AudioStreamError::InvalidStart);
         }
         let preroll = match self.info.format {
-            AudioStreamFormat::Vorbis => index,
-            AudioStreamFormat::Opus => index.saturating_sub(OPUS_PREROLL),
+            AudioStreamFormat::Vorbis => VORBIS_PREROLL,
+            AudioStreamFormat::Opus => OPUS_PREROLL,
         };
-        if preroll != 0 {
-            self.reset_at((self.first_playable_timestamp + preroll as i64).min(self.seek_limit))?;
+        let seek_frame = index.saturating_sub(preroll);
+        if seek_frame != 0 {
+            self.reset_at(
+                (self.first_playable_timestamp + seek_frame as i64).min(self.seek_limit),
+            )?;
         } else if self.next_frame.is_some() {
             self.reset_at(self.start_timestamp)?;
         }
         let (mut start, mut frames) = self.read_frames()?;
-        if start > index && preroll != 0 {
-            // A Vorbis seek needs a packet of overlap. Seeking to the beginning also covers the
-            // case where the demuxer's first usable packet lands after a near-start target.
+        if start > index && seek_frame != 0 {
+            // Recover if the first usable packet still starts after the requested frame.
             self.reset_at(self.start_timestamp)?;
             (start, frames) = self.read_frames()?;
         }
@@ -299,4 +308,46 @@ impl Decoder for StreamDecoder {
 
 fn decode_error(error: impl std::fmt::Display) -> AudioStreamError {
     AudioStreamError::Decode(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn vorbis_loop_seek_prerolls_without_rewinding_to_the_beginning() {
+        // FFmpeg/libvorbis encoded 3 seconds at 8 kHz with a tone starting at 2 seconds.
+        let ogg: Vec<_> = include_str!("../../tests/fixtures/long-tone.ogg.hex")
+            .split_whitespace()
+            .flat_map(|line| {
+                (0..line.len())
+                    .step_by(2)
+                    .map(move |i| u8::from_str_radix(&line[i..i + 2], 16).unwrap())
+            })
+            .collect();
+        let mut decoder = StreamDecoder::open(Box::new(Cursor::new(ogg))).unwrap();
+        let loop_region = 17_000..21_000;
+        let mut first_pass = Vec::new();
+        assert_eq!(decoder.seek(0).unwrap(), 0);
+        while first_pass.len() < loop_region.end {
+            first_pass.extend(decoder.decode().unwrap());
+        }
+
+        let preroll_start = decoder.seek(loop_region.start).unwrap();
+        let half_second = decoder.sample_rate() as usize / 2;
+        assert!(
+            (1..=loop_region.start - half_second).contains(&preroll_start),
+            "seek began at frame {preroll_start}"
+        );
+        let mut second_pass = Vec::new();
+        while preroll_start + second_pass.len() < loop_region.end {
+            second_pass.extend(decoder.decode().unwrap());
+        }
+        let seeked_region = loop_region.start - preroll_start..loop_region.end - preroll_start;
+        let expected = &first_pass[loop_region];
+        assert!(expected.iter().any(|frame| frame.left.abs() > 0.1));
+        assert_eq!(expected, &second_pass[seeked_region]);
+    }
 }

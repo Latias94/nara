@@ -24,6 +24,8 @@ use nara::{
 #[cfg(feature = "scene-cooked")]
 #[path = "pbr_demo/cooked.rs"]
 mod cooked;
+#[path = "pbr_demo/skin_probe.rs"]
+mod skin_probe;
 #[cfg(all(feature = "render-2d", feature = "gpu-timestamps"))]
 #[path = "pbr_demo/stress.rs"]
 mod stress;
@@ -361,6 +363,7 @@ fn verify(mut app: App, model: &DemoMesh) -> Result<(), Box<dyn Error>> {
     }
     renderer.check_errors()?;
     runtime.finish()?;
+    skin_probe::verify(&mut renderer)?;
     Ok(())
 }
 

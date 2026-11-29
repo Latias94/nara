@@ -17,7 +17,7 @@ use rapier3d::prelude::{
 };
 
 use crate::{
-    Collider3d, CollisionEvent, CollisionGroups3d, ExternalImpulse3d, Joint3d, PhysicsError,
+    Ccd3d, Collider3d, CollisionEvent, CollisionGroups3d, ExternalImpulse3d, Joint3d, PhysicsError,
     PhysicsMaterial3d, PhysicsPose3d, RigidBody3d, Sensor3d, Teleport3d, Velocity3d,
     collider::validate_shape_pose, dynamics::DynamicsInput, joint::JointState, native_vector,
     normalize_rotation, scene_vector,
@@ -186,6 +186,10 @@ impl PhysicsWorld3d {
         } else if body.is_fixed() && body.position() != &pose {
             self.native.bodies[entry.handle].set_position(pose, false);
         }
+        let ccd_enabled = body_type.is_dynamic() && input.ccd;
+        if self.native.bodies[entry.handle].is_ccd_enabled() != ccd_enabled {
+            self.native.bodies[entry.handle].enable_ccd(ccd_enabled);
+        }
 
         let mass_changed = type_changed || replacement.is_some();
         if let Some((spec, shape)) = replacement {
@@ -264,6 +268,7 @@ pub(super) struct BodyInput {
     groups: Option<&'static CollisionGroups3d>,
     material: Option<&'static PhysicsMaterial3d>,
     dynamics: DynamicsInput,
+    ccd: Has<Ccd3d>,
     sensor: Has<Sensor3d>,
     teleport: Has<Teleport3d>,
 }
@@ -448,6 +453,39 @@ pub(super) fn write_back_dynamic_state(
                     *velocity = result;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_app::App;
+
+    use super::*;
+    use crate::Physics3dPlugin;
+
+    #[test]
+    fn ccd_tracks_body_type_with_the_marker_retained() {
+        let mut app = App::new();
+        app.add_plugin(Physics3dPlugin).unwrap();
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((RigidBody3d::Dynamic, Ccd3d))
+            .id();
+
+        for (kind, enabled) in [
+            (RigidBody3d::Dynamic, true),
+            (RigidBody3d::Kinematic, false),
+            (RigidBody3d::Dynamic, true),
+            (RigidBody3d::Static, false),
+            (RigidBody3d::Dynamic, true),
+        ] {
+            app.world_mut().unwrap().entity_mut(entity).insert(kind);
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            let physics = app.world().resource::<PhysicsWorld3d>();
+            let handle = physics.body_handle(entity).unwrap();
+            assert_eq!(physics.native.bodies[handle].is_ccd_enabled(), enabled);
         }
     }
 }

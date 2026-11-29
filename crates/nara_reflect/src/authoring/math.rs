@@ -5,8 +5,9 @@ use nara_core::{
 };
 
 use crate::{
-    ComponentCodecError, ComponentFloat, ComponentNumericBound, ComponentNumericInterval,
-    ComponentValue, ComponentValueRef, ComponentValueShape,
+    ComponentCodecError, ComponentFloat, ComponentNumericBound, ComponentNumericDomain,
+    ComponentNumericInterval, ComponentShapeErrorKind, ComponentShapeMember, ComponentValue,
+    ComponentValueKind, ComponentValueRef, ComponentValueShape, schema::GeometryRecord,
 };
 
 use super::{PersistentFieldCodec, private::Sealed};
@@ -84,6 +85,70 @@ math_record_codec!(Mat4, Vec4, from_cols, "a closed matrix column record";
     x_axis, y_axis, z_axis, w_axis
 );
 
+impl GeometryRecord {
+    fn members(self) -> [&'static str; 2] {
+        match self {
+            Self::Ray3d => ["origin", "direction"],
+            Self::Aabb3d => ["min", "max"],
+        }
+    }
+
+    fn value_shape(self) -> ComponentValueShape {
+        let [first, last] = self
+            .members()
+            .map(|name| ComponentShapeMember::new(name, Vec3::value_shape()));
+        ComponentValueShape::record_members([
+            first,
+            ComponentShapeMember {
+                record_geometry: Some(self),
+                ..last
+            },
+        ])
+    }
+
+    pub(crate) fn matches_shape(self, members: &[ComponentShapeMember]) -> bool {
+        let [first, last] = members else { return false };
+        first.record_geometry.is_none()
+            && last.record_geometry == Some(self)
+            && members
+                .iter()
+                .zip(self.members())
+                .all(|(member, name)| member.name == name && is_vec3_shape(&member.shape))
+    }
+
+    pub(crate) fn validate_value(
+        self,
+        value: ComponentValueRef<'_>,
+    ) -> Result<(), ComponentShapeErrorKind> {
+        match self {
+            Self::Ray3d => Ray3d::decode(value, "ray")
+                .map(|_| ())
+                .map_err(|_| ComponentShapeErrorKind::InvalidRayDirection),
+            Self::Aabb3d => Aabb3d::decode(value, "bounds")
+                .map(|_| ())
+                .map_err(|_| ComponentShapeErrorKind::UnorderedAabbBounds),
+        }
+    }
+}
+
+fn is_vec3_shape(shape: &ComponentValueShape) -> bool {
+    let ComponentValueShape::Record { members } = shape else {
+        return false;
+    };
+    members.len() == 3
+        && members.iter().zip(["x", "y", "z"]).all(|(member, axis)| {
+            member.name == axis
+                && matches!(
+                    member.shape,
+                    ComponentValueShape::Scalar {
+                        kind: ComponentValueKind::F64,
+                        numeric_domain: Some(ComponentNumericDomain::F32),
+                        ..
+                    }
+                )
+        })
+}
+
 impl Sealed for Affine3A {}
 
 impl PersistentFieldCodec for Affine3A {
@@ -118,10 +183,7 @@ impl PersistentFieldCodec for Ray3d {
     const HAS_ASSET_REFERENCES: bool = false;
 
     fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::record([
-            ("origin".into(), Vec3::value_shape()),
-            ("direction".into(), Vec3::value_shape()),
-        ])
+        GeometryRecord::Ray3d.value_shape()
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -147,10 +209,7 @@ impl PersistentFieldCodec for Aabb3d {
     const HAS_ASSET_REFERENCES: bool = false;
 
     fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::record([
-            ("min".into(), Vec3::value_shape()),
-            ("max".into(), Vec3::value_shape()),
-        ])
+        GeometryRecord::Aabb3d.value_shape()
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {

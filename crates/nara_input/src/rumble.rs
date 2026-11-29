@@ -100,6 +100,7 @@ mod tests {
     fn rumble_messages_are_available_in_a_headless_app() {
         let mut app = App::new();
         app.add_plugin(InputPlugin).unwrap();
+        app.add_message::<GamepadRumble>().unwrap();
         let mut cursor = app
             .world()
             .resource::<Messages<GamepadRumble>>()

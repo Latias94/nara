@@ -304,6 +304,38 @@ fn zstd_payloads_require_the_declared_output_size_and_a_single_frame() {
     ));
 }
 
+#[test]
+fn zstd_frames_without_a_content_size_are_rejected() {
+    use std::io::Write;
+
+    let data = [3; 4096];
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3).unwrap();
+    encoder.include_contentsize(false).unwrap();
+    encoder.write_all(&data).unwrap();
+    let frame = encoder.finish().unwrap();
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(&frame).unwrap(),
+        None
+    );
+    let mut bytes = encode_npak(&[NpakInput::new(
+        id(1),
+        NpakEntryKind::Raw,
+        &data,
+        NpakCompression::Zstd,
+    )])
+    .unwrap();
+    let toc = u64::from_le_bytes(bytes[10..18].try_into().unwrap()) as usize;
+    drop(bytes.splice(26..toc, frame.iter().copied()));
+    let toc = 26 + frame.len();
+    bytes[10..18].copy_from_slice(&(toc as u64).to_le_bytes());
+    bytes[toc + 48..toc + 56].copy_from_slice(&(frame.len() as u64).to_le_bytes());
+    let archive = NpakArchive::from_bytes(bytes).unwrap();
+    assert!(
+        matches!(archive.read(id(1)), Err(NpakError::DecompressZstd { source, .. })
+        if source.kind() == io::ErrorKind::InvalidData && source.to_string().contains("no content size"))
+    );
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn file_archive_reads_payloads_lazily_from_the_open_file() {

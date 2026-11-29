@@ -1,15 +1,20 @@
 use nara_asset::AssetProductRef;
+use nara_core::{Aabb3d, Ray3d};
 
 use crate::{
     ComponentCodecError, ComponentNumericDomain, ComponentValue, ComponentValueShape, TypeSchema,
-    decode_asset_reference_value, validate_component_value,
+    authoring::PersistentFieldCodec,
+    decode_asset_reference_value,
+    schema::{GeometryRecord, record_geometry},
+    validate_component_value,
 };
 
 use super::{PostcardReference, referenced_product, write_postcard_field};
 
 impl TypeSchema {
     /// Encodes authored fields in the same order and widths as the native Postcard codec.
-    /// Missing fields use their declared defaults. Asset locators must identify a product.
+    /// Missing fields use their declared defaults. Ray directions are normalized. Asset locators
+    /// must identify a product.
     pub fn encode_postcard_value(
         &self,
         value: &ComponentValue,
@@ -84,7 +89,18 @@ fn write_value(
             bytes.push(1);
             write_value(bytes, value, inner, field, visit)?;
         }
-        (Shape::Record { members }, Value::Map(values)) => {
+        (Shape::Record { members }, value @ Value::Map(values)) => {
+            match record_geometry(members) {
+                Some(GeometryRecord::Ray3d) => {
+                    let ray = Ray3d::decode(value.into(), field)?;
+                    return write_postcard_field(bytes, &ray, field);
+                }
+                Some(GeometryRecord::Aabb3d) => {
+                    let bounds = Aabb3d::decode(value.into(), field)?;
+                    return write_postcard_field(bytes, &bounds, field);
+                }
+                None => {}
+            }
             for member in members {
                 let value = values
                     .get(&member.name)

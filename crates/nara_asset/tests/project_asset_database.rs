@@ -3,9 +3,9 @@
 use std::{fs, path::Path};
 
 use nara_asset::{
-    AssetDatabaseError, AssetMeta, AssetMetaError, AssetPath, AssetPathScope, AssetRef,
-    AssetScanError, AssetScanMode, AssetSourceKind, AssetSourcePath, ProjectAssetDatabase,
-    StableAssetId,
+    AssetDatabaseError, AssetImporter, AssetMeta, AssetMetaError, AssetPath, AssetPathScope,
+    AssetRef, AssetScanError, AssetScanMode, AssetSourceKind, AssetSourcePath, ImportContext,
+    ImportError, ImportedBundle, ImporterRegistry, ProjectAssetDatabase, StableAssetId,
     source::{ProjectAssetSource, asset_id_path, read_asset},
 };
 use nara_core::vfs::{AssetPath as VfsPath, AssetSource, DirAssetSource};
@@ -158,6 +158,87 @@ fn discovery_indexes_project_paths_and_moving_the_sidecar_preserves_identity() {
     assert_eq!(
         resolver.resolve_ref(&AssetRef::StableId(id)).unwrap(),
         record
+    );
+}
+
+#[test]
+fn discovery_uses_registered_suffixes_without_altering_existing_sidecars() {
+    struct Importer(&'static str, &'static [&'static str]);
+
+    impl AssetImporter for Importer {
+        fn id(&self) -> &str {
+            self.0
+        }
+        fn version(&self) -> &str {
+            "1"
+        }
+        fn extensions(&self) -> &[&str] {
+            self.1
+        }
+        fn import(&self, _: &[u8], _: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
+            unreachable!("discovery only reads extension metadata")
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for path in [
+        "assets/ship.GLB",
+        "assets/ship.gltf",
+        "assets/ship.obj",
+        "assets/mesh.bin",
+        "assets/legacy.obj",
+        "assets/enriched.mesh.obj",
+    ] {
+        write(root, path, b"");
+    }
+    write(
+        root,
+        "assets/legacy.obj.meta",
+        fixture_meta("custom.existing"),
+    );
+
+    let mut importers = ImporterRegistry::new();
+    importers
+        .register(Importer("test.model", &["glb", ".GLTF", "obj"]))
+        .unwrap();
+    importers
+        .register(Importer("test.enriched", &["mesh.obj"]))
+        .unwrap();
+    assert!(matches!(
+        importers.register(Importer("test.conflict", &["bin", ".OBJ"])),
+        Err(ImportError::DuplicateImporterExtension { .. })
+    ));
+    assert!(importers.get("test.conflict").is_none());
+
+    let database = ProjectAssetDatabase::scan_with_importers(
+        root,
+        &[path("assets")],
+        AssetScanMode::Discover,
+        &importers,
+    )
+    .unwrap();
+    for (file, importer) in [
+        ("assets/ship.GLB", "test.model"),
+        ("assets/ship.gltf", "test.model"),
+        ("assets/ship.obj", "test.model"),
+        ("assets/mesh.bin", "nara.raw"),
+        ("assets/legacy.obj", "custom.existing"),
+        ("assets/enriched.mesh.obj", "test.enriched"),
+    ] {
+        assert_eq!(
+            database
+                .record_for_path(&path(file))
+                .unwrap()
+                .meta()
+                .unwrap()
+                .importer(),
+            importer
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("assets/legacy.obj.meta")).unwrap(),
+        fixture_meta("custom.existing")
     );
 }
 

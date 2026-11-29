@@ -68,6 +68,8 @@ pub(crate) fn check_root_dir<T>(
 mod project;
 #[cfg(any(unix, windows))]
 pub use project::ProjectAssetSource;
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+pub(crate) use project::{open_indexed_source, read_bounded};
 
 #[cfg(feature = "runtime")]
 mod runtime;

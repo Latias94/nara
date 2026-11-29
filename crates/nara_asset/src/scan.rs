@@ -12,7 +12,7 @@ use nara_core::{
 };
 
 use crate::{
-    AssetDatabaseError, AssetMeta, AssetMetaError, AssetRecord, AssetSourcePath,
+    AssetDatabaseError, AssetMeta, AssetMetaError, AssetRecord, AssetSourcePath, ImporterRegistry,
     ProjectAssetDatabase, StableAssetId,
     meta::{
         IMAGE_IMPORTER, MATERIAL_IMPORTER, MAX_META_BYTES, PREFAB_IMPORTER,
@@ -73,6 +73,18 @@ impl ProjectAssetDatabase {
         roots: &[AssetSourcePath],
         mode: AssetScanMode,
     ) -> Result<Self, AssetScanError> {
+        Self::scan_with_importers(project_root, roots, mode, &ImporterRegistry::default())
+    }
+
+    /// Scans a project using registered filename suffixes to choose importers for new sidecars.
+    /// Existing sidecars keep their declared importer. Unregistered suffixes use the built-in
+    /// discovery defaults.
+    pub fn scan_with_importers(
+        project_root: impl AsRef<Path>,
+        roots: &[AssetSourcePath],
+        mode: AssetScanMode,
+        importers: &ImporterRegistry,
+    ) -> Result<Self, AssetScanError> {
         let project_root = project_root.as_ref();
         let source = DirAssetSource::new(project_root)
             .map_err(|error| io_error("open project directory", project_root, error))?;
@@ -104,7 +116,10 @@ impl ProjectAssetDatabase {
             if mode == AssetScanMode::ReadOnly {
                 return Err(AssetScanError::MissingSidecar { path });
             }
-            discover_sidecar(&source, &mut database, path, &sidecar)?;
+            let importer = importers
+                .importer_for_path(&path)
+                .unwrap_or_else(|| default_importer(&path));
+            discover_sidecar(&source, &mut database, path, &sidecar, importer)?;
         }
         Ok(database)
     }
@@ -207,6 +222,7 @@ fn discover_sidecar(
     database: &mut ProjectAssetDatabase,
     path: AssetSourcePath,
     sidecar: &VfsPath,
+    importer: &str,
 ) -> Result<(), AssetScanError> {
     let asset = native_path(source, path.as_str());
     let metadata = fs::symlink_metadata(&asset)
@@ -219,7 +235,7 @@ fn discover_sidecar(
     let id = try_uuid_v7()
         .map(StableAssetId::from_uuid)
         .map_err(|error| io_error("generate asset UUID", &target, error))?;
-    let meta = AssetMeta::generated(id, default_importer(&path))
+    let meta = AssetMeta::generated(id, importer)
         .map_err(|error| io_error("encode asset sidecar", &target, io::Error::other(error)))?;
     let proposed = AssetRecord::from_meta(path.clone(), meta.clone());
     database.validate_insert(&proposed)?;
@@ -411,7 +427,14 @@ mod tests {
 
         let source = DirAssetSource::new(root.path()).unwrap();
         let mut database = ProjectAssetDatabase::default();
-        discover_sidecar(&source, &mut database, path.clone(), &sidecar).unwrap();
+        discover_sidecar(
+            &source,
+            &mut database,
+            path.clone(),
+            &sidecar,
+            IMAGE_IMPORTER,
+        )
+        .unwrap();
         let record = database.record_for_path(&path).unwrap();
         assert_eq!(record.meta().unwrap().as_ron(), winner);
         assert_eq!(

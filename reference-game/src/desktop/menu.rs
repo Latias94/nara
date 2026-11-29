@@ -96,6 +96,20 @@ impl MenuFlow {
         if self.capture.take().is_some() {
             world.resource_mut::<InputCapture>().cancel();
         }
+        if screen == Screen::Title && matches!(self.screen, Screen::Paused | Screen::Result { .. })
+        {
+            let instance = world.resource::<ArenaInstance>().0;
+            for (member, mut playback) in world
+                .query::<(&SceneMember, &mut AudioPlayback)>()
+                .iter_mut(world)
+            {
+                if member.0 == instance {
+                    // Drop the voice now, since the fixed step is suspended on the title screen.
+                    *playback = AudioPlayback::default();
+                    playback.stop();
+                }
+            }
+        }
         let pause_audio = screen.pauses_flight_audio();
         if self.screen.pauses_flight_audio() != pause_audio {
             let mut mixer = world.resource_mut::<AudioMixer>();
@@ -448,10 +462,72 @@ mod tests {
     use std::time::Duration;
 
     use nara::app::{FrameIntent, FrameIntentSet, RuntimeInstance, RuntimeState};
+    use nara::asset::AssetPlugin;
+    use nara::audio::{AudioBusMeter, AudioPlugin, PlaybackState};
     use nara::ecs::schedule::IntoScheduleConfigs;
     use nara::render_wgpu::{PostProcess2d, ScreenFade2d};
 
     use super::*;
+
+    #[test]
+    fn returning_to_title_stops_flight_audio_while_menu_audio_plays() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, AudioPlugin::mock())).unwrap();
+        let world = app.world_mut().unwrap();
+        let instance = SceneManager::default().load_scene(Sector::One.asset().unwrap());
+        world.insert_resource(ArenaInstance(instance));
+        world.insert_resource(Campaign::default());
+        world.insert_resource(Settings::default());
+        world.insert_resource(PilotInput::default());
+        let clip = crate::audio::Sounds::register(world).unwrap().escaped;
+        let arrival = AudioBusId::new(ARRIVAL_BUS);
+        let menu = AudioBusId::new(MENU_BUS);
+        let mut mixer = world.resource_mut::<AudioMixer>();
+        mixer.add_bus(arrival.clone()).unwrap();
+        mixer.add_bus(menu.clone()).unwrap();
+        let flight = [AudioBusId::SFX, arrival.clone()].map(|bus| {
+            let mut player = AudioPlayer::one_shot(clip);
+            player.bus = bus;
+            world.spawn((SceneMember(instance), player)).id()
+        });
+
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        app.step_fixed(step).unwrap();
+        let world = app.world_mut().unwrap();
+        let mut flow = MenuFlow::new();
+        flow.show(world, Screen::Paused, String::new()).unwrap();
+        for entity in flight {
+            let playback = world.get::<AudioPlayback>(entity).unwrap();
+            assert_eq!(playback.state(), PlaybackState::Paused);
+            assert!(playback.position().is_some());
+        }
+        let cue = world
+            .resource::<Assets<AudioClip>>()
+            .get(clip)
+            .unwrap()
+            .clone();
+        world
+            .resource_mut::<AudioMixer>()
+            .play_one_shot(&cue, &menu)
+            .unwrap();
+
+        flow.show(world, Screen::Title, String::new()).unwrap();
+        for entity in flight {
+            assert!(
+                world
+                    .get::<AudioPlayback>(entity)
+                    .unwrap()
+                    .position()
+                    .is_none()
+            );
+        }
+        let mut mixer = world.resource_mut::<AudioMixer>();
+        mixer.advance_mock(step);
+        let meters = mixer.meter_snapshot();
+        assert_eq!(meters[&AudioBusId::SFX], AudioBusMeter::default());
+        assert_eq!(meters[&arrival], AudioBusMeter::default());
+        assert!(meters[&menu].peak_left > 0.01);
+    }
 
     #[test]
     fn menu_clock_stops_fixed_ticks_without_pausing_the_host_or_input() {

@@ -40,6 +40,8 @@ pub use database::{
     AssetDatabaseError, AssetRecord, AssetReferenceResolver, AssetSourceKind, ProjectAssetDatabase,
 };
 pub use identity::{AssetId, AssetPath, AssetPathScope, AssetRef};
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+pub use importer::ImportDependencyIo;
 #[cfg(feature = "authoring")]
 pub use importer::{
     AssetImporter, ImportContext, ImportError, ImportedBundle, ImportedProduct, ImporterRegistry,

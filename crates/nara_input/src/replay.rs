@@ -1,6 +1,6 @@
 //! Fixed-tick action capture and deterministic replay validation.
 
-use std::{ops::Deref, time::Duration};
+use std::{collections::BTreeSet, ops::Deref, time::Duration};
 
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
@@ -10,10 +10,12 @@ use nara_ecs::{IntoScheduleConfigs, Res, ResMut, Resource, World, bevy_ecs::erro
 
 use crate::{
     ActionContext, ActionEdge, ActionId, ActionState, ActionValue, INPUT_PLUGIN_ID, InputSeatId,
+    MAX_ACTION_BINDINGS, MAX_SEAT_ACTION_MAPS,
 };
 
 /// The resolved actions for this fixed step. Simulation systems can read it in place of
 /// `ActionState`. Live input and UI remain available through their normal resources.
+/// Live action edges are delivered on the first fixed step of a frame.
 #[derive(Debug, Default, Resource)]
 pub struct FixedInput(ActionState);
 
@@ -32,6 +34,20 @@ pub(crate) struct RecordedActions {
     pub(crate) edges: Vec<ActionEdge>,
 }
 
+impl RecordedActions {
+    fn within_limits(&self) -> bool {
+        self.held.len() <= ReplayLog::MAX_HELD_ACTIONS_PER_TICK
+            && self.edges.len() <= ReplayLog::MAX_EDGES_PER_TICK
+    }
+
+    fn has_unique_held_keys(&self) -> bool {
+        let mut keys = BTreeSet::new();
+        self.held
+            .iter()
+            .all(|(seat, action, context, _)| keys.insert((*seat, action, context)))
+    }
+}
+
 /// A captured fixed tick with its simulation checksum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -48,9 +64,30 @@ pub struct RecordedTick {
 pub struct ReplayLog(Vec<RecordedTick>);
 
 impl ReplayLog {
+    /// Maximum number of ticks in one recording or playback session.
+    pub const MAX_TICKS: usize = 1_000_000;
+    /// Maximum number of held action keys in one tick, across all seats and contexts.
+    pub const MAX_HELD_ACTIONS_PER_TICK: usize = MAX_ACTION_BINDINGS * MAX_SEAT_ACTION_MAPS;
+    /// Maximum number of ordered action edges in one tick.
+    pub const MAX_EDGES_PER_TICK: usize = 2 * Self::MAX_HELD_ACTIONS_PER_TICK;
+
     #[must_use]
     pub fn ticks(&self) -> &[RecordedTick] {
         &self.0
+    }
+
+    fn is_valid(&self) -> bool {
+        (1..=Self::MAX_TICKS).contains(&self.0.len())
+            && self
+                .0
+                .windows(2)
+                .all(|pair| pair[0].tick.checked_add(1) == Some(pair[1].tick))
+            && self.0.iter().all(|tick| {
+                tick.tick != 0
+                    && !tick.delta.is_zero()
+                    && tick.actions.within_limits()
+                    && tick.actions.has_unique_held_keys()
+            })
     }
 }
 
@@ -99,18 +136,13 @@ impl FixedInputReplay {
         Some(log)
     }
 
+    /// Validates the log before replacing the current replay session.
     pub fn start_playback(
         &mut self,
         log: ReplayLog,
         digest: SimulationDigest,
     ) -> Result<(), ReplayError> {
-        if log.0.is_empty()
-            || log.0.iter().any(|tick| tick.delta.is_zero())
-            || log
-                .0
-                .windows(2)
-                .any(|pair| pair[0].tick.checked_add(1) != Some(pair[1].tick))
-        {
+        if !log.is_valid() {
             return Err(ReplayError::InvalidLog);
         }
         self.mode = Mode::Playing {
@@ -132,9 +164,12 @@ impl FixedInputReplay {
         Some((*cursor, log.0.len()))
     }
 
-    pub fn stop(&mut self) {
+    /// Returns to live mode and immediately clears the supplied fixed input snapshot.
+    /// Pass the [`FixedInput`] resource from the same world as this replay resource.
+    pub fn stop(&mut self, input: &mut FixedInput) {
         self.mode = Mode::Live;
         self.error = None;
+        *input = FixedInput::default();
     }
 
     #[must_use]
@@ -151,8 +186,12 @@ impl FixedInputReplay {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReplayError {
-    #[error("a replay log must contain contiguous ticks with positive deltas")]
+    #[error(
+        "a replay log requires contiguous positive ticks, positive deltas, bounded counts, and unique held action keys per tick"
+    )]
     InvalidLog,
+    #[error("fixed input recording exceeded a log size limit at tick {tick}")]
+    RecordingLimitExceeded { tick: u64 },
     #[error("fixed input replay ran past the end of its log at tick {tick}")]
     Exhausted { tick: u64 },
     #[error(
@@ -206,7 +245,9 @@ fn capture(
     mut input: ResMut<FixedInput>,
 ) -> Result<(), BevyError> {
     let Mode::Playing { log, cursor, .. } = &replay.mode else {
-        input.0.load_recorded(&live.recorded());
+        input
+            .0
+            .load_recorded(&live.recorded(time.steps_this_frame() == 1));
         return Ok(());
     };
     let tick = time.tick();
@@ -236,12 +277,20 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
     let time = *world.resource::<FixedTime>();
     world.resource_scope(|world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
         match &mut replay.mode {
-            Mode::Recording { log, .. } => log.0.push(RecordedTick {
-                tick: time.tick(),
-                delta: time.delta(),
-                digest: actual,
-                actions: world.resource::<FixedInput>().0.recorded(),
-            }),
+            Mode::Recording { log, .. } => {
+                let actions = world.resource::<FixedInput>().0.recorded(true);
+                if log.0.len() == ReplayLog::MAX_TICKS || !actions.within_limits() {
+                    return Err(
+                        replay.fail(ReplayError::RecordingLimitExceeded { tick: time.tick() })
+                    );
+                }
+                log.0.push(RecordedTick {
+                    tick: time.tick(),
+                    delta: time.delta(),
+                    digest: actual,
+                    actions,
+                });
+            }
             Mode::Playing { log, cursor, .. } => {
                 let Some(entry) = log
                     .0
@@ -313,6 +362,16 @@ mod tests {
         app.world_mut().unwrap().resource_mut::<FixedInputReplay>()
     }
 
+    fn send_space(app: &mut App, phase: ButtonTransitionPhase) {
+        app.world_mut()
+            .unwrap()
+            .write_message(InputEdge::primary(InputEdgeKind::Key {
+                key: KeyCode::Space,
+                phase,
+            }))
+            .unwrap();
+    }
+
     #[test]
     fn fixed_replay_reproduces_held_actions_edges_and_checksums() {
         let tick = Duration::from_millis(16);
@@ -324,13 +383,7 @@ mod tests {
             Some(ButtonTransitionPhase::Released),
         ] {
             if let Some(phase) = phase {
-                recorder
-                    .world_mut()
-                    .unwrap()
-                    .write_message(InputEdge::primary(InputEdgeKind::Key {
-                        key: KeyCode::Space,
-                        phase,
-                    }));
+                send_space(&mut recorder, phase);
             }
             recorder.step_fixed(tick).unwrap();
         }
@@ -364,5 +417,123 @@ mod tests {
             different.world().resource::<FixedInputReplay>().error(),
             Some(ReplayError::Diverged { tick: 1, .. })
         ));
+    }
+
+    #[test]
+    fn catch_up_records_edges_once_per_frame_and_stopping_clears_the_snapshot() {
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        let mut recorder = fixture();
+        edit(&mut recorder).start_recording(digest);
+        send_space(&mut recorder, ButtonTransitionPhase::Pressed);
+        send_space(&mut recorder, ButtonTransitionPhase::Released);
+        send_space(&mut recorder, ButtonTransitionPhase::Pressed);
+        recorder.update_with_delta(step * 3).unwrap();
+        send_space(&mut recorder, ButtonTransitionPhase::Released);
+        recorder.update_with_delta(step * 2).unwrap();
+        assert_eq!(recorder.world().resource::<Score>().0, 13);
+
+        let log = edit(&mut recorder).finish_recording().unwrap();
+        assert!(
+            log.ticks()
+                .iter()
+                .map(|tick| tick.actions.edges.len())
+                .eq([3, 0, 0, 1, 0])
+        );
+
+        let mut playback = fixture();
+        edit(&mut playback).start_playback(log, digest).unwrap();
+        playback.step_fixed(step).unwrap();
+        let snapshot = playback.world().resource::<FixedInput>();
+        assert!(snapshot.button("fire"));
+        assert!(snapshot.just_pressed("fire"));
+
+        playback.world_mut().unwrap().resource_scope(
+            |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+                replay.stop(&mut world.resource_mut::<FixedInput>());
+            },
+        );
+        let snapshot = playback.world().resource::<FixedInput>();
+        assert!(!snapshot.button("fire"));
+        assert!(snapshot.edges().is_empty());
+        assert!(
+            playback
+                .world()
+                .resource::<FixedInputReplay>()
+                .playback_progress()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn replay_rejects_duplicate_held_keys_without_replacing_the_current_session() {
+        let fire = ActionId::new("fire").unwrap();
+        let gameplay = ActionContext::gameplay();
+        let key = (
+            InputSeatId::PRIMARY,
+            fire.clone(),
+            gameplay.clone(),
+            ActionValue::pressed(),
+        );
+        let mut log = ReplayLog(vec![RecordedTick {
+            tick: 1,
+            delta: FixedTime::DEFAULT_TIMESTEP,
+            digest: [0; 32],
+            actions: RecordedActions {
+                held: vec![
+                    key.clone(),
+                    (
+                        InputSeatId::new(1),
+                        fire.clone(),
+                        gameplay,
+                        ActionValue::pressed(),
+                    ),
+                    (
+                        InputSeatId::PRIMARY,
+                        fire,
+                        ActionContext::new("menu").unwrap(),
+                        ActionValue::Axis(crate::AxisValue::ZERO),
+                    ),
+                ],
+                edges: Vec::new(),
+            },
+        }]);
+        let mut replay = FixedInputReplay::default();
+        assert_eq!(
+            replay.start_playback(ReplayLog::default(), digest),
+            Err(ReplayError::InvalidLog)
+        );
+        replay.start_playback(log.clone(), digest).unwrap();
+
+        log.0[0].actions.held.push(key);
+        assert_eq!(
+            replay.start_playback(log, digest),
+            Err(ReplayError::InvalidLog)
+        );
+        assert_eq!(replay.playback_progress(), Some((0, 1)));
+    }
+
+    #[test]
+    fn replay_rejects_a_tick_with_more_than_the_edge_limit() {
+        let edge = ActionEdge {
+            seat: InputSeatId::PRIMARY,
+            action: ActionId::new("fire").unwrap(),
+            context: ActionContext::gameplay(),
+            phase: crate::ActionPhase::Started,
+            value: ActionValue::pressed(),
+            binding: None,
+        };
+        let log = ReplayLog(vec![RecordedTick {
+            tick: 1,
+            delta: FixedTime::DEFAULT_TIMESTEP,
+            digest: [0; 32],
+            actions: RecordedActions {
+                held: Vec::new(),
+                edges: vec![edge; ReplayLog::MAX_EDGES_PER_TICK + 1],
+            },
+        }]);
+        assert_eq!(
+            FixedInputReplay::default().start_playback(log, digest),
+            Err(ReplayError::InvalidLog)
+        );
     }
 }

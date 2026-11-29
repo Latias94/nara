@@ -38,7 +38,7 @@ pub struct ActionState {
 
 impl ActionState {
     #[cfg(feature = "replay")]
-    pub(crate) fn recorded(&self) -> crate::replay::RecordedActions {
+    pub(crate) fn recorded(&self, include_edges: bool) -> crate::replay::RecordedActions {
         crate::replay::RecordedActions {
             held: self
                 .held
@@ -52,7 +52,11 @@ impl ActionState {
                     )
                 })
                 .collect(),
-            edges: self.edges.clone(),
+            edges: if include_edges {
+                self.edges.clone()
+            } else {
+                Vec::new()
+            },
         }
     }
 

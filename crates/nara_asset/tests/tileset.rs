@@ -273,7 +273,10 @@ fn project_discovery_loads_a_tileset_by_its_generated_kind() {
     assert_eq!(record.meta().unwrap().importer(), "nara.tileset");
     let id = AssetId::try_from(record.stable_id()).unwrap();
     let source = RuntimeAssetSource::from_project_dir(root.path(), "assets").unwrap();
-    assert_eq!(source.backend().kind(id), Some(NpakEntryKind::TileSet));
+    assert_eq!(
+        source.backend().kind(id).unwrap(),
+        Some(NpakEntryKind::TileSet)
+    );
     let prepared = prepare_asset(&source, id, &TileSetLoader).unwrap();
     assert_eq!(prepared.value(), &TileSetAsset::from_ron(SOURCE).unwrap());
 

@@ -823,6 +823,32 @@ checks. On DX12, shared-viewport presented 121 retained frames in two seconds wi
 Nara textures or buffers, then passed resize and paused refresh. The Wasm runtime and dependency
 boundary checks passed.
 
+### Multi-file imports and runtime corrections
+
+Source adapters can register discovery suffixes and read companions relative to the asset root.
+The NIC2 cache verifies the observed path, UUID, sidecar hash, and content hash before reusing
+the bundle. Path-independent adapters retain cache hits when the source and sidecar move
+together. Development product lookup and Cook use the imported kind and report import failures.
+Cook checks every cooked payload kind, scene and model product links, and the skin indices used
+with each skeleton. The archive reader verifies Zstd framing and declared size before allocation.
+
+Paused frames defer state transitions. Serial apps run state hooks in the serial executor, and
+systems in `FrameCleanupSet::Prepare` run before message rotation. Fixed input replay consumes
+each frame's edges once and checks active keys before playback. Dynamic geometry encoding follows
+the native Ray3d and Aabb3d invariants. Two rotation layers keep spherical interpolation, while
+larger blends align quaternion hemispheres and normalize once. Vorbis loop seeks decode a bounded
+preroll. CCD and moving-platform support follow the current body and contact, and Night Relay stops
+flight voices when returning to the title screen.
+
+On Windows, the locked all-feature workspace run passed 1,124 tests. DX12 and Vulkan each passed
+37 native probes. The mixed cooked PBR example verified 272 shadowed pixels and eight steady
+frames without new GPU textures or buffers on both backends. Both the ordinary and mirrored skin
+palettes read back the same normal pixel, `[0, 165, 165, 255]`. Night Relay passed 37 tests,
+including the title-screen audio regression. Its development desktop game-flow probe passed on
+DX12 and Vulkan at 3840 × 2160, with eight consecutive frames creating zero GPU textures or
+buffers on each backend. The cooked-only Night Relay build, editor and shared-viewport checks,
+Wasm core, and dependency boundaries also passed.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

@@ -158,7 +158,7 @@ fn stage_dependencies(
         if dependencies.contains_key(&reference) {
             continue;
         }
-        let value = match source.backend().product_kind(reference) {
+        let value = match source.backend().product_kind(reference)? {
             Some(NpakEntryKind::Image) => {
                 Dependency::Image(prepare_asset_product(source, reference, &ImageAssetLoader)?)
             }

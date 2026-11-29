@@ -64,6 +64,21 @@ impl AssetLoader for TextLoader {
     }
 }
 
+struct ImageKindLoader;
+
+impl AssetLoader for ImageKindLoader {
+    type Asset = Vec<u8>;
+    type Error = std::convert::Infallible;
+
+    fn cooked_kind(&self) -> Option<NpakEntryKind> {
+        Some(NpakEntryKind::Image)
+    }
+
+    fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Self::Asset, Self::Error> {
+        Ok(bytes.to_vec())
+    }
+}
+
 fn app(source: RuntimeAssetSource) -> (App, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let mut app = App::new();
@@ -90,11 +105,48 @@ fn files(main: &[u8]) -> MemoryAssetSource {
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 #[test]
-fn development_import_shares_a_bundle_and_refreshes_exact_products() {
+fn development_import_shares_a_non_persistent_bundle_and_refreshes_exact_products() {
     use nara_asset::{
-        AssetMeta, AssetProductRef, ImportContext, ImportError, ImportedBundle, ImportedProduct,
-        ImporterRegistry, load_asset_product_sync, reload_asset_product_sync,
+        AssetImporter, AssetMeta, AssetProductRef, ImportContext, ImportError, ImportedBundle,
+        ImportedProduct, ImporterRegistry, load_asset_product_sync, reload_asset_product_sync,
     };
+
+    struct Shape(Arc<AtomicUsize>);
+
+    impl AssetImporter for Shape {
+        fn id(&self) -> &str {
+            "fixture.shape"
+        }
+        fn version(&self) -> &str {
+            "1"
+        }
+        fn caches_outputs(&self) -> bool {
+            false
+        }
+
+        fn import(
+            &self,
+            bytes: &[u8],
+            context: &ImportContext<'_>,
+        ) -> Result<ImportedBundle, ImportError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            if bytes == b"invalid" {
+                return Err(ImportError::adapter("invalid shape"));
+            }
+            let aux = context.named_subproduct("payload")?;
+            let mut upper = bytes.to_vec();
+            upper.make_ascii_uppercase();
+            ImportedBundle::new(
+                ImportedProduct::new(
+                    AssetProductRef::primary(context.source_id()),
+                    NpakEntryKind::Raw,
+                    bytes.to_vec(),
+                    vec![aux],
+                ),
+                vec![ImportedProduct::new(aux, NpakEntryKind::Raw, upper, vec![])],
+            )
+        }
+    }
 
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("assets");
@@ -116,26 +168,7 @@ fn development_import_shares_a_bundle_and_refreshes_exact_products() {
         .unwrap();
     let imports = Arc::new(AtomicUsize::new(0));
     let mut registry = ImporterRegistry::new();
-    let calls = Arc::clone(&imports);
-    registry
-        .register_adapter("fixture.shape", "1", move |bytes, context| {
-            calls.fetch_add(1, Ordering::Relaxed);
-            if bytes == b"invalid" {
-                return Err(ImportError::adapter("invalid shape"));
-            }
-            let mut upper = bytes.to_vec();
-            upper.make_ascii_uppercase();
-            ImportedBundle::new(
-                ImportedProduct::new(primary, NpakEntryKind::Raw, bytes.to_vec(), vec![aux]),
-                vec![ImportedProduct::new(
-                    context.named_subproduct("payload")?,
-                    NpakEntryKind::Raw,
-                    upper,
-                    Vec::new(),
-                )],
-            )
-        })
-        .unwrap();
+    registry.register(Shape(Arc::clone(&imports))).unwrap();
     let source = RuntimeAssetSource::from_project_dir_with_importers(
         directory.path(),
         "assets",
@@ -143,8 +176,29 @@ fn development_import_shares_a_bundle_and_refreshes_exact_products() {
         "test",
     )
     .unwrap();
-    let (mut app, _) = app(source);
+    let backend = source.backend();
+    assert_eq!(
+        backend.kind(primary.source_id()).unwrap(),
+        Some(NpakEntryKind::Raw)
+    );
+    assert_eq!(backend.product_kind(aux).unwrap(), Some(NpakEntryKind::Raw));
+    assert_eq!(
+        backend
+            .read_asset(primary.source_id(), Some(NpakEntryKind::Raw))
+            .unwrap(),
+        b"alpha"
+    );
+
+    let (mut app, _) = app(source.clone());
+    app.register_asset_loader(ImageKindLoader).unwrap();
     let world = app.world_mut().unwrap();
+    assert!(matches!(
+        load_asset_product_sync::<Vec<u8>>(world, primary),
+        Err(AssetLoadError::Request(AssetError::WrongRuntimeKind { .. }))
+    ));
+    assert!(
+        matches!(load_asset_product_sync::<Vec<u8>>(world, aux), Err(AssetLoadError::Request(AssetError::WrongRuntimeProductKind { reference, .. })) if reference == aux)
+    );
     let first = load_asset_product_sync::<Text>(world, primary).unwrap();
     let second = load_asset_product_sync::<Text>(world, aux).unwrap();
     assert_ne!(first, second);
@@ -167,7 +221,18 @@ fn development_import_shares_a_bundle_and_refreshes_exact_products() {
     );
 
     std::fs::write(&file, b"invalid").unwrap();
-    assert!(reload_asset_product_sync::<Text>(world, aux).is_err());
+    assert!(
+        matches!(backend.kind(primary.source_id()), Err(AssetLoadError::ImportProduct { reference, .. }) if reference == primary)
+    );
+    assert!(
+        matches!(backend.product_kind(aux), Err(AssetLoadError::ImportProduct { reference, .. }) if reference == aux)
+    );
+    assert!(
+        matches!(backend.read_asset(primary.source_id(), None), Err(AssetLoadError::ImportProduct { reference, .. }) if reference == primary)
+    );
+    assert!(
+        matches!(reload_asset_product_sync::<Text>(world, aux), Err(AssetLoadError::Request(AssetError::RuntimeProductLookup { reference, message })) if reference == aux && message.contains("invalid shape"))
+    );
     assert_eq!(
         world.resource::<Assets<Text>>().get(second).unwrap().0,
         b"ALPHA world"
@@ -185,7 +250,71 @@ fn development_import_shares_a_bundle_and_refreshes_exact_products() {
         world.resource::<Assets<Text>>().get(second).unwrap().0,
         b"BETA world"
     );
-    assert_eq!(imports.load(Ordering::Relaxed), 3);
+    assert_eq!(imports.load(Ordering::Relaxed), 6);
+}
+
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+#[test]
+fn development_bundle_refreshes_when_only_the_companion_changes() {
+    use nara_asset::{ImportError, ImportedBundle, ImporterRegistry};
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("assets");
+    fs::create_dir(&root).unwrap();
+    for (id, path, importer, bytes) in [
+        (MAIN, "entry.fixture", "fixture.bundle", b"root"),
+        (DEPENDENCY, "companion.bin", "nara.raw", b"prev"),
+    ] {
+        fs::write(root.join(path), bytes).unwrap();
+        fs::write(
+            root.join(format!("{path}.meta")),
+            format!("(id:\"{id}\",importer:\"{importer}\",settings:())"),
+        )
+        .unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let read = Arc::clone(&calls);
+    let mut registry = ImporterRegistry::new();
+    registry
+        .register_adapter("fixture.bundle", "1", move |_, ctx| {
+            read.fetch_add(1, Ordering::Relaxed);
+            let bytes = ctx
+                .dependency_io()
+                .unwrap()
+                .read_path("companion.bin", 4)
+                .map_err(ImportError::adapter)?;
+            Ok(ImportedBundle::primary_only(
+                ctx.source_id(),
+                NpakEntryKind::Raw,
+                bytes,
+                vec![],
+            ))
+        })
+        .unwrap();
+    let source = RuntimeAssetSource::from_project_dir_with_importers(
+        directory.path(),
+        "assets",
+        registry,
+        "test",
+    )
+    .unwrap();
+    let id = MAIN.parse().unwrap();
+    assert_eq!(source.backend().read_asset(id, None).unwrap(), b"prev");
+    assert_eq!(source.backend().kind(id).unwrap(), Some(NpakEntryKind::Raw));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    fs::write(root.join("companion.bin"), b"next").unwrap();
+    assert_eq!(source.backend().read_asset(id, None).unwrap(), b"next");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    let sidecar = root.join("entry.fixture.meta");
+    let updated = format!(
+        "{}\n// updated entry metadata\n",
+        fs::read_to_string(&sidecar).unwrap()
+    );
+    fs::write(sidecar, updated).unwrap();
+    assert_eq!(source.backend().read_asset(id, None).unwrap(), b"next");
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
 
 fn request(app: &mut App) -> Handle<Text> {
@@ -297,6 +426,63 @@ fn a_new_source_can_recover_a_previously_failed_handle() {
 }
 
 #[test]
+fn a_new_source_recovers_failed_reload_after_plain_asset_removal() {
+    let id = MAIN.parse().unwrap();
+    let (mut app, _) = app(memory(b"hello"));
+    let handle = load_asset_sync::<Text>(app.world_mut().unwrap(), id).unwrap();
+    app.set_asset_source(memory(b"broken")).unwrap();
+    assert!(
+        nara_asset::reload_asset_product_sync::<Text>(
+            app.world_mut().unwrap(),
+            nara_asset::AssetProductRef::primary(id)
+        )
+        .is_err()
+    );
+    let get_state = |app: &App| {
+        app.world()
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .unwrap()
+            .clone()
+    };
+    assert!(matches!(
+        get_state(&app).load_state(),
+        LoadState::Failed { .. }
+    ));
+    let version = get_state(&app).usable_version().unwrap();
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<Text>>()
+            .remove(handle)
+            .is_some()
+    );
+    assert_eq!(
+        app.world()
+            .resource::<AssetStates>()
+            .missing_asset_load_version(handle.id()),
+        Some(version)
+    );
+
+    app.set_asset_source(memory(b"recovered")).unwrap();
+    let state = get_state(&app);
+    assert_eq!(state.load_state(), &LoadState::Removed);
+    assert_eq!(state.usable_version(), None);
+    assert!(state.dependencies().is_empty());
+    let reloaded = load_asset_sync::<Text>(app.world_mut().unwrap(), id).unwrap();
+    assert_eq!(reloaded, handle);
+    assert_eq!(
+        app.world()
+            .resource::<Assets<Text>>()
+            .get(handle)
+            .unwrap()
+            .0,
+        b"recovered world"
+    );
+    assert!(get_state(&app).version() > version);
+}
+
+#[test]
 fn a_panicking_loader_fails_its_handle_and_other_requests_still_publish() {
     for (bytes, expected) in [
         (b"panic".as_slice(), "test loader panicked"),
@@ -384,25 +570,6 @@ fn remove_text(app: &mut App, handle: Handle<Text>) {
 
 #[test]
 fn a_wrong_kind_request_does_not_claim_the_uuid() {
-    struct WrongKind;
-
-    impl AssetLoader for WrongKind {
-        type Asset = Vec<u8>;
-        type Error = std::convert::Infallible;
-
-        fn cooked_kind(&self) -> Option<NpakEntryKind> {
-            Some(NpakEntryKind::Image)
-        }
-
-        fn load(
-            &self,
-            bytes: &[u8],
-            _: &mut AssetLoadContext<'_>,
-        ) -> Result<Self::Asset, Self::Error> {
-            Ok(bytes.to_vec())
-        }
-    }
-
     let id = MAIN.parse().unwrap();
     let source = RuntimeAssetSource::from_memory_with_kinds(
         RuntimeAssetMode::Source,
@@ -410,7 +577,7 @@ fn a_wrong_kind_request_does_not_claim_the_uuid() {
         [(id, NpakEntryKind::Raw)],
     );
     let (mut app, _) = app(source);
-    app.register_asset_loader(WrongKind).unwrap();
+    app.register_asset_loader(ImageKindLoader).unwrap();
     let world = app.world_mut().unwrap();
     assert!(matches!(
         load_asset_sync::<Vec<u8>>(world, id),

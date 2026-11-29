@@ -1,7 +1,4 @@
-use bevy_ecs::{
-    component::Component,
-    query::{Has, QueryData},
-};
+use bevy_ecs::{component::Component, query::QueryData};
 use nara_core::Vec3;
 use rapier3d::prelude::{LockedAxes, PhysicsWorld, RigidBody, RigidBodyHandle};
 
@@ -119,7 +116,6 @@ pub(super) struct DynamicsInput {
     damping: Option<&'static Damping3d>,
     gravity_scale: Option<&'static GravityScale3d>,
     locked_axes: Option<&'static LockedAxes3d>,
-    ccd: Has<Ccd3d>,
 }
 
 impl DynamicsInputItem<'_, '_> {
@@ -184,7 +180,6 @@ impl DynamicsInputItem<'_, '_> {
             && !torque_changed
             && !gravity_changed
             && impulse.is_none()
-            && body.is_ccd_enabled() == self.ccd
             && body.locked_axes() == axes
             && body.linear_damping() == damping.linear
             && body.angular_damping() == damping.angular
@@ -194,7 +189,6 @@ impl DynamicsInputItem<'_, '_> {
         }
 
         let body = &mut native.bodies[handle];
-        body.enable_ccd(self.ccd);
         body.set_locked_axes(axes, true);
         body.set_linvel(native_vector(velocity.linear), true);
         body.set_angvel(native_vector(velocity.angular), true);

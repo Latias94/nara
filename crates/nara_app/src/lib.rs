@@ -14,10 +14,7 @@ use nara_ecs::{
         error::FallbackErrorHandler,
         message::{Message, MessageRegistry, message_update_system},
         observer::{IntoObserver, Observer},
-        schedule::{
-            InternedScheduleLabel, InternedSystemSet, ScheduleBuildSettings, Schedules,
-            SingleThreadedExecutor,
-        },
+        schedule::{InternedScheduleLabel, InternedSystemSet, ScheduleBuildSettings, Schedules},
         system::ScheduleSystem,
         world::FromWorld,
     },
@@ -79,6 +76,15 @@ pub enum FrameIntentSet {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ScheduleLabel)]
 pub struct FrameCleanup;
+
+/// Orders work in [`FrameCleanup`] around the message buffer rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub enum FrameCleanupSet {
+    /// Finish frame work that needs the current message buffers.
+    Prepare,
+    /// Advance the buffers of messages registered through [`App::add_message`].
+    AdvanceMessages,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, ScheduleLabel)]
 pub enum StartupStage {
@@ -357,7 +363,7 @@ impl App {
         let mut schedules = Schedules::new();
         for label in built_in_schedules() {
             let mut schedule = Schedule::new(label);
-            schedule.set_executor(SingleThreadedExecutor::new());
+            ExecutionProfile::Serial.configure_executor(&mut schedule);
             schedules.insert(schedule);
         }
         schedules.configure_sets(
@@ -372,6 +378,10 @@ impl App {
         schedules.configure_sets(
             FrameIntent,
             (FrameIntentSet::Prepare, FrameIntentSet::Collect).chain(),
+        );
+        schedules.configure_sets(
+            FrameCleanup,
+            (FrameCleanupSet::Prepare, FrameCleanupSet::AdvanceMessages).chain(),
         );
         Self {
             close: runtime::Close::default(),
@@ -466,15 +476,17 @@ impl App {
         Ok(self)
     }
 
-    /// Registers a message resource and advances its buffers during frame cleanup.
+    /// Registers a message resource and advances its buffers in [`FrameCleanupSet::AdvanceMessages`].
     pub fn add_message<M: Message>(&mut self) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
         let first = self.message_types.is_empty();
         if self.message_types.insert(TypeId::of::<M>()) {
             MessageRegistry::register_message::<M>(&mut self.world);
             if first {
-                self.schedules
-                    .add_systems(FrameCleanup, message_update_system);
+                self.schedules.add_systems(
+                    FrameCleanup,
+                    message_update_system.in_set(FrameCleanupSet::AdvanceMessages),
+                );
             }
         }
         Ok(self)
@@ -535,9 +547,7 @@ impl App {
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
         let schedule = schedule.intern();
-        if is_built_in_schedule(schedule) {
-            self.final_deferred.insert(schedule, apply);
-        }
+        self.final_deferred.insert(schedule, apply);
         self.schedules
             .entry(schedule)
             .set_apply_final_deferred(apply);
@@ -647,6 +657,7 @@ impl App {
         self.execution_profile
     }
 
+    /// Selects the executor for startup, frame, and registered state lifecycle schedules.
     pub fn set_execution_profile(
         &mut self,
         profile: ExecutionProfile,
@@ -695,11 +706,19 @@ impl App {
             self.in_hook = false;
             result?;
         }
-        self.execution_profile.install(&mut self.schedules)?;
-        for (label, apply) in &self.final_deferred {
-            self.schedules
-                .entry(*label)
-                .set_apply_final_deferred(*apply);
+        self.execution_profile.validate()?;
+        for (label, schedule) in self.schedules.iter_mut() {
+            if is_built_in_schedule(schedule.label())
+                || self
+                    .state_drivers
+                    .iter()
+                    .any(|driver| driver.owns_schedule_type(label.type_id()))
+            {
+                self.execution_profile.configure_executor(schedule);
+                if let Some(&apply) = self.final_deferred.get(&schedule.label()) {
+                    schedule.set_apply_final_deferred(apply);
+                }
+            }
         }
         for stage in [CoreStage::FixedUpdate, CoreStage::Cleanup] {
             let schedule = self.schedules.entry(stage);
@@ -810,7 +829,9 @@ impl App {
             let mut status = RuntimeFrameStatus::default();
             for stage in CoreStage::ALL {
                 if stage == CoreStage::FixedUpdate {
-                    self.transition_states()?;
+                    if !time.paused {
+                        self.transition_states()?;
+                    }
                     for _ in 0..time.steps {
                         time.fixed.consume_tick();
                         *time::get_mut::<FixedTime>(&mut self.world)? = time.fixed;

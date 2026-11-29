@@ -129,6 +129,12 @@ impl Playback {
                 blend.clips
             }
         };
+        if let [only] = clips.as_slice()
+            && only.state.clip == clip
+        {
+            *self = Self::Single(only.state);
+            return true;
+        }
         let destination = clips
             .iter()
             .position(|entry| entry.state.clip == clip)

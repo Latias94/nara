@@ -89,6 +89,13 @@ pub enum DeliveryError {
         expected: &'static str,
         importer: String,
     },
+    #[error("product {owner} expects {reference} to have kind {expected:?}, found {actual:?}")]
+    WrongProductKind {
+        owner: AssetProductRef,
+        reference: AssetProductRef,
+        expected: nara_asset::NpakEntryKind,
+        actual: nara_asset::NpakEntryKind,
+    },
     #[error("could not cook asset {id} at {path}: {message}")]
     Asset {
         id: AssetId,

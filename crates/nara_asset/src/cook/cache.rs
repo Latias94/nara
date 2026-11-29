@@ -6,9 +6,13 @@ use std::{
 
 use nara_core::vfs::DirAssetSource;
 
-use crate::{cooked::MAX_NPAK_ENTRY_BYTES, importer::ImportedBundle, scan::is_link};
+use crate::{
+    AssetSourcePath, ImportContext, ImportError, ImportedBundle, ImporterRegistry,
+    cooked::MAX_NPAK_ENTRY_BYTES, scan::is_link,
+};
 
 mod bundle;
+mod manifest;
 
 const HEADER_BYTES: usize = 4 + blake3::OUT_LEN;
 const PRIMARY_FORMAT: CacheFormat = CacheFormat {
@@ -22,6 +26,12 @@ const BUNDLE_FORMAT: CacheFormat = CacheFormat {
     magic: b"NIC2",
     checksum_domain: b"nara.import-cache.bundle.v1\0",
     max_payload_bytes: bundle::MAX_BUNDLE_BYTES,
+};
+const CONTEXTUAL_BUNDLE_FORMAT: CacheFormat = CacheFormat {
+    file_prefix: "bundle",
+    magic: b"NIC2",
+    checksum_domain: b"nara.import-cache.bundle.v2\0",
+    max_payload_bytes: bundle::MAX_BUNDLE_BYTES + manifest::MAX_MANIFEST_BYTES,
 };
 
 #[derive(Clone, Copy)]
@@ -42,8 +52,33 @@ impl ImportCacheKey {
         let mut hash = blake3::Hasher::new();
         hash.update(b"nara.import-cache.key.v1\0");
         for bytes in [source, meta, importer_version.as_bytes(), target.as_bytes()] {
-            hash.update(&(bytes.len() as u64).to_le_bytes());
-            hash.update(bytes);
+            hash_field(&mut hash, bytes);
+        }
+        Self(hash.finalize())
+    }
+
+    fn for_import(
+        source: &[u8],
+        importer_version: &str,
+        uses_source_path: bool,
+        context: &ImportContext<'_>,
+    ) -> Self {
+        let base = Self::new(
+            source,
+            context.meta().as_ron().as_bytes(),
+            importer_version,
+            context.target(),
+        );
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"nara.import-cache.context-key.v1\0");
+        hash.update(base.0.as_bytes());
+        if uses_source_path {
+            let path = context.source_path().map_or("", AssetSourcePath::as_str);
+            hash_field(&mut hash, path.as_bytes());
+            if let Some(project) = context.dependency_io() {
+                hash_field(&mut hash, project.scope_prefix().as_bytes());
+                hash_field(&mut hash, project.entry_path().as_bytes());
+            }
         }
         Self(hash.finalize())
     }
@@ -60,11 +95,16 @@ impl ImportCacheKey {
     }
 }
 
+fn hash_field(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
 /// A project-local cache of import bundles and older primary artifacts under `.nara/cache/`.
 ///
 /// The project must control its directory structure while the cache operates. Cache directories
-/// and entries reject links and special files. Concurrent producers can compute the same key,
-/// but publication is atomic and the first complete result wins.
+/// and entries reject links and special files. Publication is atomic. Explicit keys keep the
+/// first complete result, and contextual keys can be refreshed when dependencies change.
 #[derive(Debug, Clone)]
 pub struct ImportCache {
     project_root: PathBuf,
@@ -128,6 +168,67 @@ impl ImportCache {
         self.get_or_insert(key, BUNDLE_FORMAT, produce, bundle::read, bundle::write)
     }
 
+    /// Imports a bundle or reuses a cached result after checking its observed inputs. The boolean
+    /// reports whether the cache served the request. Untracked importers and invocations with an
+    /// incomplete set of observations run without publishing a cache entry.
+    pub fn get_or_import_bundle(
+        &self,
+        registry: &ImporterRegistry,
+        bytes: &[u8],
+        context: &ImportContext<'_>,
+    ) -> Result<(ImportedBundle, bool), ImportCacheError<ImportError>> {
+        let importer = registry
+            .resolve_for_input(context.meta(), bytes.len())
+            .map_err(ImportCacheError::Produce)?;
+        if !importer.caches_outputs() {
+            let bundle = registry
+                .import(bytes, context)
+                .map_err(ImportCacheError::Produce)?;
+            return Ok((bundle, false));
+        }
+        let key = ImportCacheKey::for_import(
+            bytes,
+            importer.version(),
+            importer.uses_source_path(),
+            context,
+        );
+        let format = CONTEXTUAL_BUNDLE_FORMAT;
+        let path = self.directory()?.join(key.filename(format));
+        if let Some(bundle) = read_cached(&path, key, format, |input| {
+            let dependencies = manifest::read(input)?;
+            if !context.dependencies_match(&dependencies) {
+                return Ok(None);
+            }
+            if input.remaining() > bundle::MAX_BUNDLE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "import bundle is too large",
+                ));
+            }
+            let bundle = bundle::read(input)?;
+            if bundle.source_id() != context.source_id() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "cached bundle belongs to a different source",
+                ));
+            }
+            Ok(Some(bundle))
+        })? {
+            return Ok((bundle, true));
+        }
+        let (bundle, dependencies) = registry
+            .import_with_dependencies(bytes, context)
+            .map_err(ImportCacheError::Produce)?;
+        if let Some(dependencies) = dependencies {
+            let (staging, path) = self.stage_entry(key, format, &bundle, |output, bundle| {
+                manifest::write(output, &dependencies)?;
+                bundle::write(output, bundle)
+            })?;
+            staging.persist(path).map_err(|error| error.error)?;
+        }
+        Ok((bundle, false))
+    }
+
     fn get_or_insert<T, E>(
         &self,
         key: ImportCacheKey,
@@ -140,26 +241,7 @@ impl ImportCache {
             return Ok(value);
         }
         let value = produce().map_err(ImportCacheError::Produce)?;
-        let directory = self.directory()?;
-        let path = directory.join(key.filename(format));
-        let mut staging = tempfile::Builder::new()
-            .prefix(".nara-cache-")
-            .tempfile_in(directory)?;
-        let file = staging.as_file_mut();
-        file.write_all(&[0; HEADER_BYTES])?;
-        let checksum = {
-            let mut output = Checksummed {
-                inner: BufWriter::new(&mut *file),
-                hash: key.checksum(format),
-            };
-            encode(&mut output, &value)?;
-            output.flush()?;
-            output.hash.finalize()
-        };
-        file.rewind()?;
-        file.write_all(format.magic)?;
-        file.write_all(checksum.as_bytes())?;
-        file.sync_all()?;
+        let (staging, path) = self.stage_entry(key, format, &value, encode)?;
         match staging.persist_noclobber(&path) {
             Ok(_) => Ok(value),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
@@ -173,6 +255,36 @@ impl ImportCache {
         }
     }
 
+    fn stage_entry<T>(
+        &self,
+        key: ImportCacheKey,
+        format: CacheFormat,
+        value: &T,
+        encode: impl FnOnce(&mut dyn Write, &T) -> io::Result<()>,
+    ) -> io::Result<(tempfile::NamedTempFile, PathBuf)> {
+        let directory = self.directory()?;
+        let path = directory.join(key.filename(format));
+        let mut staging = tempfile::Builder::new()
+            .prefix(".nara-cache-")
+            .tempfile_in(directory)?;
+        let file = staging.as_file_mut();
+        file.write_all(&[0; HEADER_BYTES])?;
+        let checksum = {
+            let mut output = Checksummed {
+                inner: BufWriter::new(&mut *file),
+                hash: key.checksum(format),
+            };
+            encode(&mut output, value)?;
+            output.flush()?;
+            output.hash.finalize()
+        };
+        file.rewind()?;
+        file.write_all(format.magic)?;
+        file.write_all(checksum.as_bytes())?;
+        file.sync_all()?;
+        Ok((staging, path))
+    }
+
     fn read_entry<T>(
         &self,
         key: ImportCacheKey,
@@ -183,7 +295,7 @@ impl ImportCache {
             &self.directory()?.join(key.filename(format)),
             key,
             format,
-            decode,
+            |input| decode(input).map(Some),
         )
     }
 
@@ -237,7 +349,7 @@ fn read_cached<T>(
     path: &Path,
     key: ImportCacheKey,
     format: CacheFormat,
-    decode: impl FnOnce(&mut PayloadReader) -> io::Result<T>,
+    decode: impl FnOnce(&mut PayloadReader) -> io::Result<Option<T>>,
 ) -> io::Result<Option<T>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -284,6 +396,9 @@ fn read_cached<T>(
         ),
         _ => error,
     })?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
     if input.remaining() != 0
         || checksum != input.hash.finalize().as_bytes()
         || input.inner.into_inner().read(&mut [0])? != 0
@@ -291,6 +406,12 @@ fn read_cached<T>(
         return Err(invalid());
     }
     Ok(Some(value))
+}
+
+fn read_array<const N: usize>(input: &mut PayloadReader) -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn read_primary(input: &mut PayloadReader) -> io::Result<Vec<u8>> {

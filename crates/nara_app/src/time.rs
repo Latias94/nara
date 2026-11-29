@@ -537,8 +537,8 @@ pub(crate) struct FrameTime {
     virtual_time: VirtualTime,
     pub(crate) fixed: FixedTime,
     pub(crate) steps: u32,
+    pub(crate) paused: bool,
     clamped: bool,
-    paused: bool,
     exact_step: Option<Duration>,
 }
 

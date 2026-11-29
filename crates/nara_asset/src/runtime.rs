@@ -78,6 +78,18 @@ pub enum AssetLoadError {
     Publish(#[from] AssetStateError),
 }
 
+impl AssetLoadError {
+    pub(crate) fn into_kind_request(self, reference: AssetProductRef) -> AssetError {
+        match self {
+            Self::Request(error) => error,
+            error => AssetError::RuntimeProductLookup {
+                reference,
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
 /// Reads all bytes for one load from the same source and records dependency edges.
 pub struct AssetLoadContext<'a> {
     reference: AssetProductRef,
@@ -192,7 +204,7 @@ pub fn prepare_asset_product<L: AssetLoader>(
     reference: AssetProductRef,
     loader: &L,
 ) -> Result<PreparedAsset<L::Asset>, AssetLoadError> {
-    catch_unwind(AssertUnwindSafe(|| {
+    catch_asset_load(reference, || {
         let backend = source.backend();
         let payload = backend.read_product(reference, AssetLoader::cooked_kind(loader))?;
         let mut context = AssetLoadContext {
@@ -213,8 +225,14 @@ pub fn prepare_asset_product<L: AssetLoader>(
             value,
             dependencies: context.dependencies,
         })
-    }))
-    .unwrap_or_else(|mut panic| {
+    })
+}
+
+pub(crate) fn catch_asset_load<T>(
+    reference: AssetProductRef,
+    load: impl FnOnce() -> Result<T, AssetLoadError>,
+) -> Result<T, AssetLoadError> {
+    catch_unwind(AssertUnwindSafe(load)).unwrap_or_else(|mut panic| {
         let message = panic
             .downcast_ref::<String>()
             .map(String::as_str)
@@ -421,8 +439,10 @@ pub fn set_runtime_asset_source(
     server.runtime.source = Some(source.clone());
     server.runtime.source_generation = server.runtime.source_generation.wrapping_add(1);
     world.insert_resource(source);
-    if let Some(mut states) = world.get_resource_mut::<AssetStates>() {
-        states.reset_unpublished_failures();
+    if world.contains_resource::<AssetStates>() {
+        world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
+            states.reset_unpublished_failures(|id| runtime_storage_contains(world, id));
+        });
     }
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     pending::restart(world);
@@ -520,6 +540,7 @@ impl AssetServer {
             .ok_or(AssetError::MissingRuntimeSource)?
             .backend()
             .product_kind(reference)
+            .map_err(|error| error.into_kind_request(reference))?
             .ok_or_else(|| {
                 if reference.is_primary() {
                     AssetError::UnknownRuntimeKind(reference.source_id())
@@ -600,6 +621,10 @@ pub fn is_runtime_asset_resident(world: &World, id: RuntimeId) -> bool {
     {
         return false;
     }
+    runtime_storage_contains(world, id)
+}
+
+fn runtime_storage_contains(world: &World, id: RuntimeId) -> bool {
     let Some(server) = world.get_resource::<AssetServer>() else {
         return false;
     };
@@ -646,7 +671,10 @@ fn load_sync(
     }
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     let task = pending::take_current(world, handle).filter(|_| !refresh);
-    world.resource_mut::<AssetStates>().set_loading(handle);
+    let resident = loader.0.is_resident(world, handle);
+    world
+        .resource_mut::<AssetStates>()
+        .set_loading(handle, resident);
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     let result = task.map_or_else(
         || loader.0.read(request, &source),
@@ -709,9 +737,10 @@ fn update_loads(world: &mut World) {
         if pending::contains(world, request.handle) {
             continue;
         }
+        let resident = loader.0.is_resident(world, request.handle);
         world
             .resource_mut::<AssetStates>()
-            .set_loading(request.handle);
+            .set_loading(request.handle, resident);
         #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
         pending::spawn(world, request, source.clone(), loader);
         #[cfg(not(all(feature = "tasks", not(target_arch = "wasm32"))))]
@@ -727,8 +756,8 @@ fn already_settled(
     let Some(state) = world.resource::<AssetStates>().state(request.handle) else {
         return Ok(false);
     };
-    if state.usable_version().is_some() && loader.0.is_resident(world, request.handle) {
-        return Ok(true);
+    if state.usable_version().is_some() {
+        return Ok(loader.0.is_resident(world, request.handle));
     }
     if let LoadState::Failed { message } = state.load_state() {
         return Err(AssetLoadError::PreviouslyFailed {

@@ -56,22 +56,30 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         None
     }
 
-    /// Reports the entry's runtime kind when the source has a type index.
-    fn kind(&self, _id: AssetId) -> Option<NpakEntryKind> {
-        None
+    /// Reports the primary product's kind when the source has a type index.
+    fn kind(&self, _id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+        Ok(None)
     }
 
-    fn product_kind(&self, reference: AssetProductRef) -> Option<NpakEntryKind> {
-        reference
-            .is_primary()
-            .then(|| self.kind(reference.source_id()))
-            .flatten()
+    /// Reports the exact product's kind. Development sources may import the bundle to resolve it.
+    fn product_kind(
+        &self,
+        reference: AssetProductRef,
+    ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+        if reference.is_primary() {
+            self.kind(reference.source_id())
+        } else {
+            Ok(None)
+        }
     }
 
     /// Checks a typed request before the server claims a handle. Sources without a type index
     /// can leave format validation to the loader.
     fn validate_kind(&self, id: AssetId, expected: NpakEntryKind) -> Result<(), AssetError> {
-        validate_kind(id, expected, self.kind(id))
+        let actual = self
+            .kind(id)
+            .map_err(|error| error.into_kind_request(AssetProductRef::primary(id)))?;
+        validate_kind(id, expected, actual)
     }
 
     fn validate_product_kind(
@@ -82,7 +90,10 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         if reference.is_primary() {
             return self.validate_kind(reference.source_id(), expected);
         }
-        validate_product_kind(reference, expected, self.product_kind(reference))
+        let actual = self
+            .product_kind(reference)
+            .map_err(|error| error.into_kind_request(reference))?;
+        validate_product_kind(reference, expected, actual)
     }
 
     #[cfg(feature = "authoring")]
@@ -233,12 +244,15 @@ impl RuntimeAssetBackend for MemoryBackend {
         super::read_asset(&self.files, id).map_err(|source| AssetLoadError::Read { id, source })
     }
 
-    fn kind(&self, id: AssetId) -> Option<NpakEntryKind> {
+    fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
         self.product_kind(AssetProductRef::primary(id))
     }
 
-    fn product_kind(&self, reference: AssetProductRef) -> Option<NpakEntryKind> {
-        self.kinds.get(&reference).copied()
+    fn product_kind(
+        &self,
+        reference: AssetProductRef,
+    ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+        Ok(self.kinds.get(&reference).copied())
     }
 
     fn read_product(
@@ -283,12 +297,15 @@ impl RuntimeAssetBackend for ArchiveBackend {
         Ok(bytes)
     }
 
-    fn kind(&self, id: AssetId) -> Option<NpakEntryKind> {
-        self.0.entry(id).map(|entry| entry.kind)
+    fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+        self.product_kind(AssetProductRef::primary(id))
     }
 
-    fn product_kind(&self, reference: AssetProductRef) -> Option<NpakEntryKind> {
-        self.0.entry_product(reference).map(|entry| entry.kind)
+    fn product_kind(
+        &self,
+        reference: AssetProductRef,
+    ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+        Ok(self.0.entry_product(reference).map(|entry| entry.kind))
     }
 
     fn read_product(
@@ -341,16 +358,8 @@ impl RuntimeAssetBackend for ProjectBackend {
         id: AssetId,
         expected: Option<NpakEntryKind>,
     ) -> Result<Vec<u8>, AssetLoadError> {
-        const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
-        let limit = match expected {
-            Some(NpakEntryKind::TileSet) => crate::tilemap::MAX_TILESET_SOURCE_BYTES as u64,
-            Some(NpakEntryKind::SpriteAnimation | NpakEntryKind::PropertyAnimation) => {
-                8 * 1024 * 1024
-            }
-            _ => MAX_SOURCE_BYTES,
-        };
-        check_read_kind(self, id, expected)?;
-        self.read_source(id, limit)
+        self.read_product(AssetProductRef::primary(id), expected)
+            .map(|payload| payload.bytes)
     }
 
     fn read_product(
@@ -362,8 +371,13 @@ impl RuntimeAssetBackend for ProjectBackend {
             let product = bundle
                 .get(reference)
                 .ok_or(AssetLoadError::MissingProduct(reference))?;
-            if let Some(kind) = expected {
-                validate_product_kind(reference, kind, Some(product.kind))?;
+            if let Some(expected) = expected {
+                if reference.is_primary() {
+                    validate_kind(reference.source_id(), expected, Some(product.kind))
+                        .map_err(read_kind_error)?;
+                } else {
+                    validate_product_kind(reference, expected, Some(product.kind))?;
+                }
             }
             return Ok(RuntimeAssetPayload {
                 bytes: product.bytes.clone(),
@@ -374,7 +388,19 @@ impl RuntimeAssetBackend for ProjectBackend {
         if !reference.is_primary() {
             return Err(AssetLoadError::MissingProduct(reference));
         }
-        let bytes = self.read_asset(reference.source_id(), expected)?;
+        let id = reference.source_id();
+        if let Some(expected) = expected {
+            self.validate_primary_kind(id, expected, self.source_kind(id))
+                .map_err(read_kind_error)?;
+        }
+        let limit = match expected {
+            Some(NpakEntryKind::TileSet) => crate::tilemap::MAX_TILESET_SOURCE_BYTES,
+            Some(NpakEntryKind::SpriteAnimation | NpakEntryKind::PropertyAnimation) => {
+                8 * 1024 * 1024
+            }
+            _ => crate::importer::DEFAULT_SOURCE_LIMIT,
+        };
+        let bytes = self.read_source(id, limit as u64)?;
         Ok(RuntimeAssetPayload::new(bytes, self.mode()))
     }
 
@@ -383,7 +409,56 @@ impl RuntimeAssetBackend for ProjectBackend {
         AssetId::try_from_uuid(record.stable_id().as_uuid()).ok()
     }
 
-    fn kind(&self, id: AssetId) -> Option<NpakEntryKind> {
+    fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+        self.product_kind(AssetProductRef::primary(id))
+    }
+
+    fn product_kind(
+        &self,
+        reference: AssetProductRef,
+    ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+        if let Some(bundle) = self.imported(reference)? {
+            return Ok(bundle.get(reference).map(|product| product.kind));
+        }
+        Ok(reference
+            .is_primary()
+            .then(|| self.source_kind(reference.source_id()))
+            .flatten())
+    }
+
+    fn validate_kind(&self, id: AssetId, expected: NpakEntryKind) -> Result<(), AssetError> {
+        let actual = self
+            .kind(id)
+            .map_err(|error| error.into_kind_request(AssetProductRef::primary(id)))?;
+        self.validate_primary_kind(id, expected, actual)
+    }
+
+    fn validate_product_kind(
+        &self,
+        reference: AssetProductRef,
+        expected: NpakEntryKind,
+    ) -> Result<(), AssetError> {
+        if reference.is_primary() {
+            return self.validate_kind(reference.source_id(), expected);
+        }
+        let actual = self
+            .product_kind(reference)
+            .map_err(|error| error.into_kind_request(reference))?
+            .ok_or(AssetError::UnknownRuntimeProductKind(reference))?;
+        validate_product_kind(reference, expected, Some(actual))
+    }
+
+    fn meta(&self, id: AssetId) -> Option<crate::AssetMeta> {
+        self.database
+            .record_for_stable_id(id.into())?
+            .meta()
+            .cloned()
+    }
+}
+
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+impl ProjectBackend {
+    fn source_kind(&self, id: AssetId) -> Option<NpakEntryKind> {
         use crate::meta::{
             AUDIO_IMPORTER, FONT_IMPORTER, IMAGE_IMPORTER, MATERIAL_IMPORTER,
             PROPERTY_ANIMATION_IMPORTER, RAW_IMPORTER, SCENE_IMPORTER, SHADER_IMPORTER,
@@ -406,45 +481,16 @@ impl RuntimeAssetBackend for ProjectBackend {
         }
     }
 
-    fn validate_kind(&self, id: AssetId, expected: NpakEntryKind) -> Result<(), AssetError> {
-        let actual = self.kind(id);
+    fn validate_primary_kind(
+        &self,
+        id: AssetId,
+        expected: NpakEntryKind,
+        actual: Option<NpakEntryKind>,
+    ) -> Result<(), AssetError> {
         if actual.is_none() && self.database.record_for_stable_id(id.into()).is_some() {
             return Err(AssetError::UnknownRuntimeKind(id));
         }
         validate_kind(id, expected, actual)
-    }
-
-    fn product_kind(&self, reference: AssetProductRef) -> Option<NpakEntryKind> {
-        if let Ok(Some(bundle)) = self.imported(reference) {
-            return bundle.get(reference).map(|product| product.kind);
-        }
-        reference
-            .is_primary()
-            .then(|| self.kind(reference.source_id()))
-            .flatten()
-    }
-
-    fn validate_product_kind(
-        &self,
-        reference: AssetProductRef,
-        expected: NpakEntryKind,
-    ) -> Result<(), AssetError> {
-        // Typed requests defer source import to their loader job. Validate the result at read time.
-        if self.importer_record(reference).is_some() {
-            return Ok(());
-        }
-        if reference.is_primary() {
-            self.validate_kind(reference.source_id(), expected)
-        } else {
-            Err(AssetError::UnknownRuntimeProductKind(reference))
-        }
-    }
-
-    fn meta(&self, id: AssetId) -> Option<crate::AssetMeta> {
-        self.database
-            .record_for_stable_id(crate::StableAssetId::from_uuid(id.as_uuid()))?
-            .meta()
-            .cloned()
     }
 }
 
@@ -471,18 +517,22 @@ fn check_read_kind(
     if let Some(expected) = expected {
         backend
             .validate_kind(id, expected)
-            .map_err(|error| match error {
-                AssetError::WrongRuntimeKind {
-                    id,
-                    expected,
-                    actual,
-                } => AssetLoadError::WrongKind {
-                    id,
-                    expected,
-                    actual,
-                },
-                error => AssetLoadError::Request(error),
-            })?;
+            .map_err(read_kind_error)?;
     }
     Ok(())
+}
+
+fn read_kind_error(error: AssetError) -> AssetLoadError {
+    match error {
+        AssetError::WrongRuntimeKind {
+            id,
+            expected,
+            actual,
+        } => AssetLoadError::WrongKind {
+            id,
+            expected,
+            actual,
+        },
+        error => AssetLoadError::Request(error),
+    }
 }

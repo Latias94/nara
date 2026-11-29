@@ -2,7 +2,7 @@
 //! subproducts. A product record holds its 32-byte reference, `u64` kind, `u32` dependency
 //! count and `u32` byte length, then its dependency references and product bytes.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 
 use crate::{
     AssetProductRef, NpakEntryKind,
@@ -10,7 +10,7 @@ use crate::{
     importer::{ImportedBundle, ImportedProduct},
 };
 
-use super::{PayloadReader, read_bytes};
+use super::{PayloadReader, read_array, read_bytes};
 
 pub(super) const MAX_BUNDLE_BYTES: u64 = 4 * MAX_NPAK_ENTRY_BYTES as u64;
 const REFERENCE_BYTES: u64 = 32;
@@ -94,12 +94,6 @@ fn read_product(input: &mut PayloadReader) -> io::Result<ImportedProduct> {
 fn read_reference(input: &mut PayloadReader) -> io::Result<AssetProductRef> {
     AssetProductRef::from_bytes(read_array(input)?)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
-fn read_array<const N: usize>(input: &mut PayloadReader) -> io::Result<[u8; N]> {
-    let mut bytes = [0; N];
-    input.read_exact(&mut bytes)?;
-    Ok(bytes)
 }
 
 fn kind_from_tag(tag: u64) -> io::Result<NpakEntryKind> {

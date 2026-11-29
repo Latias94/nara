@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     error::Error,
     fmt::{self, Display, Formatter},
+    sync::Arc,
 };
 
 #[cfg(feature = "runtime")]
@@ -150,6 +151,11 @@ impl Error for AssetDatabaseError {}
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "runtime", derive(Resource))]
 pub struct ProjectAssetDatabase {
+    index: Arc<AssetIndex>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct AssetIndex {
     by_path: BTreeMap<AssetSourcePath, AssetRecord>,
     by_stable_id: BTreeMap<StableAssetId, AssetSourcePath>,
     case_folded_paths: BTreeMap<String, AssetSourcePath>,
@@ -159,11 +165,14 @@ impl ProjectAssetDatabase {
     pub fn insert(&mut self, record: AssetRecord) -> Result<(), AssetDatabaseError> {
         self.validate_insert(&record)?;
 
-        self.by_stable_id
+        let index = Arc::make_mut(&mut self.index);
+        index
+            .by_stable_id
             .insert(record.stable_id(), record.path().clone());
-        self.case_folded_paths
+        index
+            .case_folded_paths
             .insert(record.path().as_str().to_lowercase(), record.path().clone());
-        self.by_path.insert(record.path().clone(), record);
+        index.by_path.insert(record.path().clone(), record);
         Ok(())
     }
 
@@ -172,13 +181,13 @@ impl ProjectAssetDatabase {
     /// The caller must retain exclusive mutation authority until a later insertion. A successful
     /// check does not reserve the identity against another writer.
     pub fn validate_insert(&self, record: &AssetRecord) -> Result<(), AssetDatabaseError> {
-        if self.by_path.contains_key(record.path()) {
+        if self.index.by_path.contains_key(record.path()) {
             return Err(AssetDatabaseError::DuplicatePath {
                 path: record.path().clone(),
             });
         }
 
-        if let Some(existing_path) = self.by_stable_id.get(&record.stable_id()).cloned() {
+        if let Some(existing_path) = self.index.by_stable_id.get(&record.stable_id()).cloned() {
             return Err(AssetDatabaseError::DuplicateStableId {
                 stable_id: record.stable_id(),
                 existing_path,
@@ -198,27 +207,29 @@ impl ProjectAssetDatabase {
 
     #[must_use]
     pub fn record_for_path(&self, path: &AssetSourcePath) -> Option<&AssetRecord> {
-        self.by_path.get(path)
+        self.index.by_path.get(path)
     }
 
     /// Finds the record that occupies this path under the index's case-insensitive uniqueness rule.
     #[must_use]
     pub fn record_for_path_ignoring_case(&self, path: &AssetSourcePath) -> Option<&AssetRecord> {
-        self.case_folded_paths
+        self.index
+            .case_folded_paths
             .get(&path.as_str().to_lowercase())
             .and_then(|path| self.record_for_path(path))
     }
 
     #[must_use]
     pub fn record_for_stable_id(&self, stable_id: StableAssetId) -> Option<&AssetRecord> {
-        self.by_stable_id
+        self.index
+            .by_stable_id
             .get(&stable_id)
-            .and_then(|path| self.by_path.get(path))
+            .and_then(|path| self.record_for_path(path))
     }
 
     /// Observes registered records in deterministic source-path order.
     pub fn records(&self) -> impl ExactSizeIterator<Item = &AssetRecord> {
-        self.by_path.values()
+        self.index.by_path.values()
     }
 
     /// Removes a record only while the source path still has exactly the expected identity.
@@ -229,9 +240,11 @@ impl ProjectAssetDatabase {
         if self.record_for_path(expected.path()) != Some(expected) {
             return false;
         }
-        self.by_path.remove(expected.path());
-        self.by_stable_id.remove(&expected.stable_id());
-        self.case_folded_paths
+        let index = Arc::make_mut(&mut self.index);
+        index.by_path.remove(expected.path());
+        index.by_stable_id.remove(&expected.stable_id());
+        index
+            .case_folded_paths
             .remove(&expected.path().as_str().to_lowercase());
         true
     }
@@ -247,12 +260,12 @@ impl ProjectAssetDatabase {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.by_path.len()
+        self.index.by_path.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.by_path.is_empty()
+        self.index.by_path.is_empty()
     }
 }
 
@@ -277,7 +290,7 @@ impl<'a> AssetReferenceResolver<'a> {
     #[must_use]
     pub fn record_for_path(self, path: &AssetPath) -> Option<&'a AssetRecord> {
         if self.scope.prefix().is_none() {
-            return self.database.by_path.get(path.as_str());
+            return self.database.index.by_path.get(path.as_str());
         }
         self.database.record_for_path(&self.scope.resolve(path))
     }
@@ -289,9 +302,7 @@ impl<'a> AssetReferenceResolver<'a> {
     pub fn resolve_ref(self, asset_ref: &AssetRef) -> Result<&'a AssetRecord, AssetDatabaseError> {
         match asset_ref {
             AssetRef::Path(path) if self.scope.prefix().is_none() => self
-                .database
-                .by_path
-                .get(path.as_str())
+                .record_for_path(path)
                 .ok_or_else(|| AssetDatabaseError::UnknownPath(self.scope.resolve(path))),
             AssetRef::Path(path) => {
                 let source_path = self.scope.resolve(path);

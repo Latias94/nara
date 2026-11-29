@@ -8,8 +8,8 @@
 //! Each 68-byte row stores the key, kind `u64`, absolute offset `u64`, stored length `u64`,
 //! uncompressed length `u64`, and compression `u32`. Compression is zero for raw bytes, one
 //! for a bare LZ4 block, and two for a single standard Zstd frame. Compressed payloads are
-//! independent, dictionary-free, and smaller than their decoded lengths. Zero-length entries
-//! are raw. Re-cook version 1 archives.
+//! independent, dictionary-free, and smaller than their decoded lengths. Zstd frames declare
+//! their decoded size. Zero-length entries are raw. Re-cook version 1 archives.
 
 use std::{
     borrow::Cow,
@@ -317,8 +317,28 @@ impl NpakArchive {
                     .map_err(|source| NpakError::Decompress { reference, source })?
             }
             NpakCompression::Zstd => {
+                let frame_len = zstd_frame_len(&encoded)
+                    .map_err(|source| NpakError::DecompressZstd { reference, source })?;
+                if frame_len > expected as u64 {
+                    return Err(NpakError::DecompressZstd {
+                        reference,
+                        source: io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Zstd frame exceeds the declared NPAK entry size",
+                        ),
+                    });
+                }
+                if frame_len < expected as u64 {
+                    return Err(NpakError::DecodedLength {
+                        reference,
+                        actual: frame_len as usize,
+                        expected,
+                    });
+                }
                 resize_bytes(&mut decoded, expected)?;
-                decompress_zstd(&encoded, &mut decoded)
+                // Single-pass decoding uses the size-checked destination as its history buffer.
+                zstd_safe::decompress(decoded.as_mut_slice(), &encoded)
+                    .map_err(zstd_error)
                     .map_err(|source| NpakError::DecompressZstd { reference, source })?
             }
         };
@@ -466,19 +486,27 @@ fn read_toc(reader: &mut (impl Read + Seek), len: u64) -> Result<Vec<NpakEntry>,
     Ok(entries)
 }
 
-fn decompress_zstd(encoded: &[u8], decoded: &mut [u8]) -> io::Result<usize> {
-    let invalid =
-        |code| io::Error::new(io::ErrorKind::InvalidData, zstd_safe::get_error_name(code));
+fn zstd_frame_len(encoded: &[u8]) -> io::Result<u64> {
     if !encoded.starts_with(b"\x28\xb5\x2f\xfd")
-        || zstd_safe::find_frame_compressed_size(encoded).map_err(invalid)? != encoded.len()
+        || zstd_safe::find_frame_compressed_size(encoded).map_err(zstd_error)? != encoded.len()
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected one standard Zstd frame",
         ));
     }
-    // Single-pass decoding uses the size-checked destination as its history buffer.
-    zstd_safe::decompress(decoded, encoded).map_err(invalid)
+    zstd_safe::get_frame_content_size(encoded)
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Zstd frame content size",
+            )
+        })?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Zstd frame has no content size"))
+}
+
+fn zstd_error(code: usize) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, zstd_safe::get_error_name(code))
 }
 
 fn read_array<const LEN: usize>(reader: &mut impl Read) -> io::Result<[u8; LEN]> {

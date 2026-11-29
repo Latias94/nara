@@ -652,6 +652,14 @@ fn serialize_asset_reference_demand<S: serde::Serializer>(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub(crate) enum GeometryRecord {
+    Ray3d,
+    Aabb3d,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
@@ -663,6 +671,12 @@ pub struct ComponentShapeMember {
     )]
     pub id: Option<ComponentFieldId>,
     pub shape: ComponentValueShape,
+    // The direction or maximum marks its containing record as built-in geometry.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub(crate) record_geometry: Option<GeometryRecord>,
 }
 
 impl ComponentShapeMember {
@@ -672,6 +686,7 @@ impl ComponentShapeMember {
             name: name.into(),
             id: None,
             shape: shape.into(),
+            record_geometry: None,
         }
     }
 
@@ -725,6 +740,7 @@ pub enum ComponentShapeErrorKind {
     DuplicateMemberId(ComponentFieldId),
     InvalidMemberPath(ComponentMemberPathError),
     DuplicateRecordMember(String),
+    InvalidGeometryRecord,
     InvalidListKey(ComponentFieldId),
     InvalidKeyedListItem,
     MissingListKey(ComponentFieldId),
@@ -743,6 +759,8 @@ pub enum ComponentShapeErrorKind {
     NumericDomain(ComponentNumericDomain),
     NumericInterval,
     NonFinitePackedFloat,
+    InvalidRayDirection,
+    UnorderedAabbBounds,
     UndeclaredChoice(String),
     MissingMember(String),
     UndeclaredMember(String),
@@ -1124,6 +1142,14 @@ impl ComponentValueShape {
                 let mut names = BTreeSet::new();
                 let mut ids = BTreeSet::new();
                 for member in members {
+                    if let Some(geometry) = member.record_geometry
+                        && !geometry.matches_shape(members)
+                    {
+                        return Err(shape_error(
+                            path,
+                            ComponentShapeErrorKind::InvalidGeometryRecord,
+                        ));
+                    }
                     if member.name.is_empty()
                         || member.name.len() > ComponentFieldId::MAX_BYTES
                         || member.name.chars().any(char::is_control)
@@ -1270,6 +1296,11 @@ impl ComponentValueShape {
                         ));
                     }
                 }
+                if let Some(geometry) = record_geometry(members) {
+                    geometry
+                        .validate_value(value)
+                        .map_err(|kind| shape_error(path, kind))?;
+                }
                 Ok(())
             }
             (Self::List { item }, ComponentValueKind::List) => {
@@ -1325,6 +1356,10 @@ impl ComponentValueShape {
             )),
         }
     }
+}
+
+pub(crate) fn record_geometry(members: &[ComponentShapeMember]) -> Option<GeometryRecord> {
+    members.get(1).and_then(|member| member.record_geometry)
 }
 
 pub(crate) fn keyed_list_member<'a>(
@@ -2085,7 +2120,7 @@ fn feed_schema(hasher: &mut blake3::Hasher, schema: &ComponentSchema, include_me
             feed_str(hasher, alias);
         }
         feed_path(hasher, &field.path);
-        feed_shape(hasher, &field.shape);
+        feed_shape(hasher, &field.shape, include_metadata);
         let mut tombstones = field.member_tombstones.iter().collect::<Vec<_>>();
         tombstones.sort();
         feed_len(hasher, tombstones.len());
@@ -2156,7 +2191,7 @@ fn feed_schema(hasher: &mut blake3::Hasher, schema: &ComponentSchema, include_me
     }
 }
 
-fn feed_shape(hasher: &mut blake3::Hasher, shape: &ComponentValueShape) {
+fn feed_shape(hasher: &mut blake3::Hasher, shape: &ComponentValueShape, include_metadata: bool) {
     match shape {
         ComponentValueShape::Scalar {
             kind,
@@ -2190,6 +2225,17 @@ fn feed_shape(hasher: &mut blake3::Hasher, shape: &ComponentValueShape) {
         }
         ComponentValueShape::Record { members } => {
             feed_bytes(hasher, &[3]);
+            // Geometry uses the existing Postcard layout. Only the authoring metadata changes.
+            if include_metadata && let Some(geometry) = record_geometry(members) {
+                feed_bytes(hasher, b"record-geometry");
+                feed_bytes(
+                    hasher,
+                    &[match geometry {
+                        GeometryRecord::Ray3d => 0,
+                        GeometryRecord::Aabb3d => 1,
+                    }],
+                );
+            }
             feed_len(hasher, members.len());
             for member in members {
                 feed_str(hasher, &member.name);
@@ -2200,25 +2246,25 @@ fn feed_shape(hasher: &mut blake3::Hasher, shape: &ComponentValueShape) {
                     }
                     None => feed_bytes(hasher, &[0]),
                 }
-                feed_shape(hasher, &member.shape);
+                feed_shape(hasher, &member.shape, include_metadata);
             }
         }
         ComponentValueShape::List { item } => {
             feed_bytes(hasher, &[4]);
-            feed_shape(hasher, item);
+            feed_shape(hasher, item, include_metadata);
         }
         ComponentValueShape::KeyedList { item, key } => {
             feed_bytes(hasher, &[8]);
             feed_str(hasher, key.as_str());
-            feed_shape(hasher, item);
+            feed_shape(hasher, item, include_metadata);
         }
         ComponentValueShape::Map { value } => {
             feed_bytes(hasher, &[5]);
-            feed_shape(hasher, value);
+            feed_shape(hasher, value, include_metadata);
         }
         ComponentValueShape::Optional { value } => {
             feed_bytes(hasher, &[6]);
-            feed_shape(hasher, value);
+            feed_shape(hasher, value, include_metadata);
         }
         ComponentValueShape::Opaque { kind } => {
             feed_bytes(hasher, &[7, component_value_kind_tag(*kind)])

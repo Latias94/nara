@@ -118,6 +118,12 @@ pub fn cooked_audio_codec(bytes: &[u8]) -> Result<AudioCodec, AudioClipError> {
     parse_cooked_header(bytes).map(|(header, _)| header.codec)
 }
 
+/// Validates a NAUD v1 header and its complete audio payload without retaining decoded frames.
+pub fn validate_cooked_audio(bytes: &[u8]) -> Result<AudioCodec, AudioClipError> {
+    let (header, payload) = parse_cooked_header(bytes)?;
+    decode::source(payload, Some(&header), None).map(|metadata| metadata.codec)
+}
+
 struct AudioMetadata {
     codec: AudioCodec,
     sample_rate: u32,

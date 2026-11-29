@@ -21,7 +21,7 @@ mod stream;
 
 pub use clip::{
     AudioClip, AudioClipError, AudioClipLoader, AudioCodec, NAUD_HEADER_BYTES, cook_audio,
-    cooked_audio_codec,
+    cooked_audio_codec, validate_cooked_audio,
 };
 pub use mixer::{AudioBusId, AudioBusMeter, AudioBusSettings, AudioError, AudioMixer, AudioOutput};
 pub use player::{

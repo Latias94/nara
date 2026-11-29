@@ -176,6 +176,133 @@ fn custom_importer_cooks_all_products_and_follows_exact_dependencies() {
 }
 
 #[test]
+fn cook_validates_custom_product_payloads_and_skin_links_before_publication() {
+    use nara_asset::{
+        ImportedBundle, ImportedProduct,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+        model::{
+            MeshAsset, MeshAttributes, ModelAsset, ModelNode, ModelPrimitive, SkeletonAsset,
+            SkeletonJoint, VertexSkin,
+        },
+    };
+    use nara_core::{Affine3A, Vec3};
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path();
+    fixture(project);
+    let id: AssetId = "0193a100-1111-7000-8000-000000000086".parse().unwrap();
+    let manifest_path = project.join("nara.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    fs::write(manifest_path, format!("{manifest}assets = ['{id}']\n")).unwrap();
+    let source = project.join("assets/custom.model");
+    fs::write(
+        source.with_extension("model.meta"),
+        format!(r#"AssetMeta(id: "{id}", importer: "fixture.model", settings: ())"#),
+    )
+    .unwrap();
+    let mut importers = default_importers().unwrap();
+    importers
+        .register_adapter("fixture.model", "1", |bytes, ctx| {
+            let mesh = ctx.named_subproduct("mesh")?;
+            let skeleton = ctx.named_subproduct("skeleton")?;
+            let image = ctx.named_subproduct("image")?;
+            let model = ModelAsset::new(vec![ModelNode {
+                name: "Root".into(),
+                parent: None,
+                local_transform: Affine3A::IDENTITY,
+                primitives: vec![ModelPrimitive {
+                    mesh,
+                    material: None,
+                }],
+                skeleton: Some(skeleton),
+            }])
+            .unwrap();
+            let joint = u16::from(bytes == b"bad skin");
+            let skinned = MeshAsset::new(
+                vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+                vec![0, 1, 2],
+                MeshAttributes {
+                    skin: Some(vec![
+                        VertexSkin {
+                            joints: [joint; 4],
+                            weights: [1.0, 0.0, 0.0, 0.0]
+                        };
+                        3
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let rig = SkeletonAsset::new(vec![SkeletonJoint {
+                name: "Root".into(),
+                parent: None,
+                local_transform: Affine3A::IDENTITY,
+                inverse_bind: Affine3A::IDENTITY,
+            }])
+            .unwrap();
+            let image_bytes = if bytes == b"bad image" {
+                b"not NIMG".to_vec()
+            } else {
+                ImageAsset::new(
+                    ImageExtent::new(1, 1),
+                    ImageFormat::Rgba8,
+                    ImageColorSpace::Linear,
+                    vec![255; 4],
+                )
+                .unwrap()
+                .encode_cooked()
+                .unwrap()
+            };
+            ImportedBundle::new(
+                ImportedProduct::new(
+                    AssetProductRef::primary(ctx.source_id()),
+                    NpakEntryKind::Model,
+                    model.encode_cooked().unwrap(),
+                    Vec::new(),
+                ),
+                vec![
+                    ImportedProduct::new(
+                        mesh,
+                        NpakEntryKind::Mesh,
+                        skinned.encode_cooked().unwrap(),
+                        Vec::new(),
+                    ),
+                    ImportedProduct::new(
+                        skeleton,
+                        NpakEntryKind::Skeleton,
+                        rig.encode_cooked().unwrap(),
+                        Vec::new(),
+                    ),
+                    ImportedProduct::new(image, NpakEntryKind::Image, image_bytes, Vec::new()),
+                ],
+            )
+        })
+        .unwrap();
+    let cook = || {
+        cook_project_with_importers(
+            project,
+            ProjectTrust::Untrusted,
+            importers.clone(),
+            || false,
+            |_| {},
+        )
+    };
+    fs::write(&source, b"valid").unwrap();
+    let report = cook().unwrap();
+    let published = fs::read(&report.archive).unwrap();
+    for (input, diagnosis) in [("bad skin", "joint"), ("bad image", "cooked image")] {
+        fs::write(&source, input).unwrap();
+        let error = cook().unwrap_err();
+        assert!(
+            matches!(&error, DeliveryError::Asset { id: failed, message, .. }
+            if *failed == id && message.contains(diagnosis)),
+            "{error}"
+        );
+        assert_eq!(fs::read(&report.archive).unwrap(), published);
+    }
+}
+
+#[test]
 fn cook_validates_and_caches_referenced_audio_and_font() {
     use nara_reflect::{
         AssetReferenceDemand, ComponentFieldId, ComponentFieldPath, ComponentFieldSchema,
@@ -262,11 +389,14 @@ fn cook_validates_and_caches_referenced_audio_and_font() {
     let original = fs::read_to_string(&sidecar).unwrap();
     for wrong_importer in ["nara.raw", "nara.prefab", "fixture.audio"] {
         fs::write(&sidecar, original.replace("nara.audio", wrong_importer)).unwrap();
-        assert!(matches!(
-            cook(),
-            Err(DeliveryError::AssetImporter { id, path, expected: "nara.audio", importer })
-                if id == clip && path == "assets/pickup.wav" && importer == wrong_importer
-        ));
+        let error = cook().unwrap_err();
+        match wrong_importer {
+            "nara.raw" => assert!(matches!(error, DeliveryError::WrongProductKind {
+                reference, expected: NpakEntryKind::Audio, actual: NpakEntryKind::Raw, ..
+            } if reference.source_id() == clip)),
+            _ => assert!(matches!(error, DeliveryError::Asset { id, path, .. }
+                if id == clip && path == "assets/pickup.wav")),
+        }
         assert_eq!(fs::read(&repeat.archive).unwrap(), bytes);
     }
     fs::write(sidecar, original).unwrap();
@@ -342,7 +472,8 @@ fn cook_includes_additional_asset_roots_and_caches_them() {
     fs::write(&manifest_path, manifest.replace(ENTRY, LICENSE_ID)).unwrap();
     assert!(matches!(
         cook(),
-        Err(DeliveryError::AssetImporter { id, expected: "nara.scene", .. }) if id == license
+        Err(DeliveryError::WrongProductKind { reference, expected: NpakEntryKind::Scene, actual: NpakEntryKind::Raw, .. })
+            if reference.source_id() == license
     ));
     assert_eq!(fs::read(&warm.archive).unwrap(), bytes);
 }

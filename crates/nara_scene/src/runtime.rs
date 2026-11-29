@@ -313,12 +313,12 @@ fn validate_asset_references(
 fn dependency_kind(
     source: Option<&RuntimeAssetSource>,
     id: AssetId,
-) -> Result<NpakEntryKind, AssetError> {
+) -> Result<NpakEntryKind, SceneError> {
     source
         .ok_or(AssetError::MissingRuntimeSource)?
         .backend()
-        .product_kind(AssetProductRef::primary(id))
-        .ok_or(AssetError::UnknownRuntimeKind(id))
+        .product_kind(AssetProductRef::primary(id))?
+        .ok_or_else(|| AssetError::UnknownRuntimeKind(id).into())
 }
 
 type SceneDependencyValidator =

@@ -128,17 +128,17 @@ fn vs_mesh(vertex: Vertex, @builtin(instance_index) instance: u32) -> Varyings {
     let local = pose * vec4(vertex.position, 1.0);
     let world = draw.world_from_local * vec4(local.xyz, 1.0);
     let tangent = draw.world_from_local * pose * vec4(vertex.tangent.xyz, 0.0);
-    // Cofactors give the inverse transpose up to scale, including for scaled skin joints.
+    // Cofactors follow the deformed triangle winding. The fragment orients the resulting
+    // normal with front_facing, including for a reflected skin pose.
     let a = cross(pose[1].xyz, pose[2].xyz);
     let b = cross(pose[2].xyz, pose[0].xyz);
     let c = cross(pose[0].xyz, pose[1].xyz);
-    let skin_sign = select(1.0, -1.0, dot(pose[0].xyz, a) < 0.0);
-    let local_normal = mat3x3(a, b, c) * vertex.normal * skin_sign;
+    let local_normal = mat3x3(a, b, c) * vertex.normal;
     let normal = draw.normal_from_local * vec4(local_normal, 0.0);
     let world_sign = select(1.0, -1.0, (draw.flags & REFLECTED_TRANSFORM) != 0u);
     return Varyings(
         view.world_to_clip * world, world.xyz, unit(normal.xyz, vec3(0.0)),
-        vec4(unit(tangent.xyz, vec3(0.0)), vertex.tangent.w * world_sign * skin_sign),
+        vec4(unit(tangent.xyz, vec3(0.0)), vertex.tangent.w * world_sign),
         vertex.uv0, vertex.uv1, vertex.color, instance,
     );
 }

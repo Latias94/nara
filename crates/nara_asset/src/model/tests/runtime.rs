@@ -144,6 +144,63 @@ fn model_loader_checks_the_linked_clip_kind_and_product_payload_mode() {
     ));
 }
 
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+#[test]
+fn development_model_loader_checks_an_imported_link_kind() {
+    use std::fs;
+
+    use crate::{ImportedBundle, ImportedProduct, ImporterRegistry};
+
+    let reference = product(10, 0);
+    let clip = product(10, 5);
+    let bytes = ModelAsset::with_animations(Vec::new(), vec![clip])
+        .unwrap()
+        .encode_cooked()
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let assets = root.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(assets.join("model.fixture"), b"").unwrap();
+    fs::write(
+        assets.join("model.fixture.meta"),
+        format!(
+            "(id:\"{}\",importer:\"test.model\",settings:())",
+            reference.source_id()
+        ),
+    )
+    .unwrap();
+    let mut importers = ImporterRegistry::new();
+    importers
+        .register_adapter("test.model", "1", move |_, _| {
+            ImportedBundle::new(
+                ImportedProduct::new(reference, NpakEntryKind::Model, bytes.clone(), vec![clip]),
+                vec![ImportedProduct::new(
+                    clip,
+                    NpakEntryKind::Raw,
+                    vec![],
+                    vec![],
+                )],
+            )
+        })
+        .unwrap();
+    let source = RuntimeAssetSource::from_project_dir_with_importers(
+        root.path(),
+        "assets",
+        importers,
+        "test",
+    )
+    .unwrap();
+    let Err(AssetLoadError::Decode { source, .. }) =
+        prepare_asset_product(&source, reference, &ModelAssetLoader)
+    else {
+        panic!("model loader accepted an imported clip reference to a raw product");
+    };
+    assert!(matches!(source.downcast_ref::<ModelAssetLoaderError>(),
+        Some(ModelAssetLoaderError::Link(AssetError::WrongRuntimeProductKind {
+            reference, expected: NpakEntryKind::PropertyAnimation, actual: NpakEntryKind::Raw
+        })) if *reference == clip));
+}
+
 #[test]
 fn registering_after_one_loader_exists_does_not_change_the_registry() {
     let mut app = App::new();

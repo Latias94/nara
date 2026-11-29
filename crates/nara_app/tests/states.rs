@@ -1,7 +1,16 @@
 use std::time::Duration;
 
-use nara_app::{App, CoreStage, FrameIntent, NextState, OnEnter, OnExit, State, StateTransition};
-use nara_ecs::{Res, ResMut, Resource};
+use nara_app::{
+    App, CoreStage, ExecutionProfile, FrameIntent, NextState, OnEnter, OnExit, RuntimeTimeSettings,
+    State, StateTransition,
+};
+use nara_ecs::{
+    Res, ResMut, Resource, ScheduleLabel, World,
+    bevy_ecs::{
+        error::{BevyError, ErrorContext},
+        schedule::{FixedBitSet, SystemExecutor, SystemSchedule},
+    },
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Flow {
@@ -13,6 +22,24 @@ enum Flow {
 
 #[derive(Default, Resource)]
 struct Trace(Vec<(&'static str, Flow)>);
+
+struct UnexpectedExecutor;
+
+impl SystemExecutor for UnexpectedExecutor {
+    fn init(&mut self, _: &SystemSchedule) {}
+
+    fn run(
+        &mut self,
+        _: &mut SystemSchedule,
+        _: &mut World,
+        _: Option<&FixedBitSet>,
+        _: fn(BevyError, ErrorContext),
+    ) {
+        panic!("state hooks must use the selected execution profile");
+    }
+
+    fn set_apply_final_deferred(&mut self, _: bool) {}
+}
 
 #[test]
 fn lifecycle_hooks_run_once_and_publish_state_before_simulation() {
@@ -51,6 +78,17 @@ fn lifecycle_hooks_run_once_and_publish_state_before_simulation() {
         .unwrap()
         .add_systems(CoreStage::FixedUpdate, record("tick"))
         .unwrap();
+    app.set_execution_profile(ExecutionProfile::Serial).unwrap();
+    for label in [
+        OnEnter(Flow::Title).intern(),
+        OnExit(Flow::Title).intern(),
+        OnEnter(Flow::Playing).intern(),
+    ] {
+        app.get_schedule_mut(label)
+            .unwrap()
+            .unwrap()
+            .set_executor(UnexpectedExecutor);
+    }
 
     app.step_fixed(Duration::from_millis(16)).unwrap();
     assert_eq!(
@@ -80,6 +118,59 @@ fn lifecycle_hooks_run_once_and_publish_state_before_simulation() {
             ("tick", Flow::Finished),
         ]
     );
+}
+
+#[test]
+fn a_paused_frame_keeps_pending_state_until_an_exact_step_or_resume() {
+    let mut app = App::new();
+    app.insert_resource(RuntimeTimeSettings::default().with_paused(true))
+        .unwrap()
+        .init_state::<Flow>()
+        .unwrap()
+        .init_resource::<Trace>()
+        .unwrap()
+        .add_systems(OnEnter(Flow::Title), record("enter"))
+        .unwrap()
+        .add_systems(OnExit(Flow::Title), record("exit"))
+        .unwrap()
+        .add_systems(OnEnter(Flow::Playing), record("enter"))
+        .unwrap()
+        .add_systems(StateTransition, record("transition"))
+        .unwrap()
+        .add_systems(CoreStage::FixedUpdate, record("tick"))
+        .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<NextState<Flow>>()
+        .set(Flow::Playing);
+
+    let step = Duration::from_millis(16);
+    let paused = app.update_with_delta(step).unwrap();
+    assert!(paused.status.simulation_paused);
+    assert_eq!(app.world().resource::<Trace>().0, [("enter", Flow::Title)]);
+
+    app.step_fixed(step).unwrap();
+    assert_eq!(
+        app.world().resource::<Trace>().0,
+        [
+            ("enter", Flow::Title),
+            ("transition", Flow::Title),
+            ("exit", Flow::Title),
+            ("enter", Flow::Playing),
+            ("tick", Flow::Playing),
+        ]
+    );
+
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<NextState<Flow>>().set(Flow::Finished);
+    app.update_with_delta(step).unwrap();
+    assert_eq!(*app.world().resource::<State<Flow>>().get(), Flow::Playing);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(false);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(*app.world().resource::<State<Flow>>().get(), Flow::Finished);
 }
 
 fn record(label: &'static str) -> impl Fn(Res<State<Flow>>, ResMut<Trace>) {

@@ -173,8 +173,9 @@ impl PhysicsWorld2d {
     /// motion can follow an existing rounded corner contact.
     ///
     /// The starting support contributes its committed point velocity over `delta`, including the
-    /// takeoff step. Physics sweeps that carry against other obstacles and tests ground against
-    /// the support's predicted translation. This query leaves the supplied pose and world intact.
+    /// takeoff step. Landing on a different support ends the starting platform's carry. Physics
+    /// sweeps that carry against other obstacles and tests ground against the support's predicted
+    /// translation. This query leaves the supplied pose and world intact.
     pub fn move_platformer(
         &self,
         character: &PlatformerCharacter,
@@ -297,10 +298,18 @@ impl<'a> PlatformerSweep<'a> {
             ground = Some(hit);
         }
 
+        let end = Pose::from_translation(translation) * pose;
+        if !taking_off && ground.is_none() {
+            ground = if translation == Vector::ZERO {
+                starting_ground
+            } else {
+                self.ground_hit(&end, probe, None)
+            };
+        }
         if let Some(support) = starting_ground
+            && ground.is_none_or(|hit| hit.collider == support.collider)
             && let Some(carry) = support.carry(&self.solids, seconds)
         {
-            let end = Pose::from_translation(translation) * pose;
             validate_sweep(
                 &self.character.shape,
                 PhysicsPose2d::from_native(&end),
@@ -309,9 +318,10 @@ impl<'a> PlatformerSweep<'a> {
             let obstacles = self.without_collider(support.collider);
             // The support moves with the character during this sweep. Its old pose would block
             // descending lifts, so sweep against other obstacles and probe it in its own frame.
-            let (carried, _) = obstacles.sweep_movement(&controller, end, carry, &mut result);
+            let (carried, carried_landed) =
+                obstacles.sweep_movement(&controller, end, carry, &mut result);
             translation += carried;
-            if !taking_off {
+            if !taking_off || carried_landed {
                 let relative_end = Pose::from_translation(carried - carry) * end;
                 validate_shape_pose(&self.character.shape, &relative_end)?;
                 ground = GroundHit::nearer(
@@ -319,12 +329,6 @@ impl<'a> PlatformerSweep<'a> {
                     self.ground_hit(&relative_end, probe, Some(support.collider)),
                 );
             }
-        } else if !taking_off && ground.is_none() {
-            ground = if translation == Vector::ZERO {
-                starting_ground
-            } else {
-                self.ground_hit(&(Pose::from_translation(translation) * pose), probe, None)
-            };
         }
         result.translation = scene_vector(translation);
         result.grounded = ground.is_some();

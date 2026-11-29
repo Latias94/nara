@@ -460,10 +460,9 @@ fn stick_drift_and_held_deflections_do_not_navigate_new_pages() {
     advance(&mut runtime, [stick(X, 0.87)]);
     runtime.drive(Duration::from_millis(500)).unwrap();
     assert_eq!(focused(&runtime), None);
-    advance(&mut runtime, [stick(X, 0.2), stick(Y, -0.9)]);
+    advance(&mut runtime, [stick(Y, -0.9), stick(X, 0.2)]);
     assert_eq!(focused(&runtime), None);
-    advance(&mut runtime, [stick(Y, 0.0)]);
-    advance(&mut runtime, [stick(X, 0.87)]);
+    advance(&mut runtime, [stick(Y, 0.0), stick(X, 0.87)]);
     assert_eq!(focused(&runtime), Some(next));
     runtime.finish().unwrap();
 }

@@ -49,6 +49,10 @@ pub enum AssetError {
     UnresolvedPath(AssetPath),
     UnknownRuntimeKind(nara_core::AssetId),
     UnknownRuntimeProductKind(AssetProductRef),
+    RuntimeProductLookup {
+        reference: AssetProductRef,
+        message: String,
+    },
     WrongRuntimeKind {
         id: nara_core::AssetId,
         expected: crate::NpakEntryKind,
@@ -134,6 +138,10 @@ impl Display for AssetError {
             Self::UnknownRuntimeProductKind(reference) => write!(
                 formatter,
                 "the runtime source has no known kind for product '{reference}'"
+            ),
+            Self::RuntimeProductLookup { reference, message } => write!(
+                formatter,
+                "could not determine the kind of product '{reference}': {message}"
             ),
             Self::WrongRuntimeKind {
                 id,
