@@ -158,9 +158,10 @@ impl PooledTextureDescriptor {
 }
 
 fn estimated_allocation_bytes(descriptor: &wgpu::TextureDescriptor<'_>) -> u64 {
-    // WGPU's block footprint covers all mips and layers at one sample per texel.
-    descriptor
-        .theoretical_memory_footprint()
+    (0..descriptor.mip_level_count)
+        .filter_map(|mip| descriptor.mip_level_size(mip))
+        .map(|size| descriptor.format.theoretical_memory_footprint(size))
+        .fold(0, u64::saturating_add)
         .saturating_mul(u64::from(descriptor.sample_count))
 }
 

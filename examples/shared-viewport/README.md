@@ -26,7 +26,7 @@ cargo tree --manifest-path $manifest --locked --invert wgpu --depth 1
 cargo run --manifest-path $manifest --locked --release
 ```
 
-Confirm a single `wgpu 30.0.0` package at revision `cddb2f5d80dc0009b2ef6767635140cacf90a007`.
+Confirm a single `wgpu 30.0.2` package from crates.io.
 Set `WGPU_BACKEND` to `dx12` or `vulkan` to record evidence for a specific Windows backend.
 On a multi-GPU system, set `WGPU_ADAPTER_NAME` to a distinctive part of the display-capable
 adapter's name. Each native window checks the selected adapter against its own surface.

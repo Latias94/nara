@@ -21,7 +21,7 @@ pub enum SurfaceError {
 
 pub struct DesktopSurface {
     pub window: WindowId,
-    pub handle: wgpu::Surface<'static>,
+    handle: wgpu::Surface<'static>,
     lease: WindowSurfaceLease,
     configured: Option<ConfiguredSurface>,
 }
@@ -34,26 +34,49 @@ struct ConfiguredSurface {
     present_mode: wgpu::PresentMode,
 }
 
-pub enum SurfaceAcquisition {
-    Ready(SurfaceFrame),
+pub enum SurfaceAcquisition<'surface> {
+    Ready(SurfaceFrame<'surface>),
     Retry,
     Occluded,
     Reconfigure,
     Lost,
 }
 
-pub struct SurfaceFrame {
-    pub texture: wgpu::SurfaceTexture,
+/// A drawable frame that keeps its surface borrowed through presentation or discard.
+pub struct SurfaceFrame<'surface> {
+    texture: wgpu::SurfaceTexture,
     configured: ConfiguredSurface,
+    _surface: &'surface wgpu::Surface<'static>,
 }
 
-impl SurfaceFrame {
+impl SurfaceFrame<'_> {
     pub fn format(&self) -> wgpu::TextureFormat {
         self.configured.format
     }
 
     pub fn present_mode(&self) -> wgpu::PresentMode {
         self.configured.present_mode
+    }
+
+    pub fn extent(&self) -> Extent2d {
+        let size = self.texture.texture.size();
+        Extent2d {
+            width: size.width,
+            height: size.height,
+        }
+    }
+
+    pub fn create_view(&self) -> wgpu::TextureView {
+        self.texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor {
+                format: Some(self.format()),
+                ..Default::default()
+            })
+    }
+
+    pub fn present(self, queue: &wgpu::Queue) {
+        queue.present(self.texture);
     }
 }
 
@@ -74,6 +97,10 @@ impl DesktopSurface {
 
     pub fn generation(&self) -> u64 {
         self.lease.surface_generation()
+    }
+
+    pub(super) fn compatible_surface(&self) -> &wgpu::Surface<'static> {
+        &self.handle
     }
 
     pub fn configure(
@@ -102,7 +129,19 @@ impl DesktopSurface {
         Ok(true)
     }
 
-    pub fn acquire(&mut self) -> Result<SurfaceAcquisition, SurfaceError> {
+    /// Acquires a frame that must be presented or dropped before releasing its surface.
+    ///
+    /// ```compile_fail
+    /// use nara_render_core::gpu::{DesktopSurface, SurfaceAcquisition};
+    ///
+    /// fn release_while_acquired(mut surface: DesktopSurface) {
+    ///     if let Ok(SurfaceAcquisition::Ready(frame)) = surface.acquire() {
+    ///         surface.release().unwrap();
+    ///         drop(frame);
+    ///     }
+    /// }
+    /// ```
+    pub fn acquire(&mut self) -> Result<SurfaceAcquisition<'_>, SurfaceError> {
         use wgpu::CurrentSurfaceTexture;
 
         if !self.lease.can_acquire_frame() {
@@ -129,6 +168,7 @@ impl DesktopSurface {
         Ok(SurfaceAcquisition::Ready(SurfaceFrame {
             texture,
             configured,
+            _surface: &self.handle,
         }))
     }
 

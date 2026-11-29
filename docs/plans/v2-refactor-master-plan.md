@@ -15,7 +15,7 @@ indexes the accepted decisions. Use the detailed specs in the v2 handoff bundle 
 Use Windows and PowerShell for the local desktop gates. Use Rust 1.95 and edition 2024, reuse
 `target`, and run one Cargo command at a time per checkout. Set `CARGO_BUILD_JOBS=1` for substantial
 local builds. During integrated development, use an explicit local Cargo override for the affected
-Open-GPUI crates and keep the resolved WGPU source and revision identical in both repositories.
+Open-GPUI crates and keep the resolved WGPU source and version identical in both repositories.
 Keep `repo-ref/` read-only.
 
 Measure reductions against the tagged trees with the same package and source-counting rules for
@@ -874,7 +874,8 @@ warm frames with zero new GPU buffers and textures.
 The locked all-feature workspace suite passed 1,146 tests on Windows. The focused asset,
 adapter, project, and scene run passed 315 tests. The locked editor and shared-viewport
 all-target checks, the Wasm runtime core check, and the dependency and source boundary check
-passed.
+passed. [Integration notes](../architecture/baozi-and-fret-integration.md#baozi) describe the
+adapter's mappings and runtime limits.
 
 ### Physically based environments, local shadows, and multisampling
 
@@ -899,6 +900,36 @@ The subviewport probe found 82 antialiased edge pixels and changed one typed mat
 preserving the other instance and the preceding view. Each probe rendered eight consecutive
 frames without creating GPU textures or buffers. The editor, shared viewport, material-only
 facade, and Wasm checks passed. Night Relay passed 37 tests.
+
+### Fret HUD bridge
+
+The [standalone bridge](../../examples/fret-bridge/README.md) records Fret into the final color
+attachment on Nara's device, queue, and command encoder. It renders over a PBR camera or an
+empty window target. A retained HUD keeps its prepared GPU state until its draw list or target
+changes. The default graph uses the vendored Winit and omits `fret-host`, `nara_ui`, and
+`nara_render_2d`. Enabling `stock-ui` exercises disabling `UiPlugin` in the plugin group.
+
+On Windows with an RTX 4090, DX12 and Vulkan matched 13,608 HUD pixels across the PBR and
+zero-camera readbacks. The window probes on both backends checked input consumption and
+gameplay passthrough, cursor layers, ECS actions, audio submission, and the originating
+gamepad's rumble request. CJK preedit moved the logical candidate area with the caret after
+presentation, then the commit changed the HUD. Each mode observed eight steady frames with
+zero Nara buffer or texture creations, zero net growth in Fret's buffer and texture counters, and
+zero Fret instance or atlas upload bytes. Twelve bridge tests passed, including a real file
+notification that retained the HUD during an invalid edit and applied the subsequent valid edit.
+Native candidate selection and physical audio
+and rumble were outside those probes. The pinned Fret release supplies six cursor icons and
+uses a fixed depth comparison for world-space UI, so the bridge exercises the screen overlay.
+[Integration notes](../architecture/baozi-and-fret-integration.md#fret) record the host-side
+decisions and remaining Fret interfaces.
+
+The active Nara and Open-GPUI lockfiles each resolve one crates.io `wgpu` 30.0.2. Both Windows
+backends passed the immediate-data tile and sprite regression and the shared viewport's native
+resize, paused refresh, and 120-frame resource reuse sample. The locked editor all-target
+check passed. Open-GPUI's renderer-owned Vulkan lifecycle probe passed. The two independent
+raw WGPU probes still panic in 30.0.2 if a surface is destroyed with an acquired texture live.
+Nara borrows the surface for the lifetime of each acquired frame and presents or discards it
+before surface release or reconfiguration.
 
 ## Open-GPUI packages
 

@@ -233,7 +233,7 @@ impl DesktopPresentationDriver {
             if self.renderer.is_none() {
                 let context = GpuContext::request_with_requirements(
                     instance,
-                    Some(&surface.handle),
+                    Some(surface.compatible_surface()),
                     world
                         .get_resource::<GpuDeviceRequirements>()
                         .cloned()
@@ -271,7 +271,9 @@ impl DesktopPresentationDriver {
                 return Ok(FrameProgress::Skipped);
             }
         }
-        let acquired = match surface.acquire() {
+        let surface_generation = surface.generation();
+        let acquisition = surface.acquire();
+        let acquired = match acquisition {
             Ok(SurfaceAcquisition::Ready(acquired)) => acquired,
             Ok(SurfaceAcquisition::Retry) => return Ok(FrameProgress::Retry),
             Ok(SurfaceAcquisition::Occluded) => return Ok(FrameProgress::Skipped),
@@ -290,22 +292,15 @@ impl DesktopPresentationDriver {
                 return Ok(FrameProgress::Retry);
             }
         };
-        let size = acquired.texture.texture.size();
-        if size.width != extent.width || size.height != extent.height {
+        if acquired.extent() != extent {
+            drop(acquired);
             surface.invalidate();
             self.clear_display(world, id);
             return Ok(FrameProgress::Retry);
         }
         let format = acquired.format();
         let present_mode = acquired.present_mode();
-        let surface_generation = surface.generation();
-        let view = acquired
-            .texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor {
-                format: Some(format),
-                ..Default::default()
-            });
+        let view = acquired.create_view();
         let attachment = RenderTargetView {
             view: &view,
             format,
@@ -316,7 +311,7 @@ impl DesktopPresentationDriver {
             Err(error) => return frame_error(world, error),
         };
         drop(view);
-        renderer.context().queue().present(acquired.texture);
+        acquired.present(renderer.context().queue());
         renderer.check_errors().map_err(desktop_error)?;
 
         renderer

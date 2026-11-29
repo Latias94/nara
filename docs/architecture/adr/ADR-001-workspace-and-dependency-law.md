@@ -9,9 +9,9 @@ Organize Nara around the headless core, game runtime, and project and editor lay
 - Keep the core dimension-independent and free of GPU and windowing dependencies. Keep shipping
   games free of `nara_project`, `nara_editor*`, and Open-GPUI packages. Keep `nara_editor_core` free
   of UI frameworks. Only the desktop shell wires these pieces together.
-- Use the same WGPU source, revision, and version across Nara and Open-GPUI. The v2 baseline pins
-  WGPU 30.0.0 to `cddb2f5d80dc0009b2ef6767635140cacf90a007`. Require one `wgpu` package identity
-  per lockfile and compare the complete sources. Run
+- Use crates.io `wgpu` at `=30.0.2` across Nara, Open-GPUI, and the Fret bridge. Match the
+  registry source and version because these integrations pass WGPU types across crate boundaries.
+  Require one `wgpu` package identity per lockfile. Run
   `cargo tree --locked --workspace --all-features --invert wgpu --depth 1` to detect an ambiguous
   package selection and list the workspace packages that use WGPU.
 - Use the normal crate APIs or consolidate the owners when crates need shared internals. Eliminate

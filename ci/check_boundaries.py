@@ -23,15 +23,12 @@ def check_dependencies(package, forbidden, *features):
 
 
 def check_wgpu():
-    expected = (
-        "30.0.0",
-        "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007"
-        "#cddb2f5d80dc0009b2ef6767635140cacf90a007",
-    )
+    expected = ("30.0.2", "registry+https://github.com/rust-lang/crates.io-index")
     for path in (
         "Cargo.lock",
         "crates/nara_editor/Cargo.lock",
         "reference-game/Cargo.lock",
+        "examples/fret-bridge/Cargo.lock",
         "examples/shared-viewport/Cargo.lock",
     ):
         with Path(path).open("rb") as locked:
@@ -81,8 +78,9 @@ if __name__ == "__main__":
     ui = r"(?:open[-_]gpui|gpui)(?:[-_]|$)"
     editor = rf"{ui}|nara[-_](?:editor|tooling)(?:[-_]|$)|dear[-_]imgui"
     model_parser = r"baozi(?:[-_]|$)|nara_import_baozi$"
-    shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$|{model_parser}")
-    check_dependencies("nara", re.compile(rf"{editor}|ctrlc$|{model_parser}"), "--all-features")
+    fret = r"fret(?:[-_]|$)"
+    shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$|{model_parser}|{fret}")
+    check_dependencies("nara", re.compile(rf"{editor}|ctrlc$|{model_parser}|{fret}"), "--all-features")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):
         check_dependencies(
             "nara", re.compile(r"^(nara_render_2d|nara_ui)$"),
@@ -104,6 +102,10 @@ if __name__ == "__main__":
     check_dependencies(
         "nara-reference-game", re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image)$"),
         "--manifest-path", "reference-game/Cargo.toml", "--no-default-features", "--features", "desktop",
+    )
+    check_dependencies(
+        "nara-fret-bridge", re.compile(rf"{editor}|^(?:fret-host|nara_ui|nara_render_2d)$"),
+        "--manifest-path", "examples/fret-bridge/Cargo.toml",
     )
     check_dependencies("nara_project", re.compile(rf"{editor}|^(?:wgpu|winit)$"), "--all-features")
     check_dependencies("nara_import_baozi", re.compile(rf"{editor}|^(?:wgpu|winit)$"))
