@@ -35,7 +35,7 @@ pub struct DefaultPlugins {
         feature = "desktop-winit",
         feature = "render-wgpu",
         feature = "gamepad",
-        windows
+        any(windows, target_os = "macos")
     ))]
     gamepad: bool,
 }
@@ -66,7 +66,7 @@ impl DefaultPlugins {
                 feature = "desktop-winit",
                 feature = "render-wgpu",
                 feature = "gamepad",
-                windows
+                any(windows, target_os = "macos")
             ))]
             gamepad: true,
         }
@@ -85,7 +85,7 @@ impl DefaultPlugins {
                 feature = "desktop-winit",
                 feature = "render-wgpu",
                 feature = "gamepad",
-                windows
+                any(windows, target_os = "macos")
             ))]
             gamepad: false,
         }
@@ -97,7 +97,7 @@ impl DefaultPlugins {
             feature = "desktop-winit",
             feature = "render-wgpu",
             feature = "gamepad",
-            windows
+            any(windows, target_os = "macos")
         ))]
         {
             let mut plugins = self;
@@ -108,7 +108,7 @@ impl DefaultPlugins {
             feature = "desktop-winit",
             feature = "render-wgpu",
             feature = "gamepad",
-            windows
+            any(windows, target_os = "macos")
         )))]
         self
     }
@@ -178,9 +178,9 @@ impl PluginGroup for DefaultPlugins {
             not(target_family = "wasm")
         ))]
         if let Some(window) = self.window {
-            #[cfg(all(feature = "gamepad", windows))]
+            #[cfg(all(feature = "gamepad", any(windows, target_os = "macos")))]
             let plugins = if self.gamepad {
-                plugins.add_default::<nara_input::GilrsInputPlugin>()
+                plugins.add_default::<nara_input::GamepadPlugin>()
             } else {
                 plugins
             };

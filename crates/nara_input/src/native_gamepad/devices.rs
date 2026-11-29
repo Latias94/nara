@@ -3,6 +3,8 @@ use std::{error::Error, fmt, sync::Arc};
 use crate::{InputSeatId, InputWindowId};
 use nara_ecs::Resource;
 
+use super::DeviceId;
+
 /// The window and seat that receive a controller's input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GamepadRoute {
@@ -22,38 +24,38 @@ impl GamepadRoute {
 /// Tokens have no constructor, serialization or persistent hardware identity. A reconnect,
 /// including one with the same native label, produces a different token.
 #[derive(Debug, Clone)]
-pub struct GilrsDeviceToken {
-    pub(crate) owner: Arc<()>,
-    pub(crate) serial: u64,
+pub struct GamepadDeviceToken {
+    pub(super) owner: Arc<()>,
+    pub(super) serial: u64,
 }
 
-impl PartialEq for GilrsDeviceToken {
+impl PartialEq for GamepadDeviceToken {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.owner, &other.owner) && self.serial == other.serial
     }
 }
 
-impl Eq for GilrsDeviceToken {}
+impl Eq for GamepadDeviceToken {}
 
 /// Read-only metadata for a currently connected native device.
 #[derive(Debug)]
-pub struct GilrsDevice {
-    pub(crate) token: GilrsDeviceToken,
-    pub(crate) name: String,
-    pub(crate) route: Option<GamepadRoute>,
-    pub(crate) emitted_route: Option<GamepadRoute>,
-    pub(crate) native: gilrs::GamepadId,
-    pub(crate) supports_rumble: bool,
+pub struct GamepadDevice {
+    pub(super) token: GamepadDeviceToken,
+    pub(super) name: String,
+    pub(super) route: Option<GamepadRoute>,
+    pub(super) emitted_route: Option<GamepadRoute>,
+    pub(super) native: DeviceId,
+    pub(super) supports_rumble: bool,
 }
 
-impl GilrsDevice {
+impl GamepadDevice {
     #[must_use]
     pub const fn id(&self) -> u64 {
         self.token.serial
     }
 
     #[must_use]
-    pub fn token(&self) -> GilrsDeviceToken {
+    pub fn token(&self) -> GamepadDeviceToken {
         self.token.clone()
     }
 
@@ -67,7 +69,7 @@ impl GilrsDevice {
         self.route
     }
 
-    /// Whether force feedback is enabled and Gilrs reports a two-motor effect for this device.
+    /// Whether the active provider can play rumble on this connection.
     #[must_use]
     pub const fn supports_rumble(&self) -> bool {
         self.supports_rumble
@@ -92,12 +94,12 @@ impl Error for GamepadAssignmentError {}
 
 /// Bounded connected-device inventory and explicit per-device assignment owner.
 ///
-/// Changes take effect when the native event queue next drains. Unassignment stays in effect
+/// Changes take effect at the start of the next native input poll. Unassignment stays in effect
 /// for that connection until explicitly changed.
 #[derive(Debug, Resource)]
-pub struct GilrsDevices {
-    pub(crate) owner: Arc<()>,
-    pub(crate) devices: Vec<GilrsDevice>,
+pub struct GamepadDevices {
+    pub(super) owner: Arc<()>,
+    pub(super) devices: Vec<GamepadDevice>,
     pub(super) state: InventoryState,
     pub(super) capacity_warned: bool,
 }
@@ -110,7 +112,7 @@ pub(super) enum InventoryState {
     Closed,
 }
 
-impl GilrsDevices {
+impl GamepadDevices {
     /// Whether the native backend started successfully, even if no controller is connected yet.
     #[must_use]
     pub fn is_available(&self) -> bool {
@@ -118,25 +120,25 @@ impl GilrsDevices {
     }
 
     #[must_use]
-    pub fn connected(&self) -> &[GilrsDevice] {
+    pub fn connected(&self) -> &[GamepadDevice] {
         &self.devices
     }
 
     pub fn assign(
         &mut self,
-        token: &GilrsDeviceToken,
+        token: &GamepadDeviceToken,
         route: GamepadRoute,
     ) -> Result<(), GamepadAssignmentError> {
         self.set_route(token, Some(route))
     }
 
-    pub fn unassign(&mut self, token: &GilrsDeviceToken) -> Result<(), GamepadAssignmentError> {
+    pub fn unassign(&mut self, token: &GamepadDeviceToken) -> Result<(), GamepadAssignmentError> {
         self.set_route(token, None)
     }
 
     fn set_route(
         &mut self,
-        token: &GilrsDeviceToken,
+        token: &GamepadDeviceToken,
         route: Option<GamepadRoute>,
     ) -> Result<(), GamepadAssignmentError> {
         if !Arc::ptr_eq(&self.owner, &token.owner) {

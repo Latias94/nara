@@ -20,6 +20,8 @@ cargo run --locked --manifest-path $manifest
   D-pad move focus. Enter or the South button activates the focused control.
 - Pass `--features native-devices` before `--` to use the system audio sink and gamepad provider.
   Pulse plays a short sound and requests a light rumble on the controller that activated it.
+  Windows and Linux play the pulse on compatible controllers. The macOS GameController
+  provider supplies input and reports rumble as unavailable.
 - Pass `-- --menu` to open the HUD without the scene. Pass `-- --template path/to/hud.fret` to
   watch and reload an editable copy of `assets/hud.fret` as it changes.
 - Focus **Callsign** to edit text. The bridge updates the window's IME area from the caret in the

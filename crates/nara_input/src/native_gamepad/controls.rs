@@ -1,4 +1,4 @@
-use gilrs::{Axis, Button};
+use ::gilrs::{Axis, Button};
 
 use crate::{GamepadAxis, GamepadButton};
 

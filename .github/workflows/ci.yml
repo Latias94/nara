@@ -58,7 +58,9 @@ jobs:
           python-version: 3.13.17
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libasound2-dev libudev-dev pkg-config
+        run: >-
+          sudo apt-get update && sudo apt-get install --yes --no-install-recommends
+          libasound2-dev libclang-dev libpipewire-0.3-dev libudev-dev pkg-config
       - name: Check dependency and source boundaries
         run: python ci/check_boundaries.py
       - name: Resolve a single WGPU package
@@ -75,6 +77,16 @@ jobs:
           cargo check --locked -p nara --example platformer_demo --no-default-features
           --features scene-cooked,physics-2d,presentation-2d,desktop-winit,render-wgpu
       - run: cargo check --workspace --locked --all-features --all-targets
+      - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        if: runner.os == 'macOS'
+        with:
+          tool: nextest@0.9.138
+          fallback: none
+      - name: Test GameController event ordering
+        if: runner.os == 'macOS'
+        run: >-
+          cargo nextest run --locked -p nara_input --features gamepad --lib
+          -E 'test(/^native_gamepad::apple::/)' --no-tests fail
 
   engine-tests:
     name: Core engine tests (${{ matrix.os }})

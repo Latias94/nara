@@ -196,12 +196,15 @@ fn desktop_app(
 ) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     let plugins = DefaultPlugins::new(TITLE).with_window_size(WINDOW_SIZE.0, WINDOW_SIZE.1);
-    if process_owned_gamepad {
-        app.add_plugins(plugins.without_gamepad())?;
-        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        app.add_plugin(nara::input::GilrsInputPlugin::process_owned(true))?;
+    let process_owned_gamepad = process_owned_gamepad && cfg!(any(windows, target_os = "linux"));
+    app.add_plugins(if process_owned_gamepad {
+        plugins.without_gamepad()
     } else {
-        app.add_plugins(plugins)?;
+        plugins
+    })?;
+    #[cfg(any(windows, target_os = "linux"))]
+    if process_owned_gamepad {
+        app.add_plugin(nara::input::GamepadPlugin::process_owned(true))?;
     }
     app.world_mut()?
         .resource_mut::<AudioMixer>()

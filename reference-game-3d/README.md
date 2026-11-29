@@ -21,7 +21,7 @@ cargo run --locked -p nara_project --features baozi-importer -- cook reference-g
 cargo run --locked --manifest-path reference-game-3d/Cargo.toml
 ```
 
-On Linux, install the ALSA development headers for desktop audio. Use
+On Linux, install the [desktop audio build dependencies](../README.md#build-and-test). Use
 `-- --archive <game.npak>` to select a different cooked archive.
 
 ## Export and verify

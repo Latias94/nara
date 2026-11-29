@@ -151,8 +151,10 @@ Verify the external UI contract in a native window.
 cargo run --locked --example external_ui_smoke --features desktop-winit,presentation-ui,render-wgpu
 ```
 
-On Linux, audio device support requires the ALSA development headers. Optional gamepad support
-requires the libudev development headers.
+On Linux, desktop audio builds require `libasound2-dev`, `libpipewire-0.3-dev`, `libclang-dev`,
+and `pkg-config` on Debian and Ubuntu. The audio backend prefers an available PipeWire service
+and can fall back to ALSA when the service is absent. Desktop audio binaries link to the
+PipeWire and ALSA client libraries in either case. Optional gamepad support requires `libudev-dev`.
 
 Create a standalone project from the engine checkout. The destination's parent must exist.
 

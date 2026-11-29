@@ -87,6 +87,11 @@ audio submission, and the rumble request. It uses a synthetic seat on the actual
 [Input bridge](../../examples/fret-bridge/src/input.rs)
 · [Window probe](../../examples/fret-bridge/src/probe.rs)
 
+The interactive `native-devices` mode needs the process-owned Gilrs provider for physical
+rumble on Windows and for evdev on Linux. The reusable Windows provider supplies input with
+force feedback disabled. On macOS the bridge uses the main-thread GameController provider,
+which reports rumble as unavailable. [Bridge entry point](../../examples/fret-bridge/src/main.rs)
+
 Fret receives CJK preedit and commit events. The bridge derives the candidate area from Fret's
 active UTF-16 caret and laid-out text bounds. It publishes the area in logical pixels when the
 corresponding swapchain frame presents and clears it on surface invalidation. Fret's Parley

@@ -13,8 +13,15 @@ nara_ecs.workspace = true
 serde = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 
-[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 gilrs = { version = "=0.11.2", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6.2", optional = true }
+dispatch2 = { version = "0.3.1", optional = true }
+objc2 = { version = "0.6.4", optional = true }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSNotification", "NSObject", "NSOperation", "NSString", "block2"], optional = true }
+objc2-game-controller = { version = "0.3.2", default-features = false, features = ["std", "GCController", "GCControllerAxisInput", "GCControllerButtonInput", "GCControllerDirectionPad", "GCControllerElement", "GCDevice", "GCExtendedGamepad", "GCPhysicalInputProfile", "block2", "dispatch2"], optional = true }
 
 [dev-dependencies]
 ron.workspace = true
@@ -22,6 +29,6 @@ serde_json.workspace = true
 
 [features]
 default = []
-gamepad = ["dep:gilrs"]
+gamepad = ["dep:block2", "dep:dispatch2", "dep:gilrs", "dep:objc2", "dep:objc2-foundation", "dep:objc2-game-controller"]
 serde = ["dep:serde"]
 replay = ["dep:thiserror"]

@@ -35,16 +35,24 @@ configuration during the next resolution. Read fresh slots after each edit.
 
 ## Native gamepads
 
-With `nara/gamepad`, desktop `DefaultPlugins` installs reusable Windows Gaming Input on Windows.
-To specify native setup yourself, use `.without_gamepad()` and add `GilrsInputPlugin` after
-`InputPlugin`. Standalone games on Linux, macOS, or Windows can select `process_owned(true)` to
-enable the pinned Gilrs force-feedback worker. The process-owned backend relies on process exit
-for final worker shutdown. Linux builds require `libudev-dev` and `pkg-config`.
+With `nara/gamepad`, desktop `DefaultPlugins` installs Windows Gaming Input on Windows and
+GameController on macOS. To choose the initial route or device limits, use `.without_gamepad()`
+and add `GamepadPlugin` after `InputPlugin`. Run the macOS provider on the application's main
+thread. It uses the default main handler queue and unclaimed extended-gamepad handlers. A host
+that manages GameController itself can leave the provider disabled with `.without_gamepad()`.
+Closing the runtime removes the handlers it owns. When the event queue fills, the provider
+coalesces axis samples first and reconciles the control state if digital edges exceed capacity.
 
-The default route is the first window and primary seat. Use `GilrsDevices` to check availability
-and assign controllers, `GamepadButton::code()` and `GamepadAxis::code()` for bindings, and
-`Messages<GamepadRumble>` to request pulses or stops. Failed native initialization keeps keyboard,
-mouse, and synthetic input available. Polling runs once before projection in ordinary frames and
-in exact fixed steps. Games that wait for explicit frame requests need to continue driving frames
-while controller input is enabled. See the
+Standalone games on Linux select `GamepadPlugin::process_owned(false)` to enable evdev. On
+Windows and Linux, pass `true` to enable rumble for devices that support it. This mode relies on
+process exit for the pinned Gilrs worker's final shutdown. Linux builds require `libudev-dev`
+and `pkg-config`.
+
+The default route is the first window and primary seat. Use `GamepadDevices` to check availability
+and assign controllers. Assignments take effect at the start of the next native poll. Use
+`GamepadButton::code()` and `GamepadAxis::code()` for bindings and
+`Messages<GamepadRumble>` to request pulses or stops on devices reporting `supports_rumble()`.
+Failed native initialization keeps keyboard, mouse, and synthetic input available. Polling runs
+once before projection in ordinary frames and exact fixed steps. Games that wait for explicit
+frame requests need to continue driving frames while controller input is enabled. See the
 [third-party notice](THIRD-PARTY-NOTICES.md) for controller mapping credits.

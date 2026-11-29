@@ -1,24 +1,28 @@
 use std::{collections::BTreeSet, time::Duration};
 
-use gilrs::{Gilrs, ff};
+use ::gilrs::{Gilrs, ff};
 use nara_app::AppExitRequests;
 use nara_ecs::{NonSendMut, Res, bevy_ecs::message::MessageReader};
 
-use super::{GilrsDevice, GilrsDevices, MAX_DEVICES, Native, NativeGilrs, warn};
+use super::{GamepadDevice, GamepadDevices, MAX_DEVICES, NativeGamepads, gilrs::Backend, warn};
 use crate::{GamepadRumble, InputEdge, InputEdgeKind, InputFrame, InputWindowEvent, InputWindowId};
 
 // Gilrs 0.11.2 drives force feedback on a 50 ms tick and does not acknowledge Stop.
 pub(super) const FF_CLOSE_GRACE: Duration = Duration::from_millis(100);
 
 pub(super) fn apply_native_rumble(
-    native: NonSendMut<NativeGilrs>,
-    devices: Res<GilrsDevices>,
+    native: NonSendMut<NativeGamepads>,
+    devices: Res<GamepadDevices>,
     frame: Res<InputFrame>,
     exit: Res<AppExitRequests>,
     mut messages: MessageReader<GamepadRumble>,
 ) {
-    let Native { gilrs, rumble, .. } = &mut *native.0.borrow_mut();
-    let Some(gilrs) = gilrs.as_mut().filter(|_| !rumble.disabled) else {
+    let mut native = native.0.borrow_mut();
+    let Some(Backend { gilrs, rumble, .. }) = native
+        .backend
+        .as_mut()
+        .filter(|backend| !backend.rumble.disabled)
+    else {
         messages.clear();
         return;
     };
@@ -31,7 +35,7 @@ pub(super) fn apply_native_rumble(
 
     let devices = devices.connected();
     let pending = pending_requests(
-        devices.iter().map(GilrsDevice::id),
+        devices.iter().map(GamepadDevice::id),
         messages.read().copied(),
     );
     for (device, request) in devices.iter().zip(pending) {
@@ -146,7 +150,7 @@ pub(super) struct NativeRumble {
 }
 
 impl NativeRumble {
-    fn play(&mut self, gilrs: &mut Gilrs, device: &GilrsDevice, pulse: Pulse) {
+    fn play(&mut self, gilrs: &mut Gilrs, device: &GamepadDevice, pulse: Pulse) {
         if self.disabled {
             return;
         }
@@ -164,7 +168,7 @@ impl NativeRumble {
     fn try_play(
         &mut self,
         gilrs: &mut Gilrs,
-        device: &GilrsDevice,
+        device: &GamepadDevice,
         pulse: Pulse,
     ) -> Result<(), ff::Error> {
         let target = Some(device.id());

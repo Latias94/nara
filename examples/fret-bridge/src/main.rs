@@ -97,8 +97,13 @@ fn main() -> BridgeResult<()> {
     }
 
     let mut app = App::new();
+    let process_owned_gamepad = !verify_window
+        && cfg!(all(
+            feature = "native-devices",
+            any(windows, target_os = "linux")
+        ));
     let plugins = DefaultPlugins::new("Fret on Nara").with_window_size(480, 320);
-    let plugins = if verify_window {
+    let plugins = if verify_window || process_owned_gamepad {
         plugins.without_gamepad()
     } else {
         plugins
@@ -106,7 +111,12 @@ fn main() -> BridgeResult<()> {
     let plugins = plugins.build();
     #[cfg(feature = "stock-ui")]
     let plugins = plugins.disable::<nara::ui::UiPlugin>();
-    app.add_plugins(plugins)?.add_plugin(FretBridge {
+    app.add_plugins(plugins)?;
+    #[cfg(all(feature = "native-devices", any(windows, target_os = "linux")))]
+    if process_owned_gamepad {
+        app.add_plugin(nara::input::GamepadPlugin::process_owned(true))?;
+    }
+    app.add_plugin(FretBridge {
         source,
         target: RenderTarget::Window(WindowId::PRIMARY),
     })?;

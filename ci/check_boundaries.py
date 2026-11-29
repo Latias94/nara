@@ -100,8 +100,9 @@ if __name__ == "__main__":
     fret = r"fret(?:[-_]|$)"
     shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$|{model_parser}|{fret}")
     export_assets = re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image|block_compression)$")
+    native_devices = r"cpal|gilrs|objc2-game-controller|pipewire"
     check_dependencies(
-        "nara", re.compile(rf"{export_assets.pattern}|^(?:nara_render_.*|nara_window|nara_audio|nara_ui|wgpu|winit|cpal|gilrs)$"),
+        "nara", re.compile(rf"{export_assets.pattern}|^(?:nara_render_.*|nara_window|nara_audio|nara_ui|wgpu|winit|{native_devices})$"),
         "--no-default-features", "--features", "headless",
     )
     for profile, other in (("2d", "3d"), ("3d", "2d")):

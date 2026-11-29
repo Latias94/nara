@@ -794,10 +794,8 @@ An Apple Silicon cross-check passed for the 3D scene facade, CoreAudio bindings,
 using BLAKE3's pure Rust configuration. The full PBR cross-check requires a macOS C toolchain
 for Zstd and is covered by the macOS workspace job once that job runs.
 
-Release sign-off still requires the intended external model importer and UI framework sources,
-Linux hardware with PipeWire and evdev, and macOS hardware with Metal, CoreAudio, and
-GameController. The hosted workflow includes a macOS compile matrix entry. A current hosted cold
-run is needed to measure the 15-minute target.
+The later [release qualification](#v010-api-and-feature-profiles) records the external
+integrations and the current platform status.
 
 ### Dimension-independent rendering and desktop presentation
 
@@ -1001,6 +999,39 @@ three clips, produced 27,183 changed pixels, and rendered 47 steady offscreen fr
 allocating GPU buffers or textures. The Xvfb window probe passed against the exported archive
 with Mesa's lavapipe ICD selected explicitly. The initial run with the default set of Vulkan
 ICDs reported a desktop window retirement error.
+
+#### Native device qualification
+
+`GamepadPlugin` exposes a shared device inventory and route API. WinRT and evdev use Gilrs.
+The macOS application main thread owns the GameController provider for extended gamepads.
+It coalesces analog samples under queue pressure and reconciles with the delivered control
+state of the same connection. `supports_rumble()` reports false on macOS. Linux device audio
+uses CPAL 0.18.2 with PipeWire and the ALSA fallback.
+
+Windows passed 101 focused input and audio tests, including the default audio output probe
+and two sequential Windows Gaming Input lifecycles. Night Relay passed 37 tests, and the Fret
+bridge passed 12 tests with all features. The Fret window probe passed on DX12 and Vulkan
+with both one PBR camera and zero cameras. Each run reported eight steady frames with zero
+GPU buffer or texture creation and zero Fret instance or atlas uploads.
+
+Ubuntu 26.04 under WSL2 passed the locked all-feature, all-target workspace check with PipeWire
+in 8 minutes 48 seconds using the existing target directory. The locked Fret `native-devices`
+configuration compiled there, and 99 focused input and audio tests passed. A PipeWire server
+with a null sink exposed the Nara playback stream in its graph. The same stream test passed
+against an ALSA null PCM with the PipeWire server absent. A Linux `uinput` controller exercised
+the evdev connection, South press and release, and disconnect through the native input plugin.
+With a one-event poll budget, the release reached the newly assigned seat on the same connection.
+These checks used virtual devices.
+
+From Windows, the `aarch64-apple-darwin` cross-check passed for the GameController and CoreAudio
+crates and for the `windowed_clear` facade using Winit and WGPU's Metal bindings. The six
+queue regression cases passed in a standalone Rust harness on Windows, and the macOS CI job
+selects those cases in the crate. Cross-checks compile the bindings and the facade's native
+configuration.
+
+Release sign-off still requires native Linux hardware results, macOS hardware results for
+Metal, CoreAudio, and GameController, and a timed cold hosted run of the release candidate.
+Tag `v0.1.0` after those gates pass.
 
 ## Open-GPUI packages
 

@@ -21,7 +21,11 @@ thiserror.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 symphonia-opus = "0.1.3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Enable PipeWire on the CPAL instance used by Kira. CPAL falls back to ALSA.
+cpal = { version = "=0.18.2", default-features = false, features = ["pipewire"], optional = true }
+
 [features]
 default = []
-device = ["kira/cpal"]
+device = ["kira/cpal", "dep:cpal"]
 scene-runtime = ["nara_scene/runtime"]
