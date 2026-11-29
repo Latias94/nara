@@ -11,12 +11,14 @@ use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMappi
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{
-    AmbientLight, DirectionalLight, Mesh3d, MeshSkin3d, PointLight, ProceduralSky, SkinnedMesh,
-    Skybox, SpotLight, StandardMaterial, resolve_image_product,
+    AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Mesh3d, MeshSkin3d, MsaaSamples,
+    PointLight, ProceduralSky, SkinnedMesh, Skybox, SpotLight, StandardMaterial,
+    resolve_image_product,
 };
 
 use super::{
-    environment::{EnvironmentCache, Irradiance},
+    ibl::IblSource,
+    local_shadows::{LocalShadowLight, POINT_FACE_COUNT},
     material::{Alpha, MaterialImages},
     mesh::MeshKey,
     shadows::CASCADE_COUNT,
@@ -46,7 +48,28 @@ pub(super) struct LightData {
     radiance: [f32; 3],
     kind: u32,
     inner: f32,
-    padding: [f32; 3],
+    // One-based atlas tile index. Point lights use six consecutive tiles.
+    shadow_base: u32,
+    shadow_outer_angle: f32,
+    padding: u32,
+}
+
+impl LightData {
+    const POINT: u32 = 1;
+    const SPOT: u32 = 2;
+
+    pub(super) fn local_shadow(&self) -> Option<LocalShadowLight> {
+        (self.shadow_base != 0).then(|| {
+            let [x, y, z, range] = self.position_range;
+            let [dx, dy, dz, _] = self.direction_outer;
+            LocalShadowLight {
+                position: Vec3::new(x, y, z),
+                range,
+                spot: (self.kind == Self::SPOT)
+                    .then(|| (Vec3::new(dx, dy, dz), self.shadow_outer_angle)),
+            }
+        })
+    }
 }
 
 #[repr(C)]
@@ -62,9 +85,10 @@ pub(super) struct ViewData {
     pub(super) shadow_matrices: [Matrix; CASCADE_COUNT],
     pub(super) shadow_splits: [f32; 4],
     pub(super) shadow_depth_axis: [f32; 4],
+    pub(super) shadow_texel_sizes: [f32; 4],
+    pub(super) shadow_inverse_depth_spans: [f32; 4],
     sky_zenith: [f32; 4],
     sky_ground: [f32; 4],
-    irradiance: Irradiance,
 }
 
 pub(super) struct Draw {
@@ -88,19 +112,33 @@ pub(super) struct Scene {
     pub(super) draw_data: Vec<DrawData>,
     pub(super) joints: Vec<Matrix>,
     pub(super) materials: Vec<Material>,
-    pub(super) views: HashMap<RenderViewId, Background>,
+    pub(super) views: HashMap<RenderViewId, ViewSettings>,
     pub(super) lights: Vec<LightData>,
     pub(super) ambient: Vec3,
     pub(super) shadow_light: Option<usize>,
-    environments: EnvironmentCache,
+    pub(super) local_shadow_tile_count: u32,
     skin_palette: Vec<Mat4>,
+}
+
+pub(super) struct ViewSettings {
+    pub(super) samples: MsaaSamples,
+    pub(super) background: Option<Background>,
 }
 
 pub(super) struct Background {
     color: Color,
     pub(super) image: Option<ImageAsset>,
     procedural: Option<ProceduralSky>,
-    irradiance: Irradiance,
+    hdr: Option<EnvironmentMap>,
+}
+
+impl Background {
+    pub(super) fn ibl_source(&self) -> Option<IblSource<'_>> {
+        self.hdr
+            .as_ref()
+            .map(IblSource::Hdr)
+            .or_else(|| self.image.as_ref().map(IblSource::Ldr))
+    }
 }
 
 impl Scene {
@@ -113,6 +151,7 @@ impl Scene {
         self.lights.clear();
         self.ambient = Vec3::ZERO;
         self.shadow_light = None;
+        self.local_shadow_tile_count = 0;
     }
 
     pub(super) fn capture(&mut self, world: &World, frame: &RenderFramePacket) {
@@ -122,26 +161,36 @@ impl Scene {
             .iter()
             .filter(|view| view.mapping_3d().is_some())
         {
-            if let Some(sky) = world.get::<Skybox>(view.camera_entity) {
-                let image = sky
-                    .image
-                    .and_then(|image| resolve_image_product(world, image))
-                    .cloned();
-                let irradiance = image.as_ref().map_or_else(Irradiance::default, |image| {
-                    self.environments.irradiance(image)
-                });
-                self.views.insert(
-                    view.id,
-                    Background {
-                        color: sky.color,
-                        image,
-                        procedural: sky.procedural,
-                        irradiance,
-                    },
-                );
-            }
+            let samples = world
+                .get::<Camera3d>(view.camera_entity)
+                .map_or(MsaaSamples::Off, |camera| camera.msaa);
+            let hdr = world.get::<EnvironmentMap>(view.camera_entity).cloned();
+            let sky = world.get::<Skybox>(view.camera_entity).copied();
+            let background = (sky.is_some() || hdr.is_some()).then(|| {
+                let sky = sky.unwrap_or_default();
+                let image = if hdr.is_none() {
+                    sky.image
+                        .and_then(|image| resolve_image_product(world, image))
+                        .cloned()
+                } else {
+                    None
+                };
+                Background {
+                    color: sky.color,
+                    image,
+                    procedural: sky.procedural,
+                    hdr,
+                }
+            });
+            self.views.insert(
+                view.id,
+                ViewSettings {
+                    samples,
+                    background,
+                },
+            );
         }
-        if frame.views().iter().all(|view| view.mapping_3d().is_none()) {
+        if self.views.is_empty() {
             return;
         }
         self.capture_draws(world);
@@ -174,7 +223,7 @@ impl Scene {
             let descriptor = material.descriptor();
             let material_key = (
                 std::ptr::from_ref(material),
-                custom.map(crate::Material3d::digest),
+                custom.map(|shader| (shader.digest(), shader.uniform_data())),
             );
             let material = *material_indices.entry(material_key).or_insert_with(|| {
                 let index = self.materials.len();
@@ -290,7 +339,12 @@ impl Scene {
                     self.lights.push(LightData {
                         position_range: position.extend(light.range).to_array(),
                         radiance: radiance.to_array(),
-                        kind: 1,
+                        kind: LightData::POINT,
+                        shadow_base: reserve_shadow_tiles(
+                            &mut self.local_shadow_tile_count,
+                            light.shadows_enabled,
+                            POINT_FACE_COUNT,
+                        ),
                         ..LightData::zeroed()
                     });
                 }
@@ -313,9 +367,15 @@ impl Scene {
                         position_range: position.extend(light.range).to_array(),
                         direction_outer: direction.extend(light.outer_angle.cos()).to_array(),
                         radiance: radiance.to_array(),
-                        kind: 2,
+                        kind: LightData::SPOT,
                         inner: light.inner_angle.cos(),
-                        padding: [0.0; 3],
+                        shadow_base: reserve_shadow_tiles(
+                            &mut self.local_shadow_tile_count,
+                            light.shadows_enabled,
+                            1,
+                        ),
+                        shadow_outer_angle: light.outer_angle,
+                        padding: 0,
                     });
                 }
             }
@@ -323,7 +383,10 @@ impl Scene {
     }
 
     pub(super) fn view_data(&self, view: &ExtractedView, camera: Camera) -> ViewData {
-        let background = self.views.get(&view.id);
+        let background = self
+            .views
+            .get(&view.id)
+            .and_then(|settings| settings.background.as_ref());
         let mut data = ViewData {
             world_to_clip: camera.mapping.world_to_clip_matrix().to_cols_array_2d(),
             clip_to_world: camera.mapping.clip_to_world_matrix().to_cols_array_2d(),
@@ -335,9 +398,10 @@ impl Scene {
         };
         if let Some(sky) = background {
             data.sky_color = sky_color(sky.color);
-            if sky.image.is_some() {
+            if sky.hdr.is_some() {
+                data.counts[1] = 3;
+            } else if sky.image.is_some() {
                 data.counts[1] = 1;
-                data.irradiance = sky.irradiance;
             } else if let Some(procedural) = sky.procedural {
                 data.counts[1] = 2;
                 data.sky_color = sky_color(procedural.horizon);
@@ -347,6 +411,15 @@ impl Scene {
         }
         data
     }
+}
+
+fn reserve_shadow_tiles(count: &mut u32, enabled: bool, tiles: u32) -> u32 {
+    if !enabled {
+        return 0;
+    }
+    let base = count.saturating_add(1);
+    *count = count.saturating_add(tiles);
+    base
 }
 
 fn visible(visibility: Option<&InheritedVisibility>) -> bool {

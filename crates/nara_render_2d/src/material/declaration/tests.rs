@@ -1,5 +1,5 @@
 use super::*;
-use crate::material::MaterialParameters;
+use crate::material::{MaterialParameters, MaterialUniformField};
 
 #[derive(MaterialParameters)]
 #[material(crate = crate::material)]

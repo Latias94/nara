@@ -2,7 +2,6 @@ use super::*;
 use crate::material::MaterialParameters;
 
 #[derive(Clone, Debug, Default, PartialEq, MaterialParameters)]
-#[material(crate = crate::material)]
 struct Palette {
     #[material(id = "palette.tint")]
     tint: Vec4,

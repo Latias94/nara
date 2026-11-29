@@ -1,4 +1,4 @@
-use std::{collections::HashMap, num::NonZeroU64};
+use std::{collections::HashMap, mem::size_of, num::NonZeroU64};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
@@ -7,8 +7,14 @@ use nara_render_core::{
     RenderViewId,
     gpu::{RenderPassContext, WgpuRenderError},
 };
+use nara_scene::spatial::Frustum;
+
+use crate::{Material3d, material::MATERIAL_UNIFORM_BINDING};
 
 use super::{
+    batch::{DrawBatch, append_view_batches},
+    ibl::IblBindings,
+    local_shadows::{AtlasLayout, MAX_TILES, TileData},
     material::ImageBindings,
     pipeline::Pipelines,
     scene::{Camera, DrawData, LightData, Scene},
@@ -19,17 +25,41 @@ pub(super) struct FrameData {
     buffer: wgpu::Buffer,
     views: HashMap<RenderViewId, ViewBindings>,
     lights: Binding,
+    local_shadow_tiles: Binding,
+    pub(super) local_atlas: Option<AtlasLayout>,
+    local_tile_count: usize,
+    parameters: Vec<Option<wgpu::BindGroup>>,
+    shadow_views: Vec<ShadowCamera>,
+    pub(super) shadow_camera: Option<wgpu::BindGroup>,
     pub(super) geometry: wgpu::BindGroup,
 }
 
 struct ViewBindings {
     main: Binding,
-    shadows: Vec<ShadowLayer>,
+    first_cascade: Option<usize>,
+    batches: Vec<DrawBatch>,
 }
 
-pub(super) struct ShadowLayer {
-    pub(super) matrix: Mat4,
-    binding: Binding,
+pub(super) struct ShadowCamera {
+    pub(super) frustum: Frustum,
+    pub(super) offset: u32,
+}
+
+impl ShadowCamera {
+    fn append(
+        bytes: &mut Vec<u8>,
+        matrix: Mat4,
+        alignment: usize,
+        invalid_frustum: &'static str,
+    ) -> Result<Self, WgpuRenderError> {
+        let frustum = Frustum::from_clip_matrix(matrix)
+            .ok_or(WgpuRenderError::InvalidTarget(invalid_frustum))?;
+        let matrix = matrix.to_cols_array_2d();
+        let binding = append(bytes, bytemuck::bytes_of(&matrix), alignment)?;
+        let offset = u32::try_from(binding.offset)
+            .map_err(|_| WgpuRenderError::Capacity("3D shadow camera offset"))?;
+        Ok(Self { frustum, offset })
+    }
 }
 
 impl FrameData {
@@ -38,39 +68,111 @@ impl FrameData {
         pipelines: &Pipelines,
         scene: &Scene,
         bytes: &mut Vec<u8>,
+        instance_draws: &mut Vec<u32>,
     ) -> Result<Self, WgpuRenderError> {
         bytes.clear();
+        instance_draws.clear();
         let limits = context.device.limits();
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment as usize;
+        let local_tile_count = if scene
+            .draws
+            .iter()
+            .any(|draw| shadows::casts_shadow(scene, draw))
+        {
+            scene.local_shadow_tile_count
+        } else {
+            0
+        };
+        let local_atlas = AtlasLayout::new(local_tile_count, limits.max_texture_dimension_2d)?;
+        let mut shadow_views = Vec::new();
+        let mut tiles = [TileData::zeroed(); MAX_TILES as usize];
+        if let Some(atlas) = local_atlas {
+            shadow_views
+                .try_reserve_exact(local_tile_count as usize)
+                .map_err(|_| WgpuRenderError::Capacity("3D local shadow cameras"))?;
+            for light in scene.lights.iter().filter_map(LightData::local_shadow) {
+                for matrix in light.projections()? {
+                    let index = shadow_views.len();
+                    tiles[index] = TileData::new(matrix, atlas.tile(index as u32));
+                    shadow_views.push(ShadowCamera::append(
+                        bytes,
+                        matrix,
+                        uniform_alignment,
+                        "3D local shadow requires a valid light frustum",
+                    )?);
+                }
+            }
+        }
+        let local_tile_count = shadow_views.len();
+
         let mut views = HashMap::new();
+        views
+            .try_reserve(
+                context
+                    .frame
+                    .views()
+                    .iter()
+                    .filter(|view| view.mapping_3d().is_some())
+                    .count(),
+            )
+            .map_err(|_| WgpuRenderError::Capacity("3D view bindings"))?;
         for view in context.frame.views() {
             if let Some(camera) = view.mapping_3d().and_then(Camera::new) {
+                let frustum = Frustum::from_clip_matrix(camera.mapping.world_to_clip_matrix())
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "3D pass requires a valid camera frustum",
+                    ))?;
+                let batches = append_view_batches(scene, camera, frustum, instance_draws)?;
                 let mut data = scene.view_data(view, camera);
-                let mut layers = Vec::new();
-                if let Some(cascades) =
+                let first_cascade = if let Some(cascades) =
                     Cascades::new(scene, camera, shadows::resolution(context.device))
                 {
                     cascades.write_view(&mut data, camera);
-                    layers.reserve(CASCADE_COUNT);
+                    shadow_views
+                        .try_reserve(CASCADE_COUNT)
+                        .map_err(|_| WgpuRenderError::Capacity("3D shadow cascade cameras"))?;
+                    let first = shadow_views.len();
                     for matrix in cascades.matrices {
-                        let binding = append(
+                        shadow_views.push(ShadowCamera::append(
                             bytes,
-                            bytemuck::bytes_of(&matrix.to_cols_array_2d()),
+                            matrix,
                             uniform_alignment,
-                        )?;
-                        layers.push(ShadowLayer { matrix, binding });
+                            "3D shadow cascade requires a valid light frustum",
+                        )?);
                     }
-                }
+                    Some(first)
+                } else {
+                    None
+                };
                 let main = append(bytes, bytemuck::bytes_of(&data), uniform_alignment)?;
                 views.insert(
                     view.id,
                     ViewBindings {
                         main,
-                        shadows: layers,
+                        first_cascade,
+                        batches,
                     },
                 );
             }
         }
+
+        let parameters = scene
+            .materials
+            .iter()
+            .map(|material| {
+                material
+                    .custom
+                    .as_ref()
+                    .and_then(Material3d::uniform_data)
+                    .map(|data| {
+                        if data.len() as u64 > limits.max_uniform_buffer_binding_size {
+                            return Err(WgpuRenderError::Capacity("3D material uniform binding"));
+                        }
+                        append(bytes, data, uniform_alignment)
+                    })
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         let storage_alignment = limits.min_storage_buffer_offset_alignment as usize;
         let mut storage = |data: &[u8]| {
@@ -82,6 +184,8 @@ impl FrameData {
         let lights = storage(nonempty(&scene.lights, &LightData::zeroed()))?;
         let draws = storage(nonempty(&scene.draw_data, &DrawData::zeroed()))?;
         let joints = storage(nonempty(&scene.joints, &[[0.0f32; 4]; 4]))?;
+        let local_shadow_tiles = storage(bytemuck::cast_slice(&tiles[..local_tile_count.max(1)]))?;
+        let instances = storage(nonempty(instance_draws, &0))?;
 
         let buffer = context.upload_buffer(
             "nara_3d_frame",
@@ -93,12 +197,52 @@ impl FrameData {
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nara_3d_geometry"),
                 layout: &pipelines.geometry_layout,
-                entries: &[draws.entry(0, &buffer), joints.entry(1, &buffer)],
+                entries: &[
+                    draws.entry(0, &buffer),
+                    joints.entry(1, &buffer),
+                    instances.entry(2, &buffer),
+                ],
             });
+        let parameters = parameters
+            .into_iter()
+            .map(|binding| {
+                binding.map(|binding| {
+                    context
+                        .device
+                        .create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("nara_3d_material_parameters"),
+                            layout: &pipelines.parameter_layout,
+                            entries: &[binding.entry(MATERIAL_UNIFORM_BINDING, &buffer)],
+                        })
+                })
+            })
+            .collect();
+        let shadow_camera = (!shadow_views.is_empty()).then(|| {
+            context
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("nara_3d_shadow_camera"),
+                    layout: &pipelines.shadow_camera_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &buffer,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(size_of::<[[f32; 4]; 4]>() as u64),
+                        }),
+                    }],
+                })
+        });
         Ok(Self {
             buffer,
             views,
             lights,
+            local_shadow_tiles,
+            local_atlas,
+            local_tile_count,
+            parameters,
+            shadow_views,
+            shadow_camera,
             geometry,
         })
     }
@@ -108,21 +252,20 @@ impl FrameData {
         context: &mut RenderPassContext<'_>,
         pipeline: &Pipelines,
         images: &mut ImageBindings,
-        scene: &Scene,
+        sky: Option<&nara_asset::image::ImageAsset>,
         id: RenderViewId,
-        shadow_map: &wgpu::TextureView,
+        [shadow_map, local_atlas]: [&wgpu::TextureView; 2],
+        ibl: &IblBindings,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let binding = self.views.get(&id).ok_or(WgpuRenderError::InvalidTarget(
             "3D view is missing from the frame packet",
         ))?;
-        let sky = images.view(
-            context,
-            scene.views.get(&id).and_then(|sky| sky.image.as_ref()),
-        )?;
+        let sky = images.view(context, sky)?;
         let sampler = context.image_sampler(SamplerDescriptor {
             address_mode_u: AddressMode::Repeat,
             ..SamplerDescriptor::LINEAR_CLAMP
         });
+        let [irradiance, specular, brdf, ibl_sampler] = ibl.entries();
         Ok(context
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -147,25 +290,38 @@ impl FrameData {
                         binding: 5,
                         resource: wgpu::BindingResource::Sampler(&pipeline.shadow_sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(local_atlas),
+                    },
+                    self.local_shadow_tiles.entry(8, &self.buffer),
+                    irradiance,
+                    specular,
+                    brdf,
+                    ibl_sampler,
                 ],
             }))
     }
 
-    pub(super) fn shadows(&self, view: RenderViewId) -> &[ShadowLayer] {
-        self.views.get(&view).map_or(&[], |view| &view.shadows)
+    pub(super) fn batches(&self, id: RenderViewId) -> &[DrawBatch] {
+        self.views.get(&id).map_or(&[], |view| &view.batches)
     }
 
-    pub(super) fn shadow_camera(
-        &self,
-        device: &wgpu::Device,
-        pipelines: &Pipelines,
-        layer: &ShadowLayer,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_3d_shadow_camera"),
-            layout: &pipelines.shadow_camera_layout,
-            entries: &[layer.binding.entry(6, &self.buffer)],
-        })
+    pub(super) fn parameters(&self, material: usize) -> Option<&wgpu::BindGroup> {
+        self.parameters[material].as_ref()
+    }
+
+    pub(super) fn cascades(&self, id: RenderViewId) -> &[ShadowCamera] {
+        self.views
+            .get(&id)
+            .and_then(|view| view.first_cascade)
+            .map_or(&[], |first| {
+                &self.shadow_views[first..first + CASCADE_COUNT]
+            })
+    }
+
+    pub(super) fn local_shadows(&self) -> &[ShadowCamera] {
+        &self.shadow_views[..self.local_tile_count]
     }
 }
 

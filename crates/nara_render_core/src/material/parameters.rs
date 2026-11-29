@@ -310,7 +310,7 @@ impl MaterialParameterLayout {
 /// `ShaderType`; a second `ShaderType` derive is unnecessary.
 ///
 /// Renamed dependencies are discovered automatically. A container attribute
-/// `#[material(crate = "my_nara::material")]` or
+/// `#[material(crate = "my_nara::render_core::material")]` or
 /// `#[material(crate = "my_material")]` selects the module exposing material
 /// `__macro_support` explicitly.
 pub trait MaterialParameters: Sized + ShaderType + WriteInto {

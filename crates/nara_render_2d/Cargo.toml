@@ -8,14 +8,11 @@ license.workspace = true
 [dependencies]
 blake3.workspace = true
 bytemuck = { workspace = true, optional = true }
-encase = { workspace = true, optional = true }
-glam = { workspace = true, optional = true, features = ["encase-012"] }
 naga = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset.workspace = true
 nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
-nara_material_derive = { workspace = true, optional = true }
 nara_render_core.workspace = true
 nara_scene = { workspace = true, optional = true }
 nara_window.workspace = true
@@ -26,6 +23,8 @@ uuid = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
+encase.workspace = true
+glam.workspace = true
 nara_asset = { workspace = true, features = ["cooked"] }
 nara_input.workspace = true
 nara_reflect.workspace = true
@@ -52,7 +51,7 @@ image = ["nara_render_core/image"]
 image-runtime = ["image", "runtime", "nara_render_core/image-runtime"]
 image-import = ["image-runtime", "nara_render_core/image-import"]
 render-prepare = ["image", "nara_render_core/render-prepare"]
-material = ["image", "dep:encase", "dep:glam", "dep:naga", "dep:nara_ecs", "dep:nara_material_derive", "dep:uuid"]
+material = ["image", "dep:naga", "dep:nara_ecs", "dep:uuid", "nara_render_core/material"]
 material-authoring = ["material", "dep:ron", "dep:serde"]
 sprites = ["runtime", "image", "material"]
 tiles = ["runtime", "image", "material"]

@@ -101,6 +101,11 @@ cargo run --locked -p nara_project --features baozi-importer --bin nara -- expor
 ./baozi-dist/pbr-demo --verify-model a3f0ba10-0100-7000-8000-000000000002
 ```
 
+Attach an `EnvironmentMap` to a 3D camera for linear HDR image-based lighting from a panorama
+or six cubemap faces. A resident `Skybox` image supplies the same lighting path. Set
+`Camera3d::msaa` to `MsaaSamples::X4` for four-sample coverage. Use `--verify-ibl`,
+`--verify-local-shadows`, or `--verify-msaa` with `pbr_demo` to read back the effects.
+
 Run the release stress scene to measure mixed rendering and check steady GPU allocations.
 
 ```text

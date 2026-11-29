@@ -876,6 +876,30 @@ adapter, project, and scene run passed 315 tests. The locked editor and shared-v
 all-target checks, the Wasm runtime core check, and the dependency and source boundary check
 passed.
 
+### Physically based environments, local shadows, and multisampling
+
+HDR camera panoramas, cubemaps, and resident LDR sky images use a GPU bake keyed by immutable
+source content. The bake produces diffuse irradiance, roughness-filtered GGX reflections, and a
+device-shared BRDF lookup texture. A procedural sky remains available without image data. Point
+and spot lights can opt into a pooled reverse-Z atlas. Directional cascades use geometric-normal
+offsets scaled by the cascade's texel size and depth span. Opaque shadow casters need only the
+camera and geometry bind groups.
+
+An optional four-sample 3D camera resolves color into the shared raster. It preserves prior views
+and supplies resolved reverse-Z depth to view overlays. Visible unskinned opaque and masked
+instances with the same mesh, material, and winding share a GPU draw. Typed 3D material hooks
+share the 2D material parameter encoding and validation. 2D lights use the actual influence
+circle to select blockers and reuse uniform buffers and bind groups through camera motion.
+
+The renderer suite passed 251 tests on Windows. DX12 and Vulkan each passed 33 native tests on
+a GeForce RTX 4090, including lighting uniform reuse during camera motion and recovery after
+an aborted IBL bake. Both backends read back distinct HDR diffuse, polished, and rough surfaces.
+Both measured 3,741 point-shadow pixels, 1,038 spot-shadow pixels, and 264 CSM shadow pixels.
+The subviewport probe found 82 antialiased edge pixels and changed one typed material while
+preserving the other instance and the preceding view. Each probe rendered eight consecutive
+frames without creating GPU textures or buffers. The editor, shared viewport, material-only
+facade, and Wasm checks passed. Night Relay passed 37 tests.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

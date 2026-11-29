@@ -3,10 +3,10 @@
 **Accepted on 2026-11-24**
 
 `nara_render_core` owns the WGPU device and texture contracts, frame extraction, native
-presentation, GPU resource caches, and render graph. `nara_render_2d` owns camera extraction, sprites, sprite
-animation, materials, and tilemaps. `nara_render_3d` owns 3D camera extraction, mesh drawing,
-materials, lights, and shadows. Keep 2D material validation in Naga and use `encase` for its
-uniform format. `nara_ui` owns game HUD encoding under its `wgpu` feature.
+presentation, GPU resource caches, and render graph. `nara_render_2d` owns camera extraction, sprites,
+sprite animation, materials, and tilemaps. `nara_render_3d` owns 3D camera extraction, mesh drawing,
+materials, lights, and shadows. The renderers share `encase` parameter encoding and Naga contract
+validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wgpu` feature.
 
 ## Device and frames
 
@@ -35,10 +35,17 @@ uniform format. `nara_ui` owns game HUD encoding under its `wgpu` feature.
   its nearest-sampled composite and letterbox when effects are enabled.
 - Targets with 3D views default to ACES and multiscale bloom when bloom is enabled. `HdrSettings`
   selects the tone mapper and bloom filter for either dimension. A `Material3d` shader extends
-  stock PBR color while retaining the mesh pipeline's coverage, depth, and shadow rules.
+  stock PBR color with optional typed `MaterialParameters` and retains the mesh pipeline's coverage,
+  depth, and shadow rules. A 3D camera can request four coverage samples. It resolves color into
+  the shared scene raster and resolves reverse-Z depth for the view overlays that use it.
+- Camera environments bake diffuse irradiance and prefiltered GGX reflections on the device, with
+  a shared BRDF lookup texture and an analytic procedural fallback. Directional lights use
+  stabilized cascades. Shadowed point and spot lights share one reverse-Z tile atlas. Compatible
+  unskinned opaque and masked instances share draws within each camera's visibility set.
 - 2D lighting composites a premultiplied sprite and tile layer into each 2D view before HDR.
-  World-space tile buffers follow tile and transform revisions. Native 2D view projection uses
-  immediate data when supported and a view uniform on devices without that capability.
+  It reuses per-view uniform buffers and bindings, and considers only blockers intersecting each
+  light's circle. World-space tile buffers follow tile and transform revisions. Native 2D view
+  projection uses immediate data when supported and a view uniform on other devices.
 - HUDs and editor gizmos register overlays that load and update final color after compositing.
   View overlays run before compositing and can load the 3D view's read-only reverse-Z depth
   attachment on the same command encoder.

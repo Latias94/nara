@@ -119,7 +119,10 @@ pub struct ExtractedLightOccluder2d {
 impl ExtractedLightOccluder2d {
     pub(crate) fn overlaps_light(self, light: ExtractedPointLight2d) -> bool {
         let nearest = light.position.clamp(self.min, self.max);
-        (nearest - light.position).abs().max_element() <= light.radius
+        // Widen before subtracting and squaring to cover the finite f32 coordinate range.
+        let offset = nearest.as_dvec2() - light.position.as_dvec2();
+        let radius = f64::from(light.radius);
+        offset.length_squared() <= radius * radius
     }
 }
 
@@ -154,7 +157,7 @@ impl LightingSnapshot2d {
 /// Captures visible lights and relevant blockers using the world's propagated 2D spatial state.
 ///
 /// Keeps up to 16 lights and 32 blockers, each in ascending entity ID order within this world.
-/// Blockers must overlap a captured light's influence bounds. Invalid lights and blockers are
+/// Blockers must overlap a captured light's influence circle. Invalid lights and blockers are
 /// skipped, and nonfinite ambient RGB uses white. Neutral ambient with no lights returns `None`.
 #[must_use]
 pub fn capture_lighting_2d(world: &World) -> Option<LightingSnapshot2d> {
@@ -241,6 +244,80 @@ mod tests {
         let mut schedule = Schedule::default();
         schedule.add_systems(propagate_spatial);
         schedule
+    }
+
+    #[test]
+    fn overlap_uses_distance_to_the_nearest_point_including_tangency() {
+        let blocker = ExtractedLightOccluder2d {
+            min: Vec2::new(3.0, 4.0),
+            max: Vec2::new(5.0, 6.0),
+        };
+        for (position, radius, overlaps) in [
+            (Vec2::new(4.0, 5.0), 0.5, true),
+            (Vec2::new(2.0, 5.0), 1.0, true),
+            (Vec2::ZERO, 5.0, true),
+            (Vec2::ZERO, f32::from_bits(5.0_f32.to_bits() - 1), false),
+        ] {
+            assert_eq!(
+                blocker.overlaps_light(ExtractedPointLight2d {
+                    position,
+                    radius,
+                    radiance: Vec3::ONE,
+                }),
+                overlaps,
+                "position {position:?}, radius {radius}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlap_handles_extreme_finite_distances() {
+        for (radius, corner) in [
+            (f32::from_bits(1), f32::from_bits(1)),
+            (f32::MAX, f32::MAX * 0.75),
+        ] {
+            let blocker = ExtractedLightOccluder2d {
+                min: Vec2::splat(corner),
+                max: Vec2::splat(corner.next_up()),
+            };
+            assert!(!blocker.overlaps_light(ExtractedPointLight2d {
+                position: Vec2::ZERO,
+                radius,
+                radiance: Vec3::ONE,
+            }));
+        }
+    }
+
+    #[test]
+    fn diagonal_misses_leave_room_for_a_blocker_later_in_entity_order() {
+        let mut world = World::new();
+        world.spawn(PointLight2d {
+            radius: 5.0,
+            ..Default::default()
+        });
+        let mut blockers: Vec<_> = (0..=MAX_LIGHT_OCCLUDERS)
+            .map(|_| world.spawn(LightOccluder2d::default()).id())
+            .collect();
+        blockers.sort_unstable_by_key(|id| id.to_bits());
+        let last = blockers.pop().unwrap();
+        for blocker in blockers {
+            world
+                .entity_mut(blocker)
+                .insert(Transform2d::from_xy(4.5, 4.5));
+        }
+        world
+            .entity_mut(last)
+            .insert(Transform2d::from_xy(2.0, 0.0));
+        spatial_schedule(&mut world).run(&mut world);
+
+        let snapshot = capture_lighting_2d(&world).unwrap();
+        assert_eq!(
+            snapshot.occluders(),
+            &[ExtractedLightOccluder2d {
+                min: Vec2::new(1.5, -0.5),
+                max: Vec2::new(2.5, 0.5),
+            }]
+        );
     }
 
     #[test]

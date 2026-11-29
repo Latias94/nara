@@ -2,13 +2,15 @@
 
 mod camera;
 mod components;
+mod environment_map;
 pub mod geometry;
 mod gpu;
-mod material;
+pub mod material;
 mod skin;
 
-pub use camera::{Camera3d, Projection3d};
+pub use camera::{Camera3d, MsaaSamples, Projection3d};
 pub use components::*;
+pub use environment_map::{EnvironmentMap, EnvironmentMapError};
 pub use gpu::Gpu3dPass;
 pub use material::{Material3d, Material3dShaderError};
 pub use skin::{MeshSkin3d, MeshSkinError};

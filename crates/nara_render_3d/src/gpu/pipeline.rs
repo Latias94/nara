@@ -6,9 +6,14 @@ use nara_render_core::gpu::{
     validate_custom_pipeline,
 };
 
-use crate::{Material3d, material::STOCK_SHADER};
+use crate::{
+    Material3d, MsaaSamples,
+    material::{MATERIAL_UNIFORM_BINDING, STOCK_SHADER},
+};
 
 use super::{
+    ibl::VIEW_LAYOUT_ENTRIES,
+    local_shadows::TileData,
     material::{Alpha, TEXTURE_SLOTS},
     mesh::Vertex,
     scene::{DrawData, LightData, ViewData},
@@ -51,19 +56,27 @@ impl MeshPipeline {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PipelineKind {
-    Mesh(MeshPipeline, wgpu::TextureFormat, Option<[u8; 32]>),
-    Sky(wgpu::TextureFormat),
+    Mesh(
+        MeshPipeline,
+        wgpu::TextureFormat,
+        MsaaSamples,
+        Option<[u8; 32]>,
+    ),
+    Sky(wgpu::TextureFormat, MsaaSamples),
     Shadow(MeshPipeline),
 }
 
 pub(super) struct Pipelines {
     shader: wgpu::ShaderModule,
     mesh_pipeline_layout: wgpu::PipelineLayout,
+    parameterized_mesh_layout: wgpu::PipelineLayout,
     sky_pipeline_layout: wgpu::PipelineLayout,
     shadow_pipeline_layout: wgpu::PipelineLayout,
+    masked_shadow_pipeline_layout: wgpu::PipelineLayout,
     pub(super) view_layout: wgpu::BindGroupLayout,
     pub(super) geometry_layout: wgpu::BindGroupLayout,
     pub(super) material_layout: wgpu::BindGroupLayout,
+    pub(super) parameter_layout: wgpu::BindGroupLayout,
     pub(super) shadow_camera_layout: wgpu::BindGroupLayout,
     pub(super) shadow_sampler: wgpu::Sampler,
     entries: RenderPipelineCache<PipelineKind>,
@@ -80,6 +93,7 @@ impl Pipelines {
                 entries,
             })
         };
+        let [irradiance, specular, brdf, ibl_sampler] = VIEW_LAYOUT_ENTRIES;
         let view_layout = layout(
             "nara_3d_view",
             &[
@@ -87,22 +101,19 @@ impl Pipelines {
                 storage_entry::<LightData>(1, FRAGMENT),
                 texture_layout_entry(2),
                 sampler_layout_entry(3),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                depth_texture_entry(4, wgpu::TextureViewDimension::D2Array),
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
                     visibility: FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                depth_texture_entry(7, wgpu::TextureViewDimension::D2),
+                storage_entry::<TileData>(8, FRAGMENT),
+                irradiance,
+                specular,
+                brdf,
+                ibl_sampler,
             ],
         );
         let geometry_layout = layout(
@@ -110,6 +121,7 @@ impl Pipelines {
             &[
                 storage_entry::<DrawData>(0, BOTH),
                 storage_entry::<[[f32; 4]; 4]>(1, VERTEX),
+                storage_entry::<u32>(2, VERTEX),
             ],
         );
         let material_entries: [wgpu::BindGroupLayoutEntry; TEXTURE_SLOTS * 2] =
@@ -121,13 +133,31 @@ impl Pipelines {
                 }
             });
         let material_layout = layout("nara_3d_material", &material_entries);
+        let parameter_layout = layout(
+            "nara_3d_material_parameters",
+            &[wgpu::BindGroupLayoutEntry {
+                binding: MATERIAL_UNIFORM_BINDING,
+                visibility: FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        );
         let shadow_camera_layout = layout(
             "nara_3d_shadow_camera",
-            &[buffer_entry::<[[f32; 4]; 4]>(
-                6,
-                VERTEX,
-                wgpu::BufferBindingType::Uniform,
-            )],
+            &[wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(size_of::<[[f32; 4]; 4]>() as u64),
+                },
+                count: None,
+            }],
         );
         let mesh_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_3d_mesh"),
@@ -138,6 +168,17 @@ impl Pipelines {
             ],
             immediate_size: 0,
         });
+        let parameterized_mesh_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("nara_3d_mesh_with_parameters"),
+                bind_group_layouts: &[
+                    Some(&view_layout),
+                    Some(&geometry_layout),
+                    Some(&material_layout),
+                    Some(&parameter_layout),
+                ],
+                immediate_size: 0,
+            });
         let sky_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_3d_sky"),
             bind_group_layouts: &[Some(&view_layout)],
@@ -146,6 +187,12 @@ impl Pipelines {
         let shadow_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("nara_3d_shadow"),
+                bind_group_layouts: &[Some(&shadow_camera_layout), Some(&geometry_layout)],
+                immediate_size: 0,
+            });
+        let masked_shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("nara_3d_shadow_mask"),
                 bind_group_layouts: &[
                     Some(&shadow_camera_layout),
                     Some(&geometry_layout),
@@ -167,11 +214,14 @@ impl Pipelines {
         Self {
             shader,
             mesh_pipeline_layout,
+            parameterized_mesh_layout,
             sky_pipeline_layout,
             shadow_pipeline_layout,
+            masked_shadow_pipeline_layout,
             view_layout,
             geometry_layout,
             material_layout,
+            parameter_layout,
             shadow_camera_layout,
             shadow_sampler,
             entries: RenderPipelineCache::new(device, 128),
@@ -182,11 +232,12 @@ impl Pipelines {
         &mut self,
         key: MeshPipeline,
         format: wgpu::TextureFormat,
+        samples: MsaaSamples,
         frame: u64,
         custom: Option<&Material3d>,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
         self.get(
-            PipelineKind::Mesh(key, format, custom.map(Material3d::digest)),
+            PipelineKind::Mesh(key, format, samples, custom.map(Material3d::digest)),
             frame,
             custom,
         )
@@ -195,9 +246,10 @@ impl Pipelines {
     pub(super) fn sky(
         &mut self,
         format: wgpu::TextureFormat,
+        samples: MsaaSamples,
         frame: u64,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
-        self.get(PipelineKind::Sky(format), frame, None)
+        self.get(PipelineKind::Sky(format, samples), frame, None)
     }
 
     pub(super) fn shadow(
@@ -216,8 +268,12 @@ impl Pipelines {
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
         let (pipeline, ()) = self.entries.get_or_try_create(kind, frame, |device| {
             let (layout, vertex, fragment, primitive, write, compare, target) = match kind {
-                PipelineKind::Mesh(key, format, _) => (
-                    &self.mesh_pipeline_layout,
+                PipelineKind::Mesh(key, format, _, _) => (
+                    if custom.and_then(Material3d::uniform_data).is_some() {
+                        &self.parameterized_mesh_layout
+                    } else {
+                        &self.mesh_pipeline_layout
+                    },
                     "vs_mesh",
                     Some(match key.alpha {
                         Alpha::Opaque => "fs_opaque",
@@ -229,7 +285,7 @@ impl Pipelines {
                     wgpu::CompareFunction::GreaterEqual,
                     Some(color_target(format, key.alpha == Alpha::Blend)),
                 ),
-                PipelineKind::Sky(format) => (
+                PipelineKind::Sky(format, _) => (
                     &self.sky_pipeline_layout,
                     "vs_sky",
                     Some("fs_sky"),
@@ -239,7 +295,11 @@ impl Pipelines {
                     Some(color_target(format, true)),
                 ),
                 PipelineKind::Shadow(key) => (
-                    &self.shadow_pipeline_layout,
+                    if key.alpha == Alpha::Mask {
+                        &self.masked_shadow_pipeline_layout
+                    } else {
+                        &self.shadow_pipeline_layout
+                    },
                     "vs_shadow",
                     (key.alpha == Alpha::Mask).then_some("fs_shadow_mask"),
                     key.primitive(),
@@ -251,6 +311,10 @@ impl Pipelines {
             let mesh_buffers = [Some(Vertex::LAYOUT)];
             let has_color = target.is_some();
             let targets = [target];
+            let samples = match kind {
+                PipelineKind::Mesh(_, _, samples, _) | PipelineKind::Sky(_, samples) => samples,
+                PipelineKind::Shadow(_) => MsaaSamples::Off,
+            };
             let create = |shader: &wgpu::ShaderModule| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("nara_3d_pbr"),
@@ -259,7 +323,7 @@ impl Pipelines {
                         module: shader,
                         entry_point: Some(vertex),
                         compilation_options: Default::default(),
-                        buffers: if matches!(kind, PipelineKind::Sky(_)) {
+                        buffers: if matches!(kind, PipelineKind::Sky(..)) {
                             &[]
                         } else {
                             &mesh_buffers
@@ -281,7 +345,10 @@ impl Pipelines {
                             Default::default()
                         },
                     }),
-                    multisample: Default::default(),
+                    multisample: wgpu::MultisampleState {
+                        count: samples.count(),
+                        ..Default::default()
+                    },
                     fragment: fragment.map(|entry_point| wgpu::FragmentState {
                         module: shader,
                         entry_point: Some(entry_point),
@@ -306,6 +373,22 @@ impl Pipelines {
             Ok((pipeline, ()))
         })?;
         Ok(pipeline)
+    }
+}
+
+fn depth_texture_entry(
+    binding: u32,
+    view_dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Depth,
+            view_dimension,
+            multisampled: false,
+        },
+        count: None,
     }
 }
 

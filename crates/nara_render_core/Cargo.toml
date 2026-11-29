@@ -8,10 +8,14 @@ license.workspace = true
 [dependencies]
 blake3.workspace = true
 bytemuck = { workspace = true, optional = true }
+encase = { workspace = true, optional = true }
+glam = { workspace = true, optional = true, features = ["encase-012"] }
+naga = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset.workspace = true
 nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
+nara_material_derive = { workspace = true, optional = true }
 nara_window.workspace = true
 pollster = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
@@ -25,6 +29,7 @@ serde = ["dep:serde", "nara_asset/serde", "nara_core/serde", "nara_window/serde"
 image = []
 image-runtime = ["image", "runtime"]
 image-import = ["image-runtime", "nara_asset/image-import"]
+material = ["dep:encase", "dep:glam", "dep:naga", "dep:nara_material_derive"]
 render-prepare = ["image"]
 wgpu = ["runtime", "dep:bytemuck", "dep:pollster", "dep:wgpu"]
 gpu-timestamps = ["wgpu"]

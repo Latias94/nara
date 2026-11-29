@@ -18,6 +18,8 @@ const CASCADE_OVERLAP: f32 = 0.10;
 pub(super) struct Cascades {
     pub(super) matrices: [Mat4; CASCADE_COUNT],
     splits: [f32; CASCADE_COUNT],
+    texel_sizes: [f32; CASCADE_COUNT],
+    inverse_depth_spans: [f32; CASCADE_COUNT],
     light: usize,
 }
 
@@ -81,6 +83,8 @@ impl Cascades {
         };
         let rays = [a, b, c, d];
         let mut matrices = [Mat4::IDENTITY; CASCADE_COUNT];
+        let mut texel_sizes = [0.0; CASCADE_COUNT];
+        let mut inverse_depth_spans = [0.0; CASCADE_COUNT];
         for (index, matrix) in matrices.iter_mut().enumerate() {
             let start = if index == 0 {
                 0.0
@@ -99,11 +103,16 @@ impl Cascades {
                 corners[corner] = ray.point_at((start - origin) / rate);
                 corners[corner + 4] = ray.point_at((end - origin) / rate);
             }
-            *matrix = fit_cascade(corners, light_from_world, &caster_bounds, resolution)?;
+            let fit = fit_cascade(corners, light_from_world, &caster_bounds, resolution)?;
+            *matrix = fit.matrix;
+            texel_sizes[index] = fit.texel_size;
+            inverse_depth_spans[index] = fit.inverse_depth_span;
         }
         Some(Self {
             matrices,
             splits,
+            texel_sizes,
+            inverse_depth_spans,
             light,
         })
     }
@@ -111,6 +120,8 @@ impl Cascades {
     pub(super) fn write_view(&self, data: &mut ViewData, camera: Camera) {
         data.shadow_matrices = self.matrices.map(|matrix| matrix.to_cols_array_2d());
         data.shadow_splits[..CASCADE_COUNT].copy_from_slice(&self.splits);
+        data.shadow_texel_sizes[..CASCADE_COUNT].copy_from_slice(&self.texel_sizes);
+        data.shadow_inverse_depth_spans[..CASCADE_COUNT].copy_from_slice(&self.inverse_depth_spans);
         data.shadow_depth_axis = camera
             .depth_axis
             .extend(-camera.near_center.dot(camera.depth_axis))
@@ -149,18 +160,24 @@ pub(super) fn descriptor(resolution: u32, active: bool) -> PooledTextureDescript
     }
 }
 
+struct CascadeFit {
+    matrix: Mat4,
+    texel_size: f32,
+    inverse_depth_span: f32,
+}
+
 fn fit_cascade(
     corners: [Vec3; 8],
     light_from_world: Mat4,
     caster_bounds: &[Aabb3d],
     resolution: u32,
-) -> Option<Mat4> {
+) -> Option<CascadeFit> {
     let center: Vec3 = corners.iter().map(|&corner| corner * 0.125).sum();
     let radius = corners
         .iter()
         .map(|corner| corner.distance(center))
         .fold(0.0, f32::max);
-    if !radius.is_finite() || radius <= 0.0 {
+    if !radius.is_finite() || radius <= 0.0 || resolution <= 4 {
         return None;
     }
     // Quantize the footprint and snap its center to shadow texels to reduce camera-motion shimmer.
@@ -207,5 +224,43 @@ fn fit_cascade(
     );
     let matrix = clip_from_light * light_from_world;
     Frustum::from_clip_matrix(matrix)?;
-    Some(matrix)
+    Some(CascadeFit {
+        matrix,
+        texel_size: texel,
+        inverse_depth_span: inverse_depth,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cascade_depth_span_changes_without_widening_its_texels() {
+        let corners = [
+            [-2.0, -2.0, -4.0],
+            [-2.0, 2.0, -4.0],
+            [2.0, -2.0, -4.0],
+            [2.0, 2.0, -4.0],
+            [-2.0, -2.0, 0.0],
+            [-2.0, 2.0, 0.0],
+            [2.0, -2.0, 0.0],
+            [2.0, 2.0, 0.0],
+        ]
+        .map(Vec3::from_array);
+        let high_caster =
+            Aabb3d::new(Vec3::new(-1.0, -1.0, 90.0), Vec3::new(1.0, 1.0, 100.0)).unwrap();
+        let fit = fit_cascade(corners, Mat4::IDENTITY, &[], SHADOW_RESOLUTION).unwrap();
+        let extended =
+            fit_cascade(corners, Mat4::IDENTITY, &[high_caster], SHADOW_RESOLUTION).unwrap();
+        assert_eq!(fit.texel_size, extended.texel_size);
+        assert!(extended.inverse_depth_span < fit.inverse_depth_span);
+
+        for fit in [fit, extended] {
+            let footprint = fit.matrix.transform_vector3(Vec3::X * fit.texel_size).x;
+            assert!((footprint - 2.0 / SHADOW_RESOLUTION as f32).abs() < 1e-6);
+            let projected_depth = fit.matrix.transform_vector3(Vec3::Z).z;
+            assert!((projected_depth - fit.inverse_depth_span).abs() < 1e-6);
+        }
+    }
 }

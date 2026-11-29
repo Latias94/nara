@@ -662,6 +662,12 @@ impl<'a> RenderPassContext<'a> {
         self.device.create_buffer(desc)
     }
 
+    /// Creates a persistent texture owned by the pass and records it in the frame statistics.
+    pub fn create_texture(&mut self, desc: &wgpu::TextureDescriptor<'_>) -> wgpu::Texture {
+        self.work.created_texture_calls += 1;
+        self.device.create_texture(desc)
+    }
+
     pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
         self.queue.write_buffer(buffer, offset, bytes);
         self.work.issued_buffer_write_calls += 1;

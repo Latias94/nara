@@ -9,9 +9,10 @@ struct ViewData {
     shadow_matrices: array<mat4x4<f32>, 3>,
     shadow_splits: vec4<f32>,
     shadow_depth_axis: vec4<f32>,
+    shadow_texel_sizes: vec4<f32>,
+    shadow_inverse_depth_spans: vec4<f32>,
     sky_zenith: vec4<f32>,
     sky_ground: vec4<f32>,
-    irradiance: array<vec4<f32>, 9>,
 };
 
 struct Light {
@@ -20,9 +21,14 @@ struct Light {
     radiance: vec3<f32>,
     kind: u32,
     inner: f32,
-    padding0: f32,
-    padding1: f32,
-    padding2: f32,
+    shadow_base: u32,
+    shadow_outer_angle: f32,
+    padding: u32,
+};
+
+struct LocalShadowTile {
+    world_to_clip: mat4x4<f32>,
+    atlas_rect: vec4<u32>,
 };
 
 struct DrawData {
@@ -44,9 +50,12 @@ struct DrawData {
 @group(0) @binding(4) var shadow_map: texture_depth_2d_array;
 @group(0) @binding(5) var shadow_sampler: sampler_comparison;
 @group(0) @binding(6) var<uniform> shadow_camera: mat4x4<f32>;
+@group(0) @binding(7) var local_shadow_atlas: texture_depth_2d;
+@group(0) @binding(8) var<storage, read> local_shadow_tiles: array<LocalShadowTile>;
 
 @group(1) @binding(0) var<storage, read> draws: array<DrawData>;
 @group(1) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
+@group(1) @binding(2) var<storage, read> instance_draws: array<u32>;
 
 @group(2) @binding(0) var base_image: texture_2d<f32>;
 @group(2) @binding(1) var base_sampler: sampler;
@@ -64,8 +73,8 @@ const DIRECTIONAL: u32 = 0u;
 const SPOT: u32 = 2u;
 const HAS_NORMAL_MAP: u32 = 1u;
 const REFLECTED_TRANSFORM: u32 = 2u;
-const SKY_IMAGE: u32 = 1u;
 const SKY_PROCEDURAL: u32 = 2u;
+const SKY_HDR: u32 = 3u;
 
 struct Vertex {
     @location(0) position: vec3<f32>,
@@ -123,7 +132,8 @@ struct Varyings {
 
 @vertex
 fn vs_mesh(vertex: Vertex, @builtin(instance_index) instance: u32) -> Varyings {
-    let draw = draws[instance];
+    let draw_index = instance_draws[instance];
+    let draw = draws[draw_index];
     let pose = skin(vertex, draw);
     let local = pose * vec4(vertex.position, 1.0);
     let world = draw.world_from_local * vec4(local.xyz, 1.0);
@@ -139,7 +149,7 @@ fn vs_mesh(vertex: Vertex, @builtin(instance_index) instance: u32) -> Varyings {
     return Varyings(
         view.world_to_clip * world, world.xyz, unit(normal.xyz, vec3(0.0)),
         vec4(unit(tangent.xyz, vec3(0.0)), vertex.tangent.w * world_sign),
-        vertex.uv0, vertex.uv1, vertex.color, instance,
+        vertex.uv0, vertex.uv1, vertex.color, draw_index,
     );
 }
 
@@ -152,7 +162,12 @@ fn base_color(input: Varyings, draw: DrawData) -> vec4<f32> {
     return textureSample(base_image, base_sampler, uv) * draw.base_color * input.color;
 }
 
-fn surface_normal(input: Varyings, draw: DrawData, front: bool) -> vec3<f32> {
+struct SurfaceNormals {
+    shading: vec3<f32>,
+    geometric: vec3<f32>,
+};
+
+fn surface_normals(input: Varyings, draw: DrawData, front: bool) -> SurfaceNormals {
     let dx = dpdx(input.world);
     let dy = dpdy(input.world);
     let face_sign = select(-1.0, 1.0, front);
@@ -163,7 +178,7 @@ fn surface_normal(input: Varyings, draw: DrawData, front: bool) -> vec3<f32> {
     let dv = dpdy(uv);
     let texture_normal = textureSample(normal_image, normal_sampler, uv).xyz * 2.0 - 1.0;
     if (draw.flags & HAS_NORMAL_MAP) == 0u {
-        return n;
+        return SurfaceNormals(n, geometric);
     }
 
     // Asset tangents are defined for UV0. Derive the basis for UV1 or absent tangents.
@@ -172,18 +187,19 @@ fn surface_normal(input: Varyings, draw: DrawData, front: bool) -> vec3<f32> {
     if handedness == 0.0 || (draw.uv_mask & 4u) != 0u {
         let determinant = du.x * dv.y - du.y * dv.x;
         if determinant == 0.0 {
-            return n;
+            return SurfaceNormals(n, geometric);
         }
         tangent = (dx * dv.y - dy * du.y) * sign(determinant);
         let bitangent = (dy * du.x - dx * dv.x) * sign(determinant);
         handedness = sign(dot(cross(n, tangent), bitangent));
     } else {
-        handedness *= face_sign;
+        handedness = sign(handedness) * face_sign;
     }
     tangent = unit(tangent - n * dot(n, tangent), vec3(0.0));
     let bitangent = cross(n, tangent) * handedness;
     let mapped = vec3(texture_normal.xy * draw.surface.z, texture_normal.z);
-    return unit(tangent * mapped.x + bitangent * mapped.y + n * mapped.z, n);
+    let shading = unit(tangent * mapped.x + bitangent * mapped.y + n * mapped.z, n);
+    return SurfaceNormals(shading, geometric);
 }
 
 fn fresnel(f0: vec3<f32>, cos_theta: f32) -> vec3<f32> {
@@ -231,18 +247,20 @@ fn toward_light(light: Light, world: vec3<f32>) -> vec4<f32> {
     return vec4(l, attenuation);
 }
 
-fn sample_shadow(cascade: u32, world: vec3<f32>, no_l: f32) -> f32 {
-    let clip = view.shadow_matrices[cascade] * vec4(world, 1.0);
+fn sample_cascade(cascade: u32, world: vec3<f32>, offset_normal: vec3<f32>) -> f32 {
+    let texel = view.shadow_texel_sizes[cascade];
+    let receiver = world + offset_normal * (0.6 * texel);
+    let clip = view.shadow_matrices[cascade] * vec4(receiver, 1.0);
     let ndc = clip.xyz / clip.w;
     let uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) || ndc.z < 0.0 || ndc.z > 1.0 {
         return 1.0;
     }
-    let bias = 0.00015 + (1.0 - no_l) * 0.0006;
+    let bias = 0.1 * texel * view.shadow_inverse_depth_spans[cascade];
     return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, i32(cascade), ndc.z + bias);
 }
 
-fn directional_shadow(world: vec3<f32>, no_l: f32) -> f32 {
+fn directional_shadow(world: vec3<f32>, geometric: vec3<f32>, light: vec3<f32>) -> f32 {
     let depth = dot(vec4(world, 1.0), view.shadow_depth_axis);
     let splits = view.shadow_splits;
     if depth >= splits.z {
@@ -254,18 +272,63 @@ fn directional_shadow(world: vec3<f32>, no_l: f32) -> f32 {
     let previous = select(0.0, splits[max(cascade, 1u) - 1u], cascade > 0u);
     let end = splits[cascade];
     let start = mix(end, previous, 0.10);
-    let current = sample_shadow(cascade, world, no_l);
+    // Orient the geometric normal toward the light and limit the offset to grazing angles.
+    let no_l = clamp(dot(geometric, light), -1.0, 1.0);
+    let grazing = sqrt(max(0.0, 1.0 - no_l * no_l));
+    let offset_normal = geometric * select(-grazing, grazing, no_l >= 0.0);
+    let current = sample_cascade(cascade, world, offset_normal);
     if depth <= start {
         return current;
     }
     var next = 1.0;
     if cascade < 2u {
-        next = sample_shadow(cascade + 1u, world, no_l);
+        next = sample_cascade(cascade + 1u, world, offset_normal);
     }
     return mix(current, next, smoothstep(start, end, depth));
 }
 
+// The axis and sign order matches the six consecutive projections in local_shadows.rs.
+fn point_shadow_face(delta: vec3<f32>) -> u32 {
+    let axis = abs(delta);
+    if axis.x >= max(axis.y, axis.z) {
+        return select(1u, 0u, delta.x >= 0.0);
+    }
+    if axis.y >= axis.z {
+        return select(3u, 2u, delta.y >= 0.0);
+    }
+    return select(5u, 4u, delta.z >= 0.0);
+}
+
+fn local_shadow(light: Light, world: vec3<f32>) -> f32 {
+    var index = light.shadow_base - 1u;
+    if light.kind != SPOT {
+        index += point_shadow_face(world - light.position_range.xyz);
+    }
+    if index >= arrayLength(&local_shadow_tiles) {
+        return 1.0;
+    }
+    let tile = local_shadow_tiles[index];
+    if tile.atlas_rect.z == 0u {
+        return 1.0;
+    }
+    let clip = tile.world_to_clip * vec4(world, 1.0);
+    if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) > vec2(clip.w)) {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let size = vec2<f32>(tile.atlas_rect.zw);
+    // Leave half a texel of headroom beyond the bilinear footprint, even after normalization.
+    let texel = vec2<f32>(tile.atlas_rect.xy) + clamp(uv * size, vec2(1.0), size - vec2(1.0));
+    let atlas_uv = texel / vec2<f32>(textureDimensions(local_shadow_atlas));
+    let bias = ndc.z * 0.0001 + 0.0000001;
+    return textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, ndc.z + bias);
+}
+
 fn environment(direction: vec3<f32>) -> vec4<f32> {
+    if view.counts.y == SKY_HDR {
+        return vec4(ibl_sky(direction), 1.0);
+    }
     if view.counts.y == SKY_PROCEDURAL {
         let pole = select(view.sky_ground, view.sky_zenith, direction.y >= 0.0);
         return mix(view.sky_color, pole, abs(direction.y));
@@ -279,33 +342,28 @@ fn environment(direction: vec3<f32>) -> vec4<f32> {
 }
 
 fn diffuse_environment(n: vec3<f32>) -> vec3<f32> {
-    let x = n.x;
-    let y = n.y;
-    let z = n.z;
-    if view.counts.y == SKY_PROCEDURAL {
-        // Cosine-convolve the l=0, 1, 2 terms of the piecewise-linear sky gradient.
-        let odd = (view.sky_zenith.rgb - view.sky_ground.rgb) * 0.5;
-        let even = (view.sky_zenith.rgb + view.sky_ground.rgb) * 0.5 - view.sky_color.rgb;
-        let p2 = 0.5 * (3.0 * y * y - 1.0);
-        return max(view.sky_color.rgb + odd * ((2.0 / 3.0) * y) + even * (0.5 + 0.15625 * p2), vec3(0.0));
+    if view.counts.y != SKY_PROCEDURAL {
+        return ibl_diffuse(n);
     }
-    let sh = view.irradiance;
-    let irradiance = sh[0].rgb * 0.282095
-        + (sh[1].rgb * x + sh[2].rgb * y + sh[3].rgb * z) * 0.488603
-        + (sh[4].rgb * x * y + sh[5].rgb * y * z + sh[6].rgb * x * z) * 1.092548
-        + sh[7].rgb * (0.315392 * (3.0 * y * y - 1.0))
-        + sh[8].rgb * (0.546274 * (x * x - z * z));
-    return max(irradiance, vec3(0.0));
+    // Cosine-convolve the l=0, 1, 2 terms of the piecewise-linear sky gradient.
+    let y = n.y;
+    let odd = (view.sky_zenith.rgb - view.sky_ground.rgb) * 0.5;
+    let even = (view.sky_zenith.rgb + view.sky_ground.rgb) * 0.5 - view.sky_color.rgb;
+    let p2 = 0.5 * (3.0 * y * y - 1.0);
+    return max(view.sky_color.rgb + odd * ((2.0 / 3.0) * y) + even * (0.5 + 0.15625 * p2), vec3(0.0));
 }
 
 fn specular_environment(n: vec3<f32>, v: vec3<f32>, rough: f32, f0: vec3<f32>) -> vec3<f32> {
+    if view.counts.y != SKY_PROCEDURAL {
+        return ibl_specular(n, v, rough, f0);
+    }
     let reflection = reflect(-v, n);
     let axis = unit(mix(reflection, n, rough * rough), n);
     let up = select(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), abs(axis.y) > 0.9);
     let tangent = unit(cross(up, axis), vec3(0.0, 0.0, 1.0));
     let bitangent = cross(axis, tangent);
     let spread = rough * rough;
-    // The source image has one mip. Widen the angular footprint for rough materials.
+    // Widen the procedural sky's angular footprint for rough materials.
     let center = environment(axis).rgb;
     let ring = environment(unit(axis + tangent * spread, axis)).rgb
         + environment(unit(axis - tangent * spread, axis)).rgb
@@ -335,7 +393,8 @@ fn shade(input: Varyings, draw: DrawData, base: vec3<f32>, front: bool) -> vec3<
     let ao = mix(1.0, textureSample(occlusion_image, occlusion_sampler, ao_uv).r, draw.surface.w);
     let emissive_uv = select_uv(input.uv0, input.uv1, draw.uv_mask, 4u);
     let emissive = textureSample(emissive_image, emissive_sampler, emissive_uv).rgb;
-    let n = surface_normal(input, draw, front);
+    let normals = surface_normals(input, draw, front);
+    let n = normals.shading;
     let v = unit(select(-view.forward.xyz, view.eye.xyz - input.world, view.eye.w != 0.0), n);
     let f0 = mix(vec3(0.04), base, metal);
     var indirect = view.ambient.rgb * base * (1.0 - metal);
@@ -347,9 +406,14 @@ fn shade(input: Varyings, draw: DrawData, base: vec3<f32>, front: bool) -> vec3<
     for (var index = 0u; index < view.counts.x; index += 1u) {
         let light = lights[index];
         let l = toward_light(light, input.world);
+        if l.w == 0.0 {
+            continue;
+        }
         var visibility = 1.0;
         if view.counts.z == index + 1u {
-            visibility = directional_shadow(input.world, clamp(dot(n, l.xyz), 0.0, 1.0));
+            visibility = directional_shadow(input.world, normals.geometric, l.xyz);
+        } else if light.shadow_base != 0u {
+            visibility = local_shadow(light, input.world);
         }
         outgoing += direct_brdf(base, f0, metal, rough, n, v, l.xyz) * light.radiance * (l.w * visibility);
     }
@@ -420,7 +484,7 @@ fn vs_sky(@builtin(vertex_index) vertex: u32) -> SkyVertex {
 
 @fragment
 fn fs_sky(input: SkyVertex) -> @location(0) vec4<f32> {
-    if view.counts.y == SKY_IMAGE || view.counts.y == SKY_PROCEDURAL {
+    if view.counts.y != 0u {
         let near = view.clip_to_world * vec4(input.clip, 1.0, 1.0);
         let far = view.clip_to_world * vec4(input.clip, 0.0, 1.0);
         let direction = unit(far.xyz - near.xyz * (far.w / near.w), view.forward.xyz);

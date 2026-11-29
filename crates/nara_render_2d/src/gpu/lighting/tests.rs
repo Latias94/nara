@@ -1,0 +1,312 @@
+use nara_core::{Mat3, Vec2};
+use nara_ecs::{Schedule, World};
+use nara_scene::spatial::{Transform2d, propagate_spatial, register_spatial};
+
+use crate::lighting::{LightOccluder2d, PointLight2d, capture_lighting_2d};
+
+use super::*;
+
+#[test]
+fn captured_masks_use_the_circle_of_each_light() {
+    let mut world = World::new();
+    let light = PointLight2d {
+        radius: 1.0,
+        ..Default::default()
+    };
+    world.spawn(light);
+    world.spawn((light, Transform2d::from_xy(1.5, 1.0)));
+    world.spawn((LightOccluder2d::default(), Transform2d::from_xy(1.25, 1.25)));
+    register_spatial(&mut world);
+    let mut schedule = Schedule::default();
+    schedule.add_systems(propagate_spatial);
+    schedule.run(&mut world);
+
+    let lighting = capture_lighting_2d(&world).unwrap();
+    assert_eq!(lighting.occluders().len(), 1);
+    let viewport = ViewportRect::new(0, 0, 4, 4).unwrap();
+    let mapping = ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport).unwrap();
+    let data = LightingUniform::capture(viewport, mapping, &lighting);
+    assert_eq!(data.light_count, 2);
+    for light in &data.point_lights[..2] {
+        assert_eq!(
+            light.occluder_mask,
+            u32::from(light.position != Vec2::ZERO.to_array())
+        );
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod native {
+    use std::{sync::mpsc, time::Duration};
+
+    use nara_ecs::Entity;
+    use nara_render_core::gpu::{
+        GpuContext, GpuFrameResources, PooledTextureDescriptor, WgpuNativeWorkStats,
+        begin_color_pass,
+    };
+
+    use crate::{
+        Color, Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket, RenderTarget, ViewLoadOp, build_image_render_frame_packet,
+        lighting::Lighting2d,
+    };
+
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn lighting_bindings_reuse_pool_views_and_isolate_captures_and_layouts() {
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap();
+        let device = gpu.device();
+        let extent = Extent2d::new(1, 1).unwrap();
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let view = ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: Entity::PLACEHOLDER,
+            target: RenderTarget::Image(image.image()),
+            viewport,
+            mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::TRANSPARENT),
+        };
+        let other_camera = ExtractedView {
+            id: view.id.subview(0),
+            order: 1,
+            load: ViewLoadOp::Load,
+            ..view
+        };
+        let mut views = ExtractedViews::default();
+        views.push(view);
+        views.push(other_camera);
+        let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let packet = build_image_render_frame_packet(generation, 1, &views, image)
+            .unwrap()
+            .unwrap();
+
+        let targets = [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ]
+        .map(|format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: extent.width,
+                    height: extent.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
+        let target_views = targets
+            .each_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+        let mut world = World::new();
+        world.insert_resource(Lighting2d {
+            ambient: Color::rgb(1.0, 0.25, 1.0),
+        });
+        let dim_green = capture_lighting_2d(&world).unwrap();
+        world.resource_mut::<Lighting2d>().ambient = Color::rgb(0.0, 1.0, 0.0);
+        let bright_green = capture_lighting_2d(&world).unwrap();
+
+        let mut resources = GpuFrameResources::new(device);
+        let mut lighting = LightPass2d::default();
+        let mut pooled_view = None;
+        let mut draw = |lighting: &mut LightPass2d,
+                        encoder: &mut wgpu::CommandEncoder,
+                        target_index: usize,
+                        view: &ExtractedView,
+                        tint: wgpu::Color,
+                        snapshot: &LightingSnapshot2d,
+                        alias_source_view: bool| {
+            let mut work = WgpuNativeWorkStats::default();
+            let mut ctx = RenderPassContext::new(
+                &gpu,
+                encoder,
+                RenderTargetView {
+                    view: &target_views[target_index],
+                    extent,
+                    format: targets[target_index].format(),
+                },
+                &packet,
+                &mut work,
+                &mut resources,
+            );
+            let lease = ctx
+                .transient_texture(PooledTextureDescriptor::target(extent, SOURCE_FORMAT))
+                .unwrap();
+            let mut source = lease.target();
+            let first = pooled_view.get_or_insert_with(|| source.view.clone());
+            assert_eq!(&*first, source.view);
+            let alias =
+                alias_source_view.then(|| source.view.texture().create_view(&Default::default()));
+            if let Some(alias) = &alias {
+                assert_ne!(alias, source.view);
+                source.view = alias;
+            }
+            ctx.clear(Color::TRANSPARENT);
+            begin_color_pass(ctx.encoder, source.view, LABEL, wgpu::LoadOp::Clear(tint));
+            lighting.execute(&mut ctx, view, source, snapshot).unwrap();
+            (lighting.bindings.groups.back().unwrap().group.clone(), work)
+        };
+
+        lighting.begin_frame();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let red = wgpu::Color::RED;
+        let green = wgpu::Color::GREEN;
+        let [
+            (first, cold),
+            (warm, steady),
+            (other_source, source_work),
+            (other_layout, layout_work),
+            (updated, update_work),
+            (other_view, view_work),
+        ] = [
+            (0, &view, red, &dim_green, false),
+            (0, &view, red, &dim_green, false),
+            (1, &view, green, &dim_green, true),
+            (2, &view, red, &dim_green, false),
+            (3, &view, green, &bright_green, false),
+            (3, &other_camera, green, &bright_green, false),
+        ]
+        .map(|(target, view, tint, snapshot, alias)| {
+            draw(
+                &mut lighting,
+                &mut encoder,
+                target,
+                view,
+                tint,
+                snapshot,
+                alias,
+            )
+        });
+        assert_eq!(cold.created_texture_calls, 1);
+        assert_eq!(cold.created_buffer_calls, 1);
+        assert_eq!(cold.issued_buffer_write_calls, 1);
+        assert_eq!(warm, first);
+        assert_eq!(steady, WgpuNativeWorkStats::default());
+        assert_ne!(other_source, first);
+        assert_eq!(source_work, WgpuNativeWorkStats::default());
+        assert_ne!(other_layout, first);
+        assert_eq!(layout_work, WgpuNativeWorkStats::default());
+        assert_ne!(updated, first);
+        assert_eq!(update_work.created_buffer_calls, 1);
+        assert_eq!(update_work.issued_buffer_write_calls, 1);
+        assert_ne!(other_view, updated);
+        assert_eq!(view_work.created_buffer_calls, 1);
+
+        assert_eq!(
+            pixels(&gpu, encoder, &targets),
+            [
+                255, 0, 0, 255, 0, 64, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255
+            ]
+        );
+
+        for x in [1.0, 2.0, 3.0] {
+            lighting.begin_frame();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let moved = ExtractedView {
+                mapping: ViewMapping2d::orthographic(
+                    Mat3::from_translation(Vec2::new(x, 0.0)),
+                    2.0,
+                    viewport,
+                )
+                .unwrap()
+                .into(),
+                ..view
+            };
+            let [(moved_group, moved_work), (same_capture, same_work)] = [(0, &moved), (3, &view)]
+                .map(|(target, view)| {
+                    draw(
+                        &mut lighting,
+                        &mut encoder,
+                        target,
+                        view,
+                        green,
+                        &bright_green,
+                        false,
+                    )
+                });
+            assert_eq!(moved_group, first);
+            assert_eq!(
+                moved_work,
+                WgpuNativeWorkStats {
+                    issued_buffer_write_calls: 1,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(same_capture, updated);
+            assert_eq!(same_work, WgpuNativeWorkStats::default());
+            assert_eq!(
+                pixels(&gpu, encoder, &targets),
+                [
+                    0, 255, 0, 255, 0, 64, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255
+                ]
+            );
+        }
+        for _ in 0..RETAIN_BINDING_FRAMES {
+            lighting.begin_frame();
+            assert_eq!(lighting.bindings.groups.len(), 2);
+        }
+        lighting.begin_frame();
+        assert!(lighting.bindings.groups.is_empty());
+        assert_eq!(lighting.bindings.uniforms.len(), 3);
+    }
+
+    fn pixels(
+        gpu: &GpuContext,
+        mut encoder: wgpu::CommandEncoder,
+        targets: &[wgpu::Texture; 4],
+    ) -> Vec<u8> {
+        let readback = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: targets.len() as u64 * 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        for (index, texture) in targets.iter().enumerate() {
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: index as u64 * 4,
+                        bytes_per_row: None,
+                        rows_per_image: None,
+                    },
+                },
+                texture.size(),
+            );
+        }
+        let submission = gpu.queue().submit([encoder.finish()]);
+        let (send, recv) = mpsc::channel();
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            send.send(result).unwrap()
+        });
+        gpu.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_secs(5)),
+            })
+            .unwrap();
+        recv.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        gpu.check_signal(&mut 0).unwrap();
+        slice.get_mapped_range().unwrap().to_vec()
+    }
+}

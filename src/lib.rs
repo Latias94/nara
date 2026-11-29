@@ -18,6 +18,7 @@ pub use nara_render as render;
 #[cfg(feature = "render-3d")]
 pub use nara_render_3d as render3d;
 #[cfg(any(
+    feature = "material-authoring",
     feature = "runtime-2d",
     feature = "presentation-ui",
     feature = "render-wgpu"
@@ -131,9 +132,9 @@ pub mod prelude {
     pub use nara_render::{Camera2d, Camera2dPlugin};
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
-        AmbientLight, Camera3d, DirectionalLight, Material3d, Mesh3d, MeshSkin3d, PointLight,
-        ProceduralSky, Projection3d, Render3dPlugin, SkinnedMesh, Skybox, SpotLight,
-        StandardMaterial,
+        AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Material3d, Mesh3d, MeshSkin3d,
+        MsaaSamples, PointLight, ProceduralSky, Projection3d, Render3dPlugin, SkinnedMesh, Skybox,
+        SpotLight, StandardMaterial,
     };
     #[cfg(any(
         feature = "runtime-2d",
@@ -143,6 +144,8 @@ pub mod prelude {
     pub use nara_render_core::image::{
         ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePlugin,
     };
+    #[cfg(feature = "render-3d")]
+    pub use nara_render_core::material::MaterialParameters;
     #[cfg(any(
         feature = "runtime-2d",
         feature = "presentation-ui",

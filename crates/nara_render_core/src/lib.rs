@@ -11,6 +11,8 @@ pub mod gpu;
 pub mod graph;
 #[cfg(feature = "image")]
 pub mod image;
+#[cfg(feature = "material")]
+pub mod material;
 mod prepare;
 #[cfg(test)]
 mod prepare_tests;

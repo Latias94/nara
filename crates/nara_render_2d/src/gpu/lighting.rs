@@ -1,9 +1,9 @@
-use std::mem::size_of;
+use std::{collections::VecDeque, mem::size_of};
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::{
-    ExtractedView, ViewMapping2d, ViewportRect,
+    ExtractedView, MAX_VIEWS_PER_TARGET, RenderViewId, ViewMapping2d, ViewportRect,
     lighting::{LightingSnapshot2d, MAX_LIGHT_OCCLUDERS, MAX_POINT_LIGHTS},
 };
 
@@ -11,18 +11,34 @@ use super::{RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRender
 
 const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LABEL: &str = "nara_2d_lighting";
+const UNIFORM_BYTES: u64 = size_of::<LightingUniform>() as u64;
+// Leave room for several full destinations and multiple captures of a view.
+const MAX_CACHE_ENTRIES: usize = 4 * MAX_VIEWS_PER_TARGET;
+const RETAIN_BINDING_FRAMES: u64 = 2;
 const _: () = assert!(MAX_LIGHT_OCCLUDERS <= u32::BITS as usize);
 
 /// Lights and composites one transparent, premultiplied 2D view layer onto the scene raster.
 #[derive(Default)]
 pub struct LightPass2d {
     pipelines: Option<Pipelines>,
+    bindings: Bindings,
 }
 
 impl LightPass2d {
-    /// Drops the device-local pipelines.
+    /// Starts a submission after the previous one was submitted or discarded.
+    /// Call even when the frame has no lighting so idle source bindings can expire.
+    pub fn begin_frame(&mut self) {
+        let bindings = &mut self.bindings;
+        bindings.frame = bindings.frame.saturating_add(1);
+        // Bind groups keep backing textures alive even after the pool evicts them.
+        bindings.groups.retain(|entry| {
+            bindings.frame.saturating_sub(entry.last_used) <= RETAIN_BINDING_FRAMES
+        });
+    }
+
+    /// Drops the device-local pipelines, uniforms, and bindings.
     pub fn clear_caches(&mut self) {
-        self.pipelines = None;
+        *self = Self::default();
     }
 
     /// Loads `context.target` and blends the lit source over it within `view.viewport`.
@@ -76,31 +92,9 @@ impl LightPass2d {
             .get_or_insert_with(|| Pipelines::new(context.device))
             .get(target.format)?;
         let data = LightingUniform::capture(view.viewport, mapping, lighting);
-        let uniform = context.upload_buffer(
-            LABEL,
-            wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&data),
-        )?;
-        let binding = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(LABEL),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(source.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &uniform,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(size_of::<LightingUniform>() as u64),
-                        }),
-                    },
-                ],
-            });
+        let binding = self
+            .bindings
+            .bind(context, view.id, data, source.view, &layout)?;
         let mut pass = context.begin_color_pass(LABEL, wgpu::LoadOp::Load);
         pass.set_viewport(
             physical_x as f32,
@@ -116,6 +110,167 @@ impl LightPass2d {
         pass.draw(0..3, 0..1);
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct Bindings {
+    uniforms: VecDeque<CachedUniform>,
+    groups: VecDeque<CachedBinding>,
+    frame: u64,
+}
+
+struct CachedUniform {
+    view: RenderViewId,
+    data: Box<LightingUniform>,
+    buffer: wgpu::Buffer,
+    last_used: u64,
+}
+
+struct CachedBinding {
+    view: RenderViewId,
+    source: wgpu::TextureView,
+    layout: wgpu::BindGroupLayout,
+    uniform: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    last_used: u64,
+}
+
+impl Bindings {
+    fn bind(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: RenderViewId,
+        data: LightingUniform,
+        source: &wgpu::TextureView,
+        layout: &wgpu::BindGroupLayout,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let Some(uniform) = self.uniform(context, view, data)? else {
+            let uniform = context.upload_buffer(
+                LABEL,
+                wgpu::BufferUsages::UNIFORM,
+                bytemuck::bytes_of(&data),
+            )?;
+            return Ok(create_binding(context.device, source, layout, &uniform));
+        };
+        let previous = self
+            .groups
+            .iter()
+            .rposition(|entry| {
+                entry.view == view
+                    && entry.source == *source
+                    && entry.layout == *layout
+                    && entry.uniform == uniform
+            })
+            .and_then(|index| self.groups.remove(index));
+        let mut entry = previous.unwrap_or_else(|| {
+            if self.groups.len() == MAX_CACHE_ENTRIES {
+                self.groups.pop_front();
+            }
+            let group = create_binding(context.device, source, layout, &uniform);
+            CachedBinding {
+                view,
+                source: source.clone(),
+                layout: layout.clone(),
+                uniform,
+                group,
+                last_used: self.frame,
+            }
+        });
+        entry.last_used = self.frame;
+        let group = entry.group.clone();
+        self.groups.push_back(entry);
+        Ok(group)
+    }
+
+    fn uniform(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: RenderViewId,
+        data: LightingUniform,
+    ) -> Result<Option<wgpu::Buffer>, WgpuRenderError> {
+        let bytes = bytemuck::bytes_of(&data);
+        let exact = self
+            .uniforms
+            .iter()
+            .rposition(|entry| entry.view == view && bytemuck::bytes_of(&*entry.data) == bytes);
+        // Queue writes run before the next submission's draws. Preserve slots that a draw has
+        // already referenced in the current submission.
+        let available = exact.or_else(|| {
+            self.uniforms
+                .iter()
+                .position(|entry| entry.view == view && entry.last_used != self.frame)
+                .or_else(|| {
+                    if self.uniforms.len() == MAX_CACHE_ENTRIES {
+                        self.uniforms
+                            .iter()
+                            .position(|entry| entry.last_used != self.frame)
+                    } else {
+                        None
+                    }
+                })
+        });
+        let mut entry = if let Some(entry) = available.and_then(|index| self.uniforms.remove(index))
+        {
+            entry
+        } else {
+            if self.uniforms.len() == MAX_CACHE_ENTRIES {
+                return Ok(None);
+            }
+            if UNIFORM_BYTES > context.device.limits().max_buffer_size {
+                return Err(WgpuRenderError::Capacity(LABEL));
+            }
+            let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(LABEL),
+                size: UNIFORM_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            CachedUniform {
+                view,
+                data: Box::new(data),
+                buffer,
+                last_used: self.frame,
+            }
+        };
+        if exact.is_none() {
+            if entry.view != view {
+                self.groups.retain(|group| group.uniform != entry.buffer);
+                entry.view = view;
+            }
+            context.write_buffer(&entry.buffer, 0, bytes);
+            *entry.data = data;
+        }
+        entry.last_used = self.frame;
+        let buffer = entry.buffer.clone();
+        self.uniforms.push_back(entry);
+        Ok(Some(buffer))
+    }
+}
+
+fn create_binding(
+    device: &wgpu::Device,
+    source: &wgpu::TextureView,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(LABEL),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(source),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: uniform,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(UNIFORM_BYTES),
+                }),
+            },
+        ],
+    })
 }
 
 struct Pipelines {
@@ -245,3 +400,6 @@ impl LightingUniform {
         data
     }
 }
+
+#[cfg(test)]
+mod tests;

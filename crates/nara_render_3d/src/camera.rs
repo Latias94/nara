@@ -122,6 +122,24 @@ impl Projection3d {
     }
 }
 
+/// Multisample coverage for a 3D camera's color and depth attachments.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MsaaSamples {
+    #[default]
+    Off,
+    X4,
+}
+
+impl MsaaSamples {
+    #[must_use]
+    pub const fn count(self) -> u32 {
+        match self {
+            Self::Off => 1,
+            Self::X4 => 4,
+        }
+    }
+}
+
 /// A 3D scene camera using the entity's completed [`GlobalTransform3d`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Component)]
 #[require(Transform3d, CameraViewIdentity)]
@@ -134,6 +152,7 @@ pub struct Camera3d {
     /// Explicit target clear. `None` defers to the shared view ordering and default clear color.
     pub clear_color: Option<Color>,
     pub projection: Projection3d,
+    pub msaa: MsaaSamples,
     pub order: i32,
 }
 

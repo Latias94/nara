@@ -63,6 +63,8 @@ pub struct PointLight {
     pub intensity: f32,
     /// Positive cutoff distance in world units.
     pub range: f32,
+    /// Enables six shadow faces in the shared local-light atlas. Defaults to `false`.
+    pub shadows_enabled: bool,
 }
 
 impl Default for PointLight {
@@ -71,6 +73,7 @@ impl Default for PointLight {
             color: Color::WHITE,
             intensity: 1.0,
             range: 10.0,
+            shadows_enabled: false,
         }
     }
 }
@@ -88,6 +91,9 @@ pub struct SpotLight {
     pub inner_angle: f32,
     /// Cone half-angle in radians at which the falloff reaches zero.
     pub outer_angle: f32,
+    /// Enables a tile in the shared local-light shadow atlas. Defaults to `false`.
+    /// The outer half-angle must be strictly between zero and `π/2` for a shadow projection.
+    pub shadows_enabled: bool,
 }
 
 impl Default for SpotLight {
@@ -98,6 +104,7 @@ impl Default for SpotLight {
             range: 10.0,
             inner_angle: FRAC_PI_4 * 0.75,
             outer_angle: FRAC_PI_4,
+            shadows_enabled: false,
         }
     }
 }

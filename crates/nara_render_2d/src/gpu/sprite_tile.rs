@@ -177,6 +177,7 @@ impl SpriteTilePass {
 impl RenderViewPass for SpriteTilePass {
     fn begin_frame(&mut self) {
         self.frame = self.frame.saturating_add(1);
+        self.lighting.begin_frame();
         self.abort_frame();
         if let Some(native) = &mut self.native {
             native.tiles.prune(self.frame);

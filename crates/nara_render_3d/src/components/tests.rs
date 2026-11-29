@@ -4,6 +4,12 @@ use nara_core::Vec3;
 use super::*;
 
 #[test]
+fn local_light_shadows_are_opt_in() {
+    assert!(!PointLight::default().shadows_enabled);
+    assert!(!SpotLight::default().shadows_enabled);
+}
+
+#[test]
 fn skinning_pose_validates_the_full_replacement_before_publishing() {
     let mut pose = SkinnedMesh::new(vec![Mat4::IDENTITY]).unwrap();
     let invalid = Mat4::from_cols_array(&[f32::NAN; 16]);

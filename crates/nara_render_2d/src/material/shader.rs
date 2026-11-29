@@ -1,18 +1,19 @@
 //! Bounded WGSL compilation for the stock 2D material interface.
 
-use std::error::Error;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::sync::Arc;
 
-use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{AddressSpace, ImageClass, ImageDimension, ScalarKind, ShaderStage, TypeInner};
+use nara_render_core::material::shader::{
+    SourceByteCount, has_exact_entry_points, parameter_kind, parse_wgsl,
+    validate_parameter_uniform, validate_wgsl, wgsl_type, write_parameter_uniform,
+};
+use nara_render_core::material::{
+    MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_UNIFORM_BYTES, MaterialParameterKind,
+};
 
 use crate::material::declaration::{
     MATERIAL_BIND_GROUP, MATERIAL_UNIFORM_BINDING, MAX_MATERIAL_TEXTURES, Material2dDeclaration,
-};
-use crate::material::parameters::{
-    MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_UNIFORM_BYTES, MaterialParameterKind,
-    MaterialParameterLayout,
 };
 
 #[doc(hidden)]
@@ -21,9 +22,6 @@ pub const __STOCK_QUAD_SHADER_SOURCE: &str = include_str!("fragment.wgsl");
 pub const __STOCK_VIEW_UNIFORM_BYTES: u32 = 224;
 const STOCK_FRAGMENT: &str = __STOCK_QUAD_SHADER_SOURCE;
 const MAX_SOURCE_BYTES: usize = 1_048_576;
-const MAX_DIAGNOSTIC_BYTES: usize = 8_192;
-const MAX_ANNOTATED_SOURCE_BYTES: usize = 16_384;
-const MAX_DIAGNOSTIC_SPANS: usize = 16;
 const STOCK_ENTRY_POINTS: [(&str, ShaderStage); 3] = [
     ("vs_main", ShaderStage::Vertex),
     ("fs_main", ShaderStage::Fragment),
@@ -133,23 +131,18 @@ impl MaterialShaderArtifact {
             ));
         }
         validate_declaration_bounds(declaration)?;
-        let mut counter = SourceByteCount(0);
+        let mut counter = SourceByteCount::new(MAX_SOURCE_BYTES);
         write_shader(&mut counter, declaration, source).map_err(|_| {
             MaterialShaderError::SourceLimit(format!(
                 "assembled material WGSL exceeds {MAX_SOURCE_BYTES} bytes"
             ))
         })?;
-        let mut assembled = String::with_capacity(counter.0);
+        let mut assembled = String::with_capacity(counter.bytes());
         write_shader(&mut assembled, declaration, source).map_err(|_| {
             MaterialShaderError::SourceLimit("material WGSL assembly failed".to_owned())
         })?;
-        let module = naga::front::wgsl::parse_str(&assembled)
-            .map_err(|error| MaterialShaderError::Parse(parse_diagnostic(&error, &assembled)))?;
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&module)
-            .map_err(|error| {
-                MaterialShaderError::Validation(validation_diagnostic(&error, &assembled))
-            })?;
+        let module = parse_wgsl(&assembled).map_err(MaterialShaderError::Parse)?;
+        validate_wgsl(&module, &assembled).map_err(MaterialShaderError::Validation)?;
         validate_interface(declaration, &module)?;
         let interface_digest = interface_digest(declaration, &module)?;
         let digest = *blake3::hash(assembled.as_bytes()).as_bytes();
@@ -214,19 +207,6 @@ pub enum MaterialShaderError {
     Interface(String),
 }
 
-struct SourceByteCount(usize);
-
-impl fmt::Write for SourceByteCount {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
-        self.0 = self
-            .0
-            .checked_add(value.len())
-            .filter(|size| *size <= MAX_SOURCE_BYTES)
-            .ok_or(fmt::Error)?;
-        Ok(())
-    }
-}
-
 fn validate_declaration_bounds(
     declaration: &Material2dDeclaration,
 ) -> Result<(), MaterialShaderError> {
@@ -270,15 +250,12 @@ fn write_shader(
     source: &str,
 ) -> fmt::Result {
     writer.write_str(STOCK_FRAGMENT)?;
-    writer.write_str("\nstruct MaterialParameters {\n")?;
-    for field in declaration.parameters().fields() {
-        writeln!(writer, "    {}: {},", field.name(), wgsl_type(field.kind()))?;
-    }
-    writeln!(
+    write_parameter_uniform(
         writer,
-        "}};\n\n@group({MATERIAL_BIND_GROUP}) @binding({MATERIAL_UNIFORM_BINDING})"
+        declaration.parameters(),
+        MATERIAL_BIND_GROUP,
+        MATERIAL_UNIFORM_BINDING,
     )?;
-    writer.write_str("var<uniform> material_parameters: MaterialParameters;\n")?;
     for texture in declaration.textures() {
         writeln!(
             writer,
@@ -292,61 +269,11 @@ fn write_shader(
     writer.write_str("\n")
 }
 
-fn wgsl_type(kind: MaterialParameterKind) -> &'static str {
-    match kind {
-        MaterialParameterKind::F32 => "f32",
-        MaterialParameterKind::I32 => "i32",
-        MaterialParameterKind::U32 => "u32",
-        MaterialParameterKind::Vec2 => "vec2<f32>",
-        MaterialParameterKind::Vec3 => "vec3<f32>",
-        MaterialParameterKind::Vec4 => "vec4<f32>",
-    }
-}
-
-fn parameter_kind(inner: &TypeInner) -> Option<MaterialParameterKind> {
-    use naga::{Scalar, VectorSize};
-
-    match inner {
-        TypeInner::Scalar(Scalar {
-            kind: ScalarKind::Float,
-            width: 4,
-        }) => Some(MaterialParameterKind::F32),
-        TypeInner::Scalar(Scalar {
-            kind: ScalarKind::Sint,
-            width: 4,
-        }) => Some(MaterialParameterKind::I32),
-        TypeInner::Scalar(Scalar {
-            kind: ScalarKind::Uint,
-            width: 4,
-        }) => Some(MaterialParameterKind::U32),
-        TypeInner::Vector {
-            size,
-            scalar:
-                Scalar {
-                    kind: ScalarKind::Float,
-                    width: 4,
-                },
-        } => Some(match size {
-            VectorSize::Bi => MaterialParameterKind::Vec2,
-            VectorSize::Tri => MaterialParameterKind::Vec3,
-            VectorSize::Quad => MaterialParameterKind::Vec4,
-        }),
-        _ => None,
-    }
-}
-
 fn validate_interface(
     declaration: &Material2dDeclaration,
     module: &naga::Module,
 ) -> Result<(), MaterialShaderError> {
-    if module.entry_points.len() != STOCK_ENTRY_POINTS.len()
-        || STOCK_ENTRY_POINTS.iter().any(|(name, stage)| {
-            !module
-                .entry_points
-                .iter()
-                .any(|entry| entry.name == *name && entry.stage == *stage)
-        })
-    {
+    if !has_exact_entry_points(module, &STOCK_ENTRY_POINTS) {
         return Err(MaterialShaderError::Interface(
             "only the stock vs_main, fs_main and fs_opaque entry points are permitted".to_owned(),
         ));
@@ -434,7 +361,8 @@ fn validate_interface(
                         "group 1 binding 0 must be the material_parameters uniform".to_owned(),
                     ));
                 }
-                validate_uniform(declaration.parameters(), module, variable.ty)?;
+                validate_parameter_uniform(declaration.parameters(), module, variable.ty)
+                    .map_err(MaterialShaderError::Interface)?;
                 2
             }
             (2, 0) => {
@@ -592,50 +520,6 @@ fn is_sampled_texture(inner: &TypeInner) -> bool {
             },
         }
     )
-}
-
-fn validate_uniform(
-    layout: &MaterialParameterLayout,
-    module: &naga::Module,
-    uniform: naga::Handle<naga::Type>,
-) -> Result<(), MaterialShaderError> {
-    let uniform = &module.types[uniform];
-    let TypeInner::Struct { members, span } = &uniform.inner else {
-        return Err(MaterialShaderError::Interface(
-            "material_parameters must have struct type MaterialParameters".to_owned(),
-        ));
-    };
-    if uniform.name.as_deref() != Some("MaterialParameters")
-        || members.len() != layout.fields().len()
-    {
-        return Err(MaterialShaderError::Interface(
-            "MaterialParameters name and member count must match the declaration".to_owned(),
-        ));
-    }
-    if *span != layout.byte_size() {
-        return Err(MaterialShaderError::Interface(format!(
-            "MaterialParameters span {span} does not match declared uniform size {}",
-            layout.byte_size()
-        )));
-    }
-    for (index, (member, field)) in members.iter().zip(layout.fields()).enumerate() {
-        if member.name.as_deref() != Some(field.name())
-            || member.binding.is_some()
-            || parameter_kind(&module.types[member.ty].inner) != Some(field.kind())
-        {
-            return Err(MaterialShaderError::Interface(format!(
-                "MaterialParameters member {index} name or type does not match the declared field"
-            )));
-        }
-        if member.offset != field.offset() {
-            return Err(MaterialShaderError::Interface(format!(
-                "MaterialParameters member {index} offset {} does not match declared offset {}",
-                member.offset,
-                field.offset()
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn interface_digest(
@@ -859,65 +743,6 @@ fn hash_binding(
 fn hash_string(hasher: &mut blake3::Hasher, value: &str) {
     hasher.update(&(value.len() as u64).to_le_bytes());
     hasher.update(value.as_bytes());
-}
-
-fn parse_diagnostic(error: &naga::front::wgsl::ParseError, source: &str) -> String {
-    if source.len() <= MAX_ANNOTATED_SOURCE_BYTES
-        && error.labels().len() <= MAX_DIAGNOSTIC_SPANS
-        && error.notes().len() <= MAX_DIAGNOSTIC_SPANS
-    {
-        bounded_diagnostic(error.emit_to_string(source))
-    } else {
-        compiler_summary(error, error.location(source))
-    }
-}
-
-fn validation_diagnostic(
-    error: &naga::WithSpan<naga::valid::ValidationError>,
-    source: &str,
-) -> String {
-    if source.len() <= MAX_ANNOTATED_SOURCE_BYTES && error.spans().len() <= MAX_DIAGNOSTIC_SPANS {
-        bounded_diagnostic(error.emit_to_string(source))
-    } else {
-        compiler_summary(error, error.location(source))
-    }
-}
-
-fn compiler_summary(error: &dyn Error, location: Option<naga::SourceLocation>) -> String {
-    let mut summary = bounded_diagnostic(error.to_string());
-    if let Some(location) = location {
-        let _ = write!(
-            summary,
-            "\nWGSL line {}, column {}",
-            location.line_number, location.line_position
-        );
-    }
-    let mut cause = error.source();
-    for _ in 0..MAX_DIAGNOSTIC_SPANS {
-        let Some(current) = cause else {
-            break;
-        };
-        if summary.len() >= MAX_DIAGNOSTIC_BYTES {
-            break;
-        }
-        summary.push_str("\ncaused by: ");
-        summary.push_str(&bounded_diagnostic(current.to_string()));
-        cause = current.source();
-    }
-    bounded_diagnostic(summary)
-}
-
-fn bounded_diagnostic(mut diagnostic: String) -> String {
-    const TRUNCATED: &str = "\n[diagnostic truncated]";
-    if diagnostic.len() > MAX_DIAGNOSTIC_BYTES {
-        let mut end = MAX_DIAGNOSTIC_BYTES - TRUNCATED.len();
-        while !diagnostic.is_char_boundary(end) {
-            end -= 1;
-        }
-        diagnostic.truncate(end);
-        diagnostic.push_str(TRUNCATED);
-    }
-    diagnostic
 }
 
 #[cfg(test)]

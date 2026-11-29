@@ -4,8 +4,6 @@
 mod declaration;
 #[cfg(feature = "material")]
 mod library;
-#[cfg(feature = "material")]
-mod parameters;
 #[cfg(feature = "runtime")]
 mod runtime_loader;
 #[cfg(feature = "material")]
@@ -14,12 +12,7 @@ mod shader;
 mod sprite_asset;
 
 #[cfg(feature = "material")]
-pub use declaration::{
-    Material2dDeclaration, MaterialDeclarationError, MaterialTextureDeclaration,
-    MaterialUniformField,
-};
-#[cfg(feature = "material")]
-pub use glam::{Vec2, Vec3, Vec4};
+pub use declaration::{Material2dDeclaration, MaterialTextureDeclaration};
 #[cfg(feature = "material")]
 pub use library::{
     Material2dBinding, Material2dGeneration, Material2dLibrary, MaterialShaderInput,
@@ -27,11 +20,10 @@ pub use library::{
 };
 pub use nara_asset::image::{AddressMode, FilterMode, SamplerDescriptor};
 #[cfg(feature = "material")]
-pub use nara_material_derive::MaterialParameters;
-#[cfg(feature = "material")]
-pub use parameters::{
-    MaterialParameterKind, MaterialParameterLayout, MaterialParameterValue,
-    MaterialParameterValues, MaterialParameters,
+pub use nara_render_core::material::{
+    MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
+    MaterialParameterValue, MaterialParameterValues, MaterialParameters, MaterialUniformField,
+    Vec2, Vec3, Vec4,
 };
 #[cfg(any(feature = "sprite-render", feature = "sprite-source-hydration"))]
 pub(crate) use runtime_loader::register_sprite_material_loader;
@@ -51,8 +43,7 @@ pub use sprite_asset::{SpriteMaterialAsset, SpriteMaterialAssetError};
 #[cfg(feature = "material")]
 pub mod __macro_support {
     pub use crate::material::declaration::*;
-    pub use crate::material::parameters::*;
-    pub use encase;
+    pub use nara_render_core::material::__macro_support::*;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

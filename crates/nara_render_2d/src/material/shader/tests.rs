@@ -1,10 +1,11 @@
 use encase::ShaderType;
 use glam::{Vec2, Vec3, Vec4};
+use nara_render_core::material::shader::MAX_DIAGNOSTIC_BYTES;
 
 use super::*;
-use crate::material::AlphaMode2d;
-use crate::material::declaration::MaterialTextureDeclaration;
-use crate::material::parameters::MaterialUniformField;
+use crate::material::{
+    AlphaMode2d, MaterialParameterLayout, MaterialTextureDeclaration, MaterialUniformField,
+};
 
 const PASS_THROUGH: &str = r#"
 fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
@@ -111,10 +112,8 @@ fn mixed_declaration() -> Material2dDeclaration {
 }
 
 fn validated_module(source: &str) -> naga::Module {
-    let module = naga::front::wgsl::parse_str(source).unwrap();
-    Validator::new(ValidationFlags::all(), Capabilities::empty())
-        .validate(&module)
-        .unwrap();
+    let module = parse_wgsl(source).unwrap();
+    validate_wgsl(&module, source).unwrap();
     module
 }
 
@@ -760,9 +759,9 @@ fn bounds_supplied_and_assembled_source_before_assembly_allocation() {
         MaterialShaderArtifact::compile(&declaration, &oversized),
         Err(MaterialShaderError::SourceLimit(_))
     ));
-    let mut counter = SourceByteCount(0);
+    let mut counter = SourceByteCount::new(MAX_SOURCE_BYTES);
     write_shader(&mut counter, &declaration, PASS_THROUGH).unwrap();
-    let padding = MAX_SOURCE_BYTES - counter.0;
+    let padding = MAX_SOURCE_BYTES - counter.bytes();
     let mut source = format!("{PASS_THROUGH}{}", " ".repeat(padding));
     let artifact = MaterialShaderArtifact::compile(&declaration, &source).unwrap();
     assert_eq!(artifact.source().len(), MAX_SOURCE_BYTES);
@@ -775,10 +774,7 @@ fn bounds_supplied_and_assembled_source_before_assembly_allocation() {
 }
 
 #[test]
-fn compiler_diagnostics_are_finite_and_preserve_utf8_boundaries() {
-    let truncated = bounded_diagnostic("界".repeat(MAX_DIAGNOSTIC_BYTES));
-    assert!(truncated.len() <= MAX_DIAGNOSTIC_BYTES);
-    assert!(truncated.ends_with("[diagnostic truncated]"));
+fn compiler_diagnostics_are_bounded() {
     let source = format!("fn material_fragment {} {{}}", "a".repeat(32_768));
     let error = MaterialShaderArtifact::compile(&tint_declaration(), &source).unwrap_err();
     let MaterialShaderError::Parse(diagnostic) = error else {

@@ -24,9 +24,15 @@ use nara::{
 #[cfg(feature = "scene-cooked")]
 #[path = "pbr_demo/cooked.rs"]
 mod cooked;
+#[path = "pbr_demo/ibl_probe.rs"]
+mod ibl_probe;
 #[cfg(feature = "scene-cooked")]
 #[path = "pbr_demo/imported.rs"]
 mod imported;
+#[path = "pbr_demo/local_light_probe.rs"]
+mod local_light_probe;
+#[path = "pbr_demo/msaa_probe.rs"]
+mod msaa_probe;
 #[path = "pbr_demo/skin_probe.rs"]
 mod skin_probe;
 #[cfg(all(feature = "render-2d", feature = "gpu-timestamps"))]
@@ -46,6 +52,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut app = App::new();
     let mut arguments = std::env::args_os().skip(1);
     let mode = arguments.next();
+    if mode.as_deref() == Some(OsStr::new("--verify-msaa")) {
+        return msaa_probe::verify(app);
+    }
+    if mode.as_deref() == Some(OsStr::new("--verify-local-shadows")) {
+        return local_light_probe::verify(app);
+    }
+    if mode.as_deref() == Some(OsStr::new("--verify-ibl")) {
+        return ibl_probe::verify(app);
+    }
     if mode.as_deref() == Some(OsStr::new("--verify-model")) {
         #[cfg(feature = "scene-cooked")]
         return imported::verify(app, arguments);

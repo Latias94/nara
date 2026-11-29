@@ -16,9 +16,9 @@ use syn::{Data, DeriveInput, Error, Fields, LitStr, Path, Result, parse_macro_in
 /// field types are `f32`, `i32`, `u32` and `glam::Vec2`, `Vec3`, `Vec4`; aliases
 /// work through the sealed field codec. Arrays are not WGSL vectors.
 ///
-/// A renamed direct `nara_render_2d` or root `nara` dependency is detected. Use
-/// `#[material(crate = "engine::material")]` for an explicit facade path, or
-/// `#[material(crate = "materials")]` for a direct material crate. The path
+/// Renamed direct dependencies on `nara_render_2d`, `nara_render_3d`,
+/// `nara_render_core`, or `nara` are detected. To select an explicit material
+/// module, use `#[material(crate = "engine::render_core::material")]`. The path
 /// must expose material `__macro_support`. Unquoted paths are accepted too.
 #[proc_macro_derive(MaterialParameters, attributes(material))]
 pub fn derive_material_parameters(input: TokenStream) -> TokenStream {
@@ -217,7 +217,13 @@ fn support_path(explicit: Option<Path>) -> Result<Path> {
     if let Some(path) = explicit {
         return Ok(parse_quote!(#path::__macro_support));
     }
-    for package in ["nara_render_2d", "nara"] {
+    // Derived code uses the shared ABI when the consumer can reach it directly.
+    for package in [
+        "nara_render_core",
+        "nara_render_2d",
+        "nara_render_3d",
+        "nara",
+    ] {
         let root: Path = match crate_name(package) {
             Ok(FoundCrate::Itself)
                 if std::env::var("CARGO_CRATE_NAME").as_deref() == Ok(package) =>
@@ -234,11 +240,15 @@ fn support_path(explicit: Option<Path>) -> Result<Path> {
             }
             Err(_) => continue,
         };
-        return Ok(parse_quote!(#root::material::__macro_support));
+        return Ok(if package == "nara" {
+            parse_quote!(#root::render_core::material::__macro_support)
+        } else {
+            parse_quote!(#root::material::__macro_support)
+        });
     }
     Err(Error::new(
         Span::call_site(),
-        "MaterialParameters requires a direct nara_render_2d or nara dependency; use #[material(crate = \"path\")] to override it",
+        "MaterialParameters requires a direct dependency on a Nara renderer or the nara facade; use #[material(crate = \"path\")] to override it",
     ))
 }
 
