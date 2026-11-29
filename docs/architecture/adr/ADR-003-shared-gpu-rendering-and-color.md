@@ -2,8 +2,8 @@
 
 **Accepted on 2026-11-24**
 
-`nara_render_core` owns the WGPU device and texture contracts, immutable view and frame data,
-GPU resource caches, and render graph. `nara_render_2d` owns camera extraction, sprites, sprite
+`nara_render_core` owns the WGPU device and texture contracts, frame extraction, native
+presentation, GPU resource caches, and render graph. `nara_render_2d` owns camera extraction, sprites, sprite
 animation, materials, and tilemaps. `nara_render_3d` owns 3D camera extraction, mesh drawing,
 materials, lights, and shadows. Keep 2D material validation in Naga and use `encase` for its
 uniform format. `nara_ui` owns game HUD encoding under its `wgpu` feature.
@@ -15,7 +15,10 @@ uniform format. `nara_ui` owns game HUD encoding under its `wgpu` feature.
   loss and uncaptured error callbacks once when creating the device. Both renderers observe that
   error state. Nara accepts the application device and observes its callbacks through a WGPU-only
   interface, so the standalone game runtime keeps its own device lifecycle and dependency graph.
-- Reuse transient render targets with `TextureCache` and frame buffers with `FrameRingBuffer`.
+- Reuse owned image outputs, scene attachments, and pass scratch textures through one
+  `TextureCache` per renderer. The configurable idle budget estimates format block bytes,
+  mip levels and sample counts. Hold leases through queue completion and external sampling.
+  Reuse frame buffers with `FrameRingBuffer`.
   Rebuild `DirtyTileChunk` GPU data only for affected chunks. Keep synchronous pipeline validation
   out of frame submission and return device failures through the normal surface lifecycle.
 - `RenderGraph` orders pass dependencies and allocates compatible transients across disjoint
@@ -25,8 +28,8 @@ uniform format. `nara_ui` owns game HUD encoding under its `wgpu` feature.
   orthographic 2D and reverse-Z 3D projections share the view packet and execute in camera order.
 - GPU preparation consumes resolved and decoded product snapshots. Mesh and material identities
   belong to the asset store, and external model parser types stay in the source importer.
-- Window and offscreen targets use the same host. `SpriteTilePass` draws the 2D views and a
-  registered `RenderViewPass` draws the 3D views. Each registered pass completes the lifetime of
+- Window and offscreen targets use the same host. The 2D and 3D plugins each register a
+  `RenderViewPass` for their dimension. Each registered pass completes the lifetime of
   its scratch attachments before yielding to the next pass. The shared HDR composite applies tone
   mapping and optional bloom before overlays. An explicit virtual-resolution `WorldCanvas` retains
   its nearest-sampled composite and letterbox when effects are enabled.
@@ -37,6 +40,8 @@ uniform format. `nara_ui` owns game HUD encoding under its `wgpu` feature.
   World-space tile buffers follow tile and transform revisions. Native 2D view projection uses
   immediate data when supported and a view uniform on devices without that capability.
 - HUDs and editor gizmos register overlays that load and update final color after compositing.
+  View overlays run before compositing and can load the 3D view's read-only reverse-Z depth
+  attachment on the same command encoder.
   A desktop plugin can install an overlay in the world registry during configuration. The desktop
   presenter also admits window-space overlays without cameras. `RenderPresentationHook` publishes
   input geometry after the matching swapchain presentation. During surface recovery it invalidates

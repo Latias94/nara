@@ -43,11 +43,19 @@ impl<K: Clone + Eq + Hash> GpuMeshCache<K> {
         }
     }
 
+    /// Checks that `device` owns the cached handles before using [`Self::resident`].
+    pub fn check_device(&self, device: &wgpu::Device) -> Result<(), WgpuRenderError> {
+        require_device(&self.device, device)
+    }
+
+    /// Releases cached buffers. The cache stays bound to its original device.
+    pub fn clear(&mut self) {
+        self.meshes.clear();
+    }
+
     /// Returns an existing mesh from this cache's device and marks it used in `frame`.
     pub fn resident(&mut self, key: &K, frame: u64) -> Option<GpuMesh> {
-        let (mesh, used_at) = self.meshes.entries.get_mut(key)?;
-        *used_at = frame;
-        Some(mesh.clone())
+        self.meshes.resident(key, frame)
     }
 
     /// Uploads buffers on a miss and marks the mesh as used in `frame`.
@@ -58,7 +66,7 @@ impl<K: Clone + Eq + Hash> GpuMeshCache<K> {
         upload: GpuMeshUpload<'_>,
         frame: u64,
     ) -> Result<GpuMesh, WgpuRenderError> {
-        require_device(&self.device, ctx.device)?;
+        self.check_device(ctx.device)?;
         self.meshes
             .get_or_try_create(key, frame, || upload_mesh(ctx, upload))
     }
@@ -66,8 +74,7 @@ impl<K: Clone + Eq + Hash> GpuMeshCache<K> {
     /// Releases cache-owned handles to meshes outside the given frame window.
     pub fn prune(&mut self, frame: u64, grace_frames: u64) {
         self.meshes
-            .entries
-            .retain(|_, (_, used_at)| frame.saturating_sub(*used_at) <= grace_frames);
+            .retain(|_, used_at| frame.saturating_sub(used_at) <= grace_frames);
     }
 }
 

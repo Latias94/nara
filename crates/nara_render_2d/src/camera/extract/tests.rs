@@ -1,18 +1,25 @@
 use std::time::Duration;
 
 use nara_app::{
-    FixedTime, FixedUpdateSet, RuntimeControl, RuntimeControlRequestResult, RuntimeInstance,
+    FixedTime, FixedUpdateSet, RealTime, RuntimeControl, RuntimeControlRequestResult,
+    RuntimeInstance, RuntimeTimeSettings,
 };
-use nara_core::Vec2;
-use nara_ecs::{Commands, bevy_ecs::entity_disabling::Disabled};
-use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform2d, Visibility};
+use nara_core::{Mat4, Vec2};
+use nara_ecs::{
+    Commands, World,
+    bevy_ecs::{
+        entity_disabling::Disabled,
+        schedule::{LogLevel, ScheduleBuildSettings},
+    },
+};
+use nara_scene::spatial::{ChildOf, SpatialPlugin, SpatialSet, Transform2d, Visibility};
 use nara_window::{WindowId, WindowPlugin, WindowResolution};
 
 use super::*;
 use crate::{
-    Extent2d, MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderFramePacketError, RenderFrameTarget,
-    RenderImage2d, RenderImagePacket, RenderTarget, ViewportRect, build_image_render_frame_packet,
-    build_render_frame_packet, build_render_frame_packet_with_world_canvas,
+    ClearColor, Color, Extent2d, ExtractedViews, RenderFramePacket, RenderFrameTarget,
+    RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget, ViewMapping3d, ViewportRect,
+    build_image_render_frame_packet, build_render_frame_packet_with_world_canvas,
 };
 
 fn app(window: bool) -> App {
@@ -21,7 +28,8 @@ fn app(window: bool) -> App {
     if window {
         app.add_plugin(WindowPlugin::default()).unwrap();
     }
-    app.add_plugin(RenderPlugin::default()).unwrap();
+    app.add_plugins((RenderPlugin::default(), Camera2dPlugin))
+        .unwrap();
     app
 }
 
@@ -56,8 +64,9 @@ fn packet(runtime: &RuntimeInstance) -> RenderFramePacket {
 }
 
 #[test]
-fn camera_extraction_orders_views_and_clears_each_target_once() {
+fn camera_extraction_keeps_other_dimensions_and_clears_each_target_once() {
     let mut app = app(true);
+    strict_extract(&mut app);
     app.insert_resource(ClearColor(Color::WHITE)).unwrap();
     let world = app.world_mut().unwrap();
     let right = world
@@ -80,53 +89,90 @@ fn camera_extraction_orders_views_and_clears_each_target_once() {
             Transform2d::IDENTITY,
         ))
         .id();
+    let camera_3d = world.spawn_empty().id();
+    let view_3d = ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera_3d,
+        target: RenderTarget::Window(WindowId::PRIMARY),
+        viewport: ViewportRect::new(0, 0, 1280, 720).unwrap(),
+        mapping: ViewMapping3d::new(Mat4::IDENTITY).unwrap().into(),
+        order: 2,
+        load: ViewLoadOp::Load,
+    };
+    app.add_systems(
+        CoreStage::Extract,
+        (move |mut additional: ResMut<AdditionalViews>| {
+            additional.capture(ViewDimension::ThreeD, |views| {
+                views.push(view_3d);
+                Ok::<_, BevyError>(())
+            })
+        })
+        .in_set(RenderExtractSet::AdditionalViews)
+        .in_set(RenderExtractSet::Camera3d),
+    )
+    .unwrap();
     let mut runtime = RuntimeInstance::start(app).unwrap();
     extract(&mut runtime);
     let frame = packet(&runtime);
-    let [first, second] = frame.views() else {
-        panic!("expected two views")
+    let [first, second, third] = frame.views() else {
+        panic!("expected three views")
     };
-    assert_eq!((first.camera_entity, second.camera_entity), (left, right));
     assert_eq!(
-        (first.load, second.load),
-        (ViewLoadOp::Clear(Color::WHITE), ViewLoadOp::Load)
+        (
+            first.camera_entity,
+            second.camera_entity,
+            third.camera_entity
+        ),
+        (left, camera_3d, right)
     );
-    assert_eq!(second.viewport.physical_x, 640);
+    assert_eq!(first.load, ViewLoadOp::Clear(Color::WHITE));
+    assert_eq!(*second, view_3d);
+    assert_eq!(third.load, ViewLoadOp::Load);
+    assert_eq!(third.viewport.physical_x, 640);
     assert_eq!(frame.logical_target(), RenderTarget::PrimaryWindow);
     runtime.finish().unwrap();
 }
 
 #[test]
-fn deferred_parented_camera_uses_completed_affine_projection() {
-    let mut app = app(true);
-    app.add_systems(CoreStage::PostUpdate, |mut commands: Commands| {
-        let parent = commands
-            .spawn(Transform2d {
-                translation: Vec2::new(100.0, 40.0),
-                scale: Vec2::new(-2.0, 3.0),
-                ..Transform2d::IDENTITY
-            })
-            .id();
-        commands.spawn((
-            Camera2d {
-                viewport: ViewportRect::new(40, 20, 320, 180),
-                viewport_height: 180.0,
-                ..Camera2d::default()
-            },
-            Transform2d {
-                translation: Vec2::new(10.0, -5.0),
-                scale: Vec2::new(0.5, 2.0),
-                ..Transform2d::IDENTITY
-            },
-            ChildOf(parent),
-        ));
-    })
+fn standalone_camera_extracts_completed_affine_projection_after_deferred_edits() {
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, WindowPlugin::default(), Camera2dPlugin))
+        .unwrap();
+    strict_extract(&mut app);
+    app.add_systems(
+        CoreStage::PostUpdate,
+        (|mut commands: Commands| {
+            let parent = commands
+                .spawn(Transform2d {
+                    translation: Vec2::new(100.0, 40.0),
+                    scale: Vec2::new(-2.0, 3.0),
+                    ..Transform2d::IDENTITY
+                })
+                .id();
+            commands.spawn((
+                Camera2d {
+                    viewport: ViewportRect::new(40, 20, 320, 180),
+                    viewport_height: 180.0,
+                    ..Camera2d::default()
+                },
+                Transform2d {
+                    translation: Vec2::new(10.0, -5.0),
+                    scale: Vec2::new(0.5, 2.0),
+                    ..Transform2d::IDENTITY
+                },
+                ChildOf(parent),
+            ));
+        })
+        .after(SpatialSet::PostUpdate),
+    )
     .unwrap();
     let mut runtime = RuntimeInstance::start(app).unwrap();
     extract(&mut runtime);
-    let [view] = views(&runtime).as_slice() else {
+    let additional = runtime.world().resource::<AdditionalViews>();
+    let [view] = additional.views(ViewDimension::TwoD).unwrap() else {
         panic!("expected one view")
     };
+    assert_eq!(view.load, ViewLoadOp::Load);
     assert!(
         view.mapping_2d()
             .unwrap()
@@ -142,6 +188,17 @@ fn deferred_parented_camera_uses_completed_affine_projection() {
             .abs_diff_eq(world_point, 1e-4)
     );
     runtime.finish().unwrap();
+}
+
+fn strict_extract(app: &mut App) {
+    app.set_schedule_build_settings(
+        CoreStage::Extract,
+        ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            ..Default::default()
+        },
+    )
+    .unwrap();
 }
 
 #[test]
@@ -385,87 +442,5 @@ fn offscreen_extraction_uses_explicit_viewport_and_target() {
     assert_eq!(frame.views()[0].load, ViewLoadOp::Clear(Color::WHITE));
     assert_eq!(frame.views()[0].viewport.extent(), extent);
     assert_eq!(frame.captured_time(), views.captured_time());
-    runtime.finish().unwrap();
-}
-
-#[test]
-fn packet_rejects_invalid_view_lists() {
-    let runtime = RuntimeInstance::start(App::new()).unwrap();
-    let window = Window::default();
-    let viewport = ViewportRect::from_window_resolution(window.resolution).unwrap();
-    let first = ExtractedView {
-        id: RenderViewId::try_acquire().unwrap(),
-        camera_entity: Entity::PLACEHOLDER,
-        target: RenderTarget::PrimaryWindow,
-        viewport,
-        mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 720.0, viewport)
-            .unwrap()
-            .into(),
-        order: 0,
-        load: ViewLoadOp::Clear(Color::BLACK),
-    };
-    let later = ExtractedView {
-        id: first.id.subview(0),
-        order: 1,
-        ..first
-    };
-    let other_window = WindowId::new(2);
-    let cases = [
-        (
-            vec![ExtractedView {
-                load: ViewLoadOp::Load,
-                ..first
-            }],
-            RenderFramePacketError::UninitializedTarget,
-        ),
-        (
-            vec![first, later, first],
-            RenderFramePacketError::DuplicateViewId { id: first.id },
-        ),
-        (vec![later, first], RenderFramePacketError::UnorderedViews),
-        (
-            vec![
-                first,
-                ExtractedView {
-                    target: RenderTarget::Window(other_window),
-                    ..later
-                },
-            ],
-            RenderFramePacketError::MixedRenderTargets,
-        ),
-        (
-            vec![ExtractedView {
-                target: RenderTarget::Window(other_window),
-                ..first
-            }],
-            RenderFramePacketError::TargetWindowMismatch {
-                window_id: other_window,
-            },
-        ),
-        (
-            vec![ExtractedView {
-                viewport: ViewportRect::new(1, 0, 1280, 720).unwrap(),
-                ..first
-            }],
-            RenderFramePacketError::ViewportOutsideTarget,
-        ),
-        (
-            vec![first; MAX_VIEWS_PER_TARGET + 1],
-            RenderFramePacketError::TooManyViews {
-                actual: MAX_VIEWS_PER_TARGET + 1,
-                maximum: MAX_VIEWS_PER_TARGET,
-            },
-        ),
-    ];
-    for (manual, error) in cases {
-        let mut views = ExtractedViews::default();
-        for view in manual {
-            views.push(view);
-        }
-        assert_eq!(
-            build_render_frame_packet(runtime.generation(), 1, None, [&window], &views),
-            Err(error)
-        );
-    }
     runtime.finish().unwrap();
 }

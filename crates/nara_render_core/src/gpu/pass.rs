@@ -9,6 +9,7 @@ use nara_window::WindowId;
 
 use crate::{
     Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderImagePacket, ViewDimension,
+    ViewLoadOp,
     graph::{GraphError, PassId, RenderGraph, ResourceId},
 };
 
@@ -22,6 +23,9 @@ use super::{
 pub trait RenderPass {
     /// Starts a new submission and discards any unpublished results from the previous one.
     fn begin_frame(&mut self) {}
+
+    /// Discards unpublished results when any pass rejects the submission.
+    fn abort_frame(&mut self) {}
 
     /// Captures immutable input for the destination that the host is about to render.
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
@@ -41,7 +45,14 @@ pub trait RenderPass {
 pub trait RenderViewPass {
     fn begin_frame(&mut self) {}
 
+    fn abort_frame(&mut self) {}
+
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
+
+    /// Requests a linear HDR scene attachment for this destination after preparation.
+    fn needs_hdr(&self) -> bool {
+        false
+    }
 
     fn execute(
         &mut self,
@@ -80,6 +91,7 @@ pub trait RenderPresentationHook {
 pub struct RenderPassRegistry {
     overlays: Vec<(PassId, Box<dyn RenderPass>)>,
     views: HashMap<ViewDimension, Box<dyn RenderViewPass>>,
+    view_overlays: Vec<(ViewDimension, PassId, Box<dyn RenderPass>)>,
 }
 
 impl RenderPassRegistry {
@@ -102,14 +114,33 @@ impl RenderPassRegistry {
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
     ) -> Result<(), WgpuRenderError> {
-        let pass = self
-            .views
-            .get_mut(&view.dimension())
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "no renderer was registered for the view projection",
-            ))?;
-        context.resources.transient_scope += 1;
-        pass.execute(context, view)
+        context.resources.next_scope();
+        let dimension = view.dimension();
+        context.active_view = Some(*view);
+        context.has_view_overlays = self
+            .view_overlays
+            .iter()
+            .any(|(overlay, _, _)| *overlay == dimension);
+        let result = (|| {
+            if let Some(pass) = self.views.get_mut(&dimension) {
+                pass.execute(context, view)?;
+            } else if let ViewLoadOp::Clear(color) = view.load {
+                context.clear(color);
+            }
+            for (_, _, pass) in self
+                .view_overlays
+                .iter_mut()
+                .filter(|(overlay, _, _)| *overlay == dimension)
+            {
+                context.resources.next_scope();
+                pass.execute(context)?;
+            }
+            Ok(())
+        })();
+        context.active_view = None;
+        context.view_depth = None;
+        context.has_view_overlays = false;
+        result
     }
 
     pub fn register_overlay(
@@ -127,6 +158,33 @@ impl RenderPassRegistry {
     pub fn remove_overlay(&mut self, id: PassId) -> Option<Box<dyn RenderPass>> {
         let index = self.overlays.iter().position(|(key, _)| *key == id)?;
         Some(self.overlays.remove(index).1)
+    }
+
+    /// Draws after each matching world view, before compositing and screen overlays.
+    /// A pass can use the view renderer's depth attachment when one is published.
+    pub fn register_view_overlay(
+        &mut self,
+        dimension: ViewDimension,
+        id: PassId,
+        pass: impl RenderPass + 'static,
+    ) -> Result<(), GraphError> {
+        if self
+            .view_overlays
+            .iter()
+            .any(|(_, previous, _)| *previous == id)
+        {
+            return Err(GraphError::DuplicatePass(id));
+        }
+        self.view_overlays.push((dimension, id, Box::new(pass)));
+        Ok(())
+    }
+
+    pub fn remove_view_overlay(&mut self, id: PassId) -> Option<Box<dyn RenderPass>> {
+        let index = self
+            .view_overlays
+            .iter()
+            .position(|(_, key, _)| *key == id)?;
+        Some(self.view_overlays.remove(index).2)
     }
 
     pub fn has_overlays(&self) -> bool {
@@ -147,13 +205,35 @@ impl RenderPassRegistry {
         }
     }
 
+    /// Captures overlays for a manually managed destination.
     pub fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
-        for pass in self.views.values_mut() {
-            pass.prepare(world, frame);
-        }
         for (_, pass) in &mut self.overlays {
             pass.prepare(world, frame);
         }
+        for (dimension, _, pass) in &mut self.view_overlays {
+            if frame
+                .views()
+                .iter()
+                .any(|view| view.dimension() == *dimension)
+            {
+                pass.prepare(world, frame);
+            }
+        }
+    }
+
+    pub(super) fn prepare_views(&mut self, world: &World, frame: &RenderFramePacket) -> bool {
+        let mut needs_hdr = false;
+        for (dimension, pass) in &mut self.views {
+            if frame
+                .views()
+                .iter()
+                .any(|view| view.dimension() == *dimension)
+            {
+                pass.prepare(world, frame);
+                needs_hdr |= pass.needs_hdr();
+            }
+        }
+        needs_hdr
     }
 
     pub fn begin_frame(&mut self) {
@@ -163,6 +243,50 @@ impl RenderPassRegistry {
         for (_, pass) in &mut self.overlays {
             pass.begin_frame();
         }
+        for (_, _, pass) in &mut self.view_overlays {
+            pass.begin_frame();
+        }
+    }
+
+    pub(crate) fn abort_frame(&mut self) {
+        for pass in self.views.values_mut() {
+            pass.abort_frame();
+        }
+        for (_, pass) in &mut self.overlays {
+            pass.abort_frame();
+        }
+        for (_, _, pass) in &mut self.view_overlays {
+            pass.abort_frame();
+        }
+    }
+
+    pub(crate) fn adopt(&mut self, pending: &mut Self) -> Result<(), WgpuRenderError> {
+        if let Some(id) = pending
+            .overlay_ids()
+            .find(|id| self.overlay_ids().any(|old| old == *id))
+        {
+            return Err(GraphError::DuplicatePass(id).into());
+        }
+        if pending
+            .views
+            .keys()
+            .any(|dimension| self.views.contains_key(dimension))
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "a view pass already owns this projection dimension",
+            ));
+        }
+        if let Some((_, id, _)) = pending.view_overlays.iter().find(|(_, id, _)| {
+            self.view_overlays
+                .iter()
+                .any(|(_, previous, _)| previous == id)
+        }) {
+            return Err(GraphError::DuplicatePass(*id).into());
+        }
+        self.views.extend(pending.views.drain());
+        self.overlays.append(&mut pending.overlays);
+        self.view_overlays.append(&mut pending.view_overlays);
+        Ok(())
     }
 
     pub fn execute(
@@ -173,7 +297,7 @@ impl RenderPassRegistry {
         let (_, pass) = self.overlays.iter_mut().find(|(key, _)| *key == id).ok_or(
             WgpuRenderError::InvalidTarget("unregistered overlay in the frame plan"),
         )?;
-        context.resources.transient_scope += 1;
+        context.resources.next_scope();
         pass.execute(context)
     }
 
@@ -182,6 +306,9 @@ impl RenderPassRegistry {
             pass.clear_caches();
         }
         for (_, pass) in &mut self.overlays {
+            pass.clear_caches();
+        }
+        for (_, _, pass) in &mut self.view_overlays {
             pass.clear_caches();
         }
     }
@@ -218,7 +345,9 @@ impl RenderPassRegistry {
     fn hooks(&mut self) -> impl Iterator<Item = &mut dyn RenderPresentationHook> {
         self.overlays
             .iter_mut()
-            .filter_map(|(_, pass)| pass.presentation_hook())
+            .map(|(_, pass)| pass)
+            .chain(self.view_overlays.iter_mut().map(|(_, _, pass)| pass))
+            .filter_map(|pass| pass.presentation_hook())
     }
 }
 
@@ -228,9 +357,10 @@ pub struct GpuFrameResources {
     images: GpuImageCache,
     samplers: SamplerCache,
     frame: u64,
-    transient_pool: TextureCache,
+    pub(super) textures: TextureCache,
     transients: Vec<(Arc<TextureLease>, u64)>,
     transient_scope: u64,
+    image_outputs: usize,
 }
 
 impl GpuFrameResources {
@@ -240,9 +370,10 @@ impl GpuFrameResources {
             images: GpuImageCache::new(device, "nara_sampled_image", 1024),
             samplers: SamplerCache::new(device),
             frame: 0,
-            transient_pool: TextureCache::default(),
+            textures: TextureCache::default(),
             transients: Vec::new(),
             transient_scope: 0,
+            image_outputs: 0,
         }
     }
 
@@ -252,25 +383,108 @@ impl GpuFrameResources {
             .retain(|_, used_at| self.frame.saturating_sub(used_at) <= 3);
         self.uploads.begin_frame();
         self.transient_scope = 0;
+        self.image_outputs = 0;
+    }
+
+    pub(super) fn discard_caches(&mut self) {
+        self.images.clear();
+        self.samplers.clear();
+        self.uploads = FrameRingBuffer::default();
+        self.textures.reset();
     }
 
     /// Releases scratch attachments after the submission completes or the encoder is discarded.
-    pub fn end_frame(&mut self, queue: &wgpu::Queue, submitted: bool) {
+    pub(super) fn end_frame(&mut self, queue: &wgpu::Queue, submitted: bool, success: bool) {
         self.uploads.end_frame();
-        let transients = std::mem::take(&mut self.transients);
-        if submitted && !transients.is_empty() {
+        if !success {
+            for (lease, _) in &self.transients {
+                lease.discard();
+            }
+        }
+        if submitted && !self.transients.is_empty() {
+            let transients = std::mem::take(&mut self.transients);
             queue.on_submitted_work_done(move || drop(transients));
+        } else {
+            self.transients.clear();
         }
     }
 
-    pub fn resident_image(&self, hash: Option<ImageContentHash>) -> Option<&wgpu::TextureView> {
-        self.images.resident_view(hash)
+    pub(super) fn next_scope(&mut self) {
+        self.transient_scope += 1;
+    }
+
+    pub(super) fn check_available(
+        &self,
+        descriptors: &[PooledTextureDescriptor],
+        outputs: usize,
+    ) -> Result<(), WgpuRenderError> {
+        let mut reusable: Vec<_> = self
+            .transients
+            .iter()
+            .filter(|(lease, _)| Arc::strong_count(lease) == 1)
+            .map(|(lease, _)| lease.descriptor())
+            .collect();
+        let mut needed = outputs;
+        for descriptor in descriptors {
+            if let Some(index) = reusable
+                .iter()
+                .position(|entry| *entry == descriptor.normalized())
+            {
+                reusable.swap_remove(index);
+            } else {
+                needed += 1;
+            }
+        }
+        self.check_submission_capacity(needed)?;
+        self.textures.check_available(needed)
+    }
+
+    fn check_submission_capacity(&self, additional: usize) -> Result<(), WgpuRenderError> {
+        if self.image_outputs + self.transients.len() + additional > TextureCache::MAX_ACTIVE {
+            return Err(WgpuRenderError::Capacity("render frame texture leases"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn image_output(
+        &mut self,
+        gpu: &GpuContext,
+        descriptor: PooledTextureDescriptor,
+        work: &mut WgpuNativeWorkStats,
+    ) -> Result<Arc<TextureLease>, WgpuRenderError> {
+        self.check_submission_capacity(1)?;
+        let lease = self.textures.acquire(gpu, descriptor, work)?;
+        self.image_outputs += 1;
+        Ok(lease)
+    }
+
+    pub(super) fn transient_texture(
+        &mut self,
+        gpu: &GpuContext,
+        descriptor: PooledTextureDescriptor,
+        work: &mut WgpuNativeWorkStats,
+    ) -> Result<Arc<TextureLease>, WgpuRenderError> {
+        let descriptor = descriptor.normalized();
+        let scope = self.transient_scope;
+        if let Some((lease, last_scope)) = self.transients.iter_mut().find(|(lease, last_scope)| {
+            *last_scope != scope
+                && Arc::strong_count(lease) == 1
+                && lease.descriptor() == descriptor
+        }) {
+            *last_scope = scope;
+            return Ok(Arc::clone(lease));
+        }
+        self.check_submission_capacity(1)?;
+        let lease = self.textures.acquire(gpu, descriptor, work)?;
+        self.transients.push((Arc::clone(&lease), scope));
+        Ok(lease)
     }
 }
 
 /// Shared attachments and GPU services for encoding one pass.
 pub struct RenderPassContext<'a> {
     gpu: &'a GpuContext,
+    pub adapter: &'a wgpu::Adapter,
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
     pub encoder: &'a mut wgpu::CommandEncoder,
@@ -279,6 +493,10 @@ pub struct RenderPassContext<'a> {
     frame_images: &'a [(RenderImagePacket, WgpuImageOutput)],
     work: &'a mut WgpuNativeWorkStats,
     resources: &'a mut GpuFrameResources,
+    pub(super) world_instances: usize,
+    active_view: Option<ExtractedView>,
+    view_depth: Option<Arc<TextureLease>>,
+    has_view_overlays: bool,
 }
 
 impl<'a> RenderPassContext<'a> {
@@ -290,9 +508,10 @@ impl<'a> RenderPassContext<'a> {
         work: &'a mut WgpuNativeWorkStats,
         resources: &'a mut GpuFrameResources,
     ) -> Self {
-        resources.transient_scope += 1;
+        resources.next_scope();
         Self {
             gpu,
+            adapter: gpu.adapter(),
             device: gpu.device(),
             queue: gpu.queue(),
             encoder,
@@ -301,6 +520,10 @@ impl<'a> RenderPassContext<'a> {
             frame_images: &[],
             work,
             resources,
+            world_instances: 0,
+            active_view: None,
+            view_depth: None,
+            has_view_overlays: false,
         }
     }
 
@@ -310,22 +533,8 @@ impl<'a> RenderPassContext<'a> {
         &mut self,
         descriptor: PooledTextureDescriptor,
     ) -> Result<Arc<TextureLease>, WgpuRenderError> {
-        let scope = self.resources.transient_scope;
-        if let Some((lease, last_scope)) = self
-            .resources
-            .transients
-            .iter_mut()
-            .find(|(lease, last_scope)| *last_scope != scope && lease.descriptor() == descriptor)
-        {
-            *last_scope = scope;
-            return Ok(Arc::clone(lease));
-        }
-        let lease = self
-            .resources
-            .transient_pool
-            .acquire(self.gpu, descriptor, self.work)?;
-        self.resources.transients.push((Arc::clone(&lease), scope));
-        Ok(lease)
+        self.resources
+            .transient_texture(self.gpu, descriptor, self.work)
     }
 
     /// Makes the frame's image outputs available to later targets through declared dependencies.
@@ -351,7 +560,7 @@ impl<'a> RenderPassContext<'a> {
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
         self.resources
             .images
-            .view(self.queue, self.work, image, self.resources.frame)
+            .view(self.gpu, self.work, image, self.resources.frame)
     }
 
     #[cfg(feature = "render-prepare")]
@@ -361,17 +570,41 @@ impl<'a> RenderPassContext<'a> {
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
         self.resources
             .images
-            .prepared_view(self.queue, self.work, image, self.resources.frame)
+            .prepared_view(self.gpu, self.work, image, self.resources.frame)
     }
 
     pub fn white_image(&mut self) -> Result<wgpu::TextureView, WgpuRenderError> {
         self.resources
             .images
-            .white_view(self.queue, self.work, self.resources.frame)
+            .white_view(self.gpu, self.work, self.resources.frame)
     }
 
     pub fn resident_image(&self, hash: Option<ImageContentHash>) -> Option<&wgpu::TextureView> {
-        self.resources.resident_image(hash)
+        self.resources.images.resident_view(hash)
+    }
+
+    /// Counts submitted world instances for this destination's presentation report.
+    pub fn record_world_instances(&mut self, count: usize) {
+        self.world_instances = self.world_instances.saturating_add(count);
+    }
+
+    /// Returns the current world view while executing a view renderer or its overlays.
+    pub fn active_view(&self) -> Option<&ExtractedView> {
+        self.active_view.as_ref()
+    }
+
+    pub fn has_view_overlays(&self) -> bool {
+        self.has_view_overlays
+    }
+
+    /// Publishes the stored depth attachment for overlays of the current world view.
+    pub fn publish_view_depth(&mut self, depth: Arc<TextureLease>) {
+        self.view_depth = Some(depth);
+    }
+
+    /// Borrows the current view's depth attachment. The stock 3D pass uses reverse Z.
+    pub fn view_depth(&self) -> Option<RenderTargetView<'_>> {
+        self.view_depth.as_deref().map(TextureLease::target)
     }
 
     pub fn image_sampler(&mut self, descriptor: SamplerDescriptor) -> wgpu::Sampler {
@@ -384,6 +617,25 @@ impl<'a> RenderPassContext<'a> {
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> wgpu::RenderPass<'_> {
         begin_color_pass(self.encoder, self.target.view, label, load)
+    }
+
+    /// Begins a color pass with the current view's depth attached read-only.
+    pub fn begin_color_pass_with_view_depth(
+        &mut self,
+        label: &str,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> Option<wgpu::RenderPass<'_>> {
+        let depth = self.view_depth.as_ref()?.target();
+        Some(self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[color_attachment(self.target.view, load)],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth.view,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        }))
     }
 
     pub fn clear(&mut self, color: Color) {
@@ -485,15 +737,22 @@ pub fn begin_color_pass<'a>(
 ) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: target,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load,
-                store: wgpu::StoreOp::Store,
-            },
-        })],
+        color_attachments: &[color_attachment(target, load)],
         ..Default::default()
+    })
+}
+
+fn color_attachment(
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+    Some(wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load,
+            store: wgpu::StoreOp::Store,
+        },
     })
 }

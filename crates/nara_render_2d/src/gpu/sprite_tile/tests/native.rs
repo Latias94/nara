@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use nara_asset::{AssetEvents, AssetPath, AssetStates, Assets, Handle};
 
-use crate::gpu::{GpuContext, RenderInput, RenderTargetView, Renderer, WgpuNativeWorkStats};
 use crate::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, PreparedImageSnapshot};
 use crate::material::{Material2dLibrary, MaterialTextureDeclaration};
 use crate::sprite_render::batching::SpriteBatches;
@@ -10,6 +9,10 @@ use crate::{
     ClearColor, Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
     RenderImagePacket, RenderWindowPacket, build_image_render_frame_packet,
     runtime_integration::build_window_overlay_frame_packet,
+};
+use nara_ecs::World;
+use nara_render_core::gpu::{
+    GpuContext, RenderInput, RenderTargetView, Renderer, WgpuNativeWorkStats,
 };
 
 use super::*;
@@ -118,7 +121,7 @@ fn native_sprite_tile_pass_draws_ordered_views_and_reuses_static_gpu_resources()
     .unwrap();
     let mut world = nara_ecs::World::new();
     world.insert_resource(ClearColor(Color::rgba(0.0, 1.0, 0.0, 0.5)));
-    let (pixels, clear_only) = harness.draw(&RenderInput::capture(&world, overlay));
+    let (pixels, clear_only) = harness.draw(&TestFrame::capture(&world, overlay));
     for pixel in pixels.into_iter().flatten() {
         assert_pixel(pixel, [0, 128, 0, 128]);
     }
@@ -297,6 +300,39 @@ struct NativeSceneTest {
     frame: u64,
 }
 
+struct TestFrame {
+    input: RenderInput,
+    world: World,
+}
+
+impl TestFrame {
+    fn capture(world: &World, packet: crate::RenderFramePacket) -> Self {
+        let input = RenderInput::capture(world, packet);
+        let mut snapshot = World::new();
+        if let Some(batches) = world.get_resource::<SpriteBatches>() {
+            snapshot.insert_resource(batches.clone());
+        }
+        Self {
+            input,
+            world: snapshot,
+        }
+    }
+
+    fn sprite_batches(&self) -> impl Iterator<Item = &SpriteBatch> {
+        self.world
+            .get_resource::<SpriteBatches>()
+            .into_iter()
+            .flat_map(|batches| {
+                batches.as_slice().iter().filter(|batch| {
+                    self.input
+                        .packet()
+                        .local_view_index(batch.view_index)
+                        .is_some()
+                })
+            })
+    }
+}
+
 impl NativeSceneTest {
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -329,8 +365,10 @@ impl NativeSceneTest {
             Extent2d::new(8, 4).unwrap(),
         )
         .unwrap();
+        let mut renderer = Renderer::new(context);
+        crate::gpu::SpriteTilePass::register(renderer.passes_mut()).unwrap();
         Self {
-            renderer: Renderer::new(context),
+            renderer,
             target,
             view,
             source: RenderFrameSourceGeneration::try_acquire().unwrap(),
@@ -343,7 +381,7 @@ impl NativeSceneTest {
         RenderTarget::Image(self.packet_target.image())
     }
 
-    fn input(&mut self, views: &[ExtractedView], batches: Vec<SpriteBatch>) -> RenderInput {
+    fn input(&mut self, views: &[ExtractedView], batches: Vec<SpriteBatch>) -> TestFrame {
         let mut views_resource = ExtractedViews::default();
         for view in views {
             views_resource.push(*view);
@@ -355,16 +393,16 @@ impl NativeSceneTest {
         self.capture(&world, &views_resource)
     }
 
-    fn capture(&mut self, world: &nara_ecs::World, views: &ExtractedViews) -> RenderInput {
+    fn capture(&mut self, world: &nara_ecs::World, views: &ExtractedViews) -> TestFrame {
         self.frame += 1;
         let packet =
             build_image_render_frame_packet(self.source, self.frame, views, self.packet_target)
                 .unwrap()
                 .unwrap();
-        RenderInput::capture(world, packet)
+        TestFrame::capture(world, packet)
     }
 
-    fn draw(&mut self, input: &RenderInput) -> ([[[u8; 4]; 4]; 2], WgpuNativeWorkStats) {
+    fn draw(&mut self, input: &TestFrame) -> ([[[u8; 4]; 4]; 2], WgpuNativeWorkStats) {
         let (pixels, work) = self.draw_pixels(input);
         let row = pixels[2];
         (
@@ -373,11 +411,12 @@ impl NativeSceneTest {
         )
     }
 
-    fn draw_pixels(&mut self, input: &RenderInput) -> ([[[u8; 4]; 8]; 4], WgpuNativeWorkStats) {
+    fn draw_pixels(&mut self, input: &TestFrame) -> ([[[u8; 4]; 8]; 4], WgpuNativeWorkStats) {
         let report = self
             .renderer
             .render_to_view(
-                input,
+                &input.world,
+                &input.input,
                 RenderTargetView {
                     view: &self.view,
                     format: Self::FORMAT,

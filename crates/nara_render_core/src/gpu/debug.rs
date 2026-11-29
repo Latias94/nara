@@ -1,5 +1,5 @@
+use crate::{DebugDraw2d, DebugDraw3d, DebugDrawPass};
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_render_core::{DebugDraw2d, DebugDraw3d, DebugDrawPass};
 
 use super::RenderPassRegistry;
 

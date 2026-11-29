@@ -15,20 +15,21 @@ pub struct WgpuImageOutput(pub(super) Arc<TextureLease>);
 impl WgpuImageOutput {
     pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-    /// Retains an sRGB image lease issued for a single-sample output target.
+    /// Retains an sRGB image lease issued for a single-mip, single-sample output target.
     pub fn new(lease: Arc<TextureLease>) -> Result<Self, WgpuRenderError> {
         let descriptor = lease.descriptor();
         if descriptor.format != Self::FORMAT
             || descriptor.dimension != wgpu::TextureDimension::D2
             || descriptor.view_dimension != Some(wgpu::TextureViewDimension::D2)
             || descriptor.sample_count != 1
+            || descriptor.mip_level_count != 1
             || descriptor.size.depth_or_array_layers != 1
             || !descriptor.usage.contains(
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             )
         {
             return Err(WgpuRenderError::InvalidTarget(
-                "an image output requires an sRGB 2D attachment",
+                "an image output requires a single-mip, single-sample sRGB 2D attachment",
             ));
         }
         Ok(Self(lease))
@@ -50,5 +51,41 @@ impl WgpuImageOutput {
 
     pub fn native_view(&self) -> Option<&wgpu::TextureView> {
         self.target().map(|target| target.view)
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::gpu::{GpuContext, PooledTextureDescriptor, TextureCache, WgpuNativeWorkStats};
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn image_output_requires_exactly_one_mip_level() {
+        let context = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap();
+        let cache = TextureCache::default();
+        let mut work = WgpuNativeWorkStats::default();
+        let extent = Extent2d::new(8, 8).unwrap();
+        let descriptor = PooledTextureDescriptor {
+            view_dimension: None,
+            ..PooledTextureDescriptor::target(extent, WgpuImageOutput::FORMAT)
+        };
+        let mipped = PooledTextureDescriptor {
+            mip_level_count: 2,
+            ..descriptor
+        };
+        let lease = cache.acquire(&context, mipped, &mut work).unwrap();
+        assert!(matches!(
+            WgpuImageOutput::new(lease),
+            Err(WgpuRenderError::InvalidTarget(_))
+        ));
+
+        let lease = cache.acquire(&context, descriptor, &mut work).unwrap();
+        assert_eq!(WgpuImageOutput::new(lease).unwrap().extent(), extent);
+        context.check_signal(&mut 0).unwrap();
     }
 }

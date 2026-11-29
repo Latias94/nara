@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use nara_ecs::{DetectChangesMut, Entity, World};
 use nara_render_core::gpu::WgpuRenderError;
-use nara_window::{Window, WindowCursorHint, WindowId, WindowImeRect, WindowImeState};
+use nara_window::{CursorIcon, Window, WindowCursorHint, WindowId, WindowImeRect, WindowImeState};
 
 use crate::{
     UiSurfaceId,
@@ -99,11 +99,11 @@ fn sync_window_input(world: &mut World, id: WindowId, surface: Option<UiSurfaceI
         .and_then(|surface| ui_surface_window_input(world, surface))
         .unwrap_or_default();
     let mut window = world.entity_mut(entity);
-    if let Some(mut cursor) = window.get_mut::<WindowCursorHint>() {
-        cursor.set_if_neq(match intent.cursor {
+    if let Some(mut hint) = window.get_mut::<WindowCursorHint>() {
+        hint.set_if_neq(match intent.cursor {
             UiCursorHint::Default => WindowCursorHint::Inherit,
-            UiCursorHint::Pointer => WindowCursorHint::Pointer,
-            UiCursorHint::Text => WindowCursorHint::Text,
+            UiCursorHint::Pointer => WindowCursorHint::Fallback(CursorIcon::Pointer),
+            UiCursorHint::Text => WindowCursorHint::Override(CursorIcon::Text),
         });
     }
     if let Some(mut ime) = window.get_mut::<WindowImeState>() {

@@ -1,48 +1,13 @@
-#[cfg(feature = "sprite-render")]
-use nara_render_core::gpu::post_process::BloomMode;
-use nara_render_core::gpu::post_process::{HdrSettings, ToneMapping};
-
-use crate::gpu::{Bloom2d, ScreenFade2d, Vignette2d};
+use crate::gpu::{Bloom2d, RenderViewPass, ScreenFade2d, Vignette2d, premultiplied_clear_color};
 
 use super::*;
 
-#[cfg(feature = "sprite-render")]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn post_process_pixels_and_steady_state_allocations() {
-    use nara_core::Vec2;
-
-    use crate::material::{AlphaMode2d, SamplerDescriptor};
-    use crate::sprite_render::{
-        SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance, SpriteMaterialKey,
-    };
-
     let extent = Extent2d::new(17, 17).unwrap();
     let packet = window_packet(extent, None, Color::rgba(0.125, 0.125, 0.125, 0.5));
-    let mut highlight = SpriteBatch {
-        view_index: 0,
-        view_order: 0,
-        target: packet.logical_target(),
-        kind: SpriteBatchKind::Sprite,
-        layer: 0,
-        sort_key: 0,
-        material: SpriteMaterialKey {
-            sampler: SamplerDescriptor::NEAREST_CLAMP,
-            alpha_mode: AlphaMode2d::Blend,
-        },
-        image: None,
-        material_extension: None,
-        instances: vec![SpriteInstance::axis_aligned(
-            Vec2::ZERO,
-            Vec2::splat(1.0 / 17.0),
-            Color::rgb(4.0, 0.125, 0.125),
-        )],
-        tile_chunk: None,
-    };
-    let mut sprites = SpriteBatches::default();
-    sprites.replace(vec![highlight.clone()]);
     let mut world = World::new();
-    world.insert_resource(sprites);
     let absent = RenderInput::capture(&world, packet.clone());
     let bloom = Bloom2d {
         threshold: 1.0,
@@ -78,21 +43,14 @@ fn post_process_pixels_and_steady_state_allocations() {
         intensity: 0.0002,
         ..bloom
     });
-    highlight.instances[0].color = Color::rgb(65_504.0, 20_000.0, 0.125);
-    world
-        .resource_mut::<SpriteBatches>()
-        .replace(vec![highlight.clone()]);
     let bounded_hdr = RenderInput::capture(&world, packet.clone());
-    highlight.instances[0].color.r = 100_000.0;
-    world
-        .resource_mut::<SpriteBatches>()
-        .replace(vec![highlight]);
     let overflowing_hdr = RenderInput::capture(&world, packet);
     assert_eq!(absent.post_process(), PostProcess2d::default());
     assert!(!zero.post_process().is_active());
     assert_eq!(active.post_process().bloom, Some(bloom));
 
     let mut renderer = gpu();
+    let highlight = install_highlight(&mut renderer, Color::rgb(4.0, 0.125, 0.125));
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
     let (baseline, cold_direct) = target.draw(&mut renderer, &absent);
     let (zero_pixels, warm_direct) = target.draw(&mut renderer, &zero);
@@ -125,7 +83,9 @@ fn post_process_pixels_and_steady_state_allocations() {
     assert_eq!(renderer.texture_cache_stats(), cache);
     assert_no_native_creates(report.work);
 
+    highlight.set(Color::rgb(65_504.0, 20_000.0, 0.125));
     let (bounded, _) = target.draw(&mut renderer, &bounded_hdr);
+    highlight.set(Color::rgb(100_000.0, 20_000.0, 0.125));
     let (overflowing, _) = target.draw(&mut renderer, &overflowing_hdr);
     for index in [8 * 17 + 4, 4 * 17 + 8] {
         assert!(bounded[index][0] > baseline[index][0] + 8);
@@ -163,42 +123,12 @@ fn hdr_tone_mapping_uses_straight_color_and_preserves_coverage() {
     assert_ne!(aces, agx);
 }
 
-#[cfg(feature = "sprite-render")]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn mip_bloom_spreads_light_and_reuses_its_single_scratch_texture() {
-    use nara_core::Vec2;
-
-    use crate::material::{AlphaMode2d, SamplerDescriptor};
-    use crate::sprite_render::{
-        SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance, SpriteMaterialKey,
-    };
-
     let extent = Extent2d::new(17, 17).unwrap();
     let packet = window_packet(extent, None, Color::rgba(0.125, 0.125, 0.125, 0.5));
-    let mut sprites = SpriteBatches::default();
-    sprites.replace(vec![SpriteBatch {
-        view_index: 0,
-        view_order: 0,
-        target: packet.logical_target(),
-        kind: SpriteBatchKind::Sprite,
-        layer: 0,
-        sort_key: 0,
-        material: SpriteMaterialKey {
-            sampler: SamplerDescriptor::NEAREST_CLAMP,
-            alpha_mode: AlphaMode2d::Blend,
-        },
-        image: None,
-        material_extension: None,
-        instances: vec![SpriteInstance::axis_aligned(
-            Vec2::ZERO,
-            Vec2::splat(1.0 / 17.0),
-            Color::rgb(256.0, 0.125, 0.125),
-        )],
-        tile_chunk: None,
-    }]);
     let mut world = World::new();
-    world.insert_resource(sprites);
     let without_bloom = RenderInput::capture(&world, packet.clone());
     world.insert_resource(HdrSettings {
         bloom: BloomMode::MipChain,
@@ -217,6 +147,7 @@ fn mip_bloom_spreads_light_and_reuses_its_single_scratch_texture() {
     });
 
     let mut renderer = gpu();
+    install_highlight(&mut renderer, Color::rgb(256.0, 0.125, 0.125));
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
     target.draw(&mut renderer, &without_bloom);
     let (local, cold) = target.draw(&mut renderer, &local);
@@ -230,6 +161,83 @@ fn mip_bloom_spreads_light_and_reuses_its_single_scratch_texture() {
     let (repeated, warm) = target.draw(&mut renderer, &wide);
     assert_eq!(spread, repeated);
     assert_no_native_creates(warm.work);
+}
+
+fn install_highlight(renderer: &mut Renderer, color: Color) -> std::rc::Rc<std::cell::Cell<Color>> {
+    use std::{cell::Cell, rc::Rc};
+
+    struct Highlight(Rc<Cell<Color>>);
+    impl RenderViewPass for Highlight {
+        fn execute(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            view: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let color = self.0.get();
+            let shader = context
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("post process highlight"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        format!(
+                            r#"
+                    @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
+                        let pos = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+                        return vec4(pos[i], 0.0, 1.0);
+                    }}
+                    @fragment fn fs() -> @location(0) vec4<f32> {{
+                        let rgb = min(vec3<f32>({:?}, {:?}, {:?}), vec3(65504.0));
+                        return vec4(rgb, 1.0);
+                    }}"#,
+                            color.r, color.g, color.b
+                        )
+                        .into(),
+                    ),
+                });
+            let pipeline = context
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(context.target.format.into())],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            let load = match view.load {
+                ViewLoadOp::Load => wgpu::LoadOp::Load,
+                ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
+            };
+            let (x, y) = (
+                context.target.extent.width / 2,
+                context.target.extent.height / 2,
+            );
+            let mut pass = context.begin_color_pass("test highlight", load);
+            pass.set_scissor_rect(x, y, 1, 1);
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
+            Ok(())
+        }
+    }
+    let color = Rc::new(Cell::new(color));
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::TwoD, Highlight(Rc::clone(&color)))
+        .unwrap();
+    color
 }
 
 #[test]
@@ -312,7 +320,7 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
             let mut intermediate_leases = Vec::new();
             let mut outputs = Vec::new();
             for frame in 0..frames {
-                let (output, report) = renderer.render_to_image(&input).unwrap();
+                let (output, report) = renderer.render_to_image(&World::new(), &input).unwrap();
                 assert_eq!(
                     report.work.created_texture_calls, expected_creates,
                     "{width}x{height} frame {frame}"
@@ -322,8 +330,14 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
                     // Keep the first working set leased even if its producer finishes before
                     // the next render polls WGPU.
                     let mut work = WgpuNativeWorkStats::default();
-                    intermediate_leases
-                        .push(renderer.prepare_frame(&input, false, &mut work).unwrap().1);
+                    let plan = renderer.compile_frame_plan(&input, input.hdr).unwrap();
+                    intermediate_leases.extend(plan.slot_descriptors().iter().map(|&descriptor| {
+                        renderer
+                            .resources
+                            .textures
+                            .acquire(&context, descriptor, &mut work)
+                            .unwrap()
+                    }));
                     assert_eq!(work.created_texture_calls, 0);
                 }
                 outputs.push(output);
@@ -390,7 +404,7 @@ fn post_process_preserves_canvas_and_leased_image_targets() {
     assert!(edge[0] < interior[0]);
     assert_eq!(edge[1..], interior[1..]);
 
-    let (output, report) = renderer.render_to_image(&effects).unwrap();
+    let (output, report) = renderer.render_to_image(&World::new(), &effects).unwrap();
     assert_eq!(report.work.created_texture_calls, 1);
     assert_eq!(report.work.created_buffer_calls, 0);
     assert_eq!(renderer.texture_cache_stats().idle, 0);
@@ -408,17 +422,17 @@ fn post_process_preserves_canvas_and_leased_image_targets() {
     let plain = frame(false).1;
     let mut held = Vec::new();
     for _ in 0..MAX_ACTIVE_TEXTURES - 2 {
-        held.push(renderer.render_to_image(&plain).unwrap().0);
+        held.push(renderer.render_to_image(&World::new(), &plain).unwrap().0);
     }
     wait(context.device(), None);
     let cache = renderer.texture_cache_stats();
     assert!(matches!(
-        renderer.render_to_image(&effects),
+        renderer.render_to_image(&World::new(), &effects),
         Err(WgpuRenderError::TargetsBusy)
     ));
     assert_eq!(renderer.texture_cache_stats(), cache);
     drop(held.pop());
-    let (reused, report) = renderer.render_to_image(&effects).unwrap();
+    let (reused, report) = renderer.render_to_image(&World::new(), &effects).unwrap();
     assert_no_native_creates(report.work);
     assert_ne!(reused.native_texture(), output.native_texture());
     assert_eq!(read_output(&reused), pixels);
@@ -466,6 +480,7 @@ impl ReadbackTarget {
         let format = self.texture.format();
         let report = renderer
             .render_to_view(
+                &World::new(),
                 frame,
                 RenderTargetView {
                     view: &self.view,

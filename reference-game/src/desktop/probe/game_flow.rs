@@ -266,7 +266,7 @@ impl Verification {
         match self.step {
             Step::Title if screen == Screen::Title => {
                 verify_arrival_bus(world, world.resource::<Settings>())?;
-                self.title_world_instances = presented.world_sprite_instances;
+                self.title_world_instances = presented.world_instances;
                 if self.focus_menu_control(world, &frame, "settings") {
                     pad(world, GamepadButton::South);
                     self.step = Step::AdjustSettings;
@@ -441,7 +441,7 @@ impl Verification {
                     }
                     return Ok(None);
                 }
-                self.playing_world_instances = presented.world_sprite_instances;
+                self.playing_world_instances = presented.world_instances;
                 self.flight_origin = world.resource::<Round>().position();
                 stick(world, 0.85);
                 self.step = Step::Fly;

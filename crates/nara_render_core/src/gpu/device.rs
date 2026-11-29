@@ -34,10 +34,12 @@ pub struct GpuContext {
 }
 
 /// Device capabilities requested by a renderer when opening its own device.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, nara_ecs::Resource)]
 pub struct GpuDeviceRequirements {
     pub required_features: wgpu::Features,
     pub required_limits: wgpu::Limits,
+    /// Enable immediate data at this byte limit when the selected adapter supports it.
+    pub optional_immediate_size: u32,
 }
 
 impl GpuContext {
@@ -97,12 +99,14 @@ impl GpuContext {
         compatible_surface: Option<&wgpu::Surface<'_>>,
         immediate_size: u32,
     ) -> Result<Self, WgpuRenderError> {
-        pollster::block_on(Self::request_device(
+        Self::request_with_requirements(
             instance,
             compatible_surface,
-            GpuDeviceRequirements::default(),
-            immediate_size,
-        ))
+            GpuDeviceRequirements {
+                optional_immediate_size: immediate_size,
+                ..Default::default()
+            },
+        )
     }
 
     pub async fn request_async(
@@ -120,16 +124,7 @@ impl GpuContext {
     pub async fn request_async_with_requirements(
         instance: wgpu::Instance,
         compatible_surface: Option<&wgpu::Surface<'_>>,
-        requirements: GpuDeviceRequirements,
-    ) -> Result<Self, WgpuRenderError> {
-        Self::request_device(instance, compatible_surface, requirements, 0).await
-    }
-
-    async fn request_device(
-        instance: wgpu::Instance,
-        compatible_surface: Option<&wgpu::Surface<'_>>,
         mut requirements: GpuDeviceRequirements,
-        optional_immediate_size: u32,
     ) -> Result<Self, WgpuRenderError> {
         let force_fallback_adapter = match std::env::var("NARA_WGPU_FORCE_FALLBACK").as_deref() {
             Ok("1") => true,
@@ -148,6 +143,7 @@ impl GpuContext {
             })
             .await
             .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
+        let optional_immediate_size = requirements.optional_immediate_size;
         if optional_immediate_size > requirements.required_limits.max_immediate_size
             && adapter.features().contains(wgpu::Features::IMMEDIATES)
             && adapter.limits().max_immediate_size >= optional_immediate_size

@@ -85,6 +85,7 @@ fn sprite_app() -> App {
     app.add_plugins((
         nara_scene::spatial::SpatialPlugin,
         crate::RenderPlugin::default(),
+        crate::Camera2dPlugin,
         crate::image::ImagePreparePlugin,
         SpriteRenderPlugin,
     ))

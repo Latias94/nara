@@ -13,17 +13,18 @@ pub use nara_input as input;
 pub use nara_physics2d as physics2d;
 #[cfg(feature = "physics-3d")]
 pub use nara_physics3d as physics3d;
+#[cfg(any(feature = "runtime-2d", feature = "material-authoring"))]
+pub use nara_render as render;
+#[cfg(feature = "render-3d")]
+pub use nara_render_3d as render3d;
 #[cfg(any(
     feature = "runtime-2d",
     feature = "presentation-ui",
-    feature = "render-wgpu",
-    feature = "material-authoring"
+    feature = "render-wgpu"
 ))]
-pub use nara_render as render;
+pub use nara_render_core as render_core;
 #[cfg(feature = "render-wgpu")]
-pub use nara_render::gpu as render_wgpu;
-#[cfg(feature = "render-3d")]
-pub use nara_render_3d as render3d;
+pub use nara_render_core::gpu as render_wgpu;
 #[cfg(all(feature = "save", any(unix, windows)))]
 pub use nara_scene::save;
 #[cfg(feature = "runtime-ui")]
@@ -115,14 +116,6 @@ pub mod prelude {
     pub use nara_reflect::{RegisterSchema, Schema};
     #[cfg(feature = "runtime-2d")]
     pub use nara_render::animation::{SpriteAnimationEvent, SpriteAnimationSet, SpriteAnimator};
-    #[cfg(any(
-        feature = "runtime-2d",
-        feature = "render-3d",
-        feature = "presentation-ui"
-    ))]
-    pub use nara_render::image::{
-        ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePlugin,
-    };
     #[cfg(feature = "presentation-2d")]
     pub use nara_render::lighting::{LightOccluder2d, Lighting2d, PointLight2d};
     #[cfg(all(feature = "runtime-2d", feature = "scene-cooked"))]
@@ -134,26 +127,36 @@ pub mod prelude {
         TileAtlasLayout, TileCell, TileCoord, TileDefinition, TileIndex, TileLayer, TileSet,
         TileSetAsset, Tilemap,
     };
-    #[cfg(any(
-        feature = "runtime-2d",
-        feature = "presentation-ui",
-        feature = "render-wgpu"
-    ))]
-    pub use nara_render::{
-        Camera2d, Extent2d, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderTarget,
-        RenderTargetDependency,
-    };
-    #[cfg(any(
-        feature = "presentation-2d",
-        feature = "presentation-ui",
-        feature = "render-wgpu"
-    ))]
-    pub use nara_render::{ClearColor, RenderPlugin, WorldCanvas, WorldPointer};
+    #[cfg(feature = "runtime-2d")]
+    pub use nara_render::{Camera2d, Camera2dPlugin};
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
         AmbientLight, Camera3d, DirectionalLight, Material3d, Mesh3d, MeshSkin3d, PointLight,
         ProceduralSky, Projection3d, Render3dPlugin, SkinnedMesh, Skybox, SpotLight,
         StandardMaterial,
+    };
+    #[cfg(any(
+        feature = "runtime-2d",
+        feature = "render-3d",
+        feature = "presentation-ui"
+    ))]
+    pub use nara_render_core::image::{
+        ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePlugin,
+    };
+    #[cfg(any(
+        feature = "runtime-2d",
+        feature = "presentation-ui",
+        feature = "render-wgpu"
+    ))]
+    pub use nara_render_core::{ClearColor, RenderPlugin, WorldCanvas, WorldPointer};
+    #[cfg(any(
+        feature = "runtime-2d",
+        feature = "presentation-ui",
+        feature = "render-wgpu"
+    ))]
+    pub use nara_render_core::{
+        Extent2d, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderTarget,
+        RenderTargetDependency,
     };
     pub use nara_scene::Name;
     pub use nara_scene::spatial::{

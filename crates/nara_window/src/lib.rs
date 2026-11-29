@@ -198,7 +198,7 @@ pub enum CursorIcon {
     ZoomOut,
 }
 
-/// Per-window pointer appearance. The default cursor is visible.
+/// Game-owned pointer appearance for a window. The default cursor is visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "runtime", derive(Component))]
 pub struct CursorOptions {
@@ -219,12 +219,13 @@ impl Default for CursorOptions {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "runtime", derive(Component))]
 pub enum WindowCursorHint {
+    /// Use the shape requested by the game.
     #[default]
     Inherit,
-    /// Use a pointer when the game requests the default shape.
-    Pointer,
-    /// Use a text cursor until the presenter clears the hint.
-    Text,
+    /// Use this shape when the game requests [`CursorIcon::Default`].
+    Fallback(CursorIcon),
+    /// Use this shape regardless of the shape requested by the game.
+    Override(CursorIcon),
 }
 
 /// An IME candidate exclusion area in logical pixels, relative to the client area's top left.
@@ -489,12 +490,18 @@ mod tests {
             icon: CursorIcon::Text,
             visible: false,
         };
+        let hint = WindowCursorHint::Fallback(CursorIcon::ColResize);
         let ime = WindowImeState {
             enabled: true,
             candidate_rect: Some(WindowImeRect::new([12.0, 24.0], [1.0, 18.0])),
         };
         let secondary = world
-            .spawn((Window::default().with_id(WindowId::new(2)), cursor, ime))
+            .spawn((
+                Window::default().with_id(WindowId::new(2)),
+                cursor,
+                hint,
+                ime,
+            ))
             .id();
 
         assert_eq!(
@@ -502,10 +509,15 @@ mod tests {
             Some(&CursorOptions::default())
         );
         assert_eq!(
+            world.get::<WindowCursorHint>(primary),
+            Some(&WindowCursorHint::Inherit)
+        );
+        assert_eq!(
             world.get::<WindowImeState>(primary),
             Some(&WindowImeState::default())
         );
         assert_eq!(world.get::<CursorOptions>(secondary), Some(&cursor));
+        assert_eq!(world.get::<WindowCursorHint>(secondary), Some(&hint));
         assert_eq!(world.get::<WindowImeState>(secondary), Some(&ime));
     }
 }

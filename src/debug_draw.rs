@@ -6,7 +6,7 @@
 //! system can use `World::resource_scope` to borrow a drawing resource alongside the world.
 //! Each helper requires its source feature, and merged tiles also require `scene-cooked`.
 
-pub use nara_render::{DebugDraw2d, DebugDraw3d, gpu::DebugDrawPlugin};
+pub use nara_render_core::{DebugDraw2d, DebugDraw3d, gpu::DebugDrawPlugin};
 
 #[cfg(feature = "physics-2d")]
 use nara_core::Affine2;

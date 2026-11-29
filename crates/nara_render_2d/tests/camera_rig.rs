@@ -6,8 +6,8 @@ use nara_app::{App, CoreStage};
 use nara_core::Vec2;
 use nara_ecs::{Commands, Entity, With};
 use nara_render_2d::{
-    Camera2d, ExtractedView, ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget,
-    ViewportRect, WorldCanvas,
+    Camera2d, Camera2dPlugin, ExtractedView, ExtractedViews, RenderImage2d, RenderPlugin,
+    RenderTarget, ViewportRect, WorldCanvas,
     camera::{CameraBounds2d, CameraRig2d, CameraRig2dPlugin, CameraShake2d},
 };
 use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform2d};
@@ -15,8 +15,13 @@ use nara_window::{Window, WindowPlugin, WindowResolution};
 
 fn app(window: bool) -> App {
     let mut app = App::new();
-    app.add_plugins((SpatialPlugin, RenderPlugin::default(), CameraRig2dPlugin))
-        .unwrap();
+    app.add_plugins((
+        SpatialPlugin,
+        RenderPlugin::default(),
+        Camera2dPlugin,
+        CameraRig2dPlugin,
+    ))
+    .unwrap();
     if window {
         app.add_plugin(WindowPlugin::default()).unwrap();
     }

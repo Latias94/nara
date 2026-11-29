@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use nara_render_core::gpu::post_process::CanvasViewport;
+use super::post_process::CanvasViewport;
 
 use crate::WorldCanvasFrame;
 

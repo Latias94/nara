@@ -15,13 +15,13 @@ use nara_core::{Affine2, AssetId, EntityUuid, Vec2, vfs::DirAssetSource};
 use nara_editor_core::viewport::{PickCandidate2D, ViewportCamera2D};
 use nara_editor_gizmo::{EditorOverlayPass, OverlayFrame, OverlayState, OverlayStroke};
 use nara_render::{
-    gpu::Renderer, material::SpriteMaterialAssetError, sprite_render::SpriteRenderStats,
+    gpu::SpriteTilePass, material::SpriteMaterialAssetError, sprite_render::SpriteRenderStats,
 };
 use nara_render_core::{
     Extent2d, RenderFramePacketError,
     gpu::{
-        GpuContext, GpuDeviceErrors, TextureCacheStats, WgpuImageOutput, WgpuNativeWorkStats,
-        WgpuRenderError,
+        GpuContext, GpuDeviceErrors, Renderer, TextureCacheStats, WgpuImageOutput,
+        WgpuNativeWorkStats, WgpuRenderError,
     },
 };
 use nara_scene::authoring::{SceneComponentError, SceneDocument, SceneDocumentError};
@@ -163,6 +163,7 @@ impl EditorViewport {
             shared.queue().clone(),
             Arc::new(NaraDeviceErrors(Arc::clone(shared.errors()))),
         ));
+        SpriteTilePass::register(renderer.passes_mut())?;
         let (pass, overlay) = EditorOverlayPass::new();
         pass.register(renderer.passes_mut())
             .map_err(WgpuRenderError::from)?;
@@ -209,7 +210,7 @@ impl EditorViewport {
         let extent = physical_extent(camera, window.scale_factor())?;
         let input = self.scene.render_input(*camera, extent)?;
         self.overlay.update(overlay.clone());
-        let (output, report) = match self.renderer.render_to_image(&input) {
+        let (output, report) = match self.renderer.render_to_image(self.scene.world(), &input) {
             Err(WgpuRenderError::TargetsBusy) => {
                 self.stats.targets_busy += 1;
                 return Ok(RenderOutcome::TargetsBusy);

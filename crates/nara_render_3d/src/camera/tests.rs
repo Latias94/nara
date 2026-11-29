@@ -1,7 +1,7 @@
 use nara_core::Vec3;
 use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
 use nara_render_core::{Extent2d, RenderImage2d, RenderImagePacket};
-use nara_scene::spatial::{ChildOf, Spatial3dPlugin, SpatialPlugin, SpatialSet, Visibility};
+use nara_scene::spatial::{ChildOf, Spatial3dPlugin, SpatialSet, Visibility};
 use nara_window::{WindowId, WindowResolution};
 
 use super::*;
@@ -219,7 +219,7 @@ fn offscreen_camera_uses_registered_extent_and_accepts_manual_viewport_fallback(
 
 fn fixture() -> App {
     let mut app = App::new();
-    app.add_plugins((SpatialPlugin, Spatial3dPlugin)).unwrap();
+    app.add_plugin(Spatial3dPlugin).unwrap();
     app.set_schedule_build_settings(
         CoreStage::Extract,
         ScheduleBuildSettings {
@@ -228,12 +228,13 @@ fn fixture() -> App {
         },
     )
     .unwrap();
-    app.add_systems(CoreStage::Extract, propagate_spatial)
-        .unwrap();
     install(&mut app).unwrap();
     app
 }
 
 fn views(app: &App) -> &[ExtractedView] {
-    &app.world().resource::<AdditionalViews>().0
+    app.world()
+        .resource::<AdditionalViews>()
+        .views(ViewDimension::ThreeD)
+        .unwrap()
 }

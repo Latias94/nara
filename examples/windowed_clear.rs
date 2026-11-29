@@ -3,12 +3,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara::{prelude::*, render_wgpu::desktop::DesktopPresentation, window::WindowId};
+use nara::{
+    prelude::*,
+    render_core::graph::PassId,
+    render_wgpu::{
+        RenderPass, RenderPassContext, RenderPassRegistry, WgpuRenderError,
+        desktop::DesktopPresentation,
+    },
+    window::WindowId,
+};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins::new("Nara windowed clear"))?
-        .add_systems(Startup, setup_scene)?;
+    app.add_plugins(DefaultPlugins::new("Nara windowed clear"))?;
+    let world = app.world_mut()?;
+    world.init_non_send::<RenderPassRegistry>();
+    world
+        .non_send_mut::<RenderPassRegistry>()
+        .register_overlay(PassId("demo.clear"), ClearWindow)?;
     if std::env::args_os().any(|argument| argument == "--verify-first-present") {
         let deadline = Instant::now() + Duration::from_secs(15);
         app.add_systems(
@@ -34,13 +46,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn setup_scene(mut commands: Commands) {
-    commands.spawn((
-        Name::new("camera"),
-        Transform2d::default(),
-        Camera2d {
-            clear_color: Some(Color::rgb(0.08, 0.1, 0.13)),
-            ..Camera2d::default()
-        },
-    ));
+struct ClearWindow;
+
+impl RenderPass for ClearWindow {
+    fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        context.clear(Color::rgb(0.08, 0.1, 0.13));
+        Ok(())
+    }
 }

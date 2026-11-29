@@ -1,6 +1,6 @@
 use nara_ecs::World;
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, ViewLoadOp,
+    Extent2d, ExtractedView, RenderFramePacket, ViewLoadOp, ViewportRect,
     gpu::{
         GpuMesh, GpuMeshCache, PooledTextureDescriptor, RenderPassContext, RenderViewPass,
         TextureLease, WgpuRenderError, premultiplied_clear_color,
@@ -42,6 +42,10 @@ impl RenderViewPass for Gpu3dPass {
         }
     }
 
+    fn abort_frame(&mut self) {
+        self.uploaded = None;
+    }
+
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
         self.uploaded = None;
         self.scene.capture(world, frame);
@@ -52,6 +56,8 @@ impl RenderViewPass for Gpu3dPass {
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
     ) -> Result<(), WgpuRenderError> {
+        let viewport = view.viewport;
+        validate_viewport(viewport, context.target.extent)?;
         let camera =
             view.mapping_3d()
                 .and_then(Camera::new)
@@ -77,7 +83,8 @@ impl RenderViewPass for Gpu3dPass {
                     ))
             })
             .collect();
-        if visible.is_empty() && !has_sky {
+        let keep_depth = context.has_view_overlays();
+        if visible.is_empty() && !has_sky && !keep_depth {
             if let ViewLoadOp::Clear(color) = view.load {
                 context.clear(color);
             }
@@ -177,13 +184,16 @@ impl RenderViewPass for Gpu3dPass {
                     view: depth_target.view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
+                        store: if keep_depth {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
                     }),
                     stencil_ops: None,
                 }),
                 ..Default::default()
             });
-        let viewport = view.viewport;
         pass.set_viewport(
             viewport.physical_x as f32,
             viewport.physical_y as f32,
@@ -207,6 +217,11 @@ impl RenderViewPass for Gpu3dPass {
         for command in &commands {
             command.draw(&mut pass, &self.scene);
         }
+        drop(pass);
+        if keep_depth {
+            context.publish_view_depth(depth);
+        }
+        context.record_world_instances(commands.len());
         Ok(())
     }
 
@@ -214,6 +229,20 @@ impl RenderViewPass for Gpu3dPass {
         self.gpu = None;
         self.uploaded = None;
     }
+}
+
+fn validate_viewport(viewport: ViewportRect, extent: Extent2d) -> Result<(), WgpuRenderError> {
+    if viewport.extent().is_empty()
+        || u64::from(viewport.physical_x) + u64::from(viewport.physical_width)
+            > u64::from(extent.width)
+        || u64::from(viewport.physical_y) + u64::from(viewport.physical_height)
+            > u64::from(extent.height)
+    {
+        return Err(WgpuRenderError::InvalidTarget(
+            "3D viewport is empty or outside its attachment",
+        ));
+    }
+    Ok(())
 }
 
 struct DeviceData {
@@ -365,6 +394,40 @@ impl DrawCommand {
         pass.set_index_buffer(indices.buffer.slice(..), indices.format);
         for range in index_ranges(&scene.draws[self.index].mesh.0) {
             pass.draw_indexed(range, 0, index..index + 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_must_be_nonempty_and_fit_its_attachment() {
+        let extent = Extent2d {
+            width: 128,
+            height: 64,
+        };
+        assert!(validate_viewport(ViewportRect::new(32, 16, 96, 48).unwrap(), extent).is_ok());
+
+        for (x, y, width, height) in [
+            (0, 0, 0, 1),
+            (0, 0, 1, 0),
+            (32, 16, 97, 48),
+            (32, 16, 96, 49),
+            (u32::MAX, 0, 2, 1),
+            (0, u32::MAX, 1, 2),
+        ] {
+            let viewport = ViewportRect {
+                physical_x: x,
+                physical_y: y,
+                physical_width: width,
+                physical_height: height,
+            };
+            assert!(matches!(
+                validate_viewport(viewport, extent),
+                Err(WgpuRenderError::InvalidTarget(_))
+            ));
         }
     }
 }

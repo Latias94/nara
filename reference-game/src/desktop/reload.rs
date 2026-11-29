@@ -1077,7 +1077,7 @@ mod tests {
         let temporary = staged_project()?;
         let scene = temporary.path().join("assets/sector-2.scene.ron");
         let (mut app, mut reload) = prepare_app(temporary.path(), None, Sector::Two)?;
-        app.add_plugins((RenderPlugin::default(), CameraRig2dPlugin))?
+        app.add_plugins((RenderPlugin::default(), Camera2dPlugin, CameraRig2dPlugin))?
             .insert_resource(DesktopPresentation::default())?
             .insert_resource(post_process())?
             .add_systems(

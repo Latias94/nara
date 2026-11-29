@@ -82,6 +82,11 @@ if __name__ == "__main__":
     editor = rf"{ui}|nara[-_](?:editor|tooling)(?:[-_]|$)|dear[-_]imgui"
     shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$")
     check_dependencies("nara", re.compile(rf"{editor}|ctrlc$"), "--all-features")
+    for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):
+        check_dependencies(
+            "nara", re.compile(r"^(nara_render_2d|nara_ui)$"),
+            "--no-default-features", "--features", features,
+        )
     check_dependencies(
         "nara", shipping,
         "--no-default-features", "--features",

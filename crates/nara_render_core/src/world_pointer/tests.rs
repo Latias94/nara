@@ -2,12 +2,19 @@ use nara_app::{App, RuntimeInstance};
 use nara_ecs::bevy_ecs::system::{RunSystemOnce, SystemState};
 use nara_window::WindowResolution;
 
-use super::*;
+use super::invalidate_window_presentation;
 use crate::{
-    Color, ExtractedViews, RenderTarget, ViewLoadOp, ViewMapping2d, ViewportRect,
-    build_render_frame_packet_with_world_canvas,
-    runtime_integration::build_window_overlay_frame_packet,
+    Color, ExtractedView, ExtractedViews, RenderFramePacket, RenderFrameTarget, RenderImage2d,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
+    WorldCanvas, WorldInputMapping2d, WorldPointer, build_render_frame_packet_with_world_canvas,
+    runtime_integration::{
+        build_window_overlay_frame_packet, clear_presented_world_frame,
+        publish_presented_world_frame,
+    },
 };
+use nara_core::{Mat3, Vec2};
+use nara_ecs::{Entity, World};
+use nara_window::{Window, WindowEvent, WindowEvents};
 
 struct PointerFixture {
     world: World,
@@ -98,6 +105,15 @@ fn newest_presented_views_control_picking_and_unmapped_output_clears_it() {
     fixture.present(Some(WorldInputMapping2d::identity()));
     assert_eq!(fixture.pick(center), Some(Vec2::new(30.0, -5.0)));
     assert_eq!(fixture.pick(Vec2::new(500.0, 162.5)), None);
+
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        fixture.frame.target().extent(),
+    )
+    .unwrap();
+    let offscreen = fixture.frame.with_image_target(image).unwrap();
+    publish_presented_world_frame(&mut fixture.world, &offscreen, None);
+    assert_eq!(fixture.pick(center), Some(Vec2::new(30.0, -5.0)));
 
     let generation = fixture
         .frame

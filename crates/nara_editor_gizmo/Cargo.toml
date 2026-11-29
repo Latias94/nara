@@ -14,5 +14,4 @@ wgpu.workspace = true
 [dev-dependencies]
 nara_app.workspace = true
 nara_ecs.workspace = true
-nara_render = { workspace = true, features = ["wgpu"] }
 nara_window.workspace = true

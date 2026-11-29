@@ -2,8 +2,10 @@
 
 #[cfg(feature = "camera-scene")]
 mod authored;
+mod extract;
 #[cfg(feature = "camera-scene")]
 pub use authored::CameraSourceHydrationSet;
+pub use extract::{CAMERA_2D_PLUGIN_ID, Camera2dPlugin};
 
 use nara_app::{
     App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, VirtualTime,
@@ -15,10 +17,14 @@ use nara_ecs::{
 };
 use nara_scene::spatial::GlobalTransform2d;
 
-use crate::{RENDER_PLUGIN_ID, RenderTarget, RenderViewId, ViewportRect};
+use crate::{RenderTarget, RenderViewId, ViewportRect};
+
+use self::extract::{CameraViewIdentity, retire_view_identity};
 
 /// An orthographic scene camera.
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
+#[require(CameraViewIdentity)]
+#[component(on_remove = retire_view_identity)]
 pub struct Camera2d {
     pub target: RenderTarget,
     /// Authored raster rectangle, in canvas pixels with a fixed canvas or target pixels otherwise.
@@ -44,7 +50,7 @@ impl Default for Camera2d {
 
 const ID: PluginId = PluginId::new("nara.camera-rig-2d");
 const DECLARATION: PluginDeclaration =
-    PluginDeclaration::new(ID, PluginCategory::Render).requires_plugins(&[RENDER_PLUGIN_ID]);
+    PluginDeclaration::new(ID, PluginCategory::Render).requires_plugins(&[CAMERA_2D_PLUGIN_ID]);
 
 /// Enables rig tracking and shake during view extraction. With `camera-scene` it also hydrates
 /// authored cameras in `TaskUpdate` after ready scene switches.
@@ -221,7 +227,7 @@ struct Tracking {
 }
 
 #[derive(SystemParam)]
-pub(crate) struct CameraRigExtraction<'w, 's> {
+struct CameraRigExtraction<'w, 's> {
     enabled: Option<Res<'w, CameraRigsEnabled>>,
     rigs: Query<'w, 's, (Ref<'static, CameraRig2d>, &'static mut CameraTracking2d)>,
     shakes: Query<'w, 's, &'static mut CameraShake2d>,
@@ -232,18 +238,18 @@ pub(crate) struct CameraRigExtraction<'w, 's> {
 
 impl CameraRigExtraction<'_, '_> {
     #[cfg(feature = "camera-scene")]
-    pub(crate) fn is_active(&self, entity: Entity) -> bool {
+    fn is_active(&self, entity: Entity) -> bool {
         self.authored
             .get(entity)
             .map_or(true, authored::HydratedCamera2d::is_active)
     }
 
     #[cfg(not(feature = "camera-scene"))]
-    pub(crate) const fn is_active(&self, _: Entity) -> bool {
+    const fn is_active(&self, _: Entity) -> bool {
         true
     }
 
-    pub(crate) fn advance_shake(&mut self, entity: Entity, time: &VirtualTime) -> Affine2 {
+    fn advance_shake(&mut self, entity: Entity, time: &VirtualTime) -> Affine2 {
         if self.enabled.is_none() {
             return Affine2::IDENTITY;
         }
@@ -259,7 +265,7 @@ impl CameraRigExtraction<'_, '_> {
         sample
     }
 
-    pub(crate) fn pose(
+    fn pose(
         &mut self,
         entity: Entity,
         view: RenderViewId,

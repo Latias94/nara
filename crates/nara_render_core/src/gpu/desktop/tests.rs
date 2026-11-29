@@ -1,9 +1,11 @@
-use nara_scene::spatial::{SpatialPlugin, Transform2d};
+use nara_core::Mat3;
+use nara_ecs::Entity;
 use nara_window::{WindowPlugin, WindowResolution};
 
 use crate::{
-    Camera2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
-    RenderPlugin, RenderTarget, RenderTargetDependency, WorldCanvas,
+    ExtractedView, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
+    RenderPlugin, RenderTarget, RenderTargetDependency, RenderViewId, ViewDimension, ViewLoadOp,
+    ViewMapping2d, ViewportRect, WorldCanvas, view::AdditionalViews,
 };
 
 use super::*;
@@ -11,7 +13,6 @@ use super::*;
 fn desktop_runtime(world_canvas: Option<WorldCanvas>, camera: bool) -> RuntimeInstance {
     let mut app = App::new();
     app.add_plugins((
-        SpatialPlugin,
         WindowPlugin {
             primary_window: Some(Window::new(
                 "Desktop test",
@@ -23,11 +24,37 @@ fn desktop_runtime(world_canvas: Option<WorldCanvas>, camera: bool) -> RuntimeIn
     ))
     .unwrap();
     if camera {
-        app.world_mut()
-            .unwrap()
-            .spawn((Camera2d::default(), Transform2d::default()));
+        let extent = world_canvas.map_or(Extent2d::new(1152, 768).unwrap(), WorldCanvas::extent);
+        publish_view(
+            app.world_mut().unwrap(),
+            RenderTarget::PrimaryWindow,
+            extent,
+        );
     }
     RuntimeInstance::start(app).unwrap()
+}
+
+fn publish_view(world: &mut World, target: RenderTarget, extent: Extent2d) {
+    let mut contributions = world.resource_mut::<AdditionalViews>();
+    let mut frame = contributions.views(ViewDimension::TwoD).unwrap().to_vec();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    frame.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: Entity::PLACEHOLDER,
+        target,
+        viewport,
+        mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
+            .unwrap()
+            .into(),
+        order: 0,
+        load: ViewLoadOp::Load,
+    });
+    contributions
+        .capture(ViewDimension::TwoD, |views| {
+            *views = frame;
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -78,7 +105,7 @@ fn camera_free_capture_uses_window_space_for_any_overlay() {
     );
     let mut passes = RenderPassRegistry::default();
     passes
-        .register_overlay(nara_render_core::graph::PassId("test.overlay"), Overlay)
+        .register_overlay(crate::graph::PassId("test.overlay"), Overlay)
         .unwrap();
     let frame = capture_desktop_frame(world, runtime.generation(), 1, window, Some(&passes))
         .unwrap()
@@ -105,13 +132,7 @@ fn desktop_capture_orders_registered_image_before_its_window_consumer() {
                     producer: image,
                     consumer: RenderTarget::PrimaryWindow,
                 });
-                world.spawn((
-                    Camera2d {
-                        target: RenderTarget::Image(image),
-                        ..Default::default()
-                    },
-                    Transform2d::default(),
-                ));
+                publish_view(world, RenderTarget::Image(image), extent);
             })
         })
         .unwrap();
@@ -208,4 +229,49 @@ fn a_lost_device_reports_once_and_releases_the_renderer_on_close() {
             .unwrap()
     );
     assert!(driver.renderer.is_none());
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn duplicate_late_registration_preserves_the_active_desktop_registry() {
+    use crate::{
+        gpu::{RenderPass, RenderPassContext},
+        graph::PassId,
+    };
+
+    struct Overlay;
+    impl RenderPass for Overlay {
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    let context = GpuContext::request(wgpu::Instance::default(), None).unwrap();
+    let mut renderer = Renderer::new(context);
+    let id = PassId("test.original");
+    renderer.passes_mut().register_overlay(id, Overlay).unwrap();
+    let mut driver = DesktopPresentationDriver {
+        renderer: Some(renderer),
+        ..Default::default()
+    };
+    let mut pending = RenderPassRegistry::default();
+    pending.register_overlay(id, Overlay).unwrap();
+    let mut world = World::new();
+    world.insert_non_send(pending);
+    let error = driver.adopt_late_passes(&mut world).unwrap();
+    assert!(error.contains(id.0));
+    assert_eq!(
+        world.resource::<DesktopPresentation>().last_error(),
+        Some(error.as_str())
+    );
+    assert!(world.get_non_send::<RenderPassRegistry>().is_none());
+    assert!(
+        driver
+            .renderer
+            .as_ref()
+            .unwrap()
+            .passes()
+            .overlay_ids()
+            .eq([id])
+    );
 }

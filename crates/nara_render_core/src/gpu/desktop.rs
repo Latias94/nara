@@ -23,8 +23,8 @@ use crate::{
 };
 
 use super::{
-    DesktopSurface, GpuContext, RenderPassRegistry, RenderTargetView, Renderer, SurfaceAcquisition,
-    WgpuNativeWorkStats, WgpuRenderError,
+    DesktopSurface, GpuContext, GpuDeviceRequirements, RenderPassRegistry, RenderTargetView,
+    Renderer, SurfaceAcquisition, WgpuNativeWorkStats, WgpuRenderError,
 };
 
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -39,8 +39,8 @@ pub struct DesktopPresentedFrame {
     pub extent: Extent2d,
     pub present_mode: wgpu::PresentMode,
     pub direct_surface: bool,
-    /// World sprite and tile instances submitted with this presentation.
-    pub world_sprite_instances: usize,
+    /// World instances submitted to this window by the registered view passes.
+    pub world_instances: usize,
     pub work: WgpuNativeWorkStats,
 }
 
@@ -183,6 +183,7 @@ impl DesktopPresentationDriver {
         generation: RuntimeGeneration,
         index: u64,
     ) -> Result<FrameProgress, AppRunError> {
+        let registration_error = self.adopt_late_passes(world);
         let windows = self.windows.get_or_insert_with(|| world.query());
         let window = windows.single(world).map_err(desktop_error)?;
         let id = window.id;
@@ -203,6 +204,7 @@ impl DesktopPresentationDriver {
         let Some(frame) = capture_desktop_frame(world, generation, index, window, passes)
             .map_err(desktop_error)?
         else {
+            clear_presented_world_frame(world);
             return Ok(FrameProgress::Skipped);
         };
         if self
@@ -229,18 +231,17 @@ impl DesktopPresentationDriver {
                 }
             };
             if self.renderer.is_none() {
-                #[cfg(feature = "sprite-render")]
-                let context = GpuContext::request_with_optional_immediates(
+                let context = GpuContext::request_with_requirements(
                     instance,
                     Some(&surface.handle),
-                    super::sprite_tile::TILE_VIEW_BYTES,
-                );
-                #[cfg(not(feature = "sprite-render"))]
-                let context = GpuContext::request(instance, Some(&surface.handle));
-                let mut renderer = Renderer::new(context.map_err(desktop_error)?);
-                if let Some(passes) = world.remove_non_send::<RenderPassRegistry>() {
-                    *renderer.passes_mut() = passes;
-                }
+                    world
+                        .get_resource::<GpuDeviceRequirements>()
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+                .map_err(desktop_error)?;
+                let mut renderer = Renderer::new(context);
+                renderer.adopt_passes(world).map_err(desktop_error)?;
                 self.renderer = Some(renderer);
             }
             self.surface = Some(surface);
@@ -254,6 +255,7 @@ impl DesktopPresentationDriver {
         let Some(packet) = frame.packets().iter().find(|packet| {
             matches!(packet.target(), RenderFrameTarget::Window(window) if window.id == id)
         }) else {
+            clear_presented_world_frame(world);
             return match renderer.render_frame(world, &frame, &[]) {
                 Ok(_) => Ok(FrameProgress::Skipped),
                 Err(error) => frame_error(world, error),
@@ -321,16 +323,9 @@ impl DesktopPresentationDriver {
             .passes_mut()
             .on_presented(world, packet)
             .map_err(desktop_error)?;
-        #[cfg(feature = "sprite-render")]
-        let world_sprite_instances = super::RenderInput::capture(world, packet.clone())
-            .sprite_batches()
-            .map(|batch| batch.instances.len())
-            .sum();
-        #[cfg(not(feature = "sprite-render"))]
-        let world_sprite_instances = 0;
         publish_presented_world_frame(world, packet, Some(WorldInputMapping2d::identity()));
         let mut observation = world.get_resource_or_init::<DesktopPresentation>();
-        observation.last_error = None;
+        observation.last_error = registration_error;
         #[cfg(feature = "gpu-timestamps")]
         if let Some(timing) = renderer.latest_gpu_timing() {
             observation.gpu_timing = Some(timing);
@@ -342,10 +337,19 @@ impl DesktopPresentationDriver {
             extent,
             present_mode,
             direct_surface: packet.world_canvas().is_none(),
-            world_sprite_instances,
+            world_instances: report.world_instances(packet.target()),
             work: report.work,
         });
         Ok(FrameProgress::Presented)
+    }
+
+    fn adopt_late_passes(&mut self, world: &mut World) -> Option<String> {
+        let error = self.renderer.as_mut()?.adopt_passes(world).err()?;
+        // Reject the pending batch as a unit. The active registry can still render the frame.
+        world.remove_non_send::<RenderPassRegistry>();
+        let message = error.to_string();
+        record_error(world, &message);
+        Some(message)
     }
 
     fn clear_display(&mut self, world: &mut World, window: WindowId) {
@@ -399,8 +403,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                                 .as_ref()
                                 .is_some_and(|renderer| renderer.context().is_lost());
                         self.detach_display(world);
-                    }
-                    if let Some(renderer) = &mut self.renderer {
+                    } else if let Some(renderer) = &mut self.renderer {
                         renderer.passes_mut().sync_window_input(world);
                     }
                     progress

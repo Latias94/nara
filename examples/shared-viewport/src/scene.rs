@@ -5,16 +5,18 @@ use nara_app::{App, CoreStage, RealTime, RuntimeInstance, VirtualTime};
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::{Component, Entity, Query, Res, World};
-use nara_render::gpu::{
-    RenderInput, Renderer, TextureCacheStats, WgpuImageOutput, WgpuRenderError,
-};
-use nara_render::image::ImagePreparePlugin;
+use nara_render::gpu::SpriteTilePass;
 use nara_render::sprite::Sprite;
 use nara_render::sprite_render::{SpriteRenderPlugin, SpriteRenderStats};
 use nara_render::tilemap::{TileCell, TileCoord, TileIndex, Tilemap};
-use nara_render::{
-    Camera2d, Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin,
-    RenderTarget, ViewportRect, build_image_render_frame_packet,
+use nara_render::{Camera2d, Camera2dPlugin};
+use nara_render_core::gpu::{
+    RenderInput, Renderer, TextureCacheStats, WgpuImageOutput, WgpuRenderError,
+};
+use nara_render_core::image::ImagePreparePlugin;
+use nara_render_core::{
+    Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget,
+    ViewportRect, build_image_render_frame_packet,
 };
 use nara_scene::spatial::{SpatialPlugin, Transform2d};
 
@@ -37,11 +39,12 @@ pub(crate) struct Scene {
 }
 
 impl Scene {
-    pub(crate) fn new(renderer: Renderer) -> Result<Self> {
+    pub(crate) fn new(mut renderer: Renderer) -> Result<Self> {
         let mut app = App::new();
         app.add_plugins((
             SpatialPlugin,
             RenderPlugin::default(),
+            Camera2dPlugin,
             ImagePreparePlugin,
             SpriteRenderPlugin,
         ))?;
@@ -60,6 +63,7 @@ impl Scene {
             ))
             .id();
         populate_scene(world);
+        SpriteTilePass::register(renderer.passes_mut())?;
 
         Ok(Self {
             image,
@@ -112,7 +116,7 @@ impl Scene {
             "Nara must extract sprites and tile cells: {extraction:?}"
         );
 
-        let (output, report) = match self.renderer.render_to_image(&input) {
+        let (output, report) = match self.renderer.render_to_image(world, &input) {
             Err(WgpuRenderError::TargetsBusy) => return Ok(None),
             rendered => rendered.context("submit the Nara stock passes")?,
         };

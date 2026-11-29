@@ -1,12 +1,21 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::gpu::{
-    GpuFrameResources, LightPass2d, RenderInput, RenderPassContext, RenderPassRegistry,
-    RenderTargetView, WgpuRenderError, premultiplied_clear_color,
+use nara_ecs::World;
+use nara_render_core::{
+    CapturedRenderTime, Color, ExtractedView, RenderFramePacket, ViewDimension, ViewLoadOp,
+    ViewportRect,
+    gpu::{
+        PooledTextureDescriptor, RenderPassContext, RenderPassRegistry, RenderTargetView,
+        RenderViewPass, WgpuRenderError, begin_color_pass, premultiplied_clear_color,
+    },
 };
-use crate::sprite_render::batching::SpriteBatch;
-use crate::{CapturedRenderTime, Color, ExtractedView, ViewLoadOp, ViewportRect};
+
+use crate::{
+    gpu::LightPass2d,
+    lighting::{LightingSnapshot2d, capture_lighting_2d},
+    sprite_render::batching::{SpriteBatch, SpriteBatches},
+};
 
 use geometry::{FrameGeometry, TileBuffers};
 use pipeline::{Pipeline, Pipelines, Projection, UniformBindings};
@@ -18,75 +27,56 @@ mod pipeline;
 mod textures;
 mod view_uniform;
 
-pub(super) const TILE_VIEW_BYTES: u32 = std::mem::size_of::<WgpuTileView>() as u32;
+pub(crate) const TILE_VIEW_BYTES: u32 = std::mem::size_of::<WgpuTileView>() as u32;
 
 /// Draws the packet's ordered 2D views into a scene attachment.
 #[derive(Default)]
 pub struct SpriteTilePass {
     native: Option<NativeScene>,
     lighting: LightPass2d,
+    frame: u64,
+    sprites: SpriteBatches,
+    lights: Option<LightingSnapshot2d>,
+    prepared: Option<Vec<PreparedView>>,
 }
 
 impl SpriteTilePass {
-    pub(super) fn begin_frame(&mut self, device: &wgpu::Device, resources: &GpuFrameResources) {
+    /// Installs the 2D view renderer and its lighting stage in the host registry.
+    pub fn register(registry: &mut RenderPassRegistry) -> Result<(), WgpuRenderError> {
+        registry.register_view_pass(ViewDimension::TwoD, Self::default())
+    }
+
+    fn prepare_draws(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+    ) -> Result<Vec<PreparedView>, WgpuRenderError> {
+        let packet = ctx.frame;
+        let views = packet.views();
+        let batches = self
+            .sprites
+            .as_slice()
+            .iter()
+            .filter_map(|batch| Some((packet.local_view_index(batch.view_index)?, batch)));
+        let mut geometry = FrameGeometry::collect(views, batches)?;
+        if geometry.views.iter().all(|view| view.batches.is_empty()) {
+            return Ok((0..views.len()).map(|_| PreparedView::default()).collect());
+        }
         if self
             .native
             .as_ref()
-            .is_some_and(|native| &native.device != device)
+            .is_some_and(|native| &native.device != ctx.device)
         {
             self.native = None;
         }
-        if let Some(native) = &mut self.native {
-            native.frame = native.frame.saturating_add(1);
-            native.textures.prune(resources);
-            native.tiles.prune(native.frame);
-            native.uniforms.prune(native.frame);
-        }
-    }
-
-    pub(super) fn execute<'a>(
-        &mut self,
-        ctx: &mut RenderPassContext<'a>,
-        frame: &RenderInput,
-        passes: &mut RenderPassRegistry,
-        light_layer: Option<RenderTargetView<'a>>,
-    ) -> Result<(), WgpuRenderError> {
-        let packet = ctx.frame;
-        let views = packet.views();
-        if views.is_empty() {
-            ctx.clear(frame.clear_color());
-            return Ok(());
-        }
-        for view in views {
-            let viewport = view.viewport;
-            if viewport.extent().is_empty()
-                || u64::from(viewport.physical_x) + u64::from(viewport.physical_width)
-                    > u64::from(ctx.target.extent.width)
-                || u64::from(viewport.physical_y) + u64::from(viewport.physical_height)
-                    > u64::from(ctx.target.extent.height)
-            {
-                return Err(WgpuRenderError::InvalidTarget(
-                    "scene viewport is outside its attachment",
-                ));
-            }
-        }
-
-        let mut geometry = FrameGeometry::collect(views, frame.indexed_sprite_batches())?;
-        if geometry.views.iter().all(|view| view.batches.is_empty()) {
-            for view in views {
-                if view.mapping_2d().is_some() {
-                    draw_view(ctx, view, None, None, &[]);
-                } else {
-                    passes.execute_view(ctx, view)?;
-                }
-            }
-            return Ok(());
-        }
-
         let native = self
             .native
             .get_or_insert_with(|| NativeScene::new(ctx.device));
-        let submission = native.frame;
+        let submission = self.frame;
+        if native.frame != submission {
+            native.frame = submission;
+            native.textures.prune(ctx);
+            native.uniforms.prune(submission);
+        }
 
         let uniform_bytes = pack_uniforms(
             &mut geometry,
@@ -115,22 +105,12 @@ impl SpriteTilePass {
             .transpose()?;
         let mut chunks = HashMap::new();
 
+        let mut prepared = Vec::with_capacity(views.len());
         for (view, geometry) in views.iter().zip(geometry.views) {
             let Some(mapping) = view.mapping_2d() else {
-                passes.execute_view(ctx, view)?;
+                prepared.push(PreparedView::default());
                 continue;
             };
-            let lighting = frame
-                .lighting()
-                .zip(light_layer)
-                .filter(|_| !geometry.batches.is_empty());
-            let scene_target = ctx.target;
-            if let Some((_, layer)) = lighting {
-                if let ViewLoadOp::Clear(clear) = view.load {
-                    ctx.clear(clear);
-                }
-                ctx.target = layer;
-            }
             let draws = geometry
                 .batches
                 .into_iter()
@@ -184,24 +164,123 @@ impl SpriteTilePass {
                 .transpose()?;
             let immediates = (native.tile_projection == Projection::TileImmediate)
                 .then(|| WgpuTileView::from(mapping));
-            let mut sprite_view = *view;
-            if lighting.is_some() {
-                sprite_view.load = ViewLoadOp::Clear(Color::TRANSPARENT);
-            }
-            draw_view(
-                ctx,
-                &sprite_view,
-                view_binding.as_ref(),
-                immediates.as_ref(),
-                &draws,
-            );
-            if let Some((lighting, layer)) = lighting {
-                ctx.target = scene_target;
-                self.lighting.execute(ctx, view, layer, lighting)?;
-            }
+            prepared.push(PreparedView {
+                draws,
+                view_binding,
+                immediates,
+            });
         }
+        Ok(prepared)
+    }
+}
+
+impl RenderViewPass for SpriteTilePass {
+    fn begin_frame(&mut self) {
+        self.frame = self.frame.saturating_add(1);
+        self.abort_frame();
+        if let Some(native) = &mut self.native {
+            native.tiles.prune(self.frame);
+        }
+    }
+
+    fn abort_frame(&mut self) {
+        self.prepared = None;
+        self.sprites = SpriteBatches::default();
+        self.lights = None;
+    }
+
+    fn prepare(&mut self, world: &World, _frame: &RenderFramePacket) {
+        self.sprites = world
+            .get_resource::<SpriteBatches>()
+            .cloned()
+            .unwrap_or_default();
+        self.lights = capture_lighting_2d(world);
+        self.prepared = None;
+    }
+
+    fn needs_hdr(&self) -> bool {
+        self.lights.is_some()
+    }
+
+    fn execute(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+    ) -> Result<(), WgpuRenderError> {
+        let viewport = view.viewport;
+        if viewport.extent().is_empty()
+            || u64::from(viewport.physical_x) + u64::from(viewport.physical_width)
+                > u64::from(ctx.target.extent.width)
+            || u64::from(viewport.physical_y) + u64::from(viewport.physical_height)
+                > u64::from(ctx.target.extent.height)
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "scene viewport is outside its attachment",
+            ));
+        }
+        let index = ctx
+            .frame
+            .views()
+            .iter()
+            .position(|candidate| candidate.id == view.id)
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "2D view does not belong to this frame",
+            ))?;
+        if self.prepared.is_none() {
+            self.prepared = Some(self.prepare_draws(ctx)?);
+        }
+        let view_draws = self
+            .prepared
+            .as_ref()
+            .and_then(|views| views.get(index))
+            .ok_or(WgpuRenderError::InvalidTarget("2D view was not prepared"))?;
+        if let Some(lighting) = self
+            .lights
+            .as_ref()
+            .filter(|_| !view_draws.draws.is_empty())
+        {
+            if let ViewLoadOp::Clear(clear) = view.load {
+                ctx.clear(clear);
+            }
+            let layer = ctx.transient_texture(PooledTextureDescriptor {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                ..PooledTextureDescriptor::target(
+                    ctx.target.extent,
+                    wgpu::TextureFormat::Rgba16Float,
+                )
+            })?;
+            let sprite_view = ExtractedView {
+                load: ViewLoadOp::Clear(Color::TRANSPARENT),
+                ..*view
+            };
+            draw_view(ctx.encoder, layer.target(), &sprite_view, view_draws);
+            self.lighting.execute(ctx, view, layer.target(), lighting)?;
+        } else {
+            draw_view(ctx.encoder, ctx.target, view, view_draws);
+        }
+        ctx.record_world_instances(
+            view_draws
+                .draws
+                .iter()
+                .map(|draw| draw.instances.len())
+                .sum(),
+        );
         Ok(())
     }
+
+    fn clear_caches(&mut self) {
+        self.prepared = None;
+        self.native = None;
+        self.lighting.clear_caches();
+    }
+}
+
+#[derive(Default)]
+struct PreparedView {
+    draws: Vec<Draw>,
+    view_binding: Option<wgpu::BindGroup>,
+    immediates: Option<WgpuTileView>,
 }
 
 struct NativeScene {
@@ -367,17 +446,17 @@ struct Draw {
 }
 
 fn draw_view(
-    ctx: &mut RenderPassContext<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+    target: RenderTargetView<'_>,
     view: &ExtractedView,
-    view_uniform: Option<&wgpu::BindGroup>,
-    immediates: Option<&WgpuTileView>,
-    draws: &[Draw],
+    prepared: &PreparedView,
 ) {
+    let draws = &prepared.draws;
     if draws.is_empty() && view.load == ViewLoadOp::Load {
         return;
     }
     let mut load = view.load;
-    let mut remaining = draws;
+    let mut remaining = draws.as_slice();
     loop {
         // The current WGPU DX12 encoder carries dirty immediate values across pipeline
         // layouts in one pass. Keep immediate and ordinary layouts in separate passes.
@@ -389,7 +468,15 @@ fn draw_view(
                 .count()
         });
         let (run, next) = remaining.split_at(count);
-        draw_run(ctx, view.viewport, load, view_uniform, immediates, run);
+        draw_run(
+            encoder,
+            target.view,
+            view.viewport,
+            load,
+            prepared.view_binding.as_ref(),
+            prepared.immediates.as_ref(),
+            run,
+        );
         if next.is_empty() {
             break;
         }
@@ -399,14 +486,17 @@ fn draw_view(
 }
 
 fn draw_run(
-    ctx: &mut RenderPassContext<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
     viewport: ViewportRect,
     load: ViewLoadOp,
     view_uniform: Option<&wgpu::BindGroup>,
     immediates: Option<&WgpuTileView>,
     draws: &[Draw],
 ) {
-    let mut pass = ctx.begin_color_pass(
+    let mut pass = begin_color_pass(
+        encoder,
+        target,
         "nara_sprite_tile",
         match load {
             ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),

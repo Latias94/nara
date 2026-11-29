@@ -15,12 +15,24 @@ mod prepare;
 #[cfg(test)]
 mod prepare_tests;
 mod presentation;
+#[cfg(feature = "runtime")]
+mod runtime;
 mod target;
 #[cfg(feature = "runtime")]
 mod time;
 #[cfg(feature = "runtime")]
 pub mod view;
 mod view_id;
+#[cfg(feature = "runtime")]
+mod world_pointer;
+
+/// Frame capture and presentation hooks for renderer hosts.
+#[cfg(feature = "runtime")]
+pub mod runtime_integration {
+    pub use crate::frame::build_window_overlay_frame_packet;
+    pub use crate::view::RenderExtractSet;
+    pub use crate::world_pointer::{clear_presented_world_frame, publish_presented_world_frame};
+}
 
 pub use canvas::{WorldCanvas, WorldCanvasFrame};
 #[cfg(feature = "debug-draw")]
@@ -38,6 +50,8 @@ pub use prepare::{
     RenderResourceContentHash, RenderResourceKey, RenderResourceKind, RenderResourceSnapshot,
 };
 pub use presentation::{DisplayMapping2d, DisplayRect, DisplaySampling, DisplayScale};
+#[cfg(feature = "runtime")]
+pub use runtime::{ClearColor, RENDER_PLUGIN_DECLARATION, RENDER_PLUGIN_ID, RenderPlugin, plugin};
 pub use target::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
     RenderWindowPacket, ViewportRect,
@@ -50,3 +64,5 @@ pub use view::{
     ViewMapping3d, viewport_clip_to_physical, viewport_physical_to_clip,
 };
 pub use view_id::RenderViewId;
+#[cfg(feature = "runtime")]
+pub use world_pointer::{WorldInputMapping2d, WorldPointer};

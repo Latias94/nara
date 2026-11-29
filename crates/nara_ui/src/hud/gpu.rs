@@ -148,6 +148,10 @@ impl RenderPass for HudPass {
         self.frame = self.frame.saturating_add(1);
     }
 
+    fn abort_frame(&mut self) {
+        self.recorded.clear();
+    }
+
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
         self.input = capture(world, frame);
     }

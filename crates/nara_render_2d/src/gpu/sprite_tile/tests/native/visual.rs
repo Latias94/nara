@@ -252,7 +252,10 @@ fn camera_pan_probe(mut harness: NativeSceneTest, view_writes: u64) {
 
     for (x, expected) in [(1.25, culled), (0.25, visible)] {
         let input = capture(&mut harness, x, 1.75);
-        let (output, report) = harness.renderer.render_to_image(&input).unwrap();
+        let (output, report) = harness
+            .renderer
+            .render_to_image(&input.world, &input.input)
+            .unwrap();
         assert_eq!(report.work.created_buffer_calls, 0);
         assert_eq!(report.work.issued_buffer_write_calls, view_writes);
         let pixels = harness.read_pixels(output.native_texture().unwrap());
@@ -266,6 +269,7 @@ fn sprite_scene(harness: &NativeSceneTest, clear: Color) -> App {
     app.add_plugins((
         SpatialPlugin,
         RenderPlugin::default(),
+        crate::Camera2dPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))

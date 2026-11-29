@@ -19,7 +19,7 @@ use nara_asset::{
 use nara_core::Mat3;
 use nara_ecs::{Entity, World, bevy_ecs::hierarchy::ChildOf};
 use nara_input::{InputPlugin, InputPointerId, InputSeatId, InputWindowId};
-use nara_render::{
+use nara_render_core::{
     ClearColor, Color, Extent2d, ExtractedView, ExtractedViews, RenderImage2d, RenderImagePacket,
     RenderTarget, RenderViewId, RenderWindowPacket, ViewLoadOp, ViewMapping2d, ViewportRect,
     build_image_render_frame_packet, build_render_frame_packet,
@@ -75,7 +75,7 @@ impl RenderPass for HudProbe {
         self.0.borrow_mut().begin_frame();
     }
 
-    fn prepare(&mut self, world: &World, frame: &nara_render::RenderFramePacket) {
+    fn prepare(&mut self, world: &World, frame: &nara_render_core::RenderFramePacket) {
         self.0.borrow_mut().prepare(world, frame);
     }
 
@@ -191,7 +191,9 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
     renderer
         .passes_mut()
         .prepare(runtime.world(), frame.packet());
-    let report = renderer.render_to_view(&frame, view).unwrap();
+    let report = renderer
+        .render_to_view(runtime.world(), &frame, view)
+        .unwrap();
     let hud = probe.recorded(&frame).unwrap().unwrap();
     assert!(hud.glyph_count > 0);
     assert!(Arc::ptr_eq(&hud.frame, &candidate));
@@ -207,7 +209,9 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
     assert_near(pixel(24, 24), [64, 128, 64, 255]);
     assert!((35..59).any(|y| (6..60).any(|x| pixel(x, y)[0] > 128)));
 
-    let warm = renderer.render_to_view(&frame, view).unwrap();
+    let warm = renderer
+        .render_to_view(runtime.world(), &frame, view)
+        .unwrap();
     assert_eq!(warm.work.created_buffer_calls, 0);
     assert_eq!(warm.work.created_texture_calls, 0);
     assert_eq!(warm.work.issued_texture_write_calls, 0);
@@ -229,7 +233,9 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
     let missing_image =
         HudFrame::new(Arc::clone(&candidate), []).with_fonts(secondary_hud.fonts().to_vec());
     probe.set_frame(Some(missing_image));
-    renderer.render_to_view(&frame, view).unwrap();
+    renderer
+        .render_to_view(runtime.world(), &frame, view)
+        .unwrap();
     assert!(matches!(
         probe.recorded(&frame),
         Err(HudDrawError::Paint(_))
@@ -255,7 +261,9 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
     renderer
         .passes_mut()
         .prepare(runtime.world(), changed_frame.packet());
-    let changed = renderer.render_to_view(&changed_frame, view).unwrap();
+    let changed = renderer
+        .render_to_view(runtime.world(), &changed_frame, view)
+        .unwrap();
     assert_eq!(changed.work.created_texture_calls, 0);
     assert_eq!(changed.work.issued_texture_write_calls, 1);
     assert!(!Arc::ptr_eq(
@@ -269,18 +277,24 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
     fresh
         .passes_mut()
         .prepare(runtime.world(), changed_frame.packet());
-    fresh.render_to_view(&changed_frame, view).unwrap();
+    fresh
+        .render_to_view(runtime.world(), &changed_frame, view)
+        .unwrap();
     assert_eq!(updated_pixels, readback(&device, &queue, &target, size));
 
     let direct_image = capture_image(&runtime, view.extent);
     renderer
         .passes_mut()
         .prepare(runtime.world(), direct_image.packet());
-    renderer.render_to_image(&direct_image).unwrap();
+    renderer
+        .render_to_image(runtime.world(), &direct_image)
+        .unwrap();
     assert!(probe.recorded(&direct_image).unwrap().is_none());
     let selected = Arc::clone(secondary_hud.frame());
     probe.set_frame(Some(secondary_hud));
-    let (output, _) = renderer.render_to_image(&direct_image).unwrap();
+    let (output, _) = renderer
+        .render_to_image(runtime.world(), &direct_image)
+        .unwrap();
     let direct = probe.recorded(&direct_image).unwrap().unwrap();
     assert!(Arc::ptr_eq(&direct.frame, &selected));
     assert_eq!(direct.glyph_count, hud.glyph_count);
@@ -293,7 +307,7 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
     renderer
         .passes_mut()
         .prepare(runtime.world(), adapted.packet());
-    renderer.render_to_image(&adapted).unwrap();
+    renderer.render_to_image(runtime.world(), &adapted).unwrap();
     assert_eq!(
         probe
             .recorded(&adapted)
@@ -307,7 +321,7 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
 
     let input = capture_image(&runtime, view.extent);
     probe.set_frame(Some(fallback_hud(candidate.environment())));
-    renderer.render_to_image(&input).unwrap();
+    renderer.render_to_image(runtime.world(), &input).unwrap();
     assert_eq!(probe.recorded(&input).unwrap().unwrap().glyph_count, 2);
 }
 
@@ -394,7 +408,7 @@ fn hud_nine_slice_samples_atlas_patches_and_collapses_small_targets() {
     let mut renderer = Renderer::new(context);
     let probe = HudProbe::install(&mut renderer);
     probe.set_frame(Some(hud));
-    let (output, report) = renderer.render_to_image(&input).unwrap();
+    let (output, report) = renderer.render_to_image(runtime.world(), &input).unwrap();
     assert!(probe.recorded(&input).unwrap().is_some());
     assert_eq!(report.work.issued_texture_write_calls, 1);
     let size = wgpu::Extent3d {
@@ -418,7 +432,7 @@ fn hud_nine_slice_samples_atlas_patches_and_collapses_small_targets() {
     assert_near(pixel(2, 34), [0, 0, 255, 255]);
 
     drop(output);
-    let (output, warm) = renderer.render_to_image(&input).unwrap();
+    let (output, warm) = renderer.render_to_image(runtime.world(), &input).unwrap();
     assert!(probe.recorded(&input).unwrap().is_some());
     assert_eq!(warm.work.created_texture_calls, 0);
     assert_eq!(warm.work.created_buffer_calls, 0);
@@ -587,7 +601,7 @@ fn readback(
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn post_process_leaves_hud_pixels_crisp() {
-    use nara_render::gpu::{Bloom2d, PostProcess2d};
+    use nara_render_core::gpu::{Bloom2d, PostProcess2d};
 
     let runtime = RuntimeInstance::start(App::new()).unwrap();
     let extent = Extent2d::new(SIZE, SIZE).unwrap();
@@ -633,7 +647,7 @@ fn post_process_leaves_hud_pixels_crisp() {
     };
 
     let mut draw = |input: &RenderInput| {
-        let (output, report) = renderer.render_to_image(input).unwrap();
+        let (output, report) = renderer.render_to_image(&world, input).unwrap();
         let pixels = readback(
             context.device(),
             context.queue(),

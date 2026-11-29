@@ -1,12 +1,12 @@
 use std::{borrow::Cow, collections::HashMap};
 
-use crate::gpu::{
-    RenderPipelineCache, WgpuRenderError, texture_layout_entry, validate_custom_pipeline,
-};
 use crate::material::{
     __STOCK_QUAD_SHADER_SOURCE, AlphaMode2d, Material2dDeclaration, Material2dGeneration,
 };
 use crate::sprite_render::batching::{PreparedMaterial2d, SpriteBatch};
+use nara_render_core::gpu::{
+    RenderPipelineCache, WgpuRenderError, texture_layout_entry, validate_custom_pipeline,
+};
 
 use super::{TILE_VIEW_BYTES, geometry::vertex_layout, view_uniform::VIEW_UNIFORM_BYTES};
 

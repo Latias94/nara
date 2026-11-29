@@ -71,6 +71,21 @@ impl Plugin for SpriteRenderPlugin {
         )?;
         app.add_systems(CoreStage::Queue, queue_sprites)?;
         app.add_systems(CoreStage::Sort, sort_and_batch_sprites)?;
+        #[cfg(feature = "wgpu")]
+        {
+            use nara_render_core::gpu::{GpuDeviceRequirements, RenderPassRegistry};
+            let world = app.world_mut()?;
+            let mut requirements = world.get_resource_or_init::<GpuDeviceRequirements>();
+            requirements.optional_immediate_size = requirements
+                .optional_immediate_size
+                .max(crate::gpu::TILE_VIEW_BYTES);
+            world.init_non_send::<RenderPassRegistry>();
+            crate::gpu::SpriteTilePass::register(&mut world.non_send_mut::<RenderPassRegistry>())
+                .map_err(|error| PluginError::SetupFailed {
+                plugin: SPRITE_RENDER_PLUGIN_ID,
+                message: error.to_string(),
+            })?;
+        }
         Ok(())
     }
 

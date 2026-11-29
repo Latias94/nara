@@ -122,6 +122,7 @@ nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true }
 nara_render = { workspace = true, optional = true, features = ["runtime"] }
+nara_render_core = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_3d = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
 nara_ui = { workspace = true, optional = true, features = ["runtime"] }
@@ -144,8 +145,8 @@ runtime-core = [
 ]
 parallel-executor = ["runtime-core", "nara_app/parallel-executor"]
 profiling = ["runtime-core", "nara_app/profiling"]
-gpu-timestamps = ["render-wgpu", "nara_render/gpu-timestamps"]
-debug-draw = ["render-wgpu", "nara_render/debug-draw"]
+gpu-timestamps = ["render-wgpu", "nara_render_core/gpu-timestamps"]
+debug-draw = ["render-wgpu", "nara_render_core/debug-draw"]
 replay = ["runtime-input", "nara_input/replay"]
 runtime-input = ["runtime-core", "dep:nara_input"]
 runtime-window = ["runtime-core", "dep:nara_window"]
@@ -158,6 +159,7 @@ runtime-2d = [
     "runtime-input",
     "runtime-window",
     "dep:nara_render",
+    "dep:nara_render_core",
     "nara_render/animation",
     "nara_render/image-runtime",
     "nara_render/sprites",
@@ -165,27 +167,28 @@ runtime-2d = [
 ]
 presentation-2d = ["runtime-2d", "nara_render/sprite-render"]
 render-2d = ["presentation-2d", "render-wgpu"]
-render-3d = ["scene-3d", "render-wgpu", "nara_render/image-runtime", "dep:nara_render_3d"]
+render-3d = ["scene-3d", "render-wgpu", "nara_render_core/image-runtime", "dep:nara_render_3d"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_ui"]
-presentation-ui = ["runtime-ui", "dep:nara_render", "nara_render/image-runtime", "nara_ui/wgpu"]
+presentation-ui = ["runtime-ui", "dep:nara_render_core", "nara_render_core/image-runtime", "nara_ui/wgpu"]
 asset-authoring = ["runtime-core", "nara_asset/authoring"]
 asset-cooked = ["runtime-core", "nara_asset/cooked"]
-asset-image-import = ["runtime-core", "nara_asset/image-import", "nara_render?/image-import"]
+asset-image-import = ["runtime-core", "nara_asset/image-import", "nara_render_core?/image-import"]
 asset-watch = ["asset-image-import", "nara_asset/hot-reload"]
 material-authoring = ["dep:nara_render", "nara_render/material-authoring"]
-desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render?/winit"]
+desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_core?/winit"]
 audio = ["runtime-core", "dep:nara_audio"]
 audio-device = ["audio", "nara_audio/device"]
 physics-2d = ["runtime-2d", "dep:nara_physics2d"]
 physics-3d = ["scene-3d", "dep:nara_physics3d"]
 gamepad = ["runtime-input", "nara_input/gamepad"]
-render-wgpu = ["runtime-window", "dep:nara_render", "nara_render/wgpu"]
+render-wgpu = ["runtime-window", "dep:nara_render_core", "nara_render_core/wgpu", "nara_render?/wgpu"]
 serde = [
     "nara_asset?/serde",
     "nara_core?/serde",
     "nara_input?/serde",
     "nara_reflect?/serde",
     "nara_render?/serde",
+    "nara_render_core?/serde",
     "nara_window?/serde",
 ]
 

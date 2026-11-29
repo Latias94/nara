@@ -8,15 +8,61 @@ use crate::{
 };
 
 /// Schedule order for renderers that contribute views and systems that consume completed views.
+/// Write shared view inputs before [`Self::AdditionalViews`] so producers and the frame host
+/// read the same target configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub enum RenderExtractSet {
+    /// Camera and other view producers run here after their spatial inputs are ready.
     AdditionalViews,
+    /// The 3D producer writes its contribution before the 2D producer.
+    Camera3d,
+    /// The frame host combines contributions for view consumers.
     Views,
 }
 
-/// Additional render views merged and ordered with the host's scene views during Extract.
+/// Independent camera contributions for the shared frame extractor.
+/// Each producer owns one dimension and publishes its complete list during extraction.
 #[derive(Debug, Default, Resource)]
-pub struct AdditionalViews(pub Vec<ExtractedView>);
+pub struct AdditionalViews {
+    two_d: ViewContribution,
+    three_d: ViewContribution,
+}
+
+#[derive(Debug, Default)]
+struct ViewContribution {
+    views: Vec<ExtractedView>,
+    failed: bool,
+}
+
+impl AdditionalViews {
+    /// Replaces one dimension's contribution, including when it has no views this frame.
+    /// A failed capture marks that contribution unavailable until the next successful capture.
+    pub fn capture<E>(
+        &mut self,
+        dimension: ViewDimension,
+        extract: impl FnOnce(&mut Vec<ExtractedView>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let contribution = match dimension {
+            ViewDimension::TwoD => &mut self.two_d,
+            ViewDimension::ThreeD => &mut self.three_d,
+        };
+        contribution.failed = true;
+        contribution.views.clear();
+        extract(&mut contribution.views)?;
+        contribution.failed = false;
+        Ok(())
+    }
+
+    /// Returns a contribution, or `None` when its most recent capture failed.
+    #[must_use]
+    pub fn views(&self, dimension: ViewDimension) -> Option<&[ExtractedView]> {
+        let contribution = match dimension {
+            ViewDimension::TwoD => &self.two_d,
+            ViewDimension::ThreeD => &self.three_d,
+        };
+        (!contribution.failed).then_some(contribution.views.as_slice())
+    }
+}
 
 /// Resolves a camera's viewport against its window raster or registered image extent.
 /// A manual offscreen host can supply an explicit viewport without registering a destination.

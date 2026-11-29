@@ -29,7 +29,7 @@ mod native {
             InputPointerId, InputSeatId, InputSet, InputWindowEvent, InputWindowId,
         },
         prelude::*,
-        render::{RENDER_PLUGIN_ID, RenderFramePacket, RenderFrameTarget, graph::PassId},
+        render_core::{RENDER_PLUGIN_ID, RenderFramePacket, RenderFrameTarget, graph::PassId},
         render_wgpu::{
             PostProcess2d, RenderPass, RenderPassContext, RenderPassRegistry,
             RenderPresentationHook, ScreenFade2d, WgpuRenderError, desktop::DesktopPresentation,
@@ -37,18 +37,19 @@ mod native {
         },
         ui::{UI_PLUGIN_ID, UiPlugin},
         window::{
-            CursorIcon, CursorOptions, PrimaryWindow, WINDOW_PLUGIN_ID, WindowId, WindowImeRect,
-            WindowImeState,
+            CursorIcon, CursorOptions, PrimaryWindow, WINDOW_PLUGIN_ID, WindowCursorHint, WindowId,
+            WindowImeRect, WindowImeState,
         },
     };
 
     const PANEL_START: u32 = 8;
     const PANEL_SIZE: u32 = 8;
     const SEAT: InputSeatId = InputSeatId::new(1);
-    const CURSOR: CursorOptions = CursorOptions {
-        icon: CursorIcon::Crosshair,
+    const GAME_CURSOR: CursorOptions = CursorOptions {
+        icon: CursorIcon::Grab,
         visible: true,
     };
+    const PANEL_CURSOR: WindowCursorHint = WindowCursorHint::Override(CursorIcon::Crosshair);
     const REJECTED_FRAME: &str = "external UI smoke deliberately rejected its first frame";
 
     #[derive(Default, Resource)]
@@ -135,6 +136,11 @@ mod native {
         )
         .unwrap();
         assert!(!app.has_plugin(UI_PLUGIN_ID));
+        let world = app.world_mut().unwrap();
+        *world
+            .query_filtered::<&mut CursorOptions, With<PrimaryWindow>>()
+            .single_mut(world)
+            .expect("primary game cursor") = GAME_CURSOR;
 
         let mut maps = ActionMaps::default();
         maps.insert(
@@ -239,12 +245,13 @@ mod native {
         display: Option<Res<DesktopPresentation>>,
         ui: Res<UiState>,
         actions: Res<ActionState>,
-        windows: Query<(&CursorOptions, &WindowImeState), With<PrimaryWindow>>,
+        windows: Query<(&CursorOptions, &WindowCursorHint, &WindowImeState), With<PrimaryWindow>>,
         mut verification: ResMut<Verification>,
         mut exit: ResMut<AppExitRequests>,
     ) {
         let display = display.expect("desktop presentation observation");
-        let (cursor, ime) = windows.single().expect("primary window controls");
+        let (cursor, hint, ime) = windows.single().expect("primary window controls");
+        assert_eq!(*cursor, GAME_CURSOR);
         let actions = actions.for_seat(SEAT);
         if let Some(presented) = display.latest() {
             assert!(
@@ -256,7 +263,7 @@ mod native {
                 (presented.window, presented.frame_index),
                 (WindowId::PRIMARY, frame)
             );
-            assert_eq!(*cursor, CURSOR);
+            assert_eq!(*hint, PANEL_CURSOR);
             assert_eq!(
                 *ime,
                 WindowImeState {
@@ -271,7 +278,7 @@ mod native {
             exit.request_success();
         } else {
             assert!(ui.presented.is_none());
-            assert_eq!(*cursor, CursorOptions::default());
+            assert_eq!(*hint, WindowCursorHint::Inherit);
             assert_eq!(*ime, WindowImeState::default());
             if first_frame_rejected(&display) {
                 assert!(actions.just_pressed("click"));
@@ -299,6 +306,10 @@ mod native {
 
     impl RenderPass for PanelPass {
         fn begin_frame(&mut self) {
+            self.recorded = None;
+        }
+
+        fn abort_frame(&mut self) {
             self.recorded = None;
         }
 
@@ -367,11 +378,11 @@ mod native {
                 [PANEL_START as f32 / scale; 2],
                 [PANEL_SIZE as f32 / scale; 2],
             );
-            let (mut cursor, mut ime) = world
-                .query_filtered::<(&mut CursorOptions, &mut WindowImeState), With<PrimaryWindow>>()
+            let (mut hint, mut ime) = world
+                .query_filtered::<(&mut WindowCursorHint, &mut WindowImeState), With<PrimaryWindow>>()
                 .single_mut(world)
                 .expect("primary window controls");
-            *cursor = CURSOR;
+            *hint = PANEL_CURSOR;
             *ime = WindowImeState {
                 enabled: true,
                 candidate_rect: Some(rect),

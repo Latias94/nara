@@ -3,13 +3,14 @@ use std::f32::consts::{FRAC_PI_3, PI};
 use nara_app::{App, CoreStage, PluginError};
 use nara_core::{Color, Mat4, Ray3d, Vec2, camera::rh::proj::directx};
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, SystemParam,
+    Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, SystemParam,
     bevy_ecs::{error::BevyError, lifecycle::HookContext, world::DeferredWorld},
 };
 use nara_render_core::{
-    ExtractedView, RenderImageTargets, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping3d,
-    ViewportRect, WorldCanvas,
-    view::{AdditionalViews, RenderExtractSet, orthographic_half_extents, resolve_viewport},
+    ExtractedView, RenderImageTargets, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
+    ViewMapping3d, ViewportRect, WorldCanvas,
+    runtime_integration::RenderExtractSet,
+    view::{AdditionalViews, orthographic_half_extents, resolve_viewport},
     viewport_physical_to_clip,
 };
 use nara_scene::spatial::{
@@ -170,16 +171,17 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             propagate_spatial_3d
                 .after(propagate_spatial)
                 .before(RenderExtractSet::AdditionalViews),
-            extract_views.in_set(RenderExtractSet::AdditionalViews),
+            extract_views
+                .in_set(RenderExtractSet::AdditionalViews)
+                .in_set(RenderExtractSet::Camera3d),
         ),
     )?;
     Ok(())
 }
 
 #[derive(SystemParam)]
-pub(crate) struct CameraExtraction<'w, 's> {
+struct CameraExtraction<'w, 's> {
     views: ResMut<'w, AdditionalViews>,
-    scratch: Local<'s, Vec<ExtractedView>>,
     primary_window: Option<Res<'w, PrimaryWindowId>>,
     canvas: Option<Res<'w, WorldCanvas>>,
     windows: Query<'w, 's, &'static Window>,
@@ -205,53 +207,51 @@ enum CameraExtractionError {
     IdentityUnavailable { entity: Entity },
 }
 
-pub(crate) fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
+fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     let primary_window = scene.primary_window.as_deref().map(|resource| resource.0);
     let canvas = scene.canvas.as_deref().copied();
-    scene.scratch.clear();
-
-    for (entity, camera, global, visibility, mut identity) in &mut scene.cameras {
-        if !visibility.get() {
-            continue;
+    let captured = scene.views.capture(ViewDimension::ThreeD, |views| {
+        for (entity, camera, global, visibility, mut identity) in &mut scene.cameras {
+            if !visibility.get() {
+                continue;
+            }
+            let Some(viewport) = resolve_viewport(
+                camera.target,
+                camera.viewport,
+                primary_window,
+                &scene.windows,
+                canvas,
+                scene.image_targets.as_deref(),
+            ) else {
+                continue;
+            };
+            let mapping = camera
+                .projection
+                .view_mapping(global.matrix(), viewport)
+                .ok_or(CameraExtractionError::InvalidMapping { entity })?;
+            let id = if let Some(id) = identity.0 {
+                id
+            } else {
+                let id = RenderViewId::try_acquire()
+                    .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
+                identity.0 = Some(id);
+                id
+            };
+            views.push(ExtractedView {
+                id,
+                camera_entity: entity,
+                target: camera.target,
+                viewport,
+                mapping: mapping.into(),
+                order: camera.order,
+                load: camera
+                    .clear_color
+                    .map_or(ViewLoadOp::Load, ViewLoadOp::Clear),
+            });
         }
-        let Some(viewport) = resolve_viewport(
-            camera.target,
-            camera.viewport,
-            primary_window,
-            &scene.windows,
-            canvas,
-            scene.image_targets.as_deref(),
-        ) else {
-            continue;
-        };
-        let mapping = camera
-            .projection
-            .view_mapping(global.matrix(), viewport)
-            .ok_or_else(|| BevyError::error(CameraExtractionError::InvalidMapping { entity }))?;
-        let id = if let Some(id) = identity.0 {
-            id
-        } else {
-            let id = RenderViewId::try_acquire().ok_or_else(|| {
-                BevyError::error(CameraExtractionError::IdentityUnavailable { entity })
-            })?;
-            identity.0 = Some(id);
-            id
-        };
-        scene.scratch.push(ExtractedView {
-            id,
-            camera_entity: entity,
-            target: camera.target,
-            viewport,
-            mapping: mapping.into(),
-            order: camera.order,
-            load: camera
-                .clear_color
-                .map_or(ViewLoadOp::Load, ViewLoadOp::Clear),
-        });
-    }
-
-    std::mem::swap(&mut scene.views.0, &mut scene.scratch);
-    Ok(())
+        Ok::<_, CameraExtractionError>(())
+    });
+    captured.map_err(BevyError::error)
 }
 
 #[cfg(test)]

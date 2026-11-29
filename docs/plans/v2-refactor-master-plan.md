@@ -799,6 +799,30 @@ Linux hardware with PipeWire and evdev, and macOS hardware with Metal, CoreAudio
 GameController. The hosted workflow includes a macOS compile matrix entry. A current hosted cold
 run is needed to measure the 15-minute target.
 
+### Dimension-independent rendering and desktop presentation
+
+`nara_render_core` owns view merging, the WGPU renderer, desktop presentation, and debug drawing.
+The camera plugins contribute their own views. The registered 2D pass prepares sprite batches
+and lighting, requests optional immediates, and draws in camera order with the 3D pass. Both
+dimensions share one texture cache for scene attachments, pass scratch textures, and image outputs.
+The idle budget defaults to 512 MiB and accounts for format blocks, mips, layers, and samples.
+
+Screen overlays run after compositing. View overlays run on the same encoder before compositing
+and can load the 3D camera's read-only reverse-Z depth. Native presentation adopts late passes,
+publishes world instance counts from the submitted frame, and preserves the game's cursor options
+when UI supplies a fallback or override. A failed frame discards its leases and unpublished results.
+
+On Windows, the locked all-feature workspace suite passed 1,100 tests. DX12 and Vulkan each passed
+37 native tests, including repeated scene retirement, camera-pan buffer reuse, multi-target
+sampling, late registration, and shared-pool backpressure. The pure WGPU and pure 3D desktop
+examples compiled with their minimal feature sets. Both backends presented the clear window and
+the external UI overlay. The pure and mixed cooked PBR readbacks both exercised the view depth
+overlay and finished eight consecutive frames without GPU texture or buffer creation. Night
+Relay passed 36 tests. The editor and shared-viewport workspaces passed their locked all-target
+checks. On DX12, shared-viewport presented 121 retained frames in two seconds with zero new
+Nara textures or buffers, then passed resize and paused refresh. The Wasm runtime and dependency
+boundary checks passed.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc, sync::mpsc, time::Duration};
 use nara_app::{App, RuntimeInstance};
 use nara_core::Mat3;
 use nara_ecs::{Entity, World};
-use nara_render::{
+use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
     RenderImagePacket, RenderTarget, ViewLoadOp, ViewMapping2d, ViewportRect, WorldCanvas,
     build_image_render_frame_packet, build_render_frame_packet_with_world_canvas,
@@ -150,7 +150,9 @@ fn overlay_composites_antialiased_world_shapes_on_srgb_targets() {
     let producer = state.clone();
     producer.update(overlay.clone());
 
-    let (image, _) = renderer.render_to_image(&image_input).unwrap();
+    let (image, _) = renderer
+        .render_to_image(&World::new(), &image_input)
+        .unwrap();
     let pixels = read(&context, image.native_texture().unwrap(), extent);
     let at = |x, y| pixel(&pixels, extent, x, y);
     let scene = [137, 0, 0, 64];
@@ -186,7 +188,9 @@ fn overlay_composites_antialiased_world_shapes_on_srgb_targets() {
         format,
         extent,
     };
-    renderer.render_to_view(&window_input, target).unwrap();
+    renderer
+        .render_to_view(&World::new(), &window_input, target)
+        .unwrap();
     let mut direct = read(&context, &texture, extent);
     for pixel in &mut direct {
         pixel.swap(0, 2);
@@ -201,7 +205,9 @@ fn overlay_composites_antialiased_world_shapes_on_srgb_targets() {
         .primitives
         .push(segment([82.5, 63.5], [103.5, 63.5], Color::WHITE, 3.0));
     state.update(overlay.clone());
-    let (highlight, _) = renderer.render_to_image(&image_input).unwrap();
+    let (highlight, _) = renderer
+        .render_to_image(&World::new(), &image_input)
+        .unwrap();
     let pixels = read(&context, highlight.native_texture().unwrap(), extent);
     assert_eq!(pixel(&pixels, extent, 92, 63), [255, 255, 255, 255]);
     assert_eq!(pixel(&pixels, extent, 94, 51), [0, 255, 0, 255]);
@@ -209,7 +215,9 @@ fn overlay_composites_antialiased_world_shapes_on_srgb_targets() {
 
     overlay.view = Some(RenderViewId::try_acquire().unwrap());
     state.update(overlay);
-    let (unmatched, _) = renderer.render_to_image(&image_input).unwrap();
+    let (unmatched, _) = renderer
+        .render_to_image(&World::new(), &image_input)
+        .unwrap();
     let pixels = read(&context, unmatched.native_texture().unwrap(), extent);
     assert_close(pixel(&pixels, extent, 92, 63), scene);
     assert_close(pixel(&pixels, extent, 16, 27), scene);
@@ -262,7 +270,9 @@ fn overlay_reuses_host_uploads_and_rebuilds_after_device_loss() {
     };
     state.update(overlay);
 
-    let (output, first) = initial_renderer.render_to_image(&input).unwrap();
+    let (output, first) = initial_renderer
+        .render_to_image(&World::new(), &input)
+        .unwrap();
     assert_eq!(first.work.created_buffer_calls, 2);
     assert_eq!(first.work.created_texture_calls, 1);
     assert_eq!(first.work.issued_buffer_write_calls, 1);
@@ -277,7 +287,9 @@ fn overlay_reuses_host_uploads_and_rebuilds_after_device_loss() {
     assert_eq!(pixel(&expected, extent, 16, 8), [0, 255, 255, 255]);
     drop(output);
 
-    let (output, stable) = initial_renderer.render_to_image(&input).unwrap();
+    let (output, stable) = initial_renderer
+        .render_to_image(&World::new(), &input)
+        .unwrap();
     assert_eq!(stable.work.created_buffer_calls, 0);
     assert_eq!(stable.work.created_texture_calls, 0);
     assert_eq!(stable.work.issued_buffer_write_calls, 1);
@@ -301,7 +313,7 @@ fn overlay_reuses_host_uploads_and_rebuilds_after_device_loss() {
         .passes_mut()
         .register_overlay(EditorOverlayPass::ID, PassProbe(pass.clone()))
         .unwrap();
-    let (output, rebuilt) = recovered.render_to_image(&input).unwrap();
+    let (output, rebuilt) = recovered.render_to_image(&World::new(), &input).unwrap();
     assert_eq!(pass.borrow().pipelines.len(), 1);
     assert_eq!(
         pass.borrow().device.as_ref(),
@@ -319,7 +331,7 @@ fn overlay_reuses_host_uploads_and_rebuilds_after_device_loss() {
     drop(output);
 
     state.update(OverlayFrame::default());
-    let (empty, report) = recovered.render_to_image(&input).unwrap();
+    let (empty, report) = recovered.render_to_image(&World::new(), &input).unwrap();
     assert_eq!(report.work.issued_buffer_write_calls, 0);
     let pixels = read(recovered.context(), empty.native_texture().unwrap(), extent);
     assert!(pixels.into_iter().all(|pixel| pixel == [0, 0, 0, 255]));

@@ -60,6 +60,35 @@ fn outlines_and_rays_keep_edge_order_and_skip_invalid_inputs() {
 }
 
 #[test]
+fn line_limits_keep_earliest_valid_segments_and_survive_clear() {
+    let mut two_d = DebugDraw2d::with_max_lines(2);
+    two_d.box_outline([Vec2::ZERO, Vec2::ZERO, Vec2::X, Vec2::ONE], Color::WHITE);
+    two_d.line(Vec2::ZERO, Vec2::Y, Color::WHITE);
+    assert_eq!(two_d.lines.len(), 2);
+    assert_eq!(two_d.lines[0].points, [Vec2::ZERO, Vec2::X]);
+    assert_eq!(two_d.lines[1].points, [Vec2::X, Vec2::ONE]);
+
+    two_d.set_max_lines(1);
+    assert_eq!(two_d.lines.len(), 1);
+    assert_eq!(two_d.lines[0].points, [Vec2::ZERO, Vec2::X]);
+    two_d.clear();
+    two_d.aabb(Vec2::ZERO, Vec2::ONE, Color::WHITE);
+    assert_eq!(two_d.lines.len(), 1);
+
+    let mut three_d = DebugDraw3d::with_max_lines(0);
+    let bounds = Aabb3d::new(Vec3::ZERO, Vec3::ONE).unwrap();
+    three_d.aabb(bounds, Color::WHITE);
+    assert!(three_d.lines.is_empty());
+
+    three_d.set_max_lines(2);
+    three_d.line(Vec3::ZERO, Vec3::Z, Color::WHITE);
+    three_d.aabb(bounds, Color::WHITE);
+    assert_eq!(three_d.lines.len(), 2);
+    assert_eq!(three_d.lines[0].points, [Vec3::ZERO, Vec3::Z]);
+    assert_eq!(three_d.lines[1].points, [Vec3::ZERO, Vec3::X]);
+}
+
+#[test]
 fn frustum_uses_reverse_z_corners_and_bounds_infinite_rays() {
     let mut draw = DebugDraw3d::default();
     let ortho = directx::orthographic(-1.0, 1.0, -2.0, 2.0, 6.0, 2.0);

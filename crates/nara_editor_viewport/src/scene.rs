@@ -15,13 +15,16 @@ use nara_editor_core::viewport::{LocalBounds2D, PickCandidate2D, ViewportCamera2
 use nara_editor_gizmo::{OverlayFrame, OverlayPrimitive, OverlayStroke};
 use nara_reflect::Schema;
 use nara_render::{
-    Camera2d, Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin,
-    RenderTarget, ViewMapping2d, ViewportRect, build_image_render_frame_packet,
-    gpu::RenderInput,
-    image::{ImageAsset, ImagePreparePlugin},
+    Camera2d, Camera2dPlugin,
     material::Material2dBinding,
     sprite::Sprite,
     sprite_render::{SpriteRenderPlugin, SpriteRenderStats, batching::QueuedSpriteItems},
+};
+use nara_render_core::{
+    Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget,
+    ViewMapping2d, ViewportRect, build_image_render_frame_packet,
+    gpu::RenderInput,
+    image::{ImageAsset, ImagePreparePlugin},
 };
 use nara_scene::{
     authoring::{ColliderSource, SceneDocument, SceneEntity, SpriteSource},
@@ -62,6 +65,7 @@ impl PreviewScene {
             AssetPlugin,
             SpatialPlugin,
             RenderPlugin::default(),
+            Camera2dPlugin,
             ImagePreparePlugin,
             SpriteRenderPlugin,
         ))?;
@@ -231,6 +235,10 @@ impl PreviewScene {
         )?
         .ok_or(ViewportError::MissingCamera)?;
         Ok(RenderInput::capture(world, packet))
+    }
+
+    pub(crate) fn world(&self) -> &World {
+        self.runtime.world()
     }
 
     pub(crate) fn extraction(&self) -> SpriteRenderStats {

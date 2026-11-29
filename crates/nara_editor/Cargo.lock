@@ -3027,7 +3027,6 @@ dependencies = [
  "nara_render_core",
  "nara_scene",
  "nara_window",
- "pollster 0.4.0",
  "ron",
  "serde",
  "thiserror 2.0.21",

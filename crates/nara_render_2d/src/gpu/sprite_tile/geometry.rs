@@ -1,13 +1,18 @@
-use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    mem::size_of,
+    ops::Range,
+    sync::{Arc, Weak},
+};
 
 use bytemuck::{Pod, Zeroable};
 use nara_ecs::Entity;
 
-use crate::gpu::{RenderPassContext, WgpuRenderError};
 use crate::sprite_render::SpriteTileChunk;
 use crate::sprite_render::batching::{SpriteBatch, SpriteInstance};
 use crate::tilemap::TileChunkCoord;
 use crate::{ExtractedView, RenderFrameSourceGeneration};
+use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
 const MAX_CACHED_CHUNKS: usize = 1024;
 const CHUNK_GRACE_FRAMES: u64 = 2;
@@ -139,19 +144,20 @@ struct TileBufferKey {
 }
 
 struct TileBuffer {
-    geometry: Arc<[SpriteInstance]>,
+    geometry: Weak<[SpriteInstance]>,
     buffer: wgpu::Buffer,
     used_at: u64,
 }
 
 impl TileBuffers {
     pub(super) fn prune(&mut self, frame: u64) {
-        // A pan can leave a chunk offscreen for many frames. Keep warmed chunks resident until
-        // the cache fills, then make room for chunks requested by the next submission.
-        if self.resident.len() == MAX_CACHED_CHUNKS {
-            self.resident
-                .retain(|_, entry| frame.saturating_sub(entry.used_at) <= CHUNK_GRACE_FRAMES);
-        }
+        let full = self.resident.len() == MAX_CACHED_CHUNKS;
+        self.resident.retain(|_, entry| {
+            // Extraction still owns geometry for live chunks that are culled from every view.
+            // A short grace period lets a revised chunk reuse its previous allocation.
+            frame.saturating_sub(entry.used_at) <= CHUNK_GRACE_FRAMES
+                || (!full && entry.geometry.strong_count() > 0)
+        });
     }
 
     pub(super) fn prepare(
@@ -169,7 +175,7 @@ impl TileBuffers {
         let has_room = self.resident.len() < MAX_CACHED_CHUNKS;
         let mut current = self.resident.get_mut(&key);
         if let Some(entry) = current.as_mut()
-            && Arc::ptr_eq(&entry.geometry, &chunk.geometry)
+            && std::ptr::eq(entry.geometry.as_ptr(), Arc::as_ptr(&chunk.geometry))
         {
             entry.used_at = frame;
             return Ok(entry.buffer.clone());
@@ -195,7 +201,7 @@ impl TileBuffers {
             && entry.buffer.size() >= size
         {
             ctx.write_buffer(&entry.buffer, 0, bytes);
-            entry.geometry = Arc::clone(&chunk.geometry);
+            entry.geometry = Arc::downgrade(&chunk.geometry);
             entry.used_at = frame;
             return Ok(entry.buffer.clone());
         }
@@ -217,7 +223,7 @@ impl TileBuffers {
             self.resident.insert(
                 key,
                 TileBuffer {
-                    geometry: Arc::clone(&chunk.geometry),
+                    geometry: Arc::downgrade(&chunk.geometry),
                     buffer: buffer.clone(),
                     used_at: frame,
                 },

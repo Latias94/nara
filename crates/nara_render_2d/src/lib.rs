@@ -1,6 +1,6 @@
-//! Renderer-facing values and optional runtime integration.
+//! Two-dimensional cameras, drawing, and optional runtime integration.
 //!
-//! The `runtime` feature enables App/ECS extraction, frame packets and plugins.
+//! The `runtime` feature enables camera extraction and plugins.
 
 #[cfg(feature = "animation")]
 pub mod animation;
@@ -22,14 +22,5 @@ pub mod sprite_render;
 pub mod tilemap;
 
 #[cfg(feature = "runtime")]
-mod runtime;
-#[cfg(feature = "runtime")]
-mod world_pointer;
-
-#[cfg(feature = "runtime")]
-pub use camera::Camera2d;
+pub use camera::{CAMERA_2D_PLUGIN_ID, Camera2d, Camera2dPlugin};
 pub use nara_render_core::*;
-#[cfg(feature = "runtime")]
-pub use runtime::*;
-#[cfg(feature = "runtime")]
-pub use world_pointer::{WorldInputMapping2d, WorldPointer};

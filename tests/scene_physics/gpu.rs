@@ -11,7 +11,7 @@ use nara::{
     prelude::*,
     render::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImagePacket, ViewportRect,
-        build_image_render_frame_packet, image::ImagePreparePlugin,
+        build_image_render_frame_packet, gpu::SpriteTilePass, image::ImagePreparePlugin,
         sprite_render::SpriteRenderPlugin,
     },
     render_wgpu::{GpuContext, RenderInput, Renderer},
@@ -101,6 +101,7 @@ fn repeated_scene_switches_release_unused_native_textures() {
     app.add_plugins(DefaultPlugins::headless()).unwrap();
     app.add_plugins((
         RenderPlugin::default(),
+        Camera2dPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -123,6 +124,7 @@ fn repeated_scene_switches_release_unused_native_textures() {
     let context = GpuContext::request(Default::default(), None).unwrap();
     let adapter = context.adapter().get_info();
     let mut renderer = Renderer::new(context);
+    SpriteTilePass::register(renderer.passes_mut()).unwrap();
     let stream = RenderFrameSourceGeneration::try_acquire().unwrap();
     for (switch, scene) in [first, second].into_iter().cycle().take(17).enumerate() {
         switch_scene_sync(app.world_mut().unwrap(), scene).unwrap();
@@ -142,8 +144,8 @@ fn repeated_scene_switches_release_unused_native_textures() {
             .unwrap()
             .unwrap();
             let input = RenderInput::capture(world, packet);
-            assert_eq!(input.sprite_batches().count(), 1);
-            let (output, report) = renderer.render_to_image(&input).unwrap();
+            let (output, report) = renderer.render_to_image(world, &input).unwrap();
+            assert_eq!(report.world_instances(input.packet().target()), 1);
             drop(output);
             texture_creates += report.work.created_texture_calls;
             if frame > 0 {

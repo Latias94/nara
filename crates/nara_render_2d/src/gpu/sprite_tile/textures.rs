@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 
-use crate::gpu::{
-    GpuFrameResources, RenderPassContext, WgpuRenderError, sampler_layout_entry,
-    texture_layout_entry,
-};
 use crate::image::{ImageContentHash, PreparedImageSnapshot};
 use crate::material::SamplerDescriptor;
+use nara_render_core::gpu::{
+    RenderPassContext, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
+};
 
 const MAX_CACHED_IMAGES: usize = 1024;
 
@@ -31,9 +30,9 @@ impl SpriteTextureCache {
         }
     }
 
-    pub(super) fn prune(&mut self, resources: &GpuFrameResources) {
+    pub(super) fn prune(&mut self, context: &RenderPassContext<'_>) {
         self.bindings
-            .retain(|hash, image| resources.resident_image(*hash) == Some(&image.view));
+            .retain(|hash, image| context.resident_image(*hash) == Some(&image.view));
     }
 
     pub(super) fn view(
@@ -54,7 +53,7 @@ impl SpriteTextureCache {
             Some(snapshot) => Self::view(ctx, snapshot)?,
             None => ctx.white_image()?,
         };
-        if self.bindings.len() == MAX_CACHED_IMAGES && !self.bindings.contains_key(&hash) {
+        if self.bindings.len() >= MAX_CACHED_IMAGES && !self.bindings.contains_key(&hash) {
             self.bindings
                 .retain(|key, image| ctx.resident_image(*key) == Some(&image.view));
         }

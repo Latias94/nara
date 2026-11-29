@@ -267,10 +267,8 @@ fn cursor_options(world: &World, entity: Entity) -> CursorOptions {
         .copied()
         .unwrap_or_default();
     cursor.icon = match world.get::<WindowCursorHint>(entity) {
-        Some(WindowCursorHint::Text) => CursorIcon::Text,
-        Some(WindowCursorHint::Pointer) if cursor.icon == CursorIcon::Default => {
-            CursorIcon::Pointer
-        }
+        Some(WindowCursorHint::Override(icon)) => *icon,
+        Some(WindowCursorHint::Fallback(icon)) if cursor.icon == CursorIcon::Default => *icon,
         _ => cursor.icon,
     };
     cursor
@@ -357,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn text_cursor_hint_overrides_the_shape_until_the_presenter_clears_it() {
+    fn cursor_hints_layer_over_game_shape_and_keep_game_visibility() {
         let mut world = World::new();
         let cursor = CursorOptions {
             icon: CursorIcon::Grab,
@@ -366,14 +364,18 @@ mod tests {
         let entity = world.spawn((Window::default(), cursor)).id();
         assert_eq!(cursor_options(&world, entity), cursor);
 
-        world.entity_mut(entity).insert(WindowCursorHint::Pointer);
+        let fallback = WindowCursorHint::Fallback(CursorIcon::NeswResize);
+        world.entity_mut(entity).insert(fallback);
         assert_eq!(cursor_options(&world, entity), cursor);
 
-        world.entity_mut(entity).insert(WindowCursorHint::Text);
+        let override_icon = CursorIcon::ZoomOut;
+        world
+            .entity_mut(entity)
+            .insert(WindowCursorHint::Override(override_icon));
         assert_eq!(
             cursor_options(&world, entity),
             CursorOptions {
-                icon: CursorIcon::Text,
+                icon: override_icon,
                 ..cursor
             }
         );
@@ -385,7 +387,7 @@ mod tests {
         assert_eq!(
             cursor_options(&world, entity),
             CursorOptions {
-                icon: CursorIcon::Text,
+                icon: override_icon,
                 ..next
             }
         );
@@ -394,10 +396,12 @@ mod tests {
         world.entity_mut(entity).insert(WindowCursorHint::Inherit);
         assert_eq!(cursor_options(&world, entity), next);
 
-        let default = world
-            .spawn((Window::default(), WindowCursorHint::Pointer))
-            .id();
-        assert_eq!(cursor_options(&world, default).icon, CursorIcon::Pointer);
+        let default = world.spawn((Window::default(), fallback)).id();
+        assert_eq!(cursor_options(&world, default).icon, CursorIcon::NeswResize);
+        assert_eq!(
+            world.get::<CursorOptions>(default),
+            Some(&CursorOptions::default())
+        );
     }
 
     #[test]

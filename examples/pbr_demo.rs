@@ -13,10 +13,10 @@ use nara::{
     },
     core::Affine3A,
     prelude::*,
-    render::{ExtractedViews, RenderFrameBuilder},
+    render_core::{ExtractedViews, RenderFrameBuilder, ViewDimension, graph::PassId},
     render_wgpu::{
-        Bloom2d, GpuContext, PostProcess2d, RenderFrameOutput, RenderPassRegistry, Renderer,
-        desktop::DesktopPresentation, wgpu,
+        Bloom2d, GpuContext, PostProcess2d, RenderFrameOutput, RenderPass, RenderPassContext,
+        RenderPassRegistry, Renderer, WgpuRenderError, desktop::DesktopPresentation, wgpu,
     },
     render3d::geometry,
 };
@@ -49,7 +49,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             .add_plugins(RenderPlugin::default())?;
         #[cfg(feature = "render-2d")]
         app.add_plugins((
-            nara::render::image::ImagePreparePlugin,
+            Camera2dPlugin,
+            nara::render_core::image::ImagePreparePlugin,
             nara::render::sprite_render::SpriteRenderPlugin,
         ))?;
         if mode.as_deref() == Some(OsStr::new("--stress")) {
@@ -250,6 +251,11 @@ fn verify(mut app: App, model: &DemoMesh) -> Result<(), Box<dyn Error>> {
     *renderer.passes_mut() = world
         .remove_non_send::<RenderPassRegistry>()
         .ok_or("missing render pass registry")?;
+    renderer.passes_mut().register_view_overlay(
+        ViewDimension::ThreeD,
+        PassId("demo.depth-probe"),
+        DepthProbe,
+    )?;
     let mut runtime = RuntimeInstance::start(app)?;
     for index in 1..=10 {
         runtime.drive(Duration::from_millis(17))?;
@@ -356,6 +362,28 @@ fn verify(mut app: App, model: &DemoMesh) -> Result<(), Box<dyn Error>> {
     renderer.check_errors()?;
     runtime.finish()?;
     Ok(())
+}
+
+struct DepthProbe;
+
+impl RenderPass for DepthProbe {
+    fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        if context
+            .active_view()
+            .and_then(|view| view.mapping_3d())
+            .is_none()
+            || context.view_depth().is_none_or(|depth| {
+                depth.extent != context.target.extent
+                    || depth.format != wgpu::TextureFormat::Depth32Float
+            })
+        {
+            return Err(WgpuRenderError::InvalidTarget("missing 3D view depth"));
+        }
+        let _pass = context
+            .begin_color_pass_with_view_depth("PBR depth overlay", wgpu::LoadOp::Load)
+            .ok_or(WgpuRenderError::InvalidTarget("missing 3D overlay pass"))?;
+        Ok(())
+    }
 }
 
 fn move_joint(

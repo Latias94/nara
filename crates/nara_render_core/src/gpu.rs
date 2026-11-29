@@ -3,12 +3,29 @@
 pub use wgpu;
 
 mod cache;
+mod canvas;
+#[cfg(feature = "debug-draw")]
+mod debug;
+#[cfg(all(
+    feature = "winit",
+    any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )
+))]
+pub mod desktop;
 mod device;
 mod error;
 mod frame_buffer;
 mod output;
 mod pass;
 pub mod post_process;
+mod renderer;
 #[cfg(all(feature = "winit", not(target_family = "wasm")))]
 mod surface;
 mod texture_cache;
@@ -20,6 +37,8 @@ pub use cache::{
     GpuImageCache, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload, RenderPipelineCache,
     SamplerCache,
 };
+#[cfg(feature = "debug-draw")]
+pub use debug::DebugDrawPlugin;
 pub use device::{GpuContext, GpuDeviceErrors, GpuDeviceRequirements, validate_custom_pipeline};
 pub use error::WgpuRenderError;
 pub use frame_buffer::FrameRingBuffer;
@@ -28,6 +47,8 @@ pub use pass::{
     GpuFrameResources, RenderPass, RenderPassContext, RenderPassRegistry, RenderPresentationHook,
     RenderViewPass, begin_color_pass, sampler_layout_entry, texture_layout_entry,
 };
+pub use post_process::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};
+pub use renderer::{RenderFrameOutput, RenderInput, RenderReport, Renderer};
 #[cfg(all(feature = "winit", not(target_family = "wasm")))]
 pub use surface::{DesktopSurface, SurfaceAcquisition, SurfaceError, SurfaceFrame};
 pub use texture_cache::{PooledTextureDescriptor, TextureCache, TextureCacheStats, TextureLease};

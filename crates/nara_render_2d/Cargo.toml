@@ -19,7 +19,6 @@ nara_material_derive = { workspace = true, optional = true }
 nara_render_core.workspace = true
 nara_scene = { workspace = true, optional = true }
 nara_window.workspace = true
-pollster = { workspace = true, optional = true }
 ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -64,11 +63,7 @@ sprite-render = ["sprites", "tiles", "image-runtime", "render-prepare"]
 sprite-source-hydration = ["sprites", "image-runtime", "nara_scene/runtime"]
 tilemap-source-hydration = ["tiles", "image-runtime", "nara_scene/runtime"]
 camera-scene = ["runtime", "nara_scene/runtime"]
-wgpu = ["runtime", "material", "dep:bytemuck", "dep:pollster", "dep:wgpu", "nara_render_core/wgpu"]
-gpu-timestamps = ["wgpu", "nara_render_core/gpu-timestamps"]
-debug-draw = ["wgpu", "nara_render_core/debug-draw"]
-winit = ["nara_window/winit", "nara_render_core/winit"]
-desktop-winit = ["wgpu", "winit"]
+wgpu = ["runtime", "material", "dep:bytemuck", "dep:wgpu", "nara_render_core/wgpu"]
 
 [[test]]
 name = "generation_workflow"

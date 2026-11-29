@@ -54,7 +54,10 @@ fn imported_output_reuses_targets_and_buffers_after_warmup_and_resize() {
         )
         .unwrap();
         let input = viewport.scene.render_input(camera, extent).unwrap();
-        let (output, report) = viewport.renderer.render_to_image(&input).unwrap();
+        let (output, report) = viewport
+            .renderer
+            .render_to_image(viewport.scene.world(), &input)
+            .unwrap();
         let native_texture = output.native_texture().unwrap().clone();
         if let Some((old_image, _)) = last_frame.take() {
             let wrong_extent = import_descriptor(output.clone()).unwrap();
@@ -74,7 +77,10 @@ fn imported_output_reuses_targets_and_buffers_after_warmup_and_resize() {
         wait_for(device, report.submission);
 
         for frame in 0..4 {
-            let (output, report) = viewport.renderer.render_to_image(&input).unwrap();
+            let (output, report) = viewport
+                .renderer
+                .render_to_image(viewport.scene.world(), &input)
+                .unwrap();
             if frame > 0 {
                 assert_eq!(report.work.created_texture_calls, 0);
                 assert_eq!(report.work.created_buffer_calls, 0);
@@ -97,13 +103,18 @@ fn imported_output_reuses_targets_and_buffers_after_warmup_and_resize() {
 
     let (image, input) = last_frame.unwrap();
     let mut held = Vec::new();
-    let busy = (0..64).any(|_| match viewport.renderer.render_to_image(&input) {
-        Ok((output, _)) => {
-            held.push(output);
-            false
+    let busy = (0..64).any(|_| {
+        match viewport
+            .renderer
+            .render_to_image(viewport.scene.world(), &input)
+        {
+            Ok((output, _)) => {
+                held.push(output);
+                false
+            }
+            Err(WgpuRenderError::TargetsBusy) => true,
+            Err(error) => panic!("unexpected render failure: {error}"),
         }
-        Err(WgpuRenderError::TargetsBusy) => true,
-        Err(error) => panic!("unexpected render failure: {error}"),
     });
     assert!(busy);
     assert!(image.validate().is_ok());
@@ -114,7 +125,10 @@ fn imported_output_reuses_targets_and_buffers_after_warmup_and_resize() {
             timeout: Some(Duration::from_secs(5)),
         })
         .unwrap();
-    let (output, report) = viewport.renderer.render_to_image(&input).unwrap();
+    let (output, report) = viewport
+        .renderer
+        .render_to_image(viewport.scene.world(), &input)
+        .unwrap();
     atlas
         .update_image(&image, import_descriptor(output).unwrap())
         .unwrap();

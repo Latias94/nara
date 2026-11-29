@@ -11,9 +11,6 @@ use crate::Extent2d;
 use super::{GpuContext, RenderTargetView, WgpuNativeWorkStats, WgpuRenderError};
 
 const MAX_IDLE_TEXTURES: usize = 24;
-// Offscreen Bloom uses a full-size scene and output plus two half-size targets per frame.
-// Two 3840 × 2160 frames need 41,472,000 pixels. One 5120 × 2880 frame needs 36,864,000.
-const MAX_IDLE_PIXELS: u64 = 40 * 1024 * 1024;
 const MAX_ACTIVE_TEXTURES: usize = 24;
 
 /// Cumulative checkout statistics for pooled render targets.
@@ -31,7 +28,9 @@ pub struct PooledTextureDescriptor {
     pub format: wgpu::TextureFormat,
     pub usage: wgpu::TextureUsages,
     pub dimension: wgpu::TextureDimension,
+    /// `None` selects WGPU's default view dimension for the texture.
     pub view_dimension: Option<wgpu::TextureViewDimension>,
+    pub view_aspect: wgpu::TextureAspect,
     pub sample_count: u32,
     pub mip_level_count: u32,
 }
@@ -51,13 +50,35 @@ impl PooledTextureDescriptor {
                 .union(wgpu::TextureUsages::COPY_SRC),
             dimension: wgpu::TextureDimension::D2,
             view_dimension: Some(wgpu::TextureViewDimension::D2),
+            view_aspect: wgpu::TextureAspect::All,
             sample_count: 1,
             mip_level_count: 1,
         }
     }
 
+    /// Resolves an omitted view dimension before comparing or storing the descriptor.
+    pub(super) fn normalized(mut self) -> Self {
+        self.view_dimension = Some(self.resolved_view_dimension());
+        self
+    }
+
+    fn resolved_view_dimension(self) -> wgpu::TextureViewDimension {
+        use wgpu::{TextureDimension, TextureViewDimension};
+
+        self.view_dimension.unwrap_or_else(|| match self.dimension {
+            TextureDimension::D1 => TextureViewDimension::D1,
+            TextureDimension::D2 if self.size.depth_or_array_layers == 1 => {
+                TextureViewDimension::D2
+            }
+            TextureDimension::D2 => TextureViewDimension::D2Array,
+            TextureDimension::D3 => TextureViewDimension::D3,
+        })
+    }
+
     fn validate(self, limits: wgpu::Limits) -> Result<(), WgpuRenderError> {
         use wgpu::TextureDimension::{D1, D2, D3};
+        use wgpu::{TextureFormatFeatureFlags, TextureUsages, TextureViewDimension};
+
         let size = self.size;
         let allowed = match self.dimension {
             D1 => {
@@ -79,26 +100,68 @@ impl PooledTextureDescriptor {
         }
         if self.mip_level_count == 0
             || self.mip_level_count > size.max_mips(self.dimension)
-            || self.sample_count == 0
+            || !TextureFormatFeatureFlags::all().sample_count_supported(self.sample_count)
         {
             return Err(WgpuRenderError::InvalidTarget(
                 "invalid pooled texture mip or sample count",
             ));
         }
+        if self.usage.is_empty() || !TextureUsages::all().contains(self.usage) {
+            return Err(WgpuRenderError::InvalidTarget(
+                "invalid pooled texture usage",
+            ));
+        }
+
+        let view_dimension = self.resolved_view_dimension();
+        if self.sample_count > 1
+            && (self.dimension != D2
+                || view_dimension != TextureViewDimension::D2
+                || self.mip_level_count != 1
+                || size.depth_or_array_layers != 1
+                || self.usage.contains(TextureUsages::STORAGE_BINDING)
+                || !self.usage.contains(TextureUsages::RENDER_ATTACHMENT))
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "multisampling requires a single-mip, single-layer 2D render attachment without storage usage",
+            ));
+        }
+        if view_dimension.compatible_texture_dimension() != self.dimension {
+            return Err(WgpuRenderError::InvalidTarget(
+                "pooled view dimension is incompatible with its texture",
+            ));
+        }
+        let valid_cube = match view_dimension {
+            TextureViewDimension::Cube => {
+                size.width == size.height && size.depth_or_array_layers == 6
+            }
+            TextureViewDimension::CubeArray => {
+                size.width == size.height && size.depth_or_array_layers.is_multiple_of(6)
+            }
+            _ => true,
+        };
+        if !valid_cube {
+            return Err(WgpuRenderError::InvalidTarget(
+                "cubemap views require square faces and six layers per cube",
+            ));
+        }
+        if self
+            .format
+            .aspect_specific_format(self.view_aspect)
+            .is_none()
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "pooled view aspect is incompatible with its texture format",
+            ));
+        }
         Ok(())
     }
+}
 
-    fn texels(self) -> u64 {
-        (0..self.mip_level_count)
-            .map(|level| {
-                let size = self.size.mip_level_size(level, self.dimension);
-                u64::from(size.width)
-                    * u64::from(size.height)
-                    * u64::from(size.depth_or_array_layers)
-            })
-            .sum::<u64>()
-            .saturating_mul(u64::from(self.sample_count))
-    }
+fn estimated_allocation_bytes(descriptor: &wgpu::TextureDescriptor<'_>) -> u64 {
+    // WGPU's block footprint covers all mips and layers at one sample per texel.
+    descriptor
+        .theoretical_memory_footprint()
+        .saturating_mul(u64::from(descriptor.sample_count))
 }
 
 #[derive(Debug)]
@@ -106,22 +169,72 @@ struct CachedTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     descriptor: PooledTextureDescriptor,
+    estimated_bytes: u64,
 }
 
 #[derive(Debug, Default)]
 struct TexturePool {
     device: Option<wgpu::Device>,
     textures: VecDeque<CachedTexture>,
+    idle_budget_bytes: u64,
     active: usize,
     created: u64,
     reused: u64,
 }
 
-#[derive(Default)]
+impl TexturePool {
+    fn trim_idle(&mut self, budget_bytes: u64) {
+        // Admission bounds this sum by the previous budget.
+        let mut idle_bytes = self
+            .textures
+            .iter()
+            .map(|texture| texture.estimated_bytes)
+            .sum::<u64>();
+        while idle_bytes > budget_bytes {
+            let Some(oldest) = self.textures.pop_front() else {
+                break;
+            };
+            idle_bytes -= oldest.estimated_bytes;
+        }
+    }
+}
+
 pub struct TextureCache(Arc<Mutex<TexturePool>>);
+
+impl Default for TextureCache {
+    fn default() -> Self {
+        Self::with_idle_budget_bytes(Self::DEFAULT_IDLE_BUDGET_BYTES)
+    }
+}
 
 impl TextureCache {
     pub const MAX_ACTIVE: usize = MAX_ACTIVE_TEXTURES;
+    pub const DEFAULT_IDLE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+
+    /// Creates a cache with a byte budget for the estimated backing memory of idle textures.
+    #[must_use]
+    pub fn with_idle_budget_bytes(budget_bytes: u64) -> Self {
+        Self(Arc::new(Mutex::new(TexturePool {
+            idle_budget_bytes: budget_bytes,
+            ..TexturePool::default()
+        })))
+    }
+
+    /// Changes the idle byte budget and immediately evicts the oldest entries as needed.
+    pub fn set_idle_budget_bytes(&self, budget_bytes: u64) {
+        let mut pool = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        pool.idle_budget_bytes = budget_bytes;
+        pool.trim_idle(budget_bytes);
+    }
+
+    pub(super) fn reset(&mut self) {
+        let budget = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .idle_budget_bytes;
+        *self = Self::with_idle_budget_bytes(budget);
+    }
 
     pub fn stats(&self) -> TextureCacheStats {
         let idle = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -135,6 +248,9 @@ impl TextureCache {
     /// Check room for a frame's leases before acquiring any of them. Only the renderer acquires
     /// leases, so concurrent completion callbacks can only increase the available capacity.
     pub fn check_available(&self, count: usize) -> Result<(), WgpuRenderError> {
+        if count > MAX_ACTIVE_TEXTURES {
+            return Err(WgpuRenderError::Capacity("render frame texture leases"));
+        }
         let pool = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if count > MAX_ACTIVE_TEXTURES - pool.active {
             return Err(WgpuRenderError::TargetsBusy);
@@ -142,7 +258,7 @@ impl TextureCache {
         Ok(())
     }
 
-    /// Leases a texture from this device's pool. Its default view uses the requested dimension.
+    /// Leases a texture from this device's pool with the requested view dimension and aspect.
     pub fn acquire(
         &self,
         context: &GpuContext,
@@ -153,6 +269,7 @@ impl TextureCache {
             return Err(WgpuRenderError::DeviceLost);
         }
         let device = context.device();
+        let descriptor = descriptor.normalized();
         descriptor.validate(device.limits())?;
         let cached = {
             let mut idle = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -178,7 +295,7 @@ impl TextureCache {
             cached
         };
         let cached = cached.unwrap_or_else(|| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
+            let allocation = wgpu::TextureDescriptor {
                 label: Some("nara_render_target"),
                 size: descriptor.size,
                 mip_level_count: descriptor.mip_level_count,
@@ -187,16 +304,19 @@ impl TextureCache {
                 format: descriptor.format,
                 usage: descriptor.usage,
                 view_formats: &[],
-            });
+            };
+            let texture = device.create_texture(&allocation);
             work.created_texture_calls += 1;
             let view = texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: descriptor.view_dimension,
+                aspect: descriptor.view_aspect,
                 ..Default::default()
             });
             CachedTexture {
                 texture,
                 view,
                 descriptor,
+                estimated_bytes: estimated_allocation_bytes(&allocation),
             }
         });
         Ok(Arc::new(TextureLease {
@@ -218,6 +338,7 @@ pub struct TextureLease {
 }
 
 impl TextureLease {
+    /// Returns the creation descriptor with its view dimension resolved.
     pub fn descriptor(&self) -> PooledTextureDescriptor {
         self.cached
             .as_ref()
@@ -257,19 +378,308 @@ impl Drop for TextureLease {
         if self.lost.load(Ordering::Acquire) || self.discarded.load(Ordering::Acquire) {
             return;
         }
-        let pixels = |entry: &CachedTexture| entry.descriptor.texels();
-        let new_pixels = pixels(&texture);
-        if new_pixels > MAX_IDLE_PIXELS {
+        let Some(remaining_bytes) = idle.idle_budget_bytes.checked_sub(texture.estimated_bytes)
+        else {
             return;
+        };
+        if idle.textures.len() == MAX_IDLE_TEXTURES {
+            idle.textures.pop_front();
         }
-        let mut idle_pixels = idle.textures.iter().map(pixels).sum::<u64>();
-        while idle.textures.len() >= MAX_IDLE_TEXTURES || idle_pixels + new_pixels > MAX_IDLE_PIXELS
-        {
-            let Some(oldest) = idle.textures.pop_front() else {
-                break;
-            };
-            idle_pixels -= pixels(&oldest);
-        }
+        idle.trim_idle(remaining_bytes);
         idle.textures.push_back(texture);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::{
+        TextureAspect, TextureDimension, TextureFormat, TextureUsages, TextureViewDimension,
+    };
+
+    fn target() -> PooledTextureDescriptor {
+        PooledTextureDescriptor::target(Extent2d::new(8, 8).unwrap(), TextureFormat::Rgba8Unorm)
+    }
+
+    #[test]
+    fn normalizes_implicit_view_dimensions() {
+        let target = target();
+        for (dimension, layers, view) in [
+            (TextureDimension::D1, 1, TextureViewDimension::D1),
+            (TextureDimension::D2, 1, TextureViewDimension::D2),
+            (TextureDimension::D2, 6, TextureViewDimension::D2Array),
+            (TextureDimension::D3, 8, TextureViewDimension::D3),
+        ] {
+            let implicit = PooledTextureDescriptor {
+                size: wgpu::Extent3d {
+                    height: 1,
+                    depth_or_array_layers: layers,
+                    ..target.size
+                },
+                usage: TextureUsages::TEXTURE_BINDING,
+                dimension,
+                view_dimension: None,
+                ..target
+            };
+            let explicit = PooledTextureDescriptor {
+                view_dimension: Some(view),
+                ..implicit
+            };
+            assert_eq!(implicit.normalized(), explicit);
+            assert_eq!(explicit.normalized(), explicit);
+        }
+        let single_layer_array = PooledTextureDescriptor {
+            view_dimension: Some(TextureViewDimension::D2Array),
+            ..target
+        };
+        assert_eq!(single_layer_array.normalized(), single_layer_array);
+    }
+
+    #[test]
+    fn rejects_invalid_multisample_and_usage_combinations() {
+        let target = target();
+        let msaa = PooledTextureDescriptor {
+            sample_count: 4,
+            ..target
+        };
+        assert!(msaa.validate(wgpu::Limits::default()).is_ok());
+        for invalid in [
+            PooledTextureDescriptor {
+                sample_count: 3,
+                ..msaa
+            },
+            PooledTextureDescriptor {
+                mip_level_count: 2,
+                ..msaa
+            },
+            PooledTextureDescriptor {
+                dimension: TextureDimension::D3,
+                view_dimension: Some(TextureViewDimension::D3),
+                ..msaa
+            },
+            PooledTextureDescriptor {
+                size: wgpu::Extent3d {
+                    depth_or_array_layers: 2,
+                    ..target.size
+                },
+                ..msaa
+            },
+            PooledTextureDescriptor {
+                view_dimension: Some(TextureViewDimension::D2Array),
+                ..msaa
+            },
+            PooledTextureDescriptor {
+                usage: msaa.usage | TextureUsages::STORAGE_BINDING,
+                ..msaa
+            },
+            PooledTextureDescriptor {
+                usage: TextureUsages::TEXTURE_BINDING,
+                ..msaa
+            },
+            PooledTextureDescriptor {
+                usage: TextureUsages::empty(),
+                ..target
+            },
+        ] {
+            assert!(
+                matches!(
+                    invalid.validate(wgpu::Limits::default()),
+                    Err(WgpuRenderError::InvalidTarget(_))
+                ),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_cube_views_and_texture_aspects() {
+        let target = target();
+        for (view, width, layers, valid) in [
+            (TextureViewDimension::Cube, 8, 6, true),
+            (TextureViewDimension::Cube, 4, 6, false),
+            (TextureViewDimension::Cube, 8, 12, false),
+            (TextureViewDimension::CubeArray, 8, 12, true),
+            (TextureViewDimension::CubeArray, 4, 12, false),
+            (TextureViewDimension::CubeArray, 8, 7, false),
+            (TextureViewDimension::D3, 8, 1, false),
+        ] {
+            let descriptor = PooledTextureDescriptor {
+                size: wgpu::Extent3d {
+                    width,
+                    depth_or_array_layers: layers,
+                    ..target.size
+                },
+                usage: TextureUsages::TEXTURE_BINDING,
+                view_dimension: Some(view),
+                ..target
+            };
+            assert_eq!(
+                descriptor.validate(wgpu::Limits::default()).is_ok(),
+                valid,
+                "{descriptor:?}"
+            );
+        }
+
+        let depth_view = PooledTextureDescriptor {
+            view_aspect: TextureAspect::DepthOnly,
+            ..target
+        };
+        assert!(matches!(
+            depth_view.validate(wgpu::Limits::default()),
+            Err(WgpuRenderError::InvalidTarget(_))
+        ));
+        let depth_view = PooledTextureDescriptor {
+            format: TextureFormat::Depth24PlusStencil8,
+            ..depth_view
+        };
+        assert!(depth_view.validate(wgpu::Limits::default()).is_ok());
+    }
+
+    #[test]
+    fn byte_estimate_counts_whole_blocks_across_mips_layers_and_samples() {
+        let compressed = wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 12,
+                height: 12,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 4,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Bc1RgbaUnorm,
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        };
+        assert_eq!(
+            estimated_allocation_bytes(&compressed),
+            (9 + 4 + 1 + 1) * 2 * 8
+        );
+
+        let msaa = wgpu::TextureDescriptor {
+            size: target().size,
+            mip_level_count: 1,
+            sample_count: 4,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            ..compressed
+        };
+        assert_eq!(estimated_allocation_bytes(&msaa), 8 * 8 * 8 * 4);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn gpu() -> GpuContext {
+        GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn reuses_implicit_and_explicit_views_but_distinguishes_aspects() {
+        let context = gpu();
+        let cache = TextureCache::default();
+        let mut work = WgpuNativeWorkStats::default();
+        let implicit = PooledTextureDescriptor {
+            format: TextureFormat::Depth24PlusStencil8,
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_dimension: None,
+            ..target()
+        };
+        let lease = cache.acquire(&context, implicit, &mut work).unwrap();
+        let all_aspects = lease.target().view.clone();
+        drop(lease);
+
+        let explicit = PooledTextureDescriptor {
+            view_dimension: Some(TextureViewDimension::D2),
+            ..implicit
+        };
+        let lease = cache.acquire(&context, explicit, &mut work).unwrap();
+        assert_eq!(lease.descriptor(), explicit);
+        assert_eq!(lease.target().view, &all_aspects);
+        assert_eq!(work.created_texture_calls, 1);
+        drop(lease);
+
+        let depth = PooledTextureDescriptor {
+            view_aspect: TextureAspect::DepthOnly,
+            ..explicit
+        };
+        let lease = cache.acquire(&context, depth, &mut work).unwrap();
+        assert_ne!(lease.target().view, &all_aspects);
+        let layout = context
+            .device()
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+        let _group = context
+            .device()
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(lease.target().view),
+                }],
+            });
+        context.check_signal(&mut 0).unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn idle_byte_budget_evicts_oldest_and_skips_oversized_leases() {
+        const MSAA_BYTES: u64 = 8 * 8 * 4 * 4;
+        const HDR_MIP_BYTES: u64 = (8 * 8 + 4 * 4) * 8;
+
+        let context = gpu();
+        let cache = TextureCache::with_idle_budget_bytes(MSAA_BYTES + HDR_MIP_BYTES);
+        let mut work = WgpuNativeWorkStats::default();
+        let target = target();
+        let hdr = PooledTextureDescriptor {
+            format: TextureFormat::Rgba16Float,
+            mip_level_count: 2,
+            ..target
+        };
+        let msaa = PooledTextureDescriptor {
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            sample_count: 4,
+            ..target
+        };
+
+        for descriptor in [target, hdr, msaa] {
+            drop(cache.acquire(&context, descriptor, &mut work).unwrap());
+        }
+        assert_eq!(cache.stats().idle, 2);
+        for descriptor in [hdr, msaa] {
+            drop(cache.acquire(&context, descriptor, &mut work).unwrap());
+        }
+        assert_eq!(work.created_texture_calls, 3);
+
+        cache.set_idle_budget_bytes(MSAA_BYTES);
+        assert_eq!(cache.stats().idle, 1);
+        let active = cache.acquire(&context, msaa, &mut work).unwrap();
+        assert_eq!(work.created_texture_calls, 3);
+        drop(cache.acquire(&context, target, &mut work).unwrap());
+        cache.set_idle_budget_bytes(8 * 8 * 4);
+        drop(active);
+        assert_eq!(cache.stats().idle, 1);
+        assert_eq!(work.created_texture_calls, 4);
+
+        cache.set_idle_budget_bytes(0);
+        assert_eq!(cache.stats().idle, 0);
+        context.check_signal(&mut 0).unwrap();
     }
 }

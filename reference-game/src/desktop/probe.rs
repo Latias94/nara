@@ -90,7 +90,7 @@ pub(super) fn verify_present(app: &mut App, probe: Smoke) -> Result<(), Box<dyn 
     if let (AppExit::Success, Some(Some((frame, glyphs)))) = (exit, presented.get()) {
         println!(
             "Night Relay presented {}x{} with {} HUD glyphs and {} world sprite instances",
-            frame.extent.width, frame.extent.height, glyphs, frame.world_sprite_instances,
+            frame.extent.width, frame.extent.height, glyphs, frame.world_instances,
         );
         if require_pickup {
             println!("Night Relay collected a power cell and presented the updated HUD");
@@ -99,7 +99,7 @@ pub(super) fn verify_present(app: &mut App, probe: Smoke) -> Result<(), Box<dyn 
     }
     if let Some(Some((frame, glyphs))) = presented.get()
         && *glyphs > 0
-        && frame.world_sprite_instances == 0
+        && frame.world_instances == 0
     {
         return Err("Night Relay presented its HUD without any world sprites".into());
     }

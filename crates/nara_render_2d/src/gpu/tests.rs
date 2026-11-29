@@ -1,16 +1,24 @@
+use std::{sync::mpsc, time::Duration};
+
+use nara_app::{App, RuntimeInstance};
 use nara_asset::AssetPlugin;
 use nara_core::Vec2;
+use nara_render_core::{
+    Color, Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket,
+    gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats},
+};
 use nara_scene::spatial::{SpatialPlugin, Transform2d};
 
 use crate::{
-    Camera2d, RenderImageTargets, RenderPlugin, build_image_render_frame_packet,
+    Camera2d, Camera2dPlugin, RenderImageTargets, RenderPlugin, RenderTarget,
+    build_image_render_frame_packet,
     image::ImagePreparePlugin,
     lighting::{LightOccluder2d, Lighting2d, PointLight2d},
     sprite::Sprite,
     sprite_render::SpriteRenderPlugin,
 };
 
-use super::*;
+use super::SpriteTilePass;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -22,6 +30,7 @@ fn scene_lights_cast_shadows_and_reuse_gpu_resources() {
         AssetPlugin,
         SpatialPlugin,
         RenderPlugin::default(),
+        Camera2dPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -60,7 +69,14 @@ fn scene_lights_cast_shadows_and_reuse_gpu_resources() {
         ))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
-    let mut renderer = gpu();
+    let mut renderer = Renderer::new(
+        GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap(),
+    );
+    SpriteTilePass::register(renderer.passes_mut()).unwrap();
 
     let (shadowed, _) = frame_pixels(&mut runtime, &mut renderer, image, 1);
     let (warm, work) = frame_pixels(&mut runtime, &mut renderer, image, 2);
@@ -105,7 +121,7 @@ fn frame_pixels(
     .unwrap()
     .unwrap();
     let (output, report) = renderer
-        .render_to_image(&RenderInput::capture(world, packet))
+        .render_to_image(world, &RenderInput::capture(world, packet))
         .unwrap();
     let context = renderer.context();
     let pixels = read(
@@ -115,4 +131,52 @@ fn frame_pixels(
         image.extent(),
     );
     (pixels, report.work)
+}
+
+fn read(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    extent: Extent2d,
+) -> Vec<[u8; 4]> {
+    let stride = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nara_2d_lighting_readback"),
+        size: u64::from(stride) * u64::from(extent.height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    let submitted = queue.submit([encoder.finish()]);
+    let slice = buffer.slice(..);
+    let (send, recv) = mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        send.send(result).unwrap()
+    });
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submitted),
+            timeout: Some(Duration::from_secs(5)),
+        })
+        .unwrap();
+    recv.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    slice
+        .get_mapped_range()
+        .unwrap()
+        .chunks_exact(stride as usize)
+        .flat_map(|row| row[..extent.width as usize * 4].chunks_exact(4))
+        .map(|pixel| pixel.try_into().unwrap())
+        .collect()
 }

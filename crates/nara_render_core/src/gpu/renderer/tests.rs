@@ -18,13 +18,11 @@ use crate::{
 };
 
 use super::*;
-use crate::gpu::RenderPass;
+use crate::gpu::{RenderPass, TextureCache};
 
 const EDITOR_PASS: PassId = PassId("test.editor");
 
 mod batch;
-#[cfg(feature = "sprite-render")]
-mod lighting;
 mod post_process;
 
 fn gpu() -> Renderer {
@@ -58,7 +56,7 @@ fn debug_draw_plugin_records_its_lines_in_a_manual_offscreen_host() {
     *renderer.passes_mut() = world.remove_non_send::<RenderPassRegistry>().unwrap();
     renderer.passes_mut().prepare(world, &frame);
     let (output, _) = renderer
-        .render_to_image(&RenderInput::capture(world, frame))
+        .render_to_image(world, &RenderInput::capture(world, frame))
         .unwrap();
     let context = renderer.context();
     let pixels = read(
@@ -82,7 +80,7 @@ fn native_gpu_timing_carries_the_completed_frame_identity() {
         return;
     }
     let (_, input, _) = frame(false);
-    let (_, report) = renderer.render_to_image(&input).unwrap();
+    let (_, report) = renderer.render_to_image(&World::new(), &input).unwrap();
     wait(renderer.context().device(), Some(report.submission));
     renderer.poll_gpu().unwrap();
     let timing = renderer.latest_gpu_timing().unwrap();
@@ -239,7 +237,7 @@ fn direct_and_leased_targets_share_canvas_alpha_and_editor_overlay() {
         .register_overlay(EDITOR_PASS, RejectedOverlay)
         .unwrap();
     assert!(matches!(
-        renderer.render_to_view(&direct, target),
+        renderer.render_to_view(&World::new(), &direct, target),
         Err(WgpuRenderError::Validation(_))
     ));
     wait(device, None);
@@ -248,14 +246,16 @@ fn direct_and_leased_targets_share_canvas_alpha_and_editor_overlay() {
         .passes_mut()
         .register_overlay(EDITOR_PASS, editor_overlay(device, format))
         .unwrap();
-    let report = renderer.render_to_view(&direct, target).unwrap();
+    let report = renderer
+        .render_to_view(&World::new(), &direct, target)
+        .unwrap();
     assert_eq!(report.work.created_buffer_calls, 0);
     renderer.passes_mut().remove_overlay(EDITOR_PASS);
     renderer
         .passes_mut()
         .register_overlay(EDITOR_PASS, editor_overlay(device, WgpuImageOutput::FORMAT))
         .unwrap();
-    let (output, _) = renderer.render_to_image(&offscreen).unwrap();
+    let (output, _) = renderer.render_to_image(&World::new(), &offscreen).unwrap();
     let mut pixels = read(device, queue, &texture, extent);
     for pixel in &mut pixels {
         pixel.swap(0, 2);
@@ -277,17 +277,17 @@ fn output_waits_for_both_queue_and_import_owner_then_reuses_texture() {
     let mut renderer = gpu();
     let context = renderer.context().clone();
     let (_, input, extent) = frame(false);
-    let (early, early_report) = renderer.render_to_image(&input).unwrap();
+    let (early, early_report) = renderer.render_to_image(&World::new(), &input).unwrap();
     drop(early);
     assert_eq!(renderer.texture_cache_stats().idle, 0);
     wait(context.device(), Some(early_report.submission));
     assert_eq!(renderer.texture_cache_stats().idle, 1);
-    let (output, initial) = renderer.render_to_image(&input).unwrap();
+    let (output, initial) = renderer.render_to_image(&World::new(), &input).unwrap();
     let texture = output.native_texture().unwrap().clone();
     let imported = Arc::new(output);
     wait(context.device(), Some(initial.submission));
     assert_eq!(renderer.texture_cache_stats().idle, 0);
-    let (next, _) = renderer.render_to_image(&input).unwrap();
+    let (next, _) = renderer.render_to_image(&World::new(), &input).unwrap();
     assert_ne!(next.native_texture(), Some(&texture));
     let imported_sampler = Arc::clone(&imported);
     let (readback, sampled) = copy_to_readback(context.device(), context.queue(), &texture, extent);
@@ -302,7 +302,7 @@ fn output_waits_for_both_queue_and_import_owner_then_reuses_texture() {
             .all(|pixel| pixel[0].abs_diff(137) <= 1 && pixel[1..] == [0, 0, 64])
     );
     assert_eq!(renderer.texture_cache_stats().idle, 1);
-    let (reused, report) = renderer.render_to_image(&input).unwrap();
+    let (reused, report) = renderer.render_to_image(&World::new(), &input).unwrap();
     assert_eq!(reused.native_texture(), Some(&texture));
     assert_eq!(report.work.created_texture_calls, 0);
     assert_eq!(report.work.created_buffer_calls, 0);
@@ -353,12 +353,12 @@ fn editor_overlay_reuses_uploaded_buffers_and_clears_caches_on_device_loss() {
         )
         .unwrap();
 
-    let (first_output, first) = renderer.render_to_image(&input).unwrap();
+    let (first_output, first) = renderer.render_to_image(&World::new(), &input).unwrap();
     assert_eq!(first.work.created_buffer_calls, 2);
     drop(first_output);
     wait(context.device(), Some(first.submission));
 
-    let (second_output, second) = renderer.render_to_image(&input).unwrap();
+    let (second_output, second) = renderer.render_to_image(&World::new(), &input).unwrap();
     assert_eq!(second.work.created_buffer_calls, 0);
     assert_eq!(second.work.created_texture_calls, 0);
     drop(second_output);
@@ -376,28 +376,141 @@ fn editor_overlay_reuses_uploaded_buffers_and_clears_caches_on_device_loss() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn offscreen_targets_apply_backpressure_until_a_lease_returns() {
-    const MAX_ACTIVE_TEXTURES: usize = super::TextureCache::MAX_ACTIVE;
+    const MAX_ACTIVE_TEXTURES: usize = TextureCache::MAX_ACTIVE;
 
     let mut renderer = gpu();
     let context = renderer.context().clone();
     let (_, input, _) = frame(false);
     let mut held = Vec::new();
     for _ in 0..MAX_ACTIVE_TEXTURES {
-        let (output, _) = renderer.render_to_image(&input).unwrap();
+        let (output, _) = renderer.render_to_image(&World::new(), &input).unwrap();
         held.push(output);
     }
     wait(context.device(), None);
     assert!(matches!(
-        renderer.render_to_image(&input),
+        renderer.render_to_image(&World::new(), &input),
         Err(WgpuRenderError::TargetsBusy)
     ));
 
     let released = held.pop().unwrap();
     let texture = released.native_texture().unwrap().clone();
     drop(released);
-    let (reused, report) = renderer.render_to_image(&input).unwrap();
+    let (reused, report) = renderer.render_to_image(&World::new(), &input).unwrap();
     assert_eq!(reused.native_texture(), Some(&texture));
     assert_eq!(report.work.created_texture_calls, 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
+    use std::{cell::Cell, rc::Rc};
+
+    struct ScratchView;
+    impl crate::gpu::RenderViewPass for ScratchView {
+        fn execute(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            context.transient_texture(PooledTextureDescriptor {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                ..PooledTextureDescriptor::target(
+                    context.target.extent,
+                    wgpu::TextureFormat::Depth32Float,
+                )
+            })?;
+            context.clear(Color::BLACK);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Lifecycle {
+        begins: Cell<usize>,
+        aborts: Cell<usize>,
+        reject: Cell<bool>,
+    }
+    struct Overlay(Rc<Lifecycle>);
+    impl RenderPass for Overlay {
+        fn begin_frame(&mut self) {
+            self.0.begins.set(self.0.begins.get() + 1);
+        }
+
+        fn abort_frame(&mut self) {
+            self.0.aborts.set(self.0.aborts.get() + 1);
+        }
+
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            if self.0.reject.replace(false) {
+                return Err(WgpuRenderError::InvalidTarget("rejected late overlay"));
+            }
+            Ok(())
+        }
+    }
+
+    let mut renderer = gpu();
+    let (_, input, _) = frame(false);
+    let mut world = World::new();
+    let first = renderer.render_to_image(&world, &input).unwrap();
+    wait(renderer.context().device(), Some(first.1.submission));
+    drop(first.0);
+    let lifecycle = Rc::new(Lifecycle::default());
+    lifecycle.reject.set(true);
+    let mut late = RenderPassRegistry::default();
+    late.register_view_pass(ViewDimension::TwoD, ScratchView)
+        .unwrap();
+    late.register_overlay(PassId("test.late"), Overlay(Rc::clone(&lifecycle)))
+        .unwrap();
+    world.insert_non_send(late);
+    renderer.adopt_passes(&mut world).unwrap();
+
+    assert!(matches!(
+        renderer.render_to_image(&world, &input),
+        Err(WgpuRenderError::InvalidTarget("rejected late overlay"))
+    ));
+    assert_eq!((lifecycle.begins.get(), lifecycle.aborts.get()), (1, 1));
+    assert_eq!(renderer.texture_cache_stats().idle, 0);
+    let (output, retry) = renderer.render_to_image(&world, &input).unwrap();
+    assert_eq!(retry.work.created_texture_calls, 2);
+    assert_eq!((lifecycle.begins.get(), lifecycle.aborts.get()), (2, 1));
+    drop(output);
+    wait(renderer.context().device(), Some(retry.submission));
+    let (_, warm) = renderer.render_to_image(&world, &input).unwrap();
+    assert_eq!(warm.work.created_texture_calls, 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn oversized_submissions_report_capacity_even_with_an_empty_pool() {
+    struct ScratchTextures;
+    impl crate::gpu::RenderViewPass for ScratchTextures {
+        fn execute(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let descriptor = PooledTextureDescriptor::target(
+                context.target.extent,
+                wgpu::TextureFormat::Rgba16Float,
+            );
+            for _ in 0..TextureCache::MAX_ACTIVE {
+                context.transient_texture(descriptor)?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut renderer = gpu();
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::TwoD, ScratchTextures)
+        .unwrap();
+    let (_, input, _) = frame(false);
+    assert!(matches!(
+        renderer.render_to_image(&World::new(), &input),
+        Err(WgpuRenderError::Capacity("render frame texture leases"))
+    ));
+    assert_eq!(renderer.texture_cache_stats().idle, 0);
 }
 
 fn size(extent: Extent2d) -> wgpu::Extent3d {

@@ -288,7 +288,7 @@ fn is_game_frame(frame: &DesktopPresentedFrame, glyphs: u64) -> bool {
     frame.window == WindowId::PRIMARY
         && frame.direct_surface
         && glyphs > 0
-        && frame.world_sprite_instances > 0
+        && frame.world_instances > 0
 }
 
 fn presented_game(

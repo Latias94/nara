@@ -3,7 +3,8 @@
 //! Initialize the resources in the world and register [`DebugDrawPass`] with the render host.
 //! The queued geometry draws in insertion order in each matching view from the last target
 //! clear onward. Call `clear` when replacing the geometry so that every destination can read
-//! the same set of lines.
+//! the same set of lines. Each queue defaults to 16,384 lines and keeps the earliest valid
+//! segments when full.
 
 mod pass;
 mod projection;
@@ -17,6 +18,7 @@ use crate::ViewMapping3d;
 
 pub use pass::DebugDrawPass;
 
+const DEFAULT_MAX_LINES: usize = 16_384;
 const RECT_EDGES: [[usize; 2]; 4] = [[0, 1], [1, 2], [2, 3], [3, 0]];
 const BOX_EDGES: [[usize; 2]; 12] = [
     [0, 1],
@@ -41,20 +43,48 @@ struct Line<Point> {
 
 /// World-space outlines for 2D views. Colors are linear sRGB with straight alpha.
 /// Color channels are clamped to the unit interval. Empty or invalid segments are skipped.
-#[derive(Debug, Default, Resource)]
+#[derive(Debug, Resource)]
 pub struct DebugDraw2d {
     lines: Vec<Line<Vec2>>,
+    max_lines: usize,
+}
+
+impl Default for DebugDraw2d {
+    fn default() -> Self {
+        Self::with_max_lines(DEFAULT_MAX_LINES)
+    }
 }
 
 impl DebugDraw2d {
-    /// Removes all queued geometry and retains the allocation for later calls.
+    /// Creates an empty queue with the given line limit. A limit of zero disables drawing.
+    #[must_use]
+    pub const fn with_max_lines(max_lines: usize) -> Self {
+        Self {
+            lines: Vec::new(),
+            max_lines,
+        }
+    }
+
+    /// Changes the line limit, retaining the oldest queued lines up to the new limit.
+    pub fn set_max_lines(&mut self, max_lines: usize) {
+        self.max_lines = max_lines;
+        self.lines.truncate(max_lines);
+    }
+
+    /// Removes all queued geometry and retains the allocation and line limit.
     pub fn clear(&mut self) {
         self.lines.clear();
     }
 
     pub fn line(&mut self, from: Vec2, to: Vec2, color: Color) {
         if from.is_finite() && to.is_finite() {
-            append_lines(&mut self.lines, &[from, to], &[[0, 1]], color);
+            append_lines(
+                &mut self.lines,
+                self.max_lines,
+                &[from, to],
+                &[[0, 1]],
+                color,
+            );
         }
     }
 
@@ -81,27 +111,61 @@ impl DebugDraw2d {
     /// Connects four world-space perimeter corners in order and closes the loop.
     pub fn box_outline(&mut self, corners: [Vec2; 4], color: Color) {
         if corners.into_iter().all(Vec2::is_finite) {
-            append_lines(&mut self.lines, &corners, &RECT_EDGES, color);
+            append_lines(
+                &mut self.lines,
+                self.max_lines,
+                &corners,
+                &RECT_EDGES,
+                color,
+            );
         }
     }
 }
 
 /// World-space outlines for 3D views. Colors are linear sRGB with straight alpha.
 /// Color channels are clamped to the unit interval. Empty or invalid segments are skipped.
-#[derive(Debug, Default, Resource)]
+#[derive(Debug, Resource)]
 pub struct DebugDraw3d {
     lines: Vec<Line<Vec3>>,
+    max_lines: usize,
+}
+
+impl Default for DebugDraw3d {
+    fn default() -> Self {
+        Self::with_max_lines(DEFAULT_MAX_LINES)
+    }
 }
 
 impl DebugDraw3d {
-    /// Removes all queued geometry and retains the allocation for later calls.
+    /// Creates an empty queue with the given line limit. A limit of zero disables drawing.
+    #[must_use]
+    pub const fn with_max_lines(max_lines: usize) -> Self {
+        Self {
+            lines: Vec::new(),
+            max_lines,
+        }
+    }
+
+    /// Changes the line limit, retaining the oldest queued lines up to the new limit.
+    pub fn set_max_lines(&mut self, max_lines: usize) {
+        self.max_lines = max_lines;
+        self.lines.truncate(max_lines);
+    }
+
+    /// Removes all queued geometry and retains the allocation and line limit.
     pub fn clear(&mut self) {
         self.lines.clear();
     }
 
     pub fn line(&mut self, from: Vec3, to: Vec3, color: Color) {
         if from.is_finite() && to.is_finite() {
-            append_lines(&mut self.lines, &[from, to], &[[0, 1]], color);
+            append_lines(
+                &mut self.lines,
+                self.max_lines,
+                &[from, to],
+                &[[0, 1]],
+                color,
+            );
         }
     }
 
@@ -133,7 +197,7 @@ impl DebugDraw3d {
     /// Connects two loops of four perimeter corners and joins corresponding corners.
     pub fn box_outline(&mut self, corners: [Vec3; 8], color: Color) {
         if corners.into_iter().all(Vec3::is_finite) {
-            append_lines(&mut self.lines, &corners, &BOX_EDGES, color);
+            append_lines(&mut self.lines, self.max_lines, &corners, &BOX_EDGES, color);
         }
     }
 
@@ -176,11 +240,14 @@ impl DebugDraw3d {
 
 fn append_lines<Point: Copy + PartialEq>(
     lines: &mut Vec<Line<Point>>,
+    max_lines: usize,
     corners: &[Point],
     edges: &[[usize; 2]],
     color: Color,
 ) {
-    if color.a <= 0.0
+    let remaining = max_lines.saturating_sub(lines.len());
+    if remaining == 0
+        || color.a <= 0.0
         || ![color.r, color.g, color.b, color.a]
             .into_iter()
             .all(f32::is_finite)
@@ -194,8 +261,9 @@ fn append_lines<Point: Copy + PartialEq>(
         color.b.clamp(0.0, 1.0) * alpha,
         alpha,
     ];
-    lines.extend(edges.iter().filter_map(|&[from, to]| {
+    let segments = edges.iter().filter_map(|&[from, to]| {
         let points = [corners[from], corners[to]];
         (points[0] != points[1]).then_some(Line { points, color })
-    }));
+    });
+    lines.extend(segments.take(remaining));
 }

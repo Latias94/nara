@@ -61,6 +61,8 @@ pub enum BloomMode {
 #[derive(Clone, Copy)]
 pub enum BloomInput<'a> {
     /// Two half-resolution HDR targets, rounded up for odd scene extents.
+    /// Each view must be a sampled and renderable 2D view of its own single-layer,
+    /// single-mip, single-sample [`PostProcessPass::FORMAT`] texture.
     Classic([RenderTargetView<'a>; 2]),
     /// A texture matching [`PostProcessPass::bloom_texture_descriptor`].
     MipChain(&'a wgpu::Texture),
@@ -88,11 +90,7 @@ impl PostProcessPass {
     pub fn bloom_texture_descriptor(scene: Extent2d) -> PooledTextureDescriptor {
         const MAX_BLOOM_MIPS: u32 = 6;
 
-        let half = Extent2d {
-            width: scene.width.div_ceil(2),
-            height: scene.height.div_ceil(2),
-        };
-        let mut descriptor = PooledTextureDescriptor::target(half, Self::FORMAT);
+        let mut descriptor = PooledTextureDescriptor::target(bloom_extent(scene), Self::FORMAT);
         descriptor.mip_level_count = descriptor
             .size
             .max_mips(descriptor.dimension)
@@ -119,33 +117,27 @@ impl PostProcessPass {
         if input.scene.extent.is_empty() || target.extent.is_empty() {
             return Err(WgpuRenderError::InvalidTarget("empty post-process extent"));
         }
-        let has_bloom = effects.has_bloom();
-        let scratch = input.bloom.filter(|_| has_bloom);
-        if has_bloom
-            && !matches!(
-                (hdr.bloom, scratch),
-                (BloomMode::Classic, Some(BloomInput::Classic(_)))
-                    | (BloomMode::MipChain, Some(BloomInput::MipChain(_)))
-            )
-        {
-            return Err(WgpuRenderError::InvalidTarget(
-                "missing scratch for the selected bloom mode",
-            ));
-        }
-        if let Some(BloomInput::MipChain(texture)) = scratch {
-            let descriptor = Self::bloom_texture_descriptor(input.scene.extent);
-            let usage =
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-            if texture.size() != descriptor.size
-                || texture.format() != descriptor.format
-                || texture.dimension() != descriptor.dimension
-                || texture.sample_count() != descriptor.sample_count
-                || texture.mip_level_count() != descriptor.mip_level_count
-                || !texture.usage().contains(usage)
-            {
-                return Err(WgpuRenderError::InvalidTarget("invalid bloom mip texture"));
+        let scratch = match (effects.has_bloom(), hdr.bloom, input.bloom) {
+            (false, _, _) => None,
+            (true, BloomMode::Classic, Some(scratch @ BloomInput::Classic(attachments))) => {
+                validate_classic_bloom(input.scene, target, attachments)?;
+                Some(scratch)
             }
-        }
+            (true, BloomMode::MipChain, Some(scratch @ BloomInput::MipChain(texture))) => {
+                if !matches_bloom_texture(
+                    texture,
+                    Self::bloom_texture_descriptor(input.scene.extent),
+                ) {
+                    return Err(WgpuRenderError::InvalidTarget("invalid bloom mip texture"));
+                }
+                Some(scratch)
+            }
+            _ => {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "missing scratch for the selected bloom mode",
+                ));
+            }
+        };
 
         let canvas = context.frame.world_canvas();
         let viewport = canvas.map(CanvasViewport::new);
@@ -235,6 +227,54 @@ impl PostProcessPass {
         }
         Ok(())
     }
+}
+
+fn bloom_extent(scene: Extent2d) -> Extent2d {
+    Extent2d {
+        width: scene.width.div_ceil(2),
+        height: scene.height.div_ceil(2),
+    }
+}
+
+fn validate_classic_bloom(
+    scene: RenderTargetView<'_>,
+    target: RenderTargetView<'_>,
+    attachments: [RenderTargetView<'_>; 2],
+) -> Result<(), WgpuRenderError> {
+    let extent = bloom_extent(scene.extent);
+    let descriptor = PooledTextureDescriptor::target(extent, PostProcessPass::FORMAT);
+    let textures = attachments.map(|attachment| attachment.view.texture());
+    for (attachment, texture) in attachments.into_iter().zip(textures) {
+        if attachment.extent != extent
+            || attachment.format != descriptor.format
+            || !matches_bloom_texture(texture, descriptor)
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "invalid classic bloom attachment",
+            ));
+        }
+    }
+
+    if textures[0] == textures[1]
+        || textures
+            .into_iter()
+            .any(|texture| texture == scene.view.texture() || texture == target.view.texture())
+    {
+        return Err(WgpuRenderError::InvalidTarget(
+            "classic bloom attachments must use distinct textures",
+        ));
+    }
+    Ok(())
+}
+
+fn matches_bloom_texture(texture: &wgpu::Texture, descriptor: PooledTextureDescriptor) -> bool {
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    texture.size() == descriptor.size
+        && texture.format() == descriptor.format
+        && texture.dimension() == descriptor.dimension
+        && texture.sample_count() == descriptor.sample_count
+        && texture.mip_level_count() == descriptor.mip_level_count
+        && texture.usage().contains(usage)
 }
 
 const HALF_FLOAT_MAX: f32 = 65_504.0;
@@ -365,5 +405,95 @@ impl CanvasViewport {
         );
         pass.set_scissor_rect(left, top, width, height);
         true
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::gpu::GpuContext;
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn classic_bloom_checks_metadata_backing_textures_and_aliases() {
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap();
+        let format = PostProcessPass::FORMAT;
+        let scene_extent = Extent2d::new(5, 3).unwrap();
+        let half = Extent2d::new(3, 2).unwrap();
+        let texture = |extent, usage| {
+            let descriptor = PooledTextureDescriptor::target(extent, format);
+            gpu.device().create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: descriptor.size,
+                mip_level_count: descriptor.mip_level_count,
+                sample_count: descriptor.sample_count,
+                dimension: descriptor.dimension,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let view =
+            |texture: wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let sampled = attachment | wgpu::TextureUsages::TEXTURE_BINDING;
+        let scene = RenderTargetView {
+            view: &view(texture(scene_extent, sampled)),
+            extent: scene_extent,
+            format,
+        };
+        let target = RenderTargetView {
+            view: &view(texture(scene_extent, attachment)),
+            ..scene
+        };
+        let first = RenderTargetView {
+            view: &view(texture(half, sampled)),
+            extent: half,
+            format,
+        };
+        let second = RenderTargetView {
+            view: &view(texture(half, sampled)),
+            ..first
+        };
+        assert!(validate_classic_bloom(scene, target, [first, second]).is_ok());
+
+        let wrong_metadata = RenderTargetView {
+            extent: scene_extent,
+            ..first
+        };
+        let wrong_texture_size = RenderTargetView {
+            view: &view(texture(scene_extent, sampled)),
+            ..first
+        };
+        let missing_usage = RenderTargetView {
+            view: &view(texture(half, attachment)),
+            ..first
+        };
+        for invalid in [wrong_metadata, wrong_texture_size, missing_usage] {
+            assert!(matches!(
+                validate_classic_bloom(scene, target, [first, invalid]),
+                Err(WgpuRenderError::InvalidTarget(
+                    "invalid classic bloom attachment"
+                ))
+            ));
+        }
+
+        let aliased = RenderTargetView {
+            view: &view(first.view.texture().clone()),
+            ..first
+        };
+        assert_ne!(first.view, aliased.view);
+        for (target, attachments) in [(target, [first, aliased]), (second, [first, second])] {
+            assert!(matches!(
+                validate_classic_bloom(scene, target, attachments),
+                Err(WgpuRenderError::InvalidTarget(
+                    "classic bloom attachments must use distinct textures"
+                ))
+            ));
+        }
     }
 }

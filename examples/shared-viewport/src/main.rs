@@ -5,8 +5,8 @@ mod smoke;
 use std::{cell::RefCell, env, rc::Rc, sync::Arc};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use nara_render::Extent2d;
-use nara_render::gpu::{GpuContext, GpuDeviceErrors, Renderer, WgpuImageOutput};
+use nara_render_core::Extent2d;
+use nara_render_core::gpu::{GpuContext, GpuDeviceErrors, Renderer, WgpuImageOutput};
 use open_gpui::{
     App, Bounds, ClickEvent, Context, DevicePixels, Entity, ImageTexture, ImageTextureAlpha,
     ImageTextureSampling, ImageTextureTransfer, Pixels, QuitMode, TargetedEvent, TitlebarOptions,

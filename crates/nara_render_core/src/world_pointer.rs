@@ -1,3 +1,5 @@
+//! World-space input through the last presented window geometry.
+
 use std::sync::Arc;
 
 use nara_core::{Mat3, Vec2};

@@ -56,6 +56,7 @@ fn presentation_app() -> App {
     app.add_plugins((
         SpatialPlugin,
         nara_render_2d::RenderPlugin::default(),
+        nara_render_2d::Camera2dPlugin,
         nara_render_2d::image::ImagePreparePlugin,
         SpriteRenderPlugin,
     ))

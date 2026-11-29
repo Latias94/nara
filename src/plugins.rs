@@ -147,7 +147,7 @@ impl PluginGroup for DefaultPlugins {
             feature = "render-3d",
             feature = "presentation-ui"
         ))]
-        let plugins = plugins.add_default::<nara_render::image::ImagePlugin>();
+        let plugins = plugins.add_default::<nara_render_core::image::ImagePlugin>();
         #[cfg(feature = "scene-cooked")]
         let plugins = plugins
             .add_default::<nara_scene::animation::AnimationPlugin>()
@@ -166,7 +166,7 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "render-3d")]
         let plugins = plugins.add_default::<nara_render_3d::Render3dPlugin>();
         #[cfg(feature = "debug-draw")]
-        let plugins = plugins.add_default::<nara_render::gpu::DebugDrawPlugin>();
+        let plugins = plugins.add_default::<nara_render_core::gpu::DebugDrawPlugin>();
         #[cfg(feature = "physics-2d")]
         let plugins = plugins.add_default::<nara_physics2d::Physics2dPlugin>();
         #[cfg(feature = "physics-3d")]
@@ -202,7 +202,7 @@ impl PluginGroup for DefaultPlugins {
 ))]
 mod desktop {
     use nara_app::PluginGroupBuilder;
-    use nara_render::gpu::desktop::DesktopPresentationPlugin;
+    use nara_render_core::gpu::desktop::DesktopPresentationPlugin;
 
     pub(super) fn plugins(
         plugins: PluginGroupBuilder,
@@ -216,12 +216,15 @@ mod desktop {
 
         let plugins = plugins
             .add_definition(nara_window::plugin(Some(window)))
-            .add_default::<nara_render::RenderPlugin>()
-            .add_default::<nara_render::camera::CameraRig2dPlugin>()
+            .add_default::<nara_render_core::RenderPlugin>()
             .add_default::<DesktopPresentationPlugin>();
+        #[cfg(feature = "runtime-2d")]
+        let plugins = plugins
+            .add_default::<nara_render::Camera2dPlugin>()
+            .add_default::<nara_render::camera::CameraRig2dPlugin>();
         #[cfg(feature = "presentation-2d")]
         let plugins = plugins
-            .add_default::<nara_render::image::ImagePreparePlugin>()
+            .add_default::<nara_render_core::image::ImagePreparePlugin>()
             .add_default::<nara_render::sprite_render::SpriteRenderPlugin>();
         #[cfg(feature = "presentation-ui")]
         let plugins = plugins.add_definition(primary_ui);
@@ -322,8 +325,8 @@ fn desktop_plugins_can_disable_the_builtin_ui() {
     assert!(!app.has_plugin(nara_ui::UI_PLUGIN_ID));
     assert!(
         app.world()
-            .get_non_send::<nara_render::gpu::RenderPassRegistry>()
-            .is_none()
+            .get_non_send::<nara_render_core::gpu::RenderPassRegistry>()
+            .is_none_or(|passes| passes.overlay_ids().all(|id| id != nara_ui::hud::HUD_PASS))
     );
     assert!(app.has_plugin(nara_window::WINDOW_PLUGIN_ID));
 }
