@@ -63,16 +63,20 @@ fn normal_mip_renormalizes_the_vector_without_changing_alpha_filtering() {
 
 #[test]
 fn canceled_normals_use_positive_z() {
-    let pixels = [255, 128, 127, 10, 0, 127, 128, 30];
-    assert_eq!(
-        downsample_rgba8(
-            ImageExtent::new(2, 1),
-            &pixels,
-            ImageColorSpace::Linear,
-            true,
-        ),
-        [128, 128, 255, 20],
-    );
+    for pixels in [
+        [255, 128, 127, 10, 0, 127, 128, 30],
+        [255, 128, 128, 10, 0, 128, 128, 30],
+    ] {
+        assert_eq!(
+            downsample_rgba8(
+                ImageExtent::new(2, 1),
+                &pixels,
+                ImageColorSpace::Linear,
+                true,
+            ),
+            [128, 128, 255, 20],
+        );
+    }
 }
 
 #[test]

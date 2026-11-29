@@ -1,8 +1,8 @@
 use nara_asset::{
-    AssetMeta,
+    AssetImporter, AssetMeta, AssetSourcePath, ImportedBundle,
     model::{MeshAsset, ModelAsset, SkeletonAsset},
 };
-use nara_core::{Vec2, Vec3};
+use nara_core::{Vec2, Vec3, Vec4};
 
 use super::*;
 
@@ -19,6 +19,15 @@ fn prepared(path: &str, source: impl AsRef<[u8]>) -> ValidatedScene {
         .read_bytes(path, source)
         .unwrap();
     prepare(import.into_parts().0).unwrap()
+}
+
+fn import_glb(bytes: &[u8]) -> Result<ImportedBundle, ImportError> {
+    let path = AssetSourcePath::new("assets/model.glb").unwrap();
+    let meta = meta();
+    super::super::BaoziImporter.import(
+        bytes,
+        &ImportContext::new(&meta, "test").with_source_path(&path),
+    )
 }
 
 fn encode_scene(scene: &ValidatedScene) -> (ModelAsset, Vec<ImportedProduct>) {
@@ -217,6 +226,120 @@ fn gltf_without_normals_cooks_flat_faces_and_ignores_authored_tangents() {
     assert_eq!(&normals[..3], &[Vec3::NEG_Z; 3]);
     assert_eq!(&normals[3..], &[Vec3::Y; 3]);
     assert!(mesh.attributes().tangents.is_none());
+}
+
+#[test]
+fn tangent_generation_falls_back_per_primitive_and_keeps_authored_tangents() {
+    let buffer = [
+        &[0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0][..],
+        &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        &[0.5; 6],
+        &[
+            0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0,
+        ],
+        &[0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0],
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|value| value.to_le_bytes())
+    .collect();
+    let json = br#"{
+      "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}],
+      "nodes":[{"mesh":0}], "buffers":[{"byteLength":204}],
+      "bufferViews":[
+        {"buffer":0,"byteLength":36},
+        {"buffer":0,"byteOffset":36,"byteLength":36},
+        {"buffer":0,"byteOffset":72,"byteLength":24},
+        {"buffer":0,"byteOffset":96,"byteLength":24},
+        {"buffer":0,"byteOffset":120,"byteLength":48},
+        {"buffer":0,"byteOffset":168,"byteLength":36}
+      ],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+        {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},
+        {"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"},
+        {"bufferView":3,"componentType":5126,"count":3,"type":"VEC2"},
+        {"bufferView":4,"componentType":5126,"count":3,"type":"VEC4"},
+        {"bufferView":5,"componentType":5126,"count":3,"type":"VEC3"}
+      ],
+      "images":[{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNoaPj/HwAGggL/s75RMwAAAABJRU5ErkJggg=="}],
+      "textures":[{"source":0}], "materials":[{"normalTexture":{"index":0}}],
+      "meshes":[{"primitives":[
+        {"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},
+        {"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":3},"material":0},
+        {"attributes":{"POSITION":0,"NORMAL":5,"TEXCOORD_0":2},"material":0},
+        {"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":3,"TANGENT":4},"material":0},
+        {"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0}
+      ]}]
+    }"#;
+    let bundle = import_glb(&glb(json, buffer)).unwrap();
+    let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
+    let tangents: Vec<Option<Vec<Vec4>>> = model.nodes()[0]
+        .primitives
+        .iter()
+        .map(|primitive| {
+            let mesh = MeshAsset::from_cooked(&bundle.get(primitive.mesh).unwrap().bytes).unwrap();
+            mesh.attributes().tangents.clone()
+        })
+        .collect();
+    let generated = Vec3::NEG_X.extend(1.0);
+    let authored = Vec3::Y.extend(-1.0);
+    assert_eq!(
+        tangents,
+        [
+            Some(vec![generated; 3]),
+            None,
+            None,
+            Some(vec![authored; 3]),
+            Some(vec![generated; 3])
+        ]
+    );
+}
+
+#[test]
+fn geometry_narrowing_accepts_underflow_and_rejects_non_finite_results() {
+    let tiny = f64::from(f32::from_bits(1)) / 4.0;
+    assert_eq!(
+        narrow(tiny, "position").unwrap().to_bits(),
+        0.0_f32.to_bits()
+    );
+    assert_eq!(
+        narrow(-tiny, "position").unwrap().to_bits(),
+        (-0.0_f32).to_bits()
+    );
+    for value in [2.0 * f64::from(f32::MAX), f64::INFINITY, f64::NAN] {
+        assert!(
+            narrow(value, "position")
+                .unwrap_err()
+                .to_string()
+                .contains("outside Nara's f32 range")
+        );
+    }
+}
+
+#[test]
+fn gltf_animation_reports_times_that_round_to_the_same_nanosecond() {
+    let buffer = [0.0_f32, 0.25e-9, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let json = br#"{
+      "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}], "nodes":[{}],
+      "buffers":[{"byteLength":32}],
+      "bufferViews":[{"buffer":0,"byteLength":8},{"buffer":0,"byteOffset":8,"byteLength":24}],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[2.5e-10]},
+        {"bufferView":1,"componentType":5126,"count":2,"type":"VEC3"}
+      ],
+      "animations":[{"samplers":[{"input":0,"output":1}],
+                     "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]}]
+    }"#;
+    let error = import_glb(&glb(json, buffer)).unwrap_err().to_string();
+    assert!(
+        error.contains("translation keyframe 1 rounds to the same nanosecond"),
+        "{error}"
+    );
 }
 
 #[test]

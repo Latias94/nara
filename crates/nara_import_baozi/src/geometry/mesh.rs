@@ -2,7 +2,8 @@ use baozi::{
     AttributeDomain, AttributeElement, AttributeSemanticRef, InfluenceRowRef, PrimitiveRef,
     TangentEncodingRef, TextureRole, TopologyKind, ValidatedScene,
     postprocess::{
-        ListAttribute, ListVertices, PostProcessControl, TangentOptions, TangentPolicy,
+        GeometryNumericIssue, ListAttribute, ListVertices, PostProcessControl, PostProcessRunError,
+        PreparationCause, TangentCause, TangentIssue, TangentOptions, TangentPolicy,
         TriangleLowering, TrianglePreparationOptions, list_vertices, prepare_triangles,
         triangle_vertices,
     },
@@ -22,8 +23,9 @@ pub(super) fn prepare_tangents(mut scene: ValidatedScene) -> Result<ValidatedSce
     // Stored Nara tangents are for UV0. UV1 normal maps use the renderer's derivative basis.
     for normal_domain in [Corner, Vertex] {
         for uv_domain in [Corner, Vertex] {
-            let targets: Vec<_> = primitives(&scene)
-                .filter(|&primitive| {
+            let (rows, targets): (Vec<_>, Vec<_>) = primitives(&scene)
+                .enumerate()
+                .filter(|&(_, primitive)| {
                     primitive.topology() == TopologyKind::TriangleList
                         && primitive.face_count() != 0
                         && preferred_domain(primitive, Tangent).is_none()
@@ -35,27 +37,70 @@ pub(super) fn prepare_tangents(mut scene: ValidatedScene) -> Result<ValidatedSce
                             })
                         })
                 })
-                .map(|primitive| primitive.id())
-                .collect();
-            if !targets.is_empty() {
-                scene = postprocess_scene(prepare_triangles(
-                    scene,
-                    &targets,
-                    TrianglePreparationOptions {
-                        lowering: TriangleLowering::Preserve,
-                        tangents: TangentPolicy::Generate(TangentOptions::new(
-                            normal_domain,
-                            0,
-                            uv_domain,
-                        )),
-                        ..Default::default()
-                    },
-                    PostProcessControl::default(),
-                ))?;
+                .map(|(row, primitive)| (row, primitive.id()))
+                .unzip();
+            if targets.is_empty() {
+                continue;
+            }
+            let options = TrianglePreparationOptions {
+                lowering: TriangleLowering::Preserve,
+                tangents: TangentPolicy::Generate(TangentOptions::new(normal_domain, 0, uv_domain)),
+                ..Default::default()
+            };
+            let failure =
+                match prepare_triangles(scene, &targets, options, PostProcessControl::default()) {
+                    Ok(outcome) => {
+                        scene = outcome.into_parts().0;
+                        continue;
+                    }
+                    Err(failure) => failure,
+                };
+            let (input, error) = failure.into_parts();
+            if !recoverable_tangent_error(&error) {
+                return Err(invalid(error.to_string()));
+            }
+            scene = input;
+
+            // Baozi returns the whole input on failure. Each successful retry renews the
+            // primitive IDs, while tangent-only preparation preserves their order.
+            for row in rows {
+                let target = primitives(&scene)
+                    .nth(row)
+                    .ok_or_else(|| invalid("tangent preparation lost a primitive"))?
+                    .id();
+                let result =
+                    prepare_triangles(scene, &[target], options, PostProcessControl::default());
+                scene = match result {
+                    Err(failure) if recoverable_tangent_error(failure.error()) => {
+                        failure.into_parts().0
+                    }
+                    result => postprocess_scene(result)?,
+                };
             }
         }
     }
     Ok(scene)
+}
+
+fn recoverable_tangent_error(error: &PostProcessRunError) -> bool {
+    let PostProcessRunError::Preparation { failure } = error else {
+        return false;
+    };
+    matches!(
+        failure.cause(),
+        PreparationCause::Tangent(TangentCause::Issue {
+            issue: TangentIssue::DegenerateFace { .. }
+                | TangentIssue::DegenerateUv { .. }
+                | TangentIssue::DegenerateFrame { .. }
+                | TangentIssue::MixedHandedness { .. }
+                | TangentIssue::Numerical {
+                    issue: GeometryNumericIssue::UncertainDirection
+                        | GeometryNumericIssue::UncertainUvDeterminant
+                        | GeometryNumericIssue::UncertainFrame,
+                    ..
+                },
+        })
+    )
 }
 
 pub(super) fn convert(

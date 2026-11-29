@@ -94,21 +94,25 @@ impl ProjectBackend {
                 .registry
                 .resolve(&meta)
                 .map_err(|source| AssetLoadError::ImportProduct { reference, source })?;
+            let cache_outputs = importer.caches_outputs();
             let bytes = read_bounded(file, importer.source_limit() as u64)
                 .map_err(|source| AssetLoadError::Read { id, source })?;
             let content = blake3::hash(&bytes);
             let sidecar = blake3::hash(meta.as_ron().as_bytes());
             let context = ImportContext::new(&meta, &imports.target)
+                .with_source(&source)
                 .with_project_source(&source, self.scope.clone());
-            if let Some(cached) = cached.as_ref().filter(|cached| {
-                let inputs = &cached.inputs;
-                inputs.content == content
-                    && inputs.sidecar == sidecar
-                    && inputs
-                        .dependencies
-                        .as_ref()
-                        .is_some_and(|dependencies| context.dependencies_match(dependencies))
-            }) {
+            if cache_outputs
+                && let Some(cached) = cached.as_ref().filter(|cached| {
+                    let inputs = &cached.inputs;
+                    inputs.content == content
+                        && inputs.sidecar == sidecar
+                        && inputs
+                            .dependencies
+                            .as_ref()
+                            .is_some_and(|dependencies| context.dependencies_match(dependencies))
+                })
+            {
                 return Ok(Some(Arc::clone(cached)));
             }
             *cached = None;
@@ -126,7 +130,7 @@ impl ProjectBackend {
                     dependencies,
                 }),
             });
-            if import.inputs.dependencies.is_some() {
+            if cache_outputs && import.inputs.dependencies.is_some() {
                 *cached = Some(Arc::clone(&import));
             }
             Ok(Some(import))

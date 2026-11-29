@@ -11,8 +11,8 @@ use nara_core::{EntityUuid, Quat, Vec3, Vec4};
 use nara_reflect::{ComponentFieldPath, ComponentTypeId, Schema};
 use nara_scene::{
     animation::{
-        Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe, PropertyPlaybackMode,
-        PropertyTrack,
+        Easing, KeyframeValue, PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe,
+        PropertyPlaybackMode, PropertyTrack,
     },
     spatial::Transform3d,
 };
@@ -27,6 +27,12 @@ enum AnimationError {
     MissingTickRate,
     #[error("animation target does not belong to the imported model")]
     MissingNode,
+    #[error("animation keyframe rotation must be non-zero and finite")]
+    InvalidRotation,
+    #[error(
+        "animation {field} keyframe {index} rounds to the same nanosecond as the previous keyframe"
+    )]
+    TimestampCollision { field: &'static str, index: usize },
 }
 
 pub(super) fn encode(
@@ -132,7 +138,7 @@ fn track(
         .enumerate()
         .map(|(index, (&at, value))| {
             let value = if width == 4 {
-                KeyframeValue::Quat(Quat::from_slice(value).normalize())
+                KeyframeValue::Quat(normalize_rotation(value)?)
             } else {
                 KeyframeValue::Vec3(Vec3::from_slice(value))
             };
@@ -153,7 +159,20 @@ fn track(
         ComponentFieldPath::from_fields([field]),
         keys,
     )
-    .map_err(ImportError::adapter)
+    .map_err(|error| match error {
+        // Baozi has already verified that source times are strictly increasing.
+        PropertyAnimationClipError::KeyframeOrder(index) => {
+            ImportError::adapter(AnimationError::TimestampCollision { field, index })
+        }
+        error => ImportError::adapter(error),
+    })
+}
+
+fn normalize_rotation(value: &[f32]) -> Result<Quat, ImportError> {
+    Vec4::from_slice(value)
+        .try_normalize()
+        .map(Quat::from_vec4)
+        .ok_or_else(|| ImportError::adapter(AnimationError::InvalidRotation))
 }
 
 fn tangent(value: &[f32], units_per_second: f64) -> KeyframeValue {
@@ -176,4 +195,19 @@ fn tangent(value: &[f32], units_per_second: f64) -> KeyframeValue {
 
 fn time(value: f64, units_per_second: f64) -> Result<Duration, ImportError> {
     Duration::try_from_secs_f64(value / units_per_second).map_err(ImportError::adapter)
+}
+
+#[cfg(test)]
+#[test]
+fn zero_animation_rotation_returns_an_import_error() {
+    let error = normalize_rotation(&[0.0; 4]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("animation keyframe rotation must be non-zero")
+    );
+    assert_eq!(
+        normalize_rotation(&[0.0, 0.0, 0.0, 2.0]).unwrap(),
+        Quat::IDENTITY
+    );
 }

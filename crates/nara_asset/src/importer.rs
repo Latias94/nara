@@ -51,8 +51,8 @@ pub trait AssetImporter: Send + Sync + 'static {
         DEFAULT_SOURCE_LIMIT
     }
 
-    /// Whether all inputs are available to the persistent import cache. Use the scoped companion
-    /// reader to track external project files, and return `false` for untracked inputs.
+    /// Whether Cook and the development runtime can reuse this importer's outputs. Use the
+    /// scoped companion reader to track project files, and return `false` for untracked inputs.
     fn caches_outputs(&self) -> bool {
         true
     }
@@ -541,6 +541,12 @@ impl ImporterRegistry {
         bytes: &[u8],
         ctx: &ImportContext<'_>,
     ) -> Result<(ImportedBundle, Option<DependencyManifest>), ImportError> {
+        if !self
+            .resolve_for_input(ctx.meta(), bytes.len())?
+            .caches_outputs()
+        {
+            return self.import(bytes, ctx).map(|bundle| (bundle, None));
+        }
         let mut ctx = ctx.clone();
         let recorder = DependencyRecorder::default();
         if let Some(project) = &mut ctx.project {

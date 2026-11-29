@@ -85,11 +85,12 @@ fn linear_to_srgb(value: f64) -> f64 {
     }
 }
 
-/// Renormalizes the signed RGB average, choosing +Z if the source normals cancel.
+/// Renormalizes the signed RGB average, choosing +Z when only quantization noise remains.
 fn normalize_normal(rgb: [f64; 3]) -> [u8; 3] {
     let normal = rgb.map(|value| 2.0 * value - 255.0);
     let length = normal.iter().map(|value| value * value).sum::<f64>().sqrt();
-    if length == 0.0 {
+    // One code step spans two units in the signed representation above.
+    if length < 2.0 {
         return [128, 128, 255];
     }
     normal.map(|value| (127.5 + 127.5 * (value / length)).round() as u8)

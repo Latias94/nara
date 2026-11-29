@@ -16,9 +16,9 @@ use nara_ecs::{
 
 use crate::{
     ASSET_PLUGIN_ID, Asset, AssetError, AssetEvents, AssetId as RuntimeId, AssetPath,
-    AssetPathError, AssetProductRef, AssetServer, AssetStateError, AssetStates, Assets, Handle,
-    LoadState, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource,
-    plugin::publish_asset,
+    AssetPathError, AssetProductRef, AssetServer, AssetStateError, AssetStates, AssetVersion,
+    Assets, Handle, LoadState, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode,
+    RuntimeAssetSource, plugin::publish_asset_version,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -322,10 +322,18 @@ impl<T: Asset> PreparedAsset<T> {
 
     /// Commits the value, load state, dependency edges, and asset event together.
     pub fn publish(self, world: &mut World, handle: Handle<T>) -> Result<(), AssetLoadError> {
-        if !world.contains_resource::<AssetStates>() || !world.contains_resource::<AssetEvents>() {
-            return Err(AssetLoadError::MissingPlugin);
-        }
-        publish_asset(world, handle, self.value)?;
+        let version = publication_states(world)?.next_version(handle.id())?;
+        self.publish_version(world, handle, version);
+        Ok(())
+    }
+
+    fn publish_version(
+        self,
+        world: &mut World,
+        handle: Handle<T>,
+        version: AssetVersion,
+    ) -> Option<T> {
+        let previous = publish_asset_version(world, handle, self.value, version);
         let mut states = world.resource_mut::<AssetStates>();
         states.set_dependencies(handle.id(), self.dependencies);
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -338,8 +346,24 @@ impl<T: Asset> PreparedAsset<T> {
                 imports.0.remove(&handle.id());
             }
         }
-        Ok(())
+        previous
     }
+
+    fn into_publication(self, handle: RuntimeId) -> DecodedAsset {
+        Box::new(move |world, version| {
+            self.publish_version(world, Handle::new(handle), version)
+                .map(|previous| Box::new(previous) as Box<dyn Asset>)
+        })
+    }
+}
+
+fn publication_states(world: &World) -> Result<&AssetStates, AssetLoadError> {
+    if !world.contains_resource::<AssetEvents>() {
+        return Err(AssetLoadError::MissingPlugin);
+    }
+    world
+        .get_resource::<AssetStates>()
+        .ok_or(AssetLoadError::MissingPlugin)
 }
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
@@ -404,7 +428,8 @@ impl PartialEq for RegisteredLoader {
 
 impl Eq for RegisteredLoader {}
 
-type DecodedAsset = Box<dyn FnOnce(&mut World) -> Result<(), AssetLoadError> + Send + Sync>;
+type DecodedAsset =
+    Box<dyn FnOnce(&mut World, AssetVersion) -> Option<Box<dyn Asset>> + Send + Sync>;
 
 trait ErasedLoader: Send + Sync {
     fn cooked_kind(&self) -> Option<NpakEntryKind>;
@@ -455,9 +480,7 @@ impl<L: AssetLoader> ErasedLoader for L {
         source: &RuntimeAssetSource,
     ) -> Result<DecodedAsset, AssetLoadError> {
         let prepared = prepare_asset_product(source, request.reference, self)?;
-        Ok(Box::new(move |world| {
-            prepared.publish(world, Handle::new(request.handle))
-        }))
+        Ok(prepared.into_publication(request.handle))
     }
 
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -471,9 +494,7 @@ impl<L: AssetLoader> ErasedLoader for L {
         let prepared = catch_asset_load(reference, || {
             prepare_project_product(source, import, reference, self)
         })?;
-        Ok(Box::new(move |world| {
-            prepared.publish(world, Handle::new(handle))
-        }))
+        Ok(prepared.into_publication(handle))
     }
 
     fn is_resident(&self, world: &World, handle: RuntimeId) -> bool {
@@ -757,12 +778,12 @@ fn published_project_product<'w>(
     handle: RuntimeId,
     slot: &crate::AssetSlotRevision,
 ) -> Option<(AssetProductRef, &'w RegisteredLoader)> {
-    let server = world.resource::<AssetServer>();
+    let server = world.get_resource::<AssetServer>()?;
     let reference = server.product(handle)?;
     let asset_type = server.claimed_type(handle)?;
     let loader = server.runtime.registry.loaders.get(&asset_type)?;
     (world
-        .resource::<AssetStates>()
+        .get_resource::<AssetStates>()?
         .published_slot_revision(handle)
         == Some(slot)
         && loader.0.published_slot_matches(world, handle, slot))
@@ -775,8 +796,10 @@ pub(crate) fn refresh_project_import(
     source: &RuntimeAssetSource,
     id: AssetId,
 ) -> Result<(), AssetLoadError> {
+    let states = publication_states(world)?;
     let products: Vec<_> = world
-        .resource::<PublishedProjectImports>()
+        .get_resource::<PublishedProjectImports>()
+        .ok_or(AssetLoadError::MissingPlugin)?
         .0
         .iter()
         .filter_map(|(&handle, (slot, inputs))| {
@@ -789,10 +812,34 @@ pub(crate) fn refresh_project_import(
         return Ok(());
     }
 
-    let reference = AssetProductRef::primary(id);
-    let import = match source.project_import(reference) {
-        Ok(Some(import)) => import,
-        Ok(None) => return Ok(()),
+    let staged = (|| -> Result<_, AssetLoadError> {
+        let Some(import) = source.project_import(AssetProductRef::primary(id))? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let mut removed = Vec::new();
+        let mut staged = Vec::new();
+        for (reference, handle, loader, previous) in &products {
+            if import.bundle.get(*reference).is_none() {
+                removed.push((*handle, *reference));
+                continue;
+            }
+            if import.inputs.dependencies.is_some()
+                && (Arc::ptr_eq(previous, &import.inputs) || previous == &import.inputs)
+                && states
+                    .state(*handle)
+                    .is_some_and(|state| state.load_state() == &LoadState::Loaded)
+            {
+                continue;
+            }
+            let publish = loader
+                .0
+                .read_project_import(*reference, *handle, source, &import)?;
+            staged.push((states.next_version(*handle)?, publish));
+        }
+        Ok((staged, removed))
+    })();
+    let (staged, removed) = match staged {
+        Ok(batch) => batch,
         Err(error) => {
             let message = error.to_string();
             for (_, handle, _, _) in products {
@@ -801,27 +848,20 @@ pub(crate) fn refresh_project_import(
             return Err(error);
         }
     };
-    let mut failure = None;
-    for (reference, handle, loader, previous) in products {
-        if import.inputs.dependencies.is_some()
-            && (Arc::ptr_eq(&previous, &import.inputs) || previous == import.inputs)
-            && world
-                .resource::<AssetStates>()
-                .state(handle)
-                .is_some_and(|state| state.load_state() == &LoadState::Loaded)
-        {
-            continue;
-        }
-        let result = loader
-            .0
-            .read_project_import(reference, handle, source, &import)
-            .and_then(|publish| publish(world));
-        if let Err(error) = result {
-            record_project_reload_failure(world, handle, &error.to_string());
-            failure.get_or_insert(error);
-        }
+
+    // Hold the old values until the whole batch is published. An asset's Drop can run code.
+    let mut retired = Vec::with_capacity(staged.len());
+    for (version, publish) in staged {
+        retired.extend(publish(world, version));
     }
-    failure.map_or(Ok(()), Err)
+    for (handle, reference) in removed {
+        record_project_reload_failure(
+            world,
+            handle,
+            &AssetLoadError::MissingProduct(reference).to_string(),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -876,9 +916,7 @@ fn load_sync(
     refresh: bool,
     request_load: impl FnOnce(&mut AssetServer) -> Result<RuntimeId, AssetError>,
 ) -> Result<RuntimeId, AssetLoadError> {
-    if !world.contains_resource::<AssetStates>() || !world.contains_resource::<AssetEvents>() {
-        return Err(AssetLoadError::MissingPlugin);
-    }
+    publication_states(world)?;
     let (handle, request, source, loader) = {
         let mut server = world
             .get_resource_mut::<AssetServer>()
@@ -939,6 +977,19 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
         update_loads.in_set(AssetLoadSet::Publish),
     )?;
     Ok(())
+}
+
+#[cfg(all(
+    feature = "tasks",
+    feature = "authoring",
+    feature = "hot-reload",
+    any(unix, windows),
+    not(target_arch = "wasm32")
+))]
+pub(crate) fn invalidate_pending_project_imports(world: &mut World) {
+    world
+        .resource_mut::<pending::PendingLoads>()
+        .bump_watch_epoch();
 }
 
 fn update_loads(world: &mut World) {
@@ -1012,8 +1063,14 @@ fn finish(
     handle: RuntimeId,
     result: Result<DecodedAsset, AssetLoadError>,
 ) -> Result<(), AssetLoadError> {
-    let result = result.and_then(|publish| publish(world));
-    if let Err(error) = &result {
+    let result = result.and_then(|publish| {
+        let version = publication_states(world)?.next_version(handle)?;
+        publish(world, version);
+        Ok(())
+    });
+    if let Err(error) = &result
+        && publication_states(world).is_ok()
+    {
         world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
             states.fail_loading(
                 handle,
@@ -1025,6 +1082,14 @@ fn finish(
     result
 }
 
+#[cfg(all(
+    test,
+    feature = "authoring",
+    feature = "hot-reload",
+    any(unix, windows)
+))]
+mod tests;
+
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
 mod pending {
     use nara_app::tasks::{Task, block_on, io_pool};
@@ -1035,11 +1100,22 @@ mod pending {
     type Job = Task<Result<DecodedAsset, AssetLoadError>>;
 
     #[derive(Default, Resource)]
-    pub(super) struct PendingLoads(BTreeMap<RuntimeId, PendingLoad>);
+    pub(super) struct PendingLoads {
+        loads: BTreeMap<RuntimeId, PendingLoad>,
+        watch_epoch: u64,
+    }
+
+    impl PendingLoads {
+        #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+        pub(super) fn bump_watch_epoch(&mut self) {
+            self.watch_epoch = self.watch_epoch.wrapping_add(1);
+        }
+    }
 
     struct PendingLoad {
         request: Request,
-        version: crate::AssetVersion,
+        version: AssetVersion,
+        watch_epoch: u64,
         task: Job,
     }
 
@@ -1056,30 +1132,32 @@ mod pending {
     }
 
     pub(super) fn contains(world: &World, handle: RuntimeId) -> bool {
-        world.resource::<PendingLoads>().0.contains_key(&handle)
+        world.resource::<PendingLoads>().loads.contains_key(&handle)
     }
 
     pub(super) fn take_current(world: &mut World, handle: RuntimeId) -> Option<Job> {
-        let load = world
-            .get_resource_mut::<PendingLoads>()?
-            .0
-            .remove(&handle)?;
-        load.is_current(world).then_some(load.task)
+        let mut pending = world.get_resource_mut::<PendingLoads>()?;
+        let load = pending.loads.remove(&handle)?;
+        (load.watch_epoch == pending.watch_epoch && load.is_current(world)).then_some(load.task)
+    }
+
+    fn requeue(world: &mut World, request: Request) {
+        world
+            .resource_mut::<AssetServer>()
+            .runtime
+            .requests
+            .entry(request.handle)
+            .or_insert(request);
     }
 
     pub(super) fn restart(world: &mut World) {
         let Some(mut pending) = world.get_resource_mut::<PendingLoads>() else {
             return;
         };
-        let jobs = std::mem::take(&mut pending.0);
-        for (handle, load) in jobs {
+        let jobs = std::mem::take(&mut pending.loads);
+        for load in jobs.into_values() {
             if load.is_current(world) {
-                world
-                    .resource_mut::<AssetServer>()
-                    .runtime
-                    .requests
-                    .entry(handle)
-                    .or_insert(load.request);
+                requeue(world, load.request);
             }
         }
     }
@@ -1093,29 +1171,39 @@ mod pending {
         let version = world
             .resource::<AssetStates>()
             .version(request.handle)
-            .unwrap_or(crate::AssetVersion::ZERO);
+            .unwrap_or(AssetVersion::ZERO);
         let task = io_pool().spawn(async move { loader.0.read(request, &source) });
-        world.resource_mut::<PendingLoads>().0.insert(
+        let mut pending = world.resource_mut::<PendingLoads>();
+        let watch_epoch = pending.watch_epoch;
+        pending.loads.insert(
             request.handle,
             PendingLoad {
                 request,
                 version,
+                watch_epoch,
                 task,
             },
         );
     }
 
     pub(super) fn publish_ready(world: &mut World) {
-        let completed = world.resource_scope(|world, mut pending: Mut<PendingLoads>| {
-            pending
-                .0
-                .extract_if(.., |_, load| {
-                    !load.is_current(world) || load.task.is_finished()
-                })
-                .collect::<Vec<_>>()
-        });
+        let (watch_epoch, completed) =
+            world.resource_scope(|world, mut pending: Mut<PendingLoads>| {
+                let completed = pending
+                    .loads
+                    .extract_if(.., |_, load| {
+                        !load.is_current(world) || load.task.is_finished()
+                    })
+                    .collect::<Vec<_>>();
+                (pending.watch_epoch, completed)
+            });
         for (handle, load) in completed {
-            if load.is_current(world) {
+            if !load.is_current(world) {
+                continue;
+            }
+            if load.watch_epoch != watch_epoch {
+                requeue(world, load.request);
+            } else {
                 let _ = finish(world, handle, block_on(load.task));
             }
         }
@@ -1165,14 +1253,14 @@ mod pending {
             .unwrap();
         app.update_with_delta(Duration::ZERO).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !app.world().resource::<PendingLoads>().0[&handle.id()]
+        while !app.world().resource::<PendingLoads>().loads[&handle.id()]
             .task
             .is_finished()
         {
             assert!(Instant::now() < deadline, "the asset worker did not finish");
             std::thread::yield_now();
         }
-        publish_asset(app.world_mut().unwrap(), handle, b"new".to_vec()).unwrap();
+        crate::plugin::publish_asset(app.world_mut().unwrap(), handle, b"new".to_vec()).unwrap();
         app.update_with_delta(Duration::ZERO).unwrap();
         assert_eq!(
             app.world()

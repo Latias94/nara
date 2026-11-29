@@ -105,7 +105,7 @@ fn files(main: &[u8]) -> MemoryAssetSource {
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 #[test]
-fn development_import_shares_a_non_persistent_bundle_and_refreshes_exact_products() {
+fn development_import_shares_a_cacheable_bundle_and_refreshes_exact_products() {
     use nara_asset::{
         AssetImporter, AssetMeta, AssetProductRef, ImportContext, ImportError, ImportedBundle,
         ImportedProduct, ImporterRegistry, load_asset_product_sync, reload_asset_product_sync,
@@ -120,10 +120,6 @@ fn development_import_shares_a_non_persistent_bundle_and_refreshes_exact_product
         fn version(&self) -> &str {
             "1"
         }
-        fn caches_outputs(&self) -> bool {
-            false
-        }
-
         fn import(
             &self,
             bytes: &[u8],

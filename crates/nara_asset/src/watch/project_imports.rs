@@ -50,9 +50,11 @@ impl Plugin for ProjectImportWatchPlugin {
             watcher,
             ..ProjectImportWatch::default()
         })?;
+        // First accepts watcher batches before TaskUpdate can publish finished workers.
+        app.add_systems(CoreStage::First, poll_import_changes)?;
         app.add_systems(
             CoreStage::TaskUpdate,
-            refresh_imports.after(AssetLoadSet::Publish),
+            refresh_imports.before(AssetLoadSet::Publish),
         )?;
         Ok(())
     }
@@ -87,7 +89,7 @@ impl Retry {
 }
 
 impl ProjectImportWatch {
-    fn update(&mut self, world: &mut World, source: &RuntimeAssetSource) -> Result {
+    fn poll_changes(&mut self, world: &mut World, source: &RuntimeAssetSource) -> Result {
         let now = Instant::now();
         if self
             .attach_retry
@@ -110,6 +112,8 @@ impl ProjectImportWatch {
         {
             match watcher.take_changed() {
                 Ok(true) => {
+                    #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+                    crate::runtime::invalidate_pending_project_imports(world);
                     for id in resident_project_import_sources(world) {
                         self.pending.insert(
                             id,
@@ -129,7 +133,11 @@ impl ProjectImportWatch {
                 }
             }
         }
+        Ok(())
+    }
 
+    fn refresh_pending(&mut self, world: &mut World, source: &RuntimeAssetSource) {
+        let now = Instant::now();
         let due = self
             .pending
             .extract_if(.., |_, retry| retry.due <= now)
@@ -145,7 +153,6 @@ impl ProjectImportWatch {
                 self.pending.insert(id, next);
             }
         }
-        Ok(())
     }
 }
 
@@ -172,11 +179,20 @@ pub(crate) fn project_import_mount_changed(world: &mut World, source: &RuntimeAs
     }
 }
 
-fn refresh_imports(world: &mut World) -> Result {
+fn poll_import_changes(world: &mut World) -> Result {
     let Some(source) = world.get_resource::<RuntimeAssetSource>().cloned() else {
         return Ok(());
     };
     world.resource_scope(|world, mut watch: nara_ecs::Mut<ProjectImportWatch>| {
-        watch.update(world, &source)
+        watch.poll_changes(world, &source)
     })
+}
+
+fn refresh_imports(world: &mut World) {
+    let Some(source) = world.get_resource::<RuntimeAssetSource>().cloned() else {
+        return;
+    };
+    world.resource_scope(|world, mut watch: nara_ecs::Mut<ProjectImportWatch>| {
+        watch.refresh_pending(world, &source);
+    });
 }

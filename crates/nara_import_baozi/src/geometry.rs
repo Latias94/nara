@@ -327,7 +327,7 @@ fn affine(matrix: baozi::Mat4) -> Result<Affine3A, ImportError> {
 
 fn narrow(value: f64, field: &str) -> Result<f32, ImportError> {
     let narrowed = value as f32;
-    if !narrowed.is_finite() || (value != 0.0 && narrowed == 0.0) {
+    if !narrowed.is_finite() {
         return Err(invalid(format!(
             "{field} component {value} is outside Nara's f32 range"
         )));

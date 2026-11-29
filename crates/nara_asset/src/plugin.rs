@@ -2,7 +2,8 @@ use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, Plug
 use nara_ecs::{Mut, World};
 
 use crate::{
-    Asset, AssetError, AssetEvents, AssetServer, AssetStateError, AssetStates, Assets, Handle,
+    Asset, AssetError, AssetEvents, AssetServer, AssetStateError, AssetStates, AssetVersion,
+    Assets, Handle,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -61,16 +62,27 @@ pub(crate) fn publish_asset<T: Asset>(
     handle: Handle<T>,
     value: T,
 ) -> Result<(), AssetStateError> {
+    let version = world.resource::<AssetStates>().next_version(handle.id())?;
+    publish_asset_version(world, handle, value, version);
+    Ok(())
+}
+
+pub(crate) fn publish_asset_version<T: Asset>(
+    world: &mut World,
+    handle: Handle<T>,
+    value: T,
+    version: AssetVersion,
+) -> Option<T> {
     world.init_resource::<Assets<T>>();
     world.resource_scope(|world, mut assets: Mut<Assets<T>>| {
         world.resource_scope(|world, mut states: Mut<AssetStates>| {
-            assets.commit_loaded(
+            assets.commit_loaded_version(
                 handle,
                 value,
+                version,
                 &mut states,
                 &mut world.resource_mut::<AssetEvents>(),
             )
         })
-    })?;
-    Ok(())
+    })
 }

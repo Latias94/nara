@@ -136,16 +136,30 @@ impl<T: Asset> Assets<T> {
         states: &mut AssetStates,
         events: &mut AssetEvents,
     ) -> Result<AssetVersion, AssetStateError> {
+        let version = states.next_version(handle.id())?;
+        self.commit_loaded_version(handle, value, version, states, events);
+        Ok(version)
+    }
+
+    /// Commits a preflighted version and gives the caller control over when the old value drops.
+    pub(crate) fn commit_loaded_version(
+        &mut self,
+        handle: Handle<T>,
+        value: T,
+        version: AssetVersion,
+        states: &mut AssetStates,
+        events: &mut AssetEvents,
+    ) -> Option<T> {
         let id = handle.id();
-        let version = states.next_version(id)?;
-        let kind = if self.insert(handle, value).is_some() {
+        let previous = self.insert(handle, value);
+        let kind = if previous.is_some() {
             AssetEventKind::Modified
         } else {
             AssetEventKind::Added
         };
         states.set_loaded(id, version, self.slot_revision(handle));
         events.push(id, version, kind);
-        Ok(version)
+        previous
     }
 
     /// Records a load error while keeping the last loaded value available.

@@ -268,13 +268,8 @@ fn material_descriptor(
 
 fn emissive(material: MaterialRef<'_>, texture_strength: f32) -> Result<Vec3, &'static str> {
     let rgb = material.factors().emission().effective_rgb();
-    let scaled = rgb.map(|value| value * f64::from(texture_strength));
-    let narrowed = scaled.map(|value| value as f32);
-    if scaled
-        .into_iter()
-        .zip(narrowed)
-        .any(|(wide, narrow)| !narrow.is_finite() || (wide != 0.0 && narrow == 0.0))
-    {
+    let narrowed = rgb.map(|value| (value * f64::from(texture_strength)) as f32);
+    if narrowed.iter().any(|value| !value.is_finite()) {
         return Err("effective emissive factor exceeds the f32 range");
     }
     Ok(Vec3::from_array(narrowed))

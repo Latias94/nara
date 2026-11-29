@@ -287,6 +287,25 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
 }
 
 #[test]
+fn emissive_components_can_round_to_zero_but_cannot_overflow() {
+    let report = gltf(&png());
+    let material = report
+        .scene()
+        .materials()
+        .find(|material| material.name() == Some("Surface"))
+        .unwrap();
+    let tiny = f32::from_bits(1);
+    assert_eq!(
+        emissive(material, tiny).unwrap(),
+        Vec3::new(0.0, tiny, 2.0 * tiny)
+    );
+    assert_eq!(
+        emissive(material, f32::MAX),
+        Err("effective emissive factor exceeds the f32 range")
+    );
+}
+
+#[test]
 fn obj_uses_rough_diffuse_and_the_mtl_qualified_image() {
     let report = obj("");
     let meta = meta();
