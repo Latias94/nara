@@ -556,6 +556,20 @@ fn cursor_hint(icon: FretCursor) -> WindowCursorHint {
         FretCursor::Crosshair => Override(CursorIcon::Crosshair),
         FretCursor::Grab => Override(CursorIcon::Grab),
         FretCursor::Grabbing => Override(CursorIcon::Grabbing),
+        FretCursor::EwResize => Override(CursorIcon::EwResize),
+        FretCursor::NsResize => Override(CursorIcon::NsResize),
+        FretCursor::NeswResize => Override(CursorIcon::NeswResize),
+        FretCursor::NwseResize => Override(CursorIcon::NwseResize),
+        FretCursor::ColResize => Override(CursorIcon::ColResize),
+        FretCursor::RowResize => Override(CursorIcon::RowResize),
+        FretCursor::Move => Override(CursorIcon::Move),
+        FretCursor::NotAllowed => Override(CursorIcon::NotAllowed),
+        FretCursor::Wait => Override(CursorIcon::Wait),
+        FretCursor::Progress => Override(CursorIcon::Progress),
+        FretCursor::Help => Override(CursorIcon::Help),
+        FretCursor::Copy => Override(CursorIcon::Copy),
+        FretCursor::ZoomIn => Override(CursorIcon::ZoomIn),
+        FretCursor::ZoomOut => Override(CursorIcon::ZoomOut),
     }
 }
 

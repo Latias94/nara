@@ -1,18 +1,25 @@
 use std::{sync::mpsc, time::Duration};
 
+use fret_render::{Color as FretColor, DrawCmd, DrawList, Rect, UiSurface};
+use fret_wgpu::{PassTargetKey, UiPassState, WgpuUiRenderer};
 use nara::{
+    core::Mat4,
     prelude::*,
     render_core::{
-        ExtractedViews, RenderWindowPacket, build_image_render_frame_packet,
-        runtime_integration::build_window_overlay_frame_packet,
+        ExtractedViews, RenderWindowPacket, ViewDimension, build_image_render_frame_packet,
+        graph::PassId, runtime_integration::build_window_overlay_frame_packet,
     },
-    render_wgpu::{GpuContext, RenderInput, Renderer, WgpuImageOutput, wgpu},
+    render_wgpu::{
+        GpuContext, RenderInput, RenderPass, RenderPassContext, Renderer, WgpuImageOutput,
+        WgpuRenderError, wgpu,
+    },
     window::{WindowId, WindowResolution},
 };
 
 use crate::{BridgeResult, FretBridge, SharedUi, setup_scene};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+const PANEL_CENTER: Vec3 = Vec3::new(2.1, 0.0, -1.0);
 
 pub(crate) fn verify() -> BridgeResult<()> {
     let gpu = GpuContext::request(
@@ -106,7 +113,21 @@ pub(crate) fn verify() -> BridgeResult<()> {
                 timeout: Some(TIMEOUT),
             })?;
             if warm_frame == 9 {
-                captures.push(read_image(&gpu, &output)?);
+                let pixels = read_image(&gpu, &output)?;
+                drop(output);
+                if !menu {
+                    frame_index += 1;
+                    let packet = build_image_render_frame_packet(
+                        runtime.generation().into(),
+                        frame_index,
+                        views,
+                        image,
+                    )?
+                    .ok_or("missing world panel frame")?;
+                    let input = RenderInput::capture(world, packet);
+                    verify_world_panel(&gpu, &mut renderer, world, &input, &pixels)?;
+                }
+                captures.push(pixels);
             }
         }
     }
@@ -137,6 +158,140 @@ pub(crate) fn verify() -> BridgeResult<()> {
         gpu.adapter().get_info().backend,
     );
     Ok(())
+}
+
+fn verify_world_panel(
+    gpu: &GpuContext,
+    renderer: &mut Renderer,
+    world: &World,
+    input: &RenderInput,
+    baseline: &[[u8; 4]],
+) -> BridgeResult<()> {
+    let control = capture_world_panel(gpu, renderer, world, input, wgpu::CompareFunction::Always)?;
+    let occlusion = capture_world_panel(
+        gpu,
+        renderer,
+        world,
+        input,
+        wgpu::CompareFunction::GreaterEqual,
+    )?;
+    let extent = input.packet().target().extent();
+    let [view] = world.resource::<ExtractedViews>().as_slice() else {
+        return Err("world panel probe expected one camera".into());
+    };
+    for (point, occluded) in [
+        (PANEL_CENTER - Vec3::X * 0.9, true),
+        (PANEL_CENTER + Vec3::X * 0.9, false),
+    ] {
+        let pixel = view
+            .world_to_viewport_3d(point)
+            .filter(|p| (0.0..extent.width as f32).contains(&p.x))
+            .filter(|p| (0.0..extent.height as f32).contains(&p.y))
+            .ok_or("world panel sample projects outside the image")?;
+        let index = (pixel.y as u32 * extent.width + pixel.x as u32) as usize;
+        let before = baseline[index];
+        let panel = control[index];
+        let after = occlusion[index];
+        let panel_green = panel[1].saturating_sub(panel[0].max(panel[2])) >= 64;
+        let expected = if occluded { before } else { panel };
+        if !panel_green || panel == before || after != expected {
+            return Err(format!(
+                "reverse-Z panel sample at {pixel:?} with occluded={occluded}: baseline {before:?}, control {panel:?}, actual {after:?}"
+            )
+            .into());
+        }
+    }
+    println!("Reverse-Z Fret panel passed visible and mesh-occluded pixel readback");
+    Ok(())
+}
+
+fn capture_world_panel(
+    gpu: &GpuContext,
+    renderer: &mut Renderer,
+    world: &World,
+    input: &RenderInput,
+    compare: wgpu::CompareFunction,
+) -> BridgeResult<Vec<[u8; 4]>> {
+    let id = PassId("fret.world-panel-probe");
+    renderer.passes_mut().register_view_overlay(
+        ViewDimension::ThreeD,
+        id,
+        WorldPanel::new(gpu.device(), compare),
+    )?;
+    let result = renderer.render_to_image(world, input);
+    renderer.passes_mut().remove_view_overlay(id);
+    let (output, _) = result?;
+    read_image(gpu, &output)
+}
+
+struct WorldPanel {
+    renderer: WgpuUiRenderer,
+    state: UiPassState,
+    draw_list: DrawList,
+    compare: wgpu::CompareFunction,
+}
+
+impl WorldPanel {
+    const BOUNDS: Rect = Rect::new(0.0, 0.0, 220.0, 80.0);
+
+    fn new(device: &wgpu::Device, compare: wgpu::CompareFunction) -> Self {
+        let renderer = WgpuUiRenderer::new(device);
+        let state = renderer.create_pass_state();
+        let mut draw_list = DrawList::new();
+        draw_list.push(DrawCmd::SdfQuad {
+            bounds: Self::BOUNDS,
+            fill: FretColor::from_linear(0.0, 1.0, 0.0, 1.0),
+            border_color: FretColor::TRANSPARENT,
+            border_width: Default::default(),
+            corners: Default::default(),
+            shadow_blur: 0.0,
+            opacity: 1.0,
+        });
+        Self {
+            renderer,
+            state,
+            draw_list,
+            compare,
+        }
+    }
+}
+
+impl RenderPass for WorldPanel {
+    fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        let view = context
+            .active_view()
+            .and_then(|view| view.mapping_3d())
+            .ok_or(WgpuRenderError::InvalidTarget("missing world panel camera"))?;
+        let depth = context
+            .view_depth()
+            .ok_or(WgpuRenderError::InvalidTarget("missing reverse-Z depth"))?;
+        let target = PassTargetKey::new(context.target.format, Some(depth.format), 1)
+            .with_depth_compare(self.compare);
+        let surface = UiSurface::WorldSpace3D {
+            width: Self::BOUNDS.width,
+            height: Self::BOUNDS.height,
+            pixels_per_unit: 100.0,
+            model_matrix: Mat4::from_translation(PANEL_CENTER).to_cols_array_2d(),
+        };
+        self.renderer
+            .prepare(
+                &mut self.state,
+                context.queue,
+                &self.draw_list,
+                target,
+                surface,
+            )
+            .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
+        let mut pass = context
+            .begin_color_pass_with_view_depth("fret.world-panel-probe", wgpu::LoadOp::Load)
+            .ok_or(WgpuRenderError::InvalidTarget("missing world panel pass"))?;
+        self.renderer.render(
+            &self.state,
+            &mut pass,
+            view.world_to_clip_matrix().to_cols_array_2d(),
+        );
+        Ok(())
+    }
 }
 
 fn read_image(gpu: &GpuContext, output: &WgpuImageOutput) -> BridgeResult<Vec<[u8; 4]>> {

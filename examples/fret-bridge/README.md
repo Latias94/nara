@@ -24,8 +24,8 @@ cargo run --locked --manifest-path $manifest
   provider supplies input and reports rumble as unavailable.
 - Pass `-- --menu` to open the HUD without the scene. Pass `-- --template path/to/hud.fret` to
   watch and reload an editable copy of `assets/hud.fret` as it changes.
-- Focus **Callsign** to edit text. The bridge updates the window's IME area from the caret in the
-  presented HUD. The bundled font subset covers the CJK characters used by the example probe.
+- Focus **Callsign** to edit text. The bridge publishes Fret's IME area after the matching frame
+  presents. The bundled font subset covers the CJK characters used by the example probe.
 
 ## Verification
 
@@ -39,12 +39,10 @@ cargo run --locked --manifest-path $manifest -- --verify-window --menu
 cargo run --locked --manifest-path $manifest --features stock-ui -- --verify-window
 ```
 
-The GPU probe checks pixel readback from PBR and menu frames. The window probe exercises the
-scheduled input path with a synthetic seat. Keep the window visible and focused so the operating
-system can maintain composition. The probe checks UI and gameplay actions, cursor layers, CJK
-composition and the candidate area, steady rendering, audio submission, and the targeted rumble
-request. Native IME candidate selection, audible output, and motor response require their
-respective platform input methods and devices.
-
-The example uses a screen overlay. A world-space panel needs a Fret render pipeline that accepts
-Nara's reverse-Z depth comparison.
+The GPU probe reads back PBR and menu frames and verifies that scene geometry occludes a
+world-space panel using Nara's reverse-Z depth. The window probe exercises the scheduled input
+path with a synthetic seat. Keep the window visible and focused so the operating system can
+maintain composition. The probe checks UI and gameplay actions, cursor layers, CJK composition
+and the candidate area, steady rendering, audio submission, and the targeted rumble request.
+Native IME candidate selection, audible output, and motor response require their respective
+platform input methods and devices.

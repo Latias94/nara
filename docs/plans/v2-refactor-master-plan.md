@@ -910,16 +910,17 @@ changes. The default graph uses the vendored Winit and omits `fret-host`, `nara_
 On Windows with an RTX 4090, DX12 and Vulkan matched 13,608 HUD pixels across the PBR and
 zero-camera readbacks. The window probes on both backends checked input consumption and
 gameplay passthrough, cursor layers, ECS actions, audio submission, and the originating
-gamepad's rumble request. CJK preedit moved the logical candidate area with the caret after
-presentation, then the commit changed the HUD. Each mode observed eight steady frames with
-zero Nara buffer or texture creations, zero net growth in Fret's buffer and texture counters, and
-zero Fret instance or atlas upload bytes. Twelve bridge tests passed, including a real file
-notification that retained the HUD during an invalid edit and applied the subsequent valid edit.
-Native candidate selection and physical audio
-and rumble were outside those probes. The pinned Fret release supplies six cursor icons and
-uses a fixed depth comparison for world-space UI, so the bridge exercises the screen overlay.
+gamepad's rumble request. With Fret revision `36ed0d851f`, the host IME query supplied the logical
+candidate area. It widened as CJK preedit grew, and the commit changed the presented draw list.
+Each mode observed eight steady frames with zero Nara buffer or texture creations, zero net
+growth in Fret's buffer and texture counters, and zero Fret instance or atlas upload bytes.
+Thirteen bridge tests passed. A file watcher retained the HUD during an invalid edit and applied
+the subsequent valid edit.
+Both backends also verified that a Fret world-space panel respects Nara's reverse-Z depth.
+The cursor mapping test covers all 20 Fret cursor icons. Native candidate selection and physical
+audio and rumble require separate device checks.
 [Integration notes](../architecture/baozi-and-fret-integration.md#fret) record the host-side
-decisions and remaining Fret interfaces.
+decisions and verification results.
 
 The active Nara and Open-GPUI lockfiles each resolve one crates.io `wgpu` 30.0.2. Both Windows
 backends passed the immediate-data tile and sprite regression and the shared viewport's native
@@ -1010,7 +1011,7 @@ uses CPAL 0.18.2 with PipeWire and the ALSA fallback.
 
 Windows passed 101 focused input and audio tests, including the default audio output probe
 and two sequential Windows Gaming Input lifecycles. Night Relay passed 37 tests, and the Fret
-bridge passed 12 tests with all features. The Fret window probe passed on DX12 and Vulkan
+bridge passed 13 tests with all features. The Fret window probe passed on DX12 and Vulkan
 with both one PBR camera and zero cameras. Each run reported eight steady frames with zero
 GPU buffer or texture creation and zero Fret instance or atlas uploads.
 

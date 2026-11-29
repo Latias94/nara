@@ -42,7 +42,6 @@ struct OverlayGpu {
     device: wgpu::Device,
     renderer: WgpuUiRenderer,
     state: UiPassState,
-    prepared: Option<(u64, PassTargetKey, UiSurface)>,
 }
 
 impl OverlayGpu {
@@ -53,7 +52,6 @@ impl OverlayGpu {
             device: device.clone(),
             renderer,
             state,
-            prepared: None,
         }
     }
 }
@@ -130,30 +128,17 @@ impl RenderPass for Overlay {
             _ => ColorTransfer::Linear,
         };
         gpu.state.set_target_encoding(transfer);
-        let target_key = PassTargetKey {
-            color_format: format,
-            depth_format: None,
-            sample_count: 1,
-        };
-        let prepared = (ui.hud.revision(), target_key, surface);
-        let (instance_upload_bytes, atlas_upload_bytes) = if gpu.prepared == Some(prepared) {
-            (0, 0)
-        } else {
-            gpu.prepared = None;
-            let stats = gpu
-                .renderer
-                .prepare_with_fonts(
-                    &mut gpu.state,
-                    context.queue,
-                    ui.hud.draw_list(),
-                    target_key,
-                    surface,
-                    |font| ui.hud.font(font),
-                )
-                .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
-            gpu.prepared = Some(prepared);
-            (stats.instance_upload_bytes, stats.atlas_upload_bytes)
-        };
+        let stats = gpu
+            .renderer
+            .prepare_with_fonts(
+                &mut gpu.state,
+                context.queue,
+                ui.hud.draw_list(),
+                PassTargetKey::new(format, None, 1),
+                surface,
+                |font| ui.hud.font(font),
+            )
+            .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
         {
             let mut pass = context.begin_color_pass("fret.hud", wgpu::LoadOp::Load);
             gpu.renderer
@@ -163,9 +148,9 @@ impl RenderPass for Overlay {
         let work = FretFrameWork {
             new_buffers: (after.0 - before.0).max(0),
             new_textures: (after.1 - before.1).max(0),
-            instance_upload_bytes,
-            atlas_upload_bytes,
-            draw_calls: gpu.state.last_stats().draw_calls,
+            instance_upload_bytes: stats.instance_upload_bytes,
+            atlas_upload_bytes: stats.atlas_upload_bytes,
+            draw_calls: stats.draw_calls,
         };
         ui.last_work = work;
         if let RenderFrameTarget::Window(window) = target {

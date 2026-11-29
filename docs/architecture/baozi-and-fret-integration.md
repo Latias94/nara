@@ -65,25 +65,34 @@ from the adapter. [glTF locators in the adapter](../../crates/nara_import_baozi/
 The bridge records into Nara's final render pass using the same device, queue, and encoder.
 Cargo identifies a package by its source as well as its name and version. The old WGPU Git
 pin also lacked the `TextureFormat::is_srgb()` method Fret calls. Nara, the bridge, and the
-companion Open-GPUI integration now resolve the crates.io `wgpu 30.0.2` release. The bridge
-uses Nara's vendored Winit and Fret's hostless crates.
+companion Open-GPUI integration resolve the crates.io `wgpu 30.0.2` release. The bridge
+uses Nara's vendored Winit and four hostless Fret crates at revision `36ed0d851f`.
 [Dependency contract](adr/ADR-001-workspace-and-dependency-law.md)
 · [Bridge manifest](../../examples/fret-bridge/Cargo.toml)
 
-Fret can upload instance data when it prepares an unchanged, nonempty draw list. The host
-retains Fret's prepared pass state until the draw revision, surface, or attachment format
-changes. DX12 and Vulkan each presented eight steady frames with zero instance and atlas
-upload bytes, zero Nara buffer and texture creations, and zero net growth in Fret's native
-buffer and texture counters. The bridge kept the same registration contract when Nara
-split the renderer into graph nodes. Both backends revalidated the PBR and zero-camera
-paths. [Overlay](../../examples/fret-bridge/src/overlay.rs)
+The previous Fret revision uploaded instance data when preparing an unchanged nonempty draw
+list, so the host cached preparation. Fret now tracks the draw-list identity and revision, render
+target, queue, and renderer resources. The bridge retains its draw list when layout or paint
+invalidation produces the same commands and glyphs, as when the pointer hovers over static text.
+It retains one pass state per target and calls Fret's preparation each frame. DX12 and Vulkan each
+passed eight steady frames per window mode on Windows. Fret reported zero instance and atlas
+uploads and zero net growth in its native buffer and texture counters. Nara created zero buffers
+or textures during the sample.
+[Overlay](../../examples/fret-bridge/src/overlay.rs)
+
+`PassTargetKey::with_depth_compare` now lets Fret share Nara's reverse-Z scene depth. The
+offscreen probe renders a `WorldSpace3D` panel in the 3D view overlay and compares `GreaterEqual`
+with an `Always` control and a panel-free capture. Both Windows backends passed the visible and
+mesh-occluded pixel checks. The interactive HUD records into final color as a screen overlay.
+[GPU probe](../../examples/fret-bridge/src/gpu_probe.rs)
 
 ### Input and IME
 
-Fret's current input response identifies consumed events, action and cue output, and six cursor
-icons. Nara maps those icons to its cursor layers, preserves unconsumed gameplay input, and
-targets rumble at the controller that activated the UI. The window probe covers ECS actions,
-audio submission, and the rumble request. It uses a synthetic seat on the actual window.
+Fret's input response identifies consumed events and reports a cursor. The bridge maps all 20
+Fret cursors, including resize, move, and status cursors, to Nara's cursor layers. It preserves
+unconsumed gameplay input and targets rumble at the controller that activated the UI. The window
+probe covers ECS actions, audio submission, and the rumble request with a synthetic seat on the
+actual window.
 [Input bridge](../../examples/fret-bridge/src/input.rs)
 · [Window probe](../../examples/fret-bridge/src/probe.rs)
 
@@ -92,21 +101,16 @@ rumble on Windows and for evdev on Linux. The reusable Windows provider supplies
 force feedback disabled. On macOS the bridge uses the main-thread GameController provider,
 which reports rumble as unavailable. [Bridge entry point](../../examples/fret-bridge/src/main.rs)
 
-Fret receives CJK preedit and commit events. The bridge derives the candidate area from Fret's
-active UTF-16 caret and laid-out text bounds. It publishes the area in logical pixels when the
-corresponding swapchain frame presents and clears it on surface invalidation. Fret's Parley
-dependency also needed its `complex-scripts` feature for CJK segmentation. Both Windows
-backends passed candidate movement and commit checks. Native candidate selection and physical
-audio and haptics require separate device checks. [HUD](../../examples/fret-bridge/src/hud.rs)
+Fret receives CJK preedit and commit events. After layout and extraction, the bridge reads
+`UiTree::ime_query()` and publishes its surface-local logical area when the corresponding
+swapchain frame presents. Fret reports the marked text area during composition and the caret
+area otherwise. The bridge clears the window intent on surface invalidation. It enables
+dictionary segmentation through `fret-core/complex-scripts`. Both Windows backends verified that
+the area grows with the preedit and that committing CJK text changes the presented draw list.
+A test at 2× scale checks the logical bounds of the marked text and the post-commit caret.
+[HUD](../../examples/fret-bridge/src/hud.rs)
 
-### Fret interfaces that would help
-
-- **Depth comparison in `PassTargetKey`.** The current Fret world-space pipeline uses
-  `LessEqual`. Exposing the depth comparison would let Fret record a panel into Nara's
-  reverse-Z view pass with `GreaterEqual` and participate in world occlusion. Both
-  the pipeline descriptor and its cache key need the comparison.
-- **Host IME query.** A public composition intent and logical candidate rectangle would let
-  hosts use the same caret and layout calculation without reconstructing it in each bridge.
-- **Cursor and text configuration.** More resize and status cursor icons would improve host
-  mapping. A Fret feature forwarding Parley's `complex-scripts` setting would let hosts
-  opt into dictionary segmentation through Fret's dependency surface.
+Fret also exposes a password IME purpose. Nara's `WindowImeState` carries enablement and a
+candidate area, which are sufficient for the example's plain-text callsign field. Native
+candidate selection and physical audio and haptics require separate device checks.
+[Window IME state](../../crates/nara_window/src/lib.rs)

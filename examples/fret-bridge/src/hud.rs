@@ -58,9 +58,8 @@ pub(crate) struct Hud {
     mounted: MountedBlueprint,
     text: TextLayoutCache,
     draw_list: DrawList,
-    next_draw_list: DrawList,
+    scratch_draw_list: DrawList,
     prepared_layout: Option<((f32, f32), f32)>,
-    revision: u64,
     source: Option<LiveSource>,
 }
 
@@ -100,9 +99,8 @@ impl Hud {
             mounted,
             text,
             draw_list: DrawList::new(),
-            next_draw_list: DrawList::new(),
+            scratch_draw_list: DrawList::new(),
             prepared_layout: None,
-            revision: 0,
             source: source.map(LiveSource::new).transpose()?,
         };
         hud.reload_source(true);
@@ -135,12 +133,7 @@ impl Hud {
             }
         }
         let metrics = (size, scale);
-        let needs_paint = self.tree.dirty_nodes().iter().any(|&node| {
-            self.tree
-                .dirty_flags(node)
-                .intersects(DirtyFlags::LAYOUT | DirtyFlags::PAINT)
-        });
-        if self.prepared_layout != Some(metrics) || needs_paint {
+        if self.prepared_layout != Some(metrics) || self.tree.has_dirty_visuals() {
             layout_tree(
                 &mut self.tree,
                 ViewportMetrics::new(size),
@@ -162,14 +155,13 @@ impl Hud {
                 self.mounted.root(),
                 &mut self.text,
                 scale,
-                &mut self.next_draw_list,
+                &mut self.scratch_draw_list,
             );
-            // The embedded font collection is fixed, and glyph IDs retain their font instances.
-            if self.draw_list.commands != self.next_draw_list.commands
-                || self.draw_list.glyphs != self.next_draw_list.glyphs
+            // Fret also invalidates paint for interactions without an authored visual change.
+            if self.draw_list.commands() != self.scratch_draw_list.commands()
+                || self.draw_list.glyphs() != self.scratch_draw_list.glyphs()
             {
-                mem::swap(&mut self.draw_list, &mut self.next_draw_list);
-                self.revision = self.revision.wrapping_add(1);
+                mem::swap(&mut self.draw_list, &mut self.scratch_draw_list);
             }
             self.prepared_layout = Some(metrics);
         }
@@ -179,10 +171,6 @@ impl Hud {
 
     pub(crate) fn draw_list(&self) -> &DrawList {
         &self.draw_list
-    }
-
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision
     }
 
     pub(crate) fn font(&self, id: u32) -> Option<FontSource<'_>> {
@@ -198,31 +186,14 @@ impl Hud {
 
     /// Returns the candidate area in logical pixels after preparing the frame.
     pub(crate) fn ime_state(&self) -> WindowImeState {
-        let editing = self.tree.focused().and_then(|node| {
-            self.tree
-                .text_edit(node)
-                .filter(|edit| edit.is_editing())
-                .map(|edit| (node, edit))
-        });
-        let Some((node, edit)) = editing else {
+        let Some(query) = self.tree.ime_query() else {
             return WindowImeState::default();
         };
-        // The end of Fret's ordered selection range can differ from the active caret.
-        let caret = edit.draft()[..edit.caret()].encode_utf16().count();
-        let candidate_rect = self
-            .tree
-            .bounds_for_range(node, caret..caret)
-            .filter(|rect| {
-                [rect.x, rect.y, rect.width, rect.height]
-                    .into_iter()
-                    .all(f32::is_finite)
-            })
-            .map(|rect| {
-                WindowImeRect::new(
-                    [rect.x, rect.y],
-                    [rect.width.max(1.0), rect.height.max(1.0)],
-                )
-            });
+        let rect = query.cursor_area;
+        let candidate_rect = [rect.x, rect.y, rect.width, rect.height]
+            .into_iter()
+            .all(f32::is_finite)
+            .then(|| WindowImeRect::new([rect.x, rect.y], [rect.width, rect.height]));
         WindowImeState {
             enabled: true,
             candidate_rect,
@@ -351,6 +322,26 @@ mod tests {
     }
 
     #[test]
+    fn hover_reuses_the_draw_list_until_the_paint_changes() -> BridgeResult<()> {
+        let mut hud = Hud::new(None)?;
+        hud.prepare(SURFACE)?;
+        let initial = hud.draw_list().cache_key();
+
+        for (y, key, repaint) in [(42.0, "title", false), (100.0, "pulse", true)] {
+            let hover = hud.dispatch(InputEvent::PointerMove {
+                id: PointerId::Mouse,
+                x: 72.0,
+                y,
+                delta: [0.0, 1.0],
+            });
+            assert_eq!(hover.target.and_then(|node| hud.tree.key(node)), Some(key));
+            hud.prepare(SURFACE)?;
+            assert_eq!(hud.draw_list().cache_key() != initial, repaint);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn changed_blueprint_repaints_and_retains_focus_and_scroll() -> BridgeResult<()> {
         let mut hud = Hud::new(None)?;
         hud.prepare(SURFACE)?;
@@ -377,7 +368,7 @@ mod tests {
         let scroll = hud.tree.scroll_offset(guide);
         assert!(scroll[1] > 0.0);
         hud.prepare(SURFACE)?;
-        let revision = hud.revision();
+        let draw_key = hud.draw_list().cache_key();
         let before = hud.draw_list().fingerprint();
 
         let changed = EMBEDDED_HUD.replace("Beacon controls", "Flight controls");
@@ -386,13 +377,14 @@ mod tests {
         assert_eq!(hud.tree.focused(), Some(focused));
         assert_eq!(hud.tree.scroll_offset(guide), scroll);
         assert_ne!(hud.draw_list().fingerprint(), before);
-        assert_eq!(hud.revision(), revision + 1);
+        let changed_key = hud.draw_list().cache_key();
+        assert_ne!(changed_key, draw_key);
 
         patch(&mut hud, &format!("// Comment-only change\n{changed}"))?;
         hud.prepare(SURFACE)?;
-        assert_eq!(hud.revision(), revision + 1);
+        assert_eq!(hud.draw_list().cache_key(), changed_key);
         hud.prepare(SURFACE)?;
-        assert_eq!(hud.revision(), revision + 1);
+        assert_eq!(hud.draw_list().cache_key(), changed_key);
         Ok(())
     }
 
@@ -402,9 +394,9 @@ mod tests {
         let changed = EMBEDDED_HUD.replace("hud.pulse", "hud.transmit");
         patch(&mut hud, &changed)?;
         hud.prepare(SURFACE)?;
-        let revision = hud.revision();
+        let draw_key = hud.draw_list().cache_key();
         let fingerprint = hud.draw_list().fingerprint();
-        let glyphs = &hud.draw_list().glyphs;
+        let glyphs = hud.draw_list().glyphs();
         assert!(!glyphs.is_empty());
         assert!(
             glyphs
@@ -415,7 +407,7 @@ mod tests {
         for invalid in ["template Hud {", "template Wrong { box; }"] {
             assert!(patch(&mut hud, invalid).is_err());
             hud.prepare(SURFACE)?;
-            assert_eq!(hud.revision(), revision);
+            assert_eq!(hud.draw_list().cache_key(), draw_key);
             assert_eq!(hud.draw_list().fingerprint(), fingerprint);
         }
 
@@ -473,61 +465,71 @@ mod tests {
         let mut hud = Hud::new(Some(path.clone()))?;
         hud.prepare(SURFACE)?;
         assert!(
-            matches!(hud.draw_list().commands.as_slice(), [DrawCmd::SdfQuad { bounds, .. }] if bounds.width == 64.0)
+            matches!(hud.draw_list().commands(), [DrawCmd::SdfQuad { bounds, .. }] if bounds.width == 64.0)
         );
-        let revision = hud.revision();
+        let draw_key = hud.draw_list().cache_key();
         let fingerprint = hud.draw_list().fingerprint();
 
         fs::write(&path, BROKEN)?;
         wait_for_edit(&mut hud, BROKEN)?;
-        assert_eq!(hud.revision(), revision);
+        assert_eq!(hud.draw_list().cache_key(), draw_key);
         assert_eq!(hud.draw_list().fingerprint(), fingerprint);
 
         fs::write(&path, UPDATED)?;
         wait_for_edit(&mut hud, UPDATED)?;
-        assert_eq!(hud.revision(), revision + 1);
+        assert_ne!(hud.draw_list().cache_key(), draw_key);
         assert!(
-            matches!(hud.draw_list().commands.as_slice(), [DrawCmd::SdfQuad { bounds, .. }] if bounds.width == 96.0)
+            matches!(hud.draw_list().commands(), [DrawCmd::SdfQuad { bounds, .. }] if bounds.width == 96.0)
         );
         Ok(())
     }
 
     #[test]
-    fn ime_candidate_rect_follows_cjk_preedit_caret() -> BridgeResult<()> {
+    fn ime_candidate_rect_covers_cjk_preedit() -> BridgeResult<()> {
+        let surface = UiSurface::ScreenOverlay {
+            width: 480.0,
+            height: 320.0,
+            scale_factor: 2.0,
+        };
         let mut hud = Hud::new(None)?;
-        hud.prepare(SURFACE)?;
+        hud.prepare(surface)?;
         assert_eq!(hud.ime_state(), WindowImeState::default());
         let field = click(&mut hud, [72.0, 240.0])
             .target
             .expect("click should hit the callsign field");
         assert_eq!(hud.tree.key(field), Some("callsign"));
+        let bounds = hud.tree.visual_bounds(field).expect("laid out callsign");
 
-        let mut positions = Vec::new();
-        for caret in [1, 2] {
+        let mut areas = Vec::new();
+        for (text, caret, marked) in [("中", 1, 1), ("中继", 1, 2), ("中继", 2, 2)] {
             let preedit = hud.dispatch(InputEvent::ImePreedit {
-                text: "中继".into(),
+                text: text.into(),
                 selection_utf16: Some(caret..caret),
             });
             assert!(preedit.consumed);
-            hud.prepare(SURFACE)?;
+            hud.prepare(surface)?;
             assert_eq!(hud.tree.selected_range_utf16(field), Some(caret..caret));
-            assert_eq!(hud.tree.marked_range_utf16(field), Some(0..2));
+            assert_eq!(hud.tree.marked_range_utf16(field), Some(0..marked));
             let ime = hud.ime_state();
             assert!(ime.enabled);
             let rect = ime
                 .candidate_rect
-                .expect("preedit should have a caret area");
-            assert!(rect.position.into_iter().all(f32::is_finite));
-            assert!(rect.position[1] > 210.0);
+                .expect("preedit should have a candidate area");
+            let [x, y] = rect.position;
+            let [width, height] = rect.size;
+            assert!(bounds.contains(x, y));
+            assert!(bounds.contains(x + width, y + height));
             assert!(
                 rect.size
                     .into_iter()
                     .all(|size| size.is_finite() && size > 0.0)
             );
-            positions.push(rect.position[0]);
+            areas.push(rect);
         }
-        assert!(positions[1] > positions[0]);
-        assert!(hud.draw_list().glyphs.iter().any(|glyph| {
+        assert_eq!(areas[1].position, areas[0].position);
+        assert!(areas[1].size[0] > areas[0].size[0]);
+        assert_eq!(areas[2], areas[1]);
+        assert!(hud.draw_list().glyphs().iter().any(|glyph| {
             glyph.key.glyph_id != 0
                 && hud
                     .font(glyph.key.font_id)
@@ -540,10 +542,12 @@ mod tests {
             actions.as_slice(),
             [(UiAction::SetPath { value: UiValue::Str(value), .. }, None)] if value.as_ref() == "航路"
         ));
-        hud.prepare(SURFACE)?;
+        hud.prepare(surface)?;
         assert_eq!(hud.tree.text_for_range(field, 0..2), Some("航路"));
         assert_eq!(hud.tree.marked_range_utf16(field), None);
-        assert!(hud.ime_state().candidate_rect.is_some());
+        let caret = hud.ime_state().candidate_rect.expect("post-commit caret");
+        assert!(caret.size[0] > 0.0 && caret.size[0] < areas[1].size[0]);
+        assert!(bounds.contains(caret.position[0], caret.position[1]));
 
         let outside = hud.dispatch(InputEvent::PointerDown {
             id: PointerId::Mouse,
@@ -552,7 +556,7 @@ mod tests {
             button: PointerButton::Primary,
         });
         assert!(!outside.consumed);
-        hud.prepare(SURFACE)?;
+        hud.prepare(surface)?;
         assert_eq!(hud.ime_state(), WindowImeState::default());
         Ok(())
     }

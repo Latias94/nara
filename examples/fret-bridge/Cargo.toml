@@ -14,13 +14,11 @@ native-devices = ["nara/audio-device", "nara/gamepad"]
 stock-ui = ["nara/presentation-ui"]
 
 [dependencies]
-fret-core = { git = "https://github.com/Latias94/fret", rev = "7189c23f248aca6aa70e2557920853a388d13123" }
-fret-data = { git = "https://github.com/Latias94/fret", rev = "7189c23f248aca6aa70e2557920853a388d13123" }
-fret-render = { git = "https://github.com/Latias94/fret", rev = "7189c23f248aca6aa70e2557920853a388d13123" }
-fret-wgpu = { git = "https://github.com/Latias94/fret", rev = "7189c23f248aca6aa70e2557920853a388d13123" }
+fret-core = { git = "https://github.com/Latias94/fret", rev = "36ed0d851f2885fd0140ea14a77a927b687c781b", features = ["complex-scripts"] }
+fret-data = { git = "https://github.com/Latias94/fret", rev = "36ed0d851f2885fd0140ea14a77a927b687c781b" }
+fret-render = { git = "https://github.com/Latias94/fret", rev = "36ed0d851f2885fd0140ea14a77a927b687c781b" }
+fret-wgpu = { git = "https://github.com/Latias94/fret", rev = "36ed0d851f2885fd0140ea14a77a927b687c781b" }
 nara = { path = "../..", default-features = false, features = ["asset-watch", "audio", "desktop-winit", "render-3d"] }
-# Enable dictionary segmentation for the scripts entered in the HUD's callsign field.
-parley = { version = "0.13", default-features = false, features = ["complex-scripts"] }
 ttf-noto-sans = "0.1"
 wgpu = { version = "=30.0.2", default-features = false, features = ["counters"] }
 

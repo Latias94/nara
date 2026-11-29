@@ -12,6 +12,7 @@ use nara::{
         NonSend, With,
         bevy_ecs::message::{MessageReader, MessageWriter},
         schedule::IntoScheduleConfigs,
+        system::SystemParam,
     },
     input::{
         ActionPhase,
@@ -57,8 +58,9 @@ enum Step {
     Click,
     Wheel,
     Gamepad,
+    TextFocus,
     PreeditStart,
-    PreeditMove,
+    PreeditExtend,
     Commit,
     Gameplay,
     Steady,
@@ -76,10 +78,19 @@ struct Probe {
     batch: Vec<ExpectedEdge>,
     sent: bool,
     last_input_frame: u64,
-    first_candidate_x: Option<f32>,
-    before_hud_revision: u64,
+    first_candidate: Option<WindowImeRect>,
+    before_hud_fingerprint: u64,
     previous: Option<DesktopPresentedFrame>,
     steady_frames: u8,
+}
+
+#[derive(SystemParam)]
+struct ProbeInput<'w, 's> {
+    frame: Res<'w, InputFrame>,
+    actions: Res<'w, ActionState>,
+    fret_actions: MessageReader<'w, 's, FretUiAction>,
+    fret_cues: MessageReader<'w, 's, FretUiCue>,
+    rumble: MessageReader<'w, 's, GamepadRumble>,
 }
 
 pub(crate) fn window(app: &mut App) -> BridgeResult<()> {
@@ -117,8 +128,8 @@ pub(crate) fn window(app: &mut App) -> BridgeResult<()> {
             batch: Vec::new(),
             sent: false,
             last_input_frame: 0,
-            first_candidate_x: None,
-            before_hud_revision: 0,
+            first_candidate: None,
+            before_hud_fingerprint: 0,
             previous: None,
             steady_frames: 0,
         })?
@@ -166,11 +177,7 @@ fn observe(
         (&Window, &CursorOptions, &WindowCursorHint, &WindowImeState),
         With<PrimaryWindow>,
     >,
-    input: Res<InputFrame>,
-    actions: Res<ActionState>,
-    mut fret_actions: MessageReader<FretUiAction>,
-    mut fret_cues: MessageReader<FretUiCue>,
-    mut rumble: MessageReader<GamepadRumble>,
+    mut input: ProbeInput,
     mut exit: ResMut<AppExitRequests>,
 ) {
     if probe.step == Step::Finished {
@@ -192,9 +199,9 @@ fn observe(
             return Err(format!("the game cursor changed to {cursor:?}"));
         }
         let presented = matching_present(&presentation, ui.presented, probe.window);
-        let fret_actions = fret_actions.read().collect::<Vec<_>>();
-        let fret_cues = fret_cues.read().collect::<Vec<_>>();
-        let rumble = rumble.read().collect::<Vec<_>>();
+        let fret_actions = input.fret_actions.read().collect::<Vec<_>>();
+        let fret_cues = input.fret_cues.read().collect::<Vec<_>>();
+        let rumble = input.rumble.read().collect::<Vec<_>>();
         match probe.step {
             Step::FirstPresent => {
                 if presented.is_some() {
@@ -227,10 +234,6 @@ fn observe(
                             fret.work.instance_upload_bytes,
                             fret.work.draw_calls,
                         );
-                        println!(
-                            "M9C_FRET_LIMITS fret_cursor_icons=6 fret_host_ime_api=unavailable \
-                             reverse_z_world_space_ui=unavailable"
-                        );
                         probe.step = Step::Finished;
                         exit.request_success();
                     }
@@ -247,8 +250,8 @@ fn observe(
                 if presented.is_none() {
                     return Err("lost the matching native and Fret presentation".into());
                 }
-                probe.check_edges(&input)?;
-                let game = actions.for_seat(SEAT);
+                probe.check_edges(&input.frame)?;
+                let game = input.actions.for_seat(SEAT);
                 let started = game
                     .edges()
                     .filter(|edge| edge.phase == ActionPhase::Started)
@@ -265,12 +268,12 @@ fn observe(
                     ));
                 }
                 if matches!(step, Step::Gamepad | Step::Gameplay)
-                    && probe.before_hud_revision == ui.hud.revision()
+                    && probe.before_hud_fingerprint == ui.hud.draw_list().fingerprint()
                 {
                     return Err("the previous input did not change the presented HUD".into());
                 }
                 if matches!(step, Step::Wheel | Step::Commit) {
-                    probe.before_hud_revision = ui.hud.revision();
+                    probe.before_hud_fingerprint = ui.hud.draw_list().fingerprint();
                 }
                 let next =
                     check_bridge(&mut probe, *hint, *ime, &fret_actions, &fret_cues, &rumble)?;
@@ -368,14 +371,16 @@ impl Probe {
                     ]);
                 }
             }
-            Step::PreeditStart => self.batch.extend([
+            Step::TextFocus => self.batch.extend([
                 (move_pointer(TEXT_POINT), CONSUMED),
                 (mouse(TEXT_POINT, Pressed), CONSUMED),
                 (mouse(TEXT_POINT, Released), CONSUMED),
-                (InputEdgeKind::Ime(ImeEventKind::Enabled), None),
-                (preedit("中".len()), CONSUMED),
             ]),
-            Step::PreeditMove => self.batch.push((preedit(IME_PREEDIT.len()), CONSUMED)),
+            Step::PreeditStart => self.batch.extend([
+                (InputEdgeKind::Ime(ImeEventKind::Enabled), None),
+                (preedit("中"), CONSUMED),
+            ]),
+            Step::PreeditExtend => self.batch.push((preedit(IME_PREEDIT), CONSUMED)),
             Step::Commit => self.batch.push((
                 InputEdgeKind::Ime(ImeEventKind::Commit(IME_COMMIT.to_owned())),
                 CONSUMED,
@@ -457,10 +462,10 @@ impl Probe {
     }
 }
 
-fn preedit(caret: usize) -> InputEdgeKind {
+fn preedit(text: &str) -> InputEdgeKind {
     InputEdgeKind::Ime(ImeEventKind::Preedit {
-        text: IME_PREEDIT.to_owned(),
-        cursor: Some((caret, caret)),
+        text: text.to_owned(),
+        cursor: Some((text.len(), text.len())),
     })
 }
 
@@ -536,27 +541,31 @@ fn check_bridge(
                     "missing targeted Light gamepad rumble, got {rumble:?}"
                 ));
             }
+            Ok(Step::TextFocus)
+        }
+        Step::TextFocus => {
+            check_cursor(hint, WindowCursorHint::Override(CursorIcon::Text))?;
+            check_no_edit(actions)?;
             Ok(Step::PreeditStart)
         }
         Step::PreeditStart => {
-            check_cursor(hint, WindowCursorHint::Override(CursorIcon::Text))?;
+            ime_candidate(ime)?;
             check_no_edit(actions)?;
-            Ok(Step::PreeditMove)
+            Ok(Step::PreeditExtend)
         }
-        Step::PreeditMove => {
+        Step::PreeditExtend => {
             check_no_edit(actions)?;
-            probe.first_candidate_x = Some(ime_candidate(ime)?.position[0]);
+            probe.first_candidate = Some(ime_candidate(ime)?);
             Ok(Step::Commit)
         }
         Step::Commit => {
             let candidate = ime_candidate(ime)?;
-            if probe
-                .first_candidate_x
-                .is_none_or(|x| candidate.position[0] <= x)
-            {
+            if probe.first_candidate.is_none_or(|first| {
+                candidate.position != first.position || candidate.size[0] <= first.size[0]
+            }) {
                 return Err(format!(
-                    "IME candidate did not follow the CJK caret: {:?} to {candidate:?}",
-                    probe.first_candidate_x
+                    "IME candidate area did not grow with the CJK preedit: {:?} to {candidate:?}",
+                    probe.first_candidate
                 ));
             }
             if !matches!(
