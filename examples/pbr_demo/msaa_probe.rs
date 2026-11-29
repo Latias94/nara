@@ -23,6 +23,12 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     )?;
     let mut renderer = Renderer::new(gpu.clone());
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    #[cfg(feature = "render-2d")]
+    app.add_plugins((
+        Camera2dPlugin,
+        nara::render_core::image::ImagePreparePlugin,
+        nara::render::sprite_render::SpriteRenderPlugin,
+    ))?;
     let world = app.world_mut()?;
     let extent = Extent2d::new(64, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
@@ -105,6 +111,19 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     )?;
     let mut runtime = RuntimeInstance::start(app)?;
     runtime.drive(Duration::from_millis(16))?;
+    #[cfg(feature = "render-2d")]
+    {
+        use nara::render_core::ExtractedViews;
+        let views = runtime.world().resource::<ExtractedViews>().as_slice();
+        let expected = [
+            ViewDimension::TwoD,
+            ViewDimension::ThreeD,
+            ViewDimension::TwoD,
+        ];
+        if !views.iter().map(|view| view.dimension()).eq(expected) {
+            return Err("expected two 2D views and one 3D view in the mixed MSAA probe".into());
+        }
+    }
     let reference = read_image(&gpu, &render_images(&mut renderer, &runtime, 1)?, extent)?;
     runtime.with_driver_scope(|scope| {
         scope.with_world_mut(|world| {
