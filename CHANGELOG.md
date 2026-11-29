@@ -33,6 +33,7 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 
 ### Platform verification
 
-Windows desktop paths have native verification. Linux software Vulkan and virtual devices were
-exercised under WSL2. macOS ARM64 builds were cross-checked. Native Linux and macOS hardware sign-off
-is tracked in the [v0.1.0 release candidate record](docs/plans/v2-refactor-master-plan.md#v010-release-candidate).
+Windows desktop paths have native verification. Linux software Vulkan passed under WSL2 and in
+the hosted overlay job. The hosted macOS workspace, gamepad state, and audio startup tests passed.
+The [release verification record](docs/plans/v2-refactor-master-plan.md#v010-release-candidate)
+tracks native Linux and macOS hardware sign-off.

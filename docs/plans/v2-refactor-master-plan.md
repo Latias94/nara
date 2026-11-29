@@ -1061,10 +1061,39 @@ without a PipeWire dependency. It passed replay, packaged audio, and native-wind
 under Xvfb and lavapipe, with 46 consecutive allocation-free frames in the offscreen probe.
 The Fret bridge passed 26 tests under WSL2. Its lavapipe probe passed the reverse-Z occlusion and
 front-face ray-picking checks and recorded eight allocation-free frames per overlay mode.
+Both native Fret window modes passed under Xvfb with X11 selected. On WSLg 1.0.73.2, a
+separate Wayland-only repeat lost its connection when Weston exited with `SIGSEGV` in three
+consecutive Fret runs. The lavapipe `vkcube` control passed between those attempts. Native Linux
+Wayland requires its own qualification.
+The Ubuntu 26.04 WSL2 run of the hosted core test command passed all 1,037 selected tests,
+with seven filtered out. With one Cargo build job, two test threads, and the checkout mounted
+from Windows, the run took 16 minutes 23 seconds. The nested derive UI compilation was the
+only test reported as slow.
 
 The Windows checkout passed strict Clippy for the workspace, both reference games, and the Fret
 bridge. Both full profiles passed the Rustdoc link gate, and the first 3D guide's Rust example
-compiled. The two supported Wasm core configurations passed `cargo check`.
+compiled. The two supported Wasm core configurations passed `cargo check`. The locked workspace
+and Night Relay strict Clippy checks also passed on Ubuntu 26.04 under WSL2.
+
+All 19 hosted jobs passed on Windows, Ubuntu, and macOS at `6a6f109`. The workflow took 48
+minutes from creation to the last job's completion, including runner queues, and mixed cold
+and restored Cargo caches. Ubuntu passed the X11 external UI presentation, editor overlay,
+and Fret software Vulkan probes. The cold overlay job ran for 3 minutes 34 seconds after
+34 minutes 37 seconds in the queue.
+
+The hosted macOS workspace job at `6a6f109` passed all checks, including 16 GameController and
+CoreHaptics state tests and one audio startup fallback test. The cold job took 8 minutes
+53 seconds on `macos-latest`, after 16 minutes 17 seconds in the runner queue. With Cargo
+caches restored, the same workflow's Ubuntu workspace Clippy job took 37 seconds and the
+Windows Night Relay job took 1 minute 8 seconds. These timings cover individual jobs.
+[Nara CI](https://github.com/Latias94/nara/actions/runs/46270536011)
+
+The Open-GPUI Windows GPU host smoke uses a host queue receipt to check the original deferred
+packet and compares each text receiver against its state before the scripted input. All seven
+native WGPU host modes passed locally at `958244feb78`. The combined external, deferred, and
+logical-root mode passed 20 additional runs. The hosted Windows GPU host job also passed,
+including the original A and B producer GPU readbacks.
+[Open-GPUI Windows GPU host job](https://github.com/Latias94/open-gpui/actions/runs/46272202050/job/141376863686)
 
 Release sign-off requires native Linux hardware results, macOS hardware results for Metal,
 CoreAudio, GameController, and physical CoreHaptics output, and a timed cold hosted run of
