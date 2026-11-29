@@ -60,6 +60,9 @@ pub(super) fn prepare_tangents(mut scene: ValidatedScene) -> Result<ValidatedSce
                 return Err(invalid(error.to_string()));
             }
             scene = input;
+            if rows.len() == 1 {
+                continue;
+            }
 
             // Baozi returns the whole input on failure. Each successful retry renews the
             // primitive IDs, while tangent-only preparation preserves their order.

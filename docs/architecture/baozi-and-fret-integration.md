@@ -29,6 +29,11 @@ GLB and glTF cases. Baozi runs during authoring and Cook. The exported game read
 products with its own loaders. [Skin adapter](../../crates/nara_import_baozi/src/geometry/skin.rs)
 · [Verification](../plans/v2-refactor-master-plan.md#baozi-model-import-and-standalone-delivery)
 
+The adapter normalizes animation keyframe quaternions in `f64` before storing them as `f32`.
+This preserves finite, nonzero rotations whose squared length would overflow or underflow in
+`f32`. Baozi import cache entries from the previous adapter version are rebuilt on use.
+[Animation adapter](../../crates/nara_import_baozi/src/animation.rs)
+
 Nara's importer rejects data its products cannot represent, including morph targets, model
 camera and light attachments, and material extensions such as clearcoat and transmission.
 Rendering these inputs requires Nara runtime and cooked-format support. The existing adapter

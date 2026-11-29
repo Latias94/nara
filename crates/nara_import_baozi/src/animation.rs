@@ -169,9 +169,11 @@ fn track(
 }
 
 fn normalize_rotation(value: &[f32]) -> Result<Quat, ImportError> {
+    // Widen before measuring length so the squares of finite f32 values fit in range.
     Vec4::from_slice(value)
+        .as_dvec4()
         .try_normalize()
-        .map(Quat::from_vec4)
+        .map(|rotation| Quat::from_vec4(rotation.as_vec4()))
         .ok_or_else(|| ImportError::adapter(AnimationError::InvalidRotation))
 }
 
@@ -210,4 +212,15 @@ fn zero_animation_rotation_returns_an_import_error() {
         normalize_rotation(&[0.0, 0.0, 0.0, 2.0]).unwrap(),
         Quat::IDENTITY
     );
+}
+
+#[cfg(test)]
+#[test]
+fn animation_rotation_normalization_handles_extreme_finite_magnitudes() {
+    for magnitude in [f32::from_bits(1), f32::MAX] {
+        assert_eq!(
+            normalize_rotation(&[magnitude; 4]).unwrap(),
+            Quat::from_xyzw(0.5, 0.5, 0.5, 0.5),
+        );
+    }
 }

@@ -2,7 +2,7 @@ use nara_asset::{
     AssetImporter, AssetMeta, AssetSourcePath, ImportedBundle,
     model::{MeshAsset, ModelAsset, SkeletonAsset},
 };
-use nara_core::{Vec2, Vec3, Vec4};
+use nara_core::{Vec2, Vec3};
 
 use super::*;
 
@@ -230,7 +230,7 @@ fn gltf_without_normals_cooks_flat_faces_and_ignores_authored_tangents() {
 
 #[test]
 fn tangent_generation_falls_back_per_primitive_and_keeps_authored_tangents() {
-    let buffer = [
+    let buffer: Vec<u8> = [
         &[0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0][..],
         &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
         &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
@@ -273,20 +273,23 @@ fn tangent_generation_falls_back_per_primitive_and_keeps_authored_tangents() {
         {"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0}
       ]}]
     }"#;
-    let bundle = import_glb(&glb(json, buffer)).unwrap();
-    let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
-    let tangents: Vec<Option<Vec<Vec4>>> = model.nodes()[0]
-        .primitives
-        .iter()
-        .map(|primitive| {
-            let mesh = MeshAsset::from_cooked(&bundle.get(primitive.mesh).unwrap().bytes).unwrap();
-            mesh.attributes().tangents.clone()
-        })
-        .collect();
+    let tangents = |json| {
+        let bundle = import_glb(&glb(json, buffer.clone())).unwrap();
+        let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
+        model.nodes()[0]
+            .primitives
+            .iter()
+            .map(|primitive| {
+                let mesh =
+                    MeshAsset::from_cooked(&bundle.get(primitive.mesh).unwrap().bytes).unwrap();
+                mesh.attributes().tangents.clone()
+            })
+            .collect::<Vec<_>>()
+    };
     let generated = Vec3::NEG_X.extend(1.0);
     let authored = Vec3::Y.extend(-1.0);
     assert_eq!(
-        tangents,
+        tangents(json.as_slice()),
         [
             Some(vec![generated; 3]),
             None,
@@ -295,6 +298,15 @@ fn tangent_generation_falls_back_per_primitive_and_keeps_authored_tangents() {
             Some(vec![generated; 3])
         ]
     );
+
+    let (header, _) = std::str::from_utf8(json)
+        .unwrap()
+        .split_once(r#""primitives":["#)
+        .unwrap();
+    let singleton = format!(
+        r#"{header}"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":3}},"material":0}}]}}]}}"#,
+    );
+    assert_eq!(tangents(singleton.as_bytes()), [None]);
 }
 
 #[test]
