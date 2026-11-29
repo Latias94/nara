@@ -1,7 +1,8 @@
 # Nara
 
-Nara is an open-source game engine written in Rust. It is under active pre-1.0 development and is
-validated through a small 2D reference game. APIs and project formats are expected to change.
+Nara is an open-source game engine written in Rust. Its game runtime is exercised by the
+Night Relay 2D reference game and the Relay Vault 3D reference game. APIs and project formats
+are still evolving.
 
 Rust is the complete first-party game-authoring language, with `bevy_ecs` as the simulation substrate.
 The v2 refactor develops the standalone game runtime and desktop editor as separate products.
@@ -15,6 +16,7 @@ See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), 
 - code-first worlds, compact RON scenes and prefabs, and typed assets with UUID sidecars;
 - a headless project CLI for project creation, Schema discovery, supervised Play, Cook, and Export;
 - a deterministic 2D reference game with sprites, input, HUD, and headless and desktop entry points;
+- a 3D reference game with a cooked skinned model, deterministic physics, spatial audio, and HDR;
 - a native editor with a shared WGPU Scene View, dockable panels, Schema editing, and external Play.
 
 ## Requirements
@@ -45,6 +47,16 @@ cargo run --manifest-path reference-game/Cargo.toml --locked --features desktop 
 ```
 
 See [`reference-game/README.md`](reference-game/README.md) for the gameplay controls and project layout.
+
+Cook and run the 3D reference game from the repository root.
+
+```text
+cargo run --locked -p nara_project --features baozi-importer -- cook reference-game-3d --trusted
+cargo run --locked --manifest-path reference-game-3d/Cargo.toml
+```
+
+See the [Relay Vault guide](reference-game-3d/README.md) for controls, standalone export, and the
+GPU, audio, and deterministic replay probes.
 
 Follow the [native editor guide](docs/guides/native-editor.md) to open Night Relay, edit its authored
 scene, and play the current edit using a sibling Open-GPUI checkout.
@@ -140,6 +152,7 @@ to the starter.
 - `crates/`: engine modules and native adapters
 - `src/`: the game facade
 - `reference-game/`: the first complete headless and desktop game tracer
+- `reference-game-3d/`: the standalone Relay Vault 3D game
 - [`docs/architecture/`](docs/architecture/overview.md) contains the v2 architecture and accepted ADRs.
 - [`docs/plans/`](docs/plans/v2-refactor-master-plan.md) contains the active roadmap and phase gates.
 

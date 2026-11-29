@@ -1,0 +1,35 @@
+[package]
+name = "nara-reference-game-3d"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+default-run = "relay-vault"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[features]
+default = ["desktop"]
+desktop = ["nara/audio-device"]
+
+[dependencies]
+blake3 = "1"
+nara = { path = "..", default-features = false, features = [
+    "audio",
+    "desktop-winit",
+    "physics-3d",
+    "presentation-ui",
+    "render-3d",
+    "replay",
+    "scene-cooked",
+] }
+
+[[bin]]
+name = "relay-vault"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[patch.crates-io]
+winit = { path = "../vendor/winit" }

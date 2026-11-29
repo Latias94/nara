@@ -23,3 +23,7 @@
   published value on success and retains its handle. A failed reload keeps the last usable value.
 - Keep CPU image import, reload, Cook, and local artifact caching in `nara_asset`.
   `nara_render_core` owns prepared image views, upload, and GPU residency.
+- The Baozi adapter preserves source-scoped identities for model nodes, named animations, and
+  texture variants. A model image shared by several slots may emit separate role-specific
+  products under the same source. Material references select those exact product keys, so a
+  change in compression support on the device only changes the upload representation.

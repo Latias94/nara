@@ -959,6 +959,28 @@ The native PBR and Fret probes retained their eight-frame zero-allocation checks
 The locked Windows workspace passed 1,184 regular tests. The dependency checks passed
 and confirmed that the block encoder is absent from exported game builds.
 
+### Relay Vault 3D reference game
+
+[Relay Vault](../../reference-game-3d/README.md) is an independent desktop game. Its maintenance
+robot uses a Baozi-cooked GLB with five materials, fourteen joints, and the Idle, Run, and Jump
+clips. Three 128 × 128 textures cook to eight mip levels each in BC7, BC5, and BC4. The game
+selects 8× albedo anisotropy and uses HDR IBL, directional cascades, local shadows, 4× MSAA,
+multiscale Bloom, and ACES.
+
+The fixed route checks a character sweep against a triangle-mesh floor and a convex ridge. A
+CCD pulse produces both relay contact edges in one physics step and releases a hinged gate.
+The fresh playback verifies 348 ticks and reaches the exit. Three locked nextest cases also
+covered input across frames without fixed ticks, pause, and restarting a completed run. The
+packaged audio probe played Vorbis and Opus on the mock mixer, held the position while paused,
+and reversed the spatial cue's left and right peaks when the listener turned.
+
+Windows Export produced `relay-vault.exe` (23,902,208 bytes) and a 21-product `game.npak`
+(254,651 bytes). The archive matched Cook byte for byte. In the export directory with a
+system-only `PATH`, both DX12 and Vulkan passed the independent GPU and native window probes.
+The GPU probe measured over 27,000 changed pixels across three clips and 47 consecutive frames
+with zero new GPU buffers or textures on each backend. The exported replay and mock audio
+probes passed. Native speaker and gamepad input are separate platform checks.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

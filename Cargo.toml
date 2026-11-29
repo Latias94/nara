@@ -14,6 +14,7 @@ exclude = [
     "examples/fret-bridge",
     "examples/shared-viewport",
     "reference-game",
+    "reference-game-3d",
     "vendor/winit",
 ]
 members = [

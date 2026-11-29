@@ -1,0 +1,19 @@
+[project]
+name = "Relay Vault"
+version = "0.1.0"
+
+[paths]
+assets = "assets"
+
+[delivery]
+assets = [
+    "0193f300-657f-7000-8000-000000000001", # Skinned maintenance robot and three clips
+    "0193f300-657f-7000-8000-000000000002", # Idle music (Ogg Vorbis)
+    "0193f300-657f-7000-8000-000000000003", # Charged music (Ogg Opus)
+    "0193f300-657f-7000-8000-000000000004", # Relay cue
+]
+
+[window]
+title = "Relay Vault"
+width = 1120
+height = 720

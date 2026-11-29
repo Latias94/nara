@@ -28,6 +28,7 @@ def check_wgpu():
         "Cargo.lock",
         "crates/nara_editor/Cargo.lock",
         "reference-game/Cargo.lock",
+        "reference-game-3d/Cargo.lock",
         "examples/fret-bridge/Cargo.lock",
         "examples/shared-viewport/Cargo.lock",
     ):
@@ -47,7 +48,7 @@ def check_rust_sources():
     )
     files = subprocess.check_output(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-         "src", "crates", "examples", "reference-game", "tests"],
+         "src", "crates", "examples", "reference-game", "reference-game-3d", "tests"],
         encoding="utf-8",
     ).split("\0")
     for path in sorted(set(files)):
@@ -103,6 +104,10 @@ if __name__ == "__main__":
     check_dependencies(
         "nara-reference-game", export_assets,
         "--manifest-path", "reference-game/Cargo.toml", "--no-default-features", "--features", "desktop",
+    )
+    check_dependencies(
+        "nara-reference-game-3d", export_assets,
+        "--manifest-path", "reference-game-3d/Cargo.toml", "--no-default-features", "--features", "desktop",
     )
     check_dependencies(
         "nara-fret-bridge", re.compile(rf"{editor}|^(?:fret-host|nara_ui|nara_render_2d)$"),

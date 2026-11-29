@@ -34,6 +34,11 @@ preserves Baozi's typed failure and adds its format detail fields to the diagnos
 Nara. [Geometry conversion](../../crates/nara_import_baozi/src/geometry.rs)
 · [Material conversion](../../crates/nara_import_baozi/src/appearance.rs)
 
+Relay Vault's first Cook failed at `gltf.invalid_accessor`. This Baozi revision requires an
+explicit stride for short-component vertex attributes. The asset generator declares a
+four-byte stride for each packed `JOINTS_0` view before writing the GLB.
+[Asset generator](../../reference-game-3d/tools/generate_assets.py)
+
 ### Texture roles and mipmaps
 
 A glTF image can back several material slots. The adapter shares color products only when
