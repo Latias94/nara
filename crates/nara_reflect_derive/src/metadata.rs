@@ -11,7 +11,7 @@ use crate::{initial_scalar_literal, set_once};
 
 pub(super) enum FieldDefault {
     Rust,
-    Expression(Expr),
+    Expression(Box<Expr>),
 }
 
 #[derive(Default)]
@@ -31,7 +31,7 @@ impl FieldMetadata {
         let span = meta.path.span();
         if meta.path.is_ident("default") {
             let default = if meta.input.peek(Token![=]) {
-                FieldDefault::Expression(meta.value()?.parse()?)
+                FieldDefault::Expression(Box::new(meta.value()?.parse()?))
             } else {
                 FieldDefault::Rust
             };

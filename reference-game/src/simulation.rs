@@ -214,6 +214,10 @@ fn setup_sounds(world: &mut World) -> SystemResult {
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The fixed-step system declares its input, physics, audio, and scene access directly to Bevy."
+)]
 pub(crate) fn advance_round(
     mut commands: Commands,
     mut round: ResMut<Round>,
@@ -227,9 +231,9 @@ pub(crate) fn advance_round(
 ) -> SystemResult {
     if input.restart {
         input.restart = false;
-        if !campaign
+        if campaign
             .as_ref()
-            .is_some_and(|campaign| campaign.pending.is_some())
+            .is_none_or(|campaign| campaign.pending.is_none())
         {
             *round = Round::new(rules.checked()?, arena.pilot.pose);
         }
@@ -327,7 +331,7 @@ pub(crate) fn sync_actors(
                 pose.translation = round.position();
                 pose.rotation = round.heading;
                 round.status() == RoundStatus::Failed(Failure::ShieldDepleted)
-                    || !round.cooldown.is_zero() && (age * 14.0) as u32 % 2 == 0
+                    || !round.cooldown.is_zero() && ((age * 14.0) as u32).is_multiple_of(2)
             }
             Actor::Cell(index) => {
                 pose.rotation = actor.rotation + 0.15 * (age * 4.0 + index as f32).sin();

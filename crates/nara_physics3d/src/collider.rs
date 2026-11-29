@@ -151,7 +151,7 @@ fn heightfield(
         return Err(PhysicsError::InvalidCollider);
     }
     let triangles = ((rows - 1) * (columns - 1)).checked_mul(2);
-    if !triangles.is_some_and(|count| u32::try_from(count).is_ok()) {
+    if triangles.is_none_or(|count| u32::try_from(count).is_err()) {
         return Err(PhysicsError::InvalidCollider);
     }
     let samples = Array2::from_fn(rows, columns, |z, x| heights[z * columns + x]);

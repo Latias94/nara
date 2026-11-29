@@ -75,7 +75,7 @@ impl Projection3d {
         }
         let matrix = match self {
             Self::Perspective { fov_y, near, far } => {
-                if !(0.0 < fov_y && fov_y < PI) || !near.is_finite() || near <= 0.0 {
+                if !(0.0 < fov_y && fov_y < PI && near.is_finite() && near > 0.0) {
                     return None;
                 }
                 let aspect = viewport.physical_width as f32 / viewport.physical_height as f32;
@@ -238,7 +238,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
                 camera.target,
                 camera.viewport,
                 primary_window,
-                &scene.windows,
+                scene.windows.iter(),
                 canvas,
                 scene.image_targets.as_deref(),
             ) else {

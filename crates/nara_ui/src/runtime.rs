@@ -389,7 +389,6 @@ pub fn update_ui_surface_slot(
         None
     };
     let slot = surface.slot;
-    drop(runtime);
     cancel_displaced_text(world, displaced);
     Ok(slot)
 }
@@ -408,7 +407,6 @@ pub fn suspend_ui_surface(
     let slot = previous.advance(previous.endpoint(), previous.transform())?;
     let availability = UiSurfaceAvailability::Suspended(reason);
     let displaced = surface.set_slot(slot, availability);
-    drop(runtime);
     cancel_displaced_text(world, displaced);
     Ok(Some(UiSurfaceSuspension {
         previous_slot_generation: previous.slot_generation(),
@@ -430,7 +428,6 @@ pub fn restore_ui_surface(
     }
     let slot = surface.slot.advance(endpoint, transform)?;
     let displaced = surface.set_slot(slot, UiSurfaceAvailability::Active);
-    drop(runtime);
     cancel_displaced_text(world, displaced);
     Ok(slot)
 }
@@ -448,7 +445,6 @@ pub fn retire_ui_surface(
     let displaced = surface.interaction.text_focus();
     runtime.surfaces.remove(&id);
     runtime.retired.insert(id);
-    drop(runtime);
     cancel_displaced_text(world, displaced);
     Ok(Some(UiSurfaceRetirement {
         slot,

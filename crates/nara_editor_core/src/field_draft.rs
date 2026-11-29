@@ -654,9 +654,9 @@ pub fn apply(
                 *confirmed = true;
             }
             StructureOperation::CancelEntry => {
-                if !pending
+                if pending
                     .as_ref()
-                    .is_some_and(|(_, _, child)| Some(child.id) == pending_id)
+                    .is_none_or(|(_, _, child)| Some(child.id) != pending_id)
                 {
                     return Err(unavailable());
                 }

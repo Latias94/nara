@@ -212,9 +212,12 @@ macro_rules! numeric_interval_codec {
     )+};
 }
 
-numeric_interval_codec!(I64, |value| Ok(i64::from(value)); i8, i16, i32, i64);
-numeric_interval_codec!(U64, |value| Ok(u64::from(value)); u8, u16, u32, u64);
-numeric_interval_codec!(F64, |value| crate::ComponentFloat::new(f64::from(value)); f32, f64);
+numeric_interval_codec!(I64, |value| Ok(i64::from(value)); i8, i16, i32);
+numeric_interval_codec!(I64, Ok; i64);
+numeric_interval_codec!(U64, |value| Ok(u64::from(value)); u8, u16, u32);
+numeric_interval_codec!(U64, Ok; u64);
+numeric_interval_codec!(F64, |value| crate::ComponentFloat::new(f64::from(value)); f32);
+numeric_interval_codec!(F64, crate::ComponentFloat::new; f64);
 
 #[doc(hidden)]
 pub fn decode_persistent_field<T>(
@@ -472,7 +475,7 @@ impl PersistentFieldCodec for Color {
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
-        if !value.as_map().is_some_and(|members| members.len() == 4) {
+        if value.as_map().is_none_or(|members| members.len() != 4) {
             return Err(ComponentCodecError::invalid_field(
                 field,
                 "a closed r/g/b/a record of finite linear f32 values",

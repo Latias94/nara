@@ -298,18 +298,12 @@ fn text(content: &str, size: f32, color: UiColor) -> Result<UiText, nara::ui::Ui
 }
 
 pub(super) fn update(
-    round: Res<Round>,
-    campaign: Res<Campaign>,
-    (active, settings, device): (
-        Option<Res<GameplayActive>>,
-        Option<Res<Settings>>,
-        Option<Res<ActiveInputDevice>>,
-    ),
-    (mut labels, mut gauges, mut nodes): (
-        Query<(&Label, &mut UiText)>,
-        Query<(&Gauge, &mut UiProgressBar)>,
-        Query<&mut UiNode>,
-    ),
+    (round, campaign): (Res<Round>, Res<Campaign>),
+    (active, settings): (Option<Res<GameplayActive>>, Option<Res<Settings>>),
+    device: Option<Res<ActiveInputDevice>>,
+    mut labels: Query<(&Label, &mut UiText)>,
+    mut gauges: Query<(&Gauge, &mut UiProgressBar)>,
+    mut nodes: Query<&mut UiNode>,
     mut state: ResMut<HudState>,
 ) {
     let controls = active.as_ref().and(settings.as_ref());

@@ -474,6 +474,10 @@ impl PluginGroupBuilder {
         Self(Vec::new())
     }
 
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "plugin group builder operation"
+    )]
     pub fn add<P: Plugin>(mut self, plugin: P) -> Self {
         self.0
             .push(PluginInput::Member(PluginMember::from_value(plugin)));

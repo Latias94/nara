@@ -482,14 +482,14 @@ where
                 {
                     return Err(override_error(instance_id, edit.address, source.into()));
                 }
-                return Err(PrefabError::InvalidDocument {
-                    document: enclosing.document,
-                    source: SceneDocumentError::InvalidComponentValue {
+                return Err(PrefabError::invalid_document(
+                    enclosing.document,
+                    SceneDocumentError::InvalidComponentValue {
                         entity: target_id,
                         component,
                         source: source.into(),
                     },
-                });
+                ));
             }
             if component.as_str() == AnimationSource::COMPONENT_ID {
                 enclosing.bind_animation(&mut self.animation_targets, target_id, Some(prefab));
@@ -590,8 +590,5 @@ fn validate_source(document: &SceneDocument) -> Result<(), PrefabError> {
     }
     document
         .validate()
-        .map_err(|source| PrefabError::InvalidDocument {
-            document: document.id,
-            source,
-        })
+        .map_err(|source| PrefabError::invalid_document(document.id, source))
 }

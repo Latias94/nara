@@ -537,10 +537,8 @@ impl Verification {
                 self.progress = Some(progress);
                 self.step = Step::ReturnTitle;
             }
-            Step::ReturnTitle => {
-                if press(world, &frame, "title", 0.5) {
-                    self.step = Step::ChooseSector;
-                }
+            Step::ReturnTitle if press(world, &frame, "title", 0.5) => {
+                self.step = Step::ChooseSector;
             }
             Step::ChooseSector if screen == Screen::Title => {
                 require(
@@ -551,10 +549,8 @@ impl Verification {
                     self.step = Step::SelectSector;
                 }
             }
-            Step::SelectSector => {
-                if press(world, &frame, "launch-sector", 0.5) {
-                    self.step = Step::CheckSelected;
-                }
+            Step::SelectSector if press(world, &frame, "launch-sector", 0.5) => {
+                self.step = Step::CheckSelected;
             }
             Step::CheckSelected if screen == Screen::Playing => {
                 let campaign = world.resource::<Campaign>();

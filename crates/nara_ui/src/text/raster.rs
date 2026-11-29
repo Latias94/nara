@@ -86,7 +86,7 @@ fn quarter_pixel_position(
 fn checked_pixel(pixel: f64) -> Option<i32> {
     (f64::from(i32::MIN)..=f64::from(i32::MAX))
         .contains(&pixel)
-        .then(|| pixel as i32)
+        .then_some(pixel as i32)
 }
 
 #[derive(Default)]

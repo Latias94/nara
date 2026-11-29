@@ -1,3 +1,5 @@
+use std::{error::Error, fmt};
+
 use ron::{error::SpannedError, value::RawValue};
 use serde::{Deserialize, Serialize};
 
@@ -114,17 +116,42 @@ impl AssetMeta {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum AssetMetaError {
-    #[error("asset sidecar exceeds 64 KiB")]
     TooLarge,
-    #[error("asset sidecar is not UTF-8")]
-    Utf8(#[source] std::str::Utf8Error),
-    #[error("invalid RON: {0}")]
-    Ron(#[from] SpannedError),
-    #[error("asset id must not be nil")]
+    Utf8(std::str::Utf8Error),
+    Ron(Box<SpannedError>),
     NilId,
-    #[error("asset importer must be nonempty and contain no whitespace or control characters")]
     InvalidImporter,
+}
+
+impl fmt::Display for AssetMetaError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge => formatter.write_str("asset sidecar exceeds 64 KiB"),
+            Self::Utf8(_) => formatter.write_str("asset sidecar is not UTF-8"),
+            Self::Ron(error) => write!(formatter, "invalid RON: {error}"),
+            Self::NilId => formatter.write_str("asset id must not be nil"),
+            Self::InvalidImporter => formatter.write_str(
+                "asset importer must be nonempty and contain no whitespace or control characters",
+            ),
+        }
+    }
+}
+
+impl Error for AssetMetaError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Utf8(error) => Some(error),
+            Self::Ron(error) => Some(error.as_ref()),
+            Self::TooLarge | Self::NilId | Self::InvalidImporter => None,
+        }
+    }
+}
+
+impl From<SpannedError> for AssetMetaError {
+    fn from(error: SpannedError) -> Self {
+        Self::Ron(Box::new(error))
+    }
 }

@@ -509,6 +509,23 @@ pub fn setup_audio(world: &mut World, mixer: AudioMixer) {
     world.insert_resource(mixer);
 }
 
+type ListenerQuery2d = (
+    Entity,
+    Option<&'static GlobalTransform2d>,
+    Option<&'static AudioPosition2d>,
+);
+
+type PlayerQuery = (
+    Entity,
+    &'static AudioPlayer,
+    &'static mut AudioPlayback,
+    Option<&'static SpatialAudio>,
+    Option<&'static GlobalTransform2d>,
+    Option<&'static AudioPosition2d>,
+    Option<&'static SpatialAudio3d>,
+    Option<&'static GlobalTransform3d>,
+);
+
 /// Submits player commands and observes natural completion. Run after scene position updates
 /// and any mock audio clock advance.
 pub fn update_audio_players(
@@ -516,21 +533,9 @@ pub fn update_audio_players(
     mut mixer: ResMut<AudioMixer>,
     clips: Res<Assets<AudioClip>>,
     states: Option<Res<AssetStates>>,
-    listeners: Query<
-        (Entity, Option<&GlobalTransform2d>, Option<&AudioPosition2d>),
-        With<AudioListener>,
-    >,
+    listeners: Query<ListenerQuery2d, With<AudioListener>>,
     listeners_3d: Query<(Entity, &GlobalTransform3d), With<AudioListener3d>>,
-    mut players: Query<(
-        Entity,
-        &AudioPlayer,
-        &mut AudioPlayback,
-        Option<&SpatialAudio>,
-        Option<&GlobalTransform2d>,
-        Option<&AudioPosition2d>,
-        Option<&SpatialAudio3d>,
-        Option<&GlobalTransform3d>,
-    )>,
+    mut players: Query<PlayerQuery>,
 ) {
     let listener = listeners
         .iter()

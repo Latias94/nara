@@ -332,18 +332,16 @@ fn spawn_cell_sparks(
 
 pub(super) fn update_appearance(
     mut commands: Commands,
-    round: Res<Round>,
-    arena: Res<Arena>,
+    (round, arena): (Res<Round>, Res<Arena>),
     effects: Option<ResMut<ArenaEffects>>,
-    mut animators: Query<&mut SpriteAnimator>,
-    mut emitters: Query<&mut ParticleEmitter2d>,
-    mut shakes: Query<&mut CameraShake2d>,
-    mut gates: Query<(&SpriteSource, &mut Sprite, &mut Transform2d)>,
-    (settings, device, mut rumble): (
-        Option<Res<Settings>>,
-        Option<Res<ActiveInputDevice>>,
-        Option<MessageWriter<GamepadRumble>>,
+    (mut animators, mut emitters, mut shakes): (
+        Query<&mut SpriteAnimator>,
+        Query<&mut ParticleEmitter2d>,
+        Query<&mut CameraShake2d>,
     ),
+    mut gates: Query<(&SpriteSource, &mut Sprite, &mut Transform2d)>,
+    (settings, device): (Option<Res<Settings>>, Option<Res<ActiveInputDevice>>),
+    mut rumble: Option<MessageWriter<GamepadRumble>>,
 ) -> SystemResult {
     let Some(mut effects) = effects else {
         return Ok(());

@@ -243,19 +243,12 @@ impl PreparedScene<'_> {
                 self.entities
                     .iter()
                     .zip(&spawned)
-                    .filter_map(|(row, &entity)| {
-                        self.animation_targets
-                            .players
-                            .contains_key(&row.id)
-                            .then(|| {
-                                (
-                                    entity,
-                                    AnimationTargetScope(
-                                        Arc::clone(self.animation_targets),
-                                        row.id,
-                                    ),
-                                )
-                            })
+                    .filter(|(row, _)| self.animation_targets.players.contains_key(&row.id))
+                    .map(|(row, &entity)| {
+                        (
+                            entity,
+                            AnimationTargetScope(Arc::clone(self.animation_targets), row.id),
+                        )
                     }),
             );
         }

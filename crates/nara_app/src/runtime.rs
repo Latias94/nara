@@ -745,7 +745,7 @@ fn continuation_fault(fault: RuntimeFault) -> RuntimeTimeContinuationError {
 /// Holds the App until native teardown completes.
 #[must_use]
 pub struct RuntimeRetirement {
-    app: App,
+    app: Box<App>,
     fault_delivered: bool,
 }
 
@@ -753,7 +753,7 @@ impl RuntimeRetirement {
     pub(crate) fn new(mut app: App, fault_delivered: bool) -> Self {
         app.close.begin();
         Self {
-            app,
+            app: Box::new(app),
             fault_delivered,
         }
     }

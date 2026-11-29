@@ -608,7 +608,7 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    fn utf8<'a>(self, bytes: &'a [u8]) -> Result<&'a str, DeliveryError> {
+    fn utf8(self, bytes: &[u8]) -> Result<&str, DeliveryError> {
         std::str::from_utf8(bytes).map_err(|error| self.error(error))
     }
 

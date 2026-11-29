@@ -46,20 +46,15 @@ pub mod __macro_support {
     pub use nara_render_core::material::__macro_support::*;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum AlphaMode2d {
     Opaque,
+    #[default]
     Blend,
     /// Adds source RGB weighted by its alpha. Target alpha uses source-over coverage.
     Additive,
-}
-
-impl Default for AlphaMode2d {
-    fn default() -> Self {
-        Self::Blend
-    }
 }
 
 pub mod prelude {

@@ -374,108 +374,105 @@ pub(super) fn compile_root(
                 ensure_paint_capacity(budget.used_paint, paint_entries.len(), budget.max_paint)?;
             }
         }
-        if let (Some(text), Some((content_rect, text_clip))) = (&node.node.text, text_geometry) {
-            if !content_rect.size().is_empty() && !matches!(text_clip, ClipState::Empty) {
-                let draw_rect = match text {
-                    UiNodeText::Plain(_) => content_rect,
-                    UiNodeText::Prepared(text) => UiRect::from_origin_size(
-                        content_rect.origin().x() + text.draw_offset.x(),
-                        content_rect.origin().y() + text.draw_offset.y(),
-                        content_rect.size().width(),
-                        content_rect.size().height(),
-                    )
-                    .ok_or_else(|| {
-                        RootCompileError::Local(UiRootDiagnostic::LayoutRejected {
-                            message: "Prepared text draw origin exceeds finite logical geometry"
-                                .into(),
-                        })
-                    })?,
-                };
-                let text_layout = match text {
-                    UiNodeText::Plain(text) => {
-                        let wrap_width = (text.overflow == UiTextOverflow::Wrap)
-                            .then_some(content_rect.size().width())
-                            .filter(|width| *width > 0.0);
-                        let request = text
-                            .request(wrap_width, scale_factor)
-                            .map_err(|error| text_compile_error(TextCompileError::Layout(error)))?;
-                        text_session
-                            .layout(text_engine, request)
-                            .map_err(text_compile_error)?
-                    }
-                    UiNodeText::Prepared(_) => {
-                        prepared_layout.expect("prepared text was admitted before visibility")
-                    }
-                };
-                let candidate_glyphs = budget
-                    .used_shaped_glyphs
-                    .saturating_add(shaped_glyphs)
-                    .saturating_add(text_layout.glyphs().len());
-                if candidate_glyphs > budget.max_shaped_glyphs {
-                    return Err(RootCompileError::ShapedGlyphLimitExceeded {
-                        actual: candidate_glyphs,
-                        maximum: budget.max_shaped_glyphs,
-                    });
+        if let (Some(text), Some((content_rect, text_clip))) = (&node.node.text, text_geometry)
+            && !content_rect.size().is_empty()
+            && !matches!(text_clip, ClipState::Empty)
+        {
+            let draw_rect = match text {
+                UiNodeText::Plain(_) => content_rect,
+                UiNodeText::Prepared(text) => UiRect::from_origin_size(
+                    content_rect.origin().x() + text.draw_offset.x(),
+                    content_rect.origin().y() + text.draw_offset.y(),
+                    content_rect.size().width(),
+                    content_rect.size().height(),
+                )
+                .ok_or_else(|| {
+                    RootCompileError::Local(UiRootDiagnostic::LayoutRejected {
+                        message: "Prepared text draw origin exceeds finite logical geometry".into(),
+                    })
+                })?,
+            };
+            let text_layout = match text {
+                UiNodeText::Plain(text) => {
+                    let wrap_width = (text.overflow == UiTextOverflow::Wrap)
+                        .then_some(content_rect.size().width())
+                        .filter(|width| *width > 0.0);
+                    let request = text
+                        .request(wrap_width, scale_factor)
+                        .map_err(|error| text_compile_error(TextCompileError::Layout(error)))?;
+                    text_session
+                        .layout(text_engine, request)
+                        .map_err(text_compile_error)?
                 }
-                shaped_glyphs = shaped_glyphs.saturating_add(text_layout.glyphs().len());
-                paint_entries.push(RootOrdered::new(
-                    root_order(node, 3),
-                    UiPaintPrimitive::Text {
-                        key: node.key.clone(),
-                        rect: draw_rect,
-                        physical_rect: environment.snap(draw_rect),
-                        clip_rect: text_clip.rect(),
-                        color: match text.brush().resolve(theme) {
-                            UiResolvedBrush::Solid(color) => color,
-                            UiResolvedBrush::Image { .. } => {
-                                return Err(RootCompileError::Local(
-                                    UiRootDiagnostic::InvalidStyle {
-                                        message: "text brushes cannot reference images".to_owned(),
-                                    },
-                                ));
-                            }
-                        },
-                        layout: text_layout,
-                    },
-                ));
-                ensure_paint_capacity(budget.used_paint, paint_entries.len(), budget.max_paint)?;
-                if let UiNodeText::Prepared(text) = text
-                    && let Some(editing) = &text.editing
-                    && let Some(clip) = text_clip.rect()
-                {
-                    let palette = theme.palette();
-                    let [r, g, b, a] = palette.accent.components();
-                    let selection = UiColor::rgba(r, g, b, a * 0.35);
-                    let underlines = editing.composition.iter().map(|rect| TextRect {
-                        y0: (rect.y1 - IME_UNDERLINE_HEIGHT).max(rect.y0),
-                        ..*rect
-                    });
-                    let segments = editing
-                        .selection
-                        .iter()
-                        .map(|rect| (2, *rect, selection))
-                        .chain(
-                            underlines
-                                .chain(editing.caret)
-                                .map(|rect| (4, rect, palette.focus)),
-                        );
-                    for (fragment, segment, color) in segments {
-                        if let Some(rect) = UiRect::from_origin_size(
-                            draw_rect.origin().x() + segment.x0,
-                            draw_rect.origin().y() + segment.y0,
-                            segment.x1 - segment.x0,
-                            segment.y1 - segment.y0,
-                        ) && let Some(primitive) =
-                            clipped_solid_rect(node, environment, rect, clip, color)
-                        {
-                            paint_entries
-                                .push(RootOrdered::new(root_order(node, fragment), primitive));
-                            ensure_paint_capacity(
-                                budget.used_paint,
-                                paint_entries.len(),
-                                budget.max_paint,
-                            )?;
+                UiNodeText::Prepared(_) => {
+                    prepared_layout.expect("prepared text was admitted before visibility")
+                }
+            };
+            let candidate_glyphs = budget
+                .used_shaped_glyphs
+                .saturating_add(shaped_glyphs)
+                .saturating_add(text_layout.glyphs().len());
+            if candidate_glyphs > budget.max_shaped_glyphs {
+                return Err(RootCompileError::ShapedGlyphLimitExceeded {
+                    actual: candidate_glyphs,
+                    maximum: budget.max_shaped_glyphs,
+                });
+            }
+            shaped_glyphs = shaped_glyphs.saturating_add(text_layout.glyphs().len());
+            paint_entries.push(RootOrdered::new(
+                root_order(node, 3),
+                UiPaintPrimitive::Text {
+                    key: node.key.clone(),
+                    rect: draw_rect,
+                    physical_rect: environment.snap(draw_rect),
+                    clip_rect: text_clip.rect(),
+                    color: match text.brush().resolve(theme) {
+                        UiResolvedBrush::Solid(color) => color,
+                        UiResolvedBrush::Image { .. } => {
+                            return Err(RootCompileError::Local(UiRootDiagnostic::InvalidStyle {
+                                message: "text brushes cannot reference images".to_owned(),
+                            }));
                         }
+                    },
+                    layout: text_layout,
+                },
+            ));
+            ensure_paint_capacity(budget.used_paint, paint_entries.len(), budget.max_paint)?;
+            if let UiNodeText::Prepared(text) = text
+                && let Some(editing) = &text.editing
+                && let Some(clip) = text_clip.rect()
+            {
+                let palette = theme.palette();
+                let [r, g, b, a] = palette.accent.components();
+                let selection = UiColor::rgba(r, g, b, a * 0.35);
+                let underlines = editing.composition.iter().map(|rect| TextRect {
+                    y0: (rect.y1 - IME_UNDERLINE_HEIGHT).max(rect.y0),
+                    ..*rect
+                });
+                let segments = editing
+                    .selection
+                    .iter()
+                    .map(|rect| (2, *rect, selection))
+                    .chain(
+                        underlines
+                            .chain(editing.caret)
+                            .map(|rect| (4, rect, palette.focus)),
+                    );
+                for (fragment, segment, color) in segments {
+                    if let Some(rect) = UiRect::from_origin_size(
+                        draw_rect.origin().x() + segment.x0,
+                        draw_rect.origin().y() + segment.y0,
+                        segment.x1 - segment.x0,
+                        segment.y1 - segment.y0,
+                    ) && let Some(primitive) =
+                        clipped_solid_rect(node, environment, rect, clip, color)
+                    {
+                        paint_entries.push(RootOrdered::new(root_order(node, fragment), primitive));
+                        ensure_paint_capacity(
+                            budget.used_paint,
+                            paint_entries.len(),
+                            budget.max_paint,
+                        )?;
                     }
                 }
             }

@@ -93,6 +93,38 @@ def check_source_size():
             print(f"Warning: {manifest.parent.name}/src has {lines:,} Rust lines; review its scope")
 
 
+def check_release_files():
+    reference = Path("docs/design/editor-reference")
+    documents = [Path(name) for name in ("README.md", "STRATEGY.md", "CHANGELOG.md")]
+    documents += [path for path in Path("docs").rglob("*.md") if not path.is_relative_to(reference)]
+    active = sum(path.is_file() for path in documents)
+    if active > 25:
+        raise SystemExit(f"The repository has {active} active documents; the limit is 25")
+    for path in sorted(Path("docs/architecture/adr").glob("ADR-*.md")):
+        lines = len(path.read_text(encoding="utf-8").splitlines())
+        if lines > 150:
+            raise SystemExit(f"{path} has {lines} lines; the ADR limit is 150")
+    for name in ("LICENSE-APACHE", "LICENSE-MIT"):
+        if not Path(name).is_file():
+            raise SystemExit(f"The workspace is missing {name}")
+    starter = Path("crates/nara_project/src/workflow/template/Cargo.toml.in")
+    if re.search(r"(?m)^\s*wgpu\s*=\s*\{[^}]*\bgit\s*=", starter.read_text(encoding="utf-8")):
+        raise SystemExit(f"{starter} overrides the registry WGPU release")
+
+
+def check_linux_audio():
+    target = ("--target", "x86_64-unknown-linux-gnu", "--no-default-features")
+    portable = packages("-p", "nara", *target, "--features", "audio-device")
+    if not {"nara_audio", "cpal", "alsa"} <= portable:
+        raise SystemExit("Linux audio-device must enable CPAL with ALSA")
+    if any(name == "pipewire" or name.startswith("pipewire-") for name in portable):
+        raise SystemExit("Linux audio-device must work without PipeWire")
+    for profile in ("full-2d", "full-3d"):
+        graph = packages("-p", "nara", *target, "--features", profile)
+        if not {"nara_audio", "alsa", "pipewire"} <= graph:
+            raise SystemExit(f"Linux {profile} must include PipeWire and its ALSA fallback")
+
+
 if __name__ == "__main__":
     ui = r"(?:open[-_]gpui|gpui)(?:[-_]|$)"
     editor = rf"{ui}|nara[-_](?:editor|tooling)(?:[-_]|$)|dear[-_]imgui"
@@ -170,6 +202,8 @@ if __name__ == "__main__":
     check_locked_versions()
     check_rust_sources()
     check_source_size()
+    check_release_files()
+    check_linux_audio()
     first_game = Path("examples/first_game.rs")
     lines = len(first_game.read_text(encoding="utf-8").splitlines())
     if lines > 100:

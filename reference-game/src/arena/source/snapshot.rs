@@ -19,7 +19,7 @@ pub(crate) enum SceneLayers {
     Snapshot {
         asset: AssetId,
         initial: SceneDocument,
-        baseline: Option<SceneDocument>,
+        baseline: Option<Box<SceneDocument>>,
     },
 }
 
@@ -34,7 +34,8 @@ impl SceneLayers {
             let baseline = project
                 .read_scene(assets, asset)
                 .ok()
-                .filter(|scene| scene.id == initial.id);
+                .filter(|scene| scene.id == initial.id)
+                .map(Box::new);
             Self::Snapshot {
                 asset,
                 initial,

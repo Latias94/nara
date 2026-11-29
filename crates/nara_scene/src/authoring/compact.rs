@@ -2,7 +2,7 @@ mod decode;
 mod encode;
 mod layout;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, error::Error, fmt};
 
 use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
 use nara_core::AssetId;
@@ -11,8 +11,7 @@ use nara_reflect::{
     ComponentTypeId, ComponentValue, ComponentValueKind, ComponentValueShape,
     decode_asset_reference_value, encode_asset_reference_value, validate_component_value,
 };
-use ron::value::RawValue;
-use thiserror::Error;
+use ron::{error::SpannedError, value::RawValue};
 
 use super::{RawRon, SceneAsset, SceneDocumentError, builtin_component_schemas};
 use layout::{Layout, Node};
@@ -141,26 +140,84 @@ fn make_raw(source: String) -> Result<RawRon, CompactValueError> {
 }
 
 /// A compact value could not be represented by its declared schema or asset aliases.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum CompactValueError {
-    #[error("{0}")]
-    Parse(#[from] ron::error::SpannedError),
-    #[error("{0}")]
-    Serialize(#[from] ron::Error),
-    #[error(transparent)]
-    Codec(#[from] ComponentCodecError),
-    #[error(transparent)]
-    Shape(#[from] ComponentShapeError),
-    #[error("conflicting scene field declaration at '{0}'")]
+    Parse(Box<SpannedError>),
+    Serialize(Box<ron::Error>),
+    Codec(ComponentCodecError),
+    Shape(ComponentShapeError),
     Layout(String),
-    #[error("unknown asset alias '@{0}'")]
     UnknownAssetAlias(String),
-    #[error("expected a non-nil asset UUID or @alias, got {0:?}")]
     InvalidAssetId(String),
-    #[error("expected product:<source>/<primary or product UUID>, got {0:?}")]
     InvalidProductReference(String),
-    #[error("no compact wire representation for opaque {0:?}; declare the element shape")]
     OpaqueShape(ComponentValueKind),
-    #[error("schema cannot encode value of kind {0:?} in compact RON")]
     InvalidValue(ComponentValueKind),
+}
+
+impl fmt::Display for CompactValueError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(error) => fmt::Display::fmt(error, formatter),
+            Self::Serialize(error) => fmt::Display::fmt(error, formatter),
+            Self::Codec(error) => fmt::Display::fmt(error, formatter),
+            Self::Shape(error) => fmt::Display::fmt(error, formatter),
+            Self::Layout(field) => write!(
+                formatter,
+                "conflicting scene field declaration at '{field}'"
+            ),
+            Self::UnknownAssetAlias(alias) => write!(formatter, "unknown asset alias '@{alias}'"),
+            Self::InvalidAssetId(id) => write!(
+                formatter,
+                "expected a non-nil asset UUID or @alias, got {id:?}"
+            ),
+            Self::InvalidProductReference(reference) => write!(
+                formatter,
+                "expected product:<source>/<primary or product UUID>, got {reference:?}"
+            ),
+            Self::OpaqueShape(kind) => write!(
+                formatter,
+                "no compact wire representation for opaque {kind:?}; declare the element shape"
+            ),
+            Self::InvalidValue(kind) => write!(
+                formatter,
+                "schema cannot encode value of kind {kind:?} in compact RON"
+            ),
+        }
+    }
+}
+
+impl Error for CompactValueError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Parse(error) => Some(error.as_ref()),
+            Self::Serialize(error) => Some(error.as_ref()),
+            Self::Codec(error) => error.source(),
+            Self::Shape(error) => error.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<SpannedError> for CompactValueError {
+    fn from(error: SpannedError) -> Self {
+        Self::Parse(Box::new(error))
+    }
+}
+
+impl From<ron::Error> for CompactValueError {
+    fn from(error: ron::Error) -> Self {
+        Self::Serialize(Box::new(error))
+    }
+}
+
+impl From<ComponentCodecError> for CompactValueError {
+    fn from(error: ComponentCodecError) -> Self {
+        Self::Codec(error)
+    }
+}
+
+impl From<ComponentShapeError> for CompactValueError {
+    fn from(error: ComponentShapeError) -> Self {
+        Self::Shape(error)
+    }
 }

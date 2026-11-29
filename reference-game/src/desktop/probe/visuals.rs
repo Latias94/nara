@@ -181,13 +181,12 @@ impl Evidence {
 }
 
 pub(super) fn observe(
-    (presentation, hud, time, effects, campaign): (
+    (presentation, hud, time): (
         Res<DesktopPresentation>,
         Option<Res<DesktopHudPresentation>>,
         Res<FrameExecutionStart>,
-        Res<ArenaEffects>,
-        Res<Campaign>,
     ),
+    (effects, campaign): (Res<ArenaEffects>, Res<Campaign>),
     (views, sprites, post): (
         Res<ExtractedViews>,
         Res<QueuedSpriteItems>,
@@ -198,11 +197,8 @@ pub(super) fn observe(
         Query<&Tween2d>,
         Query<&CameraShake2d>,
     ),
-    (tilesets, maps, compounds): (
-        Res<Assets<TileSetAsset>>,
-        Query<(&TilemapSource, &TilemapAsset, &TilemapColliders2d)>,
-        Query<&CompoundCollider2d>,
-    ),
+    maps: Query<(&TilemapSource, &TilemapAsset, &TilemapColliders2d)>,
+    (tilesets, compounds): (Res<Assets<TileSetAsset>>, Query<&CompoundCollider2d>),
     mut evidence: ResMut<Evidence>,
 ) {
     // Desktop presentation of an extracted frame is reported after Last has run.

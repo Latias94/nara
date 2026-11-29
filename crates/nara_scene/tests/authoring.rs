@@ -9,8 +9,8 @@ use nara_reflect::{
 };
 use nara_scene::{
     authoring::{
-        ColliderSource, RawRon, SceneAsset, SceneComponent, SceneComponentError, SceneDocument,
-        SceneDocumentError, SceneEntity, SpriteSource, builtin_component_schemas,
+        ColliderSource, CompactValueError, RawRon, SceneAsset, SceneComponent, SceneComponentError,
+        SceneDocument, SceneDocumentError, SceneEntity, SpriteSource, builtin_component_schemas,
     },
     spatial::{Transform2d, Visibility},
 };
@@ -128,6 +128,30 @@ fn rejects_legacy_documents_invalid_identity_and_duplicate_keys() {
         SceneDocument::parse(&orphan),
         Err(SceneDocumentError::OrphanComponentVersion { .. })
     ));
+}
+
+#[test]
+fn compact_ron_errors_preserve_their_typed_sources() {
+    use std::error::Error;
+
+    let parse = ron::from_str::<bool>("invalid").unwrap_err();
+    let compact = CompactValueError::from(parse.clone());
+    assert_eq!(compact.to_string(), parse.to_string());
+    assert_eq!(
+        compact
+            .source()
+            .unwrap()
+            .downcast_ref::<ron::error::SpannedError>(),
+        Some(&parse)
+    );
+
+    let serialize = ron::Error::Message("could not write value".into());
+    let compact = CompactValueError::from(serialize.clone());
+    assert_eq!(compact.to_string(), serialize.to_string());
+    assert_eq!(
+        compact.source().unwrap().downcast_ref::<ron::Error>(),
+        Some(&serialize)
+    );
 }
 
 #[test]

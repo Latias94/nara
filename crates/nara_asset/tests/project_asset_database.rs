@@ -1,6 +1,6 @@
 #![cfg(all(feature = "authoring", any(unix, windows)))]
 
-use std::{fs, path::Path};
+use std::{error::Error as _, fs, path::Path};
 
 use nara_asset::{
     AssetDatabaseError, AssetImporter, AssetMeta, AssetMetaError, AssetPath, AssetPathScope,
@@ -383,6 +383,14 @@ fn invalid_sidecars_are_never_replaced_or_skipped() {
                 if path.as_str() == "assets/second.png.meta")
         );
         assert!(error.to_string().contains(expected_error), "{error}");
+        if expected_error == "invalid RON" {
+            let diagnostic = error
+                .source()
+                .and_then(|source| source.downcast_ref::<AssetMetaError>())
+                .and_then(std::error::Error::source)
+                .and_then(|source| source.downcast_ref::<ron::error::SpannedError>());
+            assert!(diagnostic.is_some(), "{error}");
+        }
         assert_eq!(
             fs::read(root.join("assets/second.png.meta")).unwrap(),
             bytes

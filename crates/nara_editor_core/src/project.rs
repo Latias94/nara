@@ -70,7 +70,7 @@ pub enum ProjectError {
     #[error("could not remove the new sidecar '{}' after saving failed ({save}): {source}", path.display())]
     NewDocumentCleanup {
         path: PathBuf,
-        save: EditorError,
+        save: Box<EditorError>,
         #[source]
         source: io::Error,
     },
@@ -78,13 +78,13 @@ pub enum ProjectError {
     PrefabDependent {
         path: PathBuf,
         #[source]
-        source: PrefabError,
+        source: Box<PrefabError>,
     },
     #[error("could not check authored document '{}': {source}", path.display())]
     AuthoredDocument {
         path: PathBuf,
         #[source]
-        source: SceneDocumentError,
+        source: Box<SceneDocumentError>,
     },
     #[error(transparent)]
     Scene(#[from] SceneDocumentError),
@@ -439,7 +439,7 @@ impl EditorProject {
             {
                 return Err(ProjectError::NewDocumentCleanup {
                     path: sidecar,
-                    save,
+                    save: Box::new(save),
                     source,
                 });
             }
@@ -513,8 +513,10 @@ impl EditorProject {
         while let Some(id) = pending.pop() {
             if let std::collections::btree_map::Entry::Vacant(entry) = prefabs.entry(id) {
                 let path = self.prefab_path(&self.database, id)?;
-                let prefab = read(&path)
-                    .map_err(|source| ProjectError::AuthoredDocument { path, source })?;
+                let prefab = read(&path).map_err(|source| ProjectError::AuthoredDocument {
+                    path,
+                    source: Box::new(source),
+                })?;
                 pending.extend(prefab_references(&prefab));
                 entry.insert(prefab);
             }
@@ -551,7 +553,7 @@ impl EditorProject {
             let source = read_editor_source(&dependent_path, schemas).map_err(|source| {
                 ProjectError::AuthoredDocument {
                     path: dependent_path.clone(),
-                    source,
+                    source: Box::new(source),
                 }
             })?;
             for target in prefab_references(&source) {
@@ -596,7 +598,7 @@ impl EditorProject {
             })
             .map_err(|source| ProjectError::PrefabDependent {
                 path: dependent_path.clone(),
-                source,
+                source: Box::new(source),
             })?;
         }
         Ok(prefab.write_with(path, schemas)?)

@@ -376,15 +376,13 @@ impl Default for RapierEvents {
 }
 
 pub(super) fn step_physics(
-    time: Res<FixedTime>,
-    mut physics: ResMut<PhysicsWorld3d>,
+    (time, mut physics): (Res<FixedTime>, ResMut<PhysicsWorld3d>),
     bodies: Query<BodyInput, BodyFilter>,
     ancestors: SpatialAncestors,
     joints: Query<(Entity, &Joint3d)>,
     mut collisions: ResMut<Messages<CollisionEvent>>,
     mut commands: Commands,
-    events: Local<RapierEvents>,
-    mut visited: Local<EntityHashSet>,
+    (events, mut visited): (Local<RapierEvents>, Local<EntityHashSet>),
 ) {
     let physics = &mut *physics;
     physics.errors.clear();

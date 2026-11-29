@@ -38,17 +38,12 @@ impl RenderImage2d {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderTarget {
+    #[default]
     PrimaryWindow,
     Window(WindowId),
     Image(Handle<RenderImage2d>),
-}
-
-impl Default for RenderTarget {
-    fn default() -> Self {
-        Self::PrimaryWindow
-    }
 }
 
 impl RenderTarget {

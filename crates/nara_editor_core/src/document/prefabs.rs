@@ -304,22 +304,20 @@ pub(super) fn check_editable_field(
 
 pub(super) fn set_field(
     scene: &mut SceneDocument,
-    prefabs: &Library,
     registry: &EditorRegistry,
-    previous: Option<&Arc<ExpandedScene>>,
+    inherited: Option<&ExpandedScene>,
     entity: EntityUuid,
-    component: &ComponentTypeId,
+    schema: &ComponentSchema,
     path: &ComponentFieldPath,
     value: &ComponentValue,
 ) -> Result<(), EditorError> {
-    let schema = registry.editable(component)?;
-    let inherited = projection(scene, prefabs, registry, previous, entity)?;
     match inherited {
         None => {
             let target = row_mut(scene, entity)?;
             set_record_field(&mut target.components, schema, entity, path, value)
         }
         Some(expanded) => {
+            let component = schema.id();
             let origin = &expanded.provenance[&entity];
             let target = expanded
                 .resolve_target(origin.instance, &origin.child_path)
@@ -343,7 +341,7 @@ pub(super) fn set_field(
             changed.set_path(path, value.clone())?;
             check_read_only_fields(schema, current, &changed)?;
             validate_component_value(schema, &changed)?;
-            store_inherited_field(scene, registry, &expanded, entity, schema, path, value)
+            store_inherited_field(scene, registry, expanded, entity, schema, path, value)
         }
     }
 }
@@ -510,7 +508,7 @@ fn matching_override<'a>(
         .ok_or(EditorError::StalePrefabOverride)
 }
 
-fn projection(
+pub(super) fn projection(
     scene: &SceneDocument,
     prefabs: &Library,
     registry: &EditorRegistry,

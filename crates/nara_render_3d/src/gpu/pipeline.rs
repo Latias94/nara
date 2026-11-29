@@ -426,38 +426,6 @@ impl Pipelines {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use naga::valid::{Capabilities, ValidationFlags, Validator};
-
-    use super::*;
-
-    #[test]
-    fn masked_depth_shader_validates_with_invariant_mesh_position() {
-        let source = [STOCK_SHADER, DEPTH_SHADER].concat();
-        let module = naga::front::wgsl::parse_str(&source)
-            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&module)
-            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
-        let mesh = module
-            .entry_points
-            .iter()
-            .find(|entry| entry.name == "vs_mesh")
-            .unwrap();
-        let output = mesh.function.result.as_ref().unwrap();
-        let naga::TypeInner::Struct { members, .. } = &module.types[output.ty].inner else {
-            panic!("the mesh vertex entry must return its raster varyings");
-        };
-        assert!(members.iter().any(|member| matches!(
-            member.binding,
-            Some(naga::Binding::BuiltIn(naga::BuiltIn::Position {
-                invariant: true
-            }))
-        )));
-    }
-}
-
 fn depth_texture_entry(
     binding: u32,
     view_dimension: wgpu::TextureViewDimension,
@@ -504,5 +472,37 @@ fn buffer_entry<T>(
             min_binding_size: wgpu::BufferSize::new(size_of::<T>() as u64),
         },
         count: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    use super::*;
+
+    #[test]
+    fn masked_depth_shader_validates_with_invariant_mesh_position() {
+        let source = [STOCK_SHADER, DEPTH_SHADER].concat();
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        let mesh = module
+            .entry_points
+            .iter()
+            .find(|entry| entry.name == "vs_mesh")
+            .unwrap();
+        let output = mesh.function.result.as_ref().unwrap();
+        let naga::TypeInner::Struct { members, .. } = &module.types[output.ty].inner else {
+            panic!("the mesh vertex entry must return its raster varyings");
+        };
+        assert!(members.iter().any(|member| matches!(
+            member.binding,
+            Some(naga::Binding::BuiltIn(naga::BuiltIn::Position {
+                invariant: true
+            }))
+        )));
     }
 }

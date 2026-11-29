@@ -237,8 +237,7 @@ impl FrameData {
         context: &mut RenderPassContext<'_>,
         pipeline: &Pipelines,
         images: &mut ImageBindings,
-        sky: Option<&nara_asset::image::ImageAsset>,
-        id: RenderViewId,
+        (id, sky): (RenderViewId, Option<&nara_asset::image::ImageAsset>),
         [shadow_map, local_atlas]: [&wgpu::TextureView; 2],
         ibl: &IblBindings,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {

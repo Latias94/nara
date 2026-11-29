@@ -253,12 +253,8 @@ fn expand<E: Display>(
 pub enum PrefabError {
     #[error("could not load prefab asset {asset}: {message}")]
     Load { asset: AssetId, message: String },
-    #[error("invalid source document {document}: {source}")]
-    InvalidDocument {
-        document: DocumentId,
-        #[source]
-        source: SceneDocumentError,
-    },
+    #[error(transparent)]
+    InvalidDocument(Box<PrefabDocumentError>),
     #[error("prefab asset {asset} must have exactly one parent-free root, found {roots}")]
     InvalidRootCount { asset: AssetId, roots: usize },
     #[error("prefab asset {asset} already contains flattened animation bindings")]
@@ -295,6 +291,21 @@ pub enum PrefabError {
         #[source]
         source: PrefabOverrideError,
     },
+}
+
+impl PrefabError {
+    fn invalid_document(document: DocumentId, source: SceneDocumentError) -> Self {
+        Self::InvalidDocument(Box::new(PrefabDocumentError { document, source }))
+    }
+}
+
+/// A source document that failed validation during prefab expansion.
+#[derive(Debug, Error)]
+#[error("invalid source document {document}: {source}")]
+pub struct PrefabDocumentError {
+    pub document: DocumentId,
+    #[source]
+    pub source: SceneDocumentError,
 }
 
 fn child_id(instance: EntityUuid, child: EntityUuid) -> Option<EntityUuid> {

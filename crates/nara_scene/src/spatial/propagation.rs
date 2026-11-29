@@ -70,18 +70,7 @@ struct DimensionPropagation<'w, 's, T: LocalTransform> {
     removed_transforms: RemovedComponents<'w, 's, T>,
     removed_visibility: RemovedComponents<'w, 's, Visibility>,
     removed_parents: RemovedComponents<'w, 's, ChildOf>,
-    outputs: Query<
-        'w,
-        's,
-        Entity,
-        (
-            Or<(
-                With<<T as LocalTransform>::Global>,
-                With<InheritedVisibility>,
-            )>,
-            Allow<Disabled>,
-        ),
-    >,
+    outputs: SpatialOutputs<'w, 's, <T as LocalTransform>::Global>,
     nodes: Query<'w, 's, SpatialNode<T>, Allow<Disabled>>,
     derived: Query<'w, 's, DerivedSpatial<<T as LocalTransform>::Global>, Allow<Disabled>>,
     dirty: ResMut<'w, DirtySpatial<T>>,
@@ -174,6 +163,9 @@ type DerivedSpatial<G> = (
     Option<&'static mut G>,
     Option<&'static mut InheritedVisibility>,
 );
+
+type SpatialOutputs<'w, 's, G> =
+    Query<'w, 's, Entity, (Or<(With<G>, With<InheritedVisibility>)>, Allow<Disabled>)>;
 
 type SpatialEdits<'w, 's, T> = Query<'w, 's, (Entity, Ref<'static, T>, Has<Disabled>)>;
 

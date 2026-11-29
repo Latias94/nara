@@ -173,8 +173,15 @@ fn apply_command(
             prefabs::check_editable_field(schema, &path)?;
             for entity in entities {
                 let view = projection.before_edit(entity);
+                let inherited = prefabs::projection(scene, prefabs, registry, view, entity)?;
                 prefabs::set_field(
-                    scene, prefabs, registry, view, entity, &component, &path, &value,
+                    scene,
+                    registry,
+                    inherited.as_deref(),
+                    entity,
+                    schema,
+                    &path,
+                    &value,
                 )?;
             }
         }

@@ -768,10 +768,13 @@ fn cook_requires_the_prefab_importer_for_instance_sources() {
     fs::write(&sidecar, original.replace("nara.prefab", "fixture.prefab")).unwrap();
     assert!(matches!(
         cook(),
-        Err(DeliveryError::Prefab(PrefabError::Load { asset, message }))
-            if asset == PREFAB.parse().unwrap()
+        Err(DeliveryError::Prefab(error)) if matches!(
+            error.as_ref(),
+            PrefabError::Load { asset, message }
+            if *asset == PREFAB.parse().unwrap()
                 && message.contains("expected nara.prefab")
                 && message.contains("found fixture.prefab")
+        )
     ));
     assert_eq!(fs::read(report.archive).unwrap(), archive);
 }

@@ -103,13 +103,19 @@ pub enum DeliveryError {
         message: String,
     },
     #[error(transparent)]
-    Prefab(#[from] PrefabError),
+    Prefab(Box<PrefabError>),
     #[error(transparent)]
     Archive(#[from] NpakError),
     #[error(transparent)]
     Import(#[from] ImportError),
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+impl From<PrefabError> for DeliveryError {
+    fn from(error: PrefabError) -> Self {
+        Self::Prefab(Box::new(error))
+    }
 }
 
 /// Builds the stock asset importer registry. A project host may register additional adapters.

@@ -11,7 +11,7 @@ use nara_reflect::{
 };
 use nara_scene::authoring::{
     CompactValueError, PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument,
-    SceneEntity, UnknownComponent,
+    SceneDocumentError, SceneEntity, UnknownComponent,
     prefab::{
         ExpandedScene, MAX_EXPANDED_ENTITIES, MAX_PREFAB_DEPTH, PrefabError, PrefabOverrideError,
         PrefabOverridePath, decode_override_value, encode_override_value, expand_prefabs,
@@ -50,6 +50,26 @@ fn document(entities: impl IntoIterator<Item = SceneEntity>) -> SceneDocument {
         entities: entities.into_iter().collect(),
         animation_targets: Default::default(),
     }
+}
+
+#[test]
+fn invalid_prefab_document_preserves_its_typed_source() {
+    use std::error::Error;
+
+    let source = document([entity(1, Some(2))]);
+    let Err(error @ PrefabError::InvalidDocument(_)) =
+        expand_prefabs(&source, &ComponentSchemaCatalog::default(), |_| {
+            Err("the source document must be validated before loading any prefab")
+        })
+    else {
+        panic!("expected an invalid source document");
+    };
+    assert!(error.to_string().contains(&source.id.to_string()));
+    assert!(matches!(
+        error.source().unwrap().downcast_ref::<SceneDocumentError>(),
+        Some(SceneDocumentError::MissingParent { entity, parent })
+            if *entity == entity_id(1) && *parent == entity_id(2)
+    ));
 }
 
 fn known(value: ComponentValue) -> SceneComponent {

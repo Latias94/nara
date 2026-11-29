@@ -98,7 +98,7 @@ struct ReloadContent {
 enum Dependency {
     Image(PreparedAsset<ImageAsset>),
     Material(PreparedAsset<SpriteMaterialBindingAsset>),
-    Audio(PreparedAsset<AudioClip>),
+    Audio(Box<PreparedAsset<AudioClip>>),
     TileSet(PreparedAsset<TileSetAsset>),
     SpriteAnimation(PreparedAsset<SpriteAnimationSet>),
     PropertyAnimation(PreparedAsset<PropertyAnimationClip>),
@@ -167,9 +167,11 @@ fn stage_dependencies(
                 reference,
                 &SpriteMaterialLoader,
             )?),
-            Some(NpakEntryKind::Audio) => {
-                Dependency::Audio(prepare_asset_product(source, reference, &AudioClipLoader)?)
-            }
+            Some(NpakEntryKind::Audio) => Dependency::Audio(Box::new(prepare_asset_product(
+                source,
+                reference,
+                &AudioClipLoader,
+            )?)),
             Some(NpakEntryKind::TileSet) => {
                 let prepared = prepare_asset_product(source, reference, &TileSetLoader)?;
                 let image = AssetProductRef::primary(prepared.value().image);
@@ -511,7 +513,7 @@ impl Reload {
                     changes.audio += usize::from(publish_asset(
                         world,
                         reference,
-                        clip,
+                        *clip,
                         AudioClip::same_content,
                     )?);
                 }

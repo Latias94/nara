@@ -48,18 +48,20 @@ pub(super) struct AudioClipRequest {
     source_generation: u64,
 }
 
+type ClipSourceQuery = (
+    Entity,
+    Ref<'static, AudioClipSource>,
+    &'static AudioPlayback,
+    Option<&'static AudioPlayer>,
+    Option<&'static mut AudioClipRequest>,
+);
+
 pub(super) fn hydrate_audio_sources(
     mut commands: Commands,
     mut server: ResMut<AssetServer>,
     clips: Res<Assets<AudioClip>>,
     states: Res<AssetStates>,
-    mut sources: Query<(
-        Entity,
-        Ref<AudioClipSource>,
-        &AudioPlayback,
-        Option<&AudioPlayer>,
-        Option<&mut AudioClipRequest>,
-    )>,
+    mut sources: Query<ClipSourceQuery>,
 ) {
     let source_generation = server.runtime_source_generation();
     for (entity, source, playback, player, request) in &mut sources {

@@ -68,8 +68,10 @@ impl DeviceData {
             context,
             &self.pipelines,
             &mut self.images,
-            record.background.and_then(|sky| sky.image.as_ref()),
-            record.view.id,
+            (
+                record.view.id,
+                record.background.and_then(|sky| sky.image.as_ref()),
+            ),
             maps,
             &ibl,
         )?;

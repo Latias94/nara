@@ -72,6 +72,14 @@ enum CameraExtractionError {
     InvalidProjection { entity: Entity },
 }
 
+type CameraQuery = (
+    Entity,
+    &'static Camera2d,
+    Option<&'static GlobalTransform2d>,
+    Option<&'static InheritedVisibility>,
+    &'static mut CameraViewIdentity,
+);
+
 #[derive(SystemParam)]
 struct CameraExtraction<'w, 's> {
     views: ResMut<'w, AdditionalViews>,
@@ -81,17 +89,7 @@ struct CameraExtraction<'w, 's> {
     windows: Query<'w, 's, &'static Window>,
     canvas: Option<Res<'w, WorldCanvas>>,
     rigs: CameraRigExtraction<'w, 's>,
-    cameras: Query<
-        'w,
-        's,
-        (
-            Entity,
-            &'static Camera2d,
-            Option<&'static GlobalTransform2d>,
-            Option<&'static InheritedVisibility>,
-            &'static mut CameraViewIdentity,
-        ),
-    >,
+    cameras: Query<'w, 's, CameraQuery>,
 }
 
 fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
@@ -110,7 +108,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
                 camera.target,
                 camera.viewport,
                 primary_window,
-                &scene.windows,
+                scene.windows.iter(),
                 canvas,
                 scene.image_targets.as_deref(),
             ) else {

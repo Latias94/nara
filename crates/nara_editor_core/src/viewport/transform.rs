@@ -80,7 +80,7 @@ impl GizmoSelection2D {
             });
         }
         let version = Transform2d::type_schema()?.version();
-        Ok((!targets.is_empty()).then(|| Self {
+        Ok((!targets.is_empty()).then_some(Self {
             gizmo,
             targets,
             version,
