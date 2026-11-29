@@ -143,6 +143,8 @@ fn native_gilrs_initializes_and_closes_on_its_owner() {
 #[test]
 #[ignore = "requires an evdev gamepad that sends South press/release and then disconnects"]
 fn native_evdev_preserves_button_edges_through_disconnect() {
+    use std::time::Instant;
+
     use crate::{ButtonTransitionPhase, GamepadButton};
 
     let name = std::env::var("NARA_TEST_GAMEPAD_NAME").unwrap();

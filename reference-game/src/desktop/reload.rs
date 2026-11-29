@@ -654,7 +654,7 @@ mod tests {
             camera::{CameraRig2d, CameraRig2dPlugin},
             material::SamplerDescriptor,
         },
-        scene::{TilemapAsset, authoring::SceneDocument, components::SpriteSource},
+        scene::{TilemapAsset, authoring::SceneDocument},
     };
 
     use crate::{
@@ -1357,6 +1357,8 @@ mod tests {
     fn a_split_same_id_rename_and_locked_prefab_keep_the_triggered_revision()
     -> Result<(), Box<dyn Error>> {
         use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+
+        use nara::scene::components::SpriteSource;
 
         fn drive_until(reload: &mut Reload, world: &mut World, reached: impl Fn(&Reload) -> bool) {
             let deadline = Instant::now() + Duration::from_secs(5);

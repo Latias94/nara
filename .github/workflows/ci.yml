@@ -176,7 +176,7 @@ jobs:
         if: runner.os == 'Linux'
         run: >-
           sudo apt-get update && sudo apt-get install --yes --no-install-recommends
-          libasound2-dev libudev-dev mesa-vulkan-drivers pkg-config xauth xvfb
+          libasound2-dev libudev-dev libxkbcommon-x11-0 mesa-vulkan-drivers pkg-config xauth xvfb
       - name: Test core engine crates
         if: matrix.suite == 'core'
         run: >-
