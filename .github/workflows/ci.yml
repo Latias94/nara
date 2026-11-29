@@ -54,6 +54,14 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - &windows-cargo-home
+        name: Use a short Cargo home on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # The pinned Baozi tree contains long documentation paths. Cargo checks out the whole tree.
+          $cargoHome = Join-Path (Split-Path -Parent $env:RUNNER_TEMP) c
+          "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
       - run: rustup toolchain install 1.95.0 --profile minimal
       # Rust Cache prunes a target directory for each workspace. Configure one workspace per
       # job so the same target is not pruned repeatedly against different dependency sets.
@@ -154,6 +162,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - *windows-cargo-home
       - run: rustup toolchain install 1.95.0 --profile minimal
       - uses: *rust-cache
         with:
@@ -266,6 +275,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - *windows-cargo-home
       - run: rustup toolchain install 1.95.0 --profile minimal
       - uses: *rust-cache
         with:
@@ -287,6 +297,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - *windows-cargo-home
       - run: rustup toolchain install 1.95.0 --profile minimal
       - uses: *rust-cache
         with:
