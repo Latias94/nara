@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use fret_core::{
     ActiveInputDevice, ChangeSource, InputEvent, InputResponse, NavDirection, PointerButton,
@@ -18,8 +21,8 @@ use nara::{
     input::{
         ButtonTransitionPhase::{self, Pressed, Released},
         GamepadButton, GamepadInputKind, GamepadRumble, ImeEventKind, InputEdge, InputEdgeKind,
-        InputFrame, InputPointerId, InputSeatId, InputSet, InputWindowEvent, KeyCode, MouseButton,
-        MouseWheelUnit, TouchPhase,
+        InputFrame, InputPointerId, InputSeatId, InputSet, InputWindowEvent, KeyCode,
+        KeyboardContext, MouseButton, MouseWheelUnit, TouchPhase,
     },
     window::{CursorIcon, Window, WindowCursorHint, WindowId},
 };
@@ -115,7 +118,9 @@ struct RouteState {
     mouse: Option<Vec2>,
     touches: BTreeMap<u64, Vec2>,
     modifiers: [bool; 8],
-    cursor: WindowCursorHint,
+    alt_graph_keys: BTreeSet<KeyCode>,
+    last_key_accepts_text: Option<(KeyCode, bool)>,
+    cursor: Option<WindowCursorHint>,
 }
 
 fn route_input(
@@ -156,17 +161,30 @@ fn route_input(
     state.stale_frame = state
         .stale_frame
         .filter(|index| *index == presented.frame_index);
+    // Winit submits a key press and its optional text in the same input batch.
+    state.last_key_accepts_text = None;
     for index in 0..input.edges().len() {
+        let edge = &input.edges()[index];
+        let mouse_capture = match edge.kind {
+            InputEdgeKind::PointerButton {
+                phase: Released, ..
+            } => ui.hud.mouse_capture_button(),
+            _ => None,
+        };
         if state.route_edge(
             presented,
-            &input.edges()[index],
+            edge,
             input.is_consumed(index),
+            mouse_capture,
             |event, gamepad| output.dispatch(&mut ui.hud, event, gamepad),
         ) {
             input.consume(index);
         }
     }
-    set_cursor(&mut windows, presented.window, state.cursor);
+    // A presentation hook can clear the window hint between input batches.
+    if let Some(hint) = state.cursor.take() {
+        set_cursor(&mut windows, presented.window, hint);
+    }
 }
 
 fn set_cursor(
@@ -185,12 +203,14 @@ impl RouteState {
         presented: PresentedFrame,
         edge: &InputEdge,
         consumed: bool,
+        mouse_capture: Option<PointerButton>,
         mut dispatch: impl FnMut(InputEvent, Option<u64>) -> InputResponse,
     ) -> bool {
         if edge.window.get() != presented.window.get() {
             return false;
         }
         if let InputEdgeKind::Window(event) = edge.kind {
+            self.last_key_accepts_text = None;
             match event {
                 InputWindowEvent::Focused(true) => {
                     self.focused = true;
@@ -206,6 +226,7 @@ impl RouteState {
                     self.clear_mouse();
                     self.touches.clear();
                     self.modifiers = [false; 8];
+                    self.alt_graph_keys.clear();
                     dispatch(InputEvent::WindowFocus(false), None);
                 }
                 InputWindowEvent::Resized { .. } | InputWindowEvent::ScaleFactorChanged { .. } => {
@@ -232,8 +253,25 @@ impl RouteState {
         if !self.focused || edge.seat != self.seat {
             return false;
         }
+        let previous_key_accepts_text = self.last_key_accepts_text.take();
+        if matches!(edge.kind, InputEdgeKind::Text(_))
+            && let Some(KeyboardContext::TextFromPress(key)) = edge.keyboard_context
+            && previous_key_accepts_text == Some((key, false))
+        {
+            return false;
+        }
+        let pressed_key = match edge.kind {
+            InputEdgeKind::Key {
+                key,
+                phase: Pressed,
+            } => Some(key),
+            _ => None,
+        };
         let current = self.stale_frame != Some(presented.frame_index);
-        let Some(event) = self.translate(&edge.kind, consumed, current) else {
+        let Some(event) = self.translate(edge, consumed, current, mouse_capture) else {
+            if consumed {
+                self.last_key_accepts_text = pressed_key.map(|key| (key, false));
+            }
             return false;
         };
         let mouse_response = matches!(
@@ -248,28 +286,36 @@ impl RouteState {
             _ => None,
         };
         let response = dispatch(event, gamepad);
+        self.last_key_accepts_text = pressed_key.map(|key| (key, response.accepts_text));
         if mouse_response {
-            self.cursor = cursor_hint(response.cursor);
+            self.cursor = Some(cursor_hint(response.cursor));
         }
         response.consumed
     }
 
     fn clear_mouse(&mut self) {
         self.mouse = None;
-        self.cursor = WindowCursorHint::Inherit;
+        self.cursor = Some(WindowCursorHint::Inherit);
     }
 
     fn translate(
         &mut self,
-        kind: &InputEdgeKind,
+        edge: &InputEdge,
         consumed: bool,
         current: bool,
+        mouse_capture: Option<PointerButton>,
     ) -> Option<InputEvent> {
         use InputEdgeKind::*;
         let primary = InputPointerId::PRIMARY;
         let mouse = PointerId::Mouse;
-        match kind {
-            Key { key, phase } => self.key_event(*key, *phase, consumed, current),
+        match &edge.kind {
+            Key { key, phase } => self.key_event(
+                *key,
+                *phase,
+                matches!(edge.keyboard_context, Some(KeyboardContext::AltGraph)),
+                consumed,
+                current,
+            ),
             PointerLeft { pointer } if *pointer == primary => {
                 self.clear_mouse();
                 Some(InputEvent::PointerCancel { id: mouse })
@@ -277,10 +323,14 @@ impl RouteState {
             // Loss and rebinding can end a press without a usable release position.
             PointerButton {
                 pointer,
-                button: MouseButton::Left,
+                button,
                 phase: Released,
                 position,
             } if *pointer == primary && current && (consumed || position.is_none()) => {
+                // Fret cancels the entire pointer, so leave unrelated captures and drags alone.
+                if mouse_capture.is_some_and(|captured| captured != mouse_button(*button)) {
+                    return None;
+                }
                 self.clear_mouse();
                 Some(InputEvent::PointerCancel { id: mouse })
             }
@@ -336,7 +386,8 @@ impl RouteState {
                     delta: (-*delta * factor).to_array(),
                 })
             }
-            Text(text) | Ime(ImeEventKind::Commit(text)) => {
+            Text(text) => self.text_event(text),
+            Ime(ImeEventKind::Commit(text)) if !text.is_empty() => {
                 Some(InputEvent::TextCommit(text.as_str().into()))
             }
             Ime(ImeEventKind::Preedit { text, cursor }) => Some(InputEvent::ImePreedit {
@@ -347,7 +398,7 @@ impl RouteState {
                     Some(start..end)
                 }),
             }),
-            Ime(ImeEventKind::Disabled) => Some(InputEvent::ImePreedit {
+            Ime(ImeEventKind::Commit(_) | ImeEventKind::Disabled) => Some(InputEvent::ImePreedit {
                 text: "".into(),
                 selection_utf16: None,
             }),
@@ -367,26 +418,44 @@ impl RouteState {
         &mut self,
         key: KeyCode,
         phase: ButtonTransitionPhase,
+        reported_alt_graph: bool,
         consumed: bool,
         current: bool,
     ) -> Option<InputEvent> {
-        let modifier = match key {
-            KeyCode::ShiftLeft => Some(0),
-            KeyCode::ShiftRight => Some(1),
-            KeyCode::ControlLeft => Some(2),
-            KeyCode::ControlRight => Some(3),
-            KeyCode::AltLeft => Some(4),
-            KeyCode::AltRight => Some(5),
-            KeyCode::MetaLeft => Some(6),
-            KeyCode::MetaRight => Some(7),
-            _ => None,
+        let alt_graph = match phase {
+            Pressed => {
+                if reported_alt_graph {
+                    self.alt_graph_keys.insert(key);
+                }
+                reported_alt_graph
+            }
+            Released => self.alt_graph_keys.remove(&key) || reported_alt_graph,
         };
+        let modifier = modifier_index(key);
         if let Some(index) = modifier {
-            self.modifiers[index] = phase == Pressed && !consumed;
+            self.modifiers[index] = phase == Pressed && !consumed && !alt_graph;
         }
         if consumed || !current {
             return None;
         }
+        let stroke = KeyStroke {
+            key: if alt_graph || modifier.is_some() {
+                FretKey::Modifier
+            } else {
+                fret_key(key)?
+            },
+            modifiers: self.key_modifiers(),
+        };
+        Some(match phase {
+            Pressed => InputEvent::KeyDown {
+                stroke,
+                repeat: false,
+            },
+            Released => InputEvent::KeyUp { stroke },
+        })
+    }
+
+    fn key_modifiers(&self) -> Modifiers {
         let [
             shift_left,
             shift_right,
@@ -397,26 +466,25 @@ impl RouteState {
             meta_left,
             meta_right,
         ] = self.modifiers;
-        let stroke = KeyStroke {
-            key: if modifier.is_some() {
-                FretKey::Modifier
-            } else {
-                fret_key(key)?
-            },
-            modifiers: Modifiers {
-                shift: shift_left || shift_right,
-                ctrl: ctrl_left || ctrl_right,
-                alt: alt_left || alt_right,
-                meta: meta_left || meta_right,
-            },
-        };
-        Some(match phase {
-            Pressed => InputEvent::KeyDown {
-                stroke,
-                repeat: false,
-            },
-            Released => InputEvent::KeyUp { stroke },
-        })
+        Modifiers {
+            shift: shift_left || shift_right,
+            ctrl: ctrl_left || ctrl_right,
+            alt: alt_left || alt_right,
+            meta: meta_left || meta_right,
+        }
+    }
+
+    fn text_event(&self, text: &str) -> Option<InputEvent> {
+        let modifiers = self.key_modifiers();
+        if modifiers.ctrl || modifiers.meta || (!cfg!(target_os = "macos") && modifiers.alt) {
+            return None;
+        }
+        if text.chars().any(char::is_control) {
+            let printable: String = text.chars().filter(|ch| !ch.is_control()).collect();
+            (!printable.is_empty()).then(|| InputEvent::TextCommit(printable.into()))
+        } else {
+            (!text.is_empty()).then(|| InputEvent::TextCommit(text.into()))
+        }
     }
 
     fn touch_event(
@@ -479,6 +547,20 @@ fn mouse_button(button: MouseButton) -> PointerButton {
         MouseButton::Right => PointerButton::Secondary,
         MouseButton::Middle => PointerButton::Middle,
         MouseButton::Other(id) => PointerButton::Other(id),
+    }
+}
+
+fn modifier_index(key: KeyCode) -> Option<usize> {
+    match key {
+        KeyCode::ShiftLeft => Some(0),
+        KeyCode::ShiftRight => Some(1),
+        KeyCode::ControlLeft => Some(2),
+        KeyCode::ControlRight => Some(3),
+        KeyCode::AltLeft => Some(4),
+        KeyCode::AltRight => Some(5),
+        KeyCode::MetaLeft => Some(6),
+        KeyCode::MetaRight => Some(7),
+        _ => None,
     }
 }
 

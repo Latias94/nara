@@ -1,18 +1,21 @@
 use std::{
     panic::catch_unwind,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::Instant,
 };
 
 use ::gilrs::{
     Axis, EventType, Filter, Gamepad, Gilrs, GilrsBuilder,
     ev::filter::{axis_dpad_to_button, deadzone},
 };
+use nara_app::RuntimeCloseProgress;
 
-use super::{
-    BackendEvent, BackendOwnership, DeviceInfo, GamepadPlugin, controls, rumble::NativeRumble,
-};
+use super::rumble::Pulse;
+use super::{BackendEvent, BackendOwnership, DeviceInfo, GamepadDevice, GamepadPlugin, controls};
 use crate::{AxisValue, ButtonTransitionPhase, GamepadInputKind};
+
+mod rumble;
+use rumble::{FF_CLOSE_GRACE, NativeRumble};
 
 pub(super) type DeviceId = ::gilrs::GamepadId;
 
@@ -20,8 +23,9 @@ static PROCESS_BACKEND_CLAIMED: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Backend {
     pub(super) gilrs: Gilrs,
-    pub(super) rumble: NativeRumble,
+    rumble: NativeRumble,
     force_feedback: bool,
+    close_after: Option<Instant>,
 }
 
 impl Backend {
@@ -33,27 +37,39 @@ impl Backend {
                     "the native backend requires process ownership on this platform".into(),
                 );
             }
-            BackendOwnership::Process { force_feedback } => {
-                if PROCESS_BACKEND_CLAIMED.swap(true, Ordering::Relaxed) {
-                    return Err("a process-owned native backend was already started".into());
-                }
-                force_feedback
-            }
+            BackendOwnership::Process { force_feedback } => force_feedback,
         };
+        let claim_process = cfg!(target_os = "linux") || force_feedback;
+        if claim_process && PROCESS_BACKEND_CLAIMED.swap(true, Ordering::Relaxed) {
+            return Err("a process-owned native backend was already started".into());
+        }
         // Native handler registration and worker creation can panic inside Gilrs.
-        let gilrs = catch_unwind(|| {
+        let gilrs = match catch_unwind(|| {
             GilrsBuilder::new()
                 .with_force_feedback(force_feedback)
                 .with_default_filters(false)
                 .set_update_state(false)
                 .build()
-                .map_err(|error| error.to_string())
-        })
-        .map_err(|_| "Gilrs panicked during initialization".to_owned())??;
+        }) {
+            Ok(Ok(gilrs)) => gilrs,
+            Ok(Err(error)) => {
+                // The dummy backend may have started the force-feedback worker. All other
+                // build errors in this Gilrs version precede process-owned worker creation.
+                let worker_started =
+                    force_feedback && matches!(&error, ::gilrs::Error::NotImplemented(_));
+                if claim_process && !worker_started {
+                    PROCESS_BACKEND_CLAIMED.store(false, Ordering::Relaxed);
+                }
+                return Err(error.to_string());
+            }
+            // Gilrs may panic after spawning a worker that only stops at process exit.
+            Err(_) => return Err("Gilrs panicked during initialization".into()),
+        };
         Ok(Self {
             gilrs,
             rumble: NativeRumble::default(),
             force_feedback,
+            close_after: None,
         })
     }
 
@@ -102,12 +118,33 @@ impl Backend {
         self.gilrs.inc();
     }
 
-    pub(super) fn stop_rumble(&mut self, gamepad: u64) {
-        self.rumble.stop(gamepad);
+    pub(super) fn update_rumble(&mut self, device: &GamepadDevice, pulse: Option<Pulse>) {
+        if let Some(pulse) = pulse {
+            self.rumble.play(&mut self.gilrs, device, pulse);
+        }
     }
 
-    pub(super) fn stop_output(&mut self) -> Option<Duration> {
-        self.rumble.close().then_some(super::rumble::FF_CLOSE_GRACE)
+    pub(super) fn stop_rumble(&mut self, device: &GamepadDevice) {
+        self.rumble.stop(device.id());
+    }
+
+    pub(super) fn stop_all_rumble(&mut self) {
+        self.rumble.stop_all();
+    }
+
+    pub(super) fn begin_stop_output(&mut self) {
+        self.close_after = self.rumble.close().then(|| Instant::now() + FF_CLOSE_GRACE);
+    }
+
+    pub(super) fn poll_stop_output(&mut self) -> RuntimeCloseProgress {
+        if self
+            .close_after
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            RuntimeCloseProgress::Pending
+        } else {
+            RuntimeCloseProgress::Complete
+        }
     }
 }
 

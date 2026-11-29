@@ -1,8 +1,11 @@
 use nara_core::Vec2;
-use nara_input::{ImeEventKind, InputEdgeKind, InputPointerId, MouseWheelUnit, TouchPhase};
+use nara_input::{
+    ImeEventKind, InputEdgeKind, InputPointerId, KeyCode, KeyboardContext, MouseWheelUnit,
+    TouchPhase,
+};
 use winit::event::{ElementState, Ime, MouseScrollDelta, TouchPhase as WinitTouchPhase};
 
-use super::{AppRunError, WindowId, WinitApp, WinitWindowEvent};
+use super::{AppRunError, WindowId, WinitApp, WinitWindowEvent, window_input};
 
 impl WinitApp {
     fn accepts_device_input(&self, window_id: WindowId) -> bool {
@@ -15,6 +18,7 @@ impl WinitApp {
         state: ElementState,
         text: Option<&str>,
         is_synthetic: bool,
+        paired_key: Option<KeyCode>,
     ) -> Result<(), AppRunError> {
         if !self.accepts_device_input(window_id) || is_synthetic || state != ElementState::Pressed {
             return Ok(());
@@ -22,7 +26,11 @@ impl WinitApp {
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return Ok(());
         };
-        self.submit_input(window_id, InputEdgeKind::Text(text.to_owned()))?;
+        let mut edge = window_input(window_id, InputEdgeKind::Text(text.to_owned()));
+        if let Some(key) = paired_key {
+            edge = edge.with_keyboard_context(KeyboardContext::TextFromPress(key));
+        }
+        self.submit_input_edge(edge)?;
         Ok(())
     }
 

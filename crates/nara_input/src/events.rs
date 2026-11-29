@@ -63,6 +63,15 @@ pub enum InputWindowEvent {
     SurfaceRetired,
 }
 
+/// Keyboard-layout context supplied by an ordered input producer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardContext {
+    /// The physical key in this edge acts as the layout's AltGraph modifier.
+    AltGraph,
+    /// This text immediately follows a press for the same native keyboard event.
+    TextFromPress(KeyCode),
+}
+
 /// A direct input message. Producers write these in arrival order before input projection.
 /// Pointer positions and pixel wheel deltas use logical window coordinates.
 #[derive(Debug, Clone, PartialEq, Message)]
@@ -70,17 +79,30 @@ pub struct InputEdge {
     pub window: InputWindowId,
     pub seat: InputSeatId,
     pub kind: InputEdgeKind,
+    /// Optional layout information for the accompanying key or text edge.
+    pub keyboard_context: Option<KeyboardContext>,
 }
 
 impl InputEdge {
     #[must_use]
     pub const fn new(window: InputWindowId, seat: InputSeatId, kind: InputEdgeKind) -> Self {
-        Self { window, seat, kind }
+        Self {
+            window,
+            seat,
+            kind,
+            keyboard_context: None,
+        }
     }
 
     #[must_use]
     pub const fn primary(kind: InputEdgeKind) -> Self {
         Self::new(InputWindowId::UNSPECIFIED, InputSeatId::PRIMARY, kind)
+    }
+
+    #[must_use]
+    pub const fn with_keyboard_context(mut self, context: KeyboardContext) -> Self {
+        self.keyboard_context = Some(context);
+        self
     }
 }
 

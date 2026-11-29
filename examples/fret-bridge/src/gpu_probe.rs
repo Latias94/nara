@@ -1,13 +1,19 @@
 use std::{sync::mpsc, time::Duration};
 
-use fret_render::{Color as FretColor, DrawCmd, DrawList, Rect, UiSurface};
+use fret_core::{
+    ActionId as FretActionId, ChangeSource, NodeId, NodeKind, NodeStyle, PointerButton, PointerId,
+    Ray3, UiAction, UiTree, WorldUiQuad, input::PointerPhase, paint::extract_draw_list,
+    ray_plane_to_ui_point, text::TextLayoutCache,
+};
+use fret_render::{Color as FretColor, DrawList, Rect, UiSurface};
 use fret_wgpu::{PassTargetKey, UiPassState, WgpuUiRenderer};
 use nara::{
     core::Mat4,
     prelude::*,
     render_core::{
-        ExtractedViews, RenderWindowPacket, ViewDimension, build_image_render_frame_packet,
-        graph::PassId, runtime_integration::build_window_overlay_frame_packet,
+        ExtractedViews, RenderWindowPacket, ViewDimension, ViewportRect,
+        build_image_render_frame_packet, graph::PassId,
+        runtime_integration::build_window_overlay_frame_packet,
     },
     render_wgpu::{
         GpuContext, RenderInput, RenderPass, RenderPassContext, Renderer, WgpuImageOutput,
@@ -167,41 +173,100 @@ fn verify_world_panel(
     input: &RenderInput,
     baseline: &[[u8; 4]],
 ) -> BridgeResult<()> {
-    let control = capture_world_panel(gpu, renderer, world, input, wgpu::CompareFunction::Always)?;
+    let mut panel = WorldPanel::new();
+    let control = capture_world_panel(
+        gpu,
+        renderer,
+        world,
+        input,
+        &panel,
+        wgpu::CompareFunction::Always,
+    )?;
     let occlusion = capture_world_panel(
         gpu,
         renderer,
         world,
         input,
+        &panel,
         wgpu::CompareFunction::GreaterEqual,
     )?;
     let extent = input.packet().target().extent();
-    let [view] = world.resource::<ExtractedViews>().as_slice() else {
+    let [view] = input.packet().views() else {
         return Err("world panel probe expected one camera".into());
     };
-    for (point, occluded) in [
-        (PANEL_CENTER - Vec3::X * 0.9, true),
-        (PANEL_CENTER + Vec3::X * 0.9, false),
+    let camera = world
+        .get::<Camera3d>(view.camera_entity)
+        .ok_or("missing world panel camera")?;
+    let camera_to_world = world
+        .get::<GlobalTransform3d>(view.camera_entity)
+        .ok_or("missing world panel camera transform")?
+        .matrix();
+    let viewport = view.viewport;
+    let project = |world_point| {
+        view.world_to_viewport_3d(world_point)
+            .map(|point| point.truncate())
+            .filter(|&pixel| viewport_contains(viewport, pixel))
+            .ok_or("world panel sample projects outside the viewport")
+    };
+    for (logical, occluded) in [
+        (Vec2::new(20.0, 40.0), true),
+        (Vec2::new(200.0, 22.0), false),
     ] {
-        let pixel = view
-            .world_to_viewport_3d(point)
-            .filter(|p| (0.0..extent.width as f32).contains(&p.x))
-            .filter(|p| (0.0..extent.height as f32).contains(&p.y))
-            .ok_or("world panel sample projects outside the image")?;
+        let pixel = project(panel.world_point(logical))?;
         let index = (pixel.y as u32 * extent.width + pixel.x as u32) as usize;
         let before = baseline[index];
-        let panel = control[index];
+        let panel_pixel = control[index];
         let after = occlusion[index];
-        let panel_green = panel[1].saturating_sub(panel[0].max(panel[2])) >= 64;
-        let expected = if occluded { before } else { panel };
-        if !panel_green || panel == before || after != expected {
+        let panel_green = panel_pixel[1].saturating_sub(panel_pixel[0].max(panel_pixel[2])) >= 64;
+        let expected = if occluded { before } else { panel_pixel };
+        if !panel_green || panel_pixel == before || after != expected {
             return Err(format!(
-                "reverse-Z panel sample at {pixel:?} with occluded={occluded}: baseline {before:?}, control {panel:?}, actual {after:?}"
+                "reverse-Z panel sample at {pixel:?} with occluded={occluded}: baseline {before:?}, control {panel_pixel:?}, actual {after:?}"
             )
             .into());
         }
+        if !occluded {
+            let hit = panel
+                .click(camera, camera_to_world, viewport, pixel)
+                .ok_or("ray missed the visible world panel")?;
+            if !hit.abs_diff_eq(logical, 0.01) {
+                return Err(format!("world panel ray hit {hit:?}, expected {logical:?}").into());
+            }
+        }
     }
-    println!("Reverse-Z Fret panel passed visible and mesh-occluded pixel readback");
+
+    let outside = project(panel.world_point(Vec2::new(WorldPanel::SIZE.x + 10.0, 40.0)))?;
+    if panel
+        .click(camera, camera_to_world, viewport, outside)
+        .is_some()
+    {
+        return Err("ray outside the world panel was accepted".into());
+    }
+    let back_camera = panel.model
+        * Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::PI),
+            Vec3::NEG_Z * 3.0,
+        );
+    let center_pixel = Vec2::new(
+        viewport.physical_x as f32 + viewport.physical_width as f32 * 0.5,
+        viewport.physical_y as f32 + viewport.physical_height as f32 * 0.5,
+    );
+    if panel
+        .click(camera, back_camera, viewport, center_pixel)
+        .is_some()
+    {
+        return Err("world panel accepted a ray from the back face".into());
+    }
+    if !panel.tree.drain_actions().eq([UiAction::Trigger {
+        source: panel.node,
+        action: WorldPanel::ACTION,
+        source_kind: ChangeSource::Ray3D,
+    }]) {
+        return Err("expected one Ray3D action from the visible world panel".into());
+    }
+    println!(
+        "Reverse-Z Fret panel passed visible and mesh-occluded pixel readback and front-face ray picking"
+    );
     Ok(())
 }
 
@@ -210,13 +275,14 @@ fn capture_world_panel(
     renderer: &mut Renderer,
     world: &World,
     input: &RenderInput,
+    panel: &WorldPanel,
     compare: wgpu::CompareFunction,
 ) -> BridgeResult<Vec<[u8; 4]>> {
     let id = PassId("fret.world-panel-probe");
     renderer.passes_mut().register_view_overlay(
         ViewDimension::ThreeD,
         id,
-        WorldPanel::new(gpu.device(), compare),
+        WorldPanelPass::new(gpu.device(), panel, compare),
     )?;
     let result = renderer.render_to_image(world, input);
     renderer.passes_mut().remove_view_overlay(id);
@@ -225,38 +291,135 @@ fn capture_world_panel(
 }
 
 struct WorldPanel {
-    renderer: WgpuUiRenderer,
-    state: UiPassState,
+    model: Mat4,
+    tree: UiTree,
+    node: NodeId,
     draw_list: DrawList,
-    compare: wgpu::CompareFunction,
 }
 
 impl WorldPanel {
-    const BOUNDS: Rect = Rect::new(0.0, 0.0, 220.0, 80.0);
+    const SIZE: Vec2 = Vec2::new(220.0, 80.0);
+    const PIXELS_PER_UNIT: f32 = 100.0;
+    const ACTION: FretActionId = FretActionId(1);
 
-    fn new(device: &wgpu::Device, compare: wgpu::CompareFunction) -> Self {
+    fn new() -> Self {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(
+            NodeKind::Box,
+            NodeStyle {
+                background: FretColor::from_linear(0.0, 1.0, 0.0, 1.0),
+                ..Default::default()
+            },
+        );
+        tree.set_bounds(node, Rect::new(0.0, 0.0, Self::SIZE.x, Self::SIZE.y));
+        tree.set_click_action(node, Self::ACTION);
+        let mut draw_list = DrawList::new();
+        extract_draw_list(
+            &tree,
+            node,
+            &mut TextLayoutCache::new(),
+            1.0,
+            &mut draw_list,
+        );
+        Self {
+            model: Mat4::from_translation(PANEL_CENTER),
+            tree,
+            node,
+            draw_list,
+        }
+    }
+
+    fn surface(&self) -> UiSurface {
+        UiSurface::WorldSpace3D {
+            width: Self::SIZE.x,
+            height: Self::SIZE.y,
+            pixels_per_unit: Self::PIXELS_PER_UNIT,
+            model_matrix: self.model.to_cols_array_2d(),
+        }
+    }
+
+    fn world_point(&self, logical: Vec2) -> Vec3 {
+        let centered = logical - Self::SIZE * 0.5;
+        let local = Vec2::new(centered.x, -centered.y) / Self::PIXELS_PER_UNIT;
+        self.model.transform_point3(local.extend(0.0))
+    }
+
+    fn pick(
+        &self,
+        camera: &Camera3d,
+        camera_to_world: Mat4,
+        viewport: ViewportRect,
+        pixel: Vec2,
+    ) -> Option<Vec2> {
+        if !viewport_contains(viewport, pixel) {
+            return None;
+        }
+        let ray = camera.viewport_to_ray(camera_to_world, viewport, pixel)?;
+        let hit = ray_plane_to_ui_point(
+            Ray3 {
+                origin: ray.origin().to_array(),
+                dir: ray.direction().to_array(),
+            },
+            WorldUiQuad {
+                origin: self.model.transform_point3(Vec3::ZERO).to_array(),
+                right: self.model.transform_vector3(Vec3::X).to_array(),
+                down: self.model.transform_vector3(Vec3::NEG_Y).to_array(),
+                width_px: Self::SIZE.x,
+                height_px: Self::SIZE.y,
+                pixels_per_unit: Self::PIXELS_PER_UNIT,
+            },
+        )?;
+        hit.front_facing.then_some(Vec2::new(hit.x, hit.y))
+    }
+
+    fn click(
+        &mut self,
+        camera: &Camera3d,
+        camera_to_world: Mat4,
+        viewport: ViewportRect,
+        pixel: Vec2,
+    ) -> Option<Vec2> {
+        let hit = self.pick(camera, camera_to_world, viewport, pixel)?;
+        for phase in [
+            PointerPhase::Down(PointerButton::Primary),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            self.tree
+                .dispatch_input(self.node, phase.at(PointerId::Ray(0), hit.to_array()));
+        }
+        Some(hit)
+    }
+}
+
+fn viewport_contains(viewport: ViewportRect, pixel: Vec2) -> bool {
+    let local = pixel - Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
+    (0.0..viewport.physical_width as f32).contains(&local.x)
+        && (0.0..viewport.physical_height as f32).contains(&local.y)
+}
+
+struct WorldPanelPass {
+    renderer: WgpuUiRenderer,
+    state: UiPassState,
+    draw_list: DrawList,
+    surface: UiSurface,
+    compare: wgpu::CompareFunction,
+}
+
+impl WorldPanelPass {
+    fn new(device: &wgpu::Device, panel: &WorldPanel, compare: wgpu::CompareFunction) -> Self {
         let renderer = WgpuUiRenderer::new(device);
         let state = renderer.create_pass_state();
-        let mut draw_list = DrawList::new();
-        draw_list.push(DrawCmd::SdfQuad {
-            bounds: Self::BOUNDS,
-            fill: FretColor::from_linear(0.0, 1.0, 0.0, 1.0),
-            border_color: FretColor::TRANSPARENT,
-            border_width: Default::default(),
-            corners: Default::default(),
-            shadow_blur: 0.0,
-            opacity: 1.0,
-        });
         Self {
             renderer,
             state,
-            draw_list,
+            draw_list: panel.draw_list.clone(),
+            surface: panel.surface(),
             compare,
         }
     }
 }
 
-impl RenderPass for WorldPanel {
+impl RenderPass for WorldPanelPass {
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
         let view = context
             .active_view()
@@ -267,19 +430,13 @@ impl RenderPass for WorldPanel {
             .ok_or(WgpuRenderError::InvalidTarget("missing reverse-Z depth"))?;
         let target = PassTargetKey::new(context.target.format, Some(depth.format), 1)
             .with_depth_compare(self.compare);
-        let surface = UiSurface::WorldSpace3D {
-            width: Self::BOUNDS.width,
-            height: Self::BOUNDS.height,
-            pixels_per_unit: 100.0,
-            model_matrix: Mat4::from_translation(PANEL_CENTER).to_cols_array_2d(),
-        };
         self.renderer
             .prepare(
                 &mut self.state,
                 context.queue,
                 &self.draw_list,
                 target,
-                surface,
+                self.surface,
             )
             .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
         let mut pass = context

@@ -248,7 +248,10 @@ impl GroundHit {
 }
 
 enum SweepMovement {
-    Complete(Vector),
+    Complete {
+        translation: Vector,
+        solid_grounded: bool,
+    },
     Landed {
         translation: Vector,
         remaining: Vector,
@@ -260,7 +263,7 @@ enum SweepMovement {
 impl SweepMovement {
     fn translation(self) -> Vector {
         match self {
-            Self::Complete(translation) | Self::Landed { translation, .. } => translation,
+            Self::Complete { translation, .. } | Self::Landed { translation, .. } => translation,
         }
     }
 }
@@ -322,12 +325,18 @@ impl<'a> PlatformerSweep<'a> {
                 obstacles.sweep_movement(&controller, end, carry, &mut result);
             translation += carried;
             if !taking_off || carried_landed {
-                let relative_end = Pose::from_translation(carried - carry) * end;
-                validate_shape_pose(&self.character.shape, &relative_end)?;
-                ground = GroundHit::nearer(
-                    obstacles.ground_hit(&(Pose::from_translation(carried) * end), probe, None),
-                    self.ground_hit(&relative_end, probe, Some(support.collider)),
-                );
+                let carried_end = Pose::from_translation(carried) * end;
+                let obstacle_ground = obstacles.ground_hit(&carried_end, probe, None);
+                ground = if taking_off {
+                    obstacle_ground
+                } else {
+                    let relative_end = Pose::from_translation(carried - carry) * end;
+                    validate_shape_pose(&self.character.shape, &relative_end)?;
+                    GroundHit::nearer(
+                        obstacle_ground,
+                        self.ground_hit(&relative_end, probe, Some(support.collider)),
+                    )
+                };
             }
         }
         result.translation = scene_vector(translation);
@@ -356,7 +365,10 @@ impl<'a> PlatformerSweep<'a> {
     ) -> (Vector, bool) {
         let up = controller.up;
         match self.sweep_solids(controller, pose, desired, result) {
-            SweepMovement::Complete(translation) => (translation, false),
+            SweepMovement::Complete {
+                translation,
+                solid_grounded,
+            } => (translation, solid_grounded),
             SweepMovement::Landed {
                 translation,
                 remaining,
@@ -400,6 +412,7 @@ impl<'a> PlatformerSweep<'a> {
     ) -> SweepMovement {
         let mut previous = Vector::ZERO;
         let mut landing = None;
+        let mut solid_grounded = false;
         let movement = controller.move_shape(
             // This sweep handles geometry only. Apply the selected support's motion separately.
             0.0,
@@ -419,7 +432,11 @@ impl<'a> PlatformerSweep<'a> {
                 );
                 previous = hit.translation_applied;
                 if landing.is_none() {
-                    result.record_solid(hit.hit.normal1, controller);
+                    let normal = hit.hit.normal1;
+                    // Contact grounds a landing. Rapier's ground prediction can still see
+                    // the starting platform during a short takeoff.
+                    solid_grounded |= normal.dot(controller.up) >= GROUND_DOT;
+                    result.record_solid(normal, controller);
                 }
             },
         );
@@ -429,7 +446,10 @@ impl<'a> PlatformerSweep<'a> {
             result.collision_count += 1;
             landing
         } else {
-            SweepMovement::Complete(movement.translation)
+            SweepMovement::Complete {
+                translation: movement.translation,
+                solid_grounded,
+            }
         }
     }
 

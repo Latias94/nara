@@ -6,14 +6,11 @@ use std::{
     io::{self, Write},
     rc::Rc,
     sync::Arc,
-    time::Instant,
 };
 
-#[cfg(not(target_os = "macos"))]
-use nara_app::FrameCleanup;
 use nara_app::{
-    App, CoreStage, FrameIntent, FrameIntentSet, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId, RuntimeCloseContext, RuntimeCloseParticipant,
+    App, CoreStage, FrameCleanup, FrameIntent, FrameIntentSet, Plugin, PluginCategory,
+    PluginDeclaration, PluginError, PluginId, RuntimeCloseContext, RuntimeCloseParticipant,
     RuntimeCloseParticipantError, RuntimeCloseParticipantId, RuntimeCloseProgress,
     RuntimeFaultDetail, StartupStage,
 };
@@ -25,10 +22,10 @@ use nara_ecs::{
 
 use crate::{
     GamepadInputKind, INPUT_PLUGIN_ID, InputEdge, InputEdgeKind, InputSeatId, InputSet,
-    InputWindowId, plugin::needs_input_projection,
+    InputWindowId,
+    actions::resolve_actions,
+    plugin::{clear_frame, needs_input_projection},
 };
-#[cfg(not(target_os = "macos"))]
-use crate::{actions::resolve_actions, plugin::clear_frame};
 
 #[cfg(target_os = "macos")]
 mod apple;
@@ -37,7 +34,6 @@ mod controls;
 mod devices;
 #[cfg(not(target_os = "macos"))]
 mod gilrs;
-#[cfg(not(target_os = "macos"))]
 mod rumble;
 #[cfg(test)]
 mod tests;
@@ -82,11 +78,9 @@ pub struct GamepadPlugin {
     pub default_route: Option<GamepadRoute>,
     pub max_devices: usize,
     pub max_events_per_frame: usize,
-    #[cfg(not(target_os = "macos"))]
     ownership: BackendOwnership,
 }
 
-#[cfg(not(target_os = "macos"))]
 #[derive(Debug, Clone, Copy)]
 enum BackendOwnership {
     Reusable,
@@ -101,22 +95,30 @@ impl GamepadPlugin {
             default_route,
             max_devices: 16,
             max_events_per_frame: 256,
-            #[cfg(not(target_os = "macos"))]
             ownership: BackendOwnership::Reusable,
         }
     }
 
-    /// Selects the native backend for a single Windows or Linux application process.
+    /// Selects the native backend for a standalone Windows, Linux, or macOS application.
     /// The pinned Gilrs force-feedback worker and the Linux evdev worker rely on process exit
     /// for final shutdown. Enable force feedback to request rumble on capable devices.
     /// Gilrs rounds pulses to its 50 ms tick with a minimum of two ticks.
-    #[cfg(not(target_os = "macos"))]
+    /// On macOS, compatible GameController devices use CoreHaptics when opted in.
     #[must_use]
     pub const fn process_owned(force_feedback: bool) -> Self {
         Self {
             ownership: BackendOwnership::Process { force_feedback },
             ..Self::new(Some(PRIMARY_ROUTE))
         }
+    }
+
+    const fn force_feedback(self) -> bool {
+        matches!(
+            self.ownership,
+            BackendOwnership::Process {
+                force_feedback: true
+            }
+        )
     }
 
     fn install(
@@ -145,7 +147,6 @@ impl GamepadPlugin {
             owner,
             next_id: 1,
             config: self,
-            close_after: None,
         })));
         app.register_close_participant(
             RuntimeCloseParticipantId::new("nara.gamepad.native"),
@@ -172,13 +173,7 @@ impl GamepadPlugin {
                 .before(InputSet::ProjectInput)
                 .run_if(needs_input_projection),
         )?;
-        #[cfg(not(target_os = "macos"))]
-        if matches!(
-            self.ownership,
-            BackendOwnership::Process {
-                force_feedback: true
-            }
-        ) {
+        if self.force_feedback() {
             app.add_systems(
                 FrameCleanup,
                 rumble::apply_native_rumble
@@ -211,7 +206,19 @@ struct Native {
     owner: Arc<()>,
     next_id: u64,
     config: GamepadPlugin,
-    close_after: Option<Instant>,
+}
+
+impl Native {
+    fn poll_stop_output(&mut self) -> RuntimeCloseProgress {
+        let progress = self
+            .backend
+            .as_mut()
+            .map_or(RuntimeCloseProgress::Complete, Backend::poll_stop_output);
+        if progress != RuntimeCloseProgress::Pending {
+            drop(self.backend.take());
+        }
+        progress
+    }
 }
 
 #[derive(Clone)]
@@ -320,7 +327,7 @@ fn update_route(
         return;
     }
     if let Some(route) = device.emitted_route {
-        backend.stop_rumble(device.id());
+        backend.stop_rumble(device);
         send(output, route, device.id(), GamepadInputKind::Disconnected);
     }
     if let Some(route) = device.route {
@@ -364,7 +371,7 @@ fn poll_native(
                     .position(|device| device.native == id)
                 {
                     let device = devices.devices.remove(index);
-                    backend.stop_rumble(device.id());
+                    backend.stop_rumble(&device);
                     if let Some(route) = device.emitted_route {
                         send(
                             &mut output,
@@ -417,27 +424,16 @@ impl RuntimeCloseParticipant for NativeGamepads {
             devices.devices.clear();
             devices.state = InventoryState::Closed;
         }
-        if let Some(delay) = native.backend.as_mut().and_then(Backend::stop_output) {
-            native.close_after = Some(Instant::now() + delay);
-            return Ok(RuntimeCloseProgress::Pending);
+        if let Some(backend) = &mut native.backend {
+            backend.begin_stop_output();
         }
-        drop(native.backend.take());
-        Ok(RuntimeCloseProgress::Complete)
+        Ok(native.poll_stop_output())
     }
 
     fn poll_close(
         &mut self,
         _context: &mut RuntimeCloseContext<'_>,
     ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
-        let mut native = self.0.borrow_mut();
-        if native
-            .close_after
-            .is_some_and(|deadline| Instant::now() < deadline)
-        {
-            return Ok(RuntimeCloseProgress::Pending);
-        }
-        native.close_after = None;
-        drop(native.backend.take());
-        Ok(RuntimeCloseProgress::Complete)
+        Ok(self.0.borrow_mut().poll_stop_output())
     }
 }

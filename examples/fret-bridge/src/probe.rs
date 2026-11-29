@@ -24,12 +24,13 @@ use nara::{
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
     window::{
         CursorIcon, CursorOptions, PrimaryWindow, Window, WindowCursorHint, WindowImeRect,
-        WindowImeState,
+        WindowImeState, WindowResolution,
     },
 };
 
 use crate::{
     BridgeResult, PresentedFrame, SharedUi,
+    hud::logical_safe_area,
     input::{FretUiAction, FretUiCue, FretUiInputSeat},
 };
 
@@ -205,7 +206,7 @@ fn observe(
         match probe.step {
             Step::FirstPresent => {
                 if presented.is_some() {
-                    probe.queue(Step::Key, window);
+                    probe.queue(Step::Key, window)?;
                 }
             }
             Step::Steady => {
@@ -277,7 +278,7 @@ fn observe(
                 }
                 let next =
                     check_bridge(&mut probe, *hint, *ime, &fret_actions, &fret_cues, &rumble)?;
-                probe.queue(next, window);
+                probe.queue(next, window)?;
                 probe.last_input_frame = execution.frame();
             }
         }
@@ -306,9 +307,11 @@ fn matching_present(
 }
 
 impl Probe {
-    fn queue(&mut self, step: Step, window: &Window) {
+    fn queue(&mut self, step: Step, window: &Window) -> Result<(), String> {
         const CONSUMED: Option<bool> = Some(true);
         const FORWARDED: Option<bool> = Some(false);
+        let resolution = window.resolution;
+        let origin = hud_origin(resolution);
         let mouse = |position, phase| InputEdgeKind::PointerButton {
             pointer: POINTER,
             button: MouseButton::Left,
@@ -336,18 +339,21 @@ impl Probe {
                 (key(GAME_KEY, Pressed), FORWARDED),
                 (key(GAME_KEY, Released), FORWARDED),
             ]),
-            Step::Click => self.batch.extend([
-                (move_pointer(PULSE_POINT), CONSUMED),
-                (mouse(PULSE_POINT, Pressed), CONSUMED),
-                (mouse(PULSE_POINT, Released), CONSUMED),
-            ]),
+            Step::Click => {
+                let point = origin + PULSE_POINT;
+                self.batch.extend([
+                    (move_pointer(point), CONSUMED),
+                    (mouse(point, Pressed), CONSUMED),
+                    (mouse(point, Released), CONSUMED),
+                ]);
+            }
             Step::Wheel => self.batch.push((
                 InputEdgeKind::Wheel {
                     pointer: POINTER,
                     delta: Vec2::new(0.0, -1.0),
                     unit: MouseWheelUnit::Lines,
                     phase: TouchPhase::Moved,
-                    position: Some(SCROLL_POINT),
+                    position: Some(origin + SCROLL_POINT),
                 },
                 CONSUMED,
             )),
@@ -371,11 +377,14 @@ impl Probe {
                     ]);
                 }
             }
-            Step::TextFocus => self.batch.extend([
-                (move_pointer(TEXT_POINT), CONSUMED),
-                (mouse(TEXT_POINT, Pressed), CONSUMED),
-                (mouse(TEXT_POINT, Released), CONSUMED),
-            ]),
+            Step::TextFocus => {
+                let point = check_text_point(resolution)?;
+                self.batch.extend([
+                    (move_pointer(point), CONSUMED),
+                    (mouse(point, Pressed), CONSUMED),
+                    (mouse(point, Released), CONSUMED),
+                ]);
+            }
             Step::PreeditStart => self.batch.extend([
                 (InputEdgeKind::Ime(ImeEventKind::Enabled), None),
                 (preedit("中"), CONSUMED),
@@ -386,10 +395,10 @@ impl Probe {
                 CONSUMED,
             )),
             Step::Gameplay => {
-                let resolution = window.resolution;
                 let width = f64::from(resolution.physical_width) / resolution.scale_factor;
-                let outside = if width > f64::from(OUTSIDE_POINT.x) {
-                    OUTSIDE_POINT
+                let point = origin + OUTSIDE_POINT;
+                let outside = if width > f64::from(point.x) {
+                    point
                 } else {
                     // The embedded HUD starts at a logical margin of 16 px.
                     Vec2::splat(4.0)
@@ -403,6 +412,7 @@ impl Probe {
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn check_edges(&self, frame: &InputFrame) -> Result<(), String> {
@@ -459,6 +469,30 @@ impl Probe {
             self.steady_frames = 0;
         }
         self.steady_frames >= STEADY_FRAMES
+    }
+}
+
+fn hud_origin(resolution: WindowResolution) -> Vec2 {
+    let safe_area = logical_safe_area(resolution.safe_area_insets, resolution.scale_factor as f32);
+    Vec2::new(safe_area.left, safe_area.top)
+}
+
+fn check_text_point(resolution: WindowResolution) -> Result<Vec2, String> {
+    let scale = resolution.scale_factor;
+    let width = f64::from(resolution.physical_width) / scale;
+    let height = f64::from(resolution.physical_height) / scale;
+    let point = hud_origin(resolution) + TEXT_POINT;
+    let [x, y] = point.to_array().map(f64::from);
+    if width.is_finite()
+        && height.is_finite()
+        && (0.0..width).contains(&x)
+        && (0.0..height).contains(&y)
+    {
+        Ok(point)
+    } else {
+        Err(format!(
+            "the Callsign probe point {point:?} is outside the {width}x{height} logical window at scale {scale}"
+        ))
     }
 }
 
@@ -627,5 +661,16 @@ fn check_cursor(actual: WindowCursorHint, expected: WindowCursorHint) -> Result<
         Ok(())
     } else {
         Err(format!("expected cursor hint {expected:?}, got {actual:?}"))
+    }
+}
+
+#[test]
+fn callsign_probe_fits_the_initial_window_at_high_dpi() {
+    let [width, height] = crate::INITIAL_WINDOW_SIZE;
+    for scale in [1.5, 2.0] {
+        check_text_point(WindowResolution::new(width, height).with_scale_factor(scale)).unwrap();
+        assert!(
+            check_text_point(WindowResolution::new(480, 320).with_scale_factor(scale)).is_err()
+        );
     }
 }

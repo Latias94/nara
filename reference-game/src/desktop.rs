@@ -196,13 +196,12 @@ fn desktop_app(
 ) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     let plugins = DefaultPlugins::new(TITLE).with_window_size(WINDOW_SIZE.0, WINDOW_SIZE.1);
-    let process_owned_gamepad = process_owned_gamepad && cfg!(any(windows, target_os = "linux"));
     app.add_plugins(if process_owned_gamepad {
         plugins.without_gamepad()
     } else {
         plugins
     })?;
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if process_owned_gamepad {
         app.add_plugin(nara::input::GamepadPlugin::process_owned(true))?;
     }

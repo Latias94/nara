@@ -1,9 +1,11 @@
 use std::{fs, mem, path::PathBuf, sync::Arc};
 
 use fret_core::{
-    DirtyFlags, InputEvent, NodeStyle, PointerEvents, UiAction, UiTree,
+    DirtyFlags, InputEvent, NodeStyle, PointerButton, PointerEvents, PointerId, UiAction, UiTree,
     input::{InputResponse, UiCue},
-    layout::{AvailableSpace, Size, ViewportMetrics, layout_tree},
+    layout::{
+        AvailableSpace, EdgeInsets, Edges, Length, SafeEdge, Size, ViewportMetrics, layout_tree,
+    },
     paint::extract_draw_list,
     text::{Blob, GenericFamily, TextLayoutCache},
 };
@@ -15,7 +17,7 @@ use fret_render::{DrawList, UiSurface};
 use fret_wgpu::atlas::FontSource;
 use nara::{
     asset_watch::AssetWatcher,
-    window::{WindowImeRect, WindowImeState},
+    window::{WindowImeRect, WindowImeState, WindowSafeAreaInsets},
 };
 
 use crate::BridgeResult;
@@ -59,7 +61,7 @@ pub(crate) struct Hud {
     text: TextLayoutCache,
     draw_list: DrawList,
     scratch_draw_list: DrawList,
-    prepared_layout: Option<((f32, f32), f32)>,
+    prepared_layout: Option<(ViewportMetrics, f32)>,
     source: Option<LiveSource>,
 }
 
@@ -80,6 +82,13 @@ impl Hud {
             mounted.root(),
             NodeStyle {
                 pointer_events: PointerEvents::BoxNone,
+                padding: EdgeInsets {
+                    left: Some(Length::SafeInset(SafeEdge::Left, 0.0)),
+                    top: Length::SafeInset(SafeEdge::Top, 0.0),
+                    right: Some(Length::SafeInset(SafeEdge::Right, 0.0)),
+                    bottom: Length::SafeInset(SafeEdge::Bottom, 0.0),
+                    ..EdgeInsets::ZERO
+                },
                 ..NodeStyle::default()
             },
         )?;
@@ -107,15 +116,22 @@ impl Hud {
         Ok(hud)
     }
 
-    pub(crate) fn prepare(&mut self, surface: UiSurface) -> BridgeResult<()> {
+    pub(crate) fn prepare(
+        &mut self,
+        surface: UiSurface,
+        safe_area: Option<WindowSafeAreaInsets>,
+    ) -> BridgeResult<()> {
         self.reload_source(false);
         self.mounted.flush(&mut self.tree, &mut self.store)?;
         for node in self.mounted.take_delta().removed {
             self.text.remove(node);
         }
 
-        let size = surface.logical_size();
         let scale = surface.scale_factor();
+        let viewport = ViewportMetrics {
+            safe_area: logical_safe_area(safe_area.unwrap_or_default(), scale),
+            ..ViewportMetrics::new(surface.logical_size())
+        };
         if self
             .prepared_layout
             .is_some_and(|(_, previous_scale)| previous_scale != scale)
@@ -132,11 +148,11 @@ impl Hud {
                 nodes.extend_from_slice(self.tree.children(node));
             }
         }
-        let metrics = (size, scale);
+        let metrics = (viewport, scale);
         if self.prepared_layout != Some(metrics) || self.tree.has_dirty_visuals() {
             layout_tree(
                 &mut self.tree,
-                ViewportMetrics::new(size),
+                viewport,
                 |node, kind, style, known, available| {
                     let Some(content) = kind.text_content() else {
                         return Size::ZERO;
@@ -204,6 +220,10 @@ impl Hud {
         self.tree.dispatch_input(self.mounted.root(), event)
     }
 
+    pub(crate) fn mouse_capture_button(&self) -> Option<PointerButton> {
+        mouse_capture_button(&self.tree)
+    }
+
     pub(crate) fn drain_actions(&mut self) -> Vec<(UiAction, Option<String>)> {
         self.store
             .drain_actions(&mut self.tree)
@@ -269,6 +289,27 @@ impl Hud {
     }
 }
 
+pub(crate) fn mouse_capture_button(tree: &UiTree) -> Option<PointerButton> {
+    let mouse = PointerId::Mouse;
+    if tree
+        .drag_session()
+        .is_some_and(|drag| drag.pointer() == mouse)
+    {
+        Some(PointerButton::Primary)
+    } else {
+        tree.pointer_capture(mouse).map(|capture| capture.button)
+    }
+}
+
+pub(crate) fn logical_safe_area(insets: WindowSafeAreaInsets, scale: f32) -> Edges<f32> {
+    Edges {
+        left: insets.left / scale,
+        top: insets.top / scale,
+        right: insets.right / scale,
+        bottom: insets.bottom / scale,
+    }
+}
+
 fn patch_source(
     tree: &mut UiTree,
     store: &mut DataStore,
@@ -324,7 +365,7 @@ mod tests {
     #[test]
     fn hover_reuses_the_draw_list_until_the_paint_changes() -> BridgeResult<()> {
         let mut hud = Hud::new(None)?;
-        hud.prepare(SURFACE)?;
+        hud.prepare(SURFACE, None)?;
         let initial = hud.draw_list().cache_key();
 
         for (y, key, repaint) in [(42.0, "title", false), (100.0, "pulse", true)] {
@@ -335,7 +376,7 @@ mod tests {
                 delta: [0.0, 1.0],
             });
             assert_eq!(hover.target.and_then(|node| hud.tree.key(node)), Some(key));
-            hud.prepare(SURFACE)?;
+            hud.prepare(SURFACE, None)?;
             assert_eq!(hud.draw_list().cache_key() != initial, repaint);
         }
         Ok(())
@@ -344,7 +385,7 @@ mod tests {
     #[test]
     fn changed_blueprint_repaints_and_retains_focus_and_scroll() -> BridgeResult<()> {
         let mut hud = Hud::new(None)?;
-        hud.prepare(SURFACE)?;
+        hud.prepare(SURFACE, None)?;
         let tab = hud.dispatch(InputEvent::KeyDown {
             stroke: KeyStroke {
                 key: KeyCode::Tab,
@@ -367,13 +408,13 @@ mod tests {
         assert_eq!(hud.tree.key(guide), Some("guide"));
         let scroll = hud.tree.scroll_offset(guide);
         assert!(scroll[1] > 0.0);
-        hud.prepare(SURFACE)?;
+        hud.prepare(SURFACE, None)?;
         let draw_key = hud.draw_list().cache_key();
         let before = hud.draw_list().fingerprint();
 
         let changed = EMBEDDED_HUD.replace("Beacon controls", "Flight controls");
         patch(&mut hud, &changed)?;
-        hud.prepare(SURFACE)?;
+        hud.prepare(SURFACE, None)?;
         assert_eq!(hud.tree.focused(), Some(focused));
         assert_eq!(hud.tree.scroll_offset(guide), scroll);
         assert_ne!(hud.draw_list().fingerprint(), before);
@@ -381,9 +422,9 @@ mod tests {
         assert_ne!(changed_key, draw_key);
 
         patch(&mut hud, &format!("// Comment-only change\n{changed}"))?;
-        hud.prepare(SURFACE)?;
+        hud.prepare(SURFACE, None)?;
         assert_eq!(hud.draw_list().cache_key(), changed_key);
-        hud.prepare(SURFACE)?;
+        hud.prepare(SURFACE, None)?;
         assert_eq!(hud.draw_list().cache_key(), changed_key);
         Ok(())
     }
@@ -393,7 +434,7 @@ mod tests {
         let mut hud = Hud::new(None)?;
         let changed = EMBEDDED_HUD.replace("hud.pulse", "hud.transmit");
         patch(&mut hud, &changed)?;
-        hud.prepare(SURFACE)?;
+        hud.prepare(SURFACE, None)?;
         let draw_key = hud.draw_list().cache_key();
         let fingerprint = hud.draw_list().fingerprint();
         let glyphs = hud.draw_list().glyphs();
@@ -406,7 +447,7 @@ mod tests {
 
         for invalid in ["template Hud {", "template Wrong { box; }"] {
             assert!(patch(&mut hud, invalid).is_err());
-            hud.prepare(SURFACE)?;
+            hud.prepare(SURFACE, None)?;
             assert_eq!(hud.draw_list().cache_key(), draw_key);
             assert_eq!(hud.draw_list().fingerprint(), fingerprint);
         }
@@ -436,7 +477,7 @@ mod tests {
         fn wait_for_edit(hud: &mut Hud, expected: &str) -> BridgeResult<()> {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                hud.prepare(SURFACE)?;
+                hud.prepare(SURFACE, None)?;
                 let attempted = hud
                     .source
                     .as_ref()
@@ -463,7 +504,7 @@ mod tests {
         let path = directory.0.join("hud.fret");
         fs::write(&path, INITIAL)?;
         let mut hud = Hud::new(Some(path.clone()))?;
-        hud.prepare(SURFACE)?;
+        hud.prepare(SURFACE, None)?;
         assert!(
             matches!(hud.draw_list().commands(), [DrawCmd::SdfQuad { bounds, .. }] if bounds.width == 64.0)
         );
@@ -485,6 +526,53 @@ mod tests {
     }
 
     #[test]
+    fn safe_area_updates_root_padding_hits_and_ime_at_the_same_scale() -> BridgeResult<()> {
+        let surface = UiSurface::ScreenOverlay {
+            width: 480.0,
+            height: 320.0,
+            scale_factor: 2.0,
+        };
+        let mut hud = Hud::new(None)?;
+        hud.prepare(surface, None)?;
+        let field = click(&mut hud, [72.0, 240.0]).target.unwrap();
+        assert_eq!(hud.tree.key(field), Some("callsign"));
+        hud.prepare(surface, None)?;
+        let initial_bounds = hud.tree.visual_bounds(field).unwrap();
+        let initial_caret = hud.ime_state().candidate_rect.unwrap();
+
+        let insets = WindowSafeAreaInsets::new(40.0, 72.0, 28.0, 18.0).unwrap();
+        hud.prepare(surface, Some(insets))?;
+        let [_, _, padding, content] = hud.tree.box_model(hud.mounted.root()).unwrap();
+        let actual = [
+            content.x - padding.x,
+            content.y - padding.y,
+            padding.x + padding.width - content.x - content.width,
+            padding.y + padding.height - content.y - content.height,
+        ];
+        for (actual, expected) in actual.into_iter().zip([20.0, 36.0, 14.0, 9.0]) {
+            assert!(
+                (actual - expected).abs() < 0.01,
+                "inset {actual} != {expected}"
+            );
+        }
+        let caret = hud.ime_state().candidate_rect.unwrap();
+        for ((before, after), inset) in initial_caret
+            .position
+            .into_iter()
+            .zip(caret.position)
+            .zip([20.0, 36.0])
+        {
+            assert!((after - before - inset).abs() < 0.01);
+        }
+        assert_eq!(click(&mut hud, [92.0, 276.0]).target, Some(field));
+        assert!(!hud.tree.visual_bounds(field).unwrap().contains(72.0, 240.0));
+
+        hud.prepare(surface, None)?;
+        assert_eq!(hud.tree.visual_bounds(field), Some(initial_bounds));
+        Ok(())
+    }
+
+    #[test]
     fn ime_candidate_rect_covers_cjk_preedit() -> BridgeResult<()> {
         let surface = UiSurface::ScreenOverlay {
             width: 480.0,
@@ -492,7 +580,7 @@ mod tests {
             scale_factor: 2.0,
         };
         let mut hud = Hud::new(None)?;
-        hud.prepare(surface)?;
+        hud.prepare(surface, None)?;
         assert_eq!(hud.ime_state(), WindowImeState::default());
         let field = click(&mut hud, [72.0, 240.0])
             .target
@@ -507,7 +595,7 @@ mod tests {
                 selection_utf16: Some(caret..caret),
             });
             assert!(preedit.consumed);
-            hud.prepare(surface)?;
+            hud.prepare(surface, None)?;
             assert_eq!(hud.tree.selected_range_utf16(field), Some(caret..caret));
             assert_eq!(hud.tree.marked_range_utf16(field), Some(0..marked));
             let ime = hud.ime_state();
@@ -542,7 +630,7 @@ mod tests {
             actions.as_slice(),
             [(UiAction::SetPath { value: UiValue::Str(value), .. }, None)] if value.as_ref() == "航路"
         ));
-        hud.prepare(surface)?;
+        hud.prepare(surface, None)?;
         assert_eq!(hud.tree.text_for_range(field, 0..2), Some("航路"));
         assert_eq!(hud.tree.marked_range_utf16(field), None);
         let caret = hud.ime_state().candidate_rect.expect("post-commit caret");
@@ -556,7 +644,7 @@ mod tests {
             button: PointerButton::Primary,
         });
         assert!(!outside.consumed);
-        hud.prepare(surface)?;
+        hud.prepare(surface, None)?;
         assert_eq!(hud.ime_state(), WindowImeState::default());
         Ok(())
     }

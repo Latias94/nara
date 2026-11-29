@@ -278,15 +278,17 @@ fn focus_event_wiring_preserves_ordered_semantic_action_edges() {
         (ElementState::Released, false, true),
         (ElementState::Pressed, true, false),
     ] {
-        assert!(
-            !state
+        assert_eq!(
+            state
                 .apply_keyboard_event_with_origin(
                     WindowId::PRIMARY,
                     raw_key_event(WinitKeyCode::KeyW, edge),
                     repeat,
                     synthetic,
+                    false,
                 )
-                .unwrap()
+                .unwrap(),
+            None
         );
     }
     state.runtime.drive(Duration::ZERO).unwrap();

@@ -704,6 +704,40 @@ fn platformer_lands_during_takeoff_carry_from_a_descending_lift() {
 }
 
 #[test]
+fn platformer_takeoff_carry_lands_on_a_solid_floor() {
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    let shape = Collider2d::Box {
+        half_extents: Vec2::new(2.0, 0.125),
+    };
+    let lift = world
+        .spawn((
+            RigidBody2d::Kinematic,
+            shape,
+            Transform2d::from_xy(0.0, 0.325),
+        ))
+        .id();
+    let floor_top = -0.32;
+    world.spawn((shape, Transform2d::from_xy(0.0, floor_top - 0.125)));
+    app.step_fixed(STEP).unwrap();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(lift)
+        .insert(Transform2d::from_xy(0.0, -0.125));
+    app.step_fixed(STEP).unwrap();
+
+    let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
+    let takeoff = move_at(&app, &character, Vec2::Y * 0.26, Vec2::Y * 0.02);
+    assert!(takeoff.grounded, "{takeoff:?}");
+    assert!(takeoff.slope_angle.is_some(), "{takeoff:?}");
+    assert!(takeoff.collision_count > 0, "{takeoff:?}");
+    assert!(
+        (takeoff.translation.y - floor_top).abs() < 0.002,
+        "{takeoff:?}"
+    );
+}
+
+#[test]
 fn platformer_carry_can_be_blocked_by_a_wall() {
     let mut app = physics_app();
     let world = app.world_mut().unwrap();

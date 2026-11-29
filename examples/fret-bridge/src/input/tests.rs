@@ -1,6 +1,9 @@
 use std::{cell::RefCell, rc::Rc};
 
-use fret_core::{ActionId, NodeId, NodeKind, NodeStyle, PointerEvents, UiTree, input::CueTrigger};
+use fret_core::{
+    ActionId, NodeId, NodeKind, NodeStyle, PointerEvents, UiTree,
+    input::{CueTrigger, DragKindId, DragPayload, PointerCapture},
+};
 use fret_render::{Rect, UiSurface};
 use nara::{
     app::CoreStage::PreUpdate,
@@ -13,7 +16,7 @@ use nara::{
 };
 
 use super::*;
-use crate::BridgeUi;
+use crate::{BridgeUi, hud::mouse_capture_button};
 
 const CENTER: Vec2 = Vec2::new(20.0, 15.0);
 
@@ -30,12 +33,35 @@ fn edge(kind: InputEdgeKind) -> InputEdge {
 }
 
 fn mouse_click(phase: ButtonTransitionPhase, position: Option<Vec2>) -> InputEdgeKind {
+    mouse_edge(MouseButton::Left, phase, position)
+}
+
+fn mouse_edge(
+    button: MouseButton,
+    phase: ButtonTransitionPhase,
+    position: Option<Vec2>,
+) -> InputEdgeKind {
     InputEdgeKind::PointerButton {
         pointer: InputPointerId::PRIMARY,
-        button: MouseButton::Left,
+        button,
         phase,
         position,
     }
+}
+
+fn key_press(key: KeyCode) -> InputEdgeKind {
+    InputEdgeKind::Key {
+        key,
+        phase: Pressed,
+    }
+}
+
+fn native_text(text: &str) -> InputEdgeKind {
+    InputEdgeKind::Text(text.to_owned())
+}
+
+fn paired_text(key: KeyCode, text: &str) -> InputEdge {
+    edge(native_text(text)).with_keyboard_context(KeyboardContext::TextFromPress(key))
 }
 
 struct TestUi {
@@ -78,10 +104,31 @@ impl TestUi {
     }
 
     fn route(&mut self, frame: u64, kind: InputEdgeKind) -> bool {
-        self.state
-            .route_edge(presented(frame), &edge(kind), false, |event, _| {
-                self.tree.dispatch_input(self.root, event)
-            })
+        self.route_edge(frame, edge(kind), false)
+    }
+
+    fn route_edge(&mut self, frame: u64, edge: InputEdge, consumed: bool) -> bool {
+        self.state.route_edge(
+            presented(frame),
+            &edge,
+            consumed,
+            mouse_capture_button(&self.tree),
+            |event, _| self.tree.dispatch_input(self.root, event),
+        )
+    }
+
+    fn focus_editor(&mut self, text: &str) -> NodeId {
+        let editor = self.tree.spawn(
+            NodeKind::Text(text.into()),
+            NodeStyle {
+                focusable: true,
+                ..Default::default()
+            },
+        );
+        self.tree.append_child(self.root, editor).unwrap();
+        self.tree.set_text_input(editor, true);
+        self.tree.set_focus(Some(editor));
+        editor
     }
 }
 
@@ -92,7 +139,7 @@ fn projected_press_and_release_hit_their_own_positions_before_later_motion() {
     assert!(ui.route(1, mouse_click(Released, Some(CENTER))));
     assert_eq!(
         ui.state.cursor,
-        WindowCursorHint::Fallback(CursorIcon::Pointer)
+        Some(WindowCursorHint::Fallback(CursorIcon::Pointer))
     );
     assert!(!ui.route(
         1,
@@ -101,7 +148,7 @@ fn projected_press_and_release_hit_their_own_positions_before_later_motion() {
             position: Vec2::splat(80.0),
         }
     ));
-    assert_eq!(ui.state.cursor, WindowCursorHint::Inherit);
+    assert_eq!(ui.state.cursor, Some(WindowCursorHint::Inherit));
     assert!(ui.tree.drain_actions().eq([UiAction::Trigger {
         source: ui.button,
         action: ActionId(1),
@@ -113,21 +160,11 @@ fn projected_press_and_release_hit_their_own_positions_before_later_motion() {
 fn focus_geometry_and_capture_loss_cancel_in_flight_pointer_input() {
     let mut ui = TestUi::new();
     assert!(ui.route(1, mouse_click(Pressed, Some(CENTER))));
-
-    let release = edge(mouse_click(Released, Some(CENTER)));
-    ui.state
-        .route_edge(presented(1), &release, true, |event, _| {
-            ui.tree.dispatch_input(ui.root, event)
-        });
-    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
-    assert!(ui.tree.drain_actions().next().is_none());
-
-    assert!(ui.route(1, mouse_click(Pressed, Some(CENTER))));
     assert!(!ui.route(1, InputEdgeKind::Window(InputWindowEvent::Focused(false))));
     assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
     assert!(!ui.route(1, mouse_click(Released, None)));
     assert!(!ui.route(1, mouse_click(Pressed, Some(CENTER))));
-    assert_eq!(ui.state.cursor, WindowCursorHint::Inherit);
+    assert_eq!(ui.state.cursor, Some(WindowCursorHint::Inherit));
 
     assert!(!ui.route(1, InputEdgeKind::Window(InputWindowEvent::Focused(true))));
     assert!(ui.route(1, mouse_click(Pressed, Some(CENTER))));
@@ -146,6 +183,101 @@ fn focus_geometry_and_capture_loss_cancel_in_flight_pointer_input() {
 }
 
 #[test]
+fn consumed_and_positionless_releases_cancel_capture_for_every_mouse_button() {
+    for button in [
+        MouseButton::Left,
+        MouseButton::Right,
+        MouseButton::Middle,
+        MouseButton::Other(4),
+    ] {
+        for (position, consumed) in [(Some(CENTER), true), (None, false)] {
+            let mut ui = TestUi::new();
+            assert!(ui.route(1, mouse_edge(button, Pressed, Some(CENTER))));
+            assert!(ui.tree.capture_pointer(PointerCapture {
+                id: PointerId::Mouse,
+                button: mouse_button(button),
+                target: ui.button,
+                pointer_lock: false,
+                cancel_on_escape: false,
+            }));
+            ui.route_edge(1, edge(mouse_edge(button, Released, position)), consumed);
+            assert!(
+                ui.tree.pointer_capture(PointerId::Mouse).is_none(),
+                "capture survived {button:?} release, position={position:?}, consumed={consumed}"
+            );
+            assert_eq!(ui.state.cursor, Some(WindowCursorHint::Inherit));
+            assert!(ui.tree.drain_actions().next().is_none());
+        }
+    }
+}
+
+#[test]
+fn unrelated_consumed_release_preserves_the_left_click_capture() {
+    for (position, consumed) in [(Some(CENTER), true), (None, false)] {
+        let mut ui = TestUi::new();
+        ui.tree
+            .set_event_actions(ui.button, &[("pointer-up".into(), ActionId(2))]);
+        ui.tree.set_click_action(ui.button, ActionId(1));
+        assert!(ui.route(1, mouse_click(Pressed, Some(CENTER))));
+        assert!(ui.route(1, mouse_edge(MouseButton::Right, Pressed, Some(CENTER))));
+        let capture = ui.tree.pointer_capture(PointerId::Mouse).unwrap();
+        assert_eq!(capture.button, PointerButton::Primary);
+        let cursor = ui.state.cursor;
+
+        assert!(!ui.route_edge(
+            1,
+            edge(mouse_edge(MouseButton::Right, Released, position)),
+            consumed,
+        ));
+        assert_eq!(ui.tree.pointer_capture(PointerId::Mouse), Some(capture));
+        assert_eq!(ui.state.cursor, cursor);
+        assert!(ui.tree.drain_actions().next().is_none());
+
+        assert!(ui.route(1, mouse_click(Released, Some(CENTER))));
+        assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+        assert!(ui.tree.drain_actions().any(|action| matches!(
+            action,
+            UiAction::Trigger {
+                action: ActionId(1),
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+fn unrelated_release_preserves_drag_ownership_after_capture_ends() {
+    let mut ui = TestUi::new();
+    ui.tree.set_drag_source(
+        ui.button,
+        Some(DragPayload {
+            kind: DragKindId(1),
+            handle: 1,
+            text: None,
+        }),
+    );
+    assert!(ui.route(1, mouse_click(Pressed, Some(CENTER))));
+    ui.route(
+        1,
+        InputEdgeKind::PointerMoved {
+            pointer: InputPointerId::PRIMARY,
+            position: Vec2::splat(60.0),
+        },
+    );
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+    assert!(ui.tree.drag_session().is_some());
+
+    assert!(!ui.route_edge(
+        1,
+        edge(mouse_edge(MouseButton::Right, Released, Some(CENTER))),
+        true,
+    ));
+    assert!(ui.tree.drag_session().is_some());
+    ui.route_edge(1, edge(mouse_click(Released, Some(CENTER))), true);
+    assert!(ui.tree.drag_session().is_none());
+}
+
+#[test]
 fn ignores_other_seats_and_windows_preserving_window_wide_focus() {
     let mut state = RouteState {
         focused: true,
@@ -157,16 +289,213 @@ fn ignores_other_seats_and_windows_preserving_window_wide_focus() {
         edge(click.clone()),
         InputEdge::new(InputWindowId::new(2), state.seat, click),
     ] {
-        assert!(!state.route_edge(presented(1), &edge, false, |_, _| panic!(
-            "unexpected dispatch"
-        )));
+        assert!(
+            !state.route_edge(presented(1), &edge, false, None, |_, _| panic!(
+                "unexpected dispatch"
+            ))
+        );
     }
     let focus = edge(InputEdgeKind::Window(InputWindowEvent::Focused(false)));
-    assert!(!state.route_edge(presented(1), &focus, false, |event, _| {
-        assert_eq!(event, InputEvent::WindowFocus(false));
-        InputResponse::default()
-    }));
+    assert!(
+        !state.route_edge(presented(1), &focus, false, None, |event, _| {
+            assert_eq!(event, InputEvent::WindowFocus(false));
+            InputResponse::default()
+        })
+    );
     assert!(!state.focused);
+}
+
+#[test]
+fn editing_keys_use_the_command_without_committing_paired_text() {
+    for (key, text, expected) in [
+        (KeyCode::Backspace, "\u{8}", "bc"),
+        (KeyCode::Delete, "\u{7f}", "ac"),
+    ] {
+        let mut ui = TestUi::new();
+        let editor = ui.focus_editor("abc");
+        assert!(ui.tree.set_text_selection_utf16(editor, [1, 1]));
+        assert!(ui.route(1, key_press(key)));
+        assert!(!ui.route_edge(1, paired_text(key, text), false));
+        assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), expected);
+    }
+
+    for (modifier, text) in [(KeyCode::ControlLeft, "\u{1}"), (KeyCode::MetaLeft, "a")] {
+        let mut ui = TestUi::new();
+        let editor = ui.focus_editor("abc");
+        ui.route(1, key_press(modifier));
+        assert!(ui.route(1, key_press(KeyCode::KeyA)));
+        assert!(!ui.route_edge(1, paired_text(KeyCode::KeyA, text), false));
+        assert!(!ui.route(1, native_text("a")));
+        assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "abc");
+        assert_eq!(ui.tree.selected_range_utf16(editor), Some(0..3));
+    }
+}
+
+#[test]
+fn handled_key_suppresses_only_its_paired_text_and_repeats_keep_printable_characters() {
+    let mut ui = TestUi::new();
+    let editor = ui.focus_editor("");
+    ui.tree
+        .set_event_actions(editor, &[("key-down".into(), ActionId(2))]);
+
+    assert!(ui.route(1, key_press(KeyCode::KeyK)));
+    assert!(!ui.route_edge(1, paired_text(KeyCode::KeyK, "k"), false));
+    assert!(ui.route(1, native_text("\u{7f}é\na\u{85}")));
+    assert!(!ui.route(1, native_text("\0\r\u{85}")));
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "éa");
+
+    assert!(!ui.route_edge(1, edge(key_press(KeyCode::KeyX)), true));
+    assert!(!ui.route_edge(1, paired_text(KeyCode::KeyX, "x"), false));
+    assert!(ui.route(1, native_text("x")));
+
+    assert!(ui.route(1, key_press(KeyCode::KeyK)));
+    ui.route(1, InputEdgeKind::Window(InputWindowEvent::Focused(true)));
+    assert!(ui.route_edge(1, paired_text(KeyCode::KeyK, "k"), false));
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "éaxk");
+}
+
+#[test]
+fn standalone_repeat_after_home_and_text_from_another_key_are_accepted() {
+    let mut ui = TestUi::new();
+    let editor = ui.focus_editor("abc");
+    assert!(ui.route(1, key_press(KeyCode::KeyR)));
+    assert!(ui.route_edge(1, paired_text(KeyCode::KeyR, "r"), false));
+    assert!(ui.route(1, key_press(KeyCode::Home)));
+    assert_eq!(ui.tree.selected_range_utf16(editor), Some(0..0));
+    assert!(ui.route(1, native_text("r")));
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "rabcr");
+
+    assert!(ui.route(1, key_press(KeyCode::End)));
+    assert!(ui.route_edge(1, paired_text(KeyCode::KeyX, "x"), false));
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "rabcrx");
+}
+
+#[test]
+fn true_alt_graph_accepts_text_and_preserves_other_held_modifiers() {
+    let mut ui = TestUi::new();
+    let editor = ui.focus_editor("relay");
+    ui.route_edge(
+        1,
+        edge(key_press(KeyCode::AltRight)).with_keyboard_context(KeyboardContext::AltGraph),
+        false,
+    );
+    ui.route(1, key_press(KeyCode::KeyA));
+    assert!(ui.route_edge(1, paired_text(KeyCode::KeyA, "ą"), false));
+    ui.route(1, key_press(KeyCode::ShiftRight));
+    assert!(ui.route(1, native_text("Ą")));
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "relayąĄ");
+
+    ui.route(1, key_press(KeyCode::ControlLeft));
+    assert!(ui.route(1, key_press(KeyCode::KeyA)));
+    assert!(!ui.route_edge(1, paired_text(KeyCode::KeyA, "ą"), false));
+    assert_eq!(ui.tree.selected_range_utf16(editor), Some(0..7));
+
+    ui.route_edge(
+        1,
+        edge(InputEdgeKind::Key {
+            key: KeyCode::AltRight,
+            phase: Released,
+        })
+        .with_keyboard_context(KeyboardContext::AltGraph),
+        false,
+    );
+    assert!(ui.state.key_modifiers().ctrl);
+    assert!(!ui.state.key_modifiers().alt);
+    ui.route(1, key_press(KeyCode::AltRight));
+    assert!(ui.state.key_modifiers().alt);
+}
+
+#[test]
+fn alt_graph_release_matches_the_physical_key_when_its_logical_role_changes() {
+    let mut state = RouteState::default();
+    let press = edge(key_press(KeyCode::KeyK)).with_keyboard_context(KeyboardContext::AltGraph);
+    let release = |key| {
+        edge(InputEdgeKind::Key {
+            key,
+            phase: Released,
+        })
+    };
+    assert!(matches!(
+        state.translate(&press, false, true, None),
+        Some(InputEvent::KeyDown {
+            stroke: KeyStroke {
+                key: FretKey::Modifier,
+                ..
+            },
+            ..
+        })
+    ));
+    for (physical_key, fret_key) in [
+        (KeyCode::KeyX, FretKey::Character("x".into())),
+        (KeyCode::KeyK, FretKey::Modifier),
+    ] {
+        assert_eq!(
+            state.translate(&release(physical_key), false, true, None),
+            Some(InputEvent::KeyUp {
+                stroke: KeyStroke {
+                    key: fret_key,
+                    modifiers: Modifiers::default()
+                }
+            })
+        );
+    }
+    assert!(state.alt_graph_keys.is_empty());
+}
+
+#[test]
+fn right_alt_preserves_control_and_option_is_platform_specific() {
+    let mut ui = TestUi::new();
+    let editor = ui.focus_editor("relay");
+    ui.route(1, key_press(KeyCode::ControlLeft));
+    ui.route(1, key_press(KeyCode::AltRight));
+    assert!(ui.route(1, key_press(KeyCode::KeyA)));
+    assert!(!ui.route(1, native_text("a")));
+    assert_eq!(ui.tree.selected_range_utf16(editor), Some(0..5));
+
+    for modifier in [KeyCode::AltLeft, KeyCode::AltRight] {
+        let mut ui = TestUi::new();
+        let editor = ui.focus_editor("");
+        ui.route(1, key_press(modifier));
+        assert!(ui.state.key_modifiers().alt);
+        ui.route(1, key_press(KeyCode::KeyE));
+        let option_text = cfg!(target_os = "macos");
+        assert_eq!(
+            ui.route_edge(1, paired_text(KeyCode::KeyE, "é"), false),
+            option_text
+        );
+        assert_eq!(
+            ui.tree.text_edit(editor).unwrap().draft(),
+            if option_text { "é" } else { "" }
+        );
+    }
+}
+
+#[test]
+fn empty_ime_commit_cancels_preedit_without_deleting_the_selection() {
+    let mut ui = TestUi::new();
+    let editor = ui.focus_editor("abc");
+    let commit = |text: &str| InputEdgeKind::Ime(ImeEventKind::Commit(text.into()));
+    assert!(ui.tree.set_text_selection_utf16(editor, [1, 2]));
+    assert!(!ui.route(1, commit("")));
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "abc");
+
+    assert!(ui.route(
+        1,
+        InputEdgeKind::Ime(ImeEventKind::Preedit {
+            text: "中继".into(),
+            cursor: Some((3, 3)),
+        })
+    ));
+    assert_eq!(ui.tree.marked_range_utf16(editor), Some(1..3));
+    ui.route(1, key_press(KeyCode::MetaLeft));
+    assert!(ui.route(1, key_press(KeyCode::KeyA)));
+    assert!(ui.route(1, commit("")));
+    assert_eq!(ui.tree.marked_range_utf16(editor), None);
+    assert_eq!(ui.tree.selected_range_utf16(editor), Some(1..2));
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "abc");
+
+    assert!(ui.route(1, commit("航路")));
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "a航路c");
 }
 
 #[test]
@@ -184,7 +513,7 @@ fn preserves_wheel_units_event_positions_and_ime_selection() {
         (MouseWheelUnit::Lines, [-36.0, 18.0]),
     ] {
         assert_eq!(
-            state.translate(&wheel(unit), false, true),
+            state.translate(&edge(wheel(unit)), false, true, None),
             Some(InputEvent::Wheel {
                 id: PointerId::Mouse,
                 x: CENTER.x,
@@ -208,7 +537,7 @@ fn preserves_wheel_units_event_positions_and_ime_selection() {
         (None, None),
     ] {
         assert_eq!(
-            state.translate(&preedit(cursor), false, true),
+            state.translate(&edge(preedit(cursor)), false, true, None),
             Some(InputEvent::ImePreedit {
                 text: text.into(),
                 selection_utf16,
@@ -217,9 +546,10 @@ fn preserves_wheel_units_event_positions_and_ime_selection() {
     }
     assert_eq!(
         state.translate(
-            &InputEdgeKind::Ime(ImeEventKind::Commit(text.to_owned())),
+            &edge(InputEdgeKind::Ime(ImeEventKind::Commit(text.to_owned()))),
             false,
-            true
+            true,
+            None,
         ),
         Some(InputEvent::TextCommit(text.into()))
     );
@@ -228,13 +558,13 @@ fn preserves_wheel_units_event_positions_and_ime_selection() {
 #[test]
 fn shortcuts_track_each_modifier_and_leave_unsupported_controls_available() {
     let mut state = RouteState::default();
-    state.key_event(KeyCode::ShiftLeft, Pressed, false, true);
-    state.key_event(KeyCode::ShiftRight, Pressed, false, true);
-    state.key_event(KeyCode::ShiftLeft, Released, true, true);
-    state.key_event(KeyCode::ControlLeft, Pressed, true, true);
+    state.key_event(KeyCode::ShiftLeft, Pressed, false, false, true);
+    state.key_event(KeyCode::ShiftRight, Pressed, false, false, true);
+    state.key_event(KeyCode::ShiftLeft, Released, false, true, true);
+    state.key_event(KeyCode::ControlLeft, Pressed, false, true, true);
 
     assert_eq!(
-        state.key_event(KeyCode::Tab, Pressed, false, true),
+        state.key_event(KeyCode::Tab, Pressed, false, false, true),
         Some(InputEvent::KeyDown {
             stroke: KeyStroke {
                 key: FretKey::Tab,
@@ -248,7 +578,7 @@ fn shortcuts_track_each_modifier_and_leave_unsupported_controls_available() {
     );
     assert!(
         state
-            .key_event(KeyCode::MediaStop, Pressed, false, true)
+            .key_event(KeyCode::MediaStop, Pressed, false, false, true)
             .is_none()
     );
     assert!(gamepad_event(GamepadButton::West).is_none());
@@ -342,11 +672,14 @@ fn installed_route_respects_presentations_and_publishes_fret_messages_in_app_sch
     .unwrap();
 
     let mut hud = Hud::new(None).unwrap();
-    hud.prepare(UiSurface::ScreenOverlay {
-        width: 480.0,
-        height: 320.0,
-        scale_factor: 2.0,
-    })
+    hud.prepare(
+        UiSurface::ScreenOverlay {
+            width: 480.0,
+            height: 320.0,
+            scale_factor: 2.0,
+        },
+        None,
+    )
     .unwrap();
     let shared = Rc::new(RefCell::new(BridgeUi {
         hud,

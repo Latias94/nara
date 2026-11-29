@@ -49,11 +49,7 @@ fn failed_native_start_keeps_keyboard_and_synthetic_gamepad_input() {
     app.add_plugin(InputPlugin).unwrap();
     let starts = Arc::new(AtomicUsize::new(0));
     let observed_starts = starts.clone();
-    #[cfg(target_os = "macos")]
-    let plugin = GamepadPlugin::default();
-    #[cfg(not(target_os = "macos"))]
-    let plugin = GamepadPlugin::process_owned(true);
-    plugin
+    GamepadPlugin::process_owned(true)
         .install(&mut app, move |_| {
             observed_starts.fetch_add(1, Ordering::Relaxed);
             Err("simulated native initialization error".into())
@@ -101,10 +97,14 @@ fn failed_native_start_keeps_keyboard_and_synthetic_gamepad_input() {
 #[test]
 #[ignore = "requires Windows Gaming Input on the host, with or without controllers"]
 fn native_gilrs_initializes_and_closes_on_its_owner() {
-    for _ in 0..2 {
+    for plugin in [
+        GamepadPlugin::default(),
+        GamepadPlugin::process_owned(false),
+        GamepadPlugin::process_owned(false),
+    ] {
         let mut app = App::new();
         app.add_plugin(InputPlugin).unwrap();
-        app.add_plugin(GamepadPlugin::default()).unwrap();
+        app.add_plugin(plugin).unwrap();
         let native = app
             .world()
             .get_non_send::<NativeGamepads>()

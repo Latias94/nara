@@ -7,7 +7,11 @@ use nara::{
     input::ButtonTransitionPhase,
     prelude::*,
     render_core::{ExtractedViews, RenderFrameBuilder, RenderFrameTarget},
-    render_wgpu::{GpuContext, RenderFrameOutput, Renderer, desktop::DesktopPresentation, wgpu},
+    render_wgpu::{
+        GpuContext, RenderFrameOutput, Renderer,
+        desktop::{DesktopPresentation, DesktopPresentedFrame},
+        wgpu,
+    },
 };
 
 use crate::{
@@ -18,19 +22,24 @@ use crate::{
 
 const STEP: Duration = Duration::from_millis(17);
 const GPU_TIMEOUT: Duration = Duration::from_secs(10);
+const MIN_WARM_FRAMES: usize = 8;
 
 pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mut last = None;
+    let mut last: Option<DesktopPresentedFrame> = None;
     let mut warm_frames = 0;
     app.add_systems(
         Last,
         move |presentation: Res<DesktopPresentation>, mut exit: ResMut<AppExitRequests>| {
-            if let Some(frame) = presentation
-                .latest()
-                .filter(|frame| Some(frame.frame_index) != last)
-            {
-                last = Some(frame.frame_index);
+            if let Some(frame) = presentation.latest().filter(|frame| Some(*frame) != last) {
+                if !last.is_some_and(|previous| {
+                    previous.frame_index.checked_add(1) == Some(frame.frame_index)
+                        && previous.surface_generation == frame.surface_generation
+                        && previous.extent == frame.extent
+                }) {
+                    warm_frames = 0;
+                }
+                last = Some(frame);
                 if frame.direct_surface
                     && frame.world_instances > 10
                     && frame.work.created_buffer_calls == 0
@@ -40,7 +49,7 @@ pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
                 } else {
                     warm_frames = 0;
                 }
-                if warm_frames == 8 {
+                if warm_frames == MIN_WARM_FRAMES {
                     exit.request_success();
                 }
             }
@@ -78,7 +87,6 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
     let mut pose_changes = 0;
     let mut changed_pixels = 0;
     let mut consecutive_warm = 0;
-    let mut warm = 0;
     for frame_index in 1..=80 {
         match frame_index {
             18 => key(&mut runtime, KeyCode::KeyW, ButtonTransitionPhase::Pressed)?,
@@ -111,11 +119,14 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
             return Err("Relay Vault did not draw its level and rig".into());
         }
         let work = output.report.work;
-        if work.created_buffer_calls == 0 && work.created_texture_calls == 0 {
+        if frame_index >= 3 {
+            if work.created_buffer_calls != 0 || work.created_texture_calls != 0 {
+                return Err(format!(
+                    "Relay Vault allocated GPU resources on steady frame {frame_index}: {work:?}"
+                )
+                .into());
+            }
             consecutive_warm += 1;
-            warm = warm.max(consecutive_warm);
-        } else {
-            consecutive_warm = 0;
         }
         if frame_index == 17 {
             rest = read(&gpu, &output)?;
@@ -161,18 +172,26 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
                     .count();
             }
         }
-        if frame_index >= 48 && warm >= 8 && motion_clips.len() == 3 && airborne {
+        if frame_index >= 48
+            && consecutive_warm >= MIN_WARM_FRAMES
+            && motion_clips.len() == 3
+            && airborne
+        {
             break;
         }
     }
-    if warm < 8 || changed_pixels < 300 || motion_clips.len() != 3 || !airborne || pose_changes < 2
+    if consecutive_warm < MIN_WARM_FRAMES
+        || changed_pixels < 300
+        || motion_clips.len() != 3
+        || !airborne
+        || pose_changes < 2
     {
-        return Err(format!("Relay Vault GPU probe: {warm} warm frames, {changed_pixels} changed pixels, {} clips, airborne {airborne}, {pose_changes} changed joint poses", motion_clips.len()).into());
+        return Err(format!("Relay Vault GPU probe: {consecutive_warm} consecutive warm frames, {changed_pixels} changed pixels, {} clips, airborne {airborne}, {pose_changes} changed joint poses", motion_clips.len()).into());
     }
     renderer.check_errors()?;
     runtime.finish()?;
     println!(
-        "{:?}: Relay Vault rendered three pilot clips, {changed_pixels} changed pixels, and {warm} consecutive frames without new GPU buffers or textures",
+        "{:?}: Relay Vault rendered three pilot clips, {changed_pixels} changed pixels, and {consecutive_warm} consecutive frames without new GPU buffers or textures",
         gpu.adapter().get_info().backend
     );
     Ok(())

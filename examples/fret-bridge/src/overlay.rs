@@ -5,7 +5,7 @@ use nara::{
     prelude::{RenderTarget, World},
     render_core::{RenderFramePacket, RenderFrameTarget},
     render_wgpu::{RenderPass, RenderPassContext, RenderPresentationHook, WgpuRenderError, wgpu},
-    window::{Window, WindowId, WindowImeState},
+    window::{Window, WindowCursorHint, WindowId, WindowImeState},
 };
 
 use crate::{PresentedFrame, SharedUi};
@@ -88,9 +88,12 @@ impl RenderPass for Overlay {
             return Ok(());
         }
         let extent = context.target.extent;
-        let scale = match target {
-            RenderFrameTarget::Window(window) => window.resolution.scale_factor as f32,
-            RenderFrameTarget::Image(_) => 1.0,
+        let (scale, safe_area) = match target {
+            RenderFrameTarget::Window(window) => (
+                window.resolution.scale_factor as f32,
+                Some(window.resolution.safe_area_insets),
+            ),
+            RenderFrameTarget::Image(_) => (1.0, None),
         };
         if !scale.is_finite() || scale <= 0.0 {
             return Err(WgpuRenderError::InvalidTarget(
@@ -107,7 +110,7 @@ impl RenderPass for Overlay {
         self.touched_layout = true;
         let mut ui = self.ui.borrow_mut();
         ui.hud
-            .prepare(surface)
+            .prepare(surface, safe_area)
             .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
         let before = native_counts(context.device);
         if self
@@ -204,6 +207,7 @@ impl RenderPresentationHook for Overlay {
             self.presented_window = None;
             self.ui.borrow_mut().presented = None;
             set_window_ime(world, window, WindowImeState::default());
+            set_window_cursor_hint(world, window, WindowCursorHint::Inherit);
         }
     }
 
@@ -232,7 +236,74 @@ fn set_window_ime(world: &mut World, id: WindowId, ime: WindowImeState) {
     }
 }
 
+fn set_window_cursor_hint(world: &mut World, id: WindowId, hint: WindowCursorHint) {
+    if let Some((_, mut current)) = world
+        .query::<(&Window, &mut WindowCursorHint)>()
+        .iter_mut(world)
+        .find(|(window, _)| window.id == id)
+    {
+        current.set_if_neq(hint);
+    }
+}
+
 fn native_counts(device: &wgpu::Device) -> (isize, isize) {
     let counters = device.get_internal_counters().hal;
     (counters.buffers.read(), counters.textures.read())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use nara::window::{CursorIcon, CursorOptions, WindowImeRect};
+
+    use super::*;
+    use crate::{BridgeUi, hud::Hud};
+
+    #[test]
+    fn surface_invalidation_withdraws_the_presented_window_cursor_and_ime() {
+        let window = WindowId::PRIMARY;
+        let frame = PresentedFrame {
+            window,
+            frame_index: 1,
+            work: FretFrameWork::default(),
+        };
+        let ui = Rc::new(RefCell::new(BridgeUi {
+            hud: Hud::new(None).unwrap(),
+            presented: Some(frame),
+            last_work: frame.work,
+        }));
+        let mut overlay = Overlay::new(ui.clone(), RenderTarget::Window(window));
+        overlay.presented_window = Some(window);
+        let ime = WindowImeState {
+            enabled: true,
+            candidate_rect: Some(WindowImeRect::new([72.0, 240.0], [1.0, 20.0])),
+        };
+        let game_cursor = CursorOptions {
+            icon: CursorIcon::ZoomIn,
+            visible: true,
+        };
+        let text_cursor = WindowCursorHint::Override(CursorIcon::Text);
+        let mut world = World::new();
+        let entity = world
+            .spawn((Window::default(), game_cursor, text_cursor, ime))
+            .id();
+
+        overlay.on_surface_invalidated(&mut world, WindowId::new(2));
+        assert!(ui.borrow().presented.is_some());
+        assert_eq!(world.get::<WindowCursorHint>(entity), Some(&text_cursor));
+        assert_eq!(world.get::<WindowImeState>(entity), Some(&ime));
+
+        overlay.on_surface_invalidated(&mut world, window);
+        assert!(ui.borrow().presented.is_none());
+        assert_eq!(world.get::<CursorOptions>(entity), Some(&game_cursor));
+        assert_eq!(
+            world.get::<WindowCursorHint>(entity),
+            Some(&WindowCursorHint::Inherit)
+        );
+        assert_eq!(
+            world.get::<WindowImeState>(entity),
+            Some(&WindowImeState::default())
+        );
+    }
 }

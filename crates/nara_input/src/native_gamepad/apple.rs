@@ -10,14 +10,14 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
+use nara_app::RuntimeCloseProgress;
 use objc2::{
     MainThreadMarker,
-    rc::Retained,
+    rc::{Retained, autoreleasepool},
     runtime::{Bool, NSObjectProtocol, ProtocolObject},
     sel,
 };
@@ -30,8 +30,11 @@ use objc2_game_controller::{
     GCExtendedGamepad,
 };
 
-use super::{BackendEvent, DeviceInfo, GamepadPlugin};
+use super::{BackendEvent, DeviceInfo, GamepadDevice, GamepadPlugin, rumble::Pulse, warn};
 use crate::{AxisValue, ButtonTransitionPhase, GamepadAxis, GamepadButton, GamepadInputKind};
+
+mod haptics;
+use haptics::{Haptics, merge_stop_progress};
 
 pub(super) type DeviceId = u64;
 
@@ -42,7 +45,8 @@ const MIN_PENDING_EVENTS: usize = 32;
 static BACKEND_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Backend {
-    _observers: [Observer; 2],
+    disarm: Option<DisarmGuard>,
+    observers: [Option<Observer>; 2],
     session: Rc<RefCell<Session>>,
     callbacks: Arc<Callbacks>,
     _claim: Claim,
@@ -52,44 +56,55 @@ impl Backend {
     pub(super) fn open(config: GamepadPlugin) -> Result<Self, String> {
         let main = MainThreadMarker::new()
             .ok_or_else(|| "GameController must be opened on the macOS main thread".to_owned())?;
-        let claim = Claim::acquire()?;
-        let session = Rc::new(RefCell::new(Session {
-            devices: Vec::new(),
-            events: Events::new(config.max_events_per_frame.max(MIN_PENDING_EVENTS)),
-            next_id: 1,
-            max_devices: config.max_devices,
-            capacity_exceeded: false,
-        }));
-        let callbacks = Arc::new(Callbacks {
-            target: Mutex::new(Some(MainThreadBound::new(Rc::downgrade(&session), main))),
-            rescan: AtomicBool::new(false),
-        });
-        // SAFETY: These immutable names belong to the linked GameController framework.
-        let (connect, disconnect) = unsafe {
-            (
-                GCControllerDidConnectNotification,
-                GCControllerDidDisconnectNotification,
-            )
-        };
-        let backend = Self {
-            _observers: [
-                Observer::new(connect, Arc::clone(&callbacks), true),
-                Observer::new(disconnect, Arc::clone(&callbacks), false),
-            ],
-            session,
-            callbacks,
-            _claim: claim,
-        };
-        catch_unwind(AssertUnwindSafe(|| {
-            let mut session = backend.session.borrow_mut();
-            session.scan(&backend.callbacks, false);
-            let Session {
-                devices, events, ..
-            } = &mut *session;
-            events.seed_inventory(devices.iter().map(|device| device.state.info.id));
-        }))
-        .map_err(|_| "GameController panicked while enumerating controllers".to_owned())?;
-        Ok(backend)
+        autoreleasepool(|_| {
+            let claim = Claim::acquire()?;
+            let session = Rc::new(RefCell::new(Session {
+                devices: Vec::new(),
+                events: Events::new(config.max_events_per_frame.max(MIN_PENDING_EVENTS)),
+                next_id: 1,
+                max_devices: config.max_devices,
+                force_feedback: config.force_feedback(),
+                capacity_exceeded: false,
+                capacity_warned: false,
+            }));
+            let callbacks = Arc::new(Callbacks {
+                target: Mutex::new(Some(MainThreadBound::new(Rc::downgrade(&session), main))),
+                rescan: AtomicBool::new(false),
+            });
+            // Give each observer to the backend as soon as it is registered so a panic
+            // during the second registration still disarms the first before removing it.
+            let mut backend = Self {
+                disarm: Some(DisarmGuard(Arc::clone(&callbacks))),
+                observers: [None, None],
+                session,
+                callbacks,
+                _claim: claim,
+            };
+            catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: These immutable names belong to the linked GameController framework.
+                let (connect, disconnect) = unsafe {
+                    (
+                        GCControllerDidConnectNotification,
+                        GCControllerDidDisconnectNotification,
+                    )
+                };
+                backend.observers[0] =
+                    Some(Observer::new(connect, Arc::clone(&backend.callbacks), true));
+                backend.observers[1] = Some(Observer::new(
+                    disconnect,
+                    Arc::clone(&backend.callbacks),
+                    false,
+                ));
+                let mut session = backend.session.borrow_mut();
+                session.scan(&backend.callbacks, false);
+                let Session {
+                    devices, events, ..
+                } = &mut *session;
+                events.seed_inventory(devices.iter().map(|device| device.state.info.id));
+            }))
+            .map_err(|_| "GameController panicked during initialization".to_owned())?;
+            Ok(backend)
+        })
     }
 
     pub(super) fn connected(&self) -> impl Iterator<Item = DeviceInfo> + '_ {
@@ -117,18 +132,55 @@ impl Backend {
 
     pub(super) fn finish_poll(&mut self) {}
 
-    pub(super) fn stop_rumble(&mut self, _: u64) {}
+    pub(super) fn update_rumble(&mut self, device: &GamepadDevice, pulse: Option<Pulse>) {
+        if let Some(haptics) = self.session.borrow_mut().haptics(device.native) {
+            haptics.update(pulse);
+        }
+    }
 
-    pub(super) fn stop_output(&mut self) -> Option<Duration> {
-        None
+    pub(super) fn stop_rumble(&mut self, device: &GamepadDevice) {
+        if let Some(haptics) = self.session.borrow_mut().haptics(device.native) {
+            haptics.stop();
+        }
+    }
+
+    pub(super) fn stop_all_rumble(&mut self) {
+        let _ = self.poll_stop_output();
+    }
+
+    pub(super) fn begin_stop_output(&mut self) {
+        // Keep even disconnecting devices owned by this close until their haptic stop settles.
+        drop(self.disarm.take());
+    }
+
+    pub(super) fn poll_stop_output(&mut self) -> RuntimeCloseProgress {
+        self.session
+            .borrow_mut()
+            .devices
+            .iter_mut()
+            .filter_map(|device| device.haptics.as_mut())
+            .map(Haptics::stop)
+            .fold(RuntimeCloseProgress::Complete, merge_stop_progress)
     }
 }
 
 impl Drop for Backend {
     fn drop(&mut self) {
+        autoreleasepool(|_| {
+            drop(self.disarm.take());
+            drop(std::mem::take(&mut self.observers));
+            self.session.borrow_mut().devices.clear();
+        });
+    }
+}
+
+struct DisarmGuard(Arc<Callbacks>);
+
+impl Drop for DisarmGuard {
+    fn drop(&mut self) {
         // Disarm before Foundation releases the blocks and before Device drops its handlers.
         // A block released later on another thread then holds no main-thread-owned value.
-        let target = self.callbacks.target().take();
+        let target = self.0.target().take();
         drop(target);
     }
 }
@@ -235,32 +287,36 @@ struct Session {
     events: Events,
     next_id: DeviceId,
     max_devices: usize,
+    force_feedback: bool,
     capacity_exceeded: bool,
+    capacity_warned: bool,
 }
 
 impl Session {
     fn scan(&mut self, callbacks: &Arc<Callbacks>, reconcile: bool) {
-        // SAFETY: The backend and notification work run on the application main thread.
-        let controllers = unsafe { GCController::controllers() };
-        if reconcile {
-            self.events.loss = QueueLoss::Edges;
-            self.devices.retain_mut(|device| {
-                let exists = controllers
-                    .iter()
-                    .any(|controller| device.is_native(&controller));
-                if exists {
-                    device.state.input = device.inputs.snapshot();
-                }
-                exists
-            });
-        }
-        self.capacity_exceeded = false;
-        for controller in controllers.iter() {
-            self.connect(controller, callbacks);
-            if self.capacity_exceeded {
-                break;
+        autoreleasepool(|_| {
+            // SAFETY: The backend and notification work run on the application main thread.
+            let controllers = unsafe { GCController::controllers() };
+            if reconcile {
+                self.events.loss = QueueLoss::Edges;
+                self.devices.retain_mut(|device| {
+                    let exists = controllers
+                        .iter()
+                        .any(|controller| device.is_native(&controller));
+                    if exists {
+                        device.state.input = device.inputs.snapshot();
+                    }
+                    exists
+                });
             }
-        }
+            self.capacity_exceeded = false;
+            for controller in controllers.iter() {
+                self.connect(controller, callbacks);
+                if self.capacity_exceeded {
+                    break;
+                }
+            }
+        });
     }
 
     fn connect(&mut self, native: Retained<GCController>, callbacks: &Arc<Callbacks>) {
@@ -273,13 +329,17 @@ impl Session {
         };
         if self.devices.len() >= self.max_devices {
             self.capacity_exceeded = true;
+            if !std::mem::replace(&mut self.capacity_warned, true) {
+                warn(format_args!("native gamepad device capacity was exceeded"));
+            }
             return;
         }
         let id = self.next_id;
         let Some(next_id) = id.checked_add(1) else {
             return;
         };
-        let Some(device) = Device::bind(id, native, &profile, callbacks) else {
+        let Some(device) = Device::bind(id, native, &profile, callbacks, self.force_feedback)
+        else {
             return;
         };
         self.next_id = next_id;
@@ -313,6 +373,14 @@ impl Session {
         {
             self.events.push(BackendEvent::Input(id, kind));
         }
+    }
+
+    fn haptics(&mut self, id: DeviceId) -> Option<&mut Haptics> {
+        self.devices
+            .iter_mut()
+            .find(|device| device.state.info.id == id)?
+            .haptics
+            .as_mut()
     }
 }
 
@@ -490,6 +558,7 @@ fn is_axis_event(event: &BackendEvent) -> bool {
 
 struct Device {
     state: DeviceState,
+    haptics: Option<Haptics>,
     native: Retained<GCController>,
     inputs: Inputs,
 }
@@ -500,6 +569,7 @@ impl Device {
         native: Retained<GCController>,
         profile: &GCExtendedGamepad,
         callbacks: &Arc<Callbacks>,
+        force_feedback: bool,
     ) -> Option<Self> {
         // SAFETY: The retained controller supported this selector and is queried on the main thread.
         if native.respondsToSelector(sel!(handlerQueue))
@@ -515,15 +585,21 @@ impl Device {
         let name = unsafe { native.vendorName() }
             .map(|name| name.to_string().chars().take(128).collect())
             .unwrap_or_else(|| "Game Controller".into());
+        let haptics = if force_feedback {
+            Haptics::discover(&native)
+        } else {
+            None
+        };
         let mut device = Self {
             state: DeviceState {
                 info: DeviceInfo {
                     id,
                     name,
-                    supports_rumble: false,
+                    supports_rumble: haptics.is_some(),
                 },
                 input: InputState::default(),
             },
+            haptics,
             native,
             inputs,
         };
@@ -563,7 +639,7 @@ type Axis = Element<GCControllerAxisInput, dyn Fn(NonNull<GCControllerAxisInput>
 struct Inputs {
     buttons: Vec<(GamepadButton, Button)>,
     triggers: [(GamepadAxis, Button); 2],
-    axes: [(GamepadAxis, Axis); 6],
+    axes: [(GamepadAxis, Axis); 4],
 }
 
 impl Inputs {
@@ -627,8 +703,6 @@ impl Inputs {
                     (Axis::LeftStickY, left_stick.yAxis().into()),
                     (Axis::RightStickX, right_stick.xAxis().into()),
                     (Axis::RightStickY, right_stick.yAxis().into()),
-                    (Axis::DPadX, dpad.xAxis().into()),
-                    (Axis::DPadY, dpad.yAxis().into()),
                 ],
             }
         }

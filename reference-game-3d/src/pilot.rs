@@ -270,9 +270,80 @@ fn animate(run: Res<Run>, mut animation: Query<(&mut PilotAnimation, &mut Animat
         };
         if state.current != next {
             state.current = next;
-            player.cross_fade_to(state.clips[next as usize], FADE);
+            let clip = state.clips[next as usize];
+            if next == Motion::Jump {
+                player.play(clip);
+            } else {
+                player.cross_fade_to(clip, FADE);
+            }
         } else {
             player.resume();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nara::input::ButtonTransitionPhase::{Pressed, Released};
+
+    use super::*;
+    use crate::simulation::{self, key_edge};
+
+    #[test]
+    fn quick_rejump_restarts_the_once_clip() -> GameResult<()> {
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::headless())?;
+        simulation::install(&mut app)?;
+        let world = app.world_mut()?;
+        let make_clip =
+            |mode| PropertyAnimationClip::new(Duration::from_secs(1), mode, Vec::new(), Vec::new());
+        let idle = add_asset(world, make_clip(PropertyPlaybackMode::Loop)?)?;
+        let jump = add_asset(world, make_clip(PropertyPlaybackMode::Once)?)?;
+        let mut player = AnimationPlayer::new(idle);
+        player.clock = AnimationClock::Virtual;
+        let entity = world
+            .spawn((
+                player,
+                PilotAnimation {
+                    clips: [idle, idle, jump],
+                    current: Motion::Idle,
+                },
+            ))
+            .id();
+        app.add_systems(Update, animate.before(AnimationSet::Virtual))?;
+
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        for _ in 0..12 {
+            app.update_with_delta(step)?;
+        }
+        let send_jump = |app: &mut App, phase| -> GameResult<()> {
+            app.world_mut()?
+                .write_message(key_edge(KeyCode::Space, phase))
+                .ok_or("input message queue is unavailable")?;
+            Ok(())
+        };
+        send_jump(&mut app, Pressed)?;
+        app.update_with_delta(step)?;
+        assert!(!app.world().resource::<Run>().grounded);
+        send_jump(&mut app, Released)?;
+        for _ in 0..60 {
+            app.update_with_delta(step)?;
+            if app.world().resource::<Run>().grounded {
+                break;
+            }
+        }
+        assert!(app.world().resource::<Run>().grounded);
+        assert_eq!(
+            app.world().get::<AnimationPlayer>(entity).unwrap().clip(),
+            idle
+        );
+
+        send_jump(&mut app, Pressed)?;
+        app.update_with_delta(step)?;
+        let player = app.world().get::<AnimationPlayer>(entity).unwrap();
+        assert!(!app.world().resource::<Run>().grounded);
+        assert_eq!(player.clip(), jump);
+        assert_eq!(player.elapsed(), step);
+        Ok(())
     }
 }

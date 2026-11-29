@@ -42,6 +42,7 @@ struct FretBridge {
 }
 
 const BRIDGE_ID: PluginId = PluginId::new("example.fret-bridge");
+const INITIAL_WINDOW_SIZE: [u32; 2] = [960, 640];
 
 impl Plugin for FretBridge {
     fn declaration() -> &'static PluginDeclaration {
@@ -97,12 +98,9 @@ fn main() -> BridgeResult<()> {
     }
 
     let mut app = App::new();
-    let process_owned_gamepad = !verify_window
-        && cfg!(all(
-            feature = "native-devices",
-            any(windows, target_os = "linux")
-        ));
-    let plugins = DefaultPlugins::new("Fret on Nara").with_window_size(480, 320);
+    let process_owned_gamepad = !verify_window && cfg!(feature = "native-devices");
+    let [width, height] = INITIAL_WINDOW_SIZE;
+    let plugins = DefaultPlugins::new("Fret on Nara").with_window_size(width, height);
     let plugins = if verify_window || process_owned_gamepad {
         plugins.without_gamepad()
     } else {
@@ -112,7 +110,10 @@ fn main() -> BridgeResult<()> {
     #[cfg(feature = "stock-ui")]
     let plugins = plugins.disable::<nara::ui::UiPlugin>();
     app.add_plugins(plugins)?;
-    #[cfg(all(feature = "native-devices", any(windows, target_os = "linux")))]
+    #[cfg(all(
+        feature = "native-devices",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
     if process_owned_gamepad {
         app.add_plugin(nara::input::GamepadPlugin::process_owned(true))?;
     }

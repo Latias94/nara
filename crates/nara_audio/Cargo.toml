@@ -27,5 +27,6 @@ cpal = { version = "=0.18.2", default-features = false, features = ["pipewire"],
 
 [features]
 default = []
-device = ["kira/cpal", "dep:cpal"]
+device = ["kira/cpal"]
+pipewire = ["device", "dep:cpal"]
 scene-runtime = ["nara_scene/runtime"]

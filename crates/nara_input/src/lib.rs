@@ -44,7 +44,7 @@ pub use devices::{
 };
 pub use events::{
     ButtonTransitionPhase, InputEdge, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
-    InputWindowEvent, InputWindowId, MouseButton,
+    InputWindowEvent, InputWindowId, KeyboardContext, MouseButton,
 };
 pub use gamepad::{GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind};
 pub use keys::KeyCode;

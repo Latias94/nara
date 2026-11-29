@@ -83,11 +83,9 @@ use nara_app::{
     RuntimeTimeContinuationRejection,
 };
 use nara_ecs::{Entity, bevy_ecs::message::Messages};
-#[cfg(test)]
-use nara_input::KeyCode;
 use nara_input::{
     ButtonTransitionPhase, InputEdge, InputEdgeKind, InputPointerId, InputSeatId, InputWindowEvent,
-    InputWindowId, MouseButton,
+    InputWindowId, KeyCode, KeyboardContext, MouseButton,
 };
 #[cfg(test)]
 use winit::keyboard::{KeyCode as WinitKeyCode, PhysicalKey};
@@ -98,6 +96,7 @@ use winit::{
         ElementState, MouseButton as WinitMouseButton, RawKeyEvent, WindowEvent as WinitWindowEvent,
     },
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    keyboard::{Key, NamedKey},
     window::{Window as WinitWindow, WindowId as WinitWindowId},
 };
 
@@ -1072,12 +1071,14 @@ impl WinitApp {
         window_id: WindowId,
         kind: InputEdgeKind,
     ) -> Result<bool, AppRunError> {
+        self.submit_input_edge(window_input(window_id, kind))
+    }
+
+    fn submit_input_edge(&mut self, edge: InputEdge) -> Result<bool, AppRunError> {
         if !self.input_installed() {
             return Ok(false);
         }
-        self.with_driver_scope(|scope| {
-            Ok::<_, std::convert::Infallible>(write_input(scope, window_id, kind))
-        })
+        self.with_driver_scope(|scope| Ok::<_, std::convert::Infallible>(write_input(scope, edge)))
     }
 
     fn is_healthy_live(&self) -> bool {
@@ -1389,6 +1390,15 @@ impl WinitApp {
                     .map_or(1.0, |window| window.scale_factor());
                 let resolution =
                     WindowResolution::new(size.width, size.height).with_scale_factor(scale_factor);
+                let resolution = self
+                    .runtime
+                    .world()
+                    .iter_entities()
+                    .filter_map(|entity| entity.get::<Window>())
+                    .find(|window| window.id == window_id)
+                    .map_or(resolution, |window| {
+                        resolution.with_safe_area_insets(window.resolution.safe_area_insets)
+                    });
                 let logical_size = nara_core::Vec2::new(
                     size.width as f32 / scale_factor as f32,
                     size.height as f32 / scale_factor as f32,
@@ -1435,7 +1445,7 @@ impl WinitApp {
                 is_synthetic,
                 ..
             } => {
-                self.apply_keyboard_event_with_origin(
+                let paired_key = self.apply_keyboard_event_with_origin(
                     window_id,
                     RawKeyEvent {
                         physical_key: event.physical_key,
@@ -1443,8 +1453,15 @@ impl WinitApp {
                     },
                     event.repeat,
                     is_synthetic,
+                    event.logical_key == Key::Named(NamedKey::AltGraph),
                 )?;
-                self.apply_text_input(window_id, event.state, event.text.as_deref(), is_synthetic)?;
+                self.apply_text_input(
+                    window_id,
+                    event.state,
+                    event.text.as_deref(),
+                    is_synthetic,
+                    paired_key,
+                )?;
             }
             event @ (WinitWindowEvent::Ime(_)
             | WinitWindowEvent::MouseWheel { .. }
@@ -1504,7 +1521,8 @@ impl WinitApp {
         event: RawKeyEvent,
         repeat: bool,
     ) -> Result<bool, AppRunError> {
-        self.apply_keyboard_event_with_origin(WindowId::PRIMARY, event, repeat, false)
+        self.apply_keyboard_event_with_origin(WindowId::PRIMARY, event, repeat, false, false)
+            .map(|accepted| accepted.is_some())
     }
 
     fn apply_keyboard_event_with_origin(
@@ -1513,24 +1531,29 @@ impl WinitApp {
         event: RawKeyEvent,
         repeat: bool,
         is_synthetic: bool,
-    ) -> Result<bool, AppRunError> {
+        alt_graph: bool,
+    ) -> Result<Option<KeyCode>, AppRunError> {
         if self.shutdown.is_started()
             || !self.accepts_focused_input(window_id)
             || is_synthetic
             || (repeat && event.state == ElementState::Pressed)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(key) = convert_physical_key(event.physical_key) else {
-            return Ok(false);
+            return Ok(None);
         };
-        self.submit_input(
+        let mut edge = window_input(
             window_id,
             InputEdgeKind::Key {
                 key,
                 phase: button_phase(event.state),
             },
-        )
+        );
+        if alt_graph {
+            edge = edge.with_keyboard_context(KeyboardContext::AltGraph);
+        }
+        Ok(self.submit_input_edge(edge)?.then_some(key))
     }
 
     fn apply_focus_driver_event(
@@ -2035,20 +2058,12 @@ fn button_phase(state: ElementState) -> ButtonTransitionPhase {
     }
 }
 
-fn write_input(
-    scope: &mut RuntimeDriverScope<'_>,
-    window_id: WindowId,
-    kind: InputEdgeKind,
-) -> bool {
-    scope.with_world_mut(|world| {
-        world
-            .write_message(InputEdge::new(
-                InputWindowId::new(window_id.get()),
-                InputSeatId::PRIMARY,
-                kind,
-            ))
-            .is_some()
-    })
+fn window_input(window: WindowId, kind: InputEdgeKind) -> InputEdge {
+    InputEdge::new(InputWindowId::new(window.get()), InputSeatId::PRIMARY, kind)
+}
+
+fn write_input(scope: &mut RuntimeDriverScope<'_>, edge: InputEdge) -> bool {
+    scope.with_world_mut(|world| world.write_message(edge).is_some())
 }
 
 fn retire_runtime_input(
@@ -2062,8 +2077,10 @@ fn retire_runtime_input(
             for window_id in owned_window_ids.iter().copied() {
                 write_input(
                     scope,
-                    window_id,
-                    InputEdgeKind::Window(InputWindowEvent::SurfaceRetired),
+                    window_input(
+                        window_id,
+                        InputEdgeKind::Window(InputWindowEvent::SurfaceRetired),
+                    ),
                 );
             }
             Ok::<_, std::convert::Infallible>(())

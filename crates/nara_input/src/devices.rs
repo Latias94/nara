@@ -193,7 +193,9 @@ pub(crate) struct DeviceMessageWriters<'w> {
 
 impl DeviceMessageWriters<'_> {
     pub(crate) fn write(&mut self, edge: &InputEdge) {
-        let InputEdge { window, seat, kind } = edge;
+        let InputEdge {
+            window, seat, kind, ..
+        } = edge;
         let (window, seat) = (*window, *seat);
         match kind {
             InputEdgeKind::Text(text) => {

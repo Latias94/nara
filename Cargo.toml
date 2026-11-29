@@ -139,8 +139,8 @@ default = ["runtime-core", "runtime-input", "runtime-window"]
 headless = ["runtime-core", "replay"]
 2d = ["physics-2d", "render-2d"]
 3d = ["physics-3d", "render-3d", "runtime-input"]
-full-2d = ["2d", "audio-device", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
-full-3d = ["3d", "audio-device", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
+full-2d = ["2d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
+full-3d = ["3d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
 runtime-core = [
     "dep:nara_app",
     "nara_app/diagnostics",
@@ -186,6 +186,7 @@ material-authoring = ["dep:nara_render_2d", "nara_render_2d/material-authoring",
 desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_core?/winit"]
 audio = ["runtime-core", "dep:nara_audio"]
 audio-device = ["audio", "nara_audio/device"]
+audio-pipewire = ["audio-device", "nara_audio/pipewire"]
 physics-2d = ["runtime-2d", "dep:nara_physics2d"]
 physics-3d = ["scene-3d", "dep:nara_physics3d"]
 gamepad = ["runtime-input", "nara_input/gamepad"]
