@@ -53,6 +53,8 @@ fn schedules_a_previous_version_reader_before_the_in_place_overlay() {
         [draw_offscreen, draw_surface, capture_scene, draw_hud]
     );
     assert_eq!(compiled.slot_descriptors(), &["hdr"]);
+    assert!(graph.same_root(surface_scene, surface_hud));
+    assert!(!graph.same_root(surface_scene, offscreen));
     assert_eq!(compiled.slot(surface_scene), Some(0));
     assert_eq!(compiled.slot(surface_hud), Some(0));
 }
@@ -86,6 +88,7 @@ fn shares_slots_by_descriptor_after_last_use() {
     assert_eq!(compiled.slot(overlapping), Some(1));
     assert_eq!(compiled.slot(last_pass_output), Some(2));
     assert_eq!(compiled.slot(reused), Some(0));
+    assert!(!graph.same_root(first, reused));
     assert_eq!(compiled.slot(different), Some(3));
     assert_eq!(compiled.slot(unused), None);
     assert_eq!(

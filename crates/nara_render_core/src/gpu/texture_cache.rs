@@ -71,7 +71,7 @@ impl PooledTextureDescriptor {
     fn resolved_view_dimension(self) -> wgpu::TextureViewDimension {
         use wgpu::{TextureDimension, TextureViewDimension};
 
-        self.view_dimension.unwrap_or_else(|| match self.dimension {
+        self.view_dimension.unwrap_or(match self.dimension {
             TextureDimension::D1 => TextureViewDimension::D1,
             TextureDimension::D2 if self.size.depth_or_array_layers == 1 => {
                 TextureViewDimension::D2
@@ -81,9 +81,13 @@ impl PooledTextureDescriptor {
         })
     }
 
-    fn validate(self, limits: wgpu::Limits) -> Result<(), WgpuRenderError> {
+    fn validate(
+        self,
+        limits: wgpu::Limits,
+        format_flags: impl FnOnce() -> wgpu::TextureFormatFeatureFlags,
+    ) -> Result<(), WgpuRenderError> {
         use wgpu::TextureDimension::{D1, D2, D3};
-        use wgpu::{TextureFormatFeatureFlags, TextureUsages, TextureViewDimension};
+        use wgpu::{TextureUsages, TextureViewDimension};
 
         let size = self.size;
         let allowed = match self.dimension {
@@ -106,7 +110,7 @@ impl PooledTextureDescriptor {
         }
         if self.mip_level_count == 0
             || self.mip_level_count > size.max_mips(self.dimension)
-            || !TextureFormatFeatureFlags::all().sample_count_supported(self.sample_count)
+            || (self.sample_count != 1 && !format_flags().sample_count_supported(self.sample_count))
         {
             return Err(WgpuRenderError::InvalidTarget(
                 "invalid pooled texture mip or sample count",
@@ -277,7 +281,21 @@ impl TextureCache {
         }
         let device = context.device();
         let descriptor = descriptor.normalized();
-        descriptor.validate(device.limits())?;
+        descriptor.validate(device.limits(), || {
+            let features = device.features();
+            let adapter = context.adapter();
+            // Match WGPU's selection between the backend and WebGPU format tables.
+            if features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+                || !adapter
+                    .get_downlevel_capabilities()
+                    .flags
+                    .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT)
+            {
+                adapter.get_texture_format_features(descriptor.format).flags
+            } else {
+                descriptor.format.guaranteed_format_features(features).flags
+            }
+        })?;
         let cached = {
             let mut idle = self.0.lock().unwrap_or_else(|error| error.into_inner());
             if idle.device.get_or_insert_with(|| device.clone()) != device {
@@ -408,6 +426,15 @@ mod tests {
         PooledTextureDescriptor::target(Extent2d::new(8, 8).unwrap(), TextureFormat::Rgba8Unorm)
     }
 
+    fn validate(descriptor: PooledTextureDescriptor) -> Result<(), WgpuRenderError> {
+        descriptor.validate(wgpu::Limits::default(), || {
+            descriptor
+                .format
+                .guaranteed_format_features(wgpu::Features::empty())
+                .flags
+        })
+    }
+
     #[test]
     fn normalizes_implicit_view_dimensions() {
         let target = target();
@@ -449,10 +476,18 @@ mod tests {
             sample_count: 4,
             ..target
         };
-        assert!(msaa.validate(wgpu::Limits::default()).is_ok());
+        assert!(validate(msaa).is_ok());
         for invalid in [
             PooledTextureDescriptor {
                 sample_count: 3,
+                ..msaa
+            },
+            PooledTextureDescriptor {
+                sample_count: 8,
+                ..msaa
+            },
+            PooledTextureDescriptor {
+                format: TextureFormat::Rgba32Float,
                 ..msaa
             },
             PooledTextureDescriptor {
@@ -489,10 +524,7 @@ mod tests {
             },
         ] {
             assert!(
-                matches!(
-                    invalid.validate(wgpu::Limits::default()),
-                    Err(WgpuRenderError::InvalidTarget(_))
-                ),
+                matches!(validate(invalid), Err(WgpuRenderError::InvalidTarget(_))),
                 "{invalid:?}"
             );
         }
@@ -520,11 +552,7 @@ mod tests {
                 view_dimension: Some(view),
                 ..target
             };
-            assert_eq!(
-                descriptor.validate(wgpu::Limits::default()).is_ok(),
-                valid,
-                "{descriptor:?}"
-            );
+            assert_eq!(validate(descriptor).is_ok(), valid, "{descriptor:?}");
         }
 
         let depth_view = PooledTextureDescriptor {
@@ -532,14 +560,14 @@ mod tests {
             ..target
         };
         assert!(matches!(
-            depth_view.validate(wgpu::Limits::default()),
+            validate(depth_view),
             Err(WgpuRenderError::InvalidTarget(_))
         ));
         let depth_view = PooledTextureDescriptor {
             format: TextureFormat::Depth24PlusStencil8,
             ..depth_view
         };
-        assert!(depth_view.validate(wgpu::Limits::default()).is_ok());
+        assert!(validate(depth_view).is_ok());
     }
 
     #[test]
@@ -581,6 +609,50 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn multisampling_uses_enabled_adapter_specific_sample_counts() {
+        let default_context = gpu();
+        let feature = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        if !default_context.adapter().features().contains(feature) {
+            return;
+        }
+        let context = GpuContext::request_with_requirements(
+            default_context.instance().clone(),
+            None,
+            super::super::GpuDeviceRequirements {
+                required_features: feature,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let target = target();
+        let flags = context
+            .adapter()
+            .get_texture_format_features(target.format)
+            .flags;
+        let cache = TextureCache::default();
+        let mut work = WgpuNativeWorkStats::default();
+        for sample_count in [2, 4, 8, 16] {
+            let result = cache.acquire(
+                &context,
+                PooledTextureDescriptor {
+                    sample_count,
+                    usage: TextureUsages::RENDER_ATTACHMENT,
+                    ..target
+                },
+                &mut work,
+            );
+            if flags.sample_count_supported(sample_count) {
+                assert!(result.is_ok(), "{sample_count} samples: {result:?}");
+            } else {
+                assert!(matches!(result, Err(WgpuRenderError::InvalidTarget(_))));
+            }
+        }
+        context.check_signal(&mut 0).unwrap();
     }
 
     #[cfg(not(target_family = "wasm"))]

@@ -6,6 +6,7 @@ use nara_render_core::{
     Extent2d, ViewportRect,
     gpu::{PooledTextureDescriptor, WgpuRenderError},
 };
+use nara_scene::spatial::Frustum;
 
 use super::{pipeline::DEPTH_FORMAT, scene::Scene, shadows};
 
@@ -118,6 +119,16 @@ pub(super) struct LocalShadowLight {
     pub(super) spot: Option<(Vec3, f32)>,
 }
 
+pub(super) fn can_project(position: Vec3, range: f32, spot: Option<(Vec3, f32)>) -> bool {
+    LocalShadowLight {
+        position,
+        range,
+        spot,
+    }
+    .projections()
+    .is_ok_and(|mut matrices| matrices.all(|matrix| Frustum::from_clip_matrix(matrix).is_some()))
+}
+
 impl LocalShadowLight {
     pub(super) fn projections(&self) -> Result<impl Iterator<Item = Mat4> + '_, WgpuRenderError> {
         let (directions, half_angle) = match &self.spot {
@@ -131,7 +142,12 @@ impl LocalShadowLight {
         }
         let near = self.range * NEAR_FRACTION;
         let scale = PROJECTION_SCALE / half_angle.tan();
-        if !(near > 0.0 && near < self.range && self.range.is_finite() && scale.is_finite()) {
+        // A subnormal near plane can flush to zero in GPU clip-space arithmetic.
+        if !(near >= f32::MIN_POSITIVE
+            && near < self.range
+            && self.range.is_finite()
+            && scale.is_finite())
+        {
             return Err(WgpuRenderError::InvalidTarget(
                 "3D local shadow requires a representable perspective projection",
             ));
@@ -158,7 +174,6 @@ impl LocalShadowLight {
 #[cfg(test)]
 mod tests {
     use nara_core::Aabb3d;
-    use nara_scene::spatial::Frustum;
 
     use super::*;
 
@@ -244,5 +259,21 @@ mod tests {
                 Err(WgpuRenderError::InvalidTarget(_))
             ));
         }
+    }
+
+    #[test]
+    fn local_shadow_admission_rejects_subnormal_depth_and_nonfinite_clip_matrices() {
+        assert!(!can_project(Vec3::ZERO, f32::MIN_POSITIVE, None));
+        assert!(!can_project(
+            Vec3::splat(f32::MAX),
+            10.0,
+            Some((Vec3::ONE.normalize(), FRAC_PI_4)),
+        ));
+        assert!(can_project(Vec3::ZERO, 10.0, None));
+        assert!(can_project(
+            Vec3::ZERO,
+            10.0,
+            Some((Vec3::NEG_Z, FRAC_PI_4)),
+        ));
     }
 }

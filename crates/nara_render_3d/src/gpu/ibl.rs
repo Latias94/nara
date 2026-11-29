@@ -1,9 +1,15 @@
-use std::{borrow::Cow, collections::VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, VecDeque},
+};
 
 use nara_asset::image::{AddressMode, ImageAsset, ImageContentHash, SamplerDescriptor};
-use nara_render_core::gpu::{
-    PooledTextureDescriptor, RenderPassContext, WgpuRenderError, sampler_layout_entry,
-    texture_layout_entry,
+use nara_render_core::{
+    MAX_VIEWS_PER_TARGET, RenderViewId,
+    gpu::{
+        PooledTextureDescriptor, RenderPassContext, WgpuRenderError, sampler_layout_entry,
+        texture_layout_entry,
+    },
 };
 
 use crate::EnvironmentMap;
@@ -58,7 +64,7 @@ pub(super) enum IblSource<'a> {
 }
 
 impl IblSource<'_> {
-    fn key(self) -> CacheKey {
+    pub(super) fn key(self) -> CacheKey {
         match self {
             Self::Hdr(map) => CacheKey::Hdr(map.content_hash()),
             Self::Ldr(image) => CacheKey::Ldr(image.content_hash()),
@@ -66,8 +72,8 @@ impl IblSource<'_> {
     }
 }
 
-#[derive(PartialEq, Eq)]
-enum CacheKey {
+#[derive(PartialEq, Eq, Hash)]
+pub(super) enum CacheKey {
     Hdr([u8; 32]),
     Ldr(ImageContentHash),
 }
@@ -138,10 +144,13 @@ impl IblCache {
 
     pub(super) fn needs_bake(&self, source: IblSource<'_>) -> bool {
         let key = source.key();
+        // Planning runs before begin_frame, so consult only the entries that it will retain.
         !self
             .entries
             .iter()
-            .any(|entry| !entry.pending && entry.key == key)
+            .rev()
+            .take(CACHE_CAPACITY)
+            .any(|entry| entry.key == key)
     }
 
     pub(super) fn bake(
@@ -149,18 +158,24 @@ impl IblCache {
         context: &mut RenderPassContext<'_>,
         source: IblSource<'_>,
         radiance: &wgpu::Texture,
+        target_environments: &HashMap<CacheKey, RenderViewId>,
     ) -> Result<(), WgpuRenderError> {
         let key = source.key();
+        // Another target in this submission may have recorded this bake since planning.
         if self.entries.iter().any(|entry| entry.key == key) {
             return Ok(());
         }
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
         let baker = self.baker.get_or_insert_with(|| Baker::new(context.device));
         let maps = baker.bake(context, source, &sampler, radiance)?;
-        if self.entries.len() == 2 * CACHE_CAPACITY
-            && let Some(oldest_pending) = self.entries.iter().position(|entry| entry.pending)
+        // Keep both the planning-time hits and every source this target may use again.
+        if self.entries.len() >= CACHE_CAPACITY + MAX_VIEWS_PER_TARGET
+            && let Some(oldest_unused) = self
+                .entries
+                .iter()
+                .position(|entry| entry.pending && !target_environments.contains_key(&entry.key))
         {
-            self.entries.remove(oldest_pending);
+            self.entries.remove(oldest_unused);
         }
         self.entries.push_back(CacheEntry {
             key,

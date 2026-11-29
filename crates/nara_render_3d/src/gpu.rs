@@ -125,7 +125,9 @@ impl RenderViewPass for Gpu3dPass {
                     WgpuRenderError::InvalidTarget("3D IBL bake requires an environment source"),
                 )?;
                 let scratch = pass.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
-                return gpu.ibl.bake(context, source, scratch);
+                return gpu
+                    .ibl
+                    .bake(context, source, scratch, &self.scene.ibl_bake_views);
             }
             schedule::MSAA_SEED => {
                 return gpu
@@ -244,7 +246,7 @@ impl DeviceData {
         let material = &scene.materials[draw.material];
         let key = MeshPipeline {
             alpha: material.alpha,
-            double_sided: material.double_sided,
+            double_sided: draw.double_sided,
             reflected: draw.reflected,
             topology: MeshPipeline::topology(draw.mesh.0.topology()),
         };

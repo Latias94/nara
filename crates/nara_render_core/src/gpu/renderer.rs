@@ -10,8 +10,8 @@ use crate::{
 
 use super::{
     GpuContext, GpuFrameResources, PooledTextureDescriptor, PostProcess2d, RenderPassContext,
-    RenderPassRegistry, RenderTargetView, TextureCacheStats, WgpuImageOutput, WgpuNativeWorkStats,
-    WgpuRenderError,
+    RenderPassRegistry, RenderTargetView, TextureCache, TextureCacheStats, WgpuImageOutput,
+    WgpuNativeWorkStats, WgpuRenderError,
     canvas::CanvasPipelines,
     frame_graph::{FrameDeclaration, FrameNode, FramePlan, GraphBindings},
     post_process::{BloomMode, HdrSettings, PostProcessPass, ToneMapping},
@@ -78,6 +78,40 @@ impl RenderInput {
     pub const fn post_process(&self) -> PostProcess2d {
         self.post_process
     }
+}
+
+/// One texture for each image output or exclusive slot, plus the largest working set of
+/// each reusable descriptor across the sequential target graphs.
+struct SubmissionLeases {
+    reusable: Vec<PooledTextureDescriptor>,
+    count: usize,
+}
+
+impl SubmissionLeases {
+    fn include_target(&mut self, slots: &[PooledTextureDescriptor]) {
+        let mut remaining = self.reusable.len();
+        for slot in slots {
+            let descriptor = slot.normalized();
+            if descriptor.can_alias() {
+                // Each existing lease covers at most one slot in this target.
+                if let Some(index) = self.reusable[..remaining]
+                    .iter()
+                    .position(|entry| *entry == descriptor)
+                {
+                    remaining -= 1;
+                    self.reusable.swap(index, remaining);
+                    continue;
+                }
+                self.reusable.push(descriptor);
+            }
+            self.count += 1;
+        }
+    }
+}
+
+struct TargetPlan {
+    frame: Arc<FramePlan>,
+    hdr: Option<HdrSettings>,
 }
 
 /// Facts returned after successfully submitting the frame.
@@ -295,12 +329,19 @@ impl Renderer {
 
     fn compile_frame_plan(
         &mut self,
+        world: &World,
         frame: &RenderInput,
         format: wgpu::TextureFormat,
         hdr: Option<HdrSettings>,
     ) -> Result<Arc<FramePlan>, WgpuRenderError> {
-        let declaration =
-            FrameDeclaration::new(frame, self.context.device(), format, hdr, &self.passes)?;
+        let declaration = FrameDeclaration::new(
+            world,
+            frame,
+            self.context.device(),
+            format,
+            hdr,
+            &self.passes,
+        )?;
         if let Some(plan) = self
             .plans
             .iter()
@@ -316,32 +357,52 @@ impl Renderer {
         Ok(plan)
     }
 
-    fn record_target(
+    fn plan_submission(
         &mut self,
         world: &World,
+        jobs: &[(&RenderInput, Option<RenderTargetView<'_>>)],
+        outputs: usize,
+    ) -> Result<Vec<TargetPlan>, WgpuRenderError> {
+        let mut leases = SubmissionLeases {
+            reusable: Vec::new(),
+            count: outputs,
+        };
+        let mut plans = Vec::with_capacity(jobs.len());
+        for &(frame, target) in jobs {
+            let needs_hdr = self.passes.prepare_views(world, frame.packet());
+            let hdr = frame.hdr.or_else(|| needs_hdr.then(HdrSettings::default));
+            let format = target.map_or(WgpuImageOutput::FORMAT, |target| target.format);
+            let plan = self.compile_frame_plan(world, frame, format, hdr)?;
+            leases.include_target(plan.graph.slot_descriptors());
+            if leases.count > TextureCache::MAX_ACTIVE {
+                return Err(WgpuRenderError::Capacity("render frame texture leases"));
+            }
+            plans.push(TargetPlan { frame: plan, hdr });
+        }
+        self.resources.textures.check_available(leases.count)?;
+        Ok(plans)
+    }
+
+    fn record_target(
+        &mut self,
         frame: &RenderInput,
         target: Option<RenderTargetView<'_>>,
+        plan: &TargetPlan,
         images: &mut Vec<(RenderImagePacket, WgpuImageOutput)>,
         encoder: &mut wgpu::CommandEncoder,
         work: &mut WgpuNativeWorkStats,
     ) -> Result<usize, WgpuRenderError> {
-        let needs_hdr = self.passes.prepare_views(world, frame.packet());
-        let hdr = frame.hdr.or_else(|| needs_hdr.then(HdrSettings::default));
-        let format = target.map_or(WgpuImageOutput::FORMAT, |target| target.format);
-        let plan = self.compile_frame_plan(frame, format, hdr)?;
-        let descriptors = plan.graph.slot_descriptors();
-        self.resources
-            .check_available(descriptors, usize::from(target.is_none()))?;
+        let graph = &plan.frame.graph;
         let slots = self
             .resources
-            .graph_textures(&self.context, descriptors, work)?;
+            .graph_textures(&self.context, graph.slot_descriptors(), work)?;
         let output = if target.is_none() {
             let RenderFrameTarget::Image(packet) = frame.packet.target() else {
                 return Err(WgpuRenderError::InvalidTarget(
                     "missing window attachment for frame",
                 ));
             };
-            let lease = self.resources.image_output(
+            let lease = self.resources.textures.acquire(
                 &self.context,
                 PooledTextureDescriptor::target(packet.extent(), WgpuImageOutput::FORMAT),
                 work,
@@ -353,12 +414,8 @@ impl Renderer {
         let target = target
             .or_else(|| output.as_ref().and_then(|(_, output)| output.target()))
             .ok_or(WgpuRenderError::DeviceLost)?;
-        let bindings = GraphBindings {
-            graph: &plan.graph,
-            slots: &slots,
-            output: target,
-        };
-        let scene_target = plan.scene_target(bindings);
+        let bindings = GraphBindings::new(&plan.frame, &slots, target);
+        let scene_target = bindings.scene_target()?;
         let mut context = RenderPassContext::new(
             &self.context,
             encoder,
@@ -372,7 +429,7 @@ impl Renderer {
         self.post_process.begin_target();
         let recorded = (|| {
             let views = frame.packet.views();
-            for compiled in plan.graph.passes() {
+            for compiled in graph.passes() {
                 let pass = bindings.pass(compiled);
                 match compiled.node {
                     FrameNode::Clear(view) => {
@@ -412,7 +469,7 @@ impl Renderer {
                             step,
                             pass,
                             frame.post_process(),
-                            hdr.ok_or(WgpuRenderError::InvalidTarget(
+                            plan.hdr.ok_or(WgpuRenderError::InvalidTarget(
                                 "missing HDR settings in frame plan",
                             ))?,
                         )?;
@@ -446,9 +503,28 @@ impl Renderer {
         prepare_overlays: bool,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
         self.check_errors()?;
-        self.resources
-            .textures
-            .check_available(jobs.iter().filter(|(_, view)| view.is_none()).count())?;
+        let outputs = jobs.iter().filter(|(_, target)| target.is_none()).count();
+        if outputs > TextureCache::MAX_ACTIVE {
+            return Err(WgpuRenderError::Capacity("render frame texture leases"));
+        }
+        // Freeze the target graphs from CPU snapshots before starting the GPU frame.
+        let plans = match self.plan_submission(world, jobs, outputs) {
+            Ok(plans) => plans,
+            Err(error) => {
+                let error = self
+                    .context
+                    .check_signal(&mut self.error_cursor)
+                    .err()
+                    .unwrap_or(error);
+                if matches!(
+                    error,
+                    WgpuRenderError::Device(_) | WgpuRenderError::DeviceLost
+                ) {
+                    self.discard_caches();
+                }
+                return Err(error);
+            }
+        };
         let mut encoder =
             self.context
                 .device()
@@ -467,16 +543,21 @@ impl Renderer {
         self.post_process.begin_frame();
         let mut work = WgpuNativeWorkStats::default();
         let mut instances = Vec::with_capacity(jobs.len());
-        let mut images = Vec::new();
-        let encoded = jobs.iter().try_for_each(|(frame, target)| {
-            if prepare_overlays {
-                self.passes.prepare(world, frame.packet());
-            }
-            let count =
-                self.record_target(world, frame, *target, &mut images, &mut encoder, &mut work)?;
-            instances.push((frame.packet.target(), count));
-            Ok(())
-        });
+        let mut images = Vec::with_capacity(outputs);
+        let encoded = jobs
+            .iter()
+            .zip(&plans)
+            .try_for_each(|(&(frame, target), plan)| {
+                if prepare_overlays {
+                    self.passes.prepare(world, frame.packet());
+                }
+                // Rebuild the recording snapshot after the pass frame hooks. Use the frozen graph.
+                self.passes.prepare_views(world, frame.packet());
+                let count =
+                    self.record_target(frame, target, plan, &mut images, &mut encoder, &mut work)?;
+                instances.push((frame.packet.target(), count));
+                Ok(())
+            });
         let mut submitted = false;
         let rendered = (|| {
             let queue = self.context.queue();

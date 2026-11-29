@@ -37,6 +37,21 @@ impl LightPass2d {
         });
     }
 
+    /// Discards uniforms and source bindings used by a rejected submission.
+    pub fn abort_frame(&mut self) {
+        let bindings = &mut self.bindings;
+        bindings
+            .uniforms
+            .retain(|entry| entry.last_used != bindings.frame);
+        bindings.groups.retain(|entry| {
+            entry.last_used != bindings.frame
+                && bindings
+                    .uniforms
+                    .iter()
+                    .any(|uniform| uniform.buffer == entry.uniform)
+        });
+    }
+
     /// Drops the device-local pipelines, uniforms, and bindings.
     pub fn clear_caches(&mut self) {
         *self = Self::default();

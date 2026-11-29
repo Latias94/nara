@@ -53,6 +53,13 @@ impl SpriteTilePass {
         registry.register_view_pass(ViewDimension::TwoD, Self::default())
     }
 
+    fn clear_capture(&mut self) {
+        self.prepared = None;
+        self.sprites = SpriteBatches::default();
+        self.lights = None;
+        self.has_draws.clear();
+    }
+
     fn prepare_draws(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
@@ -185,17 +192,15 @@ impl RenderViewPass for SpriteTilePass {
     fn begin_frame(&mut self) {
         self.frame = self.frame.saturating_add(1);
         self.lighting.begin_frame();
-        self.abort_frame();
+        self.clear_capture();
         if let Some(native) = &mut self.native {
             native.tiles.prune(self.frame);
         }
     }
 
     fn abort_frame(&mut self) {
-        self.prepared = None;
-        self.sprites = SpriteBatches::default();
-        self.lights = None;
-        self.has_draws.clear();
+        self.clear_capture();
+        self.lighting.abort_frame();
     }
 
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {

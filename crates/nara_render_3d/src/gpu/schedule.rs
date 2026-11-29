@@ -55,6 +55,7 @@ pub(super) fn plan(
     }
 
     if let Some(source) = background.and_then(Background::ibl_source)
+        && renderer.scene.ibl_bake_views.get(&source.key()) == Some(&view.id)
         && renderer
             .gpu
             .as_ref()
@@ -75,8 +76,11 @@ pub(super) fn plan(
             csm = Some(map);
         }
         if let Some(layout) = AtlasLayout::for_scene(&renderer.scene, graph.device())? {
-            let map = graph.transient("3d.local_shadow_atlas", local_shadows::descriptor(layout));
-            graph.add_pass(PassId("3d.shadow_atlas"), ATLAS, &[], &[map]);
+            let (map, first) = graph
+                .shared_transient("3d.local_shadow_atlas", local_shadows::descriptor(layout))?;
+            if first {
+                graph.add_pass(PassId("3d.shadow_atlas"), ATLAS, &[], &[map]);
+            }
             atlas = Some(map);
         }
     }

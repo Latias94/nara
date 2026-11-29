@@ -16,8 +16,8 @@ use syn::{Data, DeriveInput, Error, Fields, LitStr, Path, Result, parse_macro_in
 /// field types are `f32`, `i32`, `u32` and `glam::Vec2`, `Vec3`, `Vec4`; aliases
 /// work through the sealed field codec. Arrays are not WGSL vectors.
 ///
-/// Renamed direct dependencies on `nara_render_2d`, `nara_render_3d`,
-/// `nara_render_core`, or `nara` are detected. To select an explicit material
+/// Renamed direct dependencies are detected in this order: `nara_render_core`,
+/// `nara_render_3d`, `nara_render_2d`, then `nara`. To select an explicit material
 /// module, use `#[material(crate = "engine::render_core::material")]`. The path
 /// must expose material `__macro_support`. Unquoted paths are accepted too.
 #[proc_macro_derive(MaterialParameters, attributes(material))]
@@ -217,11 +217,11 @@ fn support_path(explicit: Option<Path>) -> Result<Path> {
     if let Some(path) = explicit {
         return Ok(parse_quote!(#path::__macro_support));
     }
-    // Derived code uses the shared ABI when the consumer can reach it directly.
+    // Render3D always exposes the shared ABI. Render2D gates it behind its material feature.
     for package in [
         "nara_render_core",
-        "nara_render_2d",
         "nara_render_3d",
+        "nara_render_2d",
         "nara",
     ] {
         let root: Path = match crate_name(package) {

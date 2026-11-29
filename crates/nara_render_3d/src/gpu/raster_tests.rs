@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
 
 use nara_asset::model::{
     Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes, VertexSkin,
@@ -19,7 +19,7 @@ use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{
     Camera3d, DirectionalLight, Gpu3dPass, Material3d, Mesh3d, PointLight, Projection3d,
-    SkinnedMesh, StandardMaterial,
+    SkinnedMesh, SpotLight, StandardMaterial,
 };
 
 use super::{DEPTH_FORMAT, MsaaSamples};
@@ -131,6 +131,25 @@ fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
                 },
                 GlobalTransform3d::IDENTITY,
             ));
+            world.spawn((
+                PointLight {
+                    range: f32::MIN_POSITIVE * 0.5,
+                    shadows_enabled: true,
+                    ..Default::default()
+                },
+                GlobalTransform3d::IDENTITY,
+            ));
+            for outer_angle in [0.0, FRAC_PI_2] {
+                world.spawn((
+                    SpotLight {
+                        inner_angle: 0.0,
+                        outer_angle,
+                        shadows_enabled: true,
+                        ..Default::default()
+                    },
+                    GlobalTransform3d::IDENTITY,
+                ));
+            }
         }
         world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
         let mut views = ExtractedViews::default();

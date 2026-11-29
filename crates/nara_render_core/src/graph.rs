@@ -32,6 +32,7 @@ pub struct RenderGraph<D = (), N = ()> {
 struct Resource<D> {
     label: &'static str,
     previous: Option<ResourceId>,
+    root: Option<usize>,
     descriptor: Option<D>,
 }
 
@@ -70,6 +71,19 @@ impl<D, N> RenderGraph<D, N> {
         self.resource(previous.1, None, Some(previous))
     }
 
+    /// Returns whether two declared versions name the same attachment before slot aliasing.
+    pub fn same_root(&self, a: ResourceId, b: ResourceId) -> bool {
+        self.attachment_root(a)
+            .is_some_and(|root| self.attachment_root(b) == Some(root))
+    }
+
+    fn attachment_root(&self, id: ResourceId) -> Option<usize> {
+        self.resources
+            .get(id.0)
+            .filter(|resource| resource.label == id.1)?
+            .root
+    }
+
     fn resource(
         &mut self,
         label: &'static str,
@@ -77,9 +91,14 @@ impl<D, N> RenderGraph<D, N> {
         previous: Option<ResourceId>,
     ) -> ResourceId {
         let id = ResourceId(self.resources.len(), label);
+        let root = match previous {
+            Some(previous) => self.attachment_root(previous),
+            None => Some(id.0),
+        };
         self.resources.push(Resource {
             label,
             previous,
+            root,
             descriptor,
         });
         id
@@ -138,13 +157,9 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
         let mut versioned = vec![false; self.resources.len()];
         for (index, entry) in self.resources.iter().enumerate() {
             let root = if let Some(previous) = entry.previous {
-                let Some(root) = roots
-                    .get(previous.0)
-                    .copied()
-                    .filter(|_| self.contains(previous))
-                else {
-                    return Err(GraphError::InvalidPreviousVersion(previous));
-                };
+                let root = entry
+                    .root
+                    .ok_or(GraphError::InvalidPreviousVersion(previous))?;
                 if std::mem::replace(&mut versioned[previous.0], true) {
                     return Err(GraphError::BranchedVersion(previous));
                 }

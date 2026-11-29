@@ -2,13 +2,18 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 use super::*;
 
+#[cfg(not(target_family = "wasm"))]
+#[path = "ibl_render_tests.rs"]
+mod render;
+
 #[test]
 fn ibl_shaders_validate_without_optional_capabilities() {
     const SAMPLE: &str = concat!(
         include_str!("ibl_sample.wgsl"),
         "\n@fragment fn sample_ibl() -> @location(0) vec4f {\n",
         "    let n = vec3f(0.0, 1.0, 0.0);\n",
-        "    return vec4f(ibl_sky(n) + ibl_diffuse(n) + ibl_specular(n, n, 0.5, vec3f(0.04)), 1.0);\n",
+        "    let specular = ibl_specular(n, n, 0.5, vec3f(0.04));\n",
+        "    return vec4f(ibl_sky(n) + ibl_diffuse(n) + specular.radiance * specular.reflectance, 1.0);\n",
         "}\n",
     );
     for source in [BAKE_SHADER, SAMPLE] {
@@ -74,14 +79,19 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
         fn record(
             &mut self,
             context: &mut RenderPassContext<'_>,
-            _view: &ExtractedView,
+            view: &ExtractedView,
             step: u8,
             pass: GraphPass<'_>,
         ) -> Result<(), WgpuRenderError> {
             let source = IblSource::Ldr(&self.image);
             if step == 0 {
                 let scratch = pass.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
-                return self.cache.bake(context, source, scratch);
+                return self.cache.bake(
+                    context,
+                    source,
+                    scratch,
+                    &HashMap::from([(source.key(), view.id)]),
+                );
             }
             let maps = self.cache.bindings(context, Some(source))?;
             if std::mem::take(&mut self.first_frame) {

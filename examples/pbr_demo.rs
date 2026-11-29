@@ -1,4 +1,4 @@
-//! A stock PBR scene with both a desktop runner and an offscreen verification mode.
+//! A metallic-roughness gallery, a cooked model viewer, and offscreen rendering probes.
 
 use std::{
     error::Error,
@@ -33,6 +33,8 @@ mod imported;
 mod local_light_probe;
 #[path = "pbr_demo/msaa_probe.rs"]
 mod msaa_probe;
+#[path = "pbr_demo/showcase.rs"]
+mod showcase;
 #[path = "pbr_demo/skin_probe.rs"]
 mod skin_probe;
 #[cfg(all(feature = "render-2d", feature = "gpu-timestamps"))]
@@ -51,26 +53,32 @@ struct DemoMesh {
 fn main() -> Result<(), Box<dyn Error>> {
     let mut app = App::new();
     let mut arguments = std::env::args_os().skip(1);
-    let mode = arguments.next();
-    if mode.as_deref() == Some(OsStr::new("--verify-msaa")) {
-        return msaa_probe::verify(app);
+    let mut mode = arguments.next();
+    let first_present = mode.as_deref() == Some(OsStr::new("--verify-first-present"));
+    if first_present {
+        mode = arguments.next();
     }
-    if mode.as_deref() == Some(OsStr::new("--verify-local-shadows")) {
-        return local_light_probe::verify(app);
-    }
-    if mode.as_deref() == Some(OsStr::new("--verify-ibl")) {
-        return ibl_probe::verify(app);
-    }
-    if mode.as_deref() == Some(OsStr::new("--verify-model")) {
-        #[cfg(feature = "scene-cooked")]
-        return imported::verify(app, arguments);
-        #[cfg(not(feature = "scene-cooked"))]
-        return Err("--verify-model requires the scene-cooked feature".into());
-    }
-    if mode
+    let mode = mode
         .as_deref()
-        .is_some_and(|mode| mode == "--verify" || mode == "--verify-cooked" || mode == "--stress")
-    {
+        .map(|mode| mode.to_str().ok_or("expected a valid PBR demo option"))
+        .transpose()?;
+    if first_present && !matches!(mode, None | Some("--model")) {
+        return Err("--verify-first-present accepts only the --model option".into());
+    }
+    match mode {
+        Some("--verify-msaa") => return msaa_probe::verify(app),
+        Some("--verify-local-shadows") => return local_light_probe::verify(app),
+        Some("--verify-ibl") => return ibl_probe::verify(app),
+        Some("--verify-materials") => return showcase::verify(app),
+        Some("--verify-model") => {
+            #[cfg(feature = "scene-cooked")]
+            return imported::verify(app, arguments);
+            #[cfg(not(feature = "scene-cooked"))]
+            return Err("--verify-model requires the scene-cooked feature".into());
+        }
+        _ => {}
+    }
+    if matches!(mode, Some("--verify" | "--verify-cooked" | "--stress")) {
         app.add_plugins(DefaultPlugins::headless())?
             .add_plugins(RenderPlugin::default())?;
         #[cfg(feature = "render-2d")]
@@ -79,13 +87,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             nara::render_core::image::ImagePreparePlugin,
             nara::render2d::sprite_render::SpriteRenderPlugin,
         ))?;
-        if mode.as_deref() == Some(OsStr::new("--stress")) {
+        if mode == Some("--stress") {
             #[cfg(all(feature = "render-2d", feature = "gpu-timestamps"))]
             return stress::run(app);
             #[cfg(not(all(feature = "render-2d", feature = "gpu-timestamps")))]
             return Err("--stress requires the render-2d and gpu-timestamps features".into());
         }
-        let model = if mode.as_deref() == Some(OsStr::new("--verify-cooked")) {
+        let model = if mode == Some("--verify-cooked") {
             #[cfg(feature = "scene-cooked")]
             {
                 let path = arguments
@@ -101,18 +109,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         return verify(app, &model);
     }
 
-    app.add_plugins(DefaultPlugins::new("Nara PBR"))?;
-    setup_scene(
-        app.world_mut()?,
-        RenderTarget::PrimaryWindow,
-        &procedural_cube()?,
-    )?;
-    #[cfg(feature = "debug-draw")]
-    app.world_mut()?.resource_mut::<DebugDraw3d>().aabb(
-        Aabb3d::new(Vec3::splat(-0.7), Vec3::splat(0.7)).expect("valid cube bounds"),
-        Color::WHITE,
-    );
-    if mode.as_deref() == Some(OsStr::new("--verify-first-present")) {
+    match mode {
+        None => {
+            let (width, height) = showcase::WINDOW_SIZE;
+            app.add_plugins(
+                DefaultPlugins::new("Nara PBR | Dielectric above metal | Smooth → Rough")
+                    .with_window_size(width, height),
+            )?;
+            showcase::setup(app.world_mut()?, RenderTarget::PrimaryWindow)?;
+        }
+        Some("--model") => {
+            #[cfg(feature = "scene-cooked")]
+            imported::show(&mut app, arguments)?;
+            #[cfg(not(feature = "scene-cooked"))]
+            return Err("--model requires the scene-cooked feature".into());
+        }
+        Some(mode) => return Err(format!("unknown PBR demo option: {mode}").into()),
+    }
+    if first_present {
         let deadline = Instant::now() + Duration::from_secs(15);
         app.add_systems(
             Last,

@@ -31,10 +31,17 @@ pub trait RenderPass {
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 
     /// Declares scratch textures used only by this overlay's node, in binding order.
+    /// During planning, derive the descriptors from the world, target packet, and attachment
+    /// geometry without side effects or relying on `begin_frame` or `prepare` for this target.
+    /// View overlays receive the scene attachment's extent and format. Screen overlays receive
+    /// the final output's extent and format.
+    ///
     /// Textures with `COPY_DST` are isolated from other nodes in the same submission so
     /// queue uploads cannot replace data before an earlier node consumes it.
     fn scratch_textures(
         &self,
+        _world: &World,
+        _frame: &RenderFramePacket,
         _extent: Extent2d,
         _format: wgpu::TextureFormat,
     ) -> Vec<PooledTextureDescriptor> {
@@ -54,10 +61,13 @@ pub trait RenderPass {
 
 /// Draws one world view into the scene raster before post-processing and overlays.
 pub trait RenderViewPass {
+    /// Advances frame-local state after the renderer accepts the batch for recording.
     fn begin_frame(&mut self) {}
 
     fn abort_frame(&mut self) {}
 
+    /// Captures CPU data for a destination. The renderer calls this during planning and again
+    /// after `begin_frame` before recording the destination.
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 
     /// Requests a linear HDR scene attachment for this destination after preparation.
@@ -65,6 +75,8 @@ pub trait RenderViewPass {
         false
     }
 
+    /// Declares a view from its prepared inputs before `begin_frame` and target recording.
+    /// The result must remain valid as earlier targets record work in this submission.
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError>;
 
     fn record(
@@ -372,7 +384,6 @@ pub struct GpuFrameResources {
     frame: u64,
     pub(super) textures: TextureCache,
     transients: Vec<Arc<TextureLease>>,
-    image_outputs: usize,
 }
 
 impl GpuFrameResources {
@@ -384,7 +395,6 @@ impl GpuFrameResources {
             frame: 0,
             textures: TextureCache::default(),
             transients: Vec::new(),
-            image_outputs: 0,
         }
     }
 
@@ -393,7 +403,6 @@ impl GpuFrameResources {
         self.images
             .retain(|_, used_at| self.frame.saturating_sub(used_at) <= 3);
         self.uploads.begin_frame();
-        self.image_outputs = 0;
     }
 
     pub(super) fn discard_caches(&mut self) {
@@ -417,51 +426,6 @@ impl GpuFrameResources {
         } else {
             self.transients.clear();
         }
-    }
-
-    pub(super) fn check_available(
-        &self,
-        descriptors: &[PooledTextureDescriptor],
-        outputs: usize,
-    ) -> Result<(), WgpuRenderError> {
-        let mut reusable: Vec<_> = self
-            .transients
-            .iter()
-            .filter(|lease| Arc::strong_count(lease) == 1 && lease.descriptor().can_alias())
-            .map(|lease| lease.descriptor())
-            .collect();
-        let mut needed = outputs;
-        for descriptor in descriptors {
-            if let Some(index) = reusable
-                .iter()
-                .position(|entry| *entry == descriptor.normalized())
-            {
-                reusable.swap_remove(index);
-            } else {
-                needed += 1;
-            }
-        }
-        self.check_submission_capacity(needed)?;
-        self.textures.check_available(needed)
-    }
-
-    fn check_submission_capacity(&self, additional: usize) -> Result<(), WgpuRenderError> {
-        if self.image_outputs + self.transients.len() + additional > TextureCache::MAX_ACTIVE {
-            return Err(WgpuRenderError::Capacity("render frame texture leases"));
-        }
-        Ok(())
-    }
-
-    pub(super) fn image_output(
-        &mut self,
-        gpu: &GpuContext,
-        descriptor: PooledTextureDescriptor,
-        work: &mut WgpuNativeWorkStats,
-    ) -> Result<Arc<TextureLease>, WgpuRenderError> {
-        self.check_submission_capacity(1)?;
-        let lease = self.textures.acquire(gpu, descriptor, work)?;
-        self.image_outputs += 1;
-        Ok(lease)
     }
 
     pub(super) fn graph_textures(

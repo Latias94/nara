@@ -44,6 +44,7 @@ pub struct GpuDeviceRequirements {
 
 impl GpuContext {
     /// Uses the application's handles and observes its existing callbacks.
+    /// Pass the adapter that created the device so format capability queries match that device.
     pub fn from_shared(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,

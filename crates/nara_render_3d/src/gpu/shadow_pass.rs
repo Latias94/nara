@@ -15,8 +15,9 @@ impl DeviceData {
     ) -> Result<(), WgpuRenderError> {
         let texture = graph.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
         let camera_group = shadow_camera(record)?;
-        self.prepare_shadow_commands(context, record)?;
-        for (layer, camera) in record.data.cascades(record.view.id).iter().enumerate() {
+        let cameras = record.data.cascades(record.view.id);
+        self.prepare_shadow_commands(context, record, cameras)?;
+        for (layer, camera) in cameras.iter().enumerate() {
             let depth = texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some("nara_3d_shadow_layer"),
                 dimension: Some(wgpu::TextureViewDimension::D2),
@@ -29,14 +30,12 @@ impl DeviceData {
             pass.set_bind_group(0, camera_group, &[camera.offset]);
             pass.set_bind_group(1, &record.data.geometry, &[]);
             for command in &self.shadow_commands {
-                if command.cascade_mask & (1 << layer) != 0 {
+                if command.visible_in & (1 << layer) != 0 {
                     command.draw.draw_one(&mut pass, record.scene);
                 }
             }
         }
-        if record.data.local_atlas.is_none() {
-            self.shadow_commands.clear();
-        }
+        self.shadow_commands.clear();
         Ok(())
     }
 
@@ -54,16 +53,15 @@ impl DeviceData {
             ))?;
         let depth = graph.write(0)?.target;
         let camera_group = shadow_camera(record)?;
-        if record.data.cascades(record.view.id).is_empty() {
-            self.prepare_shadow_commands(context, record)?;
-        }
+        let cameras = record.data.local_shadows();
+        self.prepare_shadow_commands(context, record, cameras)?;
         let mut pass = begin_depth_pass(context.encoder, "nara_3d_local_shadow_atlas", depth.view);
         pass.set_bind_group(1, &record.data.geometry, &[]);
-        for (index, camera) in record.data.local_shadows().iter().enumerate() {
+        for (index, camera) in cameras.iter().enumerate() {
             set_viewport(&mut pass, layout.tile(index as u32));
             pass.set_bind_group(0, camera_group, &[camera.offset]);
             for command in &self.shadow_commands {
-                if command.local_mask & (1 << index) != 0 {
+                if command.visible_in & (1 << index) != 0 {
                     command.draw.draw_one(&mut pass, record.scene);
                 }
             }
@@ -77,27 +75,22 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
+        cameras: &[ShadowCamera],
     ) -> Result<(), WgpuRenderError> {
         self.shadow_commands.clear();
-        let cascades = record.data.cascades(record.view.id);
-        let local = record.data.local_shadows();
         for (index, draw) in record.scene.draws.iter().enumerate() {
             if !shadows::casts_shadow(record.scene, draw) {
                 continue;
             }
-            let cascade_mask = shadow_mask(cascades, draw.bounds);
-            let local_mask = shadow_mask(local, draw.bounds);
-            if cascade_mask | local_mask != 0 {
+            let visible_in = shadow_mask(cameras, draw.bounds);
+            if visible_in != 0 {
                 self.shadow_commands
                     .try_reserve(1)
                     .map_err(|_| WgpuRenderError::Capacity("3D shadow draw commands"))?;
                 let draw =
                     self.command(context, record.scene, index, record.frame, DrawPass::Shadow)?;
-                self.shadow_commands.push(ShadowCommand {
-                    draw,
-                    cascade_mask,
-                    local_mask,
-                });
+                self.shadow_commands
+                    .push(ShadowCommand { draw, visible_in });
             }
         }
         Ok(())
@@ -106,8 +99,7 @@ impl DeviceData {
 
 pub(super) struct ShadowCommand {
     draw: DrawCommand,
-    cascade_mask: u64,
-    local_mask: u64,
+    visible_in: u64,
 }
 
 fn shadow_camera(record: ViewRecord<'_>) -> Result<&wgpu::BindGroup, WgpuRenderError> {

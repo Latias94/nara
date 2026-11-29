@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use nara_ecs::World;
+
 use crate::{
     Extent2d, ViewLoadOp,
     graph::{CompiledPass, CompiledRenderGraph, PassId, PassIndex, RenderGraph, ResourceId},
@@ -32,6 +34,7 @@ pub(super) enum FrameNode {
 pub(super) struct FrameDeclaration {
     graph: RenderGraph<PooledTextureDescriptor, FrameNode>,
     scene: ResourceId,
+    output: ResourceId,
 }
 
 pub(super) struct FramePlan {
@@ -41,6 +44,7 @@ pub(super) struct FramePlan {
 
 impl FrameDeclaration {
     pub fn new(
+        world: &World,
         frame: &RenderInput,
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
@@ -59,6 +63,7 @@ impl FrameDeclaration {
             target_format
         };
         let mut graph = RenderGraph::new();
+        let mut shared_transients = Vec::new();
         let output = graph.import("target.color");
         let scene = if hdr.is_some() || canvas.is_some() {
             graph.transient(
@@ -83,11 +88,13 @@ impl FrameDeclaration {
         for (index, view) in packet.views().iter().enumerate() {
             let mut view_graph = ViewGraph {
                 graph: &mut graph,
+                shared_transients: &mut shared_transients,
                 device,
                 extent,
                 format: scene_format,
                 view: index,
                 color,
+                replaced_scene: false,
                 depth: None,
                 last,
                 has_overlays: passes.view_overlays(view.dimension()).next().is_some(),
@@ -97,8 +104,13 @@ impl FrameDeclaration {
             } else if matches!(view.load, ViewLoadOp::Clear(_)) {
                 view_graph.clear();
             }
+            if view_graph.replaced_scene {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "view pass replaced scene color with an unrelated resource",
+                ));
+            }
             for (overlay, id, pass) in passes.view_overlays(view.dimension()) {
-                let scratch = pass.scratch_textures(extent, scene_format);
+                let scratch = pass.scratch_textures(world, packet, extent, scene_format);
                 view_graph.overlay(overlay, id, &scratch);
             }
             color = view_graph.color;
@@ -138,7 +150,7 @@ impl FrameDeclaration {
             append_overlay_scratch(
                 &mut graph,
                 &mut writes,
-                &pass.scratch_textures(target_extent, target_format),
+                &pass.scratch_textures(world, packet, target_extent, target_format),
             );
             last = Some(graph.add_pass(
                 id,
@@ -149,7 +161,11 @@ impl FrameDeclaration {
             ));
             color = next;
         }
-        Ok(Self { graph, scene })
+        Ok(Self {
+            graph,
+            scene,
+            output,
+        })
     }
 
     pub fn compile(self) -> Result<FramePlan, WgpuRenderError> {
@@ -163,20 +179,22 @@ impl FrameDeclaration {
     }
 }
 
-impl FramePlan {
-    pub fn scene_target<'a>(&self, bindings: GraphBindings<'a>) -> RenderTargetView<'a> {
-        bindings.bind(self.declaration.scene).target
-    }
+struct SharedTransient {
+    label: &'static str,
+    descriptor: PooledTextureDescriptor,
+    resource: ResourceId,
 }
 
 /// Declares one view's graph nodes and the final attachments passed to its overlays.
 pub struct ViewGraph<'a> {
     graph: &'a mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    shared_transients: &'a mut Vec<SharedTransient>,
     device: &'a wgpu::Device,
     extent: Extent2d,
     format: wgpu::TextureFormat,
     view: usize,
     color: ResourceId,
+    replaced_scene: bool,
     depth: Option<ResourceId>,
     last: Option<PassIndex>,
     has_overlays: bool,
@@ -208,7 +226,9 @@ impl ViewGraph<'_> {
     }
 
     /// Publishes the latest version of the shared scene color attachment.
+    /// A version of another attachment rejects the frame plan.
     pub fn set_scene_color(&mut self, color: ResourceId) {
+        self.replaced_scene |= !self.graph.same_root(self.color, color);
         self.color = color;
     }
 
@@ -223,6 +243,39 @@ impl ViewGraph<'_> {
         descriptor: PooledTextureDescriptor,
     ) -> ResourceId {
         self.graph.transient(label, descriptor.normalized())
+    }
+
+    /// Declares or reuses the attachment with this shared label on the current target.
+    /// When the returned flag is true, declare its producer. Every consumer reads the same ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgpuRenderError::InvalidTarget`] if the label already has a different descriptor.
+    pub fn shared_transient(
+        &mut self,
+        label: &'static str,
+        descriptor: PooledTextureDescriptor,
+    ) -> Result<(ResourceId, bool), WgpuRenderError> {
+        let descriptor = descriptor.normalized();
+        if let Some(shared) = self
+            .shared_transients
+            .iter()
+            .find(|shared| shared.label == label)
+        {
+            if shared.descriptor != descriptor {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "shared transient uses conflicting texture descriptors",
+                ));
+            }
+            return Ok((shared.resource, false));
+        }
+        let resource = self.graph.transient(label, descriptor);
+        self.shared_transients.push(SharedTransient {
+            label,
+            descriptor,
+            resource,
+        });
+        Ok((resource, true))
     }
 
     pub fn next_version(&mut self, resource: ResourceId) -> ResourceId {
@@ -293,24 +346,48 @@ fn append_overlay_scratch(
 
 #[derive(Clone, Copy)]
 pub(super) struct GraphBindings<'a> {
-    pub graph: &'a CompiledRenderGraph<PooledTextureDescriptor, FrameNode>,
-    pub slots: &'a [Arc<TextureLease>],
-    pub output: RenderTargetView<'a>,
+    plan: &'a FramePlan,
+    slots: &'a [Arc<TextureLease>],
+    output_root: ResourceId,
+    output: RenderTargetView<'a>,
 }
 
 impl<'a> GraphBindings<'a> {
-    fn bind(self, id: ResourceId) -> GraphTexture<'a> {
-        if let Some(slot) = self.graph.slot(id) {
-            let lease = &self.slots[slot];
-            GraphTexture {
+    pub fn new(
+        plan: &'a FramePlan,
+        slots: &'a [Arc<TextureLease>],
+        output: RenderTargetView<'a>,
+    ) -> Self {
+        Self {
+            plan,
+            slots,
+            output_root: plan.declaration.output,
+            output,
+        }
+    }
+
+    pub fn scene_target(self) -> Result<RenderTargetView<'a>, WgpuRenderError> {
+        Ok(self.bind(self.plan.declaration.scene)?.target)
+    }
+
+    fn bind(self, id: ResourceId) -> Result<GraphTexture<'a>, WgpuRenderError> {
+        if let Some(slot) = self.plan.graph.slot(id) {
+            let lease = self.slots.get(slot).ok_or(WgpuRenderError::InvalidTarget(
+                "render graph slot has no texture lease",
+            ))?;
+            Ok(GraphTexture {
                 target: lease.target(),
                 texture: lease.texture(),
-            }
-        } else {
-            GraphTexture {
+            })
+        } else if self.plan.declaration.graph.same_root(id, self.output_root) {
+            Ok(GraphTexture {
                 target: self.output,
                 texture: Some(self.output.view.texture()),
-            }
+            })
+        } else {
+            Err(WgpuRenderError::InvalidTarget(
+                "render graph resource has no bound texture",
+            ))
         }
     }
 
@@ -342,18 +419,20 @@ impl<'a> GraphPass<'a> {
     pub fn read(self, index: usize) -> Result<GraphTexture<'a>, WgpuRenderError> {
         self.reads
             .get(index)
-            .map(|&id| self.bindings.bind(id))
+            .copied()
             .ok_or(WgpuRenderError::InvalidTarget(
                 "render graph pass did not declare this read",
             ))
+            .and_then(|id| self.bindings.bind(id))
     }
 
     pub fn write(self, index: usize) -> Result<GraphTexture<'a>, WgpuRenderError> {
         self.writes
             .get(index)
-            .map(|&id| self.bindings.bind(id))
+            .copied()
             .ok_or(WgpuRenderError::InvalidTarget(
                 "render graph pass did not declare this write",
             ))
+            .and_then(|id| self.bindings.bind(id))
     }
 }

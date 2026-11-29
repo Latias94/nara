@@ -74,6 +74,7 @@ const SPOT: u32 = 2u;
 const HAS_NORMAL_MAP: u32 = 1u;
 const REFLECTED_TRANSFORM: u32 = 2u;
 const TWO_CHANNEL_NORMAL_MAP: u32 = 4u;
+const REFLECTED_SKIN: u32 = 8u;
 const SKY_PROCEDURAL: u32 = 2u;
 const SKY_HDR: u32 = 3u;
 
@@ -102,6 +103,10 @@ fn skin(vertex: Vertex, draw: DrawData) -> mat4x4<f32> {
     var blend = mat4x4<f32>();
     var weight_sum = 0.0;
     if draw.skin_count != 0u {
+        // The CPU stores one shared pose for every vertex when the draw has a uniform reflection.
+        if (draw.flags & REFLECTED_SKIN) != 0u {
+            return joints[draw.skin_offset];
+        }
         for (var i = 0u; i < 4u; i += 1u) {
             let joint = vertex.joint_indices[i];
             let weight = vertex.weights[i];
@@ -139,17 +144,18 @@ fn vs_mesh(vertex: Vertex, @builtin(instance_index) instance: u32) -> Varyings {
     let local = pose * vec4(vertex.position, 1.0);
     let world = draw.world_from_local * vec4(local.xyz, 1.0);
     let tangent = draw.world_from_local * pose * vec4(vertex.tangent.xyz, 0.0);
-    // Cofactors follow the deformed triangle winding. The fragment orients the resulting
-    // normal with front_facing, including for a reflected skin pose.
+    // Cofactors follow the deformed triangle winding. Compensate for the pipeline's
+    // front-face flip when the draw shares one reflected pose, then orient per fragment.
     let a = cross(pose[1].xyz, pose[2].xyz);
     let b = cross(pose[2].xyz, pose[0].xyz);
     let c = cross(pose[0].xyz, pose[1].xyz);
-    let local_normal = mat3x3(a, b, c) * vertex.normal;
+    let skin_sign = select(1.0, -1.0, (draw.flags & REFLECTED_SKIN) != 0u);
+    let local_normal = (mat3x3(a, b, c) * vertex.normal) * skin_sign;
     let normal = draw.normal_from_local * vec4(local_normal, 0.0);
     let world_sign = select(1.0, -1.0, (draw.flags & REFLECTED_TRANSFORM) != 0u);
     return Varyings(
         view.world_to_clip * world, world.xyz, unit(normal.xyz, vec3(0.0)),
-        vec4(unit(tangent.xyz, vec3(0.0)), vertex.tangent.w * world_sign),
+        vec4(unit(tangent.xyz, vec3(0.0)), vertex.tangent.w * world_sign * skin_sign),
         vertex.uv0, vertex.uv1, vertex.color, draw_index,
     );
 }
@@ -276,10 +282,10 @@ fn directional_shadow(world: vec3<f32>, geometric: vec3<f32>, light: vec3<f32>) 
     let previous = select(0.0, splits[max(cascade, 1u) - 1u], cascade > 0u);
     let end = splits[cascade];
     let start = mix(end, previous, 0.10);
-    // Orient the geometric normal toward the light and limit the offset to grazing angles.
+    // Keep the receiver offset on the visible side at a smooth-shaded terminator.
     let no_l = clamp(dot(geometric, light), -1.0, 1.0);
     let grazing = sqrt(max(0.0, 1.0 - no_l * no_l));
-    let offset_normal = geometric * select(-grazing, grazing, no_l >= 0.0);
+    let offset_normal = geometric * grazing;
     let current = sample_cascade(cascade, world, offset_normal);
     if depth <= start {
         return current;
@@ -303,7 +309,7 @@ fn point_shadow_face(delta: vec3<f32>) -> u32 {
     return select(5u, 4u, delta.z >= 0.0);
 }
 
-fn local_shadow(light: Light, world: vec3<f32>) -> f32 {
+fn local_shadow(light: Light, world: vec3<f32>, geometric: vec3<f32>, to_light: vec3<f32>) -> f32 {
     var index = light.shadow_base - 1u;
     if light.kind != SPOT {
         index += point_shadow_face(world - light.position_range.xyz);
@@ -315,7 +321,16 @@ fn local_shadow(light: Light, world: vec3<f32>) -> f32 {
     if tile.atlas_rect.z == 0u {
         return 1.0;
     }
-    let clip = tile.world_to_clip * vec4(world, 1.0);
+    let receiver = tile.world_to_clip * vec4(world, 1.0);
+    if receiver.w <= 0.0 {
+        return 1.0;
+    }
+    let clip_x = vec3(tile.world_to_clip[0].x, tile.world_to_clip[1].x, tile.world_to_clip[2].x);
+    let world_texel = (receiver.w / f32(tile.atlas_rect.z)) * (2.0 / length(clip_x));
+    let no_l = clamp(dot(geometric, to_light), -1.0, 1.0);
+    let grazing = sqrt(max(0.0, 1.0 - no_l * no_l));
+    let offset = tile.world_to_clip * vec4(geometric * (0.3 * world_texel * grazing), 0.0);
+    let clip = receiver + offset;
     if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) > vec2(clip.w)) {
         return 1.0;
     }
@@ -357,7 +372,7 @@ fn diffuse_environment(n: vec3<f32>) -> vec3<f32> {
     return max(view.sky_color.rgb + odd * ((2.0 / 3.0) * y) + even * (0.5 + 0.15625 * p2), vec3(0.0));
 }
 
-fn specular_environment(n: vec3<f32>, v: vec3<f32>, rough: f32, f0: vec3<f32>) -> vec3<f32> {
+fn specular_environment(n: vec3<f32>, v: vec3<f32>, rough: f32, f0: vec3<f32>) -> EnvironmentSpecular {
     if view.counts.y != SKY_PROCEDURAL {
         return ibl_specular(n, v, rough, f0);
     }
@@ -374,7 +389,10 @@ fn specular_environment(n: vec3<f32>, v: vec3<f32>, rough: f32, f0: vec3<f32>) -
         + environment(unit(axis + bitangent * spread, axis)).rgb
         + environment(unit(axis - bitangent * spread, axis)).rgb;
     let sampled = mix(center, ring * 0.25, rough);
-    return sampled * fresnel(f0, clamp(dot(v, n), 0.0, 1.0)) * (1.0 - 0.5 * rough);
+    let no_v = clamp(dot(v, n), 0.0, 1.0);
+    let f90 = max(vec3(1.0 - rough), f0);
+    let reflectance = f0 + (f90 - f0) * pow(1.0 - no_v, 5.0);
+    return EnvironmentSpecular(sampled, reflectance);
 }
 
 struct MaterialInput {
@@ -403,8 +421,10 @@ fn shade(input: Varyings, draw: DrawData, base: vec3<f32>, front: bool) -> vec3<
     let f0 = mix(vec3(0.04), base, metal);
     var indirect = view.ambient.rgb * base * (1.0 - metal);
     if view.counts.y != 0u {
-        indirect += diffuse_environment(n) * base * (1.0 - metal) * (vec3(1.0) - f0);
-        indirect += specular_environment(n, v, rough, f0);
+        let specular = specular_environment(n, v, rough, f0);
+        let ks = clamp(specular.reflectance, vec3(0.0), vec3(1.0));
+        indirect += diffuse_environment(n) * base * (vec3(1.0) - ks) * (1.0 - metal);
+        indirect += specular.radiance * ks;
     }
     var outgoing = indirect * ao + draw.emissive_cutoff.rgb * emissive;
     for (var index = 0u; index < view.counts.x; index += 1u) {
@@ -417,7 +437,7 @@ fn shade(input: Varyings, draw: DrawData, base: vec3<f32>, front: bool) -> vec3<
         if view.counts.z == index + 1u {
             visibility = directional_shadow(input.world, normals.geometric, l.xyz);
         } else if light.shadow_base != 0u {
-            visibility = local_shadow(light, input.world);
+            visibility = local_shadow(light, input.world, normals.geometric, l.xyz);
         }
         outgoing += direct_brdf(base, f0, metal, rough, n, v, l.xyz) * light.radiance * (l.w * visibility);
     }

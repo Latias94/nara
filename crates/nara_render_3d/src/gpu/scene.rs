@@ -3,9 +3,9 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
     image::ImageAsset,
-    model::{Material3dAsset, MaterialAlphaMode},
+    model::{Material3dAsset, MaterialAlphaMode, MeshTopology, VertexSkin},
 };
-use nara_core::{Aabb3d, Affine3A, Color, Mat4, Vec2, Vec3, Vec4};
+use nara_core::{Aabb3d, Affine3A, Color, Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMapping3d};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
@@ -17,14 +17,18 @@ use crate::{
 };
 
 use super::{
-    ibl::IblSource,
-    local_shadows::{LocalShadowLight, POINT_FACE_COUNT},
+    ibl::{CacheKey, IblSource},
+    local_shadows::{LocalShadowLight, POINT_FACE_COUNT, can_project},
     material::{Alpha, MaterialImages},
     mesh::MeshKey,
     shadows::CASCADE_COUNT,
 };
 
 type Matrix = [[f32; 4]; 4];
+
+// Keep in sync with pbr.wgsl. The other DrawData flags describe the normal map.
+const REFLECTED_TRANSFORM: u32 = 1 << 1;
+const REFLECTED_SKIN: u32 = 1 << 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -97,12 +101,12 @@ pub(super) struct Draw {
     pub(super) bounds: Option<Aabb3d>,
     pub(super) center: Vec3,
     pub(super) reflected: bool,
+    pub(super) double_sided: bool,
 }
 
 pub(super) struct Material {
     pub(super) images: MaterialImages,
     pub(super) alpha: Alpha,
-    pub(super) double_sided: bool,
     pub(super) custom: Option<crate::Material3d>,
 }
 
@@ -113,11 +117,13 @@ pub(super) struct Scene {
     pub(super) joints: Vec<Matrix>,
     pub(super) materials: Vec<Material>,
     pub(super) views: HashMap<RenderViewId, ViewSettings>,
+    pub(super) ibl_bake_views: HashMap<CacheKey, RenderViewId>,
     pub(super) lights: Vec<LightData>,
     pub(super) ambient: Vec3,
     pub(super) shadow_light: Option<usize>,
     pub(super) local_shadow_tile_count: u32,
     skin_palette: Vec<Mat4>,
+    skin_joint_ranges: HashMap<MeshKey, Range<usize>>,
 }
 
 pub(super) struct ViewSettings {
@@ -144,10 +150,13 @@ impl Background {
 impl Scene {
     pub(super) fn clear(&mut self) {
         self.draws.clear();
+        self.skin_joint_ranges
+            .retain(|mesh, _| Arc::strong_count(&mesh.0) > 1);
         self.draw_data.clear();
         self.joints.clear();
         self.materials.clear();
         self.views.clear();
+        self.ibl_bake_views.clear();
         self.lights.clear();
         self.ambient = Vec3::ZERO;
         self.shadow_light = None;
@@ -182,6 +191,9 @@ impl Scene {
                     hdr,
                 }
             });
+            if let Some(source) = background.as_ref().and_then(Background::ibl_source) {
+                self.ibl_bake_views.entry(source.key()).or_insert(view.id);
+            }
             self.views.insert(
                 view.id,
                 ViewSettings {
@@ -230,14 +242,14 @@ impl Scene {
                 self.materials.push(Material {
                     images: MaterialImages::capture(world, descriptor),
                     alpha: descriptor.alpha_mode.into(),
-                    double_sided: descriptor.double_sided,
                     custom: custom.cloned(),
                 });
                 index
             });
 
             let local_bounds = mesh.0.bounds();
-            let palette: &[Mat4] = if mesh.0.attributes().skin.is_none() {
+            let skin = mesh.0.attributes().skin.as_deref();
+            let palette: &[Mat4] = if skin.is_none() {
                 &[]
             } else if let Some(binding) = world.get::<MeshSkin3d>(entity) {
                 binding.write_palette(world, model_inverse, &mut self.skin_palette);
@@ -248,6 +260,24 @@ impl Scene {
                     .map(SkinnedMesh::joint_matrices)
                     .unwrap_or_default()
             };
+            let mesh = MeshKey(Arc::clone(&mesh.0));
+            let winding = match skin {
+                Some(skin) if mesh.0.topology() == MeshTopology::TriangleList => {
+                    SkinWinding::from_palette(palette, || {
+                        self.skin_joint_ranges
+                            .entry(mesh.clone())
+                            .or_insert_with(|| skin_joint_range(skin))
+                            .clone()
+                    })
+                }
+                _ => SkinWinding::Positive,
+            };
+            let world_reflected = determinant < 0.0;
+            let skin_reflected = matches!(winding, SkinWinding::UniformReflection(_));
+            let palette = match winding {
+                SkinWinding::UniformReflection(joint) => std::slice::from_ref(&palette[joint]),
+                _ => palette,
+            };
             let skin_offset = self.joints.len() as u32;
             let skin_count = palette.len() as u32;
             self.joints
@@ -257,13 +287,13 @@ impl Scene {
             } else {
                 skinned_bounds(local_bounds, transform.affine(), palette)
             };
-
             self.draws.push(Draw {
-                mesh: MeshKey(Arc::clone(&mesh.0)),
+                mesh,
                 material,
                 bounds,
                 center: bounds.map_or_else(|| transform.translation(), Aabb3d::center),
-                reflected: determinant < 0.0,
+                reflected: world_reflected ^ skin_reflected,
+                double_sided: descriptor.double_sided || winding == SkinWinding::Uncertain,
             });
             let cutoff = match descriptor.alpha_mode {
                 MaterialAlphaMode::Mask { cutoff } => cutoff,
@@ -284,7 +314,9 @@ impl Scene {
                 skin_offset,
                 skin_count,
                 uv_mask: images.uv_mask(),
-                flags: images.normal_map_flags() | (u32::from(determinant < 0.0) << 1),
+                flags: images.normal_map_flags()
+                    | (u32::from(world_reflected) * REFLECTED_TRANSFORM)
+                    | (u32::from(skin_reflected) * REFLECTED_SKIN),
             });
         }
     }
@@ -342,7 +374,7 @@ impl Scene {
                         kind: LightData::POINT,
                         shadow_base: reserve_shadow_tiles(
                             &mut self.local_shadow_tile_count,
-                            light.shadows_enabled,
+                            light.shadows_enabled && can_project(position, light.range, None),
                             POINT_FACE_COUNT,
                         ),
                         ..LightData::zeroed()
@@ -371,7 +403,12 @@ impl Scene {
                         inner: light.inner_angle.cos(),
                         shadow_base: reserve_shadow_tiles(
                             &mut self.local_shadow_tile_count,
-                            light.shadows_enabled,
+                            light.shadows_enabled
+                                && can_project(
+                                    position,
+                                    light.range,
+                                    Some((direction, light.outer_angle)),
+                                ),
                             1,
                         ),
                         shadow_outer_angle: light.outer_angle,
@@ -460,6 +497,51 @@ fn radiance(color: Color, intensity: f32) -> Option<Vec3> {
     (radiance.is_finite() && radiance.max_element() > 0.0).then_some(radiance)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkinWinding {
+    Positive,
+    UniformReflection(usize),
+    Uncertain,
+}
+
+impl SkinWinding {
+    fn from_palette(palette: &[Mat4], joint_range: impl FnOnce() -> Range<usize>) -> Self {
+        let determinant = |pose: Mat4| Mat3::from_mat4(pose).as_dmat3().determinant();
+        if palette.iter().all(|&pose| determinant(pose) > 0.0) {
+            return Self::Positive;
+        }
+        let joints = joint_range();
+        let first_joint = joints.start;
+        if joints.is_empty() || first_joint >= palette.len() {
+            return Self::Positive;
+        }
+        // Reflected joints can blend into a positive determinant. Different translations can
+        // also change triangle edges, so require one affine transform for the entire draw.
+        if let Some([first, rest @ ..]) = palette.get(joints)
+            && determinant(*first) < 0.0
+            && rest.iter().all(|pose| pose == first)
+        {
+            return Self::UniformReflection(first_joint);
+        }
+        Self::Uncertain
+    }
+}
+
+fn skin_joint_range(skin: &[VertexSkin]) -> Range<usize> {
+    let mut first = usize::MAX;
+    let mut end = 0;
+    for vertex in skin {
+        for (joint, weight) in vertex.joints.into_iter().zip(vertex.weights) {
+            if weight > 0.0 {
+                let joint = usize::from(joint);
+                first = first.min(joint);
+                end = end.max(joint + 1);
+            }
+        }
+    }
+    first.min(end)..end
+}
+
 fn skinned_bounds(bounds: Aabb3d, model: Affine3A, palette: &[Mat4]) -> Option<Aabb3d> {
     // Normalized nonnegative skin weights keep each vertex inside the union of the joint
     // bounds. Include the bind pose for vertices whose palette entries are unavailable.
@@ -523,4 +605,134 @@ pub(super) fn index_ranges(
                 .iter()
                 .map(|range| range.first_index..range.first_index + range.index_count),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::FRAC_PI_2;
+
+    use super::*;
+
+    #[test]
+    fn local_lights_with_unrepresentable_shadows_keep_their_radiance() {
+        let mut world = World::new();
+        for outer_angle in [0.0, FRAC_PI_2] {
+            world.spawn((
+                SpotLight {
+                    inner_angle: 0.0,
+                    outer_angle,
+                    shadows_enabled: true,
+                    ..SpotLight::default()
+                },
+                GlobalTransform3d::IDENTITY,
+            ));
+        }
+        for range in [f32::MIN_POSITIVE, 10.0] {
+            world.spawn((
+                PointLight {
+                    range,
+                    shadows_enabled: true,
+                    ..PointLight::default()
+                },
+                GlobalTransform3d::IDENTITY,
+            ));
+        }
+        let mut scene = Scene::default();
+        scene.capture_lights(&world);
+
+        assert_eq!(scene.lights.len(), 4);
+        assert_eq!(scene.local_shadow_tile_count, POINT_FACE_COUNT);
+        for light in &scene.lights {
+            assert_eq!(light.radiance, [1.0; 3]);
+            let valid = light.kind == LightData::POINT && light.position_range[3] == 10.0;
+            assert_eq!(light.shadow_base, u32::from(valid));
+        }
+    }
+
+    #[test]
+    fn skin_winding_accounts_for_mixed_and_missing_influences() {
+        let reflected = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let singular = Mat4::from_scale(Vec3::new(0.0, 1.0, 1.0));
+        let vertex = |joint| VertexSkin {
+            joints: [joint, u16::MAX, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let classify = |palette: &[Mat4], skin: &[VertexSkin]| {
+            SkinWinding::from_palette(palette, || skin_joint_range(skin))
+        };
+        let skin = [vertex(0), vertex(1)];
+        assert_eq!(classify(&[], &skin), SkinWinding::Positive);
+        assert_eq!(
+            SkinWinding::from_palette(&[Mat4::IDENTITY, Mat4::IDENTITY], || {
+                panic!("positive palettes do not need mesh skin metadata")
+            }),
+            SkinWinding::Positive
+        );
+        assert_eq!(
+            classify(&[reflected], &[vertex(0)]),
+            SkinWinding::UniformReflection(0)
+        );
+        assert_eq!(
+            classify(&[Mat4::IDENTITY, reflected], &[vertex(1)]),
+            SkinWinding::UniformReflection(1)
+        );
+        assert_eq!(
+            classify(&[reflected, reflected], &skin),
+            SkinWinding::UniformReflection(0)
+        );
+        for palette in [
+            &[reflected, Mat4::IDENTITY][..],
+            &[reflected, singular],
+            &[reflected, Mat4::from_translation(Vec3::X) * reflected],
+            &[reflected],
+        ] {
+            assert_eq!(classify(palette, &skin), SkinWinding::Uncertain);
+        }
+        assert_eq!(classify(&[reflected], &[vertex(1)]), SkinWinding::Positive);
+    }
+
+    #[test]
+    fn negative_joints_can_blend_into_positive_winding() {
+        use nara_asset::model::{MeshAsset, MeshAttributes};
+
+        let a = Mat4::from_scale(Vec3::new(-2.0, 1.0, 1.0));
+        let b = Mat4::from_scale(Vec3::new(1.0, -2.0, 1.0));
+        let blend = (a + b) * 0.5;
+        assert!(a.determinant() < 0.0 && b.determinant() < 0.0);
+        assert!(blend.determinant() > 0.0);
+        let triangle_normal = blend
+            .transform_vector3(Vec3::X)
+            .cross(blend.transform_vector3(Vec3::Y));
+        assert!(triangle_normal.z > 0.0);
+
+        let mesh = MeshAsset::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            vec![0, 1, 2],
+            MeshAttributes {
+                skin: Some(vec![
+                    VertexSkin {
+                        joints: [0, 1, 0, 0],
+                        weights: [0.5, 0.5, 0.0, 0.0],
+                    };
+                    3
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut world = World::new();
+        world.spawn((
+            Mesh3d(Arc::new(mesh)),
+            SkinnedMesh::new(vec![a, b]).unwrap(),
+            GlobalTransform3d::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        let mut scene = Scene::default();
+        scene.capture_draws(&world);
+
+        assert!(scene.draws[0].double_sided);
+        assert!(!scene.draws[0].reflected);
+        assert_eq!(scene.draw_data[0].flags & REFLECTED_SKIN, 0);
+        assert_eq!(scene.draw_data[0].skin_count, 2);
+    }
 }

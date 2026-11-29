@@ -264,6 +264,62 @@ mod native {
                 ]
             );
         }
+
+        lighting.begin_frame();
+        let mut rejected = device.create_command_encoder(&Default::default());
+        let (alias, alias_work) = draw(
+            &mut lighting,
+            &mut rejected,
+            3,
+            &view,
+            green,
+            &bright_green,
+            true,
+        );
+        assert_ne!(alias, updated);
+        assert_eq!(alias_work, WgpuNativeWorkStats::default());
+        drop(rejected);
+        lighting.abort_frame();
+        assert_eq!(lighting.bindings.groups.len(), 1);
+        assert_eq!(lighting.bindings.groups[0].group, first);
+        assert_eq!(lighting.bindings.uniforms.len(), 2);
+
+        lighting.begin_frame();
+        let moved = ExtractedView {
+            mapping: ViewMapping2d::orthographic(
+                Mat3::from_translation(Vec2::new(3.0, 0.0)),
+                2.0,
+                viewport,
+            )
+            .unwrap()
+            .into(),
+            ..view
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let (untouched, work) = draw(
+            &mut lighting,
+            &mut encoder,
+            0,
+            &moved,
+            green,
+            &bright_green,
+            false,
+        );
+        assert_eq!(untouched, first);
+        assert_eq!(work, WgpuNativeWorkStats::default());
+        let (retried, work) = draw(
+            &mut lighting,
+            &mut encoder,
+            3,
+            &view,
+            green,
+            &bright_green,
+            false,
+        );
+        assert_ne!(retried, updated);
+        assert_eq!(work.issued_buffer_write_calls, 1);
+        assert_eq!(&pixels(&gpu, encoder, &targets)[12..], [0, 255, 0, 255]);
+
         for _ in 0..RETAIN_BINDING_FRAMES {
             lighting.begin_frame();
             assert_eq!(lighting.bindings.groups.len(), 2);

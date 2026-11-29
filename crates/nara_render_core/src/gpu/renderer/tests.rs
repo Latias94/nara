@@ -402,6 +402,84 @@ fn offscreen_targets_apply_backpressure_until_a_lease_returns() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
+    struct ReplaceSceneColor;
+
+    impl crate::gpu::RenderViewPass for ReplaceSceneColor {
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            _: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let replacement = graph.transient(
+                "test.replacement",
+                PooledTextureDescriptor::target(graph.extent(), graph.format()),
+            );
+            graph.add_pass(PassId("test.draw"), 0, &[], &[replacement]);
+            graph.set_scene_color(replacement);
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+            _: u8,
+            _: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            panic!("the invalid plan must fail before recording")
+        }
+    }
+
+    let mut renderer = gpu();
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::TwoD, ReplaceSceneColor)
+        .unwrap();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let packet = window_packet(extent, None, Color::BLACK);
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let texture = renderer
+        .context()
+        .device()
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: size(extent),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+    let view = texture.create_view(&Default::default());
+    let target = RenderTargetView {
+        view: &view,
+        extent,
+        format,
+    };
+    let mut world = World::new();
+    for hdr in [false, true] {
+        if hdr {
+            world.insert_resource(HdrSettings {
+                tone_mapping: ToneMapping::Aces,
+                ..Default::default()
+            });
+        }
+        let input = RenderInput::capture(&world, packet.clone());
+        assert_eq!(input.hdr.is_some(), hdr);
+        assert!(matches!(
+            renderer.render_to_view(&world, &input, target),
+            Err(WgpuRenderError::InvalidTarget(
+                "view pass replaced scene color with an unrelated resource"
+            ))
+        ));
+    }
+    assert_eq!(renderer.texture_cache_stats(), TextureCacheStats::default());
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn overlays_can_upload_to_distinct_scratch_textures_in_one_submission() {
     struct UploadScratch {
         x: u32,
@@ -411,6 +489,8 @@ fn overlays_can_upload_to_distinct_scratch_textures_in_one_submission() {
     impl RenderPass for UploadScratch {
         fn scratch_textures(
             &self,
+            _: &World,
+            _: &RenderFramePacket,
             _: Extent2d,
             format: wgpu::TextureFormat,
         ) -> Vec<PooledTextureDescriptor> {

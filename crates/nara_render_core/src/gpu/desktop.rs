@@ -118,6 +118,7 @@ pub struct DesktopPresentationDriver {
     windows: Option<QueryState<&'static Window>>,
     last_frame: Option<u64>,
     retry_at: Option<Instant>,
+    pending_registration_error: Option<String>,
     retiring: bool,
     device_loss_reported: bool,
 }
@@ -183,7 +184,7 @@ impl DesktopPresentationDriver {
         generation: RuntimeGeneration,
         index: u64,
     ) -> Result<FrameProgress, AppRunError> {
-        let registration_error = self.adopt_late_passes(world);
+        self.adopt_late_passes(world);
         let windows = self.windows.get_or_insert_with(|| world.query());
         let window = windows.single(world).map_err(desktop_error)?;
         let id = window.id;
@@ -204,7 +205,7 @@ impl DesktopPresentationDriver {
         let Some(frame) = capture_desktop_frame(world, generation, index, window, passes)
             .map_err(desktop_error)?
         else {
-            clear_presented_world_frame(world);
+            self.clear_display(world, id);
             return Ok(FrameProgress::Skipped);
         };
         if self
@@ -247,15 +248,18 @@ impl DesktopPresentationDriver {
             self.surface = Some(surface);
         }
 
+        let packet = frame.packets().iter().find(|packet| {
+            matches!(packet.target(), RenderFrameTarget::Window(window) if window.id == id)
+        });
+        if packet.is_none() {
+            self.clear_display(world, id);
+        }
         let (Some(surface), Some(renderer)) = (&mut self.surface, &mut self.renderer) else {
             return Err(desktop_error(
                 "desktop surface or renderer was not initialized",
             ));
         };
-        let Some(packet) = frame.packets().iter().find(|packet| {
-            matches!(packet.target(), RenderFrameTarget::Window(window) if window.id == id)
-        }) else {
-            clear_presented_world_frame(world);
+        let Some(packet) = packet else {
             return match renderer.render_frame(world, &frame, &[]) {
                 Ok(_) => Ok(FrameProgress::Skipped),
                 Err(error) => frame_error(world, error),
@@ -320,7 +324,7 @@ impl DesktopPresentationDriver {
             .map_err(desktop_error)?;
         publish_presented_world_frame(world, packet, Some(WorldInputMapping2d::identity()));
         let mut observation = world.get_resource_or_init::<DesktopPresentation>();
-        observation.last_error = registration_error;
+        observation.last_error = self.pending_registration_error.take();
         #[cfg(feature = "gpu-timestamps")]
         if let Some(timing) = renderer.latest_gpu_timing() {
             observation.gpu_timing = Some(timing);
@@ -338,13 +342,16 @@ impl DesktopPresentationDriver {
         Ok(FrameProgress::Presented)
     }
 
-    fn adopt_late_passes(&mut self, world: &mut World) -> Option<String> {
-        let error = self.renderer.as_mut()?.adopt_passes(world).err()?;
-        // Reject the pending batch as a unit. The active registry can still render the frame.
-        world.remove_non_send::<RenderPassRegistry>();
-        let message = error.to_string();
-        record_error(world, &message);
-        Some(message)
+    fn adopt_late_passes(&mut self, world: &mut World) {
+        if let Some(renderer) = &mut self.renderer
+            && let Err(error) = renderer.adopt_passes(world)
+        {
+            // Reject the pending batch as a unit. The active registry can still render the frame.
+            world.remove_non_send::<RenderPassRegistry>();
+            let message = error.to_string();
+            record_error(world, &message);
+            self.pending_registration_error = Some(message);
+        }
     }
 
     fn clear_display(&mut self, world: &mut World, window: WindowId) {

@@ -258,11 +258,14 @@ fn duplicate_late_registration_preserves_the_active_desktop_registry() {
     pending.register_overlay(id, Overlay).unwrap();
     let mut world = World::new();
     world.insert_non_send(pending);
-    let error = driver.adopt_late_passes(&mut world).unwrap();
+    driver.adopt_late_passes(&mut world);
+    // A retry sees no pending registrations because the first attempt rejected the batch.
+    driver.adopt_late_passes(&mut world);
+    let error = driver.pending_registration_error.as_deref().unwrap();
     assert!(error.contains(id.0));
     assert_eq!(
         world.resource::<DesktopPresentation>().last_error(),
-        Some(error.as_str())
+        Some(error)
     );
     assert!(world.get_non_send::<RenderPassRegistry>().is_none());
     assert!(
