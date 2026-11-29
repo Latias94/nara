@@ -17,7 +17,7 @@ keeps `settings.nsav` and each sector's best times in `progress.nsav` under the 
 ## Desktop
 
 From the project directory, run the Winit/WGPU game with audio and the in-game HUD.
-Linux builds require the [desktop audio and gamepad build dependencies](../README.md#build-and-test).
+Linux builds require the [desktop audio and gamepad build dependencies](../README.md#linux-dependencies).
 
 ```sh
 cd reference-game

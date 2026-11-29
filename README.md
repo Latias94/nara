@@ -11,13 +11,29 @@ See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), 
 
 ## Current Product Slice
 
-- `App`, `DefaultPlugins`, deterministic fixed stepping, and a native Winit runner;
-- ECS hierarchy, transform propagation, typed input, 2D physics, and audio;
-- code-first worlds, compact RON scenes and prefabs, and typed assets with UUID sidecars;
-- a headless project CLI for project creation, Schema discovery, supervised Play, Cook, and Export;
-- a deterministic 2D reference game with sprites, input, HUD, and headless and desktop entry points;
-- a 3D reference game with a cooked skinned model, deterministic physics, spatial audio, and HDR;
-- a native editor with a shared WGPU Scene View, dockable panels, Schema editing, and external Play.
+- `App` and `DefaultPlugins` provide Bevy ECS 0.20, messages, states, task pools, deterministic
+  fixed stepping, replay, profiling, and a Winit desktop runner. The headless core builds for Wasm.
+- Rapier 2D and 3D provide character controllers, mesh and convex colliders in 3D, CCD, joints,
+  and a shared collision stream. Kira supplies 3D spatial audio, Vorbis and Opus streaming, and crossfade.
+- The shared `CompiledRenderGraph` hosts 2D sprites, tilemaps, lighting, particles, and materials.
+  The 3D renderer adds metallic-roughness PBR, HDR image-based lighting, cascaded and local atlas
+  shadows, 4× MSAA, skinning, custom `Material3d`, multiscale bloom, and ACES tone mapping.
+- UUID sidecars identify assets. Baozi imports glTF, GLB, OBJ, PLY, and STL, with atomic hot reload
+  and BC4, BC5, and BC7 mip baking. Adapters without BC support use CPU decoding. The `nara` CLI provides
+  `new`, `check`, `schema`, `play`, `cook`, and `export`.
+- `nara_ui` supplies a built-in game HUD. A separate example hosts Fret's GPU renderer. The native
+  Open-GPUI editor provides a WGPU scene view, dockable panels, schema editing, and supervised Play.
+
+## Platform Support Matrix
+
+| Platform | Rendering | Device audio | Gamepad and rumble | Verification |
+| --- | --- | --- | --- | --- |
+| Windows | Direct3D 12, Vulkan | WASAPI | Windows Gaming Input through Gilrs | Native GPU, audio, and gamepad provider checks |
+| Linux | Vulkan | ALSA or native PipeWire with ALSA fallback | evdev through Gilrs | WSL2 software Vulkan and virtual devices. Native hardware sign-off pending. |
+| macOS | Metal | CoreAudio | GameController and CoreHaptics for supported controllers | ARM64 cross-check. Native hardware sign-off pending. |
+
+See the [release verification record](docs/plans/v2-refactor-master-plan.md#v010-release-candidate)
+for the exercised paths and remaining release gates.
 
 ## Requirements
 
@@ -32,58 +48,73 @@ Choose a profile with `--no-default-features --features <profile>` when building
 | Profile | Capabilities |
 | --- | --- |
 | `headless` | App, ECS, assets, scenes, fixed input, and replay |
-| `2d` | 2D runtime, Rapier 2D, sprites, tiles, and WGPU rendering |
-| `3d` | 3D runtime, Rapier 3D, cameras, and WGPU PBR rendering |
-| `full-2d` | 2D profile, Winit, game HUD, cooked scenes, replay, desktop audio, and gamepad APIs |
-| `full-3d` | 3D profile, Winit, game HUD, cooked scenes, replay, desktop audio, and gamepad APIs |
+| `2d` | 2D runtime, input, Rapier 2D, sprites, tiles, and WGPU rendering |
+| `3d` | 3D runtime, input, Rapier 3D, cameras, and WGPU PBR rendering |
+| `full-2d` | 2D profile, Winit, game HUD, cooked scenes, replay, `audio-pipewire`, and gamepads |
+| `full-3d` | 3D profile, Winit, game HUD, cooked scenes, replay, `audio-pipewire`, and gamepads |
+| `audio-device` | Native device audio, with ALSA on Linux |
+| `audio-pipewire` | Device audio with native PipeWire and fallback to ALSA on Linux |
+| `presentation-ui` | Built-in WGPU HUD presentation. Enables `render-wgpu`. |
 
 Use `nara::prelude::*` for common game types. The renderer modules are `nara::render2d` and
 `nara::render3d`. Use `nara::render_core` for shared frame types and `nara::render_wgpu` for
 GPU hosting. For a browser-compatible core library, check `runtime-core` or `headless` on
 `wasm32-unknown-unknown`.
 
-## Build And Test
+## Quick Start
 
-Run the root workspace checks:
-
-```text
-cargo check --workspace --locked
-cargo nextest run --locked
-```
-
-Run the headless reference game:
+Create a standalone 2D project from the engine checkout. Choose a new directory under an existing
+parent.
 
 ```text
-cargo run --manifest-path reference-game/Cargo.toml --locked --features simulation --bin headless
+cargo run --locked -p nara_project --bin nara -- new ../my-game --package my-game --nara-checkout .
+cargo run --locked -p nara_project --bin nara -- check ../my-game
+cargo run --locked -p nara_project --bin nara -- play ../my-game --trusted
 ```
 
-Run the desktop reference game:
+Use `--trusted` for projects whose Rust and Cargo build code you trust to run. Follow the
+[first 2D game guide](docs/guides/first-2d-game.md) or the [first 3D game guide](docs/guides/first-3d-game.md)
+to add assets and export a game.
+
+Run the [short code-first game](examples/first_game.rs) to see fixed-step movement, sprite animation,
+tilemaps, collision audio, and a HUD together.
+
+```text
+cargo run --locked --example first_game --no-default-features --features full-2d
+```
+
+Run [Night Relay](reference-game/README.md), the 2D reference game, with its desktop or headless entry point.
 
 ```text
 cargo run --manifest-path reference-game/Cargo.toml --locked --features desktop --bin game
+cargo run --manifest-path reference-game/Cargo.toml --locked --features simulation --bin headless
 ```
 
-See [`reference-game/README.md`](reference-game/README.md) for the gameplay controls and project layout.
-
-Cook and run the 3D reference game from the repository root.
+Cook and run [Relay Vault](reference-game-3d/README.md), the 3D reference game.
 
 ```text
 cargo run --locked -p nara_project --features baozi-importer -- cook reference-game-3d --trusted
 cargo run --locked --manifest-path reference-game-3d/Cargo.toml
 ```
 
-See the [Relay Vault guide](reference-game-3d/README.md) for controls, standalone export, and the
-GPU, audio, and deterministic replay probes.
-
-Follow the [native editor guide](docs/guides/native-editor.md) to open Night Relay, edit its authored
-scene, and play the current edit using a sibling Open-GPUI checkout.
-
-The [short code-first game](examples/first_game.rs) demonstrates movement, sprite animation, a
-tilemap, collision, sound, and a HUD. Run it with the features below.
+Run the [Fret bridge](examples/fret-bridge/src/main.rs) for an interactive HUD over a 3D view.
 
 ```text
-cargo run --locked --example first_game --no-default-features --features full-2d
+cargo run --locked --manifest-path examples/fret-bridge/Cargo.toml
 ```
+
+Follow the [native editor guide](docs/guides/native-editor.md) to edit Night Relay and play the
+current edit using a sibling Open-GPUI checkout.
+
+### Linux dependencies
+
+Install `libasound2-dev` and `pkg-config` on Debian or Ubuntu for `audio-device`. For
+`audio-pipewire` and the two full profiles, also install `libpipewire-0.3-dev` and `libclang-dev`.
+CPAL prefers an available native PipeWire service and falls back to ALSA. Games built with only
+`audio-device` can use the system's `pipewire-alsa` plugin and have no native PipeWire linkage.
+Optional evdev gamepad support requires `libudev-dev`.
+
+## Examples, 3D PBR & Verification
 
 The [platformer demo](examples/platformer_demo.rs) uses merged tile colliders, a slope, and one-way
 platforms. Move with **A/D** or the **arrow keys**, and jump with **Space**. Add `-- --verify` to
@@ -93,12 +124,17 @@ replay a slope climb and one-way landing and exit after the window presents the 
 cargo run --locked --example platformer_demo --features scene-cooked,physics-2d,presentation-2d,desktop-winit,render-wgpu
 ```
 
-The [PBR demo](examples/pbr_demo.rs) draws a 3D scene and a 2D sprite into one target. Add
-`-- --verify` for offscreen pixel, shadow, and steady-state allocation checks.
+The [PBR demo](examples/pbr_demo.rs) compares six spheres under the same HDR studio lighting.
+The top row is dielectric and the bottom row is metallic. Roughness increases from left to
+right (0.06, 0.32, 0.85). The spheres share a base color and use material factors directly.
 
 ```text
-cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit
+cargo run --locked --example pbr_demo --features render-3d,desktop-winit
 ```
+
+Add `-- --verify-materials` to read back the material comparison. Use `-- --verify` with
+`render-2d` enabled to check a separate scene with a 2D sprite, a 3D shadow, and skinning in
+one render target.
 
 Cook the small skinned fixture to exercise the archive and animation paths in the same demo.
 
@@ -134,6 +170,41 @@ cargo run --locked -p nara_project --features baozi-importer --bin nara -- expor
 ./baozi-dist/pbr-demo --verify-model a3f0ba10-0100-7000-8000-000000000002
 ```
 
+To view real PBR assets, copy two CC0 models from a local
+[Khronos glTF Sample Assets](https://github.com/KhronosGroup/glTF-Sample-Assets) checkout.
+Use the files at `Models/<name>/glTF-Binary/<name>.glb` and place them in
+`target/pbr-khronos-samples/assets/`.
+
+| Model | Source UUID | What to look for |
+| --- | --- | --- |
+| `MetalRoughSpheresNoTextures` | `90c89863-4739-4c7b-b84d-36028a063298` | Gray and gold spheres that vary the material factors. |
+| `WaterBottle` | `c5190e73-3cda-41d2-9ea7-5e40c3b3d220` | Base color, metallic-roughness, normal, occlusion, and emissive texture slots. |
+
+Next to each GLB, create `<name>.glb.meta` with its source UUID.
+
+```text
+AssetMeta(id: "<source-uuid>", importer: "nara.baozi", settings: ())
+```
+
+Save the following as `target/pbr-khronos-samples/nara.toml`.
+
+```toml
+[project]
+name = 'Khronos PBR samples'
+version = '0.1.0'
+
+[delivery]
+assets = ['90c89863-4739-4c7b-b84d-36028a063298', 'c5190e73-3cda-41d2-9ea7-5e40c3b3d220']
+```
+
+Cook the archive with Baozi and open the water bottle. Press **←/→** to orbit the model. Use the
+other UUID to view the sphere array. `--verify-model` checks either model offscreen.
+
+```text
+cargo run --locked --release -p nara_project --features baozi-importer --bin nara -- cook target/pbr-khronos-samples
+cargo run --locked --example pbr_demo --features render-3d,desktop-winit,scene-cooked -- --model c5190e73-3cda-41d2-9ea7-5e40c3b3d220 target/pbr-khronos-samples/.nara/game.npak
+```
+
 Attach an `EnvironmentMap` to a 3D camera for linear HDR image-based lighting from a panorama
 or six cubemap faces. A resident `Skybox` image supplies the same lighting path. Set
 `Camera3d::msaa` to `MsaaSamples::X4` for four-sample coverage. Use `--verify-ibl`,
@@ -151,33 +222,25 @@ Verify the external UI contract in a native window.
 cargo run --locked --example external_ui_smoke --features desktop-winit,presentation-ui,render-wgpu
 ```
 
-On Linux, desktop audio builds require `libasound2-dev`, `libpipewire-0.3-dev`, `libclang-dev`,
-and `pkg-config` on Debian and Ubuntu. The audio backend prefers an available PipeWire service
-and can fall back to ALSA when the service is absent. Desktop audio binaries link to the
-PipeWire and ALSA client libraries in either case. Optional gamepad support requires `libudev-dev`.
-
-Create a standalone project from the engine checkout. The destination's parent must exist.
+### Build and test
 
 ```text
-cargo run --locked -p nara_project --bin nara -- new ../my-game --package my-game --nara-checkout .
-cargo run --locked -p nara_project --bin nara -- check ../my-game
-cargo run --locked -p nara_project --bin nara -- schema ../my-game --trusted
-cargo run --locked -p nara_project --bin nara -- play ../my-game --trusted
-cargo run --locked -p nara_project --bin nara -- export ../my-game --out ../my-game-dist --trusted
+cargo check --workspace --locked
+cargo nextest run --locked
+cargo nextest run --locked --manifest-path examples/fret-bridge/Cargo.toml --all-features
+cargo run --locked --manifest-path examples/fret-bridge/Cargo.toml -- --verify-gpu
 ```
-
-Use `--trusted` for projects whose Rust and Cargo build code you trust to run. Follow the generated
-README for the project layout and [the first-game guide](docs/guides/first-2d-game.md) for edits
-to the starter.
 
 ## Repository Layout
 
-- `crates/`: engine modules and native adapters
-- `src/`: the game facade
-- `reference-game/`: the first complete headless and desktop game tracer
-- `reference-game-3d/`: the standalone Relay Vault 3D game
+- `crates/` contains engine modules and native adapters.
+- `src/` contains the game facade.
+- `reference-game/` and `reference-game-3d/` contain Night Relay and Relay Vault.
+- `examples/fret-bridge/` and `examples/shared-viewport/` demonstrate external UI and shared GPU hosting.
+- [`docs/guides/`](docs/guides/) contains game and editor guides.
 - [`docs/architecture/`](docs/architecture/overview.md) contains the v2 architecture and accepted ADRs.
 - [`docs/plans/`](docs/plans/v2-refactor-master-plan.md) contains the active roadmap and phase gates.
+- [`CHANGELOG.md`](CHANGELOG.md) describes release changes and migration steps.
 
 The `legacy/v0-imgui-reference` tag contains the previous editor, reference game, two-level game,
 guides, and architecture records.

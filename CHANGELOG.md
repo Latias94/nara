@@ -1,0 +1,38 @@
+# Changelog
+
+Changes are grouped by release using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.1.0]
+
+### Added
+
+- The `0.1.0` engine suite and the `headless`, `2d`, `3d`, `full-2d`, and `full-3d` profiles.
+- Fixed-step 2D and 3D runtimes with Rapier, replay, and Night Relay and Relay Vault reference games.
+- A shared compiled render graph, 2D lights and particles, and 3D metallic-roughness PBR. The 3D
+  path includes HDR IBL, directional cascades and local shadow atlases, 4× MSAA, skinning, custom
+  `Material3d`, bloom, and ACES tone mapping.
+- Baozi import of glTF, GLB, OBJ, PLY, and STL with compound hot reload, cooked v2 products, and
+  BC4, BC5, and BC7 mip baking. The project CLI cooks assets and exports standalone games.
+- Desktop audio, spatial and streamed playback, Windows and Linux Gilrs, and macOS GameController
+  with CoreHaptics for supported devices. Use `audio-device` for portable ALSA builds on Linux or
+  `audio-pipewire` for native PipeWire with ALSA fallback.
+- A hostless Fret GPU and input bridge, and a standalone native Open-GPUI editor for scene authoring.
+
+### Migration from development snapshots
+
+- Replace `nara::render` with `nara::render2d` for 2D rendering APIs. Shared frame types live under
+  `nara::render_core`.
+- Replace `GilrsInputPlugin` with `GamepadPlugin`. Use `GamepadPlugin::process_owned` when the
+  application owns the native backend for the duration of its run.
+- Build synthetic input with `InputEdge::new` or `InputEdge::primary`. Use `with_keyboard_context`
+  to record layout information when forwarding native key events or their paired text.
+- Declare custom `RenderPass::scratch_textures` from its world and frame packet before preparation.
+  The renderer uses that declaration to check the whole submission's texture capacity.
+- Resolve crates.io `wgpu = "=30.0.2"` in Nara, Fret, and Open-GPUI integrations that exchange WGPU types.
+- Run Cook or Export again to regenerate NMDL, NIMG, NMAT3, and NTLS as version 2 products.
+
+### Platform verification
+
+Windows desktop paths have native verification. Linux software Vulkan and virtual devices were
+exercised under WSL2. macOS ARM64 builds were cross-checked. Native Linux and macOS hardware sign-off
+is tracked in the [v0.1.0 release candidate record](docs/plans/v2-refactor-master-plan.md#v010-release-candidate).

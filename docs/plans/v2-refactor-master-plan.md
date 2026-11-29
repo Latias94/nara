@@ -1006,8 +1006,10 @@ ICDs reported a desktop window retirement error.
 `GamepadPlugin` exposes a shared device inventory and route API. WinRT and evdev use Gilrs.
 The macOS application main thread owns the GameController provider for extended gamepads.
 It coalesces analog samples under queue pressure and reconciles with the delivered control
-state of the same connection. `supports_rumble()` reports false on macOS. Linux device audio
-uses CPAL 0.18.2 with PipeWire and the ALSA fallback.
+state of the same connection. The process-owned macOS provider can opt into CoreHaptics for
+controllers exposing supported localities through `GCDeviceHaptics`. Linux device audio uses
+CPAL 0.18.2. Enable `audio-device` for ALSA, or add `audio-pipewire` for native PipeWire with
+ALSA fallback. Both full profiles enable `audio-pipewire`.
 
 Windows passed 101 focused input and audio tests, including the default audio output probe
 and two sequential Windows Gaming Input lifecycles. Night Relay passed 37 tests, and the Fret
@@ -1030,9 +1032,43 @@ queue regression cases passed in a standalone Rust harness on Windows, and the m
 selects those cases in the crate. Cross-checks compile the bindings and the facade's native
 configuration.
 
-Release sign-off still requires native Linux hardware results, macOS hardware results for
-Metal, CoreAudio, and GameController, and a timed cold hosted run of the release candidate.
-Tag `v0.1.0` after those gates pass.
+### v0.1.0 release candidate
+
+The starter uses the registry WGPU release. Compound reload prepares every changed product
+before publication and discards in-flight work from an earlier watcher epoch. Baozi keeps
+working tangent frames when another primitive needs the derivative fallback.
+
+The renderer checks the full submission's texture lease demand before recording. Cameras on
+one target share the local shadow atlas and deduplicate environment bakes. The PBR probes cover
+degenerate shadow projections, mirrored and mixed-sign skin palettes, and HDR energy conservation.
+
+The Fret bridge filters shortcut text, resets cursor and IME on invalidation, and applies
+window safe areas at logical scale. Its reverse-Z panel probe uses the presented 3D projection
+for ray picking. The gamepad tests cover device lifecycle and CoreHaptics playback state.
+
+Windows 11 on an RTX 4090 passed the PBR material, mixed render, MSAA, local shadow, HDR IBL,
+and cooked-model probes on DX12 and Vulkan. The Fret GPU and window probes passed on both
+backends, including the zero-camera menu and CJK composition. All four native window runs
+recorded eight steady presentations with zero new GPU buffers or textures and zero Fret
+instance or atlas upload bytes. Relay Vault verified its packaged spatial audio and 348 fixed
+ticks, presented its native window on both backends, and sustained 46 consecutive steady GPU
+frames on each. The macOS ARM64 cross-check compiled the GameController and CoreHaptics tests.
+
+Cooking Relay Vault on Windows and Ubuntu 26.04 under WSL2 produced the same 21-product archive
+with matching SHA-256 hashes. The Linux audio startup fallback passed with both `device` and
+`pipewire` enabled in separate test runs. Relay Vault's ALSA-only build links `libasound.so.2`
+without a PipeWire dependency. It passed replay, packaged audio, and native-window presentation
+under Xvfb and lavapipe, with 46 consecutive allocation-free frames in the offscreen probe.
+The Fret bridge passed 26 tests under WSL2. Its lavapipe probe passed the reverse-Z occlusion and
+front-face ray-picking checks and recorded eight allocation-free frames per overlay mode.
+
+The Windows checkout passed strict Clippy for the workspace, both reference games, and the Fret
+bridge. Both full profiles passed the Rustdoc link gate, and the first 3D guide's Rust example
+compiled. The two supported Wasm core configurations passed `cargo check`.
+
+Release sign-off requires native Linux hardware results, macOS hardware results for Metal,
+CoreAudio, GameController, and physical CoreHaptics output, and a timed cold hosted run of
+the release candidate. Tag `v0.1.0` after those gates pass.
 
 ## Open-GPUI packages
 

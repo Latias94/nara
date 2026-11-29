@@ -28,8 +28,8 @@ Organize Nara around the headless core, game runtime, and project and editor lay
 - Keep the old baseline in Git at `legacy/v0-imgui-reference` and `legacy/v0-pre-slim`. Delete
   superseded code when the owning phase retires it. Keep the active feature graph free of `legacy-*`.
 
-The Nara target is 16 packages. The named layout in the handoff spans 18 Cargo packages when the
-facade and both derive crates are counted. Confirm any final consolidation against the ownership
-boundaries and real consumers. Keep the facade within 1,500 lines and review regular crates above
-30,000 lines. Target cold CI under 15 minutes and warm CI under 3 minutes. Maintain one active
-roadmap, at most 25 active documents, and ADRs of at most 150 lines each.
+Nara v0.1.0 has 25 crates under `crates/`. The main workspace contains 23 of them and the root
+facade. The standalone editor workspace contains `nara_editor` and `nara_editor_viewport`.
+Keep the facade within 1,500 lines and review regular crates above 30,000 lines. Target cold CI
+under 15 minutes and warm CI under 3 minutes. Maintain one active roadmap, at most 25 active
+documents, and ADRs of at most 150 lines each.

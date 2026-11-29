@@ -11,10 +11,12 @@ bytes actually read, so each companion edit invalidates the affected model. A bu
 unavailable optional companion bypasses persistent caching until its inputs can be verified.
 [Baozi I/O adapter](../../crates/nara_import_baozi/src/io.rs)
 
-A save can leave a companion image temporarily invalid. Nara keeps the last usable products
-published after a failed import. When the image becomes readable again, the watcher updates
-the existing handles. The delivery tests changed a glTF buffer, an MTL file, and both external
-images. The native watcher recovered an invalid OBJ texture on its original handle.
+A save can leave a companion image temporarily invalid. A reload prepares every resident
+product from the new bundle before publishing any of them. Failed preparation preserves the
+last usable values, and a watcher notification invalidates older in-flight imports before
+they can publish. When the image becomes readable again, the watcher updates the existing
+handles. The delivery tests change a glTF buffer, an MTL file, and both external images.
+The native watcher recovers an invalid OBJ texture on its original handle.
 [Delivery tests](../../crates/nara_project/tests/baozi_delivery.rs)
 
 ### Mapping to runtime products
@@ -34,10 +36,15 @@ preserves Baozi's typed failure and adds its format detail fields to the diagnos
 Nara. [Geometry conversion](../../crates/nara_import_baozi/src/geometry.rs)
 · [Material conversion](../../crates/nara_import_baozi/src/appearance.rs)
 
-Relay Vault's first Cook failed at `gltf.invalid_accessor`. This Baozi revision requires an
-explicit stride for short-component vertex attributes. The asset generator declares a
-four-byte stride for each packed `JOINTS_0` view before writing the GLB.
-[Asset generator](../../reference-game-3d/tools/generate_assets.py)
+Baozi revision `7baa112` rejects a tightly packed `UNSIGNED_BYTE VEC4` `JOINTS_0` accessor
+whose buffer view omits `byteStride`. A local reproduction adapted from Cesium's `RiggedSimple`
+failed with `gltf.invalid_accessor`. Adding only `byteStride: 4` made Cook succeed. Khronos glTF
+Validator `2.0.0-dev.3.10` reported zero errors for both files. Baozi `59d83757` validated both
+fixtures in strict mode. Nara's integration currently uses `7baa112`, and Relay Vault's asset
+generator declares the four-byte stride for each packed `JOINTS_0` view.
+[Source model](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/RiggedSimple)
+· [Baozi revision](https://github.com/Latias94/baozi/commit/59d83757e3b0f0da3cf440357edac55fcc3e2704)
+· [Asset generator](../../reference-game-3d/tools/generate_assets.py)
 
 ### Texture roles and mipmaps
 
@@ -48,8 +55,18 @@ filtering renormalizes vectors. On block-aligned images the bake uses BC7 for co
 data, BC4 for red-channel occlusion, and BC5 for normals whose positive Z can be reconstructed
 from XY. Other normals keep all three channels. Unaligned images retain RGBA8 mip chains.
 An explicit glTF minification mode without mipmapping still samples only the base level.
+If Baozi cannot generate tangents for one primitive's geometry or UVs, that primitive uses
+the renderer's screen-space derivative fallback. Other primitives retain their tangents.
 [Image baking](../../crates/nara_import_baozi/src/appearance/images.rs)
 · [Sampler mapping](../../crates/nara_import_baozi/src/appearance.rs)
+
+Khronos `MetalRoughSpheresNoTextures` and `WaterBottle` cooked together into a 231-product
+NPAK and passed pixel readback and native presentation on Windows with DX12 and Vulkan. The
+water bottle's four 2048 × 2048 source images produced five texture products because occlusion
+and metallic-roughness share one source. The cold debug Cook spent about ten minutes processing
+the archive. A repeat took 3.3 seconds with both import bundles cached. The example uses a
+release Cook for the large textures.
+[PBR sample instructions](../../README.md#examples-3d-pbr--verification)
 
 ### Baozi interface that would help
 
@@ -82,8 +99,10 @@ or textures during the sample.
 
 `PassTargetKey::with_depth_compare` now lets Fret share Nara's reverse-Z scene depth. The
 offscreen probe renders a `WorldSpace3D` panel in the 3D view overlay and compares `GreaterEqual`
-with an `Always` control and a panel-free capture. Both Windows backends passed the visible and
-mesh-occluded pixel checks. The interactive HUD records into final color as a screen overlay.
+with an `Always` control and a panel-free capture. It projects the panel's logical point through
+the active `Camera3d`, casts the pointer ray back to the same panel transform, and dispatches one
+`Ray3D` action. Back-face and out-of-bounds rays are rejected. The desktop HUD records into final
+color and applies the presented window's safe-area insets as logical root padding.
 [GPU probe](../../examples/fret-bridge/src/gpu_probe.rs)
 
 ### Input and IME
@@ -98,8 +117,9 @@ actual window.
 
 The interactive `native-devices` mode needs the process-owned Gilrs provider for physical
 rumble on Windows and for evdev on Linux. The reusable Windows provider supplies input with
-force feedback disabled. On macOS the bridge uses the main-thread GameController provider,
-which reports rumble as unavailable. [Bridge entry point](../../examples/fret-bridge/src/main.rs)
+force feedback disabled. On macOS the bridge uses the main-thread GameController provider and
+opts into CoreHaptics when the controller exposes supported haptic localities.
+[Bridge entry point](../../examples/fret-bridge/src/main.rs)
 
 Fret receives CJK preedit and commit events. After layout and extraction, the bridge reads
 `UiTree::ime_query()` and publishes its surface-local logical area when the corresponding
@@ -108,6 +128,8 @@ area otherwise. The bridge clears the window intent on surface invalidation. It 
 dictionary segmentation through `fret-core/complex-scripts`. Both Windows backends verified that
 the area grows with the preedit and that committing CJK text changes the presented draw list.
 A test at 2× scale checks the logical bounds of the marked text and the post-commit caret.
+Keyboard shortcuts and control characters stay out of the text field. Windows AltGr remains
+available for text entry. Surface invalidation withdraws both the IME intent and the Fret cursor hint.
 [HUD](../../examples/fret-bridge/src/hud.rs)
 
 Fret also exposes a password IME purpose. Nara's `WindowImeState` carries enablement and a

@@ -15,12 +15,14 @@
 - Put W3C physical key codes, text, mouse, wheel, touch, and lightweight `ActionMap` in `nara_input`.
   Offer optional native gamepads through a shared `GamepadPlugin`. Gilrs supplies Windows
   Gaming Input and Linux evdev. The macOS main thread owns the GameController provider and its
-  ordered callbacks. Remove `nara_gameplay` and its untyped command queues.
+  ordered callbacks. Controllers exposing `GCDeviceHaptics` can use CoreHaptics for opt-in rumble.
+  Remove `nara_gameplay` and its untyped command queues.
   Code-first games install bindings directly and read actions in their systems. A future authored
   binding format can use the same runtime API.
 - Put ECS playback, mixer, bus, spatial, and meter types under `nara_audio`. Use `kira` internally
   with a headless mock backend and keep `kira` types out of public APIs and scene data. Desktop
-  audio uses CPAL, with PipeWire enabled on Linux and ALSA available as its fallback host.
+  audio uses CPAL. On Linux, `audio-device` enables ALSA. `audio-pipewire` enables native PipeWire
+  with ALSA fallback and is included in the full profiles.
 - Run 2D and 3D physics in the fixed simulation stage and publish contacts into one shared queue.
   The `replay` feature provides a fixed-step input resource and compares a game-supplied digest
   after each completed step. The `profiling` feature enables app stage and Bevy system spans.

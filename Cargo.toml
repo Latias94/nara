@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 description = "An open-source game engine written in Rust."
+repository.workspace = true
+readme = "README.md"
+keywords = ["gamedev", "engine", "wgpu", "ecs", "graphics"]
+categories = ["game-engines", "rendering"]
 
 [workspace]
 resolver = "3"
@@ -48,6 +52,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/Latias94/nara"
 
 [workspace.dependencies]
 nara_app = { path = "crates/nara_app" }
