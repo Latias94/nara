@@ -185,7 +185,7 @@ fn native_budget_expiry_returns_the_same_owner_then_retry_observes_destroyed() {
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(session.runtime().state(), RuntimeState::Stopped);
     assert!(!session.is_retired());
-    session = session.into_retired().err().unwrap();
+    session = *session.into_retired().err().unwrap();
     // Moving the incomplete aggregate is allowed; the original native objects move with it.
     let pump = std::ptr::from_ref(session.event_loop.as_ref().unwrap());
     assert_eq!(session.runtime().generation(), generation);

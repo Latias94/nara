@@ -12,8 +12,8 @@ use crate::AudioOutput;
 
 pub(super) enum OutputBackend {
     #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
-    Device(AudioManager<CpalBackend>),
-    Mock(AudioManager<MockBackend>),
+    Device(Box<AudioManager<CpalBackend>>),
+    Mock(Box<AudioManager<MockBackend>>),
 }
 
 impl OutputBackend {
@@ -23,7 +23,7 @@ impl OutputBackend {
             main_track_builder,
             ..Default::default()
         })
-        .map(Self::Device)
+        .map(|manager| Self::Device(Box::new(manager)))
         .map_err(|error| error.to_string())
     }
 
@@ -32,7 +32,7 @@ impl OutputBackend {
             main_track_builder,
             ..Default::default()
         }) {
-            Ok(manager) => Self::Mock(manager),
+            Ok(manager) => Self::Mock(Box::new(manager)),
             Err(never) => match never {},
         }
     }

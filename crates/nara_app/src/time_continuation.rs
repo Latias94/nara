@@ -208,7 +208,7 @@ pub enum RuntimeTimeContinuationError {
     Faulted {
         applied: bool,
         rejection: Option<RuntimeTimeContinuationRejection>,
-        fault: RuntimeFault,
+        fault: Box<RuntimeFault>,
     },
 }
 

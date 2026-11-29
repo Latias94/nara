@@ -581,7 +581,7 @@ fn native_budget_is_independent_of_the_original_runtime_close_policy() {
     assert_eq!(session.runtime().state(), RuntimeState::Stopping);
     let generation = session.runtime().generation();
     let original = session.app.as_ref().unwrap().failure();
-    session = session.into_retired().err().unwrap();
+    session = *session.into_retired().err().unwrap();
     assert_eq!(session.runtime().generation(), generation);
     released.store(true, Ordering::SeqCst);
     assert_eq!(session.execute(), WinitRunProgress::Retired);

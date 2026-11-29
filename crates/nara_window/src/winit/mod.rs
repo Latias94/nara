@@ -347,7 +347,6 @@ impl WinitRunner {
     ///
     /// A Runtime declaring a presentation requirement needs concrete presentation assembly
     /// instead. An incomplete return retains all owners and must be driven again with `execute`.
-    #[must_use]
     pub fn run(self, runtime: RuntimeInstance) -> WinitSession {
         self.run_platform_only(None, runtime)
     }
@@ -356,7 +355,6 @@ impl WinitRunner {
     ///
     /// The supplied owner is retained even if initial validation fails before native use. It is
     /// returned only by [`WinitSession::into_retired`], together with the stopped Runtime.
-    #[must_use]
     pub fn run_on(self, event_loop: WinitEventLoop, runtime: RuntimeInstance) -> WinitSession {
         self.run_platform_only(Some(event_loop), runtime)
     }
@@ -387,7 +385,6 @@ impl WinitRunner {
     }
 
     /// Runs the original native session with its presentation driver until exit or retirement.
-    #[must_use]
     pub fn run_with_presentation_on(
         self,
         runtime: RuntimeInstance,
@@ -402,7 +399,6 @@ impl WinitRunner {
     }
 
     /// Prepares a session that the caller can poll or run with its presentation driver.
-    #[must_use]
     pub fn start_with_presentation_on(
         self,
         runtime: RuntimeInstance,
@@ -885,12 +881,13 @@ impl WinitSession {
     }
 
     /// Extracts the final result without exposing an unfinished Runtime/native aggregate.
-    pub fn into_retired(mut self) -> Result<WinitRetiredSession, Self> {
+    /// An unfinished session is returned as an error so the caller can drive retirement again.
+    pub fn into_retired(mut self) -> Result<WinitRetiredSession, Box<Self>> {
         if !self.is_retired() {
-            return Err(self);
+            return Err(Box::new(self));
         }
         let Some(app) = self.app.take() else {
-            return Err(self);
+            return Err(Box::new(self));
         };
         let result = app.failure().map_or(Ok(app.exit), Err);
         let mut event_loop = self.event_loop.take();

@@ -43,10 +43,10 @@ that manages GameController itself can leave the provider disabled with `.withou
 Closing the runtime removes the handlers it owns. When the event queue fills, the provider
 coalesces axis samples first and reconciles the control state if digital edges exceed capacity.
 
-Standalone games on Linux select `GamepadPlugin::process_owned(false)` to enable evdev. On
-Windows and Linux, pass `true` to enable rumble for devices that support it. This mode relies on
-process exit for the pinned Gilrs worker's final shutdown. Linux builds require `libudev-dev`
-and `pkg-config`.
+Standalone games on Linux select `GamepadPlugin::process_owned(false)` to enable evdev. Use
+`GamepadPlugin::process_owned(true)` to enable rumble on capable devices through Gilrs on Windows
+and Linux or through CoreHaptics on macOS. The pinned Gilrs worker relies on process exit for its
+final shutdown. Linux builds require `libudev-dev` and `pkg-config`.
 
 The default route is the first window and primary seat. Use `GamepadDevices` to check availability
 and assign controllers. Assignments take effect at the start of the next native poll. Use

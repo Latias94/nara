@@ -11,6 +11,88 @@ use super::*;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn invalid_second_target_scratch_is_rejected_before_recording_the_first() {
+    #[derive(nara_ecs::Resource)]
+    struct ScratchDescriptor(PooledTextureDescriptor);
+
+    struct InvalidScratch(RenderFrameTarget);
+
+    impl RenderPass for InvalidScratch {
+        fn scratch_textures(
+            &self,
+            world: &World,
+            frame: &RenderFramePacket,
+            _: Extent2d,
+            _: wgpu::TextureFormat,
+        ) -> Vec<PooledTextureDescriptor> {
+            if frame.target() != self.0 {
+                return Vec::new();
+            }
+            vec![world.resource::<ScratchDescriptor>().0]
+        }
+
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            panic!("invalid scratch must be rejected before recording any overlays");
+        }
+    }
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let views = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    for _ in 0..2 {
+        builder.add_image(
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap(),
+        );
+    }
+    let batch = builder.build().unwrap();
+    let mut renderer = gpu();
+    renderer
+        .passes_mut()
+        .register_overlay(
+            PassId("test.invalid_scratch"),
+            InvalidScratch(batch.packets()[1].target()),
+        )
+        .unwrap();
+
+    let mut world = World::new();
+    let target = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba8Unorm);
+    for descriptor in [
+        PooledTextureDescriptor {
+            format: WgpuImageOutput::FORMAT,
+            usage: wgpu::TextureUsages::STORAGE_BINDING,
+            ..target
+        },
+        PooledTextureDescriptor {
+            size: wgpu::Extent3d {
+                height: 1,
+                ..target.size
+            },
+            dimension: wgpu::TextureDimension::D1,
+            view_dimension: Some(wgpu::TextureViewDimension::D1),
+            ..target
+        },
+        PooledTextureDescriptor {
+            format: wgpu::TextureFormat::Depth32Float,
+            dimension: wgpu::TextureDimension::D3,
+            view_dimension: Some(wgpu::TextureViewDimension::D3),
+            ..target
+        },
+    ] {
+        world.insert_resource(ScratchDescriptor(descriptor));
+        assert!(matches!(
+            renderer.render_frame(&world, &batch, &[]),
+            Err(WgpuRenderError::InvalidTarget(_))
+        ));
+        assert_eq!(renderer.texture_cache_stats(), TextureCacheStats::default());
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
     struct UploadOverlay {
         buffer: wgpu::Buffer,

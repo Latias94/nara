@@ -192,6 +192,7 @@ fn surface_retry_waits_through_earlier_callbacks_and_new_frames() {
     let retry_at = now + SURFACE_RETRY_INTERVAL;
     let mut driver = DesktopPresentationDriver {
         retry_at: Some(retry_at),
+        pending_registration_error: Some("registration error from the retrying frame".into()),
         ..Default::default()
     };
     let handles = BackendWindowHandles::default();
@@ -201,11 +202,13 @@ fn surface_retry_waits_through_earlier_callbacks_and_new_frames() {
         let progress = driver.maintain(&mut runtime, &handles, check_at).unwrap();
         assert_eq!(progress.next_wake, Some(retry_at));
         assert_eq!(driver.last_frame, None);
+        assert!(driver.pending_registration_error.is_some());
     }
     let progress = driver.maintain(&mut runtime, &handles, retry_at).unwrap();
     assert_eq!(progress, Default::default());
     assert!(driver.last_frame.is_some());
     assert!(driver.retry_at.is_none());
+    assert!(driver.pending_registration_error.is_none());
 }
 
 #[test]

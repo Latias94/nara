@@ -81,10 +81,31 @@ impl PooledTextureDescriptor {
         })
     }
 
+    pub(super) fn validate_on(self, context: &GpuContext) -> Result<(), WgpuRenderError> {
+        let device = context.device();
+        let features = device.features();
+        let adapter = context.adapter();
+        // Match WGPU's selection between the backend and WebGPU format tables.
+        let adapter_formats = features
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+            || !adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT);
+        self.validate(device.limits(), features, |format| {
+            if adapter_formats {
+                adapter.get_texture_format_features(format)
+            } else {
+                format.guaranteed_format_features(features)
+            }
+        })
+    }
+
     fn validate(
         self,
         limits: wgpu::Limits,
-        format_flags: impl FnOnce() -> wgpu::TextureFormatFeatureFlags,
+        device_features: wgpu::Features,
+        query_format: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeatures,
     ) -> Result<(), WgpuRenderError> {
         use wgpu::TextureDimension::{D1, D2, D3};
         use wgpu::{TextureUsages, TextureViewDimension};
@@ -108,17 +129,72 @@ impl PooledTextureDescriptor {
         if !allowed || size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
             return Err(WgpuRenderError::Capacity("pooled texture extent"));
         }
+        if (self.dimension != D2 && self.format.is_depth_stencil_format())
+            || (self.dimension == D1
+                && (self.format.is_compressed()
+                    || self.usage.contains(TextureUsages::RENDER_ATTACHMENT)))
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "pooled texture dimension is incompatible with its format or usage",
+            ));
+        }
+        if !device_features.contains(self.format.required_features()) {
+            return Err(WgpuRenderError::InvalidTarget(
+                "pooled texture format requires features not enabled on the device",
+            ));
+        }
+        let format = query_format(self.format);
         if self.mip_level_count == 0
             || self.mip_level_count > size.max_mips(self.dimension)
-            || (self.sample_count != 1 && !format_flags().sample_count_supported(self.sample_count))
+            || !format.flags.sample_count_supported(self.sample_count)
         {
             return Err(WgpuRenderError::InvalidTarget(
                 "invalid pooled texture mip or sample count",
             ));
         }
-        if self.usage.is_empty() || !TextureUsages::all().contains(self.usage) {
+        let (mut width_multiple, mut height_multiple) = if self.format.is_compressed() {
+            self.format.block_dimensions()
+        } else {
+            self.format.size_multiple_requirement()
+        };
+        if self.format.is_multi_planar_format() {
+            width_multiple <<= self.mip_level_count - 1;
+            height_multiple <<= self.mip_level_count - 1;
+        }
+        if !size.width.is_multiple_of(width_multiple)
+            || !size.height.is_multiple_of(height_multiple)
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "pooled texture extent is incompatible with its format",
+            ));
+        }
+        let usage_supported = !self.usage.is_empty()
+            && match self.format.planes() {
+                // WGPU requires each plane's format to support the requested usage.
+                Some(planes) => (0..planes).all(|plane| {
+                    wgpu::TextureAspect::from_plane(plane)
+                        .and_then(|aspect| self.format.aspect_specific_format(aspect))
+                        .is_some_and(|format| {
+                            device_features.contains(format.required_features())
+                                && query_format(format).allowed_usages.contains(self.usage)
+                        })
+                }),
+                None => format.allowed_usages.contains(self.usage),
+            };
+        if !usage_supported {
             return Err(WgpuRenderError::InvalidTarget(
                 "invalid pooled texture usage",
+            ));
+        }
+        if self.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT)
+            && (self.dimension != D2
+                || self.mip_level_count != 1
+                || size.depth_or_array_layers != 1
+                || self.usage
+                    != TextureUsages::TRANSIENT_ATTACHMENT | TextureUsages::RENDER_ATTACHMENT)
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "transient attachments require a single-mip, single-layer 2D render attachment",
             ));
         }
 
@@ -281,24 +357,9 @@ impl TextureCache {
         }
         let device = context.device();
         let descriptor = descriptor.normalized();
-        descriptor.validate(device.limits(), || {
-            let features = device.features();
-            let adapter = context.adapter();
-            // Match WGPU's selection between the backend and WebGPU format tables.
-            if features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-                || !adapter
-                    .get_downlevel_capabilities()
-                    .flags
-                    .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT)
-            {
-                adapter.get_texture_format_features(descriptor.format).flags
-            } else {
-                descriptor.format.guaranteed_format_features(features).flags
-            }
-        })?;
         let cached = {
             let mut idle = self.0.lock().unwrap_or_else(|error| error.into_inner());
-            if idle.device.get_or_insert_with(|| device.clone()) != device {
+            if idle.device.as_ref().is_some_and(|owner| owner != device) {
                 return Err(WgpuRenderError::InvalidTarget(
                     "texture pool belongs to another device",
                 ));
@@ -306,7 +367,6 @@ impl TextureCache {
             if idle.active == MAX_ACTIVE_TEXTURES {
                 return Err(WgpuRenderError::TargetsBusy);
             }
-            idle.active += 1;
             let cached = idle
                 .textures
                 .iter()
@@ -315,8 +375,11 @@ impl TextureCache {
             if cached.is_some() {
                 idle.reused += 1;
             } else {
+                descriptor.validate_on(context)?;
+                idle.device.get_or_insert_with(|| device.clone());
                 idle.created += 1;
             }
+            idle.active += 1;
             cached
         };
         let cached = cached.unwrap_or_else(|| {
@@ -427,11 +490,9 @@ mod tests {
     }
 
     fn validate(descriptor: PooledTextureDescriptor) -> Result<(), WgpuRenderError> {
-        descriptor.validate(wgpu::Limits::default(), || {
-            descriptor
-                .format
-                .guaranteed_format_features(wgpu::Features::empty())
-                .flags
+        let features = wgpu::Features::empty();
+        descriptor.validate(wgpu::Limits::default(), features, |format| {
+            format.guaranteed_format_features(features)
         })
     }
 
@@ -526,6 +587,83 @@ mod tests {
             assert!(
                 matches!(validate(invalid), Err(WgpuRenderError::InvalidTarget(_))),
                 "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unavailable_formats_and_format_specific_usages() {
+        let compressed = PooledTextureDescriptor {
+            format: TextureFormat::Bc1RgbaUnorm,
+            usage: TextureUsages::TEXTURE_BINDING,
+            ..target()
+        };
+        assert!(matches!(
+            validate(compressed),
+            Err(WgpuRenderError::InvalidTarget(_))
+        ));
+
+        let storage = PooledTextureDescriptor {
+            usage: TextureUsages::STORAGE_BINDING,
+            ..target()
+        };
+        assert!(validate(storage).is_ok());
+        assert!(matches!(
+            validate(PooledTextureDescriptor {
+                format: TextureFormat::Rgba8UnormSrgb,
+                ..storage
+            }),
+            Err(WgpuRenderError::InvalidTarget(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_incompatible_dimensions_and_multiplanar_mip_extents() {
+        let target = target();
+        for invalid in [
+            PooledTextureDescriptor {
+                size: wgpu::Extent3d {
+                    height: 1,
+                    ..target.size
+                },
+                dimension: TextureDimension::D1,
+                view_dimension: Some(TextureViewDimension::D1),
+                ..target
+            },
+            PooledTextureDescriptor {
+                format: TextureFormat::Depth32Float,
+                dimension: TextureDimension::D3,
+                view_dimension: Some(TextureViewDimension::D3),
+                ..target
+            },
+        ] {
+            assert!(matches!(
+                validate(invalid),
+                Err(WgpuRenderError::InvalidTarget(_))
+            ));
+        }
+
+        let features = wgpu::Features::TEXTURE_FORMAT_NV12;
+        for (width, valid) in [(8, true), (6, false), (7, false)] {
+            let descriptor = PooledTextureDescriptor {
+                size: wgpu::Extent3d {
+                    width,
+                    ..target.size
+                },
+                format: TextureFormat::NV12,
+                view_aspect: TextureAspect::Plane0,
+                usage: TextureUsages::TEXTURE_BINDING,
+                mip_level_count: 2,
+                ..target
+            };
+            assert_eq!(
+                descriptor
+                    .validate(wgpu::Limits::default(), features, |format| {
+                        format.guaranteed_format_features(features)
+                    })
+                    .is_ok(),
+                valid,
+                "{descriptor:?}"
             );
         }
     }

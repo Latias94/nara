@@ -349,7 +349,11 @@ impl Renderer {
         {
             return Ok(Arc::clone(plan));
         }
-        let plan = Arc::new(declaration.compile()?);
+        let plan = declaration.compile()?;
+        for slot in plan.graph.slot_descriptors() {
+            slot.validate_on(&self.context)?;
+        }
+        let plan = Arc::new(plan);
         if self.plans.len() == 8 {
             self.plans.remove(0);
         }

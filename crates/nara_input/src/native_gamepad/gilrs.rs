@@ -50,13 +50,14 @@ impl Backend {
                 .with_default_filters(false)
                 .set_update_state(false)
                 .build()
+                .map_err(Box::new)
         }) {
             Ok(Ok(gilrs)) => gilrs,
             Ok(Err(error)) => {
                 // The dummy backend may have started the force-feedback worker. All other
                 // build errors in this Gilrs version precede process-owned worker creation.
                 let worker_started =
-                    force_feedback && matches!(&error, ::gilrs::Error::NotImplemented(_));
+                    force_feedback && matches!(error.as_ref(), ::gilrs::Error::NotImplemented(_));
                 if claim_process && !worker_started {
                     PROCESS_BACKEND_CLAIMED.store(false, Ordering::Relaxed);
                 }

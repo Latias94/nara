@@ -153,7 +153,10 @@ impl DesktopPresentationDriver {
                     });
                 }
                 FrameProgress::Retry => self.retry_at = now.checked_add(SURFACE_RETRY_INTERVAL),
-                FrameProgress::Skipped => self.last_frame = Some(index),
+                FrameProgress::Skipped => {
+                    self.pending_registration_error = None;
+                    self.last_frame = Some(index);
+                }
             }
         }
         let mut next_wake = self.retry_at;

@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, time::Duration};
 use nara_app::AppExitRequests;
 use nara_ecs::{Local, NonSendMut, Res, bevy_ecs::message::MessageReader};
 
-use super::{GamepadDevice, GamepadDevices, MAX_DEVICES, NativeGamepads};
+use super::{GamepadDevice, GamepadDevices, GamepadRoute, MAX_DEVICES, NativeGamepads};
 use crate::{GamepadRumble, InputEdge, InputEdgeKind, InputFrame, InputWindowEvent, InputWindowId};
 
 pub(super) fn apply_native_rumble(
@@ -32,15 +32,8 @@ pub(super) fn apply_native_rumble(
         messages.read().copied(),
     );
     for (device, request) in devices.iter().zip(pending) {
-        #[cfg(target_os = "macos")]
-        if device.route != device.emitted_route {
-            backend.stop_rumble(device);
-            continue;
-        }
-        let permitted = device.supports_rumble()
-            && device
-                .emitted_route
-                .is_some_and(|route| focus.permits(route.window));
+        let permitted =
+            device.supports_rumble() && focus.permits(device.route, device.emitted_route);
         match (permitted, request) {
             (false, _) | (_, Some(Request::Stop)) => backend.stop_rumble(device),
             (true, Some(Request::Play(pulse))) => backend.update_rumble(device, Some(pulse)),
@@ -132,8 +125,12 @@ impl RumbleFocus {
         }
     }
 
-    fn permits(&self, window: InputWindowId) -> bool {
-        !self.blocked.contains(&window) && !self.lost_this_frame.contains(&window)
+    fn permits(&self, route: Option<GamepadRoute>, emitted: Option<GamepadRoute>) -> bool {
+        route == emitted
+            && route.is_some_and(|route| {
+                !self.blocked.contains(&route.window)
+                    && !self.lost_this_frame.contains(&route.window)
+            })
     }
 }
 
@@ -179,24 +176,38 @@ mod tests {
     fn rumble_stays_suppressed_after_window_loss_until_a_fresh_focused_frame() {
         let window = InputWindowId::PRIMARY;
         let other = InputWindowId::new(2);
+        let route = |window| Some(GamepadRoute::new(window, InputSeatId::PRIMARY));
+        let permitted = |focus: &RumbleFocus, window| focus.permits(route(window), route(window));
         let edge =
             |event| InputEdge::new(window, InputSeatId::PRIMARY, InputEdgeKind::Window(event));
         let mut focus = RumbleFocus::default();
-        assert!(focus.permits(window));
+        assert!(permitted(&focus, window));
         focus.observe(&[edge(InputWindowEvent::Focused(false))]);
-        assert!(!focus.permits(window));
-        assert!(focus.permits(other));
+        assert!(!permitted(&focus, window));
+        assert!(permitted(&focus, other));
         focus.observe(&[]);
-        assert!(!focus.permits(window));
+        assert!(!permitted(&focus, window));
         focus.observe(&[
             edge(InputWindowEvent::CloseRequested),
             edge(InputWindowEvent::Focused(true)),
         ]);
-        assert!(!focus.permits(window));
+        assert!(!permitted(&focus, window));
         focus.observe(&[]);
-        assert!(focus.permits(window));
+        assert!(permitted(&focus, window));
         focus.observe(&[edge(InputWindowEvent::SurfaceRetired)]);
         focus.observe(&[]);
-        assert!(!focus.permits(window));
+        assert!(!permitted(&focus, window));
+    }
+
+    #[test]
+    fn rumble_waits_until_the_native_poll_emits_the_new_assignment() {
+        let window = InputWindowId::PRIMARY;
+        let old = Some(GamepadRoute::new(window, InputSeatId::PRIMARY));
+        let new = Some(GamepadRoute::new(window, InputSeatId::new(2)));
+        let focus = RumbleFocus::default();
+        assert!(focus.permits(old, old));
+        assert!(!focus.permits(new, old));
+        assert!(!focus.permits(None, old));
+        assert!(focus.permits(new, new));
     }
 }

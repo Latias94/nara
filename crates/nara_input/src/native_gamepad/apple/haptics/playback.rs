@@ -118,18 +118,18 @@ impl<O: HapticOutput> Playback<O> {
                 }
                 None => {}
             },
-            Phase::Stopping(completion) => match completion.result() {
-                Some(true) => {
-                    self.output.release_player();
-                    self.phase = Phase::Stopped;
-                }
-                Some(false) => {
+            Phase::Stopping(completion) => {
+                let Some(succeeded) = completion.result() else {
+                    return Ok(());
+                };
+                if !succeeded && !self.output.take_invalidation() {
                     self.pending = None;
                     self.phase = Phase::StopFailed;
                     return Err("CoreHaptics stop failed".into());
                 }
-                None => {}
-            },
+                self.output.release_player();
+                self.phase = Phase::Stopped;
+            }
             _ => {}
         }
         if matches!(self.phase, Phase::Running { .. } | Phase::StopFailed)
@@ -325,6 +325,45 @@ mod tests {
             playback.stop_progress(),
             RuntimeCloseProgress::CompleteWithError { .. }
         ));
+    }
+
+    #[test]
+    fn invalidation_during_failed_stop_completes_close() {
+        let now = Instant::now();
+        let mut playback = Playback::new(SimulatedOutput::default());
+        playback.advance(Request::Play(STRONG), now).unwrap();
+        playback.output.started.take().unwrap().finish(true);
+        playback.advance(Request::Maintain, now).unwrap();
+        playback.advance(Request::Stop, now).unwrap();
+        assert_eq!(playback.stop_progress(), RuntimeCloseProgress::Pending);
+
+        playback.output.invalidated = true;
+        playback.output.stopped.take().unwrap().finish(false);
+        playback.advance(Request::Stop, now).unwrap();
+        assert_eq!(playback.stop_progress(), RuntimeCloseProgress::Complete);
+    }
+
+    #[test]
+    fn invalidation_confirming_stop_preserves_only_a_fresh_pulse() {
+        let now = Instant::now();
+        for (elapsed, restarts) in [(Duration::ZERO, true), (PENDING_PULSE_LIFETIME, false)] {
+            let mut playback = Playback::new(SimulatedOutput::default());
+            playback.advance(Request::Play(STRONG), now).unwrap();
+            playback.output.started.take().unwrap().finish(true);
+            playback.advance(Request::Maintain, now).unwrap();
+            playback.advance(Request::Stop, now).unwrap();
+            playback.advance(Request::Play(WEAK), now).unwrap();
+
+            playback.output.invalidated = true;
+            playback.output.stopped.take().unwrap().finish(false);
+            playback.advance(Request::Maintain, now + elapsed).unwrap();
+            assert_eq!(playback.output.started.is_some(), restarts);
+            if let Some(started) = playback.output.started.take() {
+                started.finish(true);
+                playback.advance(Request::Maintain, now + elapsed).unwrap();
+                assert_eq!(playback.output.pulses, [STRONG, WEAK]);
+            }
+        }
     }
 
     #[test]

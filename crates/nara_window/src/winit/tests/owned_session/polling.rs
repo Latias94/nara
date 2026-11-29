@@ -1037,7 +1037,7 @@ fn incomplete_runtime_close_stays_with_the_original_owner_until_explicit_retry()
     }
     session.request_close();
     assert_eq!(session.app.as_ref().unwrap().retirement_deadline, deadline);
-    session = session.into_retired().unwrap_err();
+    session = *session.into_retired().unwrap_err();
     assert_eq!(session.runtime().generation(), generation);
     assert_eq!(session.execute(), WinitRunProgress::Retired);
     assert!(polls.load(Ordering::SeqCst) > before);

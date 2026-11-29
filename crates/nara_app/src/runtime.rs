@@ -705,7 +705,7 @@ impl RuntimeInstance {
             return Err(RuntimeTimeContinuationError::Faulted {
                 applied,
                 rejection: outcome.output.err(),
-                fault,
+                fault: Box::new(fault),
             });
         }
         Ok(outcome.output?)
@@ -738,7 +738,7 @@ fn continuation_fault(fault: RuntimeFault) -> RuntimeTimeContinuationError {
     RuntimeTimeContinuationError::Faulted {
         applied: false,
         rejection: None,
-        fault,
+        fault: Box::new(fault),
     }
 }
 
