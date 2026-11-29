@@ -1095,6 +1095,15 @@ logical-root mode passed 20 additional runs. The hosted Windows GPU host job als
 including the original A and B producer GPU readbacks.
 [Open-GPUI Windows GPU host job](https://github.com/Latias94/open-gpui/actions/runs/46272202050/job/141376863686)
 
+The release follow-up exercises typed editor error sources and UUID dependency reads in Cook.
+Windows passed 510 selected runtime and authoring tests and 100 RenderCore tests on each of DX12
+and Vulkan. Eight simulated CoreHaptics playback tests passed, and the macOS ARM64 gamepad and
+CoreHaptics test targets cross-compiled. Ubuntu 26.04 under WSL2 passed all 10 workspace doctests
+with all features, including the acquired-surface borrow check. Strict Clippy passed for all
+workspace features and targets. Workspace Rustdoc generated the `debug_draw` facade page with
+strict intra-doc links. The generated starter passed its manifest and sidecar check, compiled in
+source and cooked modes, and resolved one crates.io WGPU package at `30.0.2` across targets.
+
 Release sign-off requires native Linux hardware results, macOS hardware results for Metal,
 CoreAudio, GameController, and physical CoreHaptics output, and a timed cold hosted run of
 the release candidate. Tag `v0.1.0` after those gates pass.

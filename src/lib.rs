@@ -40,6 +40,9 @@ pub use {nara_app as app, nara_asset as asset, nara_core as core, nara_ecs as ec
 pub use {nara_app::tasks, nara_reflect as reflect, nara_scene as scene};
 
 #[cfg(feature = "runtime-core")]
+extern crate self as nara;
+
+#[cfg(feature = "runtime-core")]
 #[doc(hidden)]
 pub mod __macro_support {
     pub use nara_reflect::__macro_support::*;

@@ -110,6 +110,10 @@ jobs:
         run: |
           cargo run --locked -p nara_project -- new "$RUNNER_TEMP/smoke-game" --package smoke-game --nara-checkout .
           cargo run --locked -p nara_project -- check "$RUNNER_TEMP/smoke-game"
+          cargo check --manifest-path "$RUNNER_TEMP/smoke-game/Cargo.toml" --features desktop --all-targets
+          cargo check --manifest-path "$RUNNER_TEMP/smoke-game/Cargo.toml" --locked --no-default-features --features desktop --bin game
+          wgpu=$(cargo tree --manifest-path "$RUNNER_TEMP/smoke-game/Cargo.toml" --locked --target all --features desktop --invert wgpu --depth 0 --color never)
+          test "$wgpu" = 'wgpu v30.0.2'
       - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
         if: runner.os == 'macOS'
         with:
@@ -166,7 +170,7 @@ jobs:
       - run: rustup toolchain install 1.95.0 --profile minimal
       - uses: *rust-cache
         with:
-          key: ${{ matrix.suite }}
+          key: ${{ matrix.suite }}${{ (matrix.suite == 'overlays' || matrix.suite == 'relay-vault') && format('-{0}', hashFiles('Cargo.lock')) || '' }}
           workspaces: ${{ matrix.cache-workspace }}
       - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
         with:
@@ -338,7 +342,7 @@ jobs:
       matrix:
         include:
           - project: workspace
-            args: --workspace
+            args: --workspace --all-features
             cache-workspace: . -> target
           - project: reference-game
             args: --manifest-path reference-game/Cargo.toml --features desktop
@@ -361,7 +365,7 @@ jobs:
       - name: Install Linux dependencies
         run: >-
           sudo apt-get update && sudo apt-get install --yes --no-install-recommends
-          libasound2-dev libudev-dev pkg-config
+          libasound2-dev libclang-dev libpipewire-0.3-dev libudev-dev pkg-config
       - run: cargo clippy ${{ matrix.args }} --locked --all-targets -- -D warnings
 
   rustdoc:
@@ -371,7 +375,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [full-2d, full-3d]
+        include:
+          - profile: workspace
+            args: --workspace --all-features
+          - profile: full-2d
+            args: -p nara --no-default-features --features full-2d
+          - profile: full-3d
+            args: -p nara --no-default-features --features full-3d
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -385,7 +395,7 @@ jobs:
         run: >-
           sudo apt-get update && sudo apt-get install --yes --no-install-recommends
           libasound2-dev libclang-dev libpipewire-0.3-dev libudev-dev pkg-config
-      - run: cargo test --doc --locked -p nara --no-default-features --features ${{ matrix.profile }}
+      - run: cargo test --doc --locked ${{ matrix.args }}
       - env:
           RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links
-        run: cargo doc --locked --no-deps -p nara --no-default-features --features ${{ matrix.profile }}
+        run: cargo doc --locked --no-deps ${{ matrix.args }}

@@ -28,12 +28,17 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
   to record layout information when forwarding native key events or their paired text.
 - Declare custom `RenderPass::scratch_textures` from its world and frame packet before preparation.
   The renderer uses that declaration to check the whole submission's texture capacity.
+- Resume an unfinished `WinitSession::into_retired` result through its boxed session. Use
+  `RuntimeTimeContinuationError::fault()` to inspect the runtime fault in a failed continuation.
+- Match `ProjectError::PrefabDependent` and `ProjectError::AuthoredDocument` as tuple variants.
+  Their context holds the document path, and `Error::source()` exposes the original typed error.
 - Resolve crates.io `wgpu = "=30.0.2"` in Nara, Fret, and Open-GPUI integrations that exchange WGPU types.
 - Run Cook or Export again to regenerate NMDL, NIMG, NMAT3, and NTLS as version 2 products.
 
 ### Platform verification
 
 Windows desktop paths have native verification. Linux software Vulkan passed under WSL2 and in
-the hosted overlay job. The hosted macOS workspace, gamepad state, and audio startup tests passed.
+the hosted render, overlay, and Relay Vault jobs. The hosted macOS workspace, gamepad state, and
+audio startup tests passed.
 The [release verification record](docs/plans/v2-refactor-master-plan.md#v010-release-candidate)
 tracks native Linux and macOS hardware sign-off.

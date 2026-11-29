@@ -986,7 +986,7 @@ fn foreground_tile_follows_actor_by_layer() {
         layer: 1,
         ..queued_item(1)
     };
-    let mut items = vec![foreground_tile.clone(), actor.clone()];
+    let mut items = [foreground_tile.clone(), actor.clone()];
 
     items.sort_by(compare_queued_sprite_items);
 
@@ -998,7 +998,7 @@ fn foreground_tile_follows_actor_by_layer() {
 
 #[test]
 fn y_sort_is_total_and_stays_within_layer_and_sort_group() {
-    let mut items = vec![
+    let mut items = [
         QueuedSpriteItem {
             world_sort_y: -10.0,
             kind: SpriteBatchKind::Tilemap,

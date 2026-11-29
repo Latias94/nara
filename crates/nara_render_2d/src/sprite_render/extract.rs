@@ -7,10 +7,10 @@ use crate::sprite::{NineSlice, Sprite, SpriteScaleMode};
 use crate::tilemap::{TileCoord, TileIndex, TileSet, Tilemap};
 use nara_asset::{AssetStates, Assets, Handle};
 use nara_core::{Affine2, Color, Vec2};
-use nara_ecs::bevy_ecs::{
-    entity::EntityHashSet, entity_disabling::Disabled, error::BevyError, query::Allow,
+use nara_ecs::{
+    Entity, Or, Query, Res, ResMut, Resource, SystemParam, With,
+    bevy_ecs::{entity::EntityHashSet, entity_disabling::Disabled, error::BevyError, query::Allow},
 };
-use nara_ecs::{Entity, Or, Query, Res, ResMut, Resource, With};
 use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
 
 use crate::sprite_render::{
@@ -44,6 +44,13 @@ type SpriteSources<'w, 's> = Query<
 type SourceHierarchy<'w, 's> =
     Query<'w, 's, (Option<&'static ChildOf>, Option<&'static Children>), Allow<Disabled>>;
 
+#[derive(SystemParam)]
+pub(crate) struct SpriteAssets<'w> {
+    tilesets: Option<Res<'w, Assets<TileSet>>>,
+    states: Option<Res<'w, AssetStates>>,
+    images: Option<Res<'w, Assets<ImageAsset>>>,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("sprite, tilemap, or particle emitter entity {0:?} has no GlobalTransform2d")]
 struct MissingGlobalTransform(Entity);
@@ -54,10 +61,13 @@ pub(crate) fn extract_sprites(
     mut scratch: ResMut<ExtractedSpriteScratch>,
     sources: SpriteSources,
     hierarchy: SourceHierarchy,
-    tilesets: Option<Res<Assets<TileSet>>>,
-    states: Option<Res<AssetStates>>,
-    images: Option<Res<Assets<ImageAsset>>>,
+    assets: SpriteAssets,
 ) -> Result<(), BevyError> {
+    let SpriteAssets {
+        tilesets,
+        states,
+        images,
+    } = assets;
     let scratch = &mut *scratch;
     scratch.sprites.clear();
     scratch.stats = SpriteRenderStats::default();

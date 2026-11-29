@@ -43,6 +43,8 @@
 //! declaration order and decode directly into Rust values. The enclosing format owns component
 //! framing and schema hash checks.
 
+extern crate self as nara_reflect;
+
 mod asset_reference;
 mod authoring;
 #[cfg(feature = "postcard")]

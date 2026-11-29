@@ -64,7 +64,7 @@ fn setup(world: &mut World) -> nara::ecs::bevy_ecs::error::Result {
         .map(|color| TileCell::new(TileIndex::new(1)).with_color(color));
     for x in -10..10 {
         for y in -5..5 {
-            floor.set_cell(TileCoord::new(x, y), cells[((x + y) & 1) as usize].clone());
+            floor.set_cell(TileCoord::new(x, y), cells[((x + y) & 1) as usize]);
         }
     }
     world.spawn((floor, Transform2d::default()));

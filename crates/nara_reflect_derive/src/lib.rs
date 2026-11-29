@@ -1038,14 +1038,14 @@ fn support_path(explicit: Option<Path>) -> Result<TokenStream2> {
         return Ok(quote!(#path::__macro_support));
     }
     for package in ["nara_reflect", "nara"] {
-        match crate_name(package) {
-            Ok(FoundCrate::Itself) => return Ok(quote!(crate::__macro_support)),
-            Ok(FoundCrate::Name(name)) => {
-                let ident = Ident::new(&name, Span::call_site());
-                return Ok(quote!(::#ident::__macro_support));
-            }
-            Err(_) => {}
-        }
+        // The package's doctests compile in an external crate. Both libraries alias their
+        // own crate name so this path also works when expanding inside the library itself.
+        let name = match crate_name(package) {
+            Ok(FoundCrate::Itself) => Ident::new(package, Span::call_site()),
+            Ok(FoundCrate::Name(name)) => Ident::new(&name, Span::call_site()),
+            Err(_) => continue,
+        };
+        return Ok(quote!(::#name::__macro_support));
     }
     Err(Error::new(
         Span::call_site(),

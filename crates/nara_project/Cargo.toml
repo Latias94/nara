@@ -74,6 +74,8 @@ workflow = [
 name = "nara"
 path = "src/bin/nara.rs"
 required-features = ["workflow"]
+# The CLI name shares the facade library's rustdoc output path.
+doc = false
 
 [[example]]
 name = "cook_pbr_fixture"

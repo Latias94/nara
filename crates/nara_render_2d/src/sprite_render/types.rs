@@ -134,10 +134,13 @@ impl TextureUvRect {
     }
 }
 
+type CapturedTileChunks =
+    BTreeMap<(Entity, TileChunkCoord), (DirtyTileChunk, Arc<[SpriteInstance]>)>;
+
 #[derive(Debug, Default, Clone, PartialEq, Resource)]
 pub struct ExtractedSprites {
     sprites: Vec<ExtractedSprite>,
-    tile_chunks: BTreeMap<(Entity, TileChunkCoord), (DirtyTileChunk, Arc<[SpriteInstance]>)>,
+    tile_chunks: CapturedTileChunks,
     tile_offsets: Vec<usize>,
 }
 

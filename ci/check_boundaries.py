@@ -1,5 +1,6 @@
 """Check the v2 dependency boundaries and keep retired patterns out of new Rust code."""
 
+from collections import defaultdict
 from pathlib import Path
 import re
 import subprocess
@@ -108,7 +109,14 @@ def check_release_files():
         if not Path(name).is_file():
             raise SystemExit(f"The workspace is missing {name}")
     starter = Path("crates/nara_project/src/workflow/template/Cargo.toml.in")
-    if re.search(r"(?m)^\s*wgpu\s*=\s*\{[^}]*\bgit\s*=", starter.read_text(encoding="utf-8")):
+    manifest = tomllib.loads(starter.read_text(encoding="utf-8").format_map(
+        defaultdict(lambda: '"placeholder"'),
+    ))
+    if any(
+        name == "wgpu" or (isinstance(source, dict) and source.get("package") == "wgpu")
+        for registry in manifest.get("patch", {}).values()
+        for name, source in registry.items()
+    ):
         raise SystemExit(f"{starter} overrides the registry WGPU release")
 
 
@@ -132,7 +140,7 @@ if __name__ == "__main__":
     fret = r"fret(?:[-_]|$)"
     shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$|{model_parser}|{fret}")
     export_assets = re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image|block_compression)$")
-    native_devices = r"cpal|gilrs|objc2-game-controller|pipewire"
+    native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     check_dependencies(
         "nara", re.compile(rf"{export_assets.pattern}|^(?:nara_render_.*|nara_window|nara_audio|nara_ui|wgpu|winit|{native_devices})$"),
         "--no-default-features", "--features", "headless",
