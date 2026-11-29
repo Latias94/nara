@@ -18,8 +18,8 @@ pub(super) fn load(app: &mut App, path: &Path) -> Result<DemoMesh, Box<dyn Error
     app.set_asset_source(RuntimeAssetSource::from_npak(path)?)?;
     let world = app.world_mut()?;
     let model = get::<ModelAsset>(world, AssetProductRef::primary(MODEL.parse()?))?;
-    let [node] = model.nodes() else {
-        return Err("expected one model node in the fixture".into());
+    let [node, joint] = model.nodes() else {
+        return Err("expected one mesh node and one joint in the fixture".into());
     };
     let [primitive] = node.primitives.as_slice() else {
         return Err("expected one mesh primitive in the fixture".into());
@@ -38,7 +38,11 @@ pub(super) fn load(app: &mut App, path: &Path) -> Result<DemoMesh, Box<dyn Error
     for (texture, _) in material.dependencies() {
         load_asset_product_sync::<ImageAsset>(world, texture)?;
     }
-    let skeleton = get::<SkeletonAsset>(world, node.skeleton.ok_or("fixture skeleton is absent")?)?;
+    let skin = node.skin.as_ref().ok_or("fixture skin is absent")?;
+    if skin.joints != [1] || joint.parent != Some(0) {
+        return Err("expected the fixture joint to be bound under the mesh node".into());
+    }
+    let skeleton = get::<SkeletonAsset>(world, skin.skeleton)?;
     mesh.validate_skin(&skeleton)?;
     let [bone] = skeleton.joints() else {
         return Err("expected one joint in the fixture".into());
@@ -60,7 +64,7 @@ pub(super) fn load(app: &mut App, path: &Path) -> Result<DemoMesh, Box<dyn Error
     })
 }
 
-fn get<T: Asset + Clone>(
+pub(super) fn get<T: Asset + Clone>(
     world: &mut World,
     reference: AssetProductRef,
 ) -> Result<Arc<T>, Box<dyn Error>> {

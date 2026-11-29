@@ -24,6 +24,9 @@ use nara::{
 #[cfg(feature = "scene-cooked")]
 #[path = "pbr_demo/cooked.rs"]
 mod cooked;
+#[cfg(feature = "scene-cooked")]
+#[path = "pbr_demo/imported.rs"]
+mod imported;
 #[path = "pbr_demo/skin_probe.rs"]
 mod skin_probe;
 #[cfg(all(feature = "render-2d", feature = "gpu-timestamps"))]
@@ -43,6 +46,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut app = App::new();
     let mut arguments = std::env::args_os().skip(1);
     let mode = arguments.next();
+    if mode.as_deref() == Some(OsStr::new("--verify-model")) {
+        #[cfg(feature = "scene-cooked")]
+        return imported::verify(app, arguments);
+        #[cfg(not(feature = "scene-cooked"))]
+        return Err("--verify-model requires the scene-cooked feature".into());
+    }
     if mode
         .as_deref()
         .is_some_and(|mode| mode == "--verify" || mode == "--verify-cooked" || mode == "--stress")

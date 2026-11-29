@@ -84,7 +84,7 @@ struct ProductLinks {
     tile_counts: BTreeMap<AssetProductRef, usize>,
     sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
     product_kinds: Vec<(AssetProductRef, AssetProductRef, NpakEntryKind)>,
-    skins: BTreeMap<(AssetProductRef, AssetProductRef), AssetProductRef>,
+    skins: BTreeMap<(AssetProductRef, AssetProductRef, usize), AssetProductRef>,
 }
 
 impl ProductLinks {
@@ -192,7 +192,7 @@ impl Cooker {
             }
         }
         let mut skeletons = BTreeMap::new();
-        for ((mesh, skeleton), owner) in links.skins {
+        for ((mesh, skeleton, joints), owner) in links.skins {
             check_stop(stop)?;
             let payload = |reference| {
                 pack.get(&reference)
@@ -207,6 +207,12 @@ impl Cooker {
                         .map_err(|error| asset.error(error))?,
                 ),
             };
+            if skeleton.joints().len() != joints {
+                return Err(asset.error(format!(
+                    "model {owner} binds {joints} joint nodes to a skeleton with {} joints",
+                    skeleton.joints().len(),
+                )));
+            }
             MeshAsset::from_cooked(payload(mesh)?)
                 .and_then(|mesh| mesh.validate_skin(skeleton).map_err(Into::into))
                 .map_err(|error| {
@@ -376,11 +382,11 @@ impl Cooker {
             NpakEntryKind::Model => {
                 let model = ModelAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 for node in model.nodes() {
-                    if let Some(skeleton) = node.skeleton {
+                    if let Some(skin) = &node.skin {
                         for primitive in &node.primitives {
                             links
                                 .skins
-                                .entry((primitive.mesh, skeleton))
+                                .entry((primitive.mesh, skin.skeleton, skin.joints.len()))
                                 .or_insert(reference);
                         }
                     }

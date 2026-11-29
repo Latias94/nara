@@ -1,0 +1,16 @@
+[package]
+name = "nara_import_baozi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[target.'cfg(any(unix, windows))'.dependencies]
+baozi = { git = "https://github.com/Latias94/baozi", rev = "7baa112657b75550ced932ce515f85150a930153", default-features = false, features = ["all-formats", "postprocess"] }
+image = { workspace = true, features = ["jpeg"] }
+nara_asset = { workspace = true, features = ["authoring", "cooked"] }
+nara_core.workspace = true
+nara_reflect.workspace = true
+nara_scene = { workspace = true, features = ["cooked"] }
+thiserror.workspace = true
+uuid = { workspace = true, features = ["v5"] }

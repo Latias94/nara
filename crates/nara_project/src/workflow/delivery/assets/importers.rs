@@ -124,6 +124,8 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
         NpakEntryKind::Raw,
         |bytes, _| Ok((bytes.to_vec(), Vec::new())),
     )?;
+    #[cfg(feature = "baozi-importer")]
+    nara_import_baozi::register(&mut importers)?;
     Ok(importers)
 }
 

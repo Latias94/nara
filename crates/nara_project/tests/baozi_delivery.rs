@@ -1,0 +1,506 @@
+#![cfg(all(
+    feature = "baozi-importer",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+
+use std::{
+    fs,
+    path::Path,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use nara_app::App;
+use nara_asset::{
+    AssetAppExt, AssetLoader, AssetMeta, AssetPlugin, AssetProductRef, AssetStates, Assets,
+    ImporterRegistry, LoadState, NpakEntryKind, PreparedAsset, RuntimeAssetSource,
+    cooked::NpakArchive,
+    image::{ImageAsset, ImageAssetLoader, ImageColorSpace, ImageExtent},
+    load_asset_product_sync,
+    model::{
+        Material3dAsset, Material3dAssetLoader, MeshAsset, MeshAssetLoader, MeshTopology,
+        ModelAsset, ModelAssetLoader, ModelPrimitive, SkeletonAssetLoader,
+        register_model_asset_loaders,
+    },
+    prepare_asset_product,
+    watch::ProjectImportWatchPlugin,
+};
+use nara_core::{Color, Quat, Vec3};
+use nara_project::workflow::{
+    ProjectTrust, check_project,
+    delivery::{DeliveryReport, cook_project},
+};
+use nara_scene::animation::{
+    KeyframeValue, PropertyAnimationClip, PropertyAnimationLoader, PropertyTrack,
+};
+
+#[path = "fixtures/baozi/mod.rs"]
+mod fixture;
+
+const ALBEDO: [u8; 4] = [219, 94, 43, 255];
+const EDITED_ALBEDO: [u8; 4] = [35, 148, 222, 255];
+const EDITED_DIFFUSE: [f32; 3] = [0.125, 0.375, 0.875];
+const EDITED_LIFT_Y: f32 = 1.25;
+const MIDPOINT: Duration = Duration::from_millis(500);
+
+#[test]
+fn check_discovers_all_baozi_extensions() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture::write_project(root).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'baozi-fixture'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+
+    let assets = root.join(fixture::ASSET_ROOT);
+    for (path, _) in fixture::MODELS {
+        fs::remove_file(assets.join(format!("{path}.meta"))).unwrap();
+    }
+    check_project(root).unwrap();
+    for (path, _) in fixture::MODELS {
+        let sidecar = fs::read_to_string(assets.join(format!("{path}.meta"))).unwrap();
+        assert_eq!(
+            AssetMeta::from_ron(sidecar).unwrap().importer(),
+            nara_import_baozi::IMPORTER_ID,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn cook_packs_all_models_and_invalidates_each_companion_independently() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture::write_project(root).unwrap();
+
+    let cold = cook(root);
+    assert_eq!(
+        (cold.cache_hits, cold.cache_misses),
+        (0, fixture::MODELS.len())
+    );
+    let bytes = fs::read(&cold.archive).unwrap();
+    let warm = cook(root);
+    assert_eq!(
+        (warm.cache_hits, warm.cache_misses),
+        (fixture::MODELS.len(), 0)
+    );
+    assert_eq!(fs::read(&warm.archive).unwrap(), bytes);
+
+    let archive = Arc::new(NpakArchive::from_bytes(bytes).unwrap());
+    assert_eq!(archive.entries().len(), cold.assets);
+    let source_ids = fixture::MODELS.map(|(_, id)| primary(id).source_id());
+    assert!(
+        archive
+            .entries()
+            .iter()
+            .all(|entry| source_ids.contains(&entry.id))
+    );
+    let source = RuntimeAssetSource::from_npak_archive(Arc::clone(&archive));
+    let (gltf, obj) = check_models(&source);
+
+    fixture::edit_gltf_bin(root, EDITED_LIFT_Y).unwrap();
+    let bin_edit = recook_one(root, &archive, gltf.lift);
+    let bytes = bin_edit
+        .read_product_kind(gltf.lift, NpakEntryKind::PropertyAnimation)
+        .unwrap();
+    let clip = PropertyAnimationClip::from_cooked(&bytes).unwrap();
+    assert_lift(&clip, EDITED_LIFT_Y);
+
+    fixture::edit_obj_mtl(root, EDITED_DIFFUSE).unwrap();
+    let mtl_edit = recook_one(root, &bin_edit, obj.material);
+    let bytes = mtl_edit
+        .read_product_kind(obj.material, NpakEntryKind::Material3d)
+        .unwrap();
+    let material = Material3dAsset::from_cooked(&bytes).unwrap();
+    assert_diffuse(&material, EDITED_DIFFUSE, obj.albedo);
+
+    fixture::edit_obj_png(root).unwrap();
+    let obj_png_edit = recook_one(root, &mtl_edit, obj.albedo);
+    let bytes = obj_png_edit
+        .read_product_kind(obj.albedo, NpakEntryKind::Image)
+        .unwrap();
+    let image = ImageAsset::from_cooked(&bytes).unwrap();
+    assert_pixel(&image, ImageColorSpace::Srgb, EDITED_ALBEDO);
+
+    fixture::edit_gltf_png(root).unwrap();
+    let gltf_png_edit = recook_one(root, &obj_png_edit, gltf.albedo);
+    let bytes = gltf_png_edit
+        .read_product_kind(gltf.albedo, NpakEntryKind::Image)
+        .unwrap();
+    let image = ImageAsset::from_cooked(&bytes).unwrap();
+    assert_pixel(&image, ImageColorSpace::Srgb, EDITED_ALBEDO);
+}
+
+#[test]
+fn development_watch_refreshes_resident_products_and_preserves_handles() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture::write_project(root).unwrap();
+    let mut importers = ImporterRegistry::new();
+    nara_import_baozi::register(&mut importers).unwrap();
+    let source = RuntimeAssetSource::from_project_dir_with_importers(
+        root,
+        fixture::ASSET_ROOT,
+        importers,
+        "development",
+    )
+    .unwrap();
+    let (gltf, obj) = check_models(&source);
+
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    register_model_asset_loaders(&mut app).unwrap();
+    app.register_asset_loader(ImageAssetLoader).unwrap();
+    app.register_asset_loader(PropertyAnimationLoader).unwrap();
+    app.set_asset_source(source).unwrap();
+    app.add_plugin(ProjectImportWatchPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+
+    let lift = load_asset_product_sync::<PropertyAnimationClip>(world, gltf.lift).unwrap();
+    let paint = load_asset_product_sync::<Material3dAsset>(world, obj.material).unwrap();
+    let obj_image = load_asset_product_sync::<ImageAsset>(world, obj.albedo).unwrap();
+    let gltf_image = load_asset_product_sync::<ImageAsset>(world, gltf.albedo).unwrap();
+
+    fixture::edit_gltf_bin(root, EDITED_LIFT_Y).unwrap();
+    update_until(&mut app, "glTF buffer reload", |app| {
+        let clips = app.world().resource::<Assets<PropertyAnimationClip>>();
+        let clip = clips.get(lift).unwrap();
+        track(clip, "translation").sample(clip.duration()).as_ref()
+            == &KeyframeValue::Vec3(Vec3::Y * EDITED_LIFT_Y)
+    });
+    let clip = app
+        .world()
+        .resource::<Assets<PropertyAnimationClip>>()
+        .get(lift)
+        .unwrap();
+    assert_lift(clip, EDITED_LIFT_Y);
+
+    fixture::edit_obj_mtl(root, EDITED_DIFFUSE).unwrap();
+    update_until(&mut app, "OBJ material reload", |app| {
+        let materials = app.world().resource::<Assets<Material3dAsset>>();
+        let [r, g, b] = EDITED_DIFFUSE;
+        materials.get(paint).unwrap().descriptor().base_color == Color::rgb(r, g, b)
+    });
+    let material = app
+        .world()
+        .resource::<Assets<Material3dAsset>>()
+        .get(paint)
+        .unwrap();
+    assert_diffuse(material, EDITED_DIFFUSE, obj.albedo);
+
+    fs::write(
+        root.join(fixture::ASSET_ROOT).join(fixture::OBJ_ALBEDO),
+        b"invalid PNG",
+    )
+    .unwrap();
+    update_until(&mut app, "OBJ texture reload failure", |app| {
+        let states = app.world().resource::<AssetStates>();
+        matches!(
+            states.state(obj_image.id()).unwrap().load_state(),
+            LoadState::Failed { .. }
+        )
+    });
+    assert_pixel(
+        app.world()
+            .resource::<Assets<ImageAsset>>()
+            .get(obj_image)
+            .unwrap(),
+        ImageColorSpace::Srgb,
+        ALBEDO,
+    );
+
+    fixture::edit_obj_png(root).unwrap();
+    update_until(&mut app, "OBJ texture recovery", |app| {
+        let images = app.world().resource::<Assets<ImageAsset>>();
+        images.get(obj_image).unwrap().pixels() == EDITED_ALBEDO
+    });
+    let images = app.world().resource::<Assets<ImageAsset>>();
+    assert_pixel(
+        images.get(obj_image).unwrap(),
+        ImageColorSpace::Srgb,
+        EDITED_ALBEDO,
+    );
+    assert_pixel(
+        images.get(gltf_image).unwrap(),
+        ImageColorSpace::Srgb,
+        ALBEDO,
+    );
+
+    fixture::edit_gltf_png(root).unwrap();
+    update_until(&mut app, "glTF texture reload", |app| {
+        let images = app.world().resource::<Assets<ImageAsset>>();
+        images.get(gltf_image).unwrap().pixels() == EDITED_ALBEDO
+    });
+    let images = app.world().resource::<Assets<ImageAsset>>();
+    assert_pixel(
+        images.get(gltf_image).unwrap(),
+        ImageColorSpace::Srgb,
+        EDITED_ALBEDO,
+    );
+}
+
+fn update_until(app: &mut App, description: &str, mut ready: impl FnMut(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update().unwrap();
+        if ready(app) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {description}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct GltfProducts {
+    lift: AssetProductRef,
+    albedo: AssetProductRef,
+}
+
+struct ObjProducts {
+    material: AssetProductRef,
+    albedo: AssetProductRef,
+}
+
+fn check_models(source: &RuntimeAssetSource) -> (GltfProducts, ObjProducts) {
+    check_rigged_model(source, fixture::GLB_ID);
+    let gltf = check_rigged_model(source, fixture::GLTF_ID);
+    let (obj, primitive, _) = load_panel(source, fixture::OBJ_ID);
+    assert!(obj.value().nodes().iter().all(|node| node.skin.is_none()));
+    let material = primitive.material.unwrap();
+    let paint = load(source, material, Material3dAssetLoader);
+    let albedo = paint.value().descriptor().base_color_texture.unwrap().image;
+    assert_diffuse(paint.value(), fixture::OBJ_DIFFUSE, albedo);
+    assert_pixel(
+        load(source, albedo, ImageAssetLoader).value(),
+        ImageColorSpace::Srgb,
+        ALBEDO,
+    );
+
+    for (_, id) in fixture::MODELS.into_iter().skip(3) {
+        let (model, _, mesh) = load_panel(source, id);
+        assert!(model.value().nodes().iter().all(|node| node.skin.is_none()));
+        assert!(model.value().animation_clips().is_empty());
+        assert!(mesh.value().attributes().skin.is_none());
+    }
+    (gltf, ObjProducts { material, albedo })
+}
+
+fn check_rigged_model(source: &RuntimeAssetSource, id: &str) -> GltfProducts {
+    let (model, primitive, mesh) = load_panel(source, id);
+    let model = model.value();
+    let nodes = model.nodes();
+    let panel = nodes.iter().find(|node| node.name == "Panel").unwrap();
+    let skin = panel.skin.as_ref().unwrap();
+    let [tip_index, root_index] = skin.joints.as_slice() else {
+        panic!("{id} must bind two palette slots");
+    };
+    let tip = &nodes[*tip_index as usize];
+    let root = &nodes[*root_index as usize];
+    assert_eq!((&*tip.name, &*root.name), ("Tip", "Root"));
+    assert_eq!(tip.parent, Some(*root_index));
+    assert_eq!(tip.local_transform.translation.y, fixture::REST_Y);
+
+    let skeleton = load(source, skin.skeleton, SkeletonAssetLoader);
+    let [tip_joint, root_joint] = skeleton.value().joints() else {
+        panic!("{id} must cook two joints");
+    };
+    assert_eq!((&tip_joint.name, &root_joint.name), (&tip.name, &root.name));
+    assert_eq!((tip_joint.parent, root_joint.parent), (Some(1), None));
+    assert_eq!(tip_joint.inverse_bind.translation.y, -fixture::REST_Y);
+    let mesh = mesh.value();
+    mesh.validate_skin(skeleton.value()).unwrap();
+    let attributes = mesh.attributes();
+    assert!(
+        attributes
+            .tangents
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|tangent| tangent.w.abs() == 1.0)
+    );
+    for (position, vertex) in mesh
+        .positions()
+        .iter()
+        .zip(attributes.skin.as_ref().unwrap())
+    {
+        let mut weights = [0.0; 2];
+        for (joint, weight) in vertex.joints.into_iter().zip(vertex.weights) {
+            weights[usize::from(joint)] += weight;
+        }
+        assert_eq!(
+            weights,
+            if position.y < 0.0 {
+                [0.0, 1.0]
+            } else {
+                [0.75, 0.25]
+            }
+        );
+    }
+
+    let [lift, turn] = model.animation_clips() else {
+        panic!("{id} must cook both TRS clips");
+    };
+    for reference in [lift, turn] {
+        let clip = load(source, *reference, PropertyAnimationLoader);
+        let clip = clip.value();
+        assert_eq!(clip.duration(), Duration::from_secs(1));
+        assert_eq!(clip.tracks().len(), 3);
+        for track in clip.tracks() {
+            assert_eq!(track.target_child, Some(tip.id));
+            assert_eq!(track.component.as_str(), "nara.Transform3d");
+        }
+        if reference == lift {
+            assert_lift(clip, fixture::LIFT_Y);
+        } else {
+            assert_lift(clip, fixture::REST_Y);
+            let rotation = track(clip, "rotation").sample(MIDPOINT);
+            let KeyframeValue::Quat(rotation) = rotation.as_ref() else {
+                panic!("{id} must cook a rotation quaternion");
+            };
+            let expected = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+            assert!(rotation.dot(expected).abs() > 0.9999, "{id}: {rotation:?}");
+            assert_eq!(
+                track(clip, "scale").sample(MIDPOINT).as_ref(),
+                &KeyframeValue::Vec3(Vec3::new(1.25, 1.125, 1.25)),
+            );
+        }
+    }
+
+    let material = load(source, primitive.material.unwrap(), Material3dAssetLoader);
+    let paint = material.value().descriptor();
+    assert_eq!((paint.metallic, paint.roughness), (0.5, 0.75));
+    let albedo = paint.base_color_texture.unwrap().image;
+    for (reference, color, pixels) in [
+        (albedo, ImageColorSpace::Srgb, ALBEDO),
+        (
+            paint.normal_texture.unwrap().image,
+            ImageColorSpace::Linear,
+            [128, 190, 238, 255],
+        ),
+        (
+            paint.metallic_roughness_texture.unwrap().image,
+            ImageColorSpace::Linear,
+            [255, 154, 35, 255],
+        ),
+    ] {
+        assert_pixel(
+            load(source, reference, ImageAssetLoader).value(),
+            color,
+            pixels,
+        );
+    }
+    GltfProducts {
+        lift: *lift,
+        albedo,
+    }
+}
+
+fn load_panel(
+    source: &RuntimeAssetSource,
+    id: &str,
+) -> (
+    PreparedAsset<ModelAsset>,
+    ModelPrimitive,
+    PreparedAsset<MeshAsset>,
+) {
+    let model = load(source, primary(id), ModelAssetLoader);
+    let mut primitives = model
+        .value()
+        .nodes()
+        .iter()
+        .flat_map(|node| &node.primitives);
+    let primitive = *primitives.next().expect("the panel must have a mesh");
+    assert!(
+        primitives.next().is_none(),
+        "{id} should have one drawable primitive"
+    );
+    let mesh = load(source, primitive.mesh, MeshAssetLoader);
+    let value = mesh.value();
+    assert_eq!(value.topology(), MeshTopology::TriangleList, "{id}");
+    assert_eq!(value.indices().len(), 6, "{id}");
+    assert!(value.positions().len() >= 4, "{id}");
+    assert!(
+        value
+            .attributes()
+            .normals
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|normal| normal.is_normalized())
+    );
+    (model, primitive, mesh)
+}
+
+fn assert_lift(clip: &PropertyAnimationClip, end_y: f32) {
+    let translation = track(clip, "translation");
+    assert_eq!(
+        translation.sample(MIDPOINT).as_ref(),
+        &KeyframeValue::Vec3(Vec3::Y * (fixture::REST_Y + end_y) * 0.5),
+    );
+    assert_eq!(
+        translation.sample(clip.duration()).as_ref(),
+        &KeyframeValue::Vec3(Vec3::Y * end_y),
+    );
+}
+
+fn track<'a>(clip: &'a PropertyAnimationClip, field: &str) -> &'a PropertyTrack {
+    clip.tracks()
+        .iter()
+        .find(|track| track.path.top_level_field() == Some(field))
+        .unwrap_or_else(|| panic!("missing {field} track"))
+}
+
+fn assert_diffuse(material: &Material3dAsset, [r, g, b]: [f32; 3], albedo: AssetProductRef) {
+    let paint = material.descriptor();
+    assert_eq!(paint.base_color, Color::rgb(r, g, b));
+    assert_eq!(paint.base_color_texture.unwrap().image, albedo);
+}
+
+fn assert_pixel(image: &ImageAsset, color: ImageColorSpace, pixels: [u8; 4]) {
+    assert_eq!(image.extent(), ImageExtent::new(1, 1));
+    assert_eq!(image.color_space(), color);
+    assert_eq!(image.pixels(), pixels);
+}
+
+fn primary(id: &str) -> AssetProductRef {
+    AssetProductRef::primary(id.parse().unwrap())
+}
+
+fn load<L: AssetLoader>(
+    source: &RuntimeAssetSource,
+    product: AssetProductRef,
+    loader: L,
+) -> PreparedAsset<L::Asset> {
+    prepare_asset_product(source, product, &loader)
+        .unwrap_or_else(|error| panic!("loading {product}: {error}"))
+}
+
+fn cook(project: &Path) -> DeliveryReport {
+    cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap()
+}
+
+fn recook_one(project: &Path, before: &NpakArchive, changed: AssetProductRef) -> NpakArchive {
+    let report = cook(project);
+    assert_eq!(
+        (report.cache_hits, report.cache_misses),
+        (fixture::MODELS.len() - 1, 1)
+    );
+    let after = NpakArchive::from_bytes(fs::read(report.archive).unwrap()).unwrap();
+    assert_eq!(after.entries().len(), before.entries().len());
+    let mut changes = Vec::new();
+    for (old, new) in before.entries().iter().zip(after.entries()) {
+        let reference = old.reference();
+        assert_eq!((new.reference(), new.kind), (reference, old.kind));
+        if before.read_product(reference).unwrap() != after.read_product(reference).unwrap() {
+            changes.push(reference);
+        }
+    }
+    assert_eq!(changes, [changed]);
+    after
+}

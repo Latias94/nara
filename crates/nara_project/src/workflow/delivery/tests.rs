@@ -103,6 +103,7 @@ fn custom_importer_cooks_all_products_and_follows_exact_dependencies() {
             )
             .unwrap();
             let model = ModelAsset::new(vec![ModelNode {
+                id: "0193a100-1111-7000-8000-000000000071".parse().unwrap(),
                 name: "Triangle".into(),
                 parent: None,
                 local_transform: Affine3A::IDENTITY,
@@ -110,7 +111,7 @@ fn custom_importer_cooks_all_products_and_follows_exact_dependencies() {
                     mesh: mesh_ref,
                     material: None,
                 }],
-                skeleton: None,
+                skin: None,
             }])
             .unwrap();
             ImportedBundle::new(
@@ -181,8 +182,8 @@ fn cook_validates_custom_product_payloads_and_skin_links_before_publication() {
         ImportedBundle, ImportedProduct,
         image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
         model::{
-            MeshAsset, MeshAttributes, ModelAsset, ModelNode, ModelPrimitive, SkeletonAsset,
-            SkeletonJoint, VertexSkin,
+            MeshAsset, MeshAttributes, ModelAsset, ModelNode, ModelPrimitive, ModelSkin,
+            SkeletonAsset, SkeletonJoint, VertexSkin,
         },
     };
     use nara_core::{Affine3A, Vec3};
@@ -207,6 +208,7 @@ fn cook_validates_custom_product_payloads_and_skin_links_before_publication() {
             let skeleton = ctx.named_subproduct("skeleton")?;
             let image = ctx.named_subproduct("image")?;
             let model = ModelAsset::new(vec![ModelNode {
+                id: "0193a100-1111-7000-8000-000000000072".parse().unwrap(),
                 name: "Root".into(),
                 parent: None,
                 local_transform: Affine3A::IDENTITY,
@@ -214,7 +216,10 @@ fn cook_validates_custom_product_payloads_and_skin_links_before_publication() {
                     mesh,
                     material: None,
                 }],
-                skeleton: Some(skeleton),
+                skin: Some(ModelSkin {
+                    skeleton,
+                    joints: vec![0],
+                }),
             }])
             .unwrap();
             let joint = u16::from(bytes == b"bad skin");

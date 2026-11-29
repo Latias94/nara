@@ -34,6 +34,9 @@ pub enum ProjectCheckError {
     AssetDirectory(String),
     #[error(transparent)]
     Assets(#[from] AssetScanError),
+    #[cfg(feature = "baozi-importer")]
+    #[error(transparent)]
+    Import(#[from] nara_asset::ImportError),
 }
 
 /// Validates the project manifests and discovers asset sidecars without running project code.
@@ -42,6 +45,14 @@ pub fn check_project(project_dir: &Path) -> Result<ProjectManifest, ProjectCheck
     CargoPackage::read(project_dir)?;
     let root = AssetSourcePath::new(manifest.paths.assets.as_str())
         .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
+    #[cfg(feature = "baozi-importer")]
+    ProjectAssetDatabase::scan_with_importers(
+        project_dir,
+        &[root],
+        AssetScanMode::Discover,
+        &super::delivery::default_importers()?,
+    )?;
+    #[cfg(not(feature = "baozi-importer"))]
     ProjectAssetDatabase::scan(project_dir, &[root], AssetScanMode::Discover)?;
     Ok(manifest)
 }

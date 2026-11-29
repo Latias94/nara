@@ -4,9 +4,8 @@ use std::{
 };
 
 use crate::{
-    ImportContext, ImportedBundle, ImporterRegistry,
-    importer::project_dependencies::DependencyManifest,
-    runtime::catch_asset_load,
+    ImportContext, ImporterRegistry,
+    runtime::{ProjectImport, ProjectImportInputs, catch_asset_load},
     source::{ProjectAssetSource, open_indexed_source, read_bounded},
 };
 
@@ -15,23 +14,20 @@ use super::{AssetId, AssetLoadError, AssetProductRef, ProjectBackend};
 pub(super) struct ProjectImports {
     registry: ImporterRegistry,
     target: String,
+    #[cfg(feature = "hot-reload")]
+    mount: crate::revision::RevisionIdentity,
     bundles: Mutex<VecDeque<(AssetId, BundleSlot)>>,
 }
 
-type BundleSlot = Arc<Mutex<Option<CachedBundle>>>;
-
-struct CachedBundle {
-    content: blake3::Hash,
-    sidecar: blake3::Hash,
-    dependencies: DependencyManifest,
-    bundle: Arc<ImportedBundle>,
-}
+type BundleSlot = Arc<Mutex<Option<Arc<ProjectImport>>>>;
 
 impl ProjectImports {
     pub(super) fn new(registry: ImporterRegistry, target: String) -> Self {
         Self {
             registry,
             target,
+            #[cfg(feature = "hot-reload")]
+            mount: crate::revision::RevisionIdentity::capture(&Arc::new(()), None),
             bundles: Mutex::default(),
         }
     }
@@ -63,6 +59,13 @@ impl ProjectImports {
 }
 
 impl ProjectBackend {
+    fn import_record(&self, reference: AssetProductRef) -> Option<&crate::AssetRecord> {
+        let imports = self.imports.as_ref()?;
+        let record = self.database.record_for_stable_id(reference.source())?;
+        imports.registry.get(record.meta()?.importer())?;
+        Some(record)
+    }
+
     pub(super) fn read_source(&self, id: AssetId, limit: u64) -> Result<Vec<u8>, AssetLoadError> {
         ProjectAssetSource::new(&self.directory, &self.database)
             .open_asset(id)
@@ -73,19 +76,13 @@ impl ProjectBackend {
     pub(super) fn imported(
         &self,
         reference: AssetProductRef,
-    ) -> Result<Option<Arc<ImportedBundle>>, AssetLoadError> {
+    ) -> Result<Option<Arc<ProjectImport>>, AssetLoadError> {
         let Some(imports) = &self.imports else {
             return Ok(None);
         };
-        let Some(record) = self.database.record_for_stable_id(reference.source()) else {
+        let Some(record) = self.import_record(reference) else {
             return Ok(None);
         };
-        if !record
-            .meta()
-            .is_some_and(|meta| imports.registry.get(meta.importer()).is_some())
-        {
-            return Ok(None);
-        }
         let id = reference.source_id();
         let source = ProjectAssetSource::new(&self.directory, &self.database);
         catch_asset_load(reference, || {
@@ -104,27 +101,35 @@ impl ProjectBackend {
             let context = ImportContext::new(&meta, &imports.target)
                 .with_project_source(&source, self.scope.clone());
             if let Some(cached) = cached.as_ref().filter(|cached| {
-                cached.content == content
-                    && cached.sidecar == sidecar
-                    && context.dependencies_match(&cached.dependencies)
+                let inputs = &cached.inputs;
+                inputs.content == content
+                    && inputs.sidecar == sidecar
+                    && inputs
+                        .dependencies
+                        .as_ref()
+                        .is_some_and(|dependencies| context.dependencies_match(dependencies))
             }) {
-                return Ok(Some(Arc::clone(&cached.bundle)));
+                return Ok(Some(Arc::clone(cached)));
             }
             *cached = None;
             let (bundle, dependencies) = imports
                 .registry
                 .import_with_dependencies(&bytes, &context)
                 .map_err(|source| AssetLoadError::ImportProduct { reference, source })?;
-            let bundle = Arc::new(bundle);
-            if let Some(dependencies) = dependencies {
-                *cached = Some(CachedBundle {
+            let import = Arc::new(ProjectImport {
+                bundle,
+                inputs: Arc::new(ProjectImportInputs {
+                    #[cfg(feature = "hot-reload")]
+                    mount: imports.mount.clone(),
                     content,
                     sidecar,
                     dependencies,
-                    bundle: Arc::clone(&bundle),
-                });
+                }),
+            });
+            if import.inputs.dependencies.is_some() {
+                *cached = Some(Arc::clone(&import));
             }
-            Ok(Some(bundle))
+            Ok(Some(import))
         })
     }
 }

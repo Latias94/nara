@@ -23,6 +23,18 @@ getrandom = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 tempfile = { version = "3.27", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
 [dev-dependencies]
 ron.workspace = true
 serde_json.workspace = true
@@ -32,7 +44,7 @@ tempfile = "3.27"
 
 [features]
 default = []
-authoring = ["serde", "dep:getrandom", "dep:ron", "dep:tempfile", "uuid/v5"]
+authoring = ["serde", "dep:getrandom", "dep:ron", "dep:rustix", "dep:tempfile", "dep:windows-sys", "uuid/v5"]
 cook = ["authoring", "cooked", "dep:image"]
 cooked = ["dep:lz4_flex", "dep:zstd"]
 hot-reload = ["image-import", "dep:notify"]

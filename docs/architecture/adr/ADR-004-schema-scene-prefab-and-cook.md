@@ -42,7 +42,9 @@ inspector, prefab overrides, and property animation. Use compact `PackedU16`, `P
   Entries use raw, LZ4, or Zstd blocks and support independent reads. Use `UUID` and `UUID.UUID`
   as the flat virtual names for primary and auxiliary products in archives and memory sources.
 - Mesh, skeleton, 3D material, and model products use `NMSH`, `NSKL`, `NMAT3`, and `NMDL`.
-  Product links refer to the archive's exact keys. Runtime loading uses format-independent data.
+  Product links refer to the archive's exact keys. NMDL version 2 gives each model node an
+  animation target UUID and maps each skin palette slot to its model node. Re-cook NMDL version 1
+  products. Runtime loading uses format-independent data.
 - Cook PNGs to a binary RGBA8 image value and sprite material descriptors to stable shader UUIDs
   and linear RGBA uniforms. Validate each referenced WGSL fragment against the stock 2D material
   interface before including it in the archive.

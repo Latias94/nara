@@ -849,6 +849,33 @@ DX12 and Vulkan at 3840 × 2160, with eight consecutive frames creating zero GPU
 buffers on each backend. The cooked-only Night Relay build, editor and shared-viewport checks,
 Wasm core, and dependency boundaries also passed.
 
+### Baozi model import and standalone delivery
+
+The optional `nara_project/baozi-importer` feature supplies the Baozi adapter to project discovery,
+Cook, and Export. GLB, glTF, OBJ, STL, and PLY produce typed cooked model products. Companions
+are opened from the registered asset root, with fingerprints taken from the bytes the adapter
+consumes. The development watcher revalidates resident imports and retains their handles and
+last usable values across a failed reload. NMDL v2 records node UUIDs and the node bound to each
+skin palette slot. Cook NMDL v1 assets again before using this runtime.
+
+The Windows delivery gate covered changes to a glTF buffer, an MTL file, and both external
+albedo images. Each edit caused one NIC2 miss out of five model imports. The native watcher
+also refreshed the published products after the same edits and recovered from an invalid OBJ
+texture using its original handle. A warm CLI Cook hit all five imports and produced a 27-product,
+6,982-byte archive. Its SHA-256 matched the independently exported `game.npak`. The standalone
+runtime dependency graph excluded source model parsers and project tooling. A binary scan found
+no Baozi markers in the exported executable.
+
+From an empty working directory with a system-only `PATH`, the exported game read back 1,190
+covered pixels for every format on DX12 and Vulkan. The GLB and glTF tests each measured 925
+pixels changing under skin animation. Each format on each backend rendered eight consecutive
+warm frames with zero new GPU buffers and textures.
+
+The locked all-feature workspace suite passed 1,146 tests on Windows. The focused asset,
+adapter, project, and scene run passed 315 tests. The locked editor and shared-viewport
+all-target checks, the Wasm runtime core check, and the dependency and source boundary check
+passed.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

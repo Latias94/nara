@@ -1,4 +1,4 @@
-//! Native source notifications and opt-in refresh of loaded PNG assets.
+//! Native source notifications and opt-in refresh of loaded development assets.
 
 use std::{
     error::Error,
@@ -20,6 +20,13 @@ use notify::{
 
 use crate::image::{IMAGE_PLUGIN_ID, ImageAsset, ImageSourceDirectory};
 use crate::{AssetEvents, AssetServer, AssetStates, Assets, LoadState};
+
+#[cfg(feature = "authoring")]
+mod project_imports;
+#[cfg(feature = "authoring")]
+pub(crate) use project_imports::project_import_mount_changed;
+#[cfg(feature = "authoring")]
+pub use project_imports::{PROJECT_IMPORT_WATCH_PLUGIN_ID, ProjectImportWatchPlugin};
 
 const QUIET_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_BATCH_INTERVAL: Duration = Duration::from_millis(100);

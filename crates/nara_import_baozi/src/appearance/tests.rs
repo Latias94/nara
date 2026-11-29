@@ -1,0 +1,359 @@
+use std::sync::Arc;
+
+use baozi::{
+    AssetPath, ImportConfigOverlay, ImportLossKind, ImportReport, ImportRequest,
+    ImportRequestLayer, Importer, LossPolicy, MemoryAssetIo,
+};
+use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use nara_asset::{
+    AssetImporter, AssetMeta, AssetSourcePath, ImportedBundle,
+    image::ImageAsset,
+    model::{MeshAsset, ModelAsset, ModelPrimitive},
+};
+use nara_core::Vec4;
+
+use super::super::BaoziImporter;
+use super::*;
+
+const PIXELS: [u8; 8] = [96, 144, 192, 128, 192, 144, 96, 255];
+const OBJ: &[u8] = b"mtllib mats/palette.mtl\nusemtl paint\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";
+
+fn png() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(&PIXELS, 1, 2, ExtendedColorType::Rgba8)
+        .unwrap();
+    bytes
+}
+
+fn memory(entries: &[(&str, &[u8])]) -> MemoryAssetIo {
+    let io = MemoryAssetIo::new();
+    for &(path, bytes) in entries {
+        io.try_insert(AssetPath::new(path).unwrap(), Arc::from(bytes))
+            .unwrap();
+    }
+    io
+}
+
+fn import(source: &str, entries: &[(&str, &[u8])]) -> ImportReport {
+    Importer::new()
+        .unwrap()
+        .read_asset(&memory(entries), AssetPath::new(source).unwrap())
+        .unwrap()
+}
+
+fn meta() -> AssetMeta {
+    AssetMeta::from_ron(
+        r#"AssetMeta(id:"0193a100-1111-7000-8000-000000000001",importer:"nara.baozi",settings:())"#,
+    )
+    .unwrap()
+}
+
+fn import_single_primitive(path: &str, bytes: &[u8]) -> (ImportedBundle, ModelPrimitive) {
+    let path = AssetSourcePath::new(path).unwrap();
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+    let bundle = BaoziImporter.import(bytes, &ctx).unwrap();
+    let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
+    let mut primitives = model.nodes().iter().flat_map(|node| &node.primitives);
+    let primitive = *primitives.next().unwrap();
+    assert!(primitives.next().is_none());
+    (bundle, primitive)
+}
+
+#[test]
+fn stl_default_preserves_object_and_facet_colors() {
+    let object = Vec4::from_array([32.0, 96.0, 192.0, 128.0].map(|value| value / 255.0));
+    let red = Vec4::new(1.0, 0.0, 0.0, 1.0);
+    let meta = meta();
+    let reference = ImportContext::new(&meta, "pc")
+        .named_subproduct("material:stl:default")
+        .unwrap();
+
+    for attributes in [&[0_u16][..], &[0, 0x801f][..]] {
+        let mut bytes = vec![0; 80];
+        bytes[..10].copy_from_slice(b"COLOR=\x20\x60\xc0\x80");
+        bytes.extend((attributes.len() as u32).to_le_bytes());
+        for &attribute in attributes {
+            let facet = [
+                0.0_f32, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+            ];
+            bytes.extend(facet.into_iter().flat_map(f32::to_le_bytes));
+            bytes.extend(attribute.to_le_bytes());
+        }
+        let (bundle, primitive) = import_single_primitive("colored.stl", &bytes);
+        assert_eq!(primitive.material, Some(reference));
+        let product = bundle.get(reference).unwrap();
+        assert_eq!(product.kind, NpakEntryKind::Material3d);
+        let material = Material3dAsset::from_cooked(&product.bytes).unwrap();
+        let mesh = MeshAsset::from_cooked(&bundle.get(primitive.mesh).unwrap().bytes).unwrap();
+        let base_color = if attributes.len() == 1 {
+            assert!(mesh.attributes().colors.is_none());
+            Color::rgba(object.x, object.y, object.z, object.w)
+        } else {
+            let colors = mesh.attributes().colors.as_deref().unwrap();
+            assert_eq!(colors.len(), 6);
+            assert_eq!(colors.iter().filter(|&&color| color == object).count(), 3);
+            assert_eq!(colors.iter().filter(|&&color| color == red).count(), 3);
+            Color::WHITE
+        };
+        assert_eq!(
+            material.descriptor(),
+            &Material3dDescriptor {
+                base_color,
+                alpha_mode: MaterialAlphaMode::Blend,
+                ..Default::default()
+            }
+        );
+    }
+}
+
+#[test]
+fn ply_uses_the_runtime_default_with_vertex_colors() {
+    let ply = b"ply\nformat ascii 1.0\nelement vertex 3\n\
+        property float x\nproperty float y\nproperty float z\n\
+        property uchar red\nproperty uchar green\nproperty uchar blue\n\
+        element face 1\nproperty list uchar int vertex_indices\nend_header\n\
+        0 0 0 255 0 255\n1 0 0 255 0 255\n0 1 0 255 0 255\n3 0 1 2\n";
+    let (bundle, primitive) = import_single_primitive("colored.ply", ply);
+    assert_eq!(primitive.material, None);
+    assert_eq!(bundle.subproducts().len(), 1);
+    let mesh = MeshAsset::from_cooked(&bundle.get(primitive.mesh).unwrap().bytes).unwrap();
+    assert_eq!(
+        mesh.attributes().colors.as_deref().unwrap(),
+        [Vec4::new(1.0, 0.0, 1.0, 1.0); 3]
+    );
+}
+
+fn gltf() -> ImportReport {
+    let json = br#"{
+      "asset": {"version": "2.0"},
+      "extensionsUsed": ["KHR_materials_emissive_strength"],
+      "scene": 0,
+      "scenes": [{"nodes": [0]}],
+      "nodes": [{"mesh": 0}],
+      "meshes": [{"primitives": [
+        {"attributes": {"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TEXCOORD_1":2,"TANGENT":3},"material":1},
+        {"attributes": {"POSITION":0,"NORMAL":1}}
+      ]}],
+      "buffers": [{"uri":"mesh.bin","byteLength":144}],
+      "bufferViews": [
+        {"buffer":0,"byteOffset":0,"byteLength":36},
+        {"buffer":0,"byteOffset":36,"byteLength":36},
+        {"buffer":0,"byteOffset":72,"byteLength":24},
+        {"buffer":0,"byteOffset":96,"byteLength":48}
+      ],
+      "accessors": [
+        {"bufferView":0,"componentType":5126,"type":"VEC3","count":3,"min":[0,0,0],"max":[1,1,0]},
+        {"bufferView":1,"componentType":5126,"type":"VEC3","count":3},
+        {"bufferView":2,"componentType":5126,"type":"VEC2","count":3},
+        {"bufferView":3,"componentType":5126,"type":"VEC4","count":3}
+      ],
+      "images": [{"uri":"unused.png"},{"uri":"shared.png","mimeType":"image/png"}],
+      "samplers": [{"minFilter":9986,"magFilter":9729,"wrapS":33648,"wrapT":33071}],
+      "textures": [{"source":1,"sampler":0},{"source":1}],
+      "materials": [{},{
+        "name":"Surface",
+        "pbrMetallicRoughness": {
+          "baseColorFactor": [0.25,0.5,0.75,0.5],
+          "metallicFactor":0.75,"roughnessFactor":0.25,
+          "baseColorTexture": {"index":0},"metallicRoughnessTexture":{"index":0}
+        },
+        "normalTexture":{"index":1,"texCoord":1,"scale":0.5},
+        "occlusionTexture":{"index":0,"strength":0.25},
+        "emissiveTexture":{"index":0},"emissiveFactor":[0.25,0.5,1],
+        "extensions":{"KHR_materials_emissive_strength":{"emissiveStrength":2}},
+        "alphaMode":"MASK","alphaCutoff":0.375,"doubleSided":true
+      }]
+    }"#;
+    let positions = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let normals = [0.0, 0.0, 1.0].repeat(3);
+    let uvs = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+    let tangents = [1.0, 0.0, 0.0, 1.0].repeat(3);
+    let buffer: Vec<u8> = positions
+        .into_iter()
+        .chain(normals)
+        .chain(uvs)
+        .chain(tangents)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    import(
+        "mesh.gltf",
+        &[
+            ("mesh.gltf", json),
+            ("mesh.bin", &buffer),
+            ("shared.png", &png()),
+        ],
+    )
+}
+
+fn obj(map_options: &str) -> ImportReport {
+    let mtl = format!(
+        "newmtl paint\nKd 0.25 0.5 0.75\nKs 0.1 0.1 0.1\nNs 8\nd 0.5\nKe 0.25 0 0\nmap_Kd {map_options}../tile.png\n"
+    );
+    import(
+        "mesh.obj",
+        &[
+            ("mesh.obj", OBJ),
+            ("mats/palette.mtl", mtl.as_bytes()),
+            ("tile.png", &png()),
+        ],
+    )
+}
+
+#[test]
+fn gltf_image_is_shared_by_transfer_and_preserves_the_five_slots() {
+    let report = gltf();
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "pc");
+    let mut products = Vec::new();
+    let refs = encode(report.scene(), &ctx, &mut products).unwrap();
+    let selected = ctx.named_subproduct("material:gltf:1").unwrap();
+    let implicit = ctx.named_subproduct("material:gltf:default").unwrap();
+    let product = |reference| {
+        products
+            .iter()
+            .find(|product| product.reference == reference)
+            .unwrap()
+    };
+    let mesh = report.scene().meshes().next().unwrap();
+    assert!(
+        mesh.primitives()
+            .filter_map(|p| p.effective_material())
+            .all(|m| refs.contains_key(&m.id()))
+    );
+    assert_eq!(products.len(), 4);
+    assert_eq!(product(selected).kind, NpakEntryKind::Material3d);
+    assert_eq!(
+        Material3dAsset::from_cooked(&product(implicit).bytes)
+            .unwrap()
+            .descriptor()
+            .metallic,
+        1.0
+    );
+
+    let material = Material3dAsset::from_cooked(&product(selected).bytes).unwrap();
+    let d = material.descriptor();
+    assert_eq!(d.base_color, Color::rgba(0.25, 0.5, 0.75, 0.5));
+    assert_eq!((d.metallic, d.roughness), (0.75, 0.25));
+    assert_eq!(d.emissive, Vec3::new(0.5, 1.0, 2.0));
+    assert_eq!((d.normal_scale, d.occlusion_strength), (0.5, 0.25));
+    assert_eq!(d.alpha_mode, MaterialAlphaMode::Mask { cutoff: 0.375 });
+    assert!(d.double_sided);
+
+    let base = d.base_color_texture.unwrap();
+    let mr = d.metallic_roughness_texture.unwrap();
+    let normal = d.normal_texture.unwrap();
+    assert_eq!(base.image, d.emissive_texture.unwrap().image);
+    assert_eq!(mr.image, d.occlusion_texture.unwrap().image);
+    assert_eq!(mr.image, normal.image);
+    assert_ne!(base.image, mr.image);
+    assert_eq!(base.uv_set, TextureUvSet::Uv0);
+    assert_eq!(normal.uv_set, TextureUvSet::Uv1);
+    assert_eq!(normal.sampler.address_mode_u, AddressMode::Repeat);
+    assert_eq!(
+        base.sampler,
+        SamplerDescriptor {
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
+            address_mode_u: AddressMode::MirrorRepeat,
+            address_mode_v: AddressMode::ClampToEdge,
+        }
+    );
+    assert_eq!(product(selected).dependencies.len(), 2);
+    for (image_ref, color) in [
+        (base.image, ImageColorSpace::Srgb),
+        (mr.image, ImageColorSpace::Linear),
+    ] {
+        assert!(product(selected).dependencies.contains(&image_ref));
+        let image = ImageAsset::from_cooked(&product(image_ref).bytes).unwrap();
+        assert_eq!(image.color_space(), color);
+        assert_eq!(image.pixels(), PIXELS);
+    }
+}
+
+#[test]
+fn obj_uses_rough_diffuse_and_the_mtl_qualified_image() {
+    let report = obj("");
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "pc");
+    let mut products = Vec::new();
+    encode(report.scene(), &ctx, &mut products).unwrap();
+    assert_eq!(products.len(), 2);
+    let material = products
+        .iter()
+        .find(|product| product.kind == NpakEntryKind::Material3d)
+        .unwrap();
+    assert_eq!(
+        material.reference,
+        ctx.named_subproduct("material:obj:paint").unwrap()
+    );
+    let material = Material3dAsset::from_cooked(&material.bytes).unwrap();
+    let d = material.descriptor();
+    assert_eq!(d.base_color, Color::rgba(0.25, 0.5, 0.75, 0.5));
+    assert_eq!((d.metallic, d.roughness), (0.0, 1.0));
+    assert_eq!(d.emissive, Vec3::new(0.25, 0.0, 0.0));
+    assert_eq!(d.alpha_mode, MaterialAlphaMode::Blend);
+    let texture = d.base_color_texture.unwrap();
+    assert_eq!(texture.sampler.address_mode_u, AddressMode::Repeat);
+    let image = products
+        .iter()
+        .find(|product| product.reference == texture.image)
+        .unwrap();
+    let image = ImageAsset::from_cooked(&image.bytes).unwrap();
+    assert_eq!(image.color_space(), ImageColorSpace::Srgb);
+    assert_eq!(image.pixels(), PIXELS);
+}
+
+#[test]
+fn unsupported_mtl_sampling_reports_the_binding_and_leaves_products_untouched() {
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "pc");
+    let mut products = Vec::new();
+    for (options, reason) in [
+        ("-o 0.25 ", "UV transforms"),
+        ("-clamp on ", "Decal addressing"),
+    ] {
+        let report = obj(options);
+        let error = encode(report.scene(), &ctx, &mut products)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Diffuse texture") && error.contains(reason),
+            "{error}"
+        );
+        assert!(products.is_empty());
+    }
+}
+
+#[test]
+fn a_declared_but_unavailable_mtl_image_fails_conversion() {
+    let io = memory(&[
+        ("mesh.obj", OBJ),
+        ("mats/palette.mtl", b"newmtl paint\nmap_Kd ../missing.png\n"),
+    ]);
+    let request = ImportRequest::new().with_caller_layer(ImportRequestLayer::new(
+        ImportConfigOverlay::default().with_loss_policy(
+            LossPolicy::preserve_or_fail().allow(ImportLossKind::OptionalDependencyUnavailable),
+        ),
+    ));
+    let report = Importer::new()
+        .unwrap()
+        .plan(&request, Default::default())
+        .unwrap()
+        .read_asset(&io, AssetPath::new("mesh.obj").unwrap(), Default::default())
+        .unwrap();
+    let meta = meta();
+    let error = encode(
+        report.scene(),
+        &ImportContext::new(&meta, "pc"),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("declared map_Kd image is unavailable")
+    );
+}

@@ -1,20 +1,17 @@
 //! Cook or export the PBR demo with a project-side importer adapter.
 
-use std::{
-    error::Error,
-    ffi::OsStr,
-    fs, io,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{error::Error, ffi::OsStr, fs, io, path::PathBuf, time::Duration};
+
+#[path = "support/pbr_fixture_manifest.rs"]
+mod pbr_fixture_manifest;
 
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedBundle, ImportedProduct, NpakEntryKind,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     model::{
         Material3dAsset, Material3dDescriptor, MaterialTexture, MeshAsset, MeshAttributes,
-        ModelAsset, ModelNode, ModelPrimitive, SkeletonAsset, SkeletonJoint, TextureUvSet,
-        VertexSkin,
+        ModelAsset, ModelNode, ModelPrimitive, ModelSkin, SkeletonAsset, SkeletonJoint,
+        TextureUvSet, VertexSkin,
     },
 };
 use nara_core::{Affine3A, Vec2, Vec3};
@@ -64,9 +61,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
 
     let mut importers = default_importers()?;
-    importers.register_limited_adapter(IMPORTER, "2", 4096, import_quad)?;
+    importers.register_limited_path_independent_adapter(IMPORTER, "3", 4096, import_quad)?;
     if export {
-        write_fixture_manifest(project.path())?;
+        pbr_fixture_manifest::write(project.path(), &["render-2d", "scene-cooked"])?;
         let report = export_project_with_importers(
             project.path(),
             &destination,
@@ -119,44 +116,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn write_fixture_manifest(project: &Path) -> Result<(), Box<dyn Error>> {
-    let engine = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .ok_or("expected nara_project inside the Nara repository")?;
-    let example = serde_json::to_string(&engine.join("examples/pbr_demo.rs"))?;
-    let nara = serde_json::to_string(engine)?;
-    fs::write(
-        project.join("Cargo.toml"),
-        format!(
-            r#"
-[package]
-name = "pbr-demo"
-version = "0.1.0"
-edition = "2024"
-default-run = "pbr-demo"
-publish = false
-
-[features]
-render-2d = ["nara/render-2d"]
-scene-cooked = ["nara/scene-cooked"]
-debug-draw = ["nara/debug-draw"]
-gpu-timestamps = ["nara/gpu-timestamps"]
-
-[dependencies]
-nara = {{ path = {nara}, default-features = false, features = ["render-3d", "desktop-winit"] }}
-
-[[bin]]
-name = "pbr-demo"
-path = {example}
-required-features = ["render-2d", "scene-cooked"]
-"#
-        ),
-    )?;
-    fs::copy(engine.join("Cargo.lock"), project.join("Cargo.lock"))?;
-    Ok(())
-}
-
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Quad {
@@ -178,16 +137,34 @@ fn import_quad(bytes: &[u8], context: &ImportContext<'_>) -> Result<ImportedBund
     let rest_ref = context.named_subproduct("quad.rest")?;
     let animation_ref = context.named_subproduct("quad.translation")?;
     let model = ModelAsset::with_animations(
-        vec![ModelNode {
-            name: "Skinned quad".into(),
-            parent: None,
-            local_transform: Affine3A::IDENTITY,
-            primitives: vec![ModelPrimitive {
-                mesh: mesh_ref,
-                material: Some(material_ref),
-            }],
-            skeleton: Some(skeleton_ref),
-        }],
+        vec![
+            ModelNode {
+                id: "c5d71085-21ca-49da-9f43-b059e2a9550e"
+                    .parse()
+                    .map_err(ImportError::adapter)?,
+                name: "Skinned quad".into(),
+                parent: None,
+                local_transform: Affine3A::IDENTITY,
+                primitives: vec![ModelPrimitive {
+                    mesh: mesh_ref,
+                    material: Some(material_ref),
+                }],
+                skin: Some(ModelSkin {
+                    skeleton: skeleton_ref,
+                    joints: vec![1],
+                }),
+            },
+            ModelNode {
+                id: "c5d71085-21ca-49da-9f43-b059e2a9550f"
+                    .parse()
+                    .map_err(ImportError::adapter)?,
+                name: "Quad joint".into(),
+                parent: Some(0),
+                local_transform: Affine3A::IDENTITY,
+                primitives: Vec::new(),
+                skin: None,
+            },
+        ],
         vec![rest_ref, animation_ref],
     )
     .map_err(ImportError::adapter)?;

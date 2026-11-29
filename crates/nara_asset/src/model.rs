@@ -1,8 +1,8 @@
 //! Format-independent CPU data for 3D geometry, rigs, materials, and model hierarchies.
 
-use std::collections::{HashMap, TryReserveError};
+use std::collections::{HashMap, HashSet, TryReserveError};
 
-use nara_core::Affine3A;
+use nara_core::{Affine3A, EntityUuid};
 
 use crate::{AssetProductRef, NpakEntryKind};
 
@@ -39,8 +39,17 @@ pub struct ModelPrimitive {
     pub material: Option<AssetProductRef>,
 }
 
+/// Binds a skeleton's palette slots to nodes of this model in palette order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSkin {
+    pub skeleton: AssetProductRef,
+    pub joints: Vec<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelNode {
+    /// Stable within the source model. Property animation uses this UUID as its target.
+    pub id: EntityUuid,
     /// A display name. Empty and repeated names are allowed.
     pub name: String,
     /// Index in [`ModelAsset::nodes`]. `None` denotes a root.
@@ -48,7 +57,7 @@ pub struct ModelNode {
     pub local_transform: Affine3A,
     pub primitives: Vec<ModelPrimitive>,
     /// The joint palette used by this node's skinned mesh primitives.
-    pub skeleton: Option<AssetProductRef>,
+    pub skin: Option<ModelSkin>,
 }
 
 /// An ordered forest of model nodes and the logical products they instantiate.
@@ -78,12 +87,31 @@ impl ModelAsset {
                 animation_clips.len(),
             ));
         }
+        let mut ids = HashSet::new();
+        ids.try_reserve(nodes.len())?;
         for (index, node) in nodes.iter().enumerate() {
+            if !ids.insert(node.id) {
+                return Err(ModelAssetError::DuplicateNode(node.id));
+            }
             if !node.local_transform.is_finite() {
                 return Err(ModelAssetError::NonFiniteTransform { index });
             }
-            if node.skeleton.is_some() && node.primitives.is_empty() {
-                return Err(ModelAssetError::SkeletonWithoutMesh { index });
+            if let Some(skin) = &node.skin {
+                if node.primitives.is_empty() {
+                    return Err(ModelAssetError::SkeletonWithoutMesh { index });
+                }
+                if !(1..=MAX_SKELETON_JOINTS).contains(&skin.joints.len()) {
+                    return Err(ModelAssetError::InvalidJointNodes { index });
+                }
+                let mut joints = HashSet::new();
+                joints.try_reserve(skin.joints.len())?;
+                if !skin
+                    .joints
+                    .iter()
+                    .all(|&joint| (joint as usize) < nodes.len() && joints.insert(joint))
+                {
+                    return Err(ModelAssetError::InvalidJointNodes { index });
+                }
             }
         }
         validate_hierarchy(&nodes, |node| node.parent)?;
@@ -129,8 +157,9 @@ impl ModelAsset {
     /// A product referenced by multiple primitives or nodes is visited for each occurrence.
     pub fn dependencies(&self) -> impl Iterator<Item = (AssetProductRef, NpakEntryKind)> + '_ {
         let node_links = self.nodes.iter().flat_map(|node| {
-            node.skeleton
-                .map(|reference| (reference, NpakEntryKind::Skeleton))
+            node.skin
+                .as_ref()
+                .map(|skin| (skin.skeleton, NpakEntryKind::Skeleton))
                 .into_iter()
                 .chain(node.primitives.iter().flat_map(|primitive| {
                     std::iter::once((primitive.mesh, NpakEntryKind::Mesh)).chain(
@@ -158,8 +187,12 @@ pub enum ModelAssetError {
     TooManyAnimationClips(usize),
     #[error("model node {index} has a nonfinite local transform")]
     NonFiniteTransform { index: usize },
+    #[error("model node UUID {0} occurs more than once")]
+    DuplicateNode(EntityUuid),
     #[error("model node {index} assigns a skeleton without a mesh")]
     SkeletonWithoutMesh { index: usize },
+    #[error("model node {index} must bind a nonempty palette to distinct nodes of this model")]
+    InvalidJointNodes { index: usize },
     #[error("model product '{reference}' is used as both {first:?} and {second:?}")]
     ConflictingProductKinds {
         reference: AssetProductRef,

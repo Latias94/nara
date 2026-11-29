@@ -13,11 +13,17 @@ toml.workspace = true
 [dev-dependencies]
 tempfile = "3.27"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_app.workspace = true
+nara_asset = { workspace = true, features = ["hot-reload"] }
+nara_scene = { workspace = true, features = ["runtime"] }
+
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 blake3 = { workspace = true, optional = true }
 ctrlc = { version = "3.5", optional = true }
 nara_asset = { workspace = true, optional = true, features = ["authoring"] }
 nara_audio = { workspace = true, optional = true }
+nara_import_baozi = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true, features = ["serde"] }
 nara_render = { workspace = true, optional = true, features = ["animation-authoring", "material-authoring"] }
 nara_scene = { workspace = true, optional = true, features = ["cook"] }
@@ -41,6 +47,7 @@ windows-sys = { workspace = true, optional = true, features = [
 
 [features]
 default = ["delivery"]
+baozi-importer = ["delivery", "dep:nara_import_baozi"]
 delivery = [
     "workflow",
     "dep:blake3",
@@ -71,3 +78,7 @@ required-features = ["workflow"]
 [[example]]
 name = "cook_pbr_fixture"
 required-features = ["delivery"]
+
+[[example]]
+name = "write_baozi_fixture"
+required-features = ["baozi-importer"]

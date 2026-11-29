@@ -104,16 +104,24 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
 
 /// A byte source shared between the asset server and its loader jobs.
 #[derive(Clone, Resource)]
-pub struct RuntimeAssetSource(Arc<dyn RuntimeAssetBackend>);
+pub struct RuntimeAssetSource {
+    backend: Arc<dyn RuntimeAssetBackend>,
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    import_project: Option<Arc<ProjectBackend>>,
+}
 
 impl RuntimeAssetSource {
     pub fn new(backend: impl RuntimeAssetBackend) -> Self {
-        Self(Arc::new(backend))
+        Self {
+            backend: Arc::new(backend),
+            #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+            import_project: None,
+        }
     }
 
     #[must_use]
     pub fn backend(&self) -> &dyn RuntimeAssetBackend {
-        self.0.as_ref()
+        self.backend.as_ref()
     }
 
     /// Uses the virtual UUID paths returned by [`super::asset_id_path`].
@@ -199,26 +207,53 @@ impl RuntimeAssetSource {
             std::slice::from_ref(&asset_root),
             AssetScanMode::ReadOnly,
         )?;
-        Ok(Self::new(ProjectBackend {
+        let project = ProjectBackend {
             directory,
             database,
             scope: AssetPathScope::under(asset_root),
             imports,
-        }))
+        };
+        #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+        if project.imports.is_some() {
+            let project = Arc::new(project);
+            return Ok(Self {
+                backend: project.clone(),
+                import_project: Some(project),
+            });
+        }
+        Ok(Self::new(project))
+    }
+}
+
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+impl RuntimeAssetSource {
+    pub(crate) fn project_import_watch_root(&self) -> Option<(&std::path::Path, &str)> {
+        let project = self.import_project.as_ref()?;
+        Some((project.directory.root(), project.scope.prefix()?.as_str()))
+    }
+
+    pub(crate) fn project_import(
+        &self,
+        reference: AssetProductRef,
+    ) -> Result<Option<Arc<crate::runtime::ProjectImport>>, AssetLoadError> {
+        match &self.import_project {
+            Some(project) => project.imported(reference),
+            None => Ok(None),
+        }
     }
 }
 
 impl fmt::Debug for RuntimeAssetSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RuntimeAssetSource")
-            .field("mode", &self.0.mode())
+            .field("mode", &self.backend.mode())
             .finish_non_exhaustive()
     }
 }
 
 impl PartialEq for RuntimeAssetSource {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.backend, &other.backend)
     }
 }
 
@@ -367,23 +402,8 @@ impl RuntimeAssetBackend for ProjectBackend {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-        if let Some(bundle) = self.imported(reference)? {
-            let product = bundle
-                .get(reference)
-                .ok_or(AssetLoadError::MissingProduct(reference))?;
-            if let Some(expected) = expected {
-                if reference.is_primary() {
-                    validate_kind(reference.source_id(), expected, Some(product.kind))
-                        .map_err(read_kind_error)?;
-                } else {
-                    validate_product_kind(reference, expected, Some(product.kind))?;
-                }
-            }
-            return Ok(RuntimeAssetPayload {
-                bytes: product.bytes.clone(),
-                mode: RuntimeAssetMode::Cooked,
-                dependencies: product.dependencies.clone(),
-            });
+        if let Some(import) = self.imported(reference)? {
+            return import.read_product(reference, expected);
         }
         if !reference.is_primary() {
             return Err(AssetLoadError::MissingProduct(reference));
@@ -417,8 +437,8 @@ impl RuntimeAssetBackend for ProjectBackend {
         &self,
         reference: AssetProductRef,
     ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
-        if let Some(bundle) = self.imported(reference)? {
-            return Ok(bundle.get(reference).map(|product| product.kind));
+        if let Some(import) = self.imported(reference)? {
+            return Ok(import.bundle.get(reference).map(|product| product.kind));
         }
         Ok(reference
             .is_primary()
@@ -453,6 +473,49 @@ impl RuntimeAssetBackend for ProjectBackend {
             .record_for_stable_id(id.into())?
             .meta()
             .cloned()
+    }
+}
+
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+impl crate::runtime::ProjectImport {
+    pub(crate) fn read_product(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        let product = self
+            .bundle
+            .get(reference)
+            .ok_or(AssetLoadError::MissingProduct(reference))?;
+        if let Some(expected) = expected {
+            if reference.is_primary() {
+                validate_kind(reference.source_id(), expected, Some(product.kind))
+                    .map_err(read_kind_error)?;
+            } else {
+                validate_product_kind(reference, expected, Some(product.kind))?;
+            }
+        }
+        Ok(RuntimeAssetPayload {
+            bytes: product.bytes.clone(),
+            mode: RuntimeAssetMode::Cooked,
+            dependencies: product.dependencies.clone(),
+        })
+    }
+
+    #[cfg(feature = "hot-reload")]
+    pub(crate) fn validate_product_kind(
+        &self,
+        reference: AssetProductRef,
+        expected: NpakEntryKind,
+    ) -> Result<(), AssetError> {
+        let actual = self.bundle.get(reference).map(|product| product.kind);
+        if reference.is_primary() {
+            let actual = actual.ok_or(AssetError::UnknownRuntimeKind(reference.source_id()))?;
+            validate_kind(reference.source_id(), expected, Some(actual))
+        } else {
+            let actual = actual.ok_or(AssetError::UnknownRuntimeProductKind(reference))?;
+            validate_product_kind(reference, expected, Some(actual))
+        }
     }
 }
 

@@ -35,8 +35,8 @@ use crate::{
 };
 
 use super::{
-    AnimationTargetScope, KeyframeValue, PropertyAnimationClip, PropertyAnimationLoader,
-    PropertyPlaybackMode,
+    AnimationTargetEntities, AnimationTargetScope, KeyframeValue, PropertyAnimationClip,
+    PropertyAnimationLoader, PropertyPlaybackMode,
 };
 
 mod blend;
@@ -1056,13 +1056,19 @@ fn scene_target(
     entity: Entity,
     authored: EntityUuid,
 ) -> Result<(EntityUuid, Entity), PropertyAnimationError> {
-    let target = world
-        .get::<AnimationTargetScope>(entity)
-        .map_or(authored, |scope| scope.resolve(authored));
-    world
-        .get::<SceneMember>(entity)
-        .and_then(|member| world.get_resource::<SceneManager>()?.entities(member.0))
-        .and_then(|entities| entities.get(&target).copied())
+    let (target, resolved) = if let Some(entities) = world.get::<AnimationTargetEntities>(entity) {
+        (authored, entities.get(authored))
+    } else {
+        let target = world
+            .get::<AnimationTargetScope>(entity)
+            .map_or(authored, |scope| scope.resolve(authored));
+        let resolved = world
+            .get::<SceneMember>(entity)
+            .and_then(|member| world.get_resource::<SceneManager>()?.entities(member.0))
+            .and_then(|entities| entities.get(&target).copied());
+        (target, resolved)
+    };
+    resolved
         .filter(|&resolved| world.get_entity(resolved).is_ok())
         .map(|resolved| (target, resolved))
         .ok_or(PropertyAnimationError::MissingTarget(authored))

@@ -5,10 +5,11 @@ use CookedModelAssetError::InvalidCooked;
 fn check_envelope<T>(
     bytes: &[u8],
     magic: &[u8],
+    version: u16,
     decode: fn(&[u8]) -> Result<T, CookedModelAssetError>,
 ) {
     assert_eq!(&bytes[..magic.len()], magic);
-    assert_eq!(&bytes[magic.len()..][..2], &1u16.to_le_bytes());
+    assert_eq!(&bytes[magic.len()..][..2], &version.to_le_bytes());
     for len in 0..bytes.len() {
         assert!(
             decode(&bytes[..len]).is_err(),
@@ -19,10 +20,11 @@ fn check_envelope<T>(
     corrupt.push(0);
     assert!(matches!(decode(&corrupt), Err(InvalidCooked(_))));
     corrupt.pop();
-    corrupt[magic.len()] = 2;
+    let unsupported = version + 1;
+    corrupt[magic.len()..][..2].copy_from_slice(&unsupported.to_le_bytes());
     assert!(matches!(
         decode(&corrupt),
-        Err(CookedModelAssetError::UnsupportedVersion(2))
+        Err(CookedModelAssetError::UnsupportedVersion(found)) if found == unsupported
     ));
     corrupt[0] = b'!';
     assert!(matches!(
@@ -52,7 +54,7 @@ fn nmsh_round_trips_static_and_skinned_meshes() {
         let decoded = MeshAsset::from_cooked(&bytes).unwrap();
         assert_eq!(decoded, asset);
         assert_eq!(decoded.encode_cooked().unwrap(), bytes);
-        check_envelope(&bytes, b"NMSH", MeshAsset::from_cooked);
+        check_envelope(&bytes, b"NMSH", 1, MeshAsset::from_cooked);
     }
 }
 
@@ -120,7 +122,7 @@ fn nskl_round_trips_in_palette_order_and_rejects_bad_joint_rows() {
     let asset = skeleton();
     let bytes = asset.encode_cooked().unwrap();
     assert_eq!(SkeletonAsset::from_cooked(&bytes).unwrap(), asset);
-    check_envelope(&bytes, b"NSKL", SkeletonAsset::from_cooked);
+    check_envelope(&bytes, b"NSKL", 1, SkeletonAsset::from_cooked);
 
     let mut invalid = bytes.clone();
     invalid[SECOND_PARENT..][..4].copy_from_slice(&0u32.to_le_bytes());
@@ -173,7 +175,7 @@ fn nmat3_round_trips_material_slots_and_alpha_modes() {
         let decoded = Material3dAsset::from_cooked(&bytes).unwrap();
         assert_eq!(decoded, asset);
         assert_eq!(decoded.encode_cooked().unwrap(), bytes);
-        check_envelope(&bytes, b"NMAT3", Material3dAsset::from_cooked);
+        check_envelope(&bytes, b"NMAT3", 1, Material3dAsset::from_cooked);
     }
 }
 
@@ -218,9 +220,11 @@ fn nmat3_rejects_invalid_texture_tags_references_and_factors() {
 
 #[test]
 fn nmdl_round_trips_the_model_hierarchy_and_checks_nested_records() {
-    const FIRST_PARENT: usize = 10;
+    const FIRST_NODE_UUID: usize = 10;
+    const FIRST_PARENT: usize = FIRST_NODE_UUID + 16;
     const FIRST_SKELETON: usize = FIRST_PARENT + 4 + 48 + 2 + "body".len();
-    const FIRST_PRIMITIVE_COUNT: usize = FIRST_SKELETON + 1 + 32;
+    const FIRST_JOINT: usize = FIRST_SKELETON + 1 + 32 + 4;
+    const FIRST_PRIMITIVE_COUNT: usize = FIRST_JOINT + 2 * 4;
     const FIRST_MESH: usize = FIRST_PRIMITIVE_COUNT + 4;
     let asset = model();
     let bytes = asset.encode_cooked().unwrap();
@@ -228,9 +232,25 @@ fn nmdl_round_trips_the_model_hierarchy_and_checks_nested_records() {
     assert_eq!(decoded, asset);
     assert_eq!(decoded.animation_clips(), &[product(10, 6), product(10, 5)]);
     assert_eq!(decoded.encode_cooked().unwrap(), bytes);
-    check_envelope(&bytes, b"NMDL", ModelAsset::from_cooked);
+    check_envelope(&bytes, b"NMDL", 2, ModelAsset::from_cooked);
 
     let mut invalid = bytes.clone();
+    invalid[FIRST_NODE_UUID..][..16].fill(0);
+    assert!(matches!(
+        ModelAsset::from_cooked(&invalid),
+        Err(InvalidCooked("nil model node UUID"))
+    ));
+
+    invalid.clone_from(&bytes);
+    invalid[FIRST_JOINT..][..4].copy_from_slice(&2u32.to_le_bytes());
+    assert!(matches!(
+        ModelAsset::from_cooked(&invalid),
+        Err(CookedModelAssetError::Model(
+            ModelAssetError::InvalidJointNodes { index: 0 }
+        ))
+    ));
+
+    invalid.clone_from(&bytes);
     invalid[FIRST_PARENT..][..4].copy_from_slice(&0u32.to_le_bytes());
     assert!(matches!(
         ModelAsset::from_cooked(&invalid),

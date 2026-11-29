@@ -18,7 +18,8 @@
   inputs before reusing the bundle. Importers with untracked inputs opt out of persistent caching.
   Cook traverses product dependencies across sources and publishes one archive.
 - A development source can mount the same adapters and load the resulting products through the
-  cooked runtime loaders. A reload stages an individual product before replacing its published
-  value and retains its existing handle.
+  cooked runtime loaders. The optional `ProjectImportWatchPlugin` observes the mounted asset root
+  and revalidates the inputs of resident imports on changes. Each decoded product replaces its
+  published value on success and retains its handle. A failed reload keeps the last usable value.
 - Keep CPU image import, reload, Cook, and local artifact caching in `nara_asset`.
   `nara_render_core` owns prepared image views, upload, and GPU residency.

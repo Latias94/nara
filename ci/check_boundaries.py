@@ -80,8 +80,9 @@ def check_source_size():
 if __name__ == "__main__":
     ui = r"(?:open[-_]gpui|gpui)(?:[-_]|$)"
     editor = rf"{ui}|nara[-_](?:editor|tooling)(?:[-_]|$)|dear[-_]imgui"
-    shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$")
-    check_dependencies("nara", re.compile(rf"{editor}|ctrlc$"), "--all-features")
+    model_parser = r"baozi(?:[-_]|$)|nara_import_baozi$"
+    shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$|{model_parser}")
+    check_dependencies("nara", re.compile(rf"{editor}|ctrlc$|{model_parser}"), "--all-features")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):
         check_dependencies(
             "nara", re.compile(r"^(nara_render_2d|nara_ui)$"),
@@ -93,6 +94,10 @@ if __name__ == "__main__":
         "physics-2d,audio-device,presentation-2d,presentation-ui,desktop-winit,render-wgpu",
     )
     check_dependencies(
+        "nara", re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image)$"),
+        "--no-default-features", "--features", "desktop-winit,render-3d,scene-cooked",
+    )
+    check_dependencies(
         "nara-reference-game", shipping, "--manifest-path", "reference-game/Cargo.toml",
         "--features", "desktop",
     )
@@ -101,6 +106,7 @@ if __name__ == "__main__":
         "--manifest-path", "reference-game/Cargo.toml", "--no-default-features", "--features", "desktop",
     )
     check_dependencies("nara_project", re.compile(rf"{editor}|^(?:wgpu|winit)$"), "--all-features")
+    check_dependencies("nara_import_baozi", re.compile(rf"{editor}|^(?:wgpu|winit)$"))
     for renderer in ("nara_render_core", "nara_render_2d"):
         check_dependencies(renderer, re.compile(r"^nara_ui$"), "--all-features")
     check_dependencies("nara_render_3d", re.compile(r"^(nara_ui|nara_render_2d)$"), "--all-features")
@@ -118,7 +124,7 @@ if __name__ == "__main__":
     for manifest in sorted(Path("crates").glob("nara_*/Cargo.toml")):
         with manifest.open("rb") as stream:
             package = tomllib.load(stream)["package"]["name"]
-        if not editor_packages.match(package) and package != "nara_project":
+        if not editor_packages.match(package) and package not in {"nara_project", "nara_import_baozi"}:
             check_dependencies(package, shipping, "--all-features")
     check_wgpu()
     check_rust_sources()

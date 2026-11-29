@@ -103,6 +103,7 @@ fn model() -> ModelAsset {
     ModelAsset::with_animations(
         vec![
             ModelNode {
+                id: "0193a100-1111-7000-8000-000000000001".parse().unwrap(),
                 name: "body".into(),
                 parent: Some(1),
                 local_transform: Affine3A::from_cols_array(&[
@@ -118,14 +119,18 @@ fn model() -> ModelAsset {
                         material: None,
                     },
                 ],
-                skeleton: Some(product(10, 3)),
+                skin: Some(ModelSkin {
+                    skeleton: product(10, 3),
+                    joints: vec![1, 0],
+                }),
             },
             ModelNode {
+                id: "0193a100-1111-7000-8000-000000000002".parse().unwrap(),
                 name: "root".into(),
                 parent: None,
                 local_transform: Affine3A::IDENTITY,
                 primitives: Vec::new(),
-                skeleton: None,
+                skin: None,
             },
         ],
         vec![product(10, 6), product(10, 5)],
@@ -209,6 +214,29 @@ fn model_links_keep_the_full_product_key_and_expected_kind() {
             second: NpakEntryKind::Material3d,
             ..
         })
+    ));
+}
+
+#[test]
+fn model_requires_distinct_animation_targets_and_valid_skin_bindings() {
+    let model = model();
+    let mut nodes = model.nodes().to_vec();
+    nodes[1].id = nodes[0].id;
+    assert!(matches!(
+        ModelAsset::new(nodes),
+        Err(ModelAssetError::DuplicateNode(_))
+    ));
+    let mut nodes = model.nodes().to_vec();
+    nodes[0].skin.as_mut().unwrap().joints = vec![1, 1];
+    assert!(matches!(
+        ModelAsset::new(nodes),
+        Err(ModelAssetError::InvalidJointNodes { index: 0 })
+    ));
+    let mut nodes = model.nodes().to_vec();
+    nodes[0].skin.as_mut().unwrap().joints[0] = 2;
+    assert!(matches!(
+        ModelAsset::new(nodes),
+        Err(ModelAssetError::InvalidJointNodes { index: 0 })
     ));
 }
 

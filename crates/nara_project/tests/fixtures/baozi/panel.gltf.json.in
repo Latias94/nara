@@ -1,0 +1,66 @@
+{
+  "asset": {"version": "2.0", "generator": "Nara Baozi fixture"},
+  "scene": 0,
+  "scenes": [{"nodes": [0, 1]}],
+  "nodes": [
+    {"name": "Panel", "mesh": 0, "skin": 0},
+    {"name": "Root", "children": [2]},
+    {"name": "Tip", "translation": [0.0, 0.25, 0.0]}
+  ],
+  "meshes": [{"name": "Panel", "primitives": [{
+    "attributes": {"POSITION": 0, "TEXCOORD_0": 1, "JOINTS_0": 2, "WEIGHTS_0": 3},
+    "indices": 4,
+    "material": 0
+  }]}],
+  "skins": [{"name": "Panel rig", "inverseBindMatrices": 5, "skeleton": 1, "joints": [2, 1]}],
+  "animations": [
+    {
+      "name": "Lift",
+      "samplers": [{"input": 6, "output": 7}, {"input": 6, "output": 8}, {"input": 6, "output": 9}],
+      "channels": [
+        {"sampler": 0, "target": {"node": 2, "path": "translation"}},
+        {"sampler": 1, "target": {"node": 2, "path": "rotation"}},
+        {"sampler": 2, "target": {"node": 2, "path": "scale"}}
+      ]
+    },
+    {
+      "name": "Turn",
+      "samplers": [{"input": 6, "output": 10}, {"input": 6, "output": 11}, {"input": 6, "output": 12}],
+      "channels": [
+        {"sampler": 0, "target": {"node": 2, "path": "translation"}},
+        {"sampler": 1, "target": {"node": 2, "path": "rotation"}},
+        {"sampler": 2, "target": {"node": 2, "path": "scale"}}
+      ]
+    }
+  ],
+  "materials": [{
+    "name": "Paint",
+    "doubleSided": true,
+    "normalTexture": {"index": 1},
+    "pbrMetallicRoughness": {
+      "baseColorTexture": {"index": 0},
+      "metallicRoughnessTexture": {"index": 2},
+      "metallicFactor": 0.5,
+      "roughnessFactor": 0.75
+    }
+  }],
+  "textures": [{"source": 0}, {"source": 1}, {"source": 2}],
+  "images": [@IMAGES@],
+  "buffers": [{"byteLength": @BYTE_LENGTH@@BUFFER_URI@}],
+  "bufferViews": [@BUFFER_VIEWS@],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-0.5, -0.5, 0], "max": [0.5, 0.5, 0]},
+    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"},
+    {"bufferView": 2, "componentType": 5121, "count": 4, "type": "VEC4"},
+    {"bufferView": 3, "componentType": 5126, "count": 4, "type": "VEC4"},
+    {"bufferView": 4, "componentType": 5123, "count": 6, "type": "SCALAR"},
+    {"bufferView": 5, "componentType": 5126, "count": 2, "type": "MAT4"},
+    {"bufferView": 6, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]},
+    {"bufferView": 7, "componentType": 5126, "count": 2, "type": "VEC3"},
+    {"bufferView": 8, "componentType": 5126, "count": 2, "type": "VEC4"},
+    {"bufferView": 9, "componentType": 5126, "count": 2, "type": "VEC3"},
+    {"bufferView": 10, "componentType": 5126, "count": 2, "type": "VEC3"},
+    {"bufferView": 11, "componentType": 5126, "count": 2, "type": "VEC4"},
+    {"bufferView": 12, "componentType": 5126, "count": 2, "type": "VEC3"}
+  ]
+}

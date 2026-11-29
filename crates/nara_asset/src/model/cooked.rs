@@ -1,18 +1,20 @@
 use std::{collections::TryReserveError, str};
 
-use nara_core::Affine3A;
+use nara_core::{Affine3A, EntityUuid};
+use uuid::Uuid;
 
 use crate::{AssetProductIdentityError, AssetProductRef, cooked::MAX_NPAK_ENTRY_BYTES};
 
 use super::{
     MAX_SKELETON_JOINTS, Material3dAssetError, MeshAssetError, ModelAsset, ModelAssetError,
-    ModelNode, ModelPrimitive, SkeletonAsset, SkeletonAssetError, SkeletonJoint,
+    ModelNode, ModelPrimitive, ModelSkin, SkeletonAsset, SkeletonAssetError, SkeletonJoint,
 };
 
 mod material;
 mod mesh;
 
 const VERSION: u16 = 1;
+const MODEL_VERSION: u16 = 2;
 const SKELETON_MAGIC: &[u8] = b"NSKL";
 const MODEL_MAGIC: &[u8] = b"NMDL";
 const AFFINE_BYTES: usize = 12 * size_of::<f32>();
@@ -87,25 +89,36 @@ impl SkeletonAsset {
 }
 
 impl ModelAsset {
-    /// Encodes NMDL v1. A little-endian `u16` version and `u32` node count follow the magic.
-    /// Each node starts with the parent, local transform, and name in NSKL row order. It then
-    /// stores an optional skeleton product, a little-endian `u32` primitive count, and each
-    /// primitive's mesh product and optional material product. After all nodes it stores a
-    /// little-endian `u32` animation clip count and the clip products in list order. Products
-    /// are 32 UUID bytes as defined by [`AssetProductRef::to_bytes`]. Optional products have
-    /// a 0/1 presence byte.
+    /// Encodes NMDL v2. A little-endian `u16` version and `u32` node count follow the magic.
+    /// Each node starts with its UUID and the parent, transform, and name in NSKL row order.
+    /// An optional skin contains the skeleton product, a `u32` joint count, and one `u32`
+    /// node index per palette slot. Then a `u32` primitive count precedes each primitive's
+    /// mesh product and optional material product. A `u32` animation count precedes the clip
+    /// products after the nodes. Products use [`AssetProductRef::to_bytes`]. All integers
+    /// are little-endian. Optional fields use a 0/1 presence byte.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, CookedModelAssetError> {
-        let mut bytes = header(MODEL_MAGIC);
+        let mut bytes = [MODEL_MAGIC, &MODEL_VERSION.to_le_bytes()].concat();
         bytes.extend_from_slice(&(self.nodes().len() as u32).to_le_bytes());
         for node in self.nodes() {
+            reserve(&mut bytes, 16)?;
+            bytes.extend_from_slice(node.id.as_uuid().as_bytes());
             write_hierarchy_row(&mut bytes, node.parent, node.local_transform, &node.name)?;
-            reserve(
-                &mut bytes,
-                1 + size_of::<u32>() + product_len(node.skeleton),
-            )?;
-            write_optional_product(&mut bytes, node.skeleton);
+            reserve(&mut bytes, 1)?;
+            bytes.push(u8::from(node.skin.is_some()));
+            if let Some(skin) = &node.skin {
+                reserve(
+                    &mut bytes,
+                    PRODUCT_BYTES + size_of::<u32>() * (1 + skin.joints.len()),
+                )?;
+                bytes.extend_from_slice(&skin.skeleton.to_bytes());
+                bytes.extend_from_slice(&(skin.joints.len() as u32).to_le_bytes());
+                for joint in &skin.joints {
+                    bytes.extend_from_slice(&joint.to_le_bytes());
+                }
+            }
             let count = u32::try_from(node.primitives.len())
                 .map_err(|_| CookedModelAssetError::TooLarge)?;
+            reserve(&mut bytes, size_of::<u32>())?;
             bytes.extend_from_slice(&count.to_le_bytes());
             for primitive in &node.primitives {
                 reserve(
@@ -130,18 +143,30 @@ impl ModelAsset {
         Ok(bytes)
     }
 
-    /// Decodes exactly one NMDL v1 payload and validates the hierarchy and product links.
+    /// Decodes exactly one NMDL v2 payload and validates the hierarchy and product links.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedModelAssetError> {
-        let mut reader = Reader::open(bytes, MODEL_MAGIC)?;
+        let mut reader = Reader::open_version(bytes, MODEL_MAGIC, MODEL_VERSION)?;
         let count = reader.count()?;
         let nodes = reader.rows(
             count,
-            HIERARCHY_ROW_BYTES + 1 + size_of::<u32>(),
+            16 + HIERARCHY_ROW_BYTES + 1 + size_of::<u32>(),
             |reader| {
+                let id = EntityUuid::try_from_uuid(Uuid::from_bytes(reader.array()?))
+                    .map_err(|_| InvalidCooked("nil model node UUID"))?;
                 let parent = reader.parent()?;
                 let local_transform = reader.affine()?;
                 let name = reader.name()?;
-                let skeleton = reader.optional(Reader::product)?;
+                let skin = reader.optional(|reader| {
+                    let skeleton = reader.product()?;
+                    let count = reader.count()?;
+                    if !(1..=MAX_SKELETON_JOINTS).contains(&count) {
+                        return Err(InvalidCooked("invalid model skin palette length"));
+                    }
+                    let joints = reader.rows(count, size_of::<u32>(), |reader| {
+                        Ok(u32::from_le_bytes(reader.array()?))
+                    })?;
+                    Ok(ModelSkin { skeleton, joints })
+                })?;
                 let count = reader.count()?;
                 let primitives = reader.rows(count, PRODUCT_BYTES + 1, |reader| {
                     Ok(ModelPrimitive {
@@ -150,11 +175,12 @@ impl ModelAsset {
                     })
                 })?;
                 Ok(ModelNode {
+                    id,
                     name,
                     parent,
                     local_transform,
                     primitives,
-                    skeleton,
+                    skin,
                 })
             },
         )?;
@@ -213,6 +239,14 @@ struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
     fn open(bytes: &'a [u8], magic: &[u8]) -> Result<Self, CookedModelAssetError> {
+        Self::open_version(bytes, magic, VERSION)
+    }
+
+    fn open_version(
+        bytes: &'a [u8],
+        magic: &[u8],
+        expected: u16,
+    ) -> Result<Self, CookedModelAssetError> {
         if bytes.len() > MAX_NPAK_ENTRY_BYTES {
             return Err(CookedModelAssetError::TooLarge);
         }
@@ -221,7 +255,7 @@ impl<'a> Reader<'a> {
             return Err(InvalidCooked("incorrect magic"));
         }
         let version = u16::from_le_bytes(reader.array()?);
-        if version != VERSION {
+        if version != expected {
             return Err(CookedModelAssetError::UnsupportedVersion(version));
         }
         Ok(reader)

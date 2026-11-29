@@ -87,6 +87,20 @@ cargo run --locked -p nara_project --example cook_pbr_fixture -- --export pbr-di
 
 On Windows the executable is `pbr-demo.exe`.
 
+Enable `nara_project/baozi-importer` to discover and cook STL, OBJ, PLY, glTF, and GLB sources.
+Register companions under the project's asset root with their own `.meta` sidecars. In development,
+register the adapter with `nara_import_baozi::register` and mount the registry with
+`RuntimeAssetSource::from_project_dir_with_importers`. Enable `nara_asset/hot-reload` and add
+`nara_asset::watch::ProjectImportWatchPlugin` after `AssetPlugin` to refresh loaded products when
+their sources or companions change. Exported games load the model, meshes, materials, images,
+skins, and clips from `game.npak` with `scene-cooked`.
+
+```text
+cargo run --locked -p nara_project --features baozi-importer --example write_baozi_fixture -- baozi-demo
+cargo run --locked -p nara_project --features baozi-importer --bin nara -- export baozi-demo --out baozi-dist --trusted
+./baozi-dist/pbr-demo --verify-model a3f0ba10-0100-7000-8000-000000000002
+```
+
 Run the release stress scene to measure mixed rendering and check steady GPU allocations.
 
 ```text
