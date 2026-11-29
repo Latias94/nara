@@ -14,7 +14,7 @@ use nara_ecs::{Component, Entity, EntityWorldMut, Mut, World};
 use nara_editor_core::viewport::{LocalBounds2D, PickCandidate2D, ViewportCamera2D};
 use nara_editor_gizmo::{OverlayFrame, OverlayPrimitive, OverlayStroke};
 use nara_reflect::Schema;
-use nara_render::{
+use nara_render_2d::{
     Camera2d, Camera2dPlugin,
     material::Material2dBinding,
     sprite::Sprite,

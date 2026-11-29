@@ -27,7 +27,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     app.add_plugins((
         Camera2dPlugin,
         nara::render_core::image::ImagePreparePlugin,
-        nara::render::sprite_render::SpriteRenderPlugin,
+        nara::render2d::sprite_render::SpriteRenderPlugin,
     ))?;
     let world = app.world_mut()?;
     let extent = Extent2d::new(64, 64).unwrap();

@@ -23,7 +23,24 @@ See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), 
 
 - Rust 1.95 or newer
 - `cargo-nextest` 0.9.138 for the documented test workflow
-- A Vulkan- or Direct3D-12-capable adapter for the desktop reference game
+- A WGPU-capable adapter for desktop rendering. The Windows probes cover Direct3D 12 and Vulkan.
+
+## Feature profiles
+
+Choose a profile with `--no-default-features --features <profile>` when building a game.
+
+| Profile | Capabilities |
+| --- | --- |
+| `headless` | App, ECS, assets, scenes, fixed input, and replay |
+| `2d` | 2D runtime, Rapier 2D, sprites, tiles, and WGPU rendering |
+| `3d` | 3D runtime, Rapier 3D, cameras, and WGPU PBR rendering |
+| `full-2d` | 2D profile, Winit, game HUD, cooked scenes, replay, desktop audio, and gamepad APIs |
+| `full-3d` | 3D profile, Winit, game HUD, cooked scenes, replay, desktop audio, and gamepad APIs |
+
+Use `nara::prelude::*` for common game types. The renderer modules are `nara::render2d` and
+`nara::render3d`. Use `nara::render_core` for shared frame types and `nara::render_wgpu` for
+GPU hosting. For a browser-compatible core library, check `runtime-core` or `headless` on
+`wasm32-unknown-unknown`.
 
 ## Build And Test
 
@@ -65,7 +82,7 @@ The [short code-first game](examples/first_game.rs) demonstrates movement, sprit
 tilemap, collision, sound, and a HUD. Run it with the features below.
 
 ```text
-cargo run --locked --example first_game --features physics-2d,audio-device,presentation-2d,presentation-ui,desktop-winit,render-wgpu
+cargo run --locked --example first_game --no-default-features --features full-2d
 ```
 
 The [platformer demo](examples/platformer_demo.rs) uses merged tile colliders, a slope, and one-way
@@ -106,6 +123,10 @@ register the adapter with `nara_import_baozi::register` and mount the registry w
 `nara_asset::watch::ProjectImportWatchPlugin` after `AssetPlugin` to refresh loaded products when
 their sources or companions change. Exported games load the model, meshes, materials, images,
 skins, and clips from `game.npak` with `scene-cooked`.
+
+Re-run Cook or Export for projects with v1 `NMDL`, `NIMG`, `NMAT3`, or `NTLS` products. The
+[integration notes](docs/architecture/baozi-and-fret-integration.md) cover Baozi import and
+Fret hosting separately.
 
 ```text
 cargo run --locked -p nara_project --features baozi-importer --example write_baozi_fixture -- baozi-demo

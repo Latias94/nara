@@ -5,11 +5,11 @@ use nara_app::{App, CoreStage, RealTime, RuntimeInstance, VirtualTime};
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::{Component, Entity, Query, Res, World};
-use nara_render::gpu::SpriteTilePass;
-use nara_render::sprite::Sprite;
-use nara_render::sprite_render::{SpriteRenderPlugin, SpriteRenderStats};
-use nara_render::tilemap::{TileCell, TileCoord, TileIndex, Tilemap};
-use nara_render::{Camera2d, Camera2dPlugin};
+use nara_render_2d::gpu::SpriteTilePass;
+use nara_render_2d::sprite::Sprite;
+use nara_render_2d::sprite_render::{SpriteRenderPlugin, SpriteRenderStats};
+use nara_render_2d::tilemap::{TileCell, TileCoord, TileIndex, Tilemap};
+use nara_render_2d::{Camera2d, Camera2dPlugin};
 use nara_render_core::gpu::{
     RenderInput, Renderer, TextureCacheStats, WgpuImageOutput, WgpuRenderError,
 };

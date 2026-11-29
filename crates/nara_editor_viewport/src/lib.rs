@@ -14,7 +14,7 @@ use nara_asset::{
 use nara_core::{Affine2, AssetId, EntityUuid, Vec2, vfs::DirAssetSource};
 use nara_editor_core::viewport::{PickCandidate2D, ViewportCamera2D};
 use nara_editor_gizmo::{EditorOverlayPass, OverlayFrame, OverlayState, OverlayStroke};
-use nara_render::{
+use nara_render_2d::{
     gpu::SpriteTilePass, material::SpriteMaterialAssetError, sprite_render::SpriteRenderStats,
 };
 use nara_render_core::{

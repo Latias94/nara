@@ -2,13 +2,13 @@ use nara::{
     app::FrameExecutionStart,
     physics2d::TilemapColliders2d,
     prelude::*,
-    render::{
+    render_wgpu::{PostProcess2d, ScreenFade2d, WgpuNativeWorkStats, desktop::DesktopPresentation},
+    render2d::{
         ExtractedViews,
         camera::CameraShake2d,
         material::AlphaMode2d,
         sprite_render::batching::{QueuedSpriteItems, SpriteBatchKind},
     },
-    render_wgpu::{PostProcess2d, ScreenFade2d, WgpuNativeWorkStats, desktop::DesktopPresentation},
     scene::TilemapAsset,
     window::WindowId,
 };

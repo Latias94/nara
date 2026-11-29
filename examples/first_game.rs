@@ -2,7 +2,7 @@ use nara::{
     asset::add_asset,
     ecs::{Local, Single, schedule::IntoScheduleConfigs},
     prelude::*,
-    render::animation::{Clip, Frame, PlaybackMode},
+    render2d::animation::{Clip, Frame, PlaybackMode},
 };
 use std::{error::Error, time::Duration};
 

@@ -3,8 +3,8 @@ use nara::{
     ecs::bevy_ecs::{error::Result as SystemResult, message::Messages},
     input::InputSeatId,
     prelude::{ActionMaps, AudioMixer, GamepadRumble, Resource, World},
-    render::camera::CameraShake2d,
     render_wgpu::PostProcess2d,
+    render2d::camera::CameraShake2d,
     save::{SaveError, SaveStore},
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
 };

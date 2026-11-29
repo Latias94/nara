@@ -16,7 +16,8 @@
   and the logical path for path-dependent importers. An asset-root-scoped reader records each
   companion's registered path, UUID, sidecar hash, and content hash when read. Revalidate these
   inputs before reusing the bundle. Importers with untracked inputs opt out of persistent caching.
-  Cook traverses product dependencies across sources and publishes one archive.
+  A temporarily unavailable optional companion keeps its bundle out of the cache until its inputs
+  can be verified. Cook traverses product dependencies across sources and publishes one archive.
 - A development source can mount the same adapters and load the resulting products through the
   cooked runtime loaders. The optional `ProjectImportWatchPlugin` observes the mounted asset root
   and revalidates the inputs of resident imports on changes. Each decoded product replaces its

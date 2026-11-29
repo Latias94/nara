@@ -36,7 +36,7 @@ use nara_physics2d::{Collider2d, CompoundColliderGeometry2d, PhysicsWorld2d};
 #[cfg(feature = "physics-3d")]
 use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsWorld3d};
 #[cfg(feature = "presentation-2d")]
-use nara_render::lighting::PointLight2d;
+use nara_render_2d::lighting::PointLight2d;
 #[cfg(feature = "render-3d")]
 use nara_render_3d::{DirectionalLight, PointLight, SpotLight};
 #[cfg(feature = "presentation-2d")]

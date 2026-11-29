@@ -8,7 +8,9 @@ for implementation order and phase gates. The `legacy/v0-imgui-reference` tag pr
 
 - **Game** runs on Winit with ordered 2D and 3D views drawing into shared window and image targets.
   Registered overlays load the target after compositing. `nara_ui` supplies the built-in HUD
-  overlay. Shipping games run independently of editor tooling and Open-GPUI.
+  overlay. Shipping games run independently of editor tooling and Open-GPUI. Night Relay
+  qualifies 2D authoring and delivery, and Relay Vault qualifies a code-first 3D game built
+  around cooked assets and fixed simulation.
 - **Editor** uses Open-GPUI Mode A for desktop windows, events, IME, AccessKit, and floating
   `dockspace` panes. A single WGPU device and queue serve the UI and Nara viewport passes. The
   editor imports pooled viewport textures without copying them. The standalone game launched by Play
@@ -25,7 +27,8 @@ for implementation order and phase gates. The `legacy/v0-imgui-reference` tag pr
 
 Dependencies point inward toward the headless core. The [workspace ADR](adr/ADR-001-workspace-and-dependency-law.md)
 governs package counts and dependency checks. The [Open-GPUI package table](../plans/v2-refactor-master-plan.md#open-gpui-packages)
-lists the six framework packages.
+lists the six framework packages. The [integration notes](baozi-and-fret-integration.md) record
+the Baozi import and Fret overlay contracts.
 
 ## Accepted decisions
 

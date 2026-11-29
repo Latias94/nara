@@ -8,7 +8,8 @@ and designers working in the same project.
 ## Product direction
 
 - Grow the engine from complete games. Use `reference-game` to prove the public 2D runtime, its
-  headless simulation, and its desktop presentation.
+  headless simulation, and its desktop presentation. Use `reference-game-3d` to prove skinned
+  models, fixed-step 3D physics and replay, PBR presentation, spatial audio, and standalone export.
 - Deliver a standalone editor with multi-window docking, a live scene viewport, schema-driven
   authoring, and supervised Play for an external Rust project.
 - Keep shipping games small and independent of editor infrastructure. Use one lean desktop runner
@@ -28,10 +29,10 @@ and designers working in the same project.
   identified hardware.
 - **Build cost** tracks cold and warm CI time, workspace package count, and maintained source size.
 
-The first production proof focuses on 2D desktop. A second official authoring language, native
-dynamic ABI, universal scripting host, package registry, and marketplace can wait for a concrete
-consumer. Data reload and incremental Rust rebuild with process restart cover the initial iteration
-workflow.
+The editor production proof focuses on 2D desktop. The 3D reference game establishes a public
+runtime and export path. A second official authoring language, native dynamic ABI, universal
+scripting host, package registry, and marketplace can wait for a concrete consumer. Data reload
+and incremental Rust rebuild with process restart cover the initial iteration workflow.
 
 The [architecture overview](docs/architecture/overview.md) owns product boundaries. The
 [v2 master plan](docs/plans/v2-refactor-master-plan.md) owns delivery order and phase verification.

@@ -14,7 +14,7 @@ pub use nara_physics2d as physics2d;
 #[cfg(feature = "physics-3d")]
 pub use nara_physics3d as physics3d;
 #[cfg(any(feature = "runtime-2d", feature = "material-authoring"))]
-pub use nara_render as render;
+pub use nara_render_2d as render2d;
 #[cfg(feature = "render-3d")]
 pub use nara_render_3d as render3d;
 #[cfg(any(
@@ -66,6 +66,14 @@ pub mod prelude {
         PluginError, PluginGroup, PluginId, RealTime, RuntimeInstance, RuntimeState, StartupStage,
         State, StateTransition, States, VirtualTime,
     };
+    #[cfg(any(
+        feature = "runtime-2d",
+        feature = "render-3d",
+        feature = "presentation-ui"
+    ))]
+    pub use nara_asset::image::{
+        AddressMode, AnisotropyClamp, FilterMode, MipmapFilterMode, SamplerDescriptor,
+    };
     pub use nara_asset::{
         Asset, AssetAppExt, AssetServer, Assets, Handle, RuntimeAssetSource, load_asset_sync,
     };
@@ -109,27 +117,28 @@ pub mod prelude {
     pub use nara_physics3d::CollisionEvent;
     #[cfg(feature = "physics-3d")]
     pub use nara_physics3d::{
-        Ccd3d, CharacterConfig3d, CharacterController3d, Collider3d, CollisionGroups3d, Damping3d,
-        ExternalForce3d, ExternalImpulse3d, GravityScale3d, Joint3d, JointKind3d, LockedAxes3d,
-        Physics3dPlugin, Physics3dSet, PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d,
-        PhysicsWorld3d, RigidBody3d, Sensor3d, Teleport3d, Velocity3d,
+        Ccd3d, CharacterAutostep3d, CharacterConfig3d, CharacterController3d, CharacterMovement3d,
+        Collider3d, ColliderGeometry3d, CollisionGroups3d, Damping3d, ExternalForce3d,
+        ExternalImpulse3d, GravityScale3d, Joint3d, JointKind3d, LockedAxes3d, Physics3dPlugin,
+        Physics3dSet, PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d,
+        RigidBody3d, Sensor3d, Teleport3d, Velocity3d,
     };
     pub use nara_reflect::{RegisterSchema, Schema};
     #[cfg(feature = "runtime-2d")]
-    pub use nara_render::animation::{SpriteAnimationEvent, SpriteAnimationSet, SpriteAnimator};
+    pub use nara_render_2d::animation::{SpriteAnimationEvent, SpriteAnimationSet, SpriteAnimator};
     #[cfg(feature = "presentation-2d")]
-    pub use nara_render::lighting::{LightOccluder2d, Lighting2d, PointLight2d};
+    pub use nara_render_2d::lighting::{LightOccluder2d, Lighting2d, PointLight2d};
     #[cfg(all(feature = "runtime-2d", feature = "scene-cooked"))]
-    pub use nara_render::sprite::SpriteSourceHydrationPlugin;
+    pub use nara_render_2d::sprite::SpriteSourceHydrationPlugin;
     #[cfg(feature = "runtime-2d")]
-    pub use nara_render::sprite::{Sprite, SpriteAnchor, SpriteMaterial, TextureRegion};
+    pub use nara_render_2d::sprite::{Sprite, SpriteAnchor, SpriteMaterial, TextureRegion};
     #[cfg(feature = "runtime-2d")]
-    pub use nara_render::tilemap::{
+    pub use nara_render_2d::tilemap::{
         TileAtlasLayout, TileCell, TileCoord, TileDefinition, TileIndex, TileLayer, TileSet,
         TileSetAsset, Tilemap,
     };
     #[cfg(feature = "runtime-2d")]
-    pub use nara_render::{Camera2d, Camera2dPlugin};
+    pub use nara_render_2d::{Camera2d, Camera2dPlugin};
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
         AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Material3d, Mesh3d, MeshSkin3d,

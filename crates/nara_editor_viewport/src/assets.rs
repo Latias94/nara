@@ -12,7 +12,7 @@ use nara_core::{
     AssetId,
     vfs::{AssetPath, DirAssetSource},
 };
-use nara_render::material::{Material2dBinding, SpriteMaterialAsset};
+use nara_render_2d::material::{Material2dBinding, SpriteMaterialAsset};
 use nara_scene::authoring::{SceneDocument, SpriteSource};
 
 use crate::{ViewportError, scene::typed};

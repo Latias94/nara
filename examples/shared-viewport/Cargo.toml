@@ -9,7 +9,7 @@ publish = false
 resolver = "3"
 
 [dependencies]
-nara_render = { package = "nara_render_2d", path = "../../crates/nara_render_2d", features = ["wgpu", "sprite-render"] }
+nara_render_2d = { path = "../../crates/nara_render_2d", features = ["wgpu", "sprite-render"] }
 nara_render_core = { path = "../../crates/nara_render_core", features = ["wgpu"] }
 anyhow = "1"
 env_logger = "0.11"

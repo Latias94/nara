@@ -15,13 +15,15 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
   loss and uncaptured error callbacks once when creating the device. Both renderers observe that
   error state. Nara accepts the application device and observes its callbacks through a WGPU-only
   interface, so the standalone game runtime keeps its own device lifecycle and dependency graph.
+- An acquired `SurfaceFrame` borrows the surface. Present or discard the frame before
+  reconfiguring or releasing the surface.
 - Reuse owned image outputs, scene attachments, and pass scratch textures through one
   `TextureCache` per renderer. The configurable idle budget estimates format block bytes,
   mip levels and sample counts. Hold leases through queue completion and external sampling.
   Reuse frame buffers with `FrameRingBuffer`.
   Rebuild `DirtyTileChunk` GPU data only for affected chunks. Keep synchronous pipeline validation
   out of frame submission and return device failures through the normal surface lifecycle.
-- `RenderGraph` compiles a pass sequence for each physical destination. Each in-place update
+- `RenderGraph` builds one `CompiledRenderGraph` per physical destination. Each in-place update
   writes a new logical version of the same attachment and waits for readers of its previous
   version. Separate attachments with identical descriptors share a slot only when their
   lifetimes do not overlap. Scratch textures with `COPY_DST` stay exclusive within a

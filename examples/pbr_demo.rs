@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         app.add_plugins((
             Camera2dPlugin,
             nara::render_core::image::ImagePreparePlugin,
-            nara::render::sprite_render::SpriteRenderPlugin,
+            nara::render2d::sprite_render::SpriteRenderPlugin,
         ))?;
         if mode.as_deref() == Some(OsStr::new("--stress")) {
             #[cfg(all(feature = "render-2d", feature = "gpu-timestamps"))]

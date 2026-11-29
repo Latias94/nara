@@ -8,7 +8,7 @@ use nara_asset::{
 };
 use nara_audio::{NAUD_HEADER_BYTES, cook_audio};
 use nara_core::Vec4;
-use nara_render::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
+use nara_render_2d::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
 use nara_scene::animation::{MAX_PROPERTY_ANIMATION_SOURCE_BYTES, PropertyAnimationClip};
 
 use super::*;

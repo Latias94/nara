@@ -154,13 +154,13 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_scene::animation::TweenPlugin>();
         #[cfg(feature = "runtime-2d")]
         let plugins = plugins
-            .add_default::<nara_render::animation::SpriteAnimationPlugin>()
-            .add_default::<nara_render::particles::ParticlePlugin>();
+            .add_default::<nara_render_2d::animation::SpriteAnimationPlugin>()
+            .add_default::<nara_render_2d::particles::ParticlePlugin>();
         #[cfg(all(feature = "runtime-2d", feature = "scene-cooked"))]
         let plugins = plugins
-            .add_default::<nara_render::sprite::SpriteSourceHydrationPlugin>()
-            .add_default::<nara_render::tilemap::TilemapSourceHydrationPlugin>()
-            .add_default::<nara_render::sprite::SpritePropertyAnimationPlugin>();
+            .add_default::<nara_render_2d::sprite::SpriteSourceHydrationPlugin>()
+            .add_default::<nara_render_2d::tilemap::TilemapSourceHydrationPlugin>()
+            .add_default::<nara_render_2d::sprite::SpritePropertyAnimationPlugin>();
         #[cfg(feature = "runtime-ui")]
         let plugins = plugins.add_default::<nara_ui::UiPlugin>();
         #[cfg(feature = "render-3d")]
@@ -220,12 +220,12 @@ mod desktop {
             .add_default::<DesktopPresentationPlugin>();
         #[cfg(feature = "runtime-2d")]
         let plugins = plugins
-            .add_default::<nara_render::Camera2dPlugin>()
-            .add_default::<nara_render::camera::CameraRig2dPlugin>();
+            .add_default::<nara_render_2d::Camera2dPlugin>()
+            .add_default::<nara_render_2d::camera::CameraRig2dPlugin>();
         #[cfg(feature = "presentation-2d")]
         let plugins = plugins
             .add_default::<nara_render_core::image::ImagePreparePlugin>()
-            .add_default::<nara_render::sprite_render::SpriteRenderPlugin>();
+            .add_default::<nara_render_2d::sprite_render::SpriteRenderPlugin>();
         #[cfg(feature = "presentation-ui")]
         let plugins = plugins.add_definition(primary_ui);
         plugins

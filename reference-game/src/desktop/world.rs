@@ -3,12 +3,12 @@ use std::{f32::consts::FRAC_PI_2, time::Duration};
 use nara::{
     ecs::bevy_ecs::{error::Result as SystemResult, message::MessageWriter},
     prelude::*,
-    render::{
+    render_wgpu::{Bloom2d, PostProcess2d, ScreenFade2d},
+    render2d::{
         camera::{CameraBounds2d, CameraRig2d, CameraShake2d},
         material::{AlphaMode2d, SamplerDescriptor},
         particles::{ParticleEmitter2d, ParticleEmitterConfig},
     },
-    render_wgpu::{Bloom2d, PostProcess2d, ScreenFade2d},
     scene::components::{Camera2dSource, SpriteSource},
 };
 

@@ -6,7 +6,7 @@ and sampler, and animation selects a normalized region within that image.
 ```rust
 use std::time::Duration;
 use nara_core::Vec2;
-use nara_render::{
+use nara_render_2d::{
     animation::{Clip, ClipError, Frame, PlaybackMode},
     sprite::TextureRegion,
 };

@@ -44,7 +44,7 @@ inspector, prefab overrides, and property animation. Use compact `PackedU16`, `P
 - Mesh, skeleton, 3D material, and model products use `NMSH`, `NSKL`, `NMAT3`, and `NMDL`.
   Product links refer to the archive's exact keys. NMDL version 2 gives each model node an
   animation target UUID and maps each skin palette slot to its model node. Re-cook NMDL version 1
-  products. Runtime loading uses format-independent data.
+  products. Export packages these cooked products so runtime loading needs only Nara's loaders.
 - Cook image products to NIMG v2 with an explicit mip count and tightly packed levels. PNGs
   default to RGBA8 and can opt into mip generation. Model textures use a role-appropriate
   filter and may use BC7, BC5, or BC4 when the base extent is block-aligned. A device without

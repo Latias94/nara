@@ -63,6 +63,13 @@ jobs:
         run: python ci/check_boundaries.py
       - name: Resolve a single WGPU package
         run: cargo tree --locked --workspace --all-features --invert wgpu --depth 1
+      - name: Check public feature profiles
+        shell: bash
+        run: |
+          set -e
+          for profile in headless 2d 3d full-2d full-3d; do
+            cargo check --locked -p nara --lib --no-default-features --features "$profile"
+          done
       - name: Check the standalone platformer example
         run: >-
           cargo check --locked -p nara --example platformer_demo --no-default-features
@@ -99,7 +106,7 @@ jobs:
           --test fixed_physics --test platformer --test queries --test lifecycle --test code_first_images --test direct_input --test action_map_definition
           --test schema_registration --test kernel --test text --test clip --test sprite_animation --test generation_workflow
           --test spatial_presentation --test editor_session --test project_authoring --test compact_asset_reference --test authoring
-          --test prefab --test schema_v2 --test project_asset_database --test compact_float_defaults --test derive_ui
+          --test prefab --test schema_v2 --test project_asset_database --test compact_float_defaults --test derive_ui --test sampler_postcard
           --test math_schema --test messages --test states --test baozi_delivery
           --test cooked --test cooked_assets --test tileset --test property_animation_clip --test animation_runtime --test animation_transactions --test animation_blending
           --test camera_rig --test particles --test import_cache --test import_image --test runtime_loading
@@ -174,6 +181,20 @@ jobs:
         run: >-
           cargo check --manifest-path reference-game/Cargo.toml --locked --no-default-features
           --features desktop --bin game
+
+  reference-game-3d:
+    name: 3D reference game
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        with:
+          tool: nextest@0.9.138
+          fallback: none
       - name: Cook and test Relay Vault
         run: |
           cargo run --locked -p nara_project --features baozi-importer -- cook reference-game-3d --trusted
@@ -192,3 +213,4 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.95.0 --profile minimal --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features runtime-core --lib --target wasm32-unknown-unknown
+      - run: cargo check -p nara --locked --no-default-features --features headless --lib --target wasm32-unknown-unknown

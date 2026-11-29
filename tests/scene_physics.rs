@@ -18,7 +18,7 @@ use nara::{
     physics2d::{CompoundCollider2d, TilemapColliders2d},
     prelude::*,
     reflect::ComponentSchemaCatalog,
-    render::tilemap::TileChunkCoord,
+    render2d::tilemap::TileChunkCoord,
     scene::{
         authoring::{SceneDocument, SceneEntity},
         cook::cook_flattened_scene,

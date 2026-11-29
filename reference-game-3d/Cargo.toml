@@ -17,11 +17,10 @@ desktop = ["nara/audio-device"]
 [dependencies]
 blake3 = "1"
 nara = { path = "..", default-features = false, features = [
+    "3d",
     "audio",
     "desktop-winit",
-    "physics-3d",
     "presentation-ui",
-    "render-3d",
     "replay",
     "scene-cooked",
 ] }

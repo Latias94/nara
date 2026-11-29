@@ -9,11 +9,18 @@ Organize Nara around the headless core, game runtime, and project and editor lay
 - Keep the core dimension-independent and free of GPU and windowing dependencies. Keep shipping
   games free of `nara_project`, `nara_editor*`, and Open-GPUI packages. Keep `nara_editor_core` free
   of UI frameworks. Only the desktop shell wires these pieces together.
+- Check `headless`, `2d`, `3d`, `full-2d`, and `full-3d` as individual facade profiles. The
+  headless profile excludes GPU and native device dependencies. Each dimension profile keeps
+  the other dimension's renderer and physics packages out. Full profiles add the desktop
+  and cooked-game features while retaining the authoring and runtime boundary.
 - Use crates.io `wgpu` at `=30.0.2` across Nara, Open-GPUI, and the Fret bridge. Match the
   registry source and version because these integrations pass WGPU types across crate boundaries.
   Require one `wgpu` package identity per lockfile. Run
   `cargo tree --locked --workspace --all-features --invert wgpu --depth 1` to detect an ambiguous
   package selection and list the workspace packages that use WGPU.
+- Keep engine and reference packages at the workspace release version, including standalone
+  manifests and local package identities in the active lockfiles. `ci/check_boundaries.py`
+  verifies these versions and the runtime dependency graph.
 - Use the normal crate APIs or consolidate the owners when crates need shared internals. Eliminate
   `pub mod __private`, first-party anti-tamper hooks, manual byte budgets, and private fault routing.
 - Express library failures as errors and retain ordinary resource lifetimes. Eliminate

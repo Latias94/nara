@@ -6,6 +6,16 @@ import subprocess
 import tomllib
 
 
+LOCKFILES = (
+    "Cargo.lock",
+    "crates/nara_editor/Cargo.lock",
+    "reference-game/Cargo.lock",
+    "reference-game-3d/Cargo.lock",
+    "examples/fret-bridge/Cargo.lock",
+    "examples/shared-viewport/Cargo.lock",
+)
+
+
 def packages(*arguments):
     tree = subprocess.check_output(
         ["cargo", "tree", "--locked", "--color=never", "--edges", "normal,build",
@@ -22,18 +32,26 @@ def check_dependencies(package, forbidden, *features):
         raise SystemExit(f"{package} includes forbidden packages: {', '.join(unexpected)}")
 
 
-def check_wgpu():
+def check_locked_versions():
     expected = ("30.0.2", "registry+https://github.com/rust-lang/crates.io-index")
-    for path in (
-        "Cargo.lock",
-        "crates/nara_editor/Cargo.lock",
-        "reference-game/Cargo.lock",
-        "reference-game-3d/Cargo.lock",
-        "examples/fret-bridge/Cargo.lock",
-        "examples/shared-viewport/Cargo.lock",
-    ):
+    root = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+    release = root["workspace"]["package"]["version"]
+    manifests = [Path("Cargo.toml"), *Path("crates").glob("nara_*/Cargo.toml")]
+    manifests += [Path(path).with_name("Cargo.toml") for path in LOCKFILES[1:]]
+    for manifest in sorted(set(manifests)):
+        package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
+        version = package["version"]
+        if version not in (release, {"workspace": True}):
+            raise SystemExit(f"{manifest} has version {version}, expected {release}")
+
+    for path in LOCKFILES:
         with Path(path).open("rb") as locked:
-            wgpu = [entry for entry in tomllib.load(locked)["package"] if entry["name"] == "wgpu"]
+            entries = tomllib.load(locked)["package"]
+        for entry in entries:
+            if re.match(r"^nara(?:[-_]|$)", entry["name"]) and "source" not in entry:
+                if entry["version"] != release:
+                    raise SystemExit(f"{path} has {entry['name']} {entry['version']}, expected {release}")
+        wgpu = [entry for entry in entries if entry["name"] == "wgpu"]
         if len(wgpu) != 1:
             raise SystemExit(f"{path} resolves {len(wgpu)} wgpu package identities")
         found = wgpu[0]["version"], wgpu[0].get("source")
@@ -82,6 +100,14 @@ if __name__ == "__main__":
     fret = r"fret(?:[-_]|$)"
     shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$|{model_parser}|{fret}")
     export_assets = re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image|block_compression)$")
+    check_dependencies(
+        "nara", re.compile(rf"{export_assets.pattern}|^(?:nara_render_.*|nara_window|nara_audio|nara_ui|wgpu|winit|cpal|gilrs)$"),
+        "--no-default-features", "--features", "headless",
+    )
+    for profile, other in (("2d", "3d"), ("3d", "2d")):
+        opposite = re.compile(rf"{export_assets.pattern}|^nara_(?:render_|physics){other}$")
+        for feature in (profile, f"full-{profile}"):
+            check_dependencies("nara", opposite, "--no-default-features", "--features", feature)
     check_dependencies("nara", re.compile(rf"{editor}|ctrlc$|{model_parser}|{fret}"), "--all-features")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):
         check_dependencies(
@@ -134,7 +160,7 @@ if __name__ == "__main__":
             package = tomllib.load(stream)["package"]["name"]
         if not editor_packages.match(package) and package not in {"nara_project", "nara_import_baozi"}:
             check_dependencies(package, shipping, "--all-features")
-    check_wgpu()
+    check_locked_versions()
     check_rust_sources()
     check_source_size()
     first_game = Path("examples/first_game.rs")

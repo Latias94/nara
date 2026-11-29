@@ -981,6 +981,27 @@ The GPU probe measured over 27,000 changed pixels across three clips and 47 cons
 with zero new GPU buffers or textures on each backend. The exported replay and mock audio
 probes passed. Native speaker and gamepad input are separate platform checks.
 
+### v0.1.0 API and feature profiles
+
+The public facade provides `headless`, `2d`, `3d`, `full-2d`, and `full-3d`. The 2D
+renderer is `nara::render2d`, alongside `nara::render3d` and the shared `nara::render_core`.
+The dependency checks enforce a device-free `headless` graph, keep each dimension's renderer
+and physics packages out of the other dimension's profile, and check the package versions
+and the `wgpu 30.0.2` registry identity in all six active Nara lockfiles.
+
+On Rust 1.95, Windows passed the five profile checks and the locked all-feature, all-target
+workspace check. `runtime-core` and `headless` passed on `wasm32-unknown-unknown`. The root
+facade has 904 Rust lines. Including tests and examples, the measured crate totals were
+14,505 for `nara_render_core`, 19,781 for `nara_render_2d`, 6,762 for `nara_render_3d`, and
+22,217 for `nara_ui`.
+
+Ubuntu 26.04 under WSL2 passed the locked all-feature, all-target workspace check. Relay Vault
+replayed all 348 ticks and passed the packaged mock audio probe. Software Vulkan drew all
+three clips, produced 27,183 changed pixels, and rendered 47 steady offscreen frames without
+allocating GPU buffers or textures. The Xvfb window probe passed against the exported archive
+with Mesa's lavapipe ICD selected explicitly. The initial run with the default set of Vulkan
+ICDs reported a desktop window retirement error.
+
 ## Open-GPUI packages
 
 | Package | Responsibility |

@@ -22,7 +22,8 @@ use nara::{
     audio::AudioClipLoader,
     ecs::{Mut, bevy_ecs::error::Result as SystemResult, schedule::IntoScheduleConfigs},
     prelude::*,
-    render::{
+    render_wgpu::desktop::DesktopPresentation,
+    render2d::{
         animation::{
             SpriteAnimationHydrationSet, SpriteAnimationLoader, validate_sprite_animation_clip,
         },
@@ -32,7 +33,6 @@ use nara::{
         sprite::SpriteSourceHydrationSet,
         tilemap::{TileSetLoader, TilemapSourceHydrationSet},
     },
-    render_wgpu::desktop::DesktopPresentation,
     scene::{
         ResolveTilemapAssets,
         animation::{
@@ -648,7 +648,7 @@ mod tests {
 
     use nara::{
         app::{RuntimeControl, RuntimeControlRequestResult},
-        render::{
+        render2d::{
             camera::{CameraRig2d, CameraRig2dPlugin},
             material::SamplerDescriptor,
         },

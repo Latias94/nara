@@ -19,7 +19,7 @@ use nara_asset::{
 use nara_audio::{AudioClipSource, AudioCodec, validate_cooked_audio};
 use nara_core::{AssetId, EntityUuid, Vec4, vfs::DirAssetSource};
 use nara_reflect::ComponentSchemaCatalog;
-use nara_render::{
+use nara_render_2d::{
     animation::{SpriteAnimationSet, validate_sprite_animation_clip},
     material::SpriteMaterialAsset,
 };
