@@ -18,7 +18,10 @@ use nara_render_2d::{
     Camera2d, Camera2dPlugin,
     material::Material2dBinding,
     sprite::Sprite,
-    sprite_render::{SpriteRenderPlugin, SpriteRenderStats, batching::QueuedSpriteItems},
+    sprite_render::{
+        SpriteRenderPlugin, SpriteRenderStats,
+        batching::{QueuedSpriteItems, SpriteBatches},
+    },
 };
 use nara_render_core::{
     Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget,
@@ -237,8 +240,8 @@ impl PreviewScene {
         Ok(RenderInput::capture(world, packet))
     }
 
-    pub(crate) fn world(&self) -> &World {
-        self.runtime.world()
+    pub(crate) fn sprite_batches(&self) -> SpriteBatches {
+        self.runtime.world().resource::<SpriteBatches>().clone()
     }
 
     pub(crate) fn extraction(&self) -> SpriteRenderStats {

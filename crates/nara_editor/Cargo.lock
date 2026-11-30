@@ -2937,6 +2937,7 @@ name = "nara_editor_viewport"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-channel",
  "nara_app",
  "nara_asset",
  "nara_core",

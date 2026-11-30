@@ -9,6 +9,7 @@ workspace = "../nara_editor"
 
 [dependencies]
 anyhow = "1"
+futures-channel = "0.3"
 nara_app = { path = "../nara_app" }
 nara_asset = { path = "../nara_asset", features = ["authoring", "image-import"] }
 nara_core = { path = "../nara_core" }

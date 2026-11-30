@@ -561,10 +561,10 @@ impl PropertyEditor {
             return;
         };
         let Some(form) = active.as_mut() else { return };
-        if !form
+        if form
             .inputs
             .get(key)
-            .is_some_and(|(registered, _)| registered.entity_id() == input.entity_id())
+            .is_none_or(|(registered, _)| registered.entity_id() != input.entity_id())
         {
             return;
         }

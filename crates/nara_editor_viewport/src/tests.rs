@@ -38,10 +38,14 @@ fn imported_output_reuses_targets_and_buffers_after_warmup_and_resize() {
         .unwrap();
     document.entities.push(entity);
     viewport.set_scene(&document, None).unwrap();
-    viewport.overlay.update(OverlayFrame {
+    let overlay = OverlayFrame {
         grid: Some(OverlayGrid::default()),
         ..OverlayFrame::default()
-    });
+    };
+    let render = |viewport: &mut EditorViewport, camera: &ViewportCamera2D| {
+        pollster::block_on(viewport.render(camera, 1.0, overlay.clone()).unwrap())
+            .map(|rendered| (rendered.output, rendered.report))
+    };
 
     let device = shared.device();
     let mut last_frame = None;
@@ -53,11 +57,14 @@ fn imported_output_reuses_targets_and_buffers_after_warmup_and_resize() {
             1.0,
         )
         .unwrap();
-        let input = viewport.scene.render_input(camera, extent).unwrap();
-        let (output, report) = viewport
-            .renderer
-            .render_to_image(viewport.scene.world(), &input)
-            .unwrap();
+        let target = viewport
+            .scene
+            .render_input(camera, extent)
+            .unwrap()
+            .packet()
+            .target();
+        let (output, report) = render(&mut viewport, &camera).unwrap();
+        assert_eq!(report.world_instances(target), 1);
         let native_texture = output.native_texture().unwrap().clone();
         if let Some((old_image, _)) = last_frame.take() {
             let wrong_extent = import_descriptor(output.clone()).unwrap();
@@ -77,10 +84,7 @@ fn imported_output_reuses_targets_and_buffers_after_warmup_and_resize() {
         wait_for(device, report.submission);
 
         for frame in 0..4 {
-            let (output, report) = viewport
-                .renderer
-                .render_to_image(viewport.scene.world(), &input)
-                .unwrap();
+            let (output, report) = render(&mut viewport, &camera).unwrap();
             if frame > 0 {
                 assert_eq!(report.work.created_texture_calls, 0);
                 assert_eq!(report.work.created_buffer_calls, 0);
@@ -98,23 +102,18 @@ fn imported_output_reuses_targets_and_buffers_after_warmup_and_resize() {
             wait_for(device, report.submission);
         }
         assert!(owner.upgrade().is_none());
-        last_frame = Some((image, input));
+        last_frame = Some((image, camera));
     }
 
-    let (image, input) = last_frame.unwrap();
+    let (image, camera) = last_frame.unwrap();
     let mut held = Vec::new();
-    let busy = (0..64).any(|_| {
-        match viewport
-            .renderer
-            .render_to_image(viewport.scene.world(), &input)
-        {
-            Ok((output, _)) => {
-                held.push(output);
-                false
-            }
-            Err(WgpuRenderError::TargetsBusy) => true,
-            Err(error) => panic!("unexpected render failure: {error}"),
+    let busy = (0..64).any(|_| match render(&mut viewport, &camera) {
+        Ok((output, _)) => {
+            held.push(output);
+            false
         }
+        Err(ViewportError::TargetsBusy) => true,
+        Err(error) => panic!("unexpected render failure: {error}"),
     });
     assert!(busy);
     assert!(image.validate().is_ok());
@@ -125,10 +124,7 @@ fn imported_output_reuses_targets_and_buffers_after_warmup_and_resize() {
             timeout: Some(Duration::from_secs(5)),
         })
         .unwrap();
-    let (output, report) = viewport
-        .renderer
-        .render_to_image(viewport.scene.world(), &input)
-        .unwrap();
+    let (output, report) = render(&mut viewport, &camera).unwrap();
     atlas
         .update_image(&image, import_descriptor(output).unwrap())
         .unwrap();

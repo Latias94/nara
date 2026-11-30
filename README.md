@@ -30,7 +30,7 @@ See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), 
 | --- | --- | --- | --- | --- |
 | Windows | Direct3D 12, Vulkan | WASAPI | Windows Gaming Input through Gilrs | Native GPU, audio, and gamepad provider checks |
 | Linux | Vulkan | ALSA or native PipeWire with ALSA fallback | evdev through Gilrs | WSL2 software Vulkan and virtual devices. Native hardware sign-off pending. |
-| macOS | Metal | CoreAudio | GameController and CoreHaptics for supported controllers | Hosted workspace and device tests passed. Native hardware sign-off pending. |
+| macOS | Metal | CoreAudio | GameController and CoreHaptics for supported controllers | Apple M4 passed native rendering and CoreAudio. Physical controller and rumble verification pending. |
 
 See the [release verification record](docs/plans/v2-refactor-master-plan.md#v010-release-candidate)
 for the exercised paths and remaining release gates.

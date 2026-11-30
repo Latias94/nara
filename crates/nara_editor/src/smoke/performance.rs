@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use open_gpui::{
-    App, AsyncApp, PlatformFrameDeliveryMode, WindowId,
+    App, AsyncApp, WindowId,
     profiler::{
         FrameTiming, PresentTiming,
         journal::{ForegroundEvent, ForegroundJournalEntry, IntervalBoundary},
@@ -14,9 +14,10 @@ use open_gpui::{
 };
 
 use super::{NATIVE, OpenEditor, wait};
-use crate::viewport::{PerformanceBoundary, PerformanceFrames, ViewportCallbackTiming};
+use crate::viewport::{PerformanceBoundary, PerformanceFrames, ViewportForegroundTiming};
 
 const WARMUP_FRAMES: u32 = 16;
+const STATIC_SETTLE: Duration = Duration::from_millis(100);
 
 pub(super) fn start(
     editor: OpenEditor,
@@ -46,11 +47,14 @@ async fn measure(
 ) -> Result<()> {
     wait(cx, NATIVE, "present the initial editor viewport", |cx| {
         let viewport = editor.viewport.read(cx);
+        if let Some(error) = viewport.capture_failure() {
+            return Some(Err(error));
+        }
         (viewport.presented_preview().is_some()
             && viewport.stats().extraction.extracted_sprites > 0)
-            .then_some(())
+            .then_some(Ok(()))
     })
-    .await?;
+    .await??;
 
     let console = editor
         .dock
@@ -81,10 +85,6 @@ async fn measure(
     cx.update(|cx| {
         editor.window.update(cx, |_, window, cx| -> Result<()> {
             ensure!(
-                window.frame_delivery_mode() == PlatformFrameDeliveryMode::Synchronous,
-                "The native profiler does not time platform submission on this deferred window"
-            );
-            ensure!(
                 !without_accessibility || !window.is_a11y_enabled(),
                 "The no-accessibility measurement opened an accessibility-enabled window"
             );
@@ -105,18 +105,33 @@ async fn measure(
     })?;
 
     println!(
-        "editor-performance metric=ui_work_wall_ms sums the Nara viewport callbacks, accepted GPUI draw and synchronous platform present associated with each submission. Present time includes any platform wait. The sum excludes idle intervals and event dispatch outside those sections. Draw-only percentiles include only draws paired with a native submission. Rates use first-to-last completion and (submissions - 1) / elapsed."
+        "editor-performance metric=sampled_ui_wall_ms sums viewport request, publication and receipt callbacks, accepted GPUI draw, deferred delivery preparation, and the platform renderer call. The renderer interval includes waits inside the call. Framework completion ingress, unrelated dispatch, and idle intervals are outside these samples. Rates use first-to-last completion and (submissions - 1) / elapsed."
     );
     for (case, publish_status) in [("static", false), ("status", true)] {
         cx.update(|cx| begin_frames(editor, WARMUP_FRAMES, publish_status, cx))?;
         wait(cx, NATIVE, "warm the editor performance case", |cx| {
-            editor
-                .viewport
-                .read(cx)
-                .completed_performance_frames()
-                .map(|_| ())
+            let view = editor.viewport.read(cx);
+            if let Some(error) = view.capture_failure() {
+                return Some(Err(error));
+            }
+            view.completed_performance_frames().map(|_| Ok(()))
         })
-        .await?;
+        .await??;
+        if !publish_status {
+            let mut idle = None;
+            wait(cx, NATIVE, "settle the static editor window", |cx| {
+                let now = editor
+                    .window
+                    .update(cx, |_, window, _| PerformanceBoundary::from_window(window))
+                    .ok()?;
+                let since = idle.get_or_insert(now);
+                if now.gpui_submissions != since.gpui_submissions {
+                    *since = now;
+                }
+                (now.at.duration_since(since.at) >= STATIC_SETTLE).then_some(())
+            })
+            .await?;
+        }
         capture(editor, case, count, publish_status, cx).await?;
     }
     Ok(())
@@ -157,10 +172,13 @@ async fn capture(
         timing.lost += batch.lost;
         timing.collect(editor.window.window_id(), batch.entries);
         let view = editor.viewport.read(cx);
+        if let Some(error) = view.capture_failure() {
+            return Some(Err(error));
+        }
         view.completed_performance_frames()
-            .map(|done| (done.clone(), view.stats()))
+            .map(|done| Ok((done.clone(), view.stats())))
     })
-    .await?;
+    .await??;
     let end = viewport
         .settled
         .context("The measured viewport did not settle")?;
@@ -188,7 +206,7 @@ async fn capture(
         start,
         end,
         viewport.submissions,
-        &viewport.viewport_callbacks,
+        &viewport.foreground_samples,
     )?;
     ensure!(
         gpui.draws == expected_status,
@@ -200,7 +218,7 @@ async fn capture(
         |values| values.map(|value| format!("{value:.3}")),
     );
     println!(
-        "editor-performance case={case} requested_nara_frames={count} nara_submissions={} nara_elapsed_ms={:.3} nara_submissions_per_s={:.2} gpui_submissions={} gpui_elapsed_ms={:.3} gpui_submissions_per_s={:.2} gpui_draws={} gpui_retained_only_submissions={} status_updates={} gpui_draw_submit_p50_ms={:.3} gpui_draw_submit_p95_ms={:.3} gpui_platform_present_p50_ms={:.3} gpui_platform_present_p95_ms={:.3} gpui_draw_only_p50_ms={draw_p50} gpui_draw_only_p95_ms={draw_p95} viewport_callbacks={} viewport_callback_p50_ms={:.3} viewport_callback_p95_ms={:.3} ui_work_p50_ms={:.3} ui_work_p95_ms={:.3}",
+        "editor-performance case={case} requested_nara_frames={count} nara_submissions={} nara_elapsed_ms={:.3} nara_submissions_per_s={:.2} gpui_submissions={} gpui_elapsed_ms={:.3} gpui_submissions_per_s={:.2} gpui_draws={} gpui_retained_only_submissions={} status_updates={} gpui_draw_submit_p50_ms={:.3} gpui_draw_submit_p95_ms={:.3} gpui_platform_present_p50_ms={:.3} gpui_platform_present_p95_ms={:.3} gpui_draw_only_p50_ms={draw_p50} gpui_draw_only_p95_ms={draw_p95} viewport_callback_p50_ms={:.3} viewport_callback_p95_ms={:.3} deferred_preparation_p50_ms={:.3} deferred_preparation_p95_ms={:.3} sampled_ui_p50_ms={:.3} sampled_ui_p95_ms={:.3}",
         nara.count,
         milliseconds(nara.elapsed),
         nara.per_second(),
@@ -214,11 +232,12 @@ async fn capture(
         gpui.work[1],
         gpui.present[0],
         gpui.present[1],
-        viewport.viewport_callbacks.len(),
         gpui.viewport[0],
         gpui.viewport[1],
-        gpui.ui_work[0],
-        gpui.ui_work[1],
+        gpui.deferred_preparation[0],
+        gpui.deferred_preparation[1],
+        gpui.sampled_ui[0],
+        gpui.sampled_ui[1],
     );
     Ok(())
 }
@@ -240,8 +259,9 @@ impl GpuiTiming {
                     self.draws.push(timing)
                 }
                 ForegroundJournalEntry::Event(ForegroundEvent::Present(timing))
-                    if timing.window_id == window_id =>
+                    if timing.window_id == window_id && !timing.present_duration().is_zero() =>
                 {
+                    // Deferred delivery can report a timestamp when no renderer call occurred.
                     self.presentations.push((timing, None))
                 }
                 ForegroundJournalEntry::Boundary(IntervalBoundary::Presented(presented))
@@ -260,7 +280,7 @@ impl GpuiTiming {
         start: PerformanceBoundary,
         end: PerformanceBoundary,
         expected_submissions: u64,
-        viewport_callbacks: &[ViewportCallbackTiming],
+        foreground_samples: &[ViewportForegroundTiming],
     ) -> Result<GpuiResult> {
         ensure!(
             self.lost == 0,
@@ -312,21 +332,24 @@ impl GpuiTiming {
         let mut present = Vec::with_capacity(submissions.len());
         let mut draw_only = Vec::with_capacity(draws as usize);
         let mut viewport_per_submission = vec![None; submissions.len()];
-        for callback in viewport_callbacks {
+        for sample in foreground_samples {
             ensure!(
                 (start.gpui_submissions..end.gpui_submissions)
-                    .contains(&callback.preceding_gpui_submissions),
+                    .contains(&sample.preceding_gpui_submissions),
                 "A viewport callback has no matching GPUI submission"
             );
-            let index = (callback.preceding_gpui_submissions - start.gpui_submissions) as usize;
-            *viewport_per_submission[index].get_or_insert(Duration::ZERO) += callback.elapsed;
+            let index = (sample.preceding_gpui_submissions - start.gpui_submissions) as usize;
+            let (viewport, preparation) =
+                viewport_per_submission[index].get_or_insert_with(Default::default);
+            *viewport += sample.elapsed;
+            *preparation += sample.deferred_preparation;
         }
-        let mut ui_work = Vec::with_capacity(submissions.len());
-        for ((submission, draw), viewport_time) in
-            submissions.into_iter().zip(viewport_per_submission)
-        {
-            let viewport_time =
-                viewport_time.context("A GPUI submission lacks a viewport callback timing")?;
+        let mut sampled_ui = Vec::with_capacity(submissions.len());
+        let mut viewport_samples = Vec::with_capacity(submissions.len());
+        let mut deferred_preparation = Vec::with_capacity(submissions.len());
+        for ((submission, draw), timings) in submissions.into_iter().zip(viewport_per_submission) {
+            let (viewport_time, preparation_time) =
+                timings.context("A GPUI submission lacks a viewport callback timing")?;
             let present_time = submission.present_duration();
             ensure!(
                 !present_time.is_zero(),
@@ -345,12 +368,10 @@ impl GpuiTiming {
             };
             work.push(draw_time + present_time);
             present.push(present_time);
-            ui_work.push(viewport_time + draw_time + present_time);
+            viewport_samples.push(viewport_time);
+            deferred_preparation.push(preparation_time);
+            sampled_ui.push(viewport_time + preparation_time + draw_time + present_time);
         }
-        let mut viewport_samples = viewport_callbacks
-            .iter()
-            .map(|callback| callback.elapsed)
-            .collect::<Vec<_>>();
         Ok(GpuiResult {
             rate,
             draws,
@@ -358,7 +379,8 @@ impl GpuiTiming {
             work: percentiles(&mut work),
             present: percentiles(&mut present),
             viewport: percentiles(&mut viewport_samples),
-            ui_work: percentiles(&mut ui_work),
+            deferred_preparation: percentiles(&mut deferred_preparation),
+            sampled_ui: percentiles(&mut sampled_ui),
         })
     }
 }
@@ -370,7 +392,8 @@ struct GpuiResult {
     work: [f64; 2],
     present: [f64; 2],
     viewport: [f64; 2],
-    ui_work: [f64; 2],
+    deferred_preparation: [f64; 2],
+    sampled_ui: [f64; 2],
 }
 
 struct SubmissionRate {
@@ -445,6 +468,7 @@ mod tests {
             window_id,
             vec![
                 ForegroundJournalEntry::Event(ForegroundEvent::Draw(draw)),
+                ForegroundJournalEntry::Event(ForegroundEvent::Present(present(4, 4))),
                 ForegroundJournalEntry::Boundary(IntervalBoundary::Presented(PresentedFrame {
                     frame: draw,
                     presentation: present(4, 6),
@@ -467,17 +491,20 @@ mod tests {
                 end,
                 2,
                 &[
-                    ViewportCallbackTiming {
+                    ViewportForegroundTiming {
                         preceding_gpui_submissions: 6,
                         elapsed: Duration::from_millis(1),
+                        deferred_preparation: Duration::from_millis(1),
                     },
-                    ViewportCallbackTiming {
+                    ViewportForegroundTiming {
                         preceding_gpui_submissions: 7,
                         elapsed: Duration::from_millis(2),
+                        deferred_preparation: Duration::ZERO,
                     },
-                    ViewportCallbackTiming {
+                    ViewportForegroundTiming {
                         preceding_gpui_submissions: 7,
                         elapsed: Duration::from_millis(3),
+                        deferred_preparation: Duration::from_millis(2),
                     },
                 ],
             )
@@ -489,8 +516,9 @@ mod tests {
         assert_eq!(result.draw_only, Some([3.0, 3.0]));
         assert_eq!(result.work, [1.0, 5.0]);
         assert_eq!(result.present, [1.0, 2.0]);
-        assert_eq!(result.viewport, [2.0, 3.0]);
-        assert_eq!(result.ui_work, [6.0, 6.0]);
+        assert_eq!(result.viewport, [1.0, 5.0]);
+        assert_eq!(result.deferred_preparation, [1.0, 2.0]);
+        assert_eq!(result.sampled_ui, [7.0, 8.0]);
     }
 
     #[test]
@@ -515,9 +543,10 @@ mod tests {
             at: ms(8),
             gpui_submissions: 8,
         };
-        let callbacks = [6, 7].map(|preceding_gpui_submissions| ViewportCallbackTiming {
+        let callbacks = [6, 7].map(|preceding_gpui_submissions| ViewportForegroundTiming {
             preceding_gpui_submissions,
             elapsed: Duration::from_millis(1),
+            deferred_preparation: Duration::ZERO,
         });
         let result = sample().finish(begin, end, 2, &callbacks).unwrap();
         assert_eq!(result.draws, 0);

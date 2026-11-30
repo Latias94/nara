@@ -1063,8 +1063,10 @@ The Fret bridge passed 26 tests under WSL2. Its lavapipe probe passed the revers
 front-face ray-picking checks and recorded eight allocation-free frames per overlay mode.
 Both native Fret window modes passed under Xvfb with X11 selected. On WSLg 1.0.73.2, a
 separate Wayland-only repeat lost its connection when Weston exited with `SIGSEGV` in three
-consecutive Fret runs. The lavapipe `vkcube` control passed between those attempts. Native Linux
-Wayland requires its own qualification.
+consecutive Fret runs. The lavapipe `vkcube` control passed between those attempts. A follow-up
+ran the same Fret binary and Vulkan ICD against a separately launched Weston 14.0.2 compositor
+with the headless Pixman backend. Both Wayland window modes passed the full input and allocation
+probe. The same checkout still needs qualification on native Linux hardware.
 The Ubuntu 26.04 WSL2 run of the hosted core test command passed all 1,037 selected tests,
 with seven filtered out. With one Cargo build job, two test threads, and the checkout mounted
 from Windows, the run took 16 minutes 23 seconds. The nested derive UI compilation was the
@@ -1109,9 +1111,88 @@ workspace Rustdoc job verified all 10 doctests in 5 minutes 6 seconds. Workspace
 in 1 minute 50 seconds with a restored cache. The hosted macOS workspace passed 19 native
 gamepad and CoreHaptics state tests. [Nara CI](https://github.com/Latias94/nara/actions/runs/46285829528)
 
-Release sign-off requires native Linux hardware results, macOS hardware results for Metal,
-CoreAudio, GameController, and physical CoreHaptics output, and a timed cold hosted run of
-the release candidate. Tag `v0.1.0` after those gates pass.
+At `c138093`, all 20 jobs passed in both the normal and cache-free hosted runs. The longest
+cache-free job was the Windows workspace at 10 minutes 12 seconds of execution. The macOS
+workspace took 8 minutes 12 seconds and the Ubuntu workspace took 7 minutes 24 seconds. The
+cache-free workflow took 80 minutes 53 seconds including GitHub runner queues.
+[Normal CI](https://github.com/Latias94/nara/actions/runs/46327012157) · [Cache-free CI](https://github.com/Latias94/nara/actions/runs/46327026208)
+
+Both 20-job matrices also passed at `e417b50`, with the Darwin process cleanup fix and Relay
+Vault's fixed replay checkpoints. The longest cache-free job executed in 9 minutes 24 seconds.
+The cache-free matrix took 41 minutes 48 seconds from dispatch to completion, including queues.
+The normal matrix took 30 minutes 57 seconds, with a longest job of 2 minutes 45 seconds.
+[Normal CI](https://github.com/Latias94/nara/actions/runs/46336426054) · [Cache-free CI](https://github.com/Latias94/nara/actions/runs/46336426576)
+
+On Apple M4 with macOS 27.0 and Rust 1.95.0, native Metal passed the PBR material contrast, mixed
+2D and 3D, mirrored skins, MSAA, local shadows, HDR IBL, cooked-model, and first-presentation
+probes. Relay Vault replayed 348 fixed ticks, presented its game window, and rendered all three
+pilot clips with 27,274 changed pixels and 46 consecutive frames without new textures or buffers.
+Its 21-product archive at `e981a30` matched a Windows recook at the same engine source cut, with
+SHA-256 `ac3bb734a7c5f99e96c4daf65c9ce4b53ac23557414eeefe6183e7de6c70209d`.
+
+The Metal Fret bridge passed 26 tests, reverse-Z panel picking and occlusion, and the PBR and
+zero-camera windows. Both native window modes passed the scheduled CJK IME check and eight
+consecutive frames without GPU allocation or Fret instance or atlas uploads. CoreAudio played the
+Opus device probe and kept the stream position fixed on pause before resuming. Nineteen macOS
+gamepad and CoreHaptics state tests passed on the M4. GameController reported no connected
+physical controllers during the device inventory check.
+
+On macOS 27.2.1 with an M4 Pro and a 120 Hz display at 2× scale, three 240-frame static captures
+completed at 119–120 GPUI submissions per second with zero GPUI draws. With viewport rendering
+on a worker and matching image submission receipts, the follow-up sampled the viewport callbacks,
+deferred preparation, and native renderer call. Three 240-frame static runs at 118.5–120.0
+submissions per second recorded 0.706–0.710 ms p50 and 1.094–1.710 ms p95 with zero GPUI draws.
+Deferred preparation alone took 0.170–0.175 ms p50. The earlier Windows DX12 run at 30 Hz recorded
+0.735 ms p50 and 0.841 ms p95 with 240 retained submissions and no GPUI draws. The 0.5 ms target
+remains open.
+
+Sharing one retained scene snapshot with AppKit reduced deferred preparation to 0.047–0.052 ms
+p50. Three runs still delivered 240 retained-only frames at 119–120 submissions per second. The
+sampled foreground p50 ranged from 0.711 to 1.465 ms and the p95 from 1.220 to 2.431 ms. The
+native renderer call accounted for most of the remaining variation.
+
+After the presentation ordering fixes, three follow-up runs each delivered 240 viewport frames
+and 240 retained native submissions at 119.98–120.00 Hz. Sampled foreground time was
+0.525–0.589 ms p50 and 0.748–0.829 ms p95, including platform renderer calls, deferred preparation,
+and the viewport's request, publication, and receipt handling. Framework completion ingress and
+unrelated dispatch were outside the sampled intervals.
+
+Deduplicating the retained geometry scopes brought deferred preparation down to
+0.008–0.009 ms p50. Three 240-frame captures on that Open-GPUI revision reached 119.93–119.99 Hz
+with zero GPUI draws. Sampled foreground time ranged from 0.504 to 0.802 ms p50 and from 0.743 to
+1.550 ms p95. [Open-GPUI presentation commit](https://github.com/Latias94/open-gpui/commit/13deaa38e41)
+Five subsequent 240-frame static captures on the same machine reported 0.533–1.146 ms p50
+and 0.769–1.569 ms p95 at 119.48–119.99 Hz. The probe rejected one additional run after a
+GPUI draw occurred during the static sample.
+
+The macOS editor reproduced `EPERM` when Darwin refused a signal to an exited process group.
+The process owner now checks for active members before accepting that result and retains the
+waitable leader until reap. All six native supervision tests passed, including natural exit with
+descendants, restart, output limits, and a short-lived producer. On M4 Pro the editor passed
+Schema refresh, edit, Undo, Redo, save, reopen, sprite placement, and physical resize. It drew
+60 retained frames with zero new textures or buffers and refreshed once from idle. The Inspector
+presented in a peer window and its placement survived a layout round trip. Night Relay launched
+with the edited four-shield snapshot, acknowledged Pause, Step, and Resume, and was reaped by Stop.
+Open-GPUI passed 35 macOS tests for the display roster and physical placement used by the peer window.
+The editor workspace passed 52 Windows tests, including the native GPU target reuse test. The
+macOS editor probe selected a new entity during an in-flight render and verified its selection
+after the Scene View presented in another native window.
+The macOS hot-reload probe verified an asset rename and presented three edits each for texture,
+scene, prefab, material, and shader. Median edit-to-presentation times ranged from 76.1 to 84.4 ms.
+After the smoke probe learned to wait for the dock's layout capture lease, three consecutive
+native runs passed with the layout round trip and Scene View transfer enabled.
+
+On Windows DX12 the final release editor passed the same layout and presentation checks, retained
+60 frames without new GPU textures or buffers, and completed supervised Play with the edited
+four-shield snapshot. The first run hit the probe's four-minute build timeout. The full probe
+passed after a separate build populated the Play cache. Strict editor Clippy and all 52 editor
+tests passed on Windows.
+
+Run the full hosted matrix without Cargo cache restore or save with
+`gh workflow run ci.yml --ref refactor/v2-clean-architecture -f cold=true`.
+Release sign-off requires native Linux hardware results, macOS physical GameController input and
+CoreHaptics output, and a timed cold hosted run of the release candidate. Tag `v0.1.0` after those
+gates pass.
 
 ## Open-GPUI packages
 

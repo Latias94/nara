@@ -140,7 +140,7 @@ async fn create_shared_gpu() -> Result<SharedWgpuContext> {
             (kind, info.backend != wgpu::Backend::Dx12)
         })
         .context("No WGPU adapter matched the native editor backends")?;
-    Ok(SharedWgpuContext::request_device(
+    SharedWgpuContext::request_device(
         instance,
         adapter,
         wgpu::DeviceDescriptor {
@@ -148,7 +148,7 @@ async fn create_shared_gpu() -> Result<SharedWgpuContext> {
             ..Default::default()
         },
     )
-    .await?)
+    .await
 }
 
 struct ProjectManager {

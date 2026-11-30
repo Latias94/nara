@@ -17,14 +17,19 @@ use nara_editor_core::{
 };
 use nara_project::workflow::ProjectTrust;
 use nara_reflect::{ComponentFieldId, ComponentTypeId, ComponentValue};
-use open_gpui::{App, AsyncApp, px, size};
+use open_gpui::{App, AsyncApp, WindowMutationDispatch, size};
 use open_gpui_docking::{
-    dockspace::{model::DockMoveSource, policy::DockPolicy},
-    persistence::DockWorkspaceDocument,
+    dockspace::{
+        model::{DockMoveSource, ItemId, SurfaceId},
+        policy::DockPolicy,
+        runtime::HostInputOutcome,
+    },
+    native::NativeReport,
+    persistence::{DockPersistenceError, DockWorkspaceDocument},
 };
 
 use crate::{
-    docking::{self, OpenEditor, ROOT},
+    docking::{self, OpenEditor},
     workspace::{JobStatus, Workspace},
 };
 
@@ -155,7 +160,7 @@ fn start(editor: OpenEditor, failure: Rc<RefCell<Option<anyhow::Error>>>, cx: &m
                 *failure.borrow_mut() = Some(error);
             }
         }
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             editor.workspace.update(cx, Workspace::stop);
             cx.quit();
         });
@@ -174,7 +179,7 @@ fn capture_frames(
             eprintln!("Viewport capture failed: {error:#}");
             *failure.borrow_mut() = Some(error);
         }
-        let _ = cx.update(|cx| cx.quit());
+        cx.update(|cx| cx.quit());
     })
     .detach();
 }
@@ -204,12 +209,19 @@ async fn capture_viewport(editor: &OpenEditor, count: u32, cx: &mut AsyncApp) ->
     let count = u64::from(count);
     let timeout = NATIVE + Duration::from_millis(count * 100);
     let (stats, submissions) = wait(cx, timeout, "present the captured viewport frames", |cx| {
-        let stats = editor.viewport.read(cx).stats();
+        let view = editor.viewport.read(cx);
+        if let Some(error) = view.capture_failure() {
+            return Some(Err(error));
+        }
+        let stats = view.stats();
+        let capture_done = !view.capture_pending();
         let submissions = presents(cx)?.saturating_sub(initial_presents);
-        (stats.rendered_frames >= baseline.rendered_frames + count && submissions >= count)
-            .then_some((stats, submissions))
+        (capture_done
+            && stats.rendered_frames >= baseline.rendered_frames + count
+            && submissions >= count)
+            .then_some(Ok((stats, submissions)))
     })
-    .await?;
+    .await??;
     println!(
         "Viewport capture submitted {} Nara frames and {submissions} GPUI presents, with {} new textures and {} new buffers",
         stats.rendered_frames - baseline.rendered_frames,
@@ -221,15 +233,15 @@ async fn capture_viewport(editor: &OpenEditor, count: u32, cx: &mut AsyncApp) ->
 
 async fn exercise(editor: &OpenEditor, cx: &mut AsyncApp) -> Result<()> {
     let initial = wait(cx, NATIVE, "present the shared viewport", |cx| {
-        let stats = editor.viewport.read(cx).stats();
-        let presented = editor
-            .window
-            .update(cx, |_, window, _| window.present_submission_count())
-            .ok()?;
-        (presented > 0 && stats.rendered_frames > 0 && stats.extraction.extracted_sprites > 16)
-            .then_some(stats)
+        let view = editor.viewport.read(cx);
+        if let Some(error) = view.capture_failure() {
+            return Some(Err(error));
+        }
+        let stats = view.stats();
+        (view.presented_preview().is_some() && stats.extraction.extracted_sprites > 16)
+            .then_some(Ok(stats))
     })
-    .await?;
+    .await??;
     println!(
         "Scene View rendered {} sprites",
         initial.extraction.extracted_sprites
@@ -374,9 +386,32 @@ async fn exercise(editor: &OpenEditor, cx: &mut AsyncApp) -> Result<()> {
     println!("Schema edit, undo, redo, save, reload and sprite placement passed");
 
     let old_imports = cx.update(|cx| editor.viewport.read(cx).stats().image_imports);
-    editor.window.update(cx, |_, window, _| {
-        let _ = window.resize(size(px(1280.0), px(820.0)));
+    let resize = editor.window.update(cx, |_, window, _| {
+        #[cfg(target_os = "macos")]
+        {
+            use open_gpui::{DevicePixels, WindowPhysicalPlacementRequest};
+
+            let Some(geometry) = window.platform_facts().physical_geometry else {
+                return WindowMutationDispatch::Unsupported;
+            };
+            let mut bounds = geometry.client_bounds();
+            let scale = geometry.scale_factor();
+            bounds.size = size(
+                DevicePixels((1280.0 * scale).round() as i32),
+                DevicePixels((820.0 * scale).round() as i32),
+            );
+            WindowPhysicalPlacementRequest::try_new(bounds)
+                .map_or(WindowMutationDispatch::Rejected, |request| {
+                    window.request_physical_window_placement(request)
+                })
+        }
+        #[cfg(not(target_os = "macos"))]
+        window.resize(size(open_gpui::px(1280.0), open_gpui::px(820.0)))
     })?;
+    ensure!(
+        matches!(resize, WindowMutationDispatch::Queued(_)),
+        "Native viewport resize dispatch: {resize:?}"
+    );
     let after_resize = wait(cx, NATIVE, "resize the native viewport", |cx| {
         let stats = editor.viewport.read(cx).stats();
         (stats.image_imports > old_imports).then_some(stats)
@@ -426,28 +461,53 @@ async fn exercise(editor: &OpenEditor, cx: &mut AsyncApp) -> Result<()> {
         "60 retained viewport frames with 0 new textures, 0 new buffers, and one idle refresh"
     );
 
+    let selected = editor.window.update(cx, |_, window, cx| -> Result<_> {
+        ensure!(
+            editor
+                .viewport
+                .update(cx, |view, cx| view.request_probe_frame(window, cx)),
+            "Could not queue the in-flight selection probe"
+        );
+        editor.workspace.update(cx, |workspace, cx| -> Result<_> {
+            let session = &mut workspace.session;
+            let selected = session
+                .preview_scene()
+                .entities
+                .iter()
+                .map(|entity| entity.id)
+                .find(|id| !session.selection().entities().contains(id))
+                .context("The scene has no unselected entity")?;
+            workspace.select([selected], cx);
+            Ok(selected)
+        })
+    })??;
+    wait(
+        cx,
+        NATIVE,
+        "present the new selection after an in-flight render",
+        |cx| {
+            let (window, selection) = editor.viewport.read(cx).presented_view()?;
+            (window == editor.window.window_id() && selection == [selected]).then_some(())
+        },
+    )
+    .await?;
+
     let inspector = editor
         .dock
         .item_id_for_external_key("inspector")
         .context("Inspector pane missing")?;
-    cx.update(|cx| {
-        editor.dock.update(
-            |frame| {
-                frame.move_to_new_window_default_current(DockMoveSource::Item(inspector))?;
-                Ok(())
-            },
-            cx,
-        )
-    })?;
-    let floating = wait(cx, NATIVE, "float the Inspector onto a peer window", |_| {
-        let surface = editor
-            .dock
-            .with_view(|view| view.item(inspector).map(|item| item.surface()))?;
-        (surface != ROOT).then_some(surface)
-    })
-    .await?;
+    let (floating, _) = float_pane(editor, inspector, "Inspector", false, cx).await?;
     let layout = scratch.path().join("editor-layout.json");
-    cx.update(|cx| docking::save_layout(&editor.dock, &layout, cx))?;
+    wait(
+        cx,
+        NATIVE,
+        "save the floating Inspector layout",
+        |cx| match docking::save_layout(&editor.dock, &layout, cx) {
+            Err(error) if matches!(error.downcast_ref(), Some(DockPersistenceError::Busy)) => None,
+            result => Some(result),
+        },
+    )
+    .await??;
     let mut policy = DockPolicy::default();
     policy.set_allow_native_surfaces(true);
     let restored =
@@ -462,6 +522,123 @@ async fn exercise(editor: &OpenEditor, cx: &mut AsyncApp) -> Result<()> {
     );
     println!("Inspector floated into a peer window and docking layout round-tripped");
 
+    let scene = editor
+        .dock
+        .item_id_for_external_key("scene")
+        .context("Scene View pane missing")?;
+    let (_, peer) = float_pane(editor, scene, "Scene View", true, cx).await?;
+    wait(
+        cx,
+        NATIVE,
+        "present the Scene View image in the peer window",
+        |cx| {
+            let (window, selection) = editor.viewport.read(cx).presented_view()?;
+            (window.as_u64() == peer && selection == [selected]).then_some(())
+        },
+    )
+    .await?;
+    println!(
+        "Scene View presented the updated selection after moving a queued viewport to a peer window"
+    );
+
+    verify_play(editor, edited_shields, cx).await?;
+    ensure!(
+        std::fs::read(source)? == source_contents,
+        "Editor verification changed the original project scene"
+    );
+    Ok(())
+}
+
+async fn float_pane(
+    editor: &OpenEditor,
+    item: ItemId,
+    label: &str,
+    queue_viewport: bool,
+    cx: &mut AsyncApp,
+) -> Result<(SurfaceId, u64)> {
+    let source = editor
+        .dock
+        .with_view(|view| view.item(item).map(|item| item.surface()))
+        .context("The source pane is missing")?;
+    wait(cx, NATIVE, "dispatch the native pane move", |cx| {
+        if queue_viewport {
+            if let Some(error) = editor.viewport.read(cx).capture_failure() {
+                return Some(Err(error));
+            }
+            match editor.window.update(cx, |_, window, cx| {
+                editor
+                    .viewport
+                    .update(cx, |view, cx| view.request_probe_frame(window, cx))
+            }) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        Some(
+            editor
+                .dock
+                .update_action(
+                    |frame| {
+                        Ok(frame.move_to_new_window_default_current(DockMoveSource::Item(item))?)
+                    },
+                    |outcome| {
+                        ensure!(
+                            matches!(
+                                outcome,
+                                Some(HostInputOutcome::ProductPresentationActionRequested { .. })
+                            ),
+                            "Floating {label} was rejected with {outcome:?}"
+                        );
+                        Ok(())
+                    },
+                    cx,
+                )
+                .and_then(|outcome| outcome),
+        )
+    })
+    .await??;
+    let wait_label = format!("float {label} onto a peer window");
+    wait(cx, NATIVE, &wait_label, |_| {
+        let surface = editor
+            .dock
+            .with_view(|view| view.item(item).map(|item| item.surface()))?;
+        if surface == source {
+            return None;
+        }
+        let inspection = editor.dock.inspection().ok()?;
+        let mount = inspection.mounts.iter().find(|mount| {
+            mount.attached
+                && mount.native_binding.is_some()
+                && mount.window_id != editor.window.window_id().as_u64()
+                && mount
+                    .regions
+                    .iter()
+                    .any(|region| region.surface == surface && region.current_presentation)
+        })?;
+        Some((surface, mount.window_id))
+    })
+    .await
+    .with_context(|| {
+        let failures: Vec<_> = editor
+            .dock
+            .take_native_reports()
+            .into_iter()
+            .filter(|report| {
+                matches!(
+                    report,
+                    NativeReport::OpenFailed { .. } | NativeReport::Unsupported { .. }
+                )
+            })
+            .collect();
+        format!(
+            "{label} native reports {failures:?}, docking state {:?}",
+            editor.dock.inspection()
+        )
+    })
+}
+
+async fn verify_play(editor: &OpenEditor, edited_shields: u64, cx: &mut AsyncApp) -> Result<()> {
     let edited_scene = cx.update(|cx| editor.workspace.read(cx).session.document().scene().clone());
     cx.update(|cx| editor.workspace.update(cx, Workspace::play));
     transport(editor, cx, JobStatus::Running, 0, BUILD).await?;
@@ -497,10 +674,6 @@ async fn exercise(editor: &OpenEditor, cx: &mut AsyncApp) -> Result<()> {
     cx.update(|cx| editor.workspace.update(cx, Workspace::stop));
     transport(editor, cx, JobStatus::Idle, 1, NATIVE).await?;
     ensure!(
-        std::fs::read(source)? == source_contents,
-        "Play changed the original project scene"
-    );
-    ensure!(
         cx.update(|cx| editor.workspace.read(cx).session.document().scene() == &edited_scene),
         "Play changed the editor document"
     );
@@ -526,10 +699,14 @@ async fn frames(
     count: u64,
 ) -> Result<nara_editor_viewport::ViewportStats> {
     wait(cx, NATIVE, "submit the requested viewport frames", |cx| {
-        let stats = editor.viewport.read(cx).stats();
-        (stats.rendered_frames >= count).then_some(stats)
+        let view = editor.viewport.read(cx);
+        if let Some(error) = view.capture_failure() {
+            return Some(Err(error));
+        }
+        let stats = view.stats();
+        (!view.capture_pending() && stats.rendered_frames >= count).then_some(Ok(stats))
     })
-    .await
+    .await?
 }
 
 async fn transport(

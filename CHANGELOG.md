@@ -38,7 +38,8 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 ### Platform verification
 
 Windows desktop paths have native verification. Linux software Vulkan passed under WSL2 and in
-the hosted render, overlay, and Relay Vault jobs. The hosted macOS workspace, gamepad state, and
-audio startup tests passed.
+the hosted render, overlay, and Relay Vault jobs. Apple M4 hardware passed Metal rendering,
+native Relay Vault and Fret windows, and a CoreAudio playback and pause test. The macOS hosted
+workspace and gamepad state tests passed.
 The [release verification record](docs/plans/v2-refactor-master-plan.md#v010-release-candidate)
 tracks native Linux and macOS hardware sign-off.

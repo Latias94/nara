@@ -1,8 +1,9 @@
-use std::fs;
+use std::{error::Error as _, fs};
 
-use nara_asset::{AssetScanMode, AssetSourcePath};
+use nara_asset::{AssetScanMode, AssetSourcePath, image::ImageImportError};
 use nara_core::vfs::AssetPath;
 use nara_editor_core::viewport::{PanelPoint, PanelSize, WorldPoint};
+use nara_render_2d::material::SpriteMaterialAssetError;
 use nara_scene::authoring::SceneAsset;
 
 use super::*;
@@ -218,10 +219,11 @@ fn image_ids_share_residency_and_bad_edits_leave_the_preview_intact() {
         Err(ViewportError::MissingImageAsset { id }) if id == missing_image
     ));
     document.entities[1] = sprite_entity(second_id, 0, Some(other_image));
-    assert!(matches!(
-        scene.set_document(&document, assets),
-        Err(ViewportError::DecodeImage { path, .. }) if path == "assets/invalid.png"
-    ));
+    let error = scene.set_document(&document, assets).unwrap_err();
+    assert!(
+        matches!(&error, ViewportError::DecodeImage(details) if details.path == "assets/invalid.png")
+    );
+    assert!(error.source().unwrap().is::<ImageImportError>());
     let invalid_path = directory.path().join("assets/invalid.png");
     fs::write(&invalid_path, PNG).unwrap();
     const IMAGE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -313,10 +315,11 @@ fn prepared_material_reloads_use_shader_identity_and_keep_the_last_good_binding(
         .clone();
 
     fs::write(root.join(shader), "invalid WGSL").unwrap();
-    assert!(
-        matches!(PreviewAssets::load(&document, &source, &scan(root), &original),
-        Err(ViewportError::Material { path, .. }) if path == shader)
-    );
+    let Err(error) = PreviewAssets::load(&document, &source, &scan(root), &original) else {
+        panic!("invalid WGSL was accepted");
+    };
+    assert!(matches!(&error, ViewportError::Material(details) if details.path == shader));
+    assert!(error.source().unwrap().is::<SpriteMaterialAssetError>());
     assert_eq!(
         scene.runtime.world().get::<Material2dBinding>(entity),
         Some(&binding)
@@ -409,7 +412,7 @@ fn an_unchanged_scene_tracks_a_moved_image_without_losing_the_last_good_preview(
     fs::write(root.join(new_path), b"broken at its new location").unwrap();
     assert!(matches!(
         scene.set_document(&document, Some((&source, &moved))),
-        Err(ViewportError::DecodeImage { path, .. }) if path == new_path
+        Err(ViewportError::DecodeImage(details)) if details.path == new_path
     ));
     assert_eq!(scene.images[&id].handle, handle);
     let installed = scene.runtime.world().resource::<Assets<ImageAsset>>();

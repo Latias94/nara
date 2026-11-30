@@ -15,7 +15,7 @@ use nara_core::{
 use nara_render_2d::material::{Material2dBinding, SpriteMaterialAsset};
 use nara_scene::authoring::{SceneDocument, SpriteSource};
 
-use crate::{ViewportError, scene::typed};
+use crate::{ViewportError, ViewportImageDecodeError, ViewportMaterialError, scene::typed};
 
 const MAX_PNG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MATERIAL_BYTES: u64 = 64 * 1024;
@@ -72,10 +72,10 @@ impl PreviewAssets {
                 let path = material_path(database, id, "nara.material")?;
                 let text = read_text(source, path, MAX_MATERIAL_BYTES)?;
                 let material = SpriteMaterialAsset::from_ron(&text).map_err(|source| {
-                    ViewportError::Material {
+                    ViewportError::Material(Box::new(ViewportMaterialError {
                         path: path.to_string(),
                         source,
-                    }
+                    }))
                 })?;
                 let shader_path = material_path(database, material.shader(), "nara.shader")?;
                 let shader = read_text(source, shader_path, MAX_SHADER_BYTES)?;
@@ -86,12 +86,12 @@ impl PreviewAssets {
                 }) {
                     cached.binding.clone()
                 } else {
-                    material
-                        .bind(&shader)
-                        .map_err(|source| ViewportError::Material {
+                    material.bind(&shader).map_err(|source| {
+                        ViewportError::Material(Box::new(ViewportMaterialError {
                             path: shader_path.to_string(),
                             source,
-                        })?
+                        }))
+                    })?
                 };
                 entry.insert(PreparedMaterial {
                     source: material,
@@ -166,9 +166,11 @@ fn read_png(source: &DirAssetSource, record: &AssetRecord) -> Result<ImageAsset,
         Some(meta) => decode_png_source(&bytes, meta),
         None => ImageAsset::from_png(&bytes, ImageColorSpace::Srgb).map_err(Into::into),
     };
-    decoded.map_err(|source| ViewportError::DecodeImage {
-        path: path.to_string(),
-        source,
+    decoded.map_err(|source| {
+        ViewportError::DecodeImage(Box::new(ViewportImageDecodeError {
+            path: path.to_string(),
+            source,
+        }))
     })
 }
 

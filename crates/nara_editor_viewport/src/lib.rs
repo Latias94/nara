@@ -1,6 +1,7 @@
 //! Native editor viewport backed by Nara's scene renderer and Open-GPUI's imported images.
 
 mod assets;
+mod render_worker;
 mod scene;
 #[cfg(test)]
 mod tests;
@@ -13,15 +14,12 @@ use nara_asset::{
 };
 use nara_core::{Affine2, AssetId, EntityUuid, Vec2, vfs::DirAssetSource};
 use nara_editor_core::viewport::{PickCandidate2D, ViewportCamera2D};
-use nara_editor_gizmo::{EditorOverlayPass, OverlayFrame, OverlayState, OverlayStroke};
-use nara_render_2d::{
-    gpu::SpriteTilePass, material::SpriteMaterialAssetError, sprite_render::SpriteRenderStats,
-};
+use nara_editor_gizmo::{OverlayFrame, OverlayStroke};
+use nara_render_2d::{material::SpriteMaterialAssetError, sprite_render::SpriteRenderStats};
 use nara_render_core::{
     Extent2d, RenderFramePacketError,
     gpu::{
-        GpuContext, GpuDeviceErrors, Renderer, TextureCacheStats, WgpuImageOutput,
-        WgpuNativeWorkStats, WgpuRenderError,
+        GpuDeviceErrors, TextureCacheStats, WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
     },
 };
 use nara_scene::authoring::{SceneComponentError, SceneDocument, SceneDocumentError};
@@ -31,9 +29,11 @@ use open_gpui::{
 };
 use open_gpui_wgpu::{DeviceErrorState, SharedWgpuContext, WgpuAtlas, WgpuImportedImageDescriptor};
 
+use render_worker::RenderWorker;
 use scene::PreviewScene;
 
 pub use assets::PreviewAssets;
+pub use render_worker::RenderedViewport;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ViewportError {
@@ -62,12 +62,8 @@ pub enum ViewportError {
         #[source]
         source: io::Error,
     },
-    #[error("could not decode preview PNG '{path}': {source}")]
-    DecodeImage {
-        path: String,
-        #[source]
-        source: ImageImportError,
-    },
+    #[error(transparent)]
+    DecodeImage(Box<ViewportImageDecodeError>),
     #[error("preview {importer} asset {id} is missing or has the wrong importer")]
     MaterialSource { id: AssetId, importer: &'static str },
     #[error("could not read preview source '{path}': {source}")]
@@ -76,12 +72,8 @@ pub enum ViewportError {
         #[source]
         source: io::Error,
     },
-    #[error("could not prepare preview material or shader '{path}': {source}")]
-    Material {
-        path: String,
-        #[source]
-        source: SpriteMaterialAssetError,
-    },
+    #[error(transparent)]
+    Material(Box<ViewportMaterialError>),
     #[error("preview asset {0} has not been prepared")]
     UnpreparedAsset(AssetId),
     #[error(transparent)]
@@ -108,6 +100,14 @@ pub enum ViewportError {
     Packet(#[from] RenderFramePacketError),
     #[error(transparent)]
     Render(#[from] WgpuRenderError),
+    #[error("could not start the viewport renderer: {0}")]
+    StartRenderer(#[source] io::Error),
+    #[error("a viewport render is already queued")]
+    RenderAlreadyQueued,
+    #[error("the viewport renderer closed")]
+    RendererClosed,
+    #[error("all viewport targets are still in use")]
+    TargetsBusy,
     #[error("the window has no native WGPU atlas")]
     MissingAtlas,
     #[error("the renderer did not export a usable sRGB viewport texture")]
@@ -116,14 +116,40 @@ pub enum ViewportError {
     Gpui(#[source] anyhow::Error),
 }
 
+/// A preview PNG that could not be decoded.
+#[derive(Debug, thiserror::Error)]
+#[error("could not decode preview PNG '{path}': {source}")]
+pub struct ViewportImageDecodeError {
+    pub path: String,
+    #[source]
+    pub source: ImageImportError,
+}
+
+/// An authored preview material or shader that could not be prepared.
+#[derive(Debug, thiserror::Error)]
+#[error("could not prepare preview material or shader '{path}': {source}")]
+pub struct ViewportMaterialError {
+    pub path: String,
+    #[source]
+    pub source: SpriteMaterialAssetError,
+}
+
+impl ViewportError {
+    /// Whether this renderer can no longer accept work on its shared device.
+    pub fn requires_restart(&self) -> bool {
+        matches!(
+            self,
+            Self::RendererClosed | Self::Render(WgpuRenderError::DeviceLost)
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderOutcome {
     /// A new registration requests a GPUI draw so its scene can paint the handle.
     Imported,
     /// The existing registration requests a retained presentation.
     Updated,
-    /// The previous image remains available. Retry from the next frame callback.
-    TargetsBusy,
 }
 
 /// Cumulative work for one viewport, plus facts from its last successful Nara submission.
@@ -143,36 +169,21 @@ pub struct ViewportStats {
 
 /// One scene pane and its current window-local image registration.
 ///
-/// Create every destination window with the same shared context used here. Call [`Self::render`]
-/// from the shell's frame callback, and sample the returned handle during ordinary GPUI paint.
+/// Create every destination window with the same shared context used here. Queue work with
+/// [`Self::render`] and publish the result to the owning window with [`Self::publish`].
 pub struct EditorViewport {
     scene: PreviewScene,
-    renderer: Renderer,
-    overlay: OverlayState,
+    renderer: RenderWorker,
     image: Option<ImportedImage>,
-    picks: Vec<PickCandidate2D>,
     stats: ViewportStats,
 }
 
 impl EditorViewport {
     pub fn new(shared: &SharedWgpuContext) -> Result<Self, ViewportError> {
-        let mut renderer = Renderer::new(GpuContext::from_shared(
-            shared.instance_handle().clone(),
-            shared.adapter().clone(),
-            shared.device().clone(),
-            shared.queue().clone(),
-            Arc::new(NaraDeviceErrors(Arc::clone(shared.errors()))),
-        ));
-        SpriteTilePass::register(renderer.passes_mut())?;
-        let (pass, overlay) = EditorOverlayPass::new();
-        pass.register(renderer.passes_mut())
-            .map_err(WgpuRenderError::from)?;
         Ok(Self {
             scene: PreviewScene::new()?,
-            renderer,
-            overlay,
+            renderer: RenderWorker::new(shared.clone())?,
             image: None,
-            picks: Vec::new(),
             stats: ViewportStats::default(),
         })
     }
@@ -198,62 +209,75 @@ impl EditorViewport {
         self.scene.install_document(document, Some(assets))
     }
 
-    /// Submits the scene and overlay before the window samples the output on the shared queue.
+    /// Queues the current immutable extraction and overlay for submission on the shared queue.
     pub fn render(
         &mut self,
-        window: &mut Window,
         camera: &ViewportCamera2D,
-        overlay: &OverlayFrame,
-    ) -> Result<RenderOutcome, ViewportError> {
-        let atlas = WgpuAtlas::for_window(window).ok_or(ViewportError::MissingAtlas)?;
-        self.observe_with_atlas(window, &atlas);
-        let extent = physical_extent(camera, window.scale_factor())?;
+        scale: f32,
+        overlay: OverlayFrame,
+    ) -> Result<impl Future<Output = Result<RenderedViewport, ViewportError>> + use<>, ViewportError>
+    {
+        let extent = physical_extent(camera, scale)?;
         let input = self.scene.render_input(*camera, extent)?;
-        self.overlay.update(overlay.clone());
-        let (output, report) = match self.renderer.render_to_image(self.scene.world(), &input) {
-            Err(WgpuRenderError::TargetsBusy) => {
-                self.stats.targets_busy += 1;
-                return Ok(RenderOutcome::TargetsBusy);
-            }
-            result => result?,
-        };
+        self.renderer.render(
+            input,
+            self.scene.sprite_batches(),
+            overlay,
+            self.scene.extraction(),
+        )
+    }
+
+    /// Publishes a submitted image and returns its registration for the matching receipt.
+    pub fn publish(
+        &mut self,
+        window: &mut Window,
+        rendered: RenderedViewport,
+    ) -> Result<(RenderOutcome, ImageTexture), ViewportError> {
+        let atlas = WgpuAtlas::for_window(window).ok_or(ViewportError::MissingAtlas)?;
+        let RenderedViewport {
+            output,
+            report,
+            texture_cache,
+            extraction,
+            ..
+        } = rendered;
+        let extent = output.extent();
+        let descriptor = import_descriptor(output)?;
         self.stats.rendered_frames += 1;
         self.stats.last_work = report.work;
         self.stats.created_texture_calls += report.work.created_texture_calls;
         self.stats.created_buffer_calls += report.work.created_buffer_calls;
-        self.stats.texture_cache = self.renderer.texture_cache_stats();
-        self.stats.extraction = self.scene.extraction();
+        self.stats.texture_cache = texture_cache;
+        self.stats.extraction = extraction;
 
-        let descriptor = import_descriptor(output)?;
         let window_id = window.window_handle().window_id();
-        let outcome = if let Some(image) = &mut self.image
+        if let Some(image) = &mut self.image
             && image.matches(window_id, &atlas)
             && image.extent == extent
         {
             atlas
                 .update_image(&image.texture, descriptor)
                 .map_err(ViewportError::Gpui)?;
-            image.pending_replay = Some(PresentationSample::from_window(window));
-            window.request_retained_presentation();
             self.stats.image_updates += 1;
-            RenderOutcome::Updated
+            Ok((RenderOutcome::Updated, image.texture.clone()))
         } else {
             let texture = atlas
                 .import_image(descriptor)
                 .map_err(ViewportError::Gpui)?;
             self.image = Some(ImportedImage {
-                texture,
+                texture: texture.clone(),
                 atlas,
                 window: window_id,
                 extent,
-                pending_replay: None,
             });
             window.refresh();
             self.stats.image_imports += 1;
-            RenderOutcome::Imported
-        };
-        self.scene.collect_picks(&mut self.picks);
-        Ok(outcome)
+            Ok((RenderOutcome::Imported, texture))
+        }
+    }
+
+    pub fn record_targets_busy(&mut self) {
+        self.stats.targets_busy += 1;
     }
 
     /// Returns the current handle for its owning window and atlas epoch.
@@ -275,26 +299,9 @@ impl EditorViewport {
         Ok(())
     }
 
-    /// Samples retained presentation after a native frame, including when the pane becomes idle.
-    pub fn observe_presentation(&mut self, window: &Window) {
-        if let Some(atlas) = WgpuAtlas::for_window(window) {
-            self.observe_with_atlas(window, &atlas);
-        }
-    }
-
-    fn observe_with_atlas(&mut self, window: &Window, atlas: &Arc<WgpuAtlas>) {
-        if let Some(image) = &mut self.image
-            && image.matches(window.window_handle().window_id(), atlas)
-            && let Some(previous) = image.pending_replay
-        {
-            let current = PresentationSample::from_window(window);
-            if current.revision != previous.revision || current.submissions > previous.submissions {
-                image.pending_replay = None;
-                if current.revision == previous.revision {
-                    self.stats.retained_presentations += 1;
-                }
-            }
-        }
+    /// Records a matching native presentation that replayed the existing window scene.
+    pub fn record_retained_presentation(&mut self) {
+        self.stats.retained_presentations += 1;
     }
 
     #[must_use]
@@ -308,9 +315,9 @@ impl EditorViewport {
         self.scene.scene_bounds(selection)
     }
 
-    /// The last installed image's visible sprite quads, in exact back-to-front draw order.
-    pub fn pick_candidates(&self) -> &[PickCandidate2D] {
-        &self.picks
+    /// Captures the last extraction's visible sprite quads in back-to-front draw order.
+    pub fn collect_picks(&self, output: &mut Vec<PickCandidate2D>) {
+        self.scene.collect_picks(output);
     }
 
     /// The current scene's visible sprite quad, including while its image awaits submission.
@@ -338,27 +345,11 @@ struct ImportedImage {
     atlas: Arc<WgpuAtlas>,
     window: WindowId,
     extent: Extent2d,
-    pending_replay: Option<PresentationSample>,
 }
 
 impl ImportedImage {
     fn matches(&self, window: WindowId, atlas: &Arc<WgpuAtlas>) -> bool {
         self.window == window && Arc::ptr_eq(&self.atlas, atlas) && self.texture.validate().is_ok()
-    }
-}
-
-#[derive(Clone, Copy)]
-struct PresentationSample {
-    revision: u64,
-    submissions: u64,
-}
-
-impl PresentationSample {
-    fn from_window(window: &Window) -> Self {
-        Self {
-            revision: window.rendered_frame_revision(),
-            submissions: window.present_submission_count(),
-        }
     }
 }
 

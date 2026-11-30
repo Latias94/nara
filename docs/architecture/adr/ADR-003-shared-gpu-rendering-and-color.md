@@ -70,7 +70,9 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
   the viewport keeps its current image and retries when it can render another frame.
 - Reuse the imported image while the viewport is unchanged. When only the image changes, replay
   retained UI geometry with the updated texture view. Schedule real-time viewports independently
-  of otherwise idle editor chrome.
+  of otherwise idle editor chrome. The viewport worker submits immutable sprite and overlay
+  packets on the shared queue. Keep picking and camera state tied to the image registration,
+  window geometry, and successful presentation that made that state visible.
 
 ## Color
 

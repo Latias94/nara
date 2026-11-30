@@ -622,7 +622,7 @@ impl InspectorPanel {
                             let workspace = panel.workspace.clone();
                             cx.spawn(async move |_, cx| {
                                 if answer.await.ok() == Some(0) {
-                                    let _ = workspace.update(cx, |workspace, cx| {
+                                    workspace.update(cx, |workspace, cx| {
                                         if selection.matches(&workspace.session) {
                                             workspace.apply_to_prefab(&edit, cx);
                                         }

@@ -130,8 +130,9 @@ Fret receives CJK preedit and commit events. After layout and extraction, the br
 `UiTree::ime_query()` and publishes its surface-local logical area when the corresponding
 swapchain frame presents. Fret reports the marked text area during composition and the caret
 area otherwise. The bridge clears the window intent on surface invalidation. It enables
-dictionary segmentation through `fret-core/complex-scripts`. Both Windows backends verified that
-the area grows with the preedit and that committing CJK text changes the presented draw list.
+dictionary segmentation through `fret-core/complex-scripts`. DX12, Vulkan on Windows, and Metal on
+Apple M4 verified that the area grows with the preedit and that committing CJK text changes the
+presented draw list.
 A test at 2× scale checks the logical bounds of the marked text and the post-commit caret.
 Keyboard shortcuts and control characters stay out of the text field. Windows AltGr remains
 available for text entry. Surface invalidation withdraws both the IME intent and the Fret cursor hint.
