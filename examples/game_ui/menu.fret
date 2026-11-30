@@ -1,0 +1,40 @@
+extern "menu.callsign" "string"
+extern "menu.pulses" "int"
+
+style ".menu" {
+    margin 16
+    padding 16
+    width 280
+    flex-direction "column"
+    gap 10
+    bg "#14222e"
+    border-width 1
+    border-color "#465e71"
+    radius 10
+}
+
+style ".field" {
+    padding 8
+    min-height 34
+    bg "#243f52"
+    border-width 1
+    border-color "#526d80"
+    radius 5
+    color "#ebf4fc"
+}
+
+style ".field:hover" { bg "#2b4d64"; }
+style ".field:focus" { border-color "#8be9df"; }
+
+template Menu {
+    box class="menu" {
+        text value="Beacon controls" color="#ebf4fc" font-size=22 font-weight=700
+        button id=pulse class="field" label="Pulse" on-click="menu.pulse" cue-click="audio/pickup.wav" haptic=light
+        box gap=6 {
+            text value="Pulses" color="#adc1d3"
+            text value="{menu.pulses}" color="#8be9df"
+        }
+        text value="Callsign" color="#adc1d3"
+        text-input id=callsign class="field" bind:value="{menu.callsign}" wrap=#false
+    }
+}

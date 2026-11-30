@@ -20,6 +20,8 @@ mod debug;
 ))]
 pub mod desktop;
 mod device;
+#[cfg(feature = "render-diagnostics")]
+mod diagnostics;
 mod error;
 mod frame_buffer;
 mod frame_graph;
@@ -39,8 +41,10 @@ pub use cache::{
     SamplerCache,
 };
 #[cfg(feature = "debug-draw")]
-pub use debug::DebugDrawPlugin;
+pub use debug::{DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry};
 pub use device::{GpuContext, GpuDeviceErrors, GpuDeviceRequirements, validate_custom_pipeline};
+#[cfg(feature = "render-diagnostics")]
+pub use diagnostics::{RenderDiagnostics, RenderFrameDiagnostics};
 pub use error::WgpuRenderError;
 pub use frame_buffer::FrameRingBuffer;
 pub use frame_graph::{GraphPass, GraphTexture, ViewGraph};
@@ -55,7 +59,7 @@ pub use renderer::{RenderFrameOutput, RenderInput, RenderReport, Renderer};
 pub use surface::{DesktopSurface, SurfaceAcquisition, SurfaceError, SurfaceFrame};
 pub use texture_cache::{PooledTextureDescriptor, TextureCache, TextureCacheStats, TextureLease};
 #[cfg(feature = "gpu-timestamps")]
-pub use timing::{GpuFrameTiming, GpuTimestampProfiler};
+pub use timing::{GpuFrameTiming, GpuPassTiming, GpuPassTimings, GpuTimestampProfiler};
 pub use work::WgpuNativeWorkStats;
 
 use crate::{Color, Extent2d};

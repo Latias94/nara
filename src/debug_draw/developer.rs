@@ -1,0 +1,90 @@
+use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_ecs::World;
+use nara_render_core::gpu::DeveloperDebugGeometry;
+
+use super::DebugDrawLayers;
+
+#[derive(Default)]
+pub(crate) struct DeveloperGeometryPlugin;
+
+impl Plugin for DeveloperGeometryPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        static DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(PluginId::new("nara.debug-geometry"), PluginCategory::Render);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.add_systems(CoreStage::Extract, extract_geometry)?;
+        Ok(())
+    }
+}
+
+fn extract_geometry(world: &mut World) {
+    let Some(layers) = world.get_resource::<DebugDrawLayers>().copied() else {
+        return;
+    };
+    world.try_resource_scope(
+        |_world, mut geometry: nara_ecs::Mut<DeveloperDebugGeometry>| {
+            geometry.two_d.clear();
+            geometry.three_d.clear();
+            #[cfg(feature = "physics-2d")]
+            if layers.colliders
+                && let Some(physics) = _world.get_resource::<nara_physics2d::PhysicsWorld2d>()
+            {
+                super::colliders_2d(
+                    &mut geometry.two_d,
+                    physics,
+                    nara_core::Color::rgb(0.24, 0.94, 0.54),
+                );
+            }
+            #[cfg(feature = "physics-3d")]
+            if layers.colliders
+                && let Some(physics) = _world.get_resource::<nara_physics3d::PhysicsWorld3d>()
+            {
+                super::colliders_3d(
+                    &mut geometry.three_d,
+                    physics,
+                    nara_core::Color::rgb(0.24, 0.94, 0.54),
+                );
+            }
+            #[cfg(feature = "render-3d")]
+            if layers.skeletons {
+                skeletons(&mut geometry.three_d, _world);
+            }
+            let _ = layers;
+        },
+    );
+}
+
+#[cfg(feature = "render-3d")]
+fn skeletons(draw: &mut super::DebugDraw3d, world: &World) {
+    use nara_render_3d::MeshSkin3d;
+    use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+
+    let Some(mut meshes) = world.try_query::<(&MeshSkin3d, Option<&InheritedVisibility>)>() else {
+        return;
+    };
+    let color = nara_core::Color::rgb(0.92, 0.55, 1.0);
+    let mut drawn = nara_ecs::bevy_ecs::entity::EntityHashSet::default();
+    for (skin, _) in meshes
+        .iter(world)
+        .filter(|(_, visibility)| visibility.is_none_or(|visibility| visibility.get()))
+    {
+        for (&joint, bone) in skin.joints().iter().zip(skin.skeleton().joints()) {
+            let Some(parent) = bone
+                .parent
+                .and_then(|parent| skin.joints().get(parent as usize))
+            else {
+                continue;
+            };
+            if let (Some(start), Some(end)) = (
+                world.get::<GlobalTransform3d>(*parent),
+                world.get::<GlobalTransform3d>(joint),
+            ) && drawn.insert(joint)
+            {
+                draw.line(start.translation(), end.translation(), color);
+            }
+        }
+    }
+}

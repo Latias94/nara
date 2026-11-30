@@ -35,6 +35,12 @@ impl MeshSkin3d {
         &self.joints
     }
 
+    /// The authored skeleton whose palette order is shared by [`Self::joints`].
+    #[must_use]
+    pub fn skeleton(&self) -> &SkeletonAsset {
+        &self.skeleton
+    }
+
     pub(crate) fn write_palette(
         &self,
         world: &World,

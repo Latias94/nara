@@ -161,12 +161,14 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_render_2d::sprite::SpriteSourceHydrationPlugin>()
             .add_default::<nara_render_2d::tilemap::TilemapSourceHydrationPlugin>()
             .add_default::<nara_render_2d::sprite::SpritePropertyAnimationPlugin>();
+        #[cfg(feature = "debug-draw")]
+        let plugins = plugins.add_default::<nara_render_core::gpu::DebugDrawPlugin>();
+        #[cfg(feature = "debug-hud")]
+        let plugins = plugins.add_default::<crate::debug_draw::DeveloperGeometryPlugin>();
         #[cfg(feature = "runtime-ui")]
         let plugins = plugins.add_default::<nara_ui::UiPlugin>();
         #[cfg(feature = "render-3d")]
         let plugins = plugins.add_default::<nara_render_3d::Render3dPlugin>();
-        #[cfg(feature = "debug-draw")]
-        let plugins = plugins.add_default::<nara_render_core::gpu::DebugDrawPlugin>();
         #[cfg(feature = "physics-2d")]
         let plugins = plugins.add_default::<nara_physics2d::Physics2dPlugin>();
         #[cfg(feature = "physics-3d")]

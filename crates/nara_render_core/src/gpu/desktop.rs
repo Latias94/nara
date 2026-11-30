@@ -173,6 +173,10 @@ impl DesktopPresentationDriver {
                     .get_resource_or_init::<DesktopPresentation>()
                     .gpu_timing = Some(timing);
             }
+            #[cfg(feature = "render-diagnostics")]
+            if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
+                diagnostics.collect_timings(renderer);
+            }
         }
         Ok(WinitPresentationProgress {
             next_wake,
@@ -326,6 +330,10 @@ impl DesktopPresentationDriver {
             .on_presented(world, packet)
             .map_err(desktop_error)?;
         publish_presented_world_frame(world, packet, Some(WorldInputMapping2d::identity()));
+        #[cfg(feature = "render-diagnostics")]
+        if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
+            diagnostics.presented(renderer, packet, &report);
+        }
         let mut observation = world.get_resource_or_init::<DesktopPresentation>();
         observation.last_error = self.pending_registration_error.take();
         #[cfg(feature = "gpu-timestamps")]
@@ -359,6 +367,10 @@ impl DesktopPresentationDriver {
 
     fn clear_display(&mut self, world: &mut World, window: WindowId) {
         clear_presented_world_frame(world);
+        #[cfg(feature = "render-diagnostics")]
+        if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
+            diagnostics.clear();
+        }
         if let Some(renderer) = &mut self.renderer {
             renderer.passes_mut().on_surface_invalidated(world, window);
         }

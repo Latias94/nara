@@ -4,9 +4,9 @@ use std::{
     rc::Rc,
 };
 
-use fret_core::UiAction;
+use fret_core::{Ray3, UiAction, WorldUiHit, WorldUiQuad, ray_plane_to_ui_point};
 use nara_asset::Handle;
-use nara_core::{Mat4, Vec2};
+use nara_core::{Mat4, Ray3d, Vec2, Vec3};
 use nara_ecs::bevy_ecs::{self, message::Message};
 use nara_render_core::{Extent2d, RenderImage2d, RenderTarget};
 use nara_window::WindowId;
@@ -31,6 +31,61 @@ pub enum UiSurfaceMode {
         double_sided: bool,
         depth_test: bool,
     },
+}
+
+impl UiSurfaceMode {
+    /// Intersects a world-space panel in the same coordinate space used for painting.
+    /// The result contains the document's logical point and the distance along the ray.
+    /// Use that distance to resolve occlusion against the scene's picking results.
+    #[must_use]
+    pub fn intersect_world_ray(self, ray: Ray3d) -> Option<WorldUiHit> {
+        let Self::WorldSpace3d {
+            transform,
+            size_meters,
+            resolution,
+            double_sided,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let model = world_panel_model(transform, size_meters, resolution)?;
+        let hit = ray_plane_to_ui_point(
+            Ray3 {
+                origin: ray.origin().to_array(),
+                dir: ray.direction().to_array(),
+            },
+            WorldUiQuad {
+                origin: model.transform_point3(Vec3::ZERO).to_array(),
+                right: model.transform_vector3(Vec3::X).to_array(),
+                down: model.transform_vector3(Vec3::NEG_Y).to_array(),
+                width_px: resolution.width as f32,
+                height_px: resolution.height as f32,
+                pixels_per_unit: 1.0,
+            },
+        )?;
+        (double_sided || hit.front_facing).then_some(hit)
+    }
+}
+
+pub(crate) fn world_panel_model(
+    transform: Mat4,
+    size_meters: Vec2,
+    resolution: Extent2d,
+) -> Option<Mat4> {
+    if !size_meters.is_finite()
+        || size_meters.min_element() <= 0.0
+        || !transform.is_finite()
+        || resolution.is_empty()
+    {
+        return None;
+    }
+    let scale = Vec3::new(
+        size_meters.x / resolution.width as f32,
+        size_meters.y / resolution.height as f32,
+        1.0,
+    );
+    Some(transform * Mat4::from_scale(scale))
 }
 
 /// The GPU work attributed to one UI surface.

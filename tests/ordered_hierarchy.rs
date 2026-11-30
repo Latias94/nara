@@ -506,12 +506,13 @@ fn post_process_leaves_hud_pixels_crisp() {
 fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
     use nara::{
         asset::model::{Material3dAsset, Material3dDescriptor},
-        core::{Mat4, Vec2, Vec3},
+        core::{Mat4, Ray3d, Vec2, Vec3},
         render_core::{ViewDimension, gpu::post_process::HdrSettings},
         render3d::{
             Camera3d, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d, StandardMaterial, geometry,
         },
         scene::spatial::{GlobalTransform3d, InheritedVisibility},
+        ui::core::{ChangeSource, PointerButton, PointerId, UiAction, input::PointerPhase},
     };
 
     let mut world = World::new();
@@ -548,7 +549,7 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
         })
         .id();
     let mut views = ExtractedViews::default();
-    views.push(ExtractedView {
+    let view = ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity,
         target,
@@ -559,7 +560,8 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
             .into(),
         order: 0,
         load: ViewLoadOp::Clear(BLUE),
-    });
+    };
+    views.push(view);
 
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
     let context = gpu();
@@ -595,25 +597,28 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
 
     let baseline = draw(1);
     // The centered panel crosses the slab diagonally, with its left half nearer the camera.
-    let panel_surface = |depth_test| UiSurfaceMode::WorldSpace3d {
-        transform: Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4),
-        size_meters: Vec2::new(2.2, 0.8),
+    let transform = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4);
+    let size = Vec2::new(2.2, 0.8);
+    let panel_surface = |depth_test, double_sided| UiSurfaceMode::WorldSpace3d {
+        transform,
+        size_meters: size,
         resolution: Extent2d::new(220, 80).unwrap(),
-        double_sided: false,
+        double_sided,
         depth_test,
     };
     let panel = ui.mount(
         document(
             r##"
         template Hud {
-            box position=absolute inset-left=0 inset-top=0 width=220 height=80 bg="#00ff00"
+            box position=absolute inset-left=0 inset-top=0 width=220 height=80 bg="#00ff00" on-click="gate.inspect"
         }
     "##,
         ),
-        panel_surface(false),
+        panel_surface(false, false),
     );
     let without_depth = draw(2);
-    assert!(ui.set_surface(panel, panel_surface(true)));
+    let surface = panel_surface(true, false);
+    assert!(ui.set_surface(panel, surface));
     let with_depth = draw(3);
 
     for x in [24, 40] {
@@ -633,6 +638,59 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
     for pixels in [&baseline, &without_depth, &with_depth] {
         assert_eq!(pixel(pixels, 28, 32), [255, 255, 0, 255]);
     }
+
+    let ray_at = |logical: Vec2| {
+        let centered = logical / Vec2::new(220.0, 80.0) - Vec2::splat(0.5);
+        let local = centered * size * Vec2::new(1.0, -1.0);
+        let world = transform.transform_point3(local.extend(0.0));
+        let pixel = view.world_to_viewport_3d(world).unwrap().truncate();
+        view.viewport_to_ray(pixel).unwrap()
+    };
+    let visible = Vec2::new(36.0, 40.0);
+    let hit = surface.intersect_world_ray(ray_at(visible)).unwrap();
+    let point = Vec2::new(hit.x, hit.y);
+    assert!(point.abs_diff_eq(visible, 0.01));
+    assert!(hit.front_facing && hit.distance > 0.0);
+    assert!(
+        surface
+            .intersect_world_ray(ray_at(Vec2::new(231.0, 40.0)))
+            .is_none()
+    );
+    let back = Ray3d::new(Vec3::NEG_Z * 3.0, Vec3::Z).unwrap();
+    assert!(surface.intersect_world_ray(back).is_none());
+    assert!(
+        !panel_surface(true, true)
+            .intersect_world_ray(back)
+            .unwrap()
+            .front_facing
+    );
+
+    let mut panel = ui.document_mut(panel).unwrap();
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        assert!(
+            panel
+                .dispatch(phase.at(PointerId::Ray(0), point.to_array()))
+                .consumed
+        );
+    }
+    let actions = panel.drain_actions();
+    let [
+        UiAction::Trigger {
+            action,
+            source_kind: ChangeSource::Ray3D,
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("expected a single world UI action, received {actions:?}");
+    };
+    assert_eq!(
+        panel.data().action_interner().resolve(*action),
+        Some("gate.inspect")
+    );
     renderer.check_errors().unwrap();
 }
 

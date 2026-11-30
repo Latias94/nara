@@ -104,10 +104,12 @@ cargo run --locked -p nara_project --features baozi-importer -- cook reference-g
 cargo run --locked --manifest-path reference-game-3d/Cargo.toml
 ```
 
-Run the [Fret bridge](examples/fret-bridge/src/main.rs) for an interactive HUD over a 3D view.
+Run the [game UI example](examples/game_ui/main.rs) for a Fret menu with gamepad navigation,
+CJK input, and an ECS data binding. Press F3 for renderer metrics and F12 to inspect the UI
+under the pointer.
 
 ```text
-cargo run --locked --manifest-path examples/fret-bridge/Cargo.toml
+cargo run --locked --example game_ui --features desktop-winit,debug-hud,audio-device,gamepad
 ```
 
 Follow the [native editor guide](docs/guides/native-editor.md) to edit Night Relay and play the
@@ -235,8 +237,8 @@ cargo run --locked --example external_ui_smoke --features desktop-winit,presenta
 ```text
 cargo check --workspace --locked
 cargo nextest run --locked
-cargo nextest run --locked --manifest-path examples/fret-bridge/Cargo.toml --all-features
-cargo run --locked --manifest-path examples/fret-bridge/Cargo.toml -- --verify-gpu
+cargo nextest run --locked -p nara --test ordered_hierarchy --features desktop-winit,debug-hud,render-3d,presentation-2d --run-ignored only
+cargo run --locked --example game_ui --features desktop-winit,debug-hud,audio -- --verify-window
 ```
 
 ## Repository Layout
@@ -244,7 +246,7 @@ cargo run --locked --manifest-path examples/fret-bridge/Cargo.toml -- --verify-g
 - `crates/` contains engine modules and native adapters.
 - `src/` contains the game facade.
 - `reference-game/` and `reference-game-3d/` contain Night Relay and Relay Vault.
-- `examples/fret-bridge/` and `examples/shared-viewport/` demonstrate external UI and shared GPU hosting.
+- `examples/game_ui/` demonstrates Fret game UI. `examples/shared-viewport/` demonstrates shared GPU hosting.
 - [`docs/guides/`](docs/guides/) contains game and editor guides.
 - [`docs/architecture/`](docs/architecture/overview.md) contains the v2 architecture and accepted ADRs.
 - The [unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md) contains the active milestone gates.

@@ -114,20 +114,52 @@ struct TargetPlan {
     hdr: Option<HdrSettings>,
 }
 
+struct SubmissionRecording<'a> {
+    encoder: &'a mut wgpu::CommandEncoder,
+    work: &'a mut WgpuNativeWorkStats,
+    #[cfg(feature = "gpu-timestamps")]
+    timing: Option<&'a mut super::timing::TimestampRecording>,
+    #[cfg(feature = "debug-draw")]
+    debug_shadows: bool,
+}
+
+struct TargetReport {
+    target: RenderFrameTarget,
+    world_instances: usize,
+    draw_calls: usize,
+    #[cfg(feature = "render-diagnostics")]
+    passes: Option<Arc<[crate::graph::PassId]>>,
+}
+
 /// Facts returned after successfully submitting the frame.
 pub struct RenderReport {
     pub submission: wgpu::SubmissionIndex,
     pub work: WgpuNativeWorkStats,
-    instances: Vec<(RenderFrameTarget, usize)>,
+    targets: Vec<TargetReport>,
 }
 
 impl RenderReport {
     /// Returns the world instance count recorded by the passes drawing this destination.
     pub fn world_instances(&self, target: RenderFrameTarget) -> usize {
-        self.instances
-            .iter()
-            .find(|(drawn, _)| *drawn == target)
-            .map_or(0, |(_, count)| *count)
+        self.target(target)
+            .map_or(0, |report| report.world_instances)
+    }
+
+    /// Returns the draw commands reported by the passes of this destination.
+    pub fn draw_calls(&self, target: RenderFrameTarget) -> usize {
+        self.target(target).map_or(0, |report| report.draw_calls)
+    }
+
+    #[cfg(feature = "render-diagnostics")]
+    pub(super) fn active_passes(
+        &self,
+        target: RenderFrameTarget,
+    ) -> Option<&Arc<[crate::graph::PassId]>> {
+        self.target(target)?.passes.as_ref()
+    }
+
+    fn target(&self, target: RenderFrameTarget) -> Option<&TargetReport> {
+        self.targets.iter().find(|report| report.target == target)
     }
 }
 
@@ -172,6 +204,11 @@ impl Renderer {
 
     pub fn texture_cache_stats(&self) -> TextureCacheStats {
         self.resources.textures.stats()
+    }
+
+    /// Estimated backing memory available for reuse in the renderer's texture pool.
+    pub fn estimated_idle_texture_bytes(&self) -> u64 {
+        self.resources.textures.estimated_idle_bytes()
     }
 
     /// Sets the shared pool's budget for retaining idle attachments.
@@ -220,6 +257,12 @@ impl Renderer {
     #[cfg(feature = "gpu-timestamps")]
     pub fn latest_gpu_timing(&self) -> Option<super::GpuFrameTiming> {
         self.timing.as_ref()?.latest()
+    }
+
+    /// Returns completed graph pass timings when render diagnostics requested a sample.
+    #[cfg(feature = "gpu-timestamps")]
+    pub fn latest_gpu_pass_timings(&self) -> Option<&super::GpuPassTimings> {
+        self.timing.as_ref()?.latest_passes()
     }
 
     fn discard_caches(&mut self) {
@@ -393,13 +436,14 @@ impl Renderer {
         target: Option<RenderTargetView<'_>>,
         plan: &TargetPlan,
         images: &mut Vec<(RenderImagePacket, WgpuImageOutput)>,
-        encoder: &mut wgpu::CommandEncoder,
-        work: &mut WgpuNativeWorkStats,
-    ) -> Result<usize, WgpuRenderError> {
+        recording: &mut SubmissionRecording<'_>,
+    ) -> Result<(usize, usize), WgpuRenderError> {
         let graph = &plan.frame.graph;
-        let slots = self
-            .resources
-            .graph_textures(&self.context, graph.slot_descriptors(), work)?;
+        let slots = self.resources.graph_textures(
+            &self.context,
+            graph.slot_descriptors(),
+            recording.work,
+        )?;
         let output = if target.is_none() {
             let RenderFrameTarget::Image(packet) = frame.packet.target() else {
                 return Err(WgpuRenderError::InvalidTarget(
@@ -409,7 +453,7 @@ impl Renderer {
             let lease = self.resources.textures.acquire(
                 &self.context,
                 PooledTextureDescriptor::target(packet.extent(), WgpuImageOutput::FORMAT),
-                work,
+                recording.work,
             )?;
             Some((packet, WgpuImageOutput::new(lease)?))
         } else {
@@ -422,18 +466,32 @@ impl Renderer {
         let scene_target = bindings.scene_target()?;
         let mut context = RenderPassContext::new(
             &self.context,
-            encoder,
+            recording.encoder,
             scene_target,
             frame.packet(),
-            work,
+            recording.work,
             &mut self.resources,
         )
         .with_frame_images(images);
+        #[cfg(feature = "debug-draw")]
+        if recording.debug_shadows {
+            context.shadow_debug = Some(crate::DebugDraw3d::default());
+        }
 
         self.post_process.begin_target();
         let recorded = (|| {
             let views = frame.packet.views();
             for compiled in graph.passes() {
+                #[cfg(feature = "gpu-timestamps")]
+                let measurement = recording.timing.as_deref_mut().and_then(|timing| {
+                    timing
+                        .begin_pass(
+                            context.encoder,
+                            frame.packet.target().logical_id(),
+                            compiled.id,
+                        )
+                        .map(|end| (timing, end))
+                });
                 let pass = bindings.pass(compiled);
                 match compiled.node {
                     FrameNode::Clear(view) => {
@@ -493,8 +551,12 @@ impl Renderer {
                         self.passes.record_overlay(overlay, false, &mut context)?;
                     }
                 }
+                #[cfg(feature = "gpu-timestamps")]
+                if let Some((timing, end)) = measurement {
+                    timing.end_pass(context.encoder, end);
+                }
             }
-            Ok(context.world_instances)
+            Ok((context.world_instances, context.draw_calls))
         })();
         images.extend(output);
         recorded
@@ -536,18 +598,41 @@ impl Renderer {
                     label: Some("nara_frame"),
                 });
         #[cfg(feature = "gpu-timestamps")]
-        let timing = jobs.first().and_then(|(frame, _)| {
+        let profile_passes = {
+            #[cfg(feature = "render-diagnostics")]
+            {
+                world
+                    .get_resource::<super::RenderDiagnostics>()
+                    .is_some_and(super::RenderDiagnostics::is_enabled)
+            }
+            #[cfg(not(feature = "render-diagnostics"))]
+            {
+                false
+            }
+        };
+        #[cfg(feature = "gpu-timestamps")]
+        let mut timing = jobs.first().and_then(|(frame, _)| {
             self.timing
                 .as_ref()?
-                .begin(&mut encoder)
-                .map(|index| (index, frame.packet()))
+                .begin_recording(&mut encoder, profile_passes)
+                .map(|recording| (recording, frame.packet()))
         });
         self.resources.begin_frame();
         self.passes.begin_frame();
         self.post_process.begin_frame();
         let mut work = WgpuNativeWorkStats::default();
-        let mut instances = Vec::with_capacity(jobs.len());
+        let mut targets = Vec::with_capacity(jobs.len());
         let mut images = Vec::with_capacity(outputs);
+        let mut recording = SubmissionRecording {
+            encoder: &mut encoder,
+            work: &mut work,
+            #[cfg(feature = "gpu-timestamps")]
+            timing: timing.as_mut().map(|(recording, _)| recording),
+            #[cfg(feature = "debug-draw")]
+            debug_shadows: world
+                .get_resource::<super::DebugDrawLayers>()
+                .is_some_and(|layers| layers.shadow_frustums),
+        };
         let encoded = jobs
             .iter()
             .zip(&plans)
@@ -557,9 +642,15 @@ impl Renderer {
                 }
                 // Rebuild the recording snapshot after the pass frame hooks. Use the frozen graph.
                 self.passes.prepare_views(world, frame.packet());
-                let count =
-                    self.record_target(frame, target, plan, &mut images, &mut encoder, &mut work)?;
-                instances.push((frame.packet.target(), count));
+                let (world_instances, draw_calls) =
+                    self.record_target(frame, target, plan, &mut images, &mut recording)?;
+                targets.push(TargetReport {
+                    target: frame.packet.target(),
+                    world_instances,
+                    draw_calls,
+                    #[cfg(feature = "render-diagnostics")]
+                    passes: profile_passes.then(|| Arc::clone(&plan.frame.pass_ids)),
+                });
                 Ok(())
             });
         let mut submitted = false;
@@ -580,8 +671,8 @@ impl Renderer {
                 return Err(error);
             }
             #[cfg(feature = "gpu-timestamps")]
-            if let (Some((index, _)), Some(profiler)) = (timing, &self.timing) {
-                profiler.resolve(index, &mut encoder);
+            if let (Some((recording, _)), Some(profiler)) = (timing.as_ref(), &self.timing) {
+                profiler.resolve_recording(recording, &mut encoder);
             }
             let commands = encoder.finish();
             if let Err(error) = self.context.check_signal(&mut self.error_cursor) {
@@ -592,8 +683,8 @@ impl Renderer {
             let submission = queue.submit([commands]);
             submitted = true;
             #[cfg(feature = "gpu-timestamps")]
-            if let (Some((index, packet)), Some(profiler)) = (timing, &mut self.timing) {
-                profiler.submitted(index, packet);
+            if let (Some((recording, packet)), Some(profiler)) = (timing, &mut self.timing) {
+                profiler.submit_recording(recording, packet);
             }
             if !images.is_empty() {
                 let outputs = images.clone();
@@ -603,7 +694,7 @@ impl Renderer {
             Ok(RenderReport {
                 submission,
                 work,
-                instances,
+                targets,
             })
         })();
         self.resources

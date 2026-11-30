@@ -471,6 +471,9 @@ pub struct RenderPassContext<'a> {
     work: &'a mut WgpuNativeWorkStats,
     resources: &'a mut GpuFrameResources,
     pub(super) world_instances: usize,
+    pub(super) draw_calls: usize,
+    #[cfg(feature = "debug-draw")]
+    pub(crate) shadow_debug: Option<crate::DebugDraw3d>,
     active_view: Option<ExtractedView>,
     view_depth: Option<RenderTargetView<'a>>,
     overlay: Option<GraphPass<'a>>,
@@ -497,6 +500,9 @@ impl<'a> RenderPassContext<'a> {
             work,
             resources,
             world_instances: 0,
+            draw_calls: 0,
+            #[cfg(feature = "debug-draw")]
+            shadow_debug: None,
             active_view: None,
             view_depth: None,
             overlay: None,
@@ -575,6 +581,21 @@ impl<'a> RenderPassContext<'a> {
     /// Counts submitted world instances for this destination's presentation report.
     pub fn record_world_instances(&mut self, count: usize) {
         self.world_instances = self.world_instances.saturating_add(count);
+    }
+
+    /// Adds the number of draw commands this pass encoded to the destination's report.
+    pub fn record_draw_calls(&mut self, count: usize) {
+        self.draw_calls = self.draw_calls.saturating_add(count);
+    }
+
+    /// Appends this view's shadow camera volume to the developer overlay when enabled.
+    #[cfg(feature = "debug-draw")]
+    pub fn record_shadow_frustum(&mut self, world_to_clip: nara_core::Mat4, color: Color) {
+        if let Some(draw) = &mut self.shadow_debug
+            && let Some(mapping) = crate::ViewMapping3d::new(world_to_clip)
+        {
+            draw.frustum(mapping, 128.0, color);
+        }
     }
 
     /// Returns the current world view while executing a view renderer or its overlays.

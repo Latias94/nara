@@ -42,7 +42,6 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo fmt --manifest-path reference-game/Cargo.toml --all -- --check
       - run: cargo fmt --manifest-path reference-game-3d/Cargo.toml -- --check
-      - run: cargo fmt --manifest-path examples/fret-bridge/Cargo.toml --all -- --check
       - run: >-
           rustfmt --check --edition 2024
           crates/nara_editor/build.rs crates/nara_editor/src/main.rs
@@ -113,8 +112,6 @@ jobs:
         run: >-
           cargo check --manifest-path reference-game-3d/Cargo.toml --locked --no-default-features
           --features desktop
-      - name: Check the Fret bridge and native devices
-        run: cargo check --manifest-path examples/fret-bridge/Cargo.toml --locked --all-features
       - name: Check the PipeWire device feature
         if: runner.os == 'Linux'
         run: cargo check --locked -p nara_audio --features pipewire --all-targets
@@ -171,11 +168,11 @@ jobs:
           - name: Overlay tests (software Vulkan)
             os: ubuntu-latest
             suite: overlays
-            cache-workspace: examples/fret-bridge -> ../../target
-          - name: Fret bridge (Windows)
+            cache-workspace: . -> target
+          - name: Game UI (Windows)
             os: windows-latest
-            suite: fret-windows
-            cache-workspace: examples/fret-bridge -> ../../target
+            suite: ui-windows
+            cache-workspace: . -> target
           - name: Relay Vault (software Vulkan)
             os: ubuntu-latest
             suite: relay-vault
@@ -189,7 +186,7 @@ jobs:
       - uses: *rust-cache
         if: ${{ !inputs.cold }}
         with:
-          key: ${{ matrix.suite }}${{ (matrix.suite == 'overlays' || matrix.suite == 'relay-vault') && format('-{0}', hashFiles('Cargo.lock')) || '' }}
+          key: ${{ matrix.suite }}${{ matrix.suite == 'relay-vault' && format('-{0}', hashFiles('Cargo.lock')) || '' }}
           workspaces: ${{ matrix.cache-workspace }}
       - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
         with:
@@ -224,9 +221,9 @@ jobs:
         run: >-
           cargo nextest run --locked -p nara_audio --features device --lib
           -E 'test(device_startup_failure_keeps_a_usable_mock_mixer)' --no-tests fail
-      - name: Test the Fret bridge
-        if: matrix.suite == 'fret-windows'
-        run: cargo nextest run --manifest-path examples/fret-bridge/Cargo.toml --locked --all-features --no-tests fail
+      - name: Test the game UI and developer overlays
+        if: matrix.suite == 'ui-windows'
+        run: cargo nextest run --locked -p nara_ui --features debug-hud,fret-authoring --no-tests fail
       - name: Test WGPU unit tests
         if: matrix.suite == 'render'
         run: >-
@@ -242,7 +239,7 @@ jobs:
         run: >-
           cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d --lib --test ordered_hierarchy
           --features nara/render-wgpu,nara/presentation-ui,nara/presentation-2d,nara/render-3d,nara/desktop-winit --run-ignored only
-          --features nara/gpu-timestamps,nara/debug-draw
+          --features nara/debug-hud
           --no-tests fail --no-fail-fast --test-threads 1
       - name: Cook and verify mixed 2D and 3D rendering on software Vulkan
         if: matrix.suite == 'render'
@@ -271,14 +268,14 @@ jobs:
         run: >-
           cargo nextest run --locked -p nara_editor_gizmo --run-ignored all
           --no-tests fail --no-fail-fast --test-threads 1
-      - name: Test and verify the Fret bridge on software Vulkan
+      - name: Present the game menu and developer overlays on software Vulkan
         if: matrix.suite == 'overlays'
         env:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
-        run: |
-          cargo nextest run --manifest-path examples/fret-bridge/Cargo.toml --locked --no-tests fail
-          cargo run --manifest-path examples/fret-bridge/Cargo.toml --locked -- --verify-gpu
+        run: >-
+          xvfb-run -a cargo run --locked --example game_ui
+          --features desktop-winit,debug-hud,audio -- --verify-window
       - name: Cook, test, and verify Relay Vault on software Vulkan
         if: matrix.suite == 'relay-vault'
         env:
@@ -374,9 +371,6 @@ jobs:
           - project: reference-game-3d
             args: --manifest-path reference-game-3d/Cargo.toml
             cache-workspace: reference-game-3d -> ../target
-          - project: fret-bridge
-            args: --manifest-path examples/fret-bridge/Cargo.toml --all-features
-            cache-workspace: examples/fret-bridge -> ../../target
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:

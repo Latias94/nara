@@ -21,6 +21,7 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
   `audio-pipewire` for native PipeWire with ALSA fallback.
 - Hostless Fret game UI with ECS bindings, typed Cook assets, and window, offscreen, and world-space
   overlays. The standalone Open-GPUI editor supports scene authoring.
+- Enable `debug-hud` and add `UiDebugHudPlugin` for F3 frame and GPU pass metrics and F12 inspection of game UI geometry.
 
 ### Migration from development snapshots
 

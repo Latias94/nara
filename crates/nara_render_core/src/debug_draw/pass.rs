@@ -6,7 +6,10 @@ use nara_ecs::World;
 
 use crate::{
     RenderFramePacket, ViewLoadOp, ViewMapping, ViewportRect,
-    gpu::{RenderPass, RenderPassContext, RenderPassRegistry, WgpuRenderError, wgpu},
+    gpu::{
+        DeveloperDebugGeometry, RenderPass, RenderPassContext, RenderPassRegistry, WgpuRenderError,
+        wgpu,
+    },
     graph::{GraphError, PassId},
     shader::builtin::DEBUG_LINES,
 };
@@ -62,41 +65,9 @@ impl RenderPass for DebugDrawPass {
         let lines_3d = world
             .get_resource::<DebugDraw3d>()
             .map_or(&[][..], |draw| draw.lines.as_slice());
-        if lines_2d.is_empty() && lines_3d.is_empty() {
-            return;
-        }
-        let views = frame.views();
-        let first = views
-            .iter()
-            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
-            .unwrap_or(0);
-        for view in &views[first..] {
-            let Some(viewport) =
-                OverlayViewport::new(view.viewport, frame.world_canvas(), frame.target().extent())
-            else {
-                continue;
-            };
-            let start = self.vertices.len();
-            match view.mapping {
-                ViewMapping::TwoD(mapping) => {
-                    project_lines(lines_2d, &viewport, &mut self.vertices, |point| {
-                        mapping.world_to_clip(point).extend(0.0).extend(1.0)
-                    });
-                }
-                ViewMapping::ThreeD(mapping) => {
-                    let matrix = mapping.world_to_clip_matrix();
-                    project_lines(lines_3d, &viewport, &mut self.vertices, |point| {
-                        matrix * point.extend(1.0)
-                    });
-                }
-            }
-            let end = self.vertices.len();
-            if start != end {
-                self.draws.push(ViewDraw {
-                    scissor: viewport.scissor,
-                    vertices: start..end,
-                });
-            }
+        self.project(frame, lines_2d, lines_3d);
+        if let Some(generated) = world.get_resource::<DeveloperDebugGeometry>() {
+            self.project(frame, &generated.two_d.lines, &generated.three_d.lines);
         }
         if !self.draws.is_empty() {
             self.prepared_for = Some(frame.clone());
@@ -105,6 +76,13 @@ impl RenderPass for DebugDrawPass {
 
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
         if self.prepared_for.take().as_ref() != Some(context.frame) {
+            self.vertices.clear();
+            self.draws.clear();
+        }
+        if let Some(draw) = context.shadow_debug.as_ref() {
+            self.project(context.frame, &[], &draw.lines);
+        }
+        if self.draws.is_empty() {
             return Ok(());
         }
         u32::try_from(self.vertices.len())
@@ -135,12 +113,60 @@ impl RenderPass for DebugDrawPass {
             );
             pass.draw(draw.vertices.start as u32..draw.vertices.end as u32, 0..1);
         }
+        drop(pass);
+        context.record_draw_calls(self.draws.len());
         Ok(())
     }
 
     fn clear_caches(&mut self) {
         self.pipelines.clear();
         self.device = None;
+    }
+}
+
+impl DebugDrawPass {
+    fn project(
+        &mut self,
+        frame: &RenderFramePacket,
+        lines_2d: &[Line<nara_core::Vec2>],
+        lines_3d: &[Line<nara_core::Vec3>],
+    ) {
+        if lines_2d.is_empty() && lines_3d.is_empty() {
+            return;
+        }
+        let views = frame.views();
+        let first = views
+            .iter()
+            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
+            .unwrap_or(0);
+        for view in &views[first..] {
+            let Some(viewport) =
+                OverlayViewport::new(view.viewport, frame.world_canvas(), frame.target().extent())
+            else {
+                continue;
+            };
+            let start = self.vertices.len();
+            match view.mapping {
+                ViewMapping::TwoD(mapping) => {
+                    project_lines(lines_2d, &viewport, &mut self.vertices, |point| {
+                        mapping.world_to_clip(point).extend(0.0).extend(1.0)
+                    })
+                }
+                ViewMapping::ThreeD(mapping) => {
+                    let matrix = mapping.world_to_clip_matrix();
+                    project_lines(lines_3d, &viewport, &mut self.vertices, |point| {
+                        matrix * point.extend(1.0)
+                    });
+                }
+            }
+            let end = self.vertices.len();
+            if start != end {
+                self.draws.push(ViewDraw {
+                    scissor: viewport.scissor,
+                    vertices: start..end,
+                });
+            }
+        }
     }
 }
 

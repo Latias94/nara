@@ -89,6 +89,55 @@ fn native_gpu_timing_carries_the_completed_frame_identity() {
     assert!(timing.duration < Duration::from_secs(5));
 }
 
+#[cfg(feature = "render-diagnostics")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn diagnostics_report_compiled_passes_and_supported_timestamp_samples() {
+    let mut renderer = gpu();
+    let (_, input, _) = frame(true);
+    let mut world = World::new();
+    let mut diagnostics = crate::gpu::RenderDiagnostics::default();
+    diagnostics.set_enabled(true);
+    world.insert_resource(diagnostics);
+    let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+    wait(renderer.context().device(), Some(report.submission.clone()));
+    renderer.poll_gpu().unwrap();
+
+    let mut diagnostics = world.resource_mut::<crate::gpu::RenderDiagnostics>();
+    diagnostics.presented(&renderer, input.packet(), &report);
+    let frame = diagnostics.latest_frame().unwrap();
+    assert_eq!(frame.frame_index, input.packet().frame_index());
+    assert_eq!(
+        frame.passes.as_ref(),
+        [PassId("nara.view.clear"), PassId("nara.canvas")]
+    );
+    assert_eq!(frame.draw_calls, 1);
+    assert_eq!(frame.world_instances, 0);
+    if renderer
+        .context()
+        .device()
+        .features()
+        .contains(crate::gpu::timing::FEATURES)
+    {
+        let sampled = diagnostics.latest_pass_timings().unwrap();
+        assert_eq!(sampled.frame.frame_index, frame.frame_index);
+        assert_eq!(sampled.frame.source, frame.source);
+        assert_eq!(sampled.passes.len(), frame.passes.len());
+        for (timing, id) in sampled.passes.iter().zip(frame.passes.iter()) {
+            assert_eq!(timing.id, *id);
+            assert_eq!(timing.target, frame.target);
+            assert!(
+                timing
+                    .duration
+                    .is_some_and(|duration| duration <= sampled.frame.duration)
+            );
+        }
+    }
+    diagnostics.set_enabled(false);
+    assert!(diagnostics.latest_frame().is_none());
+    assert!(diagnostics.latest_pass_timings().is_none());
+}
+
 fn frame(canvas: bool) -> (RenderInput, RenderInput, Extent2d) {
     let extent = Extent2d::new(8, 8).unwrap();
     let canvas = canvas.then(|| {

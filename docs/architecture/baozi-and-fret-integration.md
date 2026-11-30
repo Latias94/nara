@@ -116,24 +116,23 @@ nine-slice insets. `ui.wgsl` and `ui.wesl` assets use the Fret custom quad inter
 
 ### Shared WGPU and steady rendering
 
-The bridge records into Nara's final render pass using the same device, queue, and encoder.
+`nara_ui` records into Nara's final render pass using the same device, queue, and encoder.
 Cargo identifies a package by its source as well as its name and version. The old WGPU Git
-pin also lacked the `TextureFormat::is_srgb()` method Fret calls. Nara, the bridge, and the
-companion Open-GPUI integration resolve the crates.io `wgpu 30.0.2` release. Nara pins its
-hostless Fret crates to the same revision as the bridge. The pin provides hostless atlas parsing
-and the shared quad ABI used by Cook.
+pin also lacked the `TextureFormat::is_srgb()` method Fret calls. Nara and the companion
+Open-GPUI integration resolve the crates.io `wgpu 30.0.2` release. One revision pins the five
+hostless Fret crates, including atlas parsing and the shared quad ABI used by Cook.
 [Dependency contract](adr/ADR-001-workspace-and-dependency-law.md)
 · [Fret revision](https://github.com/Latias94/fret/commit/5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724)
 
 The previous Fret revision uploaded instance data when preparing an unchanged nonempty draw
 list, so the host cached preparation. Fret now tracks the draw-list identity and revision, render
-target, queue, and renderer resources. The bridge retains its draw list when layout or paint
+target, queue, and renderer resources. The game UI retains its draw list when layout or paint
 invalidation produces the same commands and glyphs, as when the pointer hovers over static text.
 It retains one pass state per target and calls Fret's preparation each frame. DX12 and Vulkan each
 passed eight steady frames per window mode on Windows. Fret reported zero instance and atlas
 uploads and zero net growth in its native buffer and texture counters. Nara created zero buffers
 or textures during the sample.
-[Overlay](../../examples/fret-bridge/src/overlay.rs)
+[Overlay](../../crates/nara_ui/src/overlay.rs)
 
 `PassTargetKey::with_depth_compare` now lets Fret share Nara's reverse-Z scene depth. The
 offscreen probe renders a `WorldSpace3D` panel in the 3D view overlay and compares `GreaterEqual`
@@ -141,35 +140,34 @@ with an `Always` control and a panel-free capture. It projects the panel's logic
 the active `Camera3d`, casts the pointer ray back to the same panel transform, and dispatches one
 `Ray3D` action. Back-face and out-of-bounds rays are rejected. The desktop HUD records into final
 color and applies the presented window's safe-area insets as logical root padding.
-[GPU probe](../../examples/fret-bridge/src/gpu_probe.rs)
+[GPU probe](../../tests/ordered_hierarchy.rs)
 
 ### Input and IME
 
-Fret's input response identifies consumed events and reports a cursor. The bridge maps all 20
+Fret's input response identifies consumed events and reports a cursor. Nara maps all 20
 Fret cursors, including resize, move, and status cursors, to Nara's cursor layers. It preserves
 unconsumed gameplay input and targets rumble at the controller that activated the UI. The window
 probe covers ECS actions, audio submission, and the rumble request with a synthetic seat on the
 actual window.
-[Input bridge](../../examples/fret-bridge/src/input.rs)
-· [Window probe](../../examples/fret-bridge/src/probe.rs)
+[Input routing](../../crates/nara_ui/src/input_route.rs)
+· [Window probe](../../examples/game_ui/verify.rs)
 
-The interactive `native-devices` mode needs the process-owned Gilrs provider for physical
+Run the game UI example with `gamepad` and `audio-device` to use the process-owned provider for
 rumble on Windows and for evdev on Linux. The reusable Windows provider supplies input with
-force feedback disabled. On macOS the bridge uses the main-thread GameController provider and
+force feedback disabled. On macOS the example uses the main-thread GameController provider and
 opts into CoreHaptics when the controller exposes supported haptic localities.
-[Bridge entry point](../../examples/fret-bridge/src/main.rs)
+[Game UI example](../../examples/game_ui/main.rs)
 
-Fret receives CJK preedit and commit events. After layout and extraction, the bridge reads
+Fret receives CJK preedit and commit events. After layout and extraction, Nara reads
 `UiTree::ime_query()` and publishes its surface-local logical area when the corresponding
 swapchain frame presents. Fret reports the marked text area during composition and the caret
-area otherwise. The bridge clears the window intent on surface invalidation. It enables
-dictionary segmentation through `fret-core/complex-scripts`. DX12, Vulkan on Windows, and Metal on
-Apple M4 verified that the area grows with the preedit and that committing CJK text changes the
-presented draw list.
+area otherwise. Nara clears the window intent on surface invalidation and enables dictionary
+segmentation through `fret-core/complex-scripts`. The unified UI passed the CJK preedit and
+commit probes on DX12 and Vulkan. Earlier Apple M4 Metal evidence comes from the retired bridge.
 A test at 2× scale checks the logical bounds of the marked text and the post-commit caret.
 Keyboard shortcuts and control characters stay out of the text field. Windows AltGr remains
 available for text entry. Surface invalidation withdraws both the IME intent and the Fret cursor hint.
-[HUD](../../examples/fret-bridge/src/hud.rs)
+[Document tests](../../crates/nara_ui/src/document/tests.rs)
 
 Fret also exposes a password IME purpose. Nara's `WindowImeState` carries enablement and a
 candidate area, which are sufficient for the example's plain-text callsign field. Native

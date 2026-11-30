@@ -40,6 +40,8 @@ pub(super) struct FrameDeclaration {
 pub(super) struct FramePlan {
     pub declaration: FrameDeclaration,
     pub graph: CompiledRenderGraph<PooledTextureDescriptor, FrameNode>,
+    #[cfg(feature = "render-diagnostics")]
+    pub pass_ids: Arc<[PassId]>,
 }
 
 impl FrameDeclaration {
@@ -174,6 +176,8 @@ impl FrameDeclaration {
             .compile_with_reuse(PooledTextureDescriptor::can_alias)?;
         Ok(FramePlan {
             declaration: self,
+            #[cfg(feature = "render-diagnostics")]
+            pass_ids: graph.passes().iter().map(|pass| pass.id).collect(),
             graph,
         })
     }

@@ -20,4 +20,5 @@ thiserror.workspace = true
 wgpu.workspace = true
 
 [features]
+debug-draw = ["nara_render_core/debug-draw"]
 shader-wesl = ["nara_render_core/shader-wesl"]

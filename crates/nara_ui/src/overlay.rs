@@ -14,7 +14,10 @@ use nara_window::{
     Window, WindowCursorHint, WindowId, WindowImeRect, WindowImeState, WindowSafeAreaInsets,
 };
 
-use crate::{Ui, UiDocument, UiFrameWork, UiId, UiPresentation, UiSurfaceMode, surface::Surface};
+use crate::{
+    Ui, UiDocument, UiFrameWork, UiId, UiPresentation, UiSurfaceMode,
+    surface::{Surface, world_panel_model},
+};
 
 mod resources;
 use resources::RenderResources;
@@ -210,6 +213,7 @@ impl RenderPass for FretOverlay {
                 }
                 gpu.renderer.render(&gpu.state, &mut pass, draw.projection);
             }
+            context.record_draw_calls(stats.draw_calls as usize);
             let after = native_counts(context.device);
             surface.work = UiFrameWork {
                 new_buffers: (after.0 - before.0).max(0),
@@ -362,15 +366,9 @@ impl OverlayKind {
             let Some(view) = context.active_view() else {
                 return Ok(None);
             };
-            if !size_meters.is_finite()
-                || size_meters.min_element() <= 0.0
-                || !transform.is_finite()
-                || resolution.is_empty()
-            {
-                return Err(WgpuRenderError::InvalidTarget(
-                    "invalid Fret world panel geometry",
-                ));
-            }
+            let model = world_panel_model(transform, size_meters, resolution).ok_or(
+                WgpuRenderError::InvalidTarget("invalid Fret world panel geometry"),
+            )?;
             let Some(camera) = view.mapping_3d() else {
                 return Ok(None);
             };
@@ -382,18 +380,10 @@ impl OverlayKind {
                     "Fret world UI requires reverse-Z depth",
                 ));
             }
-            let width = resolution.width as f32;
-            let height = resolution.height as f32;
-            let model = transform
-                * Mat4::from_scale(Vec3::new(
-                    size_meters.x / width,
-                    size_meters.y / height,
-                    1.0,
-                ));
             return Ok(Some(DrawSurface {
                 surface: UiSurface::WorldSpace3D {
-                    width,
-                    height,
+                    width: resolution.width as f32,
+                    height: resolution.height as f32,
                     pixels_per_unit: 1.0,
                     model_matrix: model.to_cols_array_2d(),
                 },

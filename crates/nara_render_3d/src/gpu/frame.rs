@@ -42,6 +42,8 @@ struct ViewBindings {
 pub(super) struct ShadowCamera {
     pub(super) frustum: Frustum,
     pub(super) offset: u32,
+    #[cfg(feature = "debug-draw")]
+    pub(super) world_to_clip: Mat4,
 }
 
 impl ShadowCamera {
@@ -53,11 +55,19 @@ impl ShadowCamera {
     ) -> Result<Self, WgpuRenderError> {
         let frustum = Frustum::from_clip_matrix(matrix)
             .ok_or(WgpuRenderError::InvalidTarget(invalid_frustum))?;
-        let matrix = matrix.to_cols_array_2d();
-        let binding = append(bytes, bytemuck::bytes_of(&matrix), alignment)?;
+        let binding = append(
+            bytes,
+            bytemuck::bytes_of(&matrix.to_cols_array_2d()),
+            alignment,
+        )?;
         let offset = u32::try_from(binding.offset)
             .map_err(|_| WgpuRenderError::Capacity("3D shadow camera offset"))?;
-        Ok(Self { frustum, offset })
+        Ok(Self {
+            frustum,
+            offset,
+            #[cfg(feature = "debug-draw")]
+            world_to_clip: matrix,
+        })
     }
 }
 

@@ -15,7 +15,6 @@ resolver = "3"
 exclude = [
     "crates/nara_editor",
     "crates/nara_editor_viewport",
-    "examples/fret-bridge",
     "examples/shared-viewport",
     "reference-game",
     "reference-game-3d",
@@ -165,7 +164,8 @@ runtime-core = [
 parallel-executor = ["runtime-core", "nara_app/parallel-executor"]
 profiling = ["runtime-core", "nara_app/profiling"]
 gpu-timestamps = ["render-wgpu", "nara_render_core/gpu-timestamps"]
-debug-draw = ["render-wgpu", "nara_render_core/debug-draw"]
+debug-draw = ["render-wgpu", "nara_render_core/debug-draw", "nara_render_3d?/debug-draw"]
+debug-hud = ["presentation-ui", "debug-draw", "gpu-timestamps", "nara_ui/debug-hud"]
 replay = ["runtime-input", "nara_input/replay"]
 runtime-input = ["runtime-core", "dep:nara_input"]
 runtime-window = ["runtime-core", "dep:nara_window"]
@@ -233,6 +233,11 @@ required-features = ["desktop-winit", "render-3d"]
 [[example]]
 name = "external_ui_smoke"
 required-features = ["desktop-winit", "presentation-ui"]
+
+[[example]]
+name = "game_ui"
+path = "examples/game_ui/main.rs"
+required-features = ["desktop-winit", "presentation-ui", "audio"]
 
 [[example]]
 name = "headless_server"

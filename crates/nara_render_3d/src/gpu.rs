@@ -372,9 +372,9 @@ struct DrawCommand {
 }
 
 impl DrawCommand {
-    fn draw_one(&self, pass: &mut wgpu::RenderPass<'_>, scene: &Scene) {
+    fn draw_one(&self, pass: &mut wgpu::RenderPass<'_>, scene: &Scene) -> usize {
         let index = self.index as u32;
-        self.draw(pass, scene, index..index + 1, None);
+        self.draw(pass, scene, index..index + 1, None)
     }
 
     fn draw(
@@ -383,9 +383,9 @@ impl DrawCommand {
         scene: &Scene,
         instances: Range<u32>,
         parameters: Option<&wgpu::BindGroup>,
-    ) {
+    ) -> usize {
         let Some(indices) = &self.mesh.indices else {
-            return;
+            return 0;
         };
         pass.set_pipeline(&self.pipeline);
         if let Some(textures) = &self.textures {
@@ -396,9 +396,12 @@ impl DrawCommand {
         }
         pass.set_vertex_buffer(0, self.mesh.vertex_buffer.slice(..));
         pass.set_index_buffer(indices.buffer.slice(..), indices.format);
+        let mut draws = 0;
         for range in index_ranges(&scene.draws[self.index].mesh.0) {
             pass.draw_indexed(range, 0, instances.clone());
+            draws += 1;
         }
+        draws
     }
 }
 

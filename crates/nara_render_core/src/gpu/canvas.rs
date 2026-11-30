@@ -55,6 +55,8 @@ impl CanvasPipelines {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &binding, &[]);
             pass.draw(0..3, 0..1);
+            drop(pass);
+            context.record_draw_calls(1);
         }
         Ok(())
     }

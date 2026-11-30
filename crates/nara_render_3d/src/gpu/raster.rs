@@ -28,10 +28,12 @@ impl DeviceData {
         set_viewport(&mut pass, record.view.viewport);
         pass.set_bind_group(0, &view, &[]);
         pass.set_bind_group(1, &record.data.geometry, &[]);
+        let mut draws = 0;
         for (command, batch) in self.commands.iter().zip(batches) {
-            command.draw(&mut pass, record.scene, batch.instances.clone(), None);
+            draws += command.draw(&mut pass, record.scene, batch.instances.clone(), None);
         }
         drop(pass);
+        context.record_draw_calls(draws);
         self.commands.clear();
         Ok(())
     }
@@ -144,13 +146,15 @@ impl DeviceData {
         let mut pass = attachments.begin(context.encoder, label);
         set_viewport(&mut pass, record.view.viewport);
         pass.set_bind_group(0, bindings, &[]);
+        let mut draws = 0;
         if let ColorLayer::Opaque(Some(sky)) = layer {
             pass.set_pipeline(sky);
             pass.draw(0..3, 0..1);
+            draws += 1;
         }
         pass.set_bind_group(1, &record.data.geometry, &[]);
         for (command, batch) in self.commands.iter().zip(batches) {
-            command.draw(
+            draws += command.draw(
                 &mut pass,
                 record.scene,
                 batch.instances.clone(),
@@ -160,6 +164,7 @@ impl DeviceData {
             );
         }
         drop(pass);
+        context.record_draw_calls(draws);
         self.commands.clear();
         context.record_world_instances(batches.iter().map(|batch| batch.instances.len()).sum());
         Ok(())

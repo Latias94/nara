@@ -33,6 +33,7 @@ tempfile = "3.27"
 
 [features]
 default = ["runtime"]
+debug-hud = ["wgpu", "nara_render_core/debug-draw", "nara_render_core/render-diagnostics"]
 fret-assets = ["dep:fret-data", "dep:nara_asset"]
 fret-authoring = [
     "fret-assets",

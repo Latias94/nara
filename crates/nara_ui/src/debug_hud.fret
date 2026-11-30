@@ -1,0 +1,78 @@
+extern "rate" "string"
+extern "draws" "string"
+extern "textures" "string"
+extern "samples" "list"
+extern "passes" "list"
+extern "colliders" "bool"
+extern "skeletons" "bool"
+extern "navigation" "bool"
+extern "shadows" "bool"
+extern "reload" "string"
+
+extern "has_hit" "bool"
+extern "node" "string"
+extern "rect" "string"
+extern "x" "float"
+extern "y" "float"
+extern "width" "float"
+extern "height" "float"
+
+style ".panel" {
+    position "absolute"
+    inset-top "safe-top+12"
+    max-width "90vw"
+    padding 12
+    gap 6
+    flex-direction "column"
+    color "#e0edf6"
+    bg "#152331f5"
+    border-width 1
+    border-color "#405b70"
+    radius 8
+}
+
+style ".title" { font-size 15; font-weight 700; color "#edf7ff"; }
+style ".body" { font-size 13; color "#c4d7e5"; }
+style ".secondary" { font-size 12; color "#9fb7c7"; }
+style ".toggle" { padding 6; radius 4; bg "#233d51"; color "#e0edf6"; font-size 12; }
+style ".toggle:hover" { bg "#2d4f66"; }
+style ".toggle:focus-visible" { border-width 1; border-color "#8de7d8"; }
+
+template Metrics {
+    box id=frame-metrics class="panel" inset-start="safe-start+12" width=348 {
+        text class="title" value="Frame metrics  ·  F3"
+        text class="body" value="{rate}"
+        box height=30 align-items=end gap=2 pointer-events=none {
+            for item="sample" in="{samples}" key="id" {
+                box width=4 height="{sample.height}" bg="#78c9bd" pointer-events=none
+            }
+        }
+        text class="body" value="{draws}"
+        text class="secondary" value="{textures}"
+        text class="title" value="Render graph"
+        scroll_view height=132 flex-direction=column gap=2 {
+            for item="pass" in="{passes}" key="id" {
+                text class="secondary" value="{pass.label}" height=17 flex-shrink=0
+            }
+        }
+        box gap=4 flex-wrap=wrap {
+            button class="toggle" label="{colliders ? 'Colliders: On' : 'Colliders: Off'}" on-click="debug.colliders"
+            button class="toggle" label="{skeletons ? 'Skeletons: On' : 'Skeletons: Off'}" on-click="debug.skeletons"
+            button class="toggle" label="{navigation ? 'Navigation: On' : 'Navigation: Off'}" on-click="debug.navigation"
+            button class="toggle" label="{shadows ? 'Shadow frustums: On' : 'Shadow frustums: Off'}" on-click="debug.shadows"
+        }
+        if "{reload != ''}" { text class="body" value="{reload}"; }
+    }
+}
+
+template Inspector {
+    if "{has_hit}" {
+        box id=selection position=absolute inset-left="{x}" inset-top="{y}" \
+            width="{width}" height="{height}" border-width=1 border-color="#8de7d8" pointer-events=none
+    }
+    box id=ui-inspector class="panel" inset-end="safe-end+12" width=270 pointer-events=none {
+        text class="title" value="UI inspector  ·  F12"
+        text class="body" value="{node}"
+        text class="secondary" value="{rect}"
+    }
+}

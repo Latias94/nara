@@ -259,6 +259,7 @@ impl BloomPipelines {
                 }
             }
         }
+        context.record_draw_calls(1);
         Ok(())
     }
 }

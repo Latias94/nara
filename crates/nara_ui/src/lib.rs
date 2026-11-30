@@ -8,6 +8,8 @@ pub mod authoring;
 pub mod binding;
 #[cfg(feature = "fret-assets")]
 mod bundle;
+#[cfg(feature = "debug-hud")]
+pub mod debug_hud;
 #[cfg(feature = "runtime")]
 mod document;
 mod font;
@@ -26,6 +28,8 @@ mod overlay;
 #[cfg(feature = "runtime")]
 mod surface;
 
+#[cfg(feature = "debug-hud")]
+pub use debug_hud::UiDebugHudPlugin;
 pub use font::{FontFace, FontFaceError, FontFaceId, MAX_FONT_CONTAINER_BYTES};
 #[cfg(feature = "wgpu")]
 pub use native_ui::{SCREEN_UI_PASS, UiCueEvent, UiInputSeat, UiSounds, WORLD_UI_PASS};

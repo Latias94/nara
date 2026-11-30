@@ -244,6 +244,8 @@ fn record_composite(
         } else {
             composite.draw(&mut pass, &[&scene, &settings.uniform]);
         }
+        drop(pass);
+        context.record_draw_calls(1);
     }
     Ok(())
 }

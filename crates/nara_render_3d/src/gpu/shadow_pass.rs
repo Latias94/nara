@@ -17,7 +17,13 @@ impl DeviceData {
         let camera_group = shadow_camera(record)?;
         let cameras = record.data.cascades(record.view.id);
         self.prepare_shadow_commands(context, record, cameras)?;
+        let mut draws = 0;
         for (layer, camera) in cameras.iter().enumerate() {
+            #[cfg(feature = "debug-draw")]
+            context.record_shadow_frustum(
+                camera.world_to_clip,
+                nara_core::Color::rgb(1.0, 0.52, 0.14),
+            );
             let depth = texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some("nara_3d_shadow_layer"),
                 dimension: Some(wgpu::TextureViewDimension::D2),
@@ -31,10 +37,11 @@ impl DeviceData {
             pass.set_bind_group(1, &record.data.geometry, &[]);
             for command in &self.shadow_commands {
                 if command.visible_in & (1 << layer) != 0 {
-                    command.draw.draw_one(&mut pass, record.scene);
+                    draws += command.draw.draw_one(&mut pass, record.scene);
                 }
             }
         }
+        context.record_draw_calls(draws);
         self.shadow_commands.clear();
         Ok(())
     }
@@ -55,18 +62,27 @@ impl DeviceData {
         let camera_group = shadow_camera(record)?;
         let cameras = record.data.local_shadows();
         self.prepare_shadow_commands(context, record, cameras)?;
+        #[cfg(feature = "debug-draw")]
+        for camera in cameras {
+            context.record_shadow_frustum(
+                camera.world_to_clip,
+                nara_core::Color::rgb(0.28, 0.75, 1.0),
+            );
+        }
         let mut pass = begin_depth_pass(context.encoder, "nara_3d_local_shadow_atlas", depth.view);
         pass.set_bind_group(1, &record.data.geometry, &[]);
+        let mut draws = 0;
         for (index, camera) in cameras.iter().enumerate() {
             set_viewport(&mut pass, layout.tile(index as u32));
             pass.set_bind_group(0, camera_group, &[camera.offset]);
             for command in &self.shadow_commands {
                 if command.visible_in & (1 << index) != 0 {
-                    command.draw.draw_one(&mut pass, record.scene);
+                    draws += command.draw.draw_one(&mut pass, record.scene);
                 }
             }
         }
         drop(pass);
+        context.record_draw_calls(draws);
         self.shadow_commands.clear();
         Ok(())
     }

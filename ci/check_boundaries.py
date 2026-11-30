@@ -12,7 +12,6 @@ LOCKFILES = (
     "crates/nara_editor/Cargo.lock",
     "reference-game/Cargo.lock",
     "reference-game-3d/Cargo.lock",
-    "examples/fret-bridge/Cargo.lock",
     "examples/shared-viewport/Cargo.lock",
 )
 
@@ -180,11 +179,14 @@ if __name__ == "__main__":
             f"nara-{game}", shader_compiler, "--manifest-path", f"{game}/Cargo.toml",
             "--no-default-features", "--features", "desktop", edges="normal",
         )
-    for example in ("fret-bridge", "shared-viewport"):
-        check_dependencies(
-            f"nara-{example}", shader_compiler, "--manifest-path", f"examples/{example}/Cargo.toml",
-            "--all-features", edges="normal",
-        )
+    check_dependencies(
+        "nara-shared-viewport", shader_compiler, "--manifest-path", "examples/shared-viewport/Cargo.toml",
+        "--all-features", edges="normal",
+    )
+    check_dependencies(
+        "nara", re.compile(rf"{shipping.pattern}|{shader_compiler.pattern}"),
+        "--no-default-features", "--features", "desktop-winit,debug-hud,audio-device,gamepad", edges="normal",
+    )
     check_dependencies("nara", re.compile(rf"{editor}|ctrlc$|{model_parser}|{fret_host}"), "--all-features")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):
         check_dependencies(
@@ -211,10 +213,6 @@ if __name__ == "__main__":
     check_dependencies(
         "nara-reference-game-3d", export_assets,
         "--manifest-path", "reference-game-3d/Cargo.toml", "--no-default-features", "--features", "desktop",
-    )
-    check_dependencies(
-        "nara-fret-bridge", re.compile(rf"{editor}|^(?:fret-host|nara_ui|nara_render_2d)$"),
-        "--manifest-path", "examples/fret-bridge/Cargo.toml",
     )
     check_dependencies("nara_project", re.compile(rf"{editor}|^(?:wgpu|winit)$"), "--all-features")
     check_dependencies("nara_import_baozi", re.compile(rf"{editor}|^(?:wgpu|winit)$"))

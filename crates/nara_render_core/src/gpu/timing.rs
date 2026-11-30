@@ -1,13 +1,18 @@
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 
-use crate::{RenderFramePacket, RenderFrameSourceGeneration};
+use crate::{RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, graph::PassId};
 
 use super::GpuContext;
 
 pub(super) const FEATURES: wgpu::Features =
     wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
 const SLOT_COUNT: usize = 3;
-const QUERY_BYTES: u64 = 2 * std::mem::size_of::<u64>() as u64;
+const MAX_PROFILED_PASSES: usize = 64;
+const QUERY_COUNT: u32 = 2 + 2 * MAX_PROFILED_PASSES as u32;
+const QUERY_SIZE: u64 = std::mem::size_of::<u64>() as u64;
 
 /// GPU execution time between the endpoints of a render submission. Presentation is outside
 /// this interval. The result arrives asynchronously and carries its original frame identity.
@@ -18,6 +23,21 @@ pub struct GpuFrameTiming {
     pub duration: Duration,
 }
 
+/// GPU time for a compiled graph node in submission order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuPassTiming {
+    pub target: RenderTarget,
+    pub id: PassId,
+    pub duration: Option<Duration>,
+}
+
+/// The profiled prefix of the graph nodes submitted with a frame.
+#[derive(Debug, Clone)]
+pub struct GpuPassTimings {
+    pub frame: GpuFrameTiming,
+    pub passes: Arc<[GpuPassTiming]>,
+}
+
 /// A bounded ring of timestamp readbacks. A busy device can skip a sample without blocking.
 pub struct GpuTimestampProfiler {
     slots: [Slot; SLOT_COUNT],
@@ -25,6 +45,7 @@ pub struct GpuTimestampProfiler {
     sender: mpsc::Sender<(usize, bool)>,
     sample_period_ns: f64,
     latest: Option<GpuFrameTiming>,
+    latest_passes: Option<GpuPassTimings>,
 }
 
 struct Slot {
@@ -32,6 +53,38 @@ struct Slot {
     resolved: wgpu::Buffer,
     readback: wgpu::Buffer,
     frame: Option<(RenderFrameSourceGeneration, u64)>,
+    passes: Vec<(RenderTarget, PassId)>,
+}
+
+pub(super) struct TimestampRecording {
+    index: usize,
+    queries: Option<wgpu::QuerySet>,
+    passes: Option<Vec<(RenderTarget, PassId)>>,
+}
+
+impl TimestampRecording {
+    pub(super) fn begin_pass(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: RenderTarget,
+        id: PassId,
+    ) -> Option<u32> {
+        let passes = self.passes.as_mut()?;
+        let queries = self.queries.as_ref()?;
+        if passes.len() == MAX_PROFILED_PASSES {
+            return None;
+        }
+        let start = 2 + 2 * passes.len() as u32;
+        passes.push((target, id));
+        encoder.write_timestamp(queries, start);
+        Some(start + 1)
+    }
+
+    pub(super) fn end_pass(&self, encoder: &mut wgpu::CommandEncoder, end: u32) {
+        if let Some(queries) = &self.queries {
+            encoder.write_timestamp(queries, end);
+        }
+    }
 }
 
 impl GpuTimestampProfiler {
@@ -49,7 +102,7 @@ impl GpuTimestampProfiler {
             let buffer = |label, usage| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
-                    size: QUERY_BYTES,
+                    size: QUERY_SIZE * u64::from(QUERY_COUNT),
                     usage,
                     mapped_at_creation: false,
                 })
@@ -58,7 +111,7 @@ impl GpuTimestampProfiler {
                 queries: device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("nara_gpu_frame_time"),
                     ty: wgpu::QueryType::Timestamp,
-                    count: 2,
+                    count: QUERY_COUNT,
                 }),
                 resolved: buffer(
                     "nara_gpu_time_resolved",
@@ -69,6 +122,7 @@ impl GpuTimestampProfiler {
                     wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 ),
                 frame: None,
+                passes: Vec::new(),
             }
         });
         Some(Self {
@@ -77,6 +131,7 @@ impl GpuTimestampProfiler {
             sender,
             sample_period_ns,
             latest: None,
+            latest_passes: None,
         })
     }
 
@@ -89,10 +144,20 @@ impl GpuTimestampProfiler {
     }
 
     pub fn resolve(&self, index: usize, encoder: &mut wgpu::CommandEncoder) {
+        self.resolve_queries(index, encoder, 2);
+    }
+
+    fn resolve_queries(&self, index: usize, encoder: &mut wgpu::CommandEncoder, count: u32) {
         let slot = &self.slots[index];
         encoder.write_timestamp(&slot.queries, 1);
-        encoder.resolve_query_set(&slot.queries, 0..2, &slot.resolved, 0);
-        encoder.copy_buffer_to_buffer(&slot.resolved, 0, &slot.readback, 0, QUERY_BYTES);
+        encoder.resolve_query_set(&slot.queries, 0..count, &slot.resolved, 0);
+        encoder.copy_buffer_to_buffer(
+            &slot.resolved,
+            0,
+            &slot.readback,
+            0,
+            u64::from(count) * QUERY_SIZE,
+        );
     }
 
     pub fn submitted(&mut self, index: usize, packet: &RenderFramePacket) {
@@ -106,35 +171,72 @@ impl GpuTimestampProfiler {
             });
     }
 
+    pub(super) fn begin_recording(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        profile_passes: bool,
+    ) -> Option<TimestampRecording> {
+        let index = self.begin(encoder)?;
+        Some(TimestampRecording {
+            index,
+            queries: profile_passes.then(|| self.slots[index].queries.clone()),
+            passes: profile_passes.then(Vec::new),
+        })
+    }
+
+    pub(super) fn resolve_recording(
+        &self,
+        recording: &TimestampRecording,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let passes = recording.passes.as_ref().map_or(0, Vec::len) as u32;
+        self.resolve_queries(recording.index, encoder, 2 + 2 * passes);
+    }
+
+    pub(super) fn submit_recording(
+        &mut self,
+        recording: TimestampRecording,
+        packet: &RenderFramePacket,
+    ) {
+        self.slots[recording.index].passes = recording.passes.unwrap_or_default();
+        self.submitted(recording.index, packet);
+    }
+
     pub fn collect(&mut self) {
         for (index, mapped) in self.returned.try_iter() {
             let slot = &mut self.slots[index];
             let frame = slot.frame.take();
             if !mapped {
+                slot.passes.clear();
                 continue;
             }
-            let elapsed = slot
-                .readback
-                .slice(..)
-                .get_mapped_range()
-                .ok()
-                .and_then(|data| {
-                    let start = u64::from_ne_bytes(data.get(..8)?.try_into().ok()?);
-                    let end = u64::from_ne_bytes(data.get(8..16)?.try_into().ok()?);
-                    let ticks = end.checked_sub(start)?;
-                    Duration::try_from_secs_f64(ticks as f64 * self.sample_period_ns * 1e-9).ok()
-                });
-            slot.readback.unmap();
-            if let (Some((source, frame_index)), Some(duration)) = (frame, elapsed) {
-                publish_timing(
-                    &mut self.latest,
-                    GpuFrameTiming {
-                        source,
-                        frame_index,
-                        duration,
-                    },
-                );
+            if let Some((source, frame_index)) = frame
+                && let Ok(data) = slot.readback.slice(..).get_mapped_range()
+                && let Some(duration) = elapsed(&data, 0, self.sample_period_ns)
+            {
+                let frame = GpuFrameTiming {
+                    source,
+                    frame_index,
+                    duration,
+                };
+                if publish_timing(&mut self.latest, frame) {
+                    self.latest_passes = (!slot.passes.is_empty()).then(|| GpuPassTimings {
+                        frame,
+                        passes: slot
+                            .passes
+                            .iter()
+                            .enumerate()
+                            .map(|(index, &(target, id))| GpuPassTiming {
+                                target,
+                                id,
+                                duration: elapsed(&data, 1 + index, self.sample_period_ns),
+                            })
+                            .collect(),
+                    });
+                }
             }
+            slot.readback.unmap();
+            slot.passes.clear();
         }
     }
 
@@ -143,14 +245,29 @@ impl GpuTimestampProfiler {
     pub const fn latest(&self) -> Option<GpuFrameTiming> {
         self.latest
     }
+
+    /// Returns the compiled pass timings for the latest completed sample, when requested.
+    pub const fn latest_passes(&self) -> Option<&GpuPassTimings> {
+        self.latest_passes.as_ref()
+    }
 }
 
-fn publish_timing(latest: &mut Option<GpuFrameTiming>, sample: GpuFrameTiming) {
-    if latest.is_none_or(|current| {
+fn elapsed(bytes: &[u8], pair: usize, period_ns: f64) -> Option<Duration> {
+    let offset = pair * 16;
+    let start = u64::from_ne_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?);
+    let end = u64::from_ne_bytes(bytes.get(offset + 8..offset + 16)?.try_into().ok()?);
+    let ticks = end.checked_sub(start)?;
+    Duration::try_from_secs_f64(ticks as f64 * period_ns * 1e-9).ok()
+}
+
+fn publish_timing(latest: &mut Option<GpuFrameTiming>, sample: GpuFrameTiming) -> bool {
+    let replace = latest.is_none_or(|current| {
         (current.source, current.frame_index) < (sample.source, sample.frame_index)
-    }) {
+    });
+    if replace {
         *latest = Some(sample);
     }
+    replace
 }
 
 #[cfg(test)]

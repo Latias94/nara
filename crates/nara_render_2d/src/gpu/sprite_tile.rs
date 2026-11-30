@@ -319,6 +319,7 @@ impl RenderViewPass for SpriteTilePass {
             *view
         };
         draw_view(ctx.encoder, pass.write(0)?.target, &view, view_draws);
+        ctx.record_draw_calls(view_draws.draws.len());
         ctx.record_world_instances(
             view_draws
                 .draws

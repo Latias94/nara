@@ -270,13 +270,16 @@ struct TexturePool {
 }
 
 impl TexturePool {
-    fn trim_idle(&mut self, budget_bytes: u64) {
+    fn estimated_idle_bytes(&self) -> u64 {
         // Admission bounds this sum by the previous budget.
-        let mut idle_bytes = self
-            .textures
+        self.textures
             .iter()
             .map(|texture| texture.estimated_bytes)
-            .sum::<u64>();
+            .sum()
+    }
+
+    fn trim_idle(&mut self, budget_bytes: u64) {
+        let mut idle_bytes = self.estimated_idle_bytes();
         while idle_bytes > budget_bytes {
             let Some(oldest) = self.textures.pop_front() else {
                 break;
@@ -330,6 +333,14 @@ impl TextureCache {
             reused: idle.reused,
             idle: idle.textures.len(),
         }
+    }
+
+    /// Estimated backing memory available for reuse in this texture pool.
+    pub fn estimated_idle_bytes(&self) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .estimated_idle_bytes()
     }
 
     /// Check room for a frame's leases before acquiring any of them. Only the renderer acquires

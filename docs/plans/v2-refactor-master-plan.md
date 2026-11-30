@@ -898,7 +898,7 @@ facade, and Wasm checks passed. Night Relay passed 37 tests.
 
 ### Fret HUD bridge
 
-The [standalone bridge](../../examples/fret-bridge/README.md) records Fret into the final color
+The [standalone bridge](https://github.com/Latias94/nara/blob/84d55232e8ceab23f31b8e591ba13a2081217d7b/examples/fret-bridge/README.md) recorded Fret into the final color
 attachment on Nara's device, queue, and command encoder. It renders over a PBR camera or an
 empty window target. A retained HUD keeps its prepared GPU state until its draw list or target
 changes. The default graph uses the vendored Winit and omits `fret-host`, `nara_ui`, and
