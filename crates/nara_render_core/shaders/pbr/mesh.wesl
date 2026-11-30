@@ -4,6 +4,7 @@ import package::pbr::bindings::{
     metal_rough_image, metal_rough_sampler, occlusion_image, occlusion_sampler, view,
 };
 import package::pbr::brdf::{direct_brdf};
+import package::pbr::fog::apply_fog;
 import package::pbr::fragment::{MaterialInput, base_color, select_uv, surface_normals, toward_light};
 import package::pbr::ibl::{diffuse_environment, environment, specular_environment};
 import package::pbr::shadows::{directional_shadow, local_shadow};
@@ -45,7 +46,8 @@ fn shade(input: Varyings, draw: DrawData, base: vec3<f32>, front: bool) -> vec3<
         }
         outgoing += direct_brdf(base, f0, metal, rough, n, v, l.xyz) * light.radiance * (l.w * visibility);
     }
-    return material_color(MaterialInput(input.world, n, input.uv0, input.uv1, base, outgoing, rough, metal));
+    let shaded = material_color(MaterialInput(input.world, n, input.uv0, input.uv1, base, outgoing, rough, metal));
+    return apply_fog(shaded, input.world);
 }
 
 @fragment

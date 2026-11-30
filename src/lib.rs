@@ -145,8 +145,8 @@ pub mod prelude {
     pub use nara_render_2d::{Camera2d, Camera2dPlugin};
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
-        AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Material3d, Mesh3d,
-        MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d, ModelScene3d,
+        AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Fog3d, FogMode3d, Material3d,
+        Mesh3d, MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d, ModelScene3d,
         ModelSceneOverrides, MsaaSamples, PointLight, ProceduralSky, Projection3d, Render3dPlugin,
         SkinnedMesh, Skybox, SpotLight, StandardMaterial,
     };

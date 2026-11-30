@@ -1,3 +1,11 @@
+struct ViewFog {
+    color_mode: vec4<f32>,
+    profile: vec4<f32>,
+    sun_color: vec4<f32>,
+    sun_direction: vec4<f32>,
+    near_center: vec4<f32>,
+};
+
 struct ViewData {
     world_to_clip: mat4x4<f32>,
     clip_to_world: mat4x4<f32>,
@@ -13,6 +21,7 @@ struct ViewData {
     shadow_inverse_depth_spans: vec4<f32>,
     sky_zenith: vec4<f32>,
     sky_ground: vec4<f32>,
+    fog: ViewFog,
 };
 
 struct Light {

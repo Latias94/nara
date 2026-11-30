@@ -1,0 +1,57 @@
+use bytemuck::{Pod, Zeroable};
+use nara_core::{Color, Vec3};
+
+use crate::{Fog3d, FogMode3d};
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+pub(super) struct ViewFog {
+    color_mode: [f32; 4],
+    profile: [f32; 4],
+    sun_color: [f32; 4],
+    sun_direction: [f32; 4],
+    near_center: [f32; 4],
+}
+
+impl ViewFog {
+    pub(super) fn new(fog: Fog3d, near_center: Vec3, sun_direction: Vec3) -> Self {
+        let (mode, start_or_density, end) = match fog.mode {
+            FogMode3d::Linear { start, end }
+                if start.is_finite() && start >= 0.0 && end.is_finite() && end > start =>
+            {
+                (1.0, start, end)
+            }
+            FogMode3d::Exponential { density } if density.is_finite() && density > 0.0 => {
+                (2.0, density, 0.0)
+            }
+            FogMode3d::ExponentialSquared { density } if density.is_finite() && density > 0.0 => {
+                (3.0, density, 0.0)
+            }
+            _ => return Self::default(),
+        };
+        if !fog.base_height.is_finite()
+            || !fog.height_falloff.is_finite()
+            || fog.height_falloff < 0.0
+        {
+            return Self::default();
+        }
+
+        Self {
+            color_mode: linear_rgb(fog.color).extend(mode).to_array(),
+            profile: [fog.base_height, fog.height_falloff, start_or_density, end],
+            sun_color: linear_rgb(fog.sun_scattering).extend(0.0).to_array(),
+            sun_direction: sun_direction.extend(0.0).to_array(),
+            near_center: near_center.extend(0.0).to_array(),
+        }
+    }
+}
+
+fn linear_rgb(color: Color) -> Vec3 {
+    Vec3::from_array([color.r, color.g, color.b].map(|channel| {
+        if channel.is_finite() {
+            channel.clamp(0.0, 65_504.0)
+        } else {
+            0.0
+        }
+    }))
+}

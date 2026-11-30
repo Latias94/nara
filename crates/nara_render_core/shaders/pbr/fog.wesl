@@ -1,0 +1,60 @@
+import package::core::math::unit;
+import package::pbr::bindings::view;
+
+fn mean_height_density(start: f32, end: f32, base: f32, falloff: f32) -> f32 {
+    if falloff == 0.0 {
+        return 1.0;
+    }
+    let low = clamp(min(start, end) - base, -1.0e20, 1.0e20);
+    let high = clamp(max(start, end) - base, -1.0e20, 1.0e20);
+    if high <= 0.0 {
+        return 1.0;
+    }
+    let first = max(low, 0.0);
+    let span = (high - first) * falloff;
+    // Integrate the exponential over the part above the base. Use the limit for short spans.
+    var above = exp(-first * falloff);
+    if span > 0.001 {
+        above *= (1.0 - exp(-span)) / span;
+    } else {
+        above *= 1.0 - span * 0.5;
+    }
+    if low >= 0.0 {
+        return above;
+    }
+    return mix(1.0, above, high / (high - low));
+}
+
+fn apply_fog(shaded: vec3f, world: vec3f) -> vec3f {
+    let fog = view.fog;
+    let mode = fog.color_mode.w;
+    if mode == 0.0 {
+        return shaded;
+    }
+
+    var direction = view.forward.xyz;
+    var distance = max(dot(world - fog.near_center.xyz, direction), 0.0);
+    var start_height = world.y - direction.y * distance;
+    if view.eye.w != 0.0 {
+        let eye_to_pixel = world - view.eye.xyz;
+        distance = length(eye_to_pixel);
+        direction = unit(eye_to_pixel, direction);
+        start_height = view.eye.y;
+    }
+    let height_density = mean_height_density(start_height, world.y, fog.profile.x, fog.profile.y);
+    let path = min(distance, 1.0e20) * height_density;
+
+    var amount = 0.0;
+    if mode == 1.0 {
+        amount = clamp((path - fog.profile.z) / (fog.profile.w - fog.profile.z), 0.0, 1.0);
+    } else {
+        var optical_depth = fog.profile.z * path;
+        if mode == 3.0 {
+            optical_depth *= optical_depth;
+        }
+        amount = 1.0 - exp(-optical_depth);
+    }
+    let toward_sun = clamp(dot(direction, fog.sun_direction.xyz), 0.0, 1.0);
+    let in_scattering = fog.sun_color.rgb * pow(toward_sun, 8.0);
+    return mix(shaded, fog.color_mode.rgb + in_scattering, amount);
+}

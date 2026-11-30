@@ -11,6 +11,7 @@ use nara_render_core::{
 };
 
 mod batch;
+mod fog;
 mod frame;
 mod ibl;
 mod local_shadows;

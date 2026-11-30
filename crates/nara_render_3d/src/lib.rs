@@ -4,6 +4,7 @@ mod authored;
 mod camera;
 mod components;
 mod environment_map;
+mod fog;
 pub mod geometry;
 mod gpu;
 pub mod material;
@@ -13,6 +14,7 @@ mod skin;
 pub use camera::{Camera3d, MsaaSamples, Projection3d};
 pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError};
+pub use fog::{Fog3d, FogMode3d};
 pub use gpu::Gpu3dPass;
 pub use material::{Material3d, Material3dShaderError};
 pub use model_scene::{

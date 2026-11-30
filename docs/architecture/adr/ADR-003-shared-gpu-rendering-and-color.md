@@ -50,6 +50,9 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
   An opaque and masked reverse-Z prepass supplies depth to shading, ordered translucency,
   and overlays. IBL bake scratch belongs to the graph, while cached environment products
   belong to the 3D renderer.
+- A 3D camera can apply distance and height fog to scene surfaces in linear radiance. The PBR
+  fragment stage integrates the height profile along the camera ray and applies fog after the
+  material color hook. Fog uses the existing view buffer and shares the color and coverage paths.
 - 2D lighting composites a premultiplied sprite and tile layer into each 2D view before HDR.
   It reuses per-view uniform buffers and bindings, and considers only blockers intersecting each
   light's circle. World-space tile buffers follow tile and transform revisions. Native 2D view

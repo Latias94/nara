@@ -17,6 +17,7 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
   mip baking. Cook and Export preserve glTF morph animation, camera and light attachments,
   unlit, clearcoat, sheen, and per-slot UV transforms for the runtime.
 - Spawn a cooked model hierarchy with `ModelScene3d::new`, look up its named animation clips, and generate static mesh bounds or triangle colliders. Author 3D cameras, lights, meshes, physics, and spatial audio in RON scenes and prefabs. The geometry API includes cylinders, cones, tori, icospheres, and quads.
+- Attach `Fog3d` to a camera or author `nara.Fog3dSource` in a scene. Fog supports linear, exponential, and exponential-squared distance curves, height falloff, and directional sun scattering.
 - Desktop audio, spatial and streamed playback, Windows and Linux Gilrs, and macOS GameController
   with CoreHaptics for supported devices. Use `audio-device` for portable ALSA builds on Linux or
   `audio-pipewire` for native PipeWire with ALSA fallback.

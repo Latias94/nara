@@ -14,12 +14,13 @@ use nara_scene::{
 };
 
 use crate::{
-    AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Mesh3d, MeshSkin3d, MsaaSamples,
-    PointLight, ProceduralSky, SkinnedMesh, Skybox, SpotLight, StandardMaterial,
+    AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Fog3d, Mesh3d, MeshSkin3d,
+    MsaaSamples, PointLight, ProceduralSky, SkinnedMesh, Skybox, SpotLight, StandardMaterial,
     resolve_image_product,
 };
 
 use super::{
+    fog::ViewFog,
     ibl::{CacheKey, IblSource},
     local_shadows::{LocalShadowLight, POINT_FACE_COUNT, can_project},
     material::{Alpha, MaterialImages},
@@ -62,6 +63,7 @@ pub(super) struct LightData {
 }
 
 impl LightData {
+    const DIRECTIONAL: u32 = 0;
     const POINT: u32 = 1;
     const SPOT: u32 = 2;
 
@@ -96,6 +98,7 @@ pub(super) struct ViewData {
     pub(super) shadow_inverse_depth_spans: [f32; 4],
     sky_zenith: [f32; 4],
     sky_ground: [f32; 4],
+    fog: ViewFog,
 }
 
 pub(super) struct Draw {
@@ -132,6 +135,7 @@ pub(super) struct Scene {
 pub(super) struct ViewSettings {
     pub(super) samples: MsaaSamples,
     pub(super) background: Option<Background>,
+    fog: Option<Fog3d>,
 }
 
 pub(super) struct Background {
@@ -207,6 +211,7 @@ impl Scene {
                 ViewSettings {
                     samples,
                     background,
+                    fog: world.get::<Fog3d>(view.camera_entity).copied(),
                 },
             );
         }
@@ -428,10 +433,8 @@ impl Scene {
     }
 
     pub(super) fn view_data(&self, view: &ExtractedView, camera: Camera) -> ViewData {
-        let background = self
-            .views
-            .get(&view.id)
-            .and_then(|settings| settings.background.as_ref());
+        let settings = self.views.get(&view.id);
+        let background = settings.and_then(|settings| settings.background.as_ref());
         let mut data = ViewData {
             world_to_clip: camera.mapping.world_to_clip_matrix().to_cols_array_2d(),
             clip_to_world: camera.mapping.clip_to_world_matrix().to_cols_array_2d(),
@@ -441,6 +444,16 @@ impl Scene {
             counts: [self.lights.len() as u32, 0, 0, 0],
             ..ViewData::zeroed()
         };
+        if let Some(fog) = settings.and_then(|settings| settings.fog) {
+            let toward_sun = self
+                .lights
+                .first()
+                .filter(|light| light.kind == LightData::DIRECTIONAL)
+                .map_or(Vec3::ZERO, |light| {
+                    -Vec4::from_array(light.direction_outer).truncate()
+                });
+            data.fog = ViewFog::new(fog, camera.near_center, toward_sun);
+        }
         if let Some(sky) = background {
             data.sky_color = sky_color(sky.color);
             if sky.hdr.is_some() {

@@ -19,8 +19,8 @@ use nara_scene::spatial::{
 };
 
 use crate::{
-    EnvironmentMap, Gpu3dPass, Material3d, Mesh3d, PointLight, Projection3d, StandardMaterial,
-    geometry,
+    DirectionalLight, EnvironmentMap, Fog3d, FogMode3d, Gpu3dPass, Material3d, Mesh3d, PointLight,
+    Projection3d, StandardMaterial, geometry,
     gpu::schedule::{ATLAS, IBL_BAKE, OPAQUE, TRANSPARENT},
 };
 
@@ -349,6 +349,161 @@ fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
             (1.0 - EPSILON..=1.0 + EPSILON).contains(&radiance),
             "{radiance}"
         );
+    }
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations() {
+    use nara_scene::components::Fog3dSource;
+
+    let mut world = World::new();
+    world.insert_resource(HdrSettings::default());
+    let camera = world
+        .spawn(Fog3dSource {
+            mode: "linear".into(),
+            color: Color::rgb(1.0, 0.0, 0.0),
+            start: 0.0,
+            end: 4.0,
+            ..Default::default()
+        })
+        .id();
+    let sun = world
+        .spawn((
+            DirectionalLight::default(),
+            Transform3d {
+                rotation: Quat::from_rotation_y(std::f32::consts::PI),
+                ..Transform3d::IDENTITY
+            },
+        ))
+        .id();
+    let quad = world
+        .spawn((
+            Mesh3d(geometry::quad(Vec2::splat(2.0)).unwrap()),
+            Material3d::from_wgsl(
+                "fn material_color(input: MaterialInput) -> vec3f { return vec3f(0.0); }",
+            )
+            .unwrap(),
+        ))
+        .id();
+    crate::authored::hydrate(&mut world);
+    register_spatial_3d(&mut world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    spatial.run(&mut world);
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 2.0,
+        near: 0.0,
+        far: 20.0,
+    };
+    let view = RenderViewId::try_acquire().unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .unwrap();
+    let draw = |renderer: &mut Renderer, world: &World, eye, frame| {
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            id: view,
+            camera_entity: camera,
+            target: RenderTarget::Image(image.image()),
+            order: 0,
+            viewport,
+            mapping: projection
+                .view_mapping(Mat4::from_translation(eye), viewport)
+                .unwrap()
+                .into(),
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+        let packet = build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap();
+        let input = RenderInput::capture(world, packet);
+        renderer.render_to_image(world, &input).unwrap()
+    };
+    let sample = |output: &WgpuImageOutput| {
+        let pixel = read_image(&gpu, output)[36];
+        assert_eq!(pixel[3], 255);
+        pixel[..3]
+            .iter()
+            .map(|&value| {
+                let srgb = f32::from(value) / 255.0;
+                if srgb <= 0.04045 {
+                    srgb / 12.92
+                } else {
+                    ((srgb + 0.055) / 1.055).powf(2.4)
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let expect = |actual: f32, expected: f32| {
+        assert!((actual - expected).abs() < 0.012, "{actual} != {expected}")
+    };
+    let (near, _) = draw(&mut renderer, &world, Vec3::Z, 1);
+    expect(sample(&near)[0], 0.25);
+    drop(near);
+    let (far, _) = draw(&mut renderer, &world, Vec3::Z * 3.0, 2);
+    expect(sample(&far)[0], 0.75);
+    drop(far);
+    world.entity_mut(camera).remove::<Fog3dSource>();
+    crate::authored::hydrate(&mut world);
+    assert!(world.get::<Fog3d>(camera).is_none());
+
+    for (frame, mode, optical_depth) in [
+        (3, FogMode3d::Exponential { density: 0.25 }, 0.75_f32),
+        (4, FogMode3d::ExponentialSquared { density: 0.25 }, 0.5625),
+    ] {
+        world.entity_mut(camera).insert(Fog3d {
+            mode,
+            color: Color::rgb(1.0, 0.0, 0.0),
+            ..Default::default()
+        });
+        let (output, _) = draw(&mut renderer, &world, Vec3::Z * 3.0, frame);
+        expect(sample(&output)[0], 1.0 - (-optical_depth).exp());
+    }
+
+    world.entity_mut(camera).insert(Fog3d {
+        mode: FogMode3d::Linear {
+            start: 0.0,
+            end: 4.0,
+        },
+        color: Color::rgb(1.0, 0.0, 0.0),
+        height_falloff: 0.5,
+        sun_scattering: Color::rgb(0.0, 1.0, 0.0),
+        ..Default::default()
+    });
+    let (ground, _) = draw(&mut renderer, &world, Vec3::Z * 3.0, 5);
+    let ground_color = sample(&ground);
+    expect(ground_color[0], 0.75);
+    expect(ground_color[1], ground_color[0]);
+    drop(ground);
+    world.get_mut::<Transform3d>(quad).unwrap().translation.y = 4.0;
+    world.entity_mut(sun).despawn();
+    spatial.run(&mut world);
+    let eye = Vec3::new(0.0, 4.0, 3.0);
+    for frame in 6..15 {
+        let (output, report) = draw(&mut renderer, &world, eye, frame);
+        if frame == 6 {
+            let high = sample(&output);
+            expect(high[0], 0.75 * (-1.9375_f32).exp());
+            expect(high[1], 0.0);
+        } else {
+            wait_for_submission(&gpu, report.submission);
+            assert_eq!(report.work.created_buffer_calls, 0, "frame {frame}");
+            assert_eq!(report.work.created_texture_calls, 0, "frame {frame}");
+        }
     }
     renderer.check_errors().unwrap();
 }
