@@ -7,6 +7,7 @@ mod environment_map;
 mod fog;
 pub mod geometry;
 mod gpu;
+mod gtao;
 pub mod material;
 mod model_scene;
 mod skin;
@@ -16,6 +17,7 @@ pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError};
 pub use fog::{Fog3d, FogMode3d};
 pub use gpu::Gpu3dPass;
+pub use gtao::GtaoSettings;
 pub use material::{Material3d, Material3dShaderError};
 pub use model_scene::{
     ModelAnimations, ModelInstance3d, ModelNode3d, ModelScene3d, ModelSceneError,

@@ -274,28 +274,69 @@ impl FrameData {
 
     pub(super) fn view(
         &self,
+        device: &wgpu::Device,
+        pipeline: &Pipelines,
+        id: RenderViewId,
+        [shadow_map, local_atlas]: [&wgpu::TextureView; 2],
+        ibl: &IblBindings,
+        ambient_visibility: &wgpu::TextureView,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let view = self.view_bindings(id)?;
+        let [irradiance, specular, brdf, ibl_sampler] = ibl.entries();
+        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nara_3d_view"),
+            layout: &pipeline.view_layout,
+            entries: &[
+                view.main.entry(0, &self.buffer),
+                self.lights.entry(1, &self.buffer),
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(shadow_map),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&pipeline.shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(local_atlas),
+                },
+                self.local_shadow_tiles.entry(8, &self.buffer),
+                irradiance,
+                specular,
+                brdf,
+                ibl_sampler,
+                view.light_clusters.entry(13, &self.buffer),
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(ambient_visibility),
+                },
+            ],
+        }))
+    }
+
+    pub(super) fn sky_view(
+        &self,
         context: &mut RenderPassContext<'_>,
         pipeline: &Pipelines,
         images: &mut ImageBindings,
         (id, sky): (RenderViewId, Option<&nara_asset::image::ImageAsset>),
-        [shadow_map, local_atlas]: [&wgpu::TextureView; 2],
         ibl: &IblBindings,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let view = self.view_bindings(id)?;
+        let main = self.view_bindings(id)?.main;
         let sky = images.view(context, sky)?;
         let sampler = context.image_sampler(SamplerDescriptor {
             address_mode_u: AddressMode::Repeat,
             ..SamplerDescriptor::LINEAR_CLAMP
         });
-        let [irradiance, specular, brdf, ibl_sampler] = ibl.entries();
+        let [_, specular, _, ibl_sampler] = ibl.entries();
         Ok(context
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_3d_view"),
-                layout: &pipeline.view_layout,
+                label: Some("nara_3d_sky_view"),
+                layout: &pipeline.sky_view_layout,
                 entries: &[
-                    view.main.entry(0, &self.buffer),
-                    self.lights.entry(1, &self.buffer),
+                    main.entry(0, &self.buffer),
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::TextureView(&sky),
@@ -304,24 +345,8 @@ impl FrameData {
                         binding: 3,
                         resource: wgpu::BindingResource::Sampler(&sampler),
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(shadow_map),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&pipeline.shadow_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(local_atlas),
-                    },
-                    self.local_shadow_tiles.entry(8, &self.buffer),
-                    irradiance,
                     specular,
-                    brdf,
                     ibl_sampler,
-                    view.light_clusters.entry(13, &self.buffer),
                 ],
             }))
     }

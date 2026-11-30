@@ -7,7 +7,7 @@ use nara_render_core::{
 use crate::MsaaSamples;
 
 use super::{
-    Gpu3dPass, ibl,
+    Gpu3dPass, gtao, ibl,
     local_shadows::{self, AtlasLayout},
     msaa,
     pipeline::DEPTH_FORMAT,
@@ -24,6 +24,8 @@ pub(super) const TRANSPARENT: u8 = 5;
 pub(super) const MSAA_SEED: u8 = 6;
 pub(super) const DEPTH_RESOLVE: u8 = 7;
 pub(super) const IBL_BAKE: u8 = 8;
+pub(super) const GTAO: u8 = 9;
+pub(super) const GTAO_BLUR: u8 = 10;
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -35,6 +37,8 @@ pub(super) fn plan(
     let batches = renderer.draws.view(view.id)?;
     let settings = renderer.scene.views.get(&view.id);
     let background = settings.and_then(|settings| settings.background.as_ref());
+    let needs_gtao =
+        !batches.opaque().is_empty() && settings.is_some_and(|view| view.gtao.is_some());
     let keep_depth = graph.has_view_overlays();
     let prior_scene = graph.scene_color();
     if batches.is_empty() && background.is_none() {
@@ -87,12 +91,39 @@ pub(super) fn plan(
 
     let samples = settings.map_or(MsaaSamples::Off, |settings| settings.samples);
     let multisampled = samples == MsaaSamples::X4;
-    let needs_depth_resolve = multisampled && keep_depth;
+    let needs_depth_resolve = multisampled && (keep_depth || needs_gtao);
     let depth = graph.transient(
         "3d.depth",
-        depth_descriptor(extent, samples, needs_depth_resolve),
+        depth_descriptor(extent, samples, needs_depth_resolve || needs_gtao),
     );
     graph.add_pass(PassId("3d.depth_prepass"), DEPTH, &[], &[depth]);
+    let resolved_depth = if needs_depth_resolve {
+        let resolved = graph.transient(
+            "3d.view_depth",
+            depth_descriptor(extent, MsaaSamples::Off, needs_gtao),
+        );
+        graph.add_pass(
+            PassId("3d.depth_resolve"),
+            DEPTH_RESOLVE,
+            &[depth],
+            &[resolved],
+        );
+        resolved
+    } else {
+        depth
+    };
+    let ao = needs_gtao.then(|| {
+        let raw = graph.transient("3d.gtao_raw", gtao::descriptor(extent));
+        let filtered = graph.transient("3d.gtao_filtered", gtao::descriptor(extent));
+        graph.add_pass(PassId("3d.gtao"), GTAO, &[resolved_depth], &[raw]);
+        graph.add_pass(
+            PassId("3d.gtao_blur"),
+            GTAO_BLUR,
+            &[resolved_depth, raw],
+            &[filtered],
+        );
+        filtered
+    });
 
     let load = matches!(view.load, ViewLoadOp::Load);
     let (opaque_color, color_input) = if multisampled {
@@ -110,9 +141,9 @@ pub(super) fn plan(
         (graph.next_version(prior_scene), load.then_some(prior_scene))
     };
 
-    let mut reads = [depth; 4];
+    let mut reads = [depth; 5];
     let mut color_index = 1;
-    for map in [csm, atlas].into_iter().flatten() {
+    for map in [csm, atlas, ao].into_iter().flatten() {
         reads[color_index] = map;
         color_index += 1;
     }
@@ -152,22 +183,7 @@ pub(super) fn plan(
     graph.set_scene_color(scene_color);
 
     if keep_depth {
-        let depth = if needs_depth_resolve {
-            let resolved = graph.transient(
-                "3d.view_depth",
-                depth_descriptor(extent, MsaaSamples::Off, false),
-            );
-            graph.add_pass(
-                PassId("3d.depth_resolve"),
-                DEPTH_RESOLVE,
-                &[depth],
-                &[resolved],
-            );
-            resolved
-        } else {
-            depth
-        };
-        graph.set_view_depth(depth);
+        graph.set_view_depth(resolved_depth);
     }
     Ok(())
 }

@@ -75,6 +75,7 @@ pub(super) struct Pipelines {
     shadow_pipeline_layout: wgpu::PipelineLayout,
     masked_shadow_pipeline_layout: wgpu::PipelineLayout,
     pub(super) view_layout: wgpu::BindGroupLayout,
+    pub(super) sky_view_layout: wgpu::BindGroupLayout,
     pub(super) depth_view_layout: wgpu::BindGroupLayout,
     pub(super) geometry_layout: wgpu::BindGroupLayout,
     pub(super) material_layout: wgpu::BindGroupLayout,
@@ -102,8 +103,6 @@ impl Pipelines {
             &[
                 buffer_entry::<ViewData>(0, BOTH, wgpu::BufferBindingType::Uniform),
                 storage_entry::<LightData>(1, FRAGMENT),
-                texture_layout_entry(2),
-                sampler_layout_entry(3),
                 depth_texture_entry(4, wgpu::TextureViewDimension::D2Array),
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
@@ -118,6 +117,17 @@ impl Pipelines {
                 brdf,
                 ibl_sampler,
                 storage_entry::<u32>(13, FRAGMENT),
+                texture_layout_entry(14),
+            ],
+        );
+        let sky_view_layout = layout(
+            "nara_3d_sky_view",
+            &[
+                buffer_entry::<ViewData>(0, FRAGMENT, wgpu::BufferBindingType::Uniform),
+                texture_layout_entry(2),
+                sampler_layout_entry(3),
+                specular,
+                ibl_sampler,
             ],
         );
         let depth_view_layout = layout(
@@ -195,7 +205,7 @@ impl Pipelines {
             });
         let sky_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_3d_sky"),
-            bind_group_layouts: &[Some(&view_layout)],
+            bind_group_layouts: &[Some(&sky_view_layout)],
             immediate_size: 0,
         });
         let depth_only_layout = |label, camera, masked| {
@@ -234,6 +244,7 @@ impl Pipelines {
             shadow_pipeline_layout,
             masked_shadow_pipeline_layout,
             view_layout,
+            sky_view_layout,
             depth_view_layout,
             geometry_layout,
             material_layout,

@@ -88,11 +88,11 @@ fn compile_hook(
     if hook_info.may_kill {
         return Err(Material3dShaderError::FragmentDiscard);
     }
-    // The skin palette, instance lookup, and shadow-pass camera are vertex-only.
+    // These bindings belong to other stages or the separate sky pipeline.
     for (handle, global) in module.global_variables.iter() {
         if matches!(
             global.name.as_deref(),
-            Some("joints" | "instance_draws" | "shadow_camera")
+            Some("joints" | "instance_draws" | "shadow_camera" | "sky_image" | "sky_sampler")
         ) && !hook_info[handle].is_empty()
         {
             return Err(Material3dShaderError::Interface);

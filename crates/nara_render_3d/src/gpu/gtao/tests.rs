@@ -1,0 +1,126 @@
+use nara_core::{Quat, Vec2};
+use nara_ecs::Entity;
+use nara_render_core::{
+    RenderTarget, RenderViewId, ViewLoadOp, ViewportRect, viewport_physical_to_clip,
+};
+
+use crate::Projection3d;
+
+use super::*;
+
+#[test]
+fn settings_require_positive_finite_parameters() {
+    let defaults = GtaoSettings::default();
+    assert!(defaults.is_active());
+    for disabled in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+        assert!(
+            !GtaoSettings {
+                radius: disabled,
+                ..defaults
+            }
+            .is_active()
+        );
+        assert!(
+            !GtaoSettings {
+                intensity: disabled,
+                ..defaults
+            }
+            .is_active()
+        );
+    }
+}
+
+#[test]
+fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
+    let viewport = ViewportRect::new(36, 21, 156, 104).unwrap();
+    let rotation = Quat::from_rotation_y(0.42);
+    let translation = Vec3::new(18.0, -5.0, 24.0);
+    let world_from_camera = Mat4::from_rotation_translation(rotation, translation);
+    let camera_point = Vec3::new(0.55, -0.32, -3.75);
+    for projection in [
+        Projection3d::default(),
+        Projection3d::Perspective {
+            fov_y: 1.1,
+            near: 0.2,
+            far: Some(24.0),
+        },
+        Projection3d::Orthographic {
+            viewport_height: 4.0,
+            near: 0.3,
+            far: 12.0,
+        },
+    ] {
+        let view = ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: Entity::PLACEHOLDER,
+            target: RenderTarget::PrimaryWindow,
+            viewport,
+            mapping: projection
+                .view_mapping(world_from_camera, viewport)
+                .unwrap()
+                .into(),
+            order: 0,
+            load: ViewLoadOp::Load,
+        };
+        let settings = GtaoSettings {
+            radius: 1.8,
+            intensity: 1.2,
+        };
+        let uniform = GtaoView::new(&view, settings).unwrap();
+        assert_eq!(uniform.viewport, [36, 21, 156, 104]);
+        assert_eq!(uniform.orthographic_view_intensity[3], settings.intensity);
+        assert_eq!(uniform.depth_axis_radius[3], settings.radius);
+
+        let raster = view
+            .world_to_viewport_3d(world_from_camera.transform_point3(camera_point))
+            .unwrap();
+        let ndc = viewport_physical_to_clip(viewport, Vec2::new(raster.x, raster.y)).unwrap();
+        let clip = ndc.extend(raster.z).extend(1.0);
+        let relative = Mat4::from_cols_array_2d(&uniform.clip_to_relative) * clip;
+        let orthographic_view = Vec3::from_slice(&uniform.orthographic_view_intensity);
+        let from_anchor = match projection {
+            Projection3d::Perspective { .. } => {
+                assert_eq!(orthographic_view, Vec3::ZERO);
+                camera_point
+            }
+            Projection3d::Orthographic { near, .. } => {
+                assert!(orthographic_view.abs_diff_eq(rotation * Vec3::Z, 1e-5));
+                camera_point + near * Vec3::Z
+            }
+        };
+        assert!((relative.truncate() / relative.w).abs_diff_eq(rotation * from_anchor, 1e-4));
+    }
+}
+
+#[test]
+fn shader_uniform_layout_matches_the_ring_upload() {
+    let module = naga::front::wgsl::parse_str(GTAO).unwrap();
+    let uniform = module
+        .global_variables
+        .iter()
+        .find_map(|(_, variable)| {
+            (variable.space == naga::AddressSpace::Uniform).then_some(variable)
+        })
+        .unwrap();
+    let naga::TypeInner::Struct { members, span } = &module.types[uniform.ty].inner else {
+        panic!("GTAO view uniform must be a struct");
+    };
+    assert_eq!(*span as usize, size_of::<GtaoView>());
+    assert!(members.iter().map(|member| member.offset as usize).eq([
+        std::mem::offset_of!(GtaoView, clip_to_relative),
+        std::mem::offset_of!(GtaoView, viewport),
+        std::mem::offset_of!(GtaoView, orthographic_view_intensity),
+        std::mem::offset_of!(GtaoView, depth_axis_radius),
+    ]));
+
+    let extent = Extent2d::new(168, 112).unwrap();
+    let attachment = descriptor(extent);
+    assert_eq!(attachment.format, wgpu::TextureFormat::R8Unorm);
+    assert_eq!(attachment.sample_count, 1);
+    assert_eq!((attachment.size.width, attachment.size.height), (168, 112));
+    assert!(
+        attachment.usage.contains(
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT
+        )
+    );
+}

@@ -47,6 +47,12 @@ impl DeviceData {
         let has_draws = !record.batches.is_empty();
         let has_csm = has_draws && !record.data.cascades(record.view.id).is_empty();
         let has_atlas = has_draws && record.data.local_atlas.is_some();
+        let has_gtao = !record.batches.opaque().is_empty()
+            && record
+                .scene
+                .views
+                .get(&record.view.id)
+                .is_some_and(|view| view.gtao.is_some());
         let csm = has_csm.then(|| graph.read(1)).transpose()?;
         let atlas = has_atlas
             .then(|| graph.read(1 + usize::from(has_csm)))
@@ -63,19 +69,25 @@ impl DeviceData {
                 ]
             }
         };
+        let ambient_visibility = if has_gtao {
+            graph
+                .read(1 + usize::from(has_csm) + usize::from(has_atlas))?
+                .target
+                .view
+                .clone()
+        } else {
+            context.white_image()?
+        };
         let ibl = self
             .ibl
             .bindings(context, record.background.and_then(Background::ibl_source))?;
         let bindings = record.data.view(
-            context,
+            context.device,
             &self.pipelines,
-            &mut self.images,
-            (
-                record.view.id,
-                record.background.and_then(|sky| sky.image.as_ref()),
-            ),
+            record.view.id,
             maps,
             &ibl,
+            &ambient_visibility,
         )?;
         let transparent = !record.batches.transparent().is_empty();
         let attachments = ColorAttachments::new(
@@ -83,20 +95,30 @@ impl DeviceData {
             record.samples == MsaaSamples::X4 && !transparent,
             color_load(record.view.load),
         )?;
-        let sky = record
-            .background
-            .is_some()
-            .then(|| {
+        let sky = if let Some(background) = record.background {
+            let pipeline =
                 self.pipelines
-                    .sky(attachments.color.format, record.samples, record.frame)
-            })
-            .transpose()?;
+                    .sky(attachments.color.format, record.samples, record.frame)?;
+            let binding = record.data.sky_view(
+                context,
+                &self.pipelines,
+                &mut self.images,
+                (record.view.id, background.image.as_ref()),
+                &ibl,
+            )?;
+            Some((pipeline, binding))
+        } else {
+            None
+        };
         self.record_color(
             context,
             record,
             attachments,
             &bindings,
-            ColorLayer::Opaque(sky.as_ref()),
+            ColorLayer::Opaque(
+                sky.as_ref()
+                    .map(|(pipeline, bindings)| (pipeline, bindings)),
+            ),
         )?;
         self.color_bindings = transparent.then_some(bindings);
         Ok(())
@@ -145,13 +167,14 @@ impl DeviceData {
         )?;
         let mut pass = attachments.begin(context.encoder, label);
         set_viewport(&mut pass, record.view.viewport);
-        pass.set_bind_group(0, bindings, &[]);
         let mut draws = 0;
-        if let ColorLayer::Opaque(Some(sky)) = layer {
+        if let ColorLayer::Opaque(Some((sky, bindings))) = layer {
             pass.set_pipeline(sky);
+            pass.set_bind_group(0, bindings, &[]);
             pass.draw(0..3, 0..1);
             draws += 1;
         }
+        pass.set_bind_group(0, bindings, &[]);
         pass.set_bind_group(1, &record.data.geometry, &[]);
         for (command, batch) in self.commands.iter().zip(batches) {
             draws += command.draw(
@@ -172,7 +195,7 @@ impl DeviceData {
 }
 
 enum ColorLayer<'a> {
-    Opaque(Option<&'a wgpu::RenderPipeline>),
+    Opaque(Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>),
     Transparent,
 }
 

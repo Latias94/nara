@@ -17,7 +17,19 @@ import package::pbr::shadows::{directional_shadow, local_shadow, shadow_rotation
 // The stock module retains both vertex entry points under their original names.
 import package::pbr::vertex::{ShadowVertex, Varyings, vs_mesh, vs_shadow};
 
-fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool) -> vec3f {
+@group(0) @binding(14) var ambient_visibility: texture_2d<f32>;
+
+fn gtao_visibility(pixel: vec2f) -> f32 {
+    // A white one-pixel image supplies visibility when the camera has no GTAO pass.
+    let maximum = textureDimensions(ambient_visibility) - vec2u(1u);
+    return textureLoad(ambient_visibility, vec2i(min(vec2u(pixel), maximum)), 0).r;
+}
+
+fn specular_occlusion(no_v: f32, visibility: f32, roughness: f32) -> f32 {
+    return clamp(pow(no_v + visibility, exp2(-16.0 * roughness - 1.0)) - 1.0 + visibility, 0.0, 1.0);
+}
+
+fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibility: f32) -> vec3f {
     let g = material_gradients(input);
     let geometric = unit(cross(g.dy, g.dx), vec3f(0.0, 1.0, 0.0));
     let base_normal = unit(input.normal * select(-1.0, 1.0, front), geometric);
@@ -36,22 +48,24 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool) -> vec
     let coat = coat_layer(input, surface, g, front, base_normal);
     let sheen = sheen_layer(input, surface, g);
     let has_sheen = any(sheen.color > vec3f(0.0));
-    var indirect = view.ambient.rgb * base * (1.0 - metal);
+    var indirect = view.ambient.rgb * base * ((1.0 - metal) * visibility);
     var coat_light = vec3f(0.0);
     var sheen_light = vec3f(0.0);
     if view.counts.y != 0u {
         let specular = specular_environment(n, v, rough, f0);
         let ks = clamp(specular.reflectance, vec3(0.0), vec3(1.0));
-        indirect += diffuse_environment(n) * base * (vec3(1.0) - ks) * (1.0 - metal);
-        indirect += specular.radiance * ks;
+        indirect += diffuse_environment(n) * base * (vec3(1.0) - ks) * ((1.0 - metal) * visibility);
+        let no_v = clamp(dot(n, v), 0.0, 1.0);
+        indirect += specular.radiance * ks * specular_occlusion(no_v, visibility, rough);
         if coat.amount > 0.0 {
             let reflected = specular_environment(coat.normal, v, coat.roughness, vec3f(0.04));
-            coat_light += reflected.radiance * reflected.reflectance * ao;
+            let coat_no_v = clamp(dot(coat.normal, v), 0.0, 1.0);
+            coat_light += reflected.radiance * reflected.reflectance * (ao * specular_occlusion(coat_no_v, visibility, coat.roughness));
         }
         if has_sheen {
             // Use a broad environment lobe and a grazing response for the fabric layer.
             let reflected = specular_environment(n, v, max(0.45, sheen.roughness), vec3f(0.0));
-            sheen_light += sheen.color * reflected.radiance * reflected.reflectance * ao;
+            sheen_light += sheen.color * reflected.radiance * reflected.reflectance * (ao * specular_occlusion(no_v, visibility, max(0.45, sheen.roughness)));
         }
     }
     var outgoing = indirect * ao;
@@ -93,14 +107,14 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool) -> vec
 fn fs_opaque(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let surface = surfaces[draws[input.draw_index].surface_index];
     let base = base_color(input, surface);
-    return vec4(shade(input, surface, base.rgb, front), 1.0);
+    return vec4(shade(input, surface, base.rgb, front, gtao_visibility(input.position.xy)), 1.0);
 }
 
 @fragment
 fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let surface = surfaces[draws[input.draw_index].surface_index];
     let base = base_color(input, surface);
-    let shaded = shade(input, surface, base.rgb, front);
+    let shaded = shade(input, surface, base.rgb, front, gtao_visibility(input.position.xy));
     if base.a < surface.emissive_cutoff.w {
         discard;
     }
@@ -111,7 +125,8 @@ fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) 
 fn fs_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let surface = surfaces[draws[input.draw_index].surface_index];
     let base = base_color(input, surface);
-    return vec4(shade(input, surface, base.rgb, front) * base.a, base.a);
+    // Resolved opaque depth does not describe the transparent surface being shaded here.
+    return vec4(shade(input, surface, base.rgb, front, 1.0) * base.a, base.a);
 }
 
 @fragment

@@ -38,6 +38,7 @@ fn build() -> Result<(), Box<dyn Error>> {
         ("PBR_MATERIAL", "pbr::mesh"),
         ("IBL_BAKE", "pbr::ibl_bake"),
         ("MSAA_DEPTH", "pbr::msaa"),
+        ("GTAO", "pbr::gtao"),
     ] {
         let mut compiler = Wesl::new(shaders);
         compiler

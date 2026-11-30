@@ -14,6 +14,9 @@ mod batch;
 mod clusters;
 mod fog;
 mod frame;
+mod gtao;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod gtao_render_tests;
 mod ibl;
 mod local_shadows;
 mod material;
@@ -32,6 +35,7 @@ mod shadows;
 use batch::{DrawBatch, ViewBatches, ViewDraws};
 use clusters::ClusterLists;
 use frame::FrameData;
+use gtao::GtaoPipelines;
 use ibl::IblCache;
 use material::{Alpha, ImageBindings};
 use mesh::{MeshKey, Vertex, mesh_upload, pack_vertices};
@@ -127,6 +131,24 @@ impl RenderViewPass for Gpu3dPass {
             .get_or_insert_with(|| DeviceData::new(context.device));
 
         match step {
+            schedule::GTAO | schedule::GTAO_BLUR => {
+                let ao =
+                    settings
+                        .and_then(|view| view.gtao)
+                        .ok_or(WgpuRenderError::InvalidTarget(
+                            "3D GTAO pass requires camera settings",
+                        ))?;
+                let pipelines = gpu
+                    .gtao
+                    .get_or_insert_with(|| GtaoPipelines::new(context.device));
+                let depth = pass.read(0)?.target;
+                let output = pass.write(0)?.target;
+                return if step == schedule::GTAO {
+                    pipelines.evaluate(context, view, ao, depth, output)
+                } else {
+                    pipelines.blur(context, view, ao, depth, pass.read(1)?.target, output)
+                };
+            }
             schedule::IBL_BAKE => {
                 let source = background.and_then(Background::ibl_source).ok_or(
                     WgpuRenderError::InvalidTarget("3D IBL bake requires an environment source"),
@@ -222,6 +244,7 @@ struct DeviceData {
     shadow_fallback: Option<ShadowFallback>,
     color_bindings: Option<wgpu::BindGroup>,
     ibl: IblCache,
+    gtao: Option<GtaoPipelines>,
     msaa: Option<MsaaPipelines>,
 }
 
@@ -238,6 +261,7 @@ impl DeviceData {
             shadow_fallback: None,
             color_bindings: None,
             ibl: IblCache::default(),
+            gtao: None,
             msaa: None,
         }
     }

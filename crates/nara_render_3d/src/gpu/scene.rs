@@ -14,9 +14,9 @@ use nara_scene::{
 };
 
 use crate::{
-    AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Fog3d, Mesh3d, MeshSkin3d,
-    MsaaSamples, PointLight, ProceduralSky, SkinnedMesh, Skybox, SpotLight, StandardMaterial,
-    model_scene::ModelMorphWeights, resolve_image_product,
+    AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Fog3d, GtaoSettings, Mesh3d,
+    MeshSkin3d, MsaaSamples, PointLight, ProceduralSky, SkinnedMesh, Skybox, SpotLight,
+    StandardMaterial, model_scene::ModelMorphWeights, resolve_image_product,
 };
 
 use super::{
@@ -144,6 +144,7 @@ pub(super) struct Scene {
 pub(super) struct ViewSettings {
     pub(super) samples: MsaaSamples,
     pub(super) background: Option<Background>,
+    pub(super) gtao: Option<GtaoSettings>,
     fog: Option<Fog3d>,
 }
 
@@ -223,6 +224,10 @@ impl Scene {
                 ViewSettings {
                     samples,
                     background,
+                    gtao: world
+                        .get::<GtaoSettings>(view.camera_entity)
+                        .copied()
+                        .filter(|settings| settings.is_active()),
                     fog: world.get::<Fog3d>(view.camera_entity).copied(),
                 },
             );

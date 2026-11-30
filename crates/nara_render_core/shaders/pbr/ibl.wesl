@@ -32,13 +32,17 @@ fn ibl_specular(normal: vec3<f32>, view_direction: vec3<f32>, roughness: f32, f0
     return EnvironmentSpecular(radiance, f0 * brdf.x + brdf.y);
 }
 
+fn procedural_environment(direction: vec3f) -> vec4f {
+    let pole = select(view.sky_ground, view.sky_zenith, direction.y >= 0.0);
+    return mix(view.sky_color, pole, abs(direction.y));
+}
+
 fn environment(direction: vec3<f32>) -> vec4<f32> {
     if view.counts.y == SKY_HDR {
         return vec4(ibl_sky(direction), 1.0);
     }
     if view.counts.y == SKY_PROCEDURAL {
-        let pole = select(view.sky_ground, view.sky_zenith, direction.y >= 0.0);
-        return mix(view.sky_color, pole, abs(direction.y));
+        return procedural_environment(direction);
     }
     var u = 0.5;
     if any(direction.xz != vec2(0.0)) {
@@ -71,11 +75,11 @@ fn specular_environment(n: vec3<f32>, v: vec3<f32>, rough: f32, f0: vec3<f32>) -
     let bitangent = cross(axis, tangent);
     let spread = rough * rough;
     // Widen the procedural sky's angular footprint for rough materials.
-    let center = environment(axis).rgb;
-    let ring = environment(unit(axis + tangent * spread, axis)).rgb
-        + environment(unit(axis - tangent * spread, axis)).rgb
-        + environment(unit(axis + bitangent * spread, axis)).rgb
-        + environment(unit(axis - bitangent * spread, axis)).rgb;
+    let center = procedural_environment(axis).rgb;
+    let ring = procedural_environment(unit(axis + tangent * spread, axis)).rgb
+        + procedural_environment(unit(axis - tangent * spread, axis)).rgb
+        + procedural_environment(unit(axis + bitangent * spread, axis)).rgb
+        + procedural_environment(unit(axis - bitangent * spread, axis)).rgb;
     let sampled = mix(center, ring * 0.25, rough);
     let no_v = clamp(dot(v, n), 0.0, 1.0);
     let f90 = max(vec3(1.0 - rough), f0);
