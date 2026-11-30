@@ -330,6 +330,9 @@ pub struct ReflectionProbe3dSource {
     pub half_extents: Vec3,
     #[schema(default = 0.25, range = 0.0..=1.0)]
     pub edge_blend: f32,
+    /// Higher values take precedence where probes overlap.
+    #[schema(default = 0)]
+    pub priority: i32,
 }
 
 /// An exact mesh product, including meshes imported as auxiliary products of a model.

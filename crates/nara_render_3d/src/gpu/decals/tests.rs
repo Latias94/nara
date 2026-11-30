@@ -1,7 +1,9 @@
 use std::mem::offset_of;
 
-use nara_core::{Color, Quat, Vec2};
+use nara_core::{Color, Quat, Vec2, Vec3};
+use nara_ecs::Schedule;
 use nara_render_core::{RenderTarget, RenderViewId, ViewLoadOp, ViewportRect};
+use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 
 use crate::Projection3d;
 
@@ -32,7 +34,7 @@ fn capture_filters_hidden_and_invalid_decals_and_sorts_blend_order() {
     });
 
     let mut scene = DecalScene::default();
-    scene.capture(&world);
+    scene.capture(&world, std::iter::once(frustum_at(0.0)));
     let mut ties = [first.to_bits(), last.to_bits()];
     ties.sort_unstable();
     assert!(scene.items.iter().map(|item| item.order).eq([
@@ -40,19 +42,62 @@ fn capture_filters_hidden_and_invalid_decals_and_sorts_blend_order() {
         (4, ties[0]),
         (4, ties[1]),
     ]));
-    scene.capture(&World::new());
+    scene.capture(&World::new(), std::iter::once(frustum_at(0.0)));
     assert!(scene.is_empty());
 }
 
 #[test]
-fn capture_limits_the_number_of_projectors() {
+fn capture_applies_the_limit_after_frustum_culling_and_ordering() {
     let mut world = World::new();
-    for _ in 0..Decal3d::MAX_PER_FRAME + 16 {
-        world.spawn(Decal3d::default());
+    register_spatial_3d(&mut world);
+    for _ in 0..Decal3d::MAX_PER_FRAME {
+        world.spawn((
+            Decal3d {
+                order: -2,
+                ..Default::default()
+            },
+            Transform3d::from_translation(Vec3::X * 40.0),
+        ));
     }
+    let mut expected: Vec<_> = (0..Decal3d::MAX_PER_FRAME)
+        .map(|_| (0, world.spawn(Decal3d::default()).id().to_bits()))
+        .collect();
+    let earlier = world
+        .spawn((
+            Decal3d {
+                order: -1,
+                ..Default::default()
+            },
+            Transform3d::from_translation(Vec3::X * 4.0),
+        ))
+        .id();
+    expected.push((-1, earlier.to_bits()));
+    expected.sort_unstable();
+    expected.truncate(Decal3d::MAX_PER_FRAME);
+
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    spatial.run(&mut world);
     let mut scene = DecalScene::default();
-    scene.capture(&world);
-    assert_eq!(scene.items.len(), Decal3d::MAX_PER_FRAME);
+    scene.capture(&world, [frustum_at(0.0), frustum_at(4.0)].into_iter());
+    assert!(scene.items.iter().map(|decal| decal.order).eq(expected));
+
+    scene.capture(&world, std::iter::empty());
+    assert!(scene.is_empty());
+}
+
+fn frustum_at(x: f32) -> Frustum {
+    let mapping = Projection3d::Orthographic {
+        viewport_height: 2.0,
+        near: 0.1,
+        far: 10.0,
+    }
+    .view_mapping(
+        Mat4::from_translation(Vec3::new(x, 0.0, 2.0)),
+        ViewportRect::new(0, 0, 32, 32).unwrap(),
+    )
+    .unwrap();
+    Frustum::from_clip_matrix(mapping.world_to_clip_matrix()).unwrap()
 }
 
 #[test]
@@ -78,9 +123,9 @@ fn affine_projector_contains_all_corners_after_rotation_scale_and_shear() {
             for z in [-1.0, 1.0] {
                 let local = Vec3::new(x, y, z);
                 let world = transform.transform_point3(local * settings.half_extents);
-                let offset = world - decal.center();
+                let offset = world - decal.bounds.center();
                 assert!((inverse * offset).abs_diff_eq(local, 1e-5));
-                assert!(offset.length() <= decal.radius + 1e-6);
+                assert!(offset.length() <= decal.bounds.radius() + 1e-6);
             }
         }
     }
@@ -116,6 +161,7 @@ fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
             projector(world_from_camera.transform_point3(Vec3::Z), 0, Color::BLACK),
             projector(point, 2, Color::WHITE),
         ],
+        ..Default::default()
     };
     let mut gpu = GpuDecals::default();
     let limits = wgpu::Limits::default();
@@ -139,7 +185,10 @@ fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
             order: 0,
             load: ViewLoadOp::Load,
         };
-        let layout = gpu.prepare(&scene, &view, &limits).unwrap().unwrap();
+        let layout = gpu
+            .prepare(&scene, &view, ViewFog::default(), &limits)
+            .unwrap()
+            .unwrap();
         assert_eq!(gpu.data.len(), 2);
         let alignment = limits.min_storage_buffer_offset_alignment as usize;
         assert!(layout.decals.start.is_multiple_of(alignment));
@@ -150,12 +199,13 @@ fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
 
         let uniform: DecalView = bytemuck::pod_read_unaligned(&gpu.bytes[layout.view]);
         let raster = view.world_to_viewport_3d(point).unwrap();
-        let [x, y, inv_w, inv_h] = uniform.viewport;
-        let uv = (raster.truncate() - Vec2::new(x, y)) * Vec2::new(inv_w, inv_h);
+        let [x, y, width, height] = uniform.viewport.map(|value| value as f32);
+        let uv = (raster.truncate() - Vec2::new(x, y)) / Vec2::new(width, height);
         let ndc = uv * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0);
         let world =
-            Mat4::from_cols_array_2d(&uniform.clip_to_world) * ndc.extend(raster.z).extend(1.0);
-        assert!(point.abs_diff_eq(world.truncate() / world.w, 2e-5));
+            Mat4::from_cols_array_2d(&uniform.clip_to_relative) * ndc.extend(raster.z).extend(1.0);
+        let world = world.truncate() / world.w + uniform.fog_camera.origin();
+        assert!(point.abs_diff_eq(world, 2e-5));
 
         let words: Vec<u32> = gpu.bytes[layout.clusters]
             .chunks_exact(4)
@@ -174,7 +224,13 @@ fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
 
 #[test]
 fn shader_bindings_match_the_packed_view_and_decal_records() {
-    let module = naga::front::wgsl::parse_str(DECALS).unwrap();
+    check_shader_bindings(DECALS, false);
+    check_shader_bindings(DECALS_MSAA, true);
+}
+
+fn check_shader_bindings(wgsl: &str, multisampled: bool) {
+    let module = naga::front::wgsl::parse_str(wgsl).unwrap();
+    assert_eq!(module.global_variables.len(), 4);
     let binding = |index| {
         module
             .global_variables
@@ -205,9 +261,10 @@ fn shader_bindings_match_the_packed_view_and_decal_records() {
         uniform.ty,
         size_of::<DecalView>(),
         &[
-            offset_of!(DecalView, clip_to_world),
+            offset_of!(DecalView, clip_to_relative),
             offset_of!(DecalView, viewport),
             offset_of!(DecalView, cluster),
+            offset_of!(DecalView, fog_camera),
         ],
     );
     assert!(matches!(
@@ -215,8 +272,8 @@ fn shader_bindings_match_the_packed_view_and_decal_records() {
         naga::TypeInner::Image {
             dim: naga::ImageDimension::D2,
             arrayed: false,
-            class: naga::ImageClass::Depth { multi: false },
-        }
+            class: naga::ImageClass::Depth { multi },
+        } if multi == multisampled
     ));
     let records = binding(2);
     assert_eq!(

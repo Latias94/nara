@@ -15,6 +15,9 @@ pub struct ReflectionProbe3d {
     /// Fraction of the half extent over which reflections fade near each face.
     /// Zero gives a hard boundary.
     pub edge_blend: f32,
+    /// Higher values take precedence where probes overlap. At equal priority, smaller
+    /// probes take precedence.
+    pub priority: i32,
 }
 
 impl ReflectionProbe3d {
@@ -24,6 +27,7 @@ impl ReflectionProbe3d {
             environment,
             half_extents,
             edge_blend: 0.25,
+            priority: 0,
         }
     }
 }

@@ -13,11 +13,61 @@ use nara_render_core::{
     },
     graph::PassId,
 };
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Frustum, Transform3d, propagate_spatial_3d, register_spatial_3d};
 
-use crate::{EnvironmentMap, Gpu3dPass, Mesh3d, Projection3d, ReflectionProbe3d, StandardMaterial};
+use crate::{
+    EnvironmentMap, Gpu3dPass, Mesh3d, PointLight, Projection3d, ReflectionProbe3d,
+    StandardMaterial,
+};
 
 use super::super::readback::{read_image, wait_for_submission};
+use super::Probe;
+
+#[test]
+fn probe_capture_orders_by_priority_size_and_entity_and_skips_singular_boxes() {
+    let mut world = World::new();
+    register_spatial_3d(&mut world);
+    let environment = EnvironmentMap::equirectangular(2, 1, vec![[1.0; 3]; 2]).unwrap();
+    for (x, extent, priority, scale) in [
+        (-2.0, 1.5, 0, Vec3::ONE),
+        (-1.0, 1.0, 0, Vec3::ONE),
+        (0.0, 1.0, 0, Vec3::ONE),
+        (1.0, 2.0, 1, Vec3::ONE),
+        (2.0, 0.5, -1, Vec3::ONE),
+        (3.0, 1.0, 2, Vec3::new(0.0, 1.0, 1.0)),
+    ] {
+        let mut probe = ReflectionProbe3d::new(environment.clone(), Vec3::splat(extent));
+        probe.priority = priority;
+        world.spawn((
+            probe,
+            Transform3d {
+                translation: Vec3::X * x,
+                scale,
+                ..Default::default()
+            },
+        ));
+    }
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    spatial.run(&mut world);
+
+    let mapping = Projection3d::default()
+        .view_mapping(
+            Mat4::from_translation(Vec3::Z * 6.0),
+            ViewportRect::new(0, 0, 64, 64).unwrap(),
+        )
+        .unwrap();
+    let frustum = Frustum::from_clip_matrix(mapping.world_to_clip_matrix()).unwrap();
+    let mut probes = Vec::new();
+    Probe::capture(&world, &[frustum], &mut probes);
+    assert_eq!(
+        probes
+            .iter()
+            .map(|probe| probe.bounds().0.x)
+            .collect::<Vec<_>>(),
+        [1.0, -1.0, 0.0, -2.0, 2.0],
+    );
+}
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -83,6 +133,8 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
         GpuDeviceRequirements {
             required_limits: wgpu::Limits {
                 max_texture_array_layers: 12,
+                max_sampled_textures_per_shader_stage: 14,
+                max_storage_buffers_per_shader_stage: 7,
                 ..Default::default()
             },
             ..Default::default()
@@ -132,7 +184,8 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
     let probed = read_image(&gpu, &render(&mut renderer, &world, 2).0);
     let red = probed[at(center)];
     assert!(red[0] > 200 && red[1] < 90 && red[2] < 30, "{red:?}");
-    let green = probed[at(center + rotation * Vec3::X * 0.8)];
+    let outer_only = at(center + rotation * Vec3::X * 0.8);
+    let green = probed[outer_only];
     assert!(
         green[1] > 185 && green[0] < 130 && green[2] < 30,
         "{green:?}"
@@ -149,32 +202,67 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
     let no_global = read_image(&gpu, &render(&mut renderer, &world, 3).0);
     assert_eq!(no_global[at(center)], red);
     assert_eq!(no_global[outside], [0, 0, 0, 255]);
-    for frame in 4..=11 {
+
+    let yellow = EnvironmentMap::equirectangular(2, 1, vec![[1.0, 1.0, 0.0]; 2]).unwrap();
+    let mut inner = ReflectionProbe3d::new(yellow, Vec3::splat(0.45));
+    inner.priority = 1;
+    let inner = world
+        .spawn((
+            inner,
+            Transform3d {
+                translation: center,
+                rotation,
+                ..Default::default()
+            },
+        ))
+        .id();
+    world.entity_mut(camera).insert(blue);
+    spatial.run(&mut world);
+    let capped = read_image(&gpu, &render(&mut renderer, &world, 4).0);
+    let interior = capped[at(center)];
+    assert!(
+        interior[0] > 230 && interior[1] > 230 && interior[2] < 8,
+        "{interior:?}"
+    );
+    assert_eq!(capped[outer_only], baseline[outer_only]);
+    assert_eq!(capped[outside], baseline[outside]);
+
+    world.entity_mut(camera).remove::<EnvironmentMap>();
+    let light_hit = Vec3::new(2.53125, 0.03125, 0.0);
+    world.spawn((
+        PointLight {
+            intensity: 0.1,
+            range: 0.75,
+            ..Default::default()
+        },
+        Transform3d::from_translation(light_hit + Vec3::Z * 0.5),
+    ));
+    spatial.run(&mut world);
+    let nested = read_image(&gpu, &render(&mut renderer, &world, 5).0);
+    assert_eq!(nested[at(center)], interior);
+    assert_eq!(nested[outer_only], no_global[outer_only]);
+    assert_eq!(nested[outside], no_global[outside]);
+    let transition = at(center + rotation * Vec3::Y * 0.39);
+    assert!(
+        nested[transition][1] > no_global[transition][1] && nested[transition][1] < interior[1],
+        "{:?} must blend {:?} and {interior:?}",
+        nested[transition],
+        no_global[transition],
+    );
+    let lit = nested[at(light_hit)];
+    assert!(lit[0] > 160 && no_global[at(light_hit)][0] == 0, "{lit:?}");
+
+    for frame in 6..=13 {
         let (image, report) = render(&mut renderer, &world, frame);
         drop(image);
         wait_for_submission(&gpu, report.submission);
         assert_eq!(report.work.created_buffer_calls, 0, "frame {frame}");
         assert_eq!(report.work.created_texture_calls, 0, "frame {frame}");
     }
-    let other_center = Vec3::new(1.6, 0.0, 0.0);
-    let yellow = EnvironmentMap::equirectangular(2, 1, vec![[1.0, 1.0, 0.0]; 2]).unwrap();
-    world.spawn((
-        ReflectionProbe3d::new(yellow, Vec3::splat(0.45)),
-        Transform3d::from_translation(other_center),
-    ));
-    world.entity_mut(camera).insert(blue);
-    spatial.run(&mut world);
-    let capped = read_image(&gpu, &render(&mut renderer, &world, 12).0);
-    assert_eq!(capped[at(other_center)], baseline[at(other_center)]);
-    assert_eq!(capped[at(center)], red);
-    world.entity_mut(camera).remove::<EnvironmentMap>();
-    let probe_only = read_image(&gpu, &render(&mut renderer, &world, 13).0);
-    let second = probe_only[at(other_center)];
-    assert!(
-        second[0] > 230 && second[1] > 230 && second[2] < 8,
-        "{second:?}"
-    );
-    assert_eq!(probe_only[at(center)], red);
+    world.get_mut::<ReflectionProbe3d>(inner).unwrap().priority = -1;
+    let reversed = read_image(&gpu, &render(&mut renderer, &world, 14).0);
+    assert_eq!(reversed[at(center)], red);
+    assert_eq!(reversed[outer_only], green);
     renderer.check_errors().unwrap();
 }
 

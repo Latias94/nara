@@ -5,10 +5,11 @@ import package::pbr::bindings::{
     occlusion_sampler, surfaces, view,
 };
 import package::pbr::brdf::{direct_brdf, fresnel};
+import package::pbr::charlie::{CharlieSmith, charlie_lambda, charlie_smith};
 import package::pbr::clusters::{cluster_lights, clustered_light_index};
 import package::pbr::fog::apply_fog;
 import package::pbr::fragment::{
-    MaterialInput, base_color, mapped_normal, material_coordinates, material_gradients,
+    MaterialGradients, MaterialInput, base_color, mapped_normal, material_coordinates, material_gradients,
     material_uv, sample_material, toward_light,
 };
 import package::pbr::ibl::{brdf_lookup, diffuse_environment, environment, environment_radiance, specular_environment};
@@ -27,11 +28,12 @@ fn gtao_visibility(pixel: vec2f) -> f32 {
 }
 
 fn specular_occlusion(no_v: f32, visibility: f32, roughness: f32) -> f32 {
-    return clamp(pow(no_v + visibility, exp2(-16.0 * roughness - 1.0)) - 1.0 + visibility, 0.0, 1.0);
+    let base = max(no_v + visibility, 0.0001);
+    let alpha = roughness * roughness;
+    return clamp(pow(base, exp2(-16.0 * alpha - 1.0)) - 1.0 + visibility, 0.0, 1.0);
 }
 
-fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibility: f32) -> vec3f {
-    let g = material_gradients(input);
+fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibility: f32, g: MaterialGradients) -> vec3f {
     let geometric = unit(cross(g.dy, g.dx), vec3f(0.0, 1.0, 0.0));
     let base_normal = unit(input.normal * select(-1.0, 1.0, front), geometric);
     if surface.flags.w != 0u {
@@ -75,11 +77,19 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibi
             let radiance = environment_radiance(n, v, spread, input.position.xy, input.world);
             sheen_light += sheen.color * radiance * (sheen_view_albedo * ao * specular_occlusion(no_v, visibility, spread));
         }
+    } else if has_sheen {
+        sheen_light += sheen.color * view.ambient.rgb * (sheen_view_albedo * ao * visibility);
     }
     var outgoing = indirect * (ao * (1.0 - sheen_strength * sheen_view_albedo));
     let rotation = shadow_rotation(input.position.xy);
     let local_range = cluster_lights(input.position.xy, input.world);
     let light_count = view.counts.w + local_range.y - local_range.x;
+    var sheen_smith: CharlieSmith;
+    var sheen_lambda = 0.0;
+    if has_sheen && no_v > 0.0 && light_count != 0u {
+        sheen_smith = charlie_smith(sheen.roughness);
+        sheen_lambda = charlie_lambda(no_v, sheen_smith);
+    }
     for (var visit = 0u; visit < light_count; visit += 1u) {
         let index = clustered_light_index(visit, local_range.x);
         let light = lights[index];
@@ -89,9 +99,9 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibi
         }
         var visibility = 1.0;
         if view.counts.z == index + 1u {
-            visibility = directional_shadow(input.world, geometric, l.xyz, rotation);
+            visibility = directional_shadow(input.world, geometric, l.xyz, rotation, g);
         } else if light.shadow_base != 0u {
-            visibility = local_shadow(light, input.world, geometric, l.xyz, rotation);
+            visibility = local_shadow(light, input.world, geometric, l.xyz, rotation, g);
         }
         let radiance = light.radiance * (l.w * visibility);
         var base_scale = 1.0;
@@ -100,8 +110,10 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibi
             if no_l > 0.0 {
                 let sheen_light_albedo = brdf_lookup(no_l, sheen.roughness).z;
                 base_scale = 1.0 - sheen_strength * max(sheen_view_albedo, sheen_light_albedo);
+                if no_v > 0.0 {
+                    sheen_light += direct_sheen(sheen, n, v, l.xyz, vec2f(no_l, no_v), sheen_lambda, sheen_smith) * radiance;
+                }
             }
-            sheen_light += direct_sheen(sheen, n, v, l.xyz) * radiance;
         }
         outgoing += direct_brdf(base, f0, metal, rough, n, v, l.xyz) * (radiance * base_scale);
         if coat.amount > 0.0 {
@@ -121,14 +133,16 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibi
 fn fs_opaque(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let surface = surfaces[draws[input.draw_index].surface_index];
     let base = base_color(input, surface);
-    return vec4(shade(input, surface, base.rgb, front, gtao_visibility(input.position.xy)), 1.0);
+    let g = material_gradients(input);
+    return vec4(shade(input, surface, base.rgb, front, gtao_visibility(input.position.xy), g), 1.0);
 }
 
 @fragment
 fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let surface = surfaces[draws[input.draw_index].surface_index];
     let base = base_color(input, surface);
-    let shaded = shade(input, surface, base.rgb, front, gtao_visibility(input.position.xy));
+    let g = material_gradients(input);
+    let shaded = shade(input, surface, base.rgb, front, gtao_visibility(input.position.xy), g);
     if base.a < surface.emissive_cutoff.w {
         discard;
     }
@@ -139,8 +153,9 @@ fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) 
 fn fs_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let surface = surfaces[draws[input.draw_index].surface_index];
     let base = base_color(input, surface);
+    let g = material_gradients(input);
     // Resolved opaque depth does not describe the transparent surface being shaded here.
-    return vec4(shade(input, surface, base.rgb, front, 1.0) * base.a, base.a);
+    return vec4(shade(input, surface, base.rgb, front, 1.0, g) * base.a, base.a);
 }
 
 @fragment

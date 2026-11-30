@@ -9,7 +9,7 @@ use nara_render_core::{
 
 use crate::MsaaSamples;
 
-use super::pipeline::DEPTH_FORMAT;
+use super::{pipeline::DEPTH_FORMAT, set_viewport};
 
 pub(super) const fn color_descriptor(
     extent: Extent2d,
@@ -85,6 +85,7 @@ impl MsaaPipelines {
         depth: RenderTargetView<'_>,
         target: RenderTargetView<'_>,
     ) {
+        let viewport = context.active_view().map(|view| view.viewport);
         let pipeline = self
             .resolve_depth
             .get_or_insert_with(|| create_pipeline(context.device, &self.shader, None));
@@ -103,6 +104,9 @@ impl MsaaPipelines {
                 }),
                 ..Default::default()
             });
+        if let Some(viewport) = viewport {
+            set_viewport(&mut pass, viewport);
+        }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &binding, &[]);
         pass.draw(0..3, 0..1);

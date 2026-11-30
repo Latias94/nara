@@ -49,6 +49,73 @@ fn ibl_bake_entry_points_match_dispatch_and_binding_layouts() {
 #[cfg(not(target_family = "wasm"))]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn charlie_sheen_lut_stays_below_saturation_at_every_angle_and_roughness() {
+    use std::{sync::mpsc, time::Duration};
+
+    use nara_render_core::gpu::GpuContext;
+
+    use crate::gpu::readback::wait_for_submission;
+
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let device = gpu.device();
+    let lut = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nara_charlie_test_lut"),
+        size: LUT_BYTES,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nara_charlie_test_readback"),
+        size: LUT_BYTES,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let bake = BakePass::new(device, &bake_shader(device), "integrate_brdf");
+    let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nara_charlie_test_lut"),
+        layout: &bake.layout,
+        entries: &[buffer_entry(5, &lut)],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&bake.pipeline);
+        pass.set_bind_group(0, &binding, &[]);
+        pass.dispatch_workgroups(LUT_SIZE.div_ceil(8), LUT_SIZE.div_ceil(8), 1);
+    }
+    encoder.copy_buffer_to_buffer(&lut, 0, &readback, 0, LUT_BYTES);
+    let submission = gpu.queue().submit([encoder.finish()]);
+    let (send, receive) = mpsc::channel();
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        send.send(result).unwrap()
+    });
+    wait_for_submission(&gpu, submission);
+    receive
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let bytes = slice.get_mapped_range().unwrap();
+    let packed: &[[u32; 2]] = bytemuck::cast_slice(&bytes);
+    let albedo = |word: u32| (word & 0xffff) as f32 / 65535.0;
+    let peak = packed
+        .iter()
+        .map(|word| albedo(word[1]))
+        .fold(0.0, f32::max);
+    assert!(peak < 1.0, "Charlie directional albedo saturated the LUT");
+    // Check the low-roughness edge as well as the broad lobe against the Smith integral.
+    let grazing = albedo(packed[3][1]);
+    assert!((0.002..0.004).contains(&grazing), "{grazing}");
+    assert!((0.44..0.49).contains(&peak), "{peak}");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
     use std::{sync::mpsc, time::Duration};
 

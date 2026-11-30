@@ -1,12 +1,5 @@
 import package::pbr::cluster_grid::ClusterView;
-
-struct ViewFog {
-    color_mode: vec4<f32>,
-    profile: vec4<f32>,
-    sun_color: vec4<f32>,
-    sun_direction: vec4<f32>,
-    near_center: vec4<f32>,
-};
+import package::pbr::fog_profile::ViewFog;
 
 struct ViewData {
     world_to_clip: mat4x4<f32>,
@@ -25,6 +18,7 @@ struct ViewData {
     sky_ground: vec4<f32>,
     fog: ViewFog,
     cluster: ClusterView,
+    // Camera reflection slot index and the first word of the probe cluster table.
     reflection_view: vec4u,
 };
 
@@ -80,6 +74,7 @@ struct SurfaceData {
 @group(0) @binding(6) var<uniform> shadow_camera: mat4x4<f32>;
 @group(0) @binding(7) var local_shadow_atlas: texture_depth_2d;
 @group(0) @binding(8) var<storage, read> local_shadow_tiles: array<LocalShadowTile>;
+@group(0) @binding(13) var<storage, read> cluster_words: array<u32>;
 
 @group(1) @binding(0) var<storage, read> draws: array<DrawData>;
 @group(1) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;

@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3};
 use nara_render_core::{
-    Extent2d, ExtractedView,
+    Extent2d, ExtractedView, RenderViewId, ViewportRect,
     gpu::{
         PooledTextureDescriptor, RenderPassContext, RenderTargetView, WgpuRenderError,
         begin_color_pass,
@@ -25,6 +25,7 @@ pub(super) const fn descriptor(extent: Extent2d) -> PooledTextureDescriptor {
 pub(super) struct GtaoPipelines {
     evaluate: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
+    pending: Option<(RenderViewId, wgpu::Buffer)>,
 }
 
 impl GtaoPipelines {
@@ -36,40 +37,70 @@ impl GtaoPipelines {
         Self {
             evaluate: create_pipeline(device, &shader, EVALUATE, "fs_gtao"),
             blur: create_pipeline(device, &shader, BLUR, "fs_gtao_blur"),
+            pending: None,
         }
+    }
+
+    pub(super) fn clear_pending(&mut self) {
+        self.pending = None;
     }
 
     /// Estimates ambient visibility from single-sample reverse-Z depth.
     pub(super) fn evaluate(
-        &self,
+        &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
         settings: GtaoSettings,
         depth: RenderTargetView<'_>,
         raw: RenderTargetView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        record(context, &self.evaluate, view, settings, depth, None, raw)
+        self.clear_pending();
+        validate_attachments(view.viewport, depth, None, raw)?;
+        let uniform = GtaoView::new(view, settings).ok_or(WgpuRenderError::InvalidTarget(
+            "3D GTAO requires a valid camera and active settings",
+        ))?;
+        let uniform = context.upload_buffer(
+            "nara_3d_gtao_view",
+            wgpu::BufferUsages::UNIFORM,
+            bytemuck::bytes_of(&uniform),
+        )?;
+        record(
+            context,
+            &self.evaluate,
+            view.viewport,
+            &uniform,
+            depth,
+            None,
+            raw,
+        );
+        // The graph records evaluate and then blur before advancing to the next view.
+        self.pending = Some((view.id, uniform));
+        Ok(())
     }
 
     /// Filters visibility against the same depth, writing the input for indirect PBR lighting.
     pub(super) fn blur(
-        &self,
+        &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        settings: GtaoSettings,
         depth: RenderTargetView<'_>,
         raw: RenderTargetView<'_>,
         filtered: RenderTargetView<'_>,
     ) -> Result<(), WgpuRenderError> {
+        let (_, uniform) = self.pending.take().filter(|(id, _)| *id == view.id).ok_or(
+            WgpuRenderError::InvalidTarget("3D GTAO blur requires evaluation of the same view"),
+        )?;
+        validate_attachments(view.viewport, depth, Some(raw), filtered)?;
         record(
             context,
             &self.blur,
-            view,
-            settings,
+            view.viewport,
+            &uniform,
             depth,
             Some(raw),
             filtered,
-        )
+        );
+        Ok(())
     }
 }
 
@@ -79,7 +110,8 @@ struct GtaoView {
     clip_to_relative: [[f32; 4]; 4],
     viewport: [u32; 4],
     orthographic_view_intensity: [f32; 4],
-    depth_axis_radius: [f32; 4],
+    radius: f32,
+    padding: [f32; 3],
 }
 
 impl GtaoView {
@@ -108,21 +140,19 @@ impl GtaoView {
                 viewport.physical_height,
             ],
             orthographic_view_intensity: orthographic_view.extend(settings.intensity).to_array(),
-            depth_axis_radius: camera.depth_axis.extend(settings.radius).to_array(),
+            radius: settings.radius,
+            padding: [0.0; 3],
         })
     }
 }
 
-fn record(
-    context: &mut RenderPassContext<'_>,
-    pipeline: &wgpu::RenderPipeline,
-    view: &ExtractedView,
-    settings: GtaoSettings,
+fn validate_attachments(
+    viewport: ViewportRect,
     depth: RenderTargetView<'_>,
     raw: Option<RenderTargetView<'_>>,
     output: RenderTargetView<'_>,
 ) -> Result<(), WgpuRenderError> {
-    validate_viewport(view.viewport, output.extent)?;
+    validate_viewport(viewport, output.extent)?;
     if output.format != FORMAT
         || depth.format != DEPTH_FORMAT
         || depth.extent != output.extent
@@ -132,19 +162,23 @@ fn record(
             "invalid 3D GTAO attachments",
         ));
     }
-    let uniform = GtaoView::new(view, settings).ok_or(WgpuRenderError::InvalidTarget(
-        "3D GTAO requires a valid camera and active settings",
-    ))?;
-    let uniform = context.upload_buffer(
-        "nara_3d_gtao_view",
-        wgpu::BufferUsages::UNIFORM,
-        bytemuck::bytes_of(&uniform),
-    )?;
+    Ok(())
+}
+
+fn record(
+    context: &mut RenderPassContext<'_>,
+    pipeline: &wgpu::RenderPipeline,
+    viewport: ViewportRect,
+    uniform: &wgpu::Buffer,
+    depth: RenderTargetView<'_>,
+    raw: Option<RenderTargetView<'_>>,
+    output: RenderTargetView<'_>,
+) {
     let shared = [
         wgpu::BindGroupEntry {
             binding: 0,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &uniform,
+                buffer: uniform,
                 offset: 0,
                 size: wgpu::BufferSize::new(size_of::<GtaoView>() as u64),
             }),
@@ -182,13 +216,12 @@ fn record(
             label,
             wgpu::LoadOp::Clear(wgpu::Color::WHITE),
         );
-        set_viewport(&mut pass, view.viewport);
+        set_viewport(&mut pass, viewport);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &binding, &[]);
         pass.draw(0..3, 0..1);
     }
     context.record_draw_calls(1);
-    Ok(())
 }
 
 fn create_pipeline(

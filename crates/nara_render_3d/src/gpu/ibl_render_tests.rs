@@ -531,7 +531,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
     };
     use nara_render_core::gpu::GpuDeviceRequirements;
 
-    use crate::{ProceduralSky, Skybox};
+    use crate::{AmbientLight, ProceduralSky, Skybox};
 
     let mut world = World::new();
     world.insert_resource(HdrSettings::default());
@@ -755,7 +755,44 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
         "{direct_base:?} -> {direct_sheen:?}"
     );
 
+    world
+        .entity_mut(quad)
+        .insert(mesh(Vec3::new(0.99_f32.sqrt(), 0.0, 0.1)));
+    let grazing = render(
+        &mut world,
+        Material3dDescriptor {
+            base_color: Color::BLACK,
+            metallic: 1.0,
+            sheen_color: Vec3::X,
+            sheen_roughness: 0.07,
+            ..white.clone()
+        },
+    )
+    .0[36];
+    // Red encodes approximately 0.084 linear radiance for the grazing Smith lobe.
+    assert!((75..=89).contains(&grazing[0]), "{grazing:?}");
+    assert_eq!(&grazing[1..3], &[0, 0]);
+    world
+        .entity_mut(quad)
+        .insert(mesh(Vec3::new(0.96, 0.0, 0.28)));
     world.despawn(sun);
+    let ambient = world
+        .spawn(AmbientLight {
+            intensity: 0.4,
+            ..Default::default()
+        })
+        .id();
+    let ambient_base = render(&mut world, white.clone()).0[36];
+    let ambient_sheen = render(&mut world, fabric.clone()).0[36];
+    assert!(ambient_base[0] > 128);
+    assert!(
+        ambient_base[0].abs_diff(ambient_sheen[0]) <= 1
+            && ambient_base[1].saturating_sub(ambient_sheen[1]) >= 12
+            && ambient_sheen[1] == ambient_sheen[2],
+        "ambient-only sheen: {ambient_base:?} -> {ambient_sheen:?}"
+    );
+
+    world.despawn(ambient);
     let sky = Color::rgb(0.4, 0.4, 0.4);
     world.entity_mut(camera).insert(Skybox {
         procedural: Some(ProceduralSky {
@@ -874,7 +911,7 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
     spatial.add_systems(propagate_spatial_3d);
     spatial.run(&mut world);
 
-    let extent = Extent2d::new(64, 64).unwrap();
+    let extent = Extent2d::new(96, 96).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let eye = Vec3::new(3.0, 4.0, 6.0);

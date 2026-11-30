@@ -3,6 +3,37 @@ use nara_core::{Color, Vec3};
 
 use crate::{Fog3d, FogMode3d};
 
+use super::scene::Camera;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct FogCamera {
+    eye: [f32; 4],
+    forward: [f32; 4],
+    settings: ViewFog,
+}
+
+impl FogCamera {
+    pub(super) fn new(camera: Camera, settings: ViewFog) -> Self {
+        // Orthographic reconstruction is relative to the near plane. The fourth component
+        // still distinguishes orthographic rays from perspective rays starting at the eye.
+        let origin = if camera.eye.w == 0.0 {
+            camera.near_center.extend(0.0)
+        } else {
+            camera.eye
+        };
+        Self {
+            eye: origin.to_array(),
+            forward: camera.forward.extend(0.0).to_array(),
+            settings,
+        }
+    }
+
+    pub(super) fn origin(&self) -> Vec3 {
+        Vec3::from_slice(&self.eye)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
 pub(super) struct ViewFog {

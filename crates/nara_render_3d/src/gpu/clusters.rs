@@ -12,6 +12,7 @@ const ROWS: usize = 9;
 const SLICES: usize = 24;
 const CELLS: usize = COLUMNS * ROWS * SLICES;
 const HEADER_WORDS: usize = CELLS + 1;
+const ROUNDING_SLACK: f64 = 2.0e-6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -24,6 +25,7 @@ pub(super) struct ClusterView {
 pub(super) struct ClusterGrid {
     pub(super) view: ClusterView,
     camera: Camera,
+    finite_span: Option<f64>,
     columns: [[f64; 4]; COLUMNS + 1],
     rows: [[f64; 4]; ROWS + 1],
 }
@@ -31,15 +33,21 @@ pub(super) struct ClusterGrid {
 impl ClusterGrid {
     pub(super) fn new(camera: Camera, viewport: ViewportRect) -> Self {
         let clip = camera.mapping.world_to_clip_matrix();
-        let far = camera.mapping.clip_to_world_matrix().w_axis;
-        let finite_span = camera.distance(far.truncate() / far.w);
+        let axis = camera.depth_axis.as_dvec3();
+        // Reverse-Z reaches its far plane at clip.z = 0. For an infinite projection,
+        // that row has no spatial normal.
+        let far = clip.row(2).as_dvec4();
+        let normal = far.truncate();
+        let far_scale = -normal.dot(axis) / axis.length_squared();
+        let finite_span = (far_scale > 0.0)
+            .then(|| (normal.dot(camera.near_center.as_dvec3()) + far.w) / far_scale)
+            .filter(|span| span.is_finite() && *span > 0.0);
         // The last slice is open-ended for infinite cameras. Lights beyond this nominal
         // extent share that slice and still participate in the exact per-fragment test.
-        let span = if finite_span.is_finite() && finite_span >= f32::MIN_POSITIVE {
-            finite_span
-        } else {
-            1_024.0
-        };
+        let span = finite_span
+            .map(|span| span as f32)
+            .filter(|span| span.is_finite() && *span >= f32::MIN_POSITIVE)
+            .unwrap_or(1_024.0);
         let eye_depth = camera.distance(camera.eye.truncate()).abs();
         let near = if camera.eye.w != 0.0 && eye_depth.is_finite() {
             eye_depth
@@ -63,6 +71,7 @@ impl ClusterGrid {
                 depth: camera.depth_axis.extend(scale).to_array(),
             },
             camera,
+            finite_span,
             columns: split_planes(clip.row(0), clip.row(3)),
             rows: split_planes(-clip.row(1), clip.row(3)),
         }
@@ -71,14 +80,27 @@ impl ClusterGrid {
     pub(super) fn sphere(&self, center: Vec3, radius: f32) -> Option<ClusterSpan> {
         let center = center.as_dvec3();
         let radius = f64::from(radius);
-        let delta = center - self.camera.near_center.as_dvec3();
+        let near_center = self.camera.near_center.as_dvec3();
         let axis = self.camera.depth_axis.as_dvec3();
-        let distance = delta.dot(axis);
+        let distance = (center - near_center).dot(axis);
         // Keep the exact boundary and account for rounding in the shader's f32 dot product.
-        let slack = (delta.abs().dot(axis.abs()) + radius) * 2.0e-6;
+        let slack = ((center.abs() + near_center.abs()).dot(axis.abs()) + radius) * ROUNDING_SLACK;
         let depth_radius = radius * axis.length() + slack;
         if distance + depth_radius < 0.0 {
             return None;
+        }
+        if let Some(span) = self.finite_span
+            && distance - depth_radius > span
+        {
+            // An externally constructed mapping may have an oblique far plane.
+            let far = self.camera.mapping.world_to_clip_matrix().row(2).as_dvec4();
+            let normal = far.truncate();
+            let far_radius = radius * normal.length();
+            let slack =
+                (normal.abs().dot(center.abs()) + far.w.abs() + far_radius) * ROUNDING_SLACK;
+            if normal.dot(center) + far.w < -far_radius - slack {
+                return None;
+            }
         }
         Some(ClusterSpan {
             columns: overlap(&self.columns, center.to_array(), radius)?,
@@ -125,7 +147,7 @@ fn split_planes<const N: usize>(axis: Vec4, w: Vec4) -> [[f64; 4]; N] {
 fn overlap(planes: &[[f64; 4]], center: [f64; 3], radius: f64) -> Option<Range<usize>> {
     let inside = |plane: &[f64; 4], sign: f64| {
         let [x, y, z] = std::array::from_fn(|i| plane[i] * center[i]);
-        let slack = (x.abs() + y.abs() + z.abs() + plane[3].abs() + radius) * 2.0e-6;
+        let slack = (x.abs() + y.abs() + z.abs() + plane[3].abs() + radius) * ROUNDING_SLACK;
         sign * (x + y + z + plane[3]) >= -radius - slack
     };
     // The outer side of each strip is the same homogeneous plane as its neighbor's inner side.
@@ -160,46 +182,89 @@ pub(super) struct ClusterLists {
 }
 
 impl ClusterLists {
+    const CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D cluster lists");
+
     pub(super) fn pack(
         &mut self,
         entries: impl Iterator<Item = (u32, ClusterSpan)>,
         max_binding_bytes: u64,
     ) -> Result<&[u32], WgpuRenderError> {
-        const CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D cluster lists");
         self.words.clear();
+        self.append_table(entries, max_binding_bytes)?;
+        Ok(&self.words)
+    }
+
+    pub(super) fn pack_view(
+        &mut self,
+        lights: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
+        probes: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
+        max_binding_bytes: u64,
+    ) -> Result<(&[u32], u32), WgpuRenderError> {
+        self.words.clear();
+        if let Some(lights) = lights {
+            self.append_table(lights, max_binding_bytes)?;
+        }
+        // The shader adds this base to the probe table's relative header offsets.
+        let probe_offset = if let Some(probes) = probes {
+            let offset = self.words.len() as u32;
+            self.append_table(probes, max_binding_bytes)?;
+            offset
+        } else {
+            0
+        };
+        Ok((&self.words, probe_offset))
+    }
+
+    fn append_table(
+        &mut self,
+        entries: impl Iterator<Item = (u32, ClusterSpan)>,
+        max_binding_bytes: u64,
+    ) -> Result<(), WgpuRenderError> {
+        let start = self.words.len();
+        let max_words = (max_binding_bytes / size_of::<u32>() as u64).min(u64::from(u32::MAX));
+        let table_limit = (max_words as usize)
+            .checked_sub(start)
+            .ok_or(Self::CAPACITY)?;
+        if table_limit < HEADER_WORDS {
+            return Err(Self::CAPACITY);
+        }
         self.spans.clear();
-        self.words.try_reserve(HEADER_WORDS).map_err(|_| CAPACITY)?;
-        self.words.resize(HEADER_WORDS, 0);
+        self.words
+            .try_reserve(HEADER_WORDS)
+            .map_err(|_| Self::CAPACITY)?;
+        self.words.resize(start + HEADER_WORDS, 0);
+        let header = &mut self.words[start..];
         for (index, span) in entries {
             for cell in span.cells() {
-                self.words[cell + 1] = self.words[cell + 1].checked_add(1).ok_or(CAPACITY)?;
+                header[cell + 1] = header[cell + 1].checked_add(1).ok_or(Self::CAPACITY)?;
             }
-            self.spans.try_reserve(1).map_err(|_| CAPACITY)?;
+            self.spans.try_reserve(1).map_err(|_| Self::CAPACITY)?;
             self.spans.push((index, span));
         }
         let mut end = HEADER_WORDS as u32;
-        for offset in &mut self.words {
-            end = end.checked_add(*offset).ok_or(CAPACITY)?;
+        for offset in header {
+            end = end.checked_add(*offset).ok_or(Self::CAPACITY)?;
             *offset = end;
         }
-        if u64::from(end) * size_of::<u32>() as u64 > max_binding_bytes {
-            return Err(CAPACITY);
+        if end as usize > table_limit {
+            return Err(Self::CAPACITY);
         }
         self.words
             .try_reserve(end as usize - HEADER_WORDS)
-            .map_err(|_| CAPACITY)?;
-        self.words.resize(end as usize, 0);
+            .map_err(|_| Self::CAPACITY)?;
+        self.words.resize(start + end as usize, 0);
+        let table = &mut self.words[start..];
         for (index, span) in &self.spans {
             for cell in span.cells() {
-                let offset = self.words[cell];
-                self.words[cell] = offset + 1;
-                self.words[offset as usize] = *index;
+                let offset = table[cell];
+                table[cell] = offset + 1;
+                table[offset as usize] = *index;
             }
         }
         // The forward cursors ended at the start of the next cell. Restore the start table.
-        self.words.copy_within(0..CELLS, 1);
-        self.words[0] = HEADER_WORDS as u32;
-        Ok(&self.words)
+        table.copy_within(0..CELLS, 1);
+        table[0] = HEADER_WORDS as u32;
+        Ok(())
     }
 }
 

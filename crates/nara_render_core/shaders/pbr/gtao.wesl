@@ -1,6 +1,6 @@
+import package::core::math::{PI, unit};
 import package::post::fullscreen::fullscreen_position;
 
-const PI: f32 = 3.14159265359;
 const SLICE_COUNT: u32 = 4u;
 const STEP_COUNT: u32 = 6u;
 const MAX_RADIUS_PIXELS: f32 = 96.0;
@@ -9,7 +9,7 @@ struct GtaoView {
     clip_to_relative: mat4x4f,
     viewport: vec4u,
     orthographic_view_intensity: vec4f,
-    depth_axis_radius: vec4f,
+    radius: f32,
 }
 
 @group(0) @binding(0) var<uniform> gtao_view: GtaoView;
@@ -80,6 +80,12 @@ fn surface_tangent(
     return fallback;
 }
 
+fn surface_normal(pixel: vec2i, center: vec3f, depth: f32, right: vec3f, down: vec3f) -> vec3f {
+    let slope_x = surface_tangent(pixel, vec2i(1, 0), center, depth, right);
+    let slope_y = surface_tangent(pixel, vec2i(0, 1), center, depth, down);
+    return unit(cross(slope_y, slope_x), vec3f(0.0));
+}
+
 fn horizon_sample(
     pixel: vec2i,
     center: vec3f,
@@ -127,14 +133,10 @@ fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) f32 {
     }
     let right = pixel_tangent(homogeneous, 0u, 2.0 / f32(gtao_view.viewport.z));
     let down = pixel_tangent(homogeneous, 1u, -2.0 / f32(gtao_view.viewport.w));
-    let slope_x = surface_tangent(pixel, vec2i(1, 0), center, depth, right);
-    let slope_y = surface_tangent(pixel, vec2i(0, 1), center, depth, down);
-    let normal_cross = cross(slope_y, slope_x);
-    let normal_length = length(normal_cross);
-    if !(normal_length > 0.0) {
+    var normal = surface_normal(pixel, center, depth, right, down);
+    if all(normal == vec3f(0.0)) {
         return 1.0;
     }
-    var normal = normal_cross / normal_length;
     if dot(normal, toward_camera) < 0.0 {
         normal = -normal;
     }
@@ -142,7 +144,7 @@ fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) f32 {
     let local = vec2f(pixel - vec2i(gtao_view.viewport.xy));
     // Interleaved gradient noise rotates each pixel's slices without temporal shimmer.
     let rotation = fract(52.9829189 * fract(dot(local, vec2f(0.06711056, 0.00583715))));
-    let radius = gtao_view.depth_axis_radius.w;
+    let radius = gtao_view.radius;
     var open_total = 0.0;
     var occluded = 0.0;
     for (var slice = 0u; slice < SLICE_COUNT; slice += 1u) {
@@ -212,14 +214,16 @@ fn fs_gtao_blur(@builtin(position) fragment: vec4f) -> @location(0) f32 {
     let center = homogeneous.xyz / homogeneous.w;
     let right = pixel_tangent(homogeneous, 0u, 2.0 / f32(gtao_view.viewport.z));
     let down = pixel_tangent(homogeneous, 1u, -2.0 / f32(gtao_view.viewport.w));
-    let pixel_width = max(length(right), length(down));
-    let radius = gtao_view.depth_axis_radius.w;
-    let depth_sigma = max(1e-5, clamp(1.5 * pixel_width, 0.035 * radius, 0.125 * radius));
-    let depth_axis = gtao_view.depth_axis_radius.xyz;
-
+    let normal = surface_normal(pixel, center, depth, right, down);
     var sum = textureLoad(raw_visibility, pixel, 0).r;
+    if all(normal == vec3f(0.0)) {
+        return sum;
+    }
+    let pixel_width = max(length(right), length(down));
+    let plane_sigma = max(1e-5, min(1.5 * pixel_width, 0.125 * gtao_view.radius));
+
     var weight_sum = 1.0;
-    // A two-pixel diamond weights neighbors by distance in pixels and linear depth.
+    // Weight a two-pixel diamond by screen distance and separation from the center tangent plane.
     for (var y = -2; y <= 2; y += 1) {
         let span = 2 - abs(y);
         for (var x = -span; x <= span; x += 1) {
@@ -232,8 +236,8 @@ fn fs_gtao_blur(@builtin(position) fragment: vec4f) -> @location(0) f32 {
                 continue;
             }
             let delta = position_at(neighbor, neighbor_depth) - center;
-            let depth_distance = dot(delta, depth_axis) / depth_sigma;
-            let weight = exp2(-0.5 * f32(x * x + y * y) - 2.0 * depth_distance * depth_distance);
+            let plane_distance = abs(dot(delta, normal)) / plane_sigma;
+            let weight = exp2(-0.5 * f32(x * x + y * y) - 2.0 * plane_distance * plane_distance);
             sum += weight * textureLoad(raw_visibility, neighbor, 0).r;
             weight_sum += weight;
         }

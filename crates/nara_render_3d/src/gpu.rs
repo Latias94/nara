@@ -9,6 +9,7 @@ use nara_render_core::{
         WgpuRenderError, begin_color_pass, premultiplied_clear_color,
     },
 };
+use nara_scene::spatial::Frustum;
 
 mod batch;
 mod clusters;
@@ -39,7 +40,7 @@ mod vfx;
 
 use batch::{DrawBatch, ViewBatches, ViewDraws};
 use clusters::ClusterLists;
-use decals::{DecalScene, GpuDecals};
+use decals::{DecalScene, DecalTargets, GpuDecals};
 use frame::FrameData;
 use gtao::GtaoPipelines;
 use ibl::IblCache;
@@ -84,8 +85,12 @@ impl RenderViewPass for Gpu3dPass {
 
     fn abort_frame(&mut self) {
         self.uploaded = None;
+        self.vfx.abort_frame();
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.abort_frame();
+            if let Some(gtao) = &mut gpu.gtao {
+                gtao.clear_pending();
+            }
             gpu.color_bindings = None;
             gpu.commands.clear();
             gpu.shadow_commands.clear();
@@ -102,8 +107,15 @@ impl RenderViewPass for Gpu3dPass {
         }
         if !self.scene.views.is_empty() {
             self.vfx_scene.capture(world);
-            self.decal_scene.capture(world);
         }
+        let decal_frusta = self.scene.view_order.iter().filter_map(|&id| {
+            let batches = self.draws.view(id).ok()?;
+            if batches.opaque().is_empty() {
+                return None;
+            }
+            Frustum::from_clip_matrix(batches.camera.mapping.world_to_clip_matrix())
+        });
+        self.decal_scene.capture(world, decal_frusta);
     }
 
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
@@ -126,24 +138,26 @@ impl RenderViewPass for Gpu3dPass {
             );
             return Ok(());
         }
+        let batches = self.draws.view(view.id)?;
+        let settings = self.scene.views.get(&view.id);
+        let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
+        let transparent = !batches.transparent().is_empty() || !self.vfx_scene.is_empty();
         if step == schedule::DECALS {
-            let resolves = self
-                .scene
-                .views
-                .get(&view.id)
-                .is_some_and(|settings| settings.samples == MsaaSamples::X4)
-                && self.draws.view(view.id)?.transparent().is_empty()
-                && self.vfx_scene.is_empty();
+            let resolve = (samples == MsaaSamples::X4 && !transparent)
+                .then(|| pass.write(1))
+                .transpose()?
+                .map(|output| output.target);
             return self.decals.record(
                 context,
                 &self.decal_scene,
                 view,
-                pass.read(0)?.target,
-                pass.write(0)?.target,
-                resolves
-                    .then(|| pass.write(1))
-                    .transpose()?
-                    .map(|output| output.target),
+                self.scene.view_fog(view.id, batches.camera),
+                DecalTargets {
+                    depth: pass.read(0)?.target,
+                    color: pass.write(0)?.target,
+                    resolve,
+                },
+                self.frame,
             );
         }
         if self
@@ -154,7 +168,6 @@ impl RenderViewPass for Gpu3dPass {
             self.gpu = None;
             self.uploaded = None;
         }
-        let batches = self.draws.view(view.id)?;
         if step == schedule::DEPTH && batches.opaque().is_empty() {
             begin_depth_pass(
                 context.encoder,
@@ -164,11 +177,8 @@ impl RenderViewPass for Gpu3dPass {
             return Ok(());
         }
 
-        let settings = self.scene.views.get(&view.id);
         let background = settings.and_then(|view| view.background.as_ref());
-        let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
         let decals = schedule::has_decals(self, batches);
-        let transparent = !batches.transparent().is_empty() || !self.vfx_scene.is_empty();
         let gpu = self
             .gpu
             .get_or_insert_with(|| DeviceData::new(context.device));
@@ -189,7 +199,7 @@ impl RenderViewPass for Gpu3dPass {
                 return if step == schedule::GTAO {
                     pipelines.evaluate(context, view, ao, depth, output)
                 } else {
-                    pipelines.blur(context, view, ao, depth, pass.read(1)?.target, output)
+                    pipelines.blur(context, view, depth, pass.read(1)?.target, output)
                 };
             }
             schedule::IBL_BAKE => {
@@ -258,8 +268,8 @@ impl RenderViewPass for Gpu3dPass {
                     context,
                     &self.vfx_scene,
                     view,
-                    pass.write(0)?.target,
-                    pass.read(0)?.target,
+                    pass,
+                    self.scene.view_fog(view.id, batches.camera),
                     self.frame,
                 )?;
                 gpu.record_transparent(context, record, pass, vfx)

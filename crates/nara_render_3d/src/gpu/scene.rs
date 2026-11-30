@@ -1,4 +1,4 @@
-use std::{cell::OnceCell, collections::HashMap, ops::Range, sync::Arc};
+use std::{cell::OnceCell, collections::HashMap, f32::consts::FRAC_PI_4, ops::Range, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
@@ -71,7 +71,29 @@ impl LightData {
 
     pub(super) fn sphere(&self) -> (Vec3, f32) {
         let sphere = Vec4::from_array(self.position_range);
-        (sphere.truncate(), sphere.w)
+        let position = sphere.truncate();
+        let range = sphere.w;
+        if self.kind != Self::SPOT {
+            return (position, range);
+        }
+
+        // A spherical sector's smallest enclosing sphere either touches its tip and rim
+        // or is centered on the rim plane. At a hemisphere the center is the light itself.
+        let direction = Vec4::from_array(self.direction_outer);
+        let cosine = direction.w.max(0.0);
+        let angle = self.shadow_outer_angle;
+        let (offset, radius) = if angle <= FRAC_PI_4 {
+            let radius = range / (2.0 * cosine);
+            (radius, radius)
+        } else {
+            (range * cosine, range * angle.sin())
+        };
+        let center = position + direction.truncate() * offset;
+        if center.is_finite() {
+            (center, radius)
+        } else {
+            (position, range)
+        }
     }
 
     pub(super) fn local_shadow(&self) -> Option<LocalShadowLight> {
@@ -107,6 +129,7 @@ pub(super) struct ViewData {
     sky_ground: [f32; 4],
     fog: ViewFog,
     pub(super) cluster: ClusterView,
+    // Camera index in the reflection slot table, then the probe table's word offset.
     pub(super) reflection_view: [u32; 4],
 }
 
@@ -484,9 +507,25 @@ impl Scene {
         }
     }
 
+    pub(super) fn view_fog(&self, id: RenderViewId, camera: Camera) -> ViewFog {
+        let Some(fog) = self.views.get(&id).and_then(|settings| settings.fog) else {
+            return ViewFog::default();
+        };
+        let toward_sun = self
+            .lights
+            .first()
+            .filter(|light| light.kind == LightData::DIRECTIONAL)
+            .map_or(Vec3::ZERO, |light| {
+                -Vec4::from_array(light.direction_outer).truncate()
+            });
+        ViewFog::new(fog, camera.near_center, toward_sun)
+    }
+
     pub(super) fn view_data(&self, view: &ExtractedView, camera: Camera) -> ViewData {
-        let settings = self.views.get(&view.id);
-        let background = settings.and_then(|settings| settings.background.as_ref());
+        let background = self
+            .views
+            .get(&view.id)
+            .and_then(|settings| settings.background.as_ref());
         let mut data = ViewData {
             world_to_clip: camera.mapping.world_to_clip_matrix().to_cols_array_2d(),
             clip_to_world: camera.mapping.clip_to_world_matrix().to_cols_array_2d(),
@@ -499,18 +538,9 @@ impl Scene {
                 0,
                 self.directional_count as u32,
             ],
+            fog: self.view_fog(view.id, camera),
             ..ViewData::zeroed()
         };
-        if let Some(fog) = settings.and_then(|settings| settings.fog) {
-            let toward_sun = self
-                .lights
-                .first()
-                .filter(|light| light.kind == LightData::DIRECTIONAL)
-                .map_or(Vec3::ZERO, |light| {
-                    -Vec4::from_array(light.direction_outer).truncate()
-                });
-            data.fog = ViewFog::new(fog, camera.near_center, toward_sun);
-        }
         if let Some(sky) = background {
             data.sky_color = sky_color(sky.color);
             if sky.hdr.is_some() {
@@ -687,7 +717,7 @@ pub(super) fn index_ranges(
 
 #[cfg(test)]
 mod tests {
-    use std::f32::consts::FRAC_PI_2;
+    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_6};
 
     use super::*;
 
@@ -724,6 +754,41 @@ mod tests {
             assert_eq!(light.radiance, [1.0; 3]);
             let valid = light.kind == LightData::POINT && light.position_range[3] == 10.0;
             assert_eq!(light.shadow_base, u32::from(valid));
+        }
+    }
+
+    #[test]
+    fn spot_cluster_bounds_enclose_the_spherical_sector_tightly() {
+        let position = Vec3::new(3.0, -4.0, 2.0);
+        let direction = Vec3::new(0.6, 0.8, 0.0);
+        let range = 10.0;
+        let sqrt_3 = 3.0_f32.sqrt();
+        for (angle, offset, radius) in [
+            (0.0, 0.5, 0.5),
+            (FRAC_PI_6, 1.0 / sqrt_3, 1.0 / sqrt_3),
+            (FRAC_PI_4, FRAC_1_SQRT_2, FRAC_1_SQRT_2),
+            (FRAC_PI_3, 0.5, sqrt_3 * 0.5),
+            (FRAC_PI_2, 0.0, 1.0),
+        ] {
+            let light = LightData {
+                position_range: position.extend(range).to_array(),
+                direction_outer: direction.extend(angle.cos()).to_array(),
+                kind: LightData::SPOT,
+                shadow_outer_angle: angle,
+                ..LightData::zeroed()
+            };
+            let (center, actual_radius) = light.sphere();
+            assert!(center.abs_diff_eq(position + direction * (range * offset), 1.0e-5));
+            assert!((actual_radius - range * radius).abs() < 1.0e-5);
+            let rim = position + (direction * angle.cos() + Vec3::Z * angle.sin()) * range;
+            for point in [position, position + direction * range, rim] {
+                assert!(point.distance(center) <= actual_radius + 1.0e-5);
+            }
+            let point = LightData {
+                kind: LightData::POINT,
+                ..light
+            };
+            assert_eq!(point.sphere(), (position, range));
         }
     }
 

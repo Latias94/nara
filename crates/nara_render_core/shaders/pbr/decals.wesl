@@ -1,10 +1,13 @@
+import package::core::math::unit;
 import package::pbr::cluster_grid::{ClusterView, cluster_cell};
+import package::pbr::fog_profile::{FogCamera, apply_fog_with};
 import package::post::fullscreen::fullscreen_position;
 
 struct DecalView {
-    clip_to_world: mat4x4f,
-    viewport: vec4f,
+    clip_to_relative: mat4x4f,
+    viewport: vec4u,
     cluster: ClusterView,
+    fog_camera: FogCamera,
 }
 
 struct DecalData {
@@ -35,7 +38,47 @@ fn vs_fullscreen(@builtin(vertex_index) index: u32) -> DecalVertex {
     return output;
 }
 
-fn decal_coverage(decal: DecalData, world: vec3f) -> f32 {
+fn depth_at(pixel: vec2i, sample: u32) -> f32 {
+    let local = pixel - vec2i(decal_view.viewport.xy);
+    if any(local < vec2i(0)) || any(local >= vec2i(decal_view.viewport.zw)) {
+        return 0.0;
+    }
+    @if(DECAL_MSAA) return textureLoad(decal_depth_msaa, pixel, sample);
+    @if(!DECAL_MSAA) return textureLoad(decal_depth, pixel, 0);
+}
+
+fn depth_slope_error(center: f32, neighbor: f32, outer: f32) -> f32 {
+    let slope = neighbor - center;
+    if outer == 0.0 {
+        return abs(slope);
+    }
+    // Raster depth is affine within a triangle, including at matching MSAA samples.
+    return abs(slope - (outer - neighbor)) + 0.05 * abs(slope);
+}
+
+fn surface_tangent(
+    pixel: vec2i, axis: vec2i, ndc_per_pixel: vec2f, relative: vec3f, depth: f32, sample: u32,
+) -> vec3f {
+    let before = depth_at(pixel - axis, sample);
+    let after = depth_at(pixel + axis, sample);
+    var side = 1.0;
+    var neighbor_depth = after;
+    if before > 0.0 && (after == 0.0 ||
+        depth_slope_error(depth, before, depth_at(pixel - 2 * axis, sample)) <
+            depth_slope_error(depth, after, depth_at(pixel + 2 * axis, sample))) {
+        side = -1.0;
+        neighbor_depth = before;
+    }
+    if !(neighbor_depth > 0.0) {
+        return vec3f(0.0);
+    }
+    let step = vec2f(axis) * ndc_per_pixel * side;
+    let delta = decal_view.clip_to_relative * vec4f(step, neighbor_depth - depth, 0.0);
+    // The positive perspective divisor does not change the tangent direction.
+    return unit((delta.xyz - relative * delta.w) * side, vec3f(0.0));
+}
+
+fn decal_footprint(decal: DecalData, world: vec3f) -> f32 {
     // Subtract the world-space center before scaling thin decals into local space.
     let local = abs(decal.local_from_center * (world - decal.center.xyz));
     if !all(local <= vec3f(1.0)) {
@@ -48,44 +91,72 @@ fn decal_coverage(decal: DecalData, world: vec3f) -> f32 {
             return 0.0;
         }
     }
+    let depth_fade = smoothstep(0.0, 0.2, 1.0 - local.z);
+    var footprint = 1.0;
     if decal.feather > 0.0 {
-        return smoothstep(0.0, decal.feather, 1.0 - distance);
+        footprint = smoothstep(0.0, decal.feather, 1.0 - distance);
     }
-    return 1.0;
+    return footprint * depth_fade;
 }
 
 @fragment
 fn fs_decals(fragment: DecalVertex, @if(DECAL_MSAA) @builtin(sample_index) sample: u32) -> @location(0) vec4f {
     let pixel = vec2i(fragment.position.xy);
     let center = vec2f(pixel) + 0.5;
-    @if(DECAL_MSAA) let depth = textureLoad(decal_depth_msaa, pixel, sample);
-    @if(!DECAL_MSAA) let depth = textureLoad(decal_depth, pixel, 0);
+    @if(!DECAL_MSAA) let sample = 0u;
+    let depth = depth_at(pixel, sample);
     if !(depth > 0.0) {
         discard;
     }
 
+    let ndc_per_pixel = vec2f(2.0, -2.0) / vec2f(decal_view.viewport.zw);
     @if(DECAL_MSAA) let clip = fragment.clip;
-    @if(!DECAL_MSAA) let uv = (center - decal_view.viewport.xy) * decal_view.viewport.zw;
-    @if(!DECAL_MSAA) let clip = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
-    let homogeneous = decal_view.clip_to_world * vec4f(clip, depth, 1.0);
+    @if(!DECAL_MSAA) let clip = (center - vec2f(decal_view.viewport.xy)) * ndc_per_pixel + vec2f(-1.0, 1.0);
+    let homogeneous = decal_view.clip_to_relative * vec4f(clip, depth, 1.0);
     if !(homogeneous.w > 0.0) {
         discard;
     }
-    let world = homogeneous.xyz / homogeneous.w;
+    let relative = homogeneous.xyz / homogeneous.w;
+    let world = relative + decal_view.fog_camera.eye.xyz;
     let cell = cluster_cell(center, world, decal_view.cluster);
     let start = decal_clusters[cell];
     var end = decal_clusters[cell + 1u];
-
+    if start == end {
+        discard;
+    }
     // Lists are ordered bottom to top. Accumulate premultiplied color from the top down.
+    var normal = vec3f(0.0);
     var result = vec4f(0.0);
     while end > start && result.a < 1.0 {
         end -= 1u;
         let decal = decals[decal_clusters[end]];
-        let weight = (1.0 - result.a) * decal.color.a * decal_coverage(decal, world);
+        let footprint = decal_footprint(decal, world);
+        if footprint == 0.0 {
+            continue;
+        }
+        if all(normal == vec3f(0.0)) {
+            let tangent_x = surface_tangent(pixel, vec2i(1, 0), ndc_per_pixel, relative, depth, sample);
+            let tangent_y = surface_tangent(pixel, vec2i(0, 1), ndc_per_pixel, relative, depth, sample);
+            normal = unit(cross(tangent_y, tangent_x), vec3f(0.0));
+            if all(normal == vec3f(0.0)) {
+                discard;
+            }
+        }
+        let inverse = decal.local_from_center;
+        let projector = unit(vec3f(inverse[0].z, inverse[1].z, inverse[2].z), vec3f(0.0));
+        let angle_fade = smoothstep(0.15, 0.45, abs(dot(normal, projector)));
+        let weight = (1.0 - result.a) * decal.color.a * footprint * angle_fade;
         result += vec4f(decal.color.rgb * weight, weight);
     }
     if result.a == 0.0 {
         discard;
     }
-    return result;
+    let fog_camera = decal_view.fog_camera;
+    if fog_camera.settings.color_mode.w == 0.0 {
+        return result;
+    }
+    // All accumulated layers lie on the same receiver. Fog the straight composite once.
+    let shaded = apply_fog_with(result.rgb / result.a, world, fog_camera.settings,
+        fog_camera.eye, fog_camera.forward.xyz);
+    return vec4f(shaded * result.a, result.a);
 }

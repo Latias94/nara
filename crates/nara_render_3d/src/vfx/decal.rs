@@ -25,8 +25,9 @@ impl Default for DecalCoverage3d {
 
 /// Projects a tint onto opaque and alpha-masked geometry inside a world-space box.
 /// The entity's [`Transform3d`] orients and scales the box. Local XY defines the footprint,
-/// and local Z defines the projection depth. Rotate the local XY plane to align it with a floor
-/// or wall, and use a shallow Z extent to limit projection onto nearby geometry.
+/// and local Z defines the projection depth. Coverage fades near the ends of the projection
+/// depth and on surfaces perpendicular to the footprint. Rotate the local XY plane to align it
+/// with the receiver, and use a shallow Z extent to limit projection onto nearby geometry.
 #[derive(Clone, Copy, Debug, Component)]
 #[require(Transform3d)]
 pub struct Decal3d {
@@ -40,8 +41,8 @@ pub struct Decal3d {
 }
 
 impl Decal3d {
-    /// Maximum eligible decals captured from the world per frame. Capture keeps the first valid
-    /// visible projectors in ECS query order. `order` applies when compositing those projectors.
+    /// Maximum decals captured per frame across 3D views. Among eligible projectors in the view
+    /// frusta, capture keeps those with lower `order` first, using entity identity to break ties.
     pub const MAX_PER_FRAME: usize = 128;
 }
 

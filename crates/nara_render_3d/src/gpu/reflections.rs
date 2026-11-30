@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::ImageAsset;
-use nara_core::{BoundingSphere, Mat4, Vec3};
+use nara_core::{BoundingSphere, Mat3, Mat4, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
     MAX_VIEWS_PER_TARGET, RenderViewId,
@@ -88,7 +88,8 @@ impl Environments {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct ProbeData {
-    world_to_box: [[f32; 4]; 4],
+    // WGSL mat3x3 stores each column in a vec4-sized stride.
+    world_to_box: [[f32; 4]; 3],
     center_blend: [f32; 4],
     array_layer: [u32; 4],
 }
@@ -224,7 +225,7 @@ impl Probe {
                         .iter()
                         .any(|frustum| frustum.intersects_sphere(value.bounds))
                 {
-                    candidates.push((entity, value));
+                    candidates.push((probe.priority, entity, value));
                 }
             }
         }
@@ -252,12 +253,17 @@ impl Probe {
                         .iter()
                         .any(|frustum| frustum.intersects_sphere(value.bounds))
                 {
-                    candidates.push((entity, value));
+                    candidates.push((probe.priority, entity, value));
                 }
             }
         }
-        candidates.sort_unstable_by_key(|(entity, _)| entity.index());
-        probes.extend(candidates.into_iter().map(|(_, probe)| probe));
+        candidates.sort_unstable_by(|(a_priority, a_entity, a), (b_priority, b_entity, b)| {
+            b_priority
+                .cmp(a_priority)
+                .then_with(|| a.bounds.radius().total_cmp(&b.bounds.radius()))
+                .then_with(|| a_entity.index().cmp(&b_entity.index()))
+        });
+        probes.extend(candidates.into_iter().map(|(_, _, probe)| probe));
     }
 
     fn new(
@@ -270,15 +276,14 @@ impl Probe {
             return None;
         }
         let box_to_world = transform * Mat4::from_scale(extents);
-        let world_to_box = box_to_world.inverse();
         let center = box_to_world.w_axis.truncate();
-        let edges = [
-            box_to_world.x_axis,
-            box_to_world.y_axis,
-            box_to_world.z_axis,
-        ]
-        .map(|axis| axis.truncate().as_dvec3());
-        let [x, y, z] = edges;
+        let axes = Mat3::from_mat4(box_to_world);
+        let determinant = axes.determinant();
+        if !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let world_to_box = axes.try_inverse()?;
+        let [x, y, z] = [axes.x_axis, axes.y_axis, axes.z_axis].map(|axis| axis.as_dvec3());
         // Opposite corners have equal radii. Four corners cover every affine image of the box.
         let radius = [x + y + z, x - y - z, x - y + z, x + y - z]
             .map(|corner| corner.length())
@@ -288,12 +293,11 @@ impl Probe {
         if f64::from(rounded) < radius {
             rounded = rounded.next_up();
         }
-        if !world_to_box.is_finite() || rounded <= 0.0 {
-            return None;
-        }
         Some(Self {
             data: ProbeData {
-                world_to_box: world_to_box.to_cols_array_2d(),
+                world_to_box: world_to_box
+                    .to_cols_array_2d()
+                    .map(|[x, y, z]| [x, y, z, 0.0]),
                 center_blend: center.extend(blend.clamp(0.0, 1.0)).to_array(),
                 array_layer: [0; 4],
             },

@@ -7,7 +7,10 @@ use nara_scene::spatial::Frustum;
 
 use crate::vfx::{QuadFacing, RibbonPoint, VfxGeometry, VfxItem, VfxScene};
 
-use super::super::scene::Camera;
+use super::super::{
+    fog::{FogCamera, ViewFog},
+    scene::Camera,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -16,6 +19,7 @@ pub(super) struct ViewUniform {
     clip_to_world: [[f32; 4]; 4],
     viewport: [f32; 4],
     depth_axis: [f32; 4],
+    fog_camera: FogCamera,
 }
 
 #[repr(C)]
@@ -81,6 +85,7 @@ impl ViewInstances {
         &mut self,
         scene: &VfxScene,
         view: &ExtractedView,
+        fog: ViewFog,
     ) -> Result<ViewUniform, WgpuRenderError> {
         const INVALID: WgpuRenderError =
             WgpuRenderError::InvalidTarget("3D VFX requires a valid camera projection");
@@ -117,6 +122,7 @@ impl ViewInstances {
                 viewport.physical_height as f32,
             ],
             depth_axis: camera.depth_axis.extend(0.0).to_array(),
+            fog_camera: FogCamera::new(camera, fog),
         })
     }
 }
@@ -257,9 +263,14 @@ impl Facing {
 
 #[cfg(test)]
 mod tests {
+    use std::mem::offset_of;
+
     use nara_core::{Color, Mat4};
     use nara_ecs::Entity;
-    use nara_render_core::{RenderTarget, RenderViewId, ViewLoadOp, ViewportRect};
+    use nara_render_core::{
+        RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+        shader::builtin::{PBR_VFX, PBR_VFX_MSAA},
+    };
 
     use crate::{Projection3d, vfx::VfxStyle};
 
@@ -315,13 +326,51 @@ mod tests {
             }],
         };
         let mut prepared = ViewInstances::default();
-        prepared.prepare(&scene, &view(Mat4::IDENTITY)).unwrap();
+        prepared
+            .prepare(&scene, &view(Mat4::IDENTITY), ViewFog::default())
+            .unwrap();
         let ordered = prepared
             .items
             .iter()
             .map(|item| item.original_index)
             .collect::<Vec<_>>();
         assert_eq!(ordered, [2, 0, 3]);
+    }
+
+    #[test]
+    fn fog_camera_matches_the_vfx_view_uniform_in_both_sample_modes() {
+        let offsets = [
+            offset_of!(ViewUniform, world_to_clip),
+            offset_of!(ViewUniform, clip_to_world),
+            offset_of!(ViewUniform, viewport),
+            offset_of!(ViewUniform, depth_axis),
+            offset_of!(ViewUniform, fog_camera),
+        ];
+        for shader in [PBR_VFX, PBR_VFX_MSAA] {
+            let module = naga::front::wgsl::parse_str(shader).unwrap();
+            assert_eq!(module.global_variables.len(), 4);
+            let (_, uniform) = module
+                .global_variables
+                .iter()
+                .find(|(_, var)| {
+                    var.binding
+                        == Some(naga::ResourceBinding {
+                            group: 0,
+                            binding: 0,
+                        })
+                })
+                .unwrap();
+            let naga::TypeInner::Struct { members, span } = &module.types[uniform.ty].inner else {
+                panic!("VFX view binding must be a struct");
+            };
+            assert_eq!(*span as usize, size_of::<ViewUniform>());
+            assert!(
+                members
+                    .iter()
+                    .map(|member| member.offset as usize)
+                    .eq(offsets)
+            );
+        }
     }
 
     fn view(matrix: Mat4) -> ExtractedView {

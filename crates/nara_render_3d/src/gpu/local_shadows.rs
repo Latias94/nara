@@ -14,8 +14,8 @@ const TILE_SIDE: u32 = 512;
 const MAX_TILES_PER_AXIS: u32 = 8;
 pub(super) const MAX_TILES: u32 = MAX_TILES_PER_AXIS * MAX_TILES_PER_AXIS;
 const NEAR_FRACTION: f32 = 0.001;
-// Extend the projection by two texels on each edge for comparison filtering at point-face seams.
-const PROJECTION_SCALE: f32 = 1.0 - 4.0 / TILE_SIDE as f32;
+// Reserve three texels per edge for the receiver offset and comparison footprint.
+const PROJECTION_SCALE: f32 = 1.0 - 6.0 / TILE_SIDE as f32;
 
 // Keep the face order in sync with point_shadow_face in pbr/shadows.wesl.
 const POINT_DIRECTIONS: [Vec3; 6] = [
@@ -227,7 +227,8 @@ mod tests {
             assert!(project(direction * light.range).z.abs() < 1e-6);
             let orthogonal = if direction.x == 0.0 { Vec3::X } else { Vec3::Y };
             let seam = project(direction + orthogonal);
-            assert!((seam.x.abs().max(seam.y.abs()) - PROJECTION_SCALE).abs() < 1e-6);
+            let margin = (1.0 - seam.x.abs().max(seam.y.abs())) * TILE_SIDE as f32 * 0.5;
+            assert!((margin - 3.0).abs() < 1e-4);
 
             let frustum = Frustum::from_clip_matrix(matrix).unwrap();
             let bounds =
@@ -258,6 +259,22 @@ mod tests {
                 light.projections(),
                 Err(WgpuRenderError::InvalidTarget(_))
             ));
+        }
+    }
+
+    #[test]
+    fn wide_spot_cones_reserve_three_texels_at_the_outer_edge() {
+        for half_angle in [65.0_f32, 75.0, 85.0].map(f32::to_radians) {
+            let light = LocalShadowLight {
+                position: Vec3::ZERO,
+                range: 30.0,
+                spot: Some((Vec3::NEG_Z, half_angle)),
+            };
+            let matrix = light.projections().unwrap().next().unwrap();
+            let cone_edge = Vec3::new(half_angle.tan(), 0.0, -1.0);
+            let clip = matrix * cone_edge.extend(1.0);
+            let margin = (1.0 - clip.x / clip.w) * TILE_SIDE as f32 * 0.5;
+            assert!((margin - 3.0).abs() < 1e-4, "{half_angle}: {margin}");
         }
     }
 

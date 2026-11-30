@@ -38,8 +38,7 @@ pub(super) struct FrameData {
 
 struct ViewBindings {
     main: Binding,
-    light_clusters: Binding,
-    probe_clusters: Binding,
+    cluster_words: Binding,
     first_cascade: Option<usize>,
 }
 
@@ -138,29 +137,27 @@ impl FrameData {
             let camera = batches.camera;
             let mut data = scene.view_data(view, camera);
             data.reflection_view[0] = view_index as u32;
-            let mut light_clusters = empty_clusters;
-            let mut probe_clusters = empty_clusters;
             let probes = environments.probes(scene);
+            let has_lights = !local_lights.is_empty();
             let has_probes = probes.len() != 0;
-            if !batches.is_empty() && (!local_lights.is_empty() || has_probes) {
+            let cluster_words = if !batches.is_empty() && (has_lights || has_probes) {
                 let grid = ClusterGrid::new(camera, view.viewport);
                 data.cluster = grid.view;
-                if !local_lights.is_empty() {
-                    let spheres = local_lights.iter().map(LightData::sphere);
-                    let entries = grid.assign(scene.directional_count, spheres);
-                    let packed =
-                        cluster_lists.pack(entries, limits.max_storage_buffer_binding_size)?;
-                    light_clusters =
-                        append(bytes, bytemuck::cast_slice(packed), storage_alignment)?;
-                }
-                if has_probes {
-                    let entries = grid.assign(0, probes.map(Probe::bounds));
-                    let packed =
-                        cluster_lists.pack(entries, limits.max_storage_buffer_binding_size)?;
-                    probe_clusters =
-                        append(bytes, bytemuck::cast_slice(packed), storage_alignment)?;
-                }
-            }
+                let (words, probe_offset) = cluster_lists.pack_view(
+                    has_lights.then(|| {
+                        grid.assign(
+                            scene.directional_count,
+                            local_lights.iter().map(LightData::sphere),
+                        )
+                    }),
+                    has_probes.then(|| grid.assign(0, probes.map(Probe::bounds))),
+                    limits.max_storage_buffer_binding_size,
+                )?;
+                data.reflection_view[1] = probe_offset;
+                append(bytes, bytemuck::cast_slice(words), storage_alignment)?
+            } else {
+                empty_clusters
+            };
             let first_cascade = if let Some(cascades) =
                 batches.cascades(scene, shadows::resolution(context.device))
             {
@@ -186,8 +183,7 @@ impl FrameData {
                 view.id,
                 ViewBindings {
                     main,
-                    light_clusters,
-                    probe_clusters,
+                    cluster_words,
                     first_cascade,
                 },
             );
@@ -320,12 +316,11 @@ impl FrameData {
                 specular,
                 brdf,
                 ibl_sampler,
-                view.light_clusters.entry(13, &self.buffer),
+                view.cluster_words.entry(13, &self.buffer),
                 wgpu::BindGroupEntry {
                     binding: 14,
                     resource: wgpu::BindingResource::TextureView(ambient_visibility),
                 },
-                view.probe_clusters.entry(15, &self.buffer),
                 wgpu::BindGroupEntry {
                     binding: 16,
                     resource: reflections.as_entire_binding(),

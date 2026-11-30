@@ -3,12 +3,13 @@ use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
 use nara_asset::image::{ImageAsset, ImageContentHash, SamplerDescriptor};
 use nara_render_core::{
     ExtractedView,
-    gpu::{GpuMesh, GpuMeshCache, RenderPassContext, RenderTargetView, WgpuRenderError},
+    gpu::{GpuMesh, GpuMeshCache, GraphPass, RenderPassContext, RenderTargetView, WgpuRenderError},
 };
 
 use crate::vfx::{VfxScene, VfxStyle};
 
 use super::{
+    fog::ViewFog,
     mesh::{MeshKey, Vertex, mesh_upload, pack_vertices},
     pipeline::{DEPTH_FORMAT, MeshPipeline},
     scene::index_ranges,
@@ -36,7 +37,7 @@ pub(super) struct GpuVfx {
 
 impl GpuVfx {
     pub(super) fn begin_frame(&mut self, frame: u64) {
-        self.commands.clear();
+        self.abort_frame();
         if let Some(gpu) = &mut self.gpu {
             gpu.meshes.prune(frame, CACHE_FRAMES);
             gpu.images
@@ -44,8 +45,12 @@ impl GpuVfx {
         }
     }
 
-    pub(super) fn clear_caches(&mut self) {
+    pub(super) fn abort_frame(&mut self) {
         self.commands.clear();
+    }
+
+    pub(super) fn clear_caches(&mut self) {
+        self.abort_frame();
         self.gpu = None;
     }
 
@@ -55,15 +60,17 @@ impl GpuVfx {
         context: &mut RenderPassContext<'_>,
         scene: &'a VfxScene,
         view: &ExtractedView,
-        color: RenderTargetView<'_>,
-        depth: RenderTargetView<'_>,
+        pass: GraphPass<'_>,
+        fog: ViewFog,
         frame: u64,
     ) -> Result<Option<VfxDraws<'a>>, WgpuRenderError> {
         if scene.is_empty() {
             return Ok(None);
         }
+        let color = pass.write(0)?.target;
+        let depth = pass.read(0)?.target;
         let samples = validate_target(view, color, depth)?;
-        let uniform = self.view.prepare(scene, view)?;
+        let uniform = self.view.prepare(scene, view, fog)?;
         if self.view.items.is_empty() {
             return Ok(None);
         }

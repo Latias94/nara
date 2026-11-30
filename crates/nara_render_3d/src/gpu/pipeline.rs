@@ -119,7 +119,6 @@ impl Pipelines {
                 ibl_sampler,
                 storage_entry::<u32>(13, FRAGMENT),
                 texture_layout_entry(14),
-                storage_entry::<u32>(15, FRAGMENT),
                 storage_entry::<ReflectionData>(16, FRAGMENT),
             ],
         );
@@ -492,11 +491,11 @@ fn buffer_entry<T>(
 
 #[cfg(test)]
 mod tests {
-    use naga::{Binding, BuiltIn, ShaderStage, TypeInner};
+    use naga::{AddressSpace, Binding, BuiltIn, ImageClass, ShaderStage, TypeInner};
     use nara_render_core::material::shader::{has_exact_entry_points, parse_wgsl, validate_wgsl};
 
     use super::*;
-    use crate::gpu::{clusters::ClusterView, reflections::ProbeData};
+    use crate::gpu::{clusters::ClusterView, fog::ViewFog, reflections::ProbeData};
 
     #[test]
     fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
@@ -532,20 +531,11 @@ mod tests {
                     "{}",
                     entry.name,
                 );
-                if matches!(entry.name.as_str(), "fs_opaque" | "fs_mask" | "fs_blend") {
-                    let sampled = module
-                        .global_variables
-                        .iter()
-                        .filter(|(handle, global)| {
-                            !entry_info[*handle].is_empty()
-                                && matches!(module.types[global.ty].inner, TypeInner::Image { .. })
-                        })
-                        .count();
-                    assert!(
-                        sampled <= 14,
-                        "{} uses {sampled} sampled textures",
-                        entry.name
-                    );
+                if matches!(
+                    entry.name.as_str(),
+                    "vs_mesh" | "fs_opaque" | "fs_mask" | "fs_blend"
+                ) {
+                    assert_pbr_entry_budget(&module, entry, entry_info);
                 }
             }
             let mesh = module
@@ -564,11 +554,76 @@ mod tests {
         }
     }
 
+    fn assert_pbr_entry_budget(
+        module: &naga::Module,
+        entry: &naga::EntryPoint,
+        info: &naga::valid::FunctionInfo,
+    ) {
+        let (mut storage, mut uniforms, mut sampled, mut samplers) = (0, 0, 0, 0);
+        for (handle, global) in module.global_variables.iter() {
+            if info[handle].is_empty() {
+                continue;
+            }
+            match global.space {
+                AddressSpace::Storage { .. } => storage += 1,
+                AddressSpace::Uniform => uniforms += 1,
+                AddressSpace::Handle => match module.types[global.ty].inner {
+                    TypeInner::Image {
+                        class: ImageClass::Sampled { .. } | ImageClass::Depth { .. },
+                        ..
+                    } => sampled += 1,
+                    TypeInner::Image {
+                        class: ImageClass::External,
+                        ..
+                    } => {
+                        sampled += 4;
+                        uniforms += 1;
+                        samplers += 1;
+                    }
+                    TypeInner::Sampler { .. } => samplers += 1,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        let name = &entry.name;
+        assert!(uniforms <= 12, "{name} uses {uniforms} uniform buffers");
+        if entry.stage == ShaderStage::Fragment {
+            assert!(sampled <= 14, "{name} uses {sampled} sampled textures");
+            assert!(storage <= 7, "{name} uses {storage} storage buffers");
+            assert!(samplers <= 16, "{name} uses {samplers} samplers");
+        } else {
+            assert!(storage <= 8, "{name} uses {storage} storage buffers");
+            let attributes: usize = entry
+                .function
+                .arguments
+                .iter()
+                .map(
+                    |argument| match (&argument.binding, &module.types[argument.ty].inner) {
+                        (Some(Binding::Location { .. }), _) => 1,
+                        (None, TypeInner::Struct { members, .. }) => members
+                            .iter()
+                            .filter(|member| {
+                                matches!(member.binding, Some(Binding::Location { .. }))
+                            })
+                            .count(),
+                        _ => 0,
+                    },
+                )
+                .sum();
+            assert!(
+                attributes <= 16,
+                "{name} uses {attributes} vertex attributes"
+            );
+        }
+    }
+
     #[test]
     fn pbr_buffer_structs_match_host_sizes() {
         let module = parse_wgsl(PBR).unwrap();
         for (name, bytes) in [
             ("ViewData", size_of::<ViewData>()),
+            ("ViewFog", size_of::<ViewFog>()),
             ("ClusterView", size_of::<ClusterView>()),
             ("ReflectionData", size_of::<ReflectionData>()),
             ("ReflectionProbeData", size_of::<ProbeData>()),

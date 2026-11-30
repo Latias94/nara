@@ -5,7 +5,7 @@ import package::pbr::bindings::{
     sheen_rough_image, sheen_rough_sampler,
 };
 import package::pbr::fragment::{MaterialGradients, mapped_normal, material_coordinates, sample_material};
-import package::pbr::charlie::{charlie_distribution, charlie_visibility};
+import package::pbr::charlie::{CharlieSmith, charlie_distribution, charlie_projected_visibility};
 import package::pbr::vertex::Varyings;
 
 struct CoatLayer {
@@ -46,17 +46,13 @@ fn sheen_layer(input: Varyings, surface: SurfaceData, g: MaterialGradients) -> S
     return sheen;
 }
 
-// Charlie distribution and the Ashikhmin masking term, expressed as a visibility factor.
-fn direct_sheen(layer: SheenLayer, n: vec3f, v: vec3f, l: vec3f) -> vec3f {
-    let no_l = max(dot(n, l), 0.0);
-    let no_v = clamp(dot(n, v), 0.0, 1.0);
-    if no_l == 0.0 {
-        return vec3f(0.0);
-    }
+fn direct_sheen(
+    layer: SheenLayer, n: vec3f, v: vec3f, l: vec3f, cosines: vec2f, view_lambda: f32, smith: CharlieSmith,
+) -> vec3f {
     let h = unit(v + l, n);
     let no_h = clamp(dot(n, h), 0.0, 1.0);
     let inv_alpha = 1.0 / (layer.roughness * layer.roughness);
     let distribution = charlie_distribution(no_h, inv_alpha);
-    let visibility = charlie_visibility(no_l, no_v);
-    return layer.color * (distribution * visibility * no_l);
+    let projected_visibility = charlie_projected_visibility(cosines.x, cosines.y, view_lambda, smith);
+    return layer.color * (distribution * projected_visibility);
 }

@@ -51,6 +51,7 @@ const SCENE: &str = r#"Scene(
                 "nara.Projection3dSource": (orthographic_height: 12.0, near: 0.0, far: 60.0),
                 "nara.SkyboxSource": (gradient: true),
                 "nara.EnvironmentMapSource": (image: "@sky"),
+                "nara.ReflectionProbe3dSource": (image: "@sky"),
                 "nara.Fog3dSource": (mode: "linear", start: 5.0, end: 25.0),
                 "nara.AudioListener3d": (),
             },
@@ -71,7 +72,7 @@ const SCENE: &str = r#"Scene(
             components: {
                 "nara.AmbientLight": (intensity: 0.3), "nara.DirectionalLight": (shadows_enabled: true),
                 "nara.SpotLight": (intensity: 3.0, range: 15.0),
-                "nara.ReflectionProbe3dSource": (image: "@sky", half_extents: (2.0, 2.0, 3.0)),
+                "nara.ReflectionProbe3dSource": (image: "@sky", half_extents: (2.0, 2.0, 3.0), priority: -4),
             },
         ),
     ],
@@ -147,6 +148,7 @@ fn authored_3d_scene_prefab_and_exact_products_round_trip_through_nscn() {
         Some(12.0)
     );
     assert!(camera.get::<SkyboxSource>().unwrap().gradient);
+    assert_eq!(camera.get::<ReflectionProbe3dSource>().unwrap().priority, 0);
     assert_eq!(camera.get::<Fog3dSource>().unwrap().end, 25.0);
     assert!(camera.contains::<AudioListener3d>());
     let geometry = world.entity(entities[&entity(12)]);
@@ -169,7 +171,9 @@ fn authored_3d_scene_prefab_and_exact_products_round_trip_through_nscn() {
     assert!(lights.get::<DirectionalLight>().unwrap().shadows_enabled);
     assert_eq!(lights.get::<AmbientLight>().unwrap().intensity, 0.3);
     assert_eq!(lights.get::<SpotLight>().unwrap().range, 15.0);
-    assert_eq!(lights.get::<ReflectionProbe3dSource>().unwrap().image, sky);
+    let probe = lights.get::<ReflectionProbe3dSource>().unwrap();
+    assert_eq!(probe.image, sky);
+    assert_eq!(probe.priority, -4);
 }
 
 #[test]

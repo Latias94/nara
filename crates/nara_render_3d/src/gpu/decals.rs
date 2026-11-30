@@ -1,19 +1,20 @@
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Mat3, Mat4, Vec3};
+use nara_core::{BoundingSphere, Mat3, Mat4};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
     ExtractedView,
     gpu::{RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError},
     shader::builtin::{DECALS, DECALS_MSAA},
 };
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
 
 use crate::vfx::{Decal3d, DecalCoverage3d};
 
 use super::{
     clusters::{ClusterGrid, ClusterLists, ClusterView},
+    fog::{FogCamera, ViewFog},
     pipeline::DEPTH_FORMAT,
     scene::Camera,
     set_viewport, validate_viewport,
@@ -25,11 +26,17 @@ const CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D decal upload");
 #[derive(Default)]
 pub(super) struct DecalScene {
     items: Vec<Decal>,
+    frusta: Vec<Frustum>,
 }
 
 impl DecalScene {
-    pub(super) fn capture(&mut self, world: &World) {
+    pub(super) fn capture(&mut self, world: &World, frusta: impl Iterator<Item = Frustum>) {
         self.items.clear();
+        self.frusta.clear();
+        self.frusta.extend(frusta);
+        if self.frusta.is_empty() {
+            return;
+        }
         let Some(mut query) =
             world.try_query::<(Entity, &Decal3d, &GlobalTransform3d, &InheritedVisibility)>()
         else {
@@ -38,12 +45,18 @@ impl DecalScene {
         for (entity, decal, transform, visibility) in query.iter(world) {
             if visibility.get()
                 && let Some(projector) = Decal::new(entity, *decal, transform.matrix())
+                && self
+                    .frusta
+                    .iter()
+                    .any(|frustum| frustum.intersects_sphere(projector.bounds))
             {
                 self.items.push(projector);
-                if self.items.len() == Decal3d::MAX_PER_FRAME {
-                    break;
-                }
             }
+        }
+        if self.items.len() > Decal3d::MAX_PER_FRAME {
+            self.items
+                .select_nth_unstable_by_key(Decal3d::MAX_PER_FRAME, |decal| decal.order);
+            self.items.truncate(Decal3d::MAX_PER_FRAME);
         }
         self.items.sort_unstable_by_key(|decal| decal.order);
     }
@@ -55,7 +68,7 @@ impl DecalScene {
 
 struct Decal {
     data: DecalData,
-    radius: f32,
+    bounds: BoundingSphere,
     order: (i32, u64),
 }
 
@@ -93,9 +106,10 @@ impl Decal {
             .into_iter()
             .map(|corner| corner.length())
             .fold(0.0, f64::max) as f32;
-        if !local_from_center.is_finite() || !center.is_finite() || !radius.is_finite() {
+        if !local_from_center.is_finite() || !center.is_finite() {
             return None;
         }
+        let bounds = BoundingSphere::new(center.truncate(), radius)?;
         let [r, g, b, a] = color;
         Some(Self {
             data: DecalData {
@@ -111,13 +125,9 @@ impl Decal {
                 elliptical,
                 _padding: [0; 2],
             },
-            radius,
+            bounds,
             order: (decal.order, entity.to_bits()),
         })
-    }
-
-    fn center(&self) -> Vec3 {
-        Vec3::from_slice(&self.data.center)
     }
 }
 
@@ -135,9 +145,16 @@ struct DecalData {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct DecalView {
-    clip_to_world: [[f32; 4]; 4],
-    viewport: [f32; 4],
+    clip_to_relative: [[f32; 4]; 4],
+    viewport: [u32; 4],
     cluster: ClusterView,
+    fog_camera: FogCamera,
+}
+
+pub(super) struct DecalTargets<'a> {
+    pub(super) depth: RenderTargetView<'a>,
+    pub(super) color: RenderTargetView<'a>,
+    pub(super) resolve: Option<RenderTargetView<'a>>,
 }
 
 #[derive(Default)]
@@ -160,12 +177,17 @@ impl GpuDecals {
         context: &mut RenderPassContext<'_>,
         scene: &DecalScene,
         view: &ExtractedView,
-        depth: RenderTargetView<'_>,
-        color: RenderTargetView<'_>,
-        resolve: Option<RenderTargetView<'_>>,
+        fog: ViewFog,
+        targets: DecalTargets<'_>,
+        frame: u64,
     ) -> Result<(), WgpuRenderError> {
+        let DecalTargets {
+            depth,
+            color,
+            resolve,
+        } = targets;
         let samples = validate_targets(view, depth, color, resolve)?;
-        let layout = self.prepare(scene, view, &context.device.limits())?;
+        let layout = self.prepare(scene, view, fog, &context.device.limits())?;
         let Some(layout) = layout else {
             // A view can cull every projector and still be the final multisampled writer.
             if resolve.is_some() {
@@ -184,7 +206,7 @@ impl GpuDecals {
         let gpu = self
             .gpu
             .get_or_insert_with(|| DecalPipelines::new(context.device));
-        let pipeline = gpu.get(color.format, samples, context.frame.frame_index())?;
+        let pipeline = gpu.get(color.format, samples, frame)?;
         let buffer = context.upload_buffer(
             "nara_3d_decal_frame",
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
@@ -221,6 +243,7 @@ impl GpuDecals {
         &mut self,
         scene: &DecalScene,
         view: &ExtractedView,
+        fog: ViewFog,
         limits: &wgpu::Limits,
     ) -> Result<Option<UploadLayout>, WgpuRenderError> {
         self.data.clear();
@@ -239,7 +262,7 @@ impl GpuDecals {
         let data = &mut self.data;
         data.try_reserve(scene.items.len()).map_err(|_| CAPACITY)?;
         let entries = scene.items.iter().filter_map(|decal| {
-            let span = grid.sphere(decal.center(), decal.radius)?;
+            let span = grid.sphere(decal.bounds.center(), decal.bounds.radius())?;
             let index = data.len() as u32;
             data.push(decal.data);
             Some((index, span))
@@ -250,15 +273,19 @@ impl GpuDecals {
         if data.is_empty() {
             return Ok(None);
         }
+        let fog_camera = FogCamera::new(camera, fog);
+        let clip_to_relative =
+            Mat4::from_translation(-fog_camera.origin()) * camera.mapping.clip_to_world_matrix();
         let uniform = DecalView {
-            clip_to_world: camera.mapping.clip_to_world_matrix().to_cols_array_2d(),
+            clip_to_relative: clip_to_relative.to_cols_array_2d(),
             viewport: [
-                viewport.physical_x as f32,
-                viewport.physical_y as f32,
-                1.0 / viewport.physical_width as f32,
-                1.0 / viewport.physical_height as f32,
+                viewport.physical_x,
+                viewport.physical_y,
+                viewport.physical_width,
+                viewport.physical_height,
             ],
             cluster: grid.view,
+            fog_camera,
         };
         let storage = bytemuck::cast_slice(data);
         let clusters = bytemuck::cast_slice(words);
@@ -366,7 +393,11 @@ fn begin_pass<'a>(
             resolve_target: resolve.map(|resolve| resolve.view),
             ops: wgpu::Operations {
                 load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
+                store: if resolve.is_some() {
+                    wgpu::StoreOp::Discard
+                } else {
+                    wgpu::StoreOp::Store
+                },
             },
         })],
         ..Default::default()

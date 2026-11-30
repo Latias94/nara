@@ -69,7 +69,7 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
         let uniform = GtaoView::new(&view, settings).unwrap();
         assert_eq!(uniform.viewport, [36, 21, 156, 104]);
         assert_eq!(uniform.orthographic_view_intensity[3], settings.intensity);
-        assert_eq!(uniform.depth_axis_radius[3], settings.radius);
+        assert_eq!(uniform.radius, settings.radius);
 
         let raster = view
             .world_to_viewport_3d(world_from_camera.transform_point3(camera_point))
@@ -110,7 +110,7 @@ fn shader_uniform_layout_matches_the_ring_upload() {
         std::mem::offset_of!(GtaoView, clip_to_relative),
         std::mem::offset_of!(GtaoView, viewport),
         std::mem::offset_of!(GtaoView, orthographic_view_intensity),
-        std::mem::offset_of!(GtaoView, depth_axis_radius),
+        std::mem::offset_of!(GtaoView, radius),
     ]));
 
     let extent = Extent2d::new(168, 112).unwrap();

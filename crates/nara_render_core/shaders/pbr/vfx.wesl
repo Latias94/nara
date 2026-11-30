@@ -1,3 +1,4 @@
+import package::pbr::fog_profile::{FogCamera, apply_fog_with};
 import package::pbr::vfx_depth::vfx_depth_coverage;
 
 struct VfxView {
@@ -5,6 +6,7 @@ struct VfxView {
     clip_to_world: mat4x4<f32>,
     viewport: vec4<f32>,
     depth_axis: vec4<f32>,
+    fog_camera: FogCamera,
 }
 
 @group(0) @binding(0) var<uniform> vfx_view: VfxView;
@@ -75,5 +77,8 @@ fn vfx_vertex(world: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, softness: f32) 
     if alpha <= 0.0 {
         discard;
     }
-    return vec4<f32>(color.rgb * alpha, alpha);
+    let fog_camera = vfx_view.fog_camera;
+    let shaded = apply_fog_with(color.rgb, fragment.world, fog_camera.settings,
+        fog_camera.eye, fog_camera.forward.xyz);
+    return vec4<f32>(shaded * alpha, alpha);
 }

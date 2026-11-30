@@ -1,5 +1,5 @@
 import package::core::math::{PI};
-import package::pbr::charlie::charlie_visibility;
+import package::pbr::charlie::{charlie_lambda, charlie_masking, charlie_smith};
 import package::pbr::irradiance::{IRRADIANCE_TERMS, irradiance_band_weight, irradiance_basis};
 
 const IBL_TAU: f32 = 2.0 * PI;
@@ -268,6 +268,8 @@ fn integrate_brdf(@builtin(global_invocation_id) id: vec3<u32>) {
     var sheen = 0.0;
     let sheen_roughness = max(uv.y, 0.07);
     let inverse_alpha = 1.0 / (sheen_roughness * sheen_roughness);
+    let sheen_smith = charlie_smith(sheen_roughness);
+    let view_lambda = charlie_lambda(no_v, sheen_smith);
     for (var i = 0u; i < SAMPLE_COUNT; i += 1u) {
         let xi = hammersley(i, SAMPLE_COUNT);
         let h = ggx_visible_half(xi, view, alpha);
@@ -281,7 +283,8 @@ fn integrate_brdf(@builtin(global_invocation_id) id: vec3<u32>) {
             let fresnel = pow(1.0 - vo_h, 5.0);
             result += visibility * vec2(1.0 - fresnel, fresnel);
         }
-        // Importance sample D(h) * NoH. Reflection contributes the Jacobian 4 * VoH.
+        // Sample D(h) * NoH with reflection Jacobian 4 * VoH.
+        // The integrand's NoL cancels Smith visibility's 4 * NoL * NoV denominator.
         let sin_theta = pow(xi.x, 1.0 / (2.0 + inverse_alpha));
         let no_h = sqrt(max(1.0 - sin_theta * sin_theta, 0.0));
         let phi = IBL_TAU * xi.y;
@@ -289,7 +292,8 @@ fn integrate_brdf(@builtin(global_invocation_id) id: vec3<u32>) {
         let vo_h = dot(view, charlie_half);
         let no_l = 2.0 * vo_h * no_h - no_v;
         if no_l > 0.0 && no_h > 0.0 {
-            sheen += 4.0 * vo_h * charlie_visibility(no_l, no_v) * no_l / no_h;
+            let masking = charlie_masking(no_l, view_lambda, sheen_smith);
+            sheen += masking * vo_h / (no_h * no_v);
         }
     }
     let ggx = pack2x16unorm(result / f32(SAMPLE_COUNT));

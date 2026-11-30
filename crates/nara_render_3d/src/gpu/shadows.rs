@@ -9,6 +9,9 @@ use super::{
     scene::{Camera, Draw, Scene, ViewData},
 };
 
+#[cfg(all(test, not(target_family = "wasm")))]
+mod render_tests;
+
 pub(super) const CASCADE_COUNT: usize = 3;
 const SHADOW_DISTANCE: f32 = 128.0;
 const SHADOW_RESOLUTION: u32 = 1024;
@@ -175,13 +178,13 @@ fn fit_cascade(
         .iter()
         .map(|corner| corner.distance(center))
         .fold(0.0, f32::max);
-    if !radius.is_finite() || radius <= 0.0 || resolution <= 4 {
+    if !radius.is_finite() || radius <= 0.0 || resolution <= 6 {
         return None;
     }
     // Quantize the footprint and snap its center to shadow texels to reduce camera-motion shimmer.
     let radius = (radius * 16.0).ceil() / 16.0;
-    // Leave two texels around the snapped footprint for the comparison filter.
-    let radius = radius / (1.0 - 4.0 / resolution as f32);
+    // Reserve three texels per edge for snapping, the receiver offset and comparison filtering.
+    let radius = radius / (1.0 - 6.0 / resolution as f32);
     let texel = 2.0 * radius / resolution as f32;
     let center = light_from_world.transform_point3(center);
     let center_xy = (center.truncate() / texel).round() * texel;
@@ -232,6 +235,32 @@ fn fit_cascade(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cascade_keeps_the_comparison_margin_after_texel_snapping() {
+        let texel = 8.0 / (SHADOW_RESOLUTION - 6) as f32;
+        let center = Vec3::new(0.49, -0.49, 0.0) * texel;
+        let corners = [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+            Vec3::ZERO,
+            Vec3::ZERO,
+        ]
+        .map(|axis| center + axis * 4.0);
+        let fit = fit_cascade(corners, Mat4::IDENTITY, &[], SHADOW_RESOLUTION).unwrap();
+        let margin = corners
+            .iter()
+            .map(|&corner| {
+                let ndc = fit.matrix.transform_point3(corner);
+                (1.0 - ndc.x.abs().max(ndc.y.abs())) * SHADOW_RESOLUTION as f32 * 0.5
+            })
+            .fold(f32::INFINITY, f32::min);
+        assert!((margin - 2.51).abs() < 1e-3, "{margin}");
+    }
 
     #[test]
     fn cascade_depth_span_changes_without_widening_its_texels() {

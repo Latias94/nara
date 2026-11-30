@@ -1,4 +1,5 @@
 use nara_core::Mat4;
+use nara_render_core::ViewMapping3d;
 
 use super::*;
 use crate::Projection3d;
@@ -7,8 +8,12 @@ use crate::Projection3d;
 mod render;
 
 fn grid(projection: Projection3d) -> ClusterGrid {
+    grid_with_pose(projection, Mat4::IDENTITY)
+}
+
+fn grid_with_pose(projection: Projection3d, pose: Mat4) -> ClusterGrid {
     let viewport = ViewportRect::new(13, 17, 160, 90).unwrap();
-    let mapping = projection.view_mapping(Mat4::IDENTITY, viewport).unwrap();
+    let mapping = projection.view_mapping(pose, viewport).unwrap();
     ClusterGrid::new(Camera::new(mapping).unwrap(), viewport)
 }
 
@@ -40,6 +45,71 @@ fn spheres_cross_view_edges_and_depth_slices_without_leaking_into_distant_cells(
 }
 
 #[test]
+fn finite_far_planes_keep_tangent_spheres_and_reject_disjoint_spheres() {
+    for projection in [
+        Projection3d::Perspective {
+            fov_y: 1.0,
+            near: 0.5,
+            far: Some(32.0),
+        },
+        Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.5,
+            far: 32.0,
+        },
+    ] {
+        let grid = grid(projection);
+        assert!((grid.finite_span.unwrap() - 31.5).abs() < 1.0e-5);
+        let tangent = grid.sphere(Vec3::NEG_Z * 32.5, 0.5).unwrap();
+        assert_eq!(tangent.slices, SLICES - 1..SLICES);
+        assert!(grid.sphere(Vec3::NEG_Z * 33.0, 0.5).is_none());
+    }
+    assert!(grid(Projection3d::default()).finite_span.is_none());
+}
+
+#[test]
+fn an_oblique_far_plane_keeps_spheres_visible_beyond_its_center_depth() {
+    let viewport = ViewportRect::new(0, 0, 160, 90).unwrap();
+    let mut clip = Projection3d::Orthographic {
+        viewport_height: 2.0,
+        near: 0.5,
+        far: 32.0,
+    }
+    .projection_matrix(viewport)
+    .unwrap();
+    // Tilt the far plane in world X and leave the near plane (w - z) unchanged.
+    clip.x_axis.z += 0.08;
+    clip.x_axis.w += 0.08;
+    let mapping = ViewMapping3d::new(clip).unwrap();
+    let grid = ClusterGrid::new(Camera::new(mapping).unwrap(), viewport);
+    let visible = Vec3::new(1.0, 0.0, -33.0);
+    let hidden = Vec3::new(-1.0, 0.0, -33.0);
+    assert!(mapping.project(visible).unwrap().z > 0.0);
+    assert!(grid.sphere(visible, 0.05).is_some());
+    assert!(grid.sphere(hidden, 0.05).is_none());
+}
+
+#[test]
+fn distant_camera_depth_slack_widens_the_sphere_span() {
+    let grid = grid_with_pose(
+        Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.0,
+            far: 32.0,
+        },
+        Mat4::from_translation(Vec3::Z * 1_000_000.0),
+    );
+    let center = grid.camera.near_center + Vec3::NEG_Z * 2.0;
+    let slices = grid.sphere(center, 0.01).unwrap().slices;
+    assert!(grid.slice(2.0) > 0);
+    assert!(slices.contains(&0) && slices.contains(&grid.slice(2.0)));
+    assert!(
+        grid.sphere(grid.camera.near_center + Vec3::NEG_Z * 40.0, 0.01)
+            .is_none()
+    );
+}
+
+#[test]
 fn cluster_lists_preserve_order_and_reject_oversized_bindings() {
     let grid = grid(Projection3d::default());
     let entries = || {
@@ -64,4 +134,48 @@ fn cluster_lists_preserve_order_and_reject_oversized_bindings() {
     }
     let empty = lists.pack(std::iter::empty(), limit).unwrap();
     assert!(empty.iter().all(|&offset| offset as usize == HEADER_WORDS));
+}
+
+#[test]
+fn combined_view_tables_preserve_relative_offsets_and_share_the_binding_limit() {
+    let grid = grid(Projection3d::default());
+    let entries = |indices: [u32; 2]| {
+        indices
+            .map(|index| (index, grid.sphere(Vec3::NEG_Z, 0.16).unwrap()))
+            .into_iter()
+    };
+    let check_table = |table: &[u32], expected| {
+        assert_eq!(table[0] as usize, HEADER_WORDS);
+        assert_eq!(table[CELLS] as usize, table.len());
+        let occupied = table[..HEADER_WORDS]
+            .windows(2)
+            .filter(|range| range[0] < range[1]);
+        assert!(occupied.clone().count() >= 2);
+        for range in occupied {
+            assert_eq!(&table[range[0] as usize..range[1] as usize], expected);
+        }
+    };
+
+    let mut lists = ClusterLists::default();
+    let (words, offset) = lists
+        .pack_view(Some(entries([7, 3])), Some(entries([1, 0])), 1 << 20)
+        .unwrap();
+    let (lights, probes) = words.split_at(offset as usize);
+    check_table(lights, &[7, 3]);
+    check_table(probes, &[1, 0]);
+    let bytes = size_of_val(words) as u64;
+    assert!(matches!(
+        lists.pack_view(Some(entries([7, 3])), Some(entries([1, 0])), bytes - 1),
+        Err(WgpuRenderError::Capacity("3D cluster lists")),
+    ));
+
+    let (words, offset) = lists
+        .pack_view(
+            None::<std::iter::Empty<_>>,
+            Some(entries([0, 1])),
+            bytes / 2,
+        )
+        .unwrap();
+    assert_eq!(offset, 0);
+    check_table(words, &[0, 1]);
 }

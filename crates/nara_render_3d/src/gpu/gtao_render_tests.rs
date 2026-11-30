@@ -90,13 +90,18 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
             .get_mut::<Camera3d>(active.camera_entity)
             .unwrap()
             .msaa = msaa;
-        let (base, _) = render(&mut renderer, &world, frame);
+        let (base, base_report) = render(&mut renderer, &world, frame);
         let base = read_image(&gpu, &base);
         world.entity_mut(active.camera_entity).insert(GtaoSettings {
             radius: 1.25,
             intensity: 1.0,
         });
-        let (lit, _) = render(&mut renderer, &world, frame + 1);
+        let (lit, lit_report) = render(&mut renderer, &world, frame + 1);
+        assert_eq!(
+            lit_report.work.issued_buffer_write_calls,
+            base_report.work.issued_buffer_write_calls + 1,
+            "{msaa:?}: evaluate and blur should share one camera upload"
+        );
         let lit = read_image(&gpu, &lit);
         let delta = neighbors.clone().map(|x| {
             let near = ground_sample(x as f32 * 0.28, -0.7);
