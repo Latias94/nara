@@ -516,7 +516,32 @@ pub(crate) fn verify_replay() -> GameResult<()> {
         .resource_mut::<FixedInputReplay>()
         .finish_recording()
         .ok_or("Relay Vault did not record its fixed input")?;
-    let ticks = log.ticks().len();
+    // Pin gameplay checkpoints independently of the recorded digests. Position permits
+    // small floating-point differences across supported physics builds.
+    let checkpoints = [
+        (51, Phase::FindCell, Vec3::new(0.0, 0.851, 2.920), Vec3::X),
+        (70, Phase::FindCell, Vec3::new(0.0, 1.632, 1.737), Vec3::X),
+        (
+            135,
+            Phase::ChargeGate,
+            Vec3::new(0.0, 0.851, -1.794),
+            Vec3::X,
+        ),
+        (155, Phase::Escape, Vec3::new(0.0, 0.850, -0.444), Vec3::X),
+        (
+            258,
+            Phase::Escape,
+            Vec3::new(0.0, 0.851, -0.444),
+            Vec3::NEG_Z,
+        ),
+        (348, Phase::Won, Vec3::new(0.0, 0.850, -4.890), Vec3::NEG_Z),
+    ];
+    let ticks = checkpoints[checkpoints.len() - 1].0;
+    require(
+        &record,
+        log.ticks().len() == ticks,
+        "the fixed input route changed length",
+    )?;
     let expected = digest(record.world());
     record
         .finish()
@@ -527,7 +552,25 @@ pub(crate) fn verify_replay() -> GameResult<()> {
         .world_mut()?
         .resource_mut::<FixedInputReplay>()
         .start_playback(log, digest)?;
-    step(&mut playback, ticks)?;
+    let mut previous = 0;
+    for (tick, phase, position, gate_axis) in checkpoints {
+        step(&mut playback, tick - previous)?;
+        let run = playback.world().resource::<Run>();
+        let player = pose(&playback, run.actors.player)?.translation;
+        let gate = pose(&playback, run.actors.gate)?.rotation * Vec3::X;
+        if run.phase != phase
+            || !player.abs_diff_eq(position, 0.02)
+            || !gate.abs_diff_eq(gate_axis, 0.01)
+        {
+            return Err(format!(
+                "Relay Vault replay diverged at tick {tick}. Expected {phase:?} at {position:?} \
+                 with gate axis {gate_axis:?}, got {:?} at {player:?} with gate axis {gate:?}",
+                run.phase,
+            )
+            .into());
+        }
+        previous = tick;
+    }
     let replay = playback.world().resource::<FixedInputReplay>();
     require(
         &playback,
