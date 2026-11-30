@@ -242,14 +242,24 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
         let shadowed = read_image(&gpu, shadowed);
         let lit = read_image(&gpu, lit);
         let mut shadow_pixels = [0; 2];
+        let mut transition_pixels = [0; 2];
         for (index, (&shadow, &light)) in shadowed.iter().zip(&lit).enumerate() {
-            if light[0].saturating_sub(shadow[0]) >= 16 {
-                shadow_pixels[index % extent.width as usize / WIDTH as usize] += 1;
+            let view = index % extent.width as usize / WIDTH as usize;
+            let strength = light[0].saturating_sub(shadow[0]);
+            if strength >= 16 {
+                shadow_pixels[view] += 1;
+                if u16::from(shadow[0]) * 2 > u16::from(light[0]) {
+                    transition_pixels[view] += 1;
+                }
             }
         }
         assert!(
             shadow_pixels.into_iter().all(|count| count >= 16),
             "{shadow_pixels:?}"
+        );
+        assert!(
+            transition_pixels.into_iter().all(|count| count >= 8),
+            "{transition_pixels:?}"
         );
     }
     unshadowed.check_errors().unwrap();
@@ -893,6 +903,15 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
     assert!(
         shadow >= 16,
         "expected a visible caster shadow, found {shadow} pixels"
+    );
+    let transition = lit
+        .iter()
+        .zip(&baked_pixels)
+        .filter(|(lit, shaded)| shaded[0] > 0 && lit[0].saturating_sub(shaded[0]) > 8)
+        .count();
+    assert!(
+        transition >= 8,
+        "expected a graded shadow edge, found {transition} intermediate pixels"
     );
     renderer.check_errors().unwrap();
 }

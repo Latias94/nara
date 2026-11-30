@@ -12,7 +12,7 @@ import package::pbr::fragment::{
 };
 import package::pbr::ibl::{diffuse_environment, environment, specular_environment};
 import package::pbr::layers::{coat_layer, direct_sheen, sheen_layer};
-import package::pbr::shadows::{directional_shadow, local_shadow};
+import package::pbr::shadows::{directional_shadow, local_shadow, shadow_rotation};
 // The stock module retains both vertex entry points under their original names.
 import package::pbr::vertex::{ShadowVertex, Varyings, vs_mesh, vs_shadow};
 
@@ -54,6 +54,7 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool) -> vec
         }
     }
     var outgoing = indirect * ao;
+    let rotation = shadow_rotation(input.position.xy);
     for (var index = 0u; index < view.counts.x; index += 1u) {
         let light = lights[index];
         let l = toward_light(light, input.world);
@@ -62,9 +63,9 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool) -> vec
         }
         var visibility = 1.0;
         if view.counts.z == index + 1u {
-            visibility = directional_shadow(input.world, geometric, l.xyz);
+            visibility = directional_shadow(input.world, geometric, l.xyz, rotation);
         } else if light.shadow_base != 0u {
-            visibility = local_shadow(light, input.world, geometric, l.xyz);
+            visibility = local_shadow(light, input.world, geometric, l.xyz, rotation);
         }
         let radiance = light.radiance * (l.w * visibility);
         outgoing += direct_brdf(base, f0, metal, rough, n, v, l.xyz) * radiance;
