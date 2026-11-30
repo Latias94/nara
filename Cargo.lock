@@ -2749,6 +2749,7 @@ dependencies = [
  "nara_window",
  "ron",
  "serde",
+ "tempfile",
  "thiserror 2.0.18",
  "uuid",
  "wgpu",

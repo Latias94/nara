@@ -233,6 +233,60 @@ fn compound_reload_preserves_both_values_on_decode_failure_and_recovers() {
 }
 
 #[test]
+fn an_imported_dependency_cannot_publish_only_one_product_of_a_failed_bundle() {
+    struct LinkedBytes;
+
+    impl AssetLoader for LinkedBytes {
+        type Asset = Vec<u8>;
+        type Error = AssetLoadError;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            None
+        }
+
+        fn load(
+            &self,
+            bytes: &[u8],
+            ctx: &mut AssetLoadContext<'_>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            if bytes == b"broken" {
+                return Err(io::Error::other("invalid product bytes").into());
+            }
+            let mut bytes = bytes.to_vec();
+            if ctx.reference().is_primary() && ctx.id() == ENTRY.parse().unwrap() {
+                bytes.extend(
+                    ctx.read_dependency(COMPANION.parse().unwrap(), Some(NpakEntryKind::Raw))?,
+                );
+            }
+            Ok(bytes)
+        }
+    }
+
+    let mut registry = compound_registry();
+    registry
+        .register_adapter("nara.raw", "1", |bytes, ctx| {
+            Ok(ImportedBundle::primary_only(
+                ctx.source_id(),
+                NpakEntryKind::Raw,
+                bytes.to_vec(),
+                Vec::new(),
+            ))
+        })
+        .unwrap();
+    let (_directory, entry, source) = project(registry, b"main-v1|aux-v1");
+    let mut app = app(&source, LinkedBytes);
+    let world = app.world_mut().unwrap();
+    let [primary, auxiliary] = load_pair(world, &source);
+    let id = ENTRY.parse().unwrap();
+    fs::write(&entry, b"main-v2|broken").unwrap();
+    assert!(refresh_project_import(world, &source, id).is_err());
+    refresh_project_import(world, &source, COMPANION.parse().unwrap()).unwrap();
+    let assets = world.resource::<Assets<Vec<u8>>>();
+    assert_eq!(assets.get(primary).unwrap(), b"main-v1external");
+    assert_eq!(assets.get(auxiliary).unwrap(), b"aux-v1");
+}
+
+#[test]
 fn removing_a_subproduct_keeps_its_last_value_and_refreshes_present_products() {
     let (_directory, entry, source) = project(compound_registry(), b"main-v1|aux-v1");
     let mut app = app(&source, BytesLoader);

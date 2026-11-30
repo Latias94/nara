@@ -1,4 +1,4 @@
-//! Authored 2D components with typed runtime codecs.
+//! Authored scene components with typed runtime codecs.
 
 use bevy_ecs::component::Component;
 use nara_core::{AssetId, Color, Vec2, Vec4};
@@ -9,6 +9,7 @@ use nara_reflect::{
 };
 use thiserror::Error;
 
+use crate::spatial::MorphWeights3d;
 pub use crate::spatial::{Transform2d, Transform3d, Visibility};
 mod camera;
 pub use camera::Camera2dSource;
@@ -309,6 +310,7 @@ pub fn builtin_component_schemas() -> Result<Vec<ComponentSchema>, ComponentCode
     Ok(vec![
         schema_with_initial::<Transform2d>()?,
         schema_with_initial::<Transform3d>()?,
+        schema_with_initial::<MorphWeights3d>()?,
         schema_with_initial::<Visibility>()?,
         schema_with_initial::<SpriteSource>()?,
         schema_with_initial::<ColliderSource>()?,

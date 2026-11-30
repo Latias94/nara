@@ -303,7 +303,7 @@ impl Cooker {
         }
         if importer == RAW {
             let path = asset.record.path().as_str().to_ascii_lowercase();
-            if [".ron", ".meta", ".png"]
+            if [".ron", ".meta", ".png", ".wesl"]
                 .iter()
                 .any(|suffix| path.ends_with(suffix))
             {

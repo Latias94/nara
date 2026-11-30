@@ -101,6 +101,9 @@ def check_release_files():
     active = sum(path.is_file() for path in documents)
     if active > 25:
         raise SystemExit(f"The repository has {active} active documents; the limit is 25")
+    roadmap = Path("docs/plans/v0.1.0-unified-engine-master-plan.md")
+    if re.search(r"(?i)\b(?:[a-z]:[\\/]|file://)", roadmap.read_text(encoding="utf-8")):
+        raise SystemExit(f"{roadmap} contains a machine-local link or path")
     for path in sorted(Path("docs/architecture/adr").glob("ADR-*.md")):
         lines = len(path.read_text(encoding="utf-8").splitlines())
         if lines > 150:
@@ -156,7 +159,7 @@ if __name__ == "__main__":
             "nara", re.compile(opposite), "--no-default-features", "--features", f"full-{profile}",
         )
     shader_compiler = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
-    for profile in ("full-2d", "full-3d"):
+    for profile in ("2d", "3d", "full-2d", "full-3d"):
         check_dependencies(
             "nara", shader_compiler, "--no-default-features", "--features", profile, edges="normal",
         )
@@ -164,6 +167,11 @@ if __name__ == "__main__":
         check_dependencies(
             f"nara-{game}", shader_compiler, "--manifest-path", f"{game}/Cargo.toml",
             "--no-default-features", "--features", "desktop", edges="normal",
+        )
+    for example in ("fret-bridge", "shared-viewport"):
+        check_dependencies(
+            f"nara-{example}", shader_compiler, "--manifest-path", f"examples/{example}/Cargo.toml",
+            "--all-features", edges="normal",
         )
     check_dependencies("nara", re.compile(rf"{editor}|ctrlc$|{model_parser}|{fret}"), "--all-features")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):

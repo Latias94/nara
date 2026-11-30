@@ -265,11 +265,20 @@ fn texture_options(
         ColorInterpretation::LinearColor | ColorInterpretation::Data => ImageColorSpace::Linear,
         _ => return Err("unsupported texture color interpretation"),
     };
-    let (_, offset) = binding.transform.to_affine2d();
+    let transform = binding.transform;
+    let [sx, sy] = transform.scale.to_array().map(f64::from);
+    let [px, py] = transform.pivot.to_array().map(f64::from);
+    let [ox, oy] = transform.offset.to_array().map(f64::from);
+    let (sin, cos) = f64::from(transform.rotation).sin_cos();
+    // Fold (I - R * S) * pivot into the offset using Nara's top-left UV rotation.
+    let offset = Vec2::new(
+        (ox + (1.0 - cos * sx) * px - sin * sy * py) as f32,
+        (oy + sin * sx * px + (1.0 - cos * sy) * py) as f32,
+    );
     let uv_transform = UvTransform2d {
-        offset: Vec2::new(offset[0] as f32, offset[1] as f32),
-        scale: Vec2::from_array(binding.transform.scale.to_array()),
-        rotation: binding.transform.rotation,
+        offset,
+        scale: Vec2::from_array(transform.scale.to_array()),
+        rotation: transform.rotation,
     };
     Ok((color, uv_set, uv_transform))
 }

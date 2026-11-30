@@ -30,7 +30,16 @@ pub enum TextureUvSet {
     Uv1,
 }
 
-/// Scales a mesh UV, rotates it counterclockwise in radians, then adds the offset.
+/// Scales a mesh UV, rotates it about the origin, then adds the offset.
+///
+/// The origin is at the top left, with `+U` to the right and `+V` down. A positive
+/// rotation in radians rotates counterclockwise in that space. For scale `(sx, sy)`,
+/// rotation `r`, and offset `(ox, oy)`, the mapping is
+///
+/// ```text
+/// u' = cos(r) * sx * u + sin(r) * sy * v + ox
+/// v' = -sin(r) * sx * u + cos(r) * sy * v + oy
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UvTransform2d {
     pub offset: Vec2,
@@ -44,6 +53,17 @@ impl UvTransform2d {
         scale: Vec2::ONE,
         rotation: 0.0,
     };
+
+    /// Applies the top-left UV mapping to one coordinate.
+    #[must_use]
+    pub fn apply(self, uv: Vec2) -> Vec2 {
+        let scaled = self.scale * uv;
+        let (sin, cos) = self.rotation.sin_cos();
+        Vec2::new(
+            cos * scaled.x + sin * scaled.y,
+            -sin * scaled.x + cos * scaled.y,
+        ) + self.offset
+    }
 
     fn is_finite(self) -> bool {
         self.offset.is_finite() && self.scale.is_finite() && self.rotation.is_finite()

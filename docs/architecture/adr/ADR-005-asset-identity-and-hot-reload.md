@@ -23,8 +23,9 @@
   import cache observes companion contents and sidecars as well as the embedded module library.
 - A development source can mount the same adapters and load the resulting products through the
   cooked runtime loaders. The optional `ProjectImportWatchPlugin` observes the mounted asset root
-  and revalidates the inputs of resident imports on changes. Each decoded product replaces its
-  published value on success and retains its handle. A failed reload keeps the last usable value.
+  and revalidates imports read by resident loaders, including dependencies of a directly read
+  source. Products of one source are prepared before they replace their published values as a
+  batch. Each keeps its handle, and a failed reload keeps the last usable values.
 - Keep CPU image import, reload, Cook, and local artifact caching in `nara_asset`.
   `nara_render_core` owns prepared image views, upload, and GPU residency.
 - The Baozi adapter preserves source-scoped identities for model nodes, named animations, and

@@ -107,6 +107,22 @@ fn read_shaders(bytes: Vec<u8>) -> [String; 2] {
 }
 
 #[test]
+fn cook_does_not_pack_raw_wesl() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    shader_fixture(project);
+    fs::write(
+        project.join("assets/effects/filter.post.wesl.meta"),
+        format!(r#"AssetMeta(id: "{POST_SHADER}", importer: "nara.raw", settings: ())"#),
+    )
+    .unwrap();
+
+    let error = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
+    assert!(matches!(error, DeliveryError::Asset { id, message, .. }
+        if id == POST_SHADER.parse().unwrap() && message.contains("require a cooked importer")));
+}
+
+#[test]
 fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();

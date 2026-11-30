@@ -8,8 +8,9 @@ use std::{
 
 use nara_core::vfs::AssetPath;
 use wesl::{
-    BasicSourceMap, CompileOptions, ManglerKind, ModulePath, ResolveError, Resolver, SourceMap,
-    VirtualResolver, Wesl, syntax::PathOrigin,
+    BasicSourceMap, CompileOptions, Diagnostic, ManglerKind, ModulePath, ResolveError, Resolver,
+    SourceMap, VirtualResolver, Wesl,
+    syntax::{PathOrigin, TranslationUnit},
 };
 
 use super::{lowering, wgsl};
@@ -22,16 +23,24 @@ const MAX_PROJECT_MODULES: usize = 32;
 /// Returns the content fingerprint of the embedded `nara::` modules for Cook cache keys.
 #[must_use]
 pub fn wesl_library_fingerprint() -> blake3::Hash {
-    static FINGERPRINT: LazyLock<blake3::Hash> = LazyLock::new(|| {
-        let mut hash = blake3::Hasher::new();
-        for &(path, text) in NARA_MODULES {
-            hash.update(path.as_bytes());
-            hash.update(b"\0");
-            hash.update(blake3::hash(text.as_bytes()).as_bytes());
-        }
-        hash.finalize()
-    });
+    static FINGERPRINT: LazyLock<blake3::Hash> =
+        LazyLock::new(|| library_fingerprint(NARA_MODULES));
     *FINGERPRINT
+}
+
+fn library_fingerprint(modules: &[(&str, &str)]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    for &(path, text) in modules {
+        let text = if text.contains("\r\n") {
+            Cow::Owned(text.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(text)
+        };
+        hash.update(path.as_bytes());
+        hash.update(b"\0");
+        hash.update(blake3::hash(text.as_bytes()).as_bytes());
+    }
+    hash.finalize()
 }
 
 /// A shader entry and its conditional translation settings.
@@ -150,8 +159,10 @@ pub enum WeslError {
 /// Resolves WESL imports and translates a shader or hook into WGSL.
 ///
 /// Project modules are read through the supplied callback with a portable asset-root-relative
-/// path and byte limit. The `nara::` namespace resolves from embedded engine modules. Callers
-/// must validate the result against the complete renderer interface before GPU use.
+/// path and byte limit. Project sources cannot re-export imports with `@publish`.
+/// The `nara::` namespace exposes the `core::math`, `core::color`, `pbr::brdf`, and
+/// `post::fullscreen` helpers. Callers must validate the result against the complete renderer
+/// interface before GPU use.
 pub fn lower_wesl(
     source: WeslSource<'_>,
     mut read_import: impl FnMut(&str, usize) -> Result<String, String>,
@@ -285,10 +296,15 @@ struct ProjectResolver<'source, 'reader> {
 
 impl Resolver for ProjectResolver<'_, '_> {
     fn resolve_source<'a>(&'a self, path: &ModulePath) -> Result<Cow<'a, str>, ResolveError> {
-        if path == self.root
-            || matches!(&path.origin, PathOrigin::Package(package) if package == "nara")
-        {
-            return self.embedded.resolve_source(path);
+        if path == self.root {
+            let source = self.embedded.resolve_source(path)?;
+            check_project_imports(path, self.root_path, &source)?;
+            return Ok(source);
+        }
+        if matches!(&path.origin, PathOrigin::Package(package) if package == "nara") {
+            return self.embedded.resolve_source(path).map_err(|_| {
+                ResolveError::ModuleNotFound(path.clone(), "not a public Nara shader helper".into())
+            });
         }
         let error = |reason| ResolveError::ModuleNotFound(path.clone(), reason);
         let file = project_module_path(path)
@@ -308,6 +324,7 @@ impl Resolver for ProjectResolver<'_, '_> {
         let bytes = bytes
             .checked_sub(source.len())
             .ok_or_else(|| error("WESL project sources exceed 1 MiB".into()))?;
+        check_project_imports(path, &file, &source)?;
         self.remaining.set((modules - 1, bytes));
         self.project_modules
             .borrow_mut()
@@ -322,6 +339,28 @@ impl Resolver for ProjectResolver<'_, '_> {
             project_module_path(path).or_else(|| Some(format!("{path}.wesl")))
         }
     }
+}
+
+fn check_project_imports(path: &ModulePath, file: &str, source: &str) -> Result<(), ResolveError> {
+    // WESL's source-map wrapper forwards source resolution and parses the returned text itself.
+    // Inspect only possible matches and let the compiler report any syntax errors as usual.
+    if source.contains("publish")
+        && let Ok(module) = source.parse::<TranslationUnit>()
+        && let Some(attribute) = module
+            .imports
+            .iter()
+            .flat_map(|import| &import.attributes)
+            .find(|attribute| attribute.is_publish())
+    {
+        return Err(Diagnostic::from(wesl::Error::Custom(
+            "`@publish import` is not supported in project shaders".into(),
+        ))
+        .with_module_path(path.clone(), Some(file.to_owned()))
+        .with_source(source.to_owned())
+        .with_span(attribute.span())
+        .into());
+    }
+    Ok(())
 }
 
 fn project_module_path(path: &ModulePath) -> Option<String> {

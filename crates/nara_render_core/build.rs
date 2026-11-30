@@ -1,10 +1,12 @@
 use std::{env, error::Error, fmt::Write as _, fs, path::Path, process::ExitCode};
 
 use naga::valid::{Capabilities, ValidationFlags, Validator};
-use wesl::{Feature, ManglerKind, Wesl};
+use wesl::{Feature, ManglerKind, ModulePath, VirtualResolver, Wesl};
 
 #[path = "src/shader/lowering.rs"]
 mod lowering;
+
+const PUBLIC_HELPERS: [&str; 4] = ["core::color", "core::math", "pbr::brdf", "post::fullscreen"];
 
 fn main() -> ExitCode {
     match build() {
@@ -69,11 +71,7 @@ fn build() -> Result<(), Box<dyn Error>> {
             // The WESL 0.3 parser predates the WGPU 30 immediate address space.
             wgsl = wgsl.replace(PLACEHOLDER, "var<immediate> tile_view: TileView;");
         }
-        let module = naga::front::wgsl::parse_str(&wgsl)
-            .map_err(|error| format!("{name}: {}", error.emit_to_string(&wgsl)))?;
-        Validator::new(ValidationFlags::all(), capabilities)
-            .validate(&module)
-            .map_err(|error| format!("{name}: {}", error.emit_to_string(&wgsl)))?;
+        validate_wgsl(name, &wgsl, capabilities)?;
 
         let hook = match name {
             "SPRITE_QUAD_MATERIAL" => Some("material_fragment"),
@@ -102,43 +100,73 @@ fn build() -> Result<(), Box<dyn Error>> {
     }
     fs::write(out.join("builtins.rs"), builtins)?;
 
-    if env::var_os("CARGO_FEATURE_SHADER_WESL").is_some() {
-        let mut modules = Vec::new();
-        collect_modules(shaders, shaders, &mut modules)?;
-        modules.sort_unstable();
-        let mut catalog = String::from("const NARA_MODULES: &[(&str, &str)] = &[\n");
-        for path in modules {
-            let module = path.strip_suffix(".wesl").ok_or("expected a WESL module")?;
-            let name = format!("nara::{}", module.replace('/', "::"));
-            writeln!(
-                catalog,
-                "    ({name:?}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/shaders/{path}\"))),"
-            )?;
-        }
-        catalog.push_str("];\n");
-        fs::write(out.join("nara_modules.rs"), catalog)?;
-    }
-    Ok(())
+    write_public_helpers(shaders, out)
 }
 
-fn collect_modules(root: &Path, directory: &Path, paths: &mut Vec<String>) -> std::io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let path = entry.path();
-        if ty.is_dir() {
-            collect_modules(root, &path, paths)?;
-        } else if ty.is_file()
-            && path
-                .extension()
-                .is_some_and(|extension| extension == "wesl")
-        {
-            let relative = path.strip_prefix(root).map_err(std::io::Error::other)?;
-            let relative = relative.to_str().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "shader path must be UTF-8")
-            })?;
-            paths.push(relative.replace(std::path::MAIN_SEPARATOR, "/"));
+fn validate_wgsl(
+    name: &str,
+    wgsl: &str,
+    capabilities: Capabilities,
+) -> Result<naga::Module, Box<dyn Error>> {
+    let module = naga::front::wgsl::parse_str(wgsl)
+        .map_err(|error| format!("{name}: {}", error.emit_to_string(wgsl)))?;
+    Validator::new(ValidationFlags::all(), capabilities)
+        .validate(&module)
+        .map_err(|error| format!("{name}: {}", error.emit_to_string(wgsl)))?;
+    Ok(module)
+}
+
+fn write_public_helpers(shaders: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
+    // Resolve the public catalog in isolation to catch dependencies on internal stock modules.
+    let mut resolver = VirtualResolver::new();
+    let mut roots = Vec::with_capacity(PUBLIC_HELPERS.len());
+    let mut catalog = String::from("const NARA_MODULES: &[(&str, &str)] = &[\n");
+    for helper in PUBLIC_HELPERS {
+        let name = format!("nara::{helper}");
+        let file = format!("{}.wesl", helper.replace("::", "/"));
+        let path: ModulePath = name.parse()?;
+        resolver.add_module(
+            path.clone(),
+            fs::read_to_string(shaders.join(&file))?.into(),
+        );
+        writeln!(
+            catalog,
+            "    ({name:?}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/shaders/{file}\"))),"
+        )?;
+        roots.push((name, path));
+    }
+
+    let mut compiler = Wesl::new_barebones().set_custom_resolver(resolver);
+    compiler
+        .set_options(lowering::options())
+        .set_missing_feature_behavior(Feature::Error)
+        .set_mangler(ManglerKind::Escape);
+    for (name, root) in roots {
+        let compiled = compiler
+            .compile(&root)
+            .map_err(|error| format!("{name}: {error}"))?;
+        let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
+        let module = validate_wgsl(&name, &wgsl, Capabilities::empty())?;
+        if !module.entry_points.is_empty() {
+            return Err(
+                format!("{name} is a public shader helper and must have no entry points").into(),
+            );
         }
+        if module
+            .global_variables
+            .iter()
+            .any(|(_, var)| var.binding.is_some())
+        {
+            return Err(format!(
+                "{name} is a public shader helper and must have no resource bindings"
+            )
+            .into());
+        }
+    }
+
+    if env::var_os("CARGO_FEATURE_SHADER_WESL").is_some() {
+        catalog.push_str("];\n");
+        fs::write(out.join("nara_modules.rs"), catalog)?;
     }
     Ok(())
 }

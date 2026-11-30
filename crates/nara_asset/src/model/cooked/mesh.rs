@@ -137,6 +137,7 @@ impl MeshAsset {
         }
         let submeshes = reader.count()?;
         let target_count = reader.count()?;
+        Self::validate_counts(vertices, indices, topology)?;
         check_expanded_rows(target_count)?;
         let base_len = payload_len(vertices, indices, index_width, submeshes, streams)?;
         let mut base = Reader(reader.take(base_len)?);

@@ -15,7 +15,7 @@ use nara_asset::{
 use nara_core::{AssetId, EntityUuid, Quat, Vec2, Vec3};
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId, Schema};
 use nara_scene::{
-    RegisterSceneComponent, SceneManager, ScenePlugin,
+    RegisterSceneComponent, SceneManager, ScenePlugin, SceneRegistry,
     animation::{
         AnimationPlayer, AnimationPlugin, Easing, KeyframeValue, PropertyAnimationClip,
         PropertyAnimationEvent, PropertyKeyframe, PropertyMarker, PropertyPlaybackMode,
@@ -25,7 +25,9 @@ use nara_scene::{
     components::AnimationSource,
     cook::{cook_flattened_scene, cook_scene},
     cooked::{CookedScene, CookedSceneError},
-    spatial::{GlobalTransform3d, Spatial3dPlugin, Transform2d, Transform3d, Visibility},
+    spatial::{
+        GlobalTransform3d, MorphWeights3d, Spatial3dPlugin, Transform2d, Transform3d, Visibility,
+    },
     switch_scene_sync,
 };
 use uuid::Uuid;
@@ -571,6 +573,52 @@ fn code_first_animation_drives_transform3d_without_scene_loading() {
             .unwrap()
             .translation(),
         Vec3::Z * 3.0
+    );
+}
+
+#[test]
+fn cooked_animation_drives_an_indexed_morph_weight_without_a_scene_registry() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, AnimationPlugin)).unwrap();
+    let clip = PropertyAnimationClip::new(
+        STEP * 2,
+        PropertyPlaybackMode::Once,
+        vec![
+            PropertyTrack::new(
+                None,
+                ComponentTypeId::new(MorphWeights3d::COMPONENT_ID),
+                "weights[1]".parse().unwrap(),
+                keys(KeyframeValue::F32(0.25), KeyframeValue::F32(0.75)),
+            )
+            .unwrap(),
+        ],
+        vec![],
+    )
+    .unwrap();
+    let clip = PropertyAnimationClip::from_cooked(&clip.encode_cooked().unwrap()).unwrap();
+    let world = app.world_mut().unwrap();
+    let handle = add_asset(world, clip).unwrap();
+    let entity = world
+        .spawn((
+            MorphWeights3d {
+                weights: vec![-0.5, 0.25],
+            },
+            AnimationPlayer::new(handle),
+        ))
+        .id();
+    assert!(world.get_resource::<SceneRegistry>().is_none());
+
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world().get::<MorphWeights3d>(entity).unwrap().weights,
+        [-0.5, 0.5]
+    );
+    assert!(
+        app.world()
+            .get::<AnimationPlayer>(entity)
+            .unwrap()
+            .error()
+            .is_none()
     );
 }
 

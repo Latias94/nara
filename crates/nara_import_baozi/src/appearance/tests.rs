@@ -1,4 +1,4 @@
-use baozi::{AssetPath, ImportReport, Importer, MemoryAssetIo};
+use baozi::{AssetPath, ImportReport, Importer, MemoryAssetIo, scene::TextureId};
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use nara_asset::{
     AssetImporter, AssetMeta, AssetSourcePath, ImportedBundle,
@@ -283,6 +283,74 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
         assert_eq!((tail.extent.width, tail.extent.height), (1, 1));
         assert_eq!(tail.bytes.len(), format.bytes_per_block() as usize);
     }
+}
+
+#[test]
+fn gltf_cooks_authored_texture_rotation_in_top_left_uv_space() {
+    let gltf = br#"{
+      "asset":{"version":"2.0"}, "extensionsUsed":["KHR_texture_transform"],
+      "scene":0, "scenes":[{"nodes":[0]}], "nodes":[{"mesh":0}],
+      "buffers":[{"byteLength":60,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAPgAAwD4AAGA/AADAPgAAAD4AAGA/"}],
+      "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24}],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+        {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}
+      ],
+      "images":[{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNoaPj/HwAGggL/s75RMwAAAABJRU5ErkJggg=="}],
+      "textures":[{"source":0}],
+      "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{
+        "index":0,"extensions":{"KHR_texture_transform":{"offset":[0.25,0.5],"scale":[2,3],"rotation":0.75}}
+      }}}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":0}]}]
+    }"#;
+    let (bundle, primitive) = import_single_primitive("rotated.gltf", gltf);
+    let mesh = MeshAsset::from_cooked(&bundle.get(primitive.mesh).unwrap().bytes).unwrap();
+    let sample_uv = Vec2::new(0.125, 0.375);
+    assert!(
+        mesh.attributes()
+            .tex_coords_0
+            .as_ref()
+            .unwrap()
+            .contains(&sample_uv)
+    );
+
+    let product = bundle.get(primitive.material.unwrap()).unwrap();
+    let material = Material3dAsset::from_cooked(&product.bytes).unwrap();
+    let transform = material
+        .descriptor()
+        .base_color_texture
+        .unwrap()
+        .uv_transform;
+    assert_eq!(
+        transform,
+        UvTransform2d {
+            offset: Vec2::new(0.25, 0.5),
+            scale: Vec2::new(2.0, 3.0),
+            rotation: 0.75,
+        }
+    );
+    assert!(
+        transform
+            .apply(sample_uv)
+            .abs_diff_eq(Vec2::new(1.199_765_8, 1.152_740_2), 1e-6)
+    );
+}
+
+#[test]
+fn baozi_pivot_is_folded_after_top_left_rotation_and_scaling() {
+    let mut binding = TextureBinding::new(TextureRole::BaseColor, TextureId(0));
+    binding.transform.offset = [0.25, -0.125].into();
+    binding.transform.scale = [2.0, 3.0].into();
+    binding.transform.rotation = std::f32::consts::FRAC_PI_2;
+    binding.transform.pivot = [0.375, 0.625].into();
+
+    let (_, _, transform) = texture_options(&binding).unwrap();
+    assert!(transform.offset.abs_diff_eq(Vec2::new(-1.25, 1.25), 1e-6));
+    assert!(
+        transform
+            .apply(Vec2::new(0.5, 0.875))
+            .abs_diff_eq(Vec2::new(1.375, 0.25), 1e-6)
+    );
 }
 
 #[test]

@@ -421,12 +421,14 @@ fn model_requires_distinct_animation_targets_and_valid_skin_bindings() {
 #[test]
 fn model_validates_local_attachments_and_morph_overrides() {
     let asset = model();
-    let mut nodes = asset.nodes().to_vec();
-    nodes[0].morph_weights = Some(vec![f32::NAN]);
-    assert!(matches!(
-        ModelAsset::new(nodes),
-        Err(ModelAssetError::InvalidMorphWeights { index: 0 })
-    ));
+    for weights in [vec![], vec![f32::NAN]] {
+        let mut nodes = asset.nodes().to_vec();
+        nodes[0].morph_weights = Some(weights);
+        assert!(matches!(
+            ModelAsset::new(nodes),
+            Err(ModelAssetError::InvalidMorphWeights { index: 0 })
+        ));
+    }
 
     let mut nodes = asset.nodes().to_vec();
     nodes[1].morph_weights = Some(vec![0.0]);
@@ -452,6 +454,16 @@ fn model_validates_local_attachments_and_morph_overrides() {
         ModelAsset::new(nodes),
         Err(ModelAssetError::InvalidLightKind { index: 1 })
     ));
+}
+
+#[test]
+fn uv_transform_rotates_counterclockwise_in_top_left_coordinates() {
+    let rotation = UvTransform2d {
+        rotation: std::f32::consts::FRAC_PI_2,
+        ..UvTransform2d::IDENTITY
+    };
+    assert!(rotation.apply(Vec2::Y).abs_diff_eq(Vec2::X, 1e-6));
+    assert!(rotation.apply(Vec2::X).abs_diff_eq(-Vec2::Y, 1e-6));
 }
 
 #[test]

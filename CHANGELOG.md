@@ -11,6 +11,8 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 - A shared compiled render graph, 2D lights and particles, and 3D metallic-roughness PBR. The 3D
   path includes HDR IBL, directional cascades and local shadow atlases, 4× MSAA, skinning, custom
   `Material3d`, bloom, and ACES tone mapping.
+- Modular WESL shaders with shared math, color, BRDF, and fullscreen helpers. Cook lowers
+  authored WESL to validated WGSL for shipping games.
 - Baozi import of glTF, GLB, OBJ, PLY, and STL with compound hot reload and BC4, BC5, and BC7
   mip baking. Cook and Export preserve glTF morph animation, camera and light attachments,
   unlit, clearcoat, sheen, and per-slot UV transforms for the runtime.
@@ -29,6 +31,8 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
   to record layout information when forwarding native key events or their paired text.
 - Declare custom `RenderPass::scratch_textures` from its world and frame packet before preparation.
   The renderer uses that declaration to check the whole submission's texture capacity.
+- Opaque 2D material hooks must preserve sprite coverage. Use a non-opaque alpha mode if a hook
+  changes coverage or discards pixels.
 - Resume an unfinished `WinitSession::into_retired` result through its boxed session. Use
   `RuntimeTimeContinuationError::fault()` to inspect the runtime fault in a failed continuation.
 - Match `ProjectError::PrefabDependent` and `ProjectError::AuthoredDocument` as tuple variants.

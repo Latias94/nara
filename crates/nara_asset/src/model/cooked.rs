@@ -99,7 +99,7 @@ impl ModelAsset {
     /// An optional skin contains the skeleton product, a `u32` joint count, and one `u32`
     /// node index per palette slot. A `u32` primitive count precedes each primitive's mesh
     /// product and optional material product. Each node ends with optional morph weights
-    /// (`u32` count and `f32` values), camera, and light, in that order. A `u32` animation
+    /// (nonzero `u32` count and `f32` values), camera, and light, in that order. A `u32` animation
     /// count precedes the clip products after the nodes. Products use
     /// [`AssetProductRef::to_bytes`]. All numbers are little-endian. Optional fields use
     /// a 0/1 presence byte. The model can contain up to 2^20 nodes and up to 2^20 weights per node.
@@ -286,6 +286,9 @@ fn write_weights(bytes: &mut Vec<u8>, weights: &[f32]) -> Result<(), CookedModel
 
 fn read_weights(reader: &mut Reader<'_>) -> Result<Vec<f32>, CookedModelAssetError> {
     let count = reader.count()?;
+    if count == 0 {
+        return Err(InvalidCooked("empty model morph weight override"));
+    }
     check_expanded_rows(count)?;
     reader.rows(count, size_of::<f32>(), Reader::float)
 }

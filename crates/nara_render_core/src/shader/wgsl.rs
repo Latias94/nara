@@ -4,7 +4,7 @@ use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 
 /// Maximum UTF-8 byte length of a shader compiler diagnostic.
 pub const MAX_DIAGNOSTIC_BYTES: usize = 8_192;
-const MAX_ANNOTATED_SOURCE_BYTES: usize = 16_384;
+const MAX_ANNOTATED_SOURCE_BYTES: usize = 65_536;
 const MAX_DIAGNOSTIC_SPANS: usize = 16;
 
 /// Parses complete WGSL source and bounds the compiler diagnostic.

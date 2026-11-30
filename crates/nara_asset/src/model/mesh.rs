@@ -143,15 +143,8 @@ impl MeshAsset {
         submeshes: Vec<SubMeshRange>,
     ) -> Result<Self, MeshAssetError> {
         let count = positions.len();
-        if count == 0 || u32::try_from(count).is_err() {
-            return Err(MeshAssetError::InvalidVertexCount(count));
-        }
-        let index_count = u32::try_from(indices.len())
-            .map_err(|_| MeshAssetError::InvalidIndexCount(indices.len()))?;
+        let index_count = Self::validate_counts(count, indices.len(), topology)?;
         let stride = topology.stride();
-        if index_count == 0 || !index_count.is_multiple_of(stride) {
-            return Err(MeshAssetError::InvalidIndexCount(indices.len()));
-        }
         for (index, vertex) in indices.iter().enumerate() {
             if vertex as usize >= count {
                 return Err(MeshAssetError::IndexOutOfBounds { index, vertex });
@@ -206,6 +199,22 @@ impl MeshAsset {
             morph_targets: Vec::new(),
             default_morph_weights: Vec::new(),
         })
+    }
+
+    pub(super) fn validate_counts(
+        vertices: usize,
+        indices: usize,
+        topology: MeshTopology,
+    ) -> Result<u32, MeshAssetError> {
+        if vertices == 0 || u32::try_from(vertices).is_err() {
+            return Err(MeshAssetError::InvalidVertexCount(vertices));
+        }
+        let index_count =
+            u32::try_from(indices).map_err(|_| MeshAssetError::InvalidIndexCount(indices))?;
+        if index_count == 0 || !index_count.is_multiple_of(topology.stride()) {
+            return Err(MeshAssetError::InvalidIndexCount(indices));
+        }
+        Ok(index_count)
     }
 
     /// Replaces the morph targets and their defaults. Each target has one finite weight and can

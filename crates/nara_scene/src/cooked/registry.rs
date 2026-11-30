@@ -22,6 +22,7 @@ use crate::{
         AnimationSource, Camera2dSource, ColliderSource, SpriteAnimatorSource, SpriteSource,
         TilemapSource, Transform2d, Transform3d, Visibility,
     },
+    spatial::MorphWeights3d,
 };
 
 use super::{
@@ -86,6 +87,7 @@ impl CookedRegistry {
             .register::<Name>()?
             .register::<Transform2d>()?
             .register::<Transform3d>()?
+            .register::<MorphWeights3d>()?
             .register::<Visibility>()?
             .register::<SpriteSource>()?
             .register::<ColliderSource>()?

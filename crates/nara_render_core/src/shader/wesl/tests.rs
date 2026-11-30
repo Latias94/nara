@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn imports_engine_and_project_modules_with_conditional_translation() {
     let source = r"
+// @publish import in a comment is ordinary text.
 import nara::core::math::unit;
 import super::tint::gain;
 
@@ -37,6 +38,159 @@ fn shades() -> @location(0) vec4f {
     assert!(dim.contains("const INTENSITY: f32 = 1.0;"));
     assert!(bright.contains("const INTENSITY: f32 = 2.0;"));
     assert_eq!(compile(true), bright);
+}
+
+#[test]
+fn each_public_helper_lowers_to_a_shader_without_extra_bindings_or_entry_points() {
+    for (helper, color) in [
+        ("core::color::aces_fitted", "aces_fitted(vec3f(1.0))"),
+        ("core::math::unit", "unit(vec3f(1.0), vec3f(0.0))"),
+        (
+            "pbr::brdf::direct_brdf",
+            "direct_brdf(vec3f(0.5), vec3f(0.04), 0.0, 0.5, vec3f(0, 0, 1), vec3f(0, 0, 1), vec3f(0, 0, 1))",
+        ),
+        (
+            "post::fullscreen::fullscreen_position",
+            "vec3f(fullscreen_position(0u), 0.0)",
+        ),
+    ] {
+        let source = format!(
+            "import nara::{helper};\n@fragment fn main() -> @location(0) vec4f {{ return vec4f({color}, 1.0); }}"
+        );
+        let wgsl = compile_wesl(WeslSource::new("fx/main.wesl", &source), |_, _| {
+            panic!("public engine helpers should resolve without project reads")
+        })
+        .unwrap_or_else(|error| panic!("{helper}: {error}"));
+        let module = naga::front::wgsl::parse_str(&wgsl).unwrap();
+        let [entry] = module.entry_points.as_slice() else {
+            panic!("{helper} must preserve only the project entry point");
+        };
+        assert_eq!(entry.name, "main");
+        assert!(
+            module
+                .global_variables
+                .iter()
+                .all(|(_, var)| var.binding.is_none())
+        );
+    }
+}
+
+#[test]
+fn internal_stock_modules_are_unavailable_to_project_shaders() {
+    for (import, body) in [
+        (
+            "nara::pbr::ibl_bake::hammersley",
+            "return vec4f(hammersley(1u, 2u), 0.0, 1.0);",
+        ),
+        (
+            "nara::render2d::tile_vertex::tile_projection",
+            "return vec4f(tile_projection()[0], 0.0, 1.0);",
+        ),
+        ("nara::pbr::bindings::view", "return view.ambient;"),
+        (
+            "nara::render2d::vertex_output::VertexOutput",
+            "var vertex: VertexOutput; return vertex.color;",
+        ),
+    ] {
+        let source =
+            format!("import {import};\n@fragment fn main() -> @location(0) vec4f {{ {body} }}");
+        let error = compile_wesl(WeslSource::new("fx/main.wesl", &source), |_, _| {
+            panic!("internal engine modules should not fall through to project reads")
+        })
+        .unwrap_err();
+        let WeslError::Lowering { path, message } = error else {
+            panic!("{import}: expected a lowering error, got {error:?}");
+        };
+        let (module, _) = import.rsplit_once("::").unwrap();
+        assert_eq!(path, "fx/main.wesl");
+        assert!(message.contains(module), "{message}");
+        assert!(
+            message.contains("not a public Nara shader helper"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn rejects_published_imports_in_the_entry_before_conditional_translation() {
+    let source = "\n@if(DISABLED) @ /* split attribute */ publish\nimport nara::core::math::unit;\nfn shade() {}";
+    let error = lower_wesl(
+        WeslSource::new("fx/hook.wesl", source),
+        |_, _| unreachable!(),
+    )
+    .map(|_| ())
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("`@publish import` is not supported"),
+        "{error}"
+    );
+    assert!(error.contains("fx/hook.wesl:2:"), "{error}");
+}
+
+#[test]
+fn rejects_published_imports_in_project_dependencies() {
+    let entry = WeslSource::new(
+        "fx/main.wesl",
+        "import super::color::shade;\n@fragment fn main() -> @location(0) vec4f { return vec4f(shade(vec3f(1.0), vec3f(0.0)), 1.0); }",
+    );
+    let error = compile_wesl(entry, |path, _| {
+        assert_eq!(path, "fx/color.wesl");
+        Ok("\n\n@publish import nara::core::math::unit as shade;".into())
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("`@publish import` is not supported"),
+        "{error}"
+    );
+    assert!(error.contains("fx/color.wesl:3:"), "{error}");
+}
+
+#[test]
+fn mutually_published_project_modules_fail_before_following_the_reexport() {
+    for (module, first_read) in [("a", "fx/a.wesl"), ("b", "fx/b.wesl")] {
+        let source = format!(
+            "import super::{module}::shade;\n@fragment fn main() -> @location(0) vec4f {{ return shade(); }}"
+        );
+        let mut reads = Vec::new();
+        let error = compile_wesl(WeslSource::new("fx/main.wesl", &source), |path, _| {
+            reads.push(path.to_owned());
+            let source = match path {
+                "fx/a.wesl" => "@publish import super::b::shade;",
+                "fx/b.wesl" => "@publish import super::a::shade;",
+                _ => panic!("unexpected project module {path}"),
+            };
+            Ok(source.to_owned())
+        })
+        .unwrap_err();
+        let WeslError::Lowering { path, message } = error else {
+            panic!("{first_read}: expected a lowering error, got {error:?}");
+        };
+        assert_eq!(path, "fx/main.wesl");
+        assert_eq!(reads, [first_read]);
+        assert!(
+            message.contains("`@publish import` is not supported"),
+            "{message}"
+        );
+        assert!(message.contains(&format!("{first_read}:1:")), "{message}");
+    }
+}
+
+#[test]
+fn library_fingerprint_is_independent_of_checkout_line_endings() {
+    let path = "nara::core::math";
+    let lf = "// Café\nconst PI: f32 = 3.14;\n";
+    let crlf = "// Café\r\nconst PI: f32 = 3.14;\r\n";
+    let mixed = "// Café\r\nconst PI: f32 = 3.14;\n";
+    let fingerprint = library_fingerprint(&[(path, lf)]);
+    assert_eq!(fingerprint, library_fingerprint(&[(path, crlf)]));
+    assert_eq!(fingerprint, library_fingerprint(&[(path, mixed)]));
+    assert_ne!(fingerprint, library_fingerprint(&[(path, lf.trim_end())]));
+    assert_ne!(
+        fingerprint,
+        library_fingerprint(&[("nara::other::math", lf)])
+    );
 }
 
 #[test]

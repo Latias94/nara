@@ -18,7 +18,7 @@ use nara_scene::{
     components::{ColliderSource, SpriteSource, TilemapSource, Transform2d, Visibility},
     cook::{CookSceneError, cook_flattened_scene, cook_scene},
     cooked::{CookedRegistry, CookedScene, CookedSceneError},
-    spatial::{GlobalTransform2d, InheritedVisibility},
+    spatial::{GlobalTransform2d, InheritedVisibility, MorphWeights3d},
 };
 use uuid::Uuid;
 
@@ -156,6 +156,29 @@ fn authored_tilemap_keeps_packed_cells_and_its_tileset_reference_through_cook() 
         cook_flattened_scene(&parsed, &catalog()),
         Err(CookSceneError::Tilemap { entity, .. }) if entity == id(21)
     ));
+}
+
+#[test]
+fn authored_morph_weights_cook_and_load_with_builtin_schemas() {
+    let weights = MorphWeights3d {
+        weights: vec![-0.25, 1.5],
+    };
+    let entity = id(22);
+    let mut row = SceneEntity::new(entity, "Morph weights");
+    row.set(&weights).unwrap();
+    let authored = document(32, vec![row]);
+    let parsed = SceneDocument::parse(&authored.to_ron().unwrap()).unwrap();
+    let output = cook_flattened_scene(&parsed, &ComponentSchemaCatalog::default()).unwrap();
+
+    let scene = CookedScene::parse(&output.bytes).unwrap();
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    let mut world = World::new();
+    let spawned = scene.instantiate(&mut world, &registry).unwrap();
+    assert_eq!(
+        world.get::<MorphWeights3d>(spawned[&entity]),
+        Some(&weights)
+    );
 }
 
 #[test]

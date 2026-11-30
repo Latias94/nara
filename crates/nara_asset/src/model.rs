@@ -63,7 +63,8 @@ pub struct ModelNode {
     pub primitives: Vec<ModelPrimitive>,
     /// The joint palette used by this node's skinned mesh primitives.
     pub skin: Option<ModelSkin>,
-    /// Overrides mesh defaults in target order. The length must match the linked meshes.
+    /// Overrides mesh defaults in target order. An override must be nonempty and match the
+    /// target count of the linked meshes.
     pub morph_weights: Option<Vec<f32>>,
     pub camera: Option<ModelCamera>,
     pub light: Option<ModelLight>,
@@ -109,7 +110,10 @@ impl ModelAsset {
                 if node.primitives.is_empty() {
                     return Err(ModelAssetError::MorphWeightsWithoutMesh { index });
                 }
-                if u32::try_from(weights.len()).is_err() || weights.iter().any(|w| !w.is_finite()) {
+                if weights.is_empty()
+                    || u32::try_from(weights.len()).is_err()
+                    || weights.iter().any(|w| !w.is_finite())
+                {
                     return Err(ModelAssetError::InvalidMorphWeights { index });
                 }
             }
@@ -218,7 +222,7 @@ pub enum ModelAssetError {
     InvalidJointNodes { index: usize },
     #[error("model node {index} assigns morph weights without a mesh")]
     MorphWeightsWithoutMesh { index: usize },
-    #[error("model node {index} must have a u32 count of finite morph weights")]
+    #[error("model node {index} must override a nonzero u32 count of finite morph weights")]
     InvalidMorphWeights { index: usize },
     #[error("model node {index} has invalid camera axes")]
     InvalidCameraAxes { index: usize },

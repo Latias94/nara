@@ -125,6 +125,41 @@ fn nmsh_rejects_unknown_streams_impossible_counts_and_invalid_values() {
 }
 
 #[test]
+fn nmsh_rejects_invalid_mesh_counts_before_reading_morph_data() {
+    const VERTEX_COUNT: usize = 8;
+    const INDEX_COUNT: usize = 12;
+    const TOPOLOGY: usize = 16;
+    const TARGET_COUNT: usize = 22;
+    const HEADER_SIZE: usize = 26;
+    let bytes = mesh().encode_cooked().unwrap();
+    let mut header: [u8; HEADER_SIZE] = bytes[..HEADER_SIZE].try_into().unwrap();
+    header[TARGET_COUNT..].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    let mut no_vertices = header;
+    no_vertices[VERTEX_COUNT..][..4].fill(0);
+    assert!(matches!(
+        MeshAsset::from_cooked(&no_vertices),
+        Err(CookedModelAssetError::Mesh(
+            MeshAssetError::InvalidVertexCount(0)
+        ))
+    ));
+
+    for (count, topology) in [
+        (0_u32, MeshTopology::PointList),
+        (2, MeshTopology::TriangleList),
+        (3, MeshTopology::LineList),
+    ] {
+        header[INDEX_COUNT..][..4].copy_from_slice(&count.to_le_bytes());
+        header[TOPOLOGY] = topology as u8;
+        assert!(matches!(
+            MeshAsset::from_cooked(&header),
+            Err(CookedModelAssetError::Mesh(MeshAssetError::InvalidIndexCount(found)))
+                if found == count as usize
+        ));
+    }
+}
+
+#[test]
 fn nmsh_rejects_bad_morph_counts_tags_indices_and_values() {
     const TARGET_COUNT: usize = 22;
     let first_weight = mesh().encode_cooked().unwrap().len();
@@ -492,6 +527,14 @@ fn nmdl_rejects_corrupt_attachment_tags_and_values() {
     assert!(matches!(
         ModelAsset::from_cooked(&invalid),
         Err(CookedModelAssetError::TooManyRows)
+    ));
+
+    invalid.clone_from(&bytes);
+    invalid[WEIGHT_PRESENCE + 1..][..4].fill(0);
+    invalid.drain(FIRST_WEIGHT..CAMERA_PRESENCE);
+    assert!(matches!(
+        ModelAsset::from_cooked(&invalid),
+        Err(InvalidCooked("empty model morph weight override"))
     ));
 
     invalid.clone_from(&bytes);

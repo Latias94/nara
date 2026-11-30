@@ -191,12 +191,13 @@ impl ImportDependencyIo {
 
 impl ScopedSource {
     fn path(&self, path: &str) -> io::Result<AssetSourcePath> {
-        if path.len() > MAX_DEPENDENCY_PATH_BYTES {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
         VfsPath::new(path)?;
         let path = AssetPath::new(path).map_err(io::Error::other)?;
-        Ok(self.scope.resolve(&path))
+        let path = self.scope.resolve(&path);
+        if path.as_str().len() > MAX_DEPENDENCY_PATH_BYTES {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(path)
     }
 
     fn record(&self, path: &AssetSourcePath) -> io::Result<&AssetRecord> {
@@ -326,6 +327,22 @@ mod tests {
         let recorder = DependencyRecorder::default();
         io.record_to(recorder.clone());
         (root, io, recorder)
+    }
+
+    #[test]
+    fn dependency_path_limit_includes_the_asset_root_prefix() {
+        let (_root, io, _) = project();
+        let length = MAX_DEPENDENCY_PATH_BYTES - "models/".len();
+        let valid = "a".repeat(length);
+        assert_eq!(
+            io.source.path(&valid).unwrap().as_str().len(),
+            MAX_DEPENDENCY_PATH_BYTES
+        );
+        let beyond = format!("{valid}a");
+        assert_eq!(
+            io.source.path(&beyond).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

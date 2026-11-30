@@ -31,7 +31,7 @@ use crate::{
     SceneManager, SceneMember, SceneRegistry, SceneUpdateSet,
     components::{AnimationSource, Camera2dSource, TilemapSource},
     cooked::{PreparedScene, PreparedSceneRow},
-    spatial::{Transform2d, Transform3d, Visibility},
+    spatial::{MorphWeights3d, Transform2d, Transform3d, Visibility},
 };
 
 use super::{
@@ -720,9 +720,10 @@ fn prepare_property<'a, T>(
     let prepare = world
         .get_resource::<SceneRegistry>()
         .and_then(|registry| registry.property_applier(sample.component))
-        .or_else(|| {
-            (sample.component.as_str() == Transform3d::COMPONENT_ID)
-                .then_some(prepare_schema_field::<Transform3d> as PrepareSchemaProperty)
+        .or_else(|| match sample.component.as_str() {
+            Transform3d::COMPONENT_ID => Some(prepare_schema_field::<Transform3d>),
+            MorphWeights3d::COMPONENT_ID => Some(prepare_schema_field::<MorphWeights3d>),
+            _ => None,
         })
         .ok_or_else(|| PropertyAnimationError::MissingApplier(sample.component.clone()))?;
     let prior = staged.entry((entity, sample.component)).or_default();
