@@ -1,4 +1,6 @@
 import package::core::math::{PI};
+import package::pbr::charlie::charlie_visibility;
+import package::pbr::irradiance::{IRRADIANCE_TERMS, irradiance_band_weight, irradiance_basis};
 
 const IBL_TAU: f32 = 2.0 * PI;
 
@@ -7,7 +9,9 @@ const IBL_TAU: f32 = 2.0 * PI;
 @group(0) @binding(2) var ldr_source: texture_2d<f32>;
 @group(0) @binding(3) var radiance_cube: texture_cube<f32>;
 @group(0) @binding(4) var input_sampler: sampler;
-@group(0) @binding(5) var output_brdf: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var<storage, read_write> output_brdf: array<vec2u>;
+@group(0) @binding(6) var<storage, read_write> output_irradiance: array<vec4f, IRRADIANCE_TERMS>;
+const BRDF_LUT_SIZE: u32 = 128u;
 
 fn face_uv(texel: vec2<f32>, side: u32) -> vec2<f32> {
     return texel * (2.0 / f32(side)) - 1.0;
@@ -176,27 +180,27 @@ fn radiance_lod(direction: vec3<f32>, solid_angle: f32, face_size: f32, max_lod:
 }
 
 @compute @workgroup_size(8, 8)
-fn convolve_diffuse(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = textureDimensions(output_cube);
-    if any(id.xy >= size) { return; }
-    let uv = face_uv(vec2<f32>(id.xy) + 0.5, size.x);
-    let basis = normal_frame(normalize(cube_direction(id.z, uv)));
-    let source_side = f32(textureDimensions(radiance_cube).x);
-    let max_lod = f32(textureNumLevels(radiance_cube) - 1u);
-    const SAMPLE_COUNT: u32 = 512u;
-    var sum = vec3(0.0);
-    for (var i = 0u; i < SAMPLE_COUNT; i += 1u) {
-        let xi = hammersley(i, SAMPLE_COUNT);
-        let r = sqrt(xi.x);
-        let phi = IBL_TAU * xi.y;
-        let cos_theta = sqrt(1.0 - xi.x);
-        let direction = basis * vec3(r * cos(phi), r * sin(phi), cos_theta);
-        let solid_angle = PI / (f32(SAMPLE_COUNT) * cos_theta);
-        let lod = radiance_lod(direction, solid_angle, source_side, max_lod);
-        sum += textureSampleLevel(radiance_cube, input_sampler, direction, lod).rgb;
+fn project_diffuse(@builtin(global_invocation_id) id: vec3u) {
+    let index = id.x + 8u * id.y;
+    if index >= IRRADIANCE_TERMS { return; }
+    // Integrate the area-filtered 16 x 16 mip over solid angle and apply the Lambertian kernel.
+    const SIDE: u32 = 16u;
+    let lod = log2(f32(textureDimensions(radiance_cube).x) / f32(SIDE));
+    var sum = vec3f(0.0);
+    var area = 0.0;
+    for (var face = 0u; face < 6u; face += 1u) {
+        for (var y = 0u; y < SIDE; y += 1u) {
+            for (var x = 0u; x < SIDE; x += 1u) {
+                let uv = face_uv(vec2f(f32(x), f32(y)) + 0.5, SIDE);
+                let direction = normalize(cube_direction(face, uv));
+                let weight = cube_jacobian(uv);
+                let radiance = textureSampleLevel(radiance_cube, input_sampler, direction, lod).rgb;
+                sum += radiance * (irradiance_basis(direction)[index] * weight);
+                area += weight;
+            }
+        }
     }
-    // Cosine-weighted sampling has PDF cos(theta) / PI, so this mean is E / PI.
-    textureStore(output_cube, id.xy, id.z, vec4(sum / f32(SAMPLE_COUNT), 1.0));
+    output_irradiance[index] = vec4f(sum * (4.0 * PI * irradiance_band_weight(index) / area), 0.0);
 }
 
 fn ggx_half_vector(xi: vec2<f32>, alpha_squared: f32) -> vec3<f32> {
@@ -252,9 +256,8 @@ fn ggx_visible_half(xi: vec2<f32>, view: vec3<f32>, alpha: f32) -> vec3<f32> {
 
 @compute @workgroup_size(8, 8)
 fn integrate_brdf(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = textureDimensions(output_brdf);
-    if any(id.xy >= size) { return; }
-    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(size);
+    if any(id.xy >= vec2u(BRDF_LUT_SIZE)) { return; }
+    let uv = (vec2<f32>(id.xy) + 0.5) / f32(BRDF_LUT_SIZE);
     let no_v = uv.x;
     let alpha = uv.y * uv.y;
     let alpha_squared = alpha * alpha;
@@ -262,8 +265,12 @@ fn integrate_brdf(@builtin(global_invocation_id) id: vec3<u32>) {
     let smith_v = sqrt(no_v * no_v * (1.0 - alpha_squared) + alpha_squared);
     const SAMPLE_COUNT: u32 = 512u;
     var result = vec2(0.0);
+    var sheen = 0.0;
+    let sheen_roughness = max(uv.y, 0.07);
+    let inverse_alpha = 1.0 / (sheen_roughness * sheen_roughness);
     for (var i = 0u; i < SAMPLE_COUNT; i += 1u) {
-        let h = ggx_visible_half(hammersley(i, SAMPLE_COUNT), view, alpha);
+        let xi = hammersley(i, SAMPLE_COUNT);
+        let h = ggx_visible_half(xi, view, alpha);
         let light = reflect(-view, h);
         if light.z > 0.0 {
             let no_l = light.z;
@@ -274,6 +281,18 @@ fn integrate_brdf(@builtin(global_invocation_id) id: vec3<u32>) {
             let fresnel = pow(1.0 - vo_h, 5.0);
             result += visibility * vec2(1.0 - fresnel, fresnel);
         }
+        // Importance sample D(h) * NoH. Reflection contributes the Jacobian 4 * VoH.
+        let sin_theta = pow(xi.x, 1.0 / (2.0 + inverse_alpha));
+        let no_h = sqrt(max(1.0 - sin_theta * sin_theta, 0.0));
+        let phi = IBL_TAU * xi.y;
+        let charlie_half = vec3f(sin_theta * cos(phi), sin_theta * sin(phi), no_h);
+        let vo_h = dot(view, charlie_half);
+        let no_l = 2.0 * vo_h * no_h - no_v;
+        if no_l > 0.0 && no_h > 0.0 {
+            sheen += 4.0 * vo_h * charlie_visibility(no_l, no_v) * no_l / no_h;
+        }
     }
-    textureStore(output_brdf, id.xy, vec4(result / f32(SAMPLE_COUNT), 0.0, 1.0));
+    let ggx = pack2x16unorm(result / f32(SAMPLE_COUNT));
+    let charlie = pack2x16unorm(vec2f(sheen / f32(SAMPLE_COUNT), 0.0));
+    output_brdf[id.y * BRDF_LUT_SIZE + id.x] = vec2u(ggx, charlie);
 }

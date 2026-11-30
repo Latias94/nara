@@ -87,6 +87,19 @@ impl ClusterGrid {
         })
     }
 
+    pub(super) fn assign(
+        &self,
+        offset: usize,
+        spheres: impl Iterator<Item = (Vec3, f32)>,
+    ) -> impl Iterator<Item = (u32, ClusterSpan)> {
+        spheres
+            .enumerate()
+            .filter_map(move |(index, (center, radius))| {
+                let span = self.sphere(center, radius)?;
+                Some(((offset + index) as u32, span))
+            })
+    }
+
     fn slice(&self, depth: f64) -> usize {
         let unit = f64::from(self.view.near[3]);
         let scale = f64::from(self.view.depth[3]);

@@ -4,7 +4,7 @@ use crate::MsaaSamples;
 
 use super::{
     DeviceData, DrawPass, ViewRecord, begin_depth_pass, color_load, pipeline::DEPTH_FORMAT,
-    scene::Background, set_viewport,
+    scene::Background, set_viewport, vfx::VfxDraws,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -78,6 +78,9 @@ impl DeviceData {
         } else {
             context.white_image()?
         };
+        let reflections = self
+            .reflection_buffer
+            .upload(context, &mut self.ibl, record.scene)?;
         let ibl = self
             .ibl
             .bindings(context, record.background.and_then(Background::ibl_source))?;
@@ -86,13 +89,11 @@ impl DeviceData {
             &self.pipelines,
             record.view.id,
             maps,
-            &ibl,
-            &ambient_visibility,
+            (&ibl, &ambient_visibility, &reflections),
         )?;
-        let transparent = !record.batches.transparent().is_empty();
         let attachments = ColorAttachments::new(
             graph,
-            record.samples == MsaaSamples::X4 && !transparent,
+            record.samples == MsaaSamples::X4 && !record.transparent && !record.decals,
             color_load(record.view.load),
         )?;
         let sky = if let Some(background) = record.background {
@@ -105,6 +106,7 @@ impl DeviceData {
                 &mut self.images,
                 (record.view.id, background.image.as_ref()),
                 &ibl,
+                &reflections,
             )?;
             Some((pipeline, binding))
         } else {
@@ -120,7 +122,7 @@ impl DeviceData {
                     .map(|(pipeline, bindings)| (pipeline, bindings)),
             ),
         )?;
-        self.color_bindings = transparent.then_some(bindings);
+        self.color_bindings = record.transparent.then_some(bindings);
         Ok(())
     }
 
@@ -129,6 +131,7 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
+        vfx: Option<VfxDraws<'_>>,
     ) -> Result<(), WgpuRenderError> {
         let bindings = self
             .color_bindings
@@ -143,7 +146,7 @@ impl DeviceData {
             record,
             attachments,
             &bindings,
-            ColorLayer::Transparent,
+            ColorLayer::Transparent(vfx),
         )
     }
 
@@ -153,11 +156,11 @@ impl DeviceData {
         record: ViewRecord<'_>,
         attachments: ColorAttachments<'_>,
         bindings: &wgpu::BindGroup,
-        layer: ColorLayer<'_>,
+        mut layer: ColorLayer<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let (batches, label) = match layer {
+        let (batches, label) = match &layer {
             ColorLayer::Opaque(_) => (record.batches.opaque(), "nara_3d_opaque_sky"),
-            ColorLayer::Transparent => (record.batches.transparent(), "nara_3d_transparent"),
+            ColorLayer::Transparent(_) => (record.batches.transparent(), "nara_3d_transparent"),
         };
         self.prepare_commands(
             context,
@@ -168,35 +171,55 @@ impl DeviceData {
         let mut pass = attachments.begin(context.encoder, label);
         set_viewport(&mut pass, record.view.viewport);
         let mut draws = 0;
-        if let ColorLayer::Opaque(Some((sky, bindings))) = layer {
+        if let ColorLayer::Opaque(Some((sky, bindings))) = &layer {
             pass.set_pipeline(sky);
-            pass.set_bind_group(0, bindings, &[]);
+            pass.set_bind_group(0, *bindings, &[]);
             pass.draw(0..3, 0..1);
             draws += 1;
         }
         pass.set_bind_group(0, bindings, &[]);
         pass.set_bind_group(1, &record.data.geometry, &[]);
         for (command, batch) in self.commands.iter().zip(batches) {
+            let draw = &record.scene.draws[batch.draw];
+            if let ColorLayer::Transparent(Some(vfx)) = &mut layer {
+                let effect_draws =
+                    vfx.draw_before(&mut pass, record.batches.camera.distance(draw.center));
+                if effect_draws != 0 {
+                    draws += effect_draws;
+                    pass.set_bind_group(0, bindings, &[]);
+                    pass.set_bind_group(1, &record.data.geometry, &[]);
+                }
+            }
             draws += command.draw(
                 &mut pass,
                 record.scene,
                 batch.instances.clone(),
-                record
-                    .data
-                    .parameters(record.scene.draws[batch.draw].material),
+                record.data.parameters(draw.material),
             );
         }
+        let vfx_instances = if let ColorLayer::Transparent(Some(vfx)) = &mut layer {
+            draws += vfx.draw_before(&mut pass, f32::NEG_INFINITY);
+            vfx.instance_count()
+        } else {
+            0
+        };
         drop(pass);
         context.record_draw_calls(draws);
         self.commands.clear();
-        context.record_world_instances(batches.iter().map(|batch| batch.instances.len()).sum());
+        context.record_world_instances(
+            vfx_instances
+                + batches
+                    .iter()
+                    .map(|batch| batch.instances.len())
+                    .sum::<usize>(),
+        );
         Ok(())
     }
 }
 
 enum ColorLayer<'a> {
     Opaque(Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>),
-    Transparent,
+    Transparent(Option<VfxDraws<'a>>),
 }
 
 struct ColorAttachments<'a> {

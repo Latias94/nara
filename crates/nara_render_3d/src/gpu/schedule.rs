@@ -11,7 +11,6 @@ use super::{
     local_shadows::{self, AtlasLayout},
     msaa,
     pipeline::DEPTH_FORMAT,
-    scene::Background,
     shadows, validate_viewport,
 };
 
@@ -26,6 +25,7 @@ pub(super) const DEPTH_RESOLVE: u8 = 7;
 pub(super) const IBL_BAKE: u8 = 8;
 pub(super) const GTAO: u8 = 9;
 pub(super) const GTAO_BLUR: u8 = 10;
+pub(super) const DECALS: u8 = 11;
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -37,11 +37,32 @@ pub(super) fn plan(
     let batches = renderer.draws.view(view.id)?;
     let settings = renderer.scene.views.get(&view.id);
     let background = settings.and_then(|settings| settings.background.as_ref());
-    let needs_gtao =
-        !batches.opaque().is_empty() && settings.is_some_and(|view| view.gtao.is_some());
+    let has_opaque = !batches.opaque().is_empty();
+    let needs_gtao = has_opaque && settings.is_some_and(|view| view.gtao.is_some());
+    let needs_decals = has_decals(renderer, batches);
+    let needs_vfx = !renderer.vfx_scene.is_empty();
+    let transparent = !batches.transparent().is_empty() || needs_vfx;
     let keep_depth = graph.has_view_overlays();
     let prior_scene = graph.scene_color();
-    if batches.is_empty() && background.is_none() {
+    let baked = renderer
+        .gpu
+        .as_ref()
+        .filter(|gpu| gpu.device == *graph.device());
+    let environments = renderer.scene.environments(graph.device());
+    if environments.capacity_exceeded {
+        return Err(WgpuRenderError::Capacity(
+            "3D camera environment cube array",
+        ));
+    }
+    if environments.bake_view == Some(view.id)
+        && environments
+            .sources(&renderer.scene)
+            .any(|source| baked.is_none_or(|gpu| gpu.ibl.needs_bake(source)))
+    {
+        let scratch = graph.transient("3d.ibl_radiance", ibl::radiance_descriptor());
+        graph.add_pass(PassId("3d.ibl_bake"), IBL_BAKE, &[], &[scratch]);
+    }
+    if batches.is_empty() && background.is_none() && !needs_vfx {
         if matches!(view.load, ViewLoadOp::Clear(_)) {
             let scene = graph.next_version(prior_scene);
             graph.add_pass(PassId("3d.clear"), CLEAR, &[], &[scene]);
@@ -56,18 +77,6 @@ pub(super) fn plan(
             graph.set_view_depth(depth);
         }
         return Ok(());
-    }
-
-    if let Some(source) = background.and_then(Background::ibl_source)
-        && renderer.scene.ibl_bake_views.get(&source.key()) == Some(&view.id)
-        && renderer
-            .gpu
-            .as_ref()
-            .filter(|gpu| gpu.device == *graph.device())
-            .is_none_or(|gpu| gpu.ibl.needs_bake(source))
-    {
-        let scratch = graph.transient("3d.ibl_radiance", ibl::radiance_descriptor());
-        graph.add_pass(PassId("3d.ibl_bake"), IBL_BAKE, &[], &[scratch]);
     }
 
     let mut csm = None;
@@ -94,7 +103,11 @@ pub(super) fn plan(
     let needs_depth_resolve = multisampled && (keep_depth || needs_gtao);
     let depth = graph.transient(
         "3d.depth",
-        depth_descriptor(extent, samples, needs_depth_resolve || needs_gtao),
+        depth_descriptor(
+            extent,
+            samples,
+            needs_depth_resolve || needs_gtao || needs_decals || needs_vfx,
+        ),
     );
     graph.add_pass(PassId("3d.depth_prepass"), DEPTH, &[], &[depth]);
     let resolved_depth = if needs_depth_resolve {
@@ -152,8 +165,7 @@ pub(super) fn plan(
         reads[color_index] = input;
         read_count += 1;
     }
-    let transparent = !batches.transparent().is_empty();
-    let opaque_resolves = multisampled && !transparent;
+    let opaque_resolves = multisampled && !transparent && !needs_decals;
     let mut scene_color = if opaque_resolves {
         graph.next_version(prior_scene)
     } else {
@@ -165,14 +177,30 @@ pub(super) fn plan(
         &reads[..read_count],
         &[opaque_color, scene_color][..1 + usize::from(opaque_resolves)],
     );
+    let mut mesh_color = opaque_color;
+    if needs_decals {
+        mesh_color = graph.next_version(opaque_color);
+        let decal_resolves = multisampled && !transparent;
+        scene_color = if decal_resolves {
+            graph.next_version(prior_scene)
+        } else {
+            mesh_color
+        };
+        graph.add_pass(
+            PassId("3d.decals"),
+            DECALS,
+            &[depth, opaque_color],
+            &[mesh_color, scene_color][..1 + usize::from(decal_resolves)],
+        );
+    }
     if transparent {
-        let color = graph.next_version(opaque_color);
+        let color = graph.next_version(mesh_color);
         scene_color = if multisampled {
             graph.next_version(prior_scene)
         } else {
             color
         };
-        reads[color_index] = opaque_color;
+        reads[color_index] = mesh_color;
         graph.add_pass(
             PassId("3d.transparent"),
             TRANSPARENT,
@@ -186,6 +214,10 @@ pub(super) fn plan(
         graph.set_view_depth(resolved_depth);
     }
     Ok(())
+}
+
+pub(super) fn has_decals(renderer: &Gpu3dPass, batches: &super::ViewBatches) -> bool {
+    !renderer.decal_scene.is_empty() && !batches.opaque().is_empty()
 }
 
 const fn depth_descriptor(

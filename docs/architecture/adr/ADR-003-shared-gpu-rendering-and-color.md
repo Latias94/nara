@@ -43,8 +43,8 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
   stock PBR color with optional typed `MaterialParameters` and retains the mesh pipeline's coverage,
   depth, and shadow rules. A 3D camera can request four coverage samples. It resolves color into
   the shared scene raster and resolves reverse-Z depth for the view overlays that use it.
-- Camera environments bake diffuse irradiance and prefiltered GGX reflections on the device, with
-  a shared BRDF lookup texture and an analytic procedural fallback. Directional lights use
+- Camera environments bake diffuse irradiance coefficients and prefiltered GGX reflections on the
+  device, with a shared BRDF lookup buffer and an analytic procedural fallback. Directional lights use
   stabilized cascades. Shadowed point and spot lights share one reverse-Z tile atlas. Compatible
   unskinned opaque and masked instances share draws within each camera's visibility set.
   An opaque and masked reverse-Z prepass supplies depth to shading, ordered translucency,
@@ -55,10 +55,17 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
   material color hook. Fog uses the existing view buffer and shares the color and coverage paths.
 - The PBR renderer samples all ten cooked material slots. The shaders use the same base-color UV
   mapping in shading, depth prepass, and shadow coverage. Clearcoat adds a GGX lobe with its own
-  normal and roughness. Sheen uses a Charlie lobe for direct lights and a broad environment approximation.
+  normal and roughness. Sheen uses a Charlie lobe and its directional albedo to attenuate the base
+  layer under direct and environment lighting. The PBR fragment layout uses 14 sampled textures.
 - Dense and sparse morph targets share one indexed stream per mesh in the frame ring. Each draw
   selects its own weights. Vertex shaders apply the deltas before skinning in color, depth, and
   shadow passes. The CPU uses conservative deformed bounds for view and shadow culling.
+- The 3D view clusters local lights and reflection probes along logarithmic depth slices.
+  Probe boxes project the reflection ray in local space and blend into the camera environment.
+  Camera environments and probes share a GPU-prefiltered cube array. Each target reserves capacity
+  for its camera environments before selecting local probes. The camera can enable GTAO over the
+  resolved reverse-Z prepass to attenuate indirect light. Decals and soft particles sample matching
+  color and depth samples under 4× MSAA. Transparent meshes and effects share view-depth ordering.
 - 2D lighting composites a premultiplied sprite and tile layer into each 2D view before HDR.
   It reuses per-view uniform buffers and bindings, and considers only blockers intersecting each
   light's circle. World-space tile buffers follow tile and transform revisions. Native 2D view
@@ -70,6 +77,10 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
   presenter also admits window-space overlays without cameras. `RenderPresentationHook` publishes
   input geometry after the matching swapchain presentation. During surface recovery it invalidates
   geometry while preserving input ownership until the next presentation or detachment.
+- Registered `PostProcessPass` nodes run in registration order on either side of tone mapping.
+  A node reads the preceding world raster and writes to a separate pooled attachment. Fixed
+  canvas enlargement and screen overlays follow the chain. Stock FXAA, 3D LUT grading, vignette,
+  and mask-based selection outlines use the same registration API as custom effects.
 - The `debug-draw` feature registers a game-side 2D and 3D line overlay. Its clip space follows
   each extracted view and the fixed-canvas display mapping. The `gpu-timestamps` feature reads
   submission timing asynchronously when the device supports native timestamp queries.

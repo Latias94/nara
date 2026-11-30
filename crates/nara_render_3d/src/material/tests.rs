@@ -223,6 +223,7 @@ fn rejects_undeclared_resources_and_shader_entry_points() {
         "shadow_camera[0].xyz",
         "joints[0][0].xyz",
         "vec3f(f32(instance_draws[0]))",
+        "vec3f(f32(morph_words[0]))",
     ] {
         let hook =
             format!("fn material_color(input: MaterialInput) -> vec3f {{ return {unavailable}; }}");

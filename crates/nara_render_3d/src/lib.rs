@@ -10,7 +10,9 @@ mod gpu;
 mod gtao;
 pub mod material;
 mod model_scene;
+mod reflection_probe;
 mod skin;
+pub mod vfx;
 
 pub use camera::{Camera3d, MsaaSamples, Projection3d};
 pub use components::*;
@@ -24,6 +26,7 @@ pub use model_scene::{
     ModelSceneFailure, ModelSceneOverrides,
 };
 pub use nara_scene::components::MeshColliderMode;
+pub use reflection_probe::ReflectionProbe3d;
 pub use skin::{MeshSkin3d, MeshSkinError};
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
@@ -52,6 +55,7 @@ impl Plugin for Render3dPlugin {
         register_model_asset_loaders(app)?;
         model_scene::install(app)?;
         camera::install(app)?;
+        vfx::install(app)?;
         let world = app.world_mut()?;
         world.init_non_send::<RenderPassRegistry>();
         world

@@ -55,6 +55,8 @@ fn apply_fog(shaded: vec3f, world: vec3f) -> vec3f {
         amount = 1.0 - exp(-optical_depth);
     }
     let toward_sun = clamp(dot(direction, fog.sun_direction.xyz), 0.0, 1.0);
-    let in_scattering = fog.sun_color.rgb * pow(toward_sun, 8.0);
+    let aligned = toward_sun * toward_sun;
+    let lobe = aligned * aligned;
+    let in_scattering = fog.sun_color.rgb * (lobe * lobe);
     return mix(shaded, fog.color_mode.rgb + in_scattering, amount);
 }

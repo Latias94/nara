@@ -36,7 +36,7 @@ pub(super) fn parse(
     })
 }
 
-/// Validates a parsed module with all checks and no optional shader capabilities.
+/// Validates a parsed module with all checks and the baseline WebGPU capabilities.
 pub fn validate_wgsl(module: &naga::Module, source: &str) -> Result<ModuleInfo, String> {
     validate(module, source, |_| None)
 }
@@ -46,7 +46,7 @@ pub(super) fn validate(
     source: &str,
     origin: impl Fn(usize) -> Option<String>,
 ) -> Result<ModuleInfo, String> {
-    Validator::new(ValidationFlags::all(), Capabilities::empty())
+    Validator::new(ValidationFlags::all(), Capabilities::default())
         .validate(module)
         .map_err(|error| {
             let location = error.location(source);

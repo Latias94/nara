@@ -1,0 +1,57 @@
+use nara_core::{Color, Vec3};
+use nara_ecs::Component;
+use nara_scene::spatial::Transform3d;
+
+/// The shape and edge softness of a decal on its local XY plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DecalCoverage3d {
+    /// A rectangular footprint that fills the projector box.
+    Box {
+        /// Fraction of each half extent over which opacity falls to zero, clamped to `0..=1`.
+        feather: f32,
+    },
+    /// An ellipse inscribed in the projector box.
+    Ellipse {
+        /// Fraction of the ellipse radius over which opacity falls to zero, clamped to `0..=1`.
+        feather: f32,
+    },
+}
+
+impl Default for DecalCoverage3d {
+    fn default() -> Self {
+        Self::Ellipse { feather: 0.2 }
+    }
+}
+
+/// Projects a tint onto opaque and alpha-masked geometry inside a world-space box.
+/// The entity's [`Transform3d`] orients and scales the box. Local XY defines the footprint,
+/// and local Z defines the projection depth. Rotate the local XY plane to align it with a floor
+/// or wall, and use a shallow Z extent to limit projection onto nearby geometry.
+#[derive(Clone, Copy, Debug, Component)]
+#[require(Transform3d)]
+pub struct Decal3d {
+    /// Positive half extents of the projector in local units before applying the transform.
+    pub half_extents: Vec3,
+    /// Linear tint with straight alpha.
+    pub color: Color,
+    pub coverage: DecalCoverage3d,
+    /// Larger values composite over smaller ones. Entity identity breaks ties.
+    pub order: i32,
+}
+
+impl Decal3d {
+    /// Maximum eligible decals captured from the world per frame. Capture keeps the first valid
+    /// visible projectors in ECS query order. `order` applies when compositing those projectors.
+    pub const MAX_PER_FRAME: usize = 128;
+}
+
+impl Default for Decal3d {
+    fn default() -> Self {
+        Self {
+            half_extents: Vec3::new(0.5, 0.5, 0.1),
+            color: Color::WHITE,
+            coverage: DecalCoverage3d::default(),
+            order: 0,
+        }
+    }
+}

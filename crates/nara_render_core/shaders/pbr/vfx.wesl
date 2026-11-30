@@ -1,0 +1,79 @@
+import package::pbr::vfx_depth::vfx_depth_coverage;
+
+struct VfxView {
+    world_to_clip: mat4x4<f32>,
+    clip_to_world: mat4x4<f32>,
+    viewport: vec4<f32>,
+    depth_axis: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> vfx_view: VfxView;
+@if(VFX_MSAA) @group(0) @binding(1) var vfx_scene_depth_msaa: texture_depth_multisampled_2d;
+@if(!VFX_MSAA) @group(0) @binding(1) var vfx_scene_depth: texture_depth_2d;
+@group(1) @binding(0) var vfx_image: texture_2d<f32>;
+@group(1) @binding(1) var vfx_sampler: sampler;
+
+struct VfxInstance {
+    @location(8) start_softness: vec4<f32>,
+    @location(9) end_scale: vec4<f32>,
+    @location(10) start_side_v: vec4<f32>,
+    @location(11) end_side_v: vec4<f32>,
+    @location(12) start_color: vec4<f32>,
+    @location(13) end_color: vec4<f32>,
+}
+
+struct VfxMeshVertex {
+    @location(0) position: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(5) color: vec4<f32>,
+}
+
+struct VfxFragment {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @if(VFX_MSAA) @location(2) @interpolate(perspective, sample) world: vec3<f32>,
+    @if(!VFX_MSAA) @location(2) world: vec3<f32>,
+    @location(3) @interpolate(flat) softness: f32,
+}
+
+fn vfx_vertex(world: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, softness: f32) -> VfxFragment {
+    return VfxFragment(vfx_view.world_to_clip * vec4<f32>(world, 1.0), uv, color, world, softness);
+}
+
+// Billboards, particle quads, and ribbon segments share these two edge rows.
+// Adjacent ribbon instances receive identical positions at their shared edge.
+@vertex fn vs_vfx_quad(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxFragment {
+    let corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+    );
+    let corner = corners[index];
+    let last = corner.y > 0.0;
+    let center = select(instance.start_softness.xyz, instance.end_scale.xyz, last);
+    let side = select(instance.start_side_v, instance.end_side_v, last);
+    let color = select(instance.start_color, instance.end_color, last);
+    let world = center + (corner.x * 2.0 - 1.0) * side.xyz;
+    return vfx_vertex(world, vec2<f32>(corner.x, side.w), color, instance.start_softness.w);
+}
+
+@vertex fn vs_vfx_mesh(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxFragment {
+    let world = instance.start_softness.xyz + vertex.position * instance.end_scale.w;
+    return vfx_vertex(world, vertex.uv, vertex.color * instance.start_color, instance.start_softness.w);
+}
+
+@fragment fn fs_vfx(fragment: VfxFragment, @if(VFX_MSAA) @builtin(sample_index) sample: u32) -> @location(0) vec4<f32> {
+    let color = textureSample(vfx_image, vfx_sampler, fragment.uv) * fragment.color;
+    let pixel = vec2<i32>(fragment.position.xy);
+    @if(VFX_MSAA) let scene_depth = textureLoad(vfx_scene_depth_msaa, pixel, sample);
+    @if(!VFX_MSAA) let scene_depth = textureLoad(vfx_scene_depth, pixel, 0);
+    let coverage = vfx_depth_coverage(
+        scene_depth, fragment.position.xyz, fragment.world, fragment.softness,
+        vfx_view.viewport, vfx_view.clip_to_world, vfx_view.depth_axis.xyz,
+    );
+    let alpha = color.a * coverage;
+    if alpha <= 0.0 {
+        discard;
+    }
+    return vec4<f32>(color.rgb * alpha, alpha);
+}

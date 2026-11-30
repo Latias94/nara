@@ -13,7 +13,7 @@ fn ibl_bake_entry_points_match_dispatch_and_binding_layouts() {
         ("project_hdr", &[0, 1]),
         ("project_ldr", &[0, 2, 4]),
         ("downsample_radiance", &[0, 3, 4]),
-        ("convolve_diffuse", &[0, 3, 4]),
+        ("project_diffuse", &[3, 4, 6]),
         ("prefilter_specular", &[0, 3, 4]),
         ("integrate_brdf", &[5]),
     ];
@@ -100,39 +100,27 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
         fn record(
             &mut self,
             context: &mut RenderPassContext<'_>,
-            view: &ExtractedView,
+            _view: &ExtractedView,
             step: u8,
             pass: GraphPass<'_>,
         ) -> Result<(), WgpuRenderError> {
             let source = IblSource::Ldr(&self.image);
             if step == 0 {
                 let scratch = pass.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
-                return self.cache.bake(
-                    context,
-                    source,
-                    scratch,
-                    &HashMap::from([(source.key(), view.id)]),
-                );
+                return self
+                    .cache
+                    .bake(context, source, scratch, &HashSet::from([source.key()]));
             }
             let maps = self.cache.bindings(context, Some(source))?;
             if std::mem::take(&mut self.first_frame) {
                 return Err(WgpuRenderError::InvalidTarget(REJECT));
             }
-            let texture = maps.maps.irradiance.texture();
-            context.encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    origin: wgpu::Origin3d {
-                        x: IRRADIANCE_SIZE / 2,
-                        y: IRRADIANCE_SIZE / 2,
-                        z: 0,
-                    },
-                    ..texture.as_image_copy()
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &self.readback,
-                    layout: wgpu::TexelCopyBufferLayout::default(),
-                },
-                square(1, 1),
+            context.encoder.copy_buffer_to_buffer(
+                &maps.maps.irradiance,
+                0,
+                &self.readback,
+                0,
+                IRRADIANCE_BYTES,
             );
             Ok(())
         }
@@ -145,7 +133,7 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
     .unwrap();
     let readback = gpu.device().create_buffer(&wgpu::BufferDescriptor {
         label: Some("nara_ibl_test_readback"),
-        size: 8,
+        size: IRRADIANCE_BYTES,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -199,7 +187,6 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
         Err(WgpuRenderError::InvalidTarget(REJECT))
     ));
     let (output, retry) = renderer.render_to_image(&world, &input).unwrap();
-    assert!(retry.work.created_texture_calls >= 4);
     let (send, receive) = mpsc::channel();
     readback
         .slice(..)
@@ -215,14 +202,18 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
         .unwrap();
     receive.recv_timeout(timeout).unwrap().unwrap();
     let bytes = readback.slice(..).get_mapped_range().unwrap();
-    // 0x32e8 is 0.216 in binary16, the linear value of sRGB byte 128.
-    for (channel, expected) in bytes.chunks_exact(2).zip([0x32e8, 0x32e8, 0x3c00, 0x3c00]) {
-        let actual = u16::from_le_bytes(channel.try_into().unwrap());
-        assert!(
-            actual.abs_diff(expected) <= 12,
-            "{actual:#06x} vs {expected:#06x}"
-        );
+    let coefficients = bytemuck::cast_slice::<_, [f32; 4]>(&bytes);
+    // A constant environment reconstructs the same E / PI at every normal.
+    for (&coefficient, expected) in coefficients[0].iter().zip([0.216, 0.216, 1.0, 0.0]) {
+        let actual = coefficient / (4.0 * std::f32::consts::PI).sqrt();
+        assert!((actual - expected).abs() < 0.002, "{actual} vs {expected}");
     }
+    assert!(
+        coefficients[1..]
+            .iter()
+            .flatten()
+            .all(|value| value.abs() < 0.002)
+    );
     drop(bytes);
     readback.unmap();
     drop(output);

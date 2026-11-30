@@ -14,6 +14,7 @@ use super::{
     local_shadows::TileData,
     material::{Alpha, SurfaceData, TEXTURE_SLOTS},
     mesh::Vertex,
+    reflections::ReflectionData,
     scene::{DrawData, LightData, ViewData},
 };
 
@@ -118,6 +119,8 @@ impl Pipelines {
                 ibl_sampler,
                 storage_entry::<u32>(13, FRAGMENT),
                 texture_layout_entry(14),
+                storage_entry::<u32>(15, FRAGMENT),
+                storage_entry::<ReflectionData>(16, FRAGMENT),
             ],
         );
         let sky_view_layout = layout(
@@ -128,6 +131,7 @@ impl Pipelines {
                 sampler_layout_entry(3),
                 specular,
                 ibl_sampler,
+                storage_entry::<ReflectionData>(16, FRAGMENT),
             ],
         );
         let depth_view_layout = layout(
@@ -492,7 +496,7 @@ mod tests {
     use nara_render_core::material::shader::{has_exact_entry_points, parse_wgsl, validate_wgsl};
 
     use super::*;
-    use crate::gpu::clusters::ClusterView;
+    use crate::gpu::{clusters::ClusterView, reflections::ProbeData};
 
     #[test]
     fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
@@ -518,8 +522,9 @@ mod tests {
             let info = validate_wgsl(&module, source).unwrap();
             assert!(has_exact_entry_points(&module, &expected));
             for (index, entry) in module.entry_points.iter().enumerate() {
+                let entry_info = info.get_entry_point(index);
                 assert_eq!(
-                    info.get_entry_point(index).may_kill,
+                    entry_info.may_kill,
                     matches!(
                         entry.name.as_str(),
                         "fs_mask" | "fs_shadow_mask" | "fs_depth_mask"
@@ -527,6 +532,21 @@ mod tests {
                     "{}",
                     entry.name,
                 );
+                if matches!(entry.name.as_str(), "fs_opaque" | "fs_mask" | "fs_blend") {
+                    let sampled = module
+                        .global_variables
+                        .iter()
+                        .filter(|(handle, global)| {
+                            !entry_info[*handle].is_empty()
+                                && matches!(module.types[global.ty].inner, TypeInner::Image { .. })
+                        })
+                        .count();
+                    assert!(
+                        sampled <= 14,
+                        "{} uses {sampled} sampled textures",
+                        entry.name
+                    );
+                }
             }
             let mesh = module
                 .entry_points
@@ -550,6 +570,8 @@ mod tests {
         for (name, bytes) in [
             ("ViewData", size_of::<ViewData>()),
             ("ClusterView", size_of::<ClusterView>()),
+            ("ReflectionData", size_of::<ReflectionData>()),
+            ("ReflectionProbeData", size_of::<ProbeData>()),
             ("DrawData", size_of::<DrawData>()),
             ("SurfaceData", size_of::<SurfaceData>()),
             ("Light", size_of::<LightData>()),

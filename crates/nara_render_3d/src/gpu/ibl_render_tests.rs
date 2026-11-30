@@ -529,6 +529,9 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
         image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
         model::{MaterialTexture, ShadingModel3d, TextureUvSet, UvTransform2d},
     };
+    use nara_render_core::gpu::GpuDeviceRequirements;
+
+    use crate::{ProceduralSky, Skybox};
 
     let mut world = World::new();
     world.insert_resource(HdrSettings::default());
@@ -617,9 +620,16 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
         load: ViewLoadOp::Clear(Color::BLACK),
     });
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let gpu = GpuContext::request(
+    let gpu = GpuContext::request_with_requirements(
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
         None,
+        GpuDeviceRequirements {
+            required_limits: wgpu::Limits {
+                max_sampled_textures_per_shader_stage: 14,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
     )
     .unwrap();
     let mut renderer = Renderer::new(gpu.clone());
@@ -731,6 +741,36 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
         assert_eq!(work.created_buffer_calls, 0);
         assert_eq!(work.created_texture_calls, 0);
     }
+
+    let white = Material3dDescriptor::default();
+    let fabric = Material3dDescriptor {
+        sheen_color: Vec3::X,
+        sheen_roughness: 1.0,
+        ..white.clone()
+    };
+    let direct_base = render(&mut world, white.clone()).0[36];
+    let direct_sheen = render(&mut world, fabric.clone()).0[36];
+    assert!(
+        direct_base[1] > direct_sheen[1] + 3,
+        "{direct_base:?} -> {direct_sheen:?}"
+    );
+
+    world.despawn(sun);
+    let sky = Color::rgb(0.4, 0.4, 0.4);
+    world.entity_mut(camera).insert(Skybox {
+        procedural: Some(ProceduralSky {
+            zenith: sky,
+            horizon: sky,
+            ground: sky,
+        }),
+        ..Default::default()
+    });
+    let sky_base = render(&mut world, white).0[36];
+    let sky_sheen = render(&mut world, fabric).0[36];
+    assert!(
+        sky_sheen[0] > sky_sheen[1] + 10 && sky_base[1] > sky_sheen[1] + 3,
+        "{sky_base:?} -> {sky_sheen:?}"
+    );
     renderer.check_errors().unwrap();
 }
 

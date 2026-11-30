@@ -1,10 +1,11 @@
-import package::core::math::{PI, unit};
+import package::core::math::unit;
 import package::pbr::bindings::{
     SurfaceData, coat_image, coat_sampler, coat_rough_image, coat_rough_sampler,
     coat_normal_image, coat_normal_sampler, sheen_image, sheen_sampler,
     sheen_rough_image, sheen_rough_sampler,
 };
 import package::pbr::fragment::{MaterialGradients, mapped_normal, material_coordinates, sample_material};
+import package::pbr::charlie::{charlie_distribution, charlie_visibility};
 import package::pbr::vertex::Varyings;
 
 struct CoatLayer {
@@ -55,7 +56,7 @@ fn direct_sheen(layer: SheenLayer, n: vec3f, v: vec3f, l: vec3f) -> vec3f {
     let h = unit(v + l, n);
     let no_h = clamp(dot(n, h), 0.0, 1.0);
     let inv_alpha = 1.0 / (layer.roughness * layer.roughness);
-    let distribution = (2.0 + inv_alpha) * pow(max(0.0, 1.0 - no_h * no_h), 0.5 * inv_alpha) / (2.0 * PI);
-    let visibility = 0.25 / max(no_l + no_v - no_l * no_v, 0.0001);
+    let distribution = charlie_distribution(no_h, inv_alpha);
+    let visibility = charlie_visibility(no_l, no_v);
     return layer.color * (distribution * visibility * no_l);
 }

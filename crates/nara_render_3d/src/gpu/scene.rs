@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{cell::OnceCell, collections::HashMap, ops::Range, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
@@ -10,7 +10,7 @@ use nara_ecs::{Entity, World};
 use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMapping3d};
 use nara_scene::{
     components::EnvironmentMapSource,
-    spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d},
+    spatial::{Frustum, GlobalTransform3d, InheritedVisibility, MorphWeights3d},
 };
 
 use crate::{
@@ -20,13 +20,15 @@ use crate::{
 };
 
 use super::{
+    batch::ViewDraws,
     clusters::ClusterView,
     fog::ViewFog,
-    ibl::{CacheKey, IblSource},
+    ibl::IblSource,
     local_shadows::{LocalShadowLight, POINT_FACE_COUNT, can_project},
     material::{Alpha, MaterialImages, SurfaceData},
     mesh::MeshKey,
     morph::MorphFrame,
+    reflections::{Environments, Probe},
     shadows::CASCADE_COUNT,
 };
 
@@ -105,6 +107,7 @@ pub(super) struct ViewData {
     sky_ground: [f32; 4],
     fog: ViewFog,
     pub(super) cluster: ClusterView,
+    pub(super) reflection_view: [u32; 4],
 }
 
 pub(super) struct Draw {
@@ -131,7 +134,9 @@ pub(super) struct Scene {
     pub(super) surface_data: Vec<SurfaceData>,
     pub(super) morph: MorphFrame,
     pub(super) views: HashMap<RenderViewId, ViewSettings>,
-    pub(super) ibl_bake_views: HashMap<CacheKey, RenderViewId>,
+    pub(super) view_order: Vec<RenderViewId>,
+    environments: OnceCell<Environments>,
+    pub(super) probes: Vec<Probe>,
     pub(super) lights: Vec<LightData>,
     pub(super) directional_count: usize,
     pub(super) ambient: Vec3,
@@ -175,7 +180,9 @@ impl Scene {
         self.surface_data.clear();
         self.morph.clear();
         self.views.clear();
-        self.ibl_bake_views.clear();
+        self.view_order.clear();
+        self.environments.take();
+        self.probes.clear();
         self.lights.clear();
         self.directional_count = 0;
         self.ambient = Vec3::ZERO;
@@ -216,9 +223,7 @@ impl Scene {
                     hdr,
                 }
             });
-            if let Some(source) = background.as_ref().and_then(Background::ibl_source) {
-                self.ibl_bake_views.entry(source.key()).or_insert(view.id);
-            }
+            self.view_order.push(view.id);
             self.views.insert(
                 view.id,
                 ViewSettings {
@@ -237,6 +242,37 @@ impl Scene {
         }
         self.capture_draws(world);
         self.capture_lights(world);
+    }
+
+    pub(super) fn capture_probes(&mut self, world: &World, draws: &ViewDraws) {
+        if self.draws.is_empty() {
+            return;
+        }
+        let frusta: Vec<_> = self
+            .view_order
+            .iter()
+            .filter_map(|&id| {
+                let view = draws.view(id).ok()?;
+                (!view.is_empty())
+                    .then(|| Frustum::from_clip_matrix(view.camera.mapping.world_to_clip_matrix()))
+                    .flatten()
+            })
+            .collect();
+        if !frusta.is_empty() {
+            Probe::capture(world, &frusta, &mut self.probes);
+        }
+    }
+
+    pub(super) fn camera_environment(&self, id: RenderViewId) -> Option<IblSource<'_>> {
+        self.views
+            .get(&id)
+            .and_then(|view| view.background.as_ref())
+            .and_then(Background::ibl_source)
+    }
+
+    pub(super) fn environments(&self, device: &wgpu::Device) -> &Environments {
+        self.environments
+            .get_or_init(|| Environments::new(self, device))
     }
 
     fn capture_draws(&mut self, world: &World) {

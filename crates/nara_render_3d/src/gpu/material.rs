@@ -8,7 +8,6 @@ use nara_asset::{
         UvTransform2d,
     },
 };
-use nara_core::Vec2;
 use nara_ecs::World;
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
@@ -94,7 +93,10 @@ impl MaterialImages {
             if slot.uv1 {
                 flags[0] |= bit;
             }
-            if slot.uv1 || slot.transform.scale != Vec2::ONE || slot.transform.rotation != 0.0 {
+            if slot.uv1
+                || slot.transform.scale.min_element() <= 0.0
+                || slot.transform.rotation != 0.0
+            {
                 flags[1] |= bit;
             }
             if matches!(index, 2 | 7)

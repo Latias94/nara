@@ -1,0 +1,287 @@
+use std::{sync::Arc, time::Duration};
+
+use nara_app::App;
+use nara_asset::model::{
+    Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
+    ShadingModel3d,
+};
+use nara_core::{Color, Mat4, Vec2, Vec3};
+use nara_ecs::{Entity, World};
+use nara_render_core::{
+    Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
+    ViewportRect, build_image_render_frame_packet,
+    gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
+};
+use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+
+use crate::{
+    Camera3d, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d, StandardMaterial,
+    vfx::{
+        self, Billboard3d, BillboardAlignment3d, LifetimeCurve, ParticleEmitter3d,
+        ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d,
+    },
+};
+
+use super::super::readback::read_image;
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
+    let mut app = App::new();
+    app.add_plugin(Spatial3dPlugin).unwrap();
+    vfx::install(&mut app).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(HdrSettings::default());
+    let camera = world.spawn(Camera3d::default()).id();
+    let occluder = add_occluder(world);
+    let effects = add_effects(world);
+    let trail = effects[effects.len() - 1];
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(trail)
+        .unwrap()
+        .translation
+        .x = 1.55;
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    println!("3D VFX readback on {:?}", gpu.adapter().get_info().backend);
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .unwrap();
+    let extent = Extent2d::new(64, 32).unwrap();
+    let viewport = ViewportRect::new(8, 4, 48, 24).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        viewport,
+        mapping: Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        }
+        .view_mapping(Mat4::IDENTITY, viewport)
+        .unwrap()
+        .into(),
+        order: 0,
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let render = |renderer: &mut Renderer, world: &World, frame| {
+        let packet = build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap();
+        let input = RenderInput::capture(world, packet);
+        renderer.render_to_image(world, &input).unwrap()
+    };
+    let target = RenderFrameTarget::Image(image);
+    for (sample_index, samples) in [MsaaSamples::Off, MsaaSamples::X4].into_iter().enumerate() {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Camera3d>(camera)
+            .unwrap()
+            .msaa = samples;
+        for frame in 0..10 {
+            let (output, report) = render(
+                &mut renderer,
+                app.world(),
+                (sample_index * 10 + frame) as u64,
+            );
+            if frame >= 2 {
+                assert_eq!(
+                    report.work.created_buffer_calls, 0,
+                    "{samples:?} frame {frame}"
+                );
+                assert_eq!(
+                    report.work.created_texture_calls, 0,
+                    "{samples:?} frame {frame}"
+                );
+            }
+            assert_eq!(report.world_instances(target), effects.len() + 1);
+            let pixels = read_image(&gpu, &output);
+            let pixel = |x: usize, y: usize| pixels[y * 64 + x];
+            let faded: [u8; 4] = pixel(14, 9);
+            assert!(
+                (132..=141).contains(&faded[0]) && faded[1..] == [0, 0, 255],
+                "{samples:?} fade: {faded:?}"
+            );
+            assert_eq!(pixel(26, 9), [0, 0, 0, 255], "occluded particle");
+            assert_eq!(pixel(38, 9), [255, 0, 0, 255], "clear depth");
+            assert_eq!(pixel(50, 9), [0, 255, 0, 255], "mesh particle");
+            assert_eq!(pixel(24, 22), [255, 255, 0, 255], "velocity stretch");
+            assert_eq!(pixel(32, 16), [0, 0, 255, 255], "billboard");
+            assert_eq!(pixel(44, 22), [0, 255, 255, 255], "ribbon");
+            assert_eq!(pixel(2, 2), [0, 0, 0, 255], "outside the view");
+        }
+    }
+    app.world_mut().unwrap().despawn(occluder);
+    let (output, _) = render(&mut renderer, app.world(), 20);
+    assert_eq!(read_image(&gpu, &output)[9 * 64 + 26], [255, 0, 0, 255]);
+    for entity in effects {
+        app.world_mut().unwrap().despawn(entity);
+    }
+    let (output, _) = render(&mut renderer, app.world(), 21);
+    assert_eq!(read_image(&gpu, &output)[9 * 64 + 26], [0, 0, 0, 255]);
+    drop(output);
+
+    let world = app.world_mut().unwrap();
+    let glass = Material3dAsset::new(Material3dDescriptor {
+        base_color: Color::rgba(0.0, 0.0, 1.0, 0.5),
+        alpha_mode: MaterialAlphaMode::Blend,
+        shading_model: ShadingModel3d::Unlit,
+        ..Default::default()
+    })
+    .unwrap();
+    world.spawn((
+        Mesh3d(rectangle(Vec2::new(-1.5, -0.5), Vec2::new(1.5, 0.5), -2.0)),
+        StandardMaterial(Arc::new(glass)),
+    ));
+    for (x, z) in [(-0.75, -2.25), (0.75, -1.75)] {
+        world.spawn((
+            Billboard3d {
+                size: Vec2::splat(0.6),
+                color: Color::rgb(1.0, 0.0, 0.0),
+                ..Default::default()
+            },
+            Transform3d::from_translation(Vec3::new(x, 0.0, z)),
+        ));
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    for (frame, samples) in [(22, MsaaSamples::Off), (23, MsaaSamples::X4)] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Camera3d>(camera)
+            .unwrap()
+            .msaa = samples;
+        let (output, _) = render(&mut renderer, app.world(), frame);
+        let pixels = read_image(&gpu, &output);
+        let behind = pixels[16 * 64 + 23];
+        assert!(
+            behind[0].abs_diff(188) <= 2 && behind[1] == 0 && behind[2].abs_diff(188) <= 2,
+            "{samples:?}: {behind:?}"
+        );
+        assert_eq!(pixels[16 * 64 + 41], [255, 0, 0, 255], "{samples:?}");
+    }
+    renderer.check_errors().unwrap();
+}
+
+fn add_effects(world: &mut World) -> [Entity; 7] {
+    let particle = |world: &mut World, position, settings: ParticleSettings3d| {
+        let mut emitter = ParticleEmitter3d::new(ParticleSettings3d {
+            rate: 0.0,
+            velocity_spread: Vec3::ZERO,
+            ..settings
+        });
+        emitter.burst(1);
+        world
+            .spawn((emitter, Transform3d::from_translation(position)))
+            .id()
+    };
+    let quad = |world: &mut World, x, z| {
+        particle(
+            world,
+            Vec3::new(x, 0.55, z),
+            ParticleSettings3d {
+                size: LifetimeCurve::constant(0.45),
+                color: LifetimeCurve::constant(Color::rgb(1.0, 0.0, 0.0)),
+                soft_depth: 1.0,
+                ..Default::default()
+            },
+        )
+    };
+    let faded = quad(world, -1.5, -1.75);
+    let occluded = quad(world, -0.5, -2.25);
+    let unobstructed = quad(world, 0.5, -1.75);
+    let mesh = particle(
+        world,
+        Vec3::new(1.5, 0.55, -1.75),
+        ParticleSettings3d {
+            shape: ParticleShape3d::Mesh(rectangle(Vec2::splat(-0.5), Vec2::splat(0.5), 0.0)),
+            size: LifetimeCurve::constant(0.45),
+            color: LifetimeCurve::constant(Color::rgb(0.0, 1.0, 0.0)),
+            ..Default::default()
+        },
+    );
+    let stretched = particle(
+        world,
+        Vec3::new(-1.15, -0.55, -1.75),
+        ParticleSettings3d {
+            shape: ParticleShape3d::VelocityStretched {
+                stretch_seconds: 0.4,
+            },
+            velocity: Vec3::X * 3.0,
+            size: LifetimeCurve::constant(0.25),
+            color: LifetimeCurve::constant(Color::rgb(1.0, 1.0, 0.0)),
+            ..Default::default()
+        },
+    );
+    let billboard = world
+        .spawn((
+            Billboard3d {
+                alignment: BillboardAlignment3d::YAxis,
+                size: Vec2::splat(0.4),
+                color: Color::rgb(0.0, 0.0, 1.0),
+                ..Default::default()
+            },
+            Transform3d::from_translation(Vec3::new(0.0, 0.0, -1.5)),
+        ))
+        .id();
+    let trail = world
+        .spawn((
+            Trail3d::new(TrailSettings3d {
+                width: LifetimeCurve::constant(0.3),
+                color: LifetimeCurve::constant(Color::rgb(0.0, 1.0, 1.0)),
+                ..Default::default()
+            }),
+            Transform3d::from_translation(Vec3::new(0.45, -0.55, -1.75)),
+        ))
+        .id();
+    [
+        faded,
+        occluded,
+        unobstructed,
+        mesh,
+        stretched,
+        billboard,
+        trail,
+    ]
+}
+
+fn add_occluder(world: &mut World) -> Entity {
+    let material = Material3dAsset::new(Material3dDescriptor {
+        base_color: Color::BLACK,
+        shading_model: ShadingModel3d::Unlit,
+        ..Default::default()
+    })
+    .unwrap();
+    world
+        .spawn((
+            Mesh3d(rectangle(Vec2::new(-2.0, -1.0), Vec2::new(0.0, 1.0), -2.0)),
+            StandardMaterial(Arc::new(material)),
+        ))
+        .id()
+}
+
+fn rectangle(min: Vec2, max: Vec2, z: f32) -> Arc<MeshAsset> {
+    Arc::new(
+        MeshAsset::new(
+            [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)]
+                .map(|p| p.extend(z))
+                .to_vec(),
+            vec![0, 1, 2, 0, 2, 3],
+            MeshAttributes::default(),
+        )
+        .unwrap(),
+    )
+}

@@ -17,7 +17,10 @@ impl ViewFog {
     pub(super) fn new(fog: Fog3d, near_center: Vec3, sun_direction: Vec3) -> Self {
         let (mode, start_or_density, end) = match fog.mode {
             FogMode3d::Linear { start, end }
-                if start.is_finite() && start >= 0.0 && end.is_finite() && end > start =>
+                if start.is_finite()
+                    && start >= 0.0
+                    && end.is_finite()
+                    && end - start >= f32::MIN_POSITIVE =>
             {
                 (1.0, start, end)
             }

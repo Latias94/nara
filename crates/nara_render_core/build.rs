@@ -40,6 +40,10 @@ fn build() -> Result<(), Box<dyn Error>> {
         ("IBL_BAKE", "pbr::ibl_bake"),
         ("MSAA_DEPTH", "pbr::msaa"),
         ("GTAO", "pbr::gtao"),
+        ("PBR_VFX", "pbr::vfx"),
+        ("PBR_VFX_MSAA", "pbr::vfx"),
+        ("DECALS", "pbr::decals"),
+        ("DECALS_MSAA", "pbr::decals"),
     ] {
         let mut compiler = Wesl::new(shaders);
         compiler
@@ -57,8 +61,12 @@ fn build() -> Result<(), Box<dyn Error>> {
         } else {
             if entry == "pbr::mesh" {
                 compiler.set_feature("DEPTH_MASK", name == "PBR");
+            } else if entry == "pbr::decals" {
+                compiler.set_feature("DECAL_MSAA", name == "DECALS_MSAA");
+            } else if entry == "pbr::vfx" {
+                compiler.set_feature("VFX_MSAA", name == "PBR_VFX_MSAA");
             }
-            Capabilities::empty()
+            Capabilities::default()
         };
         let root = format!("package::{entry}").parse()?;
         let mut compiled = compiler
@@ -154,13 +162,12 @@ fn write_public_helpers(shaders: &Path, out: &Path) -> Result<(), Box<dyn Error>
                 format!("{name} is a public shader helper and must have no entry points").into(),
             );
         }
-        if module
-            .global_variables
-            .iter()
-            .any(|(_, var)| var.binding.is_some())
+        if !module.global_variables.is_empty()
+            || !module.overrides.is_empty()
+            || !compiled.syntax.global_directives.is_empty()
         {
             return Err(format!(
-                "{name} is a public shader helper and must have no resource bindings"
+                "{name} is a public shader helper and must have no variables, overrides, or directives"
             )
             .into());
         }

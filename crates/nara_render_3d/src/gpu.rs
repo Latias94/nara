@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::{MsaaSamples, material::MATERIAL_BIND_GROUP};
+use crate::{MsaaSamples, material::MATERIAL_BIND_GROUP, vfx::VfxScene};
 use nara_ecs::World;
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, ViewLoadOp, ViewportRect,
@@ -12,6 +12,9 @@ use nara_render_core::{
 
 mod batch;
 mod clusters;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod decal_render_tests;
+mod decals;
 mod fog;
 mod frame;
 mod gtao;
@@ -27,13 +30,16 @@ mod pipeline;
 mod raster;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod readback;
+mod reflections;
 mod scene;
 mod schedule;
 mod shadow_pass;
 mod shadows;
+mod vfx;
 
 use batch::{DrawBatch, ViewBatches, ViewDraws};
 use clusters::ClusterLists;
+use decals::{DecalScene, GpuDecals};
 use frame::FrameData;
 use gtao::GtaoPipelines;
 use ibl::IblCache;
@@ -42,14 +48,20 @@ use mesh::{MeshKey, Vertex, mesh_upload, pack_vertices};
 use msaa::MsaaPipelines;
 use pipeline::{MeshPipeline, Pipelines};
 use raster::ShadowFallback;
+use reflections::ReflectionBuffer;
 use scene::{Background, Scene, index_ranges};
 use shadow_pass::ShadowCommand;
+use vfx::GpuVfx;
 
 /// Native metallic-roughness rendering for the host's ordered 3D views.
 #[derive(Default)]
 pub struct Gpu3dPass {
     frame: u64,
     scene: Scene,
+    vfx_scene: VfxScene,
+    decal_scene: DecalScene,
+    vfx: GpuVfx,
+    decals: GpuDecals,
     draws: ViewDraws,
     light_clusters: ClusterLists,
     upload_bytes: Vec<u8>,
@@ -61,6 +73,7 @@ impl RenderViewPass for Gpu3dPass {
     fn begin_frame(&mut self) {
         self.frame = self.frame.saturating_add(1);
         self.uploaded = None;
+        self.vfx.begin_frame(self.frame);
         if let Some(gpu) = &mut self.gpu {
             gpu.meshes.prune(self.frame, 3);
             gpu.images.begin_frame(self.frame);
@@ -83,6 +96,14 @@ impl RenderViewPass for Gpu3dPass {
         self.uploaded = None;
         self.scene.capture(world, frame);
         self.draws.prepare(&self.scene, frame);
+        self.scene.capture_probes(world, &self.draws);
+        if let Some(gpu) = &mut self.gpu {
+            gpu.reflection_buffer.clear_target();
+        }
+        if !self.scene.views.is_empty() {
+            self.vfx_scene.capture(world);
+            self.decal_scene.capture(world);
+        }
     }
 
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
@@ -105,6 +126,26 @@ impl RenderViewPass for Gpu3dPass {
             );
             return Ok(());
         }
+        if step == schedule::DECALS {
+            let resolves = self
+                .scene
+                .views
+                .get(&view.id)
+                .is_some_and(|settings| settings.samples == MsaaSamples::X4)
+                && self.draws.view(view.id)?.transparent().is_empty()
+                && self.vfx_scene.is_empty();
+            return self.decals.record(
+                context,
+                &self.decal_scene,
+                view,
+                pass.read(0)?.target,
+                pass.write(0)?.target,
+                resolves
+                    .then(|| pass.write(1))
+                    .transpose()?
+                    .map(|output| output.target),
+            );
+        }
         if self
             .gpu
             .as_ref()
@@ -126,6 +167,8 @@ impl RenderViewPass for Gpu3dPass {
         let settings = self.scene.views.get(&view.id);
         let background = settings.and_then(|view| view.background.as_ref());
         let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
+        let decals = schedule::has_decals(self, batches);
+        let transparent = !batches.transparent().is_empty() || !self.vfx_scene.is_empty();
         let gpu = self
             .gpu
             .get_or_insert_with(|| DeviceData::new(context.device));
@@ -150,13 +193,13 @@ impl RenderViewPass for Gpu3dPass {
                 };
             }
             schedule::IBL_BAKE => {
-                let source = background.and_then(Background::ibl_source).ok_or(
-                    WgpuRenderError::InvalidTarget("3D IBL bake requires an environment source"),
-                )?;
                 let scratch = pass.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
-                return gpu
-                    .ibl
-                    .bake(context, source, scratch, &self.scene.ibl_bake_views);
+                let environments = self.scene.environments(context.device);
+                for source in environments.sources(&self.scene) {
+                    gpu.ibl
+                        .bake(context, source, scratch, environments.keys())?;
+                }
+                return Ok(());
             }
             schedule::MSAA_SEED => {
                 return gpu
@@ -201,6 +244,8 @@ impl RenderViewPass for Gpu3dPass {
             view,
             background,
             samples,
+            decals,
+            transparent,
             frame: self.frame,
         };
         match step {
@@ -208,7 +253,17 @@ impl RenderViewPass for Gpu3dPass {
             schedule::ATLAS => gpu.record_atlas(context, record, pass),
             schedule::DEPTH => gpu.record_depth(context, record, pass),
             schedule::OPAQUE => gpu.record_opaque(context, record, pass),
-            schedule::TRANSPARENT => gpu.record_transparent(context, record, pass),
+            schedule::TRANSPARENT => {
+                let vfx = self.vfx.prepare(
+                    context,
+                    &self.vfx_scene,
+                    view,
+                    pass.write(0)?.target,
+                    pass.read(0)?.target,
+                    self.frame,
+                )?;
+                gpu.record_transparent(context, record, pass, vfx)
+            }
             _ => Err(WgpuRenderError::InvalidTarget("unknown 3D graph step")),
         }
     }
@@ -216,6 +271,8 @@ impl RenderViewPass for Gpu3dPass {
     fn clear_caches(&mut self) {
         self.gpu = None;
         self.uploaded = None;
+        self.vfx.clear_caches();
+        self.decals.clear_caches();
     }
 }
 
@@ -244,6 +301,7 @@ struct DeviceData {
     shadow_fallback: Option<ShadowFallback>,
     color_bindings: Option<wgpu::BindGroup>,
     ibl: IblCache,
+    reflection_buffer: ReflectionBuffer,
     gtao: Option<GtaoPipelines>,
     msaa: Option<MsaaPipelines>,
 }
@@ -261,6 +319,7 @@ impl DeviceData {
             shadow_fallback: None,
             color_bindings: None,
             ibl: IblCache::default(),
+            reflection_buffer: ReflectionBuffer::default(),
             gtao: None,
             msaa: None,
         }
@@ -343,6 +402,8 @@ struct ViewRecord<'a> {
     view: &'a ExtractedView,
     background: Option<&'a Background>,
     samples: MsaaSamples,
+    decals: bool,
+    transparent: bool,
     frame: u64,
 }
 

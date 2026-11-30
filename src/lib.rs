@@ -144,11 +144,13 @@ pub mod prelude {
     #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::{Camera2d, Camera2dPlugin};
     #[cfg(feature = "render-3d")]
+    pub use nara_render_3d::vfx::{Billboard3d, Decal3d, ParticleEmitter3d, Ribbon3d, Trail3d};
+    #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
         AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Fog3d, FogMode3d, GtaoSettings,
         Material3d, Mesh3d, MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d,
         ModelScene3d, ModelSceneOverrides, MsaaSamples, PointLight, ProceduralSky, Projection3d,
-        Render3dPlugin, SkinnedMesh, Skybox, SpotLight, StandardMaterial,
+        ReflectionProbe3d, Render3dPlugin, SkinnedMesh, Skybox, SpotLight, StandardMaterial,
     };
     #[cfg(any(
         feature = "runtime-2d",

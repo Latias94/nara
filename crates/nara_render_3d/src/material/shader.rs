@@ -92,7 +92,14 @@ fn compile_hook(
     for (handle, global) in module.global_variables.iter() {
         if matches!(
             global.name.as_deref(),
-            Some("joints" | "instance_draws" | "shadow_camera" | "sky_image" | "sky_sampler")
+            Some(
+                "joints"
+                    | "instance_draws"
+                    | "morph_words"
+                    | "shadow_camera"
+                    | "sky_image"
+                    | "sky_sampler"
+            )
         ) && !hook_info[handle].is_empty()
         {
             return Err(Material3dShaderError::Interface);

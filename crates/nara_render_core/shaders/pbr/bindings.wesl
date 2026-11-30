@@ -1,15 +1,11 @@
+import package::pbr::cluster_grid::ClusterView;
+
 struct ViewFog {
     color_mode: vec4<f32>,
     profile: vec4<f32>,
     sun_color: vec4<f32>,
     sun_direction: vec4<f32>,
     near_center: vec4<f32>,
-};
-
-struct ClusterView {
-    pixels: vec4f,
-    near: vec4f,
-    depth: vec4f,
 };
 
 struct ViewData {
@@ -29,6 +25,7 @@ struct ViewData {
     sky_ground: vec4<f32>,
     fog: ViewFog,
     cluster: ClusterView,
+    reflection_view: vec4u,
 };
 
 struct Light {

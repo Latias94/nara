@@ -11,8 +11,9 @@ import package::pbr::fragment::{
     MaterialInput, base_color, mapped_normal, material_coordinates, material_gradients,
     material_uv, sample_material, toward_light,
 };
-import package::pbr::ibl::{diffuse_environment, environment, specular_environment};
+import package::pbr::ibl::{brdf_lookup, diffuse_environment, environment, environment_radiance, specular_environment};
 import package::pbr::layers::{coat_layer, direct_sheen, sheen_layer};
+import package::pbr::reflections::reflection_data;
 import package::pbr::shadows::{directional_shadow, local_shadow, shadow_rotation};
 // The stock module retains both vertex entry points under their original names.
 import package::pbr::vertex::{ShadowVertex, Varyings, vs_mesh, vs_shadow};
@@ -48,27 +49,34 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibi
     let coat = coat_layer(input, surface, g, front, base_normal);
     let sheen = sheen_layer(input, surface, g);
     let has_sheen = any(sheen.color > vec3f(0.0));
+    let no_v = clamp(dot(n, v), 0.0, 1.0);
+    let sheen_strength = clamp(max(sheen.color.r, max(sheen.color.g, sheen.color.b)), 0.0, 1.0);
+    var sheen_view_albedo = 0.0;
+    if has_sheen {
+        sheen_view_albedo = brdf_lookup(no_v, sheen.roughness).z;
+    }
     var indirect = view.ambient.rgb * base * ((1.0 - metal) * visibility);
     var coat_light = vec3f(0.0);
     var sheen_light = vec3f(0.0);
-    if view.counts.y != 0u {
-        let specular = specular_environment(n, v, rough, f0);
+    if view.counts.y != 0u || reflection_data.info.x != 0u {
+        let specular = specular_environment(n, v, rough, f0, input.position.xy, input.world);
         let ks = clamp(specular.reflectance, vec3(0.0), vec3(1.0));
-        indirect += diffuse_environment(n) * base * (vec3(1.0) - ks) * ((1.0 - metal) * visibility);
-        let no_v = clamp(dot(n, v), 0.0, 1.0);
+        if view.counts.y != 0u {
+            indirect += diffuse_environment(n) * base * (vec3(1.0) - ks) * ((1.0 - metal) * visibility);
+        }
         indirect += specular.radiance * ks * specular_occlusion(no_v, visibility, rough);
         if coat.amount > 0.0 {
-            let reflected = specular_environment(coat.normal, v, coat.roughness, vec3f(0.04));
+            let reflected = specular_environment(coat.normal, v, coat.roughness, vec3f(0.04), input.position.xy, input.world);
             let coat_no_v = clamp(dot(coat.normal, v), 0.0, 1.0);
             coat_light += reflected.radiance * reflected.reflectance * (ao * specular_occlusion(coat_no_v, visibility, coat.roughness));
         }
         if has_sheen {
-            // Use a broad environment lobe and a grazing response for the fabric layer.
-            let reflected = specular_environment(n, v, max(0.45, sheen.roughness), vec3f(0.0));
-            sheen_light += sheen.color * reflected.radiance * reflected.reflectance * (ao * specular_occlusion(no_v, visibility, max(0.45, sheen.roughness)));
+            let spread = max(0.45, sheen.roughness);
+            let radiance = environment_radiance(n, v, spread, input.position.xy, input.world);
+            sheen_light += sheen.color * radiance * (sheen_view_albedo * ao * specular_occlusion(no_v, visibility, spread));
         }
     }
-    var outgoing = indirect * ao;
+    var outgoing = indirect * (ao * (1.0 - sheen_strength * sheen_view_albedo));
     let rotation = shadow_rotation(input.position.xy);
     let local_range = cluster_lights(input.position.xy, input.world);
     let light_count = view.counts.w + local_range.y - local_range.x;
@@ -86,12 +94,18 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibi
             visibility = local_shadow(light, input.world, geometric, l.xyz, rotation);
         }
         let radiance = light.radiance * (l.w * visibility);
-        outgoing += direct_brdf(base, f0, metal, rough, n, v, l.xyz) * radiance;
+        var base_scale = 1.0;
+        if has_sheen {
+            let no_l = dot(n, l.xyz);
+            if no_l > 0.0 {
+                let sheen_light_albedo = brdf_lookup(no_l, sheen.roughness).z;
+                base_scale = 1.0 - sheen_strength * max(sheen_view_albedo, sheen_light_albedo);
+            }
+            sheen_light += direct_sheen(sheen, n, v, l.xyz) * radiance;
+        }
+        outgoing += direct_brdf(base, f0, metal, rough, n, v, l.xyz) * (radiance * base_scale);
         if coat.amount > 0.0 {
             coat_light += direct_brdf(vec3f(0.0), vec3f(0.04), 1.0, coat.roughness, coat.normal, v, l.xyz) * radiance;
-        }
-        if has_sheen {
-            sheen_light += direct_sheen(sheen, n, v, l.xyz) * radiance;
         }
     }
     outgoing += sheen_light + surface.emissive_cutoff.rgb * emissive;

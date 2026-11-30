@@ -18,6 +18,7 @@ use super::{
     local_shadows::{AtlasLayout, MAX_TILES, TileData},
     material::{ImageBindings, SurfaceData},
     pipeline::Pipelines,
+    reflections::Probe,
     scene::{DrawData, LightData, Scene},
     shadows::{self, CASCADE_COUNT},
 };
@@ -38,6 +39,7 @@ pub(super) struct FrameData {
 struct ViewBindings {
     main: Binding,
     light_clusters: Binding,
+    probe_clusters: Binding,
     first_cascade: Option<usize>,
 }
 
@@ -89,6 +91,7 @@ impl FrameData {
         let limits = context.device.limits();
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment as usize;
         let storage_alignment = limits.min_storage_buffer_offset_alignment as usize;
+        let environments = scene.environments(context.device);
         let local_lights = &scene.lights[scene.directional_count..];
         let empty_clusters = append(bytes, bytemuck::bytes_of(&0u32), storage_alignment)?;
         let local_atlas = AtlasLayout::for_scene(scene, context.device)?;
@@ -124,58 +127,70 @@ impl FrameData {
                     .count(),
             )
             .map_err(|_| WgpuRenderError::Capacity("3D view bindings"))?;
-        for view in context.frame.views() {
-            if view.mapping_3d().is_some() {
-                let batches = view_draws.view(view.id)?;
-                let camera = batches.camera;
-                let mut data = scene.view_data(view, camera);
-                let light_clusters = if !batches.is_empty() && !local_lights.is_empty() {
-                    let grid = ClusterGrid::new(camera, view.viewport);
-                    data.cluster = grid.view;
-                    let entries = local_lights
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, light)| {
-                            let (center, radius) = light.sphere();
-                            let span = grid.sphere(center, radius)?;
-                            Some(((scene.directional_count + index) as u32, span))
-                        });
+        for (view_index, view) in context
+            .frame
+            .views()
+            .iter()
+            .filter(|view| view.mapping_3d().is_some())
+            .enumerate()
+        {
+            let batches = view_draws.view(view.id)?;
+            let camera = batches.camera;
+            let mut data = scene.view_data(view, camera);
+            data.reflection_view[0] = view_index as u32;
+            let mut light_clusters = empty_clusters;
+            let mut probe_clusters = empty_clusters;
+            let probes = environments.probes(scene);
+            let has_probes = probes.len() != 0;
+            if !batches.is_empty() && (!local_lights.is_empty() || has_probes) {
+                let grid = ClusterGrid::new(camera, view.viewport);
+                data.cluster = grid.view;
+                if !local_lights.is_empty() {
+                    let spheres = local_lights.iter().map(LightData::sphere);
+                    let entries = grid.assign(scene.directional_count, spheres);
                     let packed =
                         cluster_lists.pack(entries, limits.max_storage_buffer_binding_size)?;
-                    append(bytes, bytemuck::cast_slice(packed), storage_alignment)?
-                } else {
-                    empty_clusters
-                };
-                let first_cascade = if let Some(cascades) =
-                    batches.cascades(scene, shadows::resolution(context.device))
-                {
-                    cascades.write_view(&mut data, camera);
-                    shadow_views
-                        .try_reserve(CASCADE_COUNT)
-                        .map_err(|_| WgpuRenderError::Capacity("3D shadow cascade cameras"))?;
-                    let first = shadow_views.len();
-                    for matrix in cascades.matrices {
-                        shadow_views.push(ShadowCamera::append(
-                            bytes,
-                            matrix,
-                            uniform_alignment,
-                            "3D shadow cascade requires a valid light frustum",
-                        )?);
-                    }
-                    Some(first)
-                } else {
-                    None
-                };
-                let main = append(bytes, bytemuck::bytes_of(&data), uniform_alignment)?;
-                views.insert(
-                    view.id,
-                    ViewBindings {
-                        main,
-                        light_clusters,
-                        first_cascade,
-                    },
-                );
+                    light_clusters =
+                        append(bytes, bytemuck::cast_slice(packed), storage_alignment)?;
+                }
+                if has_probes {
+                    let entries = grid.assign(0, probes.map(Probe::bounds));
+                    let packed =
+                        cluster_lists.pack(entries, limits.max_storage_buffer_binding_size)?;
+                    probe_clusters =
+                        append(bytes, bytemuck::cast_slice(packed), storage_alignment)?;
+                }
             }
+            let first_cascade = if let Some(cascades) =
+                batches.cascades(scene, shadows::resolution(context.device))
+            {
+                cascades.write_view(&mut data, camera);
+                shadow_views
+                    .try_reserve(CASCADE_COUNT)
+                    .map_err(|_| WgpuRenderError::Capacity("3D shadow cascade cameras"))?;
+                let first = shadow_views.len();
+                for matrix in cascades.matrices {
+                    shadow_views.push(ShadowCamera::append(
+                        bytes,
+                        matrix,
+                        uniform_alignment,
+                        "3D shadow cascade requires a valid light frustum",
+                    )?);
+                }
+                Some(first)
+            } else {
+                None
+            };
+            let main = append(bytes, bytemuck::bytes_of(&data), uniform_alignment)?;
+            views.insert(
+                view.id,
+                ViewBindings {
+                    main,
+                    light_clusters,
+                    probe_clusters,
+                    first_cascade,
+                },
+            );
         }
 
         let parameters = scene
@@ -278,8 +293,7 @@ impl FrameData {
         pipeline: &Pipelines,
         id: RenderViewId,
         [shadow_map, local_atlas]: [&wgpu::TextureView; 2],
-        ibl: &IblBindings,
-        ambient_visibility: &wgpu::TextureView,
+        (ibl, ambient_visibility, reflections): (&IblBindings, &wgpu::TextureView, &wgpu::Buffer),
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let view = self.view_bindings(id)?;
         let [irradiance, specular, brdf, ibl_sampler] = ibl.entries();
@@ -311,6 +325,11 @@ impl FrameData {
                     binding: 14,
                     resource: wgpu::BindingResource::TextureView(ambient_visibility),
                 },
+                view.probe_clusters.entry(15, &self.buffer),
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: reflections.as_entire_binding(),
+                },
             ],
         }))
     }
@@ -322,6 +341,7 @@ impl FrameData {
         images: &mut ImageBindings,
         (id, sky): (RenderViewId, Option<&nara_asset::image::ImageAsset>),
         ibl: &IblBindings,
+        reflections: &wgpu::Buffer,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let main = self.view_bindings(id)?.main;
         let sky = images.view(context, sky)?;
@@ -347,6 +367,10 @@ impl FrameData {
                     },
                     specular,
                     ibl_sampler,
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: reflections.as_entire_binding(),
+                    },
                 ],
             }))
     }
