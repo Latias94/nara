@@ -12,7 +12,7 @@ use crate::{Material3d, MsaaSamples, material::MATERIAL_UNIFORM_BINDING};
 use super::{
     ibl::VIEW_LAYOUT_ENTRIES,
     local_shadows::TileData,
-    material::{Alpha, TEXTURE_SLOTS},
+    material::{Alpha, SurfaceData, TEXTURE_SLOTS},
     mesh::Vertex,
     scene::{DrawData, LightData, ViewData},
 };
@@ -133,6 +133,7 @@ impl Pipelines {
                 storage_entry::<DrawData>(0, BOTH),
                 storage_entry::<[[f32; 4]; 4]>(1, VERTEX),
                 storage_entry::<u32>(2, VERTEX),
+                storage_entry::<SurfaceData>(3, FRAGMENT),
             ],
         );
         let material_entries: [wgpu::BindGroupLayoutEntry; TEXTURE_SLOTS * 2] =
@@ -535,6 +536,7 @@ mod tests {
         for (name, bytes) in [
             ("ViewData", size_of::<ViewData>()),
             ("DrawData", size_of::<DrawData>()),
+            ("SurfaceData", size_of::<SurfaceData>()),
             ("Light", size_of::<LightData>()),
             ("LocalShadowTile", size_of::<TileData>()),
         ] {

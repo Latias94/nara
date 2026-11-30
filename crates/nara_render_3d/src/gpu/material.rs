@@ -1,15 +1,33 @@
 use std::collections::HashMap;
 
+use bytemuck::{Pod, Zeroable};
 use nara_asset::{
     image::{ImageAsset, ImageContentHash, ImageFormat, SamplerDescriptor},
-    model::{Material3dDescriptor, MaterialAlphaMode, MaterialTexture, TextureUvSet},
+    model::{
+        Material3dDescriptor, MaterialAlphaMode, MaterialTexture, ShadingModel3d, TextureUvSet,
+        UvTransform2d,
+    },
 };
+use nara_core::Vec2;
 use nara_ecs::World;
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
 use crate::resolve_image_product;
 
-pub(super) const TEXTURE_SLOTS: usize = 5;
+pub(super) const TEXTURE_SLOTS: usize = 10;
+
+/// Shared by every draw of the material. Texture slot order matches the WESL bind group.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct SurfaceData {
+    base_color: [f32; 4],
+    emissive_cutoff: [f32; 4],
+    surface: [f32; 4],
+    coat: [f32; 4],
+    sheen: [f32; 4],
+    flags: [u32; 4],
+    uv_transform: [[[f32; 4]; 2]; TEXTURE_SLOTS],
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Alpha {
@@ -36,6 +54,7 @@ struct SampledSlot {
     image: Option<ImageAsset>,
     sampler: SamplerDescriptor,
     uv1: bool,
+    transform: UvTransform2d,
 }
 
 impl MaterialImages {
@@ -46,36 +65,91 @@ impl MaterialImages {
             material.normal_texture,
             material.occlusion_texture,
             material.emissive_texture,
+            material.clearcoat_texture,
+            material.clearcoat_roughness_texture,
+            material.clearcoat_normal_texture,
+            material.sheen_color_texture,
+            material.sheen_roughness_texture,
         ];
         Self(slots.map(|slot| match slot {
             Some(MaterialTexture {
                 image,
                 sampler,
                 uv_set,
-                ..
+                uv_transform,
             }) => SampledSlot {
                 image: resolve_image_product(world, image).cloned(),
                 sampler,
                 uv1: uv_set == TextureUvSet::Uv1,
+                transform: uv_transform,
             },
             None => SampledSlot::default(),
         }))
     }
 
-    pub(super) fn uv_mask(&self) -> u32 {
-        self.0.iter().enumerate().fold(0, |bits, (index, slot)| {
-            bits | (u32::from(slot.uv1) << index)
-        })
-    }
-
-    pub(super) fn normal_map_flags(&self) -> u32 {
-        const HAS_NORMAL_MAP: u32 = 1;
-        const TWO_CHANNEL_NORMAL_MAP: u32 = 4;
-
-        match self.0[2].image.as_ref().map(ImageAsset::format) {
-            Some(ImageFormat::Bc5) => HAS_NORMAL_MAP | TWO_CHANNEL_NORMAL_MAP,
-            Some(_) => HAS_NORMAL_MAP,
-            None => 0,
+    pub(super) fn surface_data(&self, material: &Material3dDescriptor) -> SurfaceData {
+        let mut flags = [0; 4];
+        for (index, slot) in self.0.iter().enumerate() {
+            let bit = 1 << index;
+            if slot.uv1 {
+                flags[0] |= bit;
+            }
+            if slot.uv1 || slot.transform.scale != Vec2::ONE || slot.transform.rotation != 0.0 {
+                flags[1] |= bit;
+            }
+            if matches!(index, 2 | 7)
+                && let Some(image) = &slot.image
+            {
+                flags[2] |= bit;
+                if image.format() == ImageFormat::Bc5 {
+                    flags[2] |= bit << 16;
+                }
+            }
+        }
+        flags[3] = u32::from(material.shading_model == ShadingModel3d::Unlit);
+        let cutoff = match material.alpha_mode {
+            MaterialAlphaMode::Mask { cutoff } => cutoff,
+            _ => 0.0,
+        };
+        let color = material.base_color;
+        SurfaceData {
+            base_color: [color.r, color.g, color.b, color.a],
+            emissive_cutoff: material.emissive.extend(cutoff).to_array(),
+            surface: [
+                material.metallic,
+                material.roughness,
+                material.normal_scale,
+                material.occlusion_strength,
+            ],
+            coat: [
+                material.clearcoat_factor,
+                material.clearcoat_roughness,
+                material.clearcoat_normal_scale,
+                0.0,
+            ],
+            sheen: material
+                .sheen_color
+                .extend(material.sheen_roughness)
+                .to_array(),
+            flags,
+            uv_transform: std::array::from_fn(|index| {
+                let transform = self.0[index].transform;
+                let (sin, cos) = transform.rotation.sin_cos();
+                [
+                    [
+                        cos * transform.scale.x,
+                        sin * transform.scale.y,
+                        transform.offset.x,
+                        0.0,
+                    ],
+                    [
+                        -sin * transform.scale.x,
+                        cos * transform.scale.y,
+                        transform.offset.y,
+                        0.0,
+                    ],
+                ]
+            }),
         }
     }
 }

@@ -37,8 +37,8 @@ This preserves finite, nonzero rotations whose squared length would overflow or 
 NMDL v3 stores cameras, punctual lights, and node morph weight overrides. NMSH v2 preserves
 dense and sparse morph target deltas and mesh default weights. Morph animation is stored in
 indexed scalar NPAN tracks. NMAT3 v3 preserves unlit, clearcoat, sheen, and per-slot texture
-transforms. Scene instantiation and shading these extensions are covered by the 3D runtime
-milestones. Unsupported extensions such as `KHR_materials_transmission` return import errors.
+transforms. The PBR renderer uses those material parameters and texture mappings. Unsupported
+extensions such as `KHR_materials_transmission` and `KHR_materials_ior` return import errors.
 Re-cook projects with older mesh, model, and material products.
 [Geometry conversion](../../crates/nara_import_baozi/src/geometry.rs)
 · [Material conversion](../../crates/nara_import_baozi/src/appearance.rs)
@@ -74,6 +74,13 @@ and metallic-roughness share one source. The cold debug Cook spent about ten min
 the archive. A repeat took 3.3 seconds with both import bundles cached. The example uses a
 release Cook for the large textures.
 [PBR sample instructions](../../README.md#examples-3d-pbr--verification)
+
+The Khronos `CompareClearcoat` fixture also uses `KHR_materials_ior`, which the Nara adapter
+rejects. Baozi strict import rejects `ClearCoatTest` at `NORMAL` accessor 4 on the same Khronos
+revision. The shortest of the accessor's 1,113 float normals has length 0.999952434, outside
+Baozi's float direction tolerance of four `f32::EPSILON`.
+[CompareClearcoat](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/CompareClearcoat)
+· [ClearCoatTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/ClearCoatTest)
 
 ### Source identity and binary STL compatibility
 

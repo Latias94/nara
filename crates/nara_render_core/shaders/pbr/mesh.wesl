@@ -1,37 +1,59 @@
 import package::core::math::unit;
 import package::pbr::bindings::{
-    DrawData, base_image, base_sampler, draws, emissive_image, emissive_sampler, lights,
-    metal_rough_image, metal_rough_sampler, occlusion_image, occlusion_sampler, view,
+    SurfaceData, base_image, base_sampler, draws, emissive_image, emissive_sampler, lights,
+    metal_rough_image, metal_rough_sampler, normal_image, normal_sampler, occlusion_image,
+    occlusion_sampler, surfaces, view,
 };
-import package::pbr::brdf::{direct_brdf};
+import package::pbr::brdf::{direct_brdf, fresnel};
 import package::pbr::fog::apply_fog;
-import package::pbr::fragment::{MaterialInput, base_color, select_uv, surface_normals, toward_light};
+import package::pbr::fragment::{
+    MaterialInput, base_color, mapped_normal, material_coordinates, material_gradients,
+    material_uv, sample_material, toward_light,
+};
 import package::pbr::ibl::{diffuse_environment, environment, specular_environment};
+import package::pbr::layers::{coat_layer, direct_sheen, sheen_layer};
 import package::pbr::shadows::{directional_shadow, local_shadow};
 // The stock module retains both vertex entry points under their original names.
 import package::pbr::vertex::{ShadowVertex, Varyings, vs_mesh, vs_shadow};
 
-fn shade(input: Varyings, draw: DrawData, base: vec3<f32>, front: bool) -> vec3<f32> {
-    let metal_rough_uv = select_uv(input.uv0, input.uv1, draw.uv_mask, 1u);
-    let metal_rough = textureSample(metal_rough_image, metal_rough_sampler, metal_rough_uv);
-    let metal = clamp(draw.surface.x * metal_rough.b, 0.0, 1.0);
-    let rough = clamp(draw.surface.y * metal_rough.g, 0.045, 1.0);
-    let ao_uv = select_uv(input.uv0, input.uv1, draw.uv_mask, 3u);
-    let ao = mix(1.0, textureSample(occlusion_image, occlusion_sampler, ao_uv).r, draw.surface.w);
-    let emissive_uv = select_uv(input.uv0, input.uv1, draw.uv_mask, 4u);
-    let emissive = textureSample(emissive_image, emissive_sampler, emissive_uv).rgb;
-    let normals = surface_normals(input, draw, front);
-    let n = normals.shading;
+fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool) -> vec3f {
+    let g = material_gradients(input);
+    let geometric = unit(cross(g.dy, g.dx), vec3f(0.0, 1.0, 0.0));
+    let base_normal = unit(input.normal * select(-1.0, 1.0, front), geometric);
+    if surface.flags.w != 0u {
+        let unlit = MaterialInput(input.world, base_normal, input.uv0, input.uv1, base, base, 1.0, 0.0);
+        return apply_fog(material_color(unlit), input.world);
+    }
+    let metal_rough = sample_material(metal_rough_image, metal_rough_sampler, material_coordinates(input, surface, g, 1u));
+    let metal = clamp(surface.surface.x * metal_rough.b, 0.0, 1.0);
+    let rough = clamp(surface.surface.y * metal_rough.g, 0.045, 1.0);
+    let ao = mix(1.0, sample_material(occlusion_image, occlusion_sampler, material_coordinates(input, surface, g, 3u)).r, surface.surface.w);
+    let emissive = sample_material(emissive_image, emissive_sampler, material_coordinates(input, surface, g, 4u)).rgb;
+    let n = mapped_normal(input, surface, g, front, base_normal, 2u, surface.surface.z, normal_image, normal_sampler);
     let v = unit(select(-view.forward.xyz, view.eye.xyz - input.world, view.eye.w != 0.0), n);
     let f0 = mix(vec3(0.04), base, metal);
+    let coat = coat_layer(input, surface, g, front, base_normal);
+    let sheen = sheen_layer(input, surface, g);
+    let has_sheen = any(sheen.color > vec3f(0.0));
     var indirect = view.ambient.rgb * base * (1.0 - metal);
+    var coat_light = vec3f(0.0);
+    var sheen_light = vec3f(0.0);
     if view.counts.y != 0u {
         let specular = specular_environment(n, v, rough, f0);
         let ks = clamp(specular.reflectance, vec3(0.0), vec3(1.0));
         indirect += diffuse_environment(n) * base * (vec3(1.0) - ks) * (1.0 - metal);
         indirect += specular.radiance * ks;
+        if coat.amount > 0.0 {
+            let reflected = specular_environment(coat.normal, v, coat.roughness, vec3f(0.04));
+            coat_light += reflected.radiance * reflected.reflectance * ao;
+        }
+        if has_sheen {
+            // Use a broad environment lobe and a grazing response for the fabric layer.
+            let reflected = specular_environment(n, v, max(0.45, sheen.roughness), vec3f(0.0));
+            sheen_light += sheen.color * reflected.radiance * reflected.reflectance * ao;
+        }
     }
-    var outgoing = indirect * ao + draw.emissive_cutoff.rgb * emissive;
+    var outgoing = indirect * ao;
     for (var index = 0u; index < view.counts.x; index += 1u) {
         let light = lights[index];
         let l = toward_light(light, input.world);
@@ -40,11 +62,23 @@ fn shade(input: Varyings, draw: DrawData, base: vec3<f32>, front: bool) -> vec3<
         }
         var visibility = 1.0;
         if view.counts.z == index + 1u {
-            visibility = directional_shadow(input.world, normals.geometric, l.xyz);
+            visibility = directional_shadow(input.world, geometric, l.xyz);
         } else if light.shadow_base != 0u {
-            visibility = local_shadow(light, input.world, normals.geometric, l.xyz);
+            visibility = local_shadow(light, input.world, geometric, l.xyz);
         }
-        outgoing += direct_brdf(base, f0, metal, rough, n, v, l.xyz) * light.radiance * (l.w * visibility);
+        let radiance = light.radiance * (l.w * visibility);
+        outgoing += direct_brdf(base, f0, metal, rough, n, v, l.xyz) * radiance;
+        if coat.amount > 0.0 {
+            coat_light += direct_brdf(vec3f(0.0), vec3f(0.04), 1.0, coat.roughness, coat.normal, v, l.xyz) * radiance;
+        }
+        if has_sheen {
+            sheen_light += direct_sheen(sheen, n, v, l.xyz) * radiance;
+        }
+    }
+    outgoing += sheen_light + surface.emissive_cutoff.rgb * emissive;
+    if coat.amount > 0.0 {
+        let coat_fresnel = fresnel(vec3f(0.04), clamp(dot(coat.normal, v), 0.0, 1.0)).r;
+        outgoing = outgoing * (1.0 - coat.amount * coat_fresnel) + coat_light * coat.amount;
     }
     let shaded = material_color(MaterialInput(input.world, n, input.uv0, input.uv1, base, outgoing, rough, metal));
     return apply_fog(shaded, input.world);
@@ -52,17 +86,17 @@ fn shade(input: Varyings, draw: DrawData, base: vec3<f32>, front: bool) -> vec3<
 
 @fragment
 fn fs_opaque(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let draw = draws[input.draw_index];
-    let base = base_color(input, draw);
-    return vec4(shade(input, draw, base.rgb, front), 1.0);
+    let surface = surfaces[draws[input.draw_index].surface_index];
+    let base = base_color(input, surface);
+    return vec4(shade(input, surface, base.rgb, front), 1.0);
 }
 
 @fragment
 fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let draw = draws[input.draw_index];
-    let base = base_color(input, draw);
-    let shaded = shade(input, draw, base.rgb, front);
-    if base.a < draw.emissive_cutoff.w {
+    let surface = surfaces[draws[input.draw_index].surface_index];
+    let base = base_color(input, surface);
+    let shaded = shade(input, surface, base.rgb, front);
+    if base.a < surface.emissive_cutoff.w {
         discard;
     }
     return vec4(shaded, 1.0);
@@ -70,17 +104,17 @@ fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) 
 
 @fragment
 fn fs_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let draw = draws[input.draw_index];
-    let base = base_color(input, draw);
-    return vec4(shade(input, draw, base.rgb, front) * base.a, base.a);
+    let surface = surfaces[draws[input.draw_index].surface_index];
+    let base = base_color(input, surface);
+    return vec4(shade(input, surface, base.rgb, front) * base.a, base.a);
 }
 
 @fragment
 fn fs_shadow_mask(input: ShadowVertex) {
-    let draw = draws[input.draw_index];
-    let uv = select_uv(input.uv0, input.uv1, draw.uv_mask, 0u);
-    let alpha = textureSample(base_image, base_sampler, uv).a * draw.base_color.a * input.alpha;
-    if alpha < draw.emissive_cutoff.w {
+    let surface = surfaces[draws[input.draw_index].surface_index];
+    let uv = material_uv(input.uv0, input.uv1, surface, 0u);
+    let alpha = textureSample(base_image, base_sampler, uv).a * surface.base_color.a * input.alpha;
+    if alpha < surface.emissive_cutoff.w {
         discard;
     }
 }
@@ -88,8 +122,8 @@ fn fs_shadow_mask(input: ShadowVertex) {
 @if(DEPTH_MASK)
 @fragment
 fn fs_depth_mask(input: Varyings) {
-    let draw = draws[input.draw_index];
-    if base_color(input, draw).a < draw.emissive_cutoff.w {
+    let surface = surfaces[draws[input.draw_index].surface_index];
+    if base_color(input, surface).a < surface.emissive_cutoff.w {
         discard;
     }
 }

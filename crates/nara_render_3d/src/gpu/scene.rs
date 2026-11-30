@@ -3,7 +3,7 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
     image::ImageAsset,
-    model::{Material3dAsset, MaterialAlphaMode, MeshTopology, VertexSkin},
+    model::{Material3dAsset, MeshTopology, VertexSkin},
 };
 use nara_core::{Aabb3d, Affine3A, Color, Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
@@ -23,14 +23,14 @@ use super::{
     fog::ViewFog,
     ibl::{CacheKey, IblSource},
     local_shadows::{LocalShadowLight, POINT_FACE_COUNT, can_project},
-    material::{Alpha, MaterialImages},
+    material::{Alpha, MaterialImages, SurfaceData},
     mesh::MeshKey,
     shadows::CASCADE_COUNT,
 };
 
 type Matrix = [[f32; 4]; 4];
 
-// Keep in sync with pbr/bindings.wesl. The other DrawData flags describe the normal map.
+// Keep in sync with pbr/bindings.wesl.
 const REFLECTED_TRANSFORM: u32 = 1 << 1;
 const REFLECTED_SKIN: u32 = 1 << 3;
 
@@ -39,12 +39,9 @@ const REFLECTED_SKIN: u32 = 1 << 3;
 pub(super) struct DrawData {
     pub(super) world_from_local: Matrix,
     pub(super) normal_from_local: Matrix,
-    pub(super) base_color: [f32; 4],
-    pub(super) emissive_cutoff: [f32; 4],
-    pub(super) surface: [f32; 4],
     pub(super) skin_offset: u32,
     pub(super) skin_count: u32,
-    pub(super) uv_mask: u32,
+    pub(super) surface_index: u32,
     pub(super) flags: u32,
 }
 
@@ -122,6 +119,7 @@ pub(super) struct Scene {
     pub(super) draw_data: Vec<DrawData>,
     pub(super) joints: Vec<Matrix>,
     pub(super) materials: Vec<Material>,
+    pub(super) surface_data: Vec<SurfaceData>,
     pub(super) views: HashMap<RenderViewId, ViewSettings>,
     pub(super) ibl_bake_views: HashMap<CacheKey, RenderViewId>,
     pub(super) lights: Vec<LightData>,
@@ -162,6 +160,7 @@ impl Scene {
         self.draw_data.clear();
         self.joints.clear();
         self.materials.clear();
+        self.surface_data.clear();
         self.views.clear();
         self.ibl_bake_views.clear();
         self.lights.clear();
@@ -252,8 +251,10 @@ impl Scene {
             );
             let material = *material_indices.entry(material_key).or_insert_with(|| {
                 let index = self.materials.len();
+                let images = MaterialImages::capture(world, descriptor);
+                self.surface_data.push(images.surface_data(descriptor));
                 self.materials.push(Material {
-                    images: MaterialImages::capture(world, descriptor),
+                    images,
                     alpha: descriptor.alpha_mode.into(),
                     custom: custom.cloned(),
                 });
@@ -308,27 +309,13 @@ impl Scene {
                 reflected: world_reflected ^ skin_reflected,
                 double_sided: descriptor.double_sided || winding == SkinWinding::Uncertain,
             });
-            let cutoff = match descriptor.alpha_mode {
-                MaterialAlphaMode::Mask { cutoff } => cutoff,
-                _ => 0.0,
-            };
-            let images = &self.materials[material].images;
             self.draw_data.push(DrawData {
                 world_from_local: model.to_cols_array_2d(),
                 normal_from_local: normal.to_cols_array_2d(),
-                base_color: color_array(descriptor.base_color),
-                emissive_cutoff: descriptor.emissive.extend(cutoff).to_array(),
-                surface: [
-                    descriptor.metallic,
-                    descriptor.roughness,
-                    descriptor.normal_scale,
-                    descriptor.occlusion_strength,
-                ],
                 skin_offset,
                 skin_count,
-                uv_mask: images.uv_mask(),
-                flags: images.normal_map_flags()
-                    | (u32::from(world_reflected) * REFLECTED_TRANSFORM)
+                surface_index: material as u32,
+                flags: (u32::from(world_reflected) * REFLECTED_TRANSFORM)
                     | (u32::from(skin_reflected) * REFLECTED_SKIN),
             });
         }

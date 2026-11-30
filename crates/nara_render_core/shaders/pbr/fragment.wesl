@@ -1,8 +1,5 @@
 import package::core::math::{unit};
-import package::pbr::bindings::{
-    DIRECTIONAL, DrawData, HAS_NORMAL_MAP, Light, SPOT, TWO_CHANNEL_NORMAL_MAP,
-    base_image, base_sampler, normal_image, normal_sampler,
-};
+import package::pbr::bindings::{DIRECTIONAL, Light, SPOT, SurfaceData, UvRows, base_image, base_sampler};
 import package::pbr::vertex::{Varyings};
 
 struct MaterialInput {
@@ -16,56 +13,85 @@ struct MaterialInput {
     metallic: f32,
 };
 
-fn select_uv(uv0: vec2<f32>, uv1: vec2<f32>, mask: u32, slot: u32) -> vec2<f32> {
-    return select(uv0, uv1, (mask & (1u << slot)) != 0u);
+fn transform_uv(uv: vec3f, rows: UvRows) -> vec2f {
+    return vec2f(dot(rows.u.xyz, uv), dot(rows.v.xyz, uv));
 }
 
-fn base_color(input: Varyings, draw: DrawData) -> vec4<f32> {
-    let uv = select_uv(input.uv0, input.uv1, draw.uv_mask, 0u);
-    return textureSample(base_image, base_sampler, uv) * draw.base_color * input.color;
+fn material_uv(uv0: vec2f, uv1: vec2f, surface: SurfaceData, slot: u32) -> vec2f {
+    let uv = select(uv0, uv1, (surface.flags.x & (1u << slot)) != 0u);
+    return transform_uv(vec3f(uv, 1.0), surface.uv_transform[slot]);
 }
 
-struct SurfaceNormals {
-    shading: vec3<f32>,
-    geometric: vec3<f32>,
+fn base_color(input: Varyings, surface: SurfaceData) -> vec4f {
+    let uv = material_uv(input.uv0, input.uv1, surface, 0u);
+    return textureSample(base_image, base_sampler, uv) * surface.base_color * input.color;
+}
+
+struct MaterialGradients {
+    dx: vec3f,
+    dy: vec3f,
+    uv_dx: vec4f,
+    uv_dy: vec4f,
 };
 
-fn surface_normals(input: Varyings, draw: DrawData, front: bool) -> SurfaceNormals {
-    let dx = dpdx(input.world);
-    let dy = dpdy(input.world);
-    let face_sign = select(-1.0, 1.0, front);
-    let geometric = unit(cross(dy, dx), vec3(0.0, 1.0, 0.0));
-    let n = unit(input.normal * face_sign, geometric);
-    let uv = select_uv(input.uv0, input.uv1, draw.uv_mask, 2u);
-    let du = dpdx(uv);
-    let dv = dpdy(uv);
-    var texture_normal = textureSample(normal_image, normal_sampler, uv).xyz * 2.0 - 1.0;
-    if (draw.flags & HAS_NORMAL_MAP) == 0u {
-        return SurfaceNormals(n, geometric);
+fn material_gradients(input: Varyings) -> MaterialGradients {
+    let uv = vec4f(input.uv0, input.uv1);
+    return MaterialGradients(dpdx(input.world), dpdy(input.world), dpdx(uv), dpdy(uv));
+}
+
+struct TextureCoordinates {
+    uv: vec2f,
+    dx: vec2f,
+    dy: vec2f,
+};
+
+fn material_coordinates(input: Varyings, surface: SurfaceData, g: MaterialGradients, slot: u32) -> TextureCoordinates {
+    let second = (surface.flags.x & (1u << slot)) != 0u;
+    let rows = surface.uv_transform[slot];
+    return TextureCoordinates(
+        transform_uv(vec3f(select(input.uv0, input.uv1, second), 1.0), rows),
+        transform_uv(vec3f(select(g.uv_dx.xy, g.uv_dx.zw, second), 0.0), rows),
+        transform_uv(vec3f(select(g.uv_dy.xy, g.uv_dy.zw, second), 0.0), rows),
+    );
+}
+
+fn sample_material(map: texture_2d<f32>, filter_sampler: sampler, coord: TextureCoordinates) -> vec4f {
+    return textureSampleGrad(map, filter_sampler, coord.uv, coord.dx, coord.dy);
+}
+
+fn mapped_normal(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool,
+    n: vec3f, slot: u32, normal_scale: f32, map: texture_2d<f32>, filter_sampler: sampler,
+) -> vec3f {
+    let bit = 1u << slot;
+    if (surface.flags.z & bit) == 0u {
+        return n;
     }
-    if (draw.flags & TWO_CHANNEL_NORMAL_MAP) != 0u {
+    let coord = material_coordinates(input, surface, g, slot);
+    var texture_normal = sample_material(map, filter_sampler, coord).xyz * 2.0 - 1.0;
+    if (surface.flags.z & (bit << 16u)) != 0u {
         texture_normal.z = sqrt(max(0.0, 1.0 - dot(texture_normal.xy, texture_normal.xy)));
     }
 
-    // Asset tangents are defined for UV0. Derive the basis for UV1 or absent tangents.
+    // Asset tangents follow untransformed UV0. Use the sampled mapping for derivative tangents.
     var tangent = input.tangent.xyz;
     var handedness = input.tangent.w;
-    if handedness == 0.0 || (draw.uv_mask & 4u) != 0u {
+    if handedness == 0.0 || (surface.flags.y & bit) != 0u {
+        let du = coord.dx;
+        let dv = coord.dy;
         let determinant = du.x * dv.y - du.y * dv.x;
         if determinant == 0.0 {
-            return SurfaceNormals(n, geometric);
+            return n;
         }
-        tangent = (dx * dv.y - dy * du.y) * sign(determinant);
-        let bitangent = (dy * du.x - dx * dv.x) * sign(determinant);
+        tangent = (g.dx * dv.y - g.dy * du.y) * sign(determinant);
+        let bitangent = (g.dy * du.x - g.dx * dv.x) * sign(determinant);
         handedness = sign(dot(cross(n, tangent), bitangent));
     } else {
-        handedness = sign(handedness) * face_sign;
+        handedness = sign(handedness) * select(-1.0, 1.0, front);
     }
     tangent = unit(tangent - n * dot(n, tangent), vec3(0.0));
     let bitangent = cross(n, tangent) * handedness;
-    let mapped = vec3(texture_normal.xy * draw.surface.z, texture_normal.z);
-    let shading = unit(tangent * mapped.x + bitangent * mapped.y + n * mapped.z, n);
-    return SurfaceNormals(shading, geometric);
+    let mapped = vec3f(texture_normal.xy * normal_scale, texture_normal.z);
+    return unit(tangent * mapped.x + bitangent * mapped.y + n * mapped.z, n);
 }
 
 fn toward_light(light: Light, world: vec3<f32>) -> vec4<f32> {

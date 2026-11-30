@@ -43,13 +43,26 @@ struct LocalShadowTile {
 struct DrawData {
     world_from_local: mat4x4<f32>,
     normal_from_local: mat4x4<f32>,
+    skin_offset: u32,
+    skin_count: u32,
+    surface_index: u32,
+    flags: u32,
+};
+
+struct UvRows {
+    u: vec4f,
+    v: vec4f,
+};
+
+struct SurfaceData {
     base_color: vec4<f32>,
     emissive_cutoff: vec4<f32>,
     surface: vec4<f32>,
-    skin_offset: u32,
-    skin_count: u32,
-    uv_mask: u32,
-    flags: u32,
+    coat: vec4f,
+    sheen: vec4f,
+    // UV1 selection, derivative tangents, normal-map encoding, shading model.
+    flags: vec4u,
+    uv_transform: array<UvRows, 10>,
 };
 
 @group(0) @binding(0) var<uniform> view: ViewData;
@@ -65,6 +78,7 @@ struct DrawData {
 @group(1) @binding(0) var<storage, read> draws: array<DrawData>;
 @group(1) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
 @group(1) @binding(2) var<storage, read> instance_draws: array<u32>;
+@group(1) @binding(3) var<storage, read> surfaces: array<SurfaceData>;
 
 @group(2) @binding(0) var base_image: texture_2d<f32>;
 @group(2) @binding(1) var base_sampler: sampler;
@@ -76,12 +90,20 @@ struct DrawData {
 @group(2) @binding(7) var occlusion_sampler: sampler;
 @group(2) @binding(8) var emissive_image: texture_2d<f32>;
 @group(2) @binding(9) var emissive_sampler: sampler;
+@group(2) @binding(10) var coat_image: texture_2d<f32>;
+@group(2) @binding(11) var coat_sampler: sampler;
+@group(2) @binding(12) var coat_rough_image: texture_2d<f32>;
+@group(2) @binding(13) var coat_rough_sampler: sampler;
+@group(2) @binding(14) var coat_normal_image: texture_2d<f32>;
+@group(2) @binding(15) var coat_normal_sampler: sampler;
+@group(2) @binding(16) var sheen_image: texture_2d<f32>;
+@group(2) @binding(17) var sheen_sampler: sampler;
+@group(2) @binding(18) var sheen_rough_image: texture_2d<f32>;
+@group(2) @binding(19) var sheen_rough_sampler: sampler;
 
 const DIRECTIONAL: u32 = 0u;
 const SPOT: u32 = 2u;
-const HAS_NORMAL_MAP: u32 = 1u;
 const REFLECTED_TRANSFORM: u32 = 2u;
-const TWO_CHANNEL_NORMAL_MAP: u32 = 4u;
 const REFLECTED_SKIN: u32 = 8u;
 
 struct Vertex {

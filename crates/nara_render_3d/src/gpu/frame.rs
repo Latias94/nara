@@ -15,7 +15,7 @@ use super::{
     batch::ViewDraws,
     ibl::IblBindings,
     local_shadows::{AtlasLayout, MAX_TILES, TileData},
-    material::ImageBindings,
+    material::{ImageBindings, SurfaceData},
     pipeline::Pipelines,
     scene::{DrawData, LightData, Scene},
     shadows::{self, CASCADE_COUNT},
@@ -181,6 +181,7 @@ impl FrameData {
         let joints = storage(nonempty(&scene.joints, &[[0.0f32; 4]; 4]))?;
         let local_shadow_tiles = storage(bytemuck::cast_slice(&tiles[..local_tile_count.max(1)]))?;
         let instances = storage(nonempty(&view_draws.instances, &0))?;
+        let surfaces = storage(nonempty(&scene.surface_data, &SurfaceData::zeroed()))?;
 
         let buffer = context.upload_buffer(
             "nara_3d_frame",
@@ -196,6 +197,7 @@ impl FrameData {
                     draws.entry(0, &buffer),
                     joints.entry(1, &buffer),
                     instances.entry(2, &buffer),
+                    surfaces.entry(3, &buffer),
                 ],
             });
         let parameters = parameters

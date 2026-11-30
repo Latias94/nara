@@ -1,24 +1,16 @@
-use std::{
-    collections::HashSet, error::Error, ffi::OsString, path::PathBuf, sync::Arc, time::Duration,
-};
+use std::{collections::HashSet, error::Error, ffi::OsString, path::PathBuf, time::Duration};
 
 use nara::{
-    asset::{
-        AssetProductRef, load_asset_product_sync,
-        model::{Material3dAsset, MeshAsset, ModelAsset, ModelNode, SkeletonAsset},
-    },
+    asset::model::ModelAsset,
     core::Affine3A,
     ecs::bevy_ecs::system::RunSystemOnce,
     prelude::*,
     render_core::RenderImageTargets,
     render_wgpu::{GpuContext, RenderPassRegistry, Renderer, wgpu},
-    scene::{
-        animation::{AnimationTargetEntities, PropertyAnimationClip},
-        spatial::{GlobalTransform3d, propagate_spatial_3d},
-    },
+    scene::spatial::{GlobalTransform3d, propagate_spatial_3d},
 };
 
-use super::{cooked::get, read_image, render_images, showcase};
+use super::{read_image, render_images, showcase};
 
 #[derive(Component)]
 struct OrbitCenter(Vec3);
@@ -53,13 +45,14 @@ pub(super) fn verify(
     app.world_mut()?
         .resource_mut::<RenderImageTargets>()
         .insert(image);
-    let (model, node_entities) = setup(&mut app, id, archive, RenderTarget::Image(image.image()))?;
+    let model = setup(&mut app, id, archive, RenderTarget::Image(image.image()))?;
     let world = app.world_mut()?;
-    let clips = model
-        .animation_clips()
-        .iter()
-        .map(|&clip| load_asset_product_sync::<PropertyAnimationClip>(world, clip))
-        .collect::<Result<Vec<_>, _>>()?;
+    let clips = world
+        .get::<ModelAnimations>(model)
+        .ok_or("missing model animations")?
+        .clips()
+        .take(2)
+        .collect::<Vec<_>>();
     let texture_products = world
         .query::<&StandardMaterial>()
         .iter(world)
@@ -103,25 +96,17 @@ pub(super) fn verify(
         if let Some(&second) = clips.get(1) {
             player.cross_fade_to(second, Duration::from_millis(150));
         }
-        let targets = AnimationTargetEntities::new(
-            model
-                .nodes()
-                .iter()
-                .zip(node_entities.iter().copied())
-                .map(|(node, entity)| (node.id, entity))
-                .collect(),
-        );
-        let player = runtime
-            .with_driver_scope(|scope| {
-                scope.with_world_mut(|world| world.spawn((player, targets)).id())
-            })?
-            .output;
+        runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.entity_mut(model).insert(player);
+            })
+        })?;
         for _ in 0..32 {
             runtime.drive(Duration::from_millis(17))?;
         }
         if let Some(error) = runtime
             .world()
-            .get::<AnimationPlayer>(player)
+            .get::<AnimationPlayer>(model)
             .and_then(AnimationPlayer::error)
         {
             return Err(format!("imported animation failed: {error}").into());
@@ -139,11 +124,7 @@ pub(super) fn verify(
     }
     runtime.with_driver_scope(|scope| {
         scope.with_world_mut(|world| {
-            for (node, &entity) in model.nodes().iter().zip(&node_entities) {
-                if node.parent.is_none() {
-                    world.entity_mut(entity).insert(Visibility::Hidden);
-                }
-            }
+            world.entity_mut(model).insert(Visibility::Hidden);
         })
     })?;
     runtime.drive(Duration::from_millis(17))?;
@@ -192,11 +173,12 @@ fn setup(
     id: AssetId,
     archive: PathBuf,
     target: RenderTarget,
-) -> Result<(Arc<ModelAsset>, Vec<Entity>), Box<dyn Error>> {
+) -> Result<Entity, Box<dyn Error>> {
     app.set_asset_source(RuntimeAssetSource::from_npak(archive)?)?;
     let world = app.world_mut()?;
-    let model = get::<ModelAsset>(world, AssetProductRef::primary(id))?;
-    let nodes = spawn_model(world, &model)?;
+    let handle = load_asset_sync::<ModelAsset>(world, id)?;
+    let model = world.spawn_empty().id();
+    ModelScene3d::new(handle).instantiate(world, model)?;
 
     world
         .run_system_once(propagate_spatial_3d)
@@ -243,7 +225,7 @@ fn setup(
         intensity: 0.28,
         ..Default::default()
     });
-    Ok((model, nodes))
+    Ok(model)
 }
 
 fn orbit(
@@ -261,81 +243,4 @@ fn orbit(
         transform.translation = center.0 + turn * (transform.translation - center.0);
         transform.rotation = (turn * transform.rotation).normalize();
     }
-}
-
-fn spawn_model(world: &mut World, model: &ModelAsset) -> Result<Vec<Entity>, Box<dyn Error>> {
-    let transforms = model
-        .nodes()
-        .iter()
-        .map(local_transform)
-        .collect::<Result<Vec<_>, _>>()?;
-    let nodes: Vec<_> = model
-        .nodes()
-        .iter()
-        .zip(transforms)
-        .map(|(node, transform)| world.spawn((Name::new(node.name.clone()), transform)).id())
-        .collect();
-    let default_material = Arc::new(Material3dAsset::default());
-    for (node, &entity) in model.nodes().iter().zip(&nodes) {
-        if let Some(parent) = node.parent {
-            world
-                .entity_mut(entity)
-                .insert(ChildOf(nodes[parent as usize]));
-        }
-        let skin = node
-            .skin
-            .as_ref()
-            .map(|binding| {
-                let skeleton = get::<SkeletonAsset>(world, binding.skeleton)?;
-                let joints = binding
-                    .joints
-                    .iter()
-                    .map(|&index| nodes[index as usize])
-                    .collect::<Vec<_>>();
-                let skin = MeshSkin3d::new(Arc::clone(&skeleton), joints)?;
-                Ok::<_, Box<dyn Error>>((skeleton, skin))
-            })
-            .transpose()?;
-        for primitive in &node.primitives {
-            let mesh = get::<MeshAsset>(world, primitive.mesh)?;
-            let material = if let Some(reference) = primitive.material {
-                let material = get::<Material3dAsset>(world, reference)?;
-                for (texture, _) in material.dependencies() {
-                    load_asset_product_sync::<ImageAsset>(world, texture)?;
-                }
-                material
-            } else {
-                Arc::clone(&default_material)
-            };
-            let mut draw = world.spawn((
-                Mesh3d(Arc::clone(&mesh)),
-                StandardMaterial(material),
-                Transform3d::default(),
-                ChildOf(entity),
-            ));
-            if let Some((skeleton, skin)) = &skin {
-                mesh.validate_skin(skeleton)?;
-                draw.insert(skin.clone());
-            }
-        }
-    }
-    Ok(nodes)
-}
-
-fn local_transform(node: &ModelNode) -> Result<Transform3d, Box<dyn Error>> {
-    let matrix = node.local_transform;
-    if matrix.matrix3.determinant() == 0.0 {
-        return Err(format!("model node '{}' has a singular transform", node.name).into());
-    }
-    let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
-    if !Affine3A::from_scale_rotation_translation(scale, rotation, translation)
-        .abs_diff_eq(matrix, 1e-4)
-    {
-        return Err(format!("model node '{}' has a local shear", node.name).into());
-    }
-    Ok(Transform3d {
-        scale,
-        rotation,
-        translation,
-    })
 }

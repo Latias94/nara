@@ -53,6 +53,9 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
 - A 3D camera can apply distance and height fog to scene surfaces in linear radiance. The PBR
   fragment stage integrates the height profile along the camera ray and applies fog after the
   material color hook. Fog uses the existing view buffer and shares the color and coverage paths.
+- The PBR renderer samples all ten cooked material slots. The shaders use the same base-color UV
+  mapping in shading, depth prepass, and shadow coverage. Clearcoat adds a GGX lobe with its own
+  normal and roughness. Sheen uses a Charlie lobe for direct lights and a broad environment approximation.
 - 2D lighting composites a premultiplied sprite and tile layer into each 2D view before HDR.
   It reuses per-view uniform buffers and bindings, and considers only blockers intersecting each
   light's circle. World-space tile buffers follow tile and transform revisions. Native 2D view

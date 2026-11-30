@@ -508,6 +508,219 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
     renderer.check_errors().unwrap();
 }
 
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_coverage() {
+    use nara_asset::{
+        AssetProductRef, AssetServer, Assets,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
+        model::{MaterialTexture, ShadingModel3d, TextureUvSet, UvTransform2d},
+    };
+
+    let mut world = World::new();
+    world.insert_resource(HdrSettings::default());
+    world.init_resource::<AssetServer>();
+    world.init_resource::<Assets<ImageAsset>>();
+    let camera = world.spawn_empty().id();
+    let sun = world
+        .spawn((DirectionalLight::default(), GlobalTransform3d::IDENTITY))
+        .id();
+    let uv0 = [Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO];
+    let mesh = |normal| {
+        Mesh3d(Arc::new(
+            MeshAsset::new(
+                vec![
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(1.0, -1.0, 0.0),
+                    Vec3::new(1.0, 1.0, 0.0),
+                    Vec3::new(-1.0, 1.0, 0.0),
+                ],
+                vec![0, 1, 2, 0, 2, 3],
+                MeshAttributes {
+                    normals: Some(vec![normal; 4]),
+                    tex_coords_0: Some(uv0.to_vec()),
+                    tex_coords_1: Some(uv0.map(|uv| Vec2::ONE - uv).to_vec()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ))
+    };
+    let quad = world
+        .spawn((mesh(Vec3::Z), GlobalTransform3d::IDENTITY))
+        .id();
+    let mut put_image = |id, extent, pixels: Vec<u8>| {
+        let mut key = [0; 32];
+        key[15] = 1;
+        key[31] = id;
+        let reference = AssetProductRef::from_bytes(key).unwrap();
+        let handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_product::<ImageAsset>(reference)
+            .unwrap();
+        world.resource_mut::<Assets<ImageAsset>>().insert(
+            handle,
+            ImageAsset::new(extent, ImageFormat::Rgba8, ImageColorSpace::Linear, pixels).unwrap(),
+        );
+        MaterialTexture {
+            image: reference,
+            sampler: SamplerDescriptor::NEAREST_CLAMP,
+            uv_set: TextureUvSet::Uv0,
+            uv_transform: UvTransform2d::IDENTITY,
+        }
+    };
+    let albedo = put_image(
+        1,
+        ImageExtent::new(2, 2),
+        [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 255, 0],
+        ]
+        .concat(),
+    );
+    let factors = put_image(2, ImageExtent::new(1, 1), vec![160, 140, 0, 230]);
+    let coat_normal = put_image(3, ImageExtent::new(1, 1), vec![250, 128, 156, 255]);
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        order: 0,
+        viewport,
+        mapping: Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        }
+        .view_mapping(Mat4::from_translation(Vec3::Z * 2.0), viewport)
+        .unwrap()
+        .into(),
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .unwrap();
+    let mut frame_index = 0;
+    let mut render = |world: &mut World, descriptor| {
+        // Run each material through the same codec as the Baozi-generated archive products.
+        let cooked = Material3dAsset::new(descriptor)
+            .unwrap()
+            .encode_cooked()
+            .unwrap();
+        let material = Material3dAsset::from_cooked(&cooked).unwrap();
+        world
+            .entity_mut(quad)
+            .insert(StandardMaterial(Arc::new(material)));
+        frame_index += 1;
+        let packet = build_image_render_frame_packet(generation, frame_index, &views, image)
+            .unwrap()
+            .unwrap();
+        let input = RenderInput::capture(world, packet);
+        let (output, report) = renderer.render_to_image(world, &input).unwrap();
+        assert_eq!(report.world_instances(input.packet().target()), 1);
+        (read_image(&gpu, &output), report.work)
+    };
+
+    let unlit = Material3dDescriptor {
+        shading_model: ShadingModel3d::Unlit,
+        base_color_texture: Some(MaterialTexture {
+            uv_set: TextureUvSet::Uv1,
+            uv_transform: UvTransform2d {
+                rotation: std::f32::consts::FRAC_PI_2,
+                offset: Vec2::Y,
+                ..Default::default()
+            },
+            ..albedo
+        }),
+        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
+        ..Default::default()
+    };
+    let (pixels, _) = render(&mut world, unlit.clone());
+    assert_eq!(
+        [pixels[9], pixels[14], pixels[49], pixels[54]],
+        [
+            [0, 255, 0, 255],
+            [0, 0, 0, 255],
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+        ]
+    );
+    world.get_mut::<DirectionalLight>(sun).unwrap().intensity = 0.0;
+    assert_eq!(render(&mut world, unlit).0, pixels);
+    world.get_mut::<DirectionalLight>(sun).unwrap().intensity = 1.0;
+
+    let black = Material3dDescriptor {
+        base_color: Color::BLACK,
+        ..Default::default()
+    };
+    let (base, _) = render(&mut world, black.clone());
+    let coat = Material3dDescriptor {
+        clearcoat_factor: 1.0,
+        clearcoat_roughness: 0.9,
+        clearcoat_texture: Some(factors),
+        clearcoat_roughness_texture: Some(factors),
+        ..black.clone()
+    };
+    let (gloss, _) = render(&mut world, coat.clone());
+    assert!(
+        gloss[36][0].saturating_sub(base[36][0]) >= 25,
+        "{:?} -> {:?}",
+        base[36],
+        gloss[36]
+    );
+    let (tilted, _) = render(
+        &mut world,
+        Material3dDescriptor {
+            clearcoat_normal_texture: Some(coat_normal),
+            ..coat
+        },
+    );
+    assert!(
+        gloss[36][0].saturating_sub(tilted[36][0]) >= 25,
+        "{:?} -> {:?}",
+        gloss[36],
+        tilted[36]
+    );
+
+    world
+        .entity_mut(quad)
+        .insert(mesh(Vec3::new(0.96, 0.0, 0.28)));
+    let (base, _) = render(&mut world, black.clone());
+    let cloth = Material3dDescriptor {
+        sheen_color: Vec3::new(0.8, 0.04, 0.02),
+        sheen_roughness: 0.72,
+        sheen_roughness_texture: Some(factors),
+        ..black
+    };
+    let (soft, _) = render(&mut world, cloth.clone());
+    assert!(
+        soft[36][0].saturating_sub(base[36][0]) >= 25 && soft[36][0] > soft[36][1],
+        "{:?} -> {:?}",
+        base[36],
+        soft[36]
+    );
+    for _ in 0..8 {
+        let (_, work) = render(&mut world, cloth.clone());
+        assert_eq!(work.created_buffer_calls, 0);
+        assert_eq!(work.created_texture_calls, 0);
+    }
+    renderer.check_errors().unwrap();
+}
+
 fn wait_for_submission(gpu: &GpuContext, submission: wgpu::SubmissionIndex) {
     gpu.device()
         .poll(wgpu::PollType::Wait {
