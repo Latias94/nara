@@ -515,6 +515,90 @@ fn pending_override_waits_and_recovers_from_failure_and_direct_asset_edits() {
     assert_eq!(read_materials(app.world()), [Color::WHITE; 2]);
 }
 
+fn textured_override(world: &mut World, image: AssetProductRef) -> Handle<Material3dAsset> {
+    let material = world
+        .resource_mut::<AssetServer>()
+        .reserve_anonymous::<Material3dAsset>()
+        .unwrap();
+    world.resource_mut::<Assets<Material3dAsset>>().insert(
+        material,
+        Material3dAsset::new(Material3dDescriptor {
+            base_color_texture: Some(MaterialTexture {
+                image,
+                sampler: Default::default(),
+                uv_set: Default::default(),
+                uv_transform: Default::default(),
+            }),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    material
+}
+
+#[test]
+fn replacing_a_resident_material_image_preserves_model_nodes_and_live_components() {
+    #[derive(Component, Debug, PartialEq)]
+    struct Health(u32);
+
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    app.register_asset_loader(ImageAssetLoader).unwrap();
+    let pixel = |rgba: [u8; 4]| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            rgba.to_vec(),
+        )
+        .unwrap()
+    };
+
+    let world = app.world_mut().unwrap();
+    let image_ref = AssetProductRef::named(reference.source_id(), "albedo").unwrap();
+    let image = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ImageAsset>(image_ref)
+        .unwrap();
+    let original = pixel([255, 255, 255, 255]);
+    let original_hash = original.content_hash();
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(image, original);
+    let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+    let mut request = ModelScene3d::new(model);
+    request.overrides.material = Some(textured_override(world, image_ref));
+    let root = world.spawn(request).id();
+    update_until(&mut app, |world| {
+        world.get::<ModelInstance3d>(root).is_some()
+    });
+
+    let world = app.world_mut().unwrap();
+    let instance = world.get::<ModelInstance3d>(root).unwrap();
+    let nodes = instance.nodes().to_vec();
+    let wing = instance.node(DRAW.parse().unwrap()).unwrap();
+    world.entity_mut(wing).insert(Health(7));
+    world.get_mut::<Transform3d>(wing).unwrap().translation = Vec3::Y;
+    world.get_mut::<MorphWeights3d>(wing).unwrap().weights[0] = 0.25;
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(image, pixel([0, 0, 0, 255]));
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world();
+    assert_ne!(
+        crate::resolve_image_product(world, image_ref)
+            .unwrap()
+            .content_hash(),
+        original_hash
+    );
+    assert!(world.get::<ModelSceneFailure>(root).is_none());
+    assert_eq!(world.get::<ModelInstance3d>(root).unwrap().nodes(), nodes);
+    assert_eq!(world.get::<Health>(wing), Some(&Health(7)));
+    assert_eq!(world.get::<Transform3d>(wing).unwrap().translation, Vec3::Y);
+    assert_eq!(world.get::<MorphWeights3d>(wing).unwrap().weights, [0.25]);
+}
+
 #[test]
 fn a_missing_material_image_reports_failure_without_replacing_the_live_instance() {
     let (reference, source) = test_model();
@@ -527,23 +611,7 @@ fn a_missing_material_image_reports_failure_without_replacing_the_live_instance(
         ModelScene3d::new(model).instantiate(world, root).unwrap();
         let original = world.get::<ModelInstance3d>(root).unwrap().nodes().to_vec();
         let image = AssetProductRef::named(reference.source_id(), "missing-image").unwrap();
-        let material = world
-            .resource_mut::<AssetServer>()
-            .reserve_anonymous::<Material3dAsset>()
-            .unwrap();
-        world.resource_mut::<Assets<Material3dAsset>>().insert(
-            material,
-            Material3dAsset::new(Material3dDescriptor {
-                base_color_texture: Some(MaterialTexture {
-                    image,
-                    sampler: Default::default(),
-                    uv_set: Default::default(),
-                    uv_transform: Default::default(),
-                }),
-                ..Default::default()
-            })
-            .unwrap(),
-        );
+        let material = textured_override(world, image);
         world
             .get_mut::<ModelScene3d>(root)
             .unwrap()

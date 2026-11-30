@@ -297,6 +297,13 @@ pub trait AssetLoader: Send + Sync + 'static {
         bytes: &[u8],
         context: &mut AssetLoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error>;
+
+    /// Reports whether a tracked project import can retain its published value after decoding.
+    /// The watcher also requires the same product dependencies and a current, loaded slot.
+    /// By default, each decoded reload publishes a new version.
+    fn equivalent_on_reload(&self, _previous: &Self::Asset, _candidate: &Self::Asset) -> bool {
+        false
+    }
 }
 
 /// Decodes an asset without publishing it. Authoring workflows can validate a replacement
@@ -448,21 +455,11 @@ impl<T: Asset> PreparedAsset<T> {
         version: AssetVersion,
     ) -> Option<T> {
         let previous = publish_asset_version(world, handle, self.value, version);
-        let mut states = world.resource_mut::<AssetStates>();
-        states.set_dependencies(handle.id(), self.dependencies);
+        world
+            .resource_mut::<AssetStates>()
+            .set_dependencies(handle.id(), self.dependencies);
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-        if let Some(slot) = states.published_slot_revision(handle.id()).cloned()
-            && let Some(mut imports) = world.get_resource_mut::<PublishedProjectImports>()
-        {
-            if self.project_inputs.imports.is_empty() && self.project_inputs.raw_products.is_empty()
-            {
-                imports.entries.remove(&handle.id());
-            } else {
-                imports
-                    .entries
-                    .insert(handle.id(), (slot, Arc::new(self.project_inputs)));
-            }
-        }
+        record_project_import_observations(world, handle.id(), self.project_inputs);
         previous
     }
 
@@ -514,6 +511,17 @@ struct ProjectImportObservations {
 }
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+impl ProjectImportObservations {
+    fn tracks_import(&self, root: AssetId) -> bool {
+        self.imports.contains_key(&root)
+            && self
+                .imports
+                .values()
+                .all(|inputs| inputs.dependencies.is_some())
+    }
+}
+
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 struct ReloadInput<'a> {
     imports: &'a mut BTreeMap<AssetId, Arc<ProjectImport>>,
     raw: Option<RuntimeAssetPayload>,
@@ -525,6 +533,26 @@ pub(crate) struct PublishedProjectImports {
     entries: BTreeMap<RuntimeId, (crate::AssetSlotRevision, Arc<ProjectImportObservations>)>,
     removal_epoch: u64,
     next_prune: Option<std::time::Instant>,
+}
+
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+fn record_project_import_observations(
+    world: &mut World,
+    handle: RuntimeId,
+    inputs: ProjectImportObservations,
+) {
+    if let Some(slot) = world
+        .resource::<AssetStates>()
+        .published_slot_revision(handle)
+        .cloned()
+        && let Some(mut imports) = world.get_resource_mut::<PublishedProjectImports>()
+    {
+        if inputs.imports.is_empty() && inputs.raw_products.is_empty() {
+            imports.entries.remove(&handle);
+        } else {
+            imports.entries.insert(handle, (slot, Arc::new(inputs)));
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -559,6 +587,16 @@ impl Eq for RegisteredLoader {}
 type DecodedAsset =
     Box<dyn FnOnce(&mut World, AssetVersion) -> Option<Box<dyn Asset>> + Send + Sync>;
 
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+enum StagedProjectReload {
+    Publish(AssetVersion, DecodedAsset),
+    Retain {
+        handle: RuntimeId,
+        inputs: ProjectImportObservations,
+        candidate: Box<dyn Asset>,
+    },
+}
+
 trait ErasedLoader: Send + Sync {
     fn cooked_kind(&self) -> Option<NpakEntryKind>;
     fn request(
@@ -572,13 +610,15 @@ trait ErasedLoader: Send + Sync {
         source: &RuntimeAssetSource,
     ) -> Result<DecodedAsset, AssetLoadError>;
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-    fn read_project_reload(
+    fn stage_project_reload(
         &self,
+        world: &World,
         reference: AssetProductRef,
         handle: RuntimeId,
         source: &RuntimeAssetSource,
         input: ReloadInput<'_>,
-    ) -> Result<DecodedAsset, AssetLoadError>;
+        previous_inputs: &ProjectImportObservations,
+    ) -> Result<StagedProjectReload, AssetLoadError>;
     fn is_resident(&self, world: &World, handle: RuntimeId) -> bool;
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     fn published_slot_matches(
@@ -612,15 +652,40 @@ impl<L: AssetLoader> ErasedLoader for L {
     }
 
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-    fn read_project_reload(
+    fn stage_project_reload(
         &self,
+        world: &World,
         reference: AssetProductRef,
         handle: RuntimeId,
         source: &RuntimeAssetSource,
         input: ReloadInput<'_>,
-    ) -> Result<DecodedAsset, AssetLoadError> {
+        previous_inputs: &ProjectImportObservations,
+    ) -> Result<StagedProjectReload, AssetLoadError> {
         let prepared = prepare_asset_product_inner(source, reference, self, Some(input))?;
-        Ok(prepared.into_publication(handle))
+        let states = world.resource::<AssetStates>();
+        let root = reference.source_id();
+        if let Some(state) = states.state(handle)
+            && state.load_state() == &LoadState::Loaded
+            && state.dependencies() == prepared.dependencies()
+            && previous_inputs.tracks_import(root)
+            && prepared.project_inputs.tracks_import(root)
+            && let Some(previous) = world
+                .resource::<Assets<L::Asset>>()
+                .get(Handle::new(handle))
+            && catch_asset_load(reference, || {
+                Ok(self.equivalent_on_reload(previous, prepared.value()))
+            })?
+        {
+            return Ok(StagedProjectReload::Retain {
+                handle,
+                inputs: prepared.project_inputs,
+                candidate: Box::new(prepared.value),
+            });
+        }
+        Ok(StagedProjectReload::Publish(
+            states.next_version(handle)?,
+            prepared.into_publication(handle),
+        ))
     }
 
     fn is_resident(&self, world: &World, handle: RuntimeId) -> bool {
@@ -716,11 +781,21 @@ pub fn set_runtime_asset_source(
     if server.runtime.source.as_ref() == Some(&source) {
         return Ok(());
     }
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    let clear_project_imports = {
+        let previous_root = server
+            .runtime
+            .source
+            .as_ref()
+            .and_then(RuntimeAssetSource::project_import_watch_root);
+        let new_root = source.project_import_watch_root();
+        new_root.is_none() || new_root != previous_root
+    };
     server.runtime.source = Some(source.clone());
     server.runtime.source_generation = server.runtime.source_generation.wrapping_add(1);
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     {
-        if source.project_import_watch_root().is_none()
+        if clear_project_imports
             && let Some(mut imports) = world.get_resource_mut::<PublishedProjectImports>()
         {
             imports.entries.clear();
@@ -1023,7 +1098,8 @@ pub(crate) fn refresh_project_import(
             {
                 continue;
             }
-            let publish = loader.0.read_project_reload(
+            staged.push(loader.0.stage_project_reload(
+                world,
                 *reference,
                 *handle,
                 source,
@@ -1031,8 +1107,8 @@ pub(crate) fn refresh_project_import(
                     imports: &mut imports,
                     raw,
                 },
-            )?;
-            staged.push((states.next_version(*handle)?, publish));
+                previous,
+            )?);
         }
         Ok((staged, removed))
     })();
@@ -1047,10 +1123,22 @@ pub(crate) fn refresh_project_import(
         }
     };
 
-    // Hold the old values until the whole batch is published. An asset's Drop can run code.
+    // Hold replaced values and discarded candidates until the whole batch is published.
     let mut retired = Vec::with_capacity(staged.len());
-    for (version, publish) in staged {
-        retired.extend(publish(world, version));
+    for reload in staged {
+        match reload {
+            StagedProjectReload::Publish(version, publish) => {
+                retired.extend(publish(world, version));
+            }
+            StagedProjectReload::Retain {
+                handle,
+                inputs,
+                candidate,
+            } => {
+                record_project_import_observations(world, handle, inputs);
+                retired.push(candidate);
+            }
+        }
     }
     for (handle, reference) in removed {
         record_project_reload_failure(

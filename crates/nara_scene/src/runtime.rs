@@ -125,6 +125,7 @@ impl SceneAssetLoader {
             });
         }
         let scene = parse(bytes, &schemas)?;
+        let mut prefab_read_error = None;
         let cooked = crate::cook::cook_scene(&scene, &schemas, |id| {
             if context
                 .meta_for(id)
@@ -133,12 +134,21 @@ impl SceneAssetLoader {
                 return Err(SceneAssetError::WrongImporter {
                     id,
                     expected: "nara.prefab",
-                });
+                }
+                .to_string());
             }
-            let bytes = context.read_product_dependency(AssetProductRef::primary(id), None)?;
-            parse(&bytes, &schemas)
-        })?;
-        Ok(SceneAsset::from_cooked(cooked.bytes)?)
+            let bytes = context.read_dependency(id, None).map_err(|error| {
+                let message = error.to_string();
+                // Prefab expansion only retains the display text of callback errors.
+                prefab_read_error = Some(error);
+                message
+            })?;
+            parse(&bytes, &schemas).map_err(|error| error.to_string())
+        });
+        if let Some(error) = prefab_read_error {
+            return Err(error.into());
+        }
+        Ok(SceneAsset::from_cooked(cooked?.bytes)?)
     }
 }
 
@@ -165,7 +175,7 @@ pub enum SceneAssetError {
     #[error(transparent)]
     Document(#[from] crate::authoring::SceneDocumentError),
     #[cfg(feature = "cook")]
-    #[error(transparent)]
+    #[error("{0}")]
     Source(#[from] nara_asset::AssetLoadError),
     #[cfg(feature = "cook")]
     #[error(transparent)]

@@ -1301,13 +1301,17 @@ fn unloading_a_scene_keeps_independent_instances_parented_under_it() {
     assert!(world.get::<ChildOf>(other_root).is_none());
 }
 
-#[test]
-fn source_scene_bakes_prefabs_to_identical_runtime_bytes() {
-    let source = format!(
+fn source_scene_with_prefab() -> String {
+    format!(
         r#"Scene(version: 1, id: "681a78dc-b6ab-4f3a-8eb6-4742d2ced237",
         assets: {{"prop": (id: "{PREFAB}", hint: "prop.prefab.ron")}},
         entities: [(id: "4f99b200-2a5e-4872-8d3d-000000000001", name: "Instance", prefab: "@prop")])"#
-    );
+    )
+}
+
+#[test]
+fn source_scene_bakes_prefabs_to_identical_runtime_bytes() {
+    let source = source_scene_with_prefab();
     let prefab = r#"Prefab(version: 1, id: "681a78dc-b6ab-4f3a-8eb6-4742d2ced238",
         entities: [(id: "4f99b200-2a5e-4872-8d3d-000000000002", name: "Prefab root",
         components: {"fixture.Sector": (number: 3)})])"#;
@@ -1343,4 +1347,44 @@ fn source_scene_bakes_prefabs_to_identical_runtime_bytes() {
     let manager = world.resource::<SceneManager>();
     let entity = *manager.entities(instance).unwrap().values().next().unwrap();
     assert_eq!(world.get::<Sector>(entity), Some(&Sector { number: 3 }));
+}
+
+#[test]
+fn source_scene_keeps_transient_prefab_reads_in_the_loader_error_chain() {
+    use std::{error::Error, io};
+
+    use nara_asset::AssetLoadError;
+    use nara_scene::SceneAssetError;
+
+    let scene_id = FIRST.parse().unwrap();
+    let prefab_id = PREFAB.parse().unwrap();
+    let mut memory = MemoryAssetSource::new();
+    memory
+        .insert(
+            &asset_id_path(scene_id),
+            source_scene_with_prefab().into_bytes(),
+        )
+        .unwrap();
+    let mut app = app(RuntimeAssetSource::from_memory(
+        RuntimeAssetMode::Source,
+        memory,
+    ));
+    let error = load_asset_sync::<SceneAsset>(app.world_mut().unwrap(), scene_id).unwrap_err();
+
+    let loader_error = error
+        .source()
+        .unwrap()
+        .downcast_ref::<SceneAssetError>()
+        .unwrap();
+    let read_error = loader_error.source().unwrap();
+    assert!(matches!(
+        read_error.downcast_ref::<AssetLoadError>(),
+        Some(AssetLoadError::Read { id, .. }) if *id == prefab_id
+    ));
+    let io_error = read_error
+        .source()
+        .unwrap()
+        .downcast_ref::<io::Error>()
+        .unwrap();
+    assert_eq!(io_error.kind(), io::ErrorKind::NotFound);
 }

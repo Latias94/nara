@@ -201,6 +201,192 @@ fn development_model_loader_checks_an_imported_link_kind() {
         })) if *reference == clip));
 }
 
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+#[test]
+fn watched_image_companion_only_advances_its_own_product_revision() {
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
+
+    use nara_ecs::World;
+
+    use crate::{
+        Asset, AssetEvent, AssetEventKind, AssetEvents, AssetSlotRevision, AssetVersion, Handle,
+        ImportError, ImportedBundle, ImportedProduct, ImporterRegistry,
+        image::{ImageAsset, ImageAssetLoader, ImageColorSpace, ImageExtent, ImageFormat},
+        watch::ProjectImportWatchPlugin,
+    };
+
+    fn revision<T: Asset>(world: &World, handle: Handle<T>) -> (AssetVersion, AssetSlotRevision) {
+        (
+            world
+                .resource::<AssetStates>()
+                .version(handle.id())
+                .unwrap(),
+            world.resource::<Assets<T>>().slot_revision(handle),
+        )
+    }
+
+    let model_ref = product(10, 0);
+    let mesh_ref = product(10, 1);
+    let material_ref = product(10, 2);
+    let skeleton_ref = product(10, 3);
+    let image_ref = product(10, 4);
+    let model = ModelAsset::new(model().nodes().to_vec()).unwrap();
+    let material = Material3dAsset::new(Material3dDescriptor {
+        base_color_texture: Some(texture(image_ref)),
+        ..Default::default()
+    })
+    .unwrap();
+    let primary = ImportedProduct::new(
+        model_ref,
+        NpakEntryKind::Model,
+        model.encode_cooked().unwrap(),
+        model
+            .dependencies()
+            .map(|(reference, _)| reference)
+            .collect(),
+    );
+    let model_products = [
+        ImportedProduct::new(
+            mesh_ref,
+            NpakEntryKind::Mesh,
+            mesh().encode_cooked().unwrap(),
+            vec![],
+        ),
+        ImportedProduct::new(
+            material_ref,
+            NpakEntryKind::Material3d,
+            material.encode_cooked().unwrap(),
+            vec![image_ref],
+        ),
+        ImportedProduct::new(
+            skeleton_ref,
+            NpakEntryKind::Skeleton,
+            skeleton().encode_cooked().unwrap(),
+            vec![],
+        ),
+    ];
+    let mut importers = ImporterRegistry::new();
+    importers
+        .register_adapter("test.model", "1", move |_, context| {
+            let pixels = context
+                .dependency_io()
+                .unwrap()
+                .read_path("albedo.rgba", 4)
+                .map_err(ImportError::adapter)?;
+            let image = ImageAsset::new(
+                ImageExtent::new(1, 1),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Srgb,
+                pixels,
+            )
+            .map_err(ImportError::adapter)?;
+            let mut products = model_products.to_vec();
+            products.push(ImportedProduct::new(
+                image_ref,
+                NpakEntryKind::Image,
+                image.encode_cooked().map_err(ImportError::adapter)?,
+                vec![],
+            ));
+            ImportedBundle::new(primary.clone(), products)
+        })
+        .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let assets = root.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    let initial_pixels = [12, 34, 56, 255];
+    let edited_pixels = [98, 76, 54, 255];
+    for (path, id, importer, bytes) in [
+        (
+            "model.fixture",
+            model_ref.source_id(),
+            "test.model",
+            &b"model"[..],
+        ),
+        (
+            "albedo.rgba",
+            product(30, 0).source_id(),
+            "nara.raw",
+            &initial_pixels[..],
+        ),
+    ] {
+        fs::write(assets.join(path), bytes).unwrap();
+        fs::write(
+            assets.join(format!("{path}.meta")),
+            format!(r#"(id: "{id}", importer: "{importer}", settings: ())"#),
+        )
+        .unwrap();
+    }
+    let source = RuntimeAssetSource::from_project_dir_with_importers(
+        root.path(),
+        "assets",
+        importers,
+        "test",
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    register_model_asset_loaders(&mut app).unwrap();
+    app.register_asset_loader(ImageAssetLoader).unwrap();
+    app.set_asset_source(source).unwrap();
+    app.add_plugin(ProjectImportWatchPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let model = load_asset_product_sync::<ModelAsset>(world, model_ref).unwrap();
+    let mesh = load_asset_product_sync::<MeshAsset>(world, mesh_ref).unwrap();
+    let material = load_asset_product_sync::<Material3dAsset>(world, material_ref).unwrap();
+    let skeleton = load_asset_product_sync::<SkeletonAsset>(world, skeleton_ref).unwrap();
+    let image = load_asset_product_sync::<ImageAsset>(world, image_ref).unwrap();
+    let model_revisions = |world: &World| {
+        [
+            revision(world, model),
+            revision(world, mesh),
+            revision(world, material),
+            revision(world, skeleton),
+        ]
+    };
+    let before = model_revisions(world);
+    let image_before = revision(world, image);
+    world.resource_mut::<AssetEvents>().drain();
+
+    fs::write(assets.join("albedo.rgba"), edited_pixels).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        if app
+            .world()
+            .resource::<Assets<ImageAsset>>()
+            .get(image)
+            .unwrap()
+            .pixels()
+            == edited_pixels
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "watched image did not reload");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let world = app.world_mut().unwrap();
+    assert_eq!(model_revisions(world), before);
+    let image_after = revision(world, image);
+    assert_eq!(
+        image_after.0,
+        AssetVersion::from_raw(image_before.0.raw() + 1)
+    );
+    assert_ne!(image_after.1, image_before.1);
+    assert_eq!(
+        world.resource_mut::<AssetEvents>().drain(),
+        [AssetEvent::new(
+            image.id(),
+            image_after.0,
+            AssetEventKind::Modified
+        )]
+    );
+}
+
 #[test]
 fn registering_after_one_loader_exists_does_not_change_the_registry() {
     let mut app = App::new();

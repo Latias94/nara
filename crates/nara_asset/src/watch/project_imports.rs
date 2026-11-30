@@ -229,8 +229,8 @@ mod tests {
     #[test]
     fn nested_dependency_reads_get_backoff_but_decode_errors_do_not() {
         #[derive(Debug, thiserror::Error)]
-        #[error(transparent)]
-        struct LoaderError(#[from] AssetLoadError);
+        #[error("{0}")]
+        struct LoaderError(#[source] AssetLoadError);
 
         let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
         let reference = AssetProductRef::primary(id);
@@ -251,9 +251,13 @@ mod tests {
         })));
         assert!(retryable(&AssetLoadError::Decode {
             reference,
+            source: Box::new(io::Error::from(io::ErrorKind::NotFound)),
+        }));
+        assert!(retryable(&AssetLoadError::Decode {
+            reference,
             source: Box::new(LoaderError(AssetLoadError::Read {
                 id,
-                source: io::ErrorKind::NotFound.into()
+                source: io::ErrorKind::WouldBlock.into()
             })),
         }));
         assert!(!retryable(&wrap(AssetLoadError::DependencyDecodeCycle {

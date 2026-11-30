@@ -49,6 +49,10 @@ impl AssetLoader for PropertyAnimationLoader {
             RuntimeAssetMode::Source => Err(PropertyAnimationLoaderError::SourceDisabled),
         }
     }
+
+    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
+        previous == candidate
+    }
 }
 
 #[derive(Debug, Error)]

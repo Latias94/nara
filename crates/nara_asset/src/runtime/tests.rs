@@ -2,8 +2,8 @@ use std::{fs, path::PathBuf};
 
 use super::*;
 use crate::{
-    AssetEventKind, AssetImporter, AssetPlugin, ImportContext, ImportError, ImportedBundle,
-    ImportedProduct, ImporterRegistry,
+    AssetEvent, AssetEventKind, AssetImporter, AssetPlugin, ImportContext, ImportError,
+    ImportedBundle, ImportedProduct, ImporterRegistry,
 };
 
 const ENTRY: &str = "0193a100-1111-7000-8000-000000000001";
@@ -25,6 +25,25 @@ impl AssetLoader for BytesLoader {
             return Err(io::Error::other("invalid product bytes"));
         }
         Ok(bytes.to_vec())
+    }
+}
+
+struct EquivalentBytesLoader;
+
+impl AssetLoader for EquivalentBytesLoader {
+    type Asset = Vec<u8>;
+    type Error = io::Error;
+
+    fn cooked_kind(&self) -> Option<NpakEntryKind> {
+        None
+    }
+
+    fn load(&self, bytes: &[u8], context: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, io::Error> {
+        BytesLoader.load(bytes, context)
+    }
+
+    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
+        previous == candidate
     }
 }
 
@@ -136,7 +155,7 @@ fn path_independent_uncached_import_reads_by_id_and_refreshes_unchanged_source()
         fn import(&self, _: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
             assert!(ctx.source_path().is_none());
             let mut output = ctx.read_source(COMPANION.parse().unwrap())?;
-            output.push(b'1' + self.0.fetch_add(1, Ordering::Relaxed));
+            output.push(b'1' + self.0.fetch_add(1, Ordering::Relaxed).min(4));
             Ok(ImportedBundle::primary_only(
                 ctx.source_id(),
                 NpakEntryKind::Raw,
@@ -153,7 +172,7 @@ fn path_independent_uncached_import_reads_by_id_and_refreshes_unchanged_source()
     assert_eq!(source.backend().read_asset(id, None).unwrap(), b"external1");
     assert_eq!(source.backend().read_asset(id, None).unwrap(), b"external2");
 
-    let mut app = app(&source, BytesLoader);
+    let mut app = app(&source, EquivalentBytesLoader);
     let world = app.world_mut().unwrap();
     let handle = load_asset_sync::<Vec<u8>>(world, id).unwrap();
     assert_eq!(
@@ -161,7 +180,7 @@ fn path_independent_uncached_import_reads_by_id_and_refreshes_unchanged_source()
         b"external3"
     );
 
-    for (expected, version) in [(b"external4", 2), (b"external5", 3)] {
+    for (expected, version) in [(b"external4", 2), (b"external5", 3), (b"external5", 4)] {
         refresh_project_import(world, &source, id).unwrap();
         assert_eq!(
             world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
@@ -232,6 +251,71 @@ fn compound_reload_preserves_both_values_on_decode_failure_and_recovers() {
         assert_eq!(state.load_state(), &LoadState::Loaded);
         assert_eq!(state.version(), AssetVersion::from_raw(2));
     }
+}
+
+#[test]
+fn equivalent_project_reload_commits_observations_with_the_batch_and_checks_dependencies() {
+    let (_directory, entry, source) = project(compound_registry(), b"main|aux-v1");
+    let mut app = app(&source, EquivalentBytesLoader);
+    let world = app.world_mut().unwrap();
+    let [primary, auxiliary] = load_pair(world, &source);
+    let id = ENTRY.parse().unwrap();
+    let primary_inputs = |world: &World| {
+        Arc::clone(
+            &world.resource::<PublishedProjectImports>().entries[&primary.id()]
+                .1
+                .imports[&id],
+        )
+    };
+    let initial_inputs = primary_inputs(world);
+    world.resource_mut::<AssetEvents>().drain();
+
+    fs::write(&entry, b"main|broken").unwrap();
+    assert!(refresh_project_import(world, &source, id).is_err());
+    assert!(Arc::ptr_eq(&primary_inputs(world), &initial_inputs));
+    world.resource_mut::<AssetEvents>().drain();
+
+    // Recovery publishes even though the primary value is equal to the last usable one.
+    fs::write(&entry, b"main|aux-v2").unwrap();
+    refresh_project_import(world, &source, id).unwrap();
+    let recovered = world
+        .resource::<AssetStates>()
+        .state(primary.id())
+        .unwrap()
+        .clone();
+    assert_eq!(recovered.load_state(), &LoadState::Loaded);
+    assert_eq!(recovered.version(), AssetVersion::from_raw(2));
+    let recovered_inputs = primary_inputs(world);
+    world.resource_mut::<AssetEvents>().drain();
+
+    fs::write(&entry, b"main|aux-v3").unwrap();
+    refresh_project_import(world, &source, id).unwrap();
+    assert_eq!(
+        world.resource::<AssetStates>().state(primary.id()),
+        Some(&recovered)
+    );
+    let updated_inputs = primary_inputs(world);
+    assert_ne!(updated_inputs.content, recovered_inputs.content);
+    assert!(Arc::ptr_eq(
+        &updated_inputs,
+        &world.resource::<PublishedProjectImports>().entries[&auxiliary.id()]
+            .1
+            .imports[&id]
+    ));
+    assert_eq!(
+        world.resource_mut::<AssetEvents>().drain(),
+        [AssetEvent::new(
+            auxiliary.id(),
+            AssetVersion::from_raw(3),
+            AssetEventKind::Modified,
+        )]
+    );
+
+    fs::write(&entry, b"main").unwrap();
+    refresh_project_import(world, &source, id).unwrap();
+    let state = world.resource::<AssetStates>().state(primary.id()).unwrap();
+    assert_eq!(state.version(), AssetVersion::from_raw(3));
+    assert!(state.dependencies().is_empty());
 }
 
 #[test]
@@ -489,6 +573,45 @@ fn project_import_observations_follow_watch_mount_and_slot_lifetimes() {
             .is_empty()
     );
     assert!(world.resource::<Assets<Vec<u8>>>().contains_id(handle.id()));
+}
+
+#[test]
+fn project_import_observations_are_scoped_to_the_watched_root() {
+    let (first_dir, _, first) = project(compound_registry(), b"first");
+    let (_second_dir, _, second) = project(compound_registry(), b"second");
+    let mut app = app(&first, BytesLoader);
+    let world = app.world_mut().unwrap();
+    let id = ENTRY.parse().unwrap();
+    let reference = AssetProductRef::primary(id);
+    let handle = load_asset_sync::<Vec<u8>>(world, id).unwrap();
+    assert!(resident_project_import_sources(world).contains(&id));
+
+    let reopened = RuntimeAssetSource::from_project_dir_with_importers(
+        first_dir.path(),
+        "assets",
+        compound_registry(),
+        "test",
+    )
+    .unwrap();
+    set_runtime_asset_source(world, reopened).unwrap();
+    assert!(resident_project_import_sources(world).contains(&id));
+
+    set_runtime_asset_source(world, second).unwrap();
+    assert!(resident_project_import_sources(world).is_empty());
+    assert_eq!(
+        world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+        b"first"
+    );
+
+    assert_eq!(
+        reload_asset_product_sync::<Vec<u8>>(world, reference).unwrap(),
+        handle
+    );
+    assert!(resident_project_import_sources(world).contains(&id));
+    assert_eq!(
+        world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+        b"second"
+    );
 }
 
 #[test]

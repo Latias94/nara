@@ -77,6 +77,12 @@ impl AssetSnapshot {
     pub(super) fn is_current(&self, world: &World) -> bool {
         self.mount == mount_generation(world)
             && self.assets.iter().all(|(&handle, observed)| {
+                if let (ModelAssetHandle::Image(image), AssetAvailability::Resident(_)) =
+                    (handle, observed)
+                {
+                    // Material textures are resolved from the image store each render frame.
+                    return value(world, image).is_some();
+                }
                 match (observed, handle.revision(world)) {
                     (AssetAvailability::Resident(previous), Some(current)) => *previous == current,
                     (AssetAvailability::Unavailable(previous), None) => {

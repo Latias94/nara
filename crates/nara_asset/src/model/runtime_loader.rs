@@ -48,6 +48,10 @@ impl AssetLoader for MeshAssetLoader {
         require_cooked(context)?;
         Ok(MeshAsset::from_cooked(bytes)?)
     }
+
+    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
+        previous == candidate
+    }
 }
 
 /// Loads one NSKL skeleton from a cooked runtime product.
@@ -69,6 +73,10 @@ impl AssetLoader for SkeletonAssetLoader {
     ) -> Result<Self::Asset, Self::Error> {
         require_cooked(context)?;
         Ok(SkeletonAsset::from_cooked(bytes)?)
+    }
+
+    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
+        previous == candidate
     }
 }
 
@@ -94,6 +102,10 @@ impl AssetLoader for Material3dAssetLoader {
         validate_links(context, material.dependencies())?;
         Ok(material)
     }
+
+    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
+        previous == candidate
+    }
 }
 
 /// Loads an NMDL hierarchy and records its outgoing product links as dependencies.
@@ -118,6 +130,10 @@ impl AssetLoader for ModelAssetLoader {
         let model = ModelAsset::from_cooked(bytes)?;
         validate_links(context, model.dependencies())?;
         Ok(model)
+    }
+
+    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
+        previous == candidate
     }
 }
 
