@@ -20,6 +20,7 @@ use crate::{
 };
 
 use super::{
+    clusters::ClusterView,
     fog::ViewFog,
     ibl::{CacheKey, IblSource},
     local_shadows::{LocalShadowLight, POINT_FACE_COUNT, can_project},
@@ -66,6 +67,11 @@ impl LightData {
     const POINT: u32 = 1;
     const SPOT: u32 = 2;
 
+    pub(super) fn sphere(&self) -> (Vec3, f32) {
+        let sphere = Vec4::from_array(self.position_range);
+        (sphere.truncate(), sphere.w)
+    }
+
     pub(super) fn local_shadow(&self) -> Option<LocalShadowLight> {
         (self.shadow_base != 0).then(|| {
             let [x, y, z, range] = self.position_range;
@@ -98,6 +104,7 @@ pub(super) struct ViewData {
     sky_zenith: [f32; 4],
     sky_ground: [f32; 4],
     fog: ViewFog,
+    pub(super) cluster: ClusterView,
 }
 
 pub(super) struct Draw {
@@ -126,6 +133,7 @@ pub(super) struct Scene {
     pub(super) views: HashMap<RenderViewId, ViewSettings>,
     pub(super) ibl_bake_views: HashMap<CacheKey, RenderViewId>,
     pub(super) lights: Vec<LightData>,
+    pub(super) directional_count: usize,
     pub(super) ambient: Vec3,
     pub(super) shadow_light: Option<usize>,
     pub(super) local_shadow_tile_count: u32,
@@ -168,6 +176,7 @@ impl Scene {
         self.views.clear();
         self.ibl_bake_views.clear();
         self.lights.clear();
+        self.directional_count = 0;
         self.ambient = Vec3::ZERO;
         self.shadow_light = None;
         self.local_shadow_tile_count = 0;
@@ -370,6 +379,7 @@ impl Scene {
                 }
             }
         }
+        self.directional_count = self.lights.len();
         if let Some(mut query) = world.try_query::<(
             &PointLight,
             &GlobalTransform3d,
@@ -442,7 +452,12 @@ impl Scene {
             eye: camera.eye.to_array(),
             forward: camera.forward.extend(0.0).to_array(),
             ambient: self.ambient.extend(0.0).to_array(),
-            counts: [self.lights.len() as u32, 0, 0, 0],
+            counts: [
+                self.lights.len() as u32,
+                0,
+                0,
+                self.directional_count as u32,
+            ],
             ..ViewData::zeroed()
         };
         if let Some(fog) = settings.and_then(|settings| settings.fog) {

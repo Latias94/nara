@@ -5,6 +5,7 @@ import package::pbr::bindings::{
     occlusion_sampler, surfaces, view,
 };
 import package::pbr::brdf::{direct_brdf, fresnel};
+import package::pbr::clusters::{cluster_lights, clustered_light_index};
 import package::pbr::fog::apply_fog;
 import package::pbr::fragment::{
     MaterialInput, base_color, mapped_normal, material_coordinates, material_gradients,
@@ -55,7 +56,10 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool) -> vec
     }
     var outgoing = indirect * ao;
     let rotation = shadow_rotation(input.position.xy);
-    for (var index = 0u; index < view.counts.x; index += 1u) {
+    let local_range = cluster_lights(input.position.xy, input.world);
+    let light_count = view.counts.w + local_range.y - local_range.x;
+    for (var visit = 0u; visit < light_count; visit += 1u) {
+        let index = clustered_light_index(visit, local_range.x);
         let light = lights[index];
         let l = toward_light(light, input.world);
         if l.w == 0.0 {

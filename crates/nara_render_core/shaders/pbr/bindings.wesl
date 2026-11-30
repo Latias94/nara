@@ -6,6 +6,12 @@ struct ViewFog {
     near_center: vec4<f32>,
 };
 
+struct ClusterView {
+    pixels: vec4f,
+    near: vec4f,
+    depth: vec4f,
+};
+
 struct ViewData {
     world_to_clip: mat4x4<f32>,
     clip_to_world: mat4x4<f32>,
@@ -22,6 +28,7 @@ struct ViewData {
     sky_zenith: vec4<f32>,
     sky_ground: vec4<f32>,
     fog: ViewFog,
+    cluster: ClusterView,
 };
 
 struct Light {

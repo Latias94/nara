@@ -11,6 +11,7 @@ use nara_render_core::{
 };
 
 mod batch;
+mod clusters;
 mod fog;
 mod frame;
 mod ibl;
@@ -21,12 +22,15 @@ mod morph;
 mod msaa;
 mod pipeline;
 mod raster;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod readback;
 mod scene;
 mod schedule;
 mod shadow_pass;
 mod shadows;
 
 use batch::{DrawBatch, ViewBatches, ViewDraws};
+use clusters::ClusterLists;
 use frame::FrameData;
 use ibl::IblCache;
 use material::{Alpha, ImageBindings};
@@ -43,6 +47,7 @@ pub struct Gpu3dPass {
     frame: u64,
     scene: Scene,
     draws: ViewDraws,
+    light_clusters: ClusterLists,
     upload_bytes: Vec<u8>,
     uploaded: Option<FrameData>,
     gpu: Option<DeviceData>,
@@ -157,6 +162,7 @@ impl RenderViewPass for Gpu3dPass {
                 &gpu.pipelines,
                 &self.scene,
                 &self.draws,
+                &mut self.light_clusters,
                 &mut self.upload_bytes,
             )?);
         }

@@ -13,6 +13,7 @@ use crate::{Material3d, material::MATERIAL_UNIFORM_BINDING};
 
 use super::{
     batch::ViewDraws,
+    clusters::{ClusterGrid, ClusterLists},
     ibl::IblBindings,
     local_shadows::{AtlasLayout, MAX_TILES, TileData},
     material::{ImageBindings, SurfaceData},
@@ -36,6 +37,7 @@ pub(super) struct FrameData {
 
 struct ViewBindings {
     main: Binding,
+    light_clusters: Binding,
     first_cascade: Option<usize>,
 }
 
@@ -77,6 +79,7 @@ impl FrameData {
         pipelines: &Pipelines,
         scene: &Scene,
         view_draws: &ViewDraws,
+        cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
     ) -> Result<Self, WgpuRenderError> {
         bytes.clear();
@@ -85,6 +88,9 @@ impl FrameData {
         }
         let limits = context.device.limits();
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment as usize;
+        let storage_alignment = limits.min_storage_buffer_offset_alignment as usize;
+        let local_lights = &scene.lights[scene.directional_count..];
+        let empty_clusters = append(bytes, bytemuck::bytes_of(&0u32), storage_alignment)?;
         let local_atlas = AtlasLayout::for_scene(scene, context.device)?;
         let mut shadow_views = Vec::new();
         let mut tiles = [TileData::zeroed(); MAX_TILES as usize];
@@ -123,6 +129,23 @@ impl FrameData {
                 let batches = view_draws.view(view.id)?;
                 let camera = batches.camera;
                 let mut data = scene.view_data(view, camera);
+                let light_clusters = if !batches.is_empty() && !local_lights.is_empty() {
+                    let grid = ClusterGrid::new(camera, view.viewport);
+                    data.cluster = grid.view;
+                    let entries = local_lights
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, light)| {
+                            let (center, radius) = light.sphere();
+                            let span = grid.sphere(center, radius)?;
+                            Some(((scene.directional_count + index) as u32, span))
+                        });
+                    let packed =
+                        cluster_lists.pack(entries, limits.max_storage_buffer_binding_size)?;
+                    append(bytes, bytemuck::cast_slice(packed), storage_alignment)?
+                } else {
+                    empty_clusters
+                };
                 let first_cascade = if let Some(cascades) =
                     batches.cascades(scene, shadows::resolution(context.device))
                 {
@@ -148,6 +171,7 @@ impl FrameData {
                     view.id,
                     ViewBindings {
                         main,
+                        light_clusters,
                         first_cascade,
                     },
                 );
@@ -172,7 +196,6 @@ impl FrameData {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let storage_alignment = limits.min_storage_buffer_offset_alignment as usize;
         let mut storage = |data: &[u8]| {
             if data.len() as u64 > limits.max_storage_buffer_binding_size {
                 return Err(WgpuRenderError::Capacity("3D storage buffer binding"));
@@ -258,7 +281,7 @@ impl FrameData {
         [shadow_map, local_atlas]: [&wgpu::TextureView; 2],
         ibl: &IblBindings,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let main = self.main_view(id)?;
+        let view = self.view_bindings(id)?;
         let sky = images.view(context, sky)?;
         let sampler = context.image_sampler(SamplerDescriptor {
             address_mode_u: AddressMode::Repeat,
@@ -271,7 +294,7 @@ impl FrameData {
                 label: Some("nara_3d_view"),
                 layout: &pipeline.view_layout,
                 entries: &[
-                    main.entry(0, &self.buffer),
+                    view.main.entry(0, &self.buffer),
                     self.lights.entry(1, &self.buffer),
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -298,6 +321,7 @@ impl FrameData {
                     specular,
                     brdf,
                     ibl_sampler,
+                    view.light_clusters.entry(13, &self.buffer),
                 ],
             }))
     }
@@ -311,17 +335,14 @@ impl FrameData {
         Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("nara_3d_depth_view"),
             layout: &pipelines.depth_view_layout,
-            entries: &[self.main_view(id)?.entry(0, &self.buffer)],
+            entries: &[self.view_bindings(id)?.main.entry(0, &self.buffer)],
         }))
     }
 
-    fn main_view(&self, id: RenderViewId) -> Result<Binding, WgpuRenderError> {
-        self.views
-            .get(&id)
-            .map(|view| view.main)
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D view is missing from the frame packet",
-            ))
+    fn view_bindings(&self, id: RenderViewId) -> Result<&ViewBindings, WgpuRenderError> {
+        self.views.get(&id).ok_or(WgpuRenderError::InvalidTarget(
+            "3D view is missing from the frame packet",
+        ))
     }
 
     pub(super) fn parameters(&self, material: usize) -> Option<&wgpu::BindGroup> {

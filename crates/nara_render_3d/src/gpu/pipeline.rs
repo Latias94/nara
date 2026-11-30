@@ -117,6 +117,7 @@ impl Pipelines {
                 specular,
                 brdf,
                 ibl_sampler,
+                storage_entry::<u32>(13, FRAGMENT),
             ],
         );
         let depth_view_layout = layout(
@@ -480,6 +481,7 @@ mod tests {
     use nara_render_core::material::shader::{has_exact_entry_points, parse_wgsl, validate_wgsl};
 
     use super::*;
+    use crate::gpu::clusters::ClusterView;
 
     #[test]
     fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
@@ -536,6 +538,7 @@ mod tests {
         let module = parse_wgsl(PBR).unwrap();
         for (name, bytes) in [
             ("ViewData", size_of::<ViewData>()),
+            ("ClusterView", size_of::<ClusterView>()),
             ("DrawData", size_of::<DrawData>()),
             ("SurfaceData", size_of::<SurfaceData>()),
             ("Light", size_of::<LightData>()),
