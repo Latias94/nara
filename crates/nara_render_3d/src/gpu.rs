@@ -17,6 +17,7 @@ mod ibl;
 mod local_shadows;
 mod material;
 mod mesh;
+mod morph;
 mod msaa;
 mod pipeline;
 mod raster;

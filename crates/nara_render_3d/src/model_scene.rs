@@ -101,6 +101,10 @@ impl Default for ModelSceneOverrides {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Component)]
 pub struct ModelNode3d(pub EntityUuid);
 
+/// Links each draw of a model node to the node's shared animation weights.
+#[derive(Clone, Copy, Component)]
+pub(crate) struct ModelMorphWeights(pub(crate) Entity);
+
 /// The live instances of the authored nodes, in source order.
 #[derive(Debug, Component)]
 pub struct ModelInstance3d {

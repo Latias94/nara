@@ -80,6 +80,9 @@ impl FrameData {
         bytes: &mut Vec<u8>,
     ) -> Result<Self, WgpuRenderError> {
         bytes.clear();
+        if scene.morph.capacity_exceeded {
+            return Err(WgpuRenderError::Capacity("3D morph streams"));
+        }
         let limits = context.device.limits();
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment as usize;
         let local_atlas = AtlasLayout::for_scene(scene, context.device)?;
@@ -182,6 +185,7 @@ impl FrameData {
         let local_shadow_tiles = storage(bytemuck::cast_slice(&tiles[..local_tile_count.max(1)]))?;
         let instances = storage(nonempty(&view_draws.instances, &0))?;
         let surfaces = storage(nonempty(&scene.surface_data, &SurfaceData::zeroed()))?;
+        let morph = storage(nonempty(&scene.morph.words, &0))?;
 
         let buffer = context.upload_buffer(
             "nara_3d_frame",
@@ -198,6 +202,7 @@ impl FrameData {
                     joints.entry(1, &buffer),
                     instances.entry(2, &buffer),
                     surfaces.entry(3, &buffer),
+                    morph.entry(4, &buffer),
                 ],
             });
         let parameters = parameters

@@ -56,6 +56,9 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
 - The PBR renderer samples all ten cooked material slots. The shaders use the same base-color UV
   mapping in shading, depth prepass, and shadow coverage. Clearcoat adds a GGX lobe with its own
   normal and roughness. Sheen uses a Charlie lobe for direct lights and a broad environment approximation.
+- Dense and sparse morph targets share one indexed stream per mesh in the frame ring. Each draw
+  selects its own weights. Vertex shaders apply the deltas before skinning in color, depth, and
+  shadow passes. The CPU uses conservative deformed bounds for view and shadow culling.
 - 2D lighting composites a premultiplied sprite and tile layer into each 2D view before HDR.
   It reuses per-view uniform buffers and bindings, and considers only blockers intersecting each
   light's circle. World-space tile buffers follow tile and transform revisions. Native 2D view

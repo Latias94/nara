@@ -47,6 +47,8 @@ struct DrawData {
     skin_count: u32,
     surface_index: u32,
     flags: u32,
+    // Word offsets for the mesh table and weight slice, followed by the target count.
+    morph: vec4u,
 };
 
 struct UvRows {
@@ -79,6 +81,7 @@ struct SurfaceData {
 @group(1) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
 @group(1) @binding(2) var<storage, read> instance_draws: array<u32>;
 @group(1) @binding(3) var<storage, read> surfaces: array<SurfaceData>;
+@group(1) @binding(4) var<storage, read> morph_words: array<u32>;
 
 @group(2) @binding(0) var base_image: texture_2d<f32>;
 @group(2) @binding(1) var base_sampler: sampler;

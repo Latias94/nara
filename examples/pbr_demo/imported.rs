@@ -183,7 +183,9 @@ fn setup(
     world
         .run_system_once(propagate_spatial_3d)
         .map_err(|error| format!("could not propagate model transforms: {error:?}"))?;
-    let rotation = Quat::from_rotation_y(0.52) * Quat::from_rotation_x(-0.12);
+    // Cook converts imported models to Baozi's WGPU scene space with -Z toward the front.
+    let rotation =
+        Quat::from_rotation_y(std::f32::consts::PI + 0.52) * Quat::from_rotation_x(-0.12);
     let view_from_world = Affine3A::from_quat(rotation.inverse());
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);

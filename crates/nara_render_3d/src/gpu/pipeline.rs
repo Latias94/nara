@@ -134,6 +134,7 @@ impl Pipelines {
                 storage_entry::<[[f32; 4]; 4]>(1, VERTEX),
                 storage_entry::<u32>(2, VERTEX),
                 storage_entry::<SurfaceData>(3, FRAGMENT),
+                storage_entry::<u32>(4, VERTEX),
             ],
         );
         let material_entries: [wgpu::BindGroupLayoutEntry; TEXTURE_SLOTS * 2] =

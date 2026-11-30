@@ -10,13 +10,13 @@ use nara_ecs::{Entity, World};
 use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMapping3d};
 use nara_scene::{
     components::EnvironmentMapSource,
-    spatial::{GlobalTransform3d, InheritedVisibility},
+    spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d},
 };
 
 use crate::{
     AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Fog3d, Mesh3d, MeshSkin3d,
     MsaaSamples, PointLight, ProceduralSky, SkinnedMesh, Skybox, SpotLight, StandardMaterial,
-    resolve_image_product,
+    model_scene::ModelMorphWeights, resolve_image_product,
 };
 
 use super::{
@@ -25,6 +25,7 @@ use super::{
     local_shadows::{LocalShadowLight, POINT_FACE_COUNT, can_project},
     material::{Alpha, MaterialImages, SurfaceData},
     mesh::MeshKey,
+    morph::MorphFrame,
     shadows::CASCADE_COUNT,
 };
 
@@ -43,6 +44,7 @@ pub(super) struct DrawData {
     pub(super) skin_count: u32,
     pub(super) surface_index: u32,
     pub(super) flags: u32,
+    morph: [u32; 4],
 }
 
 #[repr(C)]
@@ -120,6 +122,7 @@ pub(super) struct Scene {
     pub(super) joints: Vec<Matrix>,
     pub(super) materials: Vec<Material>,
     pub(super) surface_data: Vec<SurfaceData>,
+    pub(super) morph: MorphFrame,
     pub(super) views: HashMap<RenderViewId, ViewSettings>,
     pub(super) ibl_bake_views: HashMap<CacheKey, RenderViewId>,
     pub(super) lights: Vec<LightData>,
@@ -161,6 +164,7 @@ impl Scene {
         self.joints.clear();
         self.materials.clear();
         self.surface_data.clear();
+        self.morph.clear();
         self.views.clear();
         self.ibl_bake_views.clear();
         self.lights.clear();
@@ -261,7 +265,6 @@ impl Scene {
                 index
             });
 
-            let local_bounds = mesh.0.bounds();
             let skin = mesh.0.attributes().skin.as_deref();
             let palette: &[Mat4] = if skin.is_none() {
                 &[]
@@ -275,6 +278,14 @@ impl Scene {
                     .unwrap_or_default()
             };
             let mesh = MeshKey(Arc::clone(&mesh.0));
+            let weights = world.get::<MorphWeights3d>(entity).or_else(|| {
+                let source = world.get::<ModelMorphWeights>(entity)?;
+                world.get::<MorphWeights3d>(source.0)
+            });
+            let (morph, local_bounds) = self.morph.append(
+                &mesh,
+                weights.map_or(&[], |weights| weights.weights.as_slice()),
+            );
             let winding = match skin {
                 Some(skin) if mesh.0.topology() == MeshTopology::TriangleList => {
                     SkinWinding::from_palette(palette, || {
@@ -296,11 +307,13 @@ impl Scene {
             let skin_count = palette.len() as u32;
             self.joints
                 .extend(palette.iter().map(Mat4::to_cols_array_2d));
-            let bounds = if palette.is_empty() {
-                local_bounds.transformed(transform.affine())
-            } else {
-                skinned_bounds(local_bounds, transform.affine(), palette)
-            };
+            let bounds = local_bounds.and_then(|local_bounds| {
+                if palette.is_empty() {
+                    local_bounds.transformed(transform.affine())
+                } else {
+                    skinned_bounds(local_bounds, transform.affine(), palette)
+                }
+            });
             self.draws.push(Draw {
                 mesh,
                 material,
@@ -317,6 +330,7 @@ impl Scene {
                 surface_index: material as u32,
                 flags: (u32::from(world_reflected) * REFLECTED_TRANSFORM)
                     | (u32::from(skin_reflected) * REFLECTED_SKIN),
+                morph,
             });
         }
     }

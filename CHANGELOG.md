@@ -19,6 +19,7 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 - Spawn a cooked model hierarchy with `ModelScene3d::new`, look up its named animation clips, and generate static mesh bounds or triangle colliders. Author 3D cameras, lights, meshes, physics, and spatial audio in RON scenes and prefabs. The geometry API includes cylinders, cones, tori, icospheres, and quads.
 - Attach `Fog3d` to a camera or author `nara.Fog3dSource` in a scene. Fog supports linear, exponential, and exponential-squared distance curves, height falloff, and directional sun scattering.
 - Render cooked glTF Unlit, Clearcoat, and Sheen materials and per-slot UV transforms. The PBR demo loads cooked model hierarchies through `ModelScene3d`.
+- Animate dense and sparse 3D morph targets with `MorphWeights3d`. Shading, depth, and shadows share the deformed pose.
 - Desktop audio, spatial and streamed playback, Windows and Linux Gilrs, and macOS GameController
   with CoreHaptics for supported devices. Use `audio-device` for portable ALSA builds on Linux or
   `audio-pipewire` for native PipeWire with ALSA fallback.

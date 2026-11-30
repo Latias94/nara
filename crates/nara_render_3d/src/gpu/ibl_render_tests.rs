@@ -721,6 +721,182 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
     renderer.check_errors().unwrap();
 }
 
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
+    use nara_asset::model::{MeshMorphTarget, MorphDelta3d, VertexSkin};
+    use nara_scene::spatial::{ChildOf, MorphWeights3d};
+
+    let cube = geometry::cuboid(Vec3::ONE).unwrap();
+    let indices: Vec<_> = cube.indices().iter().collect();
+    let mut attributes = cube.attributes().clone();
+    attributes.skin = Some(vec![
+        VertexSkin {
+            joints: [0; 4],
+            weights: [1.0, 0.0, 0.0, 0.0]
+        };
+        cube.positions().len()
+    ]);
+    let top: Vec<_> = cube
+        .positions()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, point)| (point.y > 0.0).then_some(index as u32))
+        .collect();
+    let sparse = |value| MorphDelta3d::Sparse {
+        indices: top.clone(),
+        values: vec![value; top.len()],
+    };
+    let base_positions: Vec<_> = cube
+        .positions()
+        .iter()
+        .map(|&point| point + Vec3::X * 8.0)
+        .collect();
+    let morph = MeshAsset::new(base_positions, indices.clone(), attributes.clone())
+        .unwrap()
+        .with_morph_targets(
+            vec![
+                MeshMorphTarget {
+                    positions: Some(MorphDelta3d::Dense(vec![
+                        Vec3::NEG_X * 8.0;
+                        cube.positions().len()
+                    ])),
+                    ..Default::default()
+                },
+                MeshMorphTarget {
+                    positions: Some(sparse(Vec3::Y)),
+                    normals: Some(sparse(Vec3::Z * 0.25)),
+                    tangents: Some(sparse(Vec3::Y * 0.25)),
+                },
+            ],
+            vec![1.0, 0.0],
+        )
+        .unwrap();
+    let mut positions = cube.positions().to_vec();
+    for index in top.into_iter().map(|index| index as usize) {
+        positions[index] += Vec3::Y * 0.5;
+        let normal = &mut attributes.normals.as_mut().unwrap()[index];
+        *normal = (*normal + Vec3::Z * 0.125).normalize();
+        let tangent = &mut attributes.tangents.as_mut().unwrap()[index];
+        *tangent = (tangent.truncate() + Vec3::Y * 0.125)
+            .normalize()
+            .extend(tangent.w);
+    }
+    let baked = Mesh3d(Arc::new(
+        MeshAsset::new(positions, indices, attributes).unwrap(),
+    ));
+
+    let mut world = World::new();
+    world.insert_resource(HdrSettings::default());
+    let camera = world.spawn_empty().id();
+    let parent = world
+        .spawn(MorphWeights3d {
+            weights: vec![1.0, 0.5],
+        })
+        .id();
+    let caster = world
+        .spawn((
+            Mesh3d(Arc::new(morph)),
+            crate::SkinnedMesh::new(vec![Mat4::from_translation(Vec3::Y * 0.25)]).unwrap(),
+            Transform3d::from_translation(Vec3::Y),
+            crate::model_scene::ModelMorphWeights(parent),
+            ChildOf(parent),
+        ))
+        .id();
+    world.spawn(Mesh3d(geometry::plane(Vec2::splat(8.0)).unwrap()));
+    let light = world
+        .spawn((
+            DirectionalLight {
+                shadows_enabled: true,
+                ..Default::default()
+            },
+            Transform3d {
+                rotation: Quat::from_rotation_x(-0.95),
+                ..Default::default()
+            },
+        ))
+        .id();
+    register_spatial_3d(&mut world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    spatial.run(&mut world);
+
+    let extent = Extent2d::new(64, 64).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let eye = Vec3::new(3.0, 4.0, 6.0);
+    let pose = nara_core::camera::rh::view::look_to_mat4(eye, -eye.normalize(), Vec3::Y).inverse();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        order: 0,
+        viewport,
+        mapping: Projection3d::Orthographic {
+            viewport_height: 6.0,
+            near: 0.1,
+            far: 20.0,
+        }
+        .view_mapping(pose, viewport)
+        .unwrap()
+        .into(),
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .unwrap();
+    let render = |renderer: &mut Renderer, world: &World, frame| {
+        let packet = build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap();
+        let input = RenderInput::capture(world, packet);
+        let (output, report) = renderer.render_to_image(world, &input).unwrap();
+        assert_eq!(report.world_instances(input.packet().target()), 2);
+        (read_image(&gpu, &output), report.work)
+    };
+    let (morphed, _) = render(&mut renderer, &world, 1);
+    for frame in 2..=9 {
+        let (_, work) = render(&mut renderer, &world, frame);
+        assert_eq!(work.created_buffer_calls, 0);
+        assert_eq!(work.created_texture_calls, 0);
+    }
+    world.entity_mut(caster).insert(baked);
+    let (baked_pixels, _) = render(&mut renderer, &world, 10);
+    let mismatches = morphed
+        .iter()
+        .zip(&baked_pixels)
+        .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2))
+        .count();
+    assert!(
+        mismatches <= 12,
+        "{mismatches} pixels differ between morphed and baked geometry"
+    );
+    world
+        .get_mut::<DirectionalLight>(light)
+        .unwrap()
+        .shadows_enabled = false;
+    let (lit, _) = render(&mut renderer, &world, 11);
+    let shadow = lit
+        .iter()
+        .zip(&baked_pixels)
+        .filter(|(lit, shaded)| lit[0].saturating_sub(shaded[0]) > 16)
+        .count();
+    assert!(
+        shadow >= 16,
+        "expected a visible caster shadow, found {shadow} pixels"
+    );
+    renderer.check_errors().unwrap();
+}
+
 fn wait_for_submission(gpu: &GpuContext, submission: wgpu::SubmissionIndex) {
     gpu.device()
         .poll(wgpu::PollType::Wait {

@@ -1,6 +1,6 @@
 use bevy_ecs::component::Component;
 
-/// Per-instance CPU weights for a 3D mesh's morph targets.
+/// Per-instance weights for a 3D mesh's morph targets. Put these on a mesh entity or its model node.
 #[derive(Component, Clone, Debug, Default, PartialEq)]
 #[cfg_attr(
     any(feature = "authoring", feature = "cooked"),
@@ -17,6 +17,7 @@ use bevy_ecs::component::Component;
 )]
 #[component(summary_tick)]
 pub struct MorphWeights3d {
-    /// One weight per target in mesh order. Initialize the list before playing indexed tracks.
+    /// One weight per target in mesh order. An omitted or nonfinite weight uses the mesh default.
+    /// Initialize the list before playing indexed tracks.
     pub weights: Vec<f32>,
 }

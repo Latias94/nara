@@ -82,6 +82,19 @@ Baozi's float direction tolerance of four `f32::EPSILON`.
 [CompareClearcoat](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/CompareClearcoat)
 · [ClearCoatTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/ClearCoatTest)
 
+The binary `TextureTransformMultiTest` also fails Baozi's unit direction check, at accessor 18.
+The separate `TextureTransformTest` glTF and its companion files cook successfully. The PBR
+viewer frames imported geometry from the front of Baozi's WGPU scene space, along `-Z`.
+[TextureTransformMultiTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/TextureTransformMultiTest)
+· [TextureTransformTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/TextureTransformTest)
+
+Unmodified `ClearCoatCarPaint`, `CompareSheen`, `UnlitTest`, `TextureTransformTest`, and
+`AnimatedMorphCube` cooked into one 45-product archive. All five passed `pbr_demo --verify-model`
+on Windows DX12 and Vulkan, with eight allocation-free GPU frames each. `AnimatedMorphCube`
+changed 8,182 output pixels during playback. `ClearCoatCarPaint` presented a native frame on
+both backends.
+[Khronos models](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models)
+
 ### Source identity and binary STL compatibility
 
 Baozi exposes the source ordinals of glTF nodes, meshes, skins, materials, images, cameras, lights,

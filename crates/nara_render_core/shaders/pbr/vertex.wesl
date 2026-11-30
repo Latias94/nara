@@ -2,6 +2,7 @@ import package::core::math::{unit};
 import package::pbr::bindings::{
     REFLECTED_SKIN, REFLECTED_TRANSFORM, Vertex, draws, instance_draws, shadow_camera, view,
 };
+import package::pbr::morph::morph_vertex;
 import package::pbr::skin::{skin};
 
 struct Varyings {
@@ -16,9 +17,10 @@ struct Varyings {
 };
 
 @vertex
-fn vs_mesh(vertex: Vertex, @builtin(instance_index) instance: u32) -> Varyings {
+fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
     let draw_index = instance_draws[instance];
     let draw = draws[draw_index];
+    let vertex = morph_vertex(base, vertex_index, draw.morph, true);
     let pose = skin(vertex, draw);
     let local = pose * vec4(vertex.position, 1.0);
     let world = draw.world_from_local * vec4(local.xyz, 1.0);
@@ -48,8 +50,9 @@ struct ShadowVertex {
 };
 
 @vertex
-fn vs_shadow(vertex: Vertex, @builtin(instance_index) instance: u32) -> ShadowVertex {
+fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> ShadowVertex {
     let draw = draws[instance];
+    let vertex = morph_vertex(base, vertex_index, draw.morph, false);
     let local = skin(vertex, draw) * vec4(vertex.position, 1.0);
     let world = draw.world_from_local * vec4(local.xyz, 1.0);
     return ShadowVertex(shadow_camera * world, vertex.uv0, vertex.uv1, vertex.color.a, instance);

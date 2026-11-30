@@ -27,7 +27,9 @@ use crate::{
     StandardMaterial,
 };
 
-use super::{ModelAnimations, ModelInstance3d, ModelNode3d, ModelScene3d, ModelSceneError};
+use super::{
+    ModelAnimations, ModelInstance3d, ModelMorphWeights, ModelNode3d, ModelScene3d, ModelSceneError,
+};
 
 pub(super) struct AssetSnapshot {
     mount: u64,
@@ -334,6 +336,7 @@ impl PreparedModel {
                 MeshSkin3d::from_validated(skeleton, joints.into())
             });
             for (mesh, material) in node.primitives {
+                let has_morphs = !mesh.morph_targets().is_empty();
                 let collider = self.collider.map(|mode| MeshCollider3d {
                     mode,
                     mesh: Arc::clone(&mesh),
@@ -349,6 +352,9 @@ impl PreparedModel {
                 }
                 if let Some(collider) = collider {
                     primitive.insert(collider);
+                }
+                if has_morphs {
+                    primitive.insert(ModelMorphWeights(entity));
                 }
             }
             for attachment in node.attachments {
