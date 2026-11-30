@@ -27,6 +27,7 @@ fn build() -> Result<(), Box<dyn Error>> {
     for (name, entry) in [
         ("CANVAS", "post::canvas"),
         ("POST_PROCESS", "post::composite"),
+        ("POST_EFFECTS", "post::effects"),
         ("DEBUG_LINES", "core::debug_lines"),
         ("EDITOR_GIZMO", "core::editor_gizmo"),
         ("LIGHTING_2D", "render2d::lighting"),

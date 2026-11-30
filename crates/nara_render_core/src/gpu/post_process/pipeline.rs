@@ -171,16 +171,16 @@ pub(super) struct BoundMip {
     pub(super) group: wgpu::BindGroup,
 }
 
-struct BindingCache<K, V>(HashMap<K, (V, u64)>);
+pub(super) struct BindingCache<K, V>(pub(super) HashMap<K, (V, u64)>);
 
 impl<K: Clone + Eq + Hash, V> BindingCache<K, V> {
-    fn prune(&mut self, frame: u64) {
+    pub(super) fn prune(&mut self, frame: u64) {
         // Bind groups keep resources alive. Release working sets that the pool may have evicted.
         self.0
             .retain(|_, (_, used)| frame.saturating_sub(*used) <= 2);
     }
 
-    fn get_or_create(&mut self, key: &K, frame: u64, create: impl FnOnce() -> V) -> &V {
+    pub(super) fn get_or_create(&mut self, key: &K, frame: u64, create: impl FnOnce() -> V) -> &V {
         if self.0.len() == TextureCache::MAX_ACTIVE
             && !self.0.contains_key(key)
             && let Some(oldest) = self

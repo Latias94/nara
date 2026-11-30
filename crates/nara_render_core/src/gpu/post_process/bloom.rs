@@ -8,7 +8,7 @@ use crate::{
 };
 
 use super::{
-    BloomMode, BloomStep, PostProcessPass, PostProcessStep, TargetSettings,
+    BloomMode, BloomStep, PostProcessStep, SceneComposite, TargetSettings,
     pipeline::{BoundMip, FullscreenPipeline, PostProcessBindings},
 };
 
@@ -58,7 +58,7 @@ pub(super) fn declare(
             vertical
         }
         BloomMode::MipChain => {
-            let levels = 0..PostProcessPass::bloom_mip_steps(extent, radius);
+            let levels = 0..SceneComposite::bloom_mip_steps(extent, radius);
             let mut chain = extracted;
             for fine_mip in levels.clone() {
                 let next = graph.next_version(chain);
@@ -114,7 +114,7 @@ pub(super) fn bloom_extent(scene: Extent2d) -> Extent2d {
 }
 
 fn classic_descriptor(extent: Extent2d) -> PooledTextureDescriptor {
-    PooledTextureDescriptor::target(extent, PostProcessPass::FORMAT)
+    PooledTextureDescriptor::target(extent, SceneComposite::FORMAT)
 }
 
 fn mip_descriptor(scene: Extent2d) -> PooledTextureDescriptor {
@@ -158,7 +158,7 @@ impl BloomPipelines {
                         device,
                         shader,
                         &bindings.layouts.with_settings,
-                        PostProcessPass::FORMAT,
+                        SceneComposite::FORMAT,
                         "nara_bloom_extract",
                         ["vs_main", "fs_extract"],
                         None,
@@ -194,7 +194,7 @@ impl BloomPipelines {
                             device,
                             shader,
                             &bindings.layouts.with_settings,
-                            PostProcessPass::FORMAT,
+                            SceneComposite::FORMAT,
                             label,
                             ["vs_main", fragment],
                             None,
@@ -226,7 +226,7 @@ impl BloomPipelines {
                             device,
                             shader,
                             &bindings.layouts.sample,
-                            PostProcessPass::FORMAT,
+                            SceneComposite::FORMAT,
                             label,
                             ["vs_bloom_mip", fragment],
                             blend,
@@ -343,13 +343,13 @@ mod tests {
         let weight = |radius, fine_mip| upsample_weight(mip_depth(extent, radius), fine_mip);
         let just_wider = 4.01;
 
-        assert_eq!(PostProcessPass::bloom_mip_steps(extent, 4.0), 1);
-        assert_eq!(PostProcessPass::bloom_mip_steps(extent, just_wider), 2);
+        assert_eq!(SceneComposite::bloom_mip_steps(extent, 4.0), 1);
+        assert_eq!(SceneComposite::bloom_mip_steps(extent, just_wider), 2);
         assert_eq!(weight(4.0, 0), 0.5);
         assert_eq!(weight(just_wider, 0), 0.5);
         assert!((0.0..0.01).contains(&weight(just_wider, 1)));
         assert!(weight(just_wider, 1) > 0.0);
         assert!(weight(7.0, 1) > weight(6.0, 1));
-        assert_eq!(PostProcessPass::bloom_mip_steps(extent, f32::INFINITY), 0);
+        assert_eq!(SceneComposite::bloom_mip_steps(extent, f32::INFINITY), 0);
     }
 }

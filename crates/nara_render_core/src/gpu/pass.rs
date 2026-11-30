@@ -15,8 +15,8 @@ use crate::{
 
 use super::{
     FrameRingBuffer, GpuContext, GpuImageCache, GraphPass, GraphTexture, PooledTextureDescriptor,
-    RenderTargetView, SamplerCache, TextureCache, TextureLease, ViewGraph, WgpuImageOutput,
-    WgpuNativeWorkStats, WgpuRenderError,
+    PostProcessPass, PostProcessStage, RenderTargetView, SamplerCache, TextureCache, TextureLease,
+    ViewGraph, WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
 };
 
 /// Records GPU commands into the renderer's current frame encoder.
@@ -109,7 +109,7 @@ pub trait RenderPresentationHook {
     fn sync_window_input(&mut self, _world: &mut World) {}
 }
 
-/// Device-local overlay passes in registration order.
+/// Device-local world renderers, post-process effects, and overlays.
 ///
 /// A desktop plugin can initialize this registry as a `NonSend` during app configuration.
 /// The presenter takes ownership when it creates the renderer. Offscreen hosts register on their
@@ -119,6 +119,7 @@ pub struct RenderPassRegistry {
     overlays: Vec<(PassId, Box<dyn RenderPass>)>,
     views: HashMap<ViewDimension, Box<dyn RenderViewPass>>,
     view_overlays: Vec<(ViewDimension, PassId, Box<dyn RenderPass>)>,
+    post_process: Vec<(PassId, PostProcessStage, Box<dyn PostProcessPass>)>,
 }
 
 impl RenderPassRegistry {
@@ -171,6 +172,58 @@ impl RenderPassRegistry {
                 "unregistered renderer in the frame plan",
             ))?
             .record(context, view, step, bindings)
+    }
+
+    /// Runs the effect once per active destination, in registration order within its stage.
+    pub fn register_post_process(
+        &mut self,
+        id: PassId,
+        stage: PostProcessStage,
+        pass: impl PostProcessPass + 'static,
+    ) -> Result<(), GraphError> {
+        if self
+            .post_process
+            .iter()
+            .any(|(previous, _, _)| *previous == id)
+        {
+            return Err(GraphError::DuplicatePass(id));
+        }
+        self.post_process.push((id, stage, Box::new(pass)));
+        Ok(())
+    }
+
+    pub fn remove_post_process(&mut self, id: PassId) -> Option<Box<dyn PostProcessPass>> {
+        let index = self
+            .post_process
+            .iter()
+            .position(|(key, _, _)| *key == id)?;
+        Some(self.post_process.remove(index).2)
+    }
+
+    pub(super) fn post_processes(
+        &self,
+    ) -> impl Iterator<Item = (usize, PassId, PostProcessStage, &dyn PostProcessPass)> {
+        self.post_process
+            .iter()
+            .enumerate()
+            .map(|(index, (id, stage, pass))| (index, *id, *stage, pass.as_ref()))
+    }
+
+    pub(super) fn record_post_process(
+        &mut self,
+        index: usize,
+        world: &World,
+        context: &mut RenderPassContext<'_>,
+        bindings: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let (_, _, pass) =
+            self.post_process
+                .get_mut(index)
+                .ok_or(WgpuRenderError::InvalidTarget(
+                    "unregistered post-process pass in the frame plan",
+                ))?;
+        pass.prepare(world, context.frame);
+        pass.record(context, bindings)
     }
 
     pub fn register_overlay(
@@ -266,6 +319,9 @@ impl RenderPassRegistry {
         for (_, _, pass) in &mut self.view_overlays {
             pass.begin_frame();
         }
+        for (_, _, pass) in &mut self.post_process {
+            pass.begin_frame();
+        }
     }
 
     pub(crate) fn abort_frame(&mut self) {
@@ -276,6 +332,9 @@ impl RenderPassRegistry {
             pass.abort_frame();
         }
         for (_, _, pass) in &mut self.view_overlays {
+            pass.abort_frame();
+        }
+        for (_, _, pass) in &mut self.post_process {
             pass.abort_frame();
         }
     }
@@ -303,9 +362,17 @@ impl RenderPassRegistry {
         }) {
             return Err(GraphError::DuplicatePass(*id).into());
         }
+        if let Some((id, _, _)) = pending.post_process.iter().find(|(id, _, _)| {
+            self.post_process
+                .iter()
+                .any(|(previous, _, _)| previous == id)
+        }) {
+            return Err(GraphError::DuplicatePass(*id).into());
+        }
         self.views.extend(pending.views.drain());
         self.overlays.append(&mut pending.overlays);
         self.view_overlays.append(&mut pending.view_overlays);
+        self.post_process.append(&mut pending.post_process);
         Ok(())
     }
 
@@ -334,6 +401,9 @@ impl RenderPassRegistry {
             pass.clear_caches();
         }
         for (_, _, pass) in &mut self.view_overlays {
+            pass.clear_caches();
+        }
+        for (_, _, pass) in &mut self.post_process {
             pass.clear_caches();
         }
     }

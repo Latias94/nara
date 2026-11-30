@@ -2,6 +2,8 @@ use crate::gpu::{Bloom2d, RenderViewPass, ScreenFade2d, Vignette2d, premultiplie
 
 use super::*;
 
+mod chain;
+
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn post_process_pixels_and_steady_state_allocations() {
@@ -348,7 +350,7 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
                     let plan = renderer
                         .compile_frame_plan(&world, &input, WgpuImageOutput::FORMAT, input.hdr)
                         .unwrap();
-                    intermediate_leases.extend(plan.graph.slot_descriptors().iter().map(
+                    intermediate_leases.extend(plan.frame.graph.slot_descriptors().iter().map(
                         |&descriptor| {
                             renderer
                                 .resources

@@ -14,7 +14,7 @@ use super::{
     WgpuNativeWorkStats, WgpuRenderError,
     canvas::CanvasPipelines,
     frame_graph::{FrameDeclaration, FrameNode, FramePlan, GraphBindings},
-    post_process::{BloomMode, HdrSettings, PostProcessPass, ToneMapping},
+    post_process::{BloomMode, HdrSettings, SceneComposite, ToneMapping},
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -177,7 +177,7 @@ pub struct Renderer {
     error_cursor: u64,
     resources: GpuFrameResources,
     canvas: CanvasPipelines,
-    post_process: PostProcessPass,
+    post_process: SceneComposite,
     plans: Vec<Arc<FramePlan>>,
     passes: RenderPassRegistry,
 }
@@ -192,7 +192,7 @@ impl Renderer {
             error_cursor: 0,
             resources,
             canvas: CanvasPipelines::default(),
-            post_process: PostProcessPass::default(),
+            post_process: SceneComposite::default(),
             plans: Vec::new(),
             passes: RenderPassRegistry::default(),
         }
@@ -268,7 +268,7 @@ impl Renderer {
     fn discard_caches(&mut self) {
         self.resources.discard_caches();
         self.canvas = CanvasPipelines::default();
-        self.post_process = PostProcessPass::default();
+        self.post_process = SceneComposite::default();
         self.passes.clear_caches();
         #[cfg(feature = "gpu-timestamps")]
         {
@@ -376,8 +376,8 @@ impl Renderer {
         frame: &RenderInput,
         format: wgpu::TextureFormat,
         hdr: Option<HdrSettings>,
-    ) -> Result<Arc<FramePlan>, WgpuRenderError> {
-        let declaration = FrameDeclaration::new(
+    ) -> Result<TargetPlan, WgpuRenderError> {
+        let (declaration, hdr) = FrameDeclaration::new(
             world,
             frame,
             self.context.device(),
@@ -390,7 +390,10 @@ impl Renderer {
             .iter()
             .find(|plan| plan.declaration == declaration)
         {
-            return Ok(Arc::clone(plan));
+            return Ok(TargetPlan {
+                frame: Arc::clone(plan),
+                hdr,
+            });
         }
         let plan = declaration.compile()?;
         for slot in plan.graph.slot_descriptors() {
@@ -401,7 +404,7 @@ impl Renderer {
             self.plans.remove(0);
         }
         self.plans.push(Arc::clone(&plan));
-        Ok(plan)
+        Ok(TargetPlan { frame: plan, hdr })
     }
 
     fn plan_submission(
@@ -420,11 +423,11 @@ impl Renderer {
             let hdr = frame.hdr.or_else(|| needs_hdr.then(HdrSettings::default));
             let format = target.map_or(WgpuImageOutput::FORMAT, |target| target.format);
             let plan = self.compile_frame_plan(world, frame, format, hdr)?;
-            leases.include_target(plan.graph.slot_descriptors());
+            leases.include_target(plan.frame.graph.slot_descriptors());
             if leases.count > TextureCache::MAX_ACTIVE {
                 return Err(WgpuRenderError::Capacity("render frame texture leases"));
             }
-            plans.push(TargetPlan { frame: plan, hdr });
+            plans.push(plan);
         }
         self.resources.textures.check_available(leases.count)?;
         Ok(plans)
@@ -432,6 +435,7 @@ impl Renderer {
 
     fn record_target(
         &mut self,
+        world: &World,
         frame: &RenderInput,
         target: Option<RenderTargetView<'_>>,
         plan: &TargetPlan,
@@ -535,6 +539,11 @@ impl Renderer {
                                 "missing HDR settings in frame plan",
                             ))?,
                         )?;
+                    }
+                    FrameNode::Effect(index) => {
+                        context.set_node(pass.write(0)?.target, None, None, None);
+                        self.passes
+                            .record_post_process(index, world, &mut context, pass)?;
                     }
                     FrameNode::Canvas => {
                         context.set_node(pass.write(0)?.target, None, None, None);
@@ -643,7 +652,7 @@ impl Renderer {
                 // Rebuild the recording snapshot after the pass frame hooks. Use the frozen graph.
                 self.passes.prepare_views(world, frame.packet());
                 let (world_instances, draw_calls) =
-                    self.record_target(frame, target, plan, &mut images, &mut recording)?;
+                    self.record_target(world, frame, target, plan, &mut images, &mut recording)?;
                 targets.push(TargetReport {
                     target: frame.packet.target(),
                     world_instances,

@@ -1,5 +1,6 @@
 import package::core::color::{aces_fitted, agx};
 import package::post::fullscreen::fullscreen_position;
+import package::post::vignette::vignette_multiplier;
 
 struct Settings {
     physical_rect: vec4f,
@@ -132,9 +133,7 @@ fn composite(pixel: vec2i, glow: vec3f) -> vec4f {
     var rgb = scene_rgb + glow_rgb * (settings.bloom_intensity * alpha);
     if settings.vignette_intensity > 0.0 {
         let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(textureDimensions(source));
-        let distance = length(uv * 2.0 - vec2f(1.0)) * 0.70710678;
-        let width = max(settings.vignette_smoothness, 0.0001);
-        rgb *= 1.0 - smoothstep(1.0 - width, 1.0, distance) * settings.vignette_intensity;
+        rgb *= vignette_multiplier(uv, settings.vignette_intensity, settings.vignette_smoothness);
     }
     rgb = tone_map(rgb, alpha);
     let world = vec4f(clamp(rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha)), alpha);
@@ -148,10 +147,31 @@ fn fs_composite(@builtin(position) position: vec4f) -> @location(0) vec4f {
 }
 
 @fragment
-fn fs_composite_bloom(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let pixel = world_pixel(position.xy);
+fn fs_composite_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return composite(vec2i(position.xy), vec3f(0.0));
+}
+
+fn bloom_at(pixel: vec2i) -> vec3f {
     // Each bloom texel covers two world pixels, including the clamped edge at odd extents.
     let uv = (vec2f(pixel) + vec2f(0.5)) / (2.0 * vec2f(textureDimensions(bloom)));
-    let glow = textureSampleLevel(bloom, linear_sampler, uv, 0.0).rgb;
-    return composite(pixel, glow);
+    return textureSampleLevel(bloom, linear_sampler, uv, 0.0).rgb;
+}
+
+@fragment
+fn fs_composite_bloom(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let pixel = world_pixel(position.xy);
+    return composite(pixel, bloom_at(pixel));
+}
+
+@fragment
+fn fs_composite_bloom_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(position.xy);
+    return composite(pixel, bloom_at(pixel));
+}
+
+@fragment
+fn fs_output(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let color = textureLoad(source, world_pixel(position.xy), 0);
+    let alpha = clamp(color.a, 0.0, 1.0);
+    return vec4f(clamp(color.rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha)), alpha);
 }

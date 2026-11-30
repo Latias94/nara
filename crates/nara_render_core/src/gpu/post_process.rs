@@ -1,15 +1,16 @@
-//! HDR compositing and the stock 2D world effects.
+//! Target-wide post-processing, HDR compositing, and stock effects.
 
 mod bloom;
+mod effects;
 mod effects_2d;
 mod pipeline;
 
 use std::collections::HashMap;
 
-use nara_ecs::Resource;
+use nara_ecs::{Resource, World};
 
 use crate::{
-    Extent2d, WorldCanvasFrame,
+    Extent2d, RenderFramePacket, WorldCanvasFrame,
     graph::{PassId, PassIndex, RenderGraph, ResourceId},
 };
 
@@ -21,7 +22,61 @@ use bloom::BloomPipelines;
 use effects_2d::{nonnegative, unit};
 use pipeline::{FullscreenPipeline, PostProcessBindings};
 
+pub use effects::{ColorGrading, Fxaa, SelectionOutline, Vignette};
 pub use effects_2d::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};
+
+/// Where a registered effect runs relative to the scene composite.
+///
+/// Both stages process the full world raster in premultiplied linear RGBA. A fixed
+/// world canvas is magnified and letterboxed only after the full effect chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostProcessStage {
+    /// Reads scene radiance after the views and view overlays, before bloom and tone mapping.
+    BeforeToneMapping,
+    /// Reads the scene composite, including the 2D fade, before final output and screen overlays.
+    AfterToneMapping,
+}
+
+/// Replaces a destination's world color once in the ordered post-process graph.
+///
+/// Register through [`super::RenderPassRegistry::register_post_process`]. The graph binds the
+/// previous color at read index 0 and a distinct output at write index 0, also exposed as
+/// `RenderPassContext::target`. Both have the world raster's extent and `Rgba16Float` format.
+/// Write premultiplied linear RGBA across the entire output. A pass can encode multiple GPU
+/// commands using its declared scratch textures, available from write index 1 onward.
+pub trait PostProcessPass {
+    /// Declares an active effect and its ordered scratch textures. `None` skips this target.
+    /// Runs before any GPU work or frame hooks, using the current world and immutable packet.
+    /// Scratch with `COPY_DST` stays exclusive within the submission because queue writes run
+    /// before the encoded passes.
+    fn plan(
+        &self,
+        _world: &World,
+        _frame: &RenderFramePacket,
+        _extent: Extent2d,
+        _device: &wgpu::Device,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        Ok(Some(Vec::new()))
+    }
+
+    /// Advances renderer-local state once per submission, including skipped targets.
+    fn begin_frame(&mut self) {}
+
+    /// Captures data for the active target immediately before recording its effect.
+    fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
+
+    fn record(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        pass: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError>;
+
+    /// Discards results from a rejected submission.
+    fn abort_frame(&mut self) {}
+
+    /// Drops device-bound caches after a device error.
+    fn clear_caches(&mut self) {}
+}
 
 /// Selects the scene-to-display mapping and the filter for the stock Bloom effect.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Resource)]
@@ -63,7 +118,14 @@ pub enum BloomMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PostProcessStep {
     Bloom(BloomStep),
-    Composite(Option<BloomMode>),
+    Composite(Option<BloomMode>, CompositeDestination),
+    Output,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum CompositeDestination {
+    Raster,
+    Output,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,11 +138,11 @@ pub(super) enum BloomStep {
 }
 
 #[derive(Default)]
-pub(super) struct PostProcessPass {
+pub(super) struct SceneComposite {
     native: Option<NativePostProcess>,
 }
 
-impl PostProcessPass {
+impl SceneComposite {
     pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
     /// The mip depth bucket used to reuse graphs across fractional radius changes.
@@ -95,6 +157,7 @@ impl PostProcessPass {
         extent: Extent2d,
         after: &[PassIndex],
         bloom: Option<(BloomMode, f32)>,
+        destination: CompositeDestination,
     ) {
         let mut reads = [scene; 2];
         let (read_count, composite_after) = if let Some((mode, radius)) = bloom {
@@ -105,7 +168,10 @@ impl PostProcessPass {
         };
         graph.add_pass(
             PassId("nara.composite"),
-            FrameNode::PostProcess(PostProcessStep::Composite(bloom.map(|(mode, _)| mode))),
+            FrameNode::PostProcess(PostProcessStep::Composite(
+                bloom.map(|(mode, _)| mode),
+                destination,
+            )),
             &reads[..read_count],
             &[output],
             composite_after,
@@ -148,7 +214,7 @@ impl PostProcessPass {
             .get_or_insert_with(|| NativePostProcess::new(device));
         if matches!(
             step,
-            PostProcessStep::Bloom(BloomStep::Extract(_)) | PostProcessStep::Composite(None)
+            PostProcessStep::Bloom(BloomStep::Extract(_)) | PostProcessStep::Composite(None, _)
         ) {
             native.target = Some(TargetSettings::upload(
                 context,
@@ -175,22 +241,44 @@ impl PostProcessPass {
                     settings,
                 )
             }
-            PostProcessStep::Composite(mode) => {
+            PostProcessStep::Composite(mode, destination) => {
                 let bloom = mode
                     .map(|mode| {
                         bloom::bind_result(device, &mut native.bindings, pass.read(1)?, mode)
                     })
                     .transpose()?;
+                let kind = CompositeKind::Scene {
+                    bloom: bloom.is_some(),
+                    destination,
+                };
                 record_composite(
                     context,
                     native,
                     source.target,
                     output.target,
+                    kind,
                     bloom.as_ref(),
                 )
             }
+            PostProcessStep::Output => record_composite(
+                context,
+                native,
+                source.target,
+                output.target,
+                CompositeKind::Output,
+                None,
+            ),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CompositeKind {
+    Scene {
+        bloom: bool,
+        destination: CompositeDestination,
+    },
+    Output,
 }
 
 fn record_composite(
@@ -198,6 +286,7 @@ fn record_composite(
     native: &mut NativePostProcess,
     scene: RenderTargetView<'_>,
     target: RenderTargetView<'_>,
+    kind: CompositeKind,
     bloom: Option<&wgpu::BindGroup>,
 ) -> Result<(), WgpuRenderError> {
     let settings = native
@@ -210,15 +299,32 @@ fn record_composite(
     let scene = native.bindings.texture(device, scene.view);
     let composite = native
         .composites
-        .entry((target.format, bloom.is_some()))
+        .entry((target.format, kind))
         .or_insert_with(|| {
-            let (layout, entry_point) = if bloom.is_some() {
-                (
-                    &native.bindings.layouts.composite_bloom,
-                    "fs_composite_bloom",
-                )
-            } else {
-                (&native.bindings.layouts.with_settings, "fs_composite")
+            let entry_point = match kind {
+                CompositeKind::Scene {
+                    bloom: false,
+                    destination: CompositeDestination::Output,
+                } => "fs_composite",
+                CompositeKind::Scene {
+                    bloom: true,
+                    destination: CompositeDestination::Output,
+                } => "fs_composite_bloom",
+                CompositeKind::Scene {
+                    bloom: false,
+                    destination: CompositeDestination::Raster,
+                } => "fs_composite_world",
+                CompositeKind::Scene {
+                    bloom: true,
+                    destination: CompositeDestination::Raster,
+                } => "fs_composite_bloom_world",
+                CompositeKind::Output => "fs_output",
+            };
+            let layout = match kind {
+                CompositeKind::Scene { bloom: true, .. } => {
+                    &native.bindings.layouts.composite_bloom
+                }
+                _ => &native.bindings.layouts.with_settings,
             };
             FullscreenPipeline::new(
                 device,
@@ -230,15 +336,19 @@ fn record_composite(
                 None,
             )
         });
-    let mut pass = composite.begin(
-        context.encoder,
-        target.view,
-        wgpu::LoadOp::Clear(settings.clear),
-    );
-    if settings
-        .viewport
-        .is_none_or(|viewport| viewport.apply(&mut pass))
-    {
+    let (viewport, clear) = if matches!(
+        kind,
+        CompositeKind::Scene {
+            destination: CompositeDestination::Raster,
+            ..
+        }
+    ) {
+        (None, wgpu::Color::TRANSPARENT)
+    } else {
+        (settings.viewport, settings.clear)
+    };
+    let mut pass = composite.begin(context.encoder, target.view, wgpu::LoadOp::Clear(clear));
+    if viewport.is_none_or(|viewport| viewport.apply(&mut pass)) {
         if let Some(bloom) = bloom {
             composite.draw(&mut pass, &[&scene, &settings.uniform, bloom]);
         } else {
@@ -372,7 +482,7 @@ struct NativePostProcess {
     device: wgpu::Device,
     shader: wgpu::ShaderModule,
     bloom: BloomPipelines,
-    composites: HashMap<(wgpu::TextureFormat, bool), FullscreenPipeline>,
+    composites: HashMap<(wgpu::TextureFormat, CompositeKind), FullscreenPipeline>,
     bindings: PostProcessBindings,
     target: Option<TargetSettings>,
 }
@@ -451,7 +561,15 @@ mod tests {
         let scene = graph.import("test.scene");
         let output = graph.import("test.output");
         let extent = Extent2d::new(17, 9).unwrap();
-        PostProcessPass::declare(&mut graph, scene, output, extent, &[], bloom);
+        SceneComposite::declare(
+            &mut graph,
+            scene,
+            output,
+            extent,
+            &[],
+            bloom,
+            CompositeDestination::Output,
+        );
         graph
     }
 
@@ -474,7 +592,7 @@ mod tests {
                 Bloom(Extract(BloomMode::Classic)),
                 Bloom(Horizontal),
                 Bloom(Vertical),
-                Composite(Some(BloomMode::Classic)),
+                Composite(Some(BloomMode::Classic), CompositeDestination::Output),
             ]
             .map(FrameNode::PostProcess))
         );
@@ -506,7 +624,7 @@ mod tests {
         assert!(
             steps(&local).eq([
                 Bloom(Extract(BloomMode::MipChain)),
-                Composite(Some(BloomMode::MipChain))
+                Composite(Some(BloomMode::MipChain), CompositeDestination::Output),
             ]
             .map(FrameNode::PostProcess))
         );
@@ -517,7 +635,7 @@ mod tests {
                 Bloom(Downsample { fine_mip: 1 }),
                 Bloom(Upsample { fine_mip: 1 }),
                 Bloom(Upsample { fine_mip: 0 }),
-                Composite(Some(BloomMode::MipChain)),
+                Composite(Some(BloomMode::MipChain), CompositeDestination::Output),
             ]
             .map(FrameNode::PostProcess))
         );
@@ -545,7 +663,15 @@ mod tests {
             let prepare_view = FrameNode::View { view: 0, step: 0 };
             let finish_view = FrameNode::View { view: 0, step: 1 };
             let last = graph.add_pass(PassId("test.finish"), finish_view, &[signal], &[], &[]);
-            PostProcessPass::declare(&mut graph, scene, output, extent, &[last], bloom);
+            SceneComposite::declare(
+                &mut graph,
+                scene,
+                output,
+                extent,
+                &[last],
+                bloom,
+                CompositeDestination::Output,
+            );
             graph.add_pass(PassId("test.prepare"), prepare_view, &[], &[signal], &[]);
 
             let compiled = graph.compile().unwrap();
@@ -568,7 +694,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let format = PostProcessPass::FORMAT;
+        let format = SceneComposite::FORMAT;
         let scene_extent = Extent2d::new(5, 3).unwrap();
         let half = Extent2d::new(3, 2).unwrap();
         let texture = |extent, usage| {

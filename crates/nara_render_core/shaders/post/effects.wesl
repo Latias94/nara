@@ -1,0 +1,50 @@
+import package::post::fullscreen::fullscreen_position;
+import package::post::fxaa::fxaa;
+import package::post::outline::sobel_edge;
+import package::post::vignette::vignette_multiplier;
+
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var linear_sampler: sampler;
+@group(0) @binding(2) var<uniform> parameters: vec4f;
+@group(0) @binding(3) var color_lut: texture_3d<f32>;
+@group(0) @binding(4) var selection_mask: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    return vec4f(fullscreen_position(index), 0.0, 1.0);
+}
+
+@fragment
+fn fs_fxaa(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return fxaa(source, linear_sampler, position.xy);
+}
+
+@fragment
+fn fs_color_grading(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let color = textureLoad(source, vec2i(position.xy), 0);
+    if color.a <= 0.0 {
+        return vec4f(0.0);
+    }
+    let size = vec3f(textureDimensions(color_lut));
+    // The LUT domain spans the centers of the first and last texels.
+    let straight = clamp(color.rgb / color.a, vec3f(0.0), vec3f(1.0));
+    let uvw = (straight * (size - vec3f(1.0)) + vec3f(0.5)) / size;
+    let graded = textureSampleLevel(color_lut, linear_sampler, uvw, 0.0).rgb;
+    return vec4f(graded * color.a, color.a);
+}
+
+@fragment
+fn fs_vignette(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let color = textureLoad(source, vec2i(position.xy), 0);
+    let uv = position.xy / vec2f(textureDimensions(source));
+    let rgb = clamp(color.rgb, vec3f(-65504.0), vec3f(65504.0));
+    return vec4f(rgb * vignette_multiplier(uv, parameters.x, parameters.y), color.a);
+}
+
+@fragment
+fn fs_selection_outline(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(position.xy);
+    let color = textureLoad(source, pixel, 0);
+    let outline = parameters * sobel_edge(selection_mask, pixel);
+    return outline + color * (1.0 - outline.a);
+}

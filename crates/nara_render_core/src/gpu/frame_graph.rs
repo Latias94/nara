@@ -8,9 +8,9 @@ use crate::{
 };
 
 use super::{
-    PooledTextureDescriptor, RenderInput, RenderPassRegistry, RenderTargetView, TextureLease,
-    WgpuImageOutput, WgpuRenderError,
-    post_process::{HdrSettings, PostProcessPass, PostProcessStep},
+    PooledTextureDescriptor, PostProcessStage, RenderInput, RenderPassRegistry, RenderTargetView,
+    TextureLease, WgpuImageOutput, WgpuRenderError,
+    post_process::{BloomMode, CompositeDestination, HdrSettings, PostProcessStep, SceneComposite},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +26,7 @@ pub(super) enum FrameNode {
         depth: bool,
     },
     PostProcess(PostProcessStep),
+    Effect(usize),
     Canvas,
     Overlay(usize),
 }
@@ -52,13 +53,25 @@ impl FrameDeclaration {
         target_format: wgpu::TextureFormat,
         hdr: Option<HdrSettings>,
         passes: &RenderPassRegistry,
-    ) -> Result<Self, WgpuRenderError> {
+    ) -> Result<(Self, Option<HdrSettings>), WgpuRenderError> {
         let packet = frame.packet();
         let target_extent = packet.target().extent();
         let canvas = packet.world_canvas();
         let extent = canvas.map_or(target_extent, |canvas| canvas.extent());
+        let mut effects = Vec::new();
+        for (index, id, stage, pass) in passes.post_processes() {
+            if let Some(scratch) = pass.plan(world, packet, extent, device)? {
+                effects.push(PlannedEffect {
+                    index,
+                    id,
+                    stage,
+                    scratch,
+                });
+            }
+        }
+        let hdr = hdr.or_else(|| (!effects.is_empty()).then(HdrSettings::default));
         let scene_format = if hdr.is_some() {
-            PostProcessPass::FORMAT
+            SceneComposite::FORMAT
         } else if canvas.is_some() {
             WgpuImageOutput::FORMAT
         } else {
@@ -120,17 +133,18 @@ impl FrameDeclaration {
         }
 
         if let Some(hdr) = hdr {
-            let effects = frame.post_process();
-            PostProcessPass::declare(
+            let effects_2d = frame.post_process();
+            append_post_process(
                 &mut graph,
                 color,
                 output,
                 extent,
                 last.as_slice(),
-                effects
+                effects_2d
                     .bloom
-                    .filter(|_| effects.has_bloom())
+                    .filter(|_| effects_2d.has_bloom())
                     .map(|bloom| (hdr.bloom, bloom.radius)),
+                &effects,
             );
             color = output;
             last = None;
@@ -163,11 +177,14 @@ impl FrameDeclaration {
             ));
             color = next;
         }
-        Ok(Self {
-            graph,
-            scene,
-            output,
-        })
+        Ok((
+            Self {
+                graph,
+                scene,
+                output,
+            },
+            hdr,
+        ))
     }
 
     pub fn compile(self) -> Result<FramePlan, WgpuRenderError> {
@@ -181,6 +198,97 @@ impl FrameDeclaration {
             graph,
         })
     }
+}
+
+struct PlannedEffect {
+    index: usize,
+    id: PassId,
+    stage: PostProcessStage,
+    scratch: Vec<PooledTextureDescriptor>,
+}
+
+fn append_post_process(
+    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    scene: ResourceId,
+    output: ResourceId,
+    extent: Extent2d,
+    last_view: &[PassIndex],
+    bloom: Option<(BloomMode, f32)>,
+    effects: &[PlannedEffect],
+) {
+    let scene = append_effects(
+        graph,
+        scene,
+        extent,
+        last_view,
+        effects
+            .iter()
+            .filter(|effect| effect.stage == PostProcessStage::BeforeToneMapping),
+    );
+    let mut after = effects
+        .iter()
+        .filter(|effect| effect.stage == PostProcessStage::AfterToneMapping)
+        .peekable();
+    let (composite, destination) = if after.peek().is_some() {
+        (
+            graph.transient(
+                "post.composite",
+                PooledTextureDescriptor::target(extent, SceneComposite::FORMAT),
+            ),
+            CompositeDestination::Raster,
+        )
+    } else {
+        (output, CompositeDestination::Output)
+    };
+    SceneComposite::declare(
+        graph,
+        scene,
+        composite,
+        extent,
+        last_view,
+        bloom,
+        destination,
+    );
+    if destination == CompositeDestination::Raster {
+        let result = append_effects(graph, composite, extent, &[], after);
+        graph.add_pass(
+            PassId("nara.post.output"),
+            FrameNode::PostProcess(PostProcessStep::Output),
+            &[result],
+            &[output],
+            &[],
+        );
+    }
+}
+
+fn append_effects<'a>(
+    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    mut color: ResourceId,
+    extent: Extent2d,
+    mut after: &[PassIndex],
+    effects: impl Iterator<Item = &'a PlannedEffect>,
+) -> ResourceId {
+    let descriptor = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
+    for effect in effects {
+        let next = graph.transient("post.color", descriptor);
+        let mut writes = vec![next];
+        writes.extend(
+            effect
+                .scratch
+                .iter()
+                .map(|descriptor| graph.transient("post.scratch", descriptor.normalized())),
+        );
+        graph.add_pass(
+            effect.id,
+            FrameNode::Effect(effect.index),
+            &[color],
+            &writes,
+            after,
+        );
+        color = next;
+        after = &[];
+    }
+    color
 }
 
 struct SharedTransient {
@@ -438,5 +546,127 @@ impl<'a> GraphPass<'a> {
                 "render graph pass did not declare this write",
             ))
             .and_then(|id| self.bindings.bind(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PostProcessStage::{AfterToneMapping, BeforeToneMapping};
+
+    #[test]
+    fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
+        let extent = Extent2d::new(16, 16).unwrap();
+        let color = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
+        let mut graph = RenderGraph::new();
+        let scene = graph.transient("test.scene", color);
+        let output = graph.import("test.output");
+        let view = graph.add_pass(
+            PassId("test.view"),
+            FrameNode::Clear(None),
+            &[],
+            &[scene],
+            &[],
+        );
+        let last = graph.add_pass(
+            PassId("test.view.finish"),
+            FrameNode::View { view: 0, step: 0 },
+            &[],
+            &[],
+            &[view],
+        );
+        let mut effects = [
+            ("test.after.1", AfterToneMapping),
+            ("test.before.1", BeforeToneMapping),
+            ("test.after.2", AfterToneMapping),
+            ("test.before.2", BeforeToneMapping),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, stage))| PlannedEffect {
+            index,
+            id: PassId(id),
+            stage,
+            scratch: Vec::new(),
+        })
+        .collect::<Vec<_>>();
+        let scratch = PooledTextureDescriptor {
+            usage: color.usage | wgpu::TextureUsages::COPY_DST,
+            ..color
+        };
+        effects[0].scratch.push(scratch);
+        effects[1].scratch.push(scratch);
+        append_post_process(
+            &mut graph,
+            scene,
+            output,
+            extent,
+            &[last],
+            Some((BloomMode::Classic, 2.0)),
+            &effects,
+        );
+        let presented = graph.next_version(output);
+        graph.add_pass(
+            PassId("test.overlay"),
+            FrameNode::Overlay(0),
+            &[output],
+            &[presented],
+            &[],
+        );
+        let compiled = graph
+            .compile_with_reuse(PooledTextureDescriptor::can_alias)
+            .unwrap();
+        let passes = compiled.passes();
+        assert!(passes.iter().map(|pass| pass.id.0).eq([
+            "test.view",
+            "test.view.finish",
+            "test.before.1",
+            "test.before.2",
+            "nara.bloom.extract",
+            "nara.bloom.horizontal",
+            "nara.bloom.vertical",
+            "nara.composite",
+            "test.after.1",
+            "test.after.2",
+            "nara.post.output",
+            "test.overlay",
+        ]));
+        let before = &passes[2..4];
+        let after = &passes[8..10];
+        let first = compiled.slot(scene).unwrap();
+        let second = compiled.slot(before[0].writes[0]).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(compiled.slot(before[1].writes[0]), Some(first));
+        assert_eq!(compiled.slot(passes[7].writes[0]), Some(second));
+        assert_eq!(compiled.slot(after[0].writes[0]), Some(first));
+        assert_eq!(compiled.slot(after[1].writes[0]), Some(second));
+        assert_eq!(passes[10].reads, [after[1].writes[0]]);
+        assert_eq!(passes[10].writes, [output]);
+        assert_ne!(
+            compiled.slot(before[0].writes[1]),
+            compiled.slot(after[0].writes[1])
+        );
+        assert_eq!(compiled.slot_descriptors().len(), 6);
+    }
+
+    #[test]
+    fn conflicting_effect_adoption_keeps_both_registries() {
+        let id = PassId("post.effect");
+        let mut registered = RenderPassRegistry::default();
+        let mut pending = RenderPassRegistry::default();
+        registered
+            .register_post_process(id, BeforeToneMapping, crate::gpu::Fxaa::default())
+            .unwrap();
+        pending
+            .register_post_process(id, AfterToneMapping, crate::gpu::Fxaa::default())
+            .unwrap();
+        assert!(
+            matches!(registered.adopt(&mut pending), Err(WgpuRenderError::Graph(crate::graph::GraphError::DuplicatePass(previous))) if previous == id)
+        );
+        assert!(registered.remove_post_process(id).is_some());
+        registered.adopt(&mut pending).unwrap();
+        let (_, adopted, stage, _) = registered.post_processes().next().unwrap();
+        assert_eq!((adopted, stage), (id, AfterToneMapping));
+        assert_eq!(pending.post_processes().count(), 0);
     }
 }

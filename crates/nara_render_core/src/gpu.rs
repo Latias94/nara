@@ -53,7 +53,10 @@ pub use pass::{
     GpuFrameResources, RenderPass, RenderPassContext, RenderPassRegistry, RenderPresentationHook,
     RenderViewPass, begin_color_pass, sampler_layout_entry, texture_layout_entry,
 };
-pub use post_process::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};
+pub use post_process::{
+    Bloom2d, ColorGrading, Fxaa, PostProcess2d, PostProcessPass, PostProcessStage, ScreenFade2d,
+    SelectionOutline, Vignette, Vignette2d,
+};
 pub use renderer::{RenderFrameOutput, RenderInput, RenderReport, Renderer};
 #[cfg(all(feature = "winit", not(target_family = "wasm")))]
 pub use surface::{DesktopSurface, SurfaceAcquisition, SurfaceError, SurfaceFrame};
