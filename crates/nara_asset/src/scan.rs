@@ -15,9 +15,10 @@ use crate::{
     AssetDatabaseError, AssetMeta, AssetMetaError, AssetRecord, AssetSourcePath, ImporterRegistry,
     ProjectAssetDatabase, StableAssetId,
     meta::{
-        IMAGE_IMPORTER, MATERIAL_IMPORTER, MAX_META_BYTES, POST_PROCESS_SHADER_IMPORTER,
-        PREFAB_IMPORTER, PROPERTY_ANIMATION_IMPORTER, RAW_IMPORTER, SCENE_IMPORTER,
-        SHADER_IMPORTER, SPRITE_ANIMATION_IMPORTER, TILESET_IMPORTER, WESL_SHADER_IMPORTER,
+        FRET_ATLAS_IMPORTER, FRET_DOCUMENT_IMPORTER, FRET_SHADER_IMPORTER, IMAGE_IMPORTER,
+        MATERIAL_IMPORTER, MAX_META_BYTES, POST_PROCESS_SHADER_IMPORTER, PREFAB_IMPORTER,
+        PROPERTY_ANIMATION_IMPORTER, RAW_IMPORTER, SCENE_IMPORTER, SHADER_IMPORTER,
+        SPRITE_ANIMATION_IMPORTER, TILESET_IMPORTER, WESL_SHADER_IMPORTER,
     },
 };
 
@@ -315,7 +316,7 @@ fn default_importer(path: &AssetSourcePath) -> &'static str {
         IMAGE_IMPORTER
     } else if name.ends_with(".ogg") || name.ends_with(".wav") {
         crate::meta::AUDIO_IMPORTER
-    } else if name.ends_with(".ttf") || name.ends_with(".otf") {
+    } else if name.ends_with(".ttf") || name.ends_with(".otf") || name.ends_with(".ttc") {
         crate::meta::FONT_IMPORTER
     } else if name.ends_with(".scene.ron") {
         SCENE_IMPORTER
@@ -329,6 +330,12 @@ fn default_importer(path: &AssetSourcePath) -> &'static str {
         SPRITE_ANIMATION_IMPORTER
     } else if name.ends_with(".anim.ron") {
         PROPERTY_ANIMATION_IMPORTER
+    } else if name.ends_with(".fret") {
+        FRET_DOCUMENT_IMPORTER
+    } else if name.ends_with(".atlas.json") {
+        FRET_ATLAS_IMPORTER
+    } else if name.ends_with(".ui.wgsl") || name.ends_with(".ui.wesl") {
+        FRET_SHADER_IMPORTER
     } else if name.ends_with(".wgsl") {
         SHADER_IMPORTER
     } else if name.ends_with(".post.wesl") {

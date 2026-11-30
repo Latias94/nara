@@ -178,7 +178,7 @@ fn referenced_kind(uri: &str) -> Result<Option<NpakEntryKind>, ImportError> {
     let kind = match suffix {
         "png" => NpakEntryKind::Image,
         "ttf" | "otf" | "ttc" => NpakEntryKind::Font,
-        "wav" | "ogg" | "opus" => NpakEntryKind::Audio,
+        "wav" | "ogg" => NpakEntryKind::Audio,
         _ => {
             return Err(ImportError::adapter(format!(
                 "unsupported Fret resource '{uri}'"

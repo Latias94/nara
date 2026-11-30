@@ -11,7 +11,8 @@ use nara_asset::{
     cooked::{
         MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError, NpakInput, write_npak,
     },
-    image::ImageAsset,
+    fret::{FretAtlasAsset, FretAtlasPage},
+    image::{ImageAsset, ImageExtent},
     model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset},
     source::ProjectAssetSource,
     tilemap::TileSetAsset,
@@ -85,6 +86,8 @@ struct ProductLinks {
     tile_counts: BTreeMap<AssetProductRef, usize>,
     sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
     product_kinds: Vec<(AssetProductRef, AssetProductRef, NpakEntryKind)>,
+    image_extents: BTreeMap<AssetProductRef, ImageExtent>,
+    fret_atlas_pages: Vec<(AssetProductRef, usize, FretAtlasPage)>,
     skins: BTreeMap<(AssetProductRef, AssetProductRef, usize), AssetProductRef>,
     morphs: BTreeMap<(AssetProductRef, usize), (AssetProductRef, EntityUuid)>,
     mesh_morph_counts: BTreeMap<AssetProductRef, usize>,
@@ -192,6 +195,19 @@ impl Cooker {
                     expected,
                     actual,
                 });
+            }
+        }
+        for (owner, index, page) in links.fret_atlas_pages {
+            check_stop(stop)?;
+            let actual = links
+                .image_extents
+                .get(&page.image)
+                .ok_or(DeliveryError::MissingProduct(page.image))?;
+            if *actual != page.size {
+                return Err(self.asset(owner.source_id())?.error(format!(
+                    "Fret atlas {owner} page {index} declares {}x{} for image {}, whose cooked extent is {}x{}",
+                    page.size.width, page.size.height, page.image, actual.width, actual.height
+                )));
             }
         }
         for ((mesh, weights), (owner, node)) in links.morphs {
@@ -303,9 +319,17 @@ impl Cooker {
         }
         if importer == RAW {
             let path = asset.record.path().as_str().to_ascii_lowercase();
-            if [".ron", ".meta", ".png", ".wesl"]
-                .iter()
-                .any(|suffix| path.ends_with(suffix))
+            if [
+                ".ron",
+                ".meta",
+                ".png",
+                ".wesl",
+                ".wgsl",
+                ".fret",
+                ".atlas.json",
+            ]
+            .iter()
+            .any(|suffix| path.ends_with(suffix))
             {
                 return Err(asset.error("authoring files require a cooked importer"));
             }
@@ -347,7 +371,8 @@ impl Cooker {
                 dependencies.extend_from_slice(scene.asset_dependencies());
             }
             NpakEntryKind::Image => {
-                ImageAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                let image = ImageAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                links.image_extents.insert(reference, image.extent());
             }
             NpakEntryKind::Shader => {
                 let shader = asset.utf8(&bytes)?;
@@ -365,11 +390,17 @@ impl Cooker {
                 linked.extend(document.dependencies());
             }
             NpakEntryKind::FretAtlas => {
-                linked.extend(
-                    nara_asset::fret::FretAtlasAsset::from_cooked(&bytes)
-                        .map_err(|error| asset.error(error))?
-                        .dependencies(),
+                let atlas =
+                    FretAtlasAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                links.fret_atlas_pages.extend(
+                    atlas
+                        .pages()
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(index, page)| (reference, index, page)),
                 );
+                linked.extend(atlas.dependencies());
             }
             NpakEntryKind::FretShader => {
                 nara_ui::authoring::validate_fret_shader(asset.utf8(&bytes)?)

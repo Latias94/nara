@@ -32,6 +32,7 @@ pub(crate) struct RouteState {
     alt_graph_keys: BTreeSet<KeyCode>,
     last_key_accepts_text: Option<(KeyCode, bool)>,
     cursor: Option<WindowCursorHint>,
+    last_cursor: WindowCursorHint,
 }
 
 impl RouteState {
@@ -129,6 +130,10 @@ impl RouteState {
         let Some(event) = self.translate(edge, consumed, current, pressed_button) else {
             if consumed {
                 self.last_key_accepts_text = pressed_key.map(|key| (key, false));
+                if matches!(edge.kind, InputEdgeKind::PointerMoved { pointer, .. } if pointer == InputPointerId::PRIMARY)
+                {
+                    self.clear_mouse();
+                }
             }
             return false;
         };
@@ -146,7 +151,7 @@ impl RouteState {
         let response = dispatch(event, gamepad);
         self.last_key_accepts_text = pressed_key.map(|key| (key, response.accepts_text));
         if mouse_response {
-            self.cursor = Some(cursor_hint(response.cursor));
+            self.set_cursor(cursor_hint(response.cursor));
         }
         response.consumed
     }
@@ -155,9 +160,18 @@ impl RouteState {
         self.cursor.take()
     }
 
+    pub(crate) fn cursor(&self) -> WindowCursorHint {
+        self.last_cursor
+    }
+
+    fn set_cursor(&mut self, cursor: WindowCursorHint) {
+        self.last_cursor = cursor;
+        self.cursor = Some(cursor);
+    }
+
     fn clear_mouse(&mut self) {
         self.mouse = None;
-        self.cursor = Some(WindowCursorHint::Inherit);
+        self.set_cursor(WindowCursorHint::Inherit);
     }
 
     fn translate(

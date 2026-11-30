@@ -126,7 +126,7 @@ pub enum UiAssetError {
     AtlasPageSize { name: String, page: AssetProductRef },
     #[error(transparent)]
     Asset(#[from] AssetError),
-    #[error(transparent)]
+    #[error("{0}")]
     Load(#[from] AssetLoadError),
     #[error(transparent)]
     Format(#[from] FretAssetError),

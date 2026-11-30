@@ -56,7 +56,7 @@ template Metrics {
             }
         }
         box gap=4 flex-wrap=wrap {
-            button class="toggle" label="{colliders ? 'Colliders: On' : 'Colliders: Off'}" on-click="debug.colliders"
+            button id=debug-colliders class="toggle" label="{colliders ? 'Colliders: On' : 'Colliders: Off'}" on-click="debug.colliders"
             button class="toggle" label="{skeletons ? 'Skeletons: On' : 'Skeletons: Off'}" on-click="debug.skeletons"
             button class="toggle" label="{navigation ? 'Navigation: On' : 'Navigation: Off'}" on-click="debug.navigation"
             button class="toggle" label="{shadows ? 'Shadow frustums: On' : 'Shadow frustums: Off'}" on-click="debug.shadows"

@@ -6,13 +6,13 @@ use std::{
     time::Duration,
 };
 
-use fret_core::{NodeKind, UiAction, UiValue};
+use fret_core::{InputEvent, NodeKind, UiAction, UiValue};
 use fret_data::{DataStore, parse_blueprint};
 use nara_app::{
     App, CoreStage, FrameIntent, FrameIntentSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, RealTime,
 };
-use nara_asset::{AssetEvent, AssetEventKind, AssetEvents};
+use nara_asset::{AssetEventKind, AssetEvents};
 use nara_core::Vec2;
 use nara_ecs::{
     IntoScheduleConfigs, NonSend, NonSendMut, Res, ResMut, bevy_ecs::message::MessageReader,
@@ -75,6 +75,7 @@ impl Plugin for UiDebugHudPlugin {
             pointer: None,
             durations: VecDeque::with_capacity(SAMPLE_COUNT),
             next_update: Duration::ZERO,
+            reload_cursor: 0,
             reload_event: None,
             reload_until: Duration::ZERO,
         });
@@ -104,7 +105,12 @@ impl Panel {
 
     fn toggle(&mut self, ui: &mut Ui) {
         if let Some(id) = self.mounted.take() {
-            self.closed = ui.unmount(id);
+            self.closed = ui.unmount(id).map(|mut document| {
+                document.dispatch(InputEvent::WindowFocus(false));
+                document.drain_actions();
+                document.drain_cues();
+                document
+            });
         } else if let Some(document) = self.closed.take() {
             self.mounted = Some(ui.mount(
                 document,
@@ -123,7 +129,8 @@ struct DebugHud {
     pointer: Option<(WindowId, Vec2)>,
     durations: VecDeque<Duration>,
     next_update: Duration,
-    reload_event: Option<AssetEvent>,
+    reload_cursor: u64,
+    reload_event: Option<AssetEventKind>,
     reload_until: Duration,
 }
 
@@ -133,6 +140,7 @@ fn shortcuts(
     mut frame: ResMut<InputFrame>,
     seat: Res<UiInputSeat>,
     mut diagnostics: ResMut<RenderDiagnostics>,
+    assets: Res<AssetEvents>,
 ) {
     if frame.is_resolved() {
         return;
@@ -179,6 +187,9 @@ fn shortcuts(
                             diagnostics.set_enabled(hud.metrics.mounted.is_some());
                             hud.durations.clear();
                             hud.next_update = Duration::ZERO;
+                            hud.reload_cursor = assets.sequence();
+                            hud.reload_event = None;
+                            hud.reload_until = Duration::ZERO;
                         } else {
                             hud.inspector.toggle(&mut ui);
                         }
@@ -345,30 +356,22 @@ impl DebugHud {
             set(data, name, UiValue::Bool(enabled));
         }
 
-        let last = assets
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event.kind(),
-                    AssetEventKind::Modified | AssetEventKind::ReloadFailed
-                )
-            })
-            .last()
-            .copied();
-        if last != self.reload_event {
+        if let Some((sequence, event)) = assets.latest_reload()
+            && sequence > self.reload_cursor
+        {
             self.reload_until = now.saturating_add(Duration::from_secs(3));
-            self.reload_event = last;
+            self.reload_cursor = sequence;
+            self.reload_event = Some(event.kind());
         }
         let toast = self
             .reload_event
             .filter(|_| now < self.reload_until)
-            .map_or_else(String::new, |event| {
-                let status = if event.kind() == AssetEventKind::ReloadFailed {
+            .map_or("", |kind| {
+                if kind == AssetEventKind::ReloadFailed {
                     "Reload failed"
                 } else {
                     "Asset reloaded"
-                };
-                status.to_owned()
+                }
             });
         set(data, "reload", text(toast));
     }

@@ -119,6 +119,8 @@ pub struct UiActionEvent {
 #[derive(Default)]
 pub struct Ui {
     pub(crate) surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) detached_routes: RefCell<std::collections::BTreeSet<WindowId>>,
     next: u64,
 }
 
@@ -149,10 +151,12 @@ impl Ui {
     }
 
     pub fn unmount(&mut self, id: UiId) -> Option<UiDocument> {
-        self.surfaces
-            .borrow_mut()
-            .remove(&id)
-            .map(|surface| surface.document)
+        let surface = self.surfaces.borrow_mut().remove(&id)?;
+        #[cfg(feature = "wgpu")]
+        if let Some((window, _)) = surface.route_owner {
+            self.detached_routes.get_mut().insert(window);
+        }
+        Some(surface.document)
     }
 
     pub fn document(&self, id: UiId) -> Option<Ref<'_, UiDocument>> {

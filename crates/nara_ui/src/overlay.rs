@@ -3,11 +3,10 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use fret_core::layout::{Edges, ViewportMetrics};
 use fret_render::{ColorTransfer, UiSurface};
 use fret_wgpu::{PassTargetKey, UiPassState, WgpuUiRenderer, ortho_projection};
-use nara_core::{Mat4, Vec3};
+use nara_core::{Mat3, Mat4, Vec3, Vec4};
 use nara_ecs::{DetectChangesMut, World};
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderTarget,
-    ViewportRect,
+    RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderTarget, ViewportRect,
     gpu::{RenderPass, RenderPassContext, RenderPresentationHook, WgpuRenderError, wgpu},
 };
 use nara_window::{
@@ -372,7 +371,8 @@ impl OverlayKind {
             let Some(camera) = view.mapping_3d() else {
                 return Ok(None);
             };
-            if !double_sided && !front_facing(view, transform) {
+            let world_to_clip = camera.world_to_clip_matrix();
+            if !double_sided && !front_facing(world_to_clip, transform) {
                 return Ok(None);
             }
             if depth_test && context.view_depth().is_none() {
@@ -387,7 +387,7 @@ impl OverlayKind {
                     pixels_per_unit: 1.0,
                     model_matrix: model.to_cols_array_2d(),
                 },
-                projection: camera.world_to_clip_matrix().to_cols_array_2d(),
+                projection: world_to_clip.to_cols_array_2d(),
                 safe_area: WindowSafeAreaInsets::default(),
                 viewport: Some(view.viewport),
                 depth: depth_test,
@@ -440,16 +440,15 @@ impl OverlayKind {
     }
 }
 
-fn front_facing(view: &ExtractedView, transform: Mat4) -> bool {
-    let center = transform.transform_point3(Vec3::ZERO);
-    let normal = transform
-        .transform_vector3(Vec3::X)
-        .cross(transform.transform_vector3(Vec3::Y));
-    let Some(pixel) = view.world_to_viewport_3d(center).map(Vec3::truncate) else {
-        return false;
-    };
-    view.viewport_to_ray(pixel)
-        .is_some_and(|ray| ray.direction().dot(normal) < 0.0)
+fn front_facing(world_to_clip: Mat4, transform: Mat4) -> bool {
+    let clip = world_to_clip * transform;
+    let xyw = |column: Vec4| Vec3::new(column.x, column.y, column.w);
+    // The projected winding is constant wherever clip W is positive.
+    let area = Mat3::from_cols(xyw(clip.x_axis), xyw(clip.y_axis), xyw(clip.w_axis)).determinant();
+    // Normalize for reflected camera mappings to match world-ray picking.
+    area.is_finite()
+        && area != 0.0
+        && area.is_sign_positive() == world_to_clip.determinant().is_sign_positive()
 }
 
 fn logical_safe_area(insets: WindowSafeAreaInsets, scale: f32) -> Edges<f32> {
@@ -501,3 +500,6 @@ fn native_counts(device: &wgpu::Device) -> (isize, isize) {
 fn validation(error: impl std::fmt::Display) -> WgpuRenderError {
     WgpuRenderError::Validation(error.to_string())
 }
+
+#[cfg(test)]
+mod tests;

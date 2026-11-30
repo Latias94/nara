@@ -43,11 +43,44 @@ fn discovery_does_not_create_sidecars_in_a_hidden_mount() {
 }
 
 #[test]
+fn default_discovery_uses_fret_importers_and_preserves_existing_sidecars() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let sources = [
+        ("assets/hud.FRET", "nara.fret"),
+        ("assets/hud.Atlas.JSON", "nara.fret-atlas"),
+        ("assets/effect.UI.WGSL", "nara.fret-shader"),
+        ("assets/effect.UI.WESL", "nara.fret-shader"),
+        ("assets/legacy.fret", "nara.raw"),
+    ];
+    for (file, _) in sources {
+        write(root, file, []);
+    }
+    let existing = fixture_meta("nara.raw");
+    write(root, "assets/legacy.fret.meta", &existing);
+
+    let database = scan(root, AssetScanMode::Discover).unwrap();
+    for (file, importer) in sources {
+        let meta = database
+            .record_for_path(&path(file))
+            .unwrap()
+            .meta()
+            .unwrap();
+        assert_eq!(meta.importer(), importer, "{file}");
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("assets/legacy.fret.meta")).unwrap(),
+        existing
+    );
+}
+
+#[test]
 fn discovery_indexes_project_paths_and_moving_the_sidecar_preserves_identity() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     for source in [
         "assets/art/ship.PNG",
+        "assets/collection.TTC",
         "assets/font.otf",
         "assets/levels/main.nara.scene.ron",
         "assets/levels/props.prefab.ron",
@@ -99,6 +132,7 @@ fn discovery_indexes_project_paths_and_moving_the_sidecar_preserves_identity() {
         records,
         [
             ("assets/art/ship.PNG", "nara.image", AssetSourceKind::Image),
+            ("assets/collection.TTC", "nara.font", AssetSourceKind::Font),
             ("assets/font.otf", "nara.font", AssetSourceKind::Font),
             (
                 "assets/levels/main.nara.scene.ron",

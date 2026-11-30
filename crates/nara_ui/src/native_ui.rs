@@ -151,6 +151,7 @@ fn route_ui(
         return;
     }
     let mut surfaces = ui.surfaces.borrow_mut();
+    let mut detached = ui.detached_routes.borrow_mut();
     for (&id, surface) in surfaces.iter_mut().rev() {
         output.drain(id, &mut surface.document, None);
         let presentation = surface
@@ -158,7 +159,8 @@ fn route_ui(
             .filter(|_| matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. }));
         let owner = presentation.map(|frame| (frame.window, seat.0));
         if owner != surface.route_owner {
-            if surface.route_owner.is_some() {
+            if let Some((window, _)) = surface.route_owner {
+                detached.insert(window);
                 output.dispatch(
                     id,
                     &mut surface.document,
@@ -214,6 +216,7 @@ fn route_ui(
     }
     for (window, mut hint) in &mut windows {
         let mut cursor = WindowCursorHint::Inherit;
+        let mut previous = WindowCursorHint::Inherit;
         let mut changed = false;
         for surface in surfaces.values_mut().rev() {
             if surface
@@ -228,9 +231,15 @@ fn route_ui(
                     cursor = value;
                 }
             }
+            if previous == WindowCursorHint::Inherit {
+                previous = surface.routing.cursor();
+            }
         }
-        if changed {
+        if detached.contains(&window.id) {
+            hint.set_if_neq(previous);
+        } else if changed {
             hint.set_if_neq(cursor);
         }
     }
+    detached.clear();
 }

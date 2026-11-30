@@ -5,7 +5,7 @@ use nara_asset::{
     fret::{FretAtlasAsset, FretDocumentAsset, FretShaderAsset},
 };
 
-use super::{ProjectTrust, cook_project, fixture};
+use super::{DeliveryError, ProjectTrust, cook_project, fixture};
 
 const HUD: &str = "0193a100-1111-7000-8000-000000000071";
 const ATLAS: &str = "0193a100-1111-7000-8000-000000000072";
@@ -21,18 +21,22 @@ fn write(root: &Path, name: &str, id: &str, importer: &str, source: &str) {
     .unwrap();
 }
 
+fn select_asset(project: &Path, id: &str) {
+    fs::write(
+        project.join("nara.toml"),
+        format!(
+            "[project]\nname = 'Fret fixture'\nversion = '0.1.0'\n[delivery]\nassets = ['{id}']\n"
+        ),
+    )
+    .unwrap();
+}
+
 #[test]
 fn cook_packages_a_fret_template_atlas_image_and_complete_shader() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();
     fixture(project);
-    fs::write(
-        project.join("nara.toml"),
-        format!(
-            "[project]\nname = 'Fret fixture'\nversion = '0.1.0'\n[delivery]\nassets = ['{HUD}']\n"
-        ),
-    )
-    .unwrap();
+    select_asset(project, HUD);
     let assets = project.join("assets");
     write(
         &assets,
@@ -110,4 +114,66 @@ fn cook_packages_a_fret_template_atlas_image_and_complete_shader() {
     assert!(!shader.wgsl().contains("import "));
     nara_ui::authoring::validate_fret_shader(shader.wgsl()).unwrap();
     nara_ui::load_fret_blueprint(&doc).unwrap();
+}
+
+#[test]
+fn cook_rejects_shader_and_fret_authoring_sources_marked_raw() {
+    for file in [
+        "hud.FRET",
+        "hud.ATLAS.JSON",
+        "style.WGSL",
+        "style.UI.WGSL",
+        "style.UI.WESL",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path();
+        fixture(project);
+        select_asset(project, HUD);
+        write(&project.join("assets"), file, HUD, "nara.raw", "source");
+
+        let result = cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+        assert!(
+            matches!(result, Err(DeliveryError::Asset { ref path, ref message, .. })
+                if path == &format!("assets/{file}") && message == "authoring files require a cooked importer"),
+            "{file} should fail Cook with an authoring importer diagnostic"
+        );
+        assert!(!project.join(".nara/game.npak").exists());
+    }
+}
+
+#[test]
+fn cook_rechecks_fret_atlas_extent_and_keeps_the_last_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    fixture(project);
+    select_asset(project, ATLAS);
+    let assets = project.join("assets");
+    write(
+        &assets,
+        "status.atlas.json",
+        ATLAS,
+        "nara.fret-atlas",
+        r#"{
+        "frames": {"tile": {"frame": {"x": 0, "y": 0, "w": 16, "h": 16}}},
+        "meta": {"image": "pixel.png", "size": {"w": 16, "h": 16}}
+    }"#,
+    );
+    let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+    let archive = cook().unwrap().archive;
+    let published = fs::read(&archive).unwrap();
+    fs::write(
+        assets.join("pixel.png"),
+        include_bytes!("../../../../../../reference-game/assets/relay-deck.png"),
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        let error = cook().unwrap_err();
+        assert!(
+            matches!(&error, DeliveryError::Asset { path, message, .. }
+                if path == "assets/status.atlas.json" && message.contains("16x16") && message.contains("16x8")),
+            "unexpected Cook error: {error}"
+        );
+        assert_eq!(fs::read(&archive).unwrap(), published);
+    }
 }

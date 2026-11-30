@@ -27,6 +27,12 @@ pub(crate) const WESL_SHADER_IMPORTER: &str = "nara.shader-wesl";
 #[cfg(any(unix, windows))]
 pub(crate) const POST_PROCESS_SHADER_IMPORTER: &str = "nara.post-process-shader";
 #[cfg(any(unix, windows))]
+pub(crate) const FRET_DOCUMENT_IMPORTER: &str = "nara.fret";
+#[cfg(any(unix, windows))]
+pub(crate) const FRET_ATLAS_IMPORTER: &str = "nara.fret-atlas";
+#[cfg(any(unix, windows))]
+pub(crate) const FRET_SHADER_IMPORTER: &str = "nara.fret-shader";
+#[cfg(any(unix, windows))]
 pub(crate) const RAW_IMPORTER: &str = "nara.raw";
 
 /// The stable identity and importer settings stored in a source file's `.meta` sidecar.
