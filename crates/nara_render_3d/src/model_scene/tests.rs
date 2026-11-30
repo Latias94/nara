@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 use nara_asset::{
     AssetAppExt, AssetPlugin, AssetProductRef, AssetServer, Assets, NpakEntryKind,
@@ -216,7 +219,29 @@ fn model_scene_loads_named_clips_and_shares_meshes_while_scoping_joints_to_each_
             })
             .id(),
     ];
-    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        let world = app.world();
+        for entity in instances {
+            assert!(
+                world.get::<ModelSceneFailure>(entity).is_none(),
+                "{:?}",
+                world.get::<ModelSceneFailure>(entity)
+            );
+        }
+        if instances
+            .iter()
+            .all(|&entity| world.get::<ModelInstance3d>(entity).is_some())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the model instances did not become resident"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
 
     let world = app.world();
     let mut cache = Vec::new();
