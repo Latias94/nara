@@ -573,10 +573,10 @@ impl TitlebarProbe {
                 self.leg
             ));
         }
-        if self.failure.is_some() || self.state.shutdown.is_started() {
-            if let Some(task) = &self.task {
-                task.stop();
-            }
+        if (self.failure.is_some() || self.state.shutdown.is_started())
+            && let Some(task) = &self.task
+        {
+            task.stop();
         }
         if self.task.as_ref().is_some_and(DragTask::finished) {
             let mut task = self.task.take().unwrap();
@@ -753,15 +753,14 @@ impl ApplicationHandler<WinitUserEvent> for TitlebarProbe {
                 }
             }
         }
-        if self.failure.is_some()
+        if (self.failure.is_some()
             || matches!(
                 &event,
                 WinitWindowEvent::CloseRequested | WinitWindowEvent::Destroyed
-            )
+            ))
+            && let Some(task) = &self.task
         {
-            if let Some(task) = &self.task {
-                task.stop();
-            }
+            task.stop();
         }
         self.state.window_event(event_loop, id, event);
     }
