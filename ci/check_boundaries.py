@@ -105,12 +105,14 @@ def check_release_files():
     reference = Path("docs/design/editor-reference")
     documents = [Path(name) for name in ("README.md", "STRATEGY.md", "CHANGELOG.md")]
     documents += [path for path in Path("docs").rglob("*.md") if not path.is_relative_to(reference)]
-    active = sum(path.is_file() for path in documents)
+    documents = [path for path in documents if path.is_file()]
+    active = len(documents)
     if active > 25:
         raise SystemExit(f"The repository has {active} active documents; the limit is 25")
-    roadmap = Path("docs/plans/v0.1.0-unified-engine-master-plan.md")
-    if re.search(r"(?i)\b(?:[a-z]:[\\/]|file://)", roadmap.read_text(encoding="utf-8")):
-        raise SystemExit(f"{roadmap} contains a machine-local link or path")
+    local_path = re.compile(r"(?i)\b[a-z]:[\\/](?!/)|file://|/(?:Users|home)/")
+    for document in documents:
+        if local_path.search(document.read_text(encoding="utf-8")):
+            raise SystemExit(f"{document} contains a machine-local link or path")
     for path in sorted(Path("docs/architecture/adr").glob("ADR-*.md")):
         lines = len(path.read_text(encoding="utf-8").splitlines())
         if lines > 150:
@@ -150,7 +152,7 @@ if __name__ == "__main__":
     fret = r"fret(?:[-_]|$)"
     fret_host = r"fret[-_]host(?:[-_]|$)"
     shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$|{model_parser}|{fret_host}")
-    export_assets = re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image|block_compression)$")
+    export_assets = re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image|block_compression|serde_json)$")
     native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     check_dependencies(
         "nara", re.compile(rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_window|nara_audio|nara_ui|wgpu|winit|{native_devices})$"),
