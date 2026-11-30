@@ -55,17 +55,21 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
   material color hook. Fog uses the existing view buffer and shares the color and coverage paths.
 - The PBR renderer samples all ten cooked material slots. The shaders use the same base-color UV
   mapping in shading, depth prepass, and shadow coverage. Clearcoat adds a GGX lobe with its own
-  normal and roughness. Sheen uses a Charlie lobe and its directional albedo to attenuate the base
-  layer under direct and environment lighting. The PBR fragment layout uses 14 sampled textures.
+  normal and roughness. Sheen uses Charlie Smith visibility and directional albedo to attenuate
+  the base layer under direct, ambient, and environment lighting. The PBR fragment layout uses
+  14 sampled textures and seven storage buffers.
 - Dense and sparse morph targets share one indexed stream per mesh in the frame ring. Each draw
   selects its own weights. Vertex shaders apply the deltas before skinning in color, depth, and
   shadow passes. The CPU uses conservative deformed bounds for view and shadow culling.
-- The 3D view clusters local lights and reflection probes along logarithmic depth slices.
-  Probe boxes project the reflection ray in local space and blend into the camera environment.
+- The 3D view clusters local lights and reflection probes along logarithmic depth slices in one
+  storage binding. Probe boxes project the reflection ray in local space and blend into the
+  camera environment. Higher-priority probes take precedence, followed by smaller probes.
   Camera environments and probes share a GPU-prefiltered cube array. Each target reserves capacity
   for its camera environments before selecting local probes. The camera can enable GTAO over the
-  resolved reverse-Z prepass to attenuate indirect light. Decals and soft particles sample matching
-  color and depth samples under 4× MSAA. Transparent meshes and effects share view-depth ordering.
+  resolved reverse-Z prepass to attenuate indirect light. Decals use the receiving depth normal to
+  avoid projecting onto perpendicular surfaces. Decals and transparent effects use camera fog,
+  and decals and soft particles sample matching color and depth samples under 4× MSAA.
+  Transparent meshes and effects share view-depth ordering.
 - 2D lighting composites a premultiplied sprite and tile layer into each 2D view before HDR.
   It reuses per-view uniform buffers and bindings, and considers only blockers intersecting each
   light's circle. World-space tile buffers follow tile and transform revisions. Native 2D view
@@ -78,9 +82,10 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
   input geometry after the matching swapchain presentation. During surface recovery it invalidates
   geometry while preserving input ownership until the next presentation or detachment.
 - Registered `PostProcessPass` nodes run in registration order on either side of tone mapping.
-  A node reads the preceding world raster and writes to a separate pooled attachment. Fixed
-  canvas enlargement and screen overlays follow the chain. Stock FXAA, 3D LUT grading, vignette,
-  and mask-based selection outlines use the same registration API as custom effects.
+  A node reads the preceding world raster and writes to a separate pooled attachment. `ScreenFade2d`
+  applies at final output and screen overlays follow it. Stock FXAA, 3D LUT grading, vignette, and
+  mask-based outlines use the same registration API as authored effects. Scene image targets inherit
+  this chain. Auxiliary images can use `PostProcessMode::Disabled` to keep their authored channels.
 - The `debug-draw` feature registers a game-side 2D and 3D line overlay. Its clip space follows
   each extracted view and the fixed-canvas display mapping. The `gpu-timestamps` feature reads
   submission timing asynchronously when the device supports native timestamp queries.
@@ -109,12 +114,19 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
   Module-wide directives belong to the complete shader. Opaque 2D materials preserve coverage.
   The assembled 3D color hook retains the stock stages and coverage. Naga checks that its Group 3
   uniform matches the declared layout and that its call graph preserves opaque coverage.
+- `.post.wesl` lowers to WGSL for `PostProcessShaderAsset`. The fragment entry reads the source
+  texture and sampler in group 0. It may declare a typed parameter uniform at binding 2.
+  `CustomPostProcess` consumes the resulting asset in either stage and keeps the last validated
+  effect active while checking a replacement shader or parameter layout.
 
 ## Color
 
 Nara renders in linear space and exports `Rgba8UnormSrgb` viewport textures with
 `RENDER_ATTACHMENT | TEXTURE_BINDING` usage. HDR can use a linear `Rgba16Float` intermediate and
 tone-map into the same import format.
+
+`ColorGrading::new` treats cube coordinates and texels as sRGB. The pass interpolates the encoded
+texels, then decodes the result to linear light. Use `LutDomain::Linear` for linear-authored cubes.
 
 The atlas import declares sRGB transfer and premultiplied alpha for translucent content. An opaque
 viewport may use straight alpha with alpha of one. Editor chrome composites in
