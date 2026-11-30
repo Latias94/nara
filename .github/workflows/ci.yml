@@ -7,12 +7,18 @@ name: CI
       - main
       - refactor/v2-clean-architecture
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      cold:
+        description: Run the full matrix with Cargo caching disabled
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: "ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+  group: "ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ inputs.cold && '-cold' || '' }}"
   cancel-in-progress: true
 
 env:
@@ -66,6 +72,7 @@ jobs:
       # Rust Cache prunes a target directory for each workspace. Configure one workspace per
       # job so the same target is not pruned repeatedly against different dependency sets.
       - uses: &rust-cache Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !inputs.cold }}
         with:
           workspaces: . -> target
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
@@ -169,6 +176,7 @@ jobs:
       - *windows-cargo-home
       - run: rustup toolchain install 1.95.0 --profile minimal
       - uses: *rust-cache
+        if: ${{ !inputs.cold }}
         with:
           key: ${{ matrix.suite }}${{ (matrix.suite == 'overlays' || matrix.suite == 'relay-vault') && format('-{0}', hashFiles('Cargo.lock')) || '' }}
           workspaces: ${{ matrix.cache-workspace }}
@@ -282,6 +290,7 @@ jobs:
       - *windows-cargo-home
       - run: rustup toolchain install 1.95.0 --profile minimal
       - uses: *rust-cache
+        if: ${{ !inputs.cold }}
         with:
           workspaces: reference-game -> ../target
       - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
@@ -304,6 +313,7 @@ jobs:
       - *windows-cargo-home
       - run: rustup toolchain install 1.95.0 --profile minimal
       - uses: *rust-cache
+        if: ${{ !inputs.cold }}
         with:
           workspaces: reference-game-3d -> ../target
       - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
@@ -328,6 +338,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.95.0 --profile minimal --target wasm32-unknown-unknown
       - uses: *rust-cache
+        if: ${{ !inputs.cold }}
         with:
           workspaces: . -> target
       - run: cargo check -p nara --locked --no-default-features --features runtime-core --lib --target wasm32-unknown-unknown
@@ -359,6 +370,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.95.0 --profile minimal --component clippy
       - uses: *rust-cache
+        if: ${{ !inputs.cold }}
         with:
           key: ${{ matrix.project }}
           workspaces: ${{ matrix.cache-workspace }}
@@ -388,6 +400,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.95.0 --profile minimal
       - uses: *rust-cache
+        if: ${{ !inputs.cold }}
         with:
           key: ${{ matrix.profile }}
           workspaces: . -> target
