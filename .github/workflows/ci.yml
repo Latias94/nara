@@ -136,6 +136,11 @@ jobs:
         run: >-
           cargo nextest run --locked -p nara_audio --features device --lib
           -E 'test(device_startup_failure_keeps_a_usable_mock_mixer)' --no-tests fail
+      - name: Test Unix project process supervision on macOS
+        if: runner.os == 'macOS'
+        run: >-
+          cargo nextest run --locked -p nara_project --no-default-features --features workflow --lib
+          -E 'test(/^play::tests::/)' --no-tests fail
 
   engine-tests:
     name: ${{ matrix.name }}

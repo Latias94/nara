@@ -112,6 +112,22 @@ fn natural_exit_preserves_the_leader_status_and_cleans_up_remaining_descendants(
 }
 
 #[test]
+fn successful_producer_is_collected_after_its_process_group_exits() {
+    let directory = tempfile::tempdir().unwrap();
+    let (status, stdout) = capture_stdout(
+        directory.path(),
+        &env::current_exe().unwrap(),
+        &helper_arguments("producer_helper"),
+        4096,
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    assert!(status.success());
+    assert!(str::from_utf8(&stdout).unwrap().contains("producer output"));
+}
+
+#[test]
 fn dropping_the_owner_terminates_the_contained_tree() {
     let project = TestProject::new("hold");
     let mut process = project.launch();
@@ -229,6 +245,12 @@ fn tree_helper() {
             thread::sleep(POLL_INTERVAL);
         }
     }
+}
+
+#[test]
+#[ignore = "launched by the Play process tests"]
+fn producer_helper() {
+    println!("producer output");
 }
 
 #[test]

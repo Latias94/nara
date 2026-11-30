@@ -72,6 +72,15 @@ impl Process {
             return Ok(());
         }
         let error = io::Error::last_os_error();
+        // Darwin can refuse a signal when only zombies remain, including the waitable leader.
+        // Keep ownership of the leader while checking that the entire group has exited.
+        #[cfg(target_os = "macos")]
+        if error.raw_os_error() == Some(libc::EPERM)
+            && self.leader_exited()?
+            && !group_has_active_members(self.group)?
+        {
+            return Ok(());
+        }
         if error.raw_os_error() == Some(libc::ESRCH) {
             Ok(())
         } else {
