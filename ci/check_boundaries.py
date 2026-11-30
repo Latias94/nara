@@ -17,17 +17,17 @@ LOCKFILES = (
 )
 
 
-def packages(*arguments):
+def packages(*arguments, edges="normal,build"):
     tree = subprocess.check_output(
-        ["cargo", "tree", "--locked", "--color=never", "--edges", "normal,build",
+        ["cargo", "tree", "--locked", "--color=never", "--edges", edges,
          "--prefix", "none", *arguments],
         text=True,
     )
     return {line.split()[0] for line in tree.splitlines() if line.strip()}
 
 
-def check_dependencies(package, forbidden, *features):
-    graph = packages("-p", package, *features) - {package}
+def check_dependencies(package, forbidden, *features, edges="normal,build"):
+    graph = packages("-p", package, *features, edges=edges) - {package}
     unexpected = sorted(name for name in graph if forbidden.match(name))
     if unexpected:
         raise SystemExit(f"{package} includes forbidden packages: {', '.join(unexpected)}")
@@ -154,6 +154,16 @@ if __name__ == "__main__":
         )
         check_dependencies(
             "nara", re.compile(opposite), "--no-default-features", "--features", f"full-{profile}",
+        )
+    shader_compiler = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
+    for profile in ("full-2d", "full-3d"):
+        check_dependencies(
+            "nara", shader_compiler, "--no-default-features", "--features", profile, edges="normal",
+        )
+    for game in ("reference-game", "reference-game-3d"):
+        check_dependencies(
+            f"nara-{game}", shader_compiler, "--manifest-path", f"{game}/Cargo.toml",
+            "--no-default-features", "--features", "desktop", edges="normal",
         )
     check_dependencies("nara", re.compile(rf"{editor}|ctrlc$|{model_parser}|{fret}"), "--all-features")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):

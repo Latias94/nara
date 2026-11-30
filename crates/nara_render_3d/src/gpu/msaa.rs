@@ -4,6 +4,7 @@ use nara_render_core::{
         PooledTextureDescriptor, RenderPassContext, RenderPipelineCache, RenderTargetView,
         WgpuRenderError,
     },
+    shader::builtin::MSAA_DEPTH,
 };
 
 use crate::MsaaSamples;
@@ -32,7 +33,7 @@ impl MsaaPipelines {
         Self {
             shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("nara_3d_msaa"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("msaa.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(MSAA_DEPTH.into()),
             }),
             seeds: RenderPipelineCache::new(device, 4),
             resolve_depth: None,

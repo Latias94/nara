@@ -80,6 +80,11 @@ extracts that index from Baozi's versioned namespaced locator string and ignores
 ranges, which can shift on ordinary edits. A typed object index would remove this string parsing
 from the adapter. [glTF locators in the adapter](../../crates/nara_import_baozi/src/appearance.rs)
 
+Baozi's `0.1.0` candidate at `59d83757` returns a mutable `Scene` through `ImportReport` and uses
+seekable companion streams. The adapter upgrade needs to keep Nara's companion observations while
+adopting that interface. Baozi's scene-local material and image IDs can change when glTF scene
+selection compacts the tables. Stable source-object indexes are needed for Nara's existing product IDs.
+
 ## Fret
 
 ### Shared WGPU and steady rendering

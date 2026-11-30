@@ -50,8 +50,10 @@ inspector, prefab overrides, and property animation. Use compact `PackedU16`, `P
   filter and may use BC7, BC5, or BC4 when the base extent is block-aligned. A device without
   BC support expands those formats during upload. NMAT3 and NTLS version 2 preserve the sampler's
   mip selection and 1×–16× anisotropy limit. Re-cook NIMG, NMAT3, and NTLS version 1 products.
-- Cook sprite material descriptors to stable shader UUIDs and linear RGBA uniforms. Validate each
-  referenced WGSL fragment against the stock 2D material interface before including it in the archive.
+- Cook sprite material descriptors to stable shader UUIDs and linear RGBA uniforms. Lower `.wesl`
+  hooks and validate them against the same 2D material interface as `.wgsl` hooks. The `Shader`
+  NPAK entry holds UTF-8 WGSL. A `.post.wesl` entry lowers to a complete WGSL module and uses the
+  `PostProcessShader` entry kind. Source modules used by imports stay in the project.
 - Let the game own its save snapshots separately from its cooked asset and scene formats.
 - The runtime preloads scenes and their product dependencies through the asset server. A ready
   preload can activate an additive instance or replace the main scene at the scene update boundary.

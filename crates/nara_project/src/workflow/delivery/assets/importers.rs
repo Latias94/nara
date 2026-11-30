@@ -57,6 +57,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
             Ok((bytes.to_vec(), Vec::new()))
         },
     )?;
+    nara_render_2d::material::register_wesl_importers(&mut importers)?;
     register(
         &mut importers,
         AUDIO,

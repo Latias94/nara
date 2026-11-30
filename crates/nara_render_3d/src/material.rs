@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use nara_ecs::Component;
+#[cfg(feature = "shader-wesl")]
+use nara_render_core::shader::WeslSource;
 
 mod shader;
 
@@ -14,23 +16,6 @@ pub use nara_render_core::material::{
 
 pub(crate) const MATERIAL_BIND_GROUP: u32 = 3;
 pub(crate) const MATERIAL_UNIFORM_BINDING: u32 = 0;
-
-macro_rules! pbr_shader {
-    ($hook:literal $(,)?) => {
-        concat!(
-            include_str!("gpu/pbr.wgsl"),
-            "\n",
-            include_str!("gpu/ibl_sample.wgsl"),
-            "\n",
-            $hook,
-        )
-    };
-}
-
-const PBR: &str = pbr_shader!("");
-pub(crate) const STOCK_SHADER: &str = pbr_shader!(
-    "fn material_color(input: MaterialInput) -> vec3f { return input.shaded_color; }\n",
-);
 
 /// A shader extension for the stock PBR mesh pipeline. Attach it alongside a `Mesh3d` and
 /// its `StandardMaterial` to modify the scene-linear color returned by the lighting model.
@@ -62,8 +47,41 @@ impl Material3d {
         source: &str,
         parameters: &T,
     ) -> Result<Self, Material3dShaderError> {
+        Self::from_parameters_with(parameters, |layout| shader::compile(source, Some(layout)))
+    }
+
+    /// Lowers a WESL color hook with the same interface and coverage rules as [`Self::from_wgsl`].
+    ///
+    /// The hook can use the stock `MaterialInput` type and import helpers such as
+    /// `nara::pbr::brdf::fresnel`. `read_import` receives the asset-root-relative path and
+    /// remaining byte limit of each project module. Engine imports resolve internally.
+    #[cfg(feature = "shader-wesl")]
+    pub fn from_wesl(
+        source: WeslSource<'_>,
+        read_import: impl FnMut(&str, usize) -> Result<String, String>,
+    ) -> Result<Self, Material3dShaderError> {
+        let source = shader::compile_wesl(source, None, read_import)?;
+        Ok(Self::new(source, None))
+    }
+
+    /// Lowers a WESL color hook that reads the generated uniform described by [`Self::from_parameters`].
+    #[cfg(feature = "shader-wesl")]
+    pub fn from_wesl_parameters<T: MaterialParameters>(
+        source: WeslSource<'_>,
+        parameters: &T,
+        read_import: impl FnMut(&str, usize) -> Result<String, String>,
+    ) -> Result<Self, Material3dShaderError> {
+        Self::from_parameters_with(parameters, |layout| {
+            shader::compile_wesl(source, Some(layout), read_import)
+        })
+    }
+
+    fn from_parameters_with<T: MaterialParameters>(
+        parameters: &T,
+        compile: impl FnOnce(&MaterialParameterLayout) -> Result<String, Material3dShaderError>,
+    ) -> Result<Self, Material3dShaderError> {
         let layout = Arc::new(T::parameter_layout()?);
-        let source = shader::compile(source, Some(layout.as_ref()))?;
+        let source = compile(layout.as_ref())?;
         let uniform = Arc::new(MaterialUniform::from_typed(layout, parameters)?);
         Ok(Self::new(source, Some(uniform)))
     }

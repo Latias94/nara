@@ -5,11 +5,9 @@ use nara_render_core::gpu::{
     RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
     validate_custom_pipeline,
 };
+use nara_render_core::shader::builtin::PBR;
 
-use crate::{
-    Material3d, MsaaSamples,
-    material::{MATERIAL_UNIFORM_BINDING, STOCK_SHADER},
-};
+use crate::{Material3d, MsaaSamples, material::MATERIAL_UNIFORM_BINDING};
 
 use super::{
     ibl::VIEW_LAYOUT_ENTRIES,
@@ -20,7 +18,6 @@ use super::{
 };
 
 pub(super) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const DEPTH_SHADER: &str = include_str!("depth.wgsl");
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct MeshPipeline {
@@ -222,7 +219,7 @@ impl Pipelines {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_3d_pbr"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned([STOCK_SHADER, DEPTH_SHADER].concat())),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PBR)),
         });
         Self {
             shader,
@@ -477,32 +474,79 @@ fn buffer_entry<T>(
 
 #[cfg(test)]
 mod tests {
-    use naga::valid::{Capabilities, ValidationFlags, Validator};
+    use naga::{Binding, BuiltIn, ShaderStage, TypeInner};
+    use nara_render_core::material::shader::{has_exact_entry_points, parse_wgsl, validate_wgsl};
 
     use super::*;
 
     #[test]
-    fn masked_depth_shader_validates_with_invariant_mesh_position() {
-        let source = [STOCK_SHADER, DEPTH_SHADER].concat();
-        let module = naga::front::wgsl::parse_str(&source)
-            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&module)
-            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
-        let mesh = module
-            .entry_points
-            .iter()
-            .find(|entry| entry.name == "vs_mesh")
-            .unwrap();
-        let output = mesh.function.result.as_ref().unwrap();
-        let naga::TypeInner::Struct { members, .. } = &module.types[output.ty].inner else {
-            panic!("the mesh vertex entry must return its raster varyings");
-        };
-        assert!(members.iter().any(|member| matches!(
-            member.binding,
-            Some(naga::Binding::BuiltIn(naga::BuiltIn::Position {
-                invariant: true
-            }))
-        )));
+    fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
+        let material = Material3d::from_wgsl(
+            "fn material_color(input: MaterialInput) -> vec3f { return input.shaded_color; }",
+        )
+        .unwrap();
+        let mut expected = vec![
+            ("vs_mesh", ShaderStage::Vertex),
+            ("vs_shadow", ShaderStage::Vertex),
+            ("vs_sky", ShaderStage::Vertex),
+            ("fs_opaque", ShaderStage::Fragment),
+            ("fs_mask", ShaderStage::Fragment),
+            ("fs_blend", ShaderStage::Fragment),
+            ("fs_shadow_mask", ShaderStage::Fragment),
+            ("fs_sky", ShaderStage::Fragment),
+        ];
+        for (source, stock) in [(material.source(), false), (PBR, true)] {
+            if stock {
+                expected.push(("fs_depth_mask", ShaderStage::Fragment));
+            }
+            let module = parse_wgsl(source).unwrap();
+            let info = validate_wgsl(&module, source).unwrap();
+            assert!(has_exact_entry_points(&module, &expected));
+            for (index, entry) in module.entry_points.iter().enumerate() {
+                assert_eq!(
+                    info.get_entry_point(index).may_kill,
+                    matches!(
+                        entry.name.as_str(),
+                        "fs_mask" | "fs_shadow_mask" | "fs_depth_mask"
+                    ),
+                    "{}",
+                    entry.name,
+                );
+            }
+            let mesh = module
+                .entry_points
+                .iter()
+                .find(|entry| entry.name == "vs_mesh")
+                .unwrap();
+            let output = mesh.function.result.as_ref().unwrap();
+            let TypeInner::Struct { members, .. } = &module.types[output.ty].inner else {
+                panic!("the mesh vertex entry must return its raster varyings");
+            };
+            assert!(members.iter().any(|member| matches!(
+                member.binding,
+                Some(Binding::BuiltIn(BuiltIn::Position { invariant: true }))
+            )));
+        }
+    }
+
+    #[test]
+    fn pbr_buffer_structs_match_host_sizes() {
+        let module = parse_wgsl(PBR).unwrap();
+        for (name, bytes) in [
+            ("ViewData", size_of::<ViewData>()),
+            ("DrawData", size_of::<DrawData>()),
+            ("Light", size_of::<LightData>()),
+            ("LocalShadowTile", size_of::<TileData>()),
+        ] {
+            let (_, ty) = module
+                .types
+                .iter()
+                .find(|(_, ty)| ty.name.as_deref() == Some(name))
+                .unwrap();
+            let TypeInner::Struct { span, .. } = ty.inner else {
+                panic!("{name} must be a buffer struct");
+            };
+            assert_eq!(span as usize, bytes, "{name}");
+        }
     }
 }

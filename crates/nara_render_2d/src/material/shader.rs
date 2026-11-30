@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use naga::valid::ModuleInfo;
 use naga::{AddressSpace, ImageClass, ImageDimension, ScalarKind, ShaderStage, TypeInner};
 use nara_render_core::material::shader::{
     SourceByteCount, has_exact_entry_points, parameter_kind, parse_wgsl,
@@ -11,16 +12,20 @@ use nara_render_core::material::shader::{
 use nara_render_core::material::{
     MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_UNIFORM_BYTES, MaterialParameterKind,
 };
+#[cfg(feature = "shader-wesl")]
+use nara_render_core::shader::LoweredWesl;
 
-use crate::material::declaration::{
-    MATERIAL_BIND_GROUP, MATERIAL_UNIFORM_BINDING, MAX_MATERIAL_TEXTURES, Material2dDeclaration,
+use crate::material::{
+    AlphaMode2d,
+    declaration::{
+        MATERIAL_BIND_GROUP, MATERIAL_UNIFORM_BINDING, MAX_MATERIAL_TEXTURES, Material2dDeclaration,
+    },
 };
 
 #[doc(hidden)]
-pub const __STOCK_QUAD_SHADER_SOURCE: &str = include_str!("fragment.wgsl");
+pub use nara_render_core::shader::builtin::SPRITE_QUAD_MATERIAL as __STOCK_QUAD_SHADER_SOURCE;
 #[doc(hidden)]
 pub const __STOCK_VIEW_UNIFORM_BYTES: u32 = 224;
-const STOCK_FRAGMENT: &str = __STOCK_QUAD_SHADER_SOURCE;
 const MAX_SOURCE_BYTES: usize = 1_048_576;
 const STOCK_ENTRY_POINTS: [(&str, ShaderStage); 3] = [
     ("vs_main", ShaderStage::Vertex),
@@ -77,6 +82,8 @@ impl MaterialShaderArtifact {
     /// 224-byte uniform layout. Additional bound resources and entry points reject.
     /// Resource-free private globals are permitted. Naga owns ordinary WGSL name
     /// scope, including local shadowing. Duplicate stock global declarations reject.
+    /// Opaque hooks preserve raster coverage. Blended and additive hooks can discard fragments.
+    /// Module-wide directives belong to the stock shader.
     ///
     /// `nara_view.world_to_clip` and `clip_to_world` are the original view's 2D
     /// homogeneous projection matrices. `viewport` is physical `[x, y, width,
@@ -117,6 +124,43 @@ impl MaterialShaderArtifact {
         declaration: &Material2dDeclaration,
         source: &str,
     ) -> Result<Self, MaterialShaderError> {
+        Self::compile_with(declaration, source, |assembled| {
+            let module = parse_wgsl(assembled).map_err(MaterialShaderError::Parse)?;
+            let info =
+                validate_wgsl(&module, assembled).map_err(MaterialShaderError::Validation)?;
+            Ok((module, info))
+        })
+    }
+
+    #[cfg(feature = "shader-wesl")]
+    pub(super) fn compile_lowered_wesl(
+        declaration: &Material2dDeclaration,
+        lowered: &LoweredWesl,
+    ) -> Result<Self, MaterialShaderError> {
+        if lowered.has_module_directives() {
+            return Err(MaterialShaderError::Interface(
+                "material hooks cannot add module-wide shader directives".to_owned(),
+            ));
+        }
+        let source = lowered.wgsl();
+        Self::compile_with(declaration, source, |assembled| {
+            // write_shader adds one newline after the material hook source.
+            let hook_offset = assembled.len() - source.len() - 1;
+            let module = lowered
+                .parse_assembled(assembled, hook_offset)
+                .map_err(MaterialShaderError::Parse)?;
+            let info = lowered
+                .validate_assembled(&module, assembled, hook_offset)
+                .map_err(MaterialShaderError::Validation)?;
+            Ok((module, info))
+        })
+    }
+
+    fn compile_with(
+        declaration: &Material2dDeclaration,
+        source: &str,
+        compile_module: impl FnOnce(&str) -> Result<(naga::Module, ModuleInfo), MaterialShaderError>,
+    ) -> Result<Self, MaterialShaderError> {
         if source.len() > MAX_SOURCE_BYTES {
             return Err(MaterialShaderError::SourceLimit(format!(
                 "material WGSL exceeds {MAX_SOURCE_BYTES} bytes"
@@ -141,9 +185,21 @@ impl MaterialShaderArtifact {
         write_shader(&mut assembled, declaration, source).map_err(|_| {
             MaterialShaderError::SourceLimit("material WGSL assembly failed".to_owned())
         })?;
-        let module = parse_wgsl(&assembled).map_err(MaterialShaderError::Parse)?;
-        validate_wgsl(&module, &assembled).map_err(MaterialShaderError::Validation)?;
+        let (module, info) = compile_module(&assembled)?;
         validate_interface(declaration, &module)?;
+        if declaration.alpha_mode() == AlphaMode2d::Opaque
+            && module
+                .entry_points
+                .iter()
+                .enumerate()
+                .any(|(index, entry)| {
+                    entry.name == "fs_opaque" && info.get_entry_point(index).may_kill
+                })
+        {
+            return Err(MaterialShaderError::Interface(
+                "an opaque material fragment must preserve raster coverage".to_owned(),
+            ));
+        }
         let interface_digest = interface_digest(declaration, &module)?;
         let digest = *blake3::hash(assembled.as_bytes()).as_bytes();
         Ok(Self {
@@ -160,7 +216,7 @@ impl MaterialShaderArtifact {
         &self.source
     }
 
-    /// Returns the original user WGSL before stock and declaration assembly.
+    /// Returns the user hook before stock and declaration assembly, as WGSL.
     #[must_use]
     pub fn user_source(&self) -> &str {
         &self.user_source
@@ -190,6 +246,10 @@ impl MaterialShaderArtifact {
 /// A bounded, inspectable failure to compile a stock 2D material artifact.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MaterialShaderError {
+    /// WESL could not resolve, parse or lower the authored source.
+    #[cfg(feature = "shader-wesl")]
+    #[error("material WESL lowering failed: {0}")]
+    Wesl(String),
     /// The supplied material source was empty or whitespace-only.
     #[error("material WGSL source is empty")]
     EmptySource,
@@ -249,7 +309,7 @@ fn write_shader(
     declaration: &Material2dDeclaration,
     source: &str,
 ) -> fmt::Result {
-    writer.write_str(STOCK_FRAGMENT)?;
+    writer.write_str(__STOCK_QUAD_SHADER_SOURCE)?;
     write_parameter_uniform(
         writer,
         declaration.parameters(),

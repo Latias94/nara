@@ -5,6 +5,8 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 use crate::image::ImageAsset;
 use nara_asset::{AssetPath, Handle};
 use nara_ecs::{Component, Resource};
+#[cfg(feature = "shader-wesl")]
+use nara_render_core::shader::{LoweredWesl, WeslSource, lower_wesl};
 
 use crate::material::{
     Material2dDeclaration, MaterialDeclarationError, MaterialParameterValues, MaterialParameters,
@@ -136,14 +138,47 @@ impl Material2dGeneration {
         body: &str,
     ) -> Result<Self, MaterialUpdateError> {
         let shader = MaterialShaderArtifact::compile(&declaration, body)?;
-        Ok(Self {
+        Ok(Self::standalone(declaration, shader))
+    }
+
+    /// Lowers a WESL hook and validates it against the stock 2D material interface.
+    ///
+    /// `read_import` supplies project module sources within the requested byte budget.
+    /// The hook has the same signature and bindings as [`MaterialShaderArtifact::compile`].
+    /// The resulting generation has sequence zero and retains the lowered WGSL.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if lowering fails or the assembled shader fails Naga or ABI validation.
+    #[cfg(feature = "shader-wesl")]
+    pub fn from_wesl(
+        declaration: Material2dDeclaration,
+        source: WeslSource<'_>,
+        read_import: impl FnMut(&str, usize) -> Result<String, String>,
+    ) -> Result<Self, MaterialUpdateError> {
+        let lowered = lower_wesl(source, read_import)
+            .map_err(|error| MaterialShaderError::Wesl(error.to_string()))?;
+        Self::from_lowered_wesl(declaration, &lowered)
+    }
+
+    #[cfg(feature = "shader-wesl")]
+    pub(crate) fn from_lowered_wesl(
+        declaration: Material2dDeclaration,
+        lowered: &LoweredWesl,
+    ) -> Result<Self, MaterialUpdateError> {
+        let shader = MaterialShaderArtifact::compile_lowered_wesl(&declaration, lowered)?;
+        Ok(Self::standalone(declaration, shader))
+    }
+
+    fn standalone(declaration: Material2dDeclaration, shader: MaterialShaderArtifact) -> Self {
+        Self {
             inner: Arc::new(Generation {
                 sequence: 0,
-                declaration: Arc::new(declaration.clone()),
+                declaration: Arc::new(declaration),
                 shader,
                 inputs: Box::new([]),
             }),
-        })
+        }
     }
 
     /// Compiles an ordered set of actual caller-read inputs without publishing a current value.

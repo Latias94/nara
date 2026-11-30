@@ -9,6 +9,7 @@ use crate::{
 
 use super::{RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError};
 use nara_render_core::gpu::premultiplied_clear_color;
+use nara_render_core::shader::builtin::LIGHTING_2D;
 
 const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LABEL: &str = "nara_2d_lighting";
@@ -306,7 +307,7 @@ impl Pipelines {
             device: device.clone(),
             shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(LABEL),
-                source: wgpu::ShaderSource::Wgsl(include_str!("lighting.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(LIGHTING_2D.into()),
             }),
             cache: RenderPipelineCache::new(device, 8),
             use_index: 0,

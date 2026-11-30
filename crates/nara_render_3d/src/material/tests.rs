@@ -2,6 +2,9 @@ use nara_render_core::material::shader::{parse_wgsl, validate_wgsl};
 
 use super::*;
 
+#[cfg(feature = "shader-wesl")]
+mod wesl;
+
 const PLAIN: &str = r#"
 fn material_color(input: MaterialInput) -> vec3f {
     return input.shaded_color * input.roughness;
@@ -11,8 +14,10 @@ fn material_color(input: MaterialInput) -> vec3f {
 const TYPED: &str = r#"
 fn material_color(input: MaterialInput) -> vec3f {
     let gain = material_parameters.strength + f32(material_parameters.channel);
-    let diffuse = ibl_diffuse(input.world_normal);
-    return (input.shaded_color + diffuse) * material_parameters.tint * gain;
+    let n = input.world_normal;
+    let specular: EnvironmentSpecular = ibl_specular(n, n, 0.5, vec3f(0.04));
+    let lighting = ibl_sky(n) + ibl_diffuse(n) + specular.radiance * specular.reflectance;
+    return (input.shaded_color + lighting) * material_parameters.tint * gain;
 }
 "#;
 
@@ -58,6 +63,8 @@ fn parameterless_extensions_keep_the_stock_interface() {
         Material3d::from_wgsl(&" ".repeat(64 * 1024 + 1)),
         Err(Material3dShaderError::TooLarge)
     ));
+    let hook = format!("fn fullscreen_position() -> vec2f {{ return vec2f(0.0); }}\n{PLAIN}");
+    Material3d::from_wgsl(&hook).unwrap();
 }
 
 #[test]
@@ -195,6 +202,7 @@ fn rejects_undeclared_resources_and_shader_entry_points() {
         "var<workgroup> extra: u32;",
         "override extra: f32 = 1.0;",
         "@fragment fn extra() -> @location(0) vec4f { return vec4f(1.0); }",
+        "@fragment fn fs_depth_mask() {}",
     ] {
         assert!(
             matches!(

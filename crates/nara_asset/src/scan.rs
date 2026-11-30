@@ -15,9 +15,9 @@ use crate::{
     AssetDatabaseError, AssetMeta, AssetMetaError, AssetRecord, AssetSourcePath, ImporterRegistry,
     ProjectAssetDatabase, StableAssetId,
     meta::{
-        IMAGE_IMPORTER, MATERIAL_IMPORTER, MAX_META_BYTES, PREFAB_IMPORTER,
-        PROPERTY_ANIMATION_IMPORTER, RAW_IMPORTER, SCENE_IMPORTER, SHADER_IMPORTER,
-        SPRITE_ANIMATION_IMPORTER, TILESET_IMPORTER,
+        IMAGE_IMPORTER, MATERIAL_IMPORTER, MAX_META_BYTES, POST_PROCESS_SHADER_IMPORTER,
+        PREFAB_IMPORTER, PROPERTY_ANIMATION_IMPORTER, RAW_IMPORTER, SCENE_IMPORTER,
+        SHADER_IMPORTER, SPRITE_ANIMATION_IMPORTER, TILESET_IMPORTER, WESL_SHADER_IMPORTER,
     },
 };
 
@@ -331,6 +331,10 @@ fn default_importer(path: &AssetSourcePath) -> &'static str {
         PROPERTY_ANIMATION_IMPORTER
     } else if name.ends_with(".wgsl") {
         SHADER_IMPORTER
+    } else if name.ends_with(".post.wesl") {
+        POST_PROCESS_SHADER_IMPORTER
+    } else if name.ends_with(".wesl") {
+        WESL_SHADER_IMPORTER
     } else {
         RAW_IMPORTER
     }

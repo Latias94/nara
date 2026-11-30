@@ -155,7 +155,7 @@ fn install_source(
     let root = development_root()?;
     #[cfg(feature = "hot-reload")]
     let watcher = nara_asset::watch::AssetWatcher::new(root.join("assets"))?;
-    let assets = RuntimeAssetSource::from_project_dir(&root, "assets")?;
+    let assets = open_development_assets(&root)?;
     let project = SourceProject::new(app)?;
     let document = snapshot
         .map(|path| project.read_snapshot(&assets, path))
@@ -188,6 +188,24 @@ fn install_source(
         reload::Reload::new(root, project, layers, id, prepared, watcher).install(app)?;
     }
     Ok(())
+}
+
+#[cfg(feature = "source")]
+fn open_development_assets(root: &Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
+    use nara::{
+        asset::{AssetLoadError, ImporterRegistry},
+        render2d::material::register_wesl_importers,
+    };
+
+    let mut importers = ImporterRegistry::new();
+    register_wesl_importers(&mut importers)?;
+    RuntimeAssetSource::from_project_dir_with_importers(root, "assets", importers, "development")
+        .map_err(|error| -> Box<dyn Error> {
+            match error {
+                AssetLoadError::Scan(error) => Box::new(error),
+                error => Box::new(error),
+            }
+        })
 }
 
 fn desktop_app(

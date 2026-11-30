@@ -381,7 +381,7 @@ impl NativePostProcess {
             device: device.clone(),
             shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("nara_post_process"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("post_process.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::POST_PROCESS.into()),
             }),
             bloom: BloomPipelines::default(),
             composites: HashMap::new(),

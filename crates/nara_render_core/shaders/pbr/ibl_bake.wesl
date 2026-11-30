@@ -1,5 +1,6 @@
-const IBL_PI: f32 = 3.141592653589793;
-const IBL_TAU: f32 = 2.0 * IBL_PI;
+import package::core::math::{PI};
+
+const IBL_TAU: f32 = 2.0 * PI;
 
 @group(0) @binding(0) var output_cube: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(1) var hdr_source: texture_2d_array<f32>;
@@ -51,7 +52,7 @@ fn panorama_uv(direction: vec3<f32>) -> vec2<f32> {
     if any(direction.xz != vec2(0.0)) {
         longitude = atan2(direction.z, direction.x);
     }
-    return vec2(longitude / IBL_TAU + 0.5, acos(clamp(direction.y, -1.0, 1.0)) / IBL_PI);
+    return vec2(longitude / IBL_TAU + 0.5, acos(clamp(direction.y, -1.0, 1.0)) / PI);
 }
 
 fn hdr_texel(texel: vec2<i32>, layer: u32, dimensions: vec2<i32>, panorama: bool) -> vec3<f32> {
@@ -190,7 +191,7 @@ fn convolve_diffuse(@builtin(global_invocation_id) id: vec3<u32>) {
         let phi = IBL_TAU * xi.y;
         let cos_theta = sqrt(1.0 - xi.x);
         let direction = basis * vec3(r * cos(phi), r * sin(phi), cos_theta);
-        let solid_angle = IBL_PI / (f32(SAMPLE_COUNT) * cos_theta);
+        let solid_angle = PI / (f32(SAMPLE_COUNT) * cos_theta);
         let lod = radiance_lod(direction, solid_angle, source_side, max_lod);
         sum += textureSampleLevel(radiance_cube, input_sampler, direction, lod).rgb;
     }
@@ -226,7 +227,7 @@ fn prefilter_specular(@builtin(global_invocation_id) id: vec3<u32>) {
         if local_light.z > 0.0 {
             let direction = basis * local_light;
             let denominator = (h.z * alpha_squared - h.z) * h.z + 1.0;
-            let distribution = alpha_squared / (IBL_PI * denominator * denominator);
+            let distribution = alpha_squared / (PI * denominator * denominator);
             let solid_angle = 4.0 / (f32(sample_count) * distribution);
             let lod = radiance_lod(direction, solid_angle, source_side, max_lod);
             sum += textureSampleLevel(radiance_cube, input_sampler, direction, lod).rgb * local_light.z;

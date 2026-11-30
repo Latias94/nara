@@ -55,11 +55,18 @@ Choose a profile with `--no-default-features --features <profile>` when building
 | `audio-device` | Native device audio, with ALSA on Linux |
 | `audio-pipewire` | Device audio with native PipeWire and fallback to ALSA on Linux |
 | `presentation-ui` | Built-in WGPU HUD presentation. Enables `render-wgpu`. |
+| `shader-wesl` | Development and code-first compilation of modular WESL shaders |
 
 Use `nara::prelude::*` for common game types. The renderer modules are `nara::render2d` and
 `nara::render3d`. Use `nara::render_core` for shared frame types and `nara::render_wgpu` for
 GPU hosting. For a browser-compatible core library, check `runtime-core` or `headless` on
 `wasm32-unknown-unknown`.
+
+Cook accepts sprite hooks in `.wgsl` or `.wesl` and complete post-process shaders in `.post.wesl`.
+Use `package::` for asset-root imports and `nara::` for embedded shader helpers. Put conditional
+flags in the shader sidecar with `settings: (features: {"FEATURE": true})`. Development source
+mounts can register `render2d::material::register_wesl_importers` and watch entry and module edits.
+The archive stores WGSL. See the [shader architecture](docs/architecture/adr/ADR-003-shared-gpu-rendering-and-color.md#shader-modules).
 
 ## Quick Start
 

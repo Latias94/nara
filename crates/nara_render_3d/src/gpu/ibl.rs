@@ -10,6 +10,7 @@ use nara_render_core::{
         PooledTextureDescriptor, RenderPassContext, WgpuRenderError, sampler_layout_entry,
         texture_layout_entry,
     },
+    shader::builtin::IBL_BAKE,
 };
 
 use crate::EnvironmentMap;
@@ -24,7 +25,6 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SAMPLED: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BINDING;
 const STORAGE: wgpu::TextureUsages = wgpu::TextureUsages::STORAGE_BINDING;
 const OUTPUT: wgpu::TextureUsages = SAMPLED.union(STORAGE).union(wgpu::TextureUsages::COPY_SRC);
-const BAKE_SHADER: &str = include_str!("ibl_bake.wgsl");
 
 pub(super) const fn radiance_descriptor() -> PooledTextureDescriptor {
     PooledTextureDescriptor {
@@ -238,7 +238,7 @@ impl Baker {
     fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_ibl_bake"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(BAKE_SHADER)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IBL_BAKE)),
         });
         let pass = |name| BakePass::new(device, &shader, name);
         Self {

@@ -25,7 +25,8 @@ nara_asset = { workspace = true, optional = true, features = ["authoring"] }
 nara_audio = { workspace = true, optional = true }
 nara_import_baozi = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true, features = ["serde"] }
-nara_render_2d = { workspace = true, optional = true, features = ["animation-authoring", "material-authoring"] }
+nara_render_2d = { workspace = true, optional = true, features = ["animation-authoring", "material-authoring", "shader-wesl"] }
+nara_render_core = { workspace = true, optional = true, features = ["shader-wesl"] }
 nara_scene = { workspace = true, optional = true, features = ["cook"] }
 nara_ui = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -53,6 +54,7 @@ delivery = [
     "dep:blake3",
     "dep:nara_audio",
     "dep:nara_render_2d",
+    "dep:nara_render_core",
     "dep:nara_scene",
     "dep:nara_ui",
     "dep:rustix",

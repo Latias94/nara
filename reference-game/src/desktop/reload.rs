@@ -16,8 +16,8 @@ use std::{
 use nara::{
     app::FrameExecutionStart,
     asset::{
-        AssetEvents, AssetLoadError, AssetProductRef, AssetStates, ImportedProductId,
-        NpakEntryKind, PreparedAsset, prepare_asset_product, set_runtime_asset_source,
+        AssetEvents, AssetProductRef, AssetStates, ImportedProductId, NpakEntryKind, PreparedAsset,
+        prepare_asset_product, set_runtime_asset_source,
     },
     audio::AudioClipLoader,
     ecs::{Mut, bevy_ecs::error::Result as SystemResult, schedule::IntoScheduleConfigs},
@@ -52,7 +52,7 @@ use crate::{
     simulation::{bind_arena, validate_arena},
 };
 
-use super::{DesktopHudPresentation, presented_game, world::dress_arena};
+use super::{DesktopHudPresentation, open_development_assets, presented_game, world::dress_arena};
 
 #[derive(Resource)]
 pub(super) struct Reload {
@@ -129,14 +129,7 @@ impl ReloadSource {
     }
 
     fn read_content(&self, active: AssetId) -> Result<ReloadContent, Box<dyn Error>> {
-        let assets = RuntimeAssetSource::from_project_dir(&self.root, "assets").map_err(
-            |error| -> Box<dyn Error> {
-                match error {
-                    AssetLoadError::Scan(error) => Box::new(error),
-                    error => Box::new(error),
-                }
-            },
-        )?;
+        let assets = open_development_assets(&self.root)?;
         let document = self.layers.read(&self.project, &assets, active)?;
         let scene = self.project.cook(&document)?;
         let dependencies = stage_dependencies(&assets, &scene)?;
@@ -701,7 +694,7 @@ mod tests {
         campaign.sector = sector;
         app.insert_resource(campaign)?;
         let watcher = AssetWatcher::new(root.join("assets"))?;
-        let assets = RuntimeAssetSource::from_project_dir(root, "assets")?;
+        let assets = open_development_assets(root)?;
         let project = SourceProject::new(&app)?;
         let active = sector.asset()?;
         let document = snapshot
@@ -722,6 +715,136 @@ mod tests {
         let mut reload = Reload::new(root.to_owned(), project, layers, active, prepared, watcher);
         reload.trace = false;
         Ok((app, reload))
+    }
+
+    fn drive_reload_until(
+        reload: &mut Reload,
+        world: &mut World,
+        reached: impl Fn(&Reload, &World) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !reached(reload, world) {
+            assert!(
+                Instant::now() < deadline,
+                "the reload worker did not advance"
+            );
+            if reload.notified() {
+                reload.advance(world, Instant::now());
+            }
+            thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    #[test]
+    fn wesl_entry_and_import_edits_reload_the_existing_sprite_material()
+    -> Result<(), Box<dyn Error>> {
+        let temporary = staged_project()?;
+        let assets = temporary.path().join("assets");
+        let entry = assets.join("gate.wesl");
+        fs::remove_file(assets.join("gate.wgsl"))?;
+        let old_sidecar = assets.join("gate.wgsl.meta");
+        fs::write(
+            entry.with_extension("wesl.meta"),
+            fs::read_to_string(&old_sidecar)?.replace("nara.shader", "nara.shader-wesl"),
+        )?;
+        fs::remove_file(old_sidecar)?;
+        fs::write(
+            &entry,
+            "import package::shaders::tuning::gain;\n\
+             fn material_fragment(sampled: vec4f, tint: vec4f, uv: vec2f) -> vec4f {\n\
+                 return sampled * tint * material_parameters.color * gain() * 0.5;\n\
+             }",
+        )?;
+        fs::create_dir(assets.join("shaders"))?;
+        let module = assets.join("shaders/tuning.wesl");
+        fs::write(&module, "fn gain() -> f32 { return 0.25; }")?;
+        fs::write(
+            module.with_extension("wesl.meta"),
+            r#"AssetMeta(id: "0193a100-1111-7000-8000-000000000051", importer: "nara.shader-wesl", settings: ())"#,
+        )?;
+
+        let (mut app, mut reload) = staged_app(temporary.path(), None)?;
+        let material_id = "01a21a30-ef81-76a6-8eab-ca52f3bae4dc".parse()?;
+        let handle = primary_handle::<SpriteMaterialBindingAsset>(app.world(), material_id)?
+            .ok_or("missing WESL sprite material")?;
+        let version = |world: &World| world.resource::<AssetStates>().version(handle.id());
+        let shader = |world: &World| {
+            world
+                .resource::<Assets<SpriteMaterialBindingAsset>>()
+                .get(handle)
+                .expect("sprite material was not resident")
+                .0
+                .generation()
+                .shader()
+                .user_source()
+                .to_owned()
+        };
+        let instance = app.world().resource::<SceneManager>().main_instance();
+        let first_source = shader(app.world());
+        assert!(first_source.contains("0.25") && first_source.contains("0.5"));
+        assert!(!first_source.contains("import "));
+
+        for (path, old, new) in [(&entry, "0.5", "0.75"), (&module, "0.25", "0.125")] {
+            let previous = version(app.world());
+            fs::write(path, fs::read_to_string(path)?.replace(old, new))?;
+            drive_reload_until(&mut reload, app.world_mut()?, |_, world| {
+                version(world) != previous
+            });
+            assert!(shader(app.world()).contains(new));
+            assert_eq!(primary_handle(app.world(), material_id)?, Some(handle));
+            assert_eq!(
+                app.world().resource::<SceneManager>().main_instance(),
+                instance
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            let previous = version(app.world());
+            let mut locked = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .share_mode(0)
+                .open(&module)?;
+            locked.write_all(b"fn gain() -> f32 { return 0.625; }")?;
+            // A closed write also wakes notify while Windows holds the module's write handle.
+            fs::write(&entry, fs::read(&entry)?)?;
+            let error = reload
+                .source
+                .read_content(reload.active)
+                .err()
+                .ok_or("opened the locked WESL module")?;
+            assert!(error.to_string().contains("tuning.wesl"), "{error}");
+            assert!(is_transient_reload_error(error.as_ref()), "{error}");
+            drive_reload_until(&mut reload, app.world_mut()?, |reload, _| {
+                reload.retry.is_some()
+            });
+            assert_eq!(version(app.world()), previous);
+            drop(locked);
+            drive_reload_until(&mut reload, app.world_mut()?, |_, world| {
+                version(world) != previous
+            });
+            assert!(shader(app.world()).contains("0.625"));
+        }
+
+        let last_version = version(app.world());
+        let last_shader = shader(app.world());
+        fs::write(&module, "fn gain() -> f32 { return vec2f(0.5); }")?;
+        drive_reload_until(&mut reload, app.world_mut()?, |reload, _| {
+            reload.last_error.is_some()
+        });
+        assert!(
+            reload
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("shaders/tuning.wesl")
+        );
+        assert_eq!(version(app.world()), last_version);
+        assert_eq!(shader(app.world()), last_shader);
+        Ok(())
     }
 
     #[test]
@@ -1356,23 +1479,9 @@ mod tests {
     #[test]
     fn a_split_same_id_rename_and_locked_prefab_keep_the_triggered_revision()
     -> Result<(), Box<dyn Error>> {
-        use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+        use std::os::windows::fs::OpenOptionsExt;
 
         use nara::scene::components::SpriteSource;
-
-        fn drive_until(reload: &mut Reload, world: &mut World, reached: impl Fn(&Reload) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !reached(reload) {
-                assert!(
-                    Instant::now() < deadline,
-                    "the reload worker did not advance"
-                );
-                if reload.notified() {
-                    reload.advance(world, Instant::now());
-                }
-                thread::sleep(Duration::from_millis(3));
-            }
-        }
 
         let temporary = staged_project()?;
         let assets_dir = temporary.path().join("assets");
@@ -1382,7 +1491,7 @@ mod tests {
         let old = assets_dir.join("power-cell.prefab.ron");
         let moved = assets_dir.join("moved.prefab.ron");
         fs::rename(old, &moved)?;
-        drive_until(&mut reload, app.world_mut()?, |reload| {
+        drive_reload_until(&mut reload, app.world_mut()?, |reload, _| {
             reload.retry.is_some()
         });
         let pending = reload.retry.ok_or("incomplete pair was not retried")?;
@@ -1415,7 +1524,7 @@ mod tests {
                 .to_string()
                 .contains("01a219be-557a-7c47-82c3-84a2b7f7894c")
         );
-        drive_until(&mut reload, app.world_mut()?, |reload| {
+        drive_reload_until(&mut reload, app.world_mut()?, |reload, _| {
             reload.retry.is_some_and(|retry| retry.at != pending.at)
         });
         assert_eq!(
@@ -1424,7 +1533,7 @@ mod tests {
         );
         drop(lock);
 
-        drive_until(&mut reload, app.world_mut()?, |reload| {
+        drive_reload_until(&mut reload, app.world_mut()?, |reload, _| {
             reload.retry.is_none()
         });
         let world = app.world_mut()?;

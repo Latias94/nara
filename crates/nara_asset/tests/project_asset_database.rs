@@ -51,7 +51,9 @@ fn discovery_indexes_project_paths_and_moving_the_sidecar_preserves_identity() {
         "assets/font.otf",
         "assets/levels/main.nara.scene.ron",
         "assets/levels/props.prefab.ron",
+        "assets/nonlinear.POST.WESL",
         "assets/paint.material.ron",
+        "assets/program.WESL",
         "assets/program.WGSL",
         "shared/beep.ogg",
         "shared/font.TTF",
@@ -109,9 +111,19 @@ fn discovery_indexes_project_paths_and_moving_the_sidecar_preserves_identity() {
                 AssetSourceKind::Prefab
             ),
             (
+                "assets/nonlinear.POST.WESL",
+                "nara.post-process-shader",
+                AssetSourceKind::Other("nara.post-process-shader".into())
+            ),
+            (
                 "assets/paint.material.ron",
                 "nara.material",
                 AssetSourceKind::Other("nara.material".into())
+            ),
+            (
+                "assets/program.WESL",
+                "nara.shader-wesl",
+                AssetSourceKind::Other("nara.shader-wesl".into())
             ),
             (
                 "assets/program.WGSL",

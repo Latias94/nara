@@ -19,6 +19,7 @@ mod prepare_tests;
 mod presentation;
 #[cfg(feature = "runtime")]
 mod runtime;
+pub mod shader;
 mod target;
 #[cfg(feature = "runtime")]
 mod time;

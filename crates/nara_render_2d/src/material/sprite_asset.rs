@@ -84,6 +84,26 @@ impl SpriteMaterialAsset {
     /// Validates a WGSL `material_fragment` and binds this material to the resulting generation.
     /// The fragment can read the linear RGBA multiplier through `material_parameters.color`.
     pub fn bind(self, shader: &str) -> Result<Material2dBinding, SpriteMaterialAssetError> {
+        let generation = Material2dGeneration::from_shader_source(Self::declaration()?, shader)?;
+        Ok(generation.bind_values(
+            BTreeMap::from([("color".into(), MaterialParameterValue::Vec4(self.color))]),
+            BTreeMap::new(),
+        )?)
+    }
+
+    #[cfg(all(
+        feature = "material-authoring",
+        feature = "shader-wesl",
+        any(unix, windows)
+    ))]
+    pub(super) fn validate_lowered_shader(
+        shader: &nara_render_core::shader::LoweredWesl,
+    ) -> Result<(), SpriteMaterialAssetError> {
+        Material2dGeneration::from_lowered_wesl(Self::declaration()?, shader)?;
+        Ok(())
+    }
+
+    fn declaration() -> Result<Material2dDeclaration, MaterialDeclarationError> {
         let layout = MaterialParameterLayout::new(
             vec![MaterialUniformField::new(
                 "color",
@@ -93,18 +113,12 @@ impl SpriteMaterialAsset {
             )?],
             16,
         )?;
-        let declaration = Material2dDeclaration::new(
+        Material2dDeclaration::new(
             "nara.sprite-material",
             1,
             AlphaMode2d::Blend,
             layout,
             Vec::new(),
-        )?;
-        Ok(
-            Material2dGeneration::from_shader_source(declaration, shader)?.bind_values(
-                BTreeMap::from([("color".into(), MaterialParameterValue::Vec4(self.color))]),
-                BTreeMap::new(),
-            )?,
         )
     }
 }

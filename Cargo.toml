@@ -104,6 +104,7 @@ ttf-parser = { version = "=0.25.1", default-features = false, features = ["std"]
 toml = "1.1"
 tracing = "0.1"
 uuid = "1.23.4"
+wesl = "0.3"
 winit = { version = "=0.30.13", path = "vendor/winit" }
 pollster = "0.4"
 rapier2d = { version = "=0.33.0", default-features = false, features = ["dim2", "f32", "std"] }
@@ -188,6 +189,7 @@ asset-cooked = ["runtime-core", "nara_asset/cooked"]
 asset-image-import = ["runtime-core", "nara_asset/image-import", "nara_render_core?/image-import"]
 asset-watch = ["asset-image-import", "nara_asset/hot-reload"]
 material-authoring = ["dep:nara_render_2d", "nara_render_2d/material-authoring", "dep:nara_render_core", "nara_render_core/material"]
+shader-wesl = ["dep:nara_render_core", "nara_render_core/shader-wesl", "nara_render_2d?/shader-wesl", "nara_render_3d?/shader-wesl"]
 desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_core?/winit"]
 audio = ["runtime-core", "dep:nara_audio"]
 audio-device = ["audio", "nara_audio/device"]

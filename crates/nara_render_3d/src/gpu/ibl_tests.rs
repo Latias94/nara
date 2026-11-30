@@ -1,4 +1,5 @@
-use naga::valid::{Capabilities, ValidationFlags, Validator};
+use naga::ShaderStage;
+use nara_render_core::material::shader::{parse_wgsl, validate_wgsl};
 
 use super::*;
 
@@ -7,21 +8,41 @@ use super::*;
 mod render;
 
 #[test]
-fn ibl_shaders_validate_without_optional_capabilities() {
-    const SAMPLE: &str = concat!(
-        include_str!("ibl_sample.wgsl"),
-        "\n@fragment fn sample_ibl() -> @location(0) vec4f {\n",
-        "    let n = vec3f(0.0, 1.0, 0.0);\n",
-        "    let specular = ibl_specular(n, n, 0.5, vec3f(0.04));\n",
-        "    return vec4f(ibl_sky(n) + ibl_diffuse(n) + specular.radiance * specular.reflectance, 1.0);\n",
-        "}\n",
-    );
-    for source in [BAKE_SHADER, SAMPLE] {
-        let module = naga::front::wgsl::parse_str(source)
-            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&module)
-            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+fn ibl_bake_entry_points_match_dispatch_and_binding_layouts() {
+    let expected: [(&str, &[u32]); 6] = [
+        ("project_hdr", &[0, 1]),
+        ("project_ldr", &[0, 2, 4]),
+        ("downsample_radiance", &[0, 3, 4]),
+        ("convolve_diffuse", &[0, 3, 4]),
+        ("prefilter_specular", &[0, 3, 4]),
+        ("integrate_brdf", &[5]),
+    ];
+    let module = parse_wgsl(IBL_BAKE).unwrap();
+    let info = validate_wgsl(&module, IBL_BAKE).unwrap();
+    assert_eq!(module.entry_points.len(), expected.len());
+    for (name, bindings) in expected {
+        let (index, entry) = module
+            .entry_points
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| entry.name == name)
+            .unwrap();
+        assert_eq!(entry.stage, ShaderStage::Compute);
+        assert_eq!(entry.workgroup_size, [8, 8, 1]);
+
+        let entry_info = info.get_entry_point(index);
+        let mut used: Vec<_> = module
+            .global_variables
+            .iter()
+            .filter(|(handle, _)| !entry_info[*handle].is_empty())
+            .filter_map(|(_, global)| global.binding.as_ref())
+            .map(|binding| {
+                assert_eq!(binding.group, 0);
+                binding.binding
+            })
+            .collect();
+        used.sort_unstable();
+        assert_eq!(used, bindings, "{name}");
     }
 }
 

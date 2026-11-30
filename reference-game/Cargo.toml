@@ -18,6 +18,7 @@ source = [
     "dep:nara_asset",
     "nara/scene-cook",
     "nara/material-authoring",
+    "nara/shader-wesl",
     "nara/asset-image-import",
 ]
 hot-reload = ["source", "nara_asset/hot-reload"]

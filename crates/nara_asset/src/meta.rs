@@ -23,6 +23,10 @@ pub(crate) const PROPERTY_ANIMATION_IMPORTER: &str = "nara.property-animation";
 #[cfg(any(unix, windows))]
 pub(crate) const SHADER_IMPORTER: &str = "nara.shader";
 #[cfg(any(unix, windows))]
+pub(crate) const WESL_SHADER_IMPORTER: &str = "nara.shader-wesl";
+#[cfg(any(unix, windows))]
+pub(crate) const POST_PROCESS_SHADER_IMPORTER: &str = "nara.post-process-shader";
+#[cfg(any(unix, windows))]
 pub(crate) const RAW_IMPORTER: &str = "nara.raw";
 
 /// The stable identity and importer settings stored in a source file's `.meta` sidecar.

@@ -13,6 +13,37 @@ fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4
 }
 "#;
 
+#[test]
+fn only_blended_and_additive_material_hooks_can_discard_fragments() {
+    let source = r"
+fn cutout(uv: vec2f) {
+    if uv.x < 0.5 { discard; }
+}
+
+fn material_fragment(sampled: vec4f, tint: vec4f, uv: vec2f) -> vec4f {
+    cutout(uv);
+    return sampled * tint;
+}
+";
+    for alpha in [
+        AlphaMode2d::Opaque,
+        AlphaMode2d::Blend,
+        AlphaMode2d::Additive,
+    ] {
+        let declaration =
+            Material2dDeclaration::new("shader.cutout", 1, alpha, tint_layout(), Vec::new())
+                .unwrap();
+        let result = MaterialShaderArtifact::compile(&declaration, source);
+        if alpha == AlphaMode2d::Opaque {
+            assert!(
+                matches!(result, Err(MaterialShaderError::Interface(message)) if message.contains("raster coverage"))
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
 #[derive(encase::ShaderType)]
 struct TintParameters {
     tint: Vec4,
@@ -117,6 +148,84 @@ fn validated_module(source: &str) -> naga::Module {
     module
 }
 
+#[cfg(feature = "shader-wesl")]
+mod wesl {
+    use nara_render_core::shader::{WeslSource, lower_wesl};
+
+    use super::*;
+    use crate::material::{Material2dGeneration, MaterialUpdateError};
+
+    const ROOT: &str = r#"
+import package::materials::tone::adjust;
+
+fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let palette_color = textureSample(palette, sprite_sampler, uv);
+    return adjust(sampled * tint * material_parameters.tint * palette_color, nara_view.virtual_elapsed);
+}
+"#;
+
+    #[test]
+    fn code_first_wesl_resolves_an_import_and_preserves_the_wgsl_material_abi() {
+        let tone = r"
+@if(TINT_SCALE)
+fn adjust(color: vec4<f32>, elapsed: f32) -> vec4<f32> {
+    return vec4<f32>(color.rgb * (1.0 + elapsed), color.a);
+}
+";
+        let mut imports = Vec::new();
+        let generation = Material2dGeneration::from_wesl(
+            tint_declaration(),
+            WeslSource::new("materials/palette.wesl", ROOT).with_features(&[("TINT_SCALE", true)]),
+            |path, _| {
+                imports.push(path.to_owned());
+                Ok(tone.to_owned())
+            },
+        )
+        .unwrap();
+        let legacy = MaterialShaderArtifact::compile(&tint_declaration(), PASS_THROUGH).unwrap();
+
+        assert_eq!(imports, ["materials/tone.wesl"]);
+        assert_eq!(generation.sequence(), 0);
+        assert_eq!(
+            generation.shader().interface_digest(),
+            legacy.interface_digest()
+        );
+    }
+
+    #[test]
+    fn lowered_wesl_reports_the_imported_source_line_on_a_type_error() {
+        let invalid = "\nfn adjust(color: vec4<f32>, elapsed: f32) -> vec4<f32> { return 1.0; }\n";
+        let lowered = lower_wesl(WeslSource::new("materials/palette.wesl", ROOT), |_, _| {
+            Ok(invalid.to_owned())
+        })
+        .unwrap();
+        let error =
+            Material2dGeneration::from_lowered_wesl(tint_declaration(), &lowered).unwrap_err();
+
+        assert!(
+            error.to_string().contains("materials/tone.wesl:2:"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn code_first_wesl_checks_unused_bindings() {
+        let body = format!("{PASS_THROUGH}\n@group(3) @binding(0) var extra: texture_2d<f32>;");
+        let result = Material2dGeneration::from_wesl(
+            tint_declaration(),
+            WeslSource::new("materials/palette.wesl", &body),
+            |path, _| panic!("unexpected import {path}"),
+        );
+
+        assert!(matches!(
+            result,
+            Err(MaterialUpdateError::Shader(MaterialShaderError::Interface(
+                _
+            )))
+        ));
+    }
+}
+
 #[test]
 fn compiles_two_encase_layouts_and_preserves_the_complete_stock_shader() {
     let tint = tint_declaration();
@@ -154,7 +263,7 @@ fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4
     assert_eq!(mixed.parameters().byte_size(), 48);
     assert_eq!(mixed.parameters().fields()[2].offset(), 28);
     for (declaration, shader) in [(&tint, &tint_shader), (&mixed, &mixed_shader)] {
-        assert!(shader.source().starts_with(STOCK_FRAGMENT));
+        assert!(shader.source().starts_with(__STOCK_QUAD_SHADER_SOURCE));
         let module = validated_module(shader.source());
         assert_eq!(module.entry_points.len(), STOCK_ENTRY_POINTS.len());
         assert_eq!(

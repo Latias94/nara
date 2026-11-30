@@ -21,7 +21,12 @@ nara_window.workspace = true
 pollster = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
+wesl = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
+
+[build-dependencies]
+naga.workspace = true
+wesl.workspace = true
 
 [dev-dependencies]
 nara_asset = { workspace = true, features = ["mip-bake"] }
@@ -34,6 +39,7 @@ image = []
 image-runtime = ["image", "runtime"]
 image-import = ["image-runtime", "nara_asset/image-import"]
 material = ["dep:encase", "dep:glam", "dep:naga", "dep:nara_material_derive"]
+shader-wesl = ["dep:naga", "dep:wesl"]
 render-prepare = ["image"]
 wgpu = ["runtime", "dep:bcdec_rs", "dep:bytemuck", "dep:pollster", "dep:wgpu"]
 gpu-timestamps = ["wgpu"]

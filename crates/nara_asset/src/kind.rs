@@ -16,6 +16,8 @@ pub enum NpakEntryKind {
     Skeleton = 12,
     Material3d = 13,
     Model = 14,
+    /// A complete, validated WGSL module for post-processing.
+    PostProcessShader = 15,
 }
 
 #[cfg(feature = "cooked")]
@@ -36,6 +38,7 @@ impl NpakEntryKind {
             12 => Some(Self::Skeleton),
             13 => Some(Self::Material3d),
             14 => Some(Self::Model),
+            15 => Some(Self::PostProcessShader),
             _ => None,
         }
     }

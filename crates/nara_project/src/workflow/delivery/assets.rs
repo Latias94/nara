@@ -23,6 +23,7 @@ use nara_render_2d::{
     animation::{SpriteAnimationSet, validate_sprite_animation_clip},
     material::SpriteMaterialAsset,
 };
+use nara_render_core::shader::validate_shader_wgsl;
 use nara_scene::{
     animation::PropertyAnimationClip,
     authoring::{
@@ -342,6 +343,9 @@ impl Cooker {
                 SpriteMaterialAsset::new(reference.source_id(), Vec4::ONE)
                     .and_then(|material| material.bind(shader))
                     .map_err(|error| asset.error(error))?;
+            }
+            NpakEntryKind::PostProcessShader => {
+                validate_shader_wgsl(asset.utf8(&bytes)?).map_err(|error| asset.error(error))?;
             }
             NpakEntryKind::Material => {
                 let material =

@@ -26,7 +26,7 @@ use super::{
 
 type Matrix = [[f32; 4]; 4];
 
-// Keep in sync with pbr.wgsl. The other DrawData flags describe the normal map.
+// Keep in sync with pbr/bindings.wesl. The other DrawData flags describe the normal map.
 const REFLECTED_TRANSFORM: u32 = 1 << 1;
 const REFLECTED_SKIN: u32 = 1 << 3;
 

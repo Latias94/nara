@@ -1,12 +1,11 @@
-use std::{borrow::Cow, collections::HashMap};
+use std::collections::HashMap;
 
-use crate::material::{
-    __STOCK_QUAD_SHADER_SOURCE, AlphaMode2d, Material2dDeclaration, Material2dGeneration,
-};
+use crate::material::{AlphaMode2d, Material2dDeclaration, Material2dGeneration};
 use crate::sprite_render::batching::{PreparedMaterial2d, SpriteBatch};
 use nara_render_core::gpu::{
     RenderPipelineCache, WgpuRenderError, texture_layout_entry, validate_custom_pipeline,
 };
+use nara_render_core::shader::builtin::{SPRITE_QUAD, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM};
 
 use super::{TILE_VIEW_BYTES, geometry::vertex_layout, view_uniform::VIEW_UNIFORM_BYTES};
 
@@ -145,14 +144,10 @@ fn create_pipeline(
     view_layout: Option<&wgpu::BindGroupLayout>,
     tile_vertex: Option<&wgpu::ShaderModule>,
 ) -> (wgpu::RenderPipeline, Option<wgpu::BindGroupLayout>) {
-    const STOCK_FRAGMENT: &str = "\nfn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> { return sampled * tint; }";
-    let source = match material {
-        Some(generation) => Cow::Borrowed(generation.shader().source()),
-        None => Cow::Owned([__STOCK_QUAD_SHADER_SOURCE, STOCK_FRAGMENT].concat()),
-    };
+    let source = material.map_or(SPRITE_QUAD, |generation| generation.shader().source());
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nara_sprite_tile"),
-        source: wgpu::ShaderSource::Wgsl(source),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
     });
     let material_layout =
         material.map(|generation| material_layout(device, generation.declaration()));
@@ -213,39 +208,14 @@ fn create_pipeline(
 }
 
 fn create_tile_vertex(device: &wgpu::Device, projection: Projection) -> wgpu::ShaderModule {
-    const IMMEDIATE_VIEW: &str = r"
-struct TileView {
-    linear: vec4<f32>,
-    translation: vec4<f32>,
-};
-
-var<immediate> tile_view: TileView;
-
-fn tile_projection() -> mat3x2<f32> {
-    return mat3x2<f32>(tile_view.linear.xy, tile_view.linear.zw, tile_view.translation.xy);
-}
-";
-    const UNIFORM_VIEW: &str = r"
-// The leading matrix of the same View uniform that custom fragments use.
-struct TileView {
-    world_to_clip: mat3x3<f32>,
-};
-
-@group(2) @binding(0) var<uniform> tile_view: TileView;
-
-fn tile_projection() -> mat3x2<f32> {
-    let m = tile_view.world_to_clip;
-    return mat3x2<f32>(m[0].xy, m[1].xy, m[2].xy);
-}
-";
-    let view = if projection == Projection::TileImmediate {
-        IMMEDIATE_VIEW
+    let source = if projection == Projection::TileImmediate {
+        TILE_VERTEX_IMMEDIATE
     } else {
-        UNIFORM_VIEW
+        TILE_VERTEX_UNIFORM
     };
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nara_tile_vertex"),
-        source: wgpu::ShaderSource::Wgsl([view, include_str!("tile_vertex.wgsl")].concat().into()),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
     })
 }
 

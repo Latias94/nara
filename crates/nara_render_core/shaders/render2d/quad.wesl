@@ -1,3 +1,5 @@
+import package::render2d::vertex_output::VertexOutput;
+
 @group(0) @binding(0)
 var sprite_texture: texture_2d<f32>;
 
@@ -35,12 +37,6 @@ struct NaraView {
 
 @group(2) @binding(0)
 var<uniform> nara_view: NaraView;
-
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) color: vec4<f32>,
-    @location(1) uv: vec2<f32>,
-};
 
 @vertex
 fn vs_main(
@@ -83,4 +79,8 @@ fn fs_opaque(input: VertexOutput) -> @location(0) vec4<f32> {
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     return fragment_color(input);
+}
+
+fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
+    return sampled * tint;
 }

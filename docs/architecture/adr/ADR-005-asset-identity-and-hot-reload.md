@@ -18,6 +18,9 @@
   inputs before reusing the bundle. Importers with untracked inputs opt out of persistent caching.
   A temporarily unavailable optional companion keeps its bundle out of the cache until its inputs
   can be verified. Cook traverses product dependencies across sources and publishes one archive.
+- WESL imports resolve through the asset-root-scoped companion reader. Edits to a shader entry
+  or a resolved WESL module trigger a fresh material preparation in the development game. The
+  import cache observes companion contents and sidecars as well as the embedded module library.
 - A development source can mount the same adapters and load the resulting products through the
   cooked runtime loaders. The optional `ProjectImportWatchPlugin` observes the mounted asset root
   and revalidates the inputs of resident imports on changes. Each decoded product replaces its

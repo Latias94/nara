@@ -21,7 +21,8 @@ pub use nara_render_3d as render3d;
     feature = "material-authoring",
     feature = "runtime-2d",
     feature = "presentation-ui",
-    feature = "render-wgpu"
+    feature = "render-wgpu",
+    feature = "shader-wesl"
 ))]
 pub use nara_render_core as render_core;
 #[cfg(feature = "render-wgpu")]

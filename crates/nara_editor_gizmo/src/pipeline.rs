@@ -1,9 +1,11 @@
+use nara_render_core::shader::builtin::EDITOR_GIZMO;
+
 use crate::geometry::Instance;
 
 pub(super) fn create(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nara_editor_overlay_shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("overlay.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(EDITOR_GIZMO.into()),
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("nara_editor_overlay_pipeline"),

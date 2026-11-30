@@ -1,24 +1,18 @@
 //! WGSL assembly and Naga validation for renderer-owned material contracts.
 
-use std::error::Error;
-use std::fmt::{self, Write as _};
+use std::fmt;
 
-use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 use naga::{Module, Scalar, ShaderStage, TypeInner, VectorSize};
 
 use super::{MaterialParameterKind, MaterialParameterLayout};
 
-/// Maximum UTF-8 byte length of a material compiler diagnostic.
-pub const MAX_DIAGNOSTIC_BYTES: usize = 8_192;
-const MAX_ANNOTATED_SOURCE_BYTES: usize = 16_384;
-const MAX_DIAGNOSTIC_SPANS: usize = 16;
+pub use crate::shader::wgsl::{MAX_DIAGNOSTIC_BYTES, parse_wgsl, validate_wgsl};
 
 /// Counts bytes written by shader assembly and rejects writes above the source limit.
 pub struct SourceByteCount {
     bytes: usize,
     limit: usize,
 }
-
 impl SourceByteCount {
     pub const fn new(limit: usize) -> Self {
         Self { bytes: 0, limit }
@@ -140,82 +134,4 @@ pub fn has_exact_entry_points(
                 .iter()
                 .any(|entry| entry.name == name.as_ref() && entry.stage == *stage)
         })
-}
-
-/// Parses complete WGSL source and bounds the compiler diagnostic.
-pub fn parse_wgsl(source: &str) -> Result<Module, String> {
-    naga::front::wgsl::parse_str(source).map_err(|error| {
-        if source.len() <= MAX_ANNOTATED_SOURCE_BYTES
-            && error.labels().len() <= MAX_DIAGNOSTIC_SPANS
-            && error.notes().len() <= MAX_DIAGNOSTIC_SPANS
-        {
-            bounded_diagnostic(error.emit_to_string(source))
-        } else {
-            compiler_summary(&error, error.location(source))
-        }
-    })
-}
-
-/// Validates a parsed module with all checks and no optional shader capabilities.
-pub fn validate_wgsl(module: &Module, source: &str) -> Result<ModuleInfo, String> {
-    Validator::new(ValidationFlags::all(), Capabilities::empty())
-        .validate(module)
-        .map_err(|error| {
-            if source.len() <= MAX_ANNOTATED_SOURCE_BYTES
-                && error.spans().len() <= MAX_DIAGNOSTIC_SPANS
-            {
-                bounded_diagnostic(error.emit_to_string(source))
-            } else {
-                compiler_summary(&error, error.location(source))
-            }
-        })
-}
-
-fn compiler_summary(error: &dyn Error, location: Option<naga::SourceLocation>) -> String {
-    let mut summary = bounded_diagnostic(error.to_string());
-    if let Some(location) = location {
-        let _ = write!(
-            summary,
-            "\nWGSL line {}, column {}",
-            location.line_number, location.line_position
-        );
-    }
-    let mut cause = error.source();
-    for _ in 0..MAX_DIAGNOSTIC_SPANS {
-        let Some(current) = cause else {
-            break;
-        };
-        if summary.len() >= MAX_DIAGNOSTIC_BYTES {
-            break;
-        }
-        summary.push_str("\ncaused by: ");
-        summary.push_str(&bounded_diagnostic(current.to_string()));
-        cause = current.source();
-    }
-    bounded_diagnostic(summary)
-}
-
-fn bounded_diagnostic(mut diagnostic: String) -> String {
-    const TRUNCATED: &str = "\n[diagnostic truncated]";
-    if diagnostic.len() > MAX_DIAGNOSTIC_BYTES {
-        let mut end = MAX_DIAGNOSTIC_BYTES - TRUNCATED.len();
-        while !diagnostic.is_char_boundary(end) {
-            end -= 1;
-        }
-        diagnostic.truncate(end);
-        diagnostic.push_str(TRUNCATED);
-    }
-    diagnostic
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn diagnostic_truncation_preserves_utf8_boundaries() {
-        let truncated = bounded_diagnostic("界".repeat(MAX_DIAGNOSTIC_BYTES));
-        assert!(truncated.len() <= MAX_DIAGNOSTIC_BYTES);
-        assert!(truncated.ends_with("[diagnostic truncated]"));
-    }
 }

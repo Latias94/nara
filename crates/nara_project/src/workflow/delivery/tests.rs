@@ -32,6 +32,8 @@ const UNUSED: &str = "0193a100-1111-7000-8000-000000000006";
 
 const VALID_SHADER: &str = "fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> { return sampled * tint * material_parameters.color; }";
 
+mod wesl;
+
 #[test]
 fn cook_supplies_uuid_source_to_uncached_path_independent_importers() {
     use nara_asset::{AssetImporter, ImportContext, ImportError, ImportedBundle};
@@ -855,6 +857,12 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
     let root = temp.path().join("assets");
     fs::rename(root.join("pixel.png"), root.join("renamed.png")).unwrap();
     fs::rename(root.join("pixel.png.meta"), root.join("renamed.png.meta")).unwrap();
+    fs::rename(root.join("effect.wgsl"), root.join("renamed.wgsl")).unwrap();
+    fs::rename(
+        root.join("effect.wgsl.meta"),
+        root.join("renamed.wgsl.meta"),
+    )
+    .unwrap();
     let moved = cook();
     assert_eq!((moved.cache_hits, moved.cache_misses), (4, 0));
     assert_eq!(first_bytes, fs::read(&moved.archive).unwrap());
@@ -869,7 +877,7 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
     let edited_bytes = fs::read(&edited.archive).unwrap();
     assert_ne!(first_bytes, edited_bytes);
 
-    fs::write(root.join("effect.wgsl"), "invalid WGSL").unwrap();
+    fs::write(root.join("renamed.wgsl"), "invalid WGSL").unwrap();
     let error = cook_project(temp.path(), ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
     assert!(matches!(error, DeliveryError::Asset { id, .. } if id == SHADER.parse().unwrap()));
     assert_eq!(edited_bytes, fs::read(&edited.archive).unwrap());

@@ -17,7 +17,7 @@ const NEAR_FRACTION: f32 = 0.001;
 // Extend the projection by two texels on each edge for comparison filtering at point-face seams.
 const PROJECTION_SCALE: f32 = 1.0 - 4.0 / TILE_SIDE as f32;
 
-// Keep the face order in sync with point_shadow_face in pbr.wgsl.
+// Keep the face order in sync with point_shadow_face in pbr/shadows.wesl.
 const POINT_DIRECTIONS: [Vec3; 6] = [
     Vec3::X,
     Vec3::NEG_X,

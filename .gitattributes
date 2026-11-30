@@ -1,6 +1,9 @@
 # Keep workflow files LF-normalized across platforms.
 .github/workflows/* text eol=lf
 
+# Keep the embedded shader library fingerprint identical across checkouts.
+crates/nara_render_core/shaders/**/*.wesl text eol=lf
+
 # The pinned upstream Fira license is preserved byte-for-byte, including its source whitespace.
 crates/nara_ui/assets/FiraSans-LICENSE.txt -text whitespace=-trailing-space
 # The test font license has explicitly documented LF-normalized provenance.

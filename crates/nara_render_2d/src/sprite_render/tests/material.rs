@@ -549,9 +549,8 @@ fn retained_generations_values_and_image_versions_remain_distinct_batch_inputs()
     let retained = world.resource::<SpriteBatches>().clone();
 
     let path = AssetPath::new("palette.wgsl").unwrap();
-    let successor_source = Arc::<str>::from(
-        include_str!("palette.wgsl").replace("color * tint.rgb", "color.bgr * tint.rgb"),
-    );
+    let successor_source =
+        Arc::<str>::from(PALETTE_WGSL.replace("color * tint.rgb", "color.bgr * tint.rgb"));
     let read_shader = |_: &AssetPath| Ok(Arc::clone(&successor_source));
     let prepared = materials
         .prepare_update("test.palette", &[path], read_shader)

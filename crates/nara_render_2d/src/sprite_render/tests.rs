@@ -22,6 +22,16 @@ mod material;
 mod visibility;
 mod visual;
 
+const PALETTE_WGSL: &str = r#"
+fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let width = i32(textureDimensions(material_texture).x);
+    let index = clamp(i32(round(sampled.r * f32(width - 1) + material_parameters.x)), 0, width - 1);
+    let palette_color = textureLoad(material_texture, vec2<i32>(index, 0), 0);
+    let color = mix(sampled.rgb, palette_color.rgb, clamp(material_parameters.y, 0.0, 1.0));
+    return vec4<f32>(color * tint.rgb, sampled.a * palette_color.a * tint.a);
+}
+"#;
+
 #[derive(MaterialParameters)]
 struct PaletteParameters {
     #[material(id = "palette.offset")]
@@ -48,7 +58,7 @@ fn palette_materials(id: &str, alpha_mode: AlphaMode2d) -> Material2dLibrary {
         )
         .unwrap();
     let path = AssetPath::new("palette.wgsl").unwrap();
-    let read_shader = |_: &AssetPath| Ok(Arc::<str>::from(include_str!("tests/palette.wgsl")));
+    let read_shader = |_: &AssetPath| Ok(Arc::<str>::from(PALETTE_WGSL));
     let prepared = materials.prepare_update(id, &[path], read_shader).unwrap();
     materials.publish(&prepared, read_shader).unwrap();
     materials

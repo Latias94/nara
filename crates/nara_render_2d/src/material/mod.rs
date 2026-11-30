@@ -8,6 +8,12 @@ mod library;
 mod runtime_loader;
 #[cfg(feature = "material")]
 mod shader;
+#[cfg(all(
+    feature = "material-authoring",
+    feature = "shader-wesl",
+    any(unix, windows)
+))]
+mod shader_import;
 #[cfg(feature = "material")]
 mod sprite_asset;
 
@@ -36,6 +42,12 @@ pub use shader::{
     __STOCK_QUAD_SHADER_SOURCE, __STOCK_VIEW_UNIFORM_BYTES, MaterialShaderArtifact,
     MaterialShaderError,
 };
+#[cfg(all(
+    feature = "material-authoring",
+    feature = "shader-wesl",
+    any(unix, windows)
+))]
+pub use shader_import::register_wesl_importers;
 #[cfg(feature = "material")]
 pub use sprite_asset::{SpriteMaterialAsset, SpriteMaterialAssetError};
 

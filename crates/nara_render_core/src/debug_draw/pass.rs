@@ -8,6 +8,7 @@ use crate::{
     RenderFramePacket, ViewLoadOp, ViewMapping, ViewportRect,
     gpu::{RenderPass, RenderPassContext, RenderPassRegistry, WgpuRenderError, wgpu},
     graph::{GraphError, PassId},
+    shader::builtin::DEBUG_LINES,
 };
 
 use super::{
@@ -162,7 +163,7 @@ fn project_lines<Point: Copy>(
 fn create_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nara_debug_draw_shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("line.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(DEBUG_LINES.into()),
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("nara_debug_draw_pipeline"),
