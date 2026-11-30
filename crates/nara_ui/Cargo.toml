@@ -7,41 +7,62 @@ license.workspace = true
 
 [dependencies]
 blake3.workspace = true
-bytemuck = { workspace = true, optional = true }
-guillotiere = { workspace = true, optional = true }
-icu_segmenter.workspace = true
+fret-core = { workspace = true, optional = true }
+fret-data = { workspace = true, optional = true }
+fret-render = { workspace = true, optional = true }
+fret-wgpu = { workspace = true, optional = true }
+fret-widgets = { workspace = true, optional = true }
+naga = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true }
+nara_audio = { workspace = true, optional = true }
 nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
-nara_render_core = { workspace = true, optional = true, features = ["wgpu"] }
+nara_render_core = { workspace = true, optional = true }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
-parley.workspace = true
+serde = { workspace = true, optional = true }
 swash.workspace = true
-taffy.workspace = true
 thiserror.workspace = true
 ttf-parser.workspace = true
-wgpu = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true, features = ["counters"] }
 
-[dev-dependencies]
-sha2 = "0.10"
+[target.'cfg(any(unix, windows))'.dev-dependencies]
+nara_asset = { workspace = true, features = ["hot-reload"] }
+tempfile = "3.27"
 
 [features]
 default = ["runtime"]
+fret-assets = ["dep:fret-data", "dep:nara_asset"]
+fret-authoring = [
+    "fret-assets",
+    "fret-data/atlas",
+    "dep:fret-render",
+    "dep:naga",
+    "dep:nara_render_core",
+    "dep:serde",
+    "nara_asset/authoring",
+    "nara_asset/image-import",
+    "nara_render_core/shader-wesl",
+]
 runtime = [
+    "fret-assets",
+    "dep:fret-core",
+    "dep:fret-render",
+    "dep:fret-widgets",
     "dep:nara_app",
-    "dep:nara_asset",
+    "dep:nara_audio",
+    "nara_asset/cooked",
     "nara_asset/runtime",
     "dep:nara_core",
     "dep:nara_ecs",
     "dep:nara_input",
+    "dep:nara_render_core",
+    "dep:nara_window",
 ]
 wgpu = [
     "runtime",
-    "dep:bytemuck",
-    "dep:guillotiere",
-    "dep:nara_render_core",
-    "dep:nara_window",
+    "dep:fret-wgpu",
+    "nara_render_core/wgpu",
     "dep:wgpu",
 ]

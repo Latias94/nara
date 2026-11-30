@@ -1,0 +1,488 @@
+tokens {
+    panel "#162430f5"
+    control "#1e323f"
+    edge "#3c6776"
+    ink "#ebf8fd"
+    muted "#a4c0cd"
+    accent "#76e1eb"
+    warning "#ffd37c"
+    primary "#1d5b68"
+    hover "#375b68"
+}
+
+state "menu.note" ""
+state "menu.unlocked" #false
+state "menu.sector" 0
+state "menu.cleared" #false
+state "menu.callsign_placeholder" #false
+
+extern "settings.master" "float"
+extern "settings.sfx" "float"
+extern "settings.master_label" "string"
+extern "settings.sfx_label" "string"
+extern "settings.muted" "bool"
+extern "settings.window_mode" "bool"
+extern "settings.bloom" "bool"
+extern "settings.shake" "bool"
+extern "settings.rumble" "bool"
+extern "settings.callsign" "string"
+
+style "text" {
+    color $ink
+    font-size 16
+    pointer-events "none"
+}
+
+style ".screen" {
+    width "100vw"
+    height "100vh"
+    flex-direction "column"
+    justify-content "center"
+    padding-start 32
+    padding-end 32
+    padding-top 18
+    padding-bottom 18
+    bg "#07121f8f"
+}
+
+style ".title-screen" { bg "#07121f57"; }
+
+style ".panel-row" {
+    width "100%"
+    justify-content "center"
+    overflow "hidden"
+}
+
+style ".title-row" { justify-content "start"; }
+style ".settings-row" { height 654; }
+
+style ".panel" {
+    width 376
+    flex-direction "column"
+    gap 14
+    padding 22
+    bg $panel
+    border-width 1
+    border-color $edge
+    radius 12
+    overflow "clip"
+}
+
+style ".title-panel" { width 432; }
+style ".settings-panel" { width 616; }
+
+style ".heading" {
+    color $accent
+    font-size 34
+    font-weight 600
+    flex-shrink 0
+}
+
+style ".title-heading" { font-size 42; }
+style ".settings-heading" { font-size 32; }
+style ".result-heading" { font-size 30; }
+style ".description" { color $muted; }
+
+style ".stack" {
+    flex-direction "column"
+    gap 8
+    flex-shrink 0
+}
+
+style ".intro" { gap 4; }
+
+style ".row" {
+    align-items "center"
+    gap 10
+    flex-shrink 0
+}
+
+style ".control" {
+    height 36
+    flex-shrink 0
+    bg $control
+    border-width 1
+    border-color $edge
+    radius 6
+    color $ink
+    font-size 16
+}
+
+style ".action" {
+    height 42
+    padding-top 9
+    text-align "center"
+}
+
+style ".shared-action" {
+    width 0
+    flex-grow 1
+}
+
+style ".primary" {
+    bg $primary
+    border-color $accent
+}
+
+style ".continue" {
+    bg "{menu.unlocked ? $primary : $control}"
+    border-color "{menu.unlocked ? $accent : $edge}"
+}
+
+style ".new-run" {
+    bg "{menu.unlocked ? $control : $primary}"
+    border-color "{menu.unlocked ? $edge : $accent}"
+}
+
+style ".result-title" {
+    bg "{menu.cleared ? $primary : $control}"
+    border-color "{menu.cleared ? $accent : $edge}"
+}
+
+style ".control:hover" { bg $hover; }
+style ".control:active" { bg $primary; }
+style ".control:focus-visible" { border-color $accent; }
+style ".control:disabled" { color "#7794a1"; }
+
+style ".picker" {
+    align-items "center"
+    justify-content "space-between"
+}
+
+style ".picker-arrow" {
+    width "17%"
+    height "100%"
+    align-items "center"
+    justify-content "center"
+}
+
+style ".picker-arrow-label" {
+    text-align "center"
+    color $accent
+}
+
+style ".picker-label" {
+    flex-grow 1
+    text-align "center"
+    font-size 14
+}
+
+style ".warning" {
+    color $warning
+    font-size 15
+    flex-shrink 0
+}
+
+style ".unlock-note" { font-size 14; }
+
+style ".fixed-note" {
+    height 38
+    overflow "clip"
+}
+
+style ".settings-header" { justify-content "space-between"; }
+
+style ".back" {
+    width 88
+    height 40
+    padding-top 8
+}
+
+style ".settings-scroll" {
+    height 0
+    flex-grow 1
+    flex-direction "column"
+}
+
+style ".settings-content" {
+    gap 20
+    padding-top 1
+    padding-bottom 3
+    padding-start 8
+    padding-end 16
+}
+
+style ".section-heading" {
+    color $accent
+    font-size 20
+    font-weight 600
+}
+
+style ".setting-row" { gap 12; }
+style ".binding-row" { gap 8; }
+style ".setting-label" { width "30%"; }
+style ".binding-label" { font-size 15; }
+style ".binding-header" { font-size 14; color $muted; text-align "center"; }
+
+style ".stretch-control" {
+    width 0
+    flex-grow 1
+}
+
+style ".volume-readout" {
+    width 44
+    flex-shrink 0
+    font-size 15
+    text-align "end"
+    color $muted
+}
+
+style ".volume-track" {
+    position "absolute"
+    inset-top 14
+    inset-start 0
+    height 6
+    width "100%"
+    bg "#10202a"
+    pointer-events "none"
+}
+
+style ".volume-fill" { bg $accent; }
+
+style ".volume-thumb" {
+    position "absolute"
+    inset-top 7
+    width "6%"
+    height 20
+    bg $ink
+    radius 2
+    pointer-events "none"
+}
+
+style ".toggle" {
+    width "100%"
+    padding-top 6
+    padding-start 30
+    text-align "start"
+}
+
+style ".toggle-mark" {
+    position "absolute"
+    inset-top 10
+    inset-start 6
+    width 16
+    height 16
+    border-width 1
+    border-color $muted
+    radius 2
+    pointer-events "none"
+}
+
+style ".binding" {
+    height 34
+    padding-top 6
+    font-size 14
+    wrap #false
+    overflow "clip"
+    text-align "center"
+}
+
+style ".callsign" {
+    width "100%"
+    padding-top 6
+    padding-start 10
+    padding-end 10
+    wrap #false
+    overflow "clip"
+}
+
+style ".callsign:focus" { border-color $accent; }
+
+style ".callsign-placeholder" {
+    position "absolute"
+    inset-top 7
+    inset-start 11
+    color $muted
+}
+
+template "Title" {
+    box id="menu-title" class="screen title-screen" {
+        box class="panel-row title-row" {
+            box class="panel title-panel" {
+                box class="stack intro" {
+                    text id="menu-heading" class="heading title-heading" value="NIGHT RELAY"
+                    text class="description" value="Collect the power cells and reach the extraction gate."
+                }
+                box class="row" {
+                    button id="continue" class="control action shared-action continue" label="Continue" disabled="{!menu.unlocked}" on-click="continue"
+                    button id="new-run" class="control action shared-action new-run" label="New run" on-click="new-run"
+                }
+                box class="stack" {
+                    text value="Select sector" font-size=15
+                    box id="sector-picker" class="control picker" height=38 focusable=#true bind:selected="{menu.sector}" {
+                        box id="picker-previous" class="picker-arrow" {
+                            text class="picker-arrow-label" value="<"
+                        }
+                        text class="picker-label" value="{menu.sector == 1 ? 'Sector 2' : 'Sector 1'}"
+                        box id="picker-next" class="picker-arrow" {
+                            text class="picker-arrow-label" value=">"
+                        }
+                    }
+                    button id="launch-sector" class="control action" label="Launch sector" on-click="launch-sector"
+                    if "{!menu.unlocked}" {
+                        text class="warning unlock-note" value="Clear Sector 1 to unlock Sector 2."
+                    }
+                }
+                box class="row" {
+                    button id="settings" class="control action shared-action" label="Settings" on-click="settings"
+                    button id="quit" class="control action shared-action" label="Quit" on-click="quit"
+                }
+                text id="menu-note" class="warning" value="{menu.note}"
+            }
+        }
+    }
+}
+
+template "Paused" {
+    box id="menu-paused" class="screen" {
+        box class="panel-row" {
+            box class="panel" {
+                text id="menu-heading" class="heading" value="Flight paused"
+                button id="resume" class="control action primary" label="Resume" on-click="resume"
+                button id="retry" class="control action" label="Restart sector" on-click="retry"
+                button id="settings" class="control action" label="Settings" on-click="settings"
+                box class="row" {
+                    button id="title" class="control action shared-action" label="Return to title" on-click="title"
+                    button id="quit" class="control action shared-action" label="Quit" on-click="quit"
+                }
+                text id="menu-note" class="warning" value="{menu.note}"
+            }
+        }
+    }
+}
+
+template "Result" {
+    box id="menu-result" class="screen" {
+        box class="panel-row" {
+            box class="panel" {
+                text id="menu-heading" class="heading result-heading" \
+                    value="{menu.cleared ? 'Extraction complete' : 'Signal lost'}" \
+                    color="{menu.cleared ? $accent : $warning}"
+                text id="menu-note" class="warning" value="{menu.note}"
+                if "{!menu.cleared}" {
+                    button id="retry" class="control action primary" label="Retry sector" on-click="retry"
+                }
+                button id="title" class="control action result-title" label="Return to title" on-click="title"
+            }
+        }
+    }
+}
+
+template "BindingRow" {
+    box class="row binding-row" {
+        text class="setting-label binding-label" value="{name}"
+        slot "default"
+    }
+}
+
+template "Settings" {
+    box id="menu-settings" class="screen" on-cancel="back" {
+        box class="panel-row settings-row" {
+            box class="panel settings-panel" {
+                box class="row settings-header" {
+                    text id="menu-heading" class="heading settings-heading" value="Settings"
+                    button id="back" class="control action back" label="Back" on-click="back"
+                }
+                scroll_view id="settings-scroll" class="settings-scroll" {
+                    box class="stack settings-content" {
+                        box class="stack" {
+                            text class="section-heading" value="Audio"
+                            box class="row setting-row" {
+                                text class="setting-label" value="Master volume"
+                                box id="master" class="control stretch-control" focusable=#true bind:gain="{settings.master}" {
+                                    box class="volume-track"
+                                    box class="volume-track volume-fill" width="{settings.master * 100}%"
+                                    box class="volume-thumb" inset-start="{settings.master * 94}%"
+                                }
+                                text class="volume-readout" value="{settings.master_label}"
+                            }
+                            box class="row setting-row" {
+                                text class="setting-label" value="Effects volume"
+                                box id="sfx" class="control stretch-control" focusable=#true bind:gain="{settings.sfx}" {
+                                    box class="volume-track"
+                                    box class="volume-track volume-fill" width="{settings.sfx * 100}%"
+                                    box class="volume-thumb" inset-start="{settings.sfx * 94}%"
+                                }
+                                text class="volume-readout" value="{settings.sfx_label}"
+                            }
+                            box {
+                                button id="muted" class="control toggle" label="Mute audio" bind:checked="{settings.muted}"
+                                box class="toggle-mark" bg="{settings.muted ? $accent : $control}"
+                            }
+                        }
+                        box class="stack" {
+                            text class="section-heading" value="Video"
+                            box class="row setting-row" {
+                                text class="setting-label" value="Window mode"
+                                box id="window-mode" class="control picker stretch-control" focusable=#true bind:selected="{settings.window_mode}" {
+                                    box id="picker-previous" class="picker-arrow" {
+                                        text class="picker-arrow-label" value="<"
+                                    }
+                                    text class="picker-label" value="{settings.window_mode ? 'Borderless' : 'Windowed'}"
+                                    box id="picker-next" class="picker-arrow" {
+                                        text class="picker-arrow-label" value=">"
+                                    }
+                                }
+                            }
+                            box {
+                                button id="bloom" class="control toggle" label="Bloom" bind:checked="{settings.bloom}"
+                                box class="toggle-mark" bg="{settings.bloom ? $accent : $control}"
+                            }
+                            box {
+                                button id="shake" class="control toggle" label="Camera shake" bind:checked="{settings.shake}"
+                                box class="toggle-mark" bg="{settings.shake ? $accent : $control}"
+                            }
+                        }
+                        box class="stack" {
+                            text class="section-heading" value="Controls"
+                            box {
+                                button id="rumble" class="control toggle" label="Controller vibration" bind:checked="{settings.rumble}"
+                                box class="toggle-mark" bg="{settings.rumble ? $accent : $control}"
+                            }
+                            box class="row binding-row" {
+                                box class="setting-label"
+                                text class="stretch-control binding-header" value="Keyboard"
+                                text class="stretch-control binding-header" value="Gamepad"
+                            }
+                            use "BindingRow" name="Up" {
+                                button id="rebind-up-keyboard" class="control stretch-control binding" label="{bindings.up_keyboard}" on-click="rebind-up-keyboard"
+                                button id="rebind-up-gamepad" class="control stretch-control binding" label="{bindings.up_gamepad}" on-click="rebind-up-gamepad"
+                            }
+                            use "BindingRow" name="Down" {
+                                button id="rebind-down-keyboard" class="control stretch-control binding" label="{bindings.down_keyboard}" on-click="rebind-down-keyboard"
+                                button id="rebind-down-gamepad" class="control stretch-control binding" label="{bindings.down_gamepad}" on-click="rebind-down-gamepad"
+                            }
+                            use "BindingRow" name="Left" {
+                                button id="rebind-left-keyboard" class="control stretch-control binding" label="{bindings.left_keyboard}" on-click="rebind-left-keyboard"
+                                button id="rebind-left-gamepad" class="control stretch-control binding" label="{bindings.left_gamepad}" on-click="rebind-left-gamepad"
+                            }
+                            use "BindingRow" name="Right" {
+                                button id="rebind-right-keyboard" class="control stretch-control binding" label="{bindings.right_keyboard}" on-click="rebind-right-keyboard"
+                                button id="rebind-right-gamepad" class="control stretch-control binding" label="{bindings.right_gamepad}" on-click="rebind-right-gamepad"
+                            }
+                            use "BindingRow" name="Restart" {
+                                button id="rebind-restart-keyboard" class="control stretch-control binding" label="{bindings.restart_keyboard}" on-click="rebind-restart-keyboard"
+                                button id="rebind-restart-gamepad" class="control stretch-control binding" label="{bindings.restart_gamepad}" on-click="rebind-restart-gamepad"
+                            }
+                            use "BindingRow" name="Pause" {
+                                button id="rebind-pause-keyboard" class="control stretch-control binding" label="{bindings.pause_keyboard}" on-click="rebind-pause-keyboard"
+                                button id="rebind-pause-gamepad" class="control stretch-control binding" label="{bindings.pause_gamepad}" on-click="rebind-pause-gamepad"
+                            }
+                            button id="reset-defaults" class="control action" label="Restore default bindings" on-click="reset-defaults"
+                        }
+                        box class="stack" {
+                            text class="section-heading" value="Callsign"
+                            box {
+                                text-input id="callsign" class="control callsign" bind:value="{settings.callsign}"
+                                if "{menu.callsign_placeholder}" {
+                                    text class="callsign-placeholder" value="Callsign"
+                                }
+                            }
+                        }
+                    }
+                }
+                text id="menu-note" class="warning fixed-note" value="{menu.note}"
+            }
+        }
+    }
+}

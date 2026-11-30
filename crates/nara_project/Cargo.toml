@@ -28,7 +28,7 @@ nara_reflect = { workspace = true, optional = true, features = ["serde"] }
 nara_render_2d = { workspace = true, optional = true, features = ["animation-authoring", "material-authoring", "shader-wesl"] }
 nara_render_core = { workspace = true, optional = true, features = ["shader-wesl"] }
 nara_scene = { workspace = true, optional = true, features = ["cook"] }
-nara_ui = { workspace = true, optional = true }
+nara_ui = { workspace = true, optional = true, features = ["fret-authoring"] }
 serde_json = { workspace = true, optional = true }
 tempfile = { version = "3.27", optional = true }
 thiserror = { workspace = true, optional = true }

@@ -12,7 +12,7 @@ use crate::simulation::{
     Phase, Pulse, RELAY_CENTER, RIDGE_CENTER, RIDGE_HALF, Run, WALLS,
 };
 
-use super::look_rotation;
+use super::{TERMINAL_POSITION, TERMINAL_SIZE, look_rotation};
 
 #[derive(Component)]
 struct PowerCell;
@@ -228,6 +228,13 @@ fn spawn_structure(world: &mut World, root: Entity, parts: &Parts) {
             Vec3::new(0.19, 2.87, 0.31),
         );
     }
+    parts.block(
+        world,
+        root,
+        steel,
+        TERMINAL_POSITION - Vec3::Z * 0.05,
+        (TERMINAL_SIZE + Vec2::splat(0.07)).extend(0.09),
+    );
 }
 
 fn spawn_gate(world: &mut World, gate: Entity, parts: &Parts) {

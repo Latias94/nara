@@ -17,3 +17,5 @@ pub use self::wesl::{
     LoweredWesl, WeslError, WeslSource, compile_wesl, lower_wesl, validate_shader_wgsl,
     wesl_library_fingerprint,
 };
+#[cfg(feature = "shader-wesl")]
+pub use self::wgsl::{parse_wgsl, validate_wgsl};

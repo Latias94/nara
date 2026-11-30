@@ -18,9 +18,14 @@ pub enum NpakEntryKind {
     Model = 14,
     /// A complete, validated WGSL module for post-processing.
     PostProcessShader = 15,
+    /// An entry Fret document and its transitive authored dependencies.
+    FretBundle = 16,
+    /// Named sprite regions and references to cooked atlas images.
+    FretAtlas = 17,
+    /// A complete cooked WGSL module with Fret's `QUAD_SHADER_PRELUDE` prepended.
+    FretShader = 18,
 }
 
-#[cfg(feature = "cooked")]
 impl NpakEntryKind {
     pub(crate) const fn from_wire(tag: u64) -> Option<Self> {
         match tag {
@@ -39,6 +44,9 @@ impl NpakEntryKind {
             13 => Some(Self::Material3d),
             14 => Some(Self::Model),
             15 => Some(Self::PostProcessShader),
+            16 => Some(Self::FretBundle),
+            17 => Some(Self::FretAtlas),
+            18 => Some(Self::FretShader),
             _ => None,
         }
     }

@@ -1,0 +1,147 @@
+use std::{collections::BTreeMap, sync::LazyLock};
+
+use fret_render::QUAD_SHADER_PRELUDE;
+use nara_asset::{
+    AssetImporter, ImportContext, ImportError, ImportedBundle, NpakEntryKind,
+    fret::MAX_FRET_SHADER_BYTES,
+};
+use nara_render_core::shader::{
+    WeslSource, lower_wesl, parse_wgsl, validate_wgsl, wesl_library_fingerprint,
+};
+
+pub(super) struct ShaderImporter;
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ShaderSettings {
+    features: BTreeMap<String, bool>,
+}
+
+impl AssetImporter for ShaderImporter {
+    fn id(&self) -> &str {
+        "nara.fret-shader"
+    }
+
+    fn version(&self) -> &str {
+        static VERSION: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "nara.fret-shader.v1.{}.{}",
+                wesl_library_fingerprint(),
+                blake3::hash(QUAD_SHADER_PRELUDE.as_bytes()),
+            )
+        });
+        VERSION.as_str()
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &["ui.wgsl", "ui.wesl"]
+    }
+
+    fn source_limit(&self) -> usize {
+        MAX_FRET_SHADER_BYTES
+    }
+
+    fn import(
+        &self,
+        bytes: &[u8],
+        context: &ImportContext<'_>,
+    ) -> Result<ImportedBundle, ImportError> {
+        let text = std::str::from_utf8(bytes).map_err(ImportError::adapter)?;
+        let project = context
+            .dependency_io()
+            .ok_or(ImportError::NoProjectSource)?;
+        let path = project.entry_path();
+        let source = if path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("wesl"))
+        {
+            let settings = if context.meta().settings::<()>().is_ok() {
+                ShaderSettings::default()
+            } else {
+                context
+                    .meta()
+                    .settings::<ShaderSettings>()
+                    .map_err(ImportError::adapter)?
+            };
+            let features: Vec<_> = settings
+                .features
+                .iter()
+                .map(|(key, &value)| (key.as_str(), value))
+                .collect();
+            let wesl = lower_wesl(
+                WeslSource::new(path, text).with_features(&features),
+                |path, limit| {
+                    let data = project
+                        .read_path(path, limit)
+                        .map_err(|error| error.to_string())?;
+                    String::from_utf8(data).map_err(|error| error.to_string())
+                },
+            )
+            .map_err(ImportError::adapter)?;
+            let assembled = assemble(wesl.wgsl());
+            let offset = QUAD_SHADER_PRELUDE.len() + 1;
+            check_size(&assembled).map_err(ImportError::adapter)?;
+            let module = wesl
+                .parse_assembled(&assembled, offset)
+                .map_err(ImportError::adapter)?;
+            wesl.validate_assembled(&module, &assembled, offset)
+                .map_err(ImportError::adapter)?;
+            validate_material_interface(&module).map_err(ImportError::adapter)?;
+            assembled
+        } else {
+            let assembled = assemble(text);
+            validate_fret_shader(&assembled).map_err(ImportError::adapter)?;
+            assembled
+        };
+        Ok(ImportedBundle::primary_only(
+            context.source_id(),
+            NpakEntryKind::FretShader,
+            source.into_bytes(),
+            Vec::new(),
+        ))
+    }
+}
+
+fn assemble(body: &str) -> String {
+    format!("{QUAD_SHADER_PRELUDE}\n{body}")
+}
+
+fn check_size(wgsl: &str) -> Result<(), String> {
+    if wgsl.len() > MAX_FRET_SHADER_BYTES {
+        return Err("Fret shader exceeds the 1 MiB limit".into());
+    }
+    Ok(())
+}
+
+/// Validates a complete Fret custom quad WGSL module for the cooked runtime path.
+pub fn validate_fret_shader(wgsl: &str) -> Result<(), String> {
+    check_size(wgsl)?;
+    let module = parse_wgsl(wgsl)?;
+    validate_wgsl(&module, wgsl)?;
+    validate_material_interface(&module)
+}
+
+fn validate_material_interface(module: &naga::Module) -> Result<(), String> {
+    for (name, stage) in [
+        ("vs_main", naga::ShaderStage::Vertex),
+        ("fs_main", naga::ShaderStage::Fragment),
+    ] {
+        if !module
+            .entry_points
+            .iter()
+            .any(|entry| entry.name == name && entry.stage == stage)
+        {
+            return Err(format!(
+                "Fret material requires {stage:?} entry point '{name}'"
+            ));
+        }
+    }
+    if module.global_variables.iter().any(|(_, variable)| {
+        variable
+            .binding
+            .is_some_and(|binding| binding.group > 1 || binding.binding != 0)
+    }) {
+        return Err("Fret materials use the standard groups 0 and 1 with binding 0".into());
+    }
+    Ok(())
+}

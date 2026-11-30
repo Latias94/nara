@@ -10,7 +10,7 @@ use nara::{
     },
     input::{InputSeatId, InputWindowId},
     prelude::*,
-    ui::{UiActionEvent, UiWidgetEvent},
+    ui::{FretAction, UiActionEvent, UiId, UiValue, core::EditPhase},
 };
 
 use crate::{
@@ -91,7 +91,7 @@ impl MenuFlow {
             .map(|page| View::mount(world, page, &settings, unlocked, selected, &note))
             .transpose()?;
         if let Some(previous) = self.view.take() {
-            world.despawn(previous.root());
+            previous.unmount(world);
         }
         if self.capture.take().is_some() {
             world.resource_mut::<InputCapture>().cancel();
@@ -133,6 +133,10 @@ impl MenuFlow {
     fn set_note(&mut self, note: impl Into<String>) {
         self.note = note.into();
         self.sync_view = true;
+    }
+
+    pub(super) fn ui_id(&self) -> Option<UiId> {
+        self.view.as_ref().map(View::id)
     }
 
     fn request_sector(&mut self, world: &mut World, sector: Sector) -> SystemResult {
@@ -210,68 +214,52 @@ impl MenuFlow {
         }
     }
 
-    fn widget(&mut self, world: &mut World, event: UiWidgetEvent) -> SystemResult {
-        let Some(view) = &self.view else {
-            return Ok(());
-        };
-        if !in_view(world, view.root(), event.target()) {
-            return Ok(());
-        }
-        match event {
-            UiWidgetEvent::Focused { .. } => play_menu_sound(world, false),
-            UiWidgetEvent::Clicked { .. } => play_menu_sound(world, true),
-            _ => {}
-        }
-        if !matches!(self.screen, Screen::Settings(_)) {
-            return Ok(());
-        }
-        let Some(control) = view.setting(event.target()) else {
-            return Ok(());
-        };
+    fn apply_setting(&mut self, world: &mut World, control: SettingControl, value: UiValue) {
         let mut settings = world.resource_mut::<Settings>();
-        match (control, event) {
-            (SettingControl::Master, UiWidgetEvent::SliderChanged { value, .. }) => {
-                settings.master = value
-            }
-            (SettingControl::Sfx, UiWidgetEvent::SliderChanged { value, .. }) => {
-                settings.sfx = value
-            }
-            (SettingControl::Muted, UiWidgetEvent::Toggled { checked, .. }) => {
-                settings.muted = checked
-            }
-            (SettingControl::WindowMode, UiWidgetEvent::OptionChanged { selected, .. }) => {
-                settings.borderless = selected == 1
-            }
-            (SettingControl::Bloom, UiWidgetEvent::Toggled { checked, .. }) => {
-                settings.bloom = checked
-            }
-            (SettingControl::Shake, UiWidgetEvent::Toggled { checked, .. }) => {
-                settings.shake = checked
-            }
-            (SettingControl::Rumble, UiWidgetEvent::Toggled { checked, .. }) => {
-                settings.rumble = checked
-            }
-            (SettingControl::Callsign, UiWidgetEvent::TextChanged { value, .. }) => {
-                settings.set_callsign(&value)
-            }
-            (SettingControl::Callsign, UiWidgetEvent::TextSubmitted { value, .. }) => {
-                settings.set_callsign(&value);
-                settings::save(world)?;
-            }
-            _ => return Ok(()),
+        match (control, value) {
+            (SettingControl::Master, UiValue::F64(value)) => settings.master = value as f32,
+            (SettingControl::Sfx, UiValue::F64(value)) => settings.sfx = value as f32,
+            (SettingControl::Muted, UiValue::Bool(value)) => settings.muted = value,
+            (SettingControl::WindowMode, UiValue::Bool(value)) => settings.borderless = value,
+            (SettingControl::Bloom, UiValue::Bool(value)) => settings.bloom = value,
+            (SettingControl::Shake, UiValue::Bool(value)) => settings.shake = value,
+            (SettingControl::Rumble, UiValue::Bool(value)) => settings.rumble = value,
+            (SettingControl::Callsign, UiValue::Str(value)) => settings.set_callsign(&value),
+            _ => return,
         }
         self.sync_view = true;
-        Ok(())
     }
 
     fn action(&mut self, world: &mut World, event: UiActionEvent) -> SystemResult {
-        let Some(view) = &self.view else {
+        let Some(view) = self.view.as_ref().filter(|view| view.id() == event.ui) else {
             return Ok(());
         };
-        if !in_view(world, view.root(), event.target()) {
+        let Some(action) = event.name.as_deref() else {
+            return Ok(());
+        };
+        match event.action {
+            FretAction::SetPath {
+                value,
+                phase: EditPhase::Commit,
+                ..
+            } => {
+                if let Some(control) = view.setting(action) {
+                    self.apply_setting(world, control, value);
+                }
+                return Ok(());
+            }
+            FretAction::Trigger { .. } => {}
+            _ => return Ok(()),
+        }
+        if action == "menu-focus" {
+            play_menu_sound(world, false);
             return Ok(());
         }
-        let action = event.action().as_str();
+        if action == "callsign-submit" {
+            settings::save(world)?;
+            return Ok(());
+        }
+        play_menu_sound(world, true);
         if action == "quit" {
             world.resource_mut::<AppExitRequests>().request_exit();
             return Ok(());
@@ -322,8 +310,8 @@ impl MenuFlow {
                 world.resource_mut::<Settings>().reset_bindings();
                 self.set_note("Default bindings restored.");
             }
-            (Screen::Settings(_), "rebind") if self.capture.is_none() => {
-                if let Some(slot) = view.binding(event.target()) {
+            (Screen::Settings(_), binding) if self.capture.is_none() => {
+                if let Some(slot) = view.binding(binding) {
                     world
                         .resource_mut::<InputCapture>()
                         .begin_button_capture(InputWindowId::PRIMARY, InputSeatId::PRIMARY);
@@ -358,7 +346,6 @@ pub(super) fn install(world: &mut World) -> SystemResult {
 
 #[derive(Default)]
 pub(super) struct MenuReaders {
-    widget: MessageCursor<UiWidgetEvent>,
     actions: MessageCursor<UiActionEvent>,
 }
 
@@ -366,11 +353,6 @@ pub(super) fn route(world: &mut World, mut readers: Local<MenuReaders>) -> Syste
     if !world.contains_resource::<MenuFlow>() {
         return Ok(());
     }
-    let widget = readers
-        .widget
-        .read(world.resource::<Messages<UiWidgetEvent>>())
-        .cloned()
-        .collect::<Vec<_>>();
     let actions = readers
         .actions
         .read(world.resource::<Messages<UiActionEvent>>())
@@ -379,18 +361,18 @@ pub(super) fn route(world: &mut World, mut readers: Local<MenuReaders>) -> Syste
     world.resource_scope(|world, mut flow: Mut<MenuFlow>| {
         flow.read_capture(world);
         let initial = flow.screen;
-        for event in widget {
-            flow.widget(world, event)?;
-        }
         for event in actions {
             flow.action(world, event)?;
         }
-        if initial == Screen::Playing
-            && flow.screen == Screen::Playing
+        if initial == flow.screen
             && world.resource::<Campaign>().pending.is_none()
             && world.resource::<ActionState>().just_pressed("pause")
         {
-            flow.show(world, Screen::Paused, String::new())?;
+            match flow.screen {
+                Screen::Playing => flow.show(world, Screen::Paused, String::new())?,
+                Screen::Paused => flow.show(world, Screen::Playing, String::new())?,
+                _ => {}
+            }
         }
         flow.refresh_view(world)
     })
@@ -433,16 +415,6 @@ impl FlightClock {
     }
 }
 
-fn in_view(world: &World, root: Entity, mut target: Entity) -> bool {
-    while target != root {
-        let Some(parent) = world.get::<ChildOf>(target) else {
-            return false;
-        };
-        target = parent.parent();
-    }
-    true
-}
-
 fn play_menu_sound(world: &mut World, confirm: bool) {
     let sounds = world.resource::<MenuSounds>();
     let handle = if confirm {
@@ -472,7 +444,13 @@ mod tests {
     #[test]
     fn returning_to_title_stops_flight_audio_while_menu_audio_plays() {
         let mut app = App::new();
-        app.add_plugins((AssetPlugin, AudioPlugin::mock())).unwrap();
+        app.add_plugins((
+            AssetPlugin,
+            AudioPlugin::mock(),
+            nara::input::InputPlugin,
+            nara::ui::UiPlugin,
+        ))
+        .unwrap();
         let world = app.world_mut().unwrap();
         let instance = SceneManager::default().load_scene(Sector::One.asset().unwrap());
         world.insert_resource(ArenaInstance(instance));

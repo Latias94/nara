@@ -20,7 +20,7 @@ use nara::{
         prepare_asset_product, set_runtime_asset_source,
     },
     audio::AudioClipLoader,
-    ecs::{Mut, bevy_ecs::error::Result as SystemResult, schedule::IntoScheduleConfigs},
+    ecs::{Mut, NonSend, bevy_ecs::error::Result as SystemResult, schedule::IntoScheduleConfigs},
     prelude::*,
     render_wgpu::desktop::DesktopPresentation,
     render2d::{
@@ -42,6 +42,7 @@ use nara::{
         cooked::PreparedScene,
     },
     tasks::{Task, io_pool},
+    ui::{Ui, UiPresentation},
 };
 use nara_asset::watch::{AssetWatcher, RELOAD_RETRY_DELAYS, is_transient_reload_error};
 
@@ -52,7 +53,7 @@ use crate::{
     simulation::{bind_arena, validate_arena},
 };
 
-use super::{DesktopHudPresentation, open_development_assets, presented_game, world::dress_arena};
+use super::{hud::HudState, open_development_assets, presented_game, world::dress_arena};
 
 #[derive(Resource)]
 pub(super) struct Reload {
@@ -345,11 +346,7 @@ impl Reload {
         )
     }
 
-    pub fn observe(
-        &self,
-        presentation: &DesktopPresentation,
-        hud: Option<&DesktopHudPresentation>,
-    ) {
+    pub fn observe(&self, presentation: &DesktopPresentation, hud: Option<UiPresentation>) {
         let Some(report) = &self.report else { return };
         let Some((frame, _)) = presented_game(presentation, hud) else {
             return;
@@ -577,10 +574,11 @@ fn reload_if_changed(world: &mut World) -> SystemResult {
 
 fn observe_presentation(
     presentation: Res<DesktopPresentation>,
-    hud: Option<Res<DesktopHudPresentation>>,
+    ui: NonSend<Ui>,
+    hud: Option<Res<HudState>>,
     reload: Res<Reload>,
 ) {
-    reload.observe(&presentation, hud.as_deref());
+    reload.observe(&presentation, hud.and_then(|hud| ui.presentation(hud.id())));
 }
 
 fn primary_handle<T: Asset>(

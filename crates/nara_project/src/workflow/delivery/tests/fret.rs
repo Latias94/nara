@@ -1,0 +1,113 @@
+use std::{fs, path::Path};
+
+use nara_asset::{
+    cooked::{NpakArchive, NpakEntryKind},
+    fret::{FretAtlasAsset, FretDocumentAsset, FretShaderAsset},
+};
+
+use super::{ProjectTrust, cook_project, fixture};
+
+const HUD: &str = "0193a100-1111-7000-8000-000000000071";
+const ATLAS: &str = "0193a100-1111-7000-8000-000000000072";
+const SHADER: &str = "0193a100-1111-7000-8000-000000000073";
+const COMPONENT: &str = "0193a100-1111-7000-8000-000000000074";
+
+fn write(root: &Path, name: &str, id: &str, importer: &str, source: &str) {
+    fs::write(root.join(name), source).unwrap();
+    fs::write(
+        root.join(format!("{name}.meta")),
+        format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+    )
+    .unwrap();
+}
+
+#[test]
+fn cook_packages_a_fret_template_atlas_image_and_complete_shader() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    fixture(project);
+    fs::write(
+        project.join("nara.toml"),
+        format!(
+            "[project]\nname = 'Fret fixture'\nversion = '0.1.0'\n[delivery]\nassets = ['{HUD}']\n"
+        ),
+    )
+    .unwrap();
+    let assets = project.join("assets");
+    write(
+        &assets,
+        "hud.fret",
+        HUD,
+        "nara.fret",
+        r#"
+        import "panel.fret" as=child
+        template Hud {
+            use "child::Panel"
+            custom width=20 height=20 material="pulse.ui.wesl"
+        }
+    "#,
+    );
+    write(
+        &assets,
+        "panel.fret",
+        COMPONENT,
+        "nara.fret",
+        r#"
+        template Panel { sprite width=10 height=10 texture="status.atlas.json#tile"; }
+    "#,
+    );
+    write(
+        &assets,
+        "status.atlas.json",
+        ATLAS,
+        "nara.fret-atlas",
+        r#"{
+        "frames": {"tile": {"frame": {"x": 0, "y": 0, "w": 16, "h": 16}}},
+        "meta": {"image": "pixel.png", "size": {"w": 16, "h": 16}}
+    }"#,
+    );
+    write(
+        &assets,
+        "pulse.ui.wesl",
+        SHADER,
+        "nara.fret-shader",
+        r#"
+        import nara::core::math::unit;
+        @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
+            return quad_vertex(vertex, instance, 0.0);
+        }
+        @fragment fn fs_main(input: QuadVertex) -> @location(0) vec4f {
+            if outside_clip(input, instances[input.instance].clip_rect) { discard; }
+            return target_color(vec4f(unit(vec3f(1.0), vec3f(0.0)), 1.0));
+        }
+    "#,
+    );
+
+    let report = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    let archive = NpakArchive::from_bytes(fs::read(report.archive).unwrap()).unwrap();
+    let read = |id: &str, kind| archive.read_kind(id.parse().unwrap(), kind).unwrap();
+    let doc = FretDocumentAsset::from_cooked(&read(HUD, NpakEntryKind::FretBundle)).unwrap();
+    assert!(doc.document("panel.fret").is_some());
+    assert!(archive.entry(COMPONENT.parse().unwrap()).is_none());
+    assert_eq!(
+        doc.resource("pulse.ui.wesl").unwrap().kind,
+        NpakEntryKind::FretShader
+    );
+    assert_eq!(
+        doc.resource("status.atlas.json").unwrap().kind,
+        NpakEntryKind::FretAtlas
+    );
+
+    let atlas = FretAtlasAsset::from_cooked(&read(ATLAS, NpakEntryKind::FretAtlas)).unwrap();
+    assert_eq!(atlas.sprite("tile").unwrap().uv, [0.0, 0.0, 1.0, 1.0]);
+    assert!(
+        archive
+            .read_product_kind(atlas.pages()[0].image, NpakEntryKind::Image)
+            .is_ok()
+    );
+    let shader = FretShaderAsset::from_cooked(&read(SHADER, NpakEntryKind::FretShader)).unwrap();
+    assert!(shader.wgsl().contains("struct QuadVertex"));
+    assert!(!shader.wgsl().contains("import "));
+    nara_ui::authoring::validate_fret_shader(shader.wgsl()).unwrap();
+    nara_ui::load_fret_blueprint(&doc).unwrap();
+}

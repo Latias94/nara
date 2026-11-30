@@ -15,7 +15,7 @@ use nara::{
     render2d::{animation::SpriteAnimationUpdateSet, sprite::SpriteSourceHydrationSet},
     save::{SaveError, SaveStore},
     scene::spatial::propagate_spatial,
-    ui::hud::DesktopHudPresentation,
+    ui::{Ui, UiPresentation},
     window::WindowId,
 };
 
@@ -229,45 +229,48 @@ fn desktop_app(
     register_scene_roles(&mut app)?;
     app.insert_resource(world::post_process())?;
     settings::install(app.world_mut()?, settings_store).map_err(|error| error.to_string())?;
-    app.add_systems(Startup, (hud::setup, hud::update).chain())?
-        .add_systems(
-            FrameIntent,
-            (menu::route, settings::apply, read_controls)
-                .chain()
-                .in_set(FrameIntentSet::Collect),
-        )?
-        .add_systems(FrameCleanup, menu::save_on_exit)?
-        .add_systems(Update, world::update_fade)?
-        .add_systems(
-            CoreStage::PostUpdate,
-            hud::update.run_if(resource_exists::<menu::MenuFlow>),
-        )?
-        .add_systems(
-            CoreStage::TaskUpdate,
+    app.add_systems(
+        Startup,
+        (hud::setup, fonts::register_hud, hud::update).chain(),
+    )?
+    .add_systems(
+        FrameIntent,
+        (menu::route, settings::apply, read_controls)
+            .chain()
+            .in_set(FrameIntentSet::Collect),
+    )?
+    .add_systems(FrameCleanup, menu::save_on_exit)?
+    .add_systems(Update, world::update_fade)?
+    .add_systems(
+        CoreStage::PostUpdate,
+        hud::update.run_if(resource_exists::<menu::MenuFlow>),
+    )?
+    .add_systems(
+        CoreStage::TaskUpdate,
+        (
+            world::dress_arena
+                .after(resolve_switch)
+                .after(SpriteSourceHydrationSet),
+            menu::settle_scene.after(world::dress_arena),
             (
-                world::dress_arena
-                    .after(resolve_switch)
-                    .after(SpriteSourceHydrationSet),
-                menu::settle_scene.after(world::dress_arena),
-                (
-                    propagate_spatial,
-                    hud::update.run_if(not(resource_exists::<menu::MenuFlow>)),
-                )
-                    .after(world::dress_arena)
-                    .run_if(resource_changed::<ArenaInstance>),
-            ),
-        )?
-        .add_systems(
-            FixedUpdate,
-            (
-                world::update_appearance
-                    .before(SpatialSet::AfterFixed)
-                    .before(SpriteAnimationUpdateSet)
-                    .run_if(gameplay_active),
+                propagate_spatial,
                 hud::update.run_if(not(resource_exists::<menu::MenuFlow>)),
             )
-                .in_set(FixedUpdateSet::Finalize),
-        )?;
+                .after(world::dress_arena)
+                .run_if(resource_changed::<ArenaInstance>),
+        ),
+    )?
+    .add_systems(
+        FixedUpdate,
+        (
+            world::update_appearance
+                .before(SpatialSet::AfterFixed)
+                .before(SpriteAnimationUpdateSet)
+                .run_if(gameplay_active),
+            hud::update.run_if(not(resource_exists::<menu::MenuFlow>)),
+        )
+            .in_set(FixedUpdateSet::Finalize),
+    )?;
     Ok(app)
 }
 
@@ -295,13 +298,14 @@ fn read_controls(
     }
 }
 
-fn presented_hud_glyphs(
-    frame: &DesktopPresentedFrame,
-    hud: Option<&DesktopHudPresentation>,
-) -> u64 {
-    hud.and_then(|hud| hud.latest)
-        .filter(|hud| hud.window == frame.window && hud.frame_index == frame.frame_index)
-        .map_or(0, |hud| hud.glyph_count)
+fn presented_hud_glyphs(frame: &DesktopPresentedFrame, hud: Option<UiPresentation>) -> u64 {
+    hud.filter(|hud| hud.window == frame.window && hud.frame_index == frame.frame_index)
+        .map_or(0, |hud| hud.work.glyphs as u64)
+}
+
+fn hud_presentation(world: &World) -> Option<UiPresentation> {
+    let hud = world.get_resource::<hud::HudState>()?;
+    world.get_non_send::<Ui>()?.presentation(hud.id())
 }
 
 fn is_game_frame(frame: &DesktopPresentedFrame, glyphs: u64) -> bool {
@@ -313,7 +317,7 @@ fn is_game_frame(frame: &DesktopPresentedFrame, glyphs: u64) -> bool {
 
 fn presented_game(
     presentation: &DesktopPresentation,
-    hud: Option<&DesktopHudPresentation>,
+    hud: Option<UiPresentation>,
 ) -> Option<(DesktopPresentedFrame, u64)> {
     let frame = presentation.latest()?;
     let glyphs = presented_hud_glyphs(&frame, hud);

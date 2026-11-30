@@ -197,5 +197,5 @@ pub mod prelude {
         components::{AnimationSource, SpriteAnimatorSource, TilemapSource},
     };
     #[cfg(feature = "runtime-ui")]
-    pub use nara_ui::{UiNode, UiRoot, UiRuntimeKey, UiText};
+    pub use nara_ui::{Ui, UiDocument, UiId, UiSurfaceMode};
 }

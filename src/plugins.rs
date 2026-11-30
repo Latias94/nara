@@ -208,12 +208,6 @@ mod desktop {
         plugins: PluginGroupBuilder,
         window: nara_window::Window,
     ) -> PluginGroupBuilder {
-        #[cfg(feature = "presentation-ui")]
-        let primary_ui = primary_ui::definition(
-            window.resolution.physical_width,
-            window.resolution.physical_height,
-        );
-
         let plugins = plugins
             .add_definition(nara_window::plugin(Some(window)))
             .add_default::<nara_render_core::RenderPlugin>()
@@ -226,82 +220,7 @@ mod desktop {
         let plugins = plugins
             .add_default::<nara_render_core::image::ImagePreparePlugin>()
             .add_default::<nara_render_2d::sprite_render::SpriteRenderPlugin>();
-        #[cfg(feature = "presentation-ui")]
-        let plugins = plugins.add_definition(primary_ui);
         plugins
-    }
-
-    #[cfg(feature = "presentation-ui")]
-    mod primary_ui {
-        use nara_app::{
-            App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginDefinition,
-            PluginDefinitionId, PluginError, PluginId,
-        };
-        use nara_ecs::schedule::IntoScheduleConfigs;
-        use nara_input::{InputPointerId, InputSeatId, InputSet, InputWindowId};
-        use nara_ui::{
-            UiPrimarySurfaceMetrics, UiSurfaceEndpoint, UiSurfaceId, UiSurfaceSlot,
-            install_ui_surface,
-        };
-
-        const ID: PluginId = PluginId::new("nara.primary-ui-surface");
-        const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime)
-            .requires_plugins(&[nara_window::WINDOW_PLUGIN_ID]);
-        struct PrimaryUi(UiPrimarySurfaceMetrics);
-
-        impl Plugin for PrimaryUi {
-            fn declaration() -> &'static PluginDeclaration {
-                &DECLARATION
-            }
-
-            fn build(&self, _app: &mut App) -> Result<(), PluginError> {
-                Ok(())
-            }
-
-            fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-                if !app.has_plugin(nara_ui::UI_PLUGIN_ID) {
-                    return Ok(());
-                }
-                let endpoint = UiSurfaceEndpoint::new(
-                    InputWindowId::new(nara_window::WindowId::PRIMARY.get()),
-                    InputSeatId::PRIMARY,
-                    InputPointerId::PRIMARY,
-                );
-                let transform = self
-                    .0
-                    .direct_transform()
-                    .ok_or_else(|| setup_error("invalid surface dimensions"))?;
-                let slot = UiSurfaceSlot::new(self.0.surface_id(), endpoint, transform)
-                    .map_err(setup_error)?;
-                app.insert_resource(self.0)?;
-                install_ui_surface(app.world_mut()?, slot).map_err(setup_error)?;
-                app.add_systems(
-                    CoreStage::First,
-                    nara_ui::hud::sync_surface_metrics
-                        .after(nara_window::WindowSet::ApplyEvents)
-                        .before(InputSet::RouteUi),
-                )?;
-                Ok(())
-            }
-        }
-
-        fn setup_error(error: impl std::fmt::Display) -> PluginError {
-            PluginError::SetupFailed {
-                plugin: ID,
-                message: error.to_string(),
-            }
-        }
-
-        pub(super) fn definition(width: u32, height: u32) -> PluginDefinition {
-            let surface = UiSurfaceId::new(1).expect("the primary HUD surface ID is nonzero");
-            let metrics = UiPrimarySurfaceMetrics::new(surface, width, height, [0; 4]);
-            let configuration = [width.to_le_bytes(), height.to_le_bytes()].concat();
-            PluginDefinition::infallible::<PrimaryUi, _>(
-                PluginDefinitionId::new("nara.primary-ui-surface.configured", 1),
-                configuration,
-                move || PrimaryUi(metrics),
-            )
-        }
     }
 }
 
@@ -326,7 +245,7 @@ fn desktop_plugins_can_disable_the_builtin_ui() {
     assert!(
         app.world()
             .get_non_send::<nara_render_core::gpu::RenderPassRegistry>()
-            .is_none_or(|passes| passes.overlay_ids().all(|id| id != nara_ui::hud::HUD_PASS))
+            .is_none_or(|passes| passes.overlay_ids().all(|id| id != nara_ui::SCREEN_UI_PASS))
     );
     assert!(app.has_plugin(nara_window::WINDOW_PLUGIN_ID));
 }

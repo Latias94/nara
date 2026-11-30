@@ -3,6 +3,7 @@ use nara::{
     ecs::{Local, Single, schedule::IntoScheduleConfigs},
     prelude::*,
     render2d::animation::{Clip, Frame, PlaybackMode},
+    ui::{Ui, UiDocument, UiSurfaceMode, parse_blueprint},
 };
 use std::{error::Error, time::Duration};
 
@@ -68,9 +69,10 @@ fn setup(world: &mut World) -> nara::ecs::bevy_ecs::error::Result {
         }
     }
     world.spawn((floor, Transform2d::default()));
-    let hud = UiText::new("WASD  /  Move into the wall to play a sound", 21.0)?;
-    let hud_key = UiRuntimeKey::new("first-game", "hud")?;
-    world.spawn((UiRoot::default(), UiNode::default(), hud_key, hud));
+    let hud = UiDocument::new(parse_blueprint(include_str!("first_game.fret"))?, "Hud")?;
+    let target = RenderTarget::PrimaryWindow;
+    let mut ui = world.non_send_mut::<Ui>();
+    ui.mount(hud, UiSurfaceMode::ScreenOverlay { target });
     Ok(())
 }
 

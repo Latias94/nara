@@ -1,5 +1,7 @@
 use std::{
+    cell::Ref,
     error::Error,
+    iter::successors,
     path::Path,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -25,12 +27,10 @@ use nara::{
     },
     save::SaveStore,
     ui::{
-        UiRuntimeKey, UiScrollView, UiSurfaceId, UiTextInput, UiWidgetEvent,
-        kernel::{UiFrame, UiKey, UiLocalKey, UiPaintPrimitive, UiPoint, UiRootKey, UiRootStatus},
-        latest_presented_ui_frame,
-        presentation::ui_font_faces,
+        FretAction, Ui, UiActionEvent, UiDocument, UiId, UiValue,
+        core::{EditPhase, NodeId, UiTree, semantics::SemanticsFlags, text::TextContent},
     },
-    window::{Window, WindowImeState, WindowMode},
+    window::{Window, WindowId, WindowImeRect, WindowImeState, WindowMode},
 };
 
 use crate::{
@@ -42,14 +42,22 @@ use crate::{
 
 use super::super::{
     desktop_app,
-    hud::{CALLSIGN_KEY, DOMAIN},
+    hud::HudState,
+    hud_presentation,
     menu::{MenuFlow, MenuOrigin, Screen},
+    presented_hud_glyphs,
     settings::{BindDevice, BindingSlot, ControlAction, Settings},
 };
 use super::{CampaignRun, install_route, presented_game};
 
 const GAMEPAD: u64 = 43;
 const CALLSIGN: &str = "Relay-夜航";
+const CANCELLED_PREEDIT: &str = "かな";
+const CALLSIGN_FIELD: &str = "callsign";
+const CALLSIGN_PATH: &str = "settings.callsign";
+const HUD_CALLSIGN: &str = "pilot-callsign";
+const CALLSIGN_SC_FONT: &[u8] = include_bytes!("../../../assets/fonts/NotoSansSC-Callsign.otf");
+const CALLSIGN_JP_FONT: &[u8] = include_bytes!("../../../assets/fonts/NotoSansJP-Callsign.otf");
 const PAUSE: BindingSlot = BindingSlot {
     action: ControlAction::Pause,
     device: BindDevice::Keyboard,
@@ -113,8 +121,9 @@ struct Verification {
     step: Step,
     epoch: u64,
     input_after: u64,
-    focus: Option<Entity>,
-    ui_events: MessageCursor<UiWidgetEvent>,
+    ui_actions: MessageCursor<UiActionEvent>,
+    callsign_commits: usize,
+    caret_width: f32,
     rumble: MessageCursor<GamepadRumble>,
     rumble_pulses: u32,
     flight_origin: Vec2,
@@ -136,8 +145,9 @@ pub(in crate::desktop) fn verify_r3(app: &mut App, save_dir: &Path) -> Result<()
         step: Step::default(),
         epoch: 0,
         input_after: 0,
-        focus: None,
-        ui_events: MessageCursor::default(),
+        ui_actions: MessageCursor::default(),
+        callsign_commits: 0,
+        caret_width: 0.0,
         rumble: MessageCursor::default(),
         rumble_pulses: 0,
         flight_origin: Vec2::ZERO,
@@ -226,56 +236,59 @@ fn project_probe_input(mut queued: ResMut<ProbeInput>, mut ingress: MessageWrite
 impl Verification {
     fn observe(&mut self, world: &mut World) -> Result<Option<Receipt>, String> {
         if Instant::now() >= self.deadline {
-            let diagnostics = world.get_resource::<nara::ui::UiAdapterDiagnostics>();
+            let flow = world.resource::<MenuFlow>();
             let presentation = world.resource::<DesktopPresentation>();
+            let menu_ui = flow
+                .ui_id()
+                .and_then(|id| world.non_send::<Ui>().presentation(id));
             return Err(format!(
-                "game flow timed out in {:?}, screen {:?}, capture {:?}, last accepted frame {}, last present {:?}, render error {:?}, {} rumble pulses, {} steady frames, UI {:?}",
+                "game flow timed out in {:?}, screen {:?}, capture {:?}, last accepted frame {}, last present {:?}, render error {:?}, {} rumble pulses, {} steady frames, menu {:?}, HUD {:?}",
                 self.step,
-                world.resource::<MenuFlow>().screen,
-                world.resource::<MenuFlow>().capture,
+                flow.screen,
+                flow.capture,
                 self.epoch,
                 presentation.latest().map(|frame| frame.frame_index),
                 presentation.last_error(),
                 self.rumble_pulses,
                 self.quiet_frames,
-                diagnostics.map(nara::ui::UiAdapterDiagnostics::as_slice)
+                menu_ui,
+                hud_presentation(world),
             ));
         }
-        for event in self
-            .ui_events
-            .read(world.resource::<Messages<UiWidgetEvent>>())
-        {
-            if let UiWidgetEvent::Focused { target, .. } = event {
-                self.focus = Some(*target);
-            }
-        }
+        self.callsign_commits += self
+            .ui_actions
+            .read(world.resource::<Messages<UiActionEvent>>())
+            .filter(|event| {
+                event.name.as_deref() == Some(CALLSIGN_PATH)
+                    && matches!(&event.action, FretAction::SetPath {
+                        phase: EditPhase::Commit, value: UiValue::Str(value), ..
+                    } if value.as_ref() == CALLSIGN)
+            })
+            .count();
         self.rumble_pulses += self
             .rumble
             .read(world.resource::<Messages<GamepadRumble>>())
             .filter(|request| matches!(request, GamepadRumble::Pulse { .. }))
             .count() as u32;
-        let Some((presented, frame)) = accepted(world, self.epoch.max(self.input_after)) else {
+        let Some((presented, ui, screen)) = accepted(world, self.epoch.max(self.input_after))
+        else {
             return Ok(None);
         };
         self.epoch = presented.frame_index;
-        let screen = world.resource::<MenuFlow>().screen;
-        if !frame_matches(screen, &frame) {
-            return Ok(None);
-        }
 
         match self.step {
             Step::Title if screen == Screen::Title => {
                 verify_arrival_bus(world, world.resource::<Settings>())?;
                 self.title_world_instances = presented.world_instances;
-                if self.focus_menu_control(world, &frame, "settings") {
+                if focus_menu_control(world, ui, "settings") {
                     pad(world, GamepadButton::South);
                     self.step = Step::AdjustSettings;
                 }
             }
             Step::AdjustSettings if screen == Screen::Settings(MenuOrigin::Title) => {
-                let master = hit(&frame, "master", 0.36);
-                let sfx = hit(&frame, "sfx", 0.58);
-                let muted = hit(&frame, "muted", 0.5);
+                let master = hit(world, ui, "master", 0.36);
+                let sfx = hit(world, ui, "sfx", 0.58);
+                let muted = hit(world, ui, "muted", 0.5);
                 if let (Some(master), Some(sfx), Some(muted)) = (master, sfx, muted) {
                     click(world, master);
                     click(world, sfx);
@@ -293,7 +306,7 @@ impl Verification {
                 )?;
                 verify_mixer(world, settings)?;
                 verify_arrival_bus(world, settings)?;
-                if press(world, &frame, "window-mode", 0.94) {
+                if press(world, ui, "picker-next", 0.5) {
                     self.step = Step::DisableBloom;
                 }
             }
@@ -307,10 +320,10 @@ impl Verification {
                         && world.resource::<PostProcess2d>().bloom.is_some(),
                     "Bloom was inactive before toggling the setting",
                 )?;
-                if press(world, &frame, "bloom", 0.5) {
+                if press(world, ui, "bloom", 0.5) {
                     self.step = Step::Rebind;
                 } else {
-                    scroll(world, &frame, -3.0);
+                    scroll(world, ui, -3.0);
                 }
             }
             Step::Rebind => {
@@ -319,14 +332,14 @@ impl Verification {
                         && world.resource::<PostProcess2d>().bloom.is_none(),
                     "the Bloom toggle did not disable the live effect",
                 )?;
-                if press(world, &frame, "rebind-pause-keyboard", 0.5) {
+                if press(world, ui, "rebind-pause-keyboard", 0.5) {
                     require(
-                        scroll_offset(world) > 0.0,
+                        scroll_offset(world, ui) > 0.0,
                         "pause rebinding did not require scrolling",
                     )?;
                     self.step = Step::Capture;
                 } else {
-                    scroll(world, &frame, -3.0);
+                    scroll(world, ui, -3.0);
                 }
             }
             Step::Capture => {
@@ -345,29 +358,40 @@ impl Verification {
                     world.resource::<Settings>().binding(PAUSE) == InputBinding::Key(KeyCode::KeyP),
                     "the captured keyboard pause binding was not committed",
                 )?;
-                if press(world, &frame, "callsign", 0.5) {
+                if press(world, ui, CALLSIGN_FIELD, 0.5) {
                     self.step = Step::Preedit;
                 } else {
-                    scroll(world, &frame, -3.0);
+                    scroll(world, ui, -3.0);
                 }
             }
             Step::Preedit => {
-                let ime = world.query::<&WindowImeState>().single(world).ok().copied();
-                if !ime.is_some_and(|ime| ime.enabled && ime.candidate_rect.is_some()) {
+                let Some(caret) = ime_candidate(world, ui, presented.window) else {
                     return Ok(None);
-                }
+                };
+                self.caret_width = caret.size[0];
                 select_text(world);
                 send(world, InputEdgeKind::Ime(ImeEventKind::Enabled));
                 preedit(world, CALLSIGN);
                 self.step = Step::Commit;
             }
             Step::Commit => {
+                let saved = &world.resource::<Settings>().callsign;
                 require(
-                    world.resource::<Settings>().callsign != CALLSIGN
-                        && callsign_value(world).as_deref() != Some(CALLSIGN),
+                    saved != CALLSIGN
+                        && stored_callsign_is(world, ui, saved)
+                        && self.callsign_commits == 0,
                     "IME preedit changed the saved callsign",
                 )?;
-                if has_callsign_glyphs(world, &frame, "callsign", CALLSIGN.len()) {
+                if has_callsign_glyphs(
+                    world,
+                    ui,
+                    CALLSIGN_FIELD,
+                    CALLSIGN,
+                    Some(CALLSIGN),
+                    CALLSIGN_SC_FONT,
+                ) && ime_candidate(world, ui, presented.window)
+                    .is_some_and(|candidate| candidate.size[0] > self.caret_width)
+                {
                     send(
                         world,
                         InputEdgeKind::Ime(ImeEventKind::Commit(CALLSIGN.into())),
@@ -377,10 +401,12 @@ impl Verification {
             }
             Step::CancelPreedit => {
                 require(
-                    world.resource::<Settings>().callsign == CALLSIGN,
+                    world.resource::<Settings>().callsign == CALLSIGN
+                        && stored_callsign_is(world, ui, CALLSIGN)
+                        && self.callsign_commits == 1,
                     "IME commit did not publish the callsign exactly once",
                 )?;
-                preedit(world, "かな");
+                preedit(world, CANCELLED_PREEDIT);
                 self.step = Step::CheckCancelled;
             }
             Step::CheckCancelled => {
@@ -388,21 +414,31 @@ impl Verification {
                     world.resource::<Settings>().callsign == CALLSIGN,
                     "the independent preedit modified committed text",
                 )?;
-                if has_callsign_glyphs(world, &frame, "callsign", CALLSIGN.len() + "かな".len()) {
+                let draft = format!("{CALLSIGN}{CANCELLED_PREEDIT}");
+                if has_callsign_glyphs(
+                    world,
+                    ui,
+                    CALLSIGN_FIELD,
+                    &draft,
+                    Some(CANCELLED_PREEDIT),
+                    CALLSIGN_JP_FONT,
+                ) {
                     send(world, InputEdgeKind::Ime(ImeEventKind::Disabled));
                     self.step = Step::LeaveSettings;
                 }
             }
             Step::LeaveSettings => {
                 require(
-                    world.resource::<Settings>().callsign == CALLSIGN,
+                    world.resource::<Settings>().callsign == CALLSIGN
+                        && stored_callsign_is(world, ui, CALLSIGN)
+                        && self.callsign_commits == 1,
                     "IME cancellation changed the committed callsign",
                 )?;
-                if !has_callsign_glyphs(world, &frame, "callsign", CALLSIGN.len()) {
+                if !has_callsign_glyphs(world, ui, CALLSIGN_FIELD, CALLSIGN, None, CALLSIGN_SC_FONT)
+                {
                     return Ok(None);
                 }
-                if self.focus_menu_control(world, &frame, "back") {
-                    key(world, KeyCode::Enter);
+                if press(world, ui, "back", 0.5) {
                     self.step = Step::Start;
                 }
             }
@@ -411,32 +447,35 @@ impl Verification {
                     world.resource::<Settings>().callsign == CALLSIGN,
                     "IME cancellation did not preserve the callsign",
                 )?;
-                if self.focus_menu_control(world, &frame, "new-run") {
+                require(
+                    window_ime(world, presented.window) == Some(WindowImeState::default()),
+                    "IME remained enabled after leaving the callsign editor",
+                )?;
+                if focus_menu_control(world, ui, "new-run") {
                     key(world, KeyCode::Enter);
                     self.step = Step::BeginFlight;
                 }
             }
             Step::BeginFlight if screen == Screen::Playing => {
-                let controls = hud_controls(&frame);
+                let controls = presented_text(world, ui, "controls");
                 let callsign_painted = has_callsign_glyphs(
                     world,
-                    &frame,
-                    CALLSIGN_KEY,
-                    "Callsign  ".len() + CALLSIGN.len(),
+                    ui,
+                    HUD_CALLSIGN,
+                    &format!("Callsign  {CALLSIGN}"),
+                    None,
+                    CALLSIGN_SC_FONT,
                 );
-                if !controls.is_some_and(|controls| controls.contains("P  Pause"))
+                if !controls
+                    .as_deref()
+                    .is_some_and(|controls| controls.contains("P  Pause"))
                     || !callsign_painted
                 {
                     let round = world.resource::<Round>();
                     if round.elapsed > Duration::from_millis(500) {
-                        let callsign = text_layout(&frame, CALLSIGN_KEY);
+                        let callsign = presented_text(world, ui, HUD_CALLSIGN);
                         return Err(format!(
-                            "the presented HUD missed controls or CJK callsign (controls {controls:?}, callsign layout {:?})",
-                            callsign.map(|layout| (
-                                layout.lines().last().map(|line| line.text_range()),
-                                layout.glyphs().len(),
-                                layout.diagnostics()
-                            ))
+                            "the presented HUD missed controls or CJK callsign (controls {controls:?}, callsign {callsign:?}, fallback glyphs {callsign_painted})",
                         ));
                     }
                     return Ok(None);
@@ -453,7 +492,8 @@ impl Verification {
                     .distance(self.flight_origin)
                     > 0.5;
                 if moved
-                    && hud_controls(&frame).is_some_and(|controls| controls.contains("Left Stick"))
+                    && presented_text(world, ui, "controls")
+                        .is_some_and(|controls| controls.contains("Left Stick"))
                 {
                     require(
                         world.resource::<ActiveInputDevice>().primary()
@@ -470,7 +510,7 @@ impl Verification {
                     world.resource::<ArenaInstance>().0,
                     world.resource::<Round>().clone(),
                 ));
-                if press(world, &frame, "settings", 0.5) {
+                if press(world, ui, "settings", 0.5) {
                     self.step = Step::PausedSettings;
                 }
             }
@@ -510,7 +550,7 @@ impl Verification {
                     "the live round did not exhaust its timer",
                 )?;
                 verify_flight_audio_pause(world, false)?;
-                if press(world, &frame, "retry", 0.5) {
+                if press(world, ui, "retry", 0.5) {
                     self.step = Step::CheckRetry;
                 }
             }
@@ -537,19 +577,19 @@ impl Verification {
                 self.progress = Some(progress);
                 self.step = Step::ReturnTitle;
             }
-            Step::ReturnTitle if press(world, &frame, "title", 0.5) => {
+            Step::ReturnTitle if press(world, ui, "title", 0.5) => {
                 self.step = Step::ChooseSector;
             }
             Step::ChooseSector if screen == Screen::Title => {
                 require(
-                    hit(&frame, "continue", 0.5).is_some(),
+                    hit(world, ui, "continue", 0.5).is_some(),
                     "Continue stayed locked after clearing Sector 1",
                 )?;
-                if press(world, &frame, "sector-picker", 0.08) {
+                if press(world, ui, "picker-previous", 0.5) {
                     self.step = Step::SelectSector;
                 }
             }
-            Step::SelectSector if press(world, &frame, "launch-sector", 0.5) => {
+            Step::SelectSector if press(world, ui, "launch-sector", 0.5) => {
                 self.step = Step::CheckSelected;
             }
             Step::CheckSelected if screen == Screen::Playing => {
@@ -592,17 +632,6 @@ impl Verification {
             _ => {}
         }
         Ok(None)
-    }
-
-    fn focus_menu_control(&self, world: &mut World, frame: &UiFrame, target: &str) -> bool {
-        let Some(entity) = menu_entity(world, target) else {
-            return false;
-        };
-        let focused = self.focus == Some(entity) && hit(frame, target, 0.5).is_some();
-        if !focused {
-            key(world, KeyCode::Tab);
-        }
-        focused
     }
 
     fn verify_paused(&self, world: &World) -> Result<(), String> {
@@ -711,151 +740,194 @@ fn verify_arrival_bus(world: &World, settings: &Settings) -> Result<(), String> 
     )
 }
 
-fn accepted(world: &World, previous: u64) -> Option<(DesktopPresentedFrame, Arc<UiFrame>)> {
-    let (present, _) = presented_game(
-        world.resource::<DesktopPresentation>(),
-        world.get_resource(),
-    )?;
-    if present.frame_index <= previous {
+fn accepted(world: &World, previous: u64) -> Option<(DesktopPresentedFrame, UiId, Screen)> {
+    let flow = world.resource::<MenuFlow>();
+    let screen = flow.screen;
+    let id = match (screen, flow.ui_id()) {
+        (Screen::Playing, None) => world.resource::<HudState>().id(),
+        (Screen::Playing, Some(_)) | (_, None) => return None,
+        (_, Some(id)) => id,
+    };
+    let ui = world.non_send::<Ui>();
+    let (present, _) =
+        presented_game(world.resource::<DesktopPresentation>(), ui.presentation(id))?;
+    if present.frame_index <= previous
+        || screen != Screen::Playing && presented_hud_glyphs(&present, hud_presentation(world)) > 0
+    {
         return None;
     }
-    let (receipt, frame) = latest_presented_ui_frame(world, UiSurfaceId::new(1)?)?;
-    (receipt.presentation_epoch() == present.frame_index).then_some((present, frame))
+    let document = ui.document(id)?;
+    // Input can mutate the live Fret tree before the current frame presents.
+    if document.tree().has_dirty_visuals() || !frame_matches(&document, screen) {
+        return None;
+    }
+    Some((present, id, screen))
 }
 
-fn frame_matches(screen: Screen, frame: &UiFrame) -> bool {
-    let key = match screen {
+fn frame_matches(document: &UiDocument, screen: Screen) -> bool {
+    let name = match screen {
         Screen::Title => "menu-title",
-        Screen::Playing => return !frame.blocks_unhandled_input(),
+        Screen::Playing => "hud",
         Screen::Paused => "menu-paused",
         Screen::Settings(_) => "menu-settings",
         Screen::Result { .. } => "menu-result",
     };
-    let Ok(root) = UiRootKey::runtime(DOMAIN, key) else {
+    let tree = document.tree();
+    let Some(root) = find_node(tree, document.root(), name) else {
         return false;
     };
-    frame.blocks_unhandled_input()
-        && frame
-            .root_outcomes()
-            .iter()
-            .any(|outcome| outcome.key() == &root && outcome.status() == UiRootStatus::Published)
+    if screen != Screen::Playing {
+        // At the edge of a menu the backdrop still catches pointer input.
+        return hit_node(document, root, [0.02, 0.02]).is_some();
+    }
+    let Some(bounds) = tree.visual_bounds(root) else {
+        return false;
+    };
+    bounds.width > 0.0
+        && bounds.height > 0.0
+        && tree
+            .hit_test(document.root(), bounds.x + 2.0, bounds.y + 2.0)
+            .is_none()
 }
 
-fn symbol(local: &str) -> Option<UiLocalKey> {
-    UiLocalKey::runtime(DOMAIN, local).ok()
+fn document(world: &World, id: UiId) -> Option<Ref<'_, UiDocument>> {
+    world.non_send::<Ui>().document(id)
 }
 
-fn matches_symbol(key: &UiKey, symbol: &UiLocalKey) -> bool {
-    key.local_key() == Some(symbol)
-}
-
-fn hud_controls(frame: &UiFrame) -> Option<&str> {
-    let key = symbol("controls")?;
-    frame
-        .semantics()
+fn find_node(tree: &UiTree, parent: NodeId, name: &str) -> Option<NodeId> {
+    if tree.key(parent) == Some(name) {
+        return Some(parent);
+    }
+    tree.children(parent)
         .iter()
-        .find(|node| matches_symbol(node.key(), &key))
-        .map(|node| node.name())
+        .find_map(|&child| find_node(tree, child, name))
 }
 
-fn hit(frame: &UiFrame, target: &str, fraction: f32) -> Option<Vec2> {
-    let symbol = symbol(target)?;
-    let hit = frame
-        .hit_regions()
-        .iter()
-        .find(|hit| matches_symbol(hit.key(), &symbol) && hit.enabled())?;
-    let rect = hit.rect();
-    let point = UiPoint::new(
-        rect.origin().x() + rect.size().width() * fraction,
-        rect.origin().y() + rect.size().height() * 0.5,
-    );
-    if frame.hit_test(point)?.key() != hit.key() {
+fn hit_node(document: &UiDocument, node: NodeId, [x, y]: [f32; 2]) -> Option<Vec2> {
+    let tree = document.tree();
+    let bounds = tree.visual_bounds(node)?;
+    if bounds.width <= 0.0
+        || bounds.height <= 0.0
+        || tree
+            .semantic_flags(node)
+            .intersects(SemanticsFlags::DISABLED | SemanticsFlags::HIDDEN)
+    {
         return None;
     }
-    platform_point(frame, point)
+    // Screen overlays and input edges both use logical client coordinates.
+    let point = Vec2::new(bounds.x + bounds.width * x, bounds.y + bounds.height * y);
+    let hit = tree.hit_test(document.root(), point.x, point.y);
+    successors(hit, |&hit| tree.parent(hit))
+        .any(|hit| hit == node)
+        .then_some(point)
 }
 
-fn platform_point(frame: &UiFrame, point: UiPoint) -> Option<Vec2> {
-    let transform = frame.environment().content_transform();
-    let physical = transform.authored_to_physical(point)?;
-    Some(Vec2::new(physical.x(), physical.y()) / transform.platform_scale_factor())
+fn hit(world: &World, id: UiId, target: &str, fraction: f32) -> Option<Vec2> {
+    let document = document(world, id)?;
+    let node = find_node(document.tree(), document.root(), target)?;
+    hit_node(&document, node, [fraction, 0.5])
 }
 
-fn menu_entity(world: &mut World, target: &str) -> Option<Entity> {
-    world
-        .query::<(Entity, &UiRuntimeKey)>()
-        .iter(world)
-        .find_map(|(entity, key)| {
-            (key.domain() == DOMAIN && key.local() == target).then_some(entity)
-        })
+fn focus_menu_control(world: &mut World, id: UiId, target: &str) -> bool {
+    let focused = document(world, id).and_then(|document| {
+        let tree = document.tree();
+        let node = find_node(tree, document.root(), target)?;
+        Some(tree.focused() == Some(node) && hit_node(&document, node, [0.5, 0.5]).is_some())
+    });
+    if focused == Some(false) {
+        key(world, KeyCode::Tab);
+    }
+    focused == Some(true)
 }
 
-fn callsign_value(world: &mut World) -> Option<String> {
-    Some(
-        world
-            .query::<&UiTextInput>()
-            .single(world)
-            .ok()?
-            .value
-            .clone(),
-    )
+fn node_text(tree: &UiTree, node: NodeId) -> Option<&str> {
+    match tree.kind(node)?.text_content()? {
+        TextContent::Plain(text) => Some(text),
+        TextContent::Rich(_) => None,
+    }
 }
 
-fn text_layout<'a>(frame: &'a UiFrame, target: &str) -> Option<&'a nara::ui::text::TextLayout> {
-    let symbol = symbol(target)?;
-    frame.paint().iter().find_map(|primitive| {
-        let UiPaintPrimitive::Text {
-            key: Some(key),
-            layout,
-            ..
-        } = primitive
-        else {
-            return None;
-        };
-        matches_symbol(key, &symbol).then_some(layout.as_ref())
+fn presented_text(world: &World, id: UiId, target: &str) -> Option<String> {
+    let document = document(world, id)?;
+    let tree = document.tree();
+    let node = find_node(tree, document.root(), target)?;
+    node_text(tree, node).map(str::to_owned)
+}
+
+fn stored_callsign_is(world: &World, id: UiId, expected: &str) -> bool {
+    document(world, id).is_some_and(|document| {
+        let data = document.data();
+        data.find_path(CALLSIGN_PATH)
+            .and_then(|path| data.get(path))
+            .and_then(UiValue::as_str)
+            == Some(expected)
     })
 }
 
-fn has_callsign_glyphs(world: &World, frame: &UiFrame, target: &str, bytes: usize) -> bool {
-    let Some(fonts) = ui_font_faces(world).and_then(|fonts| fonts.get(1..)) else {
-        return false;
-    };
-    text_layout(frame, target).is_some_and(|layout| {
-        layout
-            .lines()
-            .last()
-            .is_some_and(|line| line.text_range().end == bytes)
-            && layout.glyphs().iter().any(|glyph| {
-                glyph.key().glyph_id() != 0
-                    && fonts.iter().any(|font| glyph.key().face_id() == font.id())
+fn has_callsign_glyphs(
+    world: &World,
+    id: UiId,
+    target: &str,
+    expected: &str,
+    marked: Option<&str>,
+    fallback: &[u8],
+) -> bool {
+    document(world, id).is_some_and(|document| {
+        let tree = document.tree();
+        let Some(node) = find_node(tree, document.root(), target) else {
+            return false;
+        };
+        let actual_marked = tree
+            .marked_range_utf16(node)
+            .and_then(|range| tree.text_for_range(node, range));
+        // Glyph positions and layout bounds share coordinates before scroll transforms.
+        node_text(tree, node) == Some(expected)
+            && actual_marked == marked
+            && tree.bounds(node).is_some_and(|bounds| {
+                document.draw_list().glyphs().iter().any(|glyph| {
+                    glyph.key.glyph_id != 0
+                        && bounds.contains(glyph.x, glyph.y)
+                        && document
+                            .font(glyph.key.font_id)
+                            .is_some_and(|font| font.data == fallback)
+                })
             })
     })
 }
 
-fn scroll_offset(world: &mut World) -> f32 {
-    menu_entity(world, "settings-scroll")
-        .and_then(|entity| world.get::<UiScrollView>(entity))
-        .map_or(0.0, |scroll| scroll.offset.y)
+fn ime_candidate(world: &mut World, id: UiId, window: WindowId) -> Option<WindowImeRect> {
+    let expected = {
+        let document = document(world, id)?;
+        let tree = document.tree();
+        let query = tree.ime_query()?;
+        let area = query.cursor_area;
+        if tree.key(query.node) != Some(CALLSIGN_FIELD) || area.width <= 0.0 || area.height <= 0.0 {
+            return None;
+        }
+        WindowImeRect::new([area.x, area.y], [area.width, area.height])
+    };
+    let ime = window_ime(world, window)?;
+    (ime.enabled && ime.candidate_rect == Some(expected)).then_some(expected)
 }
 
-fn scroll(world: &mut World, frame: &UiFrame, lines: f32) {
-    let Some(symbol) = symbol("settings-scroll") else {
-        return;
+fn window_ime(world: &mut World, window: WindowId) -> Option<WindowImeState> {
+    world
+        .query::<(&Window, &WindowImeState)>()
+        .iter(world)
+        .find_map(|(candidate, ime)| (candidate.id == window).then_some(*ime))
+}
+
+fn scroll_offset(world: &World, id: UiId) -> f32 {
+    let Some(document) = document(world, id) else {
+        return 0.0;
     };
-    let viewport = frame
-        .layouts()
-        .iter()
-        .find(|fact| fact.key().is_some_and(|key| matches_symbol(key, &symbol)))
-        .and_then(|fact| Some(fact.scroll()?.viewport()));
-    if let Some(viewport) = viewport
-        && let Some(center) = platform_point(
-            frame,
-            UiPoint::new(
-                viewport.origin().x() + viewport.size().width() * 0.4,
-                viewport.origin().y() + viewport.size().height() * 0.5,
-            ),
-        )
-    {
+    let tree = document.tree();
+    find_node(tree, document.root(), "settings-scroll")
+        .map_or(0.0, |node| tree.scroll_offset(node)[1])
+}
+
+fn scroll(world: &mut World, id: UiId, lines: f32) {
+    if let Some(center) = hit(world, id, "settings-scroll", 0.4) {
         send(
             world,
             InputEdgeKind::Wheel {
@@ -869,8 +941,8 @@ fn scroll(world: &mut World, frame: &UiFrame, lines: f32) {
     }
 }
 
-fn press(world: &mut World, frame: &UiFrame, target: &str, fraction: f32) -> bool {
-    let Some(point) = hit(frame, target, fraction) else {
+fn press(world: &mut World, id: UiId, target: &str, fraction: f32) -> bool {
+    let Some(point) = hit(world, id, target, fraction) else {
         return false;
     };
     click(world, point);

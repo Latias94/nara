@@ -8,11 +8,11 @@ use std::{
 use nara::{
     app::FrameExecutionStart,
     audio::{AudioBusId, AudioOutput, PlaybackState},
-    ecs::{Local, Single, schedule::IntoScheduleConfigs},
+    ecs::{Local, NonSend, Single, schedule::IntoScheduleConfigs},
     prelude::*,
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
     save::SaveStore,
-    ui::hud::DesktopHudPresentation,
+    ui::Ui,
 };
 
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
     simulation::advance_round,
 };
 
-use super::{is_game_frame, presented_game, presented_hud_glyphs};
+use super::{hud::HudState, presented_game, presented_hud_glyphs};
 
 mod game_flow;
 mod visuals;
@@ -62,7 +62,7 @@ pub(super) fn verify_present(app: &mut App, probe: Smoke) -> Result<(), Box<dyn 
     app.add_systems(
         Last,
         move |observation: Res<DesktopPresentation>,
-              hud: Option<Res<DesktopHudPresentation>>,
+              (ui, hud): (NonSend<Ui>, Res<HudState>),
               execution: Res<FrameExecutionStart>,
               round: Res<Round>,
               mut pickup_frame: Local<Option<u64>>,
@@ -70,15 +70,15 @@ pub(super) fn verify_present(app: &mut App, probe: Smoke) -> Result<(), Box<dyn 
             if round.collected() > 0 && pickup_frame.is_none() {
                 *pickup_frame = Some(execution.frame());
             }
-            let frame = observation.latest().map(|frame| {
-                let glyphs = presented_hud_glyphs(&frame, hud.as_deref());
-                (frame, glyphs)
-            });
+            let hud = ui.presentation(hud.id());
             if Instant::now() >= deadline {
+                let frame = observation.latest().map(|frame| {
+                    let glyphs = presented_hud_glyphs(&frame, hud);
+                    (frame, glyphs)
+                });
                 let _ = receipt.set(frame);
                 exit.request_exit();
-            } else if let Some((frame, glyphs)) =
-                frame.filter(|(frame, glyphs)| is_game_frame(frame, *glyphs))
+            } else if let Some((frame, glyphs)) = presented_game(&observation, hud)
                 && (!require_pickup || pickup_frame.is_some_and(|index| frame.frame_index >= index))
             {
                 let _ = receipt.set(Some((frame, glyphs)));
@@ -221,12 +221,12 @@ pub(super) fn verify_campaign(
     let receipt = Arc::clone(&result);
     app.add_systems(
         Last,
-        (move |(present, hud, execution, mixer): (
+        (move |(present, execution, mixer): (
             Res<DesktopPresentation>,
-            Option<Res<DesktopHudPresentation>>,
             Res<FrameExecutionStart>,
             Res<AudioMixer>,
         ),
+               (ui, hud): (NonSend<Ui>, Res<HudState>),
                (manager, campaign, round): (Res<SceneManager>, Res<Campaign>, Res<Round>),
                entities: Query<(Entity, Option<&SceneMember>)>,
                audio: Query<(&SceneMember, &AudioClipSource, &AudioPlayback)>,
@@ -329,7 +329,7 @@ pub(super) fn verify_campaign(
                 && (!complete
                     || round.status() == RoundStatus::Escaped
                         && visuals.as_ref().is_some_and(|visuals| visuals.complete()))
-                && let Some((frame, hud_glyphs)) = presented_game(&present, hud.as_deref())
+                && let Some((frame, hud_glyphs)) = presented_game(&present, ui.presentation(hud.id()))
                 && frame.frame_index >= cleared_at.unwrap_or(frame_index)
             {
                 let _ = receipt.set(Ok(CampaignReceipt {

@@ -8,10 +8,9 @@ use nara::{
     ecs::{DetectChangesMut, With, Without},
     prelude::*,
     render_wgpu::post_process::{Bloom2d, BloomMode, HdrSettings, PostProcess2d, ToneMapping},
-    window::WindowId,
 };
 
-use crate::simulation::Run;
+use crate::simulation::{GATE_CENTER, Run};
 
 mod audio;
 mod hud;
@@ -20,6 +19,8 @@ mod vault;
 pub(crate) use audio::verify as verify_audio;
 
 const CAMERA_OFFSET: Vec3 = Vec3::new(1.9, 8.0, 9.9);
+const TERMINAL_POSITION: Vec3 = Vec3::new(2.53, 1.76, GATE_CENTER.z + 0.23);
+const TERMINAL_SIZE: Vec2 = Vec2::new(1.52, 0.76);
 
 #[derive(Component)]
 struct SurveyCamera;
@@ -77,12 +78,7 @@ pub(crate) fn install(
         .id();
     app.add_systems(Update, follow_player)?;
     vault::install(app)?;
-    if matches!(
-        target,
-        RenderTarget::PrimaryWindow | RenderTarget::Window(WindowId::PRIMARY)
-    ) {
-        hud::install(app)?;
-    }
+    hud::install(app, target)?;
     if audio {
         audio::install(app, source, camera)?;
     }

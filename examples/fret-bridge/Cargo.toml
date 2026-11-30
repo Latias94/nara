@@ -14,10 +14,10 @@ native-devices = ["nara/audio-device", "nara/gamepad"]
 stock-ui = ["nara/presentation-ui"]
 
 [dependencies]
-fret-core = { git = "https://github.com/Latias94/fret", rev = "36ed0d851f2885fd0140ea14a77a927b687c781b", features = ["complex-scripts"] }
-fret-data = { git = "https://github.com/Latias94/fret", rev = "36ed0d851f2885fd0140ea14a77a927b687c781b" }
-fret-render = { git = "https://github.com/Latias94/fret", rev = "36ed0d851f2885fd0140ea14a77a927b687c781b" }
-fret-wgpu = { git = "https://github.com/Latias94/fret", rev = "36ed0d851f2885fd0140ea14a77a927b687c781b" }
+fret-core = { git = "https://github.com/Latias94/fret", rev = "5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724", features = ["complex-scripts"] }
+fret-data = { git = "https://github.com/Latias94/fret", rev = "5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724" }
+fret-render = { git = "https://github.com/Latias94/fret", rev = "5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724" }
+fret-wgpu = { git = "https://github.com/Latias94/fret", rev = "5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724" }
 nara = { path = "../..", default-features = false, features = ["asset-watch", "audio", "desktop-winit", "render-3d"] }
 ttf-noto-sans = "0.1"
 wgpu = { version = "=30.0.2", default-features = false, features = ["counters"] }

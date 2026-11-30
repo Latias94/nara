@@ -3,11 +3,15 @@ use std::error::Error;
 use nara::{
     asset::{Assets, load_asset_sync},
     ecs::World,
-    ui::{FontFace, set_ui_fallback_fonts},
+    prelude::Resource,
+    ui::{FontFace, Ui, UiDocument},
 };
 
 const NOTO_SANS_SC: &str = "01a22230-3d82-7536-8a37-4e8ec96f2a2a";
 const NOTO_SANS_JP: &str = "01a22230-3d82-77bd-8de0-f8c9eb11fe67";
+
+#[derive(Resource)]
+struct CallsignFonts(Vec<FontFace>);
 
 pub(super) fn install(world: &mut World) -> Result<(), Box<dyn Error>> {
     let mut fallbacks = Vec::with_capacity(2);
@@ -19,8 +23,32 @@ pub(super) fn install(world: &mut World) -> Result<(), Box<dyn Error>> {
             .ok_or_else(|| format!("Night Relay fallback font {id} is not resident"))?;
         fallbacks.push(face.clone());
     }
-    set_ui_fallback_fonts(world, fallbacks)?;
+    world.insert_resource(CallsignFonts(fallbacks));
     Ok(())
+}
+
+pub(super) fn register(world: &World, document: &mut UiDocument) {
+    if let Some(fallbacks) = world.get_resource::<CallsignFonts>() {
+        for face in &fallbacks.0 {
+            document.register_font_face(face);
+        }
+    }
+}
+
+pub(super) fn register_hud(world: &mut World) {
+    let id = world.resource::<super::hud::HudState>().id();
+    let Some(fallbacks) = world
+        .get_resource::<CallsignFonts>()
+        .map(|fonts| fonts.0.clone())
+    else {
+        return;
+    };
+    let mut ui = world.non_send_mut::<Ui>();
+    if let Some(mut document) = ui.document_mut(id) {
+        for face in &fallbacks {
+            document.register_font_face(face);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -31,18 +59,14 @@ mod tests {
         app::App,
         asset::{AssetAppExt, AssetPlugin, RuntimeAssetSource},
         input::InputPlugin,
-        ui::{
-            UiPlugin,
-            presentation::ui_font_faces,
-            text::{TextEngine, TextLayoutRequest, TextLimits},
-        },
+        ui::{UiPlugin, core::layout::ViewportMetrics, parse_blueprint},
     };
     use nara_asset::cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak};
 
     use super::*;
 
     #[test]
-    fn cooked_callsign_fonts_shape_and_rasterize_chinese_and_japanese() {
+    fn cooked_callsign_fonts_shape_chinese_and_japanese_in_fret() {
         let project = Path::new(env!("CARGO_MANIFEST_DIR"));
         let sc = fs::read(project.join("assets/fonts/NotoSansSC-Callsign.otf")).unwrap();
         let jp = fs::read(project.join("assets/fonts/NotoSansJP-Callsign.otf")).unwrap();
@@ -67,42 +91,37 @@ mod tests {
             assert_eq!(cooked_ids, source_ids);
         }
         let families: Vec<_> = cooked.iter().map(FontFace::family_name).collect();
-        assert_eq!(families, ["Fira Sans", "Noto Sans SC", "Noto Sans JP"]);
+        assert_eq!(families, ["Noto Sans SC", "Noto Sans JP"]);
 
-        let sc = cooked[1].id();
-        let jp = cooked[2].id();
-        let mut engine = TextEngine::with_fonts(cooked, TextLimits::default()).unwrap();
-        for (sample, expected_face) in [
-            ("夜间中继", Some(sc)),
-            ("ひらがなカタカナ", Some(jp)),
-            ("𠮷", Some(jp)),
-        ] {
-            let request = TextLayoutRequest::new(sample, 24.0).unwrap();
-            let layout = engine.layout(&request).unwrap();
-            assert!(
-                layout.diagnostics().is_empty(),
-                "unexpected diagnostics for {sample} ({:?})",
-                layout.diagnostics()
-            );
-            assert_eq!(layout.glyphs().len(), sample.chars().count());
-            for glyph in layout.glyphs() {
-                let key = glyph.key();
-                assert_ne!(key.glyph_id(), 0, "{sample}");
-                if let Some(face) = expected_face {
-                    assert_eq!(key.face_id(), face, "{sample}");
-                }
-                let raster = engine.rasterize(key).unwrap();
-                assert!(raster.mask().iter().any(|&alpha| alpha != 0), "{sample}");
+        for (sample, expected_font) in [("夜间中继", &sc), ("ひらがなカタカナ", &jp), ("𠮷", &jp)]
+        {
+            let source = format!("template \"Test\" {{\n    text value=\"{sample}\"\n}}\n");
+            let mut document = UiDocument::new(parse_blueprint(&source).unwrap(), "Test").unwrap();
+            for face in &cooked {
+                document.register_font_face(face);
+            }
+            document
+                .prepare(ViewportMetrics::new((360.0, 120.0)), 1.0, 0.0)
+                .unwrap();
+            let glyphs = document.draw_list().glyphs();
+            assert_eq!(glyphs.len(), sample.chars().count());
+            for glyph in glyphs {
+                assert_ne!(glyph.key.glyph_id, 0, "{sample}");
+                assert_eq!(
+                    document.font(glyph.key.font_id).unwrap().data,
+                    expected_font.as_slice(),
+                    "{sample}"
+                );
             }
         }
     }
 
     fn load_faces(source: RuntimeAssetSource) -> Vec<FontFace> {
         let mut app = App::new();
-        app.add_plugins((AssetPlugin, InputPlugin, UiPlugin::default()))
+        app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
             .unwrap();
         app.set_asset_source(source).unwrap();
         install(app.world_mut().unwrap()).unwrap();
-        ui_font_faces(app.world()).unwrap().to_vec()
+        app.world().resource::<CallsignFonts>().0.clone()
     }
 }

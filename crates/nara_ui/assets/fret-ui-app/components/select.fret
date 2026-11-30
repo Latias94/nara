@@ -1,0 +1,86 @@
+style ".app-select" {
+    flex-direction "column"
+    align-items "stretch"
+    gap $space.xs
+    pointer-events "box-none"
+}
+style ".app-select-control" {
+    padding-start $space.md
+    padding-end $space.md
+    padding-top $space.sm
+    padding-bottom $space.sm
+    bg $surface.input
+    color $text.primary
+    border-width 1
+    border-color $border.default
+    radius $radius.md
+    font-family $font.ui
+    font-size $font.size-md
+    cue-click "@fret-ui/app/cues/click" haptic="light"
+}
+style ".app-select-trigger" { padding-end "{$space.md * 3}"; }
+style ".app-select-option" { bg #null; }
+style ".app-select-option-fill" {
+    position "absolute"
+    inset 0
+    radius $radius.md
+    pointer-events "none"
+}
+style ".app-select-control:hover" {
+    bg $surface.elevated
+    border-color $border.strong
+}
+style ".app-select-control:active" { bg $accent.subtle; }
+style ".app-select-control:focus-visible" { border-color $border.focus; }
+style ".app-select-options" {
+    flex-direction "column"
+    align-items "stretch"
+    gap $space.xs
+    padding $space.xs
+    bg $surface.overlay
+    border-width 1
+    border-color $border.default
+    radius $radius.md
+    pointer-events "box-none"
+}
+style ".app-select-chevron" {
+    position "absolute"
+    inset-top "50%"
+    inset-end $space.md
+    translate-y -4
+    width 12
+    height 8
+    pointer-events "none"
+}
+style ".app-select-chevron-stroke" {
+    position "absolute"
+    direction "ltr"
+    inset-top 3
+    width 7
+    height 1.5
+    bg $text.secondary
+}
+
+template "Select" {
+    box id="select" class="app-select" {
+        box id="select-header" flex-direction="column" align-items="stretch" pointer-events="box-none" {
+            button id="select-trigger" class="app-select-control app-select-trigger" \
+                label="{label == null ? 'Option' : label}: {value == null ? 'Choose...' : value}" on-click="fret-ui-app.select.toggle"
+            box id="select-chevron" class="app-select-chevron" rotation="{open == true ? 3.14159 : 0}" {
+                box id="select-chevron-start" class="app-select-chevron-stroke" inset-start=0 rotation=0.7854
+                box id="select-chevron-end" class="app-select-chevron-stroke" inset-end=0 rotation=-0.7854
+            }
+        }
+        if "{open == true}" id="select-expanded" {
+            box id="select-options" class="app-select-options" {
+                for id="select-option-list" item="option" in="{options}" key="self" {
+                    box id="select-row" width="100%" flex-direction="column" pointer-events="box-none" {
+                        box class="app-select-option-fill" bg="{option == value ? $accent.subtle : $surface.overlay}"
+                        button id="select-option" class="app-select-control app-select-option" \
+                            label="{option}" app-key="{option}" on-click="fret-ui-app.select.choose"
+                    }
+                }
+            }
+        }
+    }
+}

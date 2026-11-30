@@ -17,7 +17,7 @@ use nara::{
 
 use crate::Round;
 
-use super::presented_game;
+use super::{hud_presentation, presented_game};
 
 const POLL_WAIT: Duration = Duration::from_millis(16);
 
@@ -94,7 +94,7 @@ pub(super) fn run(app: App) -> Result<(), Box<dyn Error>> {
             if let Some(reload) = world.get_resource::<super::reload::Reload>() {
                 reload.observe(
                     world.resource::<DesktopPresentation>(),
-                    world.get_resource(),
+                    hud_presentation(world),
                 );
                 if session.runtime().state() == RuntimeState::Paused && reload.notified() {
                     session.request_paused_maintenance()?;
@@ -103,7 +103,7 @@ pub(super) fn run(app: App) -> Result<(), Box<dyn Error>> {
         }
         if !ready {
             let world = session.runtime().world();
-            if presented_game(world.resource(), world.get_resource()).is_none() {
+            if presented_game(world.resource(), hud_presentation(world)).is_none() {
                 continue;
             }
             let shields = session.runtime().world().resource::<Round>().shields();

@@ -127,7 +127,6 @@ fn rebind_uses_primary_slot_swap_and_rebuilds_fallbacks() {
     let mut settings = Settings::default();
     let up = key_slot(Up);
     let down = key_slot(Down);
-    assert_eq!(Pause.label(), "Pause");
     assert_eq!(
         settings.pause_bindings(),
         [

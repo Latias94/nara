@@ -105,15 +105,25 @@ material. PLY validates and skips extra declared elements and list properties.
 
 ## Fret
 
+`presentation-ui` installs the hostless overlay in a normal game. `UiDocument` mounts a named
+template and keeps its retained Fret state. `mount_ui_asset` loads the same template and its typed
+resources from an NPAK. During development, enable `ui-authoring` and `asset-watch`, register the
+Fret importers on the project source, and install `ProjectImportWatchPlugin` after `AssetPlugin`.
+A texture such as `texture="ui.atlas.json#panel"` resolves to the cooked sprite region and its
+nine-slice insets. `ui.wgsl` and `ui.wesl` assets use the Fret custom quad interface.
+
+[First game](../../examples/first_game.rs) · [Fret authoring](../../crates/nara_ui/src/authoring.rs)
+
 ### Shared WGPU and steady rendering
 
 The bridge records into Nara's final render pass using the same device, queue, and encoder.
 Cargo identifies a package by its source as well as its name and version. The old WGPU Git
 pin also lacked the `TextureFormat::is_srgb()` method Fret calls. Nara, the bridge, and the
-companion Open-GPUI integration resolve the crates.io `wgpu 30.0.2` release. The bridge
-uses Nara's vendored Winit and four hostless Fret crates at revision `36ed0d851f`.
+companion Open-GPUI integration resolve the crates.io `wgpu 30.0.2` release. Nara pins its
+hostless Fret crates to the same revision as the bridge. The pin provides hostless atlas parsing
+and the shared quad ABI used by Cook.
 [Dependency contract](adr/ADR-001-workspace-and-dependency-law.md)
-· [Bridge manifest](../../examples/fret-bridge/Cargo.toml)
+· [Fret revision](https://github.com/Latias94/fret/commit/5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724)
 
 The previous Fret revision uploaded instance data when preparing an unchanged nonempty draw
 list, so the host cached preparation. Fret now tracks the draw-list identity and revision, render

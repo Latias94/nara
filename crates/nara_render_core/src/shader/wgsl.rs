@@ -8,7 +8,6 @@ const MAX_ANNOTATED_SOURCE_BYTES: usize = 65_536;
 const MAX_DIAGNOSTIC_SPANS: usize = 16;
 
 /// Parses complete WGSL source and bounds the compiler diagnostic.
-#[cfg(feature = "material")]
 pub fn parse_wgsl(source: &str) -> Result<naga::Module, String> {
     parse(source, |_| None)
 }
@@ -38,7 +37,6 @@ pub(super) fn parse(
 }
 
 /// Validates a parsed module with all checks and no optional shader capabilities.
-#[cfg(feature = "material")]
 pub fn validate_wgsl(module: &naga::Module, source: &str) -> Result<ModuleInfo, String> {
     validate(module, source, |_| None)
 }

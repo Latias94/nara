@@ -1,12 +1,9 @@
 use std::{error::Error, fmt};
 
-use nara::{
-    input::{
-        ActionBinding, ActionContext, ActionId, ActionIdError, ActionMap, ActionMapError,
-        ActionTransform, AxisDeadZone, AxisDirection, GamepadAxis, GamepadButton, InputBinding,
-        InputDeviceKind, KeyCode, RebindPolicy,
-    },
-    ui::{is_focus_action_button, is_focus_action_key},
+use nara::input::{
+    ActionBinding, ActionContext, ActionId, ActionIdError, ActionMap, ActionMapError,
+    ActionTransform, AxisDeadZone, AxisDirection, GamepadAxis, GamepadButton, InputBinding,
+    InputDeviceKind, KeyCode, RebindPolicy,
 };
 
 use super::Settings;
@@ -41,17 +38,6 @@ impl ControlAction {
         Self::Restart,
         Self::Pause,
     ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Up => "Up",
-            Self::Down => "Down",
-            Self::Left => "Left",
-            Self::Right => "Right",
-            Self::Restart => "Restart",
-            Self::Pause => "Pause",
-        }
-    }
 
     const fn index(self) -> usize {
         self as usize
@@ -302,6 +288,31 @@ fn distinct<T: Eq>(values: &[T]) -> bool {
         .all(|(index, value)| !values[..index].contains(value))
 }
 
+fn is_focus_action_key(key: KeyCode) -> bool {
+    matches!(
+        key,
+        KeyCode::Tab
+            | KeyCode::ArrowLeft
+            | KeyCode::ArrowRight
+            | KeyCode::ArrowUp
+            | KeyCode::ArrowDown
+            | KeyCode::Enter
+            | KeyCode::NumpadEnter
+            | KeyCode::Space
+    )
+}
+
+fn is_focus_action_button(button: GamepadButton) -> bool {
+    matches!(
+        button,
+        GamepadButton::DPadLeft
+            | GamepadButton::DPadRight
+            | GamepadButton::DPadUp
+            | GamepadButton::DPadDown
+            | GamepadButton::South
+    )
+}
+
 impl Settings {
     pub(in crate::desktop) fn binding(&self, slot: BindingSlot) -> InputBinding {
         self.bindings.binding(slot)
@@ -314,6 +325,7 @@ impl Settings {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::desktop) fn pause_bindings(&self) -> [InputBinding; 2] {
         [BindDevice::Keyboard, BindDevice::Gamepad].map(|device| {
             self.binding(BindingSlot {

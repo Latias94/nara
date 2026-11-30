@@ -90,6 +90,25 @@ impl ImportDependencyIo {
         self.observe(result)
     }
 
+    /// Resolves a registered asset-root-relative path and tracks its identity, sidecar, and bytes.
+    pub fn resolve_path(&self, path: &str) -> io::Result<AssetId> {
+        let result = self.source.path(path).and_then(|path| {
+            let (file, mut fingerprint) = self.source.inspect(self.source.record(&path)?)?;
+            let limit = DEFAULT_SOURCE_LIMIT as u64;
+            let mut hash = blake3::Hasher::new();
+            let len = io::copy(&mut file.take(limit + 1), &mut hash)?;
+            if len > limit {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            fingerprint.content = Some(ContentFingerprint {
+                len,
+                hash: hash.finalize(),
+            });
+            Ok((fingerprint.id, path, fingerprint))
+        });
+        self.observe(result)
+    }
+
     /// Prevents cache reuse when the importer observed an input outside the recorded streams,
     /// such as an optional reference that failed before opening a file.
     pub fn invalidate_observations(&self) {

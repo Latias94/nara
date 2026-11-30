@@ -1,0 +1,388 @@
+#![cfg(all(feature = "fret-authoring", feature = "runtime", any(unix, windows)))]
+
+use std::{
+    error::Error,
+    fs, io,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+use nara_app::App;
+use nara_asset::{
+    AssetAppExt, AssetId, AssetPlugin, AssetProductRef, AssetServer, AssetSlotRevision, AssetState,
+    AssetStates, AssetVersion, ImporterRegistry, LoadState, RuntimeAssetSource,
+    watch::ProjectImportWatchPlugin,
+};
+use nara_input::InputPlugin;
+use nara_render_core::RenderTarget;
+use nara_ui::{
+    FontFace, FretAction, Ui, UiDocument, UiId, UiPlugin, UiSurfaceMode, UiValue,
+    authoring::register_fret_importers,
+    core::{
+        ChangeSource, EditPhase, ImeQuery, InputEvent, KeyCode, KeyStroke, NavDirection, NodeKind,
+        layout::ViewportMetrics,
+    },
+    mount_ui_asset,
+};
+
+const HUD_FILE: &str = "hud.fret";
+const STATUS_FILE: &str = "panels/status.fret";
+const HUD_ID: &str = "0193a100-1111-7000-8000-000000000031";
+const STATUS_ID: &str = "0193a100-1111-7000-8000-000000000032";
+const FONT: &[u8] = include_bytes!("../../../reference-game/assets/fonts/NotoSansSC-Callsign.otf");
+
+fn hud(title: &str) -> String {
+    format!(
+        r#"import "panels/status.fret" as=panel
+extern "callsign" "string"
+template Hud {{
+    box width=280 height=140 flex-direction=column {{
+        text id=title height=24 value="{title}"
+        use "panel::Status"
+        text-input id=callsign width=240 height=36 bind:value="{{callsign}}"
+    }}
+}}
+"#
+    )
+}
+
+fn status(label: &str) -> String {
+    format!(r#"template Status {{ text id=status height=24 value="{label}"; }}"#)
+}
+
+fn write_fixture(
+    assets: &Path,
+    file: &str,
+    id: &str,
+    importer: &str,
+    source: impl AsRef<[u8]>,
+) -> io::Result<()> {
+    fs::write(assets.join(file), source)?;
+    fs::write(
+        assets.join(format!("{file}.meta")),
+        format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+    )
+}
+
+fn watch_project(project: &Path) -> Result<App, Box<dyn Error>> {
+    let mut importers = ImporterRegistry::new();
+    register_fret_importers(&mut importers)?;
+    let source = RuntimeAssetSource::from_project_dir_with_importers(
+        project,
+        "assets",
+        importers,
+        "development",
+    )?;
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin)?
+        .add_plugin(InputPlugin)?
+        .add_plugin(UiPlugin)?
+        .set_asset_source(source)?
+        .add_plugin(ProjectImportWatchPlugin)?;
+    Ok(app)
+}
+
+fn press(key: KeyCode) -> InputEvent {
+    InputEvent::KeyDown {
+        stroke: KeyStroke {
+            key,
+            modifiers: Default::default(),
+        },
+        repeat: false,
+    }
+}
+
+fn metrics() -> ViewportMetrics {
+    ViewportMetrics::new((360.0, 240.0))
+}
+
+fn labels(document: &UiDocument) -> [&str; 2] {
+    let tree = document.tree();
+    let [panel] = *tree.children(document.root()) else {
+        panic!("expected the HUD panel")
+    };
+    let [title, status, _] = *tree.children(panel) else {
+        panic!("expected two labels and the callsign")
+    };
+    [title, status].map(|node| match tree.kind(node) {
+        Some(NodeKind::Text(value)) => value.as_str(),
+        other => panic!("expected a label, got {other:?}"),
+    })
+}
+
+fn bundle_id(app: &App, reference: AssetProductRef) -> AssetId {
+    let world = app.world();
+    let server = world.resource::<AssetServer>();
+    world
+        .resource::<AssetStates>()
+        .iter()
+        .find_map(|(id, _)| (server.product(id) == Some(reference)).then_some(id))
+        .expect("mount should publish the HUD bundle")
+}
+
+fn publication(app: &App, asset: AssetId) -> (AssetVersion, AssetSlotRevision) {
+    let states = app.world().resource::<AssetStates>();
+    (
+        states.state(asset).unwrap().usable_version().unwrap(),
+        states.published_slot_revision(asset).unwrap().clone(),
+    )
+}
+
+fn wait_for(
+    app: &mut App,
+    asset: AssetId,
+    description: &str,
+    ready: impl Fn(&App, &AssetState) -> bool,
+) -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO)?;
+        let state = app.world().resource::<AssetStates>().state(asset).unwrap();
+        if ready(app, state) {
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {description}: {state:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn assert_composition(document: &UiDocument, ime: &ImeQuery) {
+    let tree = document.tree();
+    assert_eq!(tree.focused(), Some(ime.node));
+    assert_eq!(tree.key(ime.node), Some("callsign"));
+    assert_eq!(tree.selected_range_utf16(ime.node), Some(6..6));
+    assert_eq!(tree.ime_query().as_ref(), Some(ime));
+}
+
+fn wait_for_reload(
+    app: &mut App,
+    asset: AssetId,
+    surface: UiId,
+    before: &(AssetVersion, AssetSlotRevision),
+    expected: [&str; 2],
+) -> Result<(AssetVersion, AssetSlotRevision), Box<dyn Error>> {
+    wait_for(
+        app,
+        asset,
+        &format!("HUD labels {expected:?}"),
+        |app, state| {
+            if state.load_state() != &LoadState::Loaded || state.version() <= before.0 {
+                return false;
+            }
+            let ui = app.world().non_send::<Ui>();
+            let document = ui.document(surface).unwrap();
+            labels(&document) == expected
+        },
+    )?;
+    let after = publication(app, asset);
+    assert_ne!(after.1, before.1);
+    Ok(after)
+}
+
+#[test]
+fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let assets = project.path().join("assets");
+    fs::create_dir_all(assets.join("panels"))?;
+    write_fixture(&assets, HUD_FILE, HUD_ID, "nara.fret", hud("Relay"))?;
+    write_fixture(
+        &assets,
+        STATUS_FILE,
+        STATUS_ID,
+        "nara.fret",
+        status("Ready"),
+    )?;
+
+    let mut app = watch_project(project.path())?;
+
+    let reference = AssetProductRef::primary(HUD_ID.parse()?);
+    let surface = mount_ui_asset(
+        app.world_mut()?,
+        reference,
+        "Hud",
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+    )?;
+    let asset = bundle_id(&app, reference);
+    let mut published = publication(&app, asset);
+
+    let (path, ime, mut painted) = {
+        let mut ui = app.world_mut()?.non_send_mut::<Ui>();
+        let mut document = ui.document_mut(surface).unwrap();
+        document.register_font_face(&FontFace::from_bytes(FONT.to_vec(), 0)?);
+        let data = document.data_mut();
+        let path = data.path("callsign");
+        data.set(path, UiValue::Str("Beacon".into()));
+        document.prepare(metrics(), 1.0, 0.0)?;
+        assert_eq!(labels(&document), ["Relay", "Ready"]);
+
+        let input = document.dispatch(press(KeyCode::Tab)).target.unwrap();
+        assert!(
+            document
+                .dispatch(press(KeyCode::Arrow(NavDirection::Left)))
+                .consumed
+        );
+        assert_eq!(document.tree().selected_range_utf16(input), Some(5..5));
+        assert!(
+            document
+                .dispatch(InputEvent::ImePreedit {
+                    text: "中继".into(),
+                    selection_utf16: Some(1..1),
+                })
+                .consumed
+        );
+        document.prepare(metrics(), 1.0, 0.0)?;
+        let ime = document
+            .tree()
+            .ime_query()
+            .expect("focused CJK composition");
+        assert_eq!(ime.node, input);
+        assert_eq!(ime.marked_range_utf16, Some(5..7));
+        assert!(ime.cursor_area.width > 0.0 && ime.cursor_area.height > 0.0);
+        assert_composition(&document, &ime);
+        (path, ime, document.draw_list().cache_key())
+    };
+
+    for (file, text, expected) in [
+        (
+            HUD_FILE,
+            hud("Flight controls"),
+            ["Flight controls", "Ready"],
+        ),
+        (
+            STATUS_FILE,
+            status("Check in"),
+            ["Flight controls", "Check in"],
+        ),
+    ] {
+        fs::write(assets.join(file), text)?;
+        published = wait_for_reload(&mut app, asset, surface, &published, expected)?;
+        let mut ui = app.world_mut()?.non_send_mut::<Ui>();
+        let mut document = ui.document_mut(surface).unwrap();
+        document.prepare(metrics(), 1.0, 0.0)?;
+        assert_composition(&document, &ime);
+        let current = document.draw_list().cache_key();
+        assert_ne!(current, painted);
+        painted = current;
+    }
+
+    fs::write(assets.join(STATUS_FILE), "template Status { text id=")?;
+    wait_for(
+        &mut app,
+        asset,
+        "invalid companion KDL to fail",
+        |_, state| matches!(state.load_state(), LoadState::Failed { .. }),
+    )?;
+    assert_eq!(publication(&app, asset), published);
+    {
+        let mut ui = app.world_mut()?.non_send_mut::<Ui>();
+        let mut document = ui.document_mut(surface).unwrap();
+        document.prepare(metrics(), 1.0, 0.0)?;
+        assert_eq!(labels(&document), ["Flight controls", "Check in"]);
+        assert_eq!(document.draw_list().cache_key(), painted);
+        assert_composition(&document, &ime);
+    }
+
+    fs::write(assets.join(STATUS_FILE), status("Cleared"))?;
+    wait_for_reload(
+        &mut app,
+        asset,
+        surface,
+        &published,
+        ["Flight controls", "Cleared"],
+    )?;
+    {
+        let mut ui = app.world_mut()?.non_send_mut::<Ui>();
+        let mut document = ui.document_mut(surface).unwrap();
+        document.prepare(metrics(), 1.0, 0.0)?;
+        assert_ne!(document.draw_list().cache_key(), painted);
+        assert_composition(&document, &ime);
+        assert!(
+            document
+                .dispatch(InputEvent::TextCommit("航路".into()))
+                .consumed
+        );
+        assert_eq!(
+            document.drain_actions(),
+            [FretAction::SetPath {
+                source: ime.node,
+                path,
+                value: UiValue::Str("Beaco航路n".into()),
+                phase: EditPhase::Commit,
+                source_kind: ChangeSource::Keyboard,
+            }]
+        );
+    }
+    app.finish()?;
+    Ok(())
+}
+
+#[test]
+fn project_watch_rebinds_an_imported_document_with_a_broken_previous_shader()
+-> Result<(), Box<dyn Error>> {
+    const OLD: &str = "previous.ui.wgsl";
+    const NEW: &str = "replacement.ui.wgsl";
+    const OLD_ID: &str = "0193a100-1111-7000-8000-000000000030";
+    const NEW_ID: &str = "0193a100-1111-7000-8000-000000000033";
+    const SHADER: &str = r#"
+@vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
+    return quad_vertex(vertex, instance, 0.0);
+}
+@fragment fn fs_main(input: QuadVertex) -> @location(0) vec4f {
+    if outside_clip(input, instances[input.instance].clip_rect) { discard; }
+    return target_color(vec4f(1.0));
+}
+"#;
+    let template =
+        |shader| format!(r#"template Hud {{ custom width=20 height=20 material="{shader}"; }}"#);
+    let project = tempfile::tempdir()?;
+    let assets = project.path().join("assets");
+    fs::create_dir(&assets)?;
+    write_fixture(&assets, HUD_FILE, HUD_ID, "nara.fret", template(OLD))?;
+    for (file, id) in [(OLD, OLD_ID), (NEW, NEW_ID)] {
+        write_fixture(&assets, file, id, "nara.fret-shader", SHADER)?;
+    }
+
+    let mut app = watch_project(project.path())?;
+    let reference = AssetProductRef::primary(HUD_ID.parse()?);
+    mount_ui_asset(
+        app.world_mut()?,
+        reference,
+        "Hud",
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+    )?;
+    let asset = bundle_id(&app, reference);
+    let before = publication(&app, asset);
+    let old = AssetProductRef::primary(OLD_ID.parse()?);
+    let new = AssetProductRef::primary(NEW_ID.parse()?);
+    assert_eq!(
+        app.world()
+            .resource::<AssetStates>()
+            .state(asset)
+            .unwrap()
+            .dependencies(),
+        &[old]
+    );
+
+    fs::write(assets.join(OLD), "broken shader")?;
+    wait_for(&mut app, asset, "the active shader to fail", |_, state| {
+        matches!(state.load_state(), LoadState::Failed { .. })
+    })?;
+    assert_eq!(publication(&app, asset), before);
+
+    fs::write(assets.join(HUD_FILE), template(NEW))?;
+    wait_for(&mut app, asset, "the new shader to publish", |_, state| {
+        state.load_state() == &LoadState::Loaded && state.dependencies() == [new]
+    })?;
+    assert!(publication(&app, asset).0 > before.0);
+    app.finish()?;
+    Ok(())
+}

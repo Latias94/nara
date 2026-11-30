@@ -1,11 +1,17 @@
 # ADR-008 Game UI and future convergence
 
-**Accepted on 2026-11-24**
+**Accepted on 2026-11-24, amended for the hostless Fret runtime**
 
-Consolidate `nara_ui_kernel`, `nara_ui`, `nara_ui_widgets`, `nara_ui_render`, and `nara_text` into a
-single game UI crate. Use `taffy` for layout, `parley` and `swash` for text, and the Nara renderer
-for a 2D signed-distance-field overlay. Draw HUDs with `LoadOp::Load`. Use game consumers to drive
-reactive updates, layout caching, and accessibility work.
+`nara_ui` mounts retained Fret documents on the game thread. Fret owns layout, text, interaction,
+and paint. Nara owns ECS binding, window input and IME, Cook, and the render-pass lifecycle. Game
+features use the five hostless Fret crates. The editor owns its native host and windowing.
+
+Window and image overlays load final color with `LoadOp::Load`. World-space panels can read the
+current 3D view's reverse-Z depth. Publish window input geometry and IME state after the matching
+frame presents. Preserve input that the UI leaves unconsumed for game action mapping.
+
+Cook packages the document, its imported templates, and typed links to resources. A development
+mount reuses the same importers and patches the retained tree after resource validation.
 
 Consider running the editor on `nara_ui` only after it demonstrates all five capabilities:
 

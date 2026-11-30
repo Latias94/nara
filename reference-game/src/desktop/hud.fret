@@ -1,0 +1,173 @@
+tokens {
+    panel "#162430f5"
+    edge "#3c6776"
+    light "#ebf8fd"
+    secondary "#a4c0cd"
+    cyan "#76e1eb"
+    amber "#ffd37c"
+    ink "#0a141f"
+    mint "#89f7dd"
+}
+
+extern "hud.visible" "bool"
+extern "hud.callsign" "string"
+extern "hud.objective" "string"
+extern "hud.clock" "string"
+extern "hud.warning" "bool"
+extern "hud.cells" "string"
+extern "hud.cell_fraction" "float"
+extern "hud.shields" "string"
+extern "hud.shield_fraction" "float"
+extern "hud.controls" "string"
+extern "hud.show_result" "bool"
+extern "hud.escaped" "bool"
+extern "hud.result" "string"
+extern "hud.reason" "string"
+
+style "text" {
+    color $light
+}
+
+style ".hud" {
+    position "absolute"
+    inset-left 0
+    inset-top 0
+    width "100vw"
+    height "100vh"
+    padding-left "safe-left+24"
+    padding-right "safe-right+24"
+    padding-top "safe-top+22"
+    padding-bottom "safe-bottom+22"
+    flex-direction "column"
+    justify-content "space-between"
+    pointer-events "none"
+}
+
+style ".plate" {
+    bg $panel
+    border-width 1
+    border-color $edge
+    radius 7
+    padding 10
+    padding-left 18
+    padding-right 18
+}
+
+style ".status" {
+    flex-wrap "wrap"
+    align-items "center"
+    justify-content "space-between"
+    gap 14
+}
+
+style ".mission" {
+    flex-direction "column"
+    gap 1
+}
+
+style ".identity" {
+    flex-wrap "wrap"
+    align-items "center"
+    gap 14
+}
+
+style ".title" {
+    font-size 28
+    font-weight 700
+    color $cyan
+}
+
+style ".instruments" {
+    flex-wrap "wrap"
+    align-items "center"
+    gap 16
+}
+
+style ".meter" {
+    width 118
+    flex-shrink 0
+    flex-direction "column"
+    gap 3
+}
+
+style ".meter-bezel" {
+    border-width 1
+    radius 3
+    padding 2
+    flex-direction "column"
+}
+
+style ".meter-track" {
+    height 9
+    bg $ink
+}
+
+style ".meter-part" {
+    width 0
+}
+
+style ".controls" {
+    width "100%"
+    font-size 16
+    text-align "center"
+    color $secondary
+}
+
+style ".result-layer" {
+    position "absolute"
+    inset 0
+    z-index 1
+    align-items "center"
+    justify-content "center"
+}
+
+style ".result" {
+    width "48%"
+    padding 18
+    flex-direction "column"
+    gap 7
+}
+
+template "Hud" {
+    box id="hud" class="hud" display="{hud.visible == true ? 'flex' : 'none'}" {
+        box class="plate status" {
+            box class="mission" {
+                box class="identity" {
+                    text id="mission-title" class="title" value="NIGHT RELAY"
+                    text id="pilot-callsign" value="{hud.callsign}" font-size=14
+                }
+                text id="objective" value="{hud.objective}" font-size=15 color=$secondary
+            }
+            box class="instruments" {
+                text id="vitals" value="{hud.clock}" font-size=19 color="{hud.warning == true ? $amber : $light}"
+                box class="meter" {
+                    text value="{hud.cells}" font-size=14
+                    box class="meter-bezel" border-color=$amber {
+                        box id="cell-bar" class="meter-track" {
+                            box class="meter-part" flex-grow="{hud.cell_fraction}" bg=$amber
+                            box class="meter-part" flex-grow="{1 - hud.cell_fraction}"
+                        }
+                    }
+                }
+                box class="meter" {
+                    text value="{hud.shields}" font-size=14
+                    box class="meter-bezel" border-color=$cyan {
+                        box id="shield-bar" class="meter-track" {
+                            box class="meter-part" flex-grow="{hud.shield_fraction}" bg=$cyan
+                            box class="meter-part" flex-grow="{1 - hud.shield_fraction}"
+                        }
+                    }
+                }
+            }
+        }
+        box class="plate" {
+            text id="controls" class="controls" value="{hud.controls}"
+        }
+        box id="result" class="result-layer" display="{hud.show_result == true ? 'flex' : 'none'}" {
+            box class="plate result" {
+                text id="result-title" value="{hud.result}" font-size=31 text-align="center" color="{hud.escaped == true ? $mint : $amber}"
+                text id="result-reason" value="{hud.reason}" font-size=16 text-align="center"
+            }
+        }
+    }
+}

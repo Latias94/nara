@@ -5,336 +5,413 @@
 ))]
 
 use std::{
-    cell::RefCell,
-    rc::Rc,
     sync::{Arc, mpsc},
     time::Duration,
 };
 
-use nara_app::{App, RuntimeInstance};
-use nara_asset::{
-    AssetPlugin, add_asset,
-    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
-};
-use nara_core::Mat3;
-use nara_ecs::{Entity, World, bevy_ecs::hierarchy::ChildOf};
-use nara_input::{InputPlugin, InputPointerId, InputSeatId, InputWindowId};
-use nara_render_core::{
-    ClearColor, Color, Extent2d, ExtractedView, ExtractedViews, RenderImage2d, RenderImagePacket,
-    RenderTarget, RenderViewId, RenderWindowPacket, ViewLoadOp, ViewMapping2d, ViewportRect,
-    build_image_render_frame_packet, build_render_frame_packet,
-    gpu::{
-        GpuContext, RenderInput, RenderPass, RenderPassContext, RenderPresentationHook,
-        RenderTargetView, Renderer, WgpuRenderError, wgpu,
+use nara::{
+    app::App,
+    asset::{
+        AssetPlugin,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
     },
-    runtime_integration::build_window_overlay_frame_packet,
+    core::Mat3,
+    ecs::{Entity, World},
+    input::InputPlugin,
+    render_core::{
+        ClearColor, Color, Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder,
+        RenderFramePacket, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
+        RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
+        build_image_render_frame_packet,
+        gpu::{
+            Bloom2d, GpuContext, PostProcess2d, RenderFrameOutput, RenderInput, RenderTargetView,
+            Renderer, WgpuNativeWorkStats, WgpuRenderError, wgpu,
+        },
+    },
+    ui::{
+        Ui, UiDocument, UiFrameWork, UiPlugin, UiPresentation, UiSurfaceMode,
+        core::text::Blob,
+        data::{UiValue, parse_blueprint},
+    },
+    window::{Window, WindowId, WindowResolution, WindowSafeAreaInsets},
 };
-use nara_ui::{
-    UiColor, UiCornerRadii, UiNode, UiOverflow, UiPlugin, UiRoot, UiSize, UiStyle,
-    UiSurfaceContentTransform, UiSurfaceEndpoint, UiSurfaceId, UiSurfaceSlot, UiText, UiVisual,
-    hud::{HUD_PASS, HudDrawError, HudFrame, HudPass, HudPresentation},
-    install_ui_surface, latest_presented_ui_frame,
-    text::bundled_regular_font_face,
-    ui_candidate_frame,
-};
-use nara_window::{Window, WindowId, WindowResolution};
 
 const SIZE: u32 = 64;
 const ROW_BYTES: u32 = SIZE * 4;
-const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const EXTENT: Extent2d = Extent2d {
+    width: SIZE,
+    height: SIZE,
+};
+const TEXTURE_SIZE: wgpu::Extent3d = wgpu::Extent3d {
+    width: SIZE,
+    height: SIZE,
+    depth_or_array_layers: 1,
+};
+const BLUE: Color = Color::rgb(0.0, 0.0, 1.0);
+const BLUE_PIXEL: [u8; 4] = [0, 0, 255, 255];
+const ATLAS: &str = "atlas.png";
+const FALLBACK_FONT: &[u8] =
+    include_bytes!("../reference-game/assets/fonts/NotoSansSC-Callsign.otf");
 
-#[derive(Clone, Default)]
-struct HudProbe(Rc<RefCell<HudPass>>);
-
-impl HudProbe {
-    fn install(renderer: &mut Renderer) -> Self {
-        let probe = Self::default();
-        renderer
-            .passes_mut()
-            .register_overlay(HUD_PASS, probe.clone())
-            .unwrap();
-        probe
+const ORDERED_HUD: &str = r##"
+extern "caption" "string"
+template Hud {
+    box position=absolute inset-left=8 inset-top=8 width=24 height=24 overflow=clip {
+        box position=absolute inset-left=0 inset-top=0 width=32 height=32 bg="#ff000080"
+        box position=absolute inset-left=8 inset-top=8 width=32 height=32 bg="#00ff0080" radius=6
+        sprite position=absolute inset-left=2 inset-top=12 width=4 height=20 texture="atlas.png"
     }
-
-    fn set_frame(&self, frame: Option<HudFrame>) {
-        self.0.borrow_mut().set_frame(frame);
-    }
-
-    fn recorded(&self, input: &RenderInput) -> Result<Option<HudPresentation>, HudDrawError> {
-        self.0
-            .borrow()
-            .recorded(input.packet())
-            .unwrap()
-            .map(|hud| hud.cloned())
-            .map_err(Clone::clone)
-    }
+    text position=absolute inset-left=6 inset-top=35 width=54 height=24 value="{caption}" font-size=16 color="#ffffff"
 }
-
-impl RenderPass for HudProbe {
-    fn begin_frame(&mut self) {
-        self.0.borrow_mut().begin_frame();
-    }
-
-    fn prepare(&mut self, world: &World, frame: &nara_render_core::RenderFramePacket) {
-        self.0.borrow_mut().prepare(world, frame);
-    }
-
-    fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-        self.0.borrow_mut().execute(context)
-    }
-}
+"##;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
     let mut app = App::new();
-    let font = bundled_regular_font_face().unwrap();
-    let font_id = font.id();
-    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin::with_font(font)))
-        .unwrap();
-    app.insert_resource(ClearColor(Color::rgb(0.0, 0.0, 1.0)))
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
         .unwrap();
     let world = app.world_mut().unwrap();
-
-    let surface = UiSurfaceId::new(7).unwrap();
-    let secondary = UiSurfaceId::new(1).unwrap();
-    let transform =
-        UiSurfaceContentTransform::direct(UiSize::new(SIZE as f32, SIZE as f32).unwrap(), 1.0)
-            .unwrap();
-    for (surface_id, window_id) in [
-        (surface, InputWindowId::PRIMARY),
-        (secondary, InputWindowId::new(2)),
-    ] {
-        let endpoint =
-            UiSurfaceEndpoint::new(window_id, InputSeatId::PRIMARY, InputPointerId::PRIMARY);
-        install_ui_surface(
-            world,
-            UiSurfaceSlot::new(surface_id, endpoint, transform).unwrap(),
+    world.insert_resource(ClearColor(BLUE));
+    let window = test_window(WindowId::PRIMARY);
+    let secondary = test_window(WindowId::new(2));
+    let (hud, other) = {
+        let mut ui = world.non_send_mut::<Ui>();
+        (
+            ui.mount(ordered_hud(), screen(RenderTarget::PrimaryWindow)),
+            ui.mount(ordered_hud(), screen(RenderTarget::Window(secondary.id))),
         )
-        .unwrap();
-    }
-
-    let image = add_asset(
-        world,
-        ImageAsset::new(
-            ImageExtent::new(1, 1),
-            ImageFormat::Rgba8,
-            ImageColorSpace::Srgb,
-            vec![0, 255, 0, 128],
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let root = world.spawn(UiRoot::default()).id();
-    let group = world
-        .spawn((
-            ChildOf(root),
-            UiNode::new(UiStyle::absolute(8.0, 8.0, 24.0, 24.0).with_overflow(UiOverflow::Clip)),
-        ))
-        .id();
-    world.spawn((
-        ChildOf(group),
-        UiNode::new(UiStyle::absolute(0.0, 0.0, 32.0, 32.0)),
-        UiVisual::solid(UiColor::rgba(1.0, 0.0, 0.0, 0.5)),
-    ));
-    world.spawn((
-        ChildOf(group),
-        UiNode::new(UiStyle::absolute(8.0, 8.0, 32.0, 32.0)),
-        UiVisual::image_asset(image, UiColor::rgba(1.0, 1.0, 1.0, 1.0))
-            .with_radii(UiCornerRadii::all(6.0).unwrap()),
-    ));
-    let label = world
-        .spawn((
-            ChildOf(root),
-            UiNode::new(UiStyle::absolute(6.0, 35.0, 54.0, 24.0)),
-            UiText::new("Relay", 16.0).unwrap(),
-        ))
-        .id();
-
-    let mut runtime = RuntimeInstance::start(app).unwrap();
-    runtime.drive(Duration::from_millis(16)).unwrap();
-    let candidate = ui_candidate_frame(runtime.world(), surface)
-        .unwrap()
-        .unwrap();
-    let secondary_hud = HudFrame::capture_surface(runtime.world(), secondary).unwrap();
-    assert_eq!(secondary_hud.frame().environment().surface_id(), secondary);
-    assert_eq!(secondary_hud.fonts()[0].id(), font_id);
-    let frame = capture_window(&runtime, 1);
-
-    let context = GpuContext::request(wgpu::Instance::default(), None).unwrap();
-    let device = context.device().clone();
-    let queue = context.queue().clone();
-    let mut renderer = Renderer::new(context);
-    let probe = HudProbe::install(&mut renderer);
-    let size = wgpu::Extent3d {
-        width: SIZE,
-        height: SIZE,
-        depth_or_array_layers: 1,
     };
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size,
+
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let context = gpu();
+    let mut renderer = Renderer::new(context.clone());
+    renderer.adopt_passes(world).unwrap();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target = context.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("ordered Fret HUD"),
+        size: TEXTURE_SIZE,
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: TARGET_FORMAT,
+        format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let target_view = target.create_view(&Default::default());
+    let attachment = target.create_view(&Default::default());
     let view = RenderTargetView {
-        view: &target_view,
-        format: TARGET_FORMAT,
-        extent: Extent2d::new(SIZE, SIZE).unwrap(),
+        view: &attachment,
+        format,
+        extent: EXTENT,
     };
+    let frame = RenderInput::capture(world, window_packet(source, 1, &window));
+    assert!(frame.packet().views().is_empty());
+    let cold = renderer.render_to_view(world, &frame, view).unwrap();
+    assert_eq!(cold.work.issued_texture_write_calls, 1);
 
+    let ui = world.non_send::<Ui>();
+    let work = ui.work(hud).unwrap();
+    assert_eq!(work.glyphs, 2);
+    assert!(work.instance_upload_bytes > 0);
+    assert!(work.atlas_upload_bytes > 0);
+    assert_eq!(ui.work(other), Some(UiFrameWork::default()));
+    assert_eq!(ui.presentation(hud), None);
+    let initial_key = {
+        let document = ui.document(hud).unwrap();
+        let list = document.draw_list();
+        let [latin, fallback] = list.glyphs() else {
+            panic!("expected two glyphs")
+        };
+        assert_ne!(fallback.key.glyph_id, 0);
+        assert_ne!(latin.key.font_id, fallback.key.font_id);
+        assert_eq!(
+            document.font(fallback.key.font_id).unwrap().data,
+            FALLBACK_FONT
+        );
+        list.cache_key()
+    };
     renderer
         .passes_mut()
-        .prepare(runtime.world(), frame.packet());
-    let report = renderer
-        .render_to_view(runtime.world(), &frame, view)
+        .on_presented(world, frame.packet())
         .unwrap();
-    let hud = probe.recorded(&frame).unwrap().unwrap();
-    assert!(hud.glyph_count > 0);
-    assert!(Arc::ptr_eq(&hud.frame, &candidate));
-    assert!(latest_presented_ui_frame(runtime.world(), surface).is_none());
-    assert!(report.work.issued_texture_write_calls >= 3);
-
-    let pixels = readback(&device, &queue, &target, size);
-    let pixel = |x: u32, y: u32| &pixels[(y * ROW_BYTES + x * 4) as usize..][..4];
-    assert_eq!(pixel(1, 1), [0, 0, 255, 255]);
-    assert_eq!(pixel(33, 24), [0, 0, 255, 255]);
-    assert_near(pixel(12, 12), [128, 0, 128, 255]);
-    assert_near(pixel(16, 16), [128, 0, 128, 255]);
-    assert_near(pixel(24, 24), [64, 128, 64, 255]);
-    assert!((35..59).any(|y| (6..60).any(|x| pixel(x, y)[0] > 128)));
-
-    let warm = renderer
-        .render_to_view(runtime.world(), &frame, view)
-        .unwrap();
-    assert_eq!(warm.work.created_buffer_calls, 0);
-    assert_eq!(warm.work.created_texture_calls, 0);
-    assert_eq!(warm.work.issued_texture_write_calls, 0);
-
-    let publication = runtime
-        .with_driver_scope(|scope| {
-            scope.with_world_mut(|world| {
-                let mut pass = probe.0.borrow_mut();
-                pass.on_presented(world, frame.packet()).unwrap();
-            })
-        })
-        .unwrap();
-    assert!(publication.post_operation_fault.is_none());
-    let presented = latest_presented_ui_frame(runtime.world(), surface)
-        .unwrap()
-        .1;
-    assert!(Arc::ptr_eq(&presented, &candidate));
-
-    let missing_image =
-        HudFrame::new(Arc::clone(&candidate), []).with_fonts(secondary_hud.fonts().to_vec());
-    probe.set_frame(Some(missing_image));
-    renderer
-        .render_to_view(runtime.world(), &frame, view)
-        .unwrap();
-    assert!(matches!(
-        probe.recorded(&frame),
-        Err(HudDrawError::Paint(_))
-    ));
-    let scene_only = readback(&device, &queue, &target, size);
-    assert!(
-        scene_only
-            .chunks_exact(4)
-            .all(|pixel| pixel == [0, 0, 255, 255])
-    );
-
-    runtime
-        .with_driver_scope(|scope| {
-            scope.with_world_mut(|world| {
-                world
-                    .entity_mut(label)
-                    .insert(UiText::new("Ready", 16.0).unwrap());
-            })
-        })
-        .unwrap();
-    runtime.drive(Duration::from_millis(16)).unwrap();
-    let changed_frame = capture_window(&runtime, 2);
-    renderer
-        .passes_mut()
-        .prepare(runtime.world(), changed_frame.packet());
-    let changed = renderer
-        .render_to_view(runtime.world(), &changed_frame, view)
-        .unwrap();
-    assert_eq!(changed.work.created_texture_calls, 0);
-    assert_eq!(changed.work.issued_texture_write_calls, 1);
-    assert!(!Arc::ptr_eq(
-        &probe.recorded(&changed_frame).unwrap().unwrap().frame,
-        &candidate
-    ));
-    let updated_pixels = readback(&device, &queue, &target, size);
-    assert_ne!(updated_pixels, pixels);
-    let mut fresh = Renderer::new(renderer.context().clone());
-    HudProbe::install(&mut fresh);
-    fresh
-        .passes_mut()
-        .prepare(runtime.world(), changed_frame.packet());
-    fresh
-        .render_to_view(runtime.world(), &changed_frame, view)
-        .unwrap();
-    assert_eq!(updated_pixels, readback(&device, &queue, &target, size));
-
-    let direct_image = capture_image(&runtime, view.extent);
-    renderer
-        .passes_mut()
-        .prepare(runtime.world(), direct_image.packet());
-    renderer
-        .render_to_image(runtime.world(), &direct_image)
-        .unwrap();
-    assert!(probe.recorded(&direct_image).unwrap().is_none());
-    let selected = Arc::clone(secondary_hud.frame());
-    probe.set_frame(Some(secondary_hud));
-    let (output, _) = renderer
-        .render_to_image(runtime.world(), &direct_image)
-        .unwrap();
-    let direct = probe.recorded(&direct_image).unwrap().unwrap();
-    assert!(Arc::ptr_eq(&direct.frame, &selected));
-    assert_eq!(direct.glyph_count, hud.glyph_count);
-    assert!(latest_presented_ui_frame(runtime.world(), secondary).is_none());
-    let srgb = readback(&device, &queue, output.native_texture().unwrap(), size);
-    let overlap = (24 * ROW_BYTES + 24 * 4) as usize;
-    assert_near(&srgb[overlap..][..4], [137, 188, 137, 255]);
-
-    let adapted = capture_secondary_as_image(&runtime, view.extent);
-    renderer
-        .passes_mut()
-        .prepare(runtime.world(), adapted.packet());
-    renderer.render_to_image(runtime.world(), &adapted).unwrap();
     assert_eq!(
-        probe
-            .recorded(&adapted)
-            .unwrap()
-            .unwrap()
-            .frame
-            .environment()
-            .surface_id(),
-        secondary
+        world.non_send::<Ui>().presentation(hud),
+        Some(UiPresentation {
+            window: window.id,
+            frame_index: 1,
+            work
+        })
     );
 
-    let input = capture_image(&runtime, view.extent);
-    probe.set_frame(Some(fallback_hud(candidate.environment())));
-    renderer.render_to_image(runtime.world(), &input).unwrap();
-    assert_eq!(probe.recorded(&input).unwrap().unwrap().glyph_count, 2);
+    let pixels = readback(&context, &target);
+    for (x, y) in [(1, 1), (33, 24), (12, 33)] {
+        assert_eq!(pixel(&pixels, x, y), BLUE_PIXEL);
+    }
+    for (x, y) in [(12, 12), (16, 16)] {
+        assert_near(pixel(&pixels, x, y), [128, 0, 128, 255]);
+    }
+    for (x, y) in [(24, 24), (12, 24)] {
+        assert_near(pixel(&pixels, x, y), [64, 128, 64, 255]);
+    }
+    for columns in [6..16, 19..40] {
+        assert!((35..59).any(|y| columns.clone().any(|x| pixel(&pixels, x, y)[0] > 128)));
+    }
+
+    for index in 2..=9 {
+        let frame = RenderInput::capture(world, window_packet(source, index, &window));
+        let warm = renderer.render_to_view(world, &frame, view).unwrap();
+        let ui = world.non_send::<Ui>();
+        assert_idle(warm.work, ui.work(hud).unwrap());
+        assert_eq!(
+            ui.document(hud).unwrap().draw_list().cache_key(),
+            initial_key
+        );
+        assert_eq!(readback(&context, &target), pixels);
+    }
+
+    {
+        let mut ui = world.non_send_mut::<Ui>();
+        let mut document = ui.document_mut(hud).unwrap();
+        set_value(&mut document, "caption", UiValue::Str("Go航".into()));
+    }
+    let frame = RenderInput::capture(world, window_packet(source, 10, &window));
+    let changed = renderer.render_to_view(world, &frame, view).unwrap();
+    let ui = world.non_send::<Ui>();
+    assert_eq!(changed.work.created_texture_calls, 0);
+    assert_eq!(changed.work.issued_texture_write_calls, 0);
+    assert!(ui.work(hud).unwrap().atlas_upload_bytes > 0);
+    assert_ne!(
+        ui.document(hud).unwrap().draw_list().cache_key(),
+        initial_key
+    );
+    let updated = readback(&context, &target);
+    assert_ne!(updated, pixels);
+    let mut fresh = Renderer::new(context.clone());
+    ui.install_overlays(fresh.passes_mut()).unwrap();
+    fresh.render_to_view(world, &frame, view).unwrap();
+    assert_eq!(readback(&context, &target), updated);
+    fresh.check_errors().unwrap();
+
+    {
+        let mut ui = world.non_send_mut::<Ui>();
+        let mut document = ui.document_mut(hud).unwrap();
+        document
+            .patch(parse_blueprint(&ORDERED_HUD.replace(ATLAS, "missing.png")).unwrap())
+            .unwrap();
+    }
+    let missing = RenderInput::capture(world, window_packet(source, 11, &window));
+    assert!(matches!(
+        renderer.render_to_view(world, &missing, view),
+        Err(WgpuRenderError::Validation(_))
+    ));
+    assert_eq!(world.non_send::<Ui>().presentation(hud), None);
+    assert_eq!(readback(&context, &target), updated);
+
+    let image = image_packet();
+    let direct = RenderInput::capture(world, image_frame(source, 12, image, BLUE));
+    let (output, _) = renderer.render_to_image(world, &direct).unwrap();
+    assert!(
+        readback(&context, output.native_texture().unwrap())
+            .chunks_exact(4)
+            .all(|rgba| rgba == BLUE_PIXEL)
+    );
+    drop(output);
+    assert_eq!(
+        world.non_send::<Ui>().work(other),
+        Some(UiFrameWork::default())
+    );
+
+    world
+        .non_send_mut::<Ui>()
+        .set_surface(other, UiSurfaceMode::Offscreen(image.image()));
+    let (output, _) = renderer.render_to_image(world, &direct).unwrap();
+    assert_eq!(
+        world.non_send::<Ui>().work(other).unwrap().glyphs,
+        work.glyphs
+    );
+    let srgb = readback(&context, output.native_texture().unwrap());
+    assert_near(pixel(&srgb, 24, 24), [137, 188, 137, 255]);
+    drop(output);
+
+    world
+        .non_send_mut::<Ui>()
+        .set_surface(other, screen(RenderTarget::Window(secondary.id)));
+    let adapted = window_packet(source, 13, &secondary)
+        .with_image_target(image)
+        .unwrap();
+    let (output, _) = renderer
+        .render_to_image(world, &RenderInput::capture(world, adapted))
+        .unwrap();
+    assert_eq!(readback(&context, output.native_texture().unwrap()), srgb);
+    assert_eq!(world.non_send::<Ui>().presentation(other), None);
+    renderer.check_errors().unwrap();
+}
+
+fn ordered_hud() -> UiDocument {
+    let mut document = document(ORDERED_HUD);
+    document.register_font(Blob::new(Arc::new(FALLBACK_FONT)));
+    set_value(&mut document, "caption", UiValue::Str("A航".into()));
+    bind_atlas(
+        &mut document,
+        1,
+        ImageColorSpace::Srgb,
+        vec![0, 255, 0, 128],
+    );
+    document
 }
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn hud_nine_slice_samples_atlas_patches_and_collapses_small_targets() {
-    use nara_ui::{kernel as ui, text::bundled_font_face};
+fn window_safe_area_preserves_physical_insets_at_double_dpi() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(ClearColor(BLUE));
+    let mut window = test_window(WindowId::PRIMARY);
+    window.resolution = window
+        .resolution
+        .with_scale_factor(2.0)
+        .with_safe_area_insets(WindowSafeAreaInsets::new(12.0, 18.0, 4.0, 8.0).unwrap());
+    let hud = world.non_send_mut::<Ui>().mount(
+        document(r##"template Hud { box id="marker" width=8 height=6 bg="#ffff00"; }"##),
+        screen(RenderTarget::PrimaryWindow),
+    );
+    let context = gpu();
+    let mut renderer = Renderer::new(context.clone());
+    renderer.adopt_passes(world).unwrap();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target = context.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("Fret window safe area"),
+        size: TEXTURE_SIZE,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let attachment = target.create_view(&Default::default());
+    let view = RenderTargetView {
+        view: &attachment,
+        format,
+        extent: EXTENT,
+    };
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let frame = RenderInput::capture(world, window_packet(source, 1, &window));
+    renderer.render_to_view(world, &frame, view).unwrap();
+    renderer
+        .passes_mut()
+        .on_presented(world, frame.packet())
+        .unwrap();
 
+    let ui = world.non_send::<Ui>();
+    let hud = ui.document(hud).unwrap();
+    let root = hud.root();
+    let [_, _, padding, content] = hud.tree().box_model(root).unwrap();
+    assert_eq!(
+        [
+            content.x - padding.x,
+            content.y - padding.y,
+            padding.x + padding.width - content.x - content.width,
+            padding.y + padding.height - content.y - content.height,
+        ],
+        [6.0, 9.0, 2.0, 4.0]
+    );
+    let hit = hud.tree().hit_test(root, 7.0, 10.0).unwrap();
+    assert_eq!(hud.tree().key(hit), Some("marker"));
+    assert_eq!(hud.tree().hit_test(root, 5.5, 10.0), None);
+
+    let pixels = readback(&context, &target);
+    for (x, y) in [(12, 18), (27, 29)] {
+        assert_eq!(pixel(&pixels, x, y), [255, 255, 0, 255]);
+    }
+    for (x, y) in [(11, 18), (12, 17), (28, 29), (27, 30)] {
+        assert_eq!(pixel(&pixels, x, y), BLUE_PIXEL);
+    }
+    renderer.check_errors().unwrap();
+}
+
+const SLICED_HUD: &str = r#"
+extern "region" "vec4"
+extern "borders" "vec4"
+template Hud {
+    nine_slice position=absolute inset-left=4 inset-top=4 width=22 height=20 texture="atlas.png" uv="{region}" nine-slice="{borders}"
+    nine_slice position=absolute inset-left=31 inset-top=4 width=2 height=2 texture="atlas.png" uv="{region}" nine-slice="{borders}"
+    sprite position=absolute inset-left=-4 inset-top=32 width=6 height=6 texture="atlas.png" uv="{region}"
+}
+"#;
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn hud_nine_slice_samples_atlas_patches_and_collapses_small_targets() {
     let colors = [
         [[255, 0, 0, 255], [0, 0, 0, 255], [0, 255, 0, 255]],
         [[255, 255, 255, 255], [255, 255, 0, 255], [0, 255, 255, 255]],
         [[255, 0, 255, 255], [0, 255, 0, 255], [255, 255, 255, 255]],
     ];
+    let alternate = colors.map(|row| row.map(|[r, g, b, a]| [255 - r, 255 - g, 255 - b, a]));
+    let targets = [image_packet(), image_packet()];
+    let mut ui = Ui::default();
+    let surfaces: [_; 2] = std::array::from_fn(|index| {
+        ui.mount(
+            sliced_hud([colors, alternate][index]),
+            UiSurfaceMode::Offscreen(targets[index].image()),
+        )
+    });
+    let mut world = World::new();
+    world.insert_resource(ClearColor(BLUE));
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let batch = |index| {
+        let views = ExtractedViews::default();
+        let mut builder = RenderFrameBuilder::new(source, index, &views);
+        for target in targets {
+            builder.add_image(target);
+        }
+        builder.build().unwrap()
+    };
+    let context = gpu();
+    let mut renderer = Renderer::new(context.clone());
+    ui.install_overlays(renderer.passes_mut()).unwrap();
+
+    // Both documents use the same atlas URI with different pixels in a single submission.
+    let cold = renderer.render_frame(&world, &batch(1), &[]).unwrap();
+    assert_eq!(cold.images.len(), 2);
+    assert_eq!(cold.report.work.issued_texture_write_calls, 2);
+    let read_target = |output: &RenderFrameOutput, target| {
+        let (_, image) = output
+            .images
+            .iter()
+            .find(|(packet, _)| *packet == target)
+            .unwrap();
+        readback(&context, image.native_texture().unwrap())
+    };
+    let baseline = targets.map(|target| read_target(&cold, target));
+    for (pixels, colors) in baseline.iter().zip([colors, alternate]) {
+        for (row, y) in [4, 13, 23].into_iter().enumerate() {
+            for (column, x) in [5, 14, 25].into_iter().enumerate() {
+                assert_near(pixel(pixels, x, y), colors[row][column]);
+            }
+        }
+        for (x, y, row, column) in [(31, 4, 0, 0), (32, 4, 0, 2), (31, 5, 2, 0), (32, 5, 2, 2)] {
+            assert_near(pixel(pixels, x, y), colors[row][column]);
+        }
+        assert_eq!(pixel(pixels, 33, 5), BLUE_PIXEL);
+        assert_near(pixel(pixels, 0, 34), colors[1][2]);
+        assert_near(pixel(pixels, 1, 34), colors[1][2]);
+        assert_eq!(pixel(pixels, 2, 34), BLUE_PIXEL);
+    }
+    drop(cold);
+
+    let warm = renderer.render_frame(&world, &batch(2), &[]).unwrap();
+    for (index, surface) in surfaces.into_iter().enumerate() {
+        assert_idle(warm.report.work, ui.work(surface).unwrap());
+        assert_eq!(read_target(&warm, targets[index]), baseline[index]);
+    }
+    renderer.check_errors().unwrap();
+}
+
+fn sliced_hud(colors: [[[u8; 4]; 3]; 3]) -> UiDocument {
     let mut pixels = Vec::new();
     for y in 0..16_usize {
         for x in 0..16_usize {
@@ -347,201 +424,302 @@ fn hud_nine_slice_samples_atlas_patches_and_collapses_small_targets() {
             pixels.extend(color);
         }
     }
+    let mut document = document(SLICED_HUD);
+    bind_atlas(&mut document, 16, ImageColorSpace::Linear, pixels);
+    set_value(
+        &mut document,
+        "region",
+        UiValue::Vec4([0.25, 0.25, 0.625, 0.625]),
+    );
+    set_value(&mut document, "borders", UiValue::Vec4([2.0; 4]));
+    document
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn post_process_leaves_hud_pixels_crisp() {
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let image = image_packet();
+    let packet = image_frame(source, 1, image, Color::rgb(0.125, 0.125, 0.125));
+    let mut world = World::new();
+    let direct = RenderInput::capture(&world, packet.clone());
+    world.insert_resource(PostProcess2d {
+        bloom: Some(Bloom2d {
+            threshold: 0.05,
+            intensity: 3.0,
+            radius: 12.0,
+        }),
+        ..Default::default()
+    });
+    let active = RenderInput::capture(&world, packet);
+
+    let mut ui = Ui::default();
+    let hud = ui.mount(
+        document(
+            r##"
+        template Hud {
+            box position=absolute inset-left=4 inset-top=4 width=2 height=1 bg="#ffff00"
+            box position=absolute inset-left=8 inset-top=8 width=52 height=24 bg="#000000" {
+                text value="HUD" font-size=16 color="#ffffff"
+            }
+        }
+    "##,
+        ),
+        UiSurfaceMode::Offscreen(image.image()),
+    );
+    let context = gpu();
+    let mut renderer = Renderer::new(context.clone());
+    ui.install_overlays(renderer.passes_mut()).unwrap();
+    let mut draw = |input: &RenderInput| {
+        let (output, report) = renderer.render_to_image(&world, input).unwrap();
+        (
+            readback(&context, output.native_texture().unwrap()),
+            report.work,
+        )
+    };
+
+    let (baseline, _) = draw(&direct);
+    let glyphs = ui.work(hud).unwrap().glyphs;
+    assert!(glyphs > 0);
+    let (bloomed, _) = draw(&active);
+    assert_eq!(ui.work(hud).unwrap().glyphs, glyphs);
+    assert!(pixel(&bloomed, 2, 2)[0] > pixel(&baseline, 2, 2)[0]);
+    assert_eq!(pixel(&bloomed, 2, 2), pixel(&bloomed, 2, 4));
+    for pixels in [&baseline, &bloomed] {
+        assert_eq!(pixel(pixels, 4, 4), [255, 255, 0, 255]);
+    }
+    assert!((8..32).any(|y| (8..60).any(|x| pixel(&bloomed, x, y)[0] > 200)));
+    for y in 8..32 {
+        let left = (y * ROW_BYTES + 8 * 4) as usize;
+        let right = (y * ROW_BYTES + 60 * 4) as usize;
+        assert_eq!(&bloomed[left..right], &baseline[left..right]);
+    }
+    let (warm, work) = draw(&active);
+    assert_eq!(warm, bloomed);
+    assert_idle(work, ui.work(hud).unwrap());
+    renderer.check_errors().unwrap();
+}
+
+#[cfg(feature = "render-3d")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
+    use nara::{
+        asset::model::{Material3dAsset, Material3dDescriptor},
+        core::{Mat4, Vec2, Vec3},
+        render_core::{ViewDimension, gpu::post_process::HdrSettings},
+        render3d::{
+            Camera3d, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d, StandardMaterial, geometry,
+        },
+        scene::spatial::{GlobalTransform3d, InheritedVisibility},
+    };
+
+    let mut world = World::new();
+    world.insert_resource(HdrSettings::default());
+    let material = Material3dAsset::new(Material3dDescriptor {
+        base_color: Color::BLACK,
+        metallic: 1.0,
+        emissive: Vec3::X,
+        ..Default::default()
+    })
+    .unwrap();
+    world.spawn((
+        Mesh3d(geometry::cuboid(Vec3::new(2.0, 1.0, 0.25)).unwrap()),
+        StandardMaterial(Arc::new(material)),
+        GlobalTransform3d::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+
+    let window = test_window(WindowId::PRIMARY);
+    let target = RenderTarget::Window(window.id);
+    let image = image_packet();
+    let viewport = ViewportRect::from_extent(EXTENT).unwrap();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 4.0,
+        near: 0.1,
+        far: 12.0,
+    };
+    let camera_entity = world
+        .spawn(Camera3d {
+            target,
+            projection,
+            msaa: MsaaSamples::X4,
+            ..Default::default()
+        })
+        .id();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity,
+        target,
+        viewport,
+        mapping: projection
+            .view_mapping(Mat4::from_translation(Vec3::Z * 3.0), viewport)
+            .unwrap()
+            .into(),
+        order: 0,
+        load: ViewLoadOp::Clear(BLUE),
+    });
+
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let context = gpu();
+    let mut renderer = Renderer::new(context.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .unwrap();
+    let mut ui = Ui::default();
+    ui.install_overlays(renderer.passes_mut()).unwrap();
+    ui.mount(
+        document(
+            r##"
+        template Hud {
+            box position=absolute inset-left=26 inset-top=30 width=4 height=4 bg="#ffff00"
+        }
+    "##,
+        ),
+        screen(RenderTarget::PrimaryWindow),
+    );
+
+    let mut draw = |index| {
+        let mut builder = RenderFrameBuilder::new(source, index, &views);
+        builder.add_window(&window, true);
+        let packet = builder.build().unwrap().packets()[0]
+            .with_image_target(image)
+            .unwrap();
+        let input = RenderInput::capture(&world, packet);
+        let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+        assert_eq!(report.world_instances(input.packet().target()), 1);
+        readback(&context, output.native_texture().unwrap())
+    };
+
+    let baseline = draw(1);
+    // The centered panel crosses the slab diagonally, with its left half nearer the camera.
+    let panel_surface = |depth_test| UiSurfaceMode::WorldSpace3d {
+        transform: Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4),
+        size_meters: Vec2::new(2.2, 0.8),
+        resolution: Extent2d::new(220, 80).unwrap(),
+        double_sided: false,
+        depth_test,
+    };
+    let panel = ui.mount(
+        document(
+            r##"
+        template Hud {
+            box position=absolute inset-left=0 inset-top=0 width=220 height=80 bg="#00ff00"
+        }
+    "##,
+        ),
+        panel_surface(false),
+    );
+    let without_depth = draw(2);
+    assert!(ui.set_surface(panel, panel_surface(true)));
+    let with_depth = draw(3);
+
+    for x in [24, 40] {
+        assert_near(pixel(&baseline, x, 32), [255, 0, 0, 255]);
+        assert_eq!(pixel(&without_depth, x, 32), [0, 255, 0, 255], "x={x}");
+    }
+    assert_eq!(
+        pixel(&with_depth, 24, 32),
+        pixel(&without_depth, 24, 32),
+        "the front of the panel covers the slab"
+    );
+    assert_eq!(
+        pixel(&with_depth, 40, 32),
+        pixel(&baseline, 40, 32),
+        "the slab occludes the back of the panel"
+    );
+    for pixels in [&baseline, &without_depth, &with_depth] {
+        assert_eq!(pixel(pixels, 28, 32), [255, 255, 0, 255]);
+    }
+    renderer.check_errors().unwrap();
+}
+
+fn document(source: &str) -> UiDocument {
+    UiDocument::new(parse_blueprint(source).unwrap(), "Hud").unwrap()
+}
+
+fn bind_atlas(document: &mut UiDocument, size: u32, space: ImageColorSpace, pixels: Vec<u8>) {
     let image = ImageAsset::new(
-        ImageExtent::new(16, 16),
+        ImageExtent::new(size, size),
         ImageFormat::Rgba8,
-        ImageColorSpace::Linear,
+        space,
         pixels,
     )
     .unwrap();
-    let id = ui::UiImageId::new("test://hud/native-atlas").unwrap();
-    let region = ui::UiImageRegion::new(0.25, 0.25, 0.625, 0.625).unwrap();
-    let visual = ui::UiVisual::image(id.clone(), UiColor::rgba(1.0, 1.0, 1.0, 1.0))
-        .with_image_region(region);
-    let sliced = visual
-        .clone()
-        .with_nine_slice(ui::UiNineSlice::new(2.0, 2.0, 2.0, 2.0).unwrap());
-    let snapshot = ui::UiAuthoringSnapshotBuilder::new(1)
-        .with_root(
-            ui::UiRoot::new(
-                ui::UiRootKey::runtime("native", "hud-nine-slice").unwrap(),
-                ui::UiLayer::Base,
-                UiStyle::fill(),
-            )
-            .with_children([
-                ui::UiNode::new(UiStyle::absolute(4.0, 4.0, 22.0, 20.0))
-                    .with_visual(sliced.clone()),
-                ui::UiNode::new(UiStyle::absolute(31.0, 4.0, 2.0, 2.0)).with_visual(sliced),
-                ui::UiNode::new(UiStyle::absolute(-4.0, 32.0, 6.0, 6.0)).with_visual(visual),
-            ]),
-        )
-        .build()
-        .unwrap();
-    let extent = Extent2d::new(SIZE, SIZE).unwrap();
-    let environment = ui::UiEnvironment::new(
-        UiSurfaceId::new(1).unwrap(),
-        SIZE as f32,
-        SIZE as f32,
-        1.0,
-        1,
-        1,
-        1,
-        1,
-    )
-    .unwrap();
-    let frame = ui::UiCompiler::new(bundled_font_face().unwrap(), Default::default())
-        .unwrap()
-        .compile(&snapshot, environment, ui::UiTheme::default())
-        .unwrap();
-    assert!(frame.diagnostics().is_empty(), "{:?}", frame.diagnostics());
-    let hud = HudFrame::new(frame, [(id, image)]);
-    let runtime = RuntimeInstance::start(App::new()).unwrap();
-    let input = capture_image(&runtime, extent);
-
-    let context = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
-    let device = context.device().clone();
-    let queue = context.queue().clone();
-    let mut renderer = Renderer::new(context);
-    let probe = HudProbe::install(&mut renderer);
-    probe.set_frame(Some(hud));
-    let (output, report) = renderer.render_to_image(runtime.world(), &input).unwrap();
-    assert!(probe.recorded(&input).unwrap().is_some());
-    assert_eq!(report.work.issued_texture_write_calls, 1);
-    let size = wgpu::Extent3d {
-        width: SIZE,
-        height: SIZE,
-        depth_or_array_layers: 1,
-    };
-    let pixels = readback(&device, &queue, output.native_texture().unwrap(), size);
-    let pixel = |x: u32, y: u32| &pixels[(y * ROW_BYTES + x * 4) as usize..][..4];
-    for (row, y) in [4, 13, 23].into_iter().enumerate() {
-        for (column, x) in [5, 14, 25].into_iter().enumerate() {
-            assert_near(pixel(x, y), colors[row][column]);
-        }
-    }
-    for (x, y, row, column) in [(31, 4, 0, 0), (32, 4, 0, 2), (31, 5, 2, 0), (32, 5, 2, 2)] {
-        assert_near(pixel(x, y), colors[row][column]);
-    }
-    assert_near(pixel(33, 5), [0, 0, 255, 255]);
-    assert_near(pixel(0, 34), colors[1][2]);
-    assert_near(pixel(1, 34), colors[1][2]);
-    assert_near(pixel(2, 34), [0, 0, 255, 255]);
-
-    drop(output);
-    let (output, warm) = renderer.render_to_image(runtime.world(), &input).unwrap();
-    assert!(probe.recorded(&input).unwrap().is_some());
-    assert_eq!(warm.work.created_texture_calls, 0);
-    assert_eq!(warm.work.created_buffer_calls, 0);
-    assert_eq!(warm.work.issued_texture_write_calls, 0);
-    assert_eq!(
-        readback(&device, &queue, output.native_texture().unwrap(), size),
-        pixels
-    );
-    runtime.finish().unwrap();
+    document.set_image(ATLAS, image);
 }
 
-fn fallback_hud(environment: nara_ui::kernel::UiEnvironment) -> HudFrame {
-    use nara_ui::{FontFace, kernel as ui, text::bundled_font_face};
-
-    let fonts = vec![
-        bundled_font_face().unwrap(),
-        FontFace::from_bytes(
-            include_bytes!("../crates/nara_ui/tests/text/fixtures/FiraMono-Medium.ttf").to_vec(),
-            0,
-        )
-        .unwrap(),
-    ];
-    let snapshot = ui::UiAuthoringSnapshotBuilder::new(1)
-        .with_root(
-            ui::UiRoot::new(
-                ui::UiRootKey::runtime("fallback", "hud").unwrap(),
-                ui::UiLayer::Base,
-                ui::UiStyle::fill(),
-            )
-            .with_child(
-                ui::UiNode::new(ui::UiStyle::absolute(0.0, 0.0, 64.0, 48.0))
-                    .with_key(ui::UiLocalKey::runtime("fallback", "label").unwrap())
-                    .with_text(ui::UiText::new("A\u{2229}", 24.0).unwrap()),
-            ),
-        )
-        .build()
-        .unwrap();
-    let frame = ui::UiCompiler::with_fonts(fonts.clone(), Default::default())
-        .unwrap()
-        .compile(&snapshot, environment, ui::UiTheme::default())
-        .unwrap();
-    assert!(frame.diagnostics().is_empty(), "{:?}", frame.diagnostics());
-    HudFrame::new(frame, []).with_fonts(fonts)
+fn set_value(document: &mut UiDocument, name: &str, value: UiValue) {
+    let data = document.data_mut();
+    let path = data.path(name);
+    data.set(path, value);
 }
 
-fn capture_window(runtime: &RuntimeInstance, index: u64) -> RenderInput {
-    let packet = build_window_overlay_frame_packet(
-        runtime.generation(),
-        index,
-        RenderWindowPacket {
-            id: WindowId::PRIMARY,
-            resolution: WindowResolution::new(SIZE, SIZE),
-            present_mode: Default::default(),
-        },
-        None,
-    )
-    .unwrap();
-    RenderInput::capture(runtime.world(), packet)
+fn screen(target: RenderTarget) -> UiSurfaceMode {
+    UiSurfaceMode::ScreenOverlay { target }
 }
 
-fn capture_image(runtime: &RuntimeInstance, extent: Extent2d) -> RenderInput {
-    let image = RenderImage2d::allocate_handle().unwrap();
-    let target = RenderImagePacket::new(image, extent).unwrap();
-    let viewport = ViewportRect::from_extent(extent).unwrap();
+fn test_window(id: WindowId) -> Window {
+    let mut window = Window::new("Fret GPU qualification", WindowResolution::new(SIZE, SIZE));
+    window.id = id;
+    window
+}
+
+fn window_packet(
+    source: RenderFrameSourceGeneration,
+    index: u64,
+    window: &Window,
+) -> RenderFramePacket {
+    let views = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(source, index, &views);
+    builder.add_window(window, true);
+    builder.build().unwrap().packets()[0].clone()
+}
+
+fn image_packet() -> RenderImagePacket {
+    RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), EXTENT).unwrap()
+}
+
+fn image_frame(
+    source: RenderFrameSourceGeneration,
+    index: u64,
+    target: RenderImagePacket,
+    clear: Color,
+) -> RenderFramePacket {
+    let viewport = ViewportRect::from_extent(EXTENT).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
-        target: RenderTarget::Image(image),
+        target: RenderTarget::Image(target.image()),
         viewport,
         mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
             .unwrap()
             .into(),
         order: 0,
-        load: ViewLoadOp::Clear(Color::rgb(0.0, 0.0, 1.0)),
+        load: ViewLoadOp::Clear(clear),
     });
-    let packet = build_image_render_frame_packet(runtime.generation().into(), 3, &views, target)
+    build_image_render_frame_packet(source, index, &views, target)
         .unwrap()
-        .unwrap();
-    RenderInput::capture(runtime.world(), packet)
+        .unwrap()
 }
 
-fn capture_secondary_as_image(runtime: &RuntimeInstance, extent: Extent2d) -> RenderInput {
-    let mut window = Window::new(
-        "secondary",
-        WindowResolution::new(extent.width, extent.height),
-    );
-    window.id = WindowId::new(2);
-    let viewport = ViewportRect::from_extent(extent).unwrap();
-    let mut views = ExtractedViews::default();
-    views.push(ExtractedView {
-        id: RenderViewId::try_acquire().unwrap(),
-        camera_entity: Entity::PLACEHOLDER,
-        target: RenderTarget::PrimaryWindow,
-        viewport,
-        mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
-            .unwrap()
-            .into(),
-        order: 0,
-        load: ViewLoadOp::Clear(Color::BLACK),
-    });
-    let target = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let frame =
-        build_render_frame_packet(runtime.generation(), 4, Some(window.id), [&window], &views)
-            .unwrap()
-            .unwrap()
-            .with_image_target(target)
-            .unwrap();
-    RenderInput::capture(runtime.world(), frame)
+fn assert_idle(native: WgpuNativeWorkStats, ui: UiFrameWork) {
+    assert_eq!(native.created_buffer_calls, 0);
+    assert_eq!(native.created_texture_calls, 0);
+    assert_eq!(native.issued_texture_write_calls, 0);
+    assert_eq!(ui.new_buffers, 0);
+    assert_eq!(ui.new_textures, 0);
+    assert_eq!(ui.instance_upload_bytes, 0);
+    assert_eq!(ui.atlas_upload_bytes, 0);
+    assert!(ui.draw_calls > 0);
+}
+
+fn pixel(pixels: &[u8], x: u32, y: u32) -> &[u8] {
+    let offset = (y * ROW_BYTES + x * 4) as usize;
+    &pixels[offset..offset + 4]
 }
 
 fn assert_near(actual: &[u8], expected: [u8; 4]) {
@@ -554,12 +732,16 @@ fn assert_near(actual: &[u8], expected: [u8; 4]) {
     );
 }
 
-fn readback(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    target: &wgpu::Texture,
-    size: wgpu::Extent3d,
-) -> Vec<u8> {
+fn gpu() -> GpuContext {
+    GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap()
+}
+
+fn readback(context: &GpuContext, target: &wgpu::Texture) -> Vec<u8> {
+    let device = context.device();
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: u64::from(SIZE * ROW_BYTES),
@@ -577,152 +759,20 @@ fn readback(
                 rows_per_image: Some(SIZE),
             },
         },
-        size,
+        TEXTURE_SIZE,
     );
-    let submission_index = queue.submit([encoder.finish()]);
+    let submission_index = context.queue().submit([encoder.finish()]);
     let (sender, receiver) = mpsc::channel();
     readback.map_async(wgpu::MapMode::Read, .., move |result| {
         sender.send(result).unwrap()
     });
-    let timeout = Some(Duration::from_secs(10));
+    let timeout = Duration::from_secs(10);
     device
         .poll(wgpu::PollType::Wait {
             submission_index: Some(submission_index),
-            timeout,
+            timeout: Some(timeout),
         })
         .unwrap();
-    receiver
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap()
-        .unwrap();
+    receiver.recv_timeout(timeout).unwrap().unwrap();
     readback.get_mapped_range(..).unwrap().to_vec()
-}
-
-#[test]
-#[ignore = "requires a native WGPU adapter"]
-fn post_process_leaves_hud_pixels_crisp() {
-    use nara_render_core::gpu::{Bloom2d, PostProcess2d};
-
-    let runtime = RuntimeInstance::start(App::new()).unwrap();
-    let extent = Extent2d::new(SIZE, SIZE).unwrap();
-    let mut window = Window::new("HUD composite", WindowResolution::new(SIZE, SIZE));
-    window.id = WindowId::PRIMARY;
-    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let packet = build_window_overlay_frame_packet(
-        runtime.generation(),
-        1,
-        RenderWindowPacket {
-            id: window.id,
-            resolution: window.resolution,
-            present_mode: window.present_mode,
-        },
-        None,
-    )
-    .unwrap()
-    .with_image_target(image)
-    .unwrap();
-    let mut world = World::new();
-    let direct = RenderInput::capture(&world, packet.clone());
-    world.insert_resource(PostProcess2d {
-        bloom: Some(Bloom2d {
-            threshold: 0.2,
-            intensity: 3.0,
-            radius: 12.0,
-        }),
-        ..Default::default()
-    });
-    let active = RenderInput::capture(&world, packet);
-    let context = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
-    let mut renderer = Renderer::new(context.clone());
-    let probe = HudProbe::install(&mut renderer);
-    probe.set_frame(Some(glyph_hud(extent)));
-    let size = wgpu::Extent3d {
-        width: SIZE,
-        height: SIZE,
-        depth_or_array_layers: 1,
-    };
-
-    let mut draw = |input: &RenderInput| {
-        let (output, report) = renderer.render_to_image(&world, input).unwrap();
-        let pixels = readback(
-            context.device(),
-            context.queue(),
-            output.native_texture().unwrap(),
-            size,
-        );
-        (
-            pixels,
-            report.work,
-            probe.recorded(input).unwrap().unwrap().glyph_count,
-        )
-    };
-    let (baseline, _, glyphs) = draw(&direct);
-    assert!(glyphs > 0);
-    let yellow = (4 * ROW_BYTES + 4 * 4) as usize;
-    assert_eq!(&baseline[yellow..yellow + 4], &[255, 255, 0, 255]);
-    assert!(
-        baseline[(8 * ROW_BYTES) as usize..]
-            .chunks_exact(4)
-            .any(|pixel| pixel[0] > 200)
-    );
-    let (pixels, _, count) = draw(&active);
-    assert_eq!(count, glyphs);
-    assert_eq!(pixels, baseline);
-    let (warm, work, _) = draw(&active);
-    assert_eq!(warm, baseline);
-    assert_eq!(work.created_buffer_calls, 0);
-    assert_eq!(work.created_texture_calls, 0);
-}
-
-fn glyph_hud(extent: Extent2d) -> HudFrame {
-    use nara_ui::kernel as ui;
-
-    let snapshot = ui::UiAuthoringSnapshotBuilder::new(1)
-        .with_root(
-            ui::UiRoot::new(
-                ui::UiRootKey::runtime("post-process", "hud").unwrap(),
-                ui::UiLayer::Base,
-                ui::UiStyle::fill(),
-            )
-            .with_child(
-                ui::UiNode::new(ui::UiStyle::absolute(4.0, 4.0, 2.0, 1.0))
-                    .with_key(ui::UiLocalKey::runtime("post-process", "solid").unwrap())
-                    .with_visual(ui::UiVisual::solid(ui::UiColor::rgba(1.0, 1.0, 0.0, 1.0))),
-            )
-            .with_child(
-                ui::UiNode::new(ui::UiStyle::absolute(8.0, 8.0, 52.0, 24.0))
-                    .with_key(ui::UiLocalKey::runtime("post-process", "text").unwrap())
-                    .with_text(
-                        ui::UiText::new("HUD", 16.0)
-                            .unwrap()
-                            .with_brush(ui::UiBrush::Solid(ui::UiColor::rgba(1.0, 1.0, 1.0, 1.0))),
-                    ),
-            ),
-        )
-        .build()
-        .unwrap();
-    let transform = ui::UiSurfaceContentTransform::direct(
-        ui::UiSize::new(extent.width as f32, extent.height as f32).unwrap(),
-        1.0,
-    )
-    .unwrap();
-    let environment = ui::UiEnvironment::for_surface(
-        ui::UiSurfaceId::new(1).unwrap(),
-        transform,
-        ui::UiSurfaceGenerations::new(1, 1, 1, 1).unwrap(),
-        1,
-        1,
-    )
-    .unwrap();
-    let font = nara_ui::text::bundled_font_face().unwrap();
-    let frame = ui::UiCompiler::new(font.clone(), Default::default())
-        .unwrap()
-        .compile(&snapshot, environment, ui::UiTheme::default())
-        .unwrap();
-    assert!(frame.diagnostics().is_empty(), "{:?}", frame.diagnostics());
-    HudFrame::new(frame, []).with_font(font)
 }

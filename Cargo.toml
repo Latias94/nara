@@ -85,6 +85,11 @@ bevy_macro_utils = "=0.20.0"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
 encase = "=0.12.1"
+fret-core = { git = "https://github.com/Latias94/fret", rev = "5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724", features = ["complex-scripts"] }
+fret-data = { git = "https://github.com/Latias94/fret", rev = "5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724" }
+fret-render = { git = "https://github.com/Latias94/fret", rev = "5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724" }
+fret-wgpu = { git = "https://github.com/Latias94/fret", rev = "5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724" }
+fret-widgets = { git = "https://github.com/Latias94/fret", rev = "5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724" }
 glam = { version = "0.33", features = ["serde"] }
 getrandom = { version = "0.3.4", features = ["std"] }
 guillotiere = "=0.7.0"
@@ -184,6 +189,7 @@ render-2d = ["presentation-2d", "render-wgpu"]
 render-3d = ["scene-3d", "render-wgpu", "nara_render_core/image-runtime", "dep:nara_render_3d"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_ui"]
 presentation-ui = ["runtime-ui", "render-wgpu", "nara_render_core/image-runtime", "nara_ui/wgpu"]
+ui-authoring = ["runtime-ui", "nara_ui/fret-authoring"]
 asset-authoring = ["runtime-core", "nara_asset/authoring"]
 asset-cooked = ["runtime-core", "nara_asset/cooked"]
 asset-image-import = ["runtime-core", "nara_asset/image-import", "nara_render_core?/image-import"]

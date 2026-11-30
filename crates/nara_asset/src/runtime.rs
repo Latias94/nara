@@ -190,6 +190,27 @@ impl AssetLoadContext<'_> {
         Ok(payload.bytes)
     }
 
+    /// Decodes a linked product with its own source mode and metadata in the current load.
+    /// The linked value is returned without reserving or publishing a separate runtime handle.
+    pub fn decode_product_dependency<L: AssetLoader>(
+        &mut self,
+        reference: AssetProductRef,
+        loader: &L,
+    ) -> Result<L::Asset, AssetLoadError> {
+        let payload = self.read_payload(reference, loader.cooked_kind())?;
+        self.dependencies.push(reference);
+        self.dependencies.extend(payload.dependencies);
+        let previous = std::mem::replace(&mut self.reference, reference);
+        let previous_mode = std::mem::replace(&mut self.mode, payload.mode);
+        let result = loader.load(&payload.bytes, self);
+        self.reference = previous;
+        self.mode = previous_mode;
+        result.map_err(|source| AssetLoadError::Decode {
+            reference,
+            source: Box::new(source),
+        })
+    }
+
     fn read_payload(
         &mut self,
         reference: AssetProductRef,
@@ -421,6 +442,13 @@ pub(crate) struct ProjectImportInputs {
     pub(crate) content: blake3::Hash,
     pub(crate) sidecar: blake3::Hash,
     pub(crate) dependencies: Option<crate::importer::project_dependencies::DependencyManifest>,
+}
+
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+impl ProjectImportInputs {
+    fn matches(&self, current: &Self) -> bool {
+        current.dependencies.is_some() && (std::ptr::eq(self, current) || self == current)
+    }
 }
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -876,11 +904,20 @@ pub(crate) fn refresh_project_import(
                 ),
                 None => continue,
             };
-            if raw.as_ref().map(|payload| blake3::hash(&payload.bytes)) == previous.raw_source
-                && project_import_inputs_match(source, &previous.imports, &mut imports)?
+            let root_unchanged = match imports.get(&id) {
+                Some(import) => previous
+                    .imports
+                    .get(&id)
+                    .is_some_and(|old| old.matches(&import.inputs)),
+                None => {
+                    raw.as_ref().map(|payload| blake3::hash(&payload.bytes)) == previous.raw_source
+                }
+            };
+            if root_unchanged
                 && states
                     .state(*handle)
                     .is_some_and(|state| state.load_state() == &LoadState::Loaded)
+                && project_dependencies_match(source, id, &previous.imports, &mut imports)
             {
                 continue;
             }
@@ -924,29 +961,31 @@ pub(crate) fn refresh_project_import(
 }
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-fn project_import_inputs_match(
+fn project_dependencies_match(
     source: &RuntimeAssetSource,
+    root: AssetId,
     previous: &BTreeMap<AssetId, Arc<ProjectImportInputs>>,
     current: &mut BTreeMap<AssetId, Arc<ProjectImport>>,
-) -> Result<bool, AssetLoadError> {
-    let mut changed = false;
+) -> bool {
     for (&id, old) in previous {
+        if id == root {
+            continue;
+        }
         let import = match current.entry(id) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let Some(import) = source.project_import(AssetProductRef::primary(id))? else {
-                    return Ok(false);
+                let Ok(Some(import)) = source.project_import(AssetProductRef::primary(id)) else {
+                    // The new product may have dropped this dependency. Let its loader decide.
+                    return false;
                 };
                 entry.insert(import)
             }
         };
-        if import.inputs.dependencies.is_none()
-            || (!Arc::ptr_eq(old, &import.inputs) && old != &import.inputs)
-        {
-            changed = true;
+        if !old.matches(&import.inputs) {
+            return false;
         }
     }
-    Ok(!changed)
+    true
 }
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]

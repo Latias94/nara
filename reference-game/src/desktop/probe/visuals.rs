@@ -1,5 +1,6 @@
 use nara::{
     app::FrameExecutionStart,
+    ecs::NonSend,
     physics2d::TilemapColliders2d,
     prelude::*,
     render_wgpu::{PostProcess2d, ScreenFade2d, WgpuNativeWorkStats, desktop::DesktopPresentation},
@@ -10,12 +11,13 @@ use nara::{
         sprite_render::batching::{QueuedSpriteItems, SpriteBatchKind},
     },
     scene::TilemapAsset,
+    ui::Ui,
     window::WindowId,
 };
 
 use crate::{
     campaign::{Campaign, Sector},
-    desktop::{DesktopHudPresentation, presented_game, world::ArenaEffects},
+    desktop::{hud::HudState, presented_game, world::ArenaEffects},
 };
 
 const CUES: [&str; 7] = [
@@ -181,9 +183,10 @@ impl Evidence {
 }
 
 pub(super) fn observe(
-    (presentation, hud, time): (
+    (presentation, ui, hud, time): (
         Res<DesktopPresentation>,
-        Option<Res<DesktopHudPresentation>>,
+        NonSend<Ui>,
+        Res<HudState>,
         Res<FrameExecutionStart>,
     ),
     (effects, campaign): (Res<ArenaEffects>, Res<Campaign>),
@@ -203,7 +206,7 @@ pub(super) fn observe(
 ) {
     // Desktop presentation of an extracted frame is reported after Last has run.
     evidence.confirm_present(
-        presented_game(&presentation, hud.as_deref())
+        presented_game(&presentation, ui.presentation(hud.id()))
             .map(|(frame, _)| (frame.frame_index, frame.work)),
     );
 

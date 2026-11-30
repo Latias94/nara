@@ -58,6 +58,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
         },
     )?;
     nara_render_2d::material::register_wesl_importers(&mut importers)?;
+    nara_ui::authoring::register_fret_importers(&mut importers)?;
     register(
         &mut importers,
         AUDIO,
@@ -70,7 +71,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
         &mut importers,
         FONT,
         "nara.font.sfnt.v2",
-        nara_ui::text::MAX_FONT_CONTAINER_BYTES,
+        nara_ui::MAX_FONT_CONTAINER_BYTES,
         NpakEntryKind::Font,
         |bytes, _| {
             nara_ui::FontFace::validate_bytes(bytes, 0).map_err(ImportError::adapter)?;

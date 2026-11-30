@@ -8,8 +8,9 @@ covers WebGPU export, adoption of Fret in games, and the Fret and Dockspace edit
 ## Products
 
 - **Game** runs on Winit with ordered 2D and 3D views drawing into shared window and image targets.
-  Registered overlays load the target after compositing. `nara_ui` supplies the built-in HUD
-  overlay. Shipping games run independently of editor tooling and Open-GPUI. Night Relay
+  Registered overlays load the target after compositing. `nara_ui` mounts hostless Fret documents
+  as window, image, and reverse-Z world overlays. Shipping games run independently of editor
+  tooling, `fret-host`, and Open-GPUI. Night Relay
   qualifies 2D authoring and delivery, and Relay Vault qualifies a code-first 3D game built
   around cooked assets and fixed simulation.
 - **Editor** currently uses Open-GPUI Mode A for desktop windows, events, IME, AccessKit, and floating
@@ -23,7 +24,7 @@ covers WebGPU export, adoption of Fret in games, and the Fret and Dockspace edit
 | Layer | Owners |
 | --- | --- |
 | Headless core | `nara_core` owns math, linear color, durable identity values, VFS, and diagnostic data. `nara_ecs` exposes Bevy ECS. `nara_app` owns plugins, schedules, game states, fixed steps, task pools, and runtime diagnostics. `nara_reflect` and its derive crate own Schema and field access. `nara_asset` owns typed asset storage, loading, and hot reload. `nara_scene` owns 2D and 3D transforms and the source scene table. |
-| Game runtime | `nara_input` owns physical input, action mapping, and fixed replay. `nara_render_core` owns render graphs, frame capture, WGPU devices, GPU caches, HDR compositing, and output leases. `nara_render_2d` owns 2D cameras, materials, sprites, animation, and tilemaps. `nara_render_3d` owns 3D cameras, mesh instances, PBR materials, skinning, and lights. `nara_ui` owns game layout, text, widgets, and the optional WGPU HUD overlay. `nara_audio` owns playback, spatial audio, streams, and mixer buses. `nara_physics2d` and `nara_physics3d` own their Rapier integration and share collision messages through `nara_physics`. `nara_window` owns the standalone Winit runner. |
+| Game runtime | `nara_input` owns physical input, action mapping, and fixed replay. `nara_render_core` owns render graphs, frame capture, WGPU devices, GPU caches, HDR compositing, and output leases. `nara_render_2d` owns 2D cameras, materials, sprites, animation, and tilemaps. `nara_render_3d` owns 3D cameras, mesh instances, PBR materials, skinning, and lights. Fret owns the UI tree, layout, text, widgets, and paint extraction. `nara_ui` connects Fret documents to Nara input, assets, ECS bindings, and shared render targets. `nara_audio` owns playback, spatial audio, streams, and mixer buses. `nara_physics2d` and `nara_physics3d` own their Rapier integration and share collision messages through `nara_physics`. `nara_window` owns the standalone Winit runner. |
 | Game facade | Root `nara` exposes `DefaultPlugins` and `prelude` with a target of fewer than 1,000 lines. |
 | Workflow and editor | `nara_project` owns the `nara` CLI, Schema discovery, supervised Play, Cook, and Export. `nara_import_baozi` provides authoring-side model import. `nara_editor_core` owns synchronous editing, selection, gestures, Undo, drafts, and registry. `nara_editor_gizmo` draws world-space overlays. `nara_editor_viewport` passes Nara's leased texture to Open-GPUI. `nara_editor` owns the docked shell and its Design Kit styling. |
 

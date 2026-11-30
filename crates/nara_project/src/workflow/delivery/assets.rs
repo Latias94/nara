@@ -358,6 +358,23 @@ impl Cooker {
             NpakEntryKind::PostProcessShader => {
                 validate_shader_wgsl(asset.utf8(&bytes)?).map_err(|error| asset.error(error))?;
             }
+            NpakEntryKind::FretBundle => {
+                let document = nara_asset::fret::FretDocumentAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                nara_ui::load_fret_blueprint(&document).map_err(|error| asset.error(error))?;
+                linked.extend(document.dependencies());
+            }
+            NpakEntryKind::FretAtlas => {
+                linked.extend(
+                    nara_asset::fret::FretAtlasAsset::from_cooked(&bytes)
+                        .map_err(|error| asset.error(error))?
+                        .dependencies(),
+                );
+            }
+            NpakEntryKind::FretShader => {
+                nara_ui::authoring::validate_fret_shader(asset.utf8(&bytes)?)
+                    .map_err(|error| asset.error(error))?;
+            }
             NpakEntryKind::Material => {
                 let material =
                     SpriteMaterialAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;

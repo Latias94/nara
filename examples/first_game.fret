@@ -1,0 +1,24 @@
+style ".hud" {
+    position "absolute"
+    inset-start "safe-start+16"
+    inset-end "safe-end+16"
+    inset-top "safe-top+16"
+    pointer-events "box-none"
+}
+
+style ".hint" {
+    padding 12
+    bg "#0e1c2aee"
+    border-width 1
+    border-color "#46647d"
+    radius 8
+    pointer-events "none"
+}
+
+template "Hud" {
+    box class="hud" {
+        box class="hint" {
+            text value="WASD  /  Move into the wall to play a sound" font-size=18 color="#e2f7ff"
+        }
+    }
+}

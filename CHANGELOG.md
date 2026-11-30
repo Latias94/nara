@@ -19,7 +19,8 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 - Desktop audio, spatial and streamed playback, Windows and Linux Gilrs, and macOS GameController
   with CoreHaptics for supported devices. Use `audio-device` for portable ALSA builds on Linux or
   `audio-pipewire` for native PipeWire with ALSA fallback.
-- A hostless Fret GPU and input bridge, and a standalone native Open-GPUI editor for scene authoring.
+- Hostless Fret game UI with ECS bindings, typed Cook assets, and window, offscreen, and world-space
+  overlays. The standalone Open-GPUI editor supports scene authoring.
 
 ### Migration from development snapshots
 
@@ -33,6 +34,8 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
   The renderer uses that declaration to check the whole submission's texture capacity.
 - Opaque 2D material hooks must preserve sprite coverage. Use a non-opaque alpha mode if a hook
   changes coverage or discards pixels.
+- Mount a named Fret template with `UiDocument` or `mount_ui_asset` when migrating game UI. Use
+  `UiActionEvent` and typed data bindings for interaction.
 - Resume an unfinished `WinitSession::into_retired` result through its boxed session. Use
   `RuntimeTimeContinuationError::fault()` to inspect the runtime fault in a failed continuation.
 - Match `ProjectError::PrefabDependent` and `ProjectError::AuthoredDocument` as tuple variants.

@@ -33,6 +33,14 @@ def check_dependencies(package, forbidden, *features, edges="normal,build"):
         raise SystemExit(f"{package} includes forbidden packages: {', '.join(unexpected)}")
 
 
+def check_game_ui(package, *features):
+    expected = {f"fret-{crate}" for crate in ("core", "data", "render", "wgpu", "widgets")}
+    graph = packages("-p", package, *features, edges="normal")
+    missing = sorted(expected - graph)
+    if missing:
+        raise SystemExit(f"{package} is missing hostless UI packages: {', '.join(missing)}")
+
+
 def check_locked_versions():
     expected = ("30.0.2", "registry+https://github.com/rust-lang/crates.io-index")
     root = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
@@ -141,29 +149,33 @@ if __name__ == "__main__":
     editor = rf"{ui}|nara[-_](?:editor|tooling)(?:[-_]|$)|dear[-_]imgui"
     model_parser = r"baozi(?:[-_]|$)|nara_import_baozi$"
     fret = r"fret(?:[-_]|$)"
-    shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$|{model_parser}|{fret}")
+    fret_host = r"fret[-_]host(?:[-_]|$)"
+    shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$|{model_parser}|{fret_host}")
     export_assets = re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image|block_compression)$")
     native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     check_dependencies(
-        "nara", re.compile(rf"{export_assets.pattern}|^(?:nara_render_.*|nara_window|nara_audio|nara_ui|wgpu|winit|{native_devices})$"),
+        "nara", re.compile(rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_window|nara_audio|nara_ui|wgpu|winit|{native_devices})$"),
         "--no-default-features", "--features", "headless",
     )
     for profile, other in (("2d", "3d"), ("3d", "2d")):
         opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other})$"
         desktop = rf"^(?:winit|nara_ui|nara_audio|{native_devices})$"
         check_dependencies(
-            "nara", re.compile(rf"{opposite}|{desktop}"),
+            "nara", re.compile(rf"{opposite}|{desktop}|{fret}"),
             "--no-default-features", "--features", profile,
         )
         check_dependencies(
             "nara", re.compile(opposite), "--no-default-features", "--features", f"full-{profile}",
         )
+        check_game_ui("nara", "--no-default-features", "--features", f"full-{profile}")
     shader_compiler = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
     for profile in ("2d", "3d", "full-2d", "full-3d"):
         check_dependencies(
             "nara", shader_compiler, "--no-default-features", "--features", profile, edges="normal",
         )
     for game in ("reference-game", "reference-game-3d"):
+        check_game_ui(f"nara-{game}", "--manifest-path", f"{game}/Cargo.toml",
+                      "--no-default-features", "--features", "desktop")
         check_dependencies(
             f"nara-{game}", shader_compiler, "--manifest-path", f"{game}/Cargo.toml",
             "--no-default-features", "--features", "desktop", edges="normal",
@@ -173,7 +185,7 @@ if __name__ == "__main__":
             f"nara-{example}", shader_compiler, "--manifest-path", f"examples/{example}/Cargo.toml",
             "--all-features", edges="normal",
         )
-    check_dependencies("nara", re.compile(rf"{editor}|ctrlc$|{model_parser}|{fret}"), "--all-features")
+    check_dependencies("nara", re.compile(rf"{editor}|ctrlc$|{model_parser}|{fret_host}"), "--all-features")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):
         check_dependencies(
             "nara", re.compile(r"^(nara_render_2d|nara_ui)$"),

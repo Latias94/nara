@@ -1,0 +1,367 @@
+use nara_input::InputWindowId;
+
+use super::*;
+
+const WINDOW: WindowId = WindowId::new(7);
+const INPUT_WINDOW: InputWindowId = InputWindowId::new(WINDOW.get());
+const SEAT: InputSeatId = InputSeatId::new(9);
+const POINT: Vec2 = Vec2::new(20.0, 15.0);
+
+fn route_state() -> RouteState {
+    let mut route = RouteState::default();
+    route.reset(SEAT, true);
+    route.begin_batch((WINDOW, 1));
+    route
+}
+
+fn edge(kind: InputEdgeKind) -> InputEdge {
+    InputEdge::new(INPUT_WINDOW, SEAT, kind)
+}
+
+fn motion() -> InputEdgeKind {
+    InputEdgeKind::PointerMoved {
+        pointer: InputPointerId::PRIMARY,
+        position: POINT,
+    }
+}
+
+fn key(key: KeyCode, phase: ButtonTransitionPhase) -> InputEdgeKind {
+    InputEdgeKind::Key { key, phase }
+}
+
+fn paired_text(key: KeyCode, text: &str) -> InputEdge {
+    edge(InputEdgeKind::Text(text.into()))
+        .with_keyboard_context(KeyboardContext::TextFromPress(key))
+}
+
+fn touch(phase: TouchPhase) -> InputEdgeKind {
+    InputEdgeKind::Touch {
+        id: 11,
+        phase,
+        position: POINT,
+        force: None,
+    }
+}
+
+fn route_events(route: &mut RouteState, edge: &InputEdge) -> Vec<InputEvent> {
+    let mut events = Vec::new();
+    assert!(!route.route_edge(edge, false, None, |event, _| {
+        events.push(event);
+        InputResponse::default()
+    }));
+    events
+}
+
+#[test]
+fn filters_device_edges_and_delivers_window_focus_in_order() {
+    let mut route = route_state();
+    let another_seat = InputSeatId::PRIMARY;
+    assert!(
+        route_events(
+            &mut route,
+            &InputEdge::new(INPUT_WINDOW, another_seat, motion())
+        )
+        .is_empty()
+    );
+    assert!(
+        route_events(
+            &mut route,
+            &InputEdge::new(InputWindowId::PRIMARY, SEAT, motion())
+        )
+        .is_empty()
+    );
+
+    for focused in [false, true] {
+        let focus = InputEdge::new(
+            INPUT_WINDOW,
+            another_seat,
+            InputEdgeKind::Window(InputWindowEvent::Focused(focused)),
+        );
+        assert_eq!(
+            route_events(&mut route, &focus),
+            [InputEvent::WindowFocus(focused)]
+        );
+        assert_eq!(
+            route_events(&mut route, &edge(motion())).len(),
+            usize::from(focused)
+        );
+    }
+    route.reset(another_seat, true);
+    assert!(
+        route_events(
+            &mut route,
+            &InputEdge::new(INPUT_WINDOW, another_seat, motion())
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn geometry_changes_cancel_pointers_until_the_next_presentation() {
+    for change in [
+        InputWindowEvent::Resized {
+            logical_size: POINT,
+        },
+        InputWindowEvent::ScaleFactorChanged { scale_factor: 2.0 },
+    ] {
+        let mut route = route_state();
+        route_events(&mut route, &edge(motion()));
+        route_events(&mut route, &edge(touch(TouchPhase::Started)));
+        assert_eq!(
+            route_events(&mut route, &edge(InputEdgeKind::Window(change))),
+            [
+                InputEvent::PointerCancel {
+                    id: PointerId::Mouse
+                },
+                InputEvent::PointerCancel {
+                    id: PointerId::Touch(11)
+                },
+            ]
+        );
+        assert_eq!(route.take_cursor(), Some(WindowCursorHint::Inherit));
+        route.begin_batch((WINDOW, 1));
+        assert!(route_events(&mut route, &edge(motion())).is_empty());
+
+        route.begin_batch((WINDOW, 2));
+        assert_eq!(route_events(&mut route, &edge(motion())).len(), 1);
+        assert!(route_events(&mut route, &edge(touch(TouchPhase::Ended))).is_empty());
+    }
+}
+
+#[test]
+fn consumed_or_positionless_releases_cancel_only_their_own_capture() {
+    let mut route = route_state();
+    let owner = Some(PointerButton::Secondary);
+    for (button, position, consumed, cancels) in [
+        (MouseButton::Left, Some(POINT), true, false),
+        (MouseButton::Middle, None, false, false),
+        (MouseButton::Right, Some(POINT), true, true),
+        (MouseButton::Right, None, false, true),
+    ] {
+        let release = edge(InputEdgeKind::PointerButton {
+            pointer: InputPointerId::PRIMARY,
+            button,
+            phase: Released,
+            position,
+        });
+        let mut events = Vec::new();
+        assert!(!route.route_edge(&release, consumed, owner, |event, _| {
+            events.push(event);
+            InputResponse::default()
+        }));
+        assert_eq!(events.len(), usize::from(cancels));
+        if cancels {
+            assert_eq!(
+                events,
+                [InputEvent::PointerCancel {
+                    id: PointerId::Mouse
+                }]
+            );
+        }
+    }
+
+    route_events(&mut route, &edge(touch(TouchPhase::Started)));
+    let mut cancelled = false;
+    assert!(
+        !route.route_edge(&edge(touch(TouchPhase::Ended)), true, owner, |event, _| {
+            assert_eq!(
+                event,
+                InputEvent::PointerCancel {
+                    id: PointerId::Touch(11)
+                }
+            );
+            cancelled = true;
+            InputResponse::default()
+        })
+    );
+    assert!(cancelled);
+}
+
+#[test]
+fn paired_text_uses_the_press_decision_within_its_batch() {
+    let mut route = route_state();
+    let press = edge(key(KeyCode::KeyK, Pressed));
+    let text = paired_text(KeyCode::KeyK, "k");
+    route_events(&mut route, &press);
+    assert!(route_events(&mut route, &text).is_empty());
+
+    route_events(&mut route, &press);
+    route.begin_batch((WINDOW, 1));
+    assert_eq!(
+        route_events(&mut route, &text),
+        [InputEvent::TextCommit("k".into())]
+    );
+
+    assert!(!route.route_edge(&press, true, None, |_, _| panic!("consumed key dispatched")));
+    assert!(route_events(&mut route, &text).is_empty());
+
+    assert!(route.route_edge(&press, false, None, |_, _| InputResponse {
+        accepts_text: true,
+        consumed: true,
+        ..Default::default()
+    }));
+    assert_eq!(
+        route_events(&mut route, &text),
+        [InputEvent::TextCommit("k".into())]
+    );
+}
+
+#[test]
+fn alt_graph_allows_text_without_masking_other_modifiers() {
+    let mut route = route_state();
+    let alt_graph =
+        edge(key(KeyCode::AltRight, Pressed)).with_keyboard_context(KeyboardContext::AltGraph);
+    route_events(&mut route, &alt_graph);
+    let text = edge(InputEdgeKind::Text("ą\t\u{7}".into()));
+    assert_eq!(
+        route_events(&mut route, &text),
+        [InputEvent::TextCommit("ą".into())]
+    );
+
+    route_events(&mut route, &edge(key(KeyCode::ControlLeft, Pressed)));
+    assert!(route_events(&mut route, &text).is_empty());
+    route_events(&mut route, &edge(key(KeyCode::ControlLeft, Released)));
+    assert_eq!(
+        route_events(&mut route, &edge(key(KeyCode::AltRight, Released))),
+        [InputEvent::KeyUp {
+            stroke: KeyStroke {
+                key: FretKey::Modifier,
+                modifiers: Modifiers::default()
+            },
+        }]
+    );
+}
+
+#[test]
+fn wheel_preserves_event_position_and_ime_uses_utf16_selection() {
+    let mut route = route_state();
+    for (unit, delta) in [
+        (MouseWheelUnit::Pixels, [-1.0, 0.5]),
+        (MouseWheelUnit::Lines, [-36.0, 18.0]),
+    ] {
+        let wheel = edge(InputEdgeKind::Wheel {
+            pointer: InputPointerId::PRIMARY,
+            delta: Vec2::new(1.0, -0.5),
+            unit,
+            phase: TouchPhase::Moved,
+            position: Some(POINT),
+        });
+        assert_eq!(
+            route_events(&mut route, &wheel),
+            [InputEvent::Wheel {
+                id: PointerId::Mouse,
+                x: POINT.x,
+                y: POINT.y,
+                delta,
+            }]
+        );
+    }
+
+    for (cursor, selection_utf16) in [(Some((5, 1)), Some(1..3)), (Some((2, 5)), None)] {
+        let text = "A🦊漢";
+        let preedit = edge(InputEdgeKind::Ime(ImeEventKind::Preedit {
+            text: text.into(),
+            cursor,
+        }));
+        assert_eq!(
+            route_events(&mut route, &preedit),
+            [InputEvent::ImePreedit {
+                text: text.into(),
+                selection_utf16,
+            }]
+        );
+    }
+    for cancel in [ImeEventKind::Commit(String::new()), ImeEventKind::Disabled] {
+        assert_eq!(
+            route_events(&mut route, &edge(InputEdgeKind::Ime(cancel))),
+            [InputEvent::ImePreedit {
+                text: "".into(),
+                selection_utf16: None,
+            }]
+        );
+    }
+}
+
+#[test]
+fn all_fret_cursors_map_to_host_hint_layers() {
+    use WindowCursorHint::{Fallback, Inherit, Override};
+    let mut route = route_state();
+    for (cursor, hint) in [
+        (FretCursor::Default, Inherit),
+        (FretCursor::Pointer, Fallback(CursorIcon::Pointer)),
+        (FretCursor::Text, Override(CursorIcon::Text)),
+        (FretCursor::Crosshair, Override(CursorIcon::Crosshair)),
+        (FretCursor::Grab, Override(CursorIcon::Grab)),
+        (FretCursor::Grabbing, Override(CursorIcon::Grabbing)),
+        (FretCursor::EwResize, Override(CursorIcon::EwResize)),
+        (FretCursor::NsResize, Override(CursorIcon::NsResize)),
+        (FretCursor::NeswResize, Override(CursorIcon::NeswResize)),
+        (FretCursor::NwseResize, Override(CursorIcon::NwseResize)),
+        (FretCursor::ColResize, Override(CursorIcon::ColResize)),
+        (FretCursor::RowResize, Override(CursorIcon::RowResize)),
+        (FretCursor::Move, Override(CursorIcon::Move)),
+        (FretCursor::NotAllowed, Override(CursorIcon::NotAllowed)),
+        (FretCursor::Wait, Override(CursorIcon::Wait)),
+        (FretCursor::Progress, Override(CursorIcon::Progress)),
+        (FretCursor::Help, Override(CursorIcon::Help)),
+        (FretCursor::Copy, Override(CursorIcon::Copy)),
+        (FretCursor::ZoomIn, Override(CursorIcon::ZoomIn)),
+        (FretCursor::ZoomOut, Override(CursorIcon::ZoomOut)),
+    ] {
+        route.route_edge(&edge(motion()), false, None, |_, _| InputResponse {
+            cursor,
+            ..Default::default()
+        });
+        assert_eq!(route.take_cursor(), Some(hint));
+        assert_eq!(route.take_cursor(), None);
+    }
+}
+
+#[test]
+fn gamepad_press_carries_its_device_for_targeted_haptics() {
+    let mut route = route_state();
+    let gamepad = 91;
+    let button_edge = |button, phase| {
+        edge(InputEdgeKind::Gamepad {
+            gamepad,
+            kind: GamepadInputKind::Button { button, phase },
+        })
+    };
+    let device = ActiveInputDevice::Gamepad;
+    for (button, expected) in [
+        (
+            GamepadButton::DPadRight,
+            InputEvent::Navigate {
+                direction: NavDirection::Right,
+                device,
+            },
+        ),
+        (GamepadButton::South, InputEvent::Confirm { device }),
+        (GamepadButton::East, InputEvent::Cancel { device }),
+    ] {
+        assert!(route.route_edge(
+            &button_edge(button, Pressed),
+            false,
+            None,
+            |event, source| {
+                assert_eq!(event, expected);
+                assert_eq!(
+                    source.and_then(|id| haptic_pulse(id, HapticKind::Light)),
+                    Some(GamepadRumble::Pulse {
+                        gamepad: Some(gamepad),
+                        strong: 0.0,
+                        weak: 0.25,
+                        duration: Duration::from_millis(60),
+                    })
+                );
+                InputResponse {
+                    consumed: true,
+                    ..Default::default()
+                }
+            }
+        ));
+        assert!(route_events(&mut route, &button_edge(button, Released)).is_empty());
+    }
+    assert!(route_events(&mut route, &button_edge(GamepadButton::West, Pressed)).is_empty());
+    assert_eq!(haptic_pulse(gamepad, HapticKind::None), None);
+}
