@@ -73,6 +73,7 @@ pub(super) fn verify(renderer: &mut Renderer) -> Result<(), Box<dyn Error>> {
                 image: normal_map,
                 sampler: Default::default(),
                 uv_set: TextureUvSet::Uv0,
+                uv_transform: Default::default(),
             }),
             ..Default::default()
         })

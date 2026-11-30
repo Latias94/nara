@@ -1,0 +1,58 @@
+{
+  "asset": {"version": "2.0", "generator": "Nara M11B fixtures"},
+  "scene": 0,
+  "scenes": [{"nodes": [0, 1]}],
+  "nodes": [
+    {"name": "MorphOverride", "mesh": 0, "weights": [0.75, 0.125]},
+    {"name": "MorphDefault", "mesh": 0, "translation": [2, 0, 0]}
+  ],
+  "meshes": [{
+    "name": "MorphTriangle",
+    "weights": [0.25, 0.5],
+    "primitives": [{
+      "attributes": {"POSITION": 0, "NORMAL": 1, "TANGENT": 2},
+      "targets": [{"POSITION": 3, "NORMAL": 4, "TANGENT": 5}, {"POSITION": 6}]
+    }]
+  }],
+  "animations": [{
+    "name": "MorphWeights",
+    "samplers": [{"input": 7, "output": 8, "interpolation": "LINEAR"}],
+    "channels": [{"sampler": 0, "target": {"node": 0, "path": "weights"}}]
+  }],
+  "buffers": [{
+    "byteLength": 232,
+    "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AACAPwAAAAAAAAAAAACAPwAAgD8AAAAAAAAAAAAAgD8AAIA/AAAAAAAAAAAAAIA/AQAAAAAAAAAAAAAAAAAAPwAAAAAAAAA/AAAAvgAAAAAAAIA+AAAAAAAAAAAAAIC+AAAAAAAAgD4AAAAAAAAAAAAAAAAAAIA+AAAAAAAAAAAAAAA/AACAPwAAQD8AAAA+AACAPgAAYD8AAAA/AACAPg=="
+  }],
+  "bufferViews": [
+    {"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+    {"buffer": 0, "byteOffset": 36, "byteLength": 36, "target": 34962},
+    {"buffer": 0, "byteOffset": 72, "byteLength": 48, "target": 34962},
+    {"buffer": 0, "byteOffset": 120, "byteLength": 1},
+    {"buffer": 0, "byteOffset": 124, "byteLength": 12},
+    {"buffer": 0, "byteOffset": 136, "byteLength": 12},
+    {"buffer": 0, "byteOffset": 148, "byteLength": 12},
+    {"buffer": 0, "byteOffset": 160, "byteLength": 36, "target": 34962},
+    {"buffer": 0, "byteOffset": 196, "byteLength": 12},
+    {"buffer": 0, "byteOffset": 208, "byteLength": 24}
+  ],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+    {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+    {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4"},
+    {
+      "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [0, 0, 0.5],
+      "sparse": {"count": 1, "indices": {"bufferView": 3, "componentType": 5121}, "values": {"bufferView": 4}}
+    },
+    {
+      "componentType": 5126, "count": 3, "type": "VEC3",
+      "sparse": {"count": 1, "indices": {"bufferView": 3, "componentType": 5121}, "values": {"bufferView": 5}}
+    },
+    {
+      "componentType": 5126, "count": 3, "type": "VEC3",
+      "sparse": {"count": 1, "indices": {"bufferView": 3, "componentType": 5121}, "values": {"bufferView": 6}}
+    },
+    {"bufferView": 7, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, -0.25, 0], "max": [0.25, 0.25, 0]},
+    {"bufferView": 8, "componentType": 5126, "count": 3, "type": "SCALAR", "min": [0], "max": [1]},
+    {"bufferView": 9, "componentType": 5126, "count": 6, "type": "SCALAR"}
+  ]
+}

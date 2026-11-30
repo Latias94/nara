@@ -2,7 +2,6 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, Read},
-    num::NonZeroU64,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -43,7 +42,6 @@ pub(crate) struct ContentFingerprint {
 pub struct ImportDependencyIo {
     source: Arc<ScopedSource>,
     recorder: Option<DependencyRecorder>,
-    stream_root: Option<Arc<File>>,
 }
 
 struct ScopedSource {
@@ -54,8 +52,8 @@ struct ScopedSource {
 }
 
 impl ImportDependencyIo {
-    /// Per-file byte limit to apply when handing an opened stream to a parser.
-    pub const STREAM_BYTE_LIMIT: u64 = DEFAULT_SOURCE_LIMIT as u64;
+    /// Maximum size of a single companion snapshot.
+    pub const MAX_FILE_BYTES: usize = DEFAULT_SOURCE_LIMIT;
 
     pub(super) fn new(
         source: &ProjectAssetSource<'_>,
@@ -72,7 +70,6 @@ impl ImportDependencyIo {
                 entry,
             }),
             recorder: None,
-            stream_root: None,
         })
     }
 
@@ -91,78 +88,6 @@ impl ImportDependencyIo {
             self.read_record(record, limit.min(DEFAULT_SOURCE_LIMIT))
         });
         self.observe(result)
-    }
-
-    /// Acquires a fixed directory handle before giving the capability to a parser.
-    /// The project must control the native tree, including the root's ancestors and mounts,
-    /// while the capability is in use. Descendant opens refuse symlinks and reparse points.
-    pub fn prepare_streaming(mut self) -> io::Result<Self> {
-        let root = ProjectAssetSource::open_indexed_root(&self.source.directory)
-            .inspect_err(|_| self.invalidate_observations())?;
-        self.stream_root = Some(Arc::new(root));
-        Ok(self)
-    }
-
-    /// Bounds the path processing, catalogue comparisons, native operations, and construction
-    /// performed by [`Self::open_path`] using only the request and frozen catalogue configuration.
-    /// The operating system controls the duration of individual native operations.
-    #[must_use]
-    pub fn open_path_work_bound(&self, path: &str) -> NonZeroU64 {
-        let path_len = self.source.scoped_path_len(path);
-        if path_len > MAX_DEPENDENCY_PATH_BYTES {
-            return NonZeroU64::MIN.saturating_add(63);
-        }
-        // At most 11 key comparisons per std B-tree node. Its height is bounded by log2(n) + 1.
-        let levels = self
-            .source
-            .database
-            .len()
-            .checked_ilog2()
-            .map_or(0, |n| u64::from(n) + 1);
-        // Allow for multiple lexical passes, copying/encoding both filenames, and bounded
-        // handle operations per component. Each comparison examines at most the query length.
-        let path_actions = path_len as u64 + 6;
-        NonZeroU64::MIN.saturating_add(63 + path_actions * (128 + 12 * levels))
-    }
-
-    /// Opens a registered asset-root-relative companion after [`Self::prepare_streaming`].
-    /// The returned length is a mutable file size hint. The parser must enforce
-    /// [`Self::STREAM_BYTE_LIMIT`] and read to actual EOF for a complete observation.
-    /// Sidecar validation runs on first read. A failed open, read error, or drop before EOF
-    /// makes the import uncacheable.
-    pub fn open_path(&self, path: &str) -> io::Result<(impl Read + Send + 'static, u64)> {
-        let result = (|| {
-            let root = self
-                .stream_root
-                .as_deref()
-                .ok_or(io::ErrorKind::Unsupported)?;
-            if self.source.scoped_path_len(path) > MAX_DEPENDENCY_PATH_BYTES {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            let path = self.source.path(path)?;
-            let id = AssetId::try_from(self.source.record(&path)?.stable_id())
-                .map_err(io::Error::other)?;
-            let (file, sidecar) = ProjectAssetSource::open_indexed_pair(root, path.as_str())?;
-            let len = file.metadata()?.len();
-            let observation = self.recorder.clone().map(|recorder| StreamObservation {
-                recorder,
-                path,
-                hash: blake3::Hasher::new(),
-                len: 0,
-            });
-            Ok((
-                DependencyStream {
-                    file,
-                    sidecar: Some(sidecar),
-                    id,
-                    meta: None,
-                    observation,
-                    eof: false,
-                },
-                len,
-            ))
-        })();
-        result.inspect_err(|_| self.invalidate_observations())
     }
 
     /// Prevents cache reuse when the importer observed an input outside the recorded streams,
@@ -265,14 +190,6 @@ impl ImportDependencyIo {
 }
 
 impl ScopedSource {
-    fn scoped_path_len(&self, path: &str) -> usize {
-        path.len().saturating_add(
-            self.scope
-                .prefix()
-                .map_or(0, |prefix| prefix.as_str().len() + 1),
-        )
-    }
-
     fn path(&self, path: &str) -> io::Result<AssetSourcePath> {
         if path.len() > MAX_DEPENDENCY_PATH_BYTES {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -327,78 +244,6 @@ impl ScopedSource {
     }
 }
 
-struct DependencyStream {
-    file: File,
-    sidecar: Option<File>,
-    id: AssetId,
-    meta: Option<blake3::Hash>,
-    observation: Option<StreamObservation>,
-    eof: bool,
-}
-
-struct StreamObservation {
-    recorder: DependencyRecorder,
-    path: AssetSourcePath,
-    hash: blake3::Hasher,
-    len: u64,
-}
-
-impl DependencyStream {
-    fn read_chunk(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() || self.eof {
-            return Ok(0);
-        }
-        if let Some(sidecar) = self.sidecar.take() {
-            let meta = ProjectAssetSource::read_indexed_meta(sidecar, self.id.into())?;
-            self.meta = Some(blake3::hash(meta.as_ron().as_bytes()));
-        }
-        let meta = self.meta.ok_or(io::ErrorKind::InvalidData)?;
-        let count = self.file.read(buffer)?;
-        if count == 0 {
-            self.eof = true;
-            if let Some(observation) = self.observation.take() {
-                let content = ContentFingerprint {
-                    len: observation.len,
-                    hash: observation.hash.finalize(),
-                };
-                observation.recorder.record(
-                    observation.path,
-                    DependencyFingerprint {
-                        id: self.id,
-                        meta,
-                        content: Some(content),
-                    },
-                );
-            }
-        } else if let Some(observation) = &mut self.observation {
-            observation.hash.update(&buffer[..count]);
-            observation.len = observation
-                .len
-                .checked_add(count as u64)
-                .ok_or(io::ErrorKind::FileTooLarge)?;
-        }
-        Ok(count)
-    }
-
-    fn invalidate(&mut self) {
-        if let Some(observation) = self.observation.take() {
-            observation.recorder.invalidate();
-        }
-    }
-}
-
-impl Read for DependencyStream {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.read_chunk(buffer).inspect_err(|_| self.invalidate())
-    }
-}
-
-impl Drop for DependencyStream {
-    fn drop(&mut self) {
-        self.invalidate();
-    }
-}
-
 #[derive(Default)]
 struct RecordedDependencies {
     manifest: DependencyManifest,
@@ -436,8 +281,6 @@ impl DependencyRecorder {
     }
 
     fn invalidate(&self) {
-        // An open callback can invalidate an observation. Keep its work independent of the
-        // number and size of previously recorded inputs by releasing the map at finalization.
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -478,27 +321,21 @@ mod tests {
         .unwrap();
         let directory = DirAssetSource::new(root.path()).unwrap();
         let source = ProjectAssetSource::new(&directory, &database);
-        let mut io = ImportDependencyIo::new(&source, AssetPathScope::under(scope), &entry)
-            .unwrap()
-            .prepare_streaming()
-            .unwrap();
+        let mut io =
+            ImportDependencyIo::new(&source, AssetPathScope::under(scope), &entry).unwrap();
         let recorder = DependencyRecorder::default();
         io.record_to(recorder.clone());
         (root, io, recorder)
     }
 
     #[test]
-    fn streamed_fingerprint_describes_the_opened_object_after_replacement() {
+    fn fingerprint_describes_the_returned_snapshot_after_replacement() {
         let (root, io, recorder) = project();
-        let weight = io.open_path_work_bound(COMPANION);
-        let (mut stream, size_hint) = io.open_path(COMPANION).unwrap();
-        assert_eq!(size_hint, 4);
+        let bytes = io.read_path(COMPANION, 4).unwrap();
 
         let path = root.path().join("models").join(COMPANION);
         fs::rename(&path, path.with_file_name("old.mtl")).unwrap();
         fs::write(&path, b"edit").unwrap();
-        let mut bytes = Vec::new();
-        stream.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"used");
         let manifest = recorder.finish().unwrap();
         assert_eq!(manifest.len(), 1);
@@ -512,21 +349,13 @@ mod tests {
         assert!(!io.matches(&manifest));
         fs::write(path, bytes).unwrap();
         assert!(io.matches(&manifest));
-        assert_eq!(io.open_path_work_bound(COMPANION), weight);
     }
 
     #[test]
-    fn abandoned_streams_and_failed_lookups_cannot_publish_a_manifest() {
-        let (_root, io, recorder) = project();
-        let (mut stream, _) = io.open_path(COMPANION).unwrap();
-        assert_eq!(stream.read(&mut []).unwrap(), 0);
-        stream.read_exact(&mut [0; 4]).unwrap();
-        drop(stream);
-        assert!(recorder.finish().is_none());
-
+    fn failed_lookups_cannot_publish_a_manifest() {
         let (_root, io, recorder) = project();
         assert_eq!(
-            io.open_path("missing.mtl").err().unwrap().kind(),
+            io.read_path("missing.mtl", 4).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
         assert!(recorder.finish().is_none());
@@ -540,10 +369,7 @@ mod tests {
             b"bad",
         )
         .unwrap();
-        let (mut stream, _) = io.open_path(COMPANION).unwrap();
-        let mut byte = [0];
-        assert!(stream.read(&mut byte).is_err());
-        assert_eq!(byte, [0]);
+        assert!(io.read_path(COMPANION, 4).is_err());
         assert!(recorder.finish().is_none());
     }
 
@@ -557,7 +383,7 @@ mod tests {
         let companion = models.join(COMPANION);
         fs::rename(&companion, models.join("real.mtl")).unwrap();
         symlink("../real.mtl", &companion).unwrap();
-        assert!(io.open_path(COMPANION).is_err());
+        assert!(io.read_path(COMPANION, 64).is_err());
 
         let materials = models.join("materials");
         let moved = root.path().join("moved");
@@ -565,7 +391,7 @@ mod tests {
         fs::remove_file(moved.join("paint.mtl")).unwrap();
         fs::write(moved.join("paint.mtl"), b"outside the asset scope").unwrap();
         symlink(&moved, &materials).unwrap();
-        assert!(io.open_path(COMPANION).is_err());
-        assert!(io.open_path("../moved/paint.mtl").is_err());
+        assert!(io.read_path(COMPANION, 64).is_err());
+        assert!(io.read_path("../moved/paint.mtl", 64).is_err());
     }
 }

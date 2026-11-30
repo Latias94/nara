@@ -83,6 +83,28 @@ pub struct MeshAttributes {
     pub skin: Option<Vec<VertexSkin>>,
 }
 
+/// One position, normal, or tangent morph stream in base vertex order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MorphDelta3d {
+    /// One delta per base vertex.
+    Dense(Vec<Vec3>),
+    /// One delta per listed vertex. Indices are strictly increasing, and omitted vertices have
+    /// zero delta.
+    Sparse {
+        indices: Vec<u32>,
+        values: Vec<Vec3>,
+    },
+}
+
+/// The streams of one morph target. Absent streams leave the corresponding base data unchanged.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct MeshMorphTarget {
+    pub positions: Option<MorphDelta3d>,
+    pub normals: Option<MorphDelta3d>,
+    /// XYZ deltas. The handedness component of each base tangent is preserved.
+    pub tangents: Option<MorphDelta3d>,
+}
+
 /// An indexed mesh with validated submeshes and a derived local-space bounding box.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeshAsset {
@@ -92,6 +114,8 @@ pub struct MeshAsset {
     submeshes: Vec<SubMeshRange>,
     attributes: MeshAttributes,
     bounds: Aabb3d,
+    morph_targets: Vec<MeshMorphTarget>,
+    default_morph_weights: Vec<f32>,
 }
 
 impl MeshAsset {
@@ -179,7 +203,58 @@ impl MeshAsset {
             submeshes,
             attributes,
             bounds,
+            morph_targets: Vec::new(),
+            default_morph_weights: Vec::new(),
         })
+    }
+
+    /// Replaces the morph targets and their defaults. Each target has one finite weight and can
+    /// contain zero or more streams. Weights may be negative or exceed one.
+    pub fn with_morph_targets(
+        mut self,
+        targets: Vec<MeshMorphTarget>,
+        default_weights: Vec<f32>,
+    ) -> Result<Self, MeshAssetError> {
+        if u32::try_from(targets.len()).is_err() {
+            return Err(MeshAssetError::TooManyMorphTargets(targets.len()));
+        }
+        if targets.len() != default_weights.len() {
+            return Err(MeshAssetError::MorphWeightCount {
+                expected: targets.len(),
+                actual: default_weights.len(),
+            });
+        }
+        if let Some(target) = default_weights
+            .iter()
+            .position(|weight| !weight.is_finite())
+        {
+            return Err(MeshAssetError::NonFiniteMorphWeight { target });
+        }
+        for (target, streams) in targets.iter().enumerate() {
+            for (attribute, stream, has_base) in [
+                ("position", &streams.positions, true),
+                (
+                    "normal",
+                    &streams.normals,
+                    self.attributes.normals.is_some(),
+                ),
+                (
+                    "tangent",
+                    &streams.tangents,
+                    self.attributes.tangents.is_some(),
+                ),
+            ] {
+                if let Some(delta) = stream {
+                    if !has_base {
+                        return Err(MeshAssetError::MissingMorphBase { target, attribute });
+                    }
+                    validate_morph_delta(delta, self.positions.len(), target, attribute)?;
+                }
+            }
+        }
+        self.morph_targets = targets;
+        self.default_morph_weights = default_weights;
+        Ok(self)
     }
 
     #[must_use]
@@ -207,6 +282,17 @@ impl MeshAsset {
         &self.attributes
     }
 
+    #[must_use]
+    pub fn morph_targets(&self) -> &[MeshMorphTarget] {
+        &self.morph_targets
+    }
+
+    #[must_use]
+    pub fn default_morph_weights(&self) -> &[f32] {
+        &self.default_morph_weights
+    }
+
+    /// Local-space bounds of the base positions.
     #[must_use]
     pub const fn bounds(&self) -> Aabb3d {
         self.bounds
@@ -260,6 +346,38 @@ pub enum MeshAssetError {
     MissingSkin,
     #[error("mesh vertex {vertex} refers to out-of-range joint {joint}")]
     JointOutOfBounds { vertex: usize, joint: u16 },
+    #[error("too many mesh morph targets to index: {0}")]
+    TooManyMorphTargets(usize),
+    #[error("mesh has {actual} default morph weights, expected {expected}")]
+    MorphWeightCount { expected: usize, actual: usize },
+    #[error("mesh morph target {target} has a nonfinite default weight")]
+    NonFiniteMorphWeight { target: usize },
+    #[error("mesh morph target {target} requires a base {attribute} stream")]
+    MissingMorphBase {
+        target: usize,
+        attribute: &'static str,
+    },
+    #[error(
+        "mesh morph target {target} {attribute} stream has {actual} deltas, expected {expected}"
+    )]
+    MorphDeltaCount {
+        target: usize,
+        attribute: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("mesh morph target {target} {attribute} index {vertex} is unordered or out of bounds")]
+    InvalidMorphIndex {
+        target: usize,
+        attribute: &'static str,
+        vertex: u32,
+    },
+    #[error("mesh morph target {target} has a nonfinite {attribute} delta at vertex {vertex}")]
+    NonFiniteMorphDelta {
+        target: usize,
+        attribute: &'static str,
+        vertex: usize,
+    },
 }
 
 fn check_stream<T>(
@@ -279,6 +397,47 @@ fn check_stream<T>(
         if let Some(vertex) = values.iter().position(|value| !valid(value)) {
             return Err(MeshAssetError::InvalidAttribute { attribute, vertex });
         }
+    }
+    Ok(())
+}
+
+fn validate_morph_delta(
+    delta: &MorphDelta3d,
+    vertex_count: usize,
+    target: usize,
+    attribute: &'static str,
+) -> Result<(), MeshAssetError> {
+    let (indices, values, expected) = match delta {
+        MorphDelta3d::Dense(values) => (None, values, vertex_count),
+        MorphDelta3d::Sparse { indices, values } => (Some(indices), values, indices.len()),
+    };
+    if values.len() != expected {
+        return Err(MeshAssetError::MorphDeltaCount {
+            target,
+            attribute,
+            expected,
+            actual: values.len(),
+        });
+    }
+    if let Some(indices) = indices {
+        let mut previous = None;
+        for &vertex in indices {
+            if vertex as usize >= vertex_count || previous.is_some_and(|prev| vertex <= prev) {
+                return Err(MeshAssetError::InvalidMorphIndex {
+                    target,
+                    attribute,
+                    vertex,
+                });
+            }
+            previous = Some(vertex);
+        }
+    }
+    if let Some(index) = values.iter().position(|delta| !delta.is_finite()) {
+        return Err(MeshAssetError::NonFiniteMorphDelta {
+            target,
+            attribute,
+            vertex: indices.map_or(index, |indices| indices[index] as usize),
+        });
     }
     Ok(())
 }

@@ -8,8 +8,8 @@ use serde::{
 };
 
 use super::{
-    Easing, KeyframeValue, MAX_KEYFRAMES, MAX_MARKERS, MAX_PATH_BYTES,
-    MAX_PROPERTY_ANIMATION_SOURCE_BYTES, MAX_TRACKS, PropertyAnimationClip,
+    Easing, KeyframeValue, MAX_MARKERS, MAX_PATH_BYTES, MAX_PROPERTY_ANIMATION_KEYFRAMES,
+    MAX_PROPERTY_ANIMATION_SOURCE_BYTES, MAX_PROPERTY_ANIMATION_TRACKS, PropertyAnimationClip,
     PropertyAnimationClipError, PropertyKeyframe, PropertyMarker, PropertyPlaybackMode,
     PropertyTangents, PropertyTrack, check_limit,
 };
@@ -20,7 +20,7 @@ struct ClipSource {
     duration_ns: u64,
     #[serde(default)]
     mode: PropertyPlaybackMode,
-    #[serde(deserialize_with = "bounded_list::<_, _, MAX_TRACKS>")]
+    #[serde(deserialize_with = "bounded_list::<_, _, MAX_PROPERTY_ANIMATION_TRACKS>")]
     tracks: Vec<TrackSource>,
     #[serde(default, deserialize_with = "bounded_list::<_, _, MAX_MARKERS>")]
     markers: Vec<MarkerSource>,
@@ -33,7 +33,7 @@ struct TrackSource {
     target_child: Option<String>,
     component: ComponentTypeId,
     path: String,
-    #[serde(deserialize_with = "bounded_list::<_, _, MAX_KEYFRAMES>")]
+    #[serde(deserialize_with = "bounded_list::<_, _, MAX_PROPERTY_ANIMATION_KEYFRAMES>")]
     keyframes: Vec<KeyframeSource>,
 }
 

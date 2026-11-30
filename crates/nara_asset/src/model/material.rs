@@ -1,8 +1,16 @@
-use nara_core::{Color, Vec3};
+use nara_core::{Color, Vec2, Vec3};
 
 use crate::{AssetProductRef, NpakEntryKind, image::SamplerDescriptor};
 
 use super::in_unit_interval;
+
+/// The lighting model authored for a 3D material.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ShadingModel3d {
+    #[default]
+    Pbr,
+    Unlit,
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum MaterialAlphaMode {
@@ -22,17 +30,46 @@ pub enum TextureUvSet {
     Uv1,
 }
 
-/// A sampled image product and its mesh UV stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Scales a mesh UV, rotates it counterclockwise in radians, then adds the offset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UvTransform2d {
+    pub offset: Vec2,
+    pub scale: Vec2,
+    pub rotation: f32,
+}
+
+impl UvTransform2d {
+    pub const IDENTITY: Self = Self {
+        offset: Vec2::ZERO,
+        scale: Vec2::ONE,
+        rotation: 0.0,
+    };
+
+    fn is_finite(self) -> bool {
+        self.offset.is_finite() && self.scale.is_finite() && self.rotation.is_finite()
+    }
+}
+
+impl Default for UvTransform2d {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// A sampled image product and its mesh UV mapping.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MaterialTexture {
     pub image: AssetProductRef,
     pub sampler: SamplerDescriptor,
+    /// The effective mesh UV stream, including any authored UV set override.
     pub uv_set: TextureUvSet,
+    pub uv_transform: UvTransform2d,
 }
 
-/// The factors and texture inputs of a metallic-roughness material.
+/// The shading model, factors, and texture inputs of a 3D material.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Material3dDescriptor {
+    pub shading_model: ShadingModel3d,
     pub base_color: Color,
     pub metallic: f32,
     pub roughness: f32,
@@ -42,6 +79,12 @@ pub struct Material3dDescriptor {
     pub occlusion_strength: f32,
     pub alpha_mode: MaterialAlphaMode,
     pub double_sided: bool,
+    pub clearcoat_factor: f32,
+    pub clearcoat_roughness: f32,
+    pub clearcoat_normal_scale: f32,
+    /// Linear RGB color of the sheen layer.
+    pub sheen_color: Vec3,
+    pub sheen_roughness: f32,
     pub base_color_texture: Option<MaterialTexture>,
     /// Roughness uses the green channel and metallic uses the blue channel.
     pub metallic_roughness_texture: Option<MaterialTexture>,
@@ -49,11 +92,21 @@ pub struct Material3dDescriptor {
     /// Occlusion uses the red channel.
     pub occlusion_texture: Option<MaterialTexture>,
     pub emissive_texture: Option<MaterialTexture>,
+    /// Clearcoat intensity uses the red channel.
+    pub clearcoat_texture: Option<MaterialTexture>,
+    /// Clearcoat roughness uses the green channel.
+    pub clearcoat_roughness_texture: Option<MaterialTexture>,
+    pub clearcoat_normal_texture: Option<MaterialTexture>,
+    /// Sheen color uses sRGB from the red, green, and blue channels.
+    pub sheen_color_texture: Option<MaterialTexture>,
+    /// Sheen roughness uses the alpha channel.
+    pub sheen_roughness_texture: Option<MaterialTexture>,
 }
 
 impl Default for Material3dDescriptor {
     fn default() -> Self {
         Self {
+            shading_model: ShadingModel3d::Pbr,
             base_color: Color::WHITE,
             metallic: 0.0,
             roughness: 1.0,
@@ -62,23 +115,44 @@ impl Default for Material3dDescriptor {
             occlusion_strength: 1.0,
             alpha_mode: MaterialAlphaMode::Opaque,
             double_sided: false,
+            clearcoat_factor: 0.0,
+            clearcoat_roughness: 0.0,
+            clearcoat_normal_scale: 1.0,
+            sheen_color: Vec3::ZERO,
+            sheen_roughness: 0.0,
             base_color_texture: None,
             metallic_roughness_texture: None,
             normal_texture: None,
             occlusion_texture: None,
             emissive_texture: None,
+            clearcoat_texture: None,
+            clearcoat_roughness_texture: None,
+            clearcoat_normal_texture: None,
+            sheen_color_texture: None,
+            sheen_roughness_texture: None,
         }
     }
 }
 
 impl Material3dDescriptor {
-    pub(super) fn textures(&self) -> [Option<MaterialTexture>; 5] {
+    pub(super) fn texture_slots(&self) -> [(&'static str, Option<&MaterialTexture>); 10] {
         [
-            self.base_color_texture,
-            self.metallic_roughness_texture,
-            self.normal_texture,
-            self.occlusion_texture,
-            self.emissive_texture,
+            ("base color", self.base_color_texture.as_ref()),
+            (
+                "metallic roughness",
+                self.metallic_roughness_texture.as_ref(),
+            ),
+            ("normal", self.normal_texture.as_ref()),
+            ("occlusion", self.occlusion_texture.as_ref()),
+            ("emissive", self.emissive_texture.as_ref()),
+            ("clearcoat", self.clearcoat_texture.as_ref()),
+            (
+                "clearcoat roughness",
+                self.clearcoat_roughness_texture.as_ref(),
+            ),
+            ("clearcoat normal", self.clearcoat_normal_texture.as_ref()),
+            ("sheen color", self.sheen_color_texture.as_ref()),
+            ("sheen roughness", self.sheen_roughness_texture.as_ref()),
         ]
     }
 }
@@ -105,6 +179,30 @@ impl Material3dAsset {
                 "occlusion strength",
                 in_unit_interval(descriptor.occlusion_strength),
             ),
+            (
+                "clearcoat factor",
+                in_unit_interval(descriptor.clearcoat_factor),
+            ),
+            (
+                "clearcoat roughness",
+                in_unit_interval(descriptor.clearcoat_roughness),
+            ),
+            (
+                "clearcoat normal scale",
+                descriptor.clearcoat_normal_scale.is_finite(),
+            ),
+            (
+                "sheen color",
+                descriptor
+                    .sheen_color
+                    .to_array()
+                    .into_iter()
+                    .all(in_unit_interval),
+            ),
+            (
+                "sheen roughness",
+                in_unit_interval(descriptor.sheen_roughness),
+            ),
         ] {
             if !valid {
                 return Err(Material3dAssetError::InvalidFactor(factor));
@@ -114,6 +212,13 @@ impl Material3dAsset {
             && (!cutoff.is_finite() || cutoff < 0.0)
         {
             return Err(Material3dAssetError::InvalidFactor("alpha cutoff"));
+        }
+        for (slot, texture) in descriptor.texture_slots() {
+            if let Some(texture) = texture
+                && !texture.uv_transform.is_finite()
+            {
+                return Err(Material3dAssetError::InvalidUvTransform { slot });
+            }
         }
         Ok(Self { descriptor })
     }
@@ -126,9 +231,9 @@ impl Material3dAsset {
     /// Visits texture product links in the order in which the descriptor defines their slots.
     pub fn dependencies(&self) -> impl Iterator<Item = (AssetProductRef, NpakEntryKind)> {
         self.descriptor
-            .textures()
+            .texture_slots()
             .into_iter()
-            .flatten()
+            .filter_map(|(_, texture)| texture)
             .map(|texture| (texture.image, NpakEntryKind::Image))
     }
 }
@@ -138,4 +243,6 @@ impl Material3dAsset {
 pub enum Material3dAssetError {
     #[error("invalid 3D material factor: {0}")]
     InvalidFactor(&'static str),
+    #[error("3D material texture slot '{slot}' has a nonfinite UV transform")]
+    InvalidUvTransform { slot: &'static str },
 }

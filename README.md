@@ -167,7 +167,8 @@ register the adapter with `nara_import_baozi::register` and mount the registry w
 their sources or companions change. Exported games load the model, meshes, materials, images,
 skins, and clips from `game.npak` with `scene-cooked`.
 
-Re-run Cook or Export for projects with v1 `NMDL`, `NIMG`, `NMAT3`, or `NTLS` products. The
+Re-run Cook or Export for projects created with older cooked-format versions. The current
+versions are `NMDL` v3, `NMSH` v2, `NMAT3` v3, `NIMG` v2, and `NTLS` v2. The
 [integration notes](docs/architecture/baozi-and-fret-integration.md) cover Baozi import and
 Fret hosting separately.
 

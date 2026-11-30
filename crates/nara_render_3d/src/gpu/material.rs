@@ -52,6 +52,7 @@ impl MaterialImages {
                 image,
                 sampler,
                 uv_set,
+                ..
             }) => SampledSlot {
                 image: resolve_image_product(world, image).cloned(),
                 sampler,

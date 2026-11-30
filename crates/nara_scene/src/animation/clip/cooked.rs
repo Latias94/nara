@@ -5,10 +5,10 @@ use nara_reflect::{ComponentFieldPath, ComponentTypeId};
 use uuid::Uuid;
 
 use super::{
-    Easing, KeyframeValue, MAX_KEYFRAMES, MAX_MARKER_BYTES, MAX_MARKERS, MAX_PATH_BYTES,
-    MAX_STRING_BYTES, MAX_TRACKS, PropertyAnimationClip, PropertyAnimationClipError,
-    PropertyKeyframe, PropertyMarker, PropertyPlaybackMode, PropertyTangents, PropertyTrack,
-    check_limit,
+    Easing, KeyframeValue, MAX_MARKER_BYTES, MAX_MARKERS, MAX_PATH_BYTES,
+    MAX_PROPERTY_ANIMATION_KEYFRAMES, MAX_PROPERTY_ANIMATION_TRACKS, MAX_STRING_BYTES,
+    PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe, PropertyMarker,
+    PropertyPlaybackMode, PropertyTangents, PropertyTrack, check_limit,
 };
 
 const MAGIC: [u8; 4] = *b"NPAN";
@@ -89,7 +89,7 @@ impl PropertyAnimationClip {
         let duration = reader.time()?;
         let track_count = u16::from_le_bytes(reader.array()?) as usize;
         let marker_count = u16::from_le_bytes(reader.array()?) as usize;
-        check_limit("tracks", track_count, MAX_TRACKS)?;
+        check_limit("tracks", track_count, MAX_PROPERTY_ANIMATION_TRACKS)?;
         check_limit("markers", marker_count, MAX_MARKERS)?;
         reader.expect_bytes(track_count * MIN_TRACK_BYTES + marker_count * MIN_MARKER_BYTES)?;
         let mut tracks: Vec<PropertyTrack> = Vec::with_capacity(track_count);
@@ -258,9 +258,13 @@ fn read_track(
         _ => return Err(InvalidCooked("unknown track interpolation")),
     };
     let count = u32::from_le_bytes(reader.array()?) as usize;
-    check_limit("track keyframes", count, MAX_KEYFRAMES)?;
+    check_limit("track keyframes", count, MAX_PROPERTY_ANIMATION_KEYFRAMES)?;
     *total_keyframes += count;
-    check_limit("clip keyframes", *total_keyframes, MAX_KEYFRAMES)?;
+    check_limit(
+        "clip keyframes",
+        *total_keyframes,
+        MAX_PROPERTY_ANIMATION_KEYFRAMES,
+    )?;
     let tangent_bytes = tangent_kind.map_or(0, |kind| 2 * kind.minimum_bytes());
     reader.expect_bytes(count * (KEYFRAME_HEADER_BYTES + kind.minimum_bytes() + tangent_bytes))?;
     let mut keyframes = Vec::with_capacity(count);

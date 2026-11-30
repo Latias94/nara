@@ -30,7 +30,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.baozi.7baa112.v5"
+        "nara.baozi.v6"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -38,12 +38,16 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn import(&self, bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
-        let (scene, _) = io::read(bytes, ctx)?.into_parts();
-        let scene = geometry::prepare(scene)?;
+        let report = io::read(bytes, ctx)?;
+        let format = report.format.id;
+        let scene = geometry::prepare(report.scene, format)?;
         let mut products = Vec::new();
-        let materials = appearance::encode(&scene, ctx, &mut products)?;
-        let nodes = geometry::encode(&scene, ctx, &materials, &mut products)?;
-        let clips = animation::encode(&scene, ctx, &nodes, &mut products)?;
+        let materials = appearance::encode(&scene, format, ctx, &mut products)?;
+        let geometry::EncodedGeometry {
+            nodes,
+            instance_nodes,
+        } = geometry::encode(&scene, format, ctx, &materials, &mut products)?;
+        let clips = animation::encode(&scene, ctx, &nodes, &instance_nodes, &mut products)?;
         let model = ModelAsset::with_animations(nodes, clips).map_err(ImportError::adapter)?;
         let primary = ImportedProduct::new(
             AssetProductRef::primary(ctx.source_id()),
@@ -58,8 +62,7 @@ impl AssetImporter for BaoziImporter {
     }
 }
 
-fn node_id(ctx: &ImportContext<'_>, index: usize) -> Result<EntityUuid, ImportError> {
-    let name = format!("node:{index}");
+fn node_id(ctx: &ImportContext<'_>, name: &str) -> Result<EntityUuid, ImportError> {
     let uuid = Uuid::new_v5(&ctx.source_id().as_uuid(), name.as_bytes());
     EntityUuid::try_from_uuid(uuid).map_err(ImportError::adapter)
 }

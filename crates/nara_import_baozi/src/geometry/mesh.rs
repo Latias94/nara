@@ -1,204 +1,215 @@
+use std::{borrow::Cow, mem};
+
 use baozi::{
-    AttributeDomain, AttributeElement, AttributeSemanticRef, InfluenceRowRef, PrimitiveRef,
-    TangentEncodingRef, TextureRole, TopologyKind, ValidatedScene,
-    postprocess::{
-        GeometryNumericIssue, ListAttribute, ListVertices, PostProcessControl, PostProcessRunError,
-        PreparationCause, TangentCause, TangentIssue, TangentOptions, TangentPolicy,
-        TriangleLowering, TrianglePreparationOptions, list_vertices, prepare_triangles,
-        triangle_vertices,
+    ImportLimits, Scene,
+    postprocess::{GenerateTangents, PassContext, PostProcessPass, UnifyAndJoinVertices},
+    scene::{
+        AttributeDomain, LogicalMesh, MorphDelta, Primitive, TangentBasis, TexcoordValues,
+        TextureRole, TopologyKind,
     },
 };
 use nara_asset::{
     ImportError,
-    model::{Indices, MeshAsset, MeshAttributes, MeshTopology, SkeletonAsset, VertexSkin},
+    model::{
+        Indices, MeshAsset, MeshAttributes, MeshMorphTarget, MeshTopology, MorphDelta3d,
+        SkeletonAsset, VertexSkin,
+    },
 };
 use nara_core::{Vec2, Vec3, Vec4};
 
-use super::{invalid, narrow, postprocess_scene, primitives};
+use super::{invalid, narrow};
 
-pub(super) fn prepare_tangents(mut scene: ValidatedScene) -> Result<ValidatedScene, ImportError> {
-    use AttributeDomain::{Corner, Vertex};
-    use AttributeSemanticRef::{Normal, Tangent, Texcoord};
-
-    // Stored Nara tangents are for UV0. UV1 normal maps use the renderer's derivative basis.
-    for normal_domain in [Corner, Vertex] {
-        for uv_domain in [Corner, Vertex] {
-            let (rows, targets): (Vec<_>, Vec<_>) = primitives(&scene)
-                .enumerate()
-                .filter(|&(_, primitive)| {
-                    primitive.topology() == TopologyKind::TriangleList
-                        && primitive.face_count() != 0
-                        && preferred_domain(primitive, Tangent).is_none()
-                        && preferred_domain(primitive, Normal) == Some(normal_domain)
-                        && preferred_domain(primitive, Texcoord(0)) == Some(uv_domain)
-                        && primitive.effective_material().is_some_and(|material| {
-                            material.bindings().any(|binding| {
-                                binding.role() == TextureRole::Normal && binding.uv_set() == 0
-                            })
-                        })
-                })
-                .map(|(row, primitive)| (row, primitive.id()))
-                .unzip();
-            if targets.is_empty() {
-                continue;
-            }
-            let options = TrianglePreparationOptions {
-                lowering: TriangleLowering::Preserve,
-                tangents: TangentPolicy::Generate(TangentOptions::new(normal_domain, 0, uv_domain)),
-                ..Default::default()
-            };
-            let failure =
-                match prepare_triangles(scene, &targets, options, PostProcessControl::default()) {
-                    Ok(outcome) => {
-                        scene = outcome.into_parts().0;
-                        continue;
-                    }
-                    Err(failure) => failure,
-                };
-            let (input, error) = failure.into_parts();
-            if !recoverable_tangent_error(&error) {
-                return Err(invalid(error.to_string()));
-            }
-            scene = input;
-            if rows.len() == 1 {
-                continue;
-            }
-
-            // Baozi returns the whole input on failure. Each successful retry renews the
-            // primitive IDs, while tangent-only preparation preserves their order.
-            for row in rows {
-                let target = primitives(&scene)
-                    .nth(row)
-                    .ok_or_else(|| invalid("tangent preparation lost a primitive"))?
-                    .id();
-                let result =
-                    prepare_triangles(scene, &[target], options, PostProcessControl::default());
-                scene = match result {
-                    Err(failure) if recoverable_tangent_error(failure.error()) => {
-                        failure.into_parts().0
-                    }
-                    result => postprocess_scene(result)?,
-                };
-            }
+pub(super) fn prepare_tangents(scene: &mut Scene) -> Result<(), ImportError> {
+    let mut scratch = Scene {
+        space: scene.space,
+        ..Scene::default()
+    };
+    scratch.meshes.push(LogicalMesh::default());
+    let generate = GenerateTangents::default();
+    for primitive in scene
+        .meshes
+        .iter_mut()
+        .flat_map(|mesh| &mut mesh.primitives)
+    {
+        let uses_uv0_normal_map = primitive.material.is_some_and(|id| {
+            scene.materials[id.index()].bindings.iter().any(|binding| {
+                matches!(
+                    binding.role,
+                    TextureRole::Normal | TextureRole::ClearcoatNormal
+                ) && binding.uv_set == 0
+            })
+        });
+        if primitive.topology != TopologyKind::Triangles
+            || primitive.tangents.is_some()
+            || !uses_uv0_normal_map
+            || has_mixed_normal_orientation(primitive)
+        {
+            continue;
+        }
+        // Apply the scene pass to one primitive so a synthesized fallback leaves just that
+        // primitive to the renderer's derivative basis. Move the source streams into the pass.
+        scratch.meshes[0].primitives.push(mem::take(primitive));
+        let mut pass = PassContext::new(None);
+        let result = generate.run(&mut scratch, &mut pass);
+        *primitive = scratch.meshes[0]
+            .primitives
+            .pop()
+            .expect("one tangent input");
+        result.map_err(ImportError::adapter)?;
+        if !pass.diagnostics().is_empty() {
+            primitive.tangents = None;
         }
     }
-    Ok(scene)
+    Ok(())
 }
 
-fn recoverable_tangent_error(error: &PostProcessRunError) -> bool {
-    let PostProcessRunError::Preparation { failure } = error else {
+fn has_mixed_normal_orientation(primitive: &Primitive) -> bool {
+    let Some(normals) = &primitive.normals else {
         return false;
     };
-    matches!(
-        failure.cause(),
-        PreparationCause::Tangent(TangentCause::Issue {
-            issue: TangentIssue::DegenerateFace { .. }
-                | TangentIssue::DegenerateUv { .. }
-                | TangentIssue::DegenerateFrame { .. }
-                | TangentIssue::MixedHandedness { .. }
-                | TangentIssue::Numerical {
-                    issue: GeometryNumericIssue::UncertainDirection
-                        | GeometryNumericIssue::UncertainUvDeterminant
-                        | GeometryNumericIssue::UncertainFrame,
-                    ..
-                },
-        })
-    )
+    (0..primitive.face_count()).any(|face| {
+        let corners = [3 * face, 3 * face + 1, 3 * face + 2];
+        let vertices = corners.map(|corner| primitive.vertex_index(corner));
+        let rows = match normals.domain {
+            AttributeDomain::Vertex => vertices,
+            AttributeDomain::Corner => corners,
+            _ => return false,
+        };
+        let [a, b, c] = vertices.map(|vertex| primitive.positions.get_f64(vertex));
+        let edge = |p: [f64; 3]| std::array::from_fn(|axis| p[axis] - a[axis]);
+        let ([ux, uy, uz], [vx, vy, vz]) = (edge(b), edge(c));
+        let geometric = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
+        let signs = rows.map(|row| {
+            normals.values[row]
+                .into_iter()
+                .zip(geometric)
+                .map(|(normal, area)| f64::from(normal) * area)
+                .sum::<f64>()
+        });
+        signs.into_iter().any(|dot| dot < 0.0) && signs.into_iter().any(|dot| dot > 0.0)
+    })
 }
 
 pub(super) fn convert(
-    primitive: PrimitiveRef<'_>,
-    flip_v: bool,
+    primitive: &Primitive,
+    default_weights: &[f32],
     skeleton: Option<&SkeletonAsset>,
 ) -> Result<MeshAsset, ImportError> {
-    use AttributeSemanticRef::{Color, Normal, Position, Tangent, Texcoord};
-
-    let layout = if primitive.topology() == TopologyKind::TriangleList {
-        triangle_vertices(primitive)
+    let limits = ImportLimits::default();
+    let primitive = if primitive.is_vertex_domain() {
+        Cow::Borrowed(primitive)
     } else {
-        list_vertices(primitive)
-    }
-    .map_err(ImportError::adapter)?;
-    if layout.is_empty() {
+        Cow::Owned(
+            UnifyAndJoinVertices::unify_primitive(
+                primitive,
+                limits.max_vertices,
+                limits.max_indices,
+                &PassContext::new(None),
+            )
+            .map_err(ImportError::adapter)?,
+        )
+    };
+    if primitive.corner_count() == 0 {
         return Err(invalid("mesh primitive has no draw corners"));
     }
-    let topology = match layout.topology() {
-        TopologyKind::TriangleList => MeshTopology::TriangleList,
-        TopologyKind::LineList => MeshTopology::LineList,
+    let topology = match primitive.topology {
+        TopologyKind::Triangles => MeshTopology::TriangleList,
+        TopologyKind::Lines | TopologyKind::LineLoop | TopologyKind::LineStrip => {
+            MeshTopology::LineList
+        }
         TopologyKind::Points => MeshTopology::PointList,
         kind => return Err(invalid(format!("unsupported Nara draw topology {kind:?}"))),
     };
-    let positions = read_stream(bind(layout, Position), |element| {
-        let [x, y, z] = scalars(element, "position")?;
-        Ok(Vec3::new(
-            narrow(x, "position")?,
-            narrow(y, "position")?,
-            narrow(z, "position")?,
-        ))
-    })?
-    .ok_or_else(|| invalid("mesh primitive has no positions"))?;
-
-    let tangent = bind(layout, Tangent);
-    if let Some(stream) = tangent
-        && stream
-            .attribute()
-            .tangent_conventions()
-            .is_none_or(|conventions| conventions.encoding != TangentEncodingRef::SignInW)
-    {
-        return Err(invalid(
-            "Nara requires tangent handedness encoded as SignInW",
-        ));
-    }
-    let uv = |element| {
-        let [u, v] = scalars(element, "texture coordinate")?;
-        let v = if flip_v { 1.0 - v } else { v };
-        Ok(Vec2::new(narrow(u, "texture U")?, narrow(v, "texture V")?))
-    };
-    let attributes = MeshAttributes {
-        normals: read_stream(bind(layout, Normal), |element| {
-            unit(scalars(element, "normal")?, "normal")
-        })?,
-        tangents: read_stream(tangent, |element| {
-            let [x, y, z, w] = scalars(element, "tangent")?;
-            if w != 1.0 && w != -1.0 {
-                return Err(invalid("tangent handedness must be -1 or +1"));
+    let count = primitive.positions.len();
+    let positions = (0..count)
+        .map(|vertex| {
+            let [x, y, z] = primitive.positions.get_f64(vertex);
+            Ok(Vec3::new(
+                narrow(x, "position")?,
+                narrow(y, "position")?,
+                narrow(z, "position")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, ImportError>>()?;
+    let normals = primitive
+        .normals
+        .as_ref()
+        .map(|attribute| {
+            attribute
+                .values
+                .iter()
+                .map(|value| unit(*value, "normal"))
+                .collect::<Result<_, _>>()
+        })
+        .transpose()?;
+    let tangents = primitive
+        .tangents
+        .as_ref()
+        .map(|attribute| {
+            if !matches!(
+                attribute.basis,
+                TangentBasis::SignInW | TangentBasis::MikkTSpace | TangentBasis::MikkTSpaceUv(0)
+            ) {
+                return Err(invalid("Nara requires signed tangents for UV set 0"));
             }
-            // Reflecting V reverses the bitangent. The tangent direction still follows U.
-            let sign = if flip_v { -w } else { w } as f32;
-            Ok(unit([x, y, z], "tangent")?.extend(sign))
-        })?,
-        tex_coords_0: read_stream(bind(layout, Texcoord(0)), uv)?,
-        tex_coords_1: read_stream(bind(layout, Texcoord(1)), uv)?,
-        colors: read_stream(bind(layout, Color(0)), |element| match element {
-            AttributeElement::F32([r, g, b]) => Ok(Vec4::new(*r, *g, *b, 1.0)),
-            AttributeElement::F32([r, g, b, a]) => Ok(Vec4::new(*r, *g, *b, *a)),
-            _ => Err(invalid("Nara requires RGB or RGBA f32 vertex colors")),
-        })?,
+            attribute
+                .values
+                .iter()
+                .map(|&[x, y, z, sign]| {
+                    if sign != 1.0 && sign != -1.0 {
+                        return Err(invalid("tangent handedness must be -1 or +1"));
+                    }
+                    Ok(unit([x, y, z], "tangent")?.extend(sign))
+                })
+                .collect::<Result<_, _>>()
+        })
+        .transpose()?;
+    let attributes = MeshAttributes {
+        normals,
+        tangents,
+        tex_coords_0: texcoords(&primitive, 0)?,
+        tex_coords_1: texcoords(&primitive, 1)?,
+        colors: primitive.primary_color().map(|attribute| {
+            attribute
+                .values
+                .iter()
+                .copied()
+                .map(Vec4::from_array)
+                .collect()
+        }),
         skin: skeleton
             .map(|_| {
-                layout
-                    .vertices()
+                let influences = primitive
+                    .influences
+                    .as_ref()
+                    .ok_or_else(|| invalid("skinned primitive has no vertex influences"))?;
+                (0..count)
                     .map(|vertex| {
-                        let row = vertex
-                            .influences()
-                            .ok_or_else(|| invalid("skinned primitive has no vertex influences"))?;
-                        weights(row).map_err(|error| {
-                            invalid(format!(
-                                "skin weights for source vertex {}: {error}",
-                                row.vertex()
-                            ))
+                        let (joints, authored) = influences.row(vertex).ok_or_else(|| {
+                            invalid(format!("absent skin weights for vertex {vertex}"))
+                        })?;
+                        weights(joints, authored).map_err(|error| {
+                            invalid(format!("skin weights for vertex {vertex}: {error}"))
                         })
                     })
                     .collect::<Result<_, _>>()
             })
             .transpose()?,
     };
-    let indices = if layout.len() <= usize::from(u16::MAX) + 1 {
-        Indices::U16(layout.indices().map(|index| index as u16).collect())
-    } else {
-        Indices::U32(layout.indices().collect())
-    };
+    let indices = indices(&primitive, limits.max_indices)?;
+    let targets = primitive
+        .morph_deltas
+        .iter()
+        .map(|target| {
+            Ok(MeshMorphTarget {
+                positions: morph(target.positions.as_ref())?,
+                normals: morph(target.normals.as_ref())?,
+                tangents: morph(target.tangents.as_ref())?,
+            })
+        })
+        .collect::<Result<Vec<_>, ImportError>>()?;
     let mesh = MeshAsset::from_streams(positions, indices, attributes, topology, Vec::new())
+        .and_then(|mesh| mesh.with_morph_targets(targets, default_weights.to_vec()))
         .map_err(ImportError::adapter)?;
     if let Some(skeleton) = skeleton {
         mesh.validate_skin(skeleton).map_err(ImportError::adapter)?;
@@ -206,89 +217,90 @@ pub(super) fn convert(
     Ok(mesh)
 }
 
-fn preferred_domain(
-    primitive: PrimitiveRef<'_>,
-    semantic: AttributeSemanticRef<'_>,
-) -> Option<AttributeDomain> {
-    [
-        AttributeDomain::Corner,
-        AttributeDomain::Vertex,
-        AttributeDomain::Face,
-    ]
-    .into_iter()
-    .find(|&domain| primitive.attribute(semantic, domain).is_some())
-}
-
-fn bind<'a>(
-    layout: ListVertices<'a>,
-    semantic: AttributeSemanticRef<'_>,
-) -> Option<ListAttribute<'a>> {
-    let domain = preferred_domain(layout.primitive(), semantic)?;
-    layout.attribute(semantic, domain)
-}
-
-fn read_stream<'a, T>(
-    stream: Option<ListAttribute<'a>>,
-    read: impl FnMut(AttributeElement<'a>) -> Result<T, ImportError>,
-) -> Result<Option<Vec<T>>, ImportError> {
-    stream
-        .map(|stream| stream.elements().map(read).collect())
-        .transpose()
-}
-
-fn scalars<const N: usize>(
-    element: AttributeElement<'_>,
-    field: &str,
-) -> Result<[f64; N], ImportError> {
-    match element {
-        AttributeElement::F32(values) => <[f32; N]>::try_from(values)
-            .ok()
-            .map(|values| values.map(f64::from)),
-        AttributeElement::F64(values) => <[f64; N]>::try_from(values).ok(),
-        _ => None,
+fn texcoords(primitive: &Primitive, set: u32) -> Result<Option<Vec<Vec2>>, ImportError> {
+    let Some(channel) = primitive.texcoord(set) else {
+        return Ok(None);
+    };
+    match &channel.values {
+        TexcoordValues::Vec2(values) => {
+            Ok(Some(values.iter().copied().map(Vec2::from_array).collect()))
+        }
+        _ => Err(invalid("Nara requires two-component UV coordinates")),
     }
-    .ok_or_else(|| invalid(format!("{field} requires {N} floating-point components")))
 }
 
-fn unit(direction: [f64; 3], field: &str) -> Result<Vec3, ImportError> {
-    let scale = direction.into_iter().map(f64::abs).fold(0.0, f64::max);
-    if scale == 0.0 || !scale.is_finite() {
-        return Err(invalid(format!(
-            "{field} must have a nonzero finite direction"
-        )));
-    }
-    let scaled = direction.map(|component| component / scale);
-    let length = scaled
+fn indices(primitive: &Primitive, limit: usize) -> Result<Indices, ImportError> {
+    let count = primitive.corner_count();
+    let vertex = |index| primitive.vertex_index(index) as u32;
+    let indices = if matches!(
+        primitive.topology,
+        TopologyKind::LineLoop | TopologyKind::LineStrip
+    ) {
+        let mut segments = count.saturating_sub(1);
+        if primitive.topology == TopologyKind::LineLoop && segments > 0 {
+            segments += 1;
+        }
+        if segments > limit / 2 {
+            return Err(invalid("line strip exceeds the import output index limit"));
+        }
+        (0..segments)
+            .flat_map(|index| [vertex(index), vertex((index + 1) % count)])
+            .collect::<Vec<_>>()
+    } else {
+        (0..count).map(vertex).collect()
+    };
+    Ok(if primitive.positions.len() <= usize::from(u16::MAX) + 1 {
+        Indices::U16(indices.into_iter().map(|index| index as u16).collect())
+    } else {
+        Indices::U32(indices)
+    })
+}
+
+fn morph(delta: Option<&MorphDelta>) -> Result<Option<MorphDelta3d>, ImportError> {
+    let vectors = |values: &[[f32; 3]]| values.iter().copied().map(Vec3::from_array).collect();
+    Ok(match delta {
+        None => None,
+        Some(MorphDelta::Dense(values)) => Some(MorphDelta3d::Dense(vectors(values))),
+        Some(MorphDelta::Sparse { indices, values }) => Some(MorphDelta3d::Sparse {
+            indices: indices.clone(),
+            values: vectors(values),
+        }),
+        _ => return Err(invalid("unsupported morph delta encoding")),
+    })
+}
+
+fn unit(direction: [f32; 3], field: &str) -> Result<Vec3, ImportError> {
+    Vec3::from_array(direction)
+        .as_dvec3()
+        .try_normalize()
+        .map(|value| value.as_vec3())
+        .ok_or_else(|| invalid(format!("{field} must have a nonzero finite direction")))
+}
+
+fn weights(joints: &[u32], authored: &[f32]) -> Result<VertexSkin, ImportError> {
+    let mut output = VertexSkin {
+        joints: [0; 4],
+        weights: [0.0; 4],
+    };
+    let mut weights = [0.0; 4];
+    for (index, (&joint, &weight)) in joints
         .iter()
-        .map(|component| component * component)
-        .sum::<f64>()
-        .sqrt();
-    Ok(Vec3::from_array(
-        scaled.map(|component| (component / length) as f32),
-    ))
-}
-
-fn weights(row: InfluenceRowRef<'_>) -> Result<VertexSkin, ImportError> {
-    let mut joints = [0; 4];
-    let mut authored = [0.0; 4];
-    let mut count = 0;
-    for influence in row.iter().filter(|influence| influence.weight() > 0.0) {
-        let Some(joint) = joints.get_mut(count) else {
+        .zip(authored)
+        .filter(|&(_, &weight)| weight > 0.0)
+        .enumerate()
+    {
+        let Some(output_joint) = output.joints.get_mut(index) else {
             return Err(invalid(
                 "more than four positive joint influences cannot be represented",
             ));
         };
-        *joint = u16::try_from(influence.palette_joint()).map_err(ImportError::adapter)?;
-        authored[count] = f64::from(influence.weight());
-        count += 1;
+        *output_joint = u16::try_from(joint).map_err(ImportError::adapter)?;
+        weights[index] = f64::from(weight);
     }
-    if count == 0 {
+    let sum = weights.iter().sum::<f64>();
+    if sum == 0.0 {
         return Err(invalid("at least one positive joint influence is required"));
     }
-    let sum = authored.iter().sum::<f64>();
-    let mut weights = [0.0; 4];
-    for (weight, authored) in weights.iter_mut().zip(authored) {
-        *weight = narrow(authored / sum, "normalized skin weight")?;
-    }
-    Ok(VertexSkin { joints, weights })
+    output.weights = weights.map(|weight| (weight / sum) as f32);
+    Ok(output)
 }

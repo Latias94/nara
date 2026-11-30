@@ -6,6 +6,7 @@ use nara_core::{Affine3A, EntityUuid};
 
 use crate::{AssetProductRef, NpakEntryKind};
 
+mod attachments;
 #[cfg(feature = "cooked")]
 mod cooked;
 mod material;
@@ -16,14 +17,18 @@ mod skeleton;
 #[cfg(test)]
 mod tests;
 
+pub use attachments::{
+    ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind, ModelLocalAxes,
+};
 #[cfg(feature = "cooked")]
 pub use cooked::CookedModelAssetError;
 pub use material::{
     Material3dAsset, Material3dAssetError, Material3dDescriptor, MaterialAlphaMode,
-    MaterialTexture, TextureUvSet,
+    MaterialTexture, ShadingModel3d, TextureUvSet, UvTransform2d,
 };
 pub use mesh::{
-    Indices, MeshAsset, MeshAssetError, MeshAttributes, MeshTopology, SubMeshRange, VertexSkin,
+    Indices, MeshAsset, MeshAssetError, MeshAttributes, MeshMorphTarget, MeshTopology,
+    MorphDelta3d, SubMeshRange, VertexSkin,
 };
 #[cfg(all(feature = "runtime", feature = "cooked"))]
 pub use runtime_loader::{
@@ -58,6 +63,10 @@ pub struct ModelNode {
     pub primitives: Vec<ModelPrimitive>,
     /// The joint palette used by this node's skinned mesh primitives.
     pub skin: Option<ModelSkin>,
+    /// Overrides mesh defaults in target order. The length must match the linked meshes.
+    pub morph_weights: Option<Vec<f32>>,
+    pub camera: Option<ModelCamera>,
+    pub light: Option<ModelLight>,
 }
 
 /// An ordered forest of model nodes and the logical products they instantiate.
@@ -73,8 +82,8 @@ impl ModelAsset {
         Self::with_animations(nodes, Vec::new())
     }
 
-    /// Validates the hierarchy and its product links. Node indices, primitive order, and the
-    /// order of distinct animation clips are preserved, including parents stored after children.
+    /// Validates node data, the hierarchy, and product links. The caller checks morph override
+    /// lengths against the linked mesh products. Node, primitive, and clip order are preserved.
     pub fn with_animations(
         nodes: Vec<ModelNode>,
         animation_clips: Vec<AssetProductRef>,
@@ -95,6 +104,20 @@ impl ModelAsset {
             }
             if !node.local_transform.is_finite() {
                 return Err(ModelAssetError::NonFiniteTransform { index });
+            }
+            if let Some(weights) = &node.morph_weights {
+                if node.primitives.is_empty() {
+                    return Err(ModelAssetError::MorphWeightsWithoutMesh { index });
+                }
+                if u32::try_from(weights.len()).is_err() || weights.iter().any(|w| !w.is_finite()) {
+                    return Err(ModelAssetError::InvalidMorphWeights { index });
+                }
+            }
+            if let Some(camera) = &node.camera {
+                camera.validate(index)?;
+            }
+            if let Some(light) = &node.light {
+                light.validate(index)?;
             }
             if let Some(skin) = &node.skin {
                 if node.primitives.is_empty() {
@@ -193,6 +216,20 @@ pub enum ModelAssetError {
     SkeletonWithoutMesh { index: usize },
     #[error("model node {index} must bind a nonempty palette to distinct nodes of this model")]
     InvalidJointNodes { index: usize },
+    #[error("model node {index} assigns morph weights without a mesh")]
+    MorphWeightsWithoutMesh { index: usize },
+    #[error("model node {index} must have a u32 count of finite morph weights")]
+    InvalidMorphWeights { index: usize },
+    #[error("model node {index} has invalid camera axes")]
+    InvalidCameraAxes { index: usize },
+    #[error("model node {index} has an invalid camera projection")]
+    InvalidCameraProjection { index: usize },
+    #[error("model node {index} has invalid light axes")]
+    InvalidLightAxes { index: usize },
+    #[error("model node {index} has an invalid light color or intensity")]
+    InvalidLightEmission { index: usize },
+    #[error("model node {index} has an invalid light range or cone")]
+    InvalidLightKind { index: usize },
     #[error("model product '{reference}' is used as both {first:?} and {second:?}")]
     ConflictingProductKinds {
         reference: AssetProductRef,

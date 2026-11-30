@@ -43,6 +43,32 @@ fn mesh() -> MeshAsset {
     .unwrap()
 }
 
+fn morphed_mesh() -> MeshAsset {
+    mesh()
+        .with_morph_targets(
+            vec![
+                MeshMorphTarget {
+                    positions: Some(MorphDelta3d::Dense(vec![Vec3::Y, -Vec3::Y, Vec3::ZERO])),
+                    normals: None,
+                    tangents: Some(MorphDelta3d::Sparse {
+                        indices: vec![0, 2],
+                        values: vec![Vec3::ZERO, Vec3::new(0.0, -0.125, 0.25)],
+                    }),
+                },
+                MeshMorphTarget {
+                    normals: Some(MorphDelta3d::Sparse {
+                        indices: vec![1],
+                        values: vec![Vec3::splat(0.25)],
+                    }),
+                    ..Default::default()
+                },
+                MeshMorphTarget::default(),
+            ],
+            vec![-0.125, 1.25, -0.0],
+        )
+        .unwrap()
+}
+
 fn joint(name: &str, parent: Option<u32>) -> SkeletonJoint {
     SkeletonJoint {
         name: name.into(),
@@ -72,6 +98,7 @@ fn texture(image: AssetProductRef) -> MaterialTexture {
     MaterialTexture {
         image,
         uv_set: TextureUvSet::Uv1,
+        uv_transform: UvTransform2d::IDENTITY,
         sampler: SamplerDescriptor {
             min_filter: FilterMode::Nearest,
             address_mode_u: AddressMode::Repeat,
@@ -123,6 +150,9 @@ fn model() -> ModelAsset {
                     skeleton: product(10, 3),
                     joints: vec![1, 0],
                 }),
+                morph_weights: None,
+                camera: None,
+                light: None,
             },
             ModelNode {
                 id: "0193a100-1111-7000-8000-000000000002".parse().unwrap(),
@@ -131,11 +161,49 @@ fn model() -> ModelAsset {
                 local_transform: Affine3A::IDENTITY,
                 primitives: Vec::new(),
                 skin: None,
+                morph_weights: None,
+                camera: None,
+                light: None,
             },
         ],
         vec![product(10, 6), product(10, 5)],
     )
     .unwrap()
+}
+
+fn local_axes() -> ModelLocalAxes {
+    ModelLocalAxes {
+        right: -Vec3::Z,
+        up: Vec3::Y,
+        forward: Vec3::X,
+    }
+}
+
+fn perspective_camera() -> ModelCamera {
+    ModelCamera {
+        name: Some("View α".into()),
+        local_axes: local_axes(),
+        projection: ModelCameraProjection::Perspective {
+            vertical_fov: 0.9,
+            aspect_ratio: None,
+            near: 0.125,
+            far: None,
+        },
+    }
+}
+
+fn spot_light() -> ModelLight {
+    ModelLight {
+        name: None,
+        local_axes: local_axes(),
+        color: Vec3::new(0.125, 0.5, 2.0),
+        intensity: 180.0,
+        kind: ModelLightKind::Spot {
+            range: Some(40.0),
+            inner_angle: 0.25,
+            outer_angle: 0.5,
+        },
+    }
 }
 
 #[test]
@@ -192,6 +260,116 @@ fn mesh_requires_triangle_indices_and_complete_valid_vertex_streams() {
 }
 
 #[test]
+fn mesh_keeps_independent_morph_streams_and_target_defaults() {
+    let asset = morphed_mesh();
+    assert!(mesh().morph_targets().is_empty());
+    assert!(mesh().default_morph_weights().is_empty());
+    assert_eq!(asset.bounds(), mesh().bounds());
+    assert_eq!(asset.default_morph_weights(), &[-0.125, 1.25, -0.0]);
+    assert_eq!(
+        asset.default_morph_weights()[2].to_bits(),
+        (-0.0f32).to_bits()
+    );
+    assert_eq!(asset.morph_targets()[1].positions, None);
+    assert_eq!(asset.morph_targets()[2], MeshMorphTarget::default());
+}
+
+#[test]
+fn mesh_requires_one_finite_default_per_morph_target() {
+    assert!(matches!(
+        mesh().with_morph_targets(vec![MeshMorphTarget::default()], vec![]),
+        Err(MeshAssetError::MorphWeightCount {
+            expected: 1,
+            actual: 0
+        })
+    ));
+    assert!(matches!(
+        mesh().with_morph_targets(vec![MeshMorphTarget::default()], vec![f32::INFINITY]),
+        Err(MeshAssetError::NonFiniteMorphWeight { target: 0 })
+    ));
+}
+
+#[test]
+fn mesh_rejects_malformed_morph_delta_streams() {
+    let with_position_delta = |positions| {
+        mesh().with_morph_targets(
+            vec![MeshMorphTarget {
+                positions: Some(positions),
+                ..Default::default()
+            }],
+            vec![0.0],
+        )
+    };
+    for (delta, expected, actual) in [
+        (MorphDelta3d::Dense(vec![Vec3::ZERO; 2]), 3, 2),
+        (
+            MorphDelta3d::Sparse {
+                indices: vec![1],
+                values: Vec::new(),
+            },
+            1,
+            0,
+        ),
+    ] {
+        assert!(matches!(
+            with_position_delta(delta),
+            Err(MeshAssetError::MorphDeltaCount { target: 0, attribute: "position", expected: e, actual: a })
+            if (e, a) == (expected, actual)
+        ));
+    }
+    for (indices, bad_vertex) in [(vec![1, 1], 1), (vec![2, 0], 0), (vec![0, 3], 3)] {
+        assert!(matches!(
+            with_position_delta(MorphDelta3d::Sparse { indices, values: vec![Vec3::X; 2] }),
+            Err(MeshAssetError::InvalidMorphIndex { target: 0, attribute: "position", vertex })
+            if vertex == bad_vertex
+        ));
+    }
+    assert!(matches!(
+        with_position_delta(MorphDelta3d::Sparse {
+            indices: vec![2],
+            values: vec![Vec3::NAN],
+        }),
+        Err(MeshAssetError::NonFiniteMorphDelta {
+            target: 0,
+            attribute: "position",
+            vertex: 2
+        })
+    ));
+    with_position_delta(MorphDelta3d::Sparse {
+        indices: Vec::new(),
+        values: Vec::new(),
+    })
+    .unwrap();
+}
+
+#[test]
+fn mesh_normal_and_tangent_morphs_require_their_base_streams() {
+    let unshaded = MeshAsset::new(positions(), vec![0, 1, 2], MeshAttributes::default()).unwrap();
+    let delta = MorphDelta3d::Dense(vec![Vec3::X; 3]);
+    for (attribute, target) in [
+        (
+            "normal",
+            MeshMorphTarget {
+                normals: Some(delta.clone()),
+                ..Default::default()
+            },
+        ),
+        (
+            "tangent",
+            MeshMorphTarget {
+                tangents: Some(delta),
+                ..Default::default()
+            },
+        ),
+    ] {
+        assert!(matches!(
+            unshaded.clone().with_morph_targets(vec![target], vec![1.0]),
+            Err(MeshAssetError::MissingMorphBase { target: 0, attribute: found }) if found == attribute
+        ));
+    }
+}
+
+#[test]
 fn model_links_keep_the_full_product_key_and_expected_kind() {
     let asset = model();
     assert_eq!(
@@ -237,6 +415,42 @@ fn model_requires_distinct_animation_targets_and_valid_skin_bindings() {
     assert!(matches!(
         ModelAsset::new(nodes),
         Err(ModelAssetError::InvalidJointNodes { index: 0 })
+    ));
+}
+
+#[test]
+fn model_validates_local_attachments_and_morph_overrides() {
+    let asset = model();
+    let mut nodes = asset.nodes().to_vec();
+    nodes[0].morph_weights = Some(vec![f32::NAN]);
+    assert!(matches!(
+        ModelAsset::new(nodes),
+        Err(ModelAssetError::InvalidMorphWeights { index: 0 })
+    ));
+
+    let mut nodes = asset.nodes().to_vec();
+    nodes[1].morph_weights = Some(vec![0.0]);
+    assert!(matches!(
+        ModelAsset::new(nodes),
+        Err(ModelAssetError::MorphWeightsWithoutMesh { index: 1 })
+    ));
+
+    let mut nodes = asset.nodes().to_vec();
+    let mut camera = perspective_camera();
+    camera.local_axes.forward = camera.local_axes.right;
+    nodes[1].camera = Some(camera);
+    assert!(matches!(
+        ModelAsset::new(nodes),
+        Err(ModelAssetError::InvalidCameraAxes { index: 1 })
+    ));
+
+    let mut nodes = asset.nodes().to_vec();
+    let mut light = spot_light();
+    light.kind = ModelLightKind::Point { range: Some(0.0) };
+    nodes[1].light = Some(light);
+    assert!(matches!(
+        ModelAsset::new(nodes),
+        Err(ModelAssetError::InvalidLightKind { index: 1 })
     ));
 }
 

@@ -35,6 +35,8 @@ use nara_scene::animation::{
     KeyframeValue, PropertyAnimationClip, PropertyAnimationLoader, PropertyTrack,
 };
 
+#[path = "fixtures/baozi_extended/mod.rs"]
+mod extended;
 #[path = "fixtures/baozi/mod.rs"]
 mod fixture;
 

@@ -235,6 +235,9 @@ fn custom_importer_cooks_all_products_and_follows_exact_dependencies() {
                     material: None,
                 }],
                 skin: None,
+                morph_weights: None,
+                camera: None,
+                light: None,
             }])
             .unwrap();
             ImportedBundle::new(
@@ -300,7 +303,7 @@ fn custom_importer_cooks_all_products_and_follows_exact_dependencies() {
 }
 
 #[test]
-fn cook_validates_custom_product_payloads_and_skin_links_before_publication() {
+fn cook_validates_custom_product_payloads_and_deformation_links_before_publication() {
     use nara_asset::{
         ImportedBundle, ImportedProduct,
         image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
@@ -343,6 +346,9 @@ fn cook_validates_custom_product_payloads_and_skin_links_before_publication() {
                     skeleton,
                     joints: vec![0],
                 }),
+                morph_weights: (bytes == b"bad morph").then(|| vec![0.5]),
+                camera: None,
+                light: None,
             }])
             .unwrap();
             let joint = u16::from(bytes == b"bad skin");
@@ -418,7 +424,11 @@ fn cook_validates_custom_product_payloads_and_skin_links_before_publication() {
     fs::write(&source, b"valid").unwrap();
     let report = cook().unwrap();
     let published = fs::read(&report.archive).unwrap();
-    for (input, diagnosis) in [("bad skin", "joint"), ("bad image", "cooked image")] {
+    for (input, diagnosis) in [
+        ("bad skin", "joint"),
+        ("bad image", "cooked image"),
+        ("bad morph", "morph weights"),
+    ] {
         fs::write(&source, input).unwrap();
         let error = cook().unwrap_err();
         assert!(

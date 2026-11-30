@@ -89,9 +89,6 @@ class Glb:
         width = len(rows[0])
         values = struct.pack(f"<{len(rows) * width}{code}", *(v for row in rows for v in row))
         view = self.view(values, target)
-        if target == 34962 and component != 5126:
-            # Baozi requires the aligned stride to be explicit for short vertex components.
-            self.views[view]["byteStride"] = struct.calcsize(f"<{width}{code}")
         accessor = {
             "bufferView": view,
             "type": kind,

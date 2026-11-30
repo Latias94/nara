@@ -1,23 +1,23 @@
-use std::{
-    collections::{HashMap, HashSet},
-    fmt::Display,
-};
+use std::{collections::HashMap, error::Error};
 
 use baozi::{
-    AlphaMode, AttributeDomain, ColorInterpretation, MaterialBindingRef, MaterialId, MaterialRef,
-    MetadataOwnerRef, MipmapFilter, ProvenanceKindRef, ProvenanceOperationKindRef, SamplerState,
-    SceneProfileOwner, ShadingModel, SourceIdentityRef, SourceObjectKind, SourceObjectLocatorRef,
-    TexelFilter, TextureAddressMode, TextureBlendOperation, TextureChannel, TextureRole,
-    TextureTransform, ValidatedScene,
+    Scene,
+    formats::gltf::material_source_index,
+    scene::{
+        AlphaMode, BlendMode, ColorInterpretation, Material, MaterialId, MipmapFilter, Sampler,
+        ShadingModel, TexelFilter, TextureAddressMode, TextureBinding, TextureBlendOp,
+        TextureChannelSwizzle as Swizzle, TextureRole,
+    },
 };
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
     image::{AddressMode, FilterMode, ImageColorSpace, MipmapFilterMode, SamplerDescriptor},
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, TextureUvSet,
+        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, ShadingModel3d,
+        TextureUvSet, UvTransform2d,
     },
 };
-use nara_core::{Color, Vec3};
+use nara_core::{Color, Vec2, Vec3};
 
 mod images;
 #[cfg(test)]
@@ -26,80 +26,100 @@ mod tests;
 use images::ImageProfile;
 
 pub(super) fn encode(
-    scene: &ValidatedScene,
+    scene: &Scene,
+    format: &str,
     ctx: &ImportContext<'_>,
     products: &mut Vec<ImportedProduct>,
 ) -> Result<HashMap<MaterialId, AssetProductRef>, ImportError> {
-    let mut materials = HashMap::with_capacity(scene.material_count());
-    let mut staged = Vec::with_capacity(scene.material_count());
+    validate_uv_sets(scene)?;
+    let mut materials = HashMap::with_capacity(scene.materials.len());
+    let mut staged = Vec::with_capacity(scene.materials.len());
     let mut images = images::Images::default();
-    // The OBJ parser can preserve a declaration after an optional image read fails.
-    let declared_diffuse_maps: HashSet<_> = scene
-        .metadata_entries()
-        .filter(|entry| entry.key() == "obj:map_kd")
-        .filter_map(|entry| match entry.owner() {
-            MetadataOwnerRef::Entity(owner) => match owner.descriptor() {
-                SceneProfileOwner::Material(index) => Some(index),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
-    for (index, material) in scene.materials().enumerate() {
-        let stl_default = is_stl_default(scene, material)?;
-        let mut descriptor = material_descriptor(material, stl_default)
+    for (id, material) in scene.materials_iter() {
+        let source_index = material_source_index(scene, id);
+        let index = source_index.map_or(id.index(), |source| source as usize);
+        let mut descriptor = material_descriptor(material, format)
             .map_err(|reason| material_error(material, index, reason))?;
-        let reference = if stl_default {
-            ctx.named_subproduct("material:stl:default")?
-        } else {
-            material_reference(scene, ctx, material, index)?
+        let name = match (format, source_index) {
+            ("gltf", Some(index)) => format!("material:gltf:{index}"),
+            ("gltf", None) => "material:gltf:default".into(),
+            ("stl", _) => "material:stl:default".into(),
+            ("obj", _) => {
+                let name = material
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| material_error(material, index, "OBJ material has no name"))?;
+                format!("material:obj:{name}")
+            }
+            _ => {
+                return Err(material_error(
+                    material,
+                    index,
+                    "unsupported material source format",
+                ));
+            }
         };
+        let reference = ctx.named_subproduct(&name)?;
         let mut emission_strength = 1.0;
-        for binding in material.bindings() {
-            let role = binding.role();
+        for binding in &material.bindings {
+            use TextureRole::*;
+            let role = binding.role;
             let texture_error =
                 |reason| material_error(material, index, format!("{role:?} texture: {reason}"));
-            let (color_space, sampler, uv_set) = texture_options(binding).map_err(texture_error)?;
-            let strength = binding.strength().get();
-            let slot = match (material.shading_model(), role) {
-                (ShadingModel::PbrMetallicRoughness, TextureRole::BaseColor)
-                | (ShadingModel::Phong, TextureRole::Diffuse) => &mut descriptor.base_color_texture,
-                (ShadingModel::PbrMetallicRoughness, TextureRole::MetallicRoughness) => {
-                    &mut descriptor.metallic_roughness_texture
-                }
-                (ShadingModel::PbrMetallicRoughness, TextureRole::Normal) => {
-                    descriptor.normal_scale = strength;
+            let (color_space, uv_set, uv_transform) =
+                texture_options(binding).map_err(texture_error)?;
+            let slot = match role {
+                BaseColor | Diffuse => &mut descriptor.base_color_texture,
+                MetallicRoughness => &mut descriptor.metallic_roughness_texture,
+                Normal => {
+                    descriptor.normal_scale = binding.strength;
                     &mut descriptor.normal_texture
                 }
-                (ShadingModel::PbrMetallicRoughness, TextureRole::Occlusion) => {
-                    descriptor.occlusion_strength = strength;
+                Occlusion => {
+                    descriptor.occlusion_strength = binding.strength;
                     &mut descriptor.occlusion_texture
                 }
-                (ShadingModel::PbrMetallicRoughness, TextureRole::Emissive) => {
-                    emission_strength = strength;
+                Emissive => {
+                    emission_strength = binding.strength;
                     &mut descriptor.emissive_texture
                 }
-                _ => return Err(texture_error("role is unsupported for this shading model")),
+                Clearcoat => &mut descriptor.clearcoat_texture,
+                ClearcoatRoughness => &mut descriptor.clearcoat_roughness_texture,
+                ClearcoatNormal => {
+                    descriptor.clearcoat_normal_scale = binding.strength;
+                    &mut descriptor.clearcoat_normal_texture
+                }
+                SheenColor => &mut descriptor.sheen_color_texture,
+                SheenRoughness => &mut descriptor.sheen_roughness_texture,
+                _ => return Err(texture_error("unsupported texture role")),
             };
+            if slot.is_some() {
+                return Err(texture_error(
+                    "multiple layers for this role are unsupported",
+                ));
+            }
+            let texture = &scene[binding.texture];
+            let source = &scene[texture.image];
+            if matches!(source.data, baozi::scene::ImageData::External { .. }) && role == Diffuse {
+                return Err(material_error(
+                    material,
+                    index,
+                    "declared map_Kd image is unavailable",
+                ));
+            }
+            let sampler = texture.sampler.map(|id| &scene[id]);
             *slot = Some(MaterialTexture {
                 image: images.request(
                     scene,
+                    format,
                     ctx,
-                    binding.texture().image(),
+                    texture.image,
                     ImageProfile::for_binding(role, color_space),
                 )?,
-                sampler,
+                sampler: sampler_descriptor(sampler).map_err(texture_error)?,
                 uv_set,
+                uv_transform,
             });
-        }
-        if descriptor.base_color_texture.is_none()
-            && matches!(material.metadata_owner().descriptor(), SceneProfileOwner::Material(row) if declared_diffuse_maps.contains(&row))
-        {
-            return Err(material_error(
-                material,
-                index,
-                "declared map_Kd image is unavailable",
-            ));
         }
         descriptor.emissive = emissive(material, emission_strength)
             .map_err(|reason| material_error(material, index, reason))?;
@@ -117,158 +137,92 @@ pub(super) fn encode(
             asset.encode_cooked().map_err(ImportError::adapter)?,
             dependencies,
         ));
-        materials.insert(material.id(), reference);
+        materials.insert(id, reference);
     }
-    validate_uv_sets(scene)?;
-    images.encode(&mut staged)?;
+    images.encode(format, &mut staged)?;
     products.extend(staged);
     Ok(materials)
 }
 
-fn is_stl_default(scene: &ValidatedScene, material: MaterialRef<'_>) -> Result<bool, ImportError> {
-    if material.shading_model() != ShadingModel::Unspecified || material.binding_count() != 0 {
-        return Ok(false);
-    }
-    // Baozi's synthetic STL material is attached directly to the only source object, the document.
-    let mut provenance = scene
-        .owner_provenance(material.metadata_owner())
-        .map_err(ImportError::adapter)?;
-    if provenance.len() != 1 {
-        return Ok(false);
-    }
-    let Some(ProvenanceKindRef::Source(source)) = provenance.next().map(|entry| entry.kind())
-    else {
-        return Ok(false);
-    };
-    Ok(source.format() == "org.baozi.stl"
-        && matches!(
-            source.locator(),
-            SourceObjectLocatorRef::Indexed {
-                kind: SourceObjectKind::Document,
-                index: 0
-            }
-        ))
-}
-
-fn material_reference(
-    scene: &ValidatedScene,
-    ctx: &ImportContext<'_>,
-    material: MaterialRef<'_>,
-    index: usize,
-) -> Result<AssetProductRef, ImportError> {
-    if material.shading_model() == ShadingModel::Phong {
-        let name = material
-            .name()
-            .ok_or_else(|| material_error(material, index, "OBJ material has no name"))?;
-        return ctx.named_subproduct(&format!("material:obj:{name}"));
-    }
-    for provenance in scene
-        .owner_provenance(material.metadata_owner())
-        .map_err(ImportError::adapter)?
-    {
-        match provenance.kind() {
-            ProvenanceKindRef::Source(source) => {
-                if let Some(index) = gltf_index(source, "material") {
-                    return ctx.named_subproduct(&format!("material:gltf:{index}"));
-                }
-            }
-            ProvenanceKindRef::Operation(operation)
-                if operation.kind() == ProvenanceOperationKindRef::Generated =>
-            {
-                return ctx.named_subproduct("material:gltf:default");
-            }
-            _ => {}
-        }
-    }
-    Err(material_error(
-        material,
-        index,
-        "glTF material has no source identity",
-    ))
-}
-
-// The locator also carries byte ranges that change when the source is rewritten.
-fn gltf_index(source: SourceIdentityRef<'_>, kind: &str) -> Option<u64> {
-    let SourceObjectLocatorRef::Namespaced {
-        schema: "org.baozi.gltf:source-object",
-        schema_version: 1,
-        value,
-    } = source.locator()
-    else {
-        return None;
-    };
-    let (source_kind, fields) = value
-        .strip_prefix("kind=")?
-        .split_once(";parent=-;index=")?;
-    if source_kind != kind {
-        return None;
-    }
-    fields.split_once(';')?.0.parse().ok()
-}
-
 fn material_descriptor(
-    material: MaterialRef<'_>,
-    stl_default: bool,
-) -> Result<Material3dDescriptor, String> {
-    let factors = material.factors();
-    for (present, name) in [
+    material: &Material,
+    format: &str,
+) -> Result<Material3dDescriptor, MaterialIssue> {
+    for (present, extension) in [
         (
-            factors.pbr_specular_glossiness().is_some(),
-            "specular-glossiness",
+            material.pbr_specular_glossiness.is_some(),
+            "KHR_materials_pbrSpecularGlossiness",
         ),
-        (factors.clearcoat().is_some(), "clearcoat"),
-        (factors.transmission().is_some(), "transmission"),
-        (factors.thickness().is_some(), "thickness"),
-        (factors.sheen().is_some(), "sheen"),
+        (
+            material.transmission.is_some(),
+            "KHR_materials_transmission",
+        ),
+        (material.volume.is_some(), "KHR_materials_volume"),
+        (material.specular.is_some(), "KHR_materials_specular"),
+        (
+            material.ior.is_some() && format == "gltf",
+            "KHR_materials_ior",
+        ),
+        (material.anisotropy.is_some(), "KHR_materials_anisotropy"),
+        (material.iridescence.is_some(), "KHR_materials_iridescence"),
+        (material.toon.is_some(), "VRMC_materials_mtoon"),
     ] {
         if present {
-            return Err(format!("{name} factors are unsupported"));
+            return Err(MaterialIssue::UnsupportedExtension(extension));
         }
     }
-    let (base_color, metallic, roughness) = match (material.shading_model(), stl_default) {
-        (ShadingModel::PbrMetallicRoughness, _) | (ShadingModel::Unspecified, true) => {
-            let pbr = factors
-                .pbr_metallic_roughness()
-                .ok_or("missing metallic-roughness factors")?;
-            let color = pbr.base_color();
-            (
-                Color::rgba(color.r, color.g, color.b, color.a),
-                pbr.metallic(),
-                pbr.roughness(),
-            )
+    let (base_color, metallic, roughness) = match material.shading_model {
+        ShadingModel::PbrMetallicRoughness | ShadingModel::Unlit => {
+            let pbr = material
+                .pbr_metallic_roughness
+                .ok_or(MaterialIssue::Invalid("missing metallic-roughness factors"))?;
+            (pbr.base_color, pbr.metallic, pbr.roughness)
         }
-        (ShadingModel::Phong, _) => {
-            let legacy = factors.legacy().ok_or("missing OBJ Phong factors")?;
-            let diffuse = legacy.diffuse();
-            // The OBJ compatibility material retains diffuse, opacity and emission under PBR lighting.
-            (
-                Color::rgba(diffuse.x, diffuse.y, diffuse.z, legacy.opacity()),
-                0.0,
-                1.0,
-            )
+        ShadingModel::LegacyPhong => {
+            let legacy = material
+                .legacy
+                .ok_or(MaterialIssue::Invalid("missing OBJ Phong factors"))?;
+            let [r, g, b] = legacy.diffuse;
+            ([r, g, b, legacy.opacity], 0.0, 1.0)
         }
-        (model, _) => return Err(format!("shading model {model:?} is unsupported")),
+        _ => return Err(MaterialIssue::Invalid("unsupported shading model")),
     };
-    let alpha_mode = match material.alpha_mode() {
+    let alpha_mode = match material.alpha_mode {
         AlphaMode::Opaque => MaterialAlphaMode::Opaque,
-        AlphaMode::Mask(cutoff) => MaterialAlphaMode::Mask {
-            cutoff: cutoff.get(),
-        },
-        AlphaMode::Blend => MaterialAlphaMode::Blend,
+        AlphaMode::Mask { cutoff } => MaterialAlphaMode::Mask { cutoff },
+        AlphaMode::Blend(BlendMode::Alpha) => MaterialAlphaMode::Blend,
+        _ => return Err(MaterialIssue::Invalid("unsupported alpha mode")),
     };
-    Ok(Material3dDescriptor {
-        base_color,
+    let [r, g, b, a] = base_color;
+    let mut descriptor = Material3dDescriptor {
+        base_color: Color::rgba(r, g, b, a),
         metallic,
         roughness,
         alpha_mode,
-        double_sided: material.double_sided(),
-        ..Material3dDescriptor::default()
-    })
+        double_sided: material.double_sided,
+        shading_model: if material.shading_model == ShadingModel::Unlit {
+            ShadingModel3d::Unlit
+        } else {
+            ShadingModel3d::Pbr
+        },
+        ..Default::default()
+    };
+    if let Some(clearcoat) = material.clearcoat {
+        descriptor.clearcoat_factor = clearcoat.factor;
+        descriptor.clearcoat_roughness = clearcoat.roughness;
+    }
+    if let Some(sheen) = material.sheen {
+        descriptor.sheen_color = Vec3::from_array(sheen.color);
+        descriptor.sheen_roughness = sheen.roughness;
+    }
+    Ok(descriptor)
 }
 
-fn emissive(material: MaterialRef<'_>, texture_strength: f32) -> Result<Vec3, &'static str> {
-    let rgb = material.factors().emission().effective_rgb();
-    let narrowed = rgb.map(|value| (value * f64::from(texture_strength)) as f32);
+fn emissive(material: &Material, texture_strength: f32) -> Result<Vec3, &'static str> {
+    let strength = f64::from(material.emissive_strength) * f64::from(texture_strength);
+    let narrowed = material
+        .emissive
+        .map(|value| (f64::from(value) * strength) as f32);
     if narrowed.iter().any(|value| !value.is_finite()) {
         return Err("effective emissive factor exceeds the f32 range");
     }
@@ -276,45 +230,53 @@ fn emissive(material: MaterialRef<'_>, texture_strength: f32) -> Result<Vec3, &'
 }
 
 fn texture_options(
-    binding: MaterialBindingRef<'_>,
-) -> Result<(ImageColorSpace, SamplerDescriptor, TextureUvSet), &'static str> {
-    use TextureChannel::{Alpha, Blue, Green, Red};
-    let channels: &[TextureChannel] = match binding.role() {
-        TextureRole::BaseColor | TextureRole::Diffuse => &[Red, Green, Blue, Alpha],
-        TextureRole::MetallicRoughness => &[Blue, Green],
-        TextureRole::Normal | TextureRole::Emissive => &[Red, Green, Blue],
-        TextureRole::Occlusion => &[Red],
+    binding: &TextureBinding,
+) -> Result<(ImageColorSpace, TextureUvSet, UvTransform2d), &'static str> {
+    use TextureRole::*;
+    let swizzle = match binding.role {
+        BaseColor | Diffuse => Swizzle::RGBA,
+        MetallicRoughness => Swizzle::BLUE_GREEN,
+        Normal | Emissive | ClearcoatNormal | SheenColor => Swizzle::RGB,
+        Occlusion | Clearcoat => Swizzle::RED,
+        ClearcoatRoughness => Swizzle::GREEN,
+        SheenRoughness => Swizzle::ALPHA,
         _ => return Err("unsupported role"),
     };
-    if binding.channel_mapping().as_slice() != channels {
+    if binding.swizzle != swizzle {
         return Err("unsupported channel mapping");
     }
-    if binding.transform() != TextureTransform::IDENTITY {
-        return Err("UV transforms are unsupported");
-    }
-    if binding.blend() != TextureBlendOperation::Replace {
+    if binding.blend_op != TextureBlendOp::Replace {
         return Err("unsupported blend operation");
     }
-    if matches!(
-        binding.role(),
-        TextureRole::BaseColor | TextureRole::Diffuse
-    ) && binding.strength().get() != 1.0
+    if !matches!(
+        binding.role,
+        Normal | Occlusion | Emissive | ClearcoatNormal
+    ) && binding.strength != 1.0
     {
-        return Err("base color and diffuse texture strength must be one");
+        return Err("texture strength must be one for this role");
     }
-    let uv_set = match binding.uv_set() {
+    let uv_set = match binding.uv_set {
         0 => TextureUvSet::Uv0,
         1 => TextureUvSet::Uv1,
         _ => return Err("only UV sets 0 and 1 are supported"),
     };
-    let color = match binding.color_interpretation() {
+    let color = match binding.color_interpretation {
         ColorInterpretation::SrgbColor => ImageColorSpace::Srgb,
         ColorInterpretation::LinearColor | ColorInterpretation::Data => ImageColorSpace::Linear,
+        _ => return Err("unsupported texture color interpretation"),
     };
-    Ok((color, sampler(binding.texture().sampler().state())?, uv_set))
+    let (_, offset) = binding.transform.to_affine2d();
+    let uv_transform = UvTransform2d {
+        offset: Vec2::new(offset[0] as f32, offset[1] as f32),
+        scale: Vec2::from_array(binding.transform.scale.to_array()),
+        rotation: binding.transform.rotation,
+    };
+    Ok((color, uv_set, uv_transform))
 }
 
-fn sampler(state: SamplerState) -> Result<SamplerDescriptor, &'static str> {
+fn sampler_descriptor(sampler: Option<&Sampler>) -> Result<SamplerDescriptor, &'static str> {
+    let default = Sampler::default();
+    let sampler = sampler.unwrap_or(&default);
     let filter = |filter| match filter {
         TexelFilter::Nearest => Ok(FilterMode::Nearest),
         TexelFilter::Linear => Ok(FilterMode::Linear),
@@ -328,37 +290,43 @@ fn sampler(state: SamplerState) -> Result<SamplerDescriptor, &'static str> {
         TextureAddressMode::ClampToBorder => Err("ClampToBorder addressing is unsupported"),
         _ => Err("unsupported address mode"),
     };
-    let mipmap_filter = match state.mipmap() {
+    let mipmap_filter = match sampler.mipmap {
         MipmapFilter::None => MipmapFilterMode::BaseOnly,
         MipmapFilter::Nearest => MipmapFilterMode::Nearest,
         MipmapFilter::Linear => MipmapFilterMode::Linear,
         _ => return Err("unsupported mipmap filter"),
     };
     Ok(SamplerDescriptor {
-        min_filter: filter(state.minification())?,
-        mag_filter: filter(state.magnification())?,
+        min_filter: filter(sampler.minification)?,
+        mag_filter: filter(sampler.magnification)?,
         mipmap_filter,
-        address_mode_u: address(state.address_u())?,
-        address_mode_v: address(state.address_v())?,
+        address_mode_u: address(sampler.address_u)?,
+        address_mode_v: address(sampler.address_v)?,
         ..SamplerDescriptor::LINEAR_CLAMP
     })
 }
 
-fn validate_uv_sets(scene: &ValidatedScene) -> Result<(), ImportError> {
-    for (mesh_index, mesh) in scene.meshes().enumerate() {
-        for (primitive_index, primitive) in mesh.primitives().enumerate() {
-            let Some(material) = primitive.effective_material() else {
+fn validate_uv_sets(scene: &Scene) -> Result<(), ImportError> {
+    for (mesh_index, mesh) in scene.meshes_iter() {
+        for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
+            if !primitive.material_variants.is_empty() {
+                return Err(ImportError::adapter(MaterialIssue::UnsupportedExtension(
+                    "KHR_materials_variants",
+                )));
+            }
+            let Some(material) = primitive.material else {
                 continue;
             };
-            for binding in material.bindings() {
-                let set = u32::from(binding.uv_set());
-                if [AttributeDomain::Vertex, AttributeDomain::Corner]
-                    .into_iter()
-                    .all(|domain| primitive.texcoords(set, domain).is_none())
+            for binding in &scene[material].bindings {
+                let set = binding.uv_set;
+                if primitive
+                    .texcoord(set)
+                    .is_none_or(|channel| channel.values.is_empty())
                 {
                     return Err(ImportError::adapter(ConversionError(format!(
-                        "mesh {mesh_index} primitive {primitive_index} lacks UV set {set} for its {:?} texture",
-                        binding.role(),
+                        "mesh {} primitive {primitive_index} lacks UV set {set} for its {:?} texture",
+                        mesh_index.index(),
+                        binding.role,
                     ))));
                 }
             }
@@ -368,12 +336,33 @@ fn validate_uv_sets(scene: &ValidatedScene) -> Result<(), ImportError> {
 }
 
 #[derive(Debug, thiserror::Error)]
+enum MaterialIssue {
+    #[error("{0} is unsupported")]
+    UnsupportedExtension(&'static str),
+    #[error("{0}")]
+    Invalid(&'static str),
+}
+
+#[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct ConversionError(String);
 
-fn material_error(material: MaterialRef<'_>, index: usize, reason: impl Display) -> ImportError {
-    let name = material.name().unwrap_or("unnamed");
-    ImportError::adapter(ConversionError(format!(
-        "material {index} ({name:?}): {reason}"
-    )))
+#[derive(Debug, thiserror::Error)]
+#[error("material {index} ({name:?}): {source}")]
+struct MaterialConversionError {
+    index: usize,
+    name: String,
+    source: Box<dyn Error + Send + Sync>,
+}
+
+fn material_error(
+    material: &Material,
+    index: usize,
+    reason: impl Into<Box<dyn Error + Send + Sync>>,
+) -> ImportError {
+    ImportError::adapter(MaterialConversionError {
+        index,
+        name: material.name.clone().unwrap_or_else(|| "unnamed".into()),
+        source: reason.into(),
+    })
 }

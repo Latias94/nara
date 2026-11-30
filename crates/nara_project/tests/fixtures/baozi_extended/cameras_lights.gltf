@@ -1,0 +1,33 @@
+{
+  "asset": {"version": "2.0", "generator": "Nara M11B fixtures"},
+  "extensionsUsed": ["KHR_lights_punctual"],
+  "extensions": {"KHR_lights_punctual": {"lights": [
+    {"name": "Sun", "type": "directional", "color": [1, 0.75, 0.5], "intensity": 2},
+    {"name": "Point", "type": "point", "color": [0.25, 0.5, 1], "intensity": 16, "range": 6},
+    {"name": "Spot", "type": "spot", "color": [0.5, 1, 0.25], "intensity": 32, "range": 12,
+      "spot": {"innerConeAngle": 0.125, "outerConeAngle": 0.5}}
+  ]}},
+  "scene": 0,
+  "scenes": [{"nodes": [0, 1, 2, 3, 4, 5]}],
+  "nodes": [
+    {"name": "Perspective", "camera": 0, "translation": [0, 1, 5]},
+    {"name": "Orthographic", "camera": 1, "translation": [0, 2, 5]},
+    {"name": "Sun", "rotation": [0, 1, 0, 0], "extensions": {"KHR_lights_punctual": {"light": 0}}},
+    {"name": "Point", "translation": [1, 2, 3], "extensions": {"KHR_lights_punctual": {"light": 1}}},
+    {"name": "Spot", "translation": [-1, 2, 3], "extensions": {"KHR_lights_punctual": {"light": 2}}},
+    {"name": "Marker", "mesh": 0}
+  ],
+  "cameras": [
+    {"name": "Perspective", "type": "perspective",
+      "perspective": {"yfov": 0.75, "aspectRatio": 1.5, "znear": 0.125, "zfar": 64}},
+    {"name": "Orthographic", "type": "orthographic",
+      "orthographic": {"xmag": 3, "ymag": 2, "znear": 0.25, "zfar": 32}}
+  ],
+  "meshes": [{"name": "Marker", "primitives": [{"attributes": {"POSITION": 0}}]}],
+  "buffers": [{
+    "byteLength": 36,
+    "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"
+  }],
+  "bufferViews": [{"buffer": 0, "byteLength": 36, "target": 34962}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}]
+}

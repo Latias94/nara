@@ -153,6 +153,9 @@ fn import_quad(bytes: &[u8], context: &ImportContext<'_>) -> Result<ImportedBund
                     skeleton: skeleton_ref,
                     joints: vec![1],
                 }),
+                morph_weights: None,
+                camera: None,
+                light: None,
             },
             ModelNode {
                 id: "c5d71085-21ca-49da-9f43-b059e2a9550f"
@@ -163,6 +166,9 @@ fn import_quad(bytes: &[u8], context: &ImportContext<'_>) -> Result<ImportedBund
                 local_transform: Affine3A::IDENTITY,
                 primitives: Vec::new(),
                 skin: None,
+                morph_weights: None,
+                camera: None,
+                light: None,
             },
         ],
         vec![rest_ref, animation_ref],
@@ -210,6 +216,7 @@ fn import_quad(bytes: &[u8], context: &ImportContext<'_>) -> Result<ImportedBund
         image: image_ref,
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         uv_set: TextureUvSet::Uv0,
+        uv_transform: Default::default(),
     };
     let material = Material3dAsset::new(Material3dDescriptor {
         emissive: Vec3::splat(1.6),

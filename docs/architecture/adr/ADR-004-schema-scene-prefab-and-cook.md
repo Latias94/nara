@@ -42,14 +42,19 @@ inspector, prefab overrides, and property animation. Use compact `PackedU16`, `P
   Entries use raw, LZ4, or Zstd blocks and support independent reads. Use `UUID` and `UUID.UUID`
   as the flat virtual names for primary and auxiliary products in archives and memory sources.
 - Mesh, skeleton, 3D material, and model products use `NMSH`, `NSKL`, `NMAT3`, and `NMDL`.
-  Product links refer to the archive's exact keys. NMDL version 2 gives each model node an
-  animation target UUID and maps each skin palette slot to its model node. Re-cook NMDL version 1
-  products. Export packages these cooked products so runtime loading needs only Nara's loaders.
+  Product links refer to the archive's exact keys. NMDL v3 stores node UUIDs, skin palette
+  bindings, morph weight overrides, cameras, and punctual lights. Camera and light attachments
+  retain their node-local axes. NMSH v2 stores dense or sparse position, normal, and tangent
+  deltas together with the default weights. NPAN v2 stores morph-weight animation in indexed
+  scalar tracks. Export packages these products for loading through Nara's runtime codecs.
+- NMAT3 v3 stores PBR and unlit shading models, clearcoat and sheen parameters, and each
+  texture slot's effective UV set and affine transform. Re-cook products from older versions
+  of these model, mesh, and material formats.
 - Cook image products to NIMG v2 with an explicit mip count and tightly packed levels. PNGs
   default to RGBA8 and can opt into mip generation. Model textures use a role-appropriate
   filter and may use BC7, BC5, or BC4 when the base extent is block-aligned. A device without
-  BC support expands those formats during upload. NMAT3 and NTLS version 2 preserve the sampler's
-  mip selection and 1×–16× anisotropy limit. Re-cook NIMG, NMAT3, and NTLS version 1 products.
+  BC support expands those formats during upload. NMAT3 and NTLS preserve the sampler's
+  mip selection and 1×–16× anisotropy limit. Re-cook NIMG and NTLS version 1 products.
 - Cook sprite material descriptors to stable shader UUIDs and linear RGBA uniforms. Lower `.wesl`
   hooks and validate them against the same 2D material interface as `.wgsl` hooks. The `Shader`
   NPAK entry holds UTF-8 WGSL. A `.post.wesl` entry lowers to a complete WGSL module and uses the

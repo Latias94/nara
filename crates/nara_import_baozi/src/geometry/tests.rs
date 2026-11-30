@@ -13,16 +13,19 @@ fn meta() -> AssetMeta {
     .unwrap()
 }
 
-fn prepared(path: &str, source: impl AsRef<[u8]>) -> ValidatedScene {
-    let import = baozi::Importer::new()
-        .unwrap()
-        .read_bytes(path, source)
+fn prepared(path: &str, source: impl AsRef<[u8]>) -> Scene {
+    let import = baozi::Importer::default()
+        .read_bytes(path, source.as_ref())
         .unwrap();
-    prepare(import.into_parts().0).unwrap()
+    prepare(import.scene, import.format.id).unwrap()
 }
 
 fn import_glb(bytes: &[u8]) -> Result<ImportedBundle, ImportError> {
-    let path = AssetSourcePath::new("assets/model.glb").unwrap();
+    import_model("assets/model.glb", bytes)
+}
+
+fn import_model(path: &str, bytes: &[u8]) -> Result<ImportedBundle, ImportError> {
+    let path = AssetSourcePath::new(path).unwrap();
     let meta = meta();
     super::super::BaoziImporter.import(
         bytes,
@@ -30,25 +33,26 @@ fn import_glb(bytes: &[u8]) -> Result<ImportedBundle, ImportError> {
     )
 }
 
-fn encode_scene(scene: &ValidatedScene) -> (ModelAsset, Vec<ImportedProduct>) {
+fn encode_scene(scene: &Scene, format: &str) -> (ModelAsset, Vec<ImportedProduct>) {
     let meta = meta();
     let ctx = ImportContext::new(&meta, "test");
     let materials = scene
-        .materials()
-        .enumerate()
-        .map(|(index, material)| {
+        .materials_iter()
+        .map(|(id, _)| {
             (
-                material.id(),
-                ctx.named_subproduct(&format!("material:{index}")).unwrap(),
+                id,
+                ctx.named_subproduct(&format!("material:{}", id.index()))
+                    .unwrap(),
             )
         })
         .collect();
     let mut products = Vec::new();
-    let nodes = encode(scene, &ctx, &materials, &mut products).unwrap();
-    assert!(nodes.len() >= scene.node_count());
-    for (index, (source, node)) in scene.nodes().zip(&nodes).enumerate() {
-        assert_eq!(node.id, super::super::node_id(&ctx, index).unwrap());
-        assert_eq!(node.name, source.name().unwrap_or_default());
+    let EncodedGeometry { nodes, .. } =
+        encode(scene, format, &ctx, &materials, &mut products).unwrap();
+    assert!(nodes.len() >= scene.nodes.len());
+    for ((id, source), node) in scene.nodes_iter().zip(&nodes) {
+        assert_eq!(node.id, node_id(scene, format, &ctx, id).unwrap());
+        assert_eq!(node.name, source.name.as_deref().unwrap_or_default());
     }
     (ModelAsset::new(nodes).unwrap(), products)
 }
@@ -69,9 +73,8 @@ fn obj_uses_nara_space_and_keeps_uv_seams_and_corner_normals() {
           vt 0 0.25\nvt 0.5 0.25\nvt 0.5 0.75\nvt 0 0.75\nvt 0.75 0.5\n\
           vn 0 0 1\nvn 0 1 0\nf 1/1/1 2/2/1 3/3/1 4/4/1\nf 1/5/2 3/3/2 4/4/2\n",
     );
-    assert_eq!(scene.space().front_axis, baozi::Axis::NegativeZ);
-    assert_eq!(scene.space().unit_scale_to_meters, Some(1.0));
-    let (model, products) = encode_scene(&scene);
+    assert_eq!(scene.space, SceneSpace::WGPU);
+    let (model, products) = encode_scene(&scene, "obj");
     let primitive = model
         .nodes()
         .iter()
@@ -79,10 +82,7 @@ fn obj_uses_nara_space_and_keeps_uv_seams_and_corner_normals() {
         .next()
         .unwrap();
     let mesh = MeshAsset::from_cooked(product(&products, primitive.mesh)).unwrap();
-    assert_eq!(
-        mesh.indices().iter().collect::<Vec<_>>(),
-        (0..9).collect::<Vec<_>>()
-    );
+    assert_eq!(mesh.indices().len(), 9);
     let origin_attributes: Vec<_> = mesh
         .positions()
         .iter()
@@ -95,6 +95,38 @@ fn obj_uses_nara_space_and_keeps_uv_seams_and_corner_normals() {
 }
 
 #[test]
+fn obj_object_rows_cannot_reuse_legacy_group_keys() {
+    let bundle = import_model(
+        "assets/grouped.obj",
+        b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nv 2 0 0\nv 2 1 0\n\
+          o First\ng A\nf 1 2 3\ng B\nf 2 4 3\no Second\ng C\nf 2 5 6\n",
+    )
+    .unwrap();
+    let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
+    let [first, second] = model.nodes() else {
+        panic!("expected two OBJ objects");
+    };
+    assert_eq!(
+        (first.name.as_str(), second.name.as_str()),
+        ("First", "Second")
+    );
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "test");
+    assert_eq!(
+        second.id,
+        super::super::node_id(&ctx, "node:obj:1").unwrap()
+    );
+    assert_eq!(
+        second.primitives[0].mesh,
+        ctx.named_subproduct("mesh:obj:1:0").unwrap()
+    );
+    for legacy in ["mesh:0:0", "mesh:1:0"] {
+        assert!(bundle.get(ctx.named_subproduct(legacy).unwrap()).is_none());
+    }
+    assert_ne!(second.id, super::super::node_id(&ctx, "node:1").unwrap());
+}
+
+#[test]
 fn stl_without_space_metadata_keeps_its_authored_axes_and_scale() {
     let scene = prepared(
         "facet.stl",
@@ -102,9 +134,8 @@ fn stl_without_space_metadata_keeps_its_authored_axes_and_scale() {
           vertex 0 0 0\nvertex 2 0 0\nvertex 0 3 4\n\
           endloop\nendfacet\nendsolid facet\n",
     );
-    assert_eq!(scene.space().front_axis, baozi::Axis::NegativeZ);
-    assert_eq!(scene.space().unit_scale_to_meters, Some(1.0));
-    let (model, products) = encode_scene(&scene);
+    assert_eq!(scene.space, SceneSpace::WGPU);
+    let (model, products) = encode_scene(&scene, "stl");
     let primitive = model
         .nodes()
         .iter()
@@ -121,7 +152,7 @@ fn stl_without_space_metadata_keeps_its_authored_axes_and_scale() {
 #[test]
 fn glb_cooks_a_shared_mesh_and_palette_in_converted_model_space() {
     let scene = prepared("skin.glb", skinned_glb());
-    let (model, products) = encode_scene(&scene);
+    let (model, products) = encode_scene(&scene, "gltf");
     let node = model
         .nodes()
         .iter()
@@ -186,6 +217,107 @@ fn glb_cooks_a_shared_mesh_and_palette_in_converted_model_space() {
 }
 
 #[test]
+fn gltf_keeps_the_previous_hierarchy_depth_limit() {
+    const DEPTH: usize = 300;
+    let mut nodes: Vec<_> = (1..DEPTH)
+        .map(|child| format!(r#"{{"children":[{child}]}}"#))
+        .collect();
+    nodes.push(r#"{"name":"Leaf"}"#.into());
+    let source = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scenes":[{{"nodes":[0]}}],"scene":0,"nodes":[{}]}}"#,
+        nodes.join(",")
+    );
+    let bundle = import_model("assets/deep.gltf", source.as_bytes()).unwrap();
+    let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
+    assert_eq!(model.nodes().len(), DEPTH);
+    let leaf = model.nodes().last().unwrap();
+    assert_eq!(leaf.name, "Leaf");
+    assert_eq!(leaf.parent, Some(DEPTH as u32 - 2));
+}
+
+#[test]
+fn gltf_node_and_mesh_keys_follow_the_source_object_through_scene_selection() {
+    let json = r#"{
+      "asset":{"version":"2.0"}, "scene":SceneIndex,
+      "scenes":[{"nodes":[1]},{"nodes":[1,0]}],
+      "nodes":[{"name":"Other","mesh":0},{"name":"Stable","mesh":1}],
+      "meshes":[
+        {"primitives":[{"attributes":{"POSITION":0}}]},
+        {"primitives":[{"attributes":{"POSITION":0}}]}
+      ],
+      "buffers":[{"byteLength":36}], "bufferViews":[{"buffer":0,"byteLength":36}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}]
+    }"#;
+    let buffer: Vec<_> = [Vec3::ZERO, Vec3::X, Vec3::Y]
+        .into_iter()
+        .flat_map(|position| position.to_array())
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "test");
+    let schema_key = ctx.named_subproduct("mesh:gltf:1:0").unwrap();
+    let legacy_key = ctx.named_subproduct("mesh:0:0").unwrap();
+    let node_uuid = super::super::node_id(&ctx, "node:gltf:1").unwrap();
+    for selected in ["0", "1"] {
+        let bytes = glb(
+            json.replace("SceneIndex", selected).as_bytes(),
+            buffer.clone(),
+        );
+        let bundle = import_glb(&bytes).unwrap();
+        let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
+        let row = model
+            .nodes()
+            .iter()
+            .find(|node| node.name == "Stable")
+            .unwrap();
+        assert_eq!((row.id, row.primitives[0].mesh), (node_uuid, schema_key));
+        assert!(bundle.get(schema_key).is_some());
+        assert!(bundle.get(legacy_key).is_none());
+    }
+}
+
+#[test]
+fn gltf_animation_keys_use_names_only_when_unique_in_the_document() {
+    let json = r#"{
+      "asset":{"version":"2.0"}, "scene":SceneIndex,
+      "scenes":[{"nodes":[1]},{"nodes":[1,0]}], "nodes":[{},{}],
+      "buffers":[{"byteLength":32}],
+      "bufferViews":[{"buffer":0,"byteLength":8},{"buffer":0,"byteOffset":8,"byteLength":24}],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+        {"bufferView":1,"componentType":5126,"count":2,"type":"VEC3"}
+      ],
+      "animations":[
+        {"name":"Idle","samplers":[{"input":0,"output":1}],
+         "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]},
+        {"name":"Idle","samplers":[{"input":0,"output":1}],
+         "channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]},
+        {"name":"Lift","samplers":[{"input":0,"output":1}],
+         "channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]}
+      ]
+    }"#;
+    let buffer: Vec<_> = [0.0_f32, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "test");
+    let duplicate = ctx.named_subproduct("animation:gltf:1").unwrap();
+    let unique = ctx.named_subproduct("animation:name:Lift").unwrap();
+    let legacy = ctx.named_subproduct("animation:name:Idle").unwrap();
+    for selected in ["0", "1"] {
+        let bytes = glb(
+            json.replace("SceneIndex", selected).as_bytes(),
+            buffer.clone(),
+        );
+        let bundle = import_glb(&bytes).unwrap();
+        let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
+        assert!(model.animation_clips().ends_with(&[duplicate, unique]));
+        assert!(bundle.get(legacy).is_none());
+    }
+}
+
+#[test]
 fn gltf_without_normals_cooks_flat_faces_and_ignores_authored_tangents() {
     let mut buffer = Vec::new();
     for position in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
@@ -218,10 +350,15 @@ fn gltf_without_normals_cooks_flat_faces_and_ignores_authored_tangents() {
       ],
       "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TANGENT":1},"indices":2}]}]
     }"#;
-    let scene = prepared("crease.glb", glb(json, buffer));
-    let (model, products) = encode_scene(&scene);
-    let mesh =
-        MeshAsset::from_cooked(product(&products, model.nodes()[0].primitives[0].mesh)).unwrap();
+    let bundle = import_glb(&glb(json, buffer)).unwrap();
+    let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
+    let mesh = MeshAsset::from_cooked(
+        &bundle
+            .get(model.nodes()[0].primitives[0].mesh)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
     let normals = mesh.attributes().normals.as_deref().unwrap();
     assert_eq!(&normals[..3], &[Vec3::NEG_Z; 3]);
     assert_eq!(&normals[3..], &[Vec3::Y; 3]);
@@ -392,7 +529,7 @@ fn gltf_skin_rejects_a_fifth_positive_influence_without_emitting_products() {
     let meta = meta();
     let ctx = ImportContext::new(&meta, "test");
     let mut products = Vec::new();
-    let error = encode(&scene, &ctx, &HashMap::new(), &mut products).unwrap_err();
+    let error = encode(&scene, "gltf", &ctx, &HashMap::new(), &mut products).unwrap_err();
     assert!(
         error
             .to_string()

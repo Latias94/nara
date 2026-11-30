@@ -1,0 +1,17 @@
+use nara_asset::{
+    AssetProductRef, RuntimeAssetSource, model::ModelAssetLoader, prepare_asset_product,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let archive = std::env::current_exe()?.with_file_name("game.npak");
+    let source = RuntimeAssetSource::from_npak(&archive)?;
+    let mut count = 0;
+    for id in std::env::args().skip(1) {
+        let reference = AssetProductRef::primary(id.parse()?);
+        let model = prepare_asset_product(&source, reference, &ModelAssetLoader)?;
+        assert!(!model.value().nodes().is_empty());
+        count += 1;
+    }
+    println!("Loaded {count} cooked models");
+    Ok(())
+}

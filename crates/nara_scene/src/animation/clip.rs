@@ -21,8 +21,10 @@ pub use loader::{PropertyAnimationLoader, PropertyAnimationLoaderError};
 /// Maximum size in bytes of a `.anim.ron` source document.
 pub const MAX_PROPERTY_ANIMATION_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 
-const MAX_TRACKS: usize = 1_024;
-const MAX_KEYFRAMES: usize = 65_536;
+/// Maximum number of tracks in one property animation clip.
+pub const MAX_PROPERTY_ANIMATION_TRACKS: usize = 1_024;
+/// Maximum number of keyframes across all tracks of one property animation clip.
+pub const MAX_PROPERTY_ANIMATION_KEYFRAMES: usize = 65_536;
 const MAX_MARKERS: usize = 4_096;
 const MAX_PATH_SEGMENTS: usize = 32;
 const MAX_PATH_BYTES: usize = 1_024;
@@ -229,7 +231,11 @@ impl PropertyTrack {
         path: ComponentFieldPath,
         keyframes: Vec<PropertyKeyframe>,
     ) -> Result<Self, PropertyAnimationClipError> {
-        check_limit("track keyframes", keyframes.len(), MAX_KEYFRAMES)?;
+        check_limit(
+            "track keyframes",
+            keyframes.len(),
+            MAX_PROPERTY_ANIMATION_KEYFRAMES,
+        )?;
         let first = keyframes
             .first()
             .ok_or(PropertyAnimationClipError::EmptyTrack)?;
@@ -391,10 +397,14 @@ impl PropertyAnimationClip {
         if duration.is_zero() || duration > MAX_TIME {
             return Err(PropertyAnimationClipError::InvalidDuration);
         }
-        check_limit("tracks", tracks.len(), MAX_TRACKS)?;
+        check_limit("tracks", tracks.len(), MAX_PROPERTY_ANIMATION_TRACKS)?;
         check_limit("markers", markers.len(), MAX_MARKERS)?;
         let keyframe_count = tracks.iter().map(|track| track.keyframes.len()).sum();
-        check_limit("clip keyframes", keyframe_count, MAX_KEYFRAMES)?;
+        check_limit(
+            "clip keyframes",
+            keyframe_count,
+            MAX_PROPERTY_ANIMATION_KEYFRAMES,
+        )?;
         let string_bytes = tracks
             .iter()
             .flat_map(PropertyTrack::keyframes)

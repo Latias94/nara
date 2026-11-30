@@ -1,17 +1,32 @@
 use nara_core::{Vec2, Vec3, Vec4};
 
-use super::{CookedModelAssetError, InvalidCooked, Reader, header, reserve, write_floats};
-use crate::model::{Indices, MeshAsset, MeshAttributes, MeshTopology, SubMeshRange, VertexSkin};
+use super::{
+    CookedModelAssetError, InvalidCooked, Reader, check_expanded_rows, header, reserve,
+    write_floats,
+};
+use crate::model::{
+    Indices, MeshAsset, MeshAttributes, MeshMorphTarget, MeshTopology, MorphDelta3d, SubMeshRange,
+    VertexSkin,
+};
 
 const MAGIC: &[u8] = b"NMSH";
+const VERSION: u16 = 2;
 const ATTRIBUTE_BYTES: [usize; 6] = [12, 16, 8, 8, 16, 24];
+const VEC3_BYTES: usize = 3 * size_of::<f32>();
+const SPARSE_DELTA_BYTES: usize = size_of::<u32>() + VEC3_BYTES;
 
 impl MeshAsset {
-    /// Encodes NMSH v1. The header holds the magic, `u16` version, `u16` stream flags,
-    /// `u32` vertex count, `u32` index count, one-byte topology and index width, and a `u32`
-    /// submesh count. Positions and indices are followed by the enabled vertex streams in flag
-    /// order, then submesh `(first_index, index_count)` pairs. Numeric values are little-endian.
-    /// A skin row contains four `u16` joints and four `f32` weights.
+    /// Encodes NMSH v2. The header holds the magic, `u16` version, `u16` stream flags,
+    /// `u32` vertex and index counts, one-byte topology and index width, and `u32` submesh
+    /// and morph target counts. Positions and indices are followed by the enabled streams
+    /// in flag order, then submesh `(first_index, index_count)` pairs. A skin row contains
+    /// four `u16` joints and four `f32` weights.
+    ///
+    /// One `f32` default weight per target follows the submeshes. Each target stores its
+    /// position, normal, and tangent streams in order. A stream tag of 0 is absent, 1 is dense
+    /// with one XYZ delta per vertex, and 2 is sparse with a `u32` count, packed `u32` indices,
+    /// and the same number of XYZ deltas. Numeric values are little-endian. The mesh can
+    /// contain up to 2^20 morph targets.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, CookedModelAssetError> {
         let attributes = self.attributes();
         let streams = [
@@ -37,18 +52,23 @@ impl MeshAsset {
         let submeshes = self.submeshes();
         let submesh_count =
             u32::try_from(submeshes.len()).map_err(|_| CookedModelAssetError::TooLarge)?;
-        let mut bytes = header(MAGIC);
-        let header_fields = size_of::<u16>() + 3 * size_of::<u32>() + 2;
-        let bytes_after_header =
-            payload_len(vertices, indices, index_width, submeshes.len(), streams)?
-                .checked_add(header_fields)
-                .ok_or(CookedModelAssetError::TooLarge)?;
-        reserve(&mut bytes, bytes_after_header)?;
+        let targets = self.morph_targets();
+        check_expanded_rows(targets.len())?;
+        let mut bytes = header(MAGIC, VERSION);
+        let header_fields = size_of::<u16>() + 4 * size_of::<u32>() + 2;
+        let base_len = payload_len(vertices, indices, index_width, submeshes.len(), streams)?;
+        let morph_len = morph_payload_len(targets).ok_or(CookedModelAssetError::TooLarge)?;
+        let remainder = base_len
+            .checked_add(header_fields)
+            .and_then(|len| len.checked_add(morph_len))
+            .ok_or(CookedModelAssetError::TooLarge)?;
+        reserve(&mut bytes, remainder)?;
         bytes.extend_from_slice(&flags.to_le_bytes());
         bytes.extend_from_slice(&(vertices as u32).to_le_bytes());
         bytes.extend_from_slice(&(indices as u32).to_le_bytes());
         bytes.extend_from_slice(&[self.topology() as u8, index_width as u8]);
         bytes.extend_from_slice(&submesh_count.to_le_bytes());
+        bytes.extend_from_slice(&(targets.len() as u32).to_le_bytes());
         for position in self.positions() {
             write_floats(&mut bytes, position.to_array());
         }
@@ -83,12 +103,20 @@ impl MeshAsset {
             bytes.extend_from_slice(&range.first_index.to_le_bytes());
             bytes.extend_from_slice(&range.index_count.to_le_bytes());
         }
+        for weight in self.default_morph_weights() {
+            bytes.extend_from_slice(&weight.to_le_bytes());
+        }
+        for target in targets {
+            for delta in [&target.positions, &target.normals, &target.tangents] {
+                write_morph_delta(&mut bytes, delta.as_ref());
+            }
+        }
         Ok(bytes)
     }
 
-    /// Checks the payload extent before allocating streams, then validates the mesh.
+    /// Decodes NMSH v2. Re-cook earlier versions before loading them.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedModelAssetError> {
-        let mut reader = Reader::open(bytes, MAGIC)?;
+        let mut reader = Reader::open_version(bytes, MAGIC, VERSION)?;
         let flags = u16::from_le_bytes(reader.array()?);
         if flags >> ATTRIBUTE_BYTES.len() != 0 {
             return Err(InvalidCooked("unknown mesh stream flags"));
@@ -108,22 +136,34 @@ impl MeshAsset {
             return Err(InvalidCooked("unknown mesh index width"));
         }
         let submeshes = reader.count()?;
-        if reader.0.len() != payload_len(vertices, indices, index_width, submeshes, streams)? {
-            return Err(InvalidCooked("incorrect mesh payload length"));
-        }
-        let positions = reader.rows(vertices, 12, |r| Ok(Vec3::from_array(r.floats()?)))?;
+        let target_count = reader.count()?;
+        check_expanded_rows(target_count)?;
+        let base_len = payload_len(vertices, indices, index_width, submeshes, streams)?;
+        let mut base = Reader(reader.take(base_len)?);
+        reader.check_rows(target_count, size_of::<f32>() + 3)?;
+        let default_weights = reader.rows(target_count, size_of::<f32>(), Reader::float)?;
+        let targets = reader.variable_rows(target_count, 3, |reader| {
+            Ok(MeshMorphTarget {
+                positions: read_morph_delta(reader, vertices)?,
+                normals: read_morph_delta(reader, vertices)?,
+                tangents: read_morph_delta(reader, vertices)?,
+            })
+        })?;
+        reader.finish()?;
+
+        let positions = base.rows(vertices, VEC3_BYTES, read_vec3)?;
         let indices = if index_width == 2 {
-            Indices::U16(reader.rows(indices, 2, |r| Ok(u16::from_le_bytes(r.array()?)))?)
+            Indices::U16(base.rows(indices, 2, |r| Ok(u16::from_le_bytes(r.array()?)))?)
         } else {
-            Indices::U32(reader.rows(indices, 4, |r| Ok(u32::from_le_bytes(r.array()?)))?)
+            Indices::U32(base.rows(indices, 4, |r| Ok(u32::from_le_bytes(r.array()?)))?)
         };
         let mut read = MeshStreamReader {
-            reader: &mut reader,
+            reader: &mut base,
             streams,
             vertices,
         };
         let attributes = MeshAttributes {
-            normals: read.stream(0, |r| Ok(Vec3::from_array(r.floats()?)))?,
+            normals: read.stream(0, read_vec3)?,
             tangents: read.stream(1, |r| Ok(Vec4::from_array(r.floats()?)))?,
             tex_coords_0: read.stream(2, |r| Ok(Vec2::from_array(r.floats()?)))?,
             tex_coords_1: read.stream(3, |r| Ok(Vec2::from_array(r.floats()?)))?,
@@ -137,17 +177,85 @@ impl MeshAsset {
                 })
             })?,
         };
-        let submeshes = reader.rows(submeshes, 8, |r| {
+        let submeshes = base.rows(submeshes, 8, |r| {
             Ok(SubMeshRange {
                 first_index: u32::from_le_bytes(r.array()?),
                 index_count: u32::from_le_bytes(r.array()?),
             })
         })?;
-        reader.finish()?;
-        Ok(Self::from_streams(
-            positions, indices, attributes, topology, submeshes,
-        )?)
+        base.finish()?;
+        Ok(
+            Self::from_streams(positions, indices, attributes, topology, submeshes)?
+                .with_morph_targets(targets, default_weights)?,
+        )
     }
+}
+
+fn morph_payload_len(targets: &[MeshMorphTarget]) -> Option<usize> {
+    let mut bytes = targets.len().checked_mul(size_of::<f32>() + 3)?;
+    for target in targets {
+        for stream in [&target.positions, &target.normals, &target.tangents]
+            .into_iter()
+            .flatten()
+        {
+            let len = match stream {
+                MorphDelta3d::Dense(values) => values.len().checked_mul(VEC3_BYTES)?,
+                MorphDelta3d::Sparse { indices, .. } => indices
+                    .len()
+                    .checked_mul(SPARSE_DELTA_BYTES)?
+                    .checked_add(size_of::<u32>())?,
+            };
+            bytes = bytes.checked_add(len)?;
+        }
+    }
+    Some(bytes)
+}
+
+fn write_morph_delta(bytes: &mut Vec<u8>, delta: Option<&MorphDelta3d>) {
+    match delta {
+        None => bytes.push(0),
+        Some(MorphDelta3d::Dense(values)) => {
+            bytes.push(1);
+            write_stream(bytes, Some(values), |v| v.to_array());
+        }
+        Some(MorphDelta3d::Sparse { indices, values }) => {
+            bytes.push(2);
+            bytes.extend_from_slice(&(indices.len() as u32).to_le_bytes());
+            for index in indices {
+                bytes.extend_from_slice(&index.to_le_bytes());
+            }
+            write_stream(bytes, Some(values), |v| v.to_array());
+        }
+    }
+}
+
+fn read_morph_delta(
+    reader: &mut Reader<'_>,
+    vertices: usize,
+) -> Result<Option<MorphDelta3d>, CookedModelAssetError> {
+    match reader.array()? {
+        [0] => Ok(None),
+        [1] => Ok(Some(MorphDelta3d::Dense(
+            reader.rows(vertices, VEC3_BYTES, read_vec3)?,
+        ))),
+        [2] => {
+            let count = reader.count()?;
+            if count > vertices {
+                return Err(InvalidCooked("sparse morph count exceeds vertex count"));
+            }
+            reader.check_rows(count, SPARSE_DELTA_BYTES)?;
+            let indices = reader.rows(count, size_of::<u32>(), |reader| {
+                Ok(u32::from_le_bytes(reader.array()?))
+            })?;
+            let values = reader.rows(count, VEC3_BYTES, read_vec3)?;
+            Ok(Some(MorphDelta3d::Sparse { indices, values }))
+        }
+        _ => Err(InvalidCooked("unknown morph delta stream tag")),
+    }
+}
+
+fn read_vec3(reader: &mut Reader<'_>) -> Result<Vec3, CookedModelAssetError> {
+    Ok(Vec3::from_array(reader.floats()?))
 }
 
 fn write_stream<T, const N: usize>(
@@ -167,7 +275,7 @@ fn payload_len(
     submeshes: usize,
     streams: [bool; 6],
 ) -> Result<usize, CookedModelAssetError> {
-    let vertex_stride = 12
+    let vertex_stride = VEC3_BYTES
         + ATTRIBUTE_BYTES
             .into_iter()
             .zip(streams)

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use baozi::{NodeId, SkinMatrixSpaces, SkinRef};
+use baozi::scene::Skin;
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
     model::{MAX_SKELETON_JOINTS, ModelNode, SkeletonAsset, SkeletonJoint},
@@ -16,30 +16,24 @@ pub(super) struct EncodedSkin {
 }
 
 pub(super) fn encode(
-    skin: SkinRef<'_>,
-    index: usize,
-    node_rows: &HashMap<NodeId, u32>,
+    skin: &Skin,
+    key: &str,
     nodes: &[ModelNode],
     ctx: &ImportContext<'_>,
     products: &mut Vec<ImportedProduct>,
 ) -> Result<EncodedSkin, ImportError> {
-    if skin.matrix_spaces() != SkinMatrixSpaces::canonical() {
+    if !(1..=MAX_SKELETON_JOINTS).contains(&skin.joints.len()) {
         return Err(invalid(format!(
-            "skin {index} requires unsupported noncanonical bind spaces"
+            "{key} has an unsupported joint count {}",
+            skin.joints.len()
         )));
     }
-    if !(1..=MAX_SKELETON_JOINTS).contains(&skin.joint_count()) {
-        return Err(invalid(format!(
-            "skin {index} has an unsupported joint count {}",
-            skin.joint_count()
-        )));
-    }
-    let joints: Vec<_> = skin.joints().map(|id| node_rows[&id]).collect();
+    let joints: Vec<_> = skin.joints.iter().map(|id| id.0).collect();
     let mut palette_slots = HashMap::new();
     for (slot, &joint) in joints.iter().enumerate() {
         if palette_slots.insert(joint, node_index(slot)?).is_some() {
             return Err(invalid(format!(
-                "skin {index} repeats model node {joint} in its palette"
+                "{key} repeats model node {joint} in its palette"
             )));
         }
     }
@@ -48,7 +42,7 @@ pub(super) fn encode(
     let mut collapsed_ancestors = HashMap::new();
     let mut path = Vec::new();
     let mut skeleton = Vec::with_capacity(joints.len());
-    for (&index, inverse_bind) in joints.iter().zip(skin.inverse_bind_matrices()) {
+    for (&index, &inverse_bind) in joints.iter().zip(&skin.inverse_bind_matrices) {
         let node = &nodes[index as usize];
         let mut next = node.parent;
         let (parent, mut transform) = loop {
@@ -83,7 +77,7 @@ pub(super) fn encode(
         });
     }
     let asset = SkeletonAsset::new(skeleton).map_err(ImportError::adapter)?;
-    let reference = ctx.named_subproduct(&format!("skeleton:{index}"))?;
+    let reference = ctx.named_subproduct(key)?;
     products.push(ImportedProduct::new(
         reference,
         NpakEntryKind::Skeleton,

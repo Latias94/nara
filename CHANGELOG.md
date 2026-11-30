@@ -11,8 +11,9 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 - A shared compiled render graph, 2D lights and particles, and 3D metallic-roughness PBR. The 3D
   path includes HDR IBL, directional cascades and local shadow atlases, 4× MSAA, skinning, custom
   `Material3d`, bloom, and ACES tone mapping.
-- Baozi import of glTF, GLB, OBJ, PLY, and STL with compound hot reload, cooked v2 products, and
-  BC4, BC5, and BC7 mip baking. The project CLI cooks assets and exports standalone games.
+- Baozi import of glTF, GLB, OBJ, PLY, and STL with compound hot reload and BC4, BC5, and BC7
+  mip baking. Cook and Export preserve glTF morph animation, camera and light attachments,
+  unlit, clearcoat, sheen, and per-slot UV transforms for the runtime.
 - Desktop audio, spatial and streamed playback, Windows and Linux Gilrs, and macOS GameController
   with CoreHaptics for supported devices. Use `audio-device` for portable ALSA builds on Linux or
   `audio-pipewire` for native PipeWire with ALSA fallback.
@@ -33,7 +34,10 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 - Match `ProjectError::PrefabDependent` and `ProjectError::AuthoredDocument` as tuple variants.
   Their context holds the document path, and `Error::source()` exposes the original typed error.
 - Resolve crates.io `wgpu = "=30.0.2"` in Nara, Fret, and Open-GPUI integrations that exchange WGPU types.
-- Run Cook or Export again to regenerate NMDL, NIMG, NMAT3, and NTLS as version 2 products.
+- Run Cook or Export again to regenerate `NMDL` v3, `NMAT3` v3, `NMSH` v2, `NIMG` v2, and `NTLS` v2 products.
+- After re-cooking, reselect explicit glTF mesh, skin, and unnamed or duplicate-name clip
+  product references and OBJ mesh product references. Rebind references to old glTF or OBJ
+  model-node UUIDs.
 
 ### Platform verification
 

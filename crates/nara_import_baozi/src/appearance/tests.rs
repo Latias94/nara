@@ -1,9 +1,4 @@
-use std::sync::Arc;
-
-use baozi::{
-    AssetPath, ImportConfigOverlay, ImportLossKind, ImportReport, ImportRequest,
-    ImportRequestLayer, Importer, LossPolicy, MemoryAssetIo,
-};
+use baozi::{AssetPath, ImportReport, Importer, MemoryAssetIo};
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use nara_asset::{
     AssetImporter, AssetMeta, AssetSourcePath, ImportedBundle,
@@ -31,18 +26,16 @@ fn encode_png(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
 }
 
 fn memory(entries: &[(&str, &[u8])]) -> MemoryAssetIo {
-    let io = MemoryAssetIo::new();
+    let mut io = MemoryAssetIo::new();
     for &(path, bytes) in entries {
-        io.try_insert(AssetPath::new(path).unwrap(), Arc::from(bytes))
-            .unwrap();
+        io.insert(AssetPath::new(path).unwrap(), bytes);
     }
     io
 }
 
 fn import(source: &str, entries: &[(&str, &[u8])]) -> ImportReport {
-    Importer::new()
-        .unwrap()
-        .read_asset(&memory(entries), AssetPath::new(source).unwrap())
+    Importer::default()
+        .read_asset(&memory(entries), &AssetPath::new(source).unwrap())
         .unwrap()
 }
 
@@ -211,7 +204,9 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
     let meta = meta();
     let ctx = ImportContext::new(&meta, "pc");
     let mut products = Vec::new();
-    let refs = encode(report.scene(), &ctx, &mut products).unwrap();
+    let format = report.format.id;
+    let scene = super::super::geometry::prepare(report.scene, format).unwrap();
+    let refs = encode(&scene, format, &ctx, &mut products).unwrap();
     let selected = ctx.named_subproduct("material:gltf:1").unwrap();
     let implicit = ctx.named_subproduct("material:gltf:default").unwrap();
     let product = |reference| {
@@ -220,11 +215,11 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
             .find(|product| product.reference == reference)
             .unwrap()
     };
-    let mesh = report.scene().meshes().next().unwrap();
+    let mesh = &scene.meshes[0];
     assert!(
-        mesh.primitives()
-            .filter_map(|p| p.effective_material())
-            .all(|m| refs.contains_key(&m.id()))
+        mesh.primitives
+            .iter()
+            .all(|p| refs.contains_key(&p.material.unwrap()))
     );
     assert_eq!(products.len(), 6);
     assert_eq!(product(selected).kind, NpakEntryKind::Material3d);
@@ -249,6 +244,10 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
     let mr = d.metallic_roughness_texture.unwrap();
     let normal = d.normal_texture.unwrap();
     assert_eq!(base.image, d.emissive_texture.unwrap().image);
+    assert_eq!(
+        base.image,
+        ctx.named_subproduct("image:srgb:gltf:1").unwrap()
+    );
     assert_eq!(base.uv_set, TextureUvSet::Uv0);
     assert_eq!(normal.uv_set, TextureUvSet::Uv1);
     assert_eq!(normal.sampler.address_mode_u, AddressMode::Repeat);
@@ -290,9 +289,10 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
 fn emissive_components_can_round_to_zero_but_cannot_overflow() {
     let report = gltf(&png());
     let material = report
-        .scene()
-        .materials()
-        .find(|material| material.name() == Some("Surface"))
+        .scene
+        .materials
+        .iter()
+        .find(|material| material.name.as_deref() == Some("Surface"))
         .unwrap();
     let tiny = f32::from_bits(1);
     assert_eq!(
@@ -311,7 +311,7 @@ fn obj_uses_rough_diffuse_and_the_mtl_qualified_image() {
     let meta = meta();
     let ctx = ImportContext::new(&meta, "pc");
     let mut products = Vec::new();
-    encode(report.scene(), &ctx, &mut products).unwrap();
+    encode(&report.scene, report.format.id, &ctx, &mut products).unwrap();
     assert_eq!(products.len(), 2);
     let material = products
         .iter()
@@ -345,20 +345,15 @@ fn unsupported_mtl_sampling_reports_the_binding_and_leaves_products_untouched() 
     let meta = meta();
     let ctx = ImportContext::new(&meta, "pc");
     let mut products = Vec::new();
-    for (options, reason) in [
-        ("-o 0.25 ", "UV transforms"),
-        ("-clamp on ", "Decal addressing"),
-    ] {
-        let report = obj(options);
-        let error = encode(report.scene(), &ctx, &mut products)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("Diffuse texture") && error.contains(reason),
-            "{error}"
-        );
-        assert!(products.is_empty());
-    }
+    let report = obj("-clamp on ");
+    let error = encode(&report.scene, report.format.id, &ctx, &mut products)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Diffuse texture") && error.contains("Decal addressing"),
+        "{error}"
+    );
+    assert!(products.is_empty());
 }
 
 #[test]
@@ -367,20 +362,13 @@ fn a_declared_but_unavailable_mtl_image_fails_conversion() {
         ("mesh.obj", OBJ),
         ("mats/palette.mtl", b"newmtl paint\nmap_Kd ../missing.png\n"),
     ]);
-    let request = ImportRequest::new().with_caller_layer(ImportRequestLayer::new(
-        ImportConfigOverlay::default().with_loss_policy(
-            LossPolicy::preserve_or_fail().allow(ImportLossKind::OptionalDependencyUnavailable),
-        ),
-    ));
-    let report = Importer::new()
-        .unwrap()
-        .plan(&request, Default::default())
-        .unwrap()
-        .read_asset(&io, AssetPath::new("mesh.obj").unwrap(), Default::default())
+    let report = Importer::default()
+        .read_asset(&io, &AssetPath::new("mesh.obj").unwrap())
         .unwrap();
     let meta = meta();
     let error = encode(
-        report.scene(),
+        &report.scene,
+        report.format.id,
         &ImportContext::new(&meta, "pc"),
         &mut Vec::new(),
     )

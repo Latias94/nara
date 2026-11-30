@@ -1,8 +1,9 @@
 use std::{collections::BTreeMap, io::Cursor};
 
 use baozi::{
-    ImageRef, ProvenanceKindRef, SourceObjectKind, SourceObjectLocatorRef, TextureRole,
-    ValidatedScene,
+    Scene,
+    formats::gltf::image_source_index,
+    scene::{Image, ImageData, ImageId, TextureRole},
 };
 use image::{
     ColorType, DynamicImage, ImageDecoder, Limits, RgbaImage,
@@ -16,7 +17,7 @@ use nara_asset::{
     },
 };
 
-use super::{ConversionError, gltf_index};
+use super::ConversionError;
 
 // Match the Nara source PNG and cooked RGBA8 limits for both source codecs.
 const MAX_ENCODED_BYTES: usize = 16 * 1024 * 1024;
@@ -27,7 +28,7 @@ const MAX_PIXELS: u64 = 16_777_216;
 pub(super) struct Images<'scene>(BTreeMap<String, ImageVariants<'scene>>);
 
 struct ImageVariants<'scene> {
-    source: ImageRef<'scene>,
+    source: &'scene Image,
     products: BTreeMap<ImageProfile, AssetProductRef>,
 }
 
@@ -42,7 +43,7 @@ pub(super) enum ImageProfile {
 impl ImageProfile {
     pub(super) fn for_binding(role: TextureRole, color_space: ImageColorSpace) -> Self {
         match (role, color_space) {
-            (TextureRole::Normal, _) => Self::Normal,
+            (TextureRole::Normal | TextureRole::ClearcoatNormal, _) => Self::Normal,
             (TextureRole::Occlusion, _) => Self::Occlusion,
             (_, ImageColorSpace::Srgb) => Self::Srgb,
             (_, ImageColorSpace::Linear) => Self::Linear,
@@ -101,12 +102,14 @@ fn reconstructible([red, green, blue, _]: &[u8; 4]) -> bool {
 impl<'scene> Images<'scene> {
     pub(super) fn request(
         &mut self,
-        scene: &ValidatedScene,
+        scene: &'scene Scene,
+        format: &str,
         ctx: &ImportContext<'_>,
-        source: ImageRef<'scene>,
+        id: ImageId,
         profile: ImageProfile,
     ) -> Result<AssetProductRef, ImportError> {
-        let identity = image_identity(scene, source)?;
+        let source = &scene[id];
+        let identity = image_identity(scene, format, id)?;
         let variants = self.0.entry(identity.clone()).or_insert(ImageVariants {
             source,
             products: BTreeMap::new(),
@@ -119,9 +122,13 @@ impl<'scene> Images<'scene> {
         Ok(reference)
     }
 
-    pub(super) fn encode(self, products: &mut Vec<ImportedProduct>) -> Result<(), ImportError> {
+    pub(super) fn encode(
+        self,
+        format: &str,
+        products: &mut Vec<ImportedProduct>,
+    ) -> Result<(), ImportError> {
         for (identity, variants) in self.0 {
-            variants.encode(products).map_err(|source| {
+            variants.encode(format, products).map_err(|source| {
                 ImportError::adapter(ImageConversionError { identity, source })
             })?;
         }
@@ -130,8 +137,20 @@ impl<'scene> Images<'scene> {
 }
 
 impl ImageVariants<'_> {
-    fn encode(self, products: &mut Vec<ImportedProduct>) -> Result<(), ImageError> {
-        let rgba = decode(self.source.encoded_bytes(), self.source.media_type())?;
+    fn encode(self, format: &str, products: &mut Vec<ImportedProduct>) -> Result<(), ImageError> {
+        let ImageData::Encoded {
+            bytes, media_type, ..
+        } = &self.source.data
+        else {
+            return Err(ImageError::UnsupportedFormat);
+        };
+        // OBJ supplies only a filename. Baozi's media type there is an extension hint.
+        let declared_type = if format == "obj" {
+            None
+        } else {
+            media_type.as_deref()
+        };
+        let rgba = decode(bytes, declared_type)?;
         let extent = ImageExtent::new(rgba.width(), rgba.height());
         let mut pixels = rgba.into_raw();
         let mut variants = self.products.into_iter().peekable();
@@ -153,32 +172,15 @@ impl ImageVariants<'_> {
     }
 }
 
-fn image_identity(scene: &ValidatedScene, image: ImageRef<'_>) -> Result<String, ImportError> {
-    for provenance in scene
-        .owner_provenance(image.metadata_owner())
-        .map_err(ImportError::adapter)?
-    {
-        let ProvenanceKindRef::Source(source) = provenance.kind() else {
-            continue;
-        };
-        if let Some(index) = gltf_index(source, "image") {
-            return Ok(format!("gltf:{index}"));
-        }
-        if source.format() == "org.baozi.obj"
-            && matches!(
-                source.locator(),
-                SourceObjectLocatorRef::Indexed {
-                    kind: SourceObjectKind::Image,
-                    ..
-                }
-            )
-        {
-            return Ok(format!("obj:{}", source.resource().identity()));
-        }
-    }
-    Err(ImportError::adapter(ConversionError(
-        "image has no source identity".into(),
-    )))
+fn image_identity(scene: &Scene, format: &str, id: ImageId) -> Result<String, ImportError> {
+    let identity = match format {
+        "gltf" => image_source_index(scene, id).map(|index| format!("gltf:{index}")),
+        // Baozi keeps the resolved path as the OBJ image name, including the MTL directory.
+        "obj" => scene[id].name.as_deref().map(|path| format!("obj:{path}")),
+        _ => None,
+    };
+    identity
+        .ok_or_else(|| ImportError::adapter(ConversionError("image has no source identity".into())))
 }
 
 fn decode(bytes: &[u8], media_type: Option<&str>) -> Result<RgbaImage, ImageError> {

@@ -86,6 +86,8 @@ struct ProductLinks {
     sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
     product_kinds: Vec<(AssetProductRef, AssetProductRef, NpakEntryKind)>,
     skins: BTreeMap<(AssetProductRef, AssetProductRef, usize), AssetProductRef>,
+    morphs: BTreeMap<(AssetProductRef, usize), (AssetProductRef, EntityUuid)>,
+    mesh_morph_counts: BTreeMap<AssetProductRef, usize>,
 }
 
 impl ProductLinks {
@@ -190,6 +192,15 @@ impl Cooker {
                     expected,
                     actual,
                 });
+            }
+        }
+        for ((mesh, weights), (owner, node)) in links.morphs {
+            check_stop(stop)?;
+            let targets = links.mesh_morph_counts.get(&mesh).copied().unwrap_or(0);
+            if weights != targets {
+                return Err(self.asset(owner.source_id())?.error(format!(
+                    "model {owner} node {node} provides {weights} morph weights for mesh {mesh} with {targets} targets"
+                )));
             }
         }
         let mut skeletons = BTreeMap::new();
@@ -382,7 +393,12 @@ impl Cooker {
                 PropertyAnimationClip::from_cooked(&bytes).map_err(|error| asset.error(error))?;
             }
             NpakEntryKind::Mesh => {
-                MeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                let mesh = MeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                if !mesh.morph_targets().is_empty() {
+                    links
+                        .mesh_morph_counts
+                        .insert(reference, mesh.morph_targets().len());
+                }
             }
             NpakEntryKind::Skeleton => {
                 SkeletonAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
@@ -390,12 +406,18 @@ impl Cooker {
             NpakEntryKind::Model => {
                 let model = ModelAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 for node in model.nodes() {
-                    if let Some(skin) = &node.skin {
-                        for primitive in &node.primitives {
+                    for primitive in &node.primitives {
+                        if let Some(skin) = &node.skin {
                             links
                                 .skins
                                 .entry((primitive.mesh, skin.skeleton, skin.joints.len()))
                                 .or_insert(reference);
+                        }
+                        if let Some(weights) = &node.morph_weights {
+                            links
+                                .morphs
+                                .entry((primitive.mesh, weights.len()))
+                                .or_insert((reference, node.id));
                         }
                     }
                 }

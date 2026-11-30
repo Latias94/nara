@@ -6,8 +6,9 @@
 
 Baozi requests model companions through `AssetIo`. A glTF file can reference a binary buffer
 and images, and an OBJ file can reference an MTL file that has its own relative texture paths.
-Nara resolves those reads under the registered asset root. The import cache fingerprints the
-bytes actually read, so each companion edit invalidates the affected model. A bundle with an
+Nara resolves those reads under the registered asset root and gives Baozi bounded, shared byte
+snapshots. The import cache fingerprints each complete snapshot. This covers data outside the
+ranges the parser uses and lets subsequent reads reuse the same bytes. A bundle with an
 unavailable optional companion bypasses persistent caching until its inputs can be verified.
 [Baozi I/O adapter](../../crates/nara_import_baozi/src/io.rs)
 
@@ -22,8 +23,7 @@ The native watcher recovers an invalid OBJ texture on its original handle.
 ### Mapping to runtime products
 
 Skin weights address slots in an ordered joint palette. The imported model now stores the exact
-model node for each palette slot and stable node UUIDs for animation targets. That required
-Nara's NMDL v2. Older NMDL products need to be cooked again. Standalone exports of GLB, glTF,
+model node for each palette slot and stable node UUIDs for animation targets. Standalone exports of GLB, glTF,
 OBJ, STL, and PLY passed DX12 and Vulkan readback, including visible skin animation in the
 GLB and glTF cases. Baozi runs during authoring and Cook. The exported game reads cooked
 products with its own loaders. [Skin adapter](../../crates/nara_import_baozi/src/geometry/skin.rs)
@@ -34,19 +34,21 @@ This preserves finite, nonzero rotations whose squared length would overflow or 
 `f32`. Baozi import cache entries from the previous adapter version are rebuilt on use.
 [Animation adapter](../../crates/nara_import_baozi/src/animation.rs)
 
-Nara's importer rejects data its products cannot represent, including morph targets, model
-camera and light attachments, and material extensions such as clearcoat and transmission.
-Rendering these inputs requires Nara runtime and cooked-format support. The existing adapter
-preserves Baozi's typed failure and adds its format detail fields to the diagnostic shown by
-Nara. [Geometry conversion](../../crates/nara_import_baozi/src/geometry.rs)
+NMDL v3 stores cameras, punctual lights, and node morph weight overrides. NMSH v2 preserves
+dense and sparse morph target deltas and mesh default weights. Morph animation is stored in
+indexed scalar NPAN tracks. NMAT3 v3 preserves unlit, clearcoat, sheen, and per-slot texture
+transforms. Scene instantiation and shading these extensions are covered by the 3D runtime
+milestones. Unsupported extensions such as `KHR_materials_transmission` return import errors.
+Re-cook projects with older mesh, model, and material products.
+[Geometry conversion](../../crates/nara_import_baozi/src/geometry.rs)
 · [Material conversion](../../crates/nara_import_baozi/src/appearance.rs)
 
 Baozi revision `7baa112` rejects a tightly packed `UNSIGNED_BYTE VEC4` `JOINTS_0` accessor
 whose buffer view omits `byteStride`. A local reproduction adapted from Cesium's `RiggedSimple`
 failed with `gltf.invalid_accessor`. Adding only `byteStride: 4` made Cook succeed. Khronos glTF
-Validator `2.0.0-dev.3.10` reported zero errors for both files. Baozi `59d83757` validated both
-fixtures in strict mode. Nara's integration currently uses `7baa112`, and Relay Vault's asset
-generator declares the four-byte stride for each packed `JOINTS_0` view.
+Validator `2.0.0-dev.3.10` reported zero errors for both files. The current pin accepts the tight
+packing. Relay Vault's asset generator omits the redundant stride. The delivery tests use both
+the unmodified upstream U16 `RiggedSimple` and a separate packed U8 fixture.
 [Source model](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/RiggedSimple)
 · [Baozi revision](https://github.com/Latias94/baozi/commit/59d83757e3b0f0da3cf440357edac55fcc3e2704)
 · [Asset generator](../../reference-game-3d/tools/generate_assets.py)
@@ -73,17 +75,33 @@ the archive. A repeat took 3.3 seconds with both import bundles cached. The exam
 release Cook for the large textures.
 [PBR sample instructions](../../README.md#examples-3d-pbr--verification)
 
-### Baozi interface that would help
+### Source identity and binary STL compatibility
 
-The adapter derives material and image product keys from the glTF object index. It currently
-extracts that index from Baozi's versioned namespaced locator string and ignores source byte
-ranges, which can shift on ordinary edits. A typed object index would remove this string parsing
-from the adapter. [glTF locators in the adapter](../../crates/nara_import_baozi/src/appearance.rs)
+Baozi exposes the source ordinals of glTF nodes, meshes, skins, materials, images, cameras, lights,
+and animations through typed accessors. Nara derives product keys from these ordinals independently
+of the order of rows in the selected scene. NMDL v3 uses new keys for glTF meshes, skins, unnamed
+or duplicate-name clips, and generated node UUIDs. Projects with explicit references to those
+old products or model nodes must reselect the targets after Cook. Document-unique clip names,
+materials, images, and primary model IDs keep their keys. The adapter retains the original typed
+Baozi error and its reported path and error code.
+[Baozi source-ordinal change](https://github.com/Latias94/baozi/commit/447bb53f)
 
-Baozi's `0.1.0` candidate at `59d83757` returns a mutable `Scene` through `ImportReport` and uses
-seekable companion streams. The adapter upgrade needs to keep Nara's companion observations while
-adopting that interface. Baozi's scene-local material and image IDs can change when glTF scene
-selection compacts the tables. Stable source-object indexes are needed for Nara's existing product IDs.
+OBJ mesh and node keys also use a new namespace. Baozi now assigns geometry rows by object,
+so an old key derived from a group row could select a different object. Reselect explicit OBJ
+mesh references and rebind OBJ node references after Cook. OBJ diffuse images are decoded by
+their byte signatures because MTL supplies a filename in the texture declaration.
+[Geometry conversion](../../crates/nara_import_baozi/src/geometry.rs)
+
+The API upgrade revealed a missing binary STL color path. Baozi now preserves `COLOR=` RGBA,
+explicit facet colors, and the alpha mode used by Nara's existing STL products.
+[Baozi STL fix](https://github.com/Latias94/baozi/commit/b0984031)
+
+Nara uses Baozi's strict import mode with format-specific options. glTF with no authored normals
+uses generated flat normals and retains the previous 1,024-level depth limit. OBJ uses diffuse
+maps, takes the last MTL definition, and reads individual `mtllib` entries, so a multi-library
+import can reuse its cache. Undefined OBJ materials warn and use the default white Phong
+material. PLY validates and skips extra declared elements and list properties.
+[Adapter options](../../crates/nara_import_baozi/src/io.rs)
 
 ## Fret
 

@@ -1,32 +1,39 @@
 use std::{collections::HashMap, time::Duration};
 
-use baozi::{
-    AnimationChannelRef, AnimationExtrapolation, AnimationInterpolation, AnimationTarget,
-    AnimationTimeDomain, NodeId, ValidatedScene,
+use baozi::Scene;
+use baozi::formats::gltf::{animation_source_index, unique_animation_name};
+use baozi::scene::{
+    AnimationChannel, AnimationClip, AnimationExtrapolation, AnimationInterpolation,
+    AnimationTarget, AnimationValues, MeshInstanceId, NodeId,
 };
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind, model::ModelNode,
 };
 use nara_core::{EntityUuid, Quat, Vec3, Vec4};
-use nara_reflect::{ComponentFieldPath, ComponentTypeId, Schema};
+use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
 use nara_scene::{
     animation::{
-        Easing, KeyframeValue, PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe,
-        PropertyPlaybackMode, PropertyTrack,
+        Easing, KeyframeValue, MAX_PROPERTY_ANIMATION_KEYFRAMES, MAX_PROPERTY_ANIMATION_TRACKS,
+        PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe, PropertyPlaybackMode,
+        PropertyTrack,
     },
-    spatial::Transform3d,
+    spatial::{MorphWeights3d, Transform3d},
 };
 
 #[derive(Debug, thiserror::Error)]
 enum AnimationError {
-    #[error("morph weight animation requires a runtime morph target")]
-    MorphWeights,
-    #[error("animation uses a nonconstant extrapolation mode")]
-    Extrapolation,
-    #[error("animation ticks have no declared rate")]
-    MissingTickRate,
-    #[error("animation target does not belong to the imported model")]
-    MissingNode,
+    #[error("animation target {0} has no Nara property binding")]
+    UnsupportedTarget(&'static str),
+    #[error("animation interpolation {0:?} is unsupported")]
+    Interpolation(AnimationInterpolation),
+    #[error("animation extrapolation {0:?} is unsupported outside the keyed range")]
+    Extrapolation(AnimationExtrapolation),
+    #[error("animation target node {0} does not belong to the imported model")]
+    MissingNode(NodeId),
+    #[error("animation target mesh instance {0} has no cooked model node")]
+    MissingInstance(MeshInstanceId),
+    #[error("animation channel samples do not match the target or key count")]
+    InvalidSamples,
     #[error("animation keyframe rotation must be non-zero and finite")]
     InvalidRotation,
     #[error(
@@ -36,180 +43,346 @@ enum AnimationError {
 }
 
 pub(super) fn encode(
-    scene: &ValidatedScene,
+    scene: &Scene,
     ctx: &ImportContext<'_>,
     nodes: &[ModelNode],
+    instance_nodes: &[usize],
     products: &mut Vec<ImportedProduct>,
 ) -> Result<Vec<AssetProductRef>, ImportError> {
-    if scene.animation_clip_count() == 0 {
-        return Ok(Vec::new());
-    }
-
-    let targets: HashMap<_, _> = scene
-        .nodes()
-        .zip(nodes)
-        .map(|(node, model)| (node.id(), model.id))
-        .collect();
     let mut name_counts = HashMap::new();
-    for name in scene.animation_clips().filter_map(|clip| clip.name()) {
+    for name in scene
+        .animations
+        .iter()
+        .filter_map(|clip| clip.name.as_deref())
+    {
         *name_counts.entry(name).or_insert(0_usize) += 1;
     }
-    scene
-        .animation_clips()
-        .enumerate()
-        .map(|(index, clip)| {
-            let units_per_second = match clip.time_domain() {
-                AnimationTimeDomain::Seconds => 1.0,
-                AnimationTimeDomain::Frames { rate }
-                | AnimationTimeDomain::Ticks { rate: Some(rate) } => rate,
-                AnimationTimeDomain::Ticks { rate: None } => {
-                    return Err(ImportError::adapter(AnimationError::MissingTickRate));
-                }
-            };
-            let tracks = clip
-                .channels()
-                .map(|channel| track(channel, &targets, units_per_second))
-                .collect::<Result<Vec<_>, _>>()?;
-            let duration = time(clip.duration(), units_per_second)?.max(Duration::from_nanos(1));
-            let animation = PropertyAnimationClip::new(
-                duration,
-                PropertyPlaybackMode::Once,
-                tracks,
-                Vec::new(),
-            )
-            .map_err(ImportError::adapter)?;
-            let key = match clip
-                .name()
-                .filter(|&name| !name.is_empty() && name_counts[name] == 1)
+    let encoded = scene
+        .animations_iter()
+        .map(|(id, clip)| {
+            let animation = encode_clip(clip, nodes, instance_nodes)?;
+            let key = if let Some(index) = animation_source_index(scene, id) {
+                unique_animation_name(scene, id).map_or_else(
+                    || format!("animation:gltf:{index}"),
+                    |name| format!("animation:name:{name}"),
+                )
+            } else if let Some(name) = clip
+                .name
+                .as_deref()
+                .filter(|&name| !name.is_empty() && name_counts.get(name) == Some(&1))
             {
-                Some(name) => format!("animation:name:{name}"),
-                None => format!("animation:index:{index}"),
+                format!("animation:name:{name}")
+            } else {
+                format!("animation:index:{}", id.index())
             };
             let reference = ctx.named_subproduct(&key)?;
-            products.push(ImportedProduct::new(
+            Ok(ImportedProduct::new(
                 reference,
                 NpakEntryKind::PropertyAnimation,
                 animation.encode_cooked().map_err(ImportError::adapter)?,
                 Vec::new(),
-            ));
-            Ok(reference)
-        })
-        .collect()
-}
-
-fn track(
-    channel: AnimationChannelRef<'_>,
-    targets: &HashMap<NodeId, EntityUuid>,
-    units_per_second: f64,
-) -> Result<PropertyTrack, ImportError> {
-    let (node, field) = match channel.target() {
-        AnimationTarget::NodeTranslation(node) => (node, "translation"),
-        AnimationTarget::NodeRotation(node) => (node, "rotation"),
-        AnimationTarget::NodeScale(node) => (node, "scale"),
-        AnimationTarget::MeshInstanceMorphWeights(_) => {
-            return Err(ImportError::adapter(AnimationError::MorphWeights));
-        }
-    };
-    let target = targets
-        .get(&node)
-        .copied()
-        .ok_or_else(|| ImportError::adapter(AnimationError::MissingNode))?;
-    if [channel.pre_extrapolation(), channel.post_extrapolation()]
-        .into_iter()
-        .any(|mode| {
-            !matches!(
-                mode,
-                AnimationExtrapolation::SourceDefault | AnimationExtrapolation::Constant
-            )
-        })
-    {
-        return Err(ImportError::adapter(AnimationError::Extrapolation));
-    }
-    let easing = match channel.interpolation() {
-        AnimationInterpolation::Step => Easing::Step,
-        AnimationInterpolation::Linear | AnimationInterpolation::CubicSpline => Easing::Linear,
-    };
-    let width = channel.value_width();
-    let tangents = channel.in_tangents().zip(channel.out_tangents());
-    let keys = channel
-        .key_times()
-        .iter()
-        .zip(channel.values().chunks_exact(width))
-        .enumerate()
-        .map(|(index, (&at, value))| {
-            let value = if width == 4 {
-                KeyframeValue::Quat(normalize_rotation(value)?)
-            } else {
-                KeyframeValue::Vec3(Vec3::from_slice(value))
-            };
-            let mut key = PropertyKeyframe::new(time(at, units_per_second)?, value, easing);
-            if let Some((incoming, outgoing)) = tangents {
-                let range = index * width..(index + 1) * width;
-                key = key.with_tangents(
-                    tangent(&incoming[range.clone()], units_per_second),
-                    tangent(&outgoing[range], units_per_second),
-                );
-            }
-            Ok(key)
+            ))
         })
         .collect::<Result<Vec<_>, ImportError>>()?;
-    PropertyTrack::new(
-        Some(target),
-        ComponentTypeId::new(Transform3d::COMPONENT_ID),
-        ComponentFieldPath::from_fields([field]),
-        keys,
-    )
-    .map_err(|error| match error {
-        // Baozi has already verified that source times are strictly increasing.
-        PropertyAnimationClipError::KeyframeOrder(index) => {
-            ImportError::adapter(AnimationError::TimestampCollision { field, index })
-        }
-        error => ImportError::adapter(error),
-    })
+    let references = encoded.iter().map(|product| product.reference).collect();
+    products.extend(encoded);
+    Ok(references)
 }
 
-fn normalize_rotation(value: &[f32]) -> Result<Quat, ImportError> {
+fn encode_clip(
+    clip: &AnimationClip,
+    nodes: &[ModelNode],
+    instance_nodes: &[usize],
+) -> Result<PropertyAnimationClip, ImportError> {
+    let duration = time(clip.duration)?.max(Duration::from_nanos(1));
+    let mut tracks = Vec::new();
+    let mut keyframe_count = 0_usize;
+    for channel in &clip.channels {
+        let width = match &channel.values {
+            AnimationValues::MorphWeights { target_count, .. } => *target_count,
+            _ => 1,
+        };
+        keyframe_count =
+            keyframe_count.saturating_add(channel.timestamps.len().saturating_mul(width));
+        // Bound scalar expansion before allocating the tracks validated by the NPAN codec.
+        for (what, actual, maximum) in [
+            (
+                "tracks",
+                tracks.len().saturating_add(width),
+                MAX_PROPERTY_ANIMATION_TRACKS,
+            ),
+            (
+                "clip keyframes",
+                keyframe_count,
+                MAX_PROPERTY_ANIMATION_KEYFRAMES,
+            ),
+        ] {
+            if actual > maximum {
+                return Err(ImportError::adapter(PropertyAnimationClipError::Limit {
+                    what,
+                    actual,
+                    maximum,
+                }));
+            }
+        }
+        let timing = ChannelTiming::new(channel, clip.duration)?;
+        append_tracks(channel, &timing, nodes, instance_nodes, &mut tracks)?;
+    }
+    PropertyAnimationClip::new(duration, PropertyPlaybackMode::Once, tracks, Vec::new())
+        .map_err(ImportError::adapter)
+}
+
+fn append_tracks(
+    channel: &AnimationChannel,
+    timing: &ChannelTiming,
+    nodes: &[ModelNode],
+    instance_nodes: &[usize],
+    tracks: &mut Vec<PropertyTrack>,
+) -> Result<(), ImportError> {
+    use AnimationTarget::{
+        MeshInstanceMorphWeights, NodeEulerRotation, NodeRotation, NodeScale, NodeTranslation,
+        Pointer, SparseMorphWeight,
+    };
+
+    match (&channel.target, &channel.values) {
+        (target @ (NodeTranslation(node) | NodeScale(node)), AnimationValues::Vec3(values)) => {
+            let field = match target {
+                NodeTranslation(_) => "translation",
+                _ => "scale",
+            };
+            timing.check_samples(1, values.len())?;
+            tracks.push(timing.track(
+                node_target(nodes, *node)?,
+                TrackField::Transform(field),
+                |sample, _| Ok(KeyframeValue::Vec3(Vec3::from_array(values[sample]))),
+            )?);
+        }
+        (NodeRotation(node), AnimationValues::Quat(values)) => {
+            timing.check_samples(1, values.len())?;
+            tracks.push(timing.track(
+                node_target(nodes, *node)?,
+                TrackField::Transform("rotation"),
+                |sample, derivative| {
+                    let value = values[sample];
+                    if derivative {
+                        Ok(KeyframeValue::Vec4(Vec4::from_array(value)))
+                    } else {
+                        Ok(KeyframeValue::Quat(normalize_rotation(value)?))
+                    }
+                },
+            )?);
+        }
+        (
+            MeshInstanceMorphWeights(instance),
+            AnimationValues::MorphWeights {
+                target_count,
+                values,
+            },
+        ) => {
+            let target = instance_target(nodes, instance_nodes, *instance)?;
+            timing.check_samples(*target_count, values.len())?;
+            let width = u32::try_from(*target_count).map_err(ImportError::adapter)?;
+            for index in 0..width {
+                tracks.push(
+                    timing.track(target, TrackField::Weight(index), |sample, _| {
+                        Ok(KeyframeValue::F32(
+                            values[sample * target_count + index as usize],
+                        ))
+                    })?,
+                );
+            }
+        }
+        (
+            SparseMorphWeight {
+                instance,
+                target_index,
+            },
+            AnimationValues::Scalar(values),
+        ) => {
+            let target = instance_target(nodes, instance_nodes, *instance)?;
+            timing.check_samples(1, values.len())?;
+            tracks.push(
+                timing.track(target, TrackField::Weight(*target_index), |sample, _| {
+                    Ok(KeyframeValue::F32(values[sample]))
+                })?,
+            );
+        }
+        (NodeEulerRotation { .. }, _) => {
+            return Err(ImportError::adapter(AnimationError::UnsupportedTarget(
+                "Euler rotation",
+            )));
+        }
+        (Pointer(_), _) => {
+            return Err(ImportError::adapter(AnimationError::UnsupportedTarget(
+                "pointer",
+            )));
+        }
+        (
+            NodeTranslation(_)
+            | NodeScale(_)
+            | NodeRotation(_)
+            | MeshInstanceMorphWeights(_)
+            | SparseMorphWeight { .. },
+            _,
+        ) => {
+            return Err(ImportError::adapter(AnimationError::InvalidSamples));
+        }
+        _ => {
+            return Err(ImportError::adapter(AnimationError::UnsupportedTarget(
+                "unknown",
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn node_target(nodes: &[ModelNode], id: NodeId) -> Result<EntityUuid, ImportError> {
+    nodes
+        .get(id.index())
+        .map(|node| node.id)
+        .ok_or_else(|| ImportError::adapter(AnimationError::MissingNode(id)))
+}
+
+fn instance_target(
+    nodes: &[ModelNode],
+    instance_nodes: &[usize],
+    id: MeshInstanceId,
+) -> Result<EntityUuid, ImportError> {
+    instance_nodes
+        .get(id.index())
+        .and_then(|&row| nodes.get(row))
+        .map(|node| node.id)
+        .ok_or_else(|| ImportError::adapter(AnimationError::MissingInstance(id)))
+}
+
+enum TrackField {
+    Transform(&'static str),
+    Weight(u32),
+}
+
+struct ChannelTiming {
+    times: Vec<Duration>,
+    easing: Easing,
+    cubic: bool,
+}
+
+impl ChannelTiming {
+    fn new(channel: &AnimationChannel, clip_duration: f64) -> Result<Self, ImportError> {
+        if channel.extrapolation != AnimationExtrapolation::Clamp
+            && (channel.timestamps.first() != Some(&0.0)
+                || channel.timestamps.last() != Some(&clip_duration))
+        {
+            return Err(ImportError::adapter(AnimationError::Extrapolation(
+                channel.extrapolation,
+            )));
+        }
+        let (easing, cubic) = match channel.interpolation {
+            AnimationInterpolation::Step => (Easing::Step, false),
+            AnimationInterpolation::Linear | AnimationInterpolation::Slerp => {
+                (Easing::Linear, false)
+            }
+            AnimationInterpolation::CubicSpline => (Easing::Linear, true),
+            mode => return Err(ImportError::adapter(AnimationError::Interpolation(mode))),
+        };
+        let times = channel
+            .timestamps
+            .iter()
+            .copied()
+            .map(time)
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            times,
+            easing,
+            cubic,
+        })
+    }
+
+    fn stride(&self) -> usize {
+        if self.cubic { 3 } else { 1 }
+    }
+
+    fn check_samples(&self, width: usize, len: usize) -> Result<(), ImportError> {
+        let expected = self
+            .times
+            .len()
+            .checked_mul(self.stride())
+            .and_then(|samples| samples.checked_mul(width));
+        if width == 0 || expected != Some(len) {
+            return Err(ImportError::adapter(AnimationError::InvalidSamples));
+        }
+        Ok(())
+    }
+
+    fn track(
+        &self,
+        target: EntityUuid,
+        field: TrackField,
+        sample: impl Fn(usize, bool) -> Result<KeyframeValue, ImportError>,
+    ) -> Result<PropertyTrack, ImportError> {
+        let (component, field, path) = match field {
+            TrackField::Transform(field) => (
+                Transform3d::COMPONENT_ID,
+                field,
+                ComponentFieldPath::from_fields([field]),
+            ),
+            TrackField::Weight(index) => (
+                MorphWeights3d::COMPONENT_ID,
+                "weights",
+                ComponentFieldPath::new([
+                    ComponentFieldPathSegment::field("weights"),
+                    ComponentFieldPathSegment::index(index),
+                ]),
+            ),
+        };
+        let stride = self.stride();
+        let mut keys = Vec::with_capacity(self.times.len());
+        for (index, &at) in self.times.iter().enumerate() {
+            let first = index * stride;
+            let value = sample(first + stride / 2, false)?;
+            let key = PropertyKeyframe::new(at, value, self.easing);
+            keys.push(if self.cubic {
+                // Baozi stores [incoming, value, outgoing] and derivatives are already per second.
+                key.with_tangents(sample(first, true)?, sample(first + 2, true)?)
+            } else {
+                key
+            });
+        }
+        PropertyTrack::new(Some(target), ComponentTypeId::new(component), path, keys).map_err(
+            |error| match error {
+                // Baozi has already checked that the source times are strictly increasing.
+                PropertyAnimationClipError::KeyframeOrder(index) => {
+                    ImportError::adapter(AnimationError::TimestampCollision { field, index })
+                }
+                error => ImportError::adapter(error),
+            },
+        )
+    }
+}
+
+fn normalize_rotation(value: [f32; 4]) -> Result<Quat, ImportError> {
     // Widen before measuring length so the squares of finite f32 values fit in range.
-    Vec4::from_slice(value)
+    Vec4::from_array(value)
         .as_dvec4()
         .try_normalize()
         .map(|rotation| Quat::from_vec4(rotation.as_vec4()))
         .ok_or_else(|| ImportError::adapter(AnimationError::InvalidRotation))
 }
 
-fn tangent(value: &[f32], units_per_second: f64) -> KeyframeValue {
-    let per_second = |component: f32| (f64::from(component) * units_per_second) as f32;
-    if let &[x, y, z, w] = value {
-        KeyframeValue::Vec4(Vec4::new(
-            per_second(x),
-            per_second(y),
-            per_second(z),
-            per_second(w),
-        ))
-    } else {
-        KeyframeValue::Vec3(Vec3::new(
-            per_second(value[0]),
-            per_second(value[1]),
-            per_second(value[2]),
-        ))
-    }
-}
-
-fn time(value: f64, units_per_second: f64) -> Result<Duration, ImportError> {
-    Duration::try_from_secs_f64(value / units_per_second).map_err(ImportError::adapter)
+fn time(seconds: f64) -> Result<Duration, ImportError> {
+    Duration::try_from_secs_f64(seconds).map_err(ImportError::adapter)
 }
 
 #[cfg(test)]
 #[test]
 fn zero_animation_rotation_returns_an_import_error() {
-    let error = normalize_rotation(&[0.0; 4]).unwrap_err();
+    let error = normalize_rotation([0.0; 4]).unwrap_err();
     assert!(
         error
             .to_string()
             .contains("animation keyframe rotation must be non-zero")
     );
     assert_eq!(
-        normalize_rotation(&[0.0, 0.0, 0.0, 2.0]).unwrap(),
+        normalize_rotation([0.0, 0.0, 0.0, 2.0]).unwrap(),
         Quat::IDENTITY
     );
 }
@@ -219,7 +392,7 @@ fn zero_animation_rotation_returns_an_import_error() {
 fn animation_rotation_normalization_handles_extreme_finite_magnitudes() {
     for magnitude in [f32::from_bits(1), f32::MAX] {
         assert_eq!(
-            normalize_rotation(&[magnitude; 4]).unwrap(),
+            normalize_rotation([magnitude; 4]).unwrap(),
             Quat::from_xyzw(0.5, 0.5, 0.5, 0.5),
         );
     }
