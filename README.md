@@ -5,9 +5,9 @@ Night Relay 2D reference game and the Relay Vault 3D reference game. APIs and pr
 are still evolving.
 
 Rust is the complete first-party game-authoring language, with `bevy_ecs` as the simulation substrate.
-The v2 refactor develops the standalone game runtime and desktop editor as separate products.
+The standalone game runtime and editor share an engine and ship as separate products.
 See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), and
-[v2 master plan](docs/plans/v2-refactor-master-plan.md).
+[unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md).
 
 ## Current Product Slice
 
@@ -33,7 +33,7 @@ See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), 
 | macOS | Metal | CoreAudio | GameController and CoreHaptics for supported controllers | Apple M4 passed native rendering and CoreAudio. Physical controller and rumble verification pending. |
 
 See the [release verification record](docs/plans/v2-refactor-master-plan.md#v010-release-candidate)
-for the exercised paths and remaining release gates.
+for the exercised paths and hardware coverage at that source cut.
 
 ## Requirements
 
@@ -239,7 +239,7 @@ cargo run --locked --manifest-path examples/fret-bridge/Cargo.toml -- --verify-g
 - `examples/fret-bridge/` and `examples/shared-viewport/` demonstrate external UI and shared GPU hosting.
 - [`docs/guides/`](docs/guides/) contains game and editor guides.
 - [`docs/architecture/`](docs/architecture/overview.md) contains the v2 architecture and accepted ADRs.
-- [`docs/plans/`](docs/plans/v2-refactor-master-plan.md) contains the active roadmap and phase gates.
+- The [unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md) contains the active milestone gates.
 - [`CHANGELOG.md`](CHANGELOG.md) describes release changes and migration steps.
 
 The `legacy/v0-imgui-reference` tag contains the previous editor, reference game, two-level game,

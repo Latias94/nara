@@ -1,11 +1,8 @@
-# Nara and Open-GPUI v2 refactor
+# Nara and Open-GPUI v2 verification record
 
-Run Phases 0 through 5 in order. Verify each exit gate and commit the completed phase with
-Conventional Commits before starting the next. [The architecture overview](../architecture/overview.md)
-indexes the accepted decisions. Use the detailed specs in the v2 handoff bundle for implementation.
-`04_rfc1_rfc3_rfc5_gpu_editor_ui_seams.md` covers GPU and editor integration,
-`05_rfc2_core_runtime_api_and_scale_seams.md` covers runtime, and
-`06_rfc4_schema_scene_prefab_and_cook_spec.md` covers authoring and cooked formats.
+This record preserves the original phase contracts and the results collected during qualification.
+The [unified engine roadmap](v0.1.0-unified-engine-master-plan.md) owns current development and
+release gates. The [architecture overview](../architecture/overview.md) indexes the accepted decisions.
 
 | Repository | Refactor branch | v0 baseline |
 | --- | --- | --- |
@@ -1188,11 +1185,8 @@ four-shield snapshot. The first run hit the probe's four-minute build timeout. T
 passed after a separate build populated the Play cache. Strict editor Clippy and all 52 editor
 tests passed on Windows.
 
-Run the full hosted matrix without Cargo cache restore or save with
-`gh workflow run ci.yml --ref refactor/v2-clean-architecture -f cold=true`.
-Release sign-off requires native Linux hardware results, macOS physical GameController input and
-CoreHaptics output, and a timed cold hosted run of the release candidate. Tag `v0.1.0` after those
-gates pass.
+Native Linux hardware and physical macOS GameController and CoreHaptics output were still open
+at this source cut. The new roadmap owns desktop and browser qualification for `v0.1.0`.
 
 ## Open-GPUI packages
 

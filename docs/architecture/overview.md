@@ -1,8 +1,9 @@
 # Nara v2 architecture
 
-Nara builds a Rust-first game engine with a standalone desktop game runtime and a separate editor.
-This overview describes the target architecture. Follow the [master plan](../plans/v2-refactor-master-plan.md)
-for implementation order and phase gates. The `legacy/v0-imgui-reference` tag preserves v0 history.
+Nara builds a Rust-first 2D and 3D game engine with a standalone game runtime and a separate editor.
+This overview describes the current implementation. The [unified engine roadmap](../plans/v0.1.0-unified-engine-master-plan.md)
+covers WebGPU export, adoption of Fret in games, and the Fret and Dockspace editor. The
+[v2 verification record](../plans/v2-refactor-master-plan.md) preserves the earlier qualification results.
 
 ## Products
 
@@ -11,10 +12,11 @@ for implementation order and phase gates. The `legacy/v0-imgui-reference` tag pr
   overlay. Shipping games run independently of editor tooling and Open-GPUI. Night Relay
   qualifies 2D authoring and delivery, and Relay Vault qualifies a code-first 3D game built
   around cooked assets and fixed simulation.
-- **Editor** uses Open-GPUI Mode A for desktop windows, events, IME, AccessKit, and floating
+- **Editor** currently uses Open-GPUI Mode A for desktop windows, events, IME, AccessKit, and floating
   `dockspace` panes. A single WGPU device and queue serve the UI and Nara viewport passes. The
   editor imports pooled viewport textures without copying them. The standalone game launched by Play
-  runs in a supervised process with its own runtime.
+  runs in a supervised process with its own runtime. The current shell is frozen until its
+  replacement in M15.
 
 ## Workspace ownership
 

@@ -7,8 +7,8 @@ Before editing:
 1. Run `git status --short --branch` and preserve concurrent changes.
 2. Read [the strategy](STRATEGY.md) for product scope and [the architecture overview](docs/architecture/overview.md)
    for the accepted v2 ADRs. Read the ADRs that govern the boundaries you change.
-3. For v2 refactor work, read the current phase and its gates in [the master plan](docs/plans/v2-refactor-master-plan.md).
-   Consult the `legacy/v0-imgui-reference` tag for v0 history.
+3. Read the current milestone and its exit gates in the [unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md).
+   Use the [v2 verification record](docs/plans/v2-refactor-master-plan.md) for historical results.
 
 ## Architecture
 
@@ -21,7 +21,7 @@ Before editing:
 - Return errors and clean up owned resources. Forbid library `std::process::abort()` and GPU leaks
   through `mem::forget`.
 - Keep games free of editor and Open-GPUI dependencies. Keep `nara_editor_core` UI-framework independent.
-  Use one resolved `wgpu` version and source revision in both repositories.
+  Keep one crates.io `wgpu` version across integrations. Keep the Open-GPUI editor frozen until M15.
 - Keep the root facade within 1,500 lines, treat 30,000 lines per crate as a review threshold, and
   target cold CI below 15 minutes. Keep one active roadmap and at most 25 active documents.
 
