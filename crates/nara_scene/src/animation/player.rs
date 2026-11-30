@@ -7,7 +7,7 @@ use bevy_ecs::{
     error::{BevyError, warn},
     prelude::{
         Commands, Local, Message, Messages, Or, Query, QueryState, Res, ResMut, Resource, With,
-        World,
+        Without, World,
     },
     schedule::{IntoScheduleConfigs, SystemSet},
     world::EntityWorldMut,
@@ -36,7 +36,8 @@ use crate::{
 
 use super::{
     AnimationTargetEntities, AnimationTargetScope, KeyframeValue, PropertyAnimationClip,
-    PropertyAnimationLoader, PropertyPlaybackMode,
+    PropertyAnimationLoader, PropertyMarker, PropertyPlaybackMode,
+    graph::{self, AnimationEvent, AnimationGraph, AnimationGraphPlayer},
 };
 
 mod blend;
@@ -44,6 +45,7 @@ mod playback;
 #[cfg(test)]
 mod tests;
 
+pub(super) use blend::BlendValue;
 use playback::Playback;
 
 const ID: PluginId = PluginId::new("nara.property-animation");
@@ -283,6 +285,8 @@ impl Plugin for AnimationPlugin {
         PropertyAnimationLoader::register(app)?
             .init_resource::<PropertyAppliers>()?
             .init_resource::<Messages<PropertyAnimationEvent>>()?
+            .init_resource::<Assets<AnimationGraph>>()?
+            .init_resource::<Messages<AnimationEvent>>()?
             .add_systems(
                 CoreStage::TaskUpdate,
                 hydrate_players
@@ -305,16 +309,21 @@ impl Plugin for AnimationPlugin {
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
-                advance_fixed.in_set(AnimationSet::Fixed),
+                (advance_fixed, graph::advance_fixed)
+                    .chain()
+                    .in_set(AnimationSet::Fixed),
             )?
             .add_systems(
                 CoreStage::Update,
-                advance_virtual.in_set(AnimationSet::Virtual),
+                (advance_virtual, graph::advance_virtual)
+                    .chain()
+                    .in_set(AnimationSet::Virtual),
             )?
             .add_systems(FrameCleanup, |world: &mut World| {
                 world
                     .resource_mut::<Messages<PropertyAnimationEvent>>()
-                    .update()
+                    .update();
+                world.resource_mut::<Messages<AnimationEvent>>().update();
             })?;
         Ok(())
     }
@@ -482,7 +491,7 @@ pub type ApplyProperty = fn(
     &KeyframeValue,
 ) -> Result<PropertyWrite, PropertyAnimationError>;
 
-type CommitProperty = Box<dyn FnOnce(&mut World)>;
+pub(super) type CommitProperty = Box<dyn FnOnce(&mut World)>;
 
 /// The result of preparing a typed property write against an immutable world.
 pub enum PreparedPropertyWrite {
@@ -666,8 +675,16 @@ fn apply_properties<'a, T: Copy>(
     immediate: bool,
     resolve_target: impl Fn(&World, T) -> Result<Option<Entity>, PropertyAnimationError>,
 ) -> Result<bool, PropertyAnimationError> {
+    if !immediate {
+        let Some(writes) = stage_properties(world, samples, resolve_target)? else {
+            return Ok(false);
+        };
+        for write in writes {
+            write(world);
+        }
+        return Ok(true);
+    }
     let mut staged = HashMap::new();
-    let mut writes = Vec::new();
     for sample in samples {
         let Some(target) = resolve_target(world, sample.target)? else {
             return Ok(false);
@@ -677,11 +694,6 @@ fn apply_properties<'a, T: Copy>(
             .get_resource::<PropertyAppliers>()
             .and_then(|appliers| appliers.get(sample.component));
         if let Some(PropertyApplier::Custom(write)) = applier {
-            if !immediate {
-                return Err(PropertyAnimationError::UnpreparedBlendApplier(
-                    sample.component.clone(),
-                ));
-            }
             match write(world, target, sample.path, sample.value.as_ref())? {
                 PropertyWrite::Applied => continue,
                 PropertyWrite::Waiting => return Ok(false),
@@ -689,19 +701,40 @@ fn apply_properties<'a, T: Copy>(
             }
         }
         match prepare_property(world, target, &sample, applier, &mut staged)? {
-            PreparedPropertyWrite::Ready(write) if immediate => write(world),
-            PreparedPropertyWrite::Ready(write) => writes.push(write),
+            PreparedPropertyWrite::Ready(write) => write(world),
             PreparedPropertyWrite::Unchanged | PreparedPropertyWrite::Unhandled => {}
             PreparedPropertyWrite::Waiting => return Ok(false),
         }
-        if immediate {
-            staged.clear();
-        }
-    }
-    for write in writes {
-        write(world);
+        staged.clear();
     }
     Ok(true)
+}
+
+pub(super) fn stage_properties<'a, T: Copy>(
+    world: &World,
+    samples: impl Iterator<Item = PropertySample<'a, T>>,
+    resolve_target: impl Fn(&World, T) -> Result<Option<Entity>, PropertyAnimationError>,
+) -> Result<Option<Vec<CommitProperty>>, PropertyAnimationError> {
+    let mut staged = HashMap::new();
+    let mut writes = Vec::new();
+    let appliers = world.get_resource::<PropertyAppliers>();
+    for sample in samples {
+        let Some(target) = resolve_target(world, sample.target)? else {
+            return Ok(None);
+        };
+        let applier = appliers.and_then(|appliers| appliers.get(sample.component));
+        if matches!(applier, Some(PropertyApplier::Custom(_))) {
+            return Err(PropertyAnimationError::UnpreparedBlendApplier(
+                sample.component.clone(),
+            ));
+        }
+        match prepare_property(world, target, &sample, applier, &mut staged)? {
+            PreparedPropertyWrite::Ready(write) => writes.push(write),
+            PreparedPropertyWrite::Unchanged | PreparedPropertyWrite::Unhandled => {}
+            PreparedPropertyWrite::Waiting => return Ok(None),
+        }
+    }
+    Ok(Some(writes))
 }
 
 fn prepare_property<'a, T>(
@@ -977,7 +1010,7 @@ fn visibility_property(
     })))
 }
 
-type ActivePlayers = QueryState<Entity, With<AnimationPlayer>>;
+type ActivePlayers = QueryState<Entity, (With<AnimationPlayer>, Without<AnimationGraphPlayer>)>;
 
 pub(super) fn advance_fixed(
     world: &mut World,
@@ -1052,7 +1085,7 @@ fn advance_players(
     }
 }
 
-fn scene_target(
+pub(super) fn scene_target(
     world: &World,
     entity: Entity,
     authored: EntityUuid,
@@ -1075,7 +1108,11 @@ fn scene_target(
         .ok_or(PropertyAnimationError::MissingTarget(authored))
 }
 
-fn sample_time(elapsed: Duration, duration: Duration, mode: PropertyPlaybackMode) -> Duration {
+pub(super) fn sample_time(
+    elapsed: Duration,
+    duration: Duration,
+    mode: PropertyPlaybackMode,
+) -> Duration {
     let length = duration.as_nanos();
     if length == 0 || mode == PropertyPlaybackMode::Once {
         return elapsed.min(duration);
@@ -1102,13 +1139,30 @@ fn write_markers(
     before: Duration,
     after: Duration,
 ) {
-    if clip.markers().is_empty() {
+    visit_markers(clip, clip.mode(), first, before, after, |_, marker| {
+        events.write(PropertyAnimationEvent::Marker {
+            entity,
+            clip: clip_handle,
+            name: marker.name.clone(),
+        });
+    });
+}
+
+pub(super) fn visit_markers(
+    clip: &PropertyAnimationClip,
+    mode: PropertyPlaybackMode,
+    first: bool,
+    before: Duration,
+    after: Duration,
+    mut visit: impl FnMut(u128, &PropertyMarker),
+) {
+    let markers = clip.markers();
+    if markers.is_empty() {
         return;
     }
     let from = before.as_nanos();
     let to = after.as_nanos();
     let end = clip.duration().as_nanos();
-    let mode = clip.mode();
     let cycle = if mode == PropertyPlaybackMode::PingPong {
         end * 2
     } else {
@@ -1120,33 +1174,38 @@ fn write_markers(
     } else {
         (0, 0)
     };
+    let crosses_start = |offset| offset > from || first && offset == 0;
     let mut budget = MARKER_LIMIT_PER_TICK;
-    let mut emit = |offset, name: &str| {
-        if budget != 0 && offset <= to && (offset > from || first && offset == 0) {
-            budget -= 1;
-            events.write(PropertyAnimationEvent::Marker {
-                entity,
-                clip: clip_handle,
-                name: name.to_owned(),
-            });
-        }
-        budget != 0
-    };
     for index in first_cycle..=final_cycle {
         let start = index * cycle;
-        for marker in clip.markers() {
-            if !emit(start + marker.time.as_nanos(), &marker.name) {
+        let forward = |marker: &PropertyMarker| start + marker.time.as_nanos();
+        let lower = markers.partition_point(|marker| !crosses_start(forward(marker)));
+        let mut emit = |offset, marker: &PropertyMarker| {
+            visit(offset, marker);
+            budget -= 1;
+            budget != 0
+        };
+        for marker in &markers[lower..] {
+            let offset = forward(marker);
+            if offset > to {
+                break;
+            }
+            if !emit(offset, marker) {
                 return;
             }
         }
         if mode == PropertyPlaybackMode::PingPong {
-            for marker in clip
-                .markers()
-                .iter()
-                .rev()
-                .filter(|marker| !marker.time.is_zero() && marker.time < clip.duration())
-            {
-                if !emit(start + cycle - marker.time.as_nanos(), &marker.name) {
+            let interior_start = markers.partition_point(|marker| marker.time.is_zero());
+            let interior_end = markers.partition_point(|marker| marker.time < clip.duration());
+            let interior = &markers[interior_start..interior_end];
+            let backward = |marker: &PropertyMarker| start + cycle - marker.time.as_nanos();
+            let upper = interior.partition_point(|marker| crosses_start(backward(marker)));
+            for marker in interior[..upper].iter().rev() {
+                let offset = backward(marker);
+                if offset > to {
+                    break;
+                }
+                if !emit(offset, marker) {
                     return;
                 }
             }

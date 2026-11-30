@@ -196,6 +196,7 @@ pub mod prelude {
     pub use nara_scene::{
         animation::{
             AnimationClock, AnimationPlayer, Easing, KeyframeValue, PropertyAnimationClip, Tween2d,
+            graph::{AnimationEvent, AnimationGraph, AnimationGraphPlayer, RootMotion3d},
         },
         components::{AnimationSource, SpriteAnimatorSource, TilemapSource},
     };

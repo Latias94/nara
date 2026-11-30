@@ -2908,6 +2908,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
+ "spade",
  "tempfile",
  "thiserror 2.0.18",
  "uuid",

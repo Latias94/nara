@@ -42,9 +42,10 @@ Run `relay-vault` (`relay-vault.exe` on Windows) from the export directory. The 
 
 ## Engine paths
 
-The pilot uses a Baozi-cooked joint palette, multiple PBR materials, and three blended animation
-clips. The renderer uses 8× anisotropic sampling on the mipmapped albedo, HDR image-based
-lighting, cascaded directional and local shadows, 4× MSAA, and bloom with ACES tone mapping.
+The pilot uses a Baozi-cooked joint palette, multiple PBR materials, and an animation graph
+with Idle, Run, and Jump states. The renderer uses 8× anisotropic sampling on the mipmapped
+albedo, HDR image-based lighting, cascaded directional and local shadows, 4× MSAA, and bloom
+with ACES tone mapping.
 
 The model spawner assembles the rig, materials, and animation targets from the cooked model.
 With a mounted archive and `DefaultPlugins`, a game can request and spawn the same model in two lines.
@@ -56,7 +57,8 @@ let model = world.resource_mut::<AssetServer>().load_id::<ModelAsset>(robot_id)?
 let robot = world.spawn(ModelScene3d::new(model)).id();
 ```
 
-After the hierarchy is available, call `ModelAnimations::named` to look up the authored `Idle` clip.
+After the hierarchy is available, call `ModelAnimations::named` to look up authored clips for
+the graph. The pilot drives its state from the same grounded and running values used by the game.
 The lighting scene mounts a work-light prefab and overrides its intensity and position.
 
 The character controller queries triangle-mesh and convex geometry on fixed ticks. A CCD

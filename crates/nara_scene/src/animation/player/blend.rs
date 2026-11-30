@@ -36,14 +36,7 @@ pub(super) fn apply_blend<'a>(
         for (key, (entity, value)) in clip_fields {
             match fields.entry(key) {
                 Entry::Vacant(field) => {
-                    field.insert((
-                        entity,
-                        BlendValue {
-                            value,
-                            weight,
-                            samples: Samples::One,
-                        },
-                    ));
+                    field.insert((entity, BlendValue::new(value, weight)));
                 }
                 Entry::Occupied(mut field) => field.get_mut().1.add(key.2, value, weight)?,
             }
@@ -61,7 +54,7 @@ pub(super) fn apply_blend<'a>(
     apply_properties(world, samples, false, |_, target| Ok(Some(target)))
 }
 
-struct BlendValue<'a> {
+pub(in crate::animation) struct BlendValue<'a> {
     value: Cow<'a, KeyframeValue>,
     weight: f64,
     samples: Samples,
@@ -74,7 +67,15 @@ enum Samples {
 }
 
 impl<'a> BlendValue<'a> {
-    fn add(
+    pub(in crate::animation) fn new(value: Cow<'a, KeyframeValue>, weight: f64) -> Self {
+        Self {
+            value,
+            weight,
+            samples: Samples::One,
+        }
+    }
+
+    pub(in crate::animation) fn add(
         &mut self,
         path: &ComponentFieldPath,
         value: Cow<'a, KeyframeValue>,
@@ -128,7 +129,7 @@ impl<'a> BlendValue<'a> {
         self.weight += weight;
     }
 
-    fn finish(self) -> Cow<'a, KeyframeValue> {
+    pub(in crate::animation) fn finish(self) -> Cow<'a, KeyframeValue> {
         use KeyframeValue as Value;
 
         let channels = match self.samples {

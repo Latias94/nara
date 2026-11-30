@@ -67,12 +67,38 @@ cargo run --locked -p nara_project --features baozi-importer -- export ../my-gam
 ```
 
 Mount `.nara/game.npak` with `RuntimeAssetSource::from_npak` and install the cooked loaders.
-Load the primary `ModelAsset` by UUID. Use its product references with `load_asset_product_sync`
-to load `MeshAsset`, `Material3dAsset`, and `PropertyAnimationClip` handles. Add `Mesh3d` and
-`StandardMaterial` to model instances and use the scene animation player for clips. Relay Vault's
-[pilot setup](../../reference-game-3d/src/pilot.rs) shows those calls and a skinned hierarchy.
+Load the primary `ModelAsset` by UUID and attach `ModelScene3d` to spawn its mesh parts and rig.
+The spawned model exposes its cooked clips through `ModelAnimations::named`. Relay Vault's
+[pilot setup](../../reference-game-3d/src/pilot.rs) shows the skinned hierarchy and its graph.
 
 Keep `game.npak` alongside the exported executable. The archive holds runtime products and their
 dependencies. Cook keys the import cache by host platform and lets an importer use that platform
 when generating a product. Stock model products include a CPU upload fallback for GPUs without
 BC texture support. Export builds a native release executable for the current host.
+
+## Animate a rig and morph targets
+
+Construct an `AnimationGraph` in Rust from cooked `PropertyAnimationClip` handles. Add it with
+`add_asset` and attach an `AnimationGraphPlayer` to the model root. Each instance holds separate
+parameters and clocks. On the same entity, attaching a graph player suspends `AnimationPlayer`
+until the graph player is removed, including while the graph is paused or waiting for assets.
+`Blend1DNode` interpolates adjacent linear samples. `Blend2DNode` triangulates samples and
+projects exterior inputs onto the hull. A `StateMachineNode` uses typed parameter conditions,
+optional exit times, and timed transitions between its named states.
+
+Graph playback stages Schema-backed fields and registered prepared writers as one transaction.
+An immediate custom property writer causes a `CustomPropertyWriter` error. Convert such a field
+to a Schema component or register a prepared writer to drive it from a graph.
+
+Use `AddLayerNode` and a `BoneMask` for an upper-body animation over locomotion. The mask selects
+authored joint UUIDs. Additive layers apply changes from the layer's time-zero sample. Override
+layers interpolate toward the layer pose. A component field without an active writer retains its
+last value. The same evaluation writes transform and indexed `MorphWeights3d` tracks.
+
+Read `AnimationEvent` for markers such as footsteps. At each crossing the player multiplies the
+clip's blend-space, layer, and crossfade weights and compares the result to the marker threshold.
+The default is `0.5`. Set it to `0.0` to receive markers from every contributing clip. Use a
+fixed-clock player with `RootMotion3d` and have the controller call `take_delta` during the fixed
+step. The delta is relative to the starting root pose and can be composed with
+`RootMotionDelta::then`. Extracted translation and rotation leave the visual root at its existing
+transform.

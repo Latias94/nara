@@ -40,6 +40,9 @@ inspector, prefab overrides, and property animation. Use compact `PackedU16`, `P
   tracks. Unit quaternions use shortest-arc interpolation on eased tracks. Cubic derivatives use
   value units per second, and cubic rotation samples are normalized. Re-cook property animation
   clips to upgrade from version 1.
+- Runtime animation graphs compose NPAN clips using the same target scopes and Schema writers.
+  Games construct the shared graph asset in Rust and keep parameters, clocks, and root-motion
+  deltas on each instance. Marker messages and clocks advance after the pose writes succeed.
 - Place cooked products in a deterministic `.npak` archive. The `NPAK` version 2 directory uses
   a source UUID followed by a product UUID. A nil product UUID selects the primary product.
   Entries use raw, LZ4, or Zstd blocks and support independent reads. Use `UUID` and `UUID.UUID`

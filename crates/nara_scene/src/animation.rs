@@ -2,6 +2,8 @@
 
 mod clip;
 #[cfg(feature = "runtime")]
+pub mod graph;
+#[cfg(feature = "runtime")]
 mod player;
 mod targets;
 #[cfg(feature = "runtime")]

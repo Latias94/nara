@@ -2359,6 +2359,7 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_reflect",
+ "spade",
  "thiserror 2.0.21",
  "uuid",
 ]

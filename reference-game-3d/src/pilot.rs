@@ -1,11 +1,34 @@
 use std::{collections::HashSet, time::Duration};
 
 use nara::{
-    asset::{add_asset, image::AnisotropyClamp, load_asset_sync, model::ModelAsset},
-    ecs::{bevy_ecs::hierarchy::Children, schedule::IntoScheduleConfigs},
-    prelude::*,
-    render3d::{ModelAnimations, ModelInstance3d, ModelScene3d, resolve_image_product},
-    scene::animation::{AnimationSet, PropertyPlaybackMode},
+    app::{App, CoreStage},
+    asset::{
+        Handle, add_asset,
+        image::{AnisotropyClamp, ImageFormat},
+        load_asset_sync,
+        model::ModelAsset,
+    },
+    core::Vec3,
+    ecs::{
+        Entity, Query, Res, Resource, World, bevy_ecs::error::BevyError,
+        schedule::IntoScheduleConfigs,
+    },
+    render3d::{
+        MeshSkin3d, ModelAnimations, ModelInstance3d, ModelScene3d, StandardMaterial,
+        resolve_image_product,
+    },
+    scene::{
+        Name,
+        animation::{
+            AnimationClock, AnimationSet, PropertyAnimationClip, PropertyPlaybackMode,
+            graph::{
+                AnimCondition, AnimParam, AnimParameter, AnimationGraph, AnimationGraphError,
+                AnimationGraphPlayer, AnimationNode, AnimationState, ClipNode, StateMachineNode,
+                StateTransition,
+            },
+        },
+        spatial::{ChildOf, Children, Transform3d},
+    },
 };
 
 use crate::{
@@ -15,19 +38,8 @@ use crate::{
 
 const ROBOT: &str = "0193f300-657f-7000-8000-000000000001";
 const FADE: Duration = Duration::from_millis(140);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Motion {
-    Idle,
-    Run,
-    Jump,
-}
-
-#[derive(Component)]
-struct PilotAnimation {
-    clips: [Handle<PropertyAnimationClip>; 3],
-    current: Motion,
-}
+const GROUNDED: &str = "grounded";
+const RUNNING: &str = "running";
 
 #[derive(Resource)]
 pub(crate) struct PilotRig {
@@ -50,52 +62,80 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
     scene.overrides.albedo_anisotropy = Some(AnisotropyClamp::new(8)?);
     scene.instantiate(world, visuals)?;
     let rig_joints = validate_pilot(world, visuals)?;
-    let clips = [
-        animation(world, visuals, "Idle", PropertyPlaybackMode::Loop)?,
-        animation(world, visuals, "Run", PropertyPlaybackMode::Loop)?,
-        animation(world, visuals, "Jump", PropertyPlaybackMode::Once)?,
-    ];
-    let mut player = AnimationPlayer::new(clips[0]);
+    let animations = world
+        .get::<ModelAnimations>(visuals)
+        .ok_or("the pilot model has no animation references")?;
+    let clip = |name| {
+        animations
+            .named(name)
+            .ok_or_else(|| format!("Relay Vault's model has no {name} clip"))
+    };
+    let graph = pilot_graph(clip("Idle")?, clip("Run")?, clip("Jump")?)?;
+    let mut player = AnimationGraphPlayer::new(add_asset(world, graph)?);
     player.clock = AnimationClock::Virtual;
-    world.entity_mut(visuals).insert((
-        player,
-        PilotAnimation {
-            clips,
-            current: Motion::Idle,
-        },
-    ));
+    world.entity_mut(visuals).insert(player);
     world.insert_resource(PilotRig {
         player: visuals,
         joints: rig_joints,
     });
-    app.add_systems(Update, animate.before(AnimationSet::Virtual))?;
+    app.add_systems(CoreStage::Update, animate.before(AnimationSet::Virtual))?;
     Ok(())
 }
 
-fn animation(
-    world: &mut World,
-    model: Entity,
-    name: &str,
-    mode: PropertyPlaybackMode,
-) -> GameResult<Handle<PropertyAnimationClip>> {
-    let handle = world
-        .get::<ModelAnimations>(model)
-        .and_then(|clips| clips.named(name))
-        .ok_or_else(|| format!("Relay Vault's model has no {name} clip"))?;
-    if mode == PropertyPlaybackMode::Once {
-        return Ok(handle);
-    }
-    let clip = world
-        .resource::<Assets<PropertyAnimationClip>>()
-        .get(handle)
-        .ok_or("loaded animation is not resident")?;
-    let looped = PropertyAnimationClip::new(
-        clip.duration(),
-        mode,
-        clip.tracks().to_vec(),
-        clip.markers().to_vec(),
-    )?;
-    Ok(add_asset(world, looped)?)
+fn pilot_graph(
+    idle: Handle<PropertyAnimationClip>,
+    run: Handle<PropertyAnimationClip>,
+    jump: Handle<PropertyAnimationClip>,
+) -> Result<AnimationGraph, AnimationGraphError> {
+    use PropertyPlaybackMode::{Loop, Once};
+
+    const IDLE: usize = 0;
+    const RUN: usize = 1;
+    const JUMP: usize = 2;
+
+    let state = |name: &str, clip, mode| AnimationState {
+        name: name.into(),
+        node: ClipNode::new(clip).with_mode(mode).into(),
+    };
+    let condition = |parameter: &str, value| AnimCondition::Bool {
+        parameter: parameter.into(),
+        value,
+    };
+    let transition = |to, conditions, crossfade| StateTransition {
+        from: None,
+        to,
+        conditions,
+        exit_time: None,
+        crossfade,
+    };
+
+    AnimationGraph::new(
+        AnimationNode::StateMachine(StateMachineNode {
+            initial: IDLE,
+            states: vec![
+                state("Idle", idle, Loop),
+                state("Run", run, Loop),
+                state("Jump", jump, Once),
+            ],
+            transitions: vec![
+                transition(JUMP, vec![condition(GROUNDED, false)], Duration::ZERO),
+                transition(
+                    RUN,
+                    vec![condition(GROUNDED, true), condition(RUNNING, true)],
+                    FADE,
+                ),
+                transition(
+                    IDLE,
+                    vec![condition(GROUNDED, true), condition(RUNNING, false)],
+                    FADE,
+                ),
+            ],
+        }),
+        [
+            AnimParameter::new(GROUNDED, AnimParam::Bool(true)),
+            AnimParameter::new(RUNNING, AnimParam::Bool(false)),
+        ],
+    )
 }
 
 fn validate_pilot(world: &World, root: Entity) -> GameResult<Vec<Entity>> {
@@ -138,36 +178,34 @@ fn validate_pilot(world: &World, root: Entity) -> GameResult<Vec<Entity>> {
     Ok(joints)
 }
 
-fn animate(run: Res<Run>, mut animation: Query<(&mut PilotAnimation, &mut AnimationPlayer)>) {
-    for (mut state, mut player) in &mut animation {
-        if run.paused {
-            player.pause();
-            continue;
-        }
-        let next = if !run.grounded {
-            Motion::Jump
-        } else if run.running {
-            Motion::Run
-        } else {
-            Motion::Idle
-        };
-        if state.current != next {
-            state.current = next;
-            let clip = state.clips[next as usize];
-            if next == Motion::Jump {
-                player.play(clip);
-            } else {
-                player.cross_fade_to(clip, FADE);
-            }
-        } else {
-            player.resume();
-        }
+fn animate(
+    run: Res<Run>,
+    rig: Res<PilotRig>,
+    mut animation: Query<&mut AnimationGraphPlayer>,
+) -> Result<(), BevyError> {
+    let mut player = animation.get_mut(rig.player)?;
+    if run.paused {
+        player.pause();
+    } else {
+        player.set_parameter(GROUNDED, AnimParam::Bool(run.grounded))?;
+        player.set_parameter(RUNNING, AnimParam::Bool(run.running))?;
+        player.resume();
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use nara::input::ButtonTransitionPhase::{Pressed, Released};
+    use nara::{
+        DefaultPlugins,
+        app::FixedTime,
+        input::{
+            ButtonTransitionPhase::{Pressed, Released},
+            KeyCode,
+        },
+        reflect::{ComponentTypeId, Schema},
+        scene::animation::{Easing, KeyframeValue, PropertyKeyframe, PropertyTrack},
+    };
 
     use super::*;
     use crate::simulation::{self, key_edge};
@@ -178,36 +216,72 @@ mod tests {
         app.add_plugins(DefaultPlugins::headless())?;
         simulation::install(&mut app)?;
         let world = app.world_mut()?;
-        let make_clip =
-            |mode| PropertyAnimationClip::new(Duration::from_secs(1), mode, Vec::new(), Vec::new());
-        let idle = add_asset(world, make_clip(PropertyPlaybackMode::Loop)?)?;
-        let jump = add_asset(world, make_clip(PropertyPlaybackMode::Once)?)?;
-        let mut player = AnimationPlayer::new(idle);
+        let make_clip = |end_x| -> GameResult<PropertyAnimationClip> {
+            let duration = Duration::from_secs(1);
+            let key = |time, x| {
+                PropertyKeyframe::new(time, KeyframeValue::Vec3(Vec3::X * x), Easing::Linear)
+            };
+            let track = PropertyTrack::new(
+                None,
+                ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                "translation".parse()?,
+                vec![key(Duration::ZERO, 0.0), key(duration, end_x)],
+            )?;
+            Ok(PropertyAnimationClip::new(
+                duration,
+                PropertyPlaybackMode::Once,
+                vec![track],
+                vec![],
+            )?)
+        };
+        let idle = add_asset(world, make_clip(0.0)?)?;
+        let run = add_asset(world, make_clip(2.0)?)?;
+        let jump = add_asset(world, make_clip(1.0)?)?;
+        let graph = add_asset(world, pilot_graph(idle, run, jump)?)?;
+        let mut player = AnimationGraphPlayer::new(graph);
         player.clock = AnimationClock::Virtual;
-        let entity = world
-            .spawn((
-                player,
-                PilotAnimation {
-                    clips: [idle, idle, jump],
-                    current: Motion::Idle,
-                },
-            ))
-            .id();
-        app.add_systems(Update, animate.before(AnimationSet::Virtual))?;
+        let entity = world.spawn((Transform3d::default(), player)).id();
+        world.insert_resource(PilotRig {
+            player: entity,
+            joints: vec![],
+        });
+        app.add_systems(CoreStage::Update, animate.before(AnimationSet::Virtual))?;
 
         let step = FixedTime::DEFAULT_TIMESTEP;
         for _ in 0..12 {
             app.update_with_delta(step)?;
         }
-        let send_jump = |app: &mut App, phase| -> GameResult<()> {
+        let pose = |app: &App| app.world().get::<Transform3d>(entity).unwrap().translation;
+        let send_key = |app: &mut App, key, phase| -> GameResult<()> {
             app.world_mut()?
-                .write_message(key_edge(KeyCode::Space, phase))
+                .write_message(key_edge(key, phase))
                 .ok_or("input message queue is unavailable")?;
             Ok(())
         };
+        send_key(&mut app, KeyCode::KeyW, Pressed)?;
+        app.update_with_delta(step)?;
+        assert!(app.world().resource::<Run>().running);
+        assert_eq!(
+            app.world()
+                .get::<AnimationGraphPlayer>(entity)
+                .unwrap()
+                .current_state(),
+            Some("Run")
+        );
+        assert!(pose(&app).x > 0.0);
+        send_key(&mut app, KeyCode::KeyW, Released)?;
+        app.update_with_delta(step)?;
+
+        let send_jump =
+            |app: &mut App, phase| -> GameResult<()> { send_key(app, KeyCode::Space, phase) };
         send_jump(&mut app, Pressed)?;
         app.update_with_delta(step)?;
         assert!(!app.world().resource::<Run>().grounded);
+        let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+        assert_eq!(player.current_state(), Some("Jump"));
+        assert_eq!(player.state_elapsed(), Some(step));
+        let first_jump_pose = Vec3::X * step.as_secs_f32();
+        assert!(pose(&app).abs_diff_eq(first_jump_pose, 1e-6));
         send_jump(&mut app, Released)?;
         for _ in 0..60 {
             app.update_with_delta(step)?;
@@ -216,17 +290,18 @@ mod tests {
             }
         }
         assert!(app.world().resource::<Run>().grounded);
-        assert_eq!(
-            app.world().get::<AnimationPlayer>(entity).unwrap().clip(),
-            idle
-        );
+        let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+        assert_eq!(player.current_state(), Some("Idle"));
+        assert_eq!(player.state_elapsed(), Some(step));
+        assert!(pose(&app).x > first_jump_pose.x);
 
         send_jump(&mut app, Pressed)?;
         app.update_with_delta(step)?;
-        let player = app.world().get::<AnimationPlayer>(entity).unwrap();
+        let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
         assert!(!app.world().resource::<Run>().grounded);
-        assert_eq!(player.clip(), jump);
-        assert_eq!(player.elapsed(), step);
+        assert_eq!(player.current_state(), Some("Jump"));
+        assert_eq!(player.state_elapsed(), Some(step));
+        assert!(pose(&app).abs_diff_eq(first_jump_pose, 1e-6));
         Ok(())
     }
 }

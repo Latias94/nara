@@ -2538,6 +2538,7 @@ dependencies = [
  "nara_reflect",
  "ron",
  "serde",
+ "spade",
  "thiserror 2.0.18",
  "uuid",
 ]

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -12,6 +13,7 @@ use nara::{
         desktop::{DesktopPresentation, DesktopPresentedFrame},
         wgpu,
     },
+    scene::animation::graph::AnimationGraphPlayer,
 };
 
 use crate::{
@@ -80,7 +82,7 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
     renderer.adopt_passes(app.world_mut()?)?;
     let mut runtime = RuntimeInstance::start(app)?;
     let target = RenderFrameTarget::Image(image);
-    let mut motion_clips = Vec::new();
+    let mut motion_states = BTreeSet::new();
     let mut rest = Vec::new();
     let mut rest_joints = Vec::new();
     let mut airborne = false;
@@ -103,13 +105,24 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
         let world = runtime.world();
         let rig = world.resource::<PilotRig>();
         let player = world
-            .get::<AnimationPlayer>(rig.player)
-            .ok_or("pilot animation state is missing")?;
+            .get::<AnimationGraphPlayer>(rig.player)
+            .ok_or("pilot animation graph player is missing")?;
         if let Some(error) = player.error() {
-            return Err(format!("pilot animation rejected a clip: {error}").into());
+            return Err(format!("pilot animation graph failed: {error}").into());
         }
-        if !motion_clips.contains(&player.clip()) {
-            motion_clips.push(player.clip());
+        let state = match player.current_state() {
+            Some("Idle") => "Idle",
+            Some("Run") => "Run",
+            Some("Jump") => "Jump",
+            unexpected => {
+                return Err(format!("unexpected pilot animation state {unexpected:?}").into());
+            }
+        };
+        let age = player.state_elapsed();
+        if motion_states.insert(state) && state == "Jump" && age != Some(STEP) {
+            return Err(
+                format!("pilot entered Jump with state age {age:?}, expected {STEP:?}").into(),
+            );
         }
         if frame_index >= 32 {
             airborne |= !world.resource::<Run>().grounded;
@@ -130,7 +143,7 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
         }
         if frame_index == 17 {
             rest = read(&gpu, &output)?;
-            let colors = rest.iter().collect::<std::collections::BTreeSet<_>>();
+            let colors = rest.iter().collect::<BTreeSet<_>>();
             if colors.len() < 96 || rest.iter().any(|pixel| pixel[3] != 255) {
                 return Err(format!(
                     "Relay Vault produced only {} distinct pixels or incomplete coverage",
@@ -148,7 +161,7 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
         } else {
             wait(&gpu, output.report.submission)?;
         }
-        if frame_index == 17 || frame_index == 35 {
+        if matches!(frame_index, 17 | 31 | 35) {
             let pose = rig
                 .joints
                 .iter()
@@ -161,6 +174,14 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
                 .collect::<Result<Vec<_>, _>>()?;
             if frame_index == 17 {
                 rest_joints = pose;
+            } else if frame_index == 31 {
+                // The cooked run stride bends a knee well beyond the idle cycle's range.
+                let stride = rest_joints.iter().zip(&pose).any(|(rest, running)| {
+                    rest.rotation.dot(running.rotation).abs() < 10_f32.to_radians().cos()
+                });
+                if state != "Run" || !stride {
+                    return Err("the cooked pilot did not sample its Run stride before Jump".into());
+                }
             } else {
                 pose_changes = rest_joints
                     .iter()
@@ -174,7 +195,7 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
         }
         if frame_index >= 48
             && consecutive_warm >= MIN_WARM_FRAMES
-            && motion_clips.len() == 3
+            && motion_states.len() == 3
             && airborne
         {
             break;
@@ -182,16 +203,16 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
     }
     if consecutive_warm < MIN_WARM_FRAMES
         || changed_pixels < 300
-        || motion_clips.len() != 3
+        || motion_states.len() != 3
         || !airborne
         || pose_changes < 2
     {
-        return Err(format!("Relay Vault GPU probe: {consecutive_warm} consecutive warm frames, {changed_pixels} changed pixels, {} clips, airborne {airborne}, {pose_changes} changed joint poses", motion_clips.len()).into());
+        return Err(format!("Relay Vault GPU probe: {consecutive_warm} consecutive warm frames, {changed_pixels} changed pixels, states {motion_states:?}, airborne {airborne}, {pose_changes} changed joint poses").into());
     }
     renderer.check_errors()?;
     runtime.finish()?;
     println!(
-        "{:?}: Relay Vault rendered three pilot clips, {changed_pixels} changed pixels, and {consecutive_warm} consecutive frames without new GPU buffers or textures",
+        "{:?}: Relay Vault rendered Idle, Run, and Jump, with {pose_changes} changed joint poses, {changed_pixels} changed pixels, and {consecutive_warm} consecutive frames without new GPU buffers or textures",
         gpu.adapter().get_info().backend
     );
     Ok(())
