@@ -1,0 +1,326 @@
+use std::{
+    any::TypeId,
+    collections::{HashMap, HashSet},
+    sync::{Arc, Weak},
+};
+
+use nara_asset::{
+    Asset, AssetError, AssetId, AssetLoadError, AssetProductRef, AssetServer, AssetSlotRevision,
+    AssetState, AssetStates, AssetVersion, Assets, Handle, LoadState, NpakEntryKind,
+    image::ImageAsset,
+    load_asset_product_sync,
+    model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset},
+};
+use nara_ecs::{Resource, World};
+use nara_scene::animation::PropertyAnimationClip;
+
+use super::{ModelScene3d, ModelSceneError};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadMode {
+    Deferred,
+    Immediate,
+}
+
+pub(super) struct AssetSnapshot {
+    mount: Option<u64>,
+    assets: HashMap<ModelAssetHandle, AssetAvailability>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ModelAssetHandle {
+    Model(Handle<ModelAsset>),
+    Mesh(Handle<MeshAsset>),
+    Skeleton(Handle<SkeletonAsset>),
+    Animation(Handle<PropertyAnimationClip>),
+    Material(Handle<Material3dAsset>),
+    Image(Handle<ImageAsset>),
+}
+
+impl ModelAssetHandle {
+    fn id(self) -> AssetId {
+        match self {
+            Self::Model(handle) => handle.id(),
+            Self::Mesh(handle) => handle.id(),
+            Self::Skeleton(handle) => handle.id(),
+            Self::Animation(handle) => handle.id(),
+            Self::Material(handle) => handle.id(),
+            Self::Image(handle) => handle.id(),
+        }
+    }
+
+    fn revision(self, world: &World) -> Option<AssetSlotRevision> {
+        match self {
+            Self::Model(handle) => resident_revision(world, handle),
+            Self::Mesh(handle) => resident_revision(world, handle),
+            Self::Skeleton(handle) => resident_revision(world, handle),
+            Self::Animation(handle) => resident_revision(world, handle),
+            Self::Material(handle) => resident_revision(world, handle),
+            Self::Image(handle) => resident_revision(world, handle),
+        }
+    }
+}
+
+enum AssetAvailability {
+    Resident(AssetSlotRevision),
+    Unavailable(Option<(AssetVersion, LoadState)>),
+}
+
+impl AssetSnapshot {
+    pub(super) fn new(world: &World) -> Self {
+        Self {
+            mount: mount_generation(world),
+            assets: HashMap::new(),
+        }
+    }
+
+    pub(super) fn is_current(&self, world: &World) -> bool {
+        self.mount == mount_generation(world)
+            && self.assets.iter().all(|(&handle, observed)| {
+                match (observed, handle.revision(world)) {
+                    (AssetAvailability::Resident(previous), Some(current)) => *previous == current,
+                    (AssetAvailability::Unavailable(previous), None) => {
+                        previous.as_ref().map(|(version, state)| (*version, state))
+                            == asset_state(world, handle.id())
+                                .map(|state| (state.version(), state.load_state()))
+                    }
+                    _ => false,
+                }
+            })
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        world: &mut World,
+        request: &ModelScene3d,
+        mode: LoadMode,
+    ) -> Result<bool, ModelSceneError> {
+        let model_ready = self.record(world, ModelAssetHandle::Model(request.model));
+        if !model_ready {
+            let id = request.model.id();
+            if let Some(LoadState::Failed { message }) =
+                asset_state(world, id).map(AssetState::load_state)
+            {
+                return Err(ModelSceneError::FailedModel {
+                    id,
+                    message: message.clone(),
+                });
+            }
+            if mode == LoadMode::Immediate {
+                return Err(ModelSceneError::MissingModel(id));
+            }
+        }
+
+        let mut products = ProductLoads {
+            snapshot: self,
+            mode,
+            waiting: !model_ready,
+            requested: HashSet::new(),
+        };
+        let overrides = &request.overrides;
+        if let Some(material) = overrides.material
+            && products.ready(world, ModelAssetHandle::Material(material))?
+        {
+            products.material_images(world, material)?;
+        }
+        let dependencies = if let Some(model) = value(world, request.model) {
+            if let Some(id) = overrides.animation_root
+                && !model.nodes().iter().any(|node| node.id == id)
+            {
+                return Err(ModelSceneError::AnimationRoot(id));
+            }
+            model.dependencies().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        // Request all known links in this update, including textures from already resident materials.
+        for (reference, kind) in dependencies {
+            match kind {
+                NpakEntryKind::Mesh => {
+                    products.link(world, reference, ModelAssetHandle::Mesh)?;
+                }
+                NpakEntryKind::Skeleton => {
+                    products.link(world, reference, ModelAssetHandle::Skeleton)?;
+                }
+                NpakEntryKind::PropertyAnimation => {
+                    products.link(world, reference, ModelAssetHandle::Animation)?;
+                }
+                NpakEntryKind::Material3d => {
+                    if overrides.material.is_none()
+                        && let Some(material) =
+                            products.link(world, reference, ModelAssetHandle::Material)?
+                    {
+                        products.material_images(world, material)?;
+                    }
+                }
+                _ => return Err(AssetLoadError::from(AssetError::MissingKindLoader(kind)).into()),
+            }
+        }
+        Ok(!products.waiting)
+    }
+
+    fn record(&mut self, world: &World, handle: ModelAssetHandle) -> bool {
+        let revision = handle.revision(world);
+        let ready = revision.is_some();
+        let observed = revision.map_or_else(
+            || {
+                AssetAvailability::Unavailable(
+                    asset_state(world, handle.id())
+                        .map(|state| (state.version(), state.load_state().clone())),
+                )
+            },
+            AssetAvailability::Resident,
+        );
+        self.assets.insert(handle, observed);
+        ready
+    }
+}
+
+struct ProductLoads<'a> {
+    snapshot: &'a mut AssetSnapshot,
+    mode: LoadMode,
+    waiting: bool,
+    requested: HashSet<(AssetProductRef, TypeId)>,
+}
+
+impl ProductLoads<'_> {
+    fn link<T: Asset>(
+        &mut self,
+        world: &mut World,
+        reference: AssetProductRef,
+        typed: fn(Handle<T>) -> ModelAssetHandle,
+    ) -> Result<Option<Handle<T>>, ModelSceneError> {
+        if !self.requested.insert((reference, TypeId::of::<T>())) {
+            return Ok(None);
+        }
+        let handle = match self.mode {
+            LoadMode::Deferred => {
+                request_product(world, reference, AssetServer::load_linked_product)?
+            }
+            LoadMode::Immediate => load_asset_product_sync(world, reference)?,
+        };
+        Ok(self.ready(world, typed(handle))?.then_some(handle))
+    }
+
+    fn ready(&mut self, world: &World, handle: ModelAssetHandle) -> Result<bool, ModelSceneError> {
+        if self.snapshot.record(world, handle) {
+            return Ok(true);
+        }
+        let id = handle.id();
+        if let Some(LoadState::Failed { message }) =
+            asset_state(world, id).map(AssetState::load_state)
+        {
+            return Err(ModelSceneError::FailedProduct {
+                id,
+                message: message.clone(),
+            });
+        }
+        if self.mode == LoadMode::Immediate {
+            return Err(ModelSceneError::MissingProduct(id));
+        }
+        self.waiting = true;
+        Ok(false)
+    }
+
+    fn material_images(
+        &mut self,
+        world: &mut World,
+        handle: Handle<Material3dAsset>,
+    ) -> Result<(), ModelSceneError> {
+        let material = value(world, handle).ok_or(ModelSceneError::MissingProduct(handle.id()))?;
+        let images: Vec<_> = material.dependencies().map(|(image, _)| image).collect();
+        for image in images {
+            self.link(world, image, ModelAssetHandle::Image)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn mount_generation(world: &World) -> Option<u64> {
+    world
+        .get_resource::<AssetServer>()
+        .map(AssetServer::runtime_source_generation)
+}
+
+fn asset_state(world: &World, id: AssetId) -> Option<&AssetState> {
+    world.get_resource::<AssetStates>()?.state(id)
+}
+
+pub(super) fn value<T: Asset>(world: &World, handle: Handle<T>) -> Option<&T> {
+    world.get_resource::<Assets<T>>()?.get(handle)
+}
+
+fn resident_revision<T: Asset>(world: &World, handle: Handle<T>) -> Option<AssetSlotRevision> {
+    let assets = world.get_resource::<Assets<T>>()?;
+    assets
+        .contains_id(handle.id())
+        .then(|| assets.slot_revision(handle))
+}
+
+pub(super) fn request_product<T: Asset>(
+    world: &mut World,
+    reference: AssetProductRef,
+    queue: fn(&mut AssetServer, AssetProductRef) -> Result<Handle<T>, AssetError>,
+) -> Result<Handle<T>, AssetLoadError> {
+    let server = world
+        .get_resource::<AssetServer>()
+        .ok_or(AssetLoadError::MissingPlugin)?;
+    if let Some(handle) = server.get_product_handle(reference)
+        && (value(world, handle).is_some()
+            || world
+                .get_resource::<AssetStates>()
+                .is_some_and(|states| states.missing_asset_load_version(handle.id()).is_none()))
+    {
+        return Ok(handle);
+    }
+    Ok(queue(&mut world.resource_mut::<AssetServer>(), reference)?)
+}
+
+pub(super) fn linked_handle<T: Asset>(
+    world: &World,
+    reference: AssetProductRef,
+) -> Result<Handle<T>, ModelSceneError> {
+    let server = world
+        .get_resource::<AssetServer>()
+        .ok_or(AssetLoadError::MissingPlugin)?;
+    server
+        .get_product_handle(reference)
+        .ok_or_else(|| AssetLoadError::MissingProduct(reference).into())
+}
+
+#[derive(Resource)]
+struct Snapshots<T: Asset>(HashMap<AssetId, (AssetSlotRevision, Weak<T>)>);
+
+impl<T: Asset> Default for Snapshots<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+pub(crate) fn share<T: Asset + Clone>(
+    world: &mut World,
+    handle: Handle<T>,
+) -> Result<Arc<T>, ModelSceneError> {
+    world.init_resource::<Snapshots<T>>();
+    world.resource_scope(|world, mut cache: nara_ecs::Mut<Snapshots<T>>| {
+        let assets = world
+            .get_resource::<Assets<T>>()
+            .ok_or(ModelSceneError::MissingProduct(handle.id()))?;
+        let value = assets
+            .get(handle)
+            .ok_or(ModelSceneError::MissingProduct(handle.id()))?;
+        let current = assets.slot_revision(handle);
+        if let Some((revision, value)) = cache.0.get(&handle.id())
+            && *revision == current
+            && let Some(value) = value.upgrade()
+        {
+            return Ok(value);
+        }
+        cache.0.retain(|_, (_, value)| value.strong_count() != 0);
+        let value = Arc::new(value.clone());
+        cache
+            .0
+            .insert(handle.id(), (current, Arc::downgrade(&value)));
+        Ok(value)
+    })
+}

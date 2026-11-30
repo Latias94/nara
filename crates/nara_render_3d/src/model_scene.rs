@@ -7,7 +7,10 @@ use nara_asset::{
     model::{Material3dAsset, ModelAsset, named_animation_product},
 };
 use nara_core::EntityUuid;
-use nara_ecs::{Component, Entity, IntoScheduleConfigs, World, bevy_ecs::query::Without};
+use nara_ecs::{
+    Component, Entity, IntoScheduleConfigs, World,
+    bevy_ecs::query::{Or, With, Without},
+};
 use nara_scene::{
     SceneUpdateSet,
     animation::{AnimationTargetEntities, PropertyAnimationClip, PropertyAnimationLoader},
@@ -15,15 +18,20 @@ use nara_scene::{
     spatial::Transform3d,
 };
 
+mod assets;
 mod prepare;
+mod source;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use prepare::share;
-use prepare::{AssetSnapshot, PreparedModel};
+pub(crate) use assets::share;
+use assets::{AssetSnapshot, LoadMode};
+use prepare::PreparedModel;
+use source::RejectedModelSource;
 
 /// Instantiates the cooked model hierarchy under the entity carrying this component.
-/// The renderer plugin waits for the model handle before resolving and instantiating its products.
+/// The renderer plugin requests the linked products through the asset server and waits for their
+/// publication before replacing the live instance.
 #[derive(Clone, Debug, PartialEq, Component)]
 #[require(Transform3d)]
 pub struct ModelScene3d {
@@ -40,14 +48,15 @@ impl ModelScene3d {
         }
     }
 
-    /// Instantiates a resident model immediately. Linked products are loaded through the asset
-    /// server. Validation completes before changing the entity or removing its previous instance.
+    /// Instantiates a resident model immediately, blocking while needed linked products load.
+    /// Validation completes before changing the entity or removing its previous instance.
     pub fn instantiate(self, world: &mut World, root: Entity) -> Result<(), ModelSceneError> {
         if world.get_entity(root).is_err() {
             return Err(ModelSceneError::MissingRoot(root));
         }
-        let mut assets = AssetSnapshot::capture(world, self.model)?;
-        let model = PreparedModel::prepare(world, &self, &mut assets)?;
+        let mut assets = AssetSnapshot::new(world);
+        assets.resolve(world, &self, LoadMode::Immediate)?;
+        let model = PreparedModel::prepare(world, &self)?;
         world.entity_mut(root).insert(self.clone());
         publish(
             world,
@@ -56,6 +65,7 @@ impl ModelScene3d {
             Attempt {
                 request: self,
                 assets,
+                failed: false,
             },
         );
         Ok(())
@@ -163,6 +173,13 @@ pub enum ModelSceneError {
         id: nara_asset::AssetId,
         message: String,
     },
+    #[error("linked 3D asset {id:?} failed to load: {message}")]
+    FailedProduct {
+        id: nara_asset::AssetId,
+        message: String,
+    },
+    #[error("invalid authored 3D model: {0}")]
+    InvalidSource(String),
     #[error("model node {0} cannot be represented by a finite local TRS")]
     LocalTransform(EntityUuid),
     #[error("animation root {0} is not a node of the model")]
@@ -193,13 +210,14 @@ pub struct ModelSceneFailure(pub ModelSceneError);
 struct Attempt {
     request: ModelScene3d,
     assets: AssetSnapshot,
+    failed: bool,
 }
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     PropertyAnimationLoader::register(app)?;
     app.add_systems(
         CoreStage::TaskUpdate,
-        (crate::authored::hydrate, refresh)
+        (crate::authored::hydrate, source::hydrate, refresh)
             .chain()
             .after(AssetLoadSet::Publish)
             .after(SceneUpdateSet),
@@ -210,8 +228,13 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
 fn refresh(world: &mut World) {
     let detached: Vec<_> = world
         .query_filtered::<Entity, (
-            nara_ecs::bevy_ecs::query::With<Attempt>,
+            Or<(
+                With<Attempt>,
+                With<ModelSceneFailure>,
+                With<ModelInstance3d>,
+            )>,
             Without<ModelScene3d>,
+            Without<RejectedModelSource>,
         )>()
         .iter(world)
         .collect();
@@ -225,11 +248,11 @@ fn refresh(world: &mut World) {
             .remove::<(Attempt, ModelSceneFailure)>();
     }
     let candidates: Vec<_> = world
-        .query::<(Entity, &ModelScene3d, Option<&Attempt>)>()
+        .query_filtered::<(Entity, &ModelScene3d, Option<&Attempt>), Without<RejectedModelSource>>()
         .iter(world)
         .filter(|(_, request, attempt)| {
             attempt.is_none_or(|attempt| {
-                attempt.request != **request || !attempt.assets.is_current(world, request.model)
+                attempt.request != **request || !attempt.assets.is_current(world)
             })
         })
         .map(|(entity, request, _)| (entity, request.clone()))
@@ -238,18 +261,27 @@ fn refresh(world: &mut World) {
         if world.get_entity(entity).is_err() {
             continue;
         }
-        let mut assets = match AssetSnapshot::capture(world, request.model) {
-            Ok(snapshot) => snapshot,
-            Err(ModelSceneError::MissingModel(_)) => continue,
-            Err(error) => {
-                world.entity_mut(entity).insert(ModelSceneFailure(error));
-                continue;
-            }
+        let mut assets = AssetSnapshot::new(world);
+        let prepared = assets
+            .resolve(world, &request, LoadMode::Deferred)
+            .and_then(|ready| {
+                ready
+                    .then(|| PreparedModel::prepare(world, &request))
+                    .transpose()
+            });
+        let attempt = Attempt {
+            request,
+            assets,
+            failed: prepared.is_err(),
         };
-        let prepared = PreparedModel::prepare(world, &request, &mut assets);
-        let attempt = Attempt { request, assets };
         match prepared {
-            Ok(model) => publish(world, entity, model, attempt),
+            Ok(Some(model)) => publish(world, entity, model, attempt),
+            Ok(None) => {
+                world
+                    .entity_mut(entity)
+                    .insert(attempt)
+                    .remove::<ModelSceneFailure>();
+            }
             Err(error) => {
                 world
                     .entity_mut(entity)

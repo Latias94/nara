@@ -5,17 +5,21 @@ use std::{
 
 use nara_asset::{
     AssetAppExt, AssetPlugin, AssetProductRef, AssetServer, Assets, NpakEntryKind,
-    RuntimeAssetSource,
+    RuntimeAssetMode, RuntimeAssetSource,
     cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak},
+    image::{ImageAsset, ImageAssetLoader, ImageColorSpace, ImageExtent, ImageFormat},
     model::{
-        Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, MeshMorphTarget,
-        ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind, ModelLocalAxes, ModelNode,
-        ModelPrimitive, ModelSkin, MorphDelta3d, SkeletonAsset, SkeletonJoint, VertexSkin,
-        named_animation_product,
+        Material3dAsset, Material3dDescriptor, MaterialTexture, MeshAsset, MeshAttributes,
+        MeshMorphTarget, ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind,
+        ModelLocalAxes, ModelNode, ModelPrimitive, ModelSkin, MorphDelta3d, SkeletonAsset,
+        SkeletonJoint, VertexSkin, named_animation_product,
     },
 };
-use nara_core::{Affine3A, AssetId, Color, Mat3, Mat4, Vec3};
-use nara_ecs::bevy_ecs::hierarchy::{ChildOf, Children};
+use nara_core::{Affine3A, AssetId, Color, Mat3, Mat4, Vec3, vfs::MemoryAssetSource};
+use nara_ecs::{
+    DetectChanges,
+    bevy_ecs::hierarchy::{ChildOf, Children},
+};
 use nara_scene::{
     Name,
     animation::{AnimationPlugin, PropertyPlaybackMode},
@@ -353,4 +357,372 @@ fn invalid_replacement_preserves_the_live_hierarchy_and_unmount_reclaims_owned_c
             .all(|entity| world.get_entity(entity).is_err())
     );
     assert!(world.get_entity(external).is_ok());
+}
+
+fn model_app(source: RuntimeAssetSource) -> App {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Spatial3dPlugin, Render3dPlugin))
+        .unwrap();
+    app.set_asset_source(source).unwrap();
+    app
+}
+
+fn update_until(app: &mut App, ready: impl Fn(&World) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        if ready(app.world()) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "model scene did not settle");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn authored_model(model: AssetProductRef, material: Option<AssetProductRef>) -> ModelScene3dSource {
+    ModelScene3dSource {
+        model,
+        material,
+        animation_root: None,
+        enable_cameras: false,
+        enable_shadows: false,
+        collider: "none".into(),
+    }
+}
+
+#[test]
+fn deferred_model_requests_all_known_products_before_publishing_any_children() {
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    let root = {
+        let world = app.world_mut().unwrap();
+        let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+        let root = world.spawn(ModelScene3d::new(model)).id();
+        refresh(world);
+
+        let server = world.resource::<AssetServer>();
+        for (link, kind) in world
+            .resource::<Assets<ModelAsset>>()
+            .get(model)
+            .unwrap()
+            .dependencies()
+        {
+            let id = match kind {
+                NpakEntryKind::Mesh => server.get_product_handle::<MeshAsset>(link).unwrap().id(),
+                NpakEntryKind::Skeleton => server
+                    .get_product_handle::<SkeletonAsset>(link)
+                    .unwrap()
+                    .id(),
+                NpakEntryKind::Material3d => server
+                    .get_product_handle::<Material3dAsset>(link)
+                    .unwrap()
+                    .id(),
+                NpakEntryKind::PropertyAnimation => server
+                    .get_product_handle::<PropertyAnimationClip>(link)
+                    .unwrap()
+                    .id(),
+                _ => panic!("unexpected model dependency {kind:?}"),
+            };
+            assert!(
+                world
+                    .resource::<nara_asset::AssetStates>()
+                    .state(id)
+                    .is_none()
+            );
+        }
+        assert!(world.get::<ModelInstance3d>(root).is_none());
+        assert!(world.get::<ModelSceneFailure>(root).is_none());
+        root
+    };
+    update_until(&mut app, |world| {
+        world.get::<ModelInstance3d>(root).is_some()
+    });
+}
+
+#[test]
+fn pending_override_waits_and_recovers_from_failure_and_direct_asset_edits() {
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    let (root, original, material) = {
+        let world = app.world_mut().unwrap();
+        let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+        let root = world.spawn_empty().id();
+        ModelScene3d::new(model).instantiate(world, root).unwrap();
+        let original = world.get::<ModelInstance3d>(root).unwrap().nodes().to_vec();
+        let missing = AssetProductRef::named(reference.source_id(), "missing-override").unwrap();
+        let material = world
+            .resource_mut::<AssetServer>()
+            .load_product::<Material3dAsset>(missing)
+            .unwrap();
+        world
+            .get_mut::<ModelScene3d>(root)
+            .unwrap()
+            .overrides
+            .material = Some(material);
+        refresh(world);
+        assert!(world.get::<ModelSceneFailure>(root).is_none());
+        assert_eq!(
+            world.get::<ModelInstance3d>(root).unwrap().nodes(),
+            original
+        );
+        (root, original, material)
+    };
+    update_until(&mut app, |world| {
+        world.get::<ModelSceneFailure>(root).is_some()
+    });
+    let world = app.world_mut().unwrap();
+    assert!(matches!(world.get::<ModelSceneFailure>(root),
+        Some(ModelSceneFailure(ModelSceneError::FailedProduct { id, .. })) if *id == material.id()
+    ));
+    assert_eq!(
+        world.get::<ModelInstance3d>(root).unwrap().nodes(),
+        original
+    );
+
+    let solid = |base_color| {
+        Material3dAsset::new(Material3dDescriptor {
+            base_color,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    world
+        .resource_mut::<Assets<Material3dAsset>>()
+        .insert(material, solid(Color::BLACK));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(world.get::<ModelSceneFailure>(root).is_none());
+    let read_materials = |world: &World| {
+        let draw = world
+            .get::<ModelInstance3d>(root)
+            .unwrap()
+            .node(DRAW.parse().unwrap())
+            .unwrap();
+        world
+            .get::<Children>(draw)
+            .unwrap()
+            .iter()
+            .filter_map(|&child| world.get::<StandardMaterial>(child))
+            .map(|material| material.0.descriptor().base_color)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read_materials(world), [Color::BLACK; 2]);
+    *world
+        .resource_mut::<Assets<Material3dAsset>>()
+        .get_mut(material)
+        .unwrap() = solid(Color::WHITE);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(read_materials(app.world()), [Color::WHITE; 2]);
+}
+
+#[test]
+fn a_missing_material_image_reports_failure_without_replacing_the_live_instance() {
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    app.register_asset_loader(ImageAssetLoader).unwrap();
+    let (root, original, image) = {
+        let world = app.world_mut().unwrap();
+        let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+        let root = world.spawn_empty().id();
+        ModelScene3d::new(model).instantiate(world, root).unwrap();
+        let original = world.get::<ModelInstance3d>(root).unwrap().nodes().to_vec();
+        let image = AssetProductRef::named(reference.source_id(), "missing-image").unwrap();
+        let material = world
+            .resource_mut::<AssetServer>()
+            .reserve_anonymous::<Material3dAsset>()
+            .unwrap();
+        world.resource_mut::<Assets<Material3dAsset>>().insert(
+            material,
+            Material3dAsset::new(Material3dDescriptor {
+                base_color_texture: Some(MaterialTexture {
+                    image,
+                    sampler: Default::default(),
+                    uv_set: Default::default(),
+                    uv_transform: Default::default(),
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        world
+            .get_mut::<ModelScene3d>(root)
+            .unwrap()
+            .overrides
+            .material = Some(material);
+        refresh(world);
+        assert!(world.get::<ModelSceneFailure>(root).is_none());
+        let image = world
+            .resource::<AssetServer>()
+            .get_product_handle::<ImageAsset>(image)
+            .unwrap();
+        (root, original, image)
+    };
+    update_until(&mut app, |world| {
+        world.get::<ModelSceneFailure>(root).is_some()
+    });
+    let world = app.world_mut().unwrap();
+    assert!(matches!(world.get::<ModelSceneFailure>(root),
+        Some(ModelSceneFailure(ModelSceneError::FailedProduct { id, .. })) if *id == image.id()
+    ));
+    assert_eq!(
+        world.get::<ModelInstance3d>(root).unwrap().nodes(),
+        original
+    );
+    world.resource_mut::<Assets<ImageAsset>>().insert(
+        image,
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            vec![255; 4],
+        )
+        .unwrap(),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().get::<ModelSceneFailure>(root).is_none());
+    assert_ne!(
+        app.world().get::<ModelInstance3d>(root).unwrap().nodes(),
+        original
+    );
+}
+
+#[test]
+fn model_failure_is_stable_until_detach_or_a_new_mount() {
+    let (reference, source) = test_model();
+    let empty = RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, MemoryAssetSource::new());
+    let mut app = model_app(empty);
+    let world = app.world_mut().unwrap();
+    let model = world
+        .resource_mut::<AssetServer>()
+        .load_product::<ModelAsset>(reference)
+        .unwrap();
+    let direct = world.spawn(ModelScene3d::new(model)).id();
+    let authored = world.spawn(authored_model(reference, None)).id();
+    update_until(&mut app, |world| {
+        [direct, authored].into_iter().all(|root| {
+        matches!(world.get::<ModelSceneFailure>(root),
+            Some(ModelSceneFailure(ModelSceneError::FailedModel { id, .. })) if *id == model.id()
+        )
+    })
+    });
+    let failure_tick = |world: &World, entity: Entity| {
+        world
+            .entity(entity)
+            .get_ref::<ModelSceneFailure>()
+            .unwrap()
+            .last_changed()
+    };
+    let before = [direct, authored].map(|root| failure_tick(app.world(), root));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        [direct, authored].map(|root| failure_tick(app.world(), root)),
+        before
+    );
+
+    let world = app.world_mut().unwrap();
+    world.entity_mut(direct).remove::<(ModelScene3d, Attempt)>();
+    nara_asset::set_runtime_asset_source(world, source).unwrap();
+    update_until(&mut app, |world| {
+        world.get::<ModelInstance3d>(authored).is_some()
+    });
+    let world = app.world();
+    assert!(world.get::<ModelSceneFailure>(direct).is_none());
+    assert!(world.get::<ModelSceneFailure>(authored).is_none());
+    assert_eq!(world.get::<ModelScene3d>(authored).unwrap().model, model);
+}
+
+#[test]
+fn authored_model_requests_both_handles_and_reports_invalid_replacements() {
+    let (reference, asset_source) = test_model();
+    let mut app = model_app(asset_source);
+    let missing = AssetProductRef::named(reference.source_id(), "missing-override").unwrap();
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(authored_model(reference, Some(missing))).id();
+    let external = world.spawn(ChildOf(root)).id();
+    source::hydrate(world);
+    let request = world.get::<ModelScene3d>(root).unwrap();
+    let server = world.resource::<AssetServer>();
+    assert_eq!(server.get_product_handle(reference), Some(request.model));
+    assert_eq!(
+        server.get_product_handle(missing),
+        request.overrides.material
+    );
+    let missing = request.overrides.material.unwrap();
+    assert!(world.get::<ModelSceneFailure>(root).is_none());
+    update_until(&mut app, |world| {
+        world.get::<ModelSceneFailure>(root).is_some()
+    });
+    let world = app.world_mut().unwrap();
+    assert!(matches!(world.get::<ModelSceneFailure>(root),
+        Some(ModelSceneFailure(ModelSceneError::FailedProduct { id, .. })) if *id == missing.id()
+    ));
+
+    world.get_mut::<ModelScene3dSource>(root).unwrap().material = None;
+    update_until(&mut app, |world| {
+        world.get::<ModelInstance3d>(root).is_some()
+    });
+    let world = app.world_mut().unwrap();
+    assert!(world.get::<ModelSceneFailure>(root).is_none());
+    let original = world.get::<ModelInstance3d>(root).unwrap().nodes().to_vec();
+    world.get_mut::<ModelScene3dSource>(root).unwrap().collider = "invalid".into();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(matches!(world.get::<ModelSceneFailure>(root),
+        Some(ModelSceneFailure(ModelSceneError::InvalidSource(message))) if message.contains("collider")
+    ));
+    assert_eq!(
+        world.get::<ModelInstance3d>(root).unwrap().nodes(),
+        original
+    );
+    world.get_mut::<ModelScene3dSource>(root).unwrap().collider = "none".into();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(world.get::<ModelSceneFailure>(root).is_none());
+    assert_eq!(
+        world.get::<ModelInstance3d>(root).unwrap().nodes(),
+        original
+    );
+    world.entity_mut(root).remove::<ModelScene3dSource>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    assert!(world.get::<ModelScene3d>(root).is_none());
+    assert!(world.get::<ModelSceneFailure>(root).is_none());
+    assert!(world.get::<ModelInstance3d>(root).is_none());
+    assert!(
+        original
+            .into_iter()
+            .all(|entity| world.get_entity(entity).is_err())
+    );
+    assert!(world.get_entity(external).is_ok());
+}
+
+#[test]
+fn authored_request_rejection_is_reported_before_a_runtime_request_exists() {
+    let (reference, asset_source) = test_model();
+    let material = AssetProductRef::named(reference.source_id(), "material-a").unwrap();
+    let mut app = model_app(asset_source);
+    let root = app
+        .world_mut()
+        .unwrap()
+        .spawn(authored_model(material, Some(material)))
+        .id();
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(world.get::<ModelScene3d>(root).is_none());
+    assert!(
+        world
+            .resource::<AssetServer>()
+            .get_product_handle::<Material3dAsset>(material)
+            .is_some()
+    );
+    assert!(
+        matches!(world.get::<ModelSceneFailure>(root), Some(ModelSceneFailure(
+        ModelSceneError::Load(AssetLoadError::Request(nara_asset::AssetError::WrongRuntimeProductKind { reference, .. }))
+    )) if *reference == material)
+    );
+
+    world.entity_mut(root).remove::<ModelScene3dSource>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().get::<ModelSceneFailure>(root).is_none());
 }

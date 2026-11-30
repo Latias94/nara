@@ -8,13 +8,13 @@ use nara_ecs::{
     bevy_ecs::query::{Or, With, Without},
 };
 use nara_scene::components::{
-    Camera3dSource, EnvironmentMapSource, Fog3dSource, Mesh3dSource, ModelScene3dSource,
-    Projection3dSource, ReflectionProbe3dSource, SkyboxSource, StandardMaterialSource,
+    Camera3dSource, EnvironmentMapSource, Fog3dSource, Mesh3dSource, Projection3dSource,
+    ReflectionProbe3dSource, SkyboxSource, StandardMaterialSource,
 };
 
 use crate::{
-    Camera3d, Fog3d, Mesh3d, ModelScene3d, ModelSceneOverrides, MsaaSamples, ProceduralSky,
-    Projection3d, Skybox, StandardMaterial, model_scene::share,
+    Camera3d, Fog3d, Mesh3d, MsaaSamples, ProceduralSky, Projection3d, Skybox, StandardMaterial,
+    model_scene::share,
 };
 
 #[derive(Component)]
@@ -22,8 +22,14 @@ struct FromScene<T: Component>(PhantomData<T>);
 
 pub(crate) fn hydrate(world: &mut World) {
     hydrate_cameras(world);
-    sync_source(world, |_, _, source: Fog3dSource| {
-        Fog3d::from_source(&source)
+    sync_source(world, |world, entity, source: Fog3dSource| {
+        let fog = Fog3d::from_source(&source);
+        if fog.is_none() && world.get::<FromScene<Fog3d>>(entity).is_some() {
+            world
+                .entity_mut(entity)
+                .remove::<(Fog3d, FromScene<Fog3d>)>();
+        }
+        fog
     });
     sync_source(world, |world, _, source: SkyboxSource| {
         if let Some(image) = source.image {
@@ -70,25 +76,6 @@ pub(crate) fn hydrate(world: &mut World) {
             StandardMaterial(material)
         },
     );
-    sync_source(world, |world, _, source: ModelScene3dSource| {
-        let animation_root = source.animation_root().ok()?;
-        let material = match source.material {
-            Some(reference) => Some(resident_handle(world, reference)?),
-            None => None,
-        };
-        let model = resident_handle(world, source.model)?;
-        Some(ModelScene3d {
-            model,
-            overrides: ModelSceneOverrides {
-                material,
-                enable_cameras: source.enable_cameras,
-                enable_shadows: source.enable_shadows,
-                collider: source.collider_mode().ok()?,
-                animation_root,
-                ..Default::default()
-            },
-        })
-    });
 }
 
 fn hydrate_cameras(world: &mut World) {
