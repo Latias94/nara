@@ -22,10 +22,11 @@
   or a resolved WESL module trigger a fresh material preparation in the development game. The
   import cache observes companion contents and sidecars as well as the embedded module library.
 - A development source can mount the same adapters and load the resulting products through the
-  cooked runtime loaders. The optional `ProjectImportWatchPlugin` observes the mounted asset root
-  and revalidates imports read by resident loaders, including dependencies of a directly read
-  source. Products of one source are prepared before they replace their published values as a
-  batch. Each keeps its handle, and a failed reload keeps the last usable values.
+  cooked runtime loaders. The optional `ProjectImportWatchPlugin` revalidates imported manifests
+  and raw product bytes read by resident loaders, including during nested dependency decodes.
+  Products of one source are prepared before they replace their published values as a batch.
+  Each keeps its handle, and a failed reload keeps the last usable values. The watcher releases
+  observations for removed or replaced slots and when the project mount is withdrawn.
 - Keep CPU image import, reload, Cook, and local artifact caching in `nara_asset`.
   `nara_render_core` owns prepared image views, upload, and GPU residency.
 - The Baozi adapter preserves source-scoped identities for model nodes, named animations, and

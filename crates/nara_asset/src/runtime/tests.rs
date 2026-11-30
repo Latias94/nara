@@ -92,6 +92,8 @@ fn app(source: &RuntimeAssetSource, loader: impl AssetLoader) -> App {
     app.add_plugin(AssetPlugin).unwrap();
     app.set_asset_source(source.clone()).unwrap();
     app.register_asset_loader(loader).unwrap();
+    app.add_plugin(crate::watch::ProjectImportWatchPlugin)
+        .unwrap();
     app
 }
 
@@ -284,6 +286,345 @@ fn an_imported_dependency_cannot_publish_only_one_product_of_a_failed_bundle() {
     let assets = world.resource::<Assets<Vec<u8>>>();
     assert_eq!(assets.get(primary).unwrap(), b"main-v1external");
     assert_eq!(assets.get(auxiliary).unwrap(), b"aux-v1");
+}
+
+#[test]
+fn a_refresh_batch_shares_the_first_lazily_read_import_between_products() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    struct Companion(AtomicU8);
+
+    impl AssetImporter for Companion {
+        fn id(&self) -> &str {
+            "nara.raw"
+        }
+        fn version(&self) -> &str {
+            "1"
+        }
+        fn caches_outputs(&self) -> bool {
+            false
+        }
+
+        fn import(&self, _: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
+            let revision = self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(ImportedBundle::primary_only(
+                ctx.source_id(),
+                NpakEntryKind::Raw,
+                vec![revision],
+                vec![],
+            ))
+        }
+    }
+
+    struct LinkedBytes;
+
+    impl AssetLoader for LinkedBytes {
+        type Asset = Vec<u8>;
+        type Error = AssetLoadError;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            None
+        }
+
+        fn load(
+            &self,
+            bytes: &[u8],
+            ctx: &mut AssetLoadContext<'_>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            let mut product = bytes.to_vec();
+            product.extend(ctx.read_dependency(COMPANION.parse().unwrap(), None)?);
+            Ok(product)
+        }
+    }
+
+    let mut registry = compound_registry();
+    registry.register(Companion(AtomicU8::new(0))).unwrap();
+    let (_directory, entry, source) = project(registry, b"first|second");
+    let mut app = app(&source, LinkedBytes);
+    let world = app.world_mut().unwrap();
+    let [primary, auxiliary] = load_pair(world, &source);
+    fs::write(entry, b"changed-first|changed-second").unwrap();
+    refresh_project_import(world, &source, ENTRY.parse().unwrap()).unwrap();
+    let assets = world.resource::<Assets<Vec<u8>>>();
+    for (handle, prefix) in [
+        (primary, &b"changed-first"[..]),
+        (auxiliary, &b"changed-second"[..]),
+    ] {
+        assert_eq!(
+            assets.get(handle).unwrap().strip_prefix(prefix),
+            Some(&[2][..])
+        );
+    }
+}
+
+#[test]
+fn edits_to_a_raw_dependency_of_a_decoded_dependency_refresh_the_root() {
+    const INNER: &str = "0193a100-1111-7000-8000-000000000003";
+
+    struct LinkedBytes;
+
+    impl AssetLoader for LinkedBytes {
+        type Asset = Vec<u8>;
+        type Error = AssetLoadError;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            None
+        }
+
+        fn load(
+            &self,
+            bytes: &[u8],
+            ctx: &mut AssetLoadContext<'_>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            let mut bytes = bytes.to_vec();
+            if ctx.id() == ENTRY.parse().unwrap() {
+                bytes.extend(ctx.decode_product_dependency(
+                    AssetProductRef::primary(COMPANION.parse().unwrap()),
+                    self,
+                )?);
+            } else if ctx.id() == COMPANION.parse().unwrap() {
+                bytes.extend(ctx.read_dependency(INNER.parse().unwrap(), None)?);
+            }
+            Ok(bytes)
+        }
+    }
+
+    let (directory, _, _) = project(compound_registry(), b"root-");
+    let path = directory.path().join("assets/inner.bin");
+    fs::write(&path, b"-first").unwrap();
+    fs::write(
+        path.with_extension("bin.meta"),
+        format!(r#"(id: "{INNER}", importer: "nara.raw", settings: ())"#),
+    )
+    .unwrap();
+    let source = RuntimeAssetSource::from_project_dir_with_importers(
+        directory.path(),
+        "assets",
+        compound_registry(),
+        "test",
+    )
+    .unwrap();
+    let mut app = app(&source, LinkedBytes);
+    let world = app.world_mut().unwrap();
+    let id = ENTRY.parse().unwrap();
+    let handle = load_asset_sync::<Vec<u8>>(world, id).unwrap();
+    assert_eq!(
+        world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+        b"root-external-first"
+    );
+    refresh_project_import(world, &source, id).unwrap();
+    assert_eq!(
+        world.resource::<AssetStates>().version(handle.id()),
+        Some(AssetVersion::from_raw(1))
+    );
+
+    fs::remove_file(&path).unwrap();
+    assert!(refresh_project_import(world, &source, id).is_err());
+    assert_eq!(
+        world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+        b"root-external-first"
+    );
+    fs::write(path, b"-second").unwrap();
+    refresh_project_import(world, &source, id).unwrap();
+    assert_eq!(
+        world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+        b"root-external-second"
+    );
+    assert_eq!(
+        world.resource::<AssetStates>().version(handle.id()),
+        Some(AssetVersion::from_raw(2))
+    );
+
+    fs::write(directory.path().join("assets/inner.bin"), b"-third").unwrap();
+    refresh_project_import(world, &source, id).unwrap();
+    assert_eq!(
+        world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+        b"root-external-third"
+    );
+}
+
+#[test]
+fn project_import_observations_follow_watch_mount_and_slot_lifetimes() {
+    let (_directory, _, source) = project(compound_registry(), b"first|second");
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.set_asset_source(source).unwrap();
+    app.register_asset_loader(BytesLoader).unwrap();
+    let id = ENTRY.parse().unwrap();
+    let reference = AssetProductRef::primary(id);
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<Vec<u8>>(world, id).unwrap();
+    assert!(!world.contains_resource::<PublishedProjectImports>());
+
+    app.add_plugin(crate::watch::ProjectImportWatchPlugin)
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    reload_asset_product_sync::<Vec<u8>>(world, reference).unwrap();
+    assert_eq!(world.resource::<PublishedProjectImports>().entries.len(), 1);
+    let now = std::time::Instant::now();
+    prune_project_imports(world, now);
+    world.resource_mut::<Assets<Vec<u8>>>().remove(handle);
+    prune_project_imports(world, now + std::time::Duration::from_secs(2));
+    assert!(
+        world
+            .resource::<PublishedProjectImports>()
+            .entries
+            .is_empty()
+    );
+
+    load_asset_sync::<Vec<u8>>(world, id).unwrap();
+    assert_eq!(world.resource::<PublishedProjectImports>().entries.len(), 1);
+    set_runtime_asset_source(
+        world,
+        RuntimeAssetSource::from_memory(
+            RuntimeAssetMode::Cooked,
+            nara_core::vfs::MemoryAssetSource::default(),
+        ),
+    )
+    .unwrap();
+    assert!(
+        world
+            .resource::<PublishedProjectImports>()
+            .entries
+            .is_empty()
+    );
+    assert!(world.resource::<Assets<Vec<u8>>>().contains_id(handle.id()));
+}
+
+#[test]
+fn queuing_a_typed_decoded_link_defers_project_import_until_publication() {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    struct RawBytes;
+
+    impl AssetLoader for RawBytes {
+        type Asset = Vec<u8>;
+        type Error = io::Error;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            Some(NpakEntryKind::Raw)
+        }
+
+        fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, io::Error> {
+            Ok(bytes.to_vec())
+        }
+    }
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut registry = ImporterRegistry::new();
+    let observed = Arc::clone(&reads);
+    registry
+        .register_adapter(IMPORTER, "1", move |bytes, context| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            let auxiliary = context.named_subproduct("linked")?;
+            ImportedBundle::new(
+                ImportedProduct::new(
+                    AssetProductRef::primary(context.source_id()),
+                    NpakEntryKind::Raw,
+                    Vec::new(),
+                    vec![],
+                ),
+                vec![ImportedProduct::new(
+                    auxiliary,
+                    NpakEntryKind::Raw,
+                    bytes.to_vec(),
+                    vec![],
+                )],
+            )
+        })
+        .unwrap();
+    let (_directory, _, source) = project(registry, b"linked product");
+    let mut app = app(&source, RawBytes);
+    let reference = AssetProductRef::named(ENTRY.parse().unwrap(), "linked").unwrap();
+    let handle = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_linked_product::<Vec<u8>>(reference)
+        .unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        if let Some(value) = app.world().resource::<Assets<Vec<u8>>>().get(handle) {
+            assert_eq!(value, b"linked product");
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn nested_decoding_reports_cycles_and_depth_without_rejecting_a_valid_chain() {
+    use nara_core::vfs::MemoryAssetSource;
+
+    struct FollowReference;
+
+    impl AssetLoader for FollowReference {
+        type Asset = ();
+        type Error = AssetLoadError;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            None
+        }
+
+        fn load(&self, bytes: &[u8], ctx: &mut AssetLoadContext<'_>) -> Result<(), AssetLoadError> {
+            if !bytes.is_empty() {
+                let name = std::str::from_utf8(bytes).unwrap();
+                ctx.decode_product_dependency(
+                    AssetProductRef::primary(name.parse().unwrap()),
+                    self,
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    let keys: Vec<AssetProductRef> = (0..=MAX_DEPENDENCY_DECODE_DEPTH)
+        .map(|i| {
+            AssetProductRef::primary(format!("0193a100-1111-7000-8000-{i:012x}").parse().unwrap())
+        })
+        .collect();
+    let source = |next: &[AssetProductRef]| {
+        let mut memory = MemoryAssetSource::default();
+        for (index, &reference) in keys.iter().enumerate() {
+            let bytes = next
+                .get(index)
+                .map_or_else(Vec::new, |next| next.source_id().to_string().into_bytes());
+            memory
+                .insert(&crate::source::asset_product_path(reference), bytes)
+                .unwrap();
+        }
+        RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, memory)
+    };
+    let check = |source: RuntimeAssetSource| {
+        let mut error = prepare_asset_product(&source, keys[0], &FollowReference)
+            .err()
+            .unwrap();
+        while let AssetLoadError::Decode { source, .. } = error {
+            error = *source.downcast::<AssetLoadError>().unwrap();
+        }
+        error
+    };
+    assert!(
+        matches!(check(source(&[keys[1], keys[0]])), AssetLoadError::DependencyDecodeCycle { reference } if reference == keys[0])
+    );
+    assert!(
+        matches!(check(source(&keys[1..])), AssetLoadError::DependencyDecodeDepth { reference, limit: MAX_DEPENDENCY_DECODE_DEPTH } if reference == keys[MAX_DEPENDENCY_DECODE_DEPTH])
+    );
+    assert!(
+        prepare_asset_product(
+            &source(&keys[1..MAX_DEPENDENCY_DECODE_DEPTH]),
+            keys[0],
+            &FollowReference
+        )
+        .is_ok()
+    );
 }
 
 #[test]

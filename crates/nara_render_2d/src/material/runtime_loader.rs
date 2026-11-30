@@ -57,7 +57,7 @@ pub enum SpriteMaterialLoaderError {
     },
     #[error(transparent)]
     Material(#[from] SpriteMaterialAssetError),
-    #[error(transparent)]
+    #[error("{0}")]
     Dependency(#[from] AssetLoadError),
 }
 

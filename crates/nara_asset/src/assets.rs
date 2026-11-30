@@ -181,8 +181,8 @@ impl<T: Asset> Assets<T> {
             .ok_or(AssetStateError::UnknownAsset { id })?;
         if state.load_state() != &reported {
             state.set_load_state(reported);
-            events.push(id, state.version(), AssetEventKind::ReloadFailed);
         }
+        events.push(id, state.version(), AssetEventKind::ReloadFailed);
         Ok(state.version())
     }
 

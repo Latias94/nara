@@ -329,6 +329,8 @@ const MAX_ASSET_EVENTS: usize = 4_096;
 #[cfg_attr(feature = "runtime", derive(nara_ecs::Resource))]
 pub struct AssetEvents {
     events: VecDeque<AssetEvent>,
+    sequence: u64,
+    latest_reload: Option<(u64, AssetEvent)>,
 }
 
 impl AssetEvents {
@@ -341,7 +343,27 @@ impl AssetEvents {
         if self.events.len() == MAX_ASSET_EVENTS {
             self.events.pop_front();
         }
-        self.events.push_back(AssetEvent::new(id, version, kind));
+        let event = AssetEvent::new(id, version, kind);
+        self.sequence = self.sequence.saturating_add(1);
+        if matches!(
+            kind,
+            AssetEventKind::Modified | AssetEventKind::ReloadFailed
+        ) {
+            self.latest_reload = Some((self.sequence, event));
+        }
+        self.events.push_back(event);
+    }
+
+    /// Returns the cursor for the most recent publication, including drained events.
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Returns the most recent modification or failed reload and its publication cursor.
+    #[must_use]
+    pub const fn latest_reload(&self) -> Option<(u64, AssetEvent)> {
+        self.latest_reload
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &AssetEvent> {

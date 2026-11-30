@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, error::Error, io, time::Instant};
 
 use nara_app::{
     App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
@@ -13,12 +13,15 @@ use nara_ecs::{
 
 use crate::{
     ASSET_PLUGIN_ID, AssetLoadError, AssetLoadSet, RuntimeAssetSource,
-    runtime::{refresh_project_import, resident_project_import_sources},
+    runtime::{
+        PublishedProjectImports, prune_project_imports, refresh_project_import,
+        resident_project_import_sources,
+    },
 };
 
 use super::{AssetWatcher, RELOAD_RETRY_DELAYS, is_transient_reload_error};
 
-/// Refreshes resident imported products when their mounted project sources change.
+/// Refreshes resident products that read from the monitored project source.
 ///
 /// Install after `AssetPlugin`. Uses the catalogue of the current development mount. Remount
 /// with a fresh catalogue to discover newly registered files or reflect source moves.
@@ -50,6 +53,7 @@ impl Plugin for ProjectImportWatchPlugin {
             watcher,
             ..ProjectImportWatch::default()
         })?;
+        app.init_resource::<PublishedProjectImports>()?;
         // First accepts watcher batches before TaskUpdate can publish finished workers.
         app.add_systems(CoreStage::First, poll_import_changes)?;
         app.add_systems(
@@ -61,6 +65,9 @@ impl Plugin for ProjectImportWatchPlugin {
 
     fn shutdown(&self, context: &mut PluginShutdownContext<'_>) -> Result<(), PluginError> {
         context.world_mut().remove_resource::<ProjectImportWatch>();
+        context
+            .world_mut()
+            .remove_resource::<PublishedProjectImports>();
         Ok(())
     }
 }
@@ -138,22 +145,38 @@ impl ProjectImportWatch {
 
     fn refresh_pending(&mut self, world: &mut World, source: &RuntimeAssetSource) {
         let now = Instant::now();
+        prune_project_imports(world, now);
         let due = self
             .pending
             .extract_if(.., |_, retry| retry.due <= now)
             .collect::<Vec<_>>();
         for (id, retry) in due {
             if let Err(error) = refresh_project_import(world, source, id)
-                && (matches!(
-                    error,
-                    AssetLoadError::Read { .. } | AssetLoadError::ImportProduct { .. }
-                ) || is_transient_reload_error(&error))
+                && retryable(&error)
                 && let Some(next) = retry.next()
             {
                 self.pending.insert(id, next);
             }
         }
     }
+}
+
+fn retryable(error: &AssetLoadError) -> bool {
+    std::iter::successors(Some(error as &dyn Error), |&error| error.source()).any(|error| {
+        matches!(
+            error.downcast_ref::<AssetLoadError>(),
+            Some(
+                AssetLoadError::Read { .. }
+                    | AssetLoadError::ReadProduct { .. }
+                    | AssetLoadError::ImportProduct { .. }
+            )
+        ) || error.downcast_ref::<io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
+            )
+        })
+    }) || is_transient_reload_error(error)
 }
 
 fn watch_mount(source: &RuntimeAssetSource) -> notify::Result<Option<AssetWatcher>> {
@@ -195,4 +218,46 @@ fn refresh_imports(world: &mut World) {
     world.resource_scope(|world, mut watch: nara_ecs::Mut<ProjectImportWatch>| {
         watch.refresh_pending(world, &source);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::AssetProductRef;
+
+    use super::*;
+
+    #[test]
+    fn nested_dependency_reads_get_backoff_but_decode_errors_do_not() {
+        #[derive(Debug, thiserror::Error)]
+        #[error(transparent)]
+        struct LoaderError(#[from] AssetLoadError);
+
+        let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        let reference = AssetProductRef::primary(id);
+        let wrap = |source: AssetLoadError| AssetLoadError::Decode {
+            reference,
+            source: Box::new(AssetLoadError::Decode {
+                reference,
+                source: Box::new(source),
+            }),
+        };
+        assert!(retryable(&wrap(AssetLoadError::Read {
+            id,
+            source: io::ErrorKind::NotFound.into()
+        })));
+        assert!(retryable(&wrap(AssetLoadError::ReadProduct {
+            reference,
+            source: io::ErrorKind::UnexpectedEof.into()
+        })));
+        assert!(retryable(&AssetLoadError::Decode {
+            reference,
+            source: Box::new(LoaderError(AssetLoadError::Read {
+                id,
+                source: io::ErrorKind::NotFound.into()
+            })),
+        }));
+        assert!(!retryable(&wrap(AssetLoadError::DependencyDecodeCycle {
+            reference
+        })));
+    }
 }
