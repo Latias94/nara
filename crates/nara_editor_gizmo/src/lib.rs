@@ -125,8 +125,15 @@ impl OverlayState {
 pub struct EditorOverlayPass {
     state: OverlayState,
     instances: Vec<Instance>,
+    geometry: Option<PreparedGeometry>,
     device: Option<wgpu::Device>,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+}
+
+struct PreparedGeometry {
+    frame: Arc<OverlayFrame>,
+    projection: ProjectedView,
+    resident: Option<wgpu::Buffer>,
 }
 
 impl EditorOverlayPass {
@@ -149,6 +156,7 @@ impl EditorOverlayPass {
         Self {
             state,
             instances: Vec::new(),
+            geometry: None,
             device: None,
             pipelines: HashMap::new(),
         }
@@ -159,6 +167,7 @@ impl RenderPass for EditorOverlayPass {
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
         let frame = self.state.snapshot();
         if frame.grid.is_none() && frame.primitives.is_empty() {
+            self.geometry = None;
             return Ok(());
         }
         let packet = context.frame;
@@ -174,27 +183,55 @@ impl RenderPass for EditorOverlayPass {
         else {
             return Ok(());
         };
-        projection.collect(&frame, &mut self.instances);
-        if self.instances.is_empty() {
-            return Ok(());
-        }
-
-        let instance_count = u32::try_from(self.instances.len())
-            .map_err(|_| WgpuRenderError::Capacity("editor overlay instances"))?;
-        let buffer = context.upload_buffer(
-            "nara_editor_overlay_instances",
-            wgpu::BufferUsages::VERTEX,
-            bytemuck::cast_slice(&self.instances),
-        )?;
         if self.device.as_ref() != Some(context.device) {
             self.clear_caches();
             self.device = Some(context.device.clone());
         }
+        let [x, y, width, height] = projection.scissor;
+        let existing = self
+            .geometry
+            .as_mut()
+            .filter(|geometry| geometry.projection == projection && geometry.frame == frame);
+        let buffer = if let Some(geometry) = existing {
+            // Promote repeated geometry once. Moving overlays keep using the frame ring.
+            geometry
+                .resident
+                .get_or_insert_with(|| {
+                    let bytes = bytemuck::cast_slice(&self.instances);
+                    let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("nara_editor_overlay_resident"),
+                        size: bytes.len() as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    context.write_buffer(&buffer, 0, bytes);
+                    buffer
+                })
+                .clone()
+        } else {
+            self.geometry = None;
+            projection.collect(&frame, &mut self.instances);
+            if self.instances.is_empty() {
+                return Ok(());
+            }
+            let buffer = context.upload_buffer(
+                "nara_editor_overlay_instances",
+                wgpu::BufferUsages::VERTEX,
+                bytemuck::cast_slice(&self.instances),
+            )?;
+            self.geometry = Some(PreparedGeometry {
+                frame,
+                projection,
+                resident: None,
+            });
+            buffer
+        };
+        let instance_count = u32::try_from(self.instances.len())
+            .map_err(|_| WgpuRenderError::Capacity("editor overlay instances"))?;
         let pipeline = self
             .pipelines
             .entry(context.target.format)
             .or_insert_with(|| pipeline::create(context.device, context.target.format));
-        let [x, y, width, height] = projection.scissor;
         let mut pass = context.begin_color_pass("nara_editor_overlay", wgpu::LoadOp::Load);
         pass.set_scissor_rect(x, y, width, height);
         pass.set_pipeline(pipeline);
@@ -204,6 +241,7 @@ impl RenderPass for EditorOverlayPass {
     }
 
     fn clear_caches(&mut self) {
+        self.geometry = None;
         self.pipelines.clear();
         self.device = None;
     }

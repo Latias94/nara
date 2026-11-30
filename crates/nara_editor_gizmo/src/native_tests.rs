@@ -226,7 +226,7 @@ fn overlay_composites_antialiased_world_shapes_on_srgb_targets() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn overlay_reuses_host_uploads_and_rebuilds_after_device_loss() {
+fn static_overlay_reuses_resident_geometry_and_rebuilds_after_device_loss() {
     let mut initial_renderer = renderer();
     let context = initial_renderer.context().clone();
     let (pass, state) = EditorOverlayPass::new();
@@ -268,7 +268,7 @@ fn overlay_reuses_host_uploads_and_rebuilds_after_device_loss() {
         }],
         ..Default::default()
     };
-    state.update(overlay);
+    state.update(overlay.clone());
 
     let (output, first) = initial_renderer
         .render_to_image(&World::new(), &input)
@@ -287,12 +287,22 @@ fn overlay_reuses_host_uploads_and_rebuilds_after_device_loss() {
     assert_eq!(pixel(&expected, extent, 16, 8), [0, 255, 255, 255]);
     drop(output);
 
+    let (output, _) = initial_renderer
+        .render_to_image(&World::new(), &input)
+        .unwrap();
+    assert_eq!(
+        read(&context, output.native_texture().unwrap(), extent),
+        expected
+    );
+    drop(output);
+
+    state.update(overlay);
     let (output, stable) = initial_renderer
         .render_to_image(&World::new(), &input)
         .unwrap();
     assert_eq!(stable.work.created_buffer_calls, 0);
     assert_eq!(stable.work.created_texture_calls, 0);
-    assert_eq!(stable.work.issued_buffer_write_calls, 1);
+    assert_eq!(stable.work.issued_buffer_write_calls, 0);
     assert_eq!(output.native_texture(), Some(&texture));
     assert_eq!(pass.borrow().pipelines[&WgpuImageOutput::FORMAT], pipeline);
     assert_eq!(read(&context, &texture, extent), expected);

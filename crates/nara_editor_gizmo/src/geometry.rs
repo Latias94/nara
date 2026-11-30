@@ -32,6 +32,7 @@ impl Instance {
     ];
 }
 
+#[derive(PartialEq)]
 pub(super) struct ProjectedView {
     viewport: ViewportRect,
     mapping: ViewMapping2d,
