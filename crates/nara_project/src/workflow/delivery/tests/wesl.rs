@@ -1,15 +1,16 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 
 use nara_asset::{
-    AssetSourcePath,
+    AssetSourcePath, ImportedBundle, RuntimeAssetSource,
     cooked::{NpakArchive, NpakEntryKind},
+    prepare_asset,
 };
 use nara_render_2d::material::SpriteMaterialAsset;
-use nara_render_core::shader::{validate_shader_wgsl, wesl_library_fingerprint};
+use nara_render_core::shader::{PostProcessShaderLoader, wesl_library_fingerprint};
 
 use super::{
-    DeliveryError, MATERIAL, ProjectTrust, SHADER, cook_project, default_importers, export_project,
-    fixture,
+    DeliveryError, MATERIAL, ProjectTrust, SHADER, cook_project, cook_project_with_importers,
+    default_importers, export_project, fixture,
 };
 
 const POST_SHADER: &str = "0193a100-1111-7000-8000-000000000007";
@@ -28,15 +29,15 @@ fn material_fragment(sampled: vec4f, tint: vec4f, uv: vec2f) -> vec4f {
 "#;
 const POST_PROCESS: &str = r#"import package::shaders::tuning::gain;
 
-@vertex
-fn vs_fullscreen(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
-    let x = f32((index << 1u) & 2u);
-    let y = f32(index & 2u);
-    return vec4f(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
-}
+@group(0) @binding(0) var scene: texture_2d<f32>;
+@group(0) @binding(1) var linear_sampler: sampler;
 
 @fragment
-fn fs_fullscreen() -> @location(0) vec4f { return vec4f(gain(), 0.0, 0.0, 1.0); }
+fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let uv = position.xy / vec2f(textureDimensions(scene));
+    let color = textureSample(scene, linear_sampler, uv);
+    return vec4f(color.rgb * gain(), color.a);
+}
 "#;
 
 fn shader_fixture(project: &Path) {
@@ -102,7 +103,14 @@ fn read_shaders(bytes: Vec<u8>) -> [String; 2] {
         .unwrap()
         .bind(&sprite)
         .unwrap();
-    validate_shader_wgsl(&post).unwrap();
+    let source = RuntimeAssetSource::from_npak_archive(Arc::new(archive));
+    let loaded = prepare_asset(
+        &source,
+        POST_SHADER.parse().unwrap(),
+        &PostProcessShaderLoader,
+    )
+    .unwrap();
+    assert_eq!(loaded.value().wgsl(), post);
     [sprite, post]
 }
 
@@ -133,8 +141,8 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
         registry.importer_for_path(&post_path),
         Some("nara.post-process-shader")
     );
-    let version = format!("nara.wesl.wgsl.v1.{}", wesl_library_fingerprint());
-    for id in ["nara.shader-wesl", "nara.post-process-shader"] {
+    for (id, abi) in [("nara.shader-wesl", 1), ("nara.post-process-shader", 2)] {
+        let version = format!("nara.wesl.wgsl.v{abi}.{}", wesl_library_fingerprint());
         assert_eq!(registry.get(id).unwrap().version(), version);
     }
     assert_eq!(NpakEntryKind::PostProcessShader as u64, 15);
@@ -183,6 +191,58 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     assert_eq!((feature_edit.cache_hits, feature_edit.cache_misses), (4, 1));
     let [sprite, _] = read_shaders(fs::read(&feature_edit.archive).unwrap());
     assert!(sprite.contains("return 1.0;"));
+}
+
+#[test]
+fn cook_rejects_invalid_post_process_interfaces_from_wesl_and_custom_importers() {
+    const COMPUTE: &str = "@compute @workgroup_size(1) fn compute_only() {}";
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    shader_fixture(project);
+    let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+    let report = cook().unwrap();
+    let archive = fs::read(&report.archive).unwrap();
+
+    fs::write(project.join("assets/effects/filter.post.wesl"), COMPUTE).unwrap();
+    let error = cook().unwrap_err();
+    assert!(
+        matches!(&error, DeliveryError::Asset { id, message, .. }
+        if *id == POST_SHADER.parse().unwrap() && message.contains("invalid post-process shader ABI")),
+        "{error}"
+    );
+
+    let mut importers = default_importers().unwrap();
+    importers
+        .register_adapter("fixture.post-process", "1", |_, context| {
+            Ok(ImportedBundle::primary_only(
+                context.source_id(),
+                NpakEntryKind::PostProcessShader,
+                COMPUTE.as_bytes().to_vec(),
+                Vec::new(),
+            ))
+        })
+        .unwrap();
+    fs::write(
+        project.join("assets/effects/filter.post.wesl.meta"),
+        format!(
+            r#"AssetMeta(id: "{POST_SHADER}", importer: "fixture.post-process", settings: ())"#
+        ),
+    )
+    .unwrap();
+    let error = cook_project_with_importers(
+        project,
+        ProjectTrust::Untrusted,
+        importers,
+        || false,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, DeliveryError::Asset { id, message, .. }
+        if *id == POST_SHADER.parse().unwrap() && message.contains("invalid post-process shader ABI")),
+        "{error}"
+    );
+    assert_eq!(fs::read(report.archive).unwrap(), archive);
 }
 
 #[test]

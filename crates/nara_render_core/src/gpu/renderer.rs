@@ -4,8 +4,8 @@ use nara_ecs::World;
 use nara_window::WindowId;
 
 use crate::{
-    ClearColor, Color, Extent2d, RenderFrame, RenderFramePacket, RenderFrameTarget,
-    RenderImagePacket, ViewDimension, ViewLoadOp,
+    ClearColor, Color, Extent2d, PostProcessMode, RenderFrame, RenderFramePacket,
+    RenderFrameTarget, RenderImagePacket, ViewDimension, ViewLoadOp,
 };
 
 use super::{
@@ -32,6 +32,19 @@ pub struct RenderInput {
 impl RenderInput {
     /// Captures target-wide settings. Registered passes prepare their own data from the world.
     pub fn capture(world: &World, packet: RenderFramePacket) -> Self {
+        let clear = world
+            .get_resource::<ClearColor>()
+            .copied()
+            .unwrap_or_default()
+            .0;
+        if packet.post_process_mode() == PostProcessMode::Disabled {
+            return Self {
+                packet,
+                clear,
+                post_process: PostProcess2d::default(),
+                hdr: None,
+            };
+        }
         let post_process = world
             .get_resource::<PostProcess2d>()
             .copied()
@@ -54,11 +67,7 @@ impl RenderInput {
                 }
             });
         Self {
-            clear: world
-                .get_resource::<ClearColor>()
-                .copied()
-                .unwrap_or_default()
-                .0,
+            clear,
             post_process,
             hdr: (has_3d || hdr.needs_tone_mapping() || post_process.is_active()).then_some(hdr),
             packet,
@@ -419,8 +428,12 @@ impl Renderer {
         };
         let mut plans = Vec::with_capacity(jobs.len());
         for &(frame, target) in jobs {
-            let needs_hdr = self.passes.prepare_views(world, frame.packet());
-            let hdr = frame.hdr.or_else(|| needs_hdr.then(HdrSettings::default));
+            let packet = frame.packet();
+            let needs_hdr = self.passes.prepare_views(world, packet);
+            let hdr = frame.hdr.or_else(|| {
+                (needs_hdr && packet.post_process_mode() == PostProcessMode::Inherit)
+                    .then(HdrSettings::default)
+            });
             let format = target.map_or(WgpuImageOutput::FORMAT, |target| target.format);
             let plan = self.compile_frame_plan(world, frame, format, hdr)?;
             leases.include_target(plan.frame.graph.slot_descriptors());

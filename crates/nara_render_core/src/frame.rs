@@ -9,9 +9,9 @@ use std::sync::{
 static NEXT_RENDER_SOURCE: AtomicU64 = AtomicU64::new(1);
 
 use crate::{
-    CapturedRenderTime, Extent2d, ExtractedView, ExtractedViews, RenderFramePacketError,
-    RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget, RenderWindowPacket,
-    ViewLoadOp, WorldCanvas, WorldCanvasFrame,
+    CapturedRenderTime, Extent2d, ExtractedView, ExtractedViews, PostProcessMode,
+    RenderFramePacketError, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
+    RenderWindowPacket, ViewLoadOp, WorldCanvas, WorldCanvasFrame,
 };
 
 mod batch;
@@ -91,6 +91,7 @@ pub struct RenderFramePacket {
     // Multi-target capture keeps the original extraction indices for queued geometry.
     extraction_indices: Option<Arc<[usize]>>,
     image_inputs: Arc<[Handle<RenderImage2d>]>,
+    image_input_packets: Arc<[RenderImagePacket]>,
     world_canvas: Option<WorldCanvasFrame>,
     captured_time: Option<CapturedRenderTime>,
 }
@@ -144,6 +145,23 @@ impl RenderFramePacket {
     #[must_use]
     pub fn image_inputs(&self) -> &[Handle<RenderImage2d>] {
         &self.image_inputs
+    }
+
+    /// The descriptor of a declared producer image, available before any GPU work.
+    #[must_use]
+    pub fn image_input(&self, image: Handle<RenderImage2d>) -> Option<RenderImagePacket> {
+        self.image_input_packets
+            .iter()
+            .copied()
+            .find(|packet| packet.image() == image)
+    }
+
+    #[must_use]
+    pub const fn post_process_mode(&self) -> PostProcessMode {
+        match self.target {
+            RenderFrameTarget::Window(_) => PostProcessMode::Inherit,
+            RenderFrameTarget::Image(image) => image.post_process_mode(),
+        }
     }
     #[must_use]
     pub const fn world_canvas(&self) -> Option<WorldCanvasFrame> {
@@ -210,6 +228,7 @@ pub fn build_window_overlay_frame_packet(
         views: Arc::default(),
         extraction_indices: None,
         image_inputs: Arc::default(),
+        image_input_packets: Arc::default(),
         world_canvas: None,
         captured_time,
     })
@@ -323,6 +342,7 @@ pub fn build_render_frame_packet_for_source<'a>(
         views: Arc::from(views),
         extraction_indices: None,
         image_inputs: Arc::default(),
+        image_input_packets: Arc::default(),
         world_canvas,
         captured_time,
     }))

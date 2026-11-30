@@ -59,14 +59,16 @@ impl FrameDeclaration {
         let canvas = packet.world_canvas();
         let extent = canvas.map_or(target_extent, |canvas| canvas.extent());
         let mut effects = Vec::new();
-        for (index, id, stage, pass) in passes.post_processes() {
-            if let Some(scratch) = pass.plan(world, packet, extent, device)? {
-                effects.push(PlannedEffect {
-                    index,
-                    id,
-                    stage,
-                    scratch,
-                });
+        if packet.post_process_mode() == crate::PostProcessMode::Inherit {
+            for (index, id, stage, pass) in passes.post_processes() {
+                if let Some(scratch) = pass.plan(world, packet, extent, device)? {
+                    effects.push(PlannedEffect {
+                        index,
+                        id,
+                        stage,
+                        scratch,
+                    });
+                }
             }
         }
         let hdr = hdr.or_else(|| (!effects.is_empty()).then(HdrSettings::default));

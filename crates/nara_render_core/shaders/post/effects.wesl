@@ -1,3 +1,4 @@
+import package::core::color::{linear_to_srgb, srgb_to_linear};
 import package::post::fullscreen::fullscreen_position;
 import package::post::fxaa::fxaa;
 import package::post::outline::sobel_edge;
@@ -16,7 +17,7 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
 
 @fragment
 fn fs_fxaa(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return fxaa(source, linear_sampler, position.xy);
+    return fxaa(source, position.xy);
 }
 
 @fragment
@@ -28,17 +29,23 @@ fn fs_color_grading(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let size = vec3f(textureDimensions(color_lut));
     // The LUT domain spans the centers of the first and last texels.
     let straight = clamp(color.rgb / color.a, vec3f(0.0), vec3f(1.0));
-    let uvw = (straight * (size - vec3f(1.0)) + vec3f(0.5)) / size;
-    let graded = textureSampleLevel(color_lut, linear_sampler, uvw, 0.0).rgb;
+    let srgb_domain = parameters.x != 0.0;
+    let input = select(straight, linear_to_srgb(straight), srgb_domain);
+    let uvw = (input * (size - vec3f(1.0)) + vec3f(0.5)) / size;
+    let texel = textureSampleLevel(color_lut, linear_sampler, uvw, 0.0).rgb;
+    let graded = select(texel, srgb_to_linear(texel), srgb_domain);
     return vec4f(graded * color.a, color.a);
 }
 
 @fragment
 fn fs_vignette(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let color = textureLoad(source, vec2i(position.xy), 0);
-    let uv = position.xy / vec2f(textureDimensions(source));
+    let extent = vec2f(textureDimensions(source));
+    let uv = position.xy / extent;
+    let aspect = extent / min(extent.x, extent.y);
+    let radial_scale = mix(vec2f(1.0), aspect, parameters.z);
     let rgb = clamp(color.rgb, vec3f(-65504.0), vec3f(65504.0));
-    return vec4f(rgb * vignette_multiplier(uv, parameters.x, parameters.y), color.a);
+    return vec4f(rgb * vignette_multiplier(uv, radial_scale, parameters.x, parameters.y), color.a);
 }
 
 @fragment

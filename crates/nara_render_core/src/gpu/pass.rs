@@ -70,7 +70,7 @@ pub trait RenderViewPass {
     /// after `begin_frame` before recording the destination.
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 
-    /// Requests a linear HDR scene attachment for this destination after preparation.
+    /// Requests a linear HDR scene attachment after preparation for destinations that inherit post-processing.
     fn needs_hdr(&self) -> bool {
         false
     }
@@ -198,6 +198,16 @@ impl RenderPassRegistry {
             .iter()
             .position(|(key, _, _)| *key == id)?;
         Some(self.post_process.remove(index).2)
+    }
+
+    /// Accesses a registered effect to edit its runtime parameters and preserve its GPU caches.
+    pub fn post_process_mut<P: PostProcessPass>(&mut self, id: PassId) -> Option<&mut P> {
+        let (_, _, pass) = self
+            .post_process
+            .iter_mut()
+            .find(|(key, _, _)| *key == id)?;
+        let pass: &mut dyn std::any::Any = pass.as_mut();
+        pass.downcast_mut()
     }
 
     pub(super) fn post_processes(

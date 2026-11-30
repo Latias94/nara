@@ -1,6 +1,9 @@
 use crate::{
-    RenderFrameBuilder, RenderFrameSourceGeneration, RenderTargetDependency,
-    gpu::{ColorGrading, Fxaa, PostProcessPass, PostProcessStage, SelectionOutline, Vignette},
+    PostProcessMode, RenderFrameBuilder, RenderFrameSourceGeneration, RenderTargetDependency,
+    gpu::{
+        ColorGrading, Fxaa, LutDomain, PostProcessPass, PostProcessStage, SelectionOutline,
+        Vignette,
+    },
 };
 
 use super::*;
@@ -32,7 +35,7 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
         }),
         ..Default::default()
     });
-    let input = RenderInput::capture(&world, packet);
+    let input = RenderInput::capture(&world, packet.clone());
     let target = ReadbackTarget::new(&renderer, physical, wgpu::TextureFormat::Rgba8Unorm);
     let mask = gpu.device().create_texture(&wgpu::TextureDescriptor {
         label: Some("test selection mask"),
@@ -77,7 +80,9 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
         .register_post_process(
             PassId("test.grade"),
             AFTER,
-            ColorGrading::new(2, lut).unwrap(),
+            ColorGrading::new(2, lut)
+                .unwrap()
+                .with_domain(LutDomain::Linear),
         )
         .unwrap();
     passes
@@ -101,15 +106,15 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
     let at = |x, y| pixels[y * physical.width as usize + x];
     assert_eq!(at(0, 0), [0, 0, 255, 255]);
     assert_eq!(at(4, 4), [0, 255, 0, 255]);
-    assert_eq!(at(8, 24), [255, 0, 0, 255]);
+    assert_eq!(at(8, 24), [191, 0, 0, 255]);
     assert_eq!(at(8, 24), at(9, 25));
     assert!(at(0, 8)[0] < at(16, 24)[0]);
     assert_eq!(at(0, 8)[3], at(16, 24)[3]);
-    // The LUT remaps straight RGB after the existing fade. Alpha is unaffected by grading.
+    // The LUT remaps straight RGB, then the fade covers the grading and outline.
     assert!(
         at(16, 24)
             .into_iter()
-            .zip([135, 88, 112, 159])
+            .zip([72, 24, 48, 159])
             .all(|(actual, expected)| actual.abs_diff(expected) <= 1)
     );
     assert_eq!(
@@ -122,6 +127,18 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
         assert_eq!(repeated, pixels);
         assert_no_native_creates(report.work);
         assert_eq!(report.work.issued_texture_write_calls, 0);
+    }
+    world.resource_mut::<PostProcess2d>().screen_fade = Some(ScreenFade2d {
+        color: Color::BLACK,
+        alpha: 1.0,
+    });
+    let hidden = target
+        .draw(&mut renderer, &RenderInput::capture(&world, packet))
+        .0;
+    assert_eq!(hidden[0], at(0, 0));
+    assert_eq!(hidden[4 * physical.width as usize + 4], at(4, 4));
+    for (x, y) in [(8, 24), (16, 24), (0, 8)] {
+        assert_eq!(hidden[y * physical.width as usize + x], [0, 0, 0, 255]);
     }
     renderer.check_errors().unwrap();
 }
@@ -223,36 +240,6 @@ fn custom_passes_read_scene_radiance_before_and_display_linear_after_tone_mappin
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn fxaa_softens_a_diagonal_world_edge() {
-    #[derive(Default)]
-    struct Diagonal(Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>);
-
-    impl RenderPass for Diagonal {
-        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-            let format = context.target.format;
-            if self.0.as_ref().is_some_and(|(cached, _)| *cached != format) {
-                self.0 = None;
-            }
-            let (_, pipeline) = self.0.get_or_insert_with(|| {
-                (
-                    format,
-                    test_pipeline(
-                        context.device,
-                        format,
-                        r"
-                @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
-                    let gray = select(0.0, 1.0, pixel.x >= pixel.y);
-                    return vec4f(vec3f(gray), 1.0);
-                }",
-                    ),
-                )
-            });
-            let mut pass = context.begin_color_pass("test diagonal", wgpu::LoadOp::Load);
-            pass.set_pipeline(pipeline);
-            pass.draw(0..3, 0..1);
-            Ok(())
-        }
-    }
-
     let extent = Extent2d::new(17, 17).unwrap();
     let packet = window_packet(extent, None, Color::BLACK);
     let input = RenderInput::capture(&World::new(), packet);
@@ -263,7 +250,13 @@ fn fxaa_softens_a_diagonal_world_edge() {
         .register_view_overlay(
             ViewDimension::TwoD,
             PassId("test.diagonal"),
-            Diagonal::default(),
+            TestPattern::new(
+                r"
+                @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+                    let gray = select(0.0, 1.0, pixel.x >= pixel.y);
+                    return vec4f(vec3f(gray), 1.0);
+                }",
+            ),
         )
         .unwrap();
     let baseline = target.draw(&mut renderer, &input).0;
@@ -285,59 +278,444 @@ fn fxaa_softens_a_diagonal_world_edge() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn outline_reads_a_declared_mask_image_in_the_same_submission() {
-    struct MaskProducer {
-        target: RenderFrameTarget,
-        pipeline: wgpu::RenderPipeline,
+fn fxaa_softens_black_coverage_edges_in_a_translucent_image() {
+    let extent = Extent2d::new(17, 17).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let packet = window_packet(extent, None, Color::BLACK)
+        .with_image_target(image)
+        .unwrap();
+    let input = RenderInput::capture(&World::new(), packet);
+    let mut renderer = gpu();
+    renderer
+        .passes_mut()
+        .register_view_overlay(
+            ViewDimension::TwoD,
+            PassId("test.coverage"),
+            TestPattern::new(
+                r"
+            @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+                let a = select(0.0, select(0.5, 1.0, pixel.x >= pixel.y + 4.0),
+                    pixel.x >= pixel.y);
+                return vec4f(0.0, 0.0, 0.0, a);
+            }",
+            ),
+        )
+        .unwrap();
+    let context = renderer.context().clone();
+    let render = |renderer: &mut Renderer| {
+        let (output, report) = renderer.render_to_image(&World::new(), &input).unwrap();
+        let pixels = read(
+            context.device(),
+            context.queue(),
+            output.native_texture().unwrap(),
+            extent,
+        );
+        (pixels, report)
+    };
+    let baseline = render(&mut renderer).0;
+    renderer
+        .passes_mut()
+        .register_post_process(PassId("test.fxaa"), AFTER, Fxaa::default())
+        .unwrap();
+    let filtered = render(&mut renderer).0;
+    for (x, low, high) in [(6, 0, 128), (10, 128, 255)] {
+        let edge = 6 * 17 + x;
+        assert!(baseline[edge - 1][3].abs_diff(low) <= 1);
+        assert!(baseline[edge][3].abs_diff(high) <= 1);
+        for pixel in &filtered[edge - 1..=edge] {
+            assert!(
+                (low + 1..high).contains(&pixel[3]),
+                "coverage edge at x={x}: {pixel:?}"
+            );
+            assert_eq!(pixel[..3], [0; 3]);
+        }
     }
+    assert_eq!(filtered[16], baseline[16]);
+    assert_eq!(filtered[16 * 17], baseline[16 * 17]);
+    for _ in 0..8 {
+        let (repeat, report) = render(&mut renderer);
+        assert_eq!(repeat, filtered);
+        assert_no_native_creates(report.work);
+    }
+    renderer.check_errors().unwrap();
+}
 
-    impl RenderPass for MaskProducer {
-        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-            if context.frame.target() == self.target {
-                let mut pass = context.begin_color_pass("test mask image", wgpu::LoadOp::Load);
-                pass.set_pipeline(&self.pipeline);
-                pass.draw(0..3, 0..1);
-            }
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn fxaa_clamps_hdr_highlights_before_interpolating_taps() {
+    let extent = Extent2d::new(17, 17).unwrap();
+    let renderer = gpu();
+    let gpu = renderer.context();
+    let device = gpu.device();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let source = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test HDR FXAA source"),
+        size: size(extent),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let pipeline = fullscreen_test_pipeline(
+        device,
+        target.texture.format(),
+        crate::shader::builtin::POST_EFFECTS,
+        ["vs_main", "fs_fxaa"],
+    );
+    let view = source.create_view(&Default::default());
+    let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&view),
+        }],
+    });
+    let texels = (0..17)
+        .flat_map(|y| {
+            (0..17).map(move |x| {
+                [
+                    u16::from(x >= y) * 0x3c00,
+                    u16::from(x >= y) * 0x3c00,
+                    0,
+                    0x3c00,
+                ]
+            })
+        })
+        .collect::<Vec<_>>();
+    let render = |peak: u16| {
+        let mut texels = texels.clone();
+        texels[8 * 17 + 8][0] = peak;
+        gpu.queue().write_texture(
+            source.as_image_copy(),
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(17 * 8),
+                rows_per_image: Some(17),
+            },
+            size(extent),
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = crate::gpu::begin_color_pass(
+                &mut encoder,
+                &target.view,
+                "test HDR FXAA",
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.queue().submit([encoder.finish()]);
+        read(device, gpu.queue(), &target.texture, extent)
+    };
+    let bounded = render(0x7bff);
+    let overflowing = render(0x7c00);
+    assert_eq!(overflowing, bounded);
+    assert!((1..255).contains(&bounded[5 * 17 + 5][1]));
+    gpu.check_signal(&mut 0).unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn vignette_dims_hdr_highlights_in_the_sdr_chain() {
+    let extent = Extent2d::new(17, 17).unwrap();
+    let mut renderer = gpu();
+    let input = RenderInput::capture(
+        &World::new(),
+        window_packet(extent, None, Color::rgb(4.0, 4.0, 4.0)),
+    );
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    renderer
+        .passes_mut()
+        .register_post_process(PassId("test.vignette"), AFTER, Vignette::new(1.0, 1.0))
+        .unwrap();
+    let pixels = target.draw(&mut renderer, &input).0;
+    assert_eq!(pixels[8 * 17 + 8], [255; 4]);
+    assert!(pixels[8 * 17 + 2][0].abs_diff(128) <= 2);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn raw_image_keeps_independent_channels_when_a_view_requests_hdr() {
+    struct HdrView;
+
+    impl RenderViewPass for HdrView {
+        fn needs_hdr(&self) -> bool {
+            true
+        }
+
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            _: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let color = graph.next_version(graph.scene_color());
+            graph.add_pass(PassId("test.raw_channels"), 0, &[], &[color]);
+            graph.set_scene_color(color);
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+            _: u8,
+            _: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            let pass = context.begin_color_pass(
+                "test raw channels",
+                wgpu::LoadOp::Clear(wgpu::Color {
+                    r: 1.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.25,
+                }),
+            );
+            drop(pass);
             Ok(())
         }
     }
 
-    let extent = Extent2d::new(8, 8).unwrap();
-    let image =
-        || RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let mask = image();
-    let consumer = image();
-    let views = ExtractedViews::default();
-    let mut builder = RenderFrameBuilder::new(
-        RenderFrameSourceGeneration::try_acquire().unwrap(),
-        1,
-        &views,
-    );
-    builder.add_image(consumer);
-    builder.add_image(mask);
-    builder.add_dependency(RenderTargetDependency {
-        producer: mask.image(),
-        consumer: RenderTarget::Image(consumer.image()),
-    });
-    let batch = builder.build().unwrap();
+    let extent = Extent2d::new(1, 1).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let window = window_packet(extent, None, Color::BLACK);
+    let world = World::new();
     let mut renderer = gpu();
-    let context = renderer.context().clone();
-    let pipeline = test_pipeline(
-        context.device(),
-        WgpuImageOutput::FORMAT,
-        r"
-        @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
-            return vec4f(select(0.0, 1.0, pixel.x >= 4.0), 0.0, 0.0, 1.0);
-        }",
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::TwoD, HdrView)
+        .unwrap();
+    let render = |renderer: &mut Renderer, mode| {
+        let packet = window
+            .with_image_target(image.with_post_process_mode(mode))
+            .unwrap();
+        let (output, _) = renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet))
+            .unwrap();
+        let gpu = renderer.context();
+        read(
+            gpu.device(),
+            gpu.queue(),
+            output.native_texture().unwrap(),
+            extent,
+        )[0]
+    };
+    assert_eq!(
+        render(&mut renderer, PostProcessMode::Disabled),
+        [255, 0, 0, 64]
     );
+    let inherited = render(&mut renderer, PostProcessMode::Inherit);
+    assert!(inherited[0].abs_diff(137) <= 1);
+    assert_eq!(inherited[1..], [0, 0, 64]);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn srgb_identity_lut_preserves_dark_tones_and_reuses_texture_on_edit() {
+    let extent = Extent2d::new(29, 2).unwrap();
+    let input = RenderInput::capture(&World::new(), window_packet(extent, None, Color::BLACK));
+    let mut renderer = gpu();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let id = PassId("test.srgb_identity");
+    let identity = (0u32..4096)
+        .map(|index| {
+            let axis = |shift: u32| (((index >> shift) & 15) * 17) as u8;
+            [axis(0), axis(4), axis(8), 255]
+        })
+        .collect::<Vec<_>>();
     let passes = renderer.passes_mut();
     passes
-        .register_overlay(
-            PassId("test.mask"),
-            MaskProducer {
-                target: RenderFrameTarget::Image(mask),
-                pipeline,
-            },
+        .register_view_overlay(
+            ViewDimension::TwoD,
+            PassId("test.dark_ramp"),
+            TestPattern::new(
+                r"
+        fn decode(v: f32) -> f32 {
+            return select(pow((v + 0.055) / 1.055, 2.4), v / 12.92, v <= 0.04045);
+        }
+        @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+            let encoded = (floor(pixel.x) + 4.0) / 255.0;
+            return vec4f(decode(encoded), decode(encoded * 0.5), decode(encoded + 0.05), 1.0);
+        }",
+            ),
+        )
+        .unwrap();
+    let baseline = target.draw(&mut renderer, &input).0;
+    renderer
+        .passes_mut()
+        .register_post_process(id, AFTER, ColorGrading::new(16, identity).unwrap())
+        .unwrap();
+    let (graded, report) = target.draw(&mut renderer, &input);
+    assert_eq!(report.work.issued_texture_write_calls, 1);
+    for (x, (graded, baseline)) in graded.iter().zip(&baseline).enumerate() {
+        assert!(graded[0].abs_diff((x % 29 + 4) as u8) <= 1);
+        assert!(
+            graded
+                .iter()
+                .zip(baseline)
+                .all(|(a, b)| a.abs_diff(*b) <= 1)
+        );
+    }
+    assert!(graded[..29].windows(2).all(|pair| pair[0][0] < pair[1][0]));
+    renderer
+        .passes_mut()
+        .post_process_mut::<ColorGrading>(id)
+        .unwrap()
+        .set_lut(16, vec![[0, 0, 0, 255]; 4096])
+        .unwrap();
+    let (changed, report) = target.draw(&mut renderer, &input);
+    assert_no_native_creates(report.work);
+    assert_eq!(report.work.issued_texture_write_calls, 1);
+    assert!(changed.iter().all(|pixel| *pixel == [0, 0, 0, 255]));
+    for _ in 0..8 {
+        let (steady, report) = target.draw(&mut renderer, &input);
+        assert_eq!(steady, changed);
+        assert_no_native_creates(report.work);
+        assert_eq!(report.work.issued_texture_write_calls, 0);
+    }
+    renderer.check_errors().unwrap();
+}
+
+struct TestPattern {
+    fragment: &'static str,
+    target: Option<RenderTarget>,
+    pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+}
+
+impl TestPattern {
+    fn new(fragment: &'static str) -> Self {
+        Self {
+            fragment,
+            target: None,
+            pipeline: None,
+        }
+    }
+}
+
+impl RenderPass for TestPattern {
+    fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        if self
+            .target
+            .is_some_and(|target| target != context.frame.logical_target())
+        {
+            return Ok(());
+        }
+        let format = context.target.format;
+        if self
+            .pipeline
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached != format)
+        {
+            self.pipeline = None;
+        }
+        let (_, pipeline) = self
+            .pipeline
+            .get_or_insert_with(|| (format, test_pipeline(context.device, format, self.fragment)));
+        let mut pass = context.begin_color_pass("test world pattern", wgpu::LoadOp::Load);
+        pass.set_pipeline(pipeline);
+        pass.draw(0..3, 0..1);
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn outline_reads_a_declared_mask_image_in_the_same_submission() {
+    use std::{cell::Cell, rc::Rc};
+
+    let extent = Extent2d::new(17, 17).unwrap();
+    let image =
+        || RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mask = image().with_post_process_mode(PostProcessMode::Disabled);
+    let consumer = image();
+    let consumer_target = RenderTarget::Image(consumer.image());
+    let mask_target = RenderTarget::Image(mask.image());
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let build = |mask: RenderImagePacket| {
+        let mut views = ExtractedViews::default();
+        for (image, clear) in [(mask, Color::BLACK), (consumer, Color::WHITE)] {
+            let packet = window_packet(image.extent(), None, clear);
+            views.push(ExtractedView {
+                target: RenderTarget::Image(image.image()),
+                ..packet.views()[0]
+            });
+        }
+        let mut builder = RenderFrameBuilder::new(generation, 1, &views);
+        builder.add_image(consumer);
+        builder.add_image(mask);
+        builder.add_dependency(RenderTargetDependency {
+            producer: mask.image(),
+            consumer: consumer_target,
+        });
+        builder.build().unwrap()
+    };
+    let batch = build(mask);
+    let mut renderer = gpu();
+    let context = renderer.context().clone();
+    let mut pattern = TestPattern::new(
+        r"
+        @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+            return vec4f(select(0.0, 1.0, pixel.x >= 8.0), 0.0, 0.0, 1.0);
+        }",
+    );
+    pattern.target = Some(mask_target);
+    let mut diagonal = TestPattern::new(
+        r"
+        @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+            let gray = select(0.0, 1.0, pixel.x >= pixel.y - 5.0);
+            return vec4f(vec3f(gray), 1.0);
+        }",
+    );
+    diagonal.target = Some(consumer_target);
+    let fxaa_enabled = Rc::new(Cell::new(true));
+    let filter = Rc::clone(&fxaa_enabled);
+    let passes = renderer.passes_mut();
+    passes
+        .register_view_overlay(ViewDimension::TwoD, PassId("test.mask"), pattern)
+        .unwrap();
+    passes
+        .register_view_overlay(ViewDimension::TwoD, PassId("test.diagonal"), diagonal)
+        .unwrap();
+    passes
+        .register_post_process(
+            PassId("test.fxaa"),
+            AFTER,
+            Fxaa::default()
+                .with_target_filter(move |frame| filter.get() && !frame.views().is_empty()),
+        )
+        .unwrap();
+    passes
+        .register_post_process(
+            PassId("test.grade"),
+            AFTER,
+            ColorGrading::new(
+                2,
+                (0..8)
+                    .map(|index| {
+                        if index & 1 == 0 {
+                            [0, 0, 0, 255]
+                        } else {
+                            [79, 0, 158, 255]
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    passes
+        .register_post_process(
+            PassId("test.vignette"),
+            AFTER,
+            Vignette::new(1.0, 1.0)
+                .with_target_filter(move |frame| frame.logical_target() == consumer_target),
         )
         .unwrap();
     passes
@@ -349,6 +727,61 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
         .unwrap();
     let mut world = World::new();
     world.insert_resource(ClearColor(Color::BLACK));
+    world.insert_resource(HdrSettings {
+        tone_mapping: ToneMapping::Aces,
+        ..Default::default()
+    });
+    world.insert_resource(PostProcess2d {
+        screen_fade: Some(ScreenFade2d {
+            color: Color::BLACK,
+            alpha: 0.25,
+        }),
+        ..Default::default()
+    });
+    #[cfg(feature = "shader-wesl")]
+    let authored = {
+        use crate::{
+            gpu::CustomPostProcess,
+            shader::{PostProcessShaderAsset, WeslSource, compile_post_process_wesl},
+        };
+        use nara_asset::{Assets, allocate_anonymous_handle};
+
+        let wgsl = compile_post_process_wesl(
+            WeslSource::new(
+                "verify.post.wesl",
+                r"
+            @group(0) @binding(0) var source: texture_2d<f32>;
+            @group(0) @binding(1) var linear_sampler: sampler;
+            @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                let rgba = textureLoad(source, vec2i(p.xy), 0);
+                return rgba * vec4f(1.0, 1.0, 0.5, 1.0);
+            }",
+            ),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        let handle = allocate_anonymous_handle().unwrap();
+        renderer
+            .passes_mut()
+            .register_post_process(
+                PassId("test.authored_effect"),
+                AFTER,
+                CustomPostProcess::new(handle),
+            )
+            .unwrap();
+        world.init_resource::<Assets<PostProcessShaderAsset>>();
+        let output = renderer.render_frame(&world, &batch, &[]).unwrap();
+        let baseline = read(
+            context.device(),
+            context.queue(),
+            output.images[1].1.native_texture().unwrap(),
+            extent,
+        );
+        world
+            .resource_mut::<Assets<PostProcessShaderAsset>>()
+            .insert(handle, PostProcessShaderAsset::from_wgsl(wgsl).unwrap());
+        baseline
+    };
     let output = renderer.render_frame(&world, &batch, &[]).unwrap();
     let [(mask_packet, mask_output), (color_packet, color_output)] = output.images.as_slice()
     else {
@@ -363,19 +796,74 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
             extent,
         )
     };
-    assert_eq!(read_output(mask_output)[4], [255, 0, 0, 255]);
+    let mask_pixels = read_output(mask_output);
+    for row in mask_pixels.chunks_exact(17) {
+        assert_eq!(row[..8], [[0, 0, 0, 255]; 8]);
+        assert_eq!(row[8..], [[255, 0, 0, 255]; 9]);
+    }
     let pixels = read_output(color_output);
-    assert!(pixels.chunks_exact(8).all(|row| {
-        row[0] == [0, 0, 0, 255] && row[3..5] == [[0, 255, 0, 255]; 2] && row[7] == row[0]
-    }));
-    assert_eq!(
-        output.report.work.created_texture_calls, 4,
-        "two images and two graph color slots"
-    );
+    let middle = &pixels[8 * 17..9 * 17];
+    assert_eq!(middle[7], middle[8]);
+    assert!(middle[8][1].abs_diff(225) <= 1 && middle[8][0] == 0 && middle[8][2] == 0);
+    let graded_blue = if cfg!(feature = "shader-wesl") {
+        80
+    } else {
+        112
+    };
+    assert!(middle[9][2].abs_diff(graded_blue) <= 3 && middle[9][0].abs_diff(56) <= 3);
+    #[cfg(feature = "shader-wesl")]
+    {
+        let before = authored[8 * 17 + 9];
+        assert!(before[2] >= middle[9][2] + 25);
+        assert_eq!(before[0], middle[9][0]);
+    }
+    assert!(pixels[0][2] < middle[9][2] / 2);
     drop(output);
-    let repeated = renderer.render_frame(&world, &batch, &[]).unwrap();
-    assert_no_native_creates(repeated.report.work);
-    assert_eq!(read_output(&repeated.images[1].1), pixels);
+    for _ in 0..8 {
+        let repeated = renderer.render_frame(&world, &batch, &[]).unwrap();
+        assert_no_native_creates(repeated.report.work);
+        assert_eq!(read_output(&repeated.images[0].1), mask_pixels);
+        assert_eq!(read_output(&repeated.images[1].1), pixels);
+    }
+
+    renderer
+        .passes_mut()
+        .post_process_mut::<SelectionOutline>(PassId("test.outline"))
+        .unwrap()
+        .set_color(Color::rgb(1.0, 0.0, 0.0));
+    let vignette = renderer
+        .passes_mut()
+        .post_process_mut::<Vignette>(PassId("test.vignette"))
+        .unwrap();
+    vignette.set_smoothness(0.0);
+    vignette.set_roundness(1.0);
+    let changed = renderer.render_frame(&world, &batch, &[]).unwrap();
+    assert_no_native_creates(changed.report.work);
+    let changed_pixels = read_output(&changed.images[1].1);
+    assert_eq!(changed_pixels[0], [0, 0, 0, 255]);
+    assert!(changed_pixels[8 * 17 + 8][0].abs_diff(225) <= 1);
+    assert!(changed_pixels[8 * 17 + 9][2] >= graded_blue - 3);
+    drop(changed);
+
+    fxaa_enabled.set(false);
+    let without_fxaa = renderer.render_frame(&world, &batch, &[]).unwrap();
+    let hard_edge = read_output(&without_fxaa.images[1].1);
+    let edge = 10 * 17 + 5;
+    assert_eq!(hard_edge[edge - 1][2], 0);
+    assert!(changed_pixels[edge - 1][2] > 0);
+    assert!(changed_pixels[edge][2] < hard_edge[edge][2]);
+    assert_eq!(read_output(&without_fxaa.images[0].1), mask_pixels);
+    drop(without_fxaa);
+
+    let wrong_extent = RenderImagePacket::new(mask.image(), Extent2d::new(16, 17).unwrap())
+        .unwrap()
+        .with_post_process_mode(PostProcessMode::Disabled);
+    assert!(matches!(
+        renderer.render_frame(&world, &build(wrong_extent), &[]),
+        Err(WgpuRenderError::InvalidTarget(
+            "selection mask image extent differs from the world raster"
+        ))
+    ));
     renderer.check_errors().unwrap();
 }
 
@@ -384,32 +872,39 @@ fn test_pipeline(
     format: wgpu::TextureFormat,
     fragment: &str,
 ) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(
-            format!(
-                r"
+    let source = format!(
+        r"
             @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {{
                 let positions = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
                 return vec4f(positions[i], 0.0, 1.0);
             }}
             {fragment}"
-            )
-            .into(),
-        ),
+    );
+    fullscreen_test_pipeline(device, format, &source, ["vs", "fs"])
+}
+
+fn fullscreen_test_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    source: &str,
+    [vertex, fragment]: [&str; 2],
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source.into()),
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
         layout: None,
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: Some("vs"),
+            entry_point: Some(vertex),
             compilation_options: Default::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some("fs"),
+            entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &[Some(format.into())],
         }),

@@ -38,3 +38,12 @@ fn agx(rgb: vec3f) -> vec3f {
     // Decode the base look to display-linear light. An sRGB attachment encodes it on store.
     return pow(saturate(outset * contrast), vec3f(2.2));
 }
+fn linear_to_srgb(linear: vec3f) -> vec3f {
+    return select(1.055 * pow(max(linear, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055,
+        linear * 12.92, linear <= vec3f(0.0031308));
+}
+
+fn srgb_to_linear(encoded: vec3f) -> vec3f {
+    return select(pow((max(encoded, vec3f(0.0)) + 0.055) / 1.055, vec3f(2.4)),
+        encoded / 12.92, encoded <= vec3f(0.04045));
+}

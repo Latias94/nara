@@ -126,6 +126,16 @@ pub struct RenderWindowPacket {
 pub struct RenderImagePacket {
     pub(crate) image: Handle<RenderImage2d>,
     pub(crate) extent: Extent2d,
+    post_process: PostProcessMode,
+}
+
+/// Whether an image target participates in the scene's post-processing chain.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PostProcessMode {
+    #[default]
+    Inherit,
+    /// Preserve auxiliary data such as a selection mask. View and overlay passes still run.
+    Disabled,
 }
 
 impl RenderImagePacket {
@@ -136,7 +146,22 @@ impl RenderImagePacket {
         if extent.is_empty() {
             return Err(crate::RenderFramePacketError::ImageTargetHasZeroExtent);
         }
-        Ok(Self { image, extent })
+        Ok(Self {
+            image,
+            extent,
+            post_process: PostProcessMode::Inherit,
+        })
+    }
+
+    #[must_use]
+    pub const fn with_post_process_mode(mut self, mode: PostProcessMode) -> Self {
+        self.post_process = mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn post_process_mode(self) -> PostProcessMode {
+        self.post_process
     }
 
     #[must_use]

@@ -133,17 +133,22 @@ fn composite(pixel: vec2i, glow: vec3f) -> vec4f {
     var rgb = scene_rgb + glow_rgb * (settings.bloom_intensity * alpha);
     if settings.vignette_intensity > 0.0 {
         let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(textureDimensions(source));
-        rgb *= vignette_multiplier(uv, settings.vignette_intensity, settings.vignette_smoothness);
+        rgb *= vignette_multiplier(uv, vec2f(1.0), settings.vignette_intensity, settings.vignette_smoothness);
     }
     rgb = tone_map(rgb, alpha);
-    let world = vec4f(clamp(rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha)), alpha);
+    return vec4f(clamp(rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha)), alpha);
+}
+
+fn output_color(color: vec4f) -> vec4f {
+    let alpha = clamp(color.a, 0.0, 1.0);
+    let world = vec4f(clamp(color.rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha)), alpha);
     // Both operands are linear and premultiplied. An sRGB target encodes the result on store.
     return settings.fade + world * (1.0 - settings.fade.a);
 }
 
 @fragment
 fn fs_composite(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return composite(world_pixel(position.xy), vec3f(0.0));
+    return output_color(composite(world_pixel(position.xy), vec3f(0.0)));
 }
 
 @fragment
@@ -160,7 +165,7 @@ fn bloom_at(pixel: vec2i) -> vec3f {
 @fragment
 fn fs_composite_bloom(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = world_pixel(position.xy);
-    return composite(pixel, bloom_at(pixel));
+    return output_color(composite(pixel, bloom_at(pixel)));
 }
 
 @fragment
@@ -171,7 +176,5 @@ fn fs_composite_bloom_world(@builtin(position) position: vec4f) -> @location(0) 
 
 @fragment
 fn fs_output(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let color = textureLoad(source, world_pixel(position.xy), 0);
-    let alpha = clamp(color.a, 0.0, 1.0);
-    return vec4f(clamp(color.rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha)), alpha);
+    return output_color(textureLoad(source, world_pixel(position.xy), 0));
 }

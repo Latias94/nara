@@ -17,4 +17,4 @@ use nara_render_core::gpu::{
 };
 
 #[cfg(all(test, feature = "sprite-render", not(target_family = "wasm")))]
-mod tests;
+pub(crate) mod tests;

@@ -1,0 +1,548 @@
+use std::{cell::RefCell, sync::Arc};
+
+use nara_asset::{Assets, Handle, image::SamplerDescriptor};
+use nara_ecs::World;
+
+use crate::{
+    Extent2d, RenderFramePacket,
+    gpu::{
+        GraphPass, PooledTextureDescriptor, RenderPassContext, RenderPipelineCache,
+        WgpuRenderError, sampler_layout_entry, texture_layout_entry,
+    },
+    material::{MaterialDeclarationError, MaterialParameterLayout, MaterialParameters},
+    shader::{PostProcessShaderAsset, builtin},
+};
+
+use super::{PostProcessPass, SceneComposite, pipeline::BindingCache};
+
+#[cfg(not(target_family = "wasm"))]
+use crate::gpu::validate_custom_pipeline;
+
+const LABEL: &str = "nara_custom_post_process";
+const PIPELINE_CAPACITY: usize = 8;
+const PIPELINE_GRACE_FRAMES: u64 = 3;
+
+/// A fullscreen effect backed by a hot-reloadable [`PostProcessShaderAsset`].
+///
+/// Register it with [`crate::gpu::RenderPassRegistry::register_post_process`] at either stage.
+/// The shader reads and writes premultiplied linear RGBA. The effect starts when its first
+/// shader is ready. A pending or rejected replacement keeps the last validated effect active.
+pub struct CustomPostProcess {
+    shader: Handle<PostProcessShaderAsset>,
+    parameters: Option<Parameters>,
+    state: RefCell<CustomState>,
+    frame: u64,
+}
+
+impl CustomPostProcess {
+    /// Creates an effect for the shader handle. Supply parameters when the shader declares binding 2.
+    #[must_use]
+    pub fn new(shader: Handle<PostProcessShaderAsset>) -> Self {
+        Self {
+            shader,
+            parameters: None,
+            state: RefCell::default(),
+            frame: 0,
+        }
+    }
+
+    /// Supplies a value whose encase layout must match the shader's binding 2 struct.
+    pub fn with_parameters(
+        mut self,
+        parameters: &impl MaterialParameters,
+    ) -> Result<Self, MaterialDeclarationError> {
+        self.set_parameters(parameters)?;
+        Ok(self)
+    }
+
+    /// Updates parameters for all destinations. Identical bytes incur no GPU write.
+    /// Replacing values of the same size preserves the uniform buffer and pipelines.
+    pub fn set_parameters<P: MaterialParameters>(
+        &mut self,
+        parameters: &P,
+    ) -> Result<(), MaterialDeclarationError> {
+        let layout = P::parameter_layout()?;
+        let bytes = parameters.encode_uniform()?;
+        if bytes.len() != layout.byte_size() as usize {
+            return Err(MaterialDeclarationError::UniformEncoding(format!(
+                "post-process parameters encode {} bytes, expected {}",
+                bytes.len(),
+                layout.byte_size()
+            )));
+        }
+        if self
+            .parameters
+            .as_ref()
+            .is_none_or(|old| old.layout != layout || old.bytes.as_ref() != bytes.as_slice())
+        {
+            self.parameters = Some(Parameters {
+                layout,
+                bytes: bytes.into(),
+            });
+            self.state.get_mut().rejected = None;
+        }
+        Ok(())
+    }
+
+    /// Supplies no parameters for a shader that omits binding 2.
+    pub fn clear_parameters(&mut self) {
+        if self.parameters.take().is_some() {
+            self.state.get_mut().rejected = None;
+        }
+    }
+
+    /// Returns the diagnostic for a rejected replacement while the previous effect is active.
+    #[must_use]
+    pub fn validation_error(&self) -> Option<String> {
+        self.state
+            .borrow()
+            .rejected
+            .as_ref()
+            .map(|(_, message)| message.clone())
+    }
+
+    fn resolve<'a>(&self, world: &'a World) -> Option<&'a PostProcessShaderAsset> {
+        world
+            .get_resource::<Assets<PostProcessShaderAsset>>()?
+            .get(self.shader)
+    }
+
+    fn validate_parameters(
+        &self,
+        expected: Option<&MaterialParameterLayout>,
+        device: &wgpu::Device,
+    ) -> Result<(), WgpuRenderError> {
+        let provided = self
+            .parameters
+            .as_ref()
+            .map(|parameters| &parameters.layout);
+        match (expected, provided) {
+            (None, None) => {}
+            (Some(expected), Some(provided)) if layouts_match(expected, provided) => {}
+            _ => {
+                let names = |layout: Option<&MaterialParameterLayout>| {
+                    layout.map_or_else(
+                        || "no uniform".to_owned(),
+                        |layout| {
+                            format!("{} bytes, fields {:?}", layout.byte_size(), layout.fields())
+                        },
+                    )
+                };
+                return Err(WgpuRenderError::Validation(format!(
+                    "custom post-process shader {:?} binding 2 expects {}, received {}",
+                    self.shader.id(),
+                    names(expected),
+                    names(provided)
+                )));
+            }
+        }
+        if expected.is_some_and(|layout| {
+            u64::from(layout.byte_size()) > device.limits().max_uniform_buffer_binding_size
+        }) {
+            return Err(WgpuRenderError::Capacity(
+                "custom post-process parameter uniform",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl PostProcessPass for CustomPostProcess {
+    fn plan(
+        &self,
+        world: &World,
+        _frame: &RenderFramePacket,
+        _extent: Extent2d,
+        device: &wgpu::Device,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        let Some(shader) = self.resolve(world) else {
+            return Ok(None);
+        };
+        let mut state = self.state.borrow_mut();
+        if state
+            .gpu
+            .as_ref()
+            .or(state.pending.as_ref())
+            .is_some_and(|gpu| gpu.pipelines.check_device(device).is_err())
+        {
+            *state = CustomState::default();
+        }
+        let key = pipeline_key(shader);
+        if state
+            .rejected
+            .as_ref()
+            .is_none_or(|(rejected, _)| *rejected != key)
+        {
+            let expected = shader.parameter_layout();
+            let result = self
+                .validate_parameters(expected, device)
+                .and_then(|()| state.admit(device, shader, self.parameters.as_ref(), self.frame));
+            if let Err(error) = result {
+                if state.active.is_none() {
+                    return Err(error);
+                }
+                state.pending = None;
+                state.rejected = Some((key, error.to_string()));
+            }
+        }
+        Ok(state.active.is_some().then(Vec::new))
+    }
+
+    fn begin_frame(&mut self) {
+        self.frame = self.frame.saturating_add(1);
+        if let Some(gpu) = &mut self.state.get_mut().gpu {
+            gpu.pipelines.prune(self.frame, PIPELINE_GRACE_FRAMES);
+            gpu.bindings.prune(self.frame);
+        }
+    }
+
+    fn record(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        pass: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let source = pass.read(0)?.target;
+        let target = context.target;
+        if target.format != SceneComposite::FORMAT || source.format != target.format {
+            return Err(WgpuRenderError::InvalidTarget(
+                "custom post-process requires linear Rgba16Float input and output",
+            ));
+        }
+        let state = self.state.get_mut();
+        let (Some(gpu), Some(active)) = (&mut state.gpu, &state.active) else {
+            return Err(WgpuRenderError::InvalidTarget(
+                "missing planned custom post-process effect",
+            ));
+        };
+        if let Some(bytes) = &active.bytes {
+            gpu.upload_parameters(context, bytes);
+        }
+        let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
+        let binding = gpu.bind_source(context.device, source.view, &sampler, self.frame);
+        let mut pass =
+            context.begin_color_pass(LABEL, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+        pass.set_pipeline(&active.pipeline);
+        pass.set_bind_group(0, binding, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        context.record_draw_calls(1);
+        Ok(())
+    }
+
+    fn clear_caches(&mut self) {
+        *self.state.get_mut() = CustomState::default();
+    }
+}
+
+struct Parameters {
+    layout: MaterialParameterLayout,
+    bytes: Arc<[u8]>,
+}
+
+struct ActiveEffect {
+    pipeline: wgpu::RenderPipeline,
+    bytes: Option<Arc<[u8]>>,
+}
+
+#[derive(Default)]
+struct CustomState {
+    gpu: Option<CustomGpu>,
+    pending: Option<CustomGpu>,
+    active: Option<ActiveEffect>,
+    rejected: Option<(PipelineKey, String)>,
+}
+
+impl CustomState {
+    fn admit(
+        &mut self,
+        device: &wgpu::Device,
+        shader: &PostProcessShaderAsset,
+        parameters: Option<&Parameters>,
+        frame: u64,
+    ) -> Result<(), WgpuRenderError> {
+        let size = parameters.map(|parameters| parameters.layout.byte_size());
+        let pipeline = if let Some(gpu) = self.gpu.as_mut().filter(|gpu| gpu.parameter_size == size)
+        {
+            self.pending = None;
+            gpu.plan_pipeline(device, shader, frame)?
+        } else {
+            if self
+                .pending
+                .as_ref()
+                .is_none_or(|gpu| gpu.parameter_size != size)
+            {
+                self.pending = Some(CustomGpu::new(device, size));
+            }
+            let gpu = self
+                .pending
+                .as_mut()
+                .expect("initialized pipeline candidate");
+            let pipeline = gpu.plan_pipeline(device, shader, frame)?;
+            if pipeline.is_some() {
+                self.gpu = self.pending.take();
+            }
+            pipeline
+        };
+        if let Some(pipeline) = pipeline {
+            self.active = Some(ActiveEffect {
+                pipeline,
+                bytes: parameters.map(|parameters| Arc::clone(&parameters.bytes)),
+            });
+            self.rejected = None;
+        }
+        Ok(())
+    }
+}
+
+fn layouts_match(authored: &MaterialParameterLayout, provided: &MaterialParameterLayout) -> bool {
+    authored.byte_size() == provided.byte_size()
+        && authored.fields().len() == provided.fields().len()
+        && authored
+            .fields()
+            .iter()
+            .zip(provided.fields())
+            .all(|(a, b)| a.name() == b.name() && a.kind() == b.kind() && a.offset() == b.offset())
+}
+
+type PipelineKey = (blake3::Hash, wgpu::TextureFormat);
+
+fn pipeline_key(shader: &PostProcessShaderAsset) -> PipelineKey {
+    (shader.content_hash(), SceneComposite::FORMAT)
+}
+
+struct CustomGpu {
+    pipelines: RenderPipelineCache<PipelineKey>,
+    #[cfg(target_family = "wasm")]
+    validation: Option<(PipelineKey, BrowserValidation)>,
+    stock_vertex: Option<wgpu::ShaderModule>,
+    layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    parameter_size: Option<u32>,
+    uniform: Option<(wgpu::Buffer, Arc<[u8]>)>,
+    bindings: BindingCache<wgpu::TextureView, wgpu::BindGroup>,
+}
+
+impl CustomGpu {
+    fn new(device: &wgpu::Device, parameter_size: Option<u32>) -> Self {
+        let mut entries = vec![texture_layout_entry(0), sampler_layout_entry(1)];
+        if let Some(size) = parameter_size {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(u64::from(size)),
+                },
+                count: None,
+            });
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(LABEL),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(LABEL),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        Self {
+            pipelines: RenderPipelineCache::new(device, PIPELINE_CAPACITY),
+            #[cfg(target_family = "wasm")]
+            validation: None,
+            stock_vertex: None,
+            layout,
+            pipeline_layout,
+            parameter_size,
+            uniform: None,
+            bindings: BindingCache(Default::default()),
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn plan_pipeline(
+        &mut self,
+        _: &wgpu::Device,
+        shader: &PostProcessShaderAsset,
+        frame: u64,
+    ) -> Result<Option<wgpu::RenderPipeline>, WgpuRenderError> {
+        let key = pipeline_key(shader);
+        let (pipeline, ()) = self.pipelines.get_or_try_create(key, frame, |device| {
+            validate_custom_pipeline(device, || {
+                (
+                    create_pipeline(
+                        device,
+                        shader,
+                        &self.pipeline_layout,
+                        &mut self.stock_vertex,
+                    ),
+                    (),
+                )
+            })
+        })?;
+        Ok(Some(pipeline))
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn plan_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        shader: &PostProcessShaderAsset,
+        frame: u64,
+    ) -> Result<Option<wgpu::RenderPipeline>, WgpuRenderError> {
+        use std::task::{Context, Poll, Waker};
+
+        let key = pipeline_key(shader);
+        if let Some((pipeline, ())) = self.pipelines.resident(&key, frame) {
+            return Ok(Some(pipeline));
+        }
+        let validation = self
+            .validation
+            .take()
+            .and_then(|(previous, validation)| (previous == key).then_some(validation))
+            .unwrap_or_else(|| {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let pipeline = create_pipeline(
+                    device,
+                    shader,
+                    &self.pipeline_layout,
+                    &mut self.stock_vertex,
+                );
+                BrowserValidation::Pending {
+                    pipeline,
+                    error: Box::pin(scope.pop()),
+                }
+            });
+        let (pipeline, mut error) = match validation {
+            BrowserValidation::Pending { pipeline, error } => (pipeline, error),
+            BrowserValidation::Rejected(message) => return self.reject(key, message),
+        };
+        // The browser resolves the error scope asynchronously. Schedule the effect only when
+        // validation completes. The next render tick polls the same pipeline.
+        match error.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Pending => {
+                self.validation = Some((key, BrowserValidation::Pending { pipeline, error }));
+                Ok(None)
+            }
+            Poll::Ready(Some(error)) => self.reject(key, error.to_string()),
+            Poll::Ready(None) => {
+                let (pipeline, ()) = self
+                    .pipelines
+                    .get_or_try_create(key, frame, |_| Ok((pipeline, ())))?;
+                Ok(Some(pipeline))
+            }
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn reject(
+        &mut self,
+        key: PipelineKey,
+        message: String,
+    ) -> Result<Option<wgpu::RenderPipeline>, WgpuRenderError> {
+        self.validation = Some((key, BrowserValidation::Rejected(message.clone())));
+        Err(WgpuRenderError::Validation(message))
+    }
+
+    fn upload_parameters(&mut self, context: &mut RenderPassContext<'_>, bytes: &Arc<[u8]>) {
+        if let Some((buffer, uploaded)) = &mut self.uniform {
+            if !Arc::ptr_eq(uploaded, bytes) {
+                context.write_buffer(buffer, 0, bytes);
+                *uploaded = Arc::clone(bytes);
+            }
+        } else {
+            let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(LABEL),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            context.write_buffer(&buffer, 0, bytes);
+            self.uniform = Some((buffer, Arc::clone(bytes)));
+        }
+    }
+
+    fn bind_source(
+        &mut self,
+        device: &wgpu::Device,
+        source: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        frame: u64,
+    ) -> &wgpu::BindGroup {
+        self.bindings.get_or_create(source, frame, || {
+            let mut entries = vec![
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ];
+            if let Some((uniform, _)) = &self.uniform {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                });
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(LABEL),
+                layout: &self.layout,
+                entries: &entries,
+            })
+        })
+    }
+}
+
+#[cfg(target_family = "wasm")]
+enum BrowserValidation {
+    Pending {
+        pipeline: wgpu::RenderPipeline,
+        error: std::pin::Pin<Box<dyn std::future::Future<Output = Option<wgpu::Error>>>>,
+    },
+    Rejected(String),
+}
+
+fn create_pipeline(
+    device: &wgpu::Device,
+    shader: &PostProcessShaderAsset,
+    layout: &wgpu::PipelineLayout,
+    stock_vertex: &mut Option<wgpu::ShaderModule>,
+) -> wgpu::RenderPipeline {
+    let fragment = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(LABEL),
+        source: wgpu::ShaderSource::Wgsl(shader.wgsl().into()),
+    });
+    let vertex = if shader.has_custom_vertex() {
+        &fragment
+    } else {
+        stock_vertex.get_or_insert_with(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("nara_post_fullscreen_vertex"),
+                source: wgpu::ShaderSource::Wgsl(builtin::POST_PROCESS.into()),
+            })
+        })
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(LABEL),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: vertex,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &fragment,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(SceneComposite::FORMAT.into())],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}

@@ -24,7 +24,7 @@ use nara_render_2d::{
     animation::{SpriteAnimationSet, validate_sprite_animation_clip},
     material::SpriteMaterialAsset,
 };
-use nara_render_core::shader::validate_shader_wgsl;
+use nara_render_core::shader::validate_post_process_wgsl;
 use nara_scene::{
     animation::PropertyAnimationClip,
     authoring::{
@@ -381,7 +381,8 @@ impl Cooker {
                     .map_err(|error| asset.error(error))?;
             }
             NpakEntryKind::PostProcessShader => {
-                validate_shader_wgsl(asset.utf8(&bytes)?).map_err(|error| asset.error(error))?;
+                validate_post_process_wgsl(asset.utf8(&bytes)?)
+                    .map_err(|error| asset.error(error))?;
             }
             NpakEntryKind::FretBundle => {
                 let document = nara_asset::fret::FretDocumentAsset::from_cooked(&bytes)

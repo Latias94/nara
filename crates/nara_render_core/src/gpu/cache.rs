@@ -342,6 +342,16 @@ impl<K: Clone + Eq + Hash, T: Clone> RenderPipelineCache<K, T> {
         self.pipelines.clear();
     }
 
+    pub(crate) fn prune(&mut self, frame: u64, grace_frames: u64) {
+        self.pipelines
+            .retain(|_, used| frame.saturating_sub(used) <= grace_frames);
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn resident(&mut self, key: &K, frame: u64) -> Option<(wgpu::RenderPipeline, T)> {
+        self.pipelines.resident(key, frame)
+    }
+
     /// Runs `create` on a miss. The closure must use the supplied device for the pipeline and
     /// any companion handles. Errors leave existing entries intact.
     pub fn get_or_try_create(

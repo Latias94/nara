@@ -1,0 +1,306 @@
+use std::{
+    fs, thread,
+    time::{Duration, Instant},
+};
+
+use nara_app::{App, RuntimeInstance};
+use nara_asset::{
+    AssetAppExt, AssetEventKind, AssetEvents, AssetId, AssetPlugin, Assets, RuntimeAssetSource,
+    load_asset_sync, watch::ProjectImportWatchPlugin,
+};
+use nara_core::Color;
+use nara_render_core::{
+    ClearColor, Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderImageTargets,
+    RenderPlugin, RenderTarget, build_image_render_frame_packet,
+    gpu::{CustomPostProcess, GpuContext, PostProcessStage, RenderInput, Renderer, Vignette},
+    graph::PassId,
+    material::{MaterialParameters, Vec4},
+    shader::PostProcessShaderAsset,
+};
+use nara_scene::spatial::{SpatialPlugin, Transform2d};
+
+use crate::{Camera2d, Camera2dPlugin, gpu::tests::read};
+
+use super::register_wesl_importers;
+
+const SHADER: &str = "0193a100-1111-7000-8000-000000000067";
+const TUNING: &str = "0193a100-1111-7000-8000-000000000068";
+const CUSTOM: PassId = PassId("test.authored_filter");
+const ENTRY: &str = r"import package::tuning::filter_gain;
+
+struct FilterParameters { channel_gain: vec4f }
+
+@group(0) @binding(0) var scene: texture_2d<f32>;
+@group(0) @binding(1) var linear_sampler: sampler;
+@group(0) @binding(2) var<uniform> params: FilterParameters;
+
+@fragment
+fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let uv = position.xy / vec2f(textureDimensions(scene));
+    let color = textureSample(scene, linear_sampler, uv);
+    return vec4f(color.rgb * filter_gain() * params.channel_gain.rgb, color.a);
+}
+";
+const VERTEX: &str = r"
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    return vec4f(fullscreen_position(index), 0.0, 1.0);
+}
+";
+const RED: &str = "fn filter_gain() -> vec3f { return vec3f(0.5, 0.0, 0.0); }";
+const GREEN: &str = "fn filter_gain() -> vec3f { return vec3f(0.0, 0.5, 0.0); }";
+
+#[derive(MaterialParameters)]
+#[material(crate = "nara_render_core::material")]
+struct FilterParameters {
+    #[material(id = "gain")]
+    channel_gain: Vec4,
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter and project asset watcher"]
+fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources() {
+    let project = tempfile::tempdir().unwrap();
+    let assets = project.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    let entry = assets.join("filter.post.wesl");
+    let tuning = assets.join("tuning.wesl");
+    fs::write(&entry, ENTRY).unwrap();
+    fs::write(&tuning, RED).unwrap();
+    for (file, id, importer) in [
+        ("filter.post.wesl", SHADER, "nara.post-process-shader"),
+        ("tuning.wesl", TUNING, "nara.shader-wesl"),
+    ] {
+        fs::write(
+            assets.join(format!("{file}.meta")),
+            format!(r#"(id: "{id}", importer: "{importer}", settings: ())"#),
+        )
+        .unwrap();
+    }
+    let mut importers = nara_asset::ImporterRegistry::new();
+    register_wesl_importers(&mut importers).unwrap();
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        RenderPlugin::default(),
+        Camera2dPlugin,
+    ))
+    .unwrap();
+    app.set_asset_source(
+        RuntimeAssetSource::from_project_dir_with_importers(
+            project.path(),
+            "assets",
+            importers,
+            "test",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    app.add_plugin(ProjectImportWatchPlugin).unwrap();
+    app.insert_resource(ClearColor(Color::rgba(0.5, 0.5, 0.5, 0.5)))
+        .unwrap();
+    let extent = Extent2d::new(17, 17).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let id = SHADER.parse().unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<RenderImageTargets>().insert(image);
+    world.spawn((
+        Camera2d {
+            target: RenderTarget::Image(image.image()),
+            ..Default::default()
+        },
+        Transform2d::default(),
+    ));
+    let handle = load_asset_sync::<PostProcessShaderAsset>(world, id).unwrap();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    runtime.drive(Duration::from_millis(17)).unwrap();
+    let world = runtime.world();
+    let packet = build_image_render_frame_packet(
+        runtime.generation().into(),
+        1,
+        world.resource::<ExtractedViews>(),
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let input = RenderInput::capture(world, packet);
+    let shader = |runtime: &RuntimeInstance| {
+        runtime
+            .world()
+            .resource::<Assets<PostProcessShaderAsset>>()
+            .get(handle)
+            .unwrap()
+            .clone()
+    };
+
+    let mut renderer = Renderer::new(
+        GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap(),
+    );
+    let stage = PostProcessStage::AfterToneMapping;
+    renderer
+        .passes_mut()
+        .register_post_process(CUSTOM, stage, CustomPostProcess::new(handle))
+        .unwrap();
+    renderer
+        .passes_mut()
+        .register_post_process(PassId("test.vignette"), stage, Vignette::new(1.0, 1.0))
+        .unwrap();
+    let result = renderer.render_to_image(runtime.world(), &input);
+    assert!(
+        matches!(result, Err(nara_render_core::gpu::WgpuRenderError::Validation(message))
+        if message.contains("binding 2") && message.contains("channel_gain"))
+    );
+
+    let set_gain = |renderer: &mut Renderer, gain| {
+        renderer
+            .passes_mut()
+            .post_process_mut::<CustomPostProcess>(CUSTOM)
+            .unwrap()
+            .set_parameters(&FilterParameters {
+                channel_gain: Vec4::splat(gain),
+            })
+            .unwrap();
+    };
+    let draw = |renderer: &mut Renderer, runtime: &RuntimeInstance| {
+        let (output, report) = renderer.render_to_image(runtime.world(), &input).unwrap();
+        let gpu = renderer.context();
+        let pixels = read(
+            gpu.device(),
+            gpu.queue(),
+            output.native_texture().unwrap(),
+            extent,
+        );
+        (pixels, report.work)
+    };
+    set_gain(&mut renderer, 1.0);
+    let center = 8 * 17 + 8;
+    let first_hash = shader(&runtime).content_hash();
+    assert!(!shader(&runtime).has_custom_vertex());
+    let (red, _) = draw(&mut renderer, &runtime);
+    assert!(red[center][0].abs_diff(99) <= 1, "{:?}", red[center]);
+    assert_eq!(red[center][1..3], [0, 0]);
+    assert!(red[center][3].abs_diff(128) <= 1);
+    assert!(
+        red[0][0] < red[center][0],
+        "stock vignette darkens the corner"
+    );
+    assert_eq!(red[0][3], red[center][3]);
+
+    let cursor = reload_cursor(&runtime);
+    fs::write(&tuning, GREEN).unwrap();
+    wait_for_reload(&mut runtime, handle.id(), cursor, AssetEventKind::Modified);
+    let revised_hash = shader(&runtime).content_hash();
+    assert_ne!(revised_hash, first_hash);
+    let (green, _) = draw(&mut renderer, &runtime);
+    assert_eq!(green[center], [0, red[center][0], 0, red[center][3]]);
+
+    let cursor = reload_cursor(&runtime);
+    fs::write(&entry, format!("{ENTRY}\noverride bad_reload: f32 = 1.0;")).unwrap();
+    wait_for_reload(
+        &mut runtime,
+        handle.id(),
+        cursor,
+        AssetEventKind::ReloadFailed,
+    );
+    assert_eq!(shader(&runtime).content_hash(), revised_hash);
+    assert_eq!(draw(&mut renderer, &runtime).0, green);
+
+    let without_parameters = ENTRY
+        .replace("struct FilterParameters { channel_gain: vec4f }", "")
+        .replace(
+            "@group(0) @binding(2) var<uniform> params: FilterParameters;",
+            "",
+        )
+        .replace(" * params.channel_gain.rgb", " * 0.25");
+    let cursor = reload_cursor(&runtime);
+    fs::write(&entry, without_parameters).unwrap();
+    wait_for_reload(&mut runtime, handle.id(), cursor, AssetEventKind::Modified);
+    assert!(shader(&runtime).parameter_layout().is_none());
+    assert_eq!(draw(&mut renderer, &runtime).0, green);
+    let effect = renderer
+        .passes_mut()
+        .post_process_mut::<CustomPostProcess>(CUSTOM)
+        .unwrap();
+    assert!(
+        effect
+            .validation_error()
+            .is_some_and(|message| message.contains("binding 2"))
+    );
+    effect.clear_parameters();
+    let quarter = draw(&mut renderer, &runtime).0;
+    assert!(
+        (48..=52).contains(&quarter[center][1]),
+        "{:?}",
+        quarter[center]
+    );
+    assert_eq!(quarter[center][3], green[center][3]);
+
+    let cursor = reload_cursor(&runtime);
+    fs::write(
+        &entry,
+        format!("import nara::post::fullscreen::fullscreen_position;\n{ENTRY}{VERTEX}"),
+    )
+    .unwrap();
+    wait_for_reload(&mut runtime, handle.id(), cursor, AssetEventKind::Modified);
+    assert!(shader(&runtime).has_custom_vertex());
+    assert_eq!(draw(&mut renderer, &runtime).0, quarter);
+    set_gain(&mut renderer, 1.0);
+    let (recovered, recovered_work) = draw(&mut renderer, &runtime);
+    assert_eq!(recovered, green);
+    assert_eq!(recovered_work.created_buffer_calls, 1);
+    assert_eq!(recovered_work.created_texture_calls, 0);
+
+    set_gain(&mut renderer, 0.5);
+    let (dimmed, updated_work) = draw(&mut renderer, &runtime);
+    assert!(dimmed[center][1].abs_diff(71) <= 1, "{:?}", dimmed[center]);
+    assert_eq!(dimmed[center][3], green[center][3]);
+    assert_eq!(updated_work.created_buffer_calls, 0);
+    assert_eq!(
+        updated_work.issued_buffer_write_calls,
+        recovered_work.issued_buffer_write_calls
+    );
+    set_gain(&mut renderer, 0.5);
+    for _ in 0..8 {
+        let (steady, work) = draw(&mut renderer, &runtime);
+        assert_eq!(steady, dimmed);
+        assert_eq!(work.created_buffer_calls, 0);
+        assert_eq!(work.created_texture_calls, 0);
+        assert_eq!(
+            work.issued_buffer_write_calls,
+            recovered_work.issued_buffer_write_calls - 1
+        );
+    }
+    renderer.check_errors().unwrap();
+    runtime.finish().unwrap();
+}
+
+fn reload_cursor(runtime: &RuntimeInstance) -> u64 {
+    runtime.world().resource::<AssetEvents>().sequence()
+}
+
+fn wait_for_reload(runtime: &mut RuntimeInstance, id: AssetId, after: u64, kind: AssetEventKind) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        runtime.drive(Duration::from_millis(17)).unwrap();
+        if runtime
+            .world()
+            .resource::<AssetEvents>()
+            .latest_reload()
+            .is_some_and(|(sequence, event)| {
+                sequence > after && event.id() == id && event.kind() == kind
+            })
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "did not observe {kind:?} for {id:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}

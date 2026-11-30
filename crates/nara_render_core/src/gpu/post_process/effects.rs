@@ -12,14 +12,46 @@ use super::{
     pipeline::{BindingCache, FullscreenPipeline},
 };
 
+type TargetFilter = dyn Fn(&RenderFramePacket) -> bool;
+
+fn accepts_target(filter: Option<&TargetFilter>, frame: &RenderFramePacket) -> bool {
+    filter.map_or_else(|| !frame.views().is_empty(), |filter| filter(frame))
+}
+
 /// Fast approximate antialiasing over the destination's world raster.
 /// Place this after tone mapping for display-referred edge detection.
 #[derive(Default)]
-pub struct Fxaa(EffectState);
+pub struct Fxaa {
+    filter: Option<Box<TargetFilter>>,
+    effect: EffectState,
+}
+
+impl Fxaa {
+    /// Chooses destinations using their logical target and captured views.
+    /// By default the effect runs only on targets with world views.
+    #[must_use]
+    pub fn with_target_filter(
+        mut self,
+        filter: impl Fn(&RenderFramePacket) -> bool + 'static,
+    ) -> Self {
+        self.filter = Some(Box::new(filter));
+        self
+    }
+}
 
 impl PostProcessPass for Fxaa {
+    fn plan(
+        &self,
+        _: &World,
+        frame: &RenderFramePacket,
+        _: Extent2d,
+        _: &wgpu::Device,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        Ok(accepts_target(self.filter.as_deref(), frame).then(Vec::new))
+    }
+
     fn begin_frame(&mut self) {
-        self.0.begin_frame();
+        self.effect.begin_frame();
     }
 
     fn record(
@@ -27,25 +59,37 @@ impl PostProcessPass for Fxaa {
         context: &mut RenderPassContext<'_>,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        self.0.record(context, pass, Effect::Fxaa)
+        self.effect.record(context, pass, Effect::Fxaa)
     }
 
     fn clear_caches(&mut self) {
-        self.0 = EffectState::default();
+        self.effect = EffectState::default();
     }
 }
 
-/// Trilinear color grading over a display-linear RGB cube in the range from zero to one.
+/// Transfer function of the LUT coordinates and texel values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LutDomain {
+    /// Interpolates sRGB-encoded texels in sRGB, then decodes the result to linear light.
+    #[default]
+    Srgb,
+    /// Interpolates linear texels in linear light.
+    Linear,
+}
+
+/// Trilinear color grading over an RGB cube in the range from zero to one.
 /// The LUT remaps straight RGB and preserves the source's alpha coverage.
 pub struct ColorGrading {
     size: u32,
     texels: Box<[[u8; 4]]>,
-    lut: Option<wgpu::TextureView>,
+    domain: LutDomain,
+    lut: Option<GradingLut>,
+    filter: Option<Box<TargetFilter>>,
     effect: EffectState,
 }
 
 impl ColorGrading {
-    /// Takes `size³` linear RGBA8 texels with red varying fastest, then green, then blue.
+    /// Takes `size³` sRGB RGBA8 texels with red varying fastest, then green, then blue.
     /// Only the RGB channels of each texel participate in the grade.
     ///
     /// # Errors
@@ -54,24 +98,75 @@ impl ColorGrading {
     /// `size³`. Planning also checks the device's 3D texture size limit.
     pub fn new(size: u32, texels: impl Into<Box<[[u8; 4]]>>) -> Result<Self, WgpuRenderError> {
         let texels = texels.into();
+        Self::validate_lut(size, &texels)?;
+        Ok(Self {
+            size,
+            texels,
+            domain: LutDomain::Srgb,
+            lut: None,
+            filter: None,
+            effect: EffectState::default(),
+        })
+    }
+
+    #[must_use]
+    pub fn with_domain(mut self, domain: LutDomain) -> Self {
+        self.set_domain(domain);
+        self
+    }
+
+    pub fn set_domain(&mut self, domain: LutDomain) {
+        self.domain = domain;
+    }
+
+    /// Chooses destinations using their logical target and captured views.
+    /// By default the effect runs only on targets with world views.
+    #[must_use]
+    pub fn with_target_filter(
+        mut self,
+        filter: impl Fn(&RenderFramePacket) -> bool + 'static,
+    ) -> Self {
+        self.filter = Some(Box::new(filter));
+        self
+    }
+
+    /// Replaces the LUT, reusing its GPU texture whenever the cube size is unchanged.
+    /// Returns an error for the same invalid dimensions as [`Self::new`].
+    pub fn set_lut(
+        &mut self,
+        size: u32,
+        texels: impl Into<Box<[[u8; 4]]>>,
+    ) -> Result<(), WgpuRenderError> {
+        let texels = texels.into();
+        Self::validate_lut(size, &texels)?;
+        if size != self.size {
+            self.lut = None;
+        } else if let Some(lut) = &mut self.lut {
+            lut.dirty |= self.texels != texels;
+        }
+        self.size = size;
+        self.texels = texels;
+        Ok(())
+    }
+
+    fn validate_lut(size: u32, texels: &[[u8; 4]]) -> Result<(), WgpuRenderError> {
         if size < 2 || (size as usize).checked_pow(3) != Some(texels.len()) {
             return Err(WgpuRenderError::InvalidTarget(
                 "invalid color grading LUT cube",
             ));
         }
-        Ok(Self {
-            size,
-            texels,
-            lut: None,
-            effect: EffectState::default(),
-        })
+        Ok(())
     }
+}
 
-    fn create_lut(
-        context: &mut RenderPassContext<'_>,
-        side: u32,
-        texels: &[[u8; 4]],
-    ) -> wgpu::TextureView {
+struct GradingLut {
+    device: wgpu::Device,
+    view: wgpu::TextureView,
+    dirty: bool,
+}
+
+impl GradingLut {
+    fn new(context: &mut RenderPassContext<'_>, side: u32) -> Self {
         let size = wgpu::Extent3d {
             width: side,
             height: side,
@@ -83,10 +178,25 @@ impl ColorGrading {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
+            // Interpolate encoded sRGB values before decoding. An sRGB texture view would
+            // decode each texel before filtering and distort even an identity LUT in shadows.
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        Self {
+            device: context.device.clone(),
+            view: texture.create_view(&Default::default()),
+            dirty: true,
+        }
+    }
+
+    fn upload(&mut self, context: &mut RenderPassContext<'_>, texels: &[[u8; 4]]) {
+        if !self.dirty {
+            return;
+        }
+        let texture = self.view.texture();
+        let side = texture.width();
         context.write_texture(
             texture.as_image_copy(),
             bytemuck::cast_slice(texels),
@@ -95,9 +205,9 @@ impl ColorGrading {
                 bytes_per_row: Some(side * 4),
                 rows_per_image: Some(side),
             },
-            size,
+            texture.size(),
         );
-        texture.create_view(&Default::default())
+        self.dirty = false;
     }
 }
 
@@ -105,10 +215,13 @@ impl PostProcessPass for ColorGrading {
     fn plan(
         &self,
         _: &World,
-        _: &RenderFramePacket,
+        frame: &RenderFramePacket,
         _: Extent2d,
         device: &wgpu::Device,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        if !accepts_target(self.filter.as_deref(), frame) {
+            return Ok(None);
+        }
         if self.size > device.limits().max_texture_dimension_3d {
             return Err(WgpuRenderError::Capacity("color grading LUT cube"));
         }
@@ -124,13 +237,30 @@ impl PostProcessPass for ColorGrading {
         context: &mut RenderPassContext<'_>,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if self.effect.uses_another_device(context.device) {
-            self.clear_caches();
+        if self
+            .lut
+            .as_ref()
+            .is_some_and(|lut| &lut.device != context.device)
+        {
+            self.lut = None;
         }
         let lut = self
             .lut
-            .get_or_insert_with(|| Self::create_lut(context, self.size, &self.texels));
-        self.effect.record(context, pass, Effect::ColorGrading(lut))
+            .get_or_insert_with(|| GradingLut::new(context, self.size));
+        lut.upload(context, &self.texels);
+        let domain = if self.domain == LutDomain::Srgb {
+            1.0
+        } else {
+            0.0
+        };
+        self.effect.record(
+            context,
+            pass,
+            Effect::ColorGrading {
+                lut: &lut.view,
+                parameters: [domain, 0.0, 0.0, 0.0],
+            },
+        )
     }
 
     fn clear_caches(&mut self) {
@@ -143,6 +273,8 @@ impl PostProcessPass for ColorGrading {
 pub struct Vignette {
     intensity: f32,
     smoothness: f32,
+    roundness: f32,
+    filter: Option<Box<TargetFilter>>,
     effect: EffectState,
 }
 
@@ -154,8 +286,40 @@ impl Vignette {
         Self {
             intensity: unit(intensity),
             smoothness: unit(smoothness),
+            roundness: 0.0,
+            filter: None,
             effect: EffectState::default(),
         }
+    }
+
+    /// Chooses destinations using their logical target and captured views.
+    /// By default the effect runs only on targets with world views.
+    #[must_use]
+    pub fn with_target_filter(
+        mut self,
+        filter: impl Fn(&RenderFramePacket) -> bool + 'static,
+    ) -> Self {
+        self.filter = Some(Box::new(filter));
+        self
+    }
+
+    /// Interpolates between a vignette fitted to the raster and a circle in physical pixels.
+    #[must_use]
+    pub fn with_roundness(mut self, roundness: f32) -> Self {
+        self.set_roundness(roundness);
+        self
+    }
+
+    pub fn set_intensity(&mut self, intensity: f32) {
+        self.intensity = unit(intensity);
+    }
+
+    pub fn set_smoothness(&mut self, smoothness: f32) {
+        self.smoothness = unit(smoothness);
+    }
+
+    pub fn set_roundness(&mut self, roundness: f32) {
+        self.roundness = unit(roundness);
     }
 }
 
@@ -163,11 +327,11 @@ impl PostProcessPass for Vignette {
     fn plan(
         &self,
         _: &World,
-        _: &RenderFramePacket,
+        frame: &RenderFramePacket,
         _: Extent2d,
         _: &wgpu::Device,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        Ok((self.intensity > 0.0).then(Vec::new))
+        Ok((self.intensity > 0.0 && accepts_target(self.filter.as_deref(), frame)).then(Vec::new))
     }
 
     fn begin_frame(&mut self) {
@@ -182,7 +346,7 @@ impl PostProcessPass for Vignette {
         self.effect.record(
             context,
             pass,
-            Effect::Vignette([self.intensity, self.smoothness, 0.0, 0.0]),
+            Effect::Vignette([self.intensity, self.smoothness, self.roundness, 0.0]),
         )
     }
 
@@ -229,13 +393,19 @@ impl SelectionOutline {
     }
 
     fn with_source(color: Color, source: MaskSource) -> Self {
-        let a = unit(color.a);
-        Self {
+        let mut outline = Self {
             source,
-            color: [unit(color.r) * a, unit(color.g) * a, unit(color.b) * a, a],
+            color: [0.0; 4],
             mask: None,
             effect: EffectState::default(),
-        }
+        };
+        outline.set_color(color);
+        outline
+    }
+
+    pub fn set_color(&mut self, color: Color) {
+        let a = unit(color.a);
+        self.color = [unit(color.r) * a, unit(color.g) * a, unit(color.b) * a, a];
     }
 }
 
@@ -250,17 +420,25 @@ impl PostProcessPass for SelectionOutline {
         if self.color[3] == 0.0 {
             return Ok(None);
         }
-        let active = match &self.source {
+        match &self.source {
             MaskSource::External(mask) => {
                 let Some(view) = mask(world, frame) else {
                     return Ok(None);
                 };
                 validate_mask(&view, extent, device)?;
-                true
             }
-            MaskSource::FrameImage(image) => frame.image_inputs().contains(image),
-        };
-        Ok(active.then(Vec::new))
+            MaskSource::FrameImage(image) => {
+                let Some(producer) = frame.image_input(*image) else {
+                    return Ok(None);
+                };
+                if producer.extent() != extent {
+                    return Err(WgpuRenderError::InvalidTarget(
+                        "selection mask image extent differs from the world raster",
+                    ));
+                }
+            }
+        }
+        Ok(Some(Vec::new()))
     }
 
     fn begin_frame(&mut self) {
@@ -334,7 +512,10 @@ fn validate_mask(
 
 enum Effect<'a> {
     Fxaa,
-    ColorGrading(&'a wgpu::TextureView),
+    ColorGrading {
+        lut: &'a wgpu::TextureView,
+        parameters: [f32; 4],
+    },
     Vignette([f32; 4]),
     SelectionOutline {
         mask: &'a wgpu::TextureView,
@@ -346,19 +527,20 @@ impl Effect<'_> {
     fn entry(&self) -> (&'static str, &'static str) {
         match self {
             Self::Fxaa => ("nara_fxaa", "fs_fxaa"),
-            Self::ColorGrading(_) => ("nara_color_grading", "fs_color_grading"),
+            Self::ColorGrading { .. } => ("nara_color_grading", "fs_color_grading"),
             Self::Vignette(_) => ("nara_vignette", "fs_vignette"),
             Self::SelectionOutline { .. } => ("nara_selection_outline", "fs_selection_outline"),
         }
     }
 
     fn uses_sampler(&self) -> bool {
-        matches!(self, Self::Fxaa | Self::ColorGrading(_))
+        matches!(self, Self::ColorGrading { .. })
     }
 
     fn parameters(&self) -> Option<&[f32; 4]> {
         match self {
             Self::Vignette(parameters)
+            | Self::ColorGrading { parameters, .. }
             | Self::SelectionOutline {
                 color: parameters, ..
             } => Some(parameters),
@@ -369,7 +551,7 @@ impl Effect<'_> {
     fn extra(&self) -> Option<(wgpu::BindGroupLayoutEntry, &wgpu::TextureView)> {
         use wgpu::{BindingType, ShaderStages, TextureSampleType, TextureViewDimension};
         let (binding, dimension, filterable, view) = match self {
-            Self::ColorGrading(view) => (3, TextureViewDimension::D3, true, *view),
+            Self::ColorGrading { lut, .. } => (3, TextureViewDimension::D3, true, *lut),
             Self::SelectionOutline { mask, .. } => (4, TextureViewDimension::D2, false, *mask),
             _ => return None,
         };
@@ -420,27 +602,23 @@ impl EffectState {
         if self.uses_another_device(device) {
             self.native = None;
         }
-        let native = self
-            .native
-            .get_or_insert_with(|| EffectGpu::new(device, &effect));
-        let parameters = effect
-            .parameters()
-            .map(|data| {
-                context.upload_buffer(
-                    "nara_post_effect_parameters",
-                    wgpu::BufferUsages::UNIFORM,
-                    bytemuck::bytes_of(data),
-                )
-            })
-            .transpose()?;
+        if self.native.is_none() {
+            self.native = Some(EffectGpu::new(device, context.target.format, &effect)?);
+        }
+        let native = self.native.as_mut().expect("effect initialized");
+        if let Some(data) = effect.parameters() {
+            let uniform = native
+                .uniform
+                .get_or_insert_with(|| EffectUniform::new(context));
+            uniform.upload(context, *data);
+        }
         let extra = effect.extra();
         let key = EffectBinding {
             source: source.clone(),
-            parameters,
             extra: extra.map(|(_, view)| view.clone()),
         };
         let group = native.bindings.get_or_create(&key, self.frame, || {
-            let mut entries = Vec::with_capacity(3);
+            let mut entries = Vec::with_capacity(4);
             entries.push(wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureView(source),
@@ -451,14 +629,10 @@ impl EffectState {
                     resource: wgpu::BindingResource::Sampler(sampler),
                 });
             }
-            if let Some(buffer) = &key.parameters {
+            if let Some(uniform) = &native.uniform {
                 entries.push(wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(16),
-                    }),
+                    resource: uniform.buffer.as_entire_binding(),
                 });
             }
             if let Some((layout, texture)) = extra {
@@ -484,22 +658,57 @@ impl EffectState {
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct EffectBinding {
     source: wgpu::TextureView,
-    parameters: Option<wgpu::Buffer>,
     extra: Option<wgpu::TextureView>,
+}
+
+struct EffectUniform {
+    buffer: wgpu::Buffer,
+    uploaded: Option<[f32; 4]>,
+}
+
+impl EffectUniform {
+    fn new(context: &mut RenderPassContext<'_>) -> Self {
+        Self {
+            buffer: context.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_post_effect_parameters"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            uploaded: None,
+        }
+    }
+
+    fn upload(&mut self, context: &mut RenderPassContext<'_>, data: [f32; 4]) {
+        if self.uploaded != Some(data) {
+            context.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&data));
+            self.uploaded = Some(data);
+        }
+    }
 }
 
 struct EffectGpu {
     device: wgpu::Device,
     layout: wgpu::BindGroupLayout,
     sampler: Option<wgpu::Sampler>,
+    uniform: Option<EffectUniform>,
     pipeline: FullscreenPipeline,
     bindings: BindingCache<EffectBinding, wgpu::BindGroup>,
 }
 
 impl EffectGpu {
-    fn new(device: &wgpu::Device, effect: &Effect<'_>) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        effect: &Effect<'_>,
+    ) -> Result<Self, WgpuRenderError> {
         use crate::gpu::{sampler_layout_entry, texture_layout_entry};
 
+        if format != SceneComposite::FORMAT {
+            return Err(WgpuRenderError::InvalidTarget(
+                "invalid stock post-process format",
+            ));
+        }
         let (label, fragment) = effect.entry();
         let mut entries = vec![texture_layout_entry(0)];
         let sampler = effect.uses_sampler().then(|| {
@@ -537,20 +746,21 @@ impl EffectGpu {
             label: Some("nara_post_effects"),
             source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::POST_EFFECTS.into()),
         });
-        Self {
+        Ok(Self {
             device: device.clone(),
             layout,
             sampler,
+            uniform: None,
             pipeline: FullscreenPipeline::new(
                 device,
                 &shader,
                 &pipeline_layout,
-                SceneComposite::FORMAT,
+                format,
                 label,
                 ["vs_main", fragment],
                 None,
             ),
             bindings: BindingCache(HashMap::new()),
-        }
+        })
     }
 }

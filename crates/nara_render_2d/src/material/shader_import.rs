@@ -4,7 +4,7 @@ use nara_asset::{
     AssetImporter, ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
 };
 use nara_render_core::shader::{
-    WeslError, WeslSource, compile_wesl, lower_wesl, wesl_library_fingerprint,
+    WeslError, WeslSource, compile_post_process_wesl, lower_wesl, wesl_library_fingerprint,
 };
 
 use super::SpriteMaterialAsset;
@@ -40,9 +40,14 @@ impl AssetImporter for WeslImporter {
     }
 
     fn version(&self) -> &str {
-        static VERSION: LazyLock<String> =
+        static SPRITE: LazyLock<String> =
             LazyLock::new(|| format!("nara.wesl.wgsl.v1.{}", wesl_library_fingerprint()));
-        VERSION.as_str()
+        static POST_PROCESS: LazyLock<String> =
+            LazyLock::new(|| format!("nara.wesl.wgsl.v2.{}", wesl_library_fingerprint()));
+        match self {
+            Self::Sprite => SPRITE.as_str(),
+            Self::PostProcess => POST_PROCESS.as_str(),
+        }
     }
 
     fn extensions(&self) -> &[&str] {
@@ -91,7 +96,7 @@ impl AssetImporter for WeslImporter {
             }
             Self::PostProcess => (
                 NpakEntryKind::PostProcessShader,
-                compile_wesl(source, read_module)
+                compile_post_process_wesl(source, read_module)
                     .map_err(|diagnostic| shader_import_error(diagnostic, read_error))?,
             ),
         };
@@ -119,3 +124,11 @@ struct ModuleReadError {
     #[source]
     source: io::Error,
 }
+
+#[cfg(all(
+    test,
+    feature = "wgpu",
+    feature = "sprite-render",
+    not(target_family = "wasm")
+))]
+mod tests;

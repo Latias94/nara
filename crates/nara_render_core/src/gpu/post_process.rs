@@ -1,11 +1,12 @@
 //! Target-wide post-processing, HDR compositing, and stock effects.
 
 mod bloom;
+mod custom;
 mod effects;
 mod effects_2d;
 mod pipeline;
 
-use std::collections::HashMap;
+use std::{any::Any, collections::HashMap};
 
 use nara_ecs::{Resource, World};
 
@@ -22,7 +23,8 @@ use bloom::BloomPipelines;
 use effects_2d::{nonnegative, unit};
 use pipeline::{FullscreenPipeline, PostProcessBindings};
 
-pub use effects::{ColorGrading, Fxaa, SelectionOutline, Vignette};
+pub use custom::CustomPostProcess;
+pub use effects::{ColorGrading, Fxaa, LutDomain, SelectionOutline, Vignette};
 pub use effects_2d::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};
 
 /// Where a registered effect runs relative to the scene composite.
@@ -33,7 +35,7 @@ pub use effects_2d::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};
 pub enum PostProcessStage {
     /// Reads scene radiance after the views and view overlays, before bloom and tone mapping.
     BeforeToneMapping,
-    /// Reads the scene composite, including the 2D fade, before final output and screen overlays.
+    /// Reads the scene composite before the 2D fade, final output, and screen overlays.
     AfterToneMapping,
 }
 
@@ -44,9 +46,9 @@ pub enum PostProcessStage {
 /// `RenderPassContext::target`. Both have the world raster's extent and `Rgba16Float` format.
 /// Write premultiplied linear RGBA across the entire output. A pass can encode multiple GPU
 /// commands using its declared scratch textures, available from write index 1 onward.
-pub trait PostProcessPass {
+pub trait PostProcessPass: Any {
     /// Declares an active effect and its ordered scratch textures. `None` skips this target.
-    /// Runs before any GPU work or frame hooks, using the current world and immutable packet.
+    /// Runs before commands are recorded or frame hooks run, using the current world and packet.
     /// Scratch with `COPY_DST` stays exclusive within the submission because queue writes run
     /// before the encoded passes.
     fn plan(

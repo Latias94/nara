@@ -185,6 +185,7 @@ impl<'a> RenderFrameBuilder<'a> {
                 views: views.into(),
                 extraction_indices: Some(extraction_indices.into()),
                 image_inputs: Arc::default(),
+                image_input_packets: Arc::default(),
                 world_canvas,
                 captured_time: self.views.captured_time(),
             }));
@@ -206,8 +207,11 @@ impl<'a> RenderFrameBuilder<'a> {
             let Some(&consumer) = packet_indices.get(&target) else {
                 continue;
             };
-            if !inputs[consumer].contains(&dependency.producer) {
-                inputs[consumer].push(dependency.producer);
+            let RenderFrameTarget::Image(image) = packets[producer].as_ref().unwrap().target else {
+                unreachable!("producer is an image target");
+            };
+            if !inputs[consumer].contains(&image) {
+                inputs[consumer].push(image);
                 successors[producer].push(consumer);
             }
         }
@@ -226,7 +230,9 @@ impl<'a> RenderFrameBuilder<'a> {
                     let mut packet = packets[index]
                         .take()
                         .expect("each target occurs once in the order");
-                    packet.image_inputs = std::mem::take(&mut inputs[index]).into();
+                    let inputs = std::mem::take(&mut inputs[index]);
+                    packet.image_inputs = inputs.iter().map(|input| input.image()).collect();
+                    packet.image_input_packets = inputs.into();
                     packet
                 })
                 .collect(),
@@ -248,7 +254,9 @@ mod tests {
     fn views_route_to_targets_and_dependencies_order_reverse_declarations() {
         let extent = Extent2d::new(32, 32).unwrap();
         let producer = RenderImage2d::allocate_handle().unwrap();
-        let image = RenderImagePacket::new(producer, extent).unwrap();
+        let image = RenderImagePacket::new(producer, extent)
+            .unwrap()
+            .with_post_process_mode(PostProcessMode::Disabled);
         let mut window = Window::new("test", WindowResolution::new(32, 32));
         window.id = WindowId::new(7);
         let viewport = ViewportRect::from_extent(extent).unwrap();
@@ -295,6 +303,9 @@ mod tests {
         assert_eq!(offscreen.target(), RenderFrameTarget::Image(image));
         assert_eq!(onscreen.source_window(), Some(window.id));
         assert_eq!(onscreen.image_inputs(), [producer]);
+        assert_eq!(onscreen.image_input(producer), Some(image));
+        assert_eq!(offscreen.post_process_mode(), PostProcessMode::Disabled);
+        assert_eq!(onscreen.post_process_mode(), PostProcessMode::Inherit);
         assert_eq!(onscreen.local_view_index(0), Some(0));
         assert_eq!(onscreen.local_view_index(1), None);
         assert_eq!(onscreen.local_view_index(2), Some(1));

@@ -174,8 +174,8 @@ pub mod prelude {
         feature = "render-wgpu"
     ))]
     pub use nara_render_core::{
-        Extent2d, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderTarget,
-        RenderTargetDependency,
+        Extent2d, PostProcessMode, RenderImage2d, RenderImagePacket, RenderImageTargets,
+        RenderTarget, RenderTargetDependency,
     };
     pub use nara_scene::Name;
     pub use nara_scene::spatial::{

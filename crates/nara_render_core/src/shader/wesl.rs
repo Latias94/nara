@@ -13,11 +13,10 @@ use wesl::{
     syntax::{PathOrigin, TranslationUnit},
 };
 
-use super::{lowering, wgsl};
+use super::{MAX_SHADER_SOURCE_BYTES, lowering, wgsl};
 
 include!(concat!(env!("OUT_DIR"), "/nara_modules.rs"));
 
-const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_PROJECT_MODULES: usize = 32;
 
 /// Returns the content fingerprint of the embedded `nara::` modules for Cook cache keys.
@@ -154,6 +153,9 @@ pub enum WeslError {
     Wgsl(String),
     #[error("a complete shader must declare at least one entry point")]
     MissingEntryPoint,
+    #[cfg(feature = "material")]
+    #[error("invalid post-process shader ABI in '{path}'\n{message}")]
+    PostProcessAbi { path: String, message: String },
 }
 
 /// Resolves WESL imports and translates a shader or hook into WGSL.
@@ -185,9 +187,30 @@ pub fn compile_wesl(
     Ok(lowered.into_wgsl())
 }
 
-/// Validates a complete portable WGSL artifact, including a lowered post-process shader.
+/// Translates a fullscreen WESL effect and validates its post-process interface.
+#[cfg(feature = "material")]
+pub fn compile_post_process_wesl(
+    source: WeslSource<'_>,
+    mut read_import: impl FnMut(&str, usize) -> Result<String, String>,
+) -> Result<String, WeslError> {
+    let lowered = lower(source, &mut read_import, true)?;
+    let wgsl = lowered.wgsl();
+    let module = lowered.parse_assembled(wgsl, 0).map_err(WeslError::Wgsl)?;
+    let info = lowered
+        .validate_assembled(&module, wgsl, 0)
+        .map_err(WeslError::Wgsl)?;
+    super::post_process::validate_abi(&module, &info).map_err(|error| {
+        WeslError::PostProcessAbi {
+            path: source.path.to_owned(),
+            message: error.diagnostic(wgsl, |offset| lowered.location(offset, 0)),
+        }
+    })?;
+    Ok(lowered.into_wgsl())
+}
+
+/// Validates a complete portable WGSL artifact. Use the specialized validator for renderer ABIs.
 pub fn validate_shader_wgsl(source: &str) -> Result<(), WeslError> {
-    if source.len() > MAX_SOURCE_BYTES {
+    if source.len() > MAX_SHADER_SOURCE_BYTES {
         return Err(WeslError::SourceLimit);
     }
     let module = wgsl::parse(source, |_| None).map_err(WeslError::Wgsl)?;
@@ -219,7 +242,7 @@ fn lower<'reader>(
         .filter(|(stem, suffix)| !stem.is_empty() && suffix.eq_ignore_ascii_case("wesl"))
         .map(|(stem, _)| stem)
         .ok_or_else(|| WeslError::EntryPath(source.path.to_owned()))?;
-    let remaining_bytes = MAX_SOURCE_BYTES
+    let remaining_bytes = MAX_SHADER_SOURCE_BYTES
         .checked_sub(source.text.len())
         .ok_or(WeslError::SourceLimit)?;
     let root = ModulePath::new(
@@ -274,7 +297,7 @@ fn lower<'reader>(
             });
         }
     });
-    if wgsl.len() > MAX_SOURCE_BYTES {
+    if wgsl.len() > MAX_SHADER_SOURCE_BYTES {
         return Err(WeslError::SourceLimit);
     }
     Ok(LoweredWesl {

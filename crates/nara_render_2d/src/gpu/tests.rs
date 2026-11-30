@@ -133,7 +133,7 @@ fn frame_pixels(
     (pixels, report.work)
 }
 
-fn read(
+pub(crate) fn read(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,

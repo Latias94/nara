@@ -56,7 +56,7 @@ pub use presentation::{DisplayMapping2d, DisplayRect, DisplaySampling, DisplaySc
 #[cfg(feature = "runtime")]
 pub use runtime::{ClearColor, RENDER_PLUGIN_DECLARATION, RENDER_PLUGIN_ID, RenderPlugin, plugin};
 pub use target::{
-    Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
+    Extent2d, PostProcessMode, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
     RenderWindowPacket, ViewportRect,
 };
 #[cfg(feature = "runtime")]

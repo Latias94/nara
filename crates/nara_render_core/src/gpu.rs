@@ -54,8 +54,8 @@ pub use pass::{
     RenderViewPass, begin_color_pass, sampler_layout_entry, texture_layout_entry,
 };
 pub use post_process::{
-    Bloom2d, ColorGrading, Fxaa, PostProcess2d, PostProcessPass, PostProcessStage, ScreenFade2d,
-    SelectionOutline, Vignette, Vignette2d,
+    Bloom2d, ColorGrading, CustomPostProcess, Fxaa, LutDomain, PostProcess2d, PostProcessPass,
+    PostProcessStage, ScreenFade2d, SelectionOutline, Vignette, Vignette2d,
 };
 pub use renderer::{RenderFrameOutput, RenderInput, RenderReport, Renderer};
 #[cfg(all(feature = "winit", not(target_family = "wasm")))]
