@@ -270,6 +270,19 @@ pub struct PreparedSceneRow<'a> {
 }
 
 impl<'a> PreparedSceneRow<'a> {
+    #[cfg(feature = "runtime")]
+    pub(crate) fn asset_links_3d(&self) -> crate::components::links3d::Links3d<'a> {
+        crate::components::links3d::Links3d {
+            skybox: self.get(),
+            environment: self.get(),
+            probe: self.get(),
+            mesh: self.get(),
+            material: self.get(),
+            model: self.get(),
+            collider: self.get(),
+        }
+    }
+
     #[must_use]
     pub fn id(&self) -> EntityUuid {
         self.scene.entities[self.index].id

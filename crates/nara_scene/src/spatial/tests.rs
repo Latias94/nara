@@ -17,6 +17,23 @@ fn schedule() -> Schedule {
 }
 
 #[test]
+fn model_affines_round_trip_orthogonal_signed_and_collapsed_scales() {
+    use nara_core::{Affine3A, Quat, Vec3};
+
+    let rotation = Quat::from_rotation_x(0.42) * Quat::from_rotation_y(-0.25);
+    for scale in [
+        Vec3::new(-2.0, 3.0, 0.7),
+        Vec3::new(0.0, 2.0, -3.0),
+        Vec3::NEG_Y,
+        Vec3::ZERO,
+    ] {
+        let affine = Affine3A::from_scale_rotation_translation(scale, rotation, Vec3::ONE);
+        let transform = super::Transform3d::try_from_affine(affine).unwrap();
+        assert!(transform.affine().abs_diff_eq(affine, 1.0e-5));
+    }
+}
+
+#[test]
 fn mixed_hierarchy_composes_each_dimension_and_updates_reparented_branches() {
     use bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
     use nara_core::{Quat, Vec3};

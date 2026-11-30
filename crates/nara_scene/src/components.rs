@@ -10,9 +10,15 @@ use nara_reflect::{
 use thiserror::Error;
 
 use crate::spatial::MorphWeights3d;
-pub use crate::spatial::{Transform2d, Transform3d, Visibility};
+pub use crate::spatial::{AudioListener3d, SpatialAudio3d, Transform2d, Transform3d, Visibility};
 mod camera;
+#[cfg(any(feature = "authoring", feature = "runtime"))]
+pub(crate) mod links3d;
+mod physics3d;
+mod render3d;
 pub use camera::Camera2dSource;
+pub use physics3d::*;
+pub use render3d::*;
 
 /// A source quad with linear tint and optional stable image and material IDs.
 #[derive(Component, Schema, Debug, Clone, PartialEq)]
@@ -318,6 +324,24 @@ pub fn builtin_component_schemas() -> Result<Vec<ComponentSchema>, ComponentCode
         AnimationSource::type_schema()?,
         SpriteAnimatorSource::type_schema()?,
         schema_with_initial::<Camera2dSource>()?,
+        schema_with_initial::<Camera3dSource>()?,
+        schema_with_initial::<Projection3dSource>()?,
+        schema_with_initial::<SkyboxSource>()?,
+        EnvironmentMapSource::type_schema()?,
+        schema_with_initial::<DirectionalLight>()?,
+        schema_with_initial::<PointLight>()?,
+        schema_with_initial::<SpotLight>()?,
+        schema_with_initial::<AmbientLight>()?,
+        schema_with_initial::<Fog3dSource>()?,
+        ReflectionProbe3dSource::type_schema()?,
+        Mesh3dSource::type_schema()?,
+        StandardMaterialSource::type_schema()?,
+        ModelScene3dSource::type_schema()?,
+        schema_with_initial::<RigidBody3dSource>()?,
+        schema_with_initial::<Collider3dSource>()?,
+        schema_with_initial::<Sensor3d>()?,
+        schema_with_initial::<AudioListener3d>()?,
+        schema_with_initial::<SpatialAudio3d>()?,
     ])
 }
 

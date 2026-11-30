@@ -1,5 +1,6 @@
 //! Local spatial components and their derived world-space values.
 
+mod audio3d;
 mod frustum;
 mod morph_weights3d;
 mod plugin;
@@ -8,6 +9,7 @@ mod propagation;
 mod tests;
 mod transform3d;
 
+pub use audio3d::{AudioListener3d, SpatialAudio3d};
 pub use bevy_ecs::hierarchy::{ChildOf, Children};
 pub use frustum::{Frustum, ViewVisibility};
 pub use morph_weights3d::MorphWeights3d;

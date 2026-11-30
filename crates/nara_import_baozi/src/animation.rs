@@ -7,7 +7,8 @@ use baozi::scene::{
     AnimationTarget, AnimationValues, MeshInstanceId, NodeId,
 };
 use nara_asset::{
-    AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind, model::ModelNode,
+    AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
+    model::{ModelNode, named_animation_product},
 };
 use nara_core::{EntityUuid, Quat, Vec3, Vec4};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
@@ -61,21 +62,25 @@ pub(super) fn encode(
         .animations_iter()
         .map(|(id, clip)| {
             let animation = encode_clip(clip, nodes, instance_nodes)?;
-            let key = if let Some(index) = animation_source_index(scene, id) {
-                unique_animation_name(scene, id).map_or_else(
-                    || format!("animation:gltf:{index}"),
-                    |name| format!("animation:name:{name}"),
-                )
-            } else if let Some(name) = clip
-                .name
-                .as_deref()
-                .filter(|&name| !name.is_empty() && name_counts.get(name) == Some(&1))
-            {
-                format!("animation:name:{name}")
+            let source_index = animation_source_index(scene, id);
+            let name = if source_index.is_some() {
+                unique_animation_name(scene, id)
             } else {
-                format!("animation:index:{}", id.index())
+                clip.name
+                    .as_deref()
+                    .filter(|name| name_counts.get(name) == Some(&1))
             };
-            let reference = ctx.named_subproduct(&key)?;
+            let reference =
+                match name.and_then(|name| named_animation_product(ctx.source_id(), name)) {
+                    Some(reference) => reference,
+                    None => {
+                        let key = source_index.map_or_else(
+                            || format!("animation:index:{}", id.index()),
+                            |index| format!("animation:gltf:{index}"),
+                        );
+                        ctx.named_subproduct(&key)?
+                    }
+                };
             Ok(ImportedProduct::new(
                 reference,
                 NpakEntryKind::PropertyAnimation,

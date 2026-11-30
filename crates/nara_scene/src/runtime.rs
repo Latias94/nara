@@ -307,6 +307,25 @@ fn validate_asset_references(
             });
         }
     }
+    for row in prepared.rows() {
+        for (field, reference, expected) in row.asset_links_3d().iter() {
+            let actual = source
+                .ok_or(AssetError::MissingRuntimeSource)?
+                .backend()
+                .product_kind(reference)?
+                .ok_or(AssetError::UnknownRuntimeProductKind(reference))?;
+            if actual != expected {
+                return Err(SceneError::Scene3dAssetKindMismatch {
+                    scene_id,
+                    entity: row.id(),
+                    field,
+                    reference,
+                    actual,
+                    expected,
+                });
+            }
+        }
+    }
     Ok(())
 }
 

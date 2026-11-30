@@ -1,0 +1,181 @@
+use std::sync::Arc;
+
+use bevy_ecs::component::Component;
+use nara_asset::{AssetProductRef, model::MeshAsset};
+use nara_core::Vec3;
+use nara_reflect::{ComponentCodecError, PackedF32, PackedU32, Schema};
+
+use crate::spatial::Transform3d;
+
+/// Motion mode of an authored 3D body. A collider by itself has static motion.
+#[derive(Component, Schema, Debug, Clone, PartialEq, Eq)]
+#[require(Transform3d)]
+#[schema(
+    crate = "nara_reflect",
+    id = "nara.RigidBody3dSource",
+    version = 1,
+    default,
+    alias = "Rigid Body 3D"
+)]
+pub struct RigidBody3dSource {
+    #[schema(choices("static", "kinematic", "dynamic"))]
+    pub mode: String,
+}
+
+impl Default for RigidBody3dSource {
+    fn default() -> Self {
+        Self {
+            mode: "static".into(),
+        }
+    }
+}
+
+/// Detects intersections without generating contact forces.
+#[derive(Component, Schema, Clone, Copy, Debug, Default)]
+#[schema(
+    crate = "nara_reflect",
+    id = "nara.Sensor3d",
+    version = 1,
+    alias = "Sensor 3D"
+)]
+pub struct Sensor3d;
+
+/// A physics shape at the entity origin or a rest-pose shape generated from an imported mesh.
+#[derive(Component, Schema, Debug, Clone, PartialEq)]
+#[require(Transform3d)]
+#[schema(
+    crate = "nara_reflect",
+    id = "nara.Collider3dSource",
+    version = 1,
+    default,
+    alias = "Collider 3D"
+)]
+pub struct Collider3dSource {
+    #[schema(choices(
+        "cuboid",
+        "sphere",
+        "capsule_y",
+        "cylinder_y",
+        "convex_hull",
+        "trimesh",
+        "heightfield",
+        "mesh_bounds",
+        "mesh_trimesh"
+    ))]
+    pub shape: String,
+    pub half_extents: Vec3,
+    #[schema(range(min_exclusive = 0.0))]
+    pub radius: f32,
+    #[schema(range(min_exclusive = 0.0))]
+    pub half_height: f32,
+    /// Convex hull or triangle vertices in local coordinates.
+    pub vertices: Vec<Vec3>,
+    /// Consecutive triangles of three indices for `trimesh`.
+    pub indices: PackedU32,
+    /// Width, height multiplier, and depth of a `heightfield`.
+    pub heightfield_scale: Vec3,
+    pub heightfield_rows: u32,
+    pub heightfield_columns: u32,
+    /// Samples in row-major order and increasing local +Z row order.
+    pub heights: PackedF32,
+    pub mesh: Option<AssetProductRef>,
+}
+
+impl Default for Collider3dSource {
+    fn default() -> Self {
+        Self {
+            shape: "cuboid".into(),
+            half_extents: Vec3::splat(0.5),
+            radius: 0.5,
+            half_height: 0.5,
+            vertices: Vec::new(),
+            indices: PackedU32::default(),
+            heightfield_scale: Vec3::ONE,
+            heightfield_rows: 0,
+            heightfield_columns: 0,
+            heights: PackedF32::default(),
+            mesh: None,
+        }
+    }
+}
+
+impl Collider3dSource {
+    #[must_use]
+    pub fn mesh_mode(&self) -> Option<MeshColliderMode> {
+        match self.shape.as_str() {
+            "mesh_bounds" => Some(MeshColliderMode::Bounds),
+            "mesh_trimesh" => Some(MeshColliderMode::TriMesh),
+            _ => None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        let valid = match self.shape.as_str() {
+            "cuboid" => positive_vector(self.half_extents),
+            "sphere" => self.radius.is_finite() && self.radius > 0.0,
+            "capsule_y" | "cylinder_y" => {
+                self.radius.is_finite()
+                    && self.radius > 0.0
+                    && self.half_height.is_finite()
+                    && self.half_height > 0.0
+            }
+            "convex_hull" => {
+                self.vertices.len() >= 4 && self.vertices.iter().all(|vertex| vertex.is_finite())
+            }
+            "trimesh" => {
+                !self.indices.0.is_empty()
+                    && self.indices.0.len().is_multiple_of(3)
+                    && self.vertices.iter().all(|vertex| vertex.is_finite())
+                    && self
+                        .indices
+                        .0
+                        .iter()
+                        .all(|&index| (index as usize) < self.vertices.len())
+            }
+            "heightfield" => {
+                self.heightfield_rows >= 2
+                    && self.heightfield_columns >= 2
+                    && self
+                        .heightfield_rows
+                        .checked_mul(self.heightfield_columns)
+                        .map(|count| count as usize)
+                        == Some(self.heights.0.len())
+                    && positive_vector(self.heightfield_scale)
+                    && self
+                        .heights
+                        .0
+                        .iter()
+                        .all(|height| (height * self.heightfield_scale.y).is_finite())
+            }
+            "mesh_bounds" | "mesh_trimesh" => self.mesh.is_some(),
+            _ => false,
+        };
+        if valid && self.mesh.is_some() == self.mesh_mode().is_some() {
+            Ok(())
+        } else {
+            Err(ComponentCodecError::invalid_field(
+                "shape",
+                "a valid 3D collider with matching geometry",
+            ))
+        }
+    }
+}
+
+fn positive_vector(value: Vec3) -> bool {
+    value.is_finite() && value.min_element() > 0.0
+}
+
+/// Shape selected when generating collision from a rest-pose mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshColliderMode {
+    Bounds,
+    TriMesh,
+}
+
+/// A request for physics to derive static collision from a shared mesh and its world scale.
+#[derive(Component, Clone, Debug)]
+#[require(Transform3d)]
+pub struct MeshCollider3d {
+    pub mesh: Arc<MeshAsset>,
+    pub mode: MeshColliderMode,
+}

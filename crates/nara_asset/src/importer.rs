@@ -8,11 +8,9 @@ use std::{
 };
 
 use nara_core::{AssetId, vfs::AssetSource};
-use uuid::Uuid;
 
 use crate::{
-    AssetMeta, AssetProductIdentityError, AssetProductRef, AssetSourcePath, ImportedProductId,
-    NpakEntryKind,
+    AssetMeta, AssetProductIdentityError, AssetProductRef, AssetSourcePath, NpakEntryKind,
 };
 
 #[cfg(any(unix, windows))]
@@ -194,12 +192,7 @@ impl<'a> ImportContext<'a> {
     /// Derives a subproduct UUIDv5 from the source UUID and the exact bytes of a stable name.
     /// Use an intrinsic name that survives edits and reordering.
     pub fn named_subproduct(&self, name: &str) -> Result<AssetProductRef, ImportError> {
-        if name.is_empty() {
-            return Err(ImportError::EmptyProductName);
-        }
-        let uuid = Uuid::new_v5(&self.source_id.as_uuid(), name.as_bytes());
-        let product = ImportedProductId::subproduct(uuid)?;
-        Ok(AssetProductRef::from_asset_id(self.source_id, product))
+        AssetProductRef::named(self.source_id, name).ok_or(ImportError::EmptyProductName)
     }
 
     /// Reads another source by stable ID. Registry dispatch enables this for importers that

@@ -1,8 +1,12 @@
 use std::sync::Arc;
 
 use bevy_ecs::component::Component;
-use nara_core::Vec3;
-use nara_scene::spatial::Transform3d;
+use nara_asset::model::MeshTopology;
+use nara_core::{Affine3A, Mat3, Vec3};
+use nara_scene::{
+    components::{MeshCollider3d, MeshColliderMode},
+    spatial::Transform3d,
+};
 use rapier3d::{
     math::{Pose, Vector},
     parry::utils::Array2,
@@ -110,6 +114,57 @@ impl Collider3d {
     }
 }
 
+pub(super) fn collider_from_mesh(
+    source: &MeshCollider3d,
+    residual: Mat3,
+) -> Result<(Collider3d, Pose), PhysicsError> {
+    if !residual.is_finite() {
+        return Err(PhysicsError::InvalidCollider);
+    }
+    let mesh = &source.mesh;
+    match source.mode {
+        MeshColliderMode::Bounds => {
+            let bounds = mesh
+                .bounds()
+                .transformed(Affine3A::from_mat3(residual))
+                .ok_or(PhysicsError::InvalidCollider)?;
+            // Keep zero-thickness source bounds queryable, including planar meshes.
+            let half_extents = bounds.half_extents().max(Vec3::splat(0.0005));
+            let offset = Pose::from_translation(native_vector(bounds.center()));
+            Ok((Collider3d::Cuboid { half_extents }, offset))
+        }
+        MeshColliderMode::TriMesh if mesh.topology() == MeshTopology::TriangleList => {
+            let vertices: Arc<[Vec3]> = mesh
+                .positions()
+                .iter()
+                .map(|&vertex| residual * vertex)
+                .collect();
+            let reflected = residual.determinant() < 0.0;
+            let mut indices = mesh.indices().iter();
+            let mut triangles = Vec::with_capacity(mesh.indices().len() / 3);
+            while let (Some(a), Some(b), Some(c)) = (indices.next(), indices.next(), indices.next())
+            {
+                let [va, vb, vc] = [a, b, c].map(|index| vertices[index as usize]);
+                let area_squared = (vb - va).cross(vc - va).length_squared();
+                if !area_squared.is_finite() {
+                    return Err(PhysicsError::InvalidCollider);
+                }
+                if area_squared > 0.0 {
+                    triangles.push(if reflected { [a, c, b] } else { [a, b, c] });
+                }
+            }
+            Ok((
+                Collider3d::TriMesh {
+                    vertices,
+                    indices: triangles.into(),
+                },
+                Pose::IDENTITY,
+            ))
+        }
+        MeshColliderMode::TriMesh => Err(PhysicsError::InvalidCollider),
+    }
+}
+
 fn positive_vector(value: Vec3) -> bool {
     value.is_finite() && value.min_element() > 0.0
 }
@@ -204,10 +259,6 @@ impl Default for CollisionGroups3d {
         Self::ALL
     }
 }
-
-/// Detects intersections without generating contact forces.
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct Sensor3d;
 
 /// Finite, nonnegative friction and restitution for a collider.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]

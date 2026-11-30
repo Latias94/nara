@@ -554,6 +554,34 @@ impl PersistentFieldCodec for AssetRef {
     }
 }
 
+impl PersistentFieldCodec for nara_asset::AssetProductRef {
+    const HAS_ASSET_REFERENCES: bool = true;
+
+    fn value_shape() -> ComponentValueShape {
+        AssetRef::value_shape()
+    }
+
+    fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
+        let reference = AssetRef::decode(value, field)?;
+        reference
+            .as_product()
+            .or_else(|| {
+                AssetId::try_from(reference.as_stable_id()?)
+                    .ok()
+                    .map(Self::primary)
+            })
+            .ok_or_else(|| ComponentCodecError::invalid_field(field, "stable asset product"))
+    }
+
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+        if self.is_primary() {
+            self.source_id().encode()
+        } else {
+            AssetRef::Product(*self).encode()
+        }
+    }
+}
+
 impl<T: PersistentFieldCodec> PersistentFieldCodec for Vec<T> {
     const HAS_ASSET_REFERENCES: bool = T::HAS_ASSET_REFERENCES;
     const HAS_NESTED_OPTION: bool = T::HAS_NESTED_OPTION;
@@ -714,6 +742,7 @@ mod private {
     impl Sealed for EntityUuid {}
     impl Sealed for AssetId {}
     impl Sealed for AssetRef {}
+    impl Sealed for nara_asset::AssetProductRef {}
     impl Sealed for PackedU16 {}
     impl Sealed for PackedU32 {}
     impl Sealed for PackedI32 {}

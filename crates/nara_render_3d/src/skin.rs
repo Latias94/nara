@@ -27,7 +27,11 @@ impl MeshSkin3d {
                 actual: joints.len(),
             });
         }
-        Ok(Self { skeleton, joints })
+        Ok(Self::from_validated(skeleton, joints))
+    }
+
+    pub(crate) fn from_validated(skeleton: Arc<SkeletonAsset>, joints: Arc<[Entity]>) -> Self {
+        Self { skeleton, joints }
     }
 
     #[must_use]

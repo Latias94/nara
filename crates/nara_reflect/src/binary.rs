@@ -335,6 +335,32 @@ impl PostcardField for AssetRef {
     }
 }
 
+impl PostcardField for AssetProductRef {
+    const HAS_REFERENCES: bool = true;
+
+    fn write<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let reference = if self.is_primary() {
+            AssetRef::StableId(self.source())
+        } else {
+            AssetRef::Product(*self)
+        };
+        reference.write(serializer)
+    }
+
+    fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        referenced_product(&AssetRef::read(deserializer)?, "<asset-product>")
+            .map_err(serde::de::Error::custom)
+    }
+
+    fn visit_references(
+        &self,
+        visit: &mut dyn FnMut(PostcardReference),
+    ) -> Result<(), ComponentCodecError> {
+        visit(PostcardReference::Asset(*self));
+        Ok(())
+    }
+}
+
 fn referenced_product(
     reference: &AssetRef,
     field: &str,

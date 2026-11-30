@@ -81,6 +81,16 @@ impl AssetProductRef {
         Self::from_asset_id(source, ImportedProductId::PRIMARY)
     }
 
+    /// Derives an auxiliary identity from the source UUID and the exact bytes of a stable name.
+    #[must_use]
+    pub fn named(source: AssetId, name: &str) -> Option<Self> {
+        if name.is_empty() {
+            return None;
+        }
+        let id = Uuid::new_v5(&source.as_uuid(), name.as_bytes());
+        Some(Self::from_asset_id(source, ImportedProductId(Some(id))))
+    }
+
     #[must_use]
     pub const fn source(self) -> StableAssetId {
         StableAssetId::from_uuid(self.source.as_uuid())

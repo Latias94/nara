@@ -1,0 +1,45 @@
+Scene(
+    version: 1,
+    id: "0193f300-657f-7000-8000-000000000101",
+    assets: {
+        "work_light": (id: "0193f300-657f-7000-8000-000000000102", hint: "work-light.prefab.ron"),
+    },
+    entities: [
+        (
+            id: "0193f300-657f-7000-8000-000000000111",
+            name: "Skylight",
+            components: {
+                "nara.Transform3d": (rotation: (0.204273125, 0.792867690, 0.366431270, -0.441997106)),
+                "nara.DirectionalLight": (color: (0.80, 0.89, 1.0, 1.0), intensity: 2.0, shadows_enabled: true),
+            },
+        ),
+        (
+            id: "0193f300-657f-7000-8000-000000000112",
+            name: "Ambient fill",
+            components: {"nara.AmbientLight": (color: (0.64, 0.76, 0.93, 1.0), intensity: 0.12)},
+        ),
+        (
+            id: "0193f300-657f-7000-8000-000000000113",
+            name: "Relay work light",
+            prefab: "@work_light",
+            overrides: {
+                "nara.Transform3d.translation": (2.36, 3.33, -0.29),
+                "nara.PointLight.intensity": 26.0,
+            },
+        ),
+        (
+            id: "0193f300-657f-7000-8000-000000000114",
+            name: "Gate floodlight",
+            components: {
+                "nara.Transform3d": (
+                    translation: (-1.8, 5.2, -1.45),
+                    rotation: (-0.444385731, -0.468960560, -0.296257154, 0.703440839),
+                ),
+                "nara.SpotLight": (
+                    color: (1.0, 0.58, 0.25, 1.0), intensity: 94.0, range: 13.0,
+                    inner_angle: 0.35, outer_angle: 0.62, shadows_enabled: true,
+                ),
+            },
+        ),
+    ],
+)

@@ -1,6 +1,6 @@
 //! ECS instances of validated assets, lights, and mesh-local skinning poses.
 
-use std::{f32::consts::FRAC_PI_4, sync::Arc};
+use std::sync::Arc;
 
 use nara_asset::{
     AssetProductRef, AssetServer, Assets,
@@ -9,7 +9,8 @@ use nara_asset::{
 };
 use nara_core::{Color, Mat4, Vec4};
 use nara_ecs::{Component, World};
-use nara_scene::spatial::{InheritedVisibility, Transform3d};
+pub use nara_scene::components::{AmbientLight, DirectionalLight, PointLight, SpotLight};
+use nara_scene::spatial::Transform3d;
 
 /// An instance of a shared mesh asset.
 #[derive(Debug, Clone, Component)]
@@ -30,101 +31,6 @@ pub fn resolve_image_product(world: &World, reference: AssetProductRef) -> Optio
         .get_resource::<AssetServer>()?
         .get_product_handle::<ImageAsset>(reference)?;
     world.get_resource::<Assets<ImageAsset>>()?.get(handle)
-}
-
-/// A light whose rays travel along the entity's world-transformed local `-Z` axis.
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-#[require(Transform3d)]
-pub struct DirectionalLight {
-    pub color: Color,
-    /// Nonnegative linear intensity.
-    pub intensity: f32,
-    /// Enables cascaded shadow maps. Each view uses the first eligible light with shadows enabled.
-    /// Defaults to `false`.
-    pub shadows_enabled: bool,
-}
-
-impl Default for DirectionalLight {
-    fn default() -> Self {
-        Self {
-            color: Color::WHITE,
-            intensity: 1.0,
-            shadows_enabled: false,
-        }
-    }
-}
-
-/// An omnidirectional light at the entity's world position.
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-#[require(Transform3d)]
-pub struct PointLight {
-    pub color: Color,
-    /// Nonnegative linear intensity.
-    pub intensity: f32,
-    /// Positive cutoff distance in world units.
-    pub range: f32,
-    /// Enables six shadow faces in the shared local-light atlas. Defaults to `false`.
-    pub shadows_enabled: bool,
-}
-
-impl Default for PointLight {
-    fn default() -> Self {
-        Self {
-            color: Color::WHITE,
-            intensity: 1.0,
-            range: 10.0,
-            shadows_enabled: false,
-        }
-    }
-}
-
-/// A cone of light emitted along the entity's world-transformed local `-Z` axis.
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-#[require(Transform3d)]
-pub struct SpotLight {
-    pub color: Color,
-    /// Nonnegative linear intensity.
-    pub intensity: f32,
-    /// Positive cutoff distance in world units.
-    pub range: f32,
-    /// Cone half-angle in radians at which the falloff starts.
-    pub inner_angle: f32,
-    /// Cone half-angle in radians at which the falloff reaches zero.
-    pub outer_angle: f32,
-    /// Enables a tile in the shared local-light shadow atlas. Defaults to `false`.
-    /// The outer half-angle must be strictly between zero and `π/2` for a shadow projection.
-    pub shadows_enabled: bool,
-}
-
-impl Default for SpotLight {
-    fn default() -> Self {
-        Self {
-            color: Color::WHITE,
-            intensity: 1.0,
-            range: 10.0,
-            inner_angle: FRAC_PI_4 * 0.75,
-            outer_angle: FRAC_PI_4,
-            shadows_enabled: false,
-        }
-    }
-}
-
-/// A uniform scene light independent of position and direction.
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-#[require(InheritedVisibility)]
-pub struct AmbientLight {
-    pub color: Color,
-    /// Nonnegative linear intensity.
-    pub intensity: f32,
-}
-
-impl Default for AmbientLight {
-    fn default() -> Self {
-        Self {
-            color: Color::WHITE,
-            intensity: 0.1,
-        }
-    }
 }
 
 /// Background for the camera on the same entity.

@@ -1,0 +1,12 @@
+Prefab(
+    version: 1,
+    id: "0193f300-657f-7000-8000-000000000102",
+    entities: [(
+        id: "0193f300-657f-7000-8000-000000000121",
+        name: "Work light",
+        components: {
+            "nara.Transform3d": (),
+            "nara.PointLight": (color: (0.20, 0.74, 1.0, 1.0), intensity: 16.0, range: 7.8, shadows_enabled: true),
+        },
+    )],
+)

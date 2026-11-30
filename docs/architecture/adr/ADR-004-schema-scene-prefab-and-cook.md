@@ -22,6 +22,9 @@ inspector, prefab overrides, and property animation. Use compact `PackedU16`, `P
 - Preserve unknown component payloads losslessly when a project Schema is unavailable. Show them
   read-only, allow an explicit undoable removal, and round-trip them when unrelated fields change.
   This is the v2 successor to the unknown-component contract in v0 ADR 0090.
+- Store portable 3D camera, light, geometry, physics, and spatial audio components with the same
+  Schema and prefab overrides. Geometry and material fields may select exact auxiliary products.
+  Runtime plugins resolve these references into renderer assets and collision shapes.
 
 ## Delivery
 

@@ -14,7 +14,7 @@ nara_asset = { workspace = true, features = ["runtime", "cooked"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_render_core = { workspace = true, features = ["material", "wgpu"] }
-nara_scene.workspace = true
+nara_scene = { workspace = true, features = ["runtime"] }
 nara_window = { workspace = true, features = ["runtime"] }
 thiserror.workspace = true
 wgpu.workspace = true

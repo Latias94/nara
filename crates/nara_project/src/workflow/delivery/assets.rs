@@ -511,7 +511,11 @@ impl Cooker {
                     error => asset.error(error),
                 })
         })?;
+        let owner = AssetProductRef::primary(asset.id);
         for row in &expanded.document.entities {
+            for (reference, expected) in row.asset_links_3d().map_err(|error| asset.error(error))? {
+                links.product_kinds.push((owner, reference, expected));
+            }
             if let Some(sprite) = row
                 .typed::<SpriteSource>()
                 .map_err(|error| asset.error(error))?

@@ -24,9 +24,10 @@ pub use clip::{
     cooked_audio_codec, validate_cooked_audio,
 };
 pub use mixer::{AudioBusId, AudioBusMeter, AudioBusSettings, AudioError, AudioMixer, AudioOutput};
+pub use nara_scene::spatial::{AudioListener3d, SpatialAudio3d};
 pub use player::{
-    AudioFinished, AudioListener, AudioListener3d, AudioPlayback, AudioPlayer, AudioPosition2d,
-    OneShot, PlaybackState, SpatialAudio, SpatialAudio3d, setup_audio, update_audio_players,
+    AudioFinished, AudioListener, AudioPlayback, AudioPlayer, AudioPosition2d, OneShot,
+    PlaybackState, SpatialAudio, setup_audio, update_audio_players,
 };
 pub use plugin::{AUDIO_PLUGIN_ID, AudioPlugin};
 pub use source::AudioClipSource;

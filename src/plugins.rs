@@ -148,7 +148,7 @@ impl PluginGroup for DefaultPlugins {
             feature = "presentation-ui"
         ))]
         let plugins = plugins.add_default::<nara_render_core::image::ImagePlugin>();
-        #[cfg(feature = "scene-cooked")]
+        #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
         let plugins = plugins
             .add_default::<nara_scene::animation::AnimationPlugin>()
             .add_default::<nara_scene::animation::TweenPlugin>();

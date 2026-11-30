@@ -399,6 +399,28 @@ pub struct SceneEntity {
 }
 
 impl SceneEntity {
+    /// Exact 3D products and their expected kinds for Cook and Export validation.
+    pub fn asset_links_3d(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = (nara_asset::AssetProductRef, nara_asset::NpakEntryKind)> + use<>,
+        SceneComponentError,
+    > {
+        use crate::components::links3d::Links3d;
+
+        Ok(Links3d {
+            skybox: self.typed()?.as_ref(),
+            environment: self.typed()?.as_ref(),
+            probe: self.typed()?.as_ref(),
+            mesh: self.typed()?.as_ref(),
+            material: self.typed()?.as_ref(),
+            model: self.typed()?.as_ref(),
+            collider: self.typed()?.as_ref(),
+        }
+        .iter()
+        .map(|(_, reference, kind)| (reference, kind)))
+    }
+
     #[must_use]
     pub fn new(id: EntityUuid, name: impl Into<String>) -> Self {
         Self {

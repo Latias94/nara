@@ -17,8 +17,8 @@ use nara_app::{
     PluginDeclaration, PluginError, PluginId, VirtualTime,
 };
 use nara_asset::{
-    ASSET_PLUGIN_ID, AssetAppExt, AssetError, AssetLoadSet, AssetProductRef, AssetServer,
-    AssetSlotRevision, AssetStates, AssetVersion, Assets, Handle, ImportedProductId,
+    ASSET_PLUGIN_ID, AssetError, AssetLoadSet, AssetProductRef, AssetServer, AssetSlotRevision,
+    AssetStates, AssetVersion, Assets, Handle, ImportedProductId,
 };
 use nara_core::{AssetId, EntityUuid, Vec2};
 use nara_reflect::{
@@ -280,7 +280,7 @@ impl Plugin for AnimationPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.register_asset_loader(PropertyAnimationLoader)?
+        PropertyAnimationLoader::register(app)?
             .init_resource::<PropertyAppliers>()?
             .init_resource::<Messages<PropertyAnimationEvent>>()?
             .add_systems(

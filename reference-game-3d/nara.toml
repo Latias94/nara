@@ -6,6 +6,7 @@ version = "0.1.0"
 assets = "assets"
 
 [delivery]
+scenes = ["0193f300-657f-7000-8000-000000000101"] # Vault lighting
 assets = [
     "0193f300-657f-7000-8000-000000000001", # Skinned maintenance robot and three clips
     "0193f300-657f-7000-8000-000000000002", # Idle music (Ogg Vorbis)

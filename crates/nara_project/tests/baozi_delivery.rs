@@ -24,15 +24,20 @@ use nara_asset::{
         register_model_asset_loaders,
     },
     prepare_asset_product,
-    watch::ProjectImportWatchPlugin,
+    watch::{AssetWatcher, ProjectImportWatchPlugin},
 };
 use nara_core::{Color, Quat, Vec3};
 use nara_project::workflow::{
     ProjectTrust, check_project,
-    delivery::{DeliveryReport, cook_project},
+    delivery::{DeliveryError, DeliveryReport, cook_project},
 };
-use nara_scene::animation::{
-    KeyframeValue, PropertyAnimationClip, PropertyAnimationLoader, PropertyTrack,
+use nara_reflect::ComponentRegistryPlugin;
+use nara_scene::{
+    SceneAssetLoader, SceneError, SceneManager, ScenePlugin,
+    animation::{KeyframeValue, PropertyAnimationClip, PropertyAnimationLoader, PropertyTrack},
+    components::{Mesh3dSource, ModelScene3dSource, PointLight, Transform3d},
+    cooked::CookedScene,
+    switch_scene_asset_sync, switch_scene_sync,
 };
 
 #[path = "fixtures/baozi_extended/mod.rs"]
@@ -70,6 +75,167 @@ fn check_discovers_all_baozi_extensions() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
+    const SCENE: &str = "a3f0ba10-0100-7000-8000-000000000101";
+    const PREFAB: &str = "a3f0ba10-0100-7000-8000-000000000102";
+    const ROOT: &str = "a3f0ba10-0100-7000-8000-000000000103";
+    const CHILD: &str = "a3f0ba10-0100-7000-8000-000000000104";
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture::write_project(root).unwrap();
+    fs::write(root.join("nara.toml"), format!("[project]\nname = 'Scene fixture'\nversion = '0.1.0'\n[delivery]\nscenes = ['{SCENE}']\n")).unwrap();
+    let assets = root.join(fixture::ASSET_ROOT);
+    let scene_path = assets.join("panel.scene.ron");
+    let prefab_path = assets.join("panel.prefab.ron");
+    for (name, id, importer) in [
+        ("panel.scene.ron", SCENE, "nara.scene"),
+        ("panel.prefab.ron", PREFAB, "nara.prefab"),
+    ] {
+        fs::write(
+            assets.join(format!("{name}.meta")),
+            format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+        )
+        .unwrap();
+    }
+    fs::write(
+        &scene_path,
+        format!(
+            r#"Scene(version: 1, id: "{SCENE}", entities: [(
+        id: "{ROOT}", name: "Mounted Panel", prefab: "{PREFAB}",
+        overrides: {{"nara.Transform3d.translation": (2.0, 3.0, 4.0)}},
+    )])"#
+        ),
+    )
+    .unwrap();
+    let glb = fixture::GLB_ID;
+    let prefab = format!(
+        r#"Prefab(version: 1, id: "{PREFAB}", entities: [(
+        id: "{CHILD}", name: "Panel", components: {{
+            "nara.Transform3d": (), "nara.ModelScene3dSource": (model: "{glb}"),
+            "nara.PointLight": (intensity: 6.0),
+        }},
+    )])"#
+    );
+    fs::write(&prefab_path, &prefab).unwrap();
+
+    let report = cook(root);
+    let archive = NpakArchive::from_bytes(fs::read(report.archive).unwrap()).unwrap();
+    let scene = primary(SCENE);
+    let panel = primary(glb);
+    let scene_bytes = archive
+        .read_product_kind(scene, NpakEntryKind::Scene)
+        .unwrap();
+    assert_eq!(
+        CookedScene::parse(&scene_bytes)
+            .unwrap()
+            .asset_dependencies(),
+        [panel]
+    );
+    let model = ModelAsset::from_cooked(
+        &archive
+            .read_product_kind(panel, NpakEntryKind::Model)
+            .unwrap(),
+    )
+    .unwrap();
+    let mesh = model
+        .nodes()
+        .iter()
+        .find_map(|row| row.primitives.first())
+        .unwrap()
+        .mesh;
+    assert!(archive.read_product_kind(mesh, NpakEntryKind::Mesh).is_ok());
+
+    let mut importers = ImporterRegistry::new();
+    nara_import_baozi::register(&mut importers).unwrap();
+    let source = RuntimeAssetSource::from_project_dir_with_importers(
+        root,
+        fixture::ASSET_ROOT,
+        importers,
+        "development",
+    )
+    .unwrap();
+    let watcher = AssetWatcher::under(root, &assets).unwrap();
+    let mut app = App::new();
+    app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+        .unwrap();
+    register_model_asset_loaders(&mut app).unwrap();
+    app.set_asset_source(source.clone()).unwrap();
+    let instance = switch_scene_sync(app.world_mut().unwrap(), scene.source_id()).unwrap();
+    let authored = ROOT.parse().unwrap();
+    let entity = app
+        .world()
+        .resource::<SceneManager>()
+        .entities(instance)
+        .unwrap()[&authored];
+    assert_eq!(
+        app.world().get::<Transform3d>(entity).unwrap().translation,
+        Vec3::new(2.0, 3.0, 4.0)
+    );
+    assert_eq!(
+        app.world().get::<ModelScene3dSource>(entity).unwrap().model,
+        panel
+    );
+
+    let bad = prefab.replace(
+        "\"nara.PointLight\"",
+        &format!(r#""nara.Mesh3dSource": (mesh: "{glb}"), "nara.PointLight""#),
+    );
+    fs::write(&prefab_path, &bad).unwrap();
+    update_until(&mut app, "3D prefab edit notification", |_| {
+        watcher.take_changed().unwrap()
+    });
+    let candidate = load(&source, scene, SceneAssetLoader::default());
+    assert!(
+        matches!(switch_scene_asset_sync(app.world_mut().unwrap(), scene.source_id(), candidate.value()),
+        Err(SceneError::Scene3dAssetKindMismatch { reference, expected: NpakEntryKind::Mesh, actual: NpakEntryKind::Model, .. }) if reference == panel)
+    );
+    assert_eq!(
+        app.world().resource::<SceneManager>().main_instance(),
+        Some(instance)
+    );
+    assert_eq!(
+        app.world().get::<PointLight>(entity).unwrap().intensity,
+        6.0
+    );
+    assert!(
+        matches!(cook_project(root, ProjectTrust::Untrusted, || false, |_| {}),
+        Err(DeliveryError::WrongProductKind { reference, expected: NpakEntryKind::Mesh, actual: NpakEntryKind::Model, .. }) if reference == panel)
+    );
+
+    let mesh_text = format!("product:{glb}/{}", mesh.product().as_subproduct().unwrap());
+    fs::write(
+        &prefab_path,
+        bad.replace(
+            &format!(r#"mesh: "{glb}""#),
+            &format!(r#"mesh: "{mesh_text}""#),
+        )
+        .replace("6.0", "8.0"),
+    )
+    .unwrap();
+    update_until(&mut app, "3D prefab recovery notification", |_| {
+        watcher.take_changed().unwrap()
+    });
+    let candidate = load(&source, scene, SceneAssetLoader::default());
+    let next = switch_scene_asset_sync(
+        app.world_mut().unwrap(),
+        scene.source_id(),
+        candidate.value(),
+    )
+    .unwrap();
+    let world = app.world();
+    assert!(world.get_entity(entity).is_err());
+    let entity = world.resource::<SceneManager>().entities(next).unwrap()[&authored];
+    assert_eq!(world.get::<PointLight>(entity).unwrap().intensity, 8.0);
+    assert_eq!(world.get::<Mesh3dSource>(entity).unwrap().mesh, mesh);
+    assert!(
+        NpakArchive::from_bytes(fs::read(cook(root).archive).unwrap())
+            .unwrap()
+            .entry_product(mesh)
+            .is_some()
+    );
 }
 
 #[test]

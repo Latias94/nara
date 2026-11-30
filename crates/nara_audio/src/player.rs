@@ -12,7 +12,7 @@ use kira::{
 };
 use nara_asset::{AssetStates, Assets, Handle, LoadState};
 use nara_core::{Vec2, Vec3};
-use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d};
+use nara_scene::spatial::{AudioListener3d, GlobalTransform2d, GlobalTransform3d, SpatialAudio3d};
 
 use crate::{
     AudioBusId, AudioClip, AudioError, AudioMixer,
@@ -90,13 +90,6 @@ pub struct AudioPosition2d(pub Vec2);
 #[require(AudioPosition2d)]
 pub struct AudioListener;
 
-/// Marks a 3D listener. Among listeners with valid world poses, the lowest entity ID wins.
-///
-/// Add a scene transform to the listener entity. Its propagated local +X axis defines the right
-/// channel direction.
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct AudioListener3d;
-
 /// Adds linear distance attenuation and horizontal panning to an [`AudioPlayer`].
 ///
 /// Inside `min_distance` the sound keeps its full gain. At and beyond `max_distance` it is
@@ -127,43 +120,29 @@ impl SpatialAudio {
     }
 }
 
-/// Adds 3D spatialization to an [`AudioPlayer`] using its scene world transform.
-///
-/// Distance attenuation is linear from `min_distance` to `max_distance`. Stereo panning uses
-/// the direction to the emitter relative to the listener's right axis. Missing or invalid world
-/// poses produce silence. With both spatial components present, this component takes precedence.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
-pub struct SpatialAudio3d {
-    pub min_distance: f32,
-    pub max_distance: f32,
-}
-
-impl SpatialAudio3d {
-    fn mix(
-        self,
-        emitter: Option<&GlobalTransform3d>,
-        listener: Option<ListenerPose3d>,
-    ) -> SpatialMix {
-        let (Some(emitter), Some(listener)) = (emitter, listener) else {
-            return SpatialMix::SILENT;
-        };
-        let min = self.min_distance;
-        let max = self.max_distance;
-        let offset = emitter.translation() - listener.position;
-        let distance = offset.x.hypot(offset.y).hypot(offset.z);
-        if !distance.is_finite() || !min.is_finite() || !max.is_finite() || min < 0.0 || max <= min
-        {
-            return SpatialMix::SILENT;
-        }
-        let pan = if distance > 0.0 {
-            listener.right.dot(offset / distance).clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        SpatialMix {
-            gain: ((max - distance) / (max - min)).clamp(0.0, 1.0),
-            pan,
-        }
+fn mix_spatial_3d(
+    spatial: SpatialAudio3d,
+    emitter: Option<&GlobalTransform3d>,
+    listener: Option<ListenerPose3d>,
+) -> SpatialMix {
+    let (Some(emitter), Some(listener)) = (emitter, listener) else {
+        return SpatialMix::SILENT;
+    };
+    let min = spatial.min_distance;
+    let max = spatial.max_distance;
+    let offset = emitter.translation() - listener.position;
+    let distance = offset.x.hypot(offset.y).hypot(offset.z);
+    if !distance.is_finite() || !min.is_finite() || !max.is_finite() || min < 0.0 || max <= min {
+        return SpatialMix::SILENT;
+    }
+    let pan = if distance > 0.0 {
+        listener.right.dot(offset / distance).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    SpatialMix {
+        gain: ((max - distance) / (max - min)).clamp(0.0, 1.0),
+        pan,
     }
 }
 
@@ -556,7 +535,7 @@ pub fn update_audio_players(
         &mut players
     {
         let spatial = if let Some(spatial_3d) = spatial_3d {
-            spatial_3d.mix(global_3d, listener_3d)
+            mix_spatial_3d(*spatial_3d, global_3d, listener_3d)
         } else {
             spatial.map_or(SpatialMix::CENTER, |spatial| {
                 spatial.mix(world_position(global, position), listener)

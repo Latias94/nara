@@ -16,7 +16,7 @@ nara_ecs = { workspace = true, optional = true }
 ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v5"] }
 zstd = { version = "0.13", default-features = false, optional = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
@@ -45,7 +45,7 @@ tempfile = "3.27"
 
 [features]
 default = []
-authoring = ["serde", "dep:getrandom", "dep:ron", "dep:rustix", "dep:tempfile", "dep:windows-sys", "uuid/v5"]
+authoring = ["serde", "dep:getrandom", "dep:ron", "dep:rustix", "dep:tempfile", "dep:windows-sys"]
 cook = ["authoring", "cooked", "dep:image", "mip-bake"]
 cooked = ["dep:lz4_flex", "dep:zstd"]
 hot-reload = ["image-import", "dep:notify"]

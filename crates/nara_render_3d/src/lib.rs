@@ -1,11 +1,13 @@
 //! Three-dimensional cameras, mesh instances, lighting, and physically based rendering.
 
+mod authored;
 mod camera;
 mod components;
 mod environment_map;
 pub mod geometry;
 mod gpu;
 pub mod material;
+mod model_scene;
 mod skin;
 
 pub use camera::{Camera3d, MsaaSamples, Projection3d};
@@ -13,6 +15,11 @@ pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError};
 pub use gpu::Gpu3dPass;
 pub use material::{Material3d, Material3dShaderError};
+pub use model_scene::{
+    ModelAnimations, ModelInstance3d, ModelNode3d, ModelScene3d, ModelSceneError,
+    ModelSceneFailure, ModelSceneOverrides,
+};
+pub use nara_scene::components::MeshColliderMode;
 pub use skin::{MeshSkin3d, MeshSkinError};
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
@@ -39,6 +46,7 @@ impl Plugin for Render3dPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         register_model_asset_loaders(app)?;
+        model_scene::install(app)?;
         camera::install(app)?;
         let world = app.world_mut()?;
         world.init_non_send::<RenderPassRegistry>();

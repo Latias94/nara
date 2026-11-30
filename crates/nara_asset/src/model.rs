@@ -37,6 +37,15 @@ pub use runtime_loader::{
 };
 pub use skeleton::{MAX_SKELETON_JOINTS, SkeletonAsset, SkeletonAssetError, SkeletonJoint};
 
+/// Derives the product identity for a unique, nonempty authored animation name.
+#[must_use]
+pub fn named_animation_product(source: nara_core::AssetId, name: &str) -> Option<AssetProductRef> {
+    if name.is_empty() {
+        return None;
+    }
+    AssetProductRef::named(source, &format!("animation:name:{name}"))
+}
+
 /// One independently drawable mesh and its optional material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelPrimitive {

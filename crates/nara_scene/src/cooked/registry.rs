@@ -19,8 +19,11 @@ use crate::animation::{
 use crate::{
     Name,
     components::{
-        AnimationSource, Camera2dSource, ColliderSource, SpriteAnimatorSource, SpriteSource,
-        TilemapSource, Transform2d, Transform3d, Visibility,
+        AmbientLight, AnimationSource, AudioListener3d, Camera2dSource, Camera3dSource,
+        Collider3dSource, ColliderSource, DirectionalLight, EnvironmentMapSource, Fog3dSource,
+        Mesh3dSource, ModelScene3dSource, PointLight, Projection3dSource, ReflectionProbe3dSource,
+        RigidBody3dSource, Sensor3d, SkyboxSource, SpatialAudio3d, SpotLight, SpriteAnimatorSource,
+        SpriteSource, StandardMaterialSource, TilemapSource, Transform2d, Transform3d, Visibility,
     },
     spatial::MorphWeights3d,
 };
@@ -94,7 +97,25 @@ impl CookedRegistry {
             .register::<TilemapSource>()?
             .register::<AnimationSource>()?
             .register::<SpriteAnimatorSource>()?
-            .register::<Camera2dSource>()?;
+            .register::<Camera2dSource>()?
+            .register::<Camera3dSource>()?
+            .register::<Projection3dSource>()?
+            .register::<SkyboxSource>()?
+            .register::<EnvironmentMapSource>()?
+            .register::<DirectionalLight>()?
+            .register::<PointLight>()?
+            .register::<SpotLight>()?
+            .register::<AmbientLight>()?
+            .register::<Fog3dSource>()?
+            .register::<ReflectionProbe3dSource>()?
+            .register::<Mesh3dSource>()?
+            .register::<StandardMaterialSource>()?
+            .register::<ModelScene3dSource>()?
+            .register::<RigidBody3dSource>()?
+            .register::<Collider3dSource>()?
+            .register::<Sensor3d>()?
+            .register::<AudioListener3d>()?
+            .register::<SpatialAudio3d>()?;
         for (&type_hash, entry) in &builtins.entries {
             self.check_available(type_hash, entry.component)?;
         }

@@ -153,6 +153,17 @@ pub enum SceneError {
         expected: NpakEntryKind,
         actual: NpakEntryKind,
     },
+    #[error(
+        "scene '{scene_id}' entity {entity} {field} refers to '{reference}' of kind {actual:?}, expected {expected:?}"
+    )]
+    Scene3dAssetKindMismatch {
+        scene_id: AssetId,
+        entity: EntityUuid,
+        field: &'static str,
+        reference: AssetProductRef,
+        expected: NpakEntryKind,
+        actual: NpakEntryKind,
+    },
     #[error("scene '{scene_id}' has an invalid tilemap on {entity}: {source}")]
     Tilemap {
         scene_id: AssetId,

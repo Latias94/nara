@@ -70,7 +70,18 @@ impl Projection3d {
     /// Returns `None` for invalid parameters or an empty viewport.
     #[must_use]
     pub fn projection_matrix(self, viewport: ViewportRect) -> Option<Mat4> {
+        self.projection_matrix_for_aspect(viewport, None)
+    }
+
+    fn projection_matrix_for_aspect(
+        self,
+        viewport: ViewportRect,
+        fixed_aspect: Option<f32>,
+    ) -> Option<Mat4> {
         if viewport.extent().is_empty() {
+            return None;
+        }
+        if fixed_aspect.is_some_and(|aspect| !aspect.is_finite() || aspect <= 0.0) {
             return None;
         }
         let matrix = match self {
@@ -78,7 +89,8 @@ impl Projection3d {
                 if !(0.0 < fov_y && fov_y < PI && near.is_finite() && near > 0.0) {
                     return None;
                 }
-                let aspect = viewport.physical_width as f32 / viewport.physical_height as f32;
+                let aspect = fixed_aspect
+                    .unwrap_or(viewport.physical_width as f32 / viewport.physical_height as f32);
                 let mut matrix = directx::perspective_infinite_reverse(fov_y, aspect, near);
                 if let Some(far) = far {
                     if !far.is_finite() || far <= near {
@@ -99,7 +111,13 @@ impl Projection3d {
                 if !near.is_finite() || near < 0.0 || !far.is_finite() || far <= near {
                     return None;
                 }
-                let half = orthographic_half_extents(viewport_height, viewport)?;
+                let mut half = orthographic_half_extents(viewport_height, viewport)?;
+                if let Some(aspect) = fixed_aspect {
+                    half.x = half.y * aspect;
+                    if half.x <= 0.0 || !half.x.is_finite() {
+                        return None;
+                    }
+                }
                 // Swapping the clip distances reverses the depth range.
                 directx::orthographic(-half.x, half.x, -half.y, half.y, far, near)
             }
@@ -114,11 +132,23 @@ impl Projection3d {
         world_from_camera: Mat4,
         viewport: ViewportRect,
     ) -> Option<ViewMapping3d> {
+        self.view_mapping_for_aspect(world_from_camera, viewport, None)
+    }
+
+    fn view_mapping_for_aspect(
+        self,
+        world_from_camera: Mat4,
+        viewport: ViewportRect,
+        fixed_aspect: Option<f32>,
+    ) -> Option<ViewMapping3d> {
         let determinant = world_from_camera.determinant();
         if !world_from_camera.is_finite() || !determinant.is_finite() || determinant == 0.0 {
             return None;
         }
-        ViewMapping3d::new(self.projection_matrix(viewport)? * world_from_camera.inverse())
+        ViewMapping3d::new(
+            self.projection_matrix_for_aspect(viewport, fixed_aspect)?
+                * world_from_camera.inverse(),
+        )
     }
 }
 
@@ -141,10 +171,12 @@ impl MsaaSamples {
 }
 
 /// A 3D scene camera using the entity's completed [`GlobalTransform3d`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Component)]
+#[derive(Debug, Clone, Copy, PartialEq, Component)]
 #[require(Transform3d, CameraViewIdentity)]
 #[component(on_remove = retire_view_identity)]
 pub struct Camera3d {
+    /// Disabled cameras remain queryable and do not submit views.
+    pub enabled: bool,
     pub target: RenderTarget,
     /// `None` fills the target raster. Explicit rectangles are clipped to its known extent.
     /// For windows with a fixed [`WorldCanvas`], the rectangle uses canvas pixels.
@@ -152,11 +184,39 @@ pub struct Camera3d {
     /// Explicit target clear. `None` defers to the shared view ordering and default clear color.
     pub clear_color: Option<Color>,
     pub projection: Projection3d,
+    /// Fixed projection aspect ratio, when authored independently of the destination.
+    pub aspect_ratio: Option<f32>,
     pub msaa: MsaaSamples,
     pub order: i32,
 }
 
+impl Default for Camera3d {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            target: RenderTarget::default(),
+            viewport: None,
+            clear_color: None,
+            projection: Projection3d::default(),
+            aspect_ratio: None,
+            msaa: MsaaSamples::default(),
+            order: 0,
+        }
+    }
+}
+
 impl Camera3d {
+    /// Combines the camera projection and its authored aspect ratio with a world transform.
+    #[must_use]
+    pub fn view_mapping(
+        &self,
+        world_from_camera: Mat4,
+        viewport: ViewportRect,
+    ) -> Option<ViewMapping3d> {
+        self.projection
+            .view_mapping_for_aspect(world_from_camera, viewport, self.aspect_ratio)
+    }
+
     /// Unprojects a raster pixel using the resolved viewport, with the origin on the near plane.
     /// Use [`ExtractedView::viewport_to_ray`] when working with a captured frame.
     #[must_use]
@@ -166,8 +226,7 @@ impl Camera3d {
         viewport: ViewportRect,
         point: Vec2,
     ) -> Option<Ray3d> {
-        self.projection
-            .view_mapping(world_from_camera, viewport)?
+        self.view_mapping(world_from_camera, viewport)?
             .ray(viewport_physical_to_clip(viewport, point)?)
     }
 }
@@ -231,7 +290,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     let canvas = scene.canvas.as_deref().copied();
     let captured = scene.views.capture(ViewDimension::ThreeD, |views| {
         for (entity, camera, global, visibility, mut identity) in &mut scene.cameras {
-            if !visibility.get() {
+            if !camera.enabled || !visibility.get() {
                 continue;
             }
             let Some(viewport) = resolve_viewport(
@@ -245,7 +304,6 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
                 continue;
             };
             let mapping = camera
-                .projection
                 .view_mapping(global.matrix(), viewport)
                 .ok_or(CameraExtractionError::InvalidMapping { entity })?;
             let id = if let Some(id) = identity.0 {

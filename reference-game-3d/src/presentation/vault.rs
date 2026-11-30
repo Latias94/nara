@@ -5,14 +5,17 @@ use nara::{
     ecs::{Added, DetectChangesMut, Local, With},
     prelude::*,
     render3d::geometry,
+    scene::switch_scene_sync,
 };
 
 use crate::simulation::{
     Actors, CELL_RADIUS, EXIT_HALF, FLOOR_CENTER, FLOOR_HALF, GATE_CENTER, GATE_HALF, PULSE_RADIUS,
-    Phase, Pulse, RELAY_CENTER, RIDGE_CENTER, RIDGE_HALF, Run, WALLS,
+    Phase, Pulse, RIDGE_CENTER, RIDGE_HALF, Run, WALLS,
 };
 
-use super::{TERMINAL_POSITION, TERMINAL_SIZE, look_rotation};
+use super::{TERMINAL_POSITION, TERMINAL_SIZE};
+
+const LIGHTING: &str = "0193f300-657f-7000-8000-000000000101";
 
 #[derive(Component)]
 struct PowerCell;
@@ -44,6 +47,7 @@ struct Parts {
 
 pub(super) fn install(app: &mut App) -> Result<(), Box<dyn Error>> {
     let world = app.world_mut()?;
+    switch_scene_sync(world, LIGHTING.parse()?)?;
     let Actors {
         gate,
         cell,
@@ -60,7 +64,6 @@ pub(super) fn install(app: &mut App) -> Result<(), Box<dyn Error>> {
     spawn_cell(world, cell, &parts);
     spawn_relay(world, relay, &parts);
     spawn_exit(world, exit, &parts);
-    spawn_lights(world);
     world.insert_resource(parts.signals);
     app.add_systems(Update, (update_signals, draw_pulses))?;
     Ok(())
@@ -405,52 +408,6 @@ fn spawn_exit(world: &mut World, exit: Entity, parts: &Parts) {
         );
         world.entity_mut(strip).insert(Signal::Exit);
     }
-}
-
-fn spawn_lights(world: &mut World) {
-    world.spawn((
-        Name::new("Skylight"),
-        DirectionalLight {
-            color: Color::rgb(0.80, 0.89, 1.0),
-            intensity: 2.0,
-            shadows_enabled: true,
-        },
-        Transform3d {
-            rotation: look_rotation(Vec3::new(0.55, -0.76, 0.34)),
-            ..Default::default()
-        },
-    ));
-    world.spawn(AmbientLight {
-        color: Color::rgb(0.64, 0.76, 0.93),
-        intensity: 0.12,
-    });
-    world.spawn((
-        Name::new("Relay work light"),
-        PointLight {
-            color: Color::rgb(0.20, 0.74, 1.0),
-            intensity: 26.0,
-            range: 7.8,
-            shadows_enabled: true,
-        },
-        Transform3d::from_translation(RELAY_CENTER + Vec3::new(0.64, 2.15, 1.37)),
-    ));
-    let spot = Vec3::new(-1.8, 5.2, -1.45);
-    world.spawn((
-        Name::new("Gate floodlight"),
-        SpotLight {
-            color: Color::rgb(1.0, 0.58, 0.25),
-            intensity: 94.0,
-            range: 13.0,
-            inner_angle: 0.35,
-            outer_angle: 0.62,
-            shadows_enabled: true,
-        },
-        Transform3d {
-            translation: spot,
-            rotation: look_rotation(GATE_CENTER - spot),
-            ..Default::default()
-        },
-    ));
 }
 
 fn update_signals(

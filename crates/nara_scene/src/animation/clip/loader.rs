@@ -1,4 +1,7 @@
-use nara_asset::{AssetLoadContext, AssetLoader, NpakEntryKind, RuntimeAssetMode};
+use nara_app::{App, PluginError};
+use nara_asset::{
+    AssetAppExt, AssetLoadContext, AssetLoader, AssetServer, NpakEntryKind, RuntimeAssetMode,
+};
 use thiserror::Error;
 
 use super::{PropertyAnimationClip, PropertyAnimationClipError};
@@ -6,6 +9,20 @@ use super::{PropertyAnimationClip, PropertyAnimationClipError};
 /// Loads NPAN property animations, with `.anim.ron` support under `authoring`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PropertyAnimationLoader;
+
+impl PropertyAnimationLoader {
+    /// Installs the loader when another runtime plugin has not registered one for clips.
+    pub fn register(app: &mut App) -> Result<&mut App, PluginError> {
+        if app
+            .world()
+            .get_resource::<AssetServer>()
+            .is_some_and(|server| server.loader_registry().contains::<PropertyAnimationClip>())
+        {
+            return Ok(app);
+        }
+        app.register_asset_loader(Self)
+    }
+}
 
 impl AssetLoader for PropertyAnimationLoader {
     type Asset = PropertyAnimationClip;

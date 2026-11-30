@@ -8,7 +8,10 @@ use nara_asset::{
 use nara_core::{Aabb3d, Affine3A, Color, Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMapping3d};
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::{
+    components::EnvironmentMapSource,
+    spatial::{GlobalTransform3d, InheritedVisibility},
+};
 
 use crate::{
     AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Mesh3d, MeshSkin3d, MsaaSamples,
@@ -175,11 +178,16 @@ impl Scene {
                 .map_or(MsaaSamples::Off, |camera| camera.msaa);
             let hdr = world.get::<EnvironmentMap>(view.camera_entity).cloned();
             let sky = world.get::<Skybox>(view.camera_entity).copied();
-            let background = (sky.is_some() || hdr.is_some()).then(|| {
+            let environment = world.get::<EnvironmentMapSource>(view.camera_entity);
+            let background = (sky.is_some() || hdr.is_some() || environment.is_some()).then(|| {
                 let sky = sky.unwrap_or_default();
                 let image = if hdr.is_none() {
-                    sky.image
-                        .and_then(|image| resolve_image_product(world, image))
+                    environment
+                        .and_then(|source| resolve_image_product(world, source.image))
+                        .or_else(|| {
+                            sky.image
+                                .and_then(|image| resolve_image_product(world, image))
+                        })
                         .cloned()
                 } else {
                     None

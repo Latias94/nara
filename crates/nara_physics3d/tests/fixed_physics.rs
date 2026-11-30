@@ -2,11 +2,16 @@ use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use bevy_ecs::prelude::{IntoScheduleConfigs, MessageReader, ResMut, Resource};
 use nara_app::{App, CoreStage, FixedTime};
+use nara_asset::model::{MeshAsset, MeshAttributes};
 use nara_core::{Quat, Vec3};
 use nara_physics3d::{
     Ccd3d, Collider3d, CollisionEvent, CollisionGroups3d, ExternalForce3d, ExternalImpulse3d,
     GravityScale3d, Joint3d, JointKind3d, LockedAxes3d, Physics3dPlugin, Physics3dSet,
-    PhysicsError, PhysicsPose3d, PhysicsWorld3d, RigidBody3d, Sensor3d, Teleport3d, Velocity3d,
+    PhysicsError, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Sensor3d,
+    Teleport3d, Velocity3d,
+};
+use nara_scene::components::{
+    Collider3dSource, MeshCollider3d, MeshColliderMode, RigidBody3dSource,
 };
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Transform3d};
 
@@ -27,6 +32,113 @@ fn tick(app: &mut App, steps: usize) {
     for _ in 0..steps {
         app.step_fixed(STEP).unwrap();
     }
+}
+
+#[test]
+fn mesh_colliders_follow_offset_bounds_reflection_and_changed_parent_scale() {
+    use std::sync::Arc;
+
+    let mesh = Arc::new(
+        MeshAsset::new(
+            vec![Vec3::X, Vec3::X * 2.0, Vec3::X + Vec3::Y],
+            vec![0, 1, 2],
+            MeshAttributes::default(),
+        )
+        .unwrap(),
+    );
+    for mode in [MeshColliderMode::Bounds, MeshColliderMode::TriMesh] {
+        let mut app = physics_app();
+        let world = app.world_mut().unwrap();
+        let parent = world
+            .spawn(Transform3d {
+                translation: Vec3::X * 10.0,
+                scale: Vec3::new(-2.0, 3.0, 1.0),
+                ..Transform3d::IDENTITY
+            })
+            .id();
+        let entity = world
+            .spawn((
+                MeshCollider3d {
+                    mesh: Arc::clone(&mesh),
+                    mode,
+                },
+                ChildOf(parent),
+            ))
+            .id();
+        let hit_at = |app: &App, x| {
+            physics(app)
+                .cast_ray(
+                    Vec3::new(x, 0.5, 2.0),
+                    -Vec3::Z,
+                    3.0,
+                    PhysicsQueryFilter3d::default(),
+                )
+                .unwrap()
+        };
+        tick(&mut app, 2);
+        let hit = hit_at(&app, 7.5).unwrap_or_else(|| {
+            panic!(
+                "{mode:?} missed: {:?}, {:?}",
+                physics(&app).body_error(entity),
+                physics(&app).colliders().collect::<Vec<_>>()
+            )
+        });
+        assert_eq!(hit.entity, entity);
+        let expected_z = if mode == MeshColliderMode::Bounds {
+            0.0005
+        } else {
+            0.0
+        };
+        assert!((hit.point.z - expected_z).abs() < 0.001);
+        assert!(hit_at(&app, 9.0).is_none());
+
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(parent)
+            .unwrap()
+            .scale
+            .x = -4.0;
+        tick(&mut app, 1);
+        assert_eq!(hit_at(&app, 5.0).unwrap().entity, entity);
+        assert!(hit_at(&app, 7.5).is_none());
+    }
+}
+
+#[test]
+fn authored_collision_and_motion_are_applied_before_the_first_step_and_removed_on_detach() {
+    let mut app = physics_app();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody3dSource {
+                mode: "kinematic".into(),
+            },
+            Collider3dSource {
+                shape: "sphere".into(),
+                radius: 0.75,
+                ..Default::default()
+            },
+            Sensor3d,
+        ))
+        .id();
+    tick(&mut app, 1);
+    let geometry = physics(&app).colliders().next().unwrap();
+    assert_eq!(geometry.entity, entity);
+    assert_eq!(geometry.shape, &Collider3d::Sphere { radius: 0.75 });
+    assert!(geometry.sensor);
+    assert_eq!(
+        app.world().get::<RigidBody3d>(entity),
+        Some(&RigidBody3d::Kinematic)
+    );
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<(RigidBody3dSource, Collider3dSource)>();
+    tick(&mut app, 1);
+    assert!(physics(&app).body_pose(entity).is_none());
+    assert!(physics(&app).colliders().next().is_none());
 }
 
 #[test]

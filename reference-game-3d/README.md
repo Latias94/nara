@@ -14,7 +14,7 @@ the gate to the exit.
 
 ## Play from the repository
 
-From the repository root, cook the authored GLB, music, and cue before running the game.
+From the repository root, cook the vault lighting scene, its work-light prefab, the authored GLB, music, and cue before running the game.
 
 ```text
 cargo run --locked -p nara_project --features baozi-importer -- cook reference-game-3d --trusted
@@ -45,6 +45,19 @@ Run `relay-vault` (`relay-vault.exe` on Windows) from the export directory. The 
 The pilot uses a Baozi-cooked joint palette, multiple PBR materials, and three blended animation
 clips. The renderer uses 8× anisotropic sampling on the mipmapped albedo, HDR image-based
 lighting, cascaded directional and local shadows, 4× MSAA, and bloom with ACES tone mapping.
+
+The model spawner assembles the rig, materials, and animation targets from the cooked model.
+With a mounted archive and `DefaultPlugins`, a game can request and spawn the same model in two lines.
+
+```rust
+use nara::{asset::model::ModelAsset, prelude::*};
+
+let model = world.resource_mut::<AssetServer>().load_id::<ModelAsset>(robot_id)?;
+let robot = world.spawn(ModelScene3d::new(model)).id();
+```
+
+After the hierarchy is available, call `ModelAnimations::named` to look up the authored `Idle` clip.
+The lighting scene mounts a work-light prefab and overrides its intensity and position.
 
 The character controller queries triangle-mesh and convex geometry on fixed ticks. A CCD
 projectile triggers the relay through the shared collision event stream and releases a revolute

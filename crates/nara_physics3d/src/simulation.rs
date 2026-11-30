@@ -8,8 +8,12 @@ use bevy_ecs::{
     query::{Allow, QueryData},
 };
 use nara_app::FixedTime;
-use nara_core::Vec3;
-use nara_scene::spatial::{ChildOf, GlobalTransform3d, Transform3d};
+use nara_core::{Mat3, Vec3};
+use nara_scene::{
+    components::MeshCollider3d,
+    spatial::{ChildOf, GlobalTransform3d, Transform3d},
+};
+use rapier3d::math::Pose;
 use rapier3d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ChannelEventCollector, ColliderBuilder, ColliderHandle,
     ColliderSet, CollisionEvent as RapierCollisionEvent, InteractionGroups, PhysicsWorld,
@@ -19,8 +23,10 @@ use rapier3d::prelude::{
 use crate::{
     Ccd3d, Collider3d, CollisionEvent, CollisionGroups3d, ExternalImpulse3d, Joint3d, PhysicsError,
     PhysicsMaterial3d, PhysicsPose3d, RigidBody3d, Sensor3d, Teleport3d, Velocity3d,
-    collider::validate_shape_pose, dynamics::DynamicsInput, joint::JointState, native_vector,
-    normalize_rotation, scene_vector,
+    collider::{collider_from_mesh, validate_shape_pose},
+    dynamics::DynamicsInput,
+    joint::JointState,
+    native_vector, normalize_rotation, scene_vector,
 };
 
 /// The latest committed fixed-step physics state.
@@ -136,6 +142,13 @@ impl PhysicsWorld3d {
         {
             return Err(PhysicsError::ConcaveDynamicCollider);
         }
+        let generated = input
+            .mesh_collider
+            .as_ref()
+            .filter(|_| input.collider.is_none());
+        if body_type.is_dynamic() && generated.is_some() {
+            return Err(PhysicsError::DynamicMeshCollider);
+        }
         input.dynamics.validate()?;
         let material = input.material.copied().unwrap_or_default();
         material.validate()?;
@@ -155,18 +168,44 @@ impl PhysicsWorld3d {
         };
 
         let prior_collider = prior.and_then(|entry| entry.collider.as_ref());
-        let mut replacement = None;
-        if let Some(spec) = input.collider.as_ref() {
-            if prior_collider.is_none() || spec.is_changed() {
-                let shape = spec.native_shape()?;
-                validate_shape_pose(&shape, &pose)?;
-                replacement = Some(((**spec).clone(), shape));
-            } else if let Some(prior_collider) = prior_collider
-                && prior_body.is_some_and(|body| body.position() != &pose)
-            {
-                let shape = self.native.colliders[prior_collider.handle].shared_shape();
-                validate_shape_pose(shape, &pose)?;
+        let replacement = if let Some(spec) = input.collider.as_ref() {
+            (prior_collider.is_none_or(|collider| collider.mesh_residual.is_some())
+                || spec.is_changed())
+            .then(|| (((**spec).clone(), Pose::IDENTITY), None))
+        } else if let Some(mesh) = generated {
+            let pose_rotation = PhysicsPose3d::from_native(&pose).rotation;
+            let residual = Mat3::from_quat(pose_rotation.conjugate())
+                * Mat3::from(input.global.affine().matrix3);
+            let unchanged = prior_collider
+                .and_then(|collider| collider.mesh_residual)
+                .is_some_and(|previous| previous.abs_diff_eq(residual, 1.0e-6));
+            if unchanged && !mesh.is_changed() {
+                None
+            } else {
+                Some((collider_from_mesh(mesh, residual)?, Some(residual)))
             }
+        } else {
+            None
+        };
+        let replacement = replacement
+            .map(|((spec, local_pose), residual)| {
+                let shape = spec.native_shape()?;
+                validate_shape_pose(&shape, &(pose * local_pose))?;
+                Ok((spec, residual, shape, local_pose))
+            })
+            .transpose()?;
+        if replacement.is_none()
+            && let Some(prior_collider) = prior_collider
+            && prior_body.is_some_and(|body| body.position() != &pose)
+            && (input.collider.is_some() || generated.is_some())
+        {
+            let collider = &self.native.colliders[prior_collider.handle];
+            let positioned = pose
+                * collider
+                    .position_wrt_parent()
+                    .copied()
+                    .unwrap_or(Pose::IDENTITY);
+            validate_shape_pose(collider.shared_shape(), &positioned)?;
         }
 
         let entry = self.bodies.entry(entity).or_insert_with(|| BodyEntry {
@@ -192,20 +231,29 @@ impl PhysicsWorld3d {
         }
 
         let mass_changed = type_changed || replacement.is_some();
-        if let Some((spec, shape)) = replacement {
+        if let Some((spec, mesh_residual, shape, local_pose)) = replacement {
             let density = if spec.is_concave() { 0.0 } else { 1.0 };
             let handle = if let Some(collider) = &entry.collider {
                 let native = &mut self.native.colliders[collider.handle];
                 native.set_shape(shape);
                 native.set_density(density);
+                if native.position_wrt_parent() != Some(&local_pose) {
+                    native.set_position_wrt_parent(local_pose);
+                }
                 collider.handle
             } else {
-                let handle = settings.insert(&mut self.native, entry.handle, shape, density);
+                let handle =
+                    settings.insert(&mut self.native, entry.handle, shape, density, local_pose);
                 self.collider_entities.insert(handle, entity);
                 handle
             };
-            entry.collider = Some(BodyCollider { spec, handle });
+            entry.collider = Some(BodyCollider {
+                spec,
+                handle,
+                mesh_residual,
+            });
         } else if input.collider.is_none()
+            && generated.is_none()
             && let Some(collider) = entry.collider.take()
         {
             self.native.remove_collider(collider.handle);
@@ -255,6 +303,7 @@ impl BodyEntry {
 struct BodyCollider {
     spec: Collider3d,
     handle: ColliderHandle,
+    mesh_residual: Option<Mat3>,
 }
 
 #[derive(QueryData)]
@@ -265,6 +314,7 @@ pub(super) struct BodyInput {
     parent: Option<&'static ChildOf>,
     kind: Option<&'static RigidBody3d>,
     collider: Option<Ref<'static, Collider3d>>,
+    mesh_collider: Option<Ref<'static, MeshCollider3d>>,
     groups: Option<&'static CollisionGroups3d>,
     material: Option<&'static PhysicsMaterial3d>,
     dynamics: DynamicsInput,
@@ -326,11 +376,13 @@ impl ColliderSettings {
         parent: RigidBodyHandle,
         shape: SharedShape,
         density: f32,
+        local_pose: Pose,
     ) -> ColliderHandle {
         let pair_types = ActiveCollisionTypes::default()
             | ActiveCollisionTypes::KINEMATIC_FIXED
             | ActiveCollisionTypes::KINEMATIC_KINEMATIC;
         let builder = ColliderBuilder::new(shape)
+            .position(local_pose)
             .density(density)
             .sensor(self.sensor)
             .collision_groups(self.groups)
@@ -357,7 +409,7 @@ impl ColliderSettings {
     }
 }
 
-type BodyFilter = Or<(With<RigidBody3d>, With<Collider3d>)>;
+type BodyFilter = Or<(With<RigidBody3d>, With<Collider3d>, With<MeshCollider3d>)>;
 
 pub(super) struct RapierEvents {
     collector: ChannelEventCollector,

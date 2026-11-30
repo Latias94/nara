@@ -4,6 +4,7 @@
 //! [`RigidBody3d`] to select motion. Read committed poses, collisions, and spatial queries
 //! after [`Physics3dSet::Step`].
 
+mod authored;
 mod character;
 mod collider;
 mod dynamics;
@@ -24,12 +25,13 @@ use thiserror::Error;
 pub use character::{
     CharacterAutostep3d, CharacterConfig3d, CharacterController3d, CharacterMovement3d,
 };
-pub use collider::{Collider3d, CollisionGroups3d, PhysicsMaterial3d, Sensor3d};
+pub use collider::{Collider3d, CollisionGroups3d, PhysicsMaterial3d};
 pub use dynamics::{
     Ccd3d, Damping3d, ExternalForce3d, ExternalImpulse3d, GravityScale3d, LockedAxes3d, Velocity3d,
 };
 pub use joint::{Joint3d, JointKind3d};
 pub use nara_physics::CollisionEvent;
+pub use nara_scene::components::Sensor3d;
 pub use query::{PhysicsQueryFilter3d, RayHit3d, ShapeHit3d};
 pub use simulation::{ColliderGeometry3d, PhysicsWorld3d};
 
@@ -67,6 +69,8 @@ impl Plugin for Physics3dPlugin {
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
+                    authored::hydrate_bodies,
+                    authored::hydrate_colliders,
                     propagate_physics_spatial,
                     simulation::step_physics,
                     simulation::write_back_dynamic_state,
@@ -161,6 +165,8 @@ pub enum PhysicsError {
     InvalidCollider,
     #[error("a dynamic body's collider must be convex")]
     ConcaveDynamicCollider,
+    #[error("a mesh-generated collider must use a static or kinematic body")]
+    DynamicMeshCollider,
     #[error("gravity must be finite")]
     InvalidGravity,
     #[error("linear and angular velocity must be finite")]

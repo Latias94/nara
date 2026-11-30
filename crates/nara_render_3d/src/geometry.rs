@@ -9,6 +9,10 @@ use std::{
 use nara_asset::model::{MeshAsset, MeshAssetError, MeshAttributes};
 use nara_core::{Vec2, Vec3, Vec4};
 
+mod surfaces;
+
+pub use surfaces::{cone, cylinder, icosphere, quad, torus};
+
 const MAX_PRIMITIVE_VERTICES: u64 = 262_144;
 
 /// A box centered on the origin, with full dimensions along X, Y, and Z.
@@ -224,9 +228,13 @@ impl MeshBuilder {
     }
 
     fn vertex(&mut self, position: Vec3, normal: Vec3, tangent: Vec3, uv: Vec2) {
+        self.vertex_with_handedness(position, normal, tangent.extend(1.0), uv);
+    }
+
+    fn vertex_with_handedness(&mut self, position: Vec3, normal: Vec3, tangent: Vec4, uv: Vec2) {
         self.positions.push(position);
         self.normals.push(normal);
-        self.tangents.push(tangent.extend(1.0));
+        self.tangents.push(tangent);
         self.uvs.push(uv);
     }
 
