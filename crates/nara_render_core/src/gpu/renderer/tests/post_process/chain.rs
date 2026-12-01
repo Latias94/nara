@@ -12,6 +12,70 @@ const AFTER: PostProcessStage = PostProcessStage::AfterToneMapping;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn a_missing_or_unwritten_view_mask_has_no_gpu_cost() {
+    struct DeclaresMaskOnly;
+
+    impl RenderViewPass for DeclaresMaskOnly {
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            _: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let descriptor =
+                PooledTextureDescriptor::target(graph.extent(), wgpu::TextureFormat::R8Unorm);
+            let (mask, first) = graph.shared_transient("test.unwritten_mask", descriptor)?;
+            assert!(first);
+            assert_eq!(
+                graph.shared_transient("test.unwritten_mask", descriptor)?,
+                (mask, true)
+            );
+            let color = graph.next_version(graph.scene_color());
+            graph.add_pass(PassId("test.clear"), 0, &[], &[color]);
+            graph.set_scene_color(color);
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+            _: u8,
+            _: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            context.clear(Color::BLACK);
+            Ok(())
+        }
+    }
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let packet = window_packet(extent, None, Color::BLACK);
+    let input = RenderInput::capture(&World::new(), packet);
+    let mut renderer = gpu();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::TwoD, DeclaresMaskOnly)
+        .unwrap();
+    for label in ["test.unwritten_mask", "test.absent_mask"] {
+        renderer
+            .passes_mut()
+            .register_post_process(
+                PassId(label),
+                AFTER,
+                SelectionOutline::from_view_mask(Color::WHITE, label),
+            )
+            .unwrap();
+    }
+    let (pixels, report) = target.draw(&mut renderer, &input);
+    assert!(pixels.iter().all(|pixel| *pixel == [0, 0, 0, 255]));
+    assert_eq!(renderer.texture_cache_stats(), TextureCacheStats::default());
+    assert_no_native_creates(report.work);
+    assert_eq!(report.draw_calls(input.packet().target()), 0);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
     let mut renderer = gpu();
     let gpu = renderer.context().clone();

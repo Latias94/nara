@@ -1,16 +1,16 @@
 use nara_render_core::{
     Extent2d, ExtractedView, ViewLoadOp,
     gpu::{PooledTextureDescriptor, ViewGraph, WgpuRenderError},
-    graph::PassId,
+    graph::{PassId, ResourceId},
 };
 
-use crate::MsaaSamples;
+use crate::{MsaaSamples, Outline3d};
 
 use super::{
     Gpu3dPass, gtao, ibl,
     local_shadows::{self, AtlasLayout},
     msaa,
-    pipeline::DEPTH_FORMAT,
+    pipeline::{DEPTH_FORMAT, OUTLINE_FORMAT},
     shadows, validate_viewport,
 };
 
@@ -26,6 +26,9 @@ pub(super) const IBL_BAKE: u8 = 8;
 pub(super) const GTAO: u8 = 9;
 pub(super) const GTAO_BLUR: u8 = 10;
 pub(super) const DECALS: u8 = 11;
+pub(super) const OUTLINE_FIRST: u8 = 12;
+pub(super) const OUTLINE_NEXT: u8 = 13;
+pub(super) const OUTLINE_CLEAR: u8 = 14;
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -37,6 +40,7 @@ pub(super) fn plan(
     let batches = renderer.draws.view(view.id)?;
     let settings = renderer.scene.views.get(&view.id);
     let background = settings.and_then(|settings| settings.background.as_ref());
+    let load = matches!(view.load, ViewLoadOp::Load);
     let has_opaque = !batches.opaque().is_empty();
     let needs_gtao = has_opaque && settings.is_some_and(|view| view.gtao.is_some());
     let needs_decals = has_decals(renderer, batches);
@@ -110,6 +114,15 @@ pub(super) fn plan(
         ),
     );
     graph.add_pass(PassId("3d.depth_prepass"), DEPTH, &[], &[depth]);
+    if graph.has_shared_transient_consumer(Outline3d::MASK_LABEL) {
+        let has_draws = !batches.outlines.is_empty();
+        let replace = load
+            && background.is_some_and(super::Background::is_opaque)
+            && graph.has_shared_transient_producer(Outline3d::MASK_LABEL);
+        if has_draws || replace {
+            plan_outline(graph, depth, multisampled, has_draws, replace)?;
+        }
+    }
     let resolved_depth = if needs_depth_resolve {
         let resolved = graph.transient(
             "3d.view_depth",
@@ -138,7 +151,6 @@ pub(super) fn plan(
         filtered
     });
 
-    let load = matches!(view.load, ViewLoadOp::Load);
     let (opaque_color, color_input) = if multisampled {
         let color = graph.transient(
             "3d.msaa_color",
@@ -213,6 +225,66 @@ pub(super) fn plan(
     if keep_depth {
         graph.set_view_depth(resolved_depth);
     }
+    Ok(())
+}
+
+fn plan_outline(
+    graph: &mut ViewGraph<'_>,
+    depth: ResourceId,
+    multisampled: bool,
+    has_draws: bool,
+    replace: bool,
+) -> Result<(), WgpuRenderError> {
+    let extent = graph.extent();
+    let (mut prior, first) = graph.shared_transient(
+        Outline3d::MASK_LABEL,
+        PooledTextureDescriptor::target(extent, OUTLINE_FORMAT),
+    )?;
+    if replace {
+        let cleared = graph.next_version(prior);
+        graph.add_pass(
+            PassId("3d.outline_clear"),
+            OUTLINE_CLEAR,
+            &[prior],
+            &[cleared],
+        );
+        prior = cleared;
+    }
+    if !has_draws {
+        return Ok(());
+    }
+    let mask = if first {
+        prior
+    } else {
+        graph.next_version(prior)
+    };
+    let (color, loaded) = if multisampled {
+        let scratch = graph.transient(
+            "3d.outline_msaa",
+            msaa::color_descriptor(extent, OUTLINE_FORMAT),
+        );
+        if first {
+            (scratch, scratch)
+        } else {
+            // Hardware resolve covers the attachment. Seed from the preceding mask so a
+            // scissored view retains coverage recorded outside its viewport.
+            graph.add_pass(
+                PassId("3d.outline_msaa_seed"),
+                MSAA_SEED,
+                &[prior],
+                &[scratch],
+            );
+            (graph.next_version(scratch), scratch)
+        }
+    } else {
+        (mask, prior)
+    };
+    graph.add_pass(
+        PassId(Outline3d::MASK_LABEL),
+        if first { OUTLINE_FIRST } else { OUTLINE_NEXT },
+        &[depth, loaded][..1 + usize::from(!first)],
+        &[color, mask][..1 + usize::from(multisampled)],
+    );
     Ok(())
 }
 

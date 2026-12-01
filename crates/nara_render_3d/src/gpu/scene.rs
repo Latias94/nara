@@ -1,4 +1,10 @@
-use std::{cell::OnceCell, collections::HashMap, f32::consts::FRAC_PI_4, ops::Range, sync::Arc};
+use std::{
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+    f32::consts::FRAC_PI_4,
+    ops::Range,
+    sync::Arc,
+};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
@@ -7,16 +13,17 @@ use nara_asset::{
 };
 use nara_core::{Aabb3d, Affine3A, Color, Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
-use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMapping3d};
+use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewLoadOp, ViewMapping3d};
 use nara_scene::{
     components::EnvironmentMapSource,
-    spatial::{Frustum, GlobalTransform3d, InheritedVisibility, MorphWeights3d},
+    spatial::{Children, Frustum, GlobalTransform3d, InheritedVisibility, MorphWeights3d},
 };
 
 use crate::{
     AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Fog3d, GtaoSettings, Mesh3d,
-    MeshSkin3d, MsaaSamples, PointLight, ProceduralSky, SkinnedMesh, Skybox, SpotLight,
-    StandardMaterial, model_scene::ModelMorphWeights, resolve_image_product,
+    MeshSkin3d, ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, PointLight, ProceduralSky,
+    SkinnedMesh, Skybox, SpotLight, StandardMaterial, model_scene::ModelMorphWeights,
+    resolve_image_product,
 };
 
 use super::{
@@ -140,6 +147,7 @@ pub(super) struct Draw {
     pub(super) center: Vec3,
     pub(super) reflected: bool,
     pub(super) double_sided: bool,
+    pub(super) outline: Option<bool>,
 }
 
 pub(super) struct Material {
@@ -151,6 +159,8 @@ pub(super) struct Material {
 #[derive(Default)]
 pub(super) struct Scene {
     pub(super) draws: Vec<Draw>,
+    pub(super) has_outlines: bool,
+    pub(super) first_outline_view: usize,
     pub(super) draw_data: Vec<DrawData>,
     pub(super) joints: Vec<Matrix>,
     pub(super) materials: Vec<Material>,
@@ -184,6 +194,21 @@ pub(super) struct Background {
 }
 
 impl Background {
+    pub(super) fn is_opaque(&self) -> bool {
+        // Image skies sample RGB and supply full coverage in the sky shader.
+        if self.hdr.is_some() || self.image.is_some() {
+            return true;
+        }
+        self.procedural.map_or_else(
+            || sky_color(self.color)[3] == 1.0,
+            |sky| {
+                [sky.horizon, sky.zenith, sky.ground]
+                    .iter()
+                    .all(|&color| sky_color(color)[3] == 1.0)
+            },
+        )
+    }
+
     pub(super) fn ibl_source(&self) -> Option<IblSource<'_>> {
         self.hdr
             .as_ref()
@@ -195,6 +220,7 @@ impl Background {
 impl Scene {
     pub(super) fn clear(&mut self) {
         self.draws.clear();
+        self.has_outlines = false;
         self.skin_joint_ranges
             .retain(|mesh, _| Arc::strong_count(&mesh.0) > 1);
         self.draw_data.clear();
@@ -213,7 +239,7 @@ impl Scene {
         self.local_shadow_tile_count = 0;
     }
 
-    pub(super) fn capture(&mut self, world: &World, frame: &RenderFramePacket) {
+    pub(super) fn capture(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
         self.clear();
         for view in frame
             .views()
@@ -263,7 +289,18 @@ impl Scene {
         if self.views.is_empty() {
             return;
         }
-        self.capture_draws(world);
+        let outlined = if outlines {
+            // A later scene clear replaces the entire attachment, including earlier view color.
+            self.first_outline_view = frame
+                .views()
+                .iter()
+                .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
+                .unwrap_or(0);
+            capture_outlines(world)
+        } else {
+            HashMap::new()
+        };
+        self.capture_draws(world, &outlined);
         self.capture_lights(world);
     }
 
@@ -298,7 +335,7 @@ impl Scene {
             .get_or_init(|| Environments::new(self, device))
     }
 
-    fn capture_draws(&mut self, world: &World) {
+    fn capture_draws(&mut self, world: &World, outlined: &HashMap<Entity, bool>) {
         let Some(mut query) =
             world.try_query::<(Entity, &Mesh3d, &GlobalTransform3d, &InheritedVisibility)>()
         else {
@@ -387,6 +424,8 @@ impl Scene {
                     skinned_bounds(local_bounds, transform.affine(), palette)
                 }
             });
+            let outline = outlined.get(&entity).copied();
+            self.has_outlines |= outline.is_some();
             self.draws.push(Draw {
                 mesh,
                 material,
@@ -394,6 +433,7 @@ impl Scene {
                 center: bounds.map_or_else(|| transform.translation(), Aabb3d::center),
                 reflected: world_reflected ^ skin_reflected,
                 double_sided: descriptor.double_sided || winding == SkinWinding::Uncertain,
+                outline,
             });
             self.draw_data.push(DrawData {
                 world_from_local: model.to_cols_array_2d(),
@@ -556,6 +596,37 @@ impl Scene {
         }
         data
     }
+}
+
+fn capture_outlines(world: &World) -> HashMap<Entity, bool> {
+    let mut outlined = HashMap::new();
+    let Some(mut markers) = world.try_query::<(Entity, &Outline3d)>() else {
+        return outlined;
+    };
+    let mut scopes = HashMap::new();
+    for (entity, marker) in markers.iter(world) {
+        outlined.insert(entity, marker.occluded);
+        if world.get::<ModelScene3d>(entity).is_some() || world.get::<ModelNode3d>(entity).is_some()
+        {
+            scopes.insert(entity, marker.occluded);
+        }
+    }
+    let mut pending = Vec::new();
+    let mut visited = HashSet::new();
+    for (&root, &occluded) in &scopes {
+        if let Some(children) = world.get::<Children>(root) {
+            pending.extend(children.iter().copied());
+        }
+        while let Some(entity) = pending.pop() {
+            if !scopes.contains_key(&entity) && visited.insert(entity) {
+                outlined.entry(entity).or_insert(occluded);
+                if let Some(children) = world.get::<Children>(entity) {
+                    pending.extend(children.iter().copied());
+                }
+            }
+        }
+    }
+    outlined
 }
 
 fn reserve_shadow_tiles(count: &mut u32, enabled: bool, tiles: u32) -> u32 {
@@ -871,7 +942,7 @@ mod tests {
             InheritedVisibility::VISIBLE,
         ));
         let mut scene = Scene::default();
-        scene.capture_draws(&world);
+        scene.capture_draws(&world, &HashMap::new());
 
         assert!(scene.draws[0].double_sided);
         assert!(!scene.draws[0].reflected);

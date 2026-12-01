@@ -25,7 +25,7 @@ impl ViewDraws {
     }
 
     fn capture(&mut self, scene: &Scene, frame: &RenderFramePacket) -> Result<(), &'static str> {
-        for view in frame.views() {
+        for (index, view) in frame.views().iter().enumerate() {
             let Some(camera) = view.mapping_3d().and_then(Camera::new) else {
                 continue;
             };
@@ -34,6 +34,11 @@ impl ViewDraws {
                 continue;
             };
             let batches = append_view_batches(scene, camera, frustum, &mut self.instances)?;
+            let outlines = if scene.has_outlines && index >= scene.first_outline_view {
+                outline_batches(scene, &batches, &self.instances)
+            } else {
+                Vec::new()
+            };
             let transparent = batches.partition_point(|batch| {
                 scene.materials[scene.draws[batch.draw].material].alpha != Alpha::Blend
             });
@@ -45,6 +50,7 @@ impl ViewDraws {
                 ViewBatches {
                     camera,
                     batches,
+                    outlines,
                     transparent,
                     cascades: OnceCell::new(),
                 },
@@ -66,6 +72,7 @@ impl ViewDraws {
 pub(super) struct ViewBatches {
     pub(super) camera: Camera,
     batches: Vec<DrawBatch>,
+    pub(super) outlines: Vec<DrawBatch>,
     transparent: usize,
     cascades: OnceCell<Option<Cascades>>,
 }
@@ -93,6 +100,26 @@ impl ViewBatches {
 pub(super) struct DrawBatch {
     pub(super) draw: usize,
     pub(super) instances: Range<u32>,
+}
+
+fn outline_batches(scene: &Scene, batches: &[DrawBatch], instances: &[u32]) -> Vec<DrawBatch> {
+    let mut outlines = Vec::new();
+    for batch in batches {
+        let mut start = batch.instances.start;
+        let indices = &instances[start as usize..batch.instances.end as usize];
+        let outlined = |index: u32| scene.draws[index as usize].outline;
+        for run in indices.chunk_by(|&a, &b| outlined(a) == outlined(b)) {
+            let end = start + run.len() as u32;
+            if outlined(run[0]).is_some() {
+                outlines.push(DrawBatch {
+                    draw: run[0] as usize,
+                    instances: start..end,
+                });
+            }
+            start = end;
+        }
+    }
+    outlines
 }
 
 #[derive(PartialEq, Eq, Hash)]

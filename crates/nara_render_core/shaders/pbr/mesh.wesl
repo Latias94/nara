@@ -168,12 +168,37 @@ fn fs_shadow_mask(input: ShadowVertex) {
 }
 
 @if(DEPTH_MASK)
-@fragment
-fn fs_depth_mask(input: Varyings) {
+fn apply_depth_mask(input: Varyings) {
     let surface = surfaces[draws[input.draw_index].surface_index];
     if base_color(input, surface).a < surface.emissive_cutoff.w {
         discard;
     }
+}
+
+@if(DEPTH_MASK)
+@fragment
+fn fs_depth_mask(input: Varyings) {
+    apply_depth_mask(input);
+}
+
+@if(DEPTH_MASK)
+@fragment
+fn fs_outline() -> @location(0) f32 {
+    return 1.0;
+}
+
+@if(DEPTH_MASK)
+@fragment
+fn fs_outline_mask(input: Varyings) -> @location(0) f32 {
+    apply_depth_mask(input);
+    return 1.0;
+}
+
+@if(DEPTH_MASK)
+@fragment
+fn fs_outline_blend(input: Varyings) -> @location(0) f32 {
+    let surface = surfaces[draws[input.draw_index].surface_index];
+    return base_color(input, surface).a;
 }
 
 struct SkyVertex {

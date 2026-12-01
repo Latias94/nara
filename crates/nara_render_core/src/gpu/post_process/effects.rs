@@ -366,6 +366,7 @@ type MaskProvider = dyn Fn(&World, &RenderFramePacket) -> Option<wgpu::TextureVi
 enum MaskSource {
     External(Box<MaskProvider>),
     FrameImage(Handle<RenderImage2d>),
+    View([&'static str; 1]),
 }
 
 /// Composites a premultiplied outline along Sobel edges in a supplied selection mask.
@@ -375,6 +376,7 @@ pub struct SelectionOutline {
     source: MaskSource,
     color: [f32; 4],
     mask: Option<wgpu::TextureView>,
+    viewports: Vec<[u32; 4]>,
     effect: EffectState,
 }
 
@@ -398,11 +400,19 @@ impl SelectionOutline {
         Self::with_source(color, MaskSource::FrameImage(image))
     }
 
+    /// Reads a single-sampled coverage mask from the named view-graph attachment. Outlines
+    /// stay within the producer views' viewports. Destinations without the mask skip the effect.
+    #[must_use]
+    pub fn from_view_mask(color: Color, label: &'static str) -> Self {
+        Self::with_source(color, MaskSource::View([label]))
+    }
+
     fn with_source(color: Color, source: MaskSource) -> Self {
         let mut outline = Self {
             source,
             color: [0.0; 4],
             mask: None,
+            viewports: Vec::new(),
             effect: EffectState::default(),
         };
         outline.set_color(color);
@@ -416,6 +426,13 @@ impl SelectionOutline {
 }
 
 impl PostProcessPass for SelectionOutline {
+    fn required_view_transients(&self) -> &[&'static str] {
+        match &self.source {
+            MaskSource::View(label) if self.color[3] > 0.0 => label,
+            _ => &[],
+        }
+    }
+
     fn plan(
         &self,
         world: &World,
@@ -443,6 +460,7 @@ impl PostProcessPass for SelectionOutline {
                     ));
                 }
             }
+            MaskSource::View(_) => {}
         }
         Ok(Some(Vec::new()))
     }
@@ -466,6 +484,7 @@ impl PostProcessPass for SelectionOutline {
         let mask = match self.source {
             MaskSource::External(_) => self.mask.take(),
             MaskSource::FrameImage(image) => context.frame_image(image).cloned(),
+            MaskSource::View(_) => Some(pass.read(1)?.target.view.clone()),
         }
         .ok_or(WgpuRenderError::InvalidTarget("missing selection mask"))?;
         validate_mask(&mask, context.target.extent, context.device)?;
@@ -474,12 +493,33 @@ impl PostProcessPass for SelectionOutline {
                 "selection mask aliases the post-process output",
             ));
         }
+        let viewports = if matches!(self.source, MaskSource::View(_)) {
+            self.viewports.clear();
+            self.viewports
+                .extend(pass.read_view_indices(1).iter().map(|&index| {
+                    let viewport = context.frame.views()[index].viewport;
+                    let x = viewport.physical_x;
+                    let y = viewport.physical_y;
+                    [
+                        x,
+                        y,
+                        x.saturating_add(viewport.physical_width)
+                            .min(context.target.extent.width),
+                        y.saturating_add(viewport.physical_height)
+                            .min(context.target.extent.height),
+                    ]
+                }));
+            Some(OutlineViewports::upload(context, &self.viewports)?)
+        } else {
+            None
+        };
         self.effect.record(
             context,
             source,
             Effect::SelectionOutline {
                 mask: &mask,
                 color: self.color,
+                viewports: viewports.as_ref(),
             },
         );
         Ok(())
@@ -488,6 +528,30 @@ impl PostProcessPass for SelectionOutline {
     fn clear_caches(&mut self) {
         self.effect = EffectState::default();
         self.mask = None;
+    }
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct OutlineViewports {
+    buffer: wgpu::Buffer,
+    size: wgpu::BufferSize,
+}
+
+impl OutlineViewports {
+    fn upload(
+        context: &mut RenderPassContext<'_>,
+        viewports: &[[u32; 4]],
+    ) -> Result<Self, WgpuRenderError> {
+        let bytes = bytemuck::cast_slice(viewports);
+        let size = wgpu::BufferSize::new(bytes.len() as u64)
+            .filter(|size| size.get() <= context.device.limits().max_storage_buffer_binding_size)
+            .ok_or(WgpuRenderError::Capacity("selection outline viewports"))?;
+        let buffer = context.upload_buffer(
+            "nara_selection_outline_viewports",
+            wgpu::BufferUsages::STORAGE,
+            bytes,
+        )?;
+        Ok(Self { buffer, size })
     }
 }
 
@@ -541,6 +605,7 @@ enum Effect<'a> {
     SelectionOutline {
         mask: &'a wgpu::TextureView,
         color: [f32; 4],
+        viewports: Option<&'a OutlineViewports>,
     },
 }
 
@@ -550,6 +615,9 @@ impl Effect<'_> {
             Self::Fxaa => ("nara_fxaa", "fs_fxaa"),
             Self::ColorGrading { .. } => ("nara_color_grading", "fs_color_grading"),
             Self::Vignette(_) => ("nara_vignette", "fs_vignette"),
+            Self::SelectionOutline {
+                viewports: Some(_), ..
+            } => ("nara_selection_outline_views", "fs_selection_outline_views"),
             Self::SelectionOutline { .. } => ("nara_selection_outline", "fs_selection_outline"),
         }
     }
@@ -589,6 +657,13 @@ impl Effect<'_> {
             },
             view,
         ))
+    }
+
+    fn viewports(&self) -> Option<&OutlineViewports> {
+        match self {
+            Self::SelectionOutline { viewports, .. } => *viewports,
+            _ => None,
+        }
     }
 }
 
@@ -635,6 +710,7 @@ impl EffectState {
         let key = EffectBinding {
             source: source.clone(),
             extra: extra.map(|(_, view)| view.clone()),
+            viewports: effect.viewports().cloned(),
         };
         let group = native.bindings.get_or_create(&key, self.frame, || {
             let mut entries = Vec::with_capacity(4);
@@ -660,6 +736,16 @@ impl EffectState {
                     resource: wgpu::BindingResource::TextureView(texture),
                 });
             }
+            if let Some(viewports) = effect.viewports() {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &viewports.buffer,
+                        offset: 0,
+                        size: Some(viewports.size),
+                    }),
+                });
+            }
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(effect.entry().0),
                 layout: &native.layout,
@@ -677,6 +763,7 @@ impl EffectState {
 struct EffectBinding {
     source: wgpu::TextureView,
     extra: Option<wgpu::TextureView>,
+    viewports: Option<OutlineViewports>,
 }
 
 struct EffectUniform {
@@ -742,6 +829,18 @@ impl EffectGpu {
             });
         }
         entries.extend(effect.extra().map(|(entry, _)| entry));
+        if effect.viewports().is_some() {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(16),
+                },
+                count: None,
+            });
+        }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(label),
             entries: &entries,

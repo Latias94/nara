@@ -38,6 +38,38 @@ impl DeviceData {
         Ok(())
     }
 
+    pub(super) fn record_outline(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: GraphPass<'_>,
+        first: bool,
+    ) -> Result<(), WgpuRenderError> {
+        let batches = &record.batches.outlines;
+        let view = record
+            .data
+            .depth_view(context.device, &self.pipelines, record.view.id)?;
+        let load = if first {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let attachments = ColorAttachments::new(graph, record.samples == MsaaSamples::X4, load)?;
+        self.prepare_commands(context, record, batches, DrawPass::Outline(record.samples))?;
+        let mut pass = attachments.begin(context.encoder, "nara_3d_outline_mask");
+        set_viewport(&mut pass, record.view.viewport);
+        pass.set_bind_group(0, &view, &[]);
+        pass.set_bind_group(1, &record.data.geometry, &[]);
+        let mut draws = 0;
+        for (command, batch) in self.commands.iter().zip(batches) {
+            draws += command.draw(&mut pass, record.scene, batch.instances.clone(), None);
+        }
+        drop(pass);
+        context.record_draw_calls(draws);
+        self.commands.clear();
+        Ok(())
+    }
+
     pub(super) fn record_opaque(
         &mut self,
         context: &mut RenderPassContext<'_>,

@@ -156,9 +156,9 @@ pub mod prelude {
         AmbientLight, Camera3d, CameraRig3dPlugin, DirectionalLight, EnvironmentMap, FlyCamera3d,
         Fog3d, FogMode3d, GtaoSettings, Material3d, Mesh3d, MeshColliderMode, MeshSkin3d,
         ModelAnimations, ModelInstance3d, ModelScene3d, ModelSceneOverrides, MsaaSamples,
-        OrbitCamera3d, Pickable3d, PointLight, PointerPickEvent3d, ProceduralSky, Projection3d,
-        RayPick3d, RayPick3dPlugin, ReflectionProbe3d, Render3dPlugin, SkinnedMesh, Skybox,
-        SpotLight, SpringArmCamera3d, StandardMaterial,
+        OrbitCamera3d, Outline3d, Pickable3d, PointLight, PointerPickEvent3d, ProceduralSky,
+        Projection3d, RayPick3d, RayPick3dPlugin, ReflectionProbe3d, Render3dPlugin, SkinnedMesh,
+        Skybox, SpotLight, SpringArmCamera3d, StandardMaterial,
     };
     #[cfg(any(
         feature = "runtime-2d",

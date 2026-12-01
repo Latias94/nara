@@ -1,15 +1,18 @@
 use nara_render_core::{
-    Extent2d,
+    Extent2d, ViewportRect,
     gpu::{
         PooledTextureDescriptor, RenderPassContext, RenderPipelineCache, RenderTargetView,
-        WgpuRenderError,
+        WgpuRenderError, begin_color_pass,
     },
     shader::builtin::MSAA_DEPTH,
 };
 
 use crate::MsaaSamples;
 
-use super::{pipeline::DEPTH_FORMAT, set_viewport};
+use super::{
+    pipeline::{DEPTH_FORMAT, OUTLINE_FORMAT},
+    set_viewport,
+};
 
 pub(super) const fn color_descriptor(
     extent: Extent2d,
@@ -26,6 +29,7 @@ pub(super) struct MsaaPipelines {
     shader: wgpu::ShaderModule,
     seeds: RenderPipelineCache<wgpu::TextureFormat>,
     resolve_depth: Option<wgpu::RenderPipeline>,
+    clear_outline: Option<wgpu::RenderPipeline>,
 }
 
 impl MsaaPipelines {
@@ -37,6 +41,7 @@ impl MsaaPipelines {
             }),
             seeds: RenderPipelineCache::new(device, 4),
             resolve_depth: None,
+            clear_outline: None,
         }
     }
 
@@ -51,7 +56,13 @@ impl MsaaPipelines {
             .seeds
             .get_or_try_create(color.format, frame, |device| {
                 Ok((
-                    create_pipeline(device, &self.shader, Some(color.format)),
+                    create_pipeline(
+                        device,
+                        &self.shader,
+                        "fs_color",
+                        Some(color.format),
+                        MsaaSamples::X4,
+                    ),
                     (),
                 ))
             })?;
@@ -86,9 +97,15 @@ impl MsaaPipelines {
         target: RenderTargetView<'_>,
     ) {
         let viewport = context.active_view().map(|view| view.viewport);
-        let pipeline = self
-            .resolve_depth
-            .get_or_insert_with(|| create_pipeline(context.device, &self.shader, None));
+        let pipeline = self.resolve_depth.get_or_insert_with(|| {
+            create_pipeline(
+                context.device,
+                &self.shader,
+                "fs_depth",
+                None,
+                MsaaSamples::Off,
+            )
+        });
         let binding = source_binding(context.device, pipeline, 1, depth.view);
         let mut pass = context
             .encoder
@@ -109,6 +126,35 @@ impl MsaaPipelines {
         }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &binding, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        context.record_draw_calls(1);
+    }
+
+    /// Removes the previous view's coverage only where the current opaque backdrop replaces it.
+    pub(super) fn clear_outline(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        target: RenderTargetView<'_>,
+        viewport: ViewportRect,
+    ) {
+        let pipeline = self.clear_outline.get_or_insert_with(|| {
+            create_pipeline(
+                context.device,
+                &self.shader,
+                "fs_clear_outline",
+                Some(OUTLINE_FORMAT),
+                MsaaSamples::Off,
+            )
+        });
+        let mut pass = begin_color_pass(
+            context.encoder,
+            target.view,
+            "nara_3d_outline_clear",
+            wgpu::LoadOp::Load,
+        );
+        set_viewport(&mut pass, viewport);
+        pass.set_pipeline(pipeline);
         pass.draw(0..3, 0..1);
         drop(pass);
         context.record_draw_calls(1);
@@ -134,7 +180,9 @@ fn source_binding(
 fn create_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
+    fragment: &'static str,
     color: Option<wgpu::TextureFormat>,
+    samples: MsaaSamples,
 ) -> wgpu::RenderPipeline {
     let targets = color.map(|format| {
         Some(wgpu::ColorTargetState {
@@ -154,11 +202,7 @@ fn create_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some(if color.is_some() {
-                "fs_color"
-            } else {
-                "fs_depth"
-            }),
+            entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: targets.as_slice(),
         }),
@@ -171,11 +215,7 @@ fn create_pipeline(
             bias: Default::default(),
         }),
         multisample: wgpu::MultisampleState {
-            count: if color.is_some() {
-                MsaaSamples::X4.count()
-            } else {
-                1
-            },
+            count: samples.count(),
             ..Default::default()
         },
         multiview_mask: None,

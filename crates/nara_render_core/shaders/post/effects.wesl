@@ -1,7 +1,7 @@
 import package::core::color::{linear_to_srgb, srgb_to_linear};
 import package::post::fullscreen::fullscreen_position;
 import package::post::fxaa::fxaa;
-import package::post::outline::sobel_edge;
+import package::post::outline::{sobel_edge, sobel_taps};
 import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
 import package::post::vignette::vignette_multiplier;
 
@@ -10,6 +10,7 @@ import package::post::vignette::vignette_multiplier;
 @group(0) @binding(2) var<uniform> parameters: vec4f;
 @group(0) @binding(3) var color_lut: texture_3d<f32>;
 @group(0) @binding(4) var selection_mask: texture_2d<f32>;
+@group(0) @binding(5) var<storage, read> selection_viewports: array<vec4u>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -52,6 +53,37 @@ fn fs_vignette(@builtin(position) position: vec4f) -> @location(0) vec4f {
 fn fs_selection_outline(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(position.xy);
     let color = sanitize_post_color(textureLoad(source, pixel, 0), -POST_HALF_FLOAT_MAX);
-    let outline = parameters * sobel_edge(selection_mask, pixel);
+    let last = vec2i(textureDimensions(selection_mask)) - vec2i(1);
+    let outline = parameters * sobel_edge(selection_mask, sobel_taps(pixel, vec4i(vec2i(0), last)));
     return outline + color * (1.0 - outline.a);
+}
+
+fn contains_pixel(viewport: vec4u, pixel: vec2u) -> bool {
+    return all(pixel >= viewport.xy) && all(pixel < viewport.zw);
+}
+
+@fragment
+fn fs_selection_outline_views(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let pixel = vec2u(position.xy);
+    let color = sanitize_post_color(textureLoad(source, vec2i(pixel), 0), -POST_HALF_FLOAT_MAX);
+    let viewport_count = arrayLength(&selection_viewports);
+    for (var count = viewport_count; count > 0u; count -= 1u) {
+        let owner = count - 1u;
+        let viewport = selection_viewports[owner];
+        if contains_pixel(viewport, pixel) {
+            let bounds = vec4i(vec2i(viewport.xy), vec2i(viewport.zw) - vec2i(1));
+            var taps = sobel_taps(vec2i(pixel), bounds);
+            for (var k = owner + 1u; k < viewport_count; k += 1u) {
+                let front = selection_viewports[k];
+                for (var i = 0u; i < 8u; i += 1u) {
+                    if contains_pixel(front, vec2u(taps[i])) {
+                        taps[i] = vec2i(pixel);
+                    }
+                }
+            }
+            let outline = parameters * sobel_edge(selection_mask, taps);
+            return outline + color * (1.0 - outline.a);
+        }
+    }
+    return color;
 }

@@ -17,6 +17,21 @@ use nara_scene::spatial::Transform3d;
 #[require(Transform3d)]
 pub struct Mesh3d(pub Arc<MeshAsset>);
 
+/// Includes a mesh in the 3D selection mask. Tagging a model root or a
+/// [`crate::ModelNode3d`] also includes its descendant meshes. More specific markers take precedence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Component)]
+pub struct Outline3d {
+    /// Includes surfaces hidden behind other geometry in the view.
+    pub occluded: bool,
+}
+
+impl Outline3d {
+    /// Shared `R8Unorm` mask label for `SelectionOutline::from_view_mask`.
+    pub const MASK_LABEL: &'static str = "3d.outline_mask";
+    pub const VISIBLE: Self = Self { occluded: false };
+    pub const OCCLUDED: Self = Self { occluded: true };
+}
+
 /// A shared metallic-roughness material for a mesh instance.
 #[derive(Debug, Default, Clone, Component)]
 pub struct StandardMaterial(pub Arc<Material3dAsset>);

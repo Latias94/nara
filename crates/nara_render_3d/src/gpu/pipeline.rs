@@ -19,6 +19,7 @@ use super::{
 };
 
 pub(super) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(super) const OUTLINE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct MeshPipeline {
@@ -63,6 +64,7 @@ enum PipelineKind {
     ),
     Sky(wgpu::TextureFormat, MsaaSamples),
     Depth(MeshPipeline, MsaaSamples),
+    Outline(MeshPipeline, MsaaSamples, bool),
     Shadow(MeshPipeline),
 }
 
@@ -300,6 +302,16 @@ impl Pipelines {
         self.get(PipelineKind::Depth(key, samples), frame, None)
     }
 
+    pub(super) fn outline(
+        &mut self,
+        key: MeshPipeline,
+        samples: MsaaSamples,
+        occluded: bool,
+        frame: u64,
+    ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
+        self.get(PipelineKind::Outline(key, samples, occluded), frame, None)
+    }
+
     fn get(
         &mut self,
         kind: PipelineKind,
@@ -356,6 +368,38 @@ impl Pipelines {
                     wgpu::CompareFunction::GreaterEqual,
                     None,
                 ),
+                PipelineKind::Outline(key, _, occluded) => (
+                    if key.alpha == Alpha::Opaque {
+                        &self.depth_pipeline_layout
+                    } else {
+                        &self.masked_depth_pipeline_layout
+                    },
+                    "vs_mesh",
+                    Some(match key.alpha {
+                        Alpha::Opaque => "fs_outline",
+                        Alpha::Mask => "fs_outline_mask",
+                        Alpha::Blend => "fs_outline_blend",
+                    }),
+                    key.primitive(),
+                    false,
+                    if occluded {
+                        wgpu::CompareFunction::Always
+                    } else {
+                        wgpu::CompareFunction::GreaterEqual
+                    },
+                    Some(wgpu::ColorTargetState {
+                        format: OUTLINE_FORMAT,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Max,
+                            },
+                            alpha: wgpu::BlendComponent::REPLACE,
+                        }),
+                        write_mask: wgpu::ColorWrites::RED,
+                    }),
+                ),
                 PipelineKind::Shadow(key) => (
                     if key.alpha == Alpha::Mask {
                         &self.masked_shadow_pipeline_layout
@@ -376,7 +420,8 @@ impl Pipelines {
             let samples = match kind {
                 PipelineKind::Mesh(_, _, samples, _)
                 | PipelineKind::Sky(_, samples)
-                | PipelineKind::Depth(_, samples) => samples,
+                | PipelineKind::Depth(_, samples)
+                | PipelineKind::Outline(_, samples, _) => samples,
                 PipelineKind::Shadow(_) => MsaaSamples::Off,
             };
             let create = |shader: &wgpu::ShaderModule| {
@@ -515,7 +560,12 @@ mod tests {
         ];
         for (source, stock) in [(material.source(), false), (PBR, true)] {
             if stock {
-                expected.push(("fs_depth_mask", ShaderStage::Fragment));
+                expected.extend([
+                    ("fs_depth_mask", ShaderStage::Fragment),
+                    ("fs_outline", ShaderStage::Fragment),
+                    ("fs_outline_mask", ShaderStage::Fragment),
+                    ("fs_outline_blend", ShaderStage::Fragment),
+                ]);
             }
             let module = parse_wgsl(source).unwrap();
             let info = validate_wgsl(&module, source).unwrap();
@@ -526,7 +576,7 @@ mod tests {
                     entry_info.may_kill,
                     matches!(
                         entry.name.as_str(),
-                        "fs_mask" | "fs_shadow_mask" | "fs_depth_mask"
+                        "fs_mask" | "fs_shadow_mask" | "fs_depth_mask" | "fs_outline_mask"
                     ),
                     "{}",
                     entry.name,
@@ -534,7 +584,8 @@ mod tests {
                 if matches!(
                     entry.name.as_str(),
                     "vs_mesh" | "fs_opaque" | "fs_mask" | "fs_blend"
-                ) {
+                ) || entry.name.starts_with("fs_outline")
+                {
                     assert_pbr_entry_budget(&module, entry, entry_info);
                 }
             }

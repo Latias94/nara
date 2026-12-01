@@ -70,6 +70,17 @@ pub trait RenderViewPass {
     /// after `begin_frame` before recording the destination.
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 
+    /// Captures a destination with access to declared post-process reads. The default forwards
+    /// to `prepare`. Use the lookup to avoid capturing data for unrequested shared attachments.
+    fn prepare_with_shared_transients(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        _has_consumer: &dyn Fn(&'static str) -> bool,
+    ) {
+        self.prepare(world, frame);
+    }
+
     /// Requests a linear HDR scene attachment after preparation for destinations that inherit post-processing.
     fn needs_hdr(&self) -> bool {
         false
@@ -219,6 +230,14 @@ impl RenderPassRegistry {
             .map(|(index, (id, stage, pass))| (index, *id, *stage, pass.as_ref()))
     }
 
+    pub(super) fn has_shared_transient_consumer(
+        &self,
+        frame: &RenderFramePacket,
+        label: &'static str,
+    ) -> bool {
+        has_shared_transient_consumer(&self.post_process, frame, label)
+    }
+
     pub(super) fn record_post_process(
         &mut self,
         index: usize,
@@ -306,13 +325,14 @@ impl RenderPassRegistry {
 
     pub(super) fn prepare_views(&mut self, world: &World, frame: &RenderFramePacket) -> bool {
         let mut needs_hdr = false;
+        let has_consumer = |label| has_shared_transient_consumer(&self.post_process, frame, label);
         for (dimension, pass) in &mut self.views {
             if frame
                 .views()
                 .iter()
                 .any(|view| view.dimension() == *dimension)
             {
-                pass.prepare(world, frame);
+                pass.prepare_with_shared_transients(world, frame, &has_consumer);
                 needs_hdr |= pass.needs_hdr();
             }
         }
@@ -454,6 +474,17 @@ impl RenderPassRegistry {
             .chain(self.view_overlays.iter_mut().map(|(_, _, pass)| pass))
             .filter_map(|pass| pass.presentation_hook())
     }
+}
+
+fn has_shared_transient_consumer(
+    passes: &[(PassId, PostProcessStage, Box<dyn PostProcessPass>)],
+    frame: &RenderFramePacket,
+    label: &'static str,
+) -> bool {
+    frame.post_process_mode() == crate::PostProcessMode::Inherit
+        && passes
+            .iter()
+            .any(|(_, _, pass)| pass.required_view_transients().contains(&label))
 }
 
 /// GPU resources reused by all passes on a renderer.

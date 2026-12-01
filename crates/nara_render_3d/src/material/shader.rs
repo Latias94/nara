@@ -19,7 +19,12 @@ static STOCK_ENTRY_POINTS: LazyLock<Result<EntryPoints, String>> = LazyLock::new
     Ok(parse_wgsl(PBR)?
         .entry_points
         .into_iter()
-        .filter(|entry| entry.name != "fs_depth_mask")
+        .filter(|entry| {
+            !matches!(
+                entry.name.as_str(),
+                "fs_depth_mask" | "fs_outline" | "fs_outline_mask" | "fs_outline_blend"
+            )
+        })
         .map(|entry| (entry.name, entry.stage))
         .collect())
 });

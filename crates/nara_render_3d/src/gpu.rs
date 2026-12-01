@@ -27,6 +27,8 @@ mod material;
 mod mesh;
 mod morph;
 mod msaa;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod outline_render_tests;
 mod pipeline;
 mod raster;
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -70,6 +72,29 @@ pub struct Gpu3dPass {
     gpu: Option<DeviceData>,
 }
 
+impl Gpu3dPass {
+    fn prepare_target(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
+        self.uploaded = None;
+        self.scene.capture(world, frame, outlines);
+        self.draws.prepare(&self.scene, frame);
+        self.scene.capture_probes(world, &self.draws);
+        if let Some(gpu) = &mut self.gpu {
+            gpu.reflection_buffer.clear_target();
+        }
+        if !self.scene.views.is_empty() {
+            self.vfx_scene.capture(world);
+        }
+        let decal_frusta = self.scene.view_order.iter().filter_map(|&id| {
+            let batches = self.draws.view(id).ok()?;
+            if batches.opaque().is_empty() {
+                return None;
+            }
+            Frustum::from_clip_matrix(batches.camera.mapping.world_to_clip_matrix())
+        });
+        self.decal_scene.capture(world, decal_frusta);
+    }
+}
+
 impl RenderViewPass for Gpu3dPass {
     fn begin_frame(&mut self) {
         self.frame = self.frame.saturating_add(1);
@@ -99,24 +124,20 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.uploaded = None;
-        self.scene.capture(world, frame);
-        self.draws.prepare(&self.scene, frame);
-        self.scene.capture_probes(world, &self.draws);
-        if let Some(gpu) = &mut self.gpu {
-            gpu.reflection_buffer.clear_target();
-        }
-        if !self.scene.views.is_empty() {
-            self.vfx_scene.capture(world);
-        }
-        let decal_frusta = self.scene.view_order.iter().filter_map(|&id| {
-            let batches = self.draws.view(id).ok()?;
-            if batches.opaque().is_empty() {
-                return None;
-            }
-            Frustum::from_clip_matrix(batches.camera.mapping.world_to_clip_matrix())
-        });
-        self.decal_scene.capture(world, decal_frusta);
+        self.prepare_target(
+            world,
+            frame,
+            frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit,
+        );
+    }
+
+    fn prepare_with_shared_transients(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        has_consumer: &dyn Fn(&'static str) -> bool,
+    ) {
+        self.prepare_target(world, frame, has_consumer(crate::Outline3d::MASK_LABEL));
     }
 
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
@@ -229,6 +250,12 @@ impl RenderViewPass for Gpu3dPass {
                     .resolve_depth(context, pass.read(0)?.target, pass.write(0)?.target);
                 return Ok(());
             }
+            schedule::OUTLINE_CLEAR => {
+                gpu.msaa
+                    .get_or_insert_with(|| MsaaPipelines::new(context.device))
+                    .clear_outline(context, pass.write(0)?.target, view.viewport);
+                return Ok(());
+            }
             _ => {}
         }
 
@@ -263,6 +290,9 @@ impl RenderViewPass for Gpu3dPass {
             schedule::CSM => gpu.record_cascades(context, record, pass),
             schedule::ATLAS => gpu.record_atlas(context, record, pass),
             schedule::DEPTH => gpu.record_depth(context, record, pass),
+            schedule::OUTLINE_FIRST | schedule::OUTLINE_NEXT => {
+                gpu.record_outline(context, record, pass, step == schedule::OUTLINE_FIRST)
+            }
             schedule::OPAQUE => gpu.record_opaque(context, record, pass),
             schedule::TRANSPARENT => {
                 let vfx = self.vfx.prepare(
@@ -358,6 +388,12 @@ impl DeviceData {
                     .mesh(key, format, samples, frame, material.custom.as_ref())?
             }
             DrawPass::Depth(samples) => self.pipelines.depth(key, samples, frame)?,
+            DrawPass::Outline(samples) => {
+                let occluded = draw.outline.ok_or(WgpuRenderError::InvalidTarget(
+                    "3D outline draw requires a marker",
+                ))?;
+                self.pipelines.outline(key, samples, occluded, frame)?
+            }
             DrawPass::Shadow => self.pipelines.shadow(key, frame)?,
         };
         let textures = if !matches!(pass, DrawPass::Scene(..)) && material.alpha == Alpha::Opaque {
@@ -465,6 +501,7 @@ fn begin_depth_pass<'a>(
 enum DrawPass {
     Scene(wgpu::TextureFormat, MsaaSamples),
     Depth(MsaaSamples),
+    Outline(MsaaSamples),
     Shadow,
 }
 
