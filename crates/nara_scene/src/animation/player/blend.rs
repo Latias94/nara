@@ -102,6 +102,29 @@ impl<'a> BlendValue<'a> {
         Ok(())
     }
 
+    pub(in crate::animation) fn add_ordered_rotation(
+        &mut self,
+        path: &ComponentFieldPath,
+        value: Cow<'a, KeyframeValue>,
+        weight: f64,
+    ) -> Result<(), PropertyAnimationError> {
+        if matches!(self.value.as_ref(), KeyframeValue::Quat(_))
+            && matches!(value.as_ref(), KeyframeValue::Quat(_))
+        {
+            // State fades preserve the same interpolation as new sources fade in from zero.
+            self.weight += weight;
+            let progress = (weight / self.weight) as f32;
+            self.value = Cow::Owned(
+                self.value
+                    .interpolate(value.as_ref(), progress)
+                    .into_owned(),
+            );
+            Ok(())
+        } else {
+            self.add(path, value, weight)
+        }
+    }
+
     fn accumulate(&mut self, next: &KeyframeValue, weight: f64) {
         // Keep the first rotation as the hemisphere reference and singular-sum fallback.
         let reference = channels(&self.value).as_dvec4();

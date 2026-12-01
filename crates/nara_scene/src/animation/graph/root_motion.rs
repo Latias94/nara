@@ -1,14 +1,36 @@
 use std::{mem, time::Duration};
 
-use bevy_ecs::component::Component;
-use nara_core::{EntityUuid, Quat, Vec3};
+use bevy_ecs::{component::Component, entity::Entity, world::World};
+use nara_core::{EntityUuid, Mat3, Quat, Vec3, Vec4};
+use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment};
 
-use crate::animation::{KeyframeValue, PropertyPlaybackMode, PropertyTrack, player::sample_time};
+use crate::{
+    animation::{KeyframeValue, PropertyPlaybackMode, PropertyTrack, player::sample_time},
+    spatial::{ChildOf, Transform3d},
+};
 
-/// Enables local root motion extraction and holds the latest animation tick's delta.
+/// Selects the degrees of freedom extracted from whole root translation and rotation tracks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RootMotionMode {
+    /// Extracts the full rigid displacement and leaves the driven root pose channels in place.
+    #[default]
+    Full3d,
+    /// Extracts XZ displacement and Y-axis twist. The root's local pose keeps vertical motion
+    /// and tilt. A separate visual root uses the first clip sample for its XZ and yaw. A root
+    /// on the owner preserves its live XZ and yaw so a controller can accumulate the delta.
+    /// Writing a nonzero vertical displacement back requires an invertible parent basis.
+    PlanarXZAndYaw,
+}
+
+/// Extracts root motion and holds the latest animation tick's delta.
+///
+/// For a descendant root, the current local transforms on the `ChildOf` chain up to the graph
+/// owner supply the motion basis. This basis starts below the owner. A root on the owner itself
+/// or a mapped root in a separate hierarchy uses the clip's local frame.
 #[derive(Component, Debug, Default)]
 pub struct RootMotion3d {
     root: Option<EntityUuid>,
+    mode: RootMotionMode,
     delta: RootMotionDelta,
 }
 
@@ -18,8 +40,22 @@ impl RootMotion3d {
     pub const fn new(root: Option<EntityUuid>) -> Self {
         Self {
             root,
+            mode: RootMotionMode::Full3d,
             delta: RootMotionDelta::IDENTITY,
         }
+    }
+
+    /// Selects the motion channels to extract. The default is [`RootMotionMode::Full3d`].
+    #[must_use]
+    pub const fn with_mode(mut self, mode: RootMotionMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Returns the configured extraction mode.
+    #[must_use]
+    pub const fn mode(&self) -> RootMotionMode {
+        self.mode
     }
 
     /// Returns the authored root, or `None` when the graph owner is the root.
@@ -75,41 +111,300 @@ impl Default for RootMotionDelta {
     }
 }
 
-pub(super) fn sample_delta(
-    tracks: (Option<&PropertyTrack>, Option<&PropertyTrack>),
+type RootTracks<'a> = (Option<&'a PropertyTrack>, Option<&'a PropertyTrack>);
+
+#[derive(Clone, Copy)]
+pub(super) struct RootMotionContext {
+    root: Entity,
+    mode: RootMotionMode,
+    frame: ParentFrame,
+}
+
+pub(super) struct RootMotionSample {
+    pub(super) delta: RootMotionDelta,
+    /// Current and reference values in the root transform's local coordinates.
+    pub(super) residual_translation: Option<(Vec3, Vec3)>,
+    /// Current and reference values in the root transform's local coordinates.
+    pub(super) residual_rotation: Option<(Quat, Quat)>,
+}
+
+impl RootMotionContext {
+    pub(super) fn new(
+        world: &World,
+        owner: Entity,
+        root: Entity,
+        mode: RootMotionMode,
+    ) -> Option<Self> {
+        world.get_entity(owner).ok()?;
+        world.get_entity(root).ok()?;
+        let frame = if owner == root {
+            ParentFrame::IDENTITY
+        } else {
+            ParentFrame::for_root(world, owner, root)?
+        };
+        Some(Self { root, mode, frame })
+    }
+
+    pub(super) fn root(&self) -> Entity {
+        self.root
+    }
+
+    pub(super) fn keeps_owner_plane(&self, owner: Entity) -> bool {
+        self.root == owner && self.mode == RootMotionMode::PlanarXZAndYaw
+    }
+
+    pub(super) fn sample(
+        &self,
+        tracks: RootTracks<'_>,
+        duration: Duration,
+        playback: PropertyPlaybackMode,
+        before: Duration,
+        after: Duration,
+        mirror: bool,
+    ) -> Option<RootMotionSample> {
+        let planar = self.mode == RootMotionMode::PlanarXZAndYaw;
+        let interval = clip_interval(duration, playback, before, after);
+        // Keep the original mirror-after-delta arithmetic for full clip-local motion.
+        let mirror_delta = mirror && !planar && self.frame == ParentFrame::IDENTITY;
+        let delta = sample_displacement(
+            tracks,
+            duration,
+            interval,
+            self.frame,
+            planar,
+            mirror && !mirror_delta,
+        )?;
+        let mut sampled = RootMotionSample {
+            delta: if mirror_delta {
+                mirror_pose(delta)
+            } else {
+                delta
+            },
+            residual_translation: None,
+            residual_rotation: None,
+        };
+        if planar {
+            let phase = sample_mirrored_pose(tracks, interval.1, mirror)?;
+            let reference = sample_mirrored_pose(tracks, Duration::ZERO, mirror)?;
+            if tracks.0.is_some() {
+                let translation = self
+                    .frame
+                    .vertical_residual(phase.translation, reference.translation)?;
+                sampled.residual_translation = Some((translation, reference.translation));
+            }
+            if tracks.1.is_some() {
+                let rotation = self.frame.tilt_residual(phase.rotation, reference.rotation);
+                sampled.residual_rotation = Some((rotation, reference.rotation));
+            }
+        }
+        Some(sampled)
+    }
+}
+
+pub(super) fn preserve_owner_plane(
+    owner: &Transform3d,
+    path: &ComponentFieldPath,
+    sample: &mut KeyframeValue,
+) {
+    use ComponentFieldPathSegment::Field;
+    use KeyframeValue as Value;
+    let keep_yaw = |rotation: Quat| {
+        (yaw(owner.orientation()) * yaw(rotation).conjugate() * rotation).normalize()
+    };
+    match (path.segments(), sample) {
+        ([Field(field)], Value::Vec3(translation)) if field == "translation" => {
+            translation.x = owner.translation.x;
+            translation.z = owner.translation.z;
+        }
+        ([Field(field)], Value::Quat(rotation)) if field == "rotation" => {
+            *rotation = keep_yaw(*rotation);
+        }
+        ([Field(field)], Value::Vec4(rotation)) if field == "rotation" => {
+            let sampled = Transform3d {
+                rotation: Quat::from_array(rotation.to_array()),
+                ..Transform3d::IDENTITY
+            };
+            *rotation = Vec4::from(keep_yaw(sampled.orientation()));
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ParentFrame {
+    linear: Mat3,
+    rotation_basis: Quat,
+    collapsed: bool,
+}
+
+impl ParentFrame {
+    const IDENTITY: Self = Self {
+        linear: Mat3::IDENTITY,
+        rotation_basis: Quat::IDENTITY,
+        collapsed: false,
+    };
+
+    fn for_root(world: &World, owner: Entity, root: Entity) -> Option<Self> {
+        let mut cursor = world.get::<ChildOf>(root).map(ChildOf::parent);
+        // Brent's cycle detection follows the parent chain without allocating a visited set.
+        let mut checkpoint = root;
+        let mut stride = 1usize;
+        let mut steps = 0;
+        let mut linear = Mat3::IDENTITY.as_dmat3();
+        let mut rotation_basis = Quat::IDENTITY.as_dquat();
+        let mut collapsed = false;
+        let mut finite = true;
+        while let Some(parent) = cursor {
+            if parent == owner {
+                let linear = linear.as_mat3();
+                return (finite && linear.is_finite()).then_some(Self {
+                    linear,
+                    rotation_basis: rotation_basis.as_quat(),
+                    collapsed,
+                });
+            }
+            if parent == checkpoint {
+                return None;
+            }
+            steps += 1;
+            if steps == stride {
+                checkpoint = parent;
+                stride = stride.saturating_mul(2);
+                steps = 0;
+            }
+            let ancestor = world.get_entity(parent).ok()?;
+            cursor = ancestor.get::<ChildOf>().map(ChildOf::parent);
+            let Some(local) = ancestor.get::<Transform3d>() else {
+                continue;
+            };
+            finite &= local.translation.is_finite()
+                && local.rotation.is_finite()
+                && local.scale.is_finite();
+            if !finite {
+                // The chain may still terminate outside the rig, where its basis is unused.
+                continue;
+            }
+            let orientation = local.orientation().as_dquat().normalize();
+            let scale = local.scale.as_dvec3();
+            // A constant parent translation cancels in every displacement and residual.
+            for column in [&mut linear.x_axis, &mut linear.y_axis, &mut linear.z_axis] {
+                *column = orientation * (scale * *column);
+            }
+            collapsed |= local.scale.to_array().contains(&0.0);
+            rotation_basis =
+                (orientation * signed_rotation_basis(local.scale).as_dquat() * rotation_basis)
+                    .normalize();
+        }
+        Some(Self::IDENTITY)
+    }
+
+    fn vertical_residual(self, current: Vec3, reference: Vec3) -> Option<Vec3> {
+        let linear = self.linear.as_dmat3();
+        let difference = current.as_dvec3() - reference.as_dvec3();
+        let bob = (linear * difference).y;
+        if bob == 0.0 {
+            return Some(reference);
+        }
+        if self.collapsed {
+            return None;
+        }
+        let local_up = linear.try_inverse()?.y_axis;
+        let translation = (reference.as_dvec3() + local_up * bob).as_vec3();
+        translation.is_finite().then_some(translation)
+    }
+
+    fn tilt_residual(self, current: Quat, reference: Quat) -> Quat {
+        let current = change_rotation_basis(self.rotation_basis, current);
+        let reference = change_rotation_basis(self.rotation_basis, reference);
+        let tilt = yaw(current).as_dquat().conjugate() * current.as_dquat();
+        let residual = (yaw(reference).as_dquat() * tilt).normalize().as_quat();
+        change_rotation_basis(self.rotation_basis.conjugate(), residual)
+    }
+}
+
+// Rotations transform as axial vectors under a signed orthogonal basis. The sign basis S acts
+// on them by det(S) * S, a proper rotation. Scale magnitudes still act on positions.
+fn signed_rotation_basis(scale: Vec3) -> Quat {
+    let [x, y, z] = scale.to_array().map(|axis| axis < 0.0);
+    match (x != y, x != z) {
+        (false, false) => Quat::IDENTITY,
+        (true, true) => Quat::from_xyzw(1.0, 0.0, 0.0, 0.0),
+        (true, false) => Quat::from_xyzw(0.0, 1.0, 0.0, 0.0),
+        (false, true) => Quat::from_xyzw(0.0, 0.0, 1.0, 0.0),
+    }
+}
+
+fn change_rotation_basis(basis: Quat, rotation: Quat) -> Quat {
+    if basis == Quat::IDENTITY {
+        return rotation;
+    }
+    let basis = basis.as_dquat().normalize();
+    (basis * rotation.as_dquat() * basis.conjugate())
+        .normalize()
+        .as_quat()
+}
+
+fn yaw(rotation: Quat) -> Quat {
+    // The projected (y, w) pair is the twist around +Y, including when the forward axis is
+    // vertical. A half turn about a horizontal axis has no unique twist. Keep that swing in
+    // the pose and choose zero yaw at the singularity, allowing for f32 input precision.
+    let (y, w) = (f64::from(rotation.y), f64::from(rotation.w));
+    let length = y.hypot(w);
+    if length <= f64::from(f32::EPSILON) {
+        Quat::IDENTITY
+    } else {
+        Quat::from_xyzw(0.0, (y / length) as f32, 0.0, (w / length) as f32)
+    }
+}
+
+fn sample_displacement(
+    tracks: RootTracks<'_>,
     duration: Duration,
-    mode: PropertyPlaybackMode,
-    before: Duration,
-    after: Duration,
+    (before_time, after_time, wraps): (Duration, Duration, i128),
+    frame: ParentFrame,
+    planar: bool,
+    mirror: bool,
 ) -> Option<RootMotionDelta> {
     if tracks.0.is_none() && tracks.1.is_none() {
         return Some(RootMotionDelta::IDENTITY);
     }
 
-    let (before_time, after_time, wraps) = clip_interval(duration, mode, before, after);
-    let before = sample_pose(tracks, before_time)?;
+    let linear = (frame.linear != Mat3::IDENTITY).then(|| frame.linear.as_dmat3());
+    let sample = |time| {
+        let pose = sample_mirrored_pose(tracks, time, mirror)?;
+        let mut position = pose.translation.as_dvec3();
+        if let Some(linear) = linear {
+            position = linear * position;
+        }
+        let mut rotation = change_rotation_basis(frame.rotation_basis, pose.rotation);
+        if planar {
+            position.y = 0.0;
+            rotation = yaw(rotation);
+        }
+        Some((position, rotation))
+    };
+    // Transport and project absolute samples before composing a loop. Nonuniform scale and
+    // planar projection do not distribute over an already composed rigid displacement.
+    let (before_translation, before_rotation) = sample(before_time)?;
     if before_time == after_time && wraps == 0 {
         return Some(RootMotionDelta::IDENTITY);
     }
-    let after = sample_pose(tracks, after_time)?;
-    let before_translation = before.translation.as_dvec3();
-    let after_translation = after.translation.as_dvec3();
+    let (after_translation, after_rotation) = sample(after_time)?;
     let mut translation = after_translation - before_translation;
-    let mut rotation = after.rotation.as_dquat();
+    let mut rotation = after_rotation.as_dquat();
 
     if wraps != 0 {
-        let start = sample_pose(tracks, Duration::ZERO)?;
-        let end = sample_pose(tracks, duration)?;
-        let origin = start.translation.as_dvec3();
-        let mut cycle_translation = end.translation.as_dvec3() - origin;
-        if start.rotation == end.rotation || start.rotation == -end.rotation {
+        let (origin, start_rotation) = sample(Duration::ZERO)?;
+        let (end, end_rotation) = sample(duration)?;
+        let mut cycle_translation = end - origin;
+        if start_rotation == end_rotation || start_rotation == -end_rotation {
             // Identical endpoint orientations give a pure translation for each wrap.
             translation += cycle_translation * wraps as f64;
         } else {
             // In coordinates centered at the authored start, the wrap maps the start pose to
             // the end pose. Apply its power to place the final sample in the initial cycle.
             let mut cycle_rotation =
-                (end.rotation.as_dquat() * start.rotation.as_dquat().conjugate()).normalize();
+                (end_rotation.as_dquat() * start_rotation.as_dquat().conjugate()).normalize();
             if wraps < 0 {
                 cycle_rotation = cycle_rotation.conjugate();
                 cycle_translation = cycle_rotation * -cycle_translation;
@@ -133,7 +428,7 @@ pub(super) fn sample_delta(
         }
     }
 
-    let inverse = before.rotation.as_dquat().normalize().conjugate();
+    let inverse = before_rotation.as_dquat().normalize().conjugate();
     let delta = RootMotionDelta {
         translation: (inverse * translation).as_vec3(),
         rotation: (inverse * rotation).normalize().as_quat(),
@@ -144,6 +439,12 @@ pub(super) fn sample_delta(
 pub(super) fn mirror_rotation(rotation: Quat) -> Quat {
     let [x, y, z, w] = rotation.to_array();
     Quat::from_xyzw(x, -y, -z, w)
+}
+
+fn mirror_pose(mut pose: RootMotionDelta) -> RootMotionDelta {
+    pose.translation.x = -pose.translation.x;
+    pose.rotation = mirror_rotation(pose.rotation);
+    pose
 }
 
 fn clip_interval(
@@ -176,9 +477,10 @@ fn clip_interval(
     }
 }
 
-fn sample_pose(
-    (translation, rotation): (Option<&PropertyTrack>, Option<&PropertyTrack>),
+fn sample_mirrored_pose(
+    (translation, rotation): RootTracks<'_>,
     time: Duration,
+    mirror: bool,
 ) -> Option<RootMotionDelta> {
     let translation = match translation.map(|track| track.sample(time)).as_deref() {
         Some(KeyframeValue::Vec3(value)) if value.is_finite() => *value,
@@ -192,10 +494,11 @@ fn sample_pose(
         None => Quat::IDENTITY,
         _ => return None,
     };
-    Some(RootMotionDelta {
+    let pose = RootMotionDelta {
         translation,
         rotation,
-    })
+    };
+    Some(if mirror { mirror_pose(pose) } else { pose })
 }
 
 #[cfg(test)]

@@ -14,8 +14,8 @@ pub use clip::*;
 pub use player::{
     AnimationClock, AnimationHydrationSet, AnimationPlayer, AnimationPlugin, AnimationSet,
     ApplyProperty, PreparedPropertyWrite, PropertyAnimationError, PropertyAnimationEvent,
-    PropertyAppliers, PropertyWrite, SPRITE_COMPONENT_ID, validate_prepared_animation,
-    validate_schema_keyframe,
+    PropertyAppliers, PropertyWrite, ReadPropertyRest, SPRITE_COMPONENT_ID,
+    validate_prepared_animation, validate_schema_keyframe,
 };
 pub use targets::AnimationTargetBindings;
 #[cfg(feature = "runtime")]
@@ -26,4 +26,6 @@ pub(crate) use targets::AnimationTargetScope;
 pub use tween::{Tween2d, TweenFinished, TweenPlugin};
 
 #[cfg(feature = "runtime")]
-pub(crate) use player::{PrepareSchemaProperty, prepare_schema_field};
+pub(crate) use player::{
+    PrepareSchemaProperty, ReadSchemaProperty, prepare_schema_field, read_schema_field,
+};

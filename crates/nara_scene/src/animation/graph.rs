@@ -17,11 +17,11 @@ use super::{PropertyAnimationClip, PropertyAnimationError};
 
 pub use definition::{
     AddLayerNode, AnimComparison, AnimCondition, AnimParam, AnimParameter, AnimationGraph,
-    AnimationNode, AnimationState, Blend1DNode, Blend2DNode, BoneMask, ClipNode, LayerMode,
-    LayerWeight, StateMachineNode, StateTransition,
+    AnimationNode, AnimationState, Blend1DNode, Blend2DNode, BlendTimeSync, BoneMask, ClipNode,
+    LayerMode, LayerWeight, StateMachineNode, StateTransition,
 };
 pub use playback::AnimationGraphPlayer;
-pub use root_motion::{RootMotion3d, RootMotionDelta};
+pub use root_motion::{RootMotion3d, RootMotionDelta, RootMotionMode};
 
 pub(super) use playback::{advance_fixed, advance_virtual};
 
@@ -46,6 +46,8 @@ pub enum AnimationGraphError {
     ParameterValue(String),
     #[error("animation marker threshold must be in 0..=1")]
     InvalidMarkerThreshold,
+    #[error("bone mask weight must be in 0..=1")]
+    InvalidBoneWeight,
     #[error("animation graph exceeded the transition limit in one update")]
     TransitionLimit,
     #[error("graph animation clip {0:?} failed to load")]
@@ -54,10 +56,17 @@ pub enum AnimationGraphError {
     FailedGraph,
     #[error("graph animation produced a nonfinite value")]
     NonFiniteSample,
+    #[error("animation layer cannot read the rest pose for '{component}.{path}'")]
+    MissingRestPose {
+        component: nara_reflect::ComponentTypeId,
+        path: nara_reflect::ComponentFieldPath,
+    },
     #[error("animation graph cannot apply custom property writer for '{0}' transactionally")]
     CustomPropertyWriter(nara_reflect::ComponentTypeId),
     #[error("root motion requires whole translation and rotation tracks")]
     PartialRootTrack,
+    #[error("the root motion hierarchy has an invalid local transform or parent link")]
+    InvalidRootMotionBasis,
     #[error("animation graph property sample: {0}")]
     Property(#[from] PropertyAnimationError),
 }

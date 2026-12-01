@@ -45,6 +45,13 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
   `RuntimeTimeContinuationError::fault()` to inspect the runtime fault in a failed continuation.
 - Match `ProjectError::PrefabDependent` and `ProjectError::AuthoredDocument` as tuple variants.
   Their context holds the document path, and `Error::source()` exposes the original typed error.
+- Specify `time_sync: BlendTimeSync::Independent` in existing `Blend1DNode` and `Blend2DNode`
+  literals to keep their independent clocks. Use `Phase` for clips that share a gait cycle.
+- `RootMotion3d` includes the parent chain below the graph owner. If an armature scales a local
+  step from one unit to two, the delta now reports two units. Remove the controller's extra
+  conversion through those same parents.
+- `CustomPostProcess::new` selects targets with world views. Use `with_target_filter` to opt in a
+  target without world views.
 - Resolve crates.io `wgpu = "=30.0.2"` in Nara, Fret, and Open-GPUI integrations that exchange WGPU types.
 - Run Cook or Export again to regenerate `NMDL` v3, `NMAT3` v3, `NMSH` v2, `NIMG` v2, and `NTLS` v2 products.
 - After re-cooking, reselect explicit glTF mesh, skin, and unnamed or duplicate-name clip

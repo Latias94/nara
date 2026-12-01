@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::{BTreeMap, BinaryHeap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use bevy_ecs::{
     change_detection::DetectChangesMut,
@@ -7,19 +13,27 @@ use bevy_ecs::{
 };
 use nara_app::{FixedTime, VirtualTime};
 use nara_asset::{AssetId, AssetSlotRevision, AssetStates, Assets, Handle, LoadState};
+use nara_reflect::Schema;
 
 use super::{
     AnimParam, AnimationEvent, AnimationGraph, AnimationGraphError, RootMotion3d, RootMotionDelta,
     definition::Node,
+    pose::{Bindings, PoseScratch, Sample},
+    root_motion::{RootMotionContext, preserve_owner_plane},
 };
-use crate::animation::{
-    AnimationClock, PropertyAnimationError,
-    player::{CommitProperty, scene_target, stage_properties},
+use crate::{
+    animation::{
+        AnimationClock, PropertyAnimationError,
+        player::{
+            CommitProperty, PropertySample, read_rest_property, scene_target, stage_properties,
+        },
+    },
+    spatial::Transform3d,
 };
 
 mod evaluate;
 
-use evaluate::Evaluation;
+use evaluate::{ActiveMask, Evaluation, Influence};
 
 /// Advances an independent instance of a shared animation graph.
 /// On the same entity, this player owns sampling while a property player is suspended.
@@ -32,6 +46,8 @@ pub struct AnimationGraphPlayer {
     playing: bool,
     sampling: bool,
     runtime: Option<Playback>,
+    bindings: Bindings,
+    layer_only: Vec<usize>,
     error: Option<AnimationGraphError>,
 }
 
@@ -46,6 +62,8 @@ impl AnimationGraphPlayer {
             playing: true,
             sampling: false,
             runtime: None,
+            bindings: Bindings::new(),
+            layer_only: Vec::new(),
             error: None,
         }
     }
@@ -113,28 +131,44 @@ impl AnimationGraphPlayer {
         Ok(())
     }
 
-    /// The committed state of a root state machine, including its crossfade destination.
+    /// The committed state of the root state machine, including its crossfade destination.
+    /// Layer nodes expose the state machine of their base input.
     #[must_use]
     pub fn current_state(&self) -> Option<&str> {
         let runtime = self.runtime.as_ref()?;
         let graph = &runtime.graph.0;
-        let Node::Machine(machine) = &graph.nodes[graph.root()].kind else {
+        let slot = runtime.base_slot();
+        let Node::Machine(machine) = &graph.nodes[slot].kind else {
             return None;
         };
-        let NodeState::Machine(state) = &runtime.nodes[graph.root()] else {
+        let NodeState::Machine(state) = &runtime.nodes[slot] else {
             return None;
         };
         Some(machine.states[state.current].0.as_str())
     }
 
-    /// Elapsed graph time in the current root state.
+    /// Elapsed graph time in the current state reported by [`Self::current_state`].
     #[must_use]
     pub fn state_elapsed(&self) -> Option<Duration> {
         let runtime = self.runtime.as_ref()?;
-        match &runtime.nodes[runtime.graph.0.root()] {
+        match &runtime.nodes[runtime.base_slot()] {
             NodeState::Machine(state) => Some(state.age),
             _ => None,
         }
+    }
+
+    /// Reads the active value for a resident graph parameter. An unarmed trigger returns `None`.
+    #[must_use]
+    pub fn parameter(&self, name: &str) -> Option<AnimParam> {
+        if let Some(value) = self.parameters.get(name) {
+            return Some(*value);
+        }
+        let parameters = &self.runtime.as_ref()?.graph.0.parameters;
+        let index = parameters
+            .binary_search_by(|parameter| parameter.name.as_str().cmp(name))
+            .ok()?;
+        let value = parameters[index].default;
+        (value != AnimParam::Trigger).then_some(value)
     }
 
     #[must_use]
@@ -148,7 +182,18 @@ struct Playback {
     nodes: Vec<NodeState>,
 }
 
-#[derive(Clone, Default)]
+impl Playback {
+    fn base_slot(&self) -> usize {
+        let graph = &self.graph.0;
+        let mut slot = graph.root();
+        while let Node::Layer { base, .. } = graph.nodes[slot].kind {
+            slot = base;
+        }
+        slot
+    }
+}
+
+#[derive(Default)]
 enum NodeState {
     #[default]
     New,
@@ -156,21 +201,74 @@ enum NodeState {
         elapsed: Duration,
         revision: AssetSlotRevision,
     },
+    Blend {
+        cycles: f64,
+    },
     Machine(MachineState),
 }
 
-#[derive(Clone, Copy)]
+impl Clone for NodeState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::New => Self::New,
+            Self::Clip { elapsed, revision } => Self::Clip {
+                elapsed: *elapsed,
+                revision: revision.clone(),
+            },
+            Self::Blend { cycles } => Self::Blend { cycles: *cycles },
+            Self::Machine(machine) => Self::Machine(machine.clone()),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        match (self, source) {
+            (Self::Machine(target), Self::Machine(source)) => {
+                target.current = source.current;
+                target.age = source.age;
+                target.fade.elapsed = source.fade.elapsed;
+                target.fade.duration = source.fade.duration;
+                target.fade.sources.clone_from(&source.fade.sources);
+            }
+            (target, source) => *target = source.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 struct MachineState {
     current: usize,
     age: Duration,
-    fade: Option<Fade>,
+    fade: Fade,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 struct Fade {
-    outgoing: usize,
+    sources: Vec<(usize, f64)>,
     elapsed: Duration,
     duration: Duration,
+}
+
+impl Fade {
+    fn progress(&self) -> f64 {
+        if self.duration.is_zero() {
+            1.0
+        } else {
+            self.elapsed.as_secs_f64() / self.duration.as_secs_f64()
+        }
+    }
+
+    fn interrupt(&mut self, current: usize) {
+        let progress = self.progress();
+        for (_, weight) in &mut self.sources {
+            *weight *= 1.0 - progress;
+        }
+        if let Some((_, weight)) = self.sources.iter_mut().find(|(index, _)| *index == current) {
+            *weight += progress;
+        } else if progress > 0.0 {
+            self.sources.push((current, progress));
+        }
+        self.sources.retain(|&(_, weight)| weight > 0.0);
+    }
 }
 
 pub(in crate::animation) type ActiveGraphs = QueryState<Entity, With<AnimationGraphPlayer>>;
@@ -180,8 +278,42 @@ pub(in crate::animation) struct TickScratch {
     entities: Vec<Entity>,
     nodes: Vec<NodeState>,
     parameters: Vec<Option<AnimParam>>,
-    consumed: Vec<usize>,
+    consumed: Vec<bool>,
+    machine_triggers: HashSet<(usize, usize)>,
     visited_machines: Vec<bool>,
+    pending_bindings: Bindings,
+    layer_only: Vec<usize>,
+    field_order: Vec<usize>,
+    poses: PoseScratch,
+    masks: Vec<ActiveMask>,
+    influences: Vec<Influence>,
+    events: BinaryHeap<QueuedEvent>,
+    ordered_events: Vec<AnimationEvent>,
+}
+
+struct QueuedEvent {
+    order: (Duration, usize),
+    event: AnimationEvent,
+}
+
+impl PartialEq for QueuedEvent {
+    fn eq(&self, other: &Self) -> bool {
+        self.order == other.order
+    }
+}
+
+impl Eq for QueuedEvent {}
+
+impl PartialOrd for QueuedEvent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for QueuedEvent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.order.cmp(&other.order)
+    }
 }
 
 pub(in crate::animation) fn advance_fixed(
@@ -251,7 +383,7 @@ fn commit(
     };
     player.bypass_change_detection().sampling = true;
     for write in tick.writes {
-        write(world);
+        write.commit(world);
     }
     // A component hook can restart, replace, or remove the player during a prepared write.
     let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) else {
@@ -262,20 +394,25 @@ fn commit(
     }
     player.sampling = false;
     player.error = None;
-    for &parameter in &scratch.consumed {
-        player
-            .parameters
-            .remove(&tick.graph.0.parameters[parameter].name);
+    for (parameter, &consumed) in tick.graph.0.parameters.iter().zip(&scratch.consumed) {
+        if consumed {
+            player.parameters.remove(&parameter.name);
+        }
     }
+    player.bindings.commit(&mut scratch.pending_bindings);
+    std::mem::swap(&mut player.layer_only, &mut scratch.layer_only);
     let runtime = player.runtime.get_or_insert_with(|| Playback {
         graph: tick.graph.clone(),
         nodes: Vec::new(),
     });
     runtime.graph = tick.graph;
     std::mem::swap(&mut runtime.nodes, &mut scratch.nodes);
+    while let Some(queued) = scratch.events.pop() {
+        scratch.ordered_events.push(queued.event);
+    }
     world
         .resource_mut::<Messages<AnimationEvent>>()
-        .write_batch(tick.events);
+        .write_batch(scratch.ordered_events.drain(..).rev());
     tick.motion
 }
 
@@ -283,7 +420,6 @@ struct PreparedTick {
     graph: AnimationGraph,
     motion: RootMotionDelta,
     writes: Vec<CommitProperty>,
-    events: Vec<AnimationEvent>,
 }
 
 enum EvalError {
@@ -327,23 +463,82 @@ fn prepare(
     scratch.parameters.clear();
     scratch.parameters.resize(data.parameters.len(), None);
     scratch.consumed.clear();
+    scratch.consumed.resize(data.parameters.len(), false);
+    scratch.machine_triggers.clear();
     scratch.visited_machines.clear();
     scratch.visited_machines.resize(data.nodes.len(), false);
+    scratch.pending_bindings.clear();
+    scratch.masks.clear();
+    scratch.influences.clear();
+    scratch.events.clear();
     for (name, &value) in &player.parameters {
         let index = data.parameter(name, value)?;
         scratch.parameters[index] = Some(value);
     }
-    let root = match world.get::<RootMotion3d>(entity).map(RootMotion3d::root) {
-        Some(Some(root)) => Some(scene_target(world, entity, root)?.1),
-        Some(None) => Some(entity),
-        None => None,
+    let root = if let Some(motion) = world.get::<RootMotion3d>(entity) {
+        let target = match motion.root() {
+            Some(root) => scene_target(world, entity, root)?.1,
+            None => entity,
+        };
+        Some(
+            RootMotionContext::new(world, entity, target, motion.mode())
+                .ok_or(AnimationGraphError::InvalidRootMotionBasis)?,
+        )
+    } else {
+        None
     };
 
-    let (pose, events) =
-        Evaluation::new(world, entity, data, player.marker_threshold, root, scratch)
-            .evaluate(delta)?;
+    let mut pose = Evaluation::new(world, entity, player, data, root, scratch).evaluate(delta)?;
     let motion = pose.motion.unwrap_or_default();
-    let writes = stage_properties(world, pose.properties(), |_, target| Ok(Some(target)))
+    let fields = player.bindings.with_pending(&scratch.pending_bindings);
+    let binding = |index| player.bindings.field(&scratch.pending_bindings, index);
+    for &index in &player.layer_only {
+        let field = binding(index);
+        if pose.covers(index, fields) || world.get_entity(field.target).is_err() {
+            continue;
+        }
+        let rest = field.rest()?;
+        if read_rest_property(world, field.target, &field.component, &field.path, rest).is_ok() {
+            pose.fields
+                .insert(index, Sample::new(rest.clone(), rest.clone(), None));
+        }
+    }
+    if root.is_some_and(|root| root.keeps_owner_plane(entity))
+        && let Some(owner) = world.get::<Transform3d>(entity)
+    {
+        for (&index, sample) in &mut pose.fields {
+            let field = binding(index);
+            if field.target == entity && field.component.as_str() == Transform3d::COMPONENT_ID {
+                preserve_owner_plane(owner, &field.path, &mut sample.value);
+            }
+        }
+    }
+    scratch.layer_only.clear();
+    scratch.field_order.clear();
+    scratch.field_order.extend(pose.fields.keys().copied());
+    scratch
+        .field_order
+        .sort_unstable_by(|&a, &b| binding(a).key().cmp(&binding(b).key()));
+    let samples = scratch.field_order.iter().map(|&index| {
+        let field = binding(index);
+        let sample = &pose.fields[&index];
+        PropertySample {
+            target: field.target,
+            component: &field.component,
+            path: &field.path,
+            value: Cow::Borrowed(&sample.value),
+        }
+    });
+    scratch.layer_only.extend(
+        scratch
+            .field_order
+            .iter()
+            .copied()
+            .filter(|index| pose.fields[index].uses_rest),
+    );
+    let writes = stage_properties(world, samples, |_, target| Ok(Some(target)));
+    scratch.poses.recycle(pose);
+    let writes = writes
         .map_err(|error| match error {
             PropertyAnimationError::UnpreparedBlendApplier(component) => {
                 AnimationGraphError::CustomPropertyWriter(component)
@@ -355,7 +550,6 @@ fn prepare(
         graph: graph.clone(),
         motion,
         writes,
-        events,
     })
 }
 

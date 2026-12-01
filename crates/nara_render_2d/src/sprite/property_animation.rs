@@ -11,10 +11,13 @@ use nara_scene::{
 
 use super::Sprite;
 
+#[cfg(test)]
+mod tests;
+
 const ID: PluginId = PluginId::new("nara.sprite-property-animation");
 const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime);
 
-/// Registers typed `nara.Sprite` properties for the headless animation player and tweens.
+/// Registers typed `nara.Sprite` properties for animation players, graphs, and tweens.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpritePropertyAnimationPlugin;
 
@@ -27,7 +30,7 @@ impl Plugin for SpritePropertyAnimationPlugin {
         app.init_resource::<PropertyAppliers>()?;
         app.world_mut()?
             .resource_mut::<PropertyAppliers>()
-            .register_prepared(
+            .register_prepared_with_rest(
                 SPRITE_COMPONENT_ID,
                 |world, entity, path, value| {
                     let field = sprite_field(path.top_level_field(), value)
@@ -44,6 +47,12 @@ impl Plugin for SpritePropertyAnimationPlugin {
                         ));
                     }
                     Ok(handled)
+                },
+                |world, entity, path, authored| {
+                    sprite_field(path.top_level_field(), authored)
+                        .map_err(|()| PropertyAnimationError::WrongValue(path.clone()))?
+                        .map(|field| read_sprite_rest(world, entity, field))
+                        .transpose()
                 },
             );
         Ok(())
@@ -63,6 +72,27 @@ fn sprite_field(field: Option<&str>, value: &KeyframeValue) -> Result<Option<Spr
         _ => return Ok(None),
     };
     Ok(Some(field))
+}
+
+fn read_sprite_rest(
+    world: &World,
+    entity: Entity,
+    field: SpriteField,
+) -> Result<KeyframeValue, PropertyAnimationError> {
+    let (size, tint) =
+        if let Some(sprite) = world.get::<Sprite>(entity) {
+            (sprite.size, sprite.material.tint)
+        } else {
+            // Hydration seeds both fields from the source before the prepared writer can commit.
+            let source = world.get::<SpriteSource>(entity).ok_or(
+                PropertyAnimationError::MissingComponent(SPRITE_COMPONENT_ID),
+            )?;
+            (source.size, source.tint)
+        };
+    Ok(match field {
+        SpriteField::Size(_) => KeyframeValue::Vec2(size),
+        SpriteField::Tint(_) => KeyframeValue::Color(tint),
+    })
 }
 
 fn prepare_sprite(

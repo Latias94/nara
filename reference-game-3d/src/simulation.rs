@@ -7,8 +7,10 @@ use nara::{
     ecs::{
         Commands, Component, Entity, Query, Res, ResMut, Resource, World,
         bevy_ecs::{
+            self,
             error::BevyError,
             message::{MessageReader, Messages},
+            schedule::SystemSet,
         },
         schedule::IntoScheduleConfigs,
     },
@@ -25,6 +27,9 @@ use nara::{
     },
     scene::spatial::Transform3d,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub(crate) struct AdvanceRun;
 
 type GameResult<T> = Result<T, Box<dyn Error>>;
 
@@ -182,7 +187,9 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
     )?
     .add_systems(
         CoreStage::FixedUpdate,
-        advance_run.in_set(FixedUpdateSet::Prepare),
+        advance_run
+            .in_set(AdvanceRun)
+            .in_set(FixedUpdateSet::Prepare),
     )?
     .add_systems(
         CoreStage::FixedUpdate,

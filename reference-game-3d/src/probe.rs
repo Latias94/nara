@@ -5,6 +5,7 @@ use std::{
 };
 
 use nara::{
+    app::FixedTime,
     input::ButtonTransitionPhase,
     prelude::*,
     render_core::{ExtractedViews, RenderFrameBuilder, RenderFrameTarget},
@@ -119,10 +120,12 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
             }
         };
         let age = player.state_elapsed();
-        if motion_states.insert(state) && state == "Jump" && age != Some(STEP) {
-            return Err(
-                format!("pilot entered Jump with state age {age:?}, expected {STEP:?}").into(),
-            );
+        let fixed_step = world.resource::<FixedTime>().delta();
+        if motion_states.insert(state) && state == "Jump" && age != Some(fixed_step) {
+            return Err(format!(
+                "pilot entered Jump with state age {age:?}, expected {fixed_step:?}"
+            )
+            .into());
         }
         if frame_index >= 32 {
             airborne |= !world.resource::<Run>().grounded;

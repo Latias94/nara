@@ -13,8 +13,8 @@ use nara_reflect::{
 
 #[cfg(feature = "runtime")]
 use crate::animation::{
-    KeyframeValue, PrepareSchemaProperty, PropertyAnimationError, prepare_schema_field,
-    validate_schema_keyframe,
+    KeyframeValue, PrepareSchemaProperty, PropertyAnimationError, ReadSchemaProperty,
+    prepare_schema_field, read_schema_field, validate_schema_keyframe,
 };
 use crate::{
     Name,
@@ -78,6 +78,8 @@ impl CookedRegistry {
                 decode: decode_column::<T>,
                 #[cfg(feature = "runtime")]
                 prepare_property: prepare_schema_field::<T>,
+                #[cfg(feature = "runtime")]
+                read_property: read_schema_field::<T>,
             },
         );
         Ok(self)
@@ -171,9 +173,19 @@ impl CookedRegistry {
 
     #[cfg(feature = "runtime")]
     pub(crate) fn property_applier(&self, id: &ComponentTypeId) -> Option<PrepareSchemaProperty> {
+        Some(self.property_entry(id)?.prepare_property)
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn property_reader(&self, id: &ComponentTypeId) -> Option<ReadSchemaProperty> {
+        Some(self.property_entry(id)?.read_property)
+    }
+
+    #[cfg(feature = "runtime")]
+    fn property_entry(&self, id: &ComponentTypeId) -> Option<&Entry> {
         let id = id.as_str();
         let entry = self.entries.get(&wire::type_hash(id))?;
-        (entry.component == id).then_some(entry.prepare_property)
+        (entry.component == id).then_some(entry)
     }
 }
 
@@ -188,6 +200,8 @@ struct Entry {
     decode: DecodeColumn,
     #[cfg(feature = "runtime")]
     prepare_property: PrepareSchemaProperty,
+    #[cfg(feature = "runtime")]
+    read_property: ReadSchemaProperty,
 }
 
 pub(super) trait ReadyColumn: Any {

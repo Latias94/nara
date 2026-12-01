@@ -1,6 +1,6 @@
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use nara_asset::Handle;
+use nara_asset::{Handle, model::ModelAsset};
 use nara_core::{EntityUuid, Vec2};
 
 use super::{AnimationGraphError, blend_space::BlendSpace2d};
@@ -120,6 +120,7 @@ pub struct Blend1DNode {
     pub parameter: String,
     /// Finite, distinct coordinates in ascending order.
     pub samples: Vec<(f32, AnimationNode)>,
+    pub time_sync: BlendTimeSync,
 }
 
 #[derive(Clone, Debug)]
@@ -128,37 +129,86 @@ pub struct Blend2DNode {
     pub y_parameter: String,
     /// Finite, distinct points. Outside the hull, sampling projects onto its nearest edge.
     pub samples: Vec<(Vec2, AnimationNode)>,
+    pub time_sync: BlendTimeSync,
+}
+
+/// Clock policy for a blend space.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlendTimeSync {
+    /// Each child advances at its own speed while it contributes to the blend.
+    #[default]
+    Independent,
+    /// Direct clip children share normalized phase. Their weighted playback periods set the
+    /// rate. A stopped or zero-length clip can contribute a stationary pose.
+    Phase,
 }
 
 /// Selects the authored joints affected by a layer, including their indexed morph fields.
 #[derive(Clone, Debug, Default)]
 pub struct BoneMask {
-    joints: BTreeSet<EntityUuid>,
-    owner: bool,
+    joints: BTreeMap<EntityUuid, f32>,
+    owner: f32,
 }
 
 impl BoneMask {
     pub fn new(joints: impl IntoIterator<Item = EntityUuid>) -> Self {
         Self {
-            joints: joints.into_iter().collect(),
-            owner: false,
+            joints: joints.into_iter().map(|joint| (joint, 1.0)).collect(),
+            owner: 0.0,
         }
+    }
+
+    /// Builds a full-weight mask for the named model node and all of its descendants.
+    #[must_use]
+    pub fn from_subtree(model: &ModelAsset, root: EntityUuid) -> Option<Self> {
+        let nodes = model.nodes();
+        let root = nodes.iter().position(|node| node.id == root)?;
+        let mut children = vec![Vec::new(); nodes.len()];
+        for (index, node) in nodes.iter().enumerate() {
+            if let Some(parent) = node.parent {
+                children[parent as usize].push(index);
+            }
+        }
+        let mut pending = vec![root];
+        let mut mask = Self::default();
+        while let Some(index) = pending.pop() {
+            mask.joints.insert(nodes[index].id, 1.0);
+            pending.extend(children[index].iter().copied());
+        }
+        Some(mask)
+    }
+
+    /// Sets a joint's contribution to a value in `0..=1`. Zero excludes the joint.
+    pub fn with_joint_weight(
+        mut self,
+        joint: EntityUuid,
+        weight: f32,
+    ) -> Result<Self, AnimationGraphError> {
+        if !(0.0..=1.0).contains(&weight) {
+            return Err(AnimationGraphError::InvalidBoneWeight);
+        }
+        self.joints.insert(joint, weight);
+        Ok(self)
     }
 
     #[must_use]
     pub const fn with_owner(mut self) -> Self {
-        self.owner = true;
+        self.owner = 1.0;
         self
     }
 
-    pub(super) fn contains(&self, target: Option<EntityUuid>) -> bool {
-        target.map_or(self.owner, |id| self.joints.contains(&id))
+    #[must_use]
+    pub fn weight(&self, target: Option<EntityUuid>) -> f32 {
+        target.map_or(self.owner, |id| {
+            self.joints.get(&id).copied().unwrap_or_default()
+        })
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerMode {
     /// Adds the layer's change relative to its time-zero sample.
+    /// `Transform3d` scale multiplies by the blended change in magnitude.
     Additive,
     Override,
 }
@@ -187,14 +237,18 @@ pub struct AnimationState {
 
 #[derive(Clone, Debug)]
 pub struct StateTransition {
-    /// `None` allows the transition from any other state.
+    /// `None` allows the transition from any other state. An explicit transition from a state
+    /// to itself restarts that state with a zero-duration crossfade.
     pub from: Option<usize>,
     pub to: usize,
     /// All conditions must match, in addition to the optional exit time.
     pub conditions: Vec<AnimCondition>,
     /// Minimum state age in clip lengths, including values above one for looping states.
-    /// A blend uses its longest currently contributing child. A layer uses its base.
+    /// An independent blend uses its longest contributing child. A phase-synchronized blend
+    /// uses its weighted period. A layer uses its base.
     pub exit_time: Option<f32>,
+    /// A zero-duration cut starts the destination from the beginning. A crossfade can
+    /// resume a destination that still contributes to the current mixture.
     pub crossfade: Duration,
 }
 
@@ -204,8 +258,7 @@ pub struct StateMachineNode {
     pub states: Vec<AnimationState>,
     /// Takes the earliest eligible transition, with ties ordered by declaration. Rules without
     /// a positive exit time are considered on the first visit in each update. Timed exits can
-    /// advance multiple states. If a transition interrupts a fade, the previous destination
-    /// becomes the new outgoing state.
+    /// advance multiple states. An interruption starts from the current mixture of states.
     pub transitions: Vec<StateTransition>,
 }
 
@@ -285,12 +338,14 @@ pub(super) enum Node {
         parameter: usize,
         positions: Vec<f32>,
         children: Vec<usize>,
+        time_sync: BlendTimeSync,
     },
     Blend2D {
         x: usize,
         y: usize,
         space: BlendSpace2d,
         children: Vec<usize>,
+        time_sync: BlendTimeSync,
     },
     Layer {
         base: usize,
@@ -376,7 +431,8 @@ impl GraphData {
                 Node::Blend1D {
                     parameter,
                     positions,
-                    children: self.children(children, depth)?,
+                    children: self.blend_children(children, depth, node.time_sync)?,
+                    time_sync: node.time_sync,
                 }
             }
             AnimationNode::Blend2D(node) => {
@@ -390,7 +446,8 @@ impl GraphData {
                     x,
                     y,
                     space,
-                    children: self.children(children, depth)?,
+                    children: self.blend_children(children, depth, node.time_sync)?,
+                    time_sync: node.time_sync,
                 }
             }
             AnimationNode::AddLayer(node) => {
@@ -423,11 +480,21 @@ impl GraphData {
         Ok(index)
     }
 
-    fn children(
+    fn blend_children(
         &mut self,
         children: Vec<AnimationNode>,
         depth: usize,
+        time_sync: BlendTimeSync,
     ) -> Result<Vec<usize>, AnimationGraphError> {
+        if time_sync == BlendTimeSync::Phase
+            && children
+                .iter()
+                .any(|child| !matches!(child, AnimationNode::Clip(_)))
+        {
+            return Err(AnimationGraphError::InvalidGraph(
+                "phase synchronization requires direct clip children",
+            ));
+        }
         children
             .into_iter()
             .map(|node| self.compile(node, depth + 1))
@@ -449,12 +516,13 @@ impl GraphData {
             .transitions
             .into_iter()
             .map(|rule| {
-                if rule
-                    .from
-                    .is_some_and(|from| from >= count || from == rule.to)
-                    || rule.to >= count
-                {
+                if rule.from.is_some_and(|from| from >= count) || rule.to >= count {
                     return Err(InvalidGraph("transition has an invalid endpoint"));
+                }
+                if rule.from == Some(rule.to) && !rule.crossfade.is_zero() {
+                    return Err(InvalidGraph(
+                        "a self-transition must have a zero-duration crossfade",
+                    ));
                 }
                 if rule
                     .exit_time

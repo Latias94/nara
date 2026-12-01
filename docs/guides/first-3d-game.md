@@ -83,22 +83,34 @@ Construct an `AnimationGraph` in Rust from cooked `PropertyAnimationClip` handle
 parameters and clocks. On the same entity, attaching a graph player suspends `AnimationPlayer`
 until the graph player is removed, including while the graph is paused or waiting for assets.
 `Blend1DNode` interpolates adjacent linear samples. `Blend2DNode` triangulates samples and
-projects exterior inputs onto the hull. A `StateMachineNode` uses typed parameter conditions,
-optional exit times, and timed transitions between its named states.
+projects exterior inputs onto the hull. Set `time_sync` to `BlendTimeSync::Phase` when the
+samples are clips that should share a normalized cycle, such as Walk and Run. Their weighted
+period sets the rate, and a clip entering the blend joins at the current phase. Use
+`BlendTimeSync::Independent` to give each child its own clock.
+
+A `StateMachineNode` uses typed parameter conditions, optional exit times, and timed transitions
+between its named states. An interrupted fade starts from the current blend. Each state machine
+can use an armed trigger once during the update. The player clears it when the update commits.
 
 Graph playback stages Schema-backed fields and registered prepared writers as one transaction.
 An immediate custom property writer causes a `CustomPropertyWriter` error. Convert such a field
 to a Schema component or register a prepared writer to drive it from a graph.
+Use `register_prepared_with_rest` for a custom property that needs partial override, additive
+blending, or restoration when its layer stops writing.
 
 Use `AddLayerNode` and a `BoneMask` for an upper-body animation over locomotion. The mask selects
-authored joint UUIDs. Additive layers apply changes from the layer's time-zero sample. Override
-layers interpolate toward the layer pose. A component field without an active writer retains its
-last value. The same evaluation writes transform and indexed `MorphWeights3d` tracks.
+authored joint UUIDs. Use `BoneMask::from_subtree` to include descendants and `with_joint_weight`
+to feather the result. Additive layers apply changes from the layer's time-zero sample. Override
+layers interpolate toward the layer pose. When the base omits a layered field, the player uses
+the field's rest value captured before its first write, and restores it when the layer disappears.
+The same evaluation writes transform and indexed `MorphWeights3d` tracks.
 
 Read `AnimationEvent` for markers such as footsteps. At each crossing the player multiplies the
 clip's blend-space, layer, and crossfade weights and compares the result to the marker threshold.
-The default is `0.5`. Set it to `0.0` to receive markers from every contributing clip. Use a
+The default is `0.5`. Set it to `0.33` for an evenly weighted three-clip blend, or `0.0` to
+receive markers from every contributing clip. Use a
 fixed-clock player with `RootMotion3d` and have the controller call `take_delta` during the fixed
-step. The delta is relative to the starting root pose and can be composed with
-`RootMotionDelta::then`. Extracted translation and rotation leave the visual root at its existing
-transform.
+step. The delta follows the rig's parent axes and scale and composes with `RootMotionDelta::then`.
+`RootMotionMode::Full3d` extracts the driven translation and rotation. Select
+`RootMotionMode::PlanarXZAndYaw` to drive a ground controller while the visual root keeps its
+vertical motion and tilt.

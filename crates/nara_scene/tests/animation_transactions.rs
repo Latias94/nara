@@ -16,23 +16,25 @@ use nara_asset::{
     load_asset_sync,
     source::{MemoryAssetSource, asset_id_path},
 };
-use nara_core::{AssetId, Color, EntityUuid, Vec2};
+use nara_core::{AssetId, Color, EntityUuid, Quat, Vec2, Vec3, Vec4};
 use nara_reflect::{
-    ComponentCodecError, ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId, Schema,
+    ComponentCodecError, ComponentFieldPathError, ComponentFieldPathSegment,
+    ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId, Schema,
 };
 use nara_scene::{
     RegisterSceneComponent, SceneManager, ScenePlugin,
     animation::{
-        AnimationPlayer, AnimationPlugin, Easing, KeyframeValue, PreparedPropertyWrite,
-        PropertyAnimationClip, PropertyAnimationError, PropertyAnimationEvent, PropertyAppliers,
-        PropertyKeyframe, PropertyMarker, PropertyPlaybackMode, PropertyTrack, PropertyWrite,
-        SPRITE_COMPONENT_ID, Tween2d, TweenFinished, TweenPlugin, validate_prepared_animation,
+        AnimationPlayer, AnimationPlugin, AnimationTargetEntities, Easing, KeyframeValue,
+        PreparedPropertyWrite, PropertyAnimationClip, PropertyAnimationError,
+        PropertyAnimationEvent, PropertyAppliers, PropertyKeyframe, PropertyMarker,
+        PropertyPlaybackMode, PropertyTrack, PropertyWrite, SPRITE_COMPONENT_ID, Tween2d,
+        TweenFinished, TweenPlugin, validate_prepared_animation,
     },
     authoring::{SceneDocument, SceneEntity},
     components::{AnimationSource, Camera2dSource},
     cook::cook_flattened_scene,
     cooked::{CookedRegistry, CookedScene},
-    spatial::{Transform2d, Visibility},
+    spatial::{MorphWeights3d, Transform2d, Transform3d, Visibility},
     switch_scene_sync,
 };
 use uuid::Uuid;
@@ -367,6 +369,189 @@ fn schema_tracks_compose_native_fields_and_preserve_skipped_state() {
     assert_eq!(fields.nested, [Some(7)]);
 }
 
+fn constant_3d(component: &str, path: &str, value: KeyframeValue) -> PropertyTrack {
+    track(component, path, [(Duration::ZERO, value)])
+}
+
+#[test]
+fn typed_3d_tracks_compose_in_track_order_and_reuse_morph_storage() {
+    const WEIGHTS: u32 = 512;
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let morph = MorphWeights3d::COMPONENT_ID;
+    let transform = Transform3d::COMPONENT_ID;
+    let alias = entity_id(7);
+    let mut tracks: Vec<_> = (0..WEIGHTS)
+        .map(|i| constant_3d(morph, &format!("weights[{i}]"), KeyframeValue::F32(0.5)))
+        .collect();
+    let mut last = constant_3d(morph, "weights[0]", KeyframeValue::F32(0.0));
+    last.target_child = Some(alias);
+    tracks.extend([
+        last,
+        constant_3d(
+            transform,
+            "translation",
+            KeyframeValue::Vec3(Vec3::splat(2.0)),
+        ),
+        constant_3d(transform, "translation.z", KeyframeValue::F32(4.0)),
+        constant_3d(transform, "rotation", KeyframeValue::Vec4(Vec4::W)),
+        constant_3d(transform, "rotation.y", KeyframeValue::F32(0.75)),
+    ]);
+    let clip = add_asset(world, marked_clip(tracks)).unwrap();
+    let mut weights = vec![0.0; WEIGHTS as usize + 1];
+    weights[WEIGHTS as usize] = -0.25;
+    let storage = weights.as_ptr();
+    let entity = world
+        .spawn((
+            AnimationPlayer::new(clip),
+            Transform3d::default(),
+            MorphWeights3d { weights },
+        ))
+        .id();
+    world
+        .entity_mut(entity)
+        .insert(AnimationTargetEntities::new(
+            [(alias, entity)].into_iter().collect(),
+        ));
+
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    let weights = &world.get::<MorphWeights3d>(entity).unwrap().weights;
+    assert_eq!(weights.as_ptr(), storage);
+    assert_eq!(weights[0], 0.0);
+    assert_eq!(weights[WEIGHTS as usize], -0.25);
+    assert!(
+        weights[1..WEIGHTS as usize]
+            .iter()
+            .all(|&weight| weight == 0.5)
+    );
+    let transform = world.get::<Transform3d>(entity).unwrap();
+    assert_eq!(transform.translation, Vec3::new(2.0, 2.0, 4.0));
+    assert_eq!(transform.rotation, Quat::from_xyzw(0.0, 0.75, 0.0, 1.0));
+    let tick = world
+        .entity(entity)
+        .get_change_ticks::<MorphWeights3d>()
+        .unwrap()
+        .changed;
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .entity(entity)
+            .get_change_ticks::<MorphWeights3d>()
+            .unwrap()
+            .changed,
+        tick
+    );
+}
+
+#[test]
+fn an_invalid_late_morph_index_rolls_back_the_typed_batch() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let alias = entity_id(7);
+    let morph = MorphWeights3d::COMPONENT_ID;
+    let mut invalid = constant_3d(morph, "weights[2]", KeyframeValue::F32(1.0));
+    invalid.target_child = Some(alias);
+    let clip = add_asset(
+        world,
+        marked_clip(vec![
+            constant_3d(morph, "weights[0]", KeyframeValue::F32(1.0)),
+            constant_3d(
+                Transform3d::COMPONENT_ID,
+                "scale",
+                KeyframeValue::Vec3(Vec3::splat(2.0)),
+            ),
+            invalid,
+        ]),
+    )
+    .unwrap();
+    let entity = world
+        .spawn((
+            AnimationPlayer::new(clip),
+            Transform3d::default(),
+            MorphWeights3d {
+                weights: vec![0.25, 0.5],
+            },
+        ))
+        .id();
+    world
+        .entity_mut(entity)
+        .insert(AnimationTargetEntities::new(
+            [(alias, entity)].into_iter().collect(),
+        ));
+    let mut events = world
+        .resource::<Messages<PropertyAnimationEvent>>()
+        .get_cursor_current();
+
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    assert_eq!(
+        world.get::<Transform3d>(entity),
+        Some(&Transform3d::IDENTITY)
+    );
+    assert_eq!(
+        world.get::<MorphWeights3d>(entity).unwrap().weights,
+        [0.25, 0.5]
+    );
+    let player = world.get::<AnimationPlayer>(entity).unwrap();
+    assert_eq!(player.elapsed(), Duration::ZERO);
+    assert!(matches!(
+        player.error(),
+        Some(PropertyAnimationError::Schema(
+            ComponentCodecError::FieldPath(ComponentFieldPathError::IndexOutOfBounds {
+                index: 2,
+                len: 2,
+                ..
+            })
+        ))
+    ));
+    assert_eq!(events.read(world.resource()).count(), 0);
+}
+
+#[test]
+fn prepared_morph_writer_composes_with_typed_index_fallbacks() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let component = MorphWeights3d::COMPONENT_ID;
+    world.resource_mut::<PropertyAppliers>().register_prepared(
+        component,
+        |_, entity, path, _| {
+            use ComponentFieldPathSegment::{Field, Index};
+            if !matches!(path.segments(), [Field(field), Index(1)] if field == "weights") {
+                return Ok(PreparedPropertyWrite::Unhandled);
+            }
+            Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
+                let mut morph = world.get_mut::<MorphWeights3d>(entity).unwrap();
+                morph.weights[1] = morph.weights[0] * 3.0;
+            })))
+        },
+        |_, _, _| Ok(false),
+    );
+    let clip = add_asset(
+        world,
+        marked_clip(vec![
+            constant_3d(component, "weights[0]", KeyframeValue::F32(2.0)),
+            constant_3d(component, "weights[1]", KeyframeValue::F32(0.0)),
+            constant_3d(component, "weights[2]", KeyframeValue::F32(5.0)),
+        ]),
+    )
+    .unwrap();
+    let entity = world
+        .spawn((
+            AnimationPlayer::new(clip),
+            MorphWeights3d {
+                weights: vec![0.0; 3],
+            },
+        ))
+        .id();
+
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world().get::<MorphWeights3d>(entity).unwrap().weights,
+        [2.0, 6.0, 5.0]
+    );
+}
+
 #[test]
 fn an_equal_read_only_keyframe_reports_an_error_without_marking_the_component_changed() {
     let mut app = app();
@@ -509,19 +694,25 @@ fn waiting_stops_later_writes_in_mixed_samples() {
 }
 
 #[test]
-fn custom_writer_observes_and_preserves_preceding_schema_updates() {
+fn custom_writer_observes_and_preserves_preceding_typed_and_schema_updates() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     world
         .resource_mut::<PropertyAppliers>()
         .register("test.Custom", |world, entity, _, _| {
+            let weight = world.get::<MorphWeights3d>(entity).unwrap().weights[0];
             let mut fields = world.get_mut::<AnimatedFields>(entity).unwrap();
-            fields.position.y = fields.position.x * 3.0;
+            fields.position.y = fields.position.x * weight;
             Ok(PropertyWrite::Applied)
         });
     let clip = add_asset(
         world,
         marked_clip(vec![
+            constant_3d(
+                MorphWeights3d::COMPONENT_ID,
+                "weights[0]",
+                KeyframeValue::F32(3.0),
+            ),
             track(
                 AnimatedFields::COMPONENT_ID,
                 "position.x",
@@ -536,7 +727,11 @@ fn custom_writer_observes_and_preserves_preceding_schema_updates() {
     )
     .unwrap();
     let entity = world
-        .spawn((AnimatedFields::default(), AnimationPlayer::new(clip)))
+        .spawn((
+            AnimatedFields::default(),
+            MorphWeights3d { weights: vec![0.0] },
+            AnimationPlayer::new(clip),
+        ))
         .id();
     app.step_fixed(STEP).unwrap();
     assert_eq!(
@@ -783,6 +978,12 @@ fn scene_fixture() -> Vec<u8> {
     let mut owner = SceneEntity::new(entity_id(1), "Player");
     owner.set(&Visibility::Visible).unwrap();
     owner.set(&Camera2dSource::default()).unwrap();
+    owner.set(&Transform3d::default()).unwrap();
+    owner
+        .set(&MorphWeights3d {
+            weights: vec![0.0, 0.25],
+        })
+        .unwrap();
     let mut child = SceneEntity::new(entity_id(2), "Target");
     child.parent = Some(owner.id);
     child.set(&AnimatedFields::default()).unwrap();
@@ -832,6 +1033,33 @@ fn prepared_validation_checks_native_schema_values_and_rejects_fake_visibility_s
         matches!(validate_prepared_animation(&scene, owner, &wrong_path, &appliers),
             Err(PropertyAnimationError::WrongValue(path)) if path.to_string() == "mode.nonexistent"
         )
+    );
+    let typed_clip = |rotation, index: u32| {
+        marked_clip(vec![
+            constant_3d(Transform3d::COMPONENT_ID, "rotation", rotation),
+            constant_3d(
+                MorphWeights3d::COMPONENT_ID,
+                &format!("weights[{index}]"),
+                KeyframeValue::F32(0.75),
+            ),
+        ])
+    };
+    let rotation = KeyframeValue::Vec4(Vec4::W);
+    assert!(
+        validate_prepared_animation(&scene, owner, &typed_clip(rotation.clone(), 1), &appliers)
+            .is_ok()
+    );
+    assert!(
+        validate_prepared_animation(&scene, owner, &typed_clip(rotation, 2), &appliers).is_err()
+    );
+    assert!(
+        validate_prepared_animation(
+            &scene,
+            owner,
+            &typed_clip(KeyframeValue::Vec3(Vec3::Z), 1),
+            &appliers
+        )
+        .is_err()
     );
 }
 

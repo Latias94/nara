@@ -1,7 +1,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use nara::{
-    app::{App, CoreStage},
+    app::{App, CoreStage, FixedUpdateSet},
     asset::{
         Handle, add_asset,
         image::{AnisotropyClamp, ImageFormat},
@@ -20,7 +20,7 @@ use nara::{
     scene::{
         Name,
         animation::{
-            AnimationClock, AnimationSet, PropertyAnimationClip, PropertyPlaybackMode,
+            AnimationSet, PropertyAnimationClip, PropertyPlaybackMode,
             graph::{
                 AnimCondition, AnimParam, AnimParameter, AnimationGraph, AnimationGraphError,
                 AnimationGraphPlayer, AnimationNode, AnimationState, ClipNode, StateMachineNode,
@@ -33,7 +33,7 @@ use nara::{
 
 use crate::{
     GameResult,
-    simulation::{PLAYER_HALF_HEIGHT, PLAYER_RADIUS, Run},
+    simulation::{AdvanceRun, PLAYER_HALF_HEIGHT, PLAYER_RADIUS, Run},
 };
 
 const ROBOT: &str = "0193f300-657f-7000-8000-000000000001";
@@ -71,14 +71,24 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
             .ok_or_else(|| format!("Relay Vault's model has no {name} clip"))
     };
     let graph = pilot_graph(clip("Idle")?, clip("Run")?, clip("Jump")?)?;
-    let mut player = AnimationGraphPlayer::new(add_asset(world, graph)?);
-    player.clock = AnimationClock::Virtual;
+    let player = AnimationGraphPlayer::new(add_asset(world, graph)?);
     world.entity_mut(visuals).insert(player);
     world.insert_resource(PilotRig {
         player: visuals,
         joints: rig_joints,
     });
-    app.add_systems(CoreStage::Update, animate.before(AnimationSet::Virtual))?;
+    install_animation_tick(app)?;
+    Ok(())
+}
+
+fn install_animation_tick(app: &mut App) -> GameResult<()> {
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        animate
+            .in_set(FixedUpdateSet::Prepare)
+            .after(AdvanceRun)
+            .before(AnimationSet::Fixed),
+    )?;
     Ok(())
 }
 
@@ -202,6 +212,7 @@ mod tests {
         input::{
             ButtonTransitionPhase::{Pressed, Released},
             KeyCode,
+            replay::FixedInputReplay,
         },
         reflect::{ComponentTypeId, Schema},
         scene::animation::{Easing, KeyframeValue, PropertyKeyframe, PropertyTrack},
@@ -210,8 +221,7 @@ mod tests {
     use super::*;
     use crate::simulation::{self, key_edge};
 
-    #[test]
-    fn quick_rejump_restarts_the_once_clip() -> GameResult<()> {
+    fn test_pilot() -> GameResult<(App, Entity)> {
         let mut app = App::new();
         app.add_plugins(DefaultPlugins::headless())?;
         simulation::install(&mut app)?;
@@ -238,14 +248,39 @@ mod tests {
         let run = add_asset(world, make_clip(2.0)?)?;
         let jump = add_asset(world, make_clip(1.0)?)?;
         let graph = add_asset(world, pilot_graph(idle, run, jump)?)?;
-        let mut player = AnimationGraphPlayer::new(graph);
-        player.clock = AnimationClock::Virtual;
+        let player = AnimationGraphPlayer::new(graph);
         let entity = world.spawn((Transform3d::default(), player)).id();
         world.insert_resource(PilotRig {
             player: entity,
             joints: vec![],
         });
-        app.add_systems(CoreStage::Update, animate.before(AnimationSet::Virtual))?;
+        install_animation_tick(&mut app)?;
+        Ok((app, entity))
+    }
+
+    fn animation_digest(world: &World) -> [u8; 32] {
+        let entity = world.resource::<PilotRig>().player;
+        let player = world.get::<AnimationGraphPlayer>(entity).unwrap();
+        let x = world.get::<Transform3d>(entity).unwrap().translation.x;
+        let mut digest = blake3::Hasher::new();
+        digest.update(player.current_state().unwrap_or_default().as_bytes());
+        digest.update(
+            &player
+                .state_elapsed()
+                .unwrap_or_default()
+                .as_nanos()
+                .to_le_bytes(),
+        );
+        digest.update(&x.to_bits().to_le_bytes());
+        *digest.finalize().as_bytes()
+    }
+
+    #[test]
+    fn quick_rejump_restarts_the_once_clip() -> GameResult<()> {
+        let (mut app, entity) = test_pilot()?;
+        app.world_mut()?
+            .resource_mut::<FixedInputReplay>()
+            .start_recording(animation_digest);
 
         let step = FixedTime::DEFAULT_TIMESTEP;
         for _ in 0..12 {
@@ -302,6 +337,35 @@ mod tests {
         assert_eq!(player.current_state(), Some("Jump"));
         assert_eq!(player.state_elapsed(), Some(step));
         assert!(pose(&app).abs_diff_eq(first_jump_pose, 1e-6));
+        app.step_fixed(step)?;
+        let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+        assert_eq!(player.current_state(), Some("Jump"));
+        assert_eq!(player.state_elapsed(), Some(step * 2));
+
+        let replay = app
+            .world_mut()?
+            .resource_mut::<FixedInputReplay>()
+            .finish_recording()
+            .unwrap();
+        let ticks = replay.ticks().len();
+        let (mut catch_up, entity) = test_pilot()?;
+        catch_up
+            .world_mut()?
+            .resource_mut::<FixedInputReplay>()
+            .start_playback(replay, animation_digest)?;
+        for _ in 0..ticks - 3 {
+            catch_up.update_with_delta(step)?;
+        }
+        // A single host frame covers landing, the second jump, and one further airborne step.
+        catch_up.update_with_delta(step * 3)?;
+        let world = catch_up.world();
+        assert_eq!(
+            world.resource::<FixedInputReplay>().playback_progress(),
+            Some((ticks, ticks))
+        );
+        let player = world.get::<AnimationGraphPlayer>(entity).unwrap();
+        assert_eq!(player.current_state(), Some("Jump"));
+        assert_eq!(player.state_elapsed(), Some(step * 2));
         Ok(())
     }
 }

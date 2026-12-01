@@ -12,8 +12,8 @@ use nara_reflect::{ComponentTypeId, Schema};
 use super::{
     AddLayerNode, AnimComparison, AnimCondition, AnimParam, AnimParameter, AnimationEvent,
     AnimationGraph, AnimationGraphError, AnimationGraphPlayer, AnimationNode, AnimationState,
-    Blend1DNode, Blend2DNode, BoneMask, ClipNode, LayerMode, LayerWeight, RootMotion3d,
-    RootMotionDelta, StateMachineNode, StateTransition,
+    Blend1DNode, Blend2DNode, BlendTimeSync, BoneMask, ClipNode, LayerMode, LayerWeight,
+    RootMotion3d, RootMotionDelta, RootMotionMode, StateMachineNode, StateTransition,
 };
 use crate::{
     animation::{
@@ -219,6 +219,7 @@ fn blend_1d_clamps_and_interpolates_over_uneven_samples_on_the_shortest_arc() {
         AnimationNode::Blend1D(Blend1DNode {
             parameter: "speed".into(),
             samples,
+            time_sync: BlendTimeSync::Independent,
         }),
         [AnimParameter::new("speed", AnimParam::Float(0.0))],
     );
@@ -276,6 +277,7 @@ fn blend_2d_projects_to_the_hull_and_renormalizes_each_cooked_morph_field() {
                 (2.0 * Vec2::X, right),
                 (2.0 * Vec2::Y, top),
             ],
+            time_sync: BlendTimeSync::Independent,
         }),
         [
             AnimParameter::new("x", AnimParam::Float(0.5)),
@@ -375,6 +377,183 @@ fn additive_layer_offsets_mapped_upper_body_from_the_authored_start_and_excludes
 }
 
 #[test]
+fn blend_spaces_align_reactivated_clips_and_use_the_weighted_cycle() {
+    for two_dimensional in [false, true] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let mut make_clip = |length, markers: &[(u64, &str)]| {
+            let clip = clip(
+                length,
+                Loop,
+                [translation(None, [(0, Vec3::ZERO), (length, Vec3::X)])],
+                markers,
+            );
+            ClipNode::new(add_asset(world, clip).unwrap()).into()
+        };
+        let walk = make_clip(1000, &[]);
+        let run = make_clip(600, &[(100, "past"), (300, "aligned")]);
+        let root = if two_dimensional {
+            AnimationNode::Blend2D(Blend2DNode {
+                x_parameter: "speed".into(),
+                y_parameter: "strafe".into(),
+                samples: vec![(Vec2::ZERO, walk), (Vec2::X, run)],
+                time_sync: BlendTimeSync::Phase,
+            })
+        } else {
+            AnimationNode::Blend1D(Blend1DNode {
+                parameter: "speed".into(),
+                samples: vec![(0.0, walk), (1.0, run)],
+                time_sync: BlendTimeSync::Phase,
+            })
+        };
+        let graph = graph(
+            world,
+            root,
+            [
+                AnimParameter::new("speed", AnimParam::Float(0.0)),
+                AnimParameter::new("strafe", AnimParam::Float(0.0)),
+            ],
+        );
+        let entity = world
+            .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+            .id();
+        let mut cursor = messages(&app).get_cursor_current();
+
+        for (speed, step, phase) in [
+            (0.0, 250, 0.25),
+            (0.5, 200, 0.5),
+            (1.0, 150, 0.75),
+            (0.0, 125, 0.875),
+        ] {
+            set_parameter(&mut app, entity, "speed", AnimParam::Float(speed));
+            app.step_fixed(ms(step)).unwrap();
+            assert!(player(&app, entity).error().is_none());
+            assert!(
+                pose(&app, entity)
+                    .translation
+                    .abs_diff_eq(Vec3::X * phase, EPSILON)
+            );
+            let names: Vec<_> = cursor
+                .read(messages(&app))
+                .map(|event| event.marker_name.as_str())
+                .collect();
+            assert_eq!(names, if speed == 0.5 { &["aligned"][..] } else { &[] });
+        }
+    }
+}
+
+#[test]
+fn a_phase_synchronized_exit_uses_the_cycles_already_played() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let slow = add_asset(world, clip(1000, Loop, [], &[])).unwrap();
+    let fast = add_asset(world, clip(250, Loop, [], &[(250, "cycle-end")])).unwrap();
+    let blend = AnimationNode::Blend1D(Blend1DNode {
+        parameter: "rate".into(),
+        samples: vec![
+            (0.0, ClipNode::new(slow).into()),
+            (1.0, ClipNode::new(fast).into()),
+        ],
+        time_sync: BlendTimeSync::Phase,
+    });
+    let done = once(world, 1000, []);
+    let root = machine(
+        [("locomotion", blend), ("done", done)],
+        vec![StateTransition {
+            exit_time: Some(1.0),
+            ..transition(0, 1)
+        }],
+    );
+    let graph = graph(
+        world,
+        root,
+        [AnimParameter::new("rate", AnimParam::Float(0.0))],
+    );
+    let entity = world.spawn(AnimationGraphPlayer::new(graph)).id();
+    let mut cursor = messages(&app).get_cursor_current();
+    app.step_fixed(ms(500)).unwrap();
+    assert_state(&app, entity, "locomotion", 500);
+
+    set_parameter(&mut app, entity, "rate", AnimParam::Float(1.0));
+    app.step_fixed(ms(200)).unwrap();
+    assert_state(&app, entity, "done", 75);
+    assert_eq!(
+        cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+        [event(entity, fast, 250, "cycle-end")]
+    );
+}
+
+#[test]
+fn subtree_mask_applies_fractional_joint_weights_to_the_pose() {
+    use nara_asset::model::{ModelAsset, ModelNode};
+    use nara_core::Affine3A;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let [spine, head, leg] = [
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002",
+        "00000000-0000-4000-8000-000000000003",
+    ]
+    .map(|id| id.parse::<EntityUuid>().unwrap());
+    let node = |id, parent| ModelNode {
+        id,
+        name: String::new(),
+        parent,
+        local_transform: Affine3A::IDENTITY,
+        primitives: Vec::new(),
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    };
+    let model = ModelAsset::new(vec![
+        node(head, Some(2)),
+        node(leg, None),
+        node(spine, None),
+    ])
+    .unwrap();
+    let mask = BoneMask::from_subtree(&model, spine).unwrap();
+    assert_eq!(mask.weight(Some(head)), 1.0);
+    assert_eq!(mask.weight(Some(leg)), 0.0);
+    assert!(matches!(
+        mask.clone().with_joint_weight(head, f32::NAN),
+        Err(AnimationGraphError::InvalidBoneWeight)
+    ));
+    let mask = mask.with_joint_weight(spine, 0.25).unwrap();
+    let targets =
+        [spine, head, leg].map(|id| (id, world.spawn(Transform3d::from_translation(Vec3::Y)).id()));
+    let base = once(world, 100, []);
+    let overlay = once(
+        world,
+        100,
+        [spine, head, leg].map(|id| translation(Some(id), [(0, Vec3::X)])),
+    );
+    let graph = graph(
+        world,
+        AnimationNode::AddLayer(AddLayerNode {
+            base: Box::new(base),
+            layer: Box::new(overlay),
+            mask: Some(mask),
+            mode: LayerMode::Override,
+            weight: LayerWeight::Constant(1.0),
+        }),
+        [],
+    );
+    world.spawn((
+        AnimationTargetEntities::new(targets.into()),
+        AnimationGraphPlayer::new(graph),
+    ));
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(
+        pose(&app, targets[0].1).translation,
+        Vec3::new(0.25, 0.75, 0.0)
+    );
+    assert_eq!(pose(&app, targets[1].1).translation, Vec3::X);
+    assert_eq!(pose(&app, targets[2].1).translation, Vec3::Y);
+}
+
+#[test]
 fn override_layers_use_parameter_weights_and_replace_the_final_pose() {
     let mut app = app();
     let world = app.world_mut().unwrap();
@@ -409,6 +588,108 @@ fn override_layers_use_parameter_weights_and_replace_the_final_pose() {
     set_parameter(&mut app, entity, "override", AnimParam::Float(2.0));
     app.step_fixed(ms(50)).unwrap();
     assert_eq!(pose(&app, entity).translation, 20.0 * Vec3::X);
+}
+
+#[test]
+fn layers_use_the_bound_pose_for_channels_omitted_by_the_base() {
+    for mode in [LayerMode::Additive, LayerMode::Override] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let head_id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let rest = Transform3d {
+            translation: 2.0 * Vec3::Y,
+            rotation: Quat::from_rotation_y(0.4),
+            ..Transform3d::IDENTITY
+        };
+        let head = world.spawn(rest).id();
+        let base = once(world, 100, [translation(None, [(0, Vec3::X)])]);
+        let overlay = once(
+            world,
+            100,
+            [
+                translation(Some(head_id), [(0, Vec3::ZERO), (100, 4.0 * Vec3::X)]),
+                rotation(Some(head_id), [(0, Quat::from_rotation_y(1.2))]),
+            ],
+        );
+        let graph = graph(
+            world,
+            AnimationNode::AddLayer(AddLayerNode {
+                base: Box::new(base),
+                layer: Box::new(overlay),
+                mask: None,
+                mode,
+                weight: LayerWeight::Parameter("aim".into()),
+            }),
+            [AnimParameter::new("aim", AnimParam::Float(0.0))],
+        );
+        let owner = world
+            .spawn((
+                Transform3d::IDENTITY,
+                AnimationTargetEntities::new([(head_id, head)].into()),
+                AnimationGraphPlayer::new(graph),
+            ))
+            .id();
+
+        app.step_fixed(ms(50)).unwrap();
+        assert_eq!(pose(&app, head), rest);
+        set_parameter(&mut app, owner, "aim", AnimParam::Float(0.25));
+        for (x, elapsed) in [(0.5, 50), (1.0, 50), (1.0, 50)] {
+            app.step_fixed(ms(elapsed)).unwrap();
+            assert!(player(&app, owner).error().is_none());
+            let result = pose(&app, head);
+            let (y, angle) = match mode {
+                LayerMode::Additive => (2.0, 0.4),
+                LayerMode::Override => (1.5, 0.6),
+            };
+            assert_eq!(result.translation, Vec3::new(x, y, 0.0), "{mode:?}");
+            assert_rotation(result.rotation, Quat::from_rotation_y(angle));
+        }
+        set_parameter(&mut app, owner, "aim", AnimParam::Float(0.0));
+        app.step_fixed(ms(10)).unwrap();
+        assert_eq!(pose(&app, head), rest);
+    }
+}
+
+#[test]
+fn additive_scale_blends_magnitudes_without_flipping_the_base() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let base = once(world, 100, []);
+    let overlay = once(
+        world,
+        100,
+        [track::<Transform3d>(
+            None,
+            "scale",
+            [
+                (0, Value::Vec3(Vec3::splat(2.0))),
+                (100, Value::Vec3(Vec3::new(0.2, -2.0, 0.0))),
+            ],
+        )],
+    );
+    let root = AnimationNode::AddLayer(AddLayerNode {
+        base: Box::new(base),
+        layer: Box::new(overlay),
+        mask: None,
+        mode: LayerMode::Additive,
+        weight: LayerWeight::Constant(0.5),
+    });
+    let graph = graph(world, root, []);
+    let entity = world
+        .spawn((
+            Transform3d {
+                scale: Vec3::new(2.0, -3.0, 1.0),
+                ..Transform3d::IDENTITY
+            },
+            AnimationGraphPlayer::new(graph),
+        ))
+        .id();
+    app.step_fixed(ms(100)).unwrap();
+    assert!(
+        pose(&app, entity)
+            .scale
+            .abs_diff_eq(Vec3::new(1.1, -3.0, 0.5), EPSILON)
+    );
 }
 
 #[test]
@@ -537,6 +818,148 @@ fn a_tick_crosses_successive_timed_exits_and_keeps_the_final_state_age() {
 }
 
 #[test]
+fn a_stopped_or_overflowing_cycle_never_reaches_a_positive_exit_time() {
+    for speed in [0.0, f32::MIN_POSITIVE] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let frozen = add_asset(world, clip(100, Loop, [], &[])).unwrap();
+        let released = once(world, 100, []);
+        let root = machine(
+            [
+                (
+                    "frozen",
+                    ClipNode {
+                        speed,
+                        ..ClipNode::new(frozen)
+                    }
+                    .into(),
+                ),
+                ("released", released),
+            ],
+            vec![StateTransition {
+                exit_time: Some(f32::MIN_POSITIVE),
+                ..transition(0, 1)
+            }],
+        );
+        let graph = graph(world, root, []);
+        let entity = world.spawn(AnimationGraphPlayer::new(graph)).id();
+        app.step_fixed(ms(100)).unwrap();
+        assert_state(&app, entity, "frozen", 100);
+    }
+}
+
+#[test]
+fn interrupted_fade_preserves_current_weights_clip_progress_and_markers() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let mut make_clip = |x, markers: &[(u64, &str)]| {
+        let clip = clip(
+            1000,
+            Once,
+            [translation(
+                None,
+                [(0, Vec3::X * x), (1000, Vec3::X * (x + 1000.0))],
+            )],
+            markers,
+        );
+        add_asset(world, clip).unwrap()
+    };
+    let idle = make_clip(0.0, &[(52, "idle-kept")]);
+    let run = make_clip(100.0, &[(25, "run-muted")]);
+    let rule = |from, to, value| StateTransition {
+        conditions: vec![AnimCondition::Bool {
+            parameter: "moving".into(),
+            value,
+        }],
+        crossfade: ms(100),
+        ..transition(from, to)
+    };
+    let root = machine(
+        [
+            ("idle", ClipNode::new(idle).into()),
+            ("run", ClipNode::new(run).into()),
+        ],
+        vec![rule(0, 1, true), rule(1, 0, false)],
+    );
+    let graph = graph(
+        world,
+        root,
+        [AnimParameter::new("moving", AnimParam::Bool(false))],
+    );
+    let entity = world
+        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .id();
+    let mut cursor = messages(&app).get_cursor_current();
+    app.step_fixed(ms(30)).unwrap();
+    set_parameter(&mut app, entity, "moving", AnimParam::Bool(true));
+    app.step_fixed(ms(20)).unwrap();
+    assert_state(&app, entity, "run", 20);
+    assert_eq!(pose(&app, entity).translation.x, 64.0);
+
+    set_parameter(&mut app, entity, "moving", AnimParam::Bool(false));
+    app.step_fixed(ms(10)).unwrap();
+    assert_state(&app, entity, "idle", 10);
+    // Idle resumes at 60 ms with weight 0.82. Run is at 30 ms with weight 0.18.
+    assert!((pose(&app, entity).translation.x - 72.6).abs() < EPSILON);
+    assert_eq!(
+        cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+        [event(entity, idle, 52, "idle-kept")]
+    );
+    app.step_fixed(ms(90)).unwrap();
+    assert_eq!(pose(&app, entity).translation.x, 150.0);
+}
+
+#[test]
+fn an_interrupted_rotation_fade_is_continuous_when_a_third_clip_enters() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let rest = once(world, 2000, [rotation(None, [(0, Quat::IDENTITY)])]);
+    let turn = once(
+        world,
+        2000,
+        [rotation(
+            None,
+            [(0, Quat::from_rotation_y(170.0_f32.to_radians()))],
+        )],
+    );
+    let rule = |from, to| StateTransition {
+        crossfade: ms(1000),
+        conditions: vec![AnimCondition::Int {
+            parameter: "target".into(),
+            comparison: AnimComparison::Equal,
+            value: to as i32,
+        }],
+        ..transition(from, to)
+    };
+    let root = machine(
+        [("rest", rest.clone()), ("turn", turn), ("return", rest)],
+        vec![rule(0, 1), rule(1, 2)],
+    );
+    let graph = graph(
+        world,
+        root,
+        [AnimParameter::new("target", AnimParam::Int(0))],
+    );
+    let entity = world
+        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .id();
+    app.step_fixed(ms(1)).unwrap();
+    set_parameter(&mut app, entity, "target", AnimParam::Int(1));
+    app.step_fixed(ms(250)).unwrap();
+    assert_rotation(
+        pose(&app, entity).rotation,
+        Quat::from_rotation_y(42.5_f32.to_radians()),
+    );
+
+    set_parameter(&mut app, entity, "target", AnimParam::Int(2));
+    app.step_fixed(ms(1)).unwrap();
+    assert_rotation(
+        pose(&app, entity).rotation,
+        Quat::from_rotation_y((42.5_f32 * 0.999).to_radians()),
+    );
+}
+
+#[test]
 fn typed_conditions_keep_an_armed_trigger_until_a_transition_uses_it() {
     let mut app = app();
     let world = app.world_mut().unwrap();
@@ -607,6 +1030,202 @@ fn typed_conditions_keep_an_armed_trigger_until_a_transition_uses_it() {
     set_parameter(&mut app, entity, "jump", AnimParam::Trigger);
     app.step_fixed(ms(10)).unwrap();
     assert_state(&app, entity, "airborne", 10);
+}
+
+#[test]
+fn one_trigger_is_visible_to_parallel_machines_until_the_tick_commits() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let mut branches = |motion: PropertyTrack| {
+        let quiet = once(world, 100, []);
+        let changed = once(world, 100, [motion]);
+        machine(
+            [("quiet", quiet), ("changed", changed)],
+            vec![StateTransition {
+                conditions: vec![AnimCondition::Trigger {
+                    parameter: "go".into(),
+                }],
+                ..transition(0, 1)
+            }],
+        )
+    };
+    let base = branches(translation(None, [(0, Vec3::X)]));
+    let upper = branches(rotation(None, [(0, Quat::from_rotation_y(1.0))]));
+    let root = AnimationNode::AddLayer(AddLayerNode {
+        base: Box::new(base),
+        layer: Box::new(upper),
+        mask: None,
+        mode: LayerMode::Override,
+        weight: LayerWeight::Constant(1.0),
+    });
+    let graph = graph(world, root, [AnimParameter::new("go", AnimParam::Trigger)]);
+    let entity = world
+        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .id();
+    app.step_fixed(ms(10)).unwrap();
+    set_parameter(&mut app, entity, "go", AnimParam::Trigger);
+    assert_eq!(
+        player(&app, entity).parameter("go"),
+        Some(AnimParam::Trigger)
+    );
+    app.step_fixed(ms(10)).unwrap();
+    assert_state(&app, entity, "changed", 10);
+    assert_eq!(pose(&app, entity).translation, Vec3::X);
+    assert_rotation(pose(&app, entity).rotation, Quat::from_rotation_y(1.0));
+    assert_eq!(player(&app, entity).parameter("go"), None);
+}
+
+#[test]
+fn an_explicit_self_transition_restarts_the_clip_once_per_trigger() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let jump = once(
+        world,
+        100,
+        [translation(None, [(0, Vec3::ZERO), (100, Vec3::X)])],
+    );
+    let root = machine(
+        [("jump", jump)],
+        vec![StateTransition {
+            conditions: vec![AnimCondition::Trigger {
+                parameter: "repeat".into(),
+            }],
+            ..transition(0, 0)
+        }],
+    );
+    let graph = graph(
+        world,
+        root,
+        [AnimParameter::new("repeat", AnimParam::Trigger)],
+    );
+    let entity = world
+        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .id();
+    app.step_fixed(ms(60)).unwrap();
+    assert_state(&app, entity, "jump", 60);
+    set_parameter(&mut app, entity, "repeat", AnimParam::Trigger);
+    for elapsed in [10, 20] {
+        app.step_fixed(ms(10)).unwrap();
+        assert_state(&app, entity, "jump", elapsed);
+        assert_eq!(pose(&app, entity).translation.x, elapsed as f32 / 100.0);
+    }
+}
+
+#[test]
+fn a_full_override_mutes_base_markers_while_its_clock_advances() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let base = add_asset(
+        world,
+        clip(
+            100,
+            Once,
+            [translation(None, [(0, Vec3::ZERO), (100, Vec3::X)])],
+            &[(5, "muted"), (15, "unmuted")],
+        ),
+    )
+    .unwrap();
+    let overlay = add_asset(
+        world,
+        clip(
+            100,
+            Once,
+            [translation(None, [(0, Vec3::Y)])],
+            &[(5, "override")],
+        ),
+    )
+    .unwrap();
+    let root = AnimationNode::AddLayer(AddLayerNode {
+        base: Box::new(ClipNode::new(base).into()),
+        layer: Box::new(ClipNode::new(overlay).into()),
+        mask: None,
+        mode: LayerMode::Override,
+        weight: LayerWeight::Parameter("weight".into()),
+    });
+    let graph = graph(
+        world,
+        root,
+        [AnimParameter::new("weight", AnimParam::Float(1.0))],
+    );
+    let entity = world
+        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .id();
+    let mut cursor = messages(&app).get_cursor_current();
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(
+        cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+        [event(entity, overlay, 5, "override")]
+    );
+    set_parameter(&mut app, entity, "weight", AnimParam::Float(0.0));
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(pose(&app, entity).translation, Vec3::X * 0.2);
+    assert_eq!(
+        cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+        [event(entity, base, 15, "unmuted")]
+    );
+}
+
+#[test]
+fn filtered_fade_markers_do_not_spend_the_event_budget() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let muted = once(world, 2000, []);
+    let markers: Vec<_> = (1..=1025)
+        .map(|time| (time, "quiet"))
+        .chain([(1500, "loud")])
+        .collect();
+    let incoming = add_asset(world, clip(2000, Once, [], &markers)).unwrap();
+    let root = machine(
+        [
+            ("muted", muted),
+            ("incoming", ClipNode::new(incoming).into()),
+        ],
+        vec![StateTransition {
+            crossfade: ms(2000),
+            ..transition(0, 1)
+        }],
+    );
+    let graph = graph(world, root, []);
+    let mut player = AnimationGraphPlayer::new(graph);
+    player.set_marker_threshold(0.6).unwrap();
+    let entity = world.spawn(player).id();
+    let mut cursor = messages(&app).get_cursor_current();
+    app.step_fixed(ms(1800)).unwrap();
+    assert_eq!(
+        cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+        [event(entity, incoming, 1500, "loud")]
+    );
+}
+
+#[test]
+fn capped_graph_markers_are_kept_in_crossing_order_across_branches() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let late: Vec<_> = (500..1524).map(|time| (time, "late")).collect();
+    let a = add_asset(world, clip(2000, Once, [], &late)).unwrap();
+    let b = add_asset(world, clip(2000, Once, [], &[(100, "early")])).unwrap();
+    let root = AnimationNode::Blend1D(Blend1DNode {
+        parameter: "blend".into(),
+        time_sync: BlendTimeSync::Independent,
+        samples: vec![
+            (0.0, ClipNode::new(a).into()),
+            (1.0, ClipNode::new(b).into()),
+        ],
+    });
+    let graph = graph(
+        world,
+        root,
+        [AnimParameter::new("blend", AnimParam::Float(0.5))],
+    );
+    let entity = world.spawn(AnimationGraphPlayer::new(graph)).id();
+    let mut cursor = messages(&app).get_cursor_current();
+    app.step_fixed(ms(1700)).unwrap();
+    let mut emitted = cursor.read(messages(&app));
+    assert_eq!(emitted.next(), Some(&event(entity, b, 100, "early")));
+    let late: Vec<_> = emitted.map(|event| event.time).collect();
+    assert_eq!(late.len(), 1023);
+    assert_eq!(late.first(), Some(&ms(500)));
+    assert_eq!(late.last(), Some(&ms(1522)));
 }
 
 #[test]
@@ -789,6 +1408,180 @@ fn designated_root_extracts_looped_translation_and_rotation_while_scale_animates
     }
 }
 
+#[test]
+fn a_planar_root_publishes_motion_and_keeps_unextracted_visual_channels() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let bob = Vec3::Y * 2.0;
+    let walk = Vec3::Z * 4.0;
+    let yaw = Quat::from_rotation_y(0.7);
+    let tilt = Quat::from_rotation_x(0.3);
+    let clip = once(
+        world,
+        100,
+        [
+            translation(None, [(0, Vec3::ZERO), (100, walk + bob)]),
+            rotation(None, [(0, Quat::IDENTITY), (100, yaw * tilt)]),
+        ],
+    );
+    let graph = graph(world, clip, []);
+    let owner = world
+        .spawn((
+            Transform3d::IDENTITY,
+            AnimationGraphPlayer::new(graph),
+            RootMotion3d::default().with_mode(RootMotionMode::PlanarXZAndYaw),
+        ))
+        .id();
+    app.step_fixed(ms(100)).unwrap();
+    let delta = app.world().get::<RootMotion3d>(owner).unwrap().delta();
+    assert!(delta.translation.abs_diff_eq(walk, EPSILON));
+    assert_rotation(delta.rotation, yaw);
+    assert!(pose(&app, owner).translation.abs_diff_eq(bob, EPSILON));
+    assert_rotation(pose(&app, owner).rotation, tilt);
+}
+
+#[test]
+fn a_controller_can_accumulate_planar_delta_on_the_graph_owner() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let movement = Vec3::new(4.0, 2.0, 0.0);
+    let clip = once(
+        world,
+        100,
+        [translation(None, [(0, Vec3::ZERO), (100, movement)])],
+    );
+    let base = once(world, 100, []);
+    let graph = graph(
+        world,
+        AnimationNode::AddLayer(AddLayerNode {
+            base: Box::new(base),
+            layer: Box::new(clip),
+            mask: None,
+            mode: LayerMode::Override,
+            weight: LayerWeight::Parameter("layer".into()),
+        }),
+        [AnimParameter::new("layer", AnimParam::Float(0.5))],
+    );
+    let owner = world
+        .spawn((
+            Transform3d::from_translation(Vec3::Z * 5.0),
+            AnimationGraphPlayer::new(graph),
+            RootMotion3d::default().with_mode(RootMotionMode::PlanarXZAndYaw),
+        ))
+        .id();
+    for _ in 0..2 {
+        app.step_fixed(ms(50)).unwrap();
+        let world = app.world_mut().unwrap();
+        let motion = world.get_mut::<RootMotion3d>(owner).unwrap().take_delta();
+        world.get_mut::<Transform3d>(owner).unwrap().translation += motion.translation;
+    }
+    assert_eq!(
+        pose(&app, owner).translation,
+        movement * 0.5 + Vec3::Z * 5.0
+    );
+    set_parameter(&mut app, owner, "layer", AnimParam::Float(0.0));
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(pose(&app, owner).translation, Vec3::new(2.0, 0.0, 5.0));
+}
+
+#[test]
+fn a_root_track_uses_the_mask_weight_of_its_authored_alias() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let root_id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+    let base = once(world, 100, []);
+    let overlay = once(
+        world,
+        100,
+        [translation(
+            Some(root_id),
+            [(0, Vec3::ZERO), (100, Vec3::X)],
+        )],
+    );
+    let mask = BoneMask::new([]).with_joint_weight(root_id, 0.25).unwrap();
+    let root = AnimationNode::AddLayer(AddLayerNode {
+        base: Box::new(base),
+        layer: Box::new(overlay),
+        mask: Some(mask),
+        mode: LayerMode::Override,
+        weight: LayerWeight::Constant(1.0),
+    });
+    let graph = graph(world, root, []);
+    let owner = world
+        .spawn((
+            Transform3d::IDENTITY,
+            RootMotion3d::default(),
+            AnimationGraphPlayer::new(graph),
+        ))
+        .id();
+    world
+        .entity_mut(owner)
+        .insert(AnimationTargetEntities::new([(root_id, owner)].into()));
+
+    app.step_fixed(ms(100)).unwrap();
+    let root_motion = app.world().get::<RootMotion3d>(owner).unwrap();
+    assert_eq!(root_motion.delta().translation, 0.25 * Vec3::X);
+    assert_eq!(pose(&app, owner), Transform3d::IDENTITY);
+}
+
+#[test]
+fn disabling_a_layer_discards_morph_slots_that_no_longer_exist() {
+    for remove_component in [false, true] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let base = once(
+            world,
+            100,
+            [translation(None, [(0, Vec3::ZERO), (100, Vec3::X)])],
+        );
+        let upper = once(
+            world,
+            100,
+            [track::<MorphWeights3d>(
+                None,
+                "weights[1]",
+                [(0, Value::F32(1.0))],
+            )],
+        );
+        let root = AnimationNode::AddLayer(AddLayerNode {
+            base: Box::new(base),
+            layer: Box::new(upper),
+            mask: None,
+            mode: LayerMode::Override,
+            weight: LayerWeight::Parameter("layer".into()),
+        });
+        let graph = graph(
+            world,
+            root,
+            [AnimParameter::new("layer", AnimParam::Float(1.0))],
+        );
+        let entity = world
+            .spawn((
+                Transform3d::IDENTITY,
+                MorphWeights3d {
+                    weights: vec![0.25, 0.0],
+                },
+                AnimationGraphPlayer::new(graph),
+            ))
+            .id();
+        app.step_fixed(ms(20)).unwrap();
+        assert_eq!(weights(&app, entity), [0.25, 1.0]);
+        let world = app.world_mut().unwrap();
+        if remove_component {
+            world.entity_mut(entity).remove::<MorphWeights3d>();
+        } else {
+            world
+                .get_mut::<MorphWeights3d>(entity)
+                .unwrap()
+                .weights
+                .truncate(1);
+        }
+        set_parameter(&mut app, entity, "layer", AnimParam::Float(0.0));
+        app.step_fixed(ms(20)).unwrap();
+        assert!(player(&app, entity).error().is_none());
+        assert_eq!(pose(&app, entity).translation, Vec3::X * 0.4);
+    }
+}
 #[test]
 fn root_motion_crossfade_blends_simultaneous_turning_displacement_in_one_frame() {
     let mut app = app();

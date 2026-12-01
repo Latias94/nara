@@ -42,11 +42,19 @@ use super::{
 
 mod blend;
 mod playback;
+mod property3d;
+mod rest;
+mod staging;
 #[cfg(test)]
 mod tests;
 
 pub(super) use blend::BlendValue;
 use playback::Playback;
+use property3d::{TransformField3d, morph_weight_index, prepare_morph_weight};
+pub(crate) use rest::{ReadSchemaProperty, read_schema_field};
+pub(super) use rest::{read_rest_property, read_transform3d_rest};
+pub(super) use staging::CommitProperty;
+use staging::{CommitCallback, PropertyBatch};
 
 const ID: PluginId = PluginId::new("nara.property-animation");
 const DECLARATION: PluginDeclaration =
@@ -491,12 +499,10 @@ pub type ApplyProperty = fn(
     &KeyframeValue,
 ) -> Result<PropertyWrite, PropertyAnimationError>;
 
-pub(super) type CommitProperty = Box<dyn FnOnce(&mut World)>;
-
 /// The result of preparing a typed property write against an immutable world.
 pub enum PreparedPropertyWrite {
     /// A validated write that only updates the addressed property.
-    Ready(CommitProperty),
+    Ready(CommitCallback),
     /// The addressed property already has the requested value.
     Unchanged,
     /// The target component has yet to hydrate.
@@ -518,12 +524,23 @@ type ValidateProperty = fn(
     &KeyframeValue,
 ) -> Result<bool, PropertyAnimationError>;
 
+/// Reads the current runtime value for a layer's rest pose. A value must use the same
+/// [`KeyframeValue`] variant as the authored keyframe. Return `Ok(None)` for paths handled
+/// by the scene Schema, or an error for an invalid value or missing component.
+pub type ReadPropertyRest = fn(
+    &World,
+    Entity,
+    &ComponentFieldPath,
+    &KeyframeValue,
+) -> Result<Option<KeyframeValue>, PropertyAnimationError>;
+
 #[derive(Clone, Copy)]
 enum PropertyApplier {
     Custom(ApplyProperty),
     Prepared {
         prepare: PrepareProperty,
         validate: ValidateProperty,
+        read_rest: Option<ReadPropertyRest>,
     },
 }
 
@@ -584,8 +601,33 @@ impl PropertyAppliers {
         prepare: PrepareProperty,
         validate: ValidateProperty,
     ) {
-        self.0
-            .insert(component, PropertyApplier::Prepared { prepare, validate });
+        self.0.insert(
+            component,
+            PropertyApplier::Prepared {
+                prepare,
+                validate,
+                read_rest: None,
+            },
+        );
+    }
+
+    /// Registers a preparer and validator together with a reader for layered animation.
+    /// The reader should handle the same runtime paths as the preparer.
+    pub fn register_prepared_with_rest(
+        &mut self,
+        component: &'static str,
+        prepare: PrepareProperty,
+        validate: ValidateProperty,
+        read_rest: ReadPropertyRest,
+    ) {
+        self.0.insert(
+            component,
+            PropertyApplier::Prepared {
+                prepare,
+                validate,
+                read_rest: Some(read_rest),
+            },
+        );
     }
 
     fn get(&self, component: &ComponentTypeId) -> Option<PropertyApplier> {
@@ -629,10 +671,41 @@ pub fn validate_prepared_animation(
             {
                 continue;
             }
+            if validate_property3d(target, &track.component, &track.path, &keyframe.value)? {
+                continue;
+            }
             target.validate_schema_animation(&track.component, &track.path, &keyframe.value)?;
         }
     }
     Ok(())
+}
+
+fn validate_property3d(
+    row: &PreparedSceneRow<'_>,
+    component: &ComponentTypeId,
+    path: &ComponentFieldPath,
+    value: &KeyframeValue,
+) -> Result<bool, PropertyAnimationError> {
+    match component.as_str() {
+        Transform3d::COMPONENT_ID if let Some(field) = TransformField3d::parse(path) => {
+            let transform =
+                row.get::<Transform3d>()
+                    .ok_or(PropertyAnimationError::MissingComponent(
+                        Transform3d::COMPONENT_ID,
+                    ))?;
+            field.prepare(transform, path, value)?;
+        }
+        MorphWeights3d::COMPONENT_ID if let Some(index) = morph_weight_index(path) => {
+            let morph =
+                row.get::<MorphWeights3d>()
+                    .ok_or(PropertyAnimationError::MissingComponent(
+                        MorphWeights3d::COMPONENT_ID,
+                    ))?;
+            prepare_morph_weight(morph, index, path, value)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 pub(super) struct PropertySample<'a, T = Option<EntityUuid>> {
@@ -680,11 +753,11 @@ fn apply_properties<'a, T: Copy>(
             return Ok(false);
         };
         for write in writes {
-            write(world);
+            write.commit(world);
         }
         return Ok(true);
     }
-    let mut staged = HashMap::new();
+    let mut staged = PropertyBatch::default();
     for sample in samples {
         let Some(target) = resolve_target(world, sample.target)? else {
             return Ok(false);
@@ -700,12 +773,10 @@ fn apply_properties<'a, T: Copy>(
                 PropertyWrite::Unhandled => {}
             }
         }
-        match prepare_property(world, target, &sample, applier, &mut staged)? {
-            PreparedPropertyWrite::Ready(write) => write(world),
-            PreparedPropertyWrite::Unchanged | PreparedPropertyWrite::Unhandled => {}
-            PreparedPropertyWrite::Waiting => return Ok(false),
+        if !staged.stage(world, target, &sample, applier)? {
+            return Ok(false);
         }
-        staged.clear();
+        staged.commit_and_clear(world);
     }
     Ok(true)
 }
@@ -715,8 +786,7 @@ pub(super) fn stage_properties<'a, T: Copy>(
     samples: impl Iterator<Item = PropertySample<'a, T>>,
     resolve_target: impl Fn(&World, T) -> Result<Option<Entity>, PropertyAnimationError>,
 ) -> Result<Option<Vec<CommitProperty>>, PropertyAnimationError> {
-    let mut staged = HashMap::new();
-    let mut writes = Vec::new();
+    let mut staged = PropertyBatch::default();
     let appliers = world.get_resource::<PropertyAppliers>();
     for sample in samples {
         let Some(target) = resolve_target(world, sample.target)? else {
@@ -728,28 +798,19 @@ pub(super) fn stage_properties<'a, T: Copy>(
                 sample.component.clone(),
             ));
         }
-        match prepare_property(world, target, &sample, applier, &mut staged)? {
-            PreparedPropertyWrite::Ready(write) => writes.push(write),
-            PreparedPropertyWrite::Unchanged | PreparedPropertyWrite::Unhandled => {}
-            PreparedPropertyWrite::Waiting => return Ok(None),
+        if !staged.stage(world, target, &sample, applier)? {
+            return Ok(None);
         }
     }
-    Ok(Some(writes))
+    Ok(Some(staged.into_writes()))
 }
 
-fn prepare_property<'a, T>(
+fn prepare_schema_property<T>(
     world: &World,
     entity: Entity,
-    sample: &PropertySample<'a, T>,
-    applier: Option<PropertyApplier>,
-    staged: &mut HashMap<(Entity, &'a ComponentTypeId), Option<ComponentValue>>,
+    sample: &PropertySample<'_, T>,
+    staged: &mut Option<ComponentValue>,
 ) -> Result<PreparedPropertyWrite, PropertyAnimationError> {
-    if let Some(PropertyApplier::Prepared { prepare, .. }) = applier {
-        let result = prepare(world, entity, sample.path, sample.value.as_ref())?;
-        if !matches!(result, PreparedPropertyWrite::Unhandled) {
-            return Ok(result);
-        }
-    }
     let prepare = world
         .get_resource::<SceneRegistry>()
         .and_then(|registry| registry.property_applier(sample.component))
@@ -759,8 +820,7 @@ fn prepare_property<'a, T>(
             _ => None,
         })
         .ok_or_else(|| PropertyAnimationError::MissingApplier(sample.component.clone()))?;
-    let prior = staged.entry((entity, sample.component)).or_default();
-    prepare(world, entity, sample.path, sample.value.as_ref(), prior)
+    prepare(world, entity, sample.path, sample.value.as_ref(), staged)
 }
 
 pub(crate) type PrepareSchemaProperty = fn(
@@ -1156,8 +1216,52 @@ pub(super) fn visit_markers(
     after: Duration,
     mut visit: impl FnMut(u128, &PropertyMarker),
 ) {
+    let mut budget = MarkerBudget::new(MARKER_LIMIT_PER_TICK, MARKER_LIMIT_PER_TICK);
+    scan_markers(
+        clip,
+        mode,
+        first,
+        before,
+        after,
+        &mut budget,
+        |offset, marker| {
+            visit(offset, marker);
+            true
+        },
+    );
+}
+
+/// Bounds accepted events and crossed marker candidates independently across scans.
+pub(super) struct MarkerBudget {
+    emissions_left: usize,
+    scans_left: usize,
+}
+
+impl MarkerBudget {
+    pub(super) const fn new(emissions: usize, scans: usize) -> Self {
+        Self {
+            emissions_left: emissions,
+            scans_left: scans,
+        }
+    }
+
+    fn available(&self) -> bool {
+        self.emissions_left != 0 && self.scans_left != 0
+    }
+}
+
+/// Visits crossed markers in clip traversal order. The visitor returns true for an emission.
+pub(super) fn scan_markers(
+    clip: &PropertyAnimationClip,
+    mode: PropertyPlaybackMode,
+    first: bool,
+    before: Duration,
+    after: Duration,
+    budget: &mut MarkerBudget,
+    mut visit: impl FnMut(u128, &PropertyMarker) -> bool,
+) {
     let markers = clip.markers();
-    if markers.is_empty() {
+    if markers.is_empty() || !budget.available() {
         return;
     }
     let from = before.as_nanos();
@@ -1175,22 +1279,21 @@ pub(super) fn visit_markers(
         (0, 0)
     };
     let crosses_start = |offset| offset > from || first && offset == 0;
-    let mut budget = MARKER_LIMIT_PER_TICK;
+    let mut scan = |offset, marker: &PropertyMarker| {
+        budget.scans_left -= 1;
+        budget.emissions_left -= usize::from(visit(offset, marker));
+        budget.available()
+    };
     for index in first_cycle..=final_cycle {
         let start = index * cycle;
         let forward = |marker: &PropertyMarker| start + marker.time.as_nanos();
         let lower = markers.partition_point(|marker| !crosses_start(forward(marker)));
-        let mut emit = |offset, marker: &PropertyMarker| {
-            visit(offset, marker);
-            budget -= 1;
-            budget != 0
-        };
         for marker in &markers[lower..] {
             let offset = forward(marker);
             if offset > to {
                 break;
             }
-            if !emit(offset, marker) {
+            if !scan(offset, marker) {
                 return;
             }
         }
@@ -1205,7 +1308,7 @@ pub(super) fn visit_markers(
                 if offset > to {
                     break;
                 }
-                if !emit(offset, marker) {
+                if !scan(offset, marker) {
                     return;
                 }
             }

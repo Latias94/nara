@@ -198,6 +198,13 @@ impl SceneRegistry {
         self.native.property_applier(component)
     }
 
+    pub(crate) fn property_reader(
+        &self,
+        component: &nara_reflect::ComponentTypeId,
+    ) -> Option<crate::animation::ReadSchemaProperty> {
+        self.native.property_reader(component)
+    }
+
     /// Decodes a candidate with this registry, checks its typed references against `source`,
     /// and runs application validation on the decoded rows. The caller stages dependency payloads
     /// separately and can mount `source` after this check succeeds.
