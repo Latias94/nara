@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use nara_app::{
     App, CoreStage::First, FrameIntent, Plugin, PluginCategory, PluginDeclaration, PluginError,
@@ -6,7 +6,7 @@ use nara_app::{
 };
 use nara_core::{Ray3d, Vec2};
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, SystemParam,
+    Component, Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, SystemParam,
     bevy_ecs::{self, message::Message},
 };
 use nara_input::{
@@ -16,7 +16,8 @@ use nara_input::{
 #[cfg(feature = "physics")]
 use nara_physics3d::{PhysicsQueryFilter3d, PhysicsWorld3d};
 use nara_render_core::{
-    PresentedRay3d, RenderViewId, WorldPointer, runtime_integration::WorldPointerHits3d,
+    PresentedRay3d, RenderViewId, WorldPointer,
+    runtime_integration::{PresentedDepthPanels, WorldPointerHits3d},
 };
 use nara_window::{Window, WindowId};
 
@@ -30,7 +31,8 @@ use mesh::MeshPicker;
 use pointer::{PointerRoutes, dispatch_scene_picks};
 
 /// Opts a camera into scene picking. It acts only while this camera's view is presented.
-/// Screen and world UI can still receive input on cameras without this component.
+/// Depth-tested world panels independently query solid colliders and visible opaque bind-pose
+/// triangles through the presented view's far plane.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
 pub struct RayPick3d {
     /// Maximum distance from the view's near plane, in world units.
@@ -75,22 +77,9 @@ impl RayPickQuery3d<'_, '_> {
         #[cfg(not(feature = "physics"))]
         let collider: Option<RayPickHit3d> = None;
         #[cfg(feature = "physics")]
-        let collider = self
+        let collider = options
             .physics
-            .as_ref()
-            .zip(options.physics)
-            .and_then(|(physics, filter)| {
-                physics
-                    .cast_ray(ray.origin(), ray.direction(), options.max_distance, filter)
-                    .ok()
-                    .flatten()
-            })
-            .map(|hit| RayPickHit3d {
-                entity: hit.entity,
-                point: hit.point,
-                normal: hit.normal,
-                distance: hit.distance,
-            });
+            .and_then(|filter| self.cast_collider(ray, options.max_distance, filter));
         let mesh = if options.meshes {
             let distance = collider.map_or(options.max_distance, |hit| hit.distance);
             self.meshes.cast(ray, distance)
@@ -109,6 +98,39 @@ impl RayPickQuery3d<'_, '_> {
             }
             (collider, mesh) => collider.or(mesh),
         }
+    }
+
+    fn occluder_distance(&self, ray: PresentedRay3d) -> Option<f32> {
+        let far = ray.far_distance.unwrap_or(f32::MAX);
+        #[cfg(feature = "physics")]
+        let solid = self
+            .cast_collider(ray.ray, far, PhysicsQueryFilter3d::default())
+            .map(|hit| hit.distance);
+        #[cfg(not(feature = "physics"))]
+        let solid = None;
+        self.meshes
+            .occluder_distance(ray.ray, solid.unwrap_or(far))
+            .or(solid)
+    }
+
+    #[cfg(feature = "physics")]
+    fn cast_collider(
+        &self,
+        ray: Ray3d,
+        distance: f32,
+        filter: PhysicsQueryFilter3d,
+    ) -> Option<RayPickHit3d> {
+        let hit = self
+            .physics
+            .as_ref()?
+            .cast_ray(ray.origin(), ray.direction(), distance, filter)
+            .ok()??;
+        Some(RayPickHit3d {
+            entity: hit.entity,
+            point: hit.point,
+            normal: hit.normal,
+            distance: hit.distance,
+        })
     }
 }
 
@@ -209,12 +231,39 @@ impl Plugin for RayPick3dPlugin {
 #[derive(Default, Resource)]
 struct StaleWindows(BTreeMap<WindowId, u64>);
 
+#[derive(SystemParam)]
+struct PresentedScene<'w, 's> {
+    cameras: Query<'w, 's, &'static RayPick3d>,
+    panels: Option<Res<'w, PresentedDepthPanels>>,
+    query: RayPickQuery3d<'w, 's>,
+}
+
+impl PresentedScene<'_, '_> {
+    fn intersections(&self, ray: PresentedRay3d) -> (Option<RayPickHit3d>, Option<f32>) {
+        let scene_hit = self.cameras.get(ray.camera).ok().and_then(|options| {
+            let mut options = *options;
+            if let Some(far) = ray.far_distance
+                && far < options.max_distance
+            {
+                options.max_distance = far;
+            }
+            self.query.cast(ray.ray, options)
+        });
+        let occluder_distance = self
+            .panels
+            .as_ref()
+            .filter(|panels| panels.contains(ray.window, ray.frame_index, ray.view))
+            .and_then(|_| self.query.occluder_distance(ray));
+        (scene_hit, occluder_distance)
+    }
+}
+
 fn query_world_pointer(
     input: Res<InputFrame>,
     pointer: WorldPointer<'_, '_>,
     windows: Query<&Window>,
-    cameras: Query<&RayPick3d>,
-    scene: RayPickQuery3d<'_, '_>,
+    scene: PresentedScene<'_, '_>,
+    mut focus: Local<HashMap<WindowId, bool>>,
     mut stale: ResMut<StaleWindows>,
     mut hits: ResMut<WorldPointerHits3d>,
 ) {
@@ -225,8 +274,8 @@ fn query_world_pointer(
         .0
         .retain(|window, frame| pointer.frame_index(*window) == Some(*frame));
     hits.begin_batch(input.edges().len());
-    let mut focus = BTreeMap::new();
-    let mut previous = None::<(Vec2, PresentedRay3d, Option<RayPickHit3d>)>;
+    focus.clear();
+    let mut previous = None;
     for (index, edge) in input.edges().iter().enumerate() {
         let window = WindowId::new(edge.window.get());
         if let InputEdgeKind::Window(event) = edge.kind {
@@ -263,27 +312,21 @@ fn query_world_pointer(
         }) {
             continue;
         }
-        if let Some((last_position, ray, hit)) = previous
-            && ray.window == window
-            && last_position == position
+        let key = (window, position);
+        let (ray, scene_hit, occluder_distance) = if let Some((last, result)) = previous
+            && last == key
         {
-            hits.set(index, ray, hit);
-            continue;
-        }
-        let Some(ray) = pointer.ray_3d(window, position) else {
-            continue;
+            result
+        } else {
+            let Some(ray) = pointer.ray_3d(window, position) else {
+                continue;
+            };
+            let (scene_hit, occluder_distance) = scene.intersections(ray);
+            let result = (ray, scene_hit, occluder_distance);
+            previous = Some((key, result));
+            result
         };
-        let hit = cameras.get(ray.camera).ok().and_then(|options| {
-            let mut options = *options;
-            if let Some(far) = ray.far_distance
-                && far < options.max_distance
-            {
-                options.max_distance = far;
-            }
-            scene.cast(ray.ray, options)
-        });
-        hits.set(index, ray, hit);
-        previous = Some((position, ray, hit));
+        hits.set_with_occluder(index, ray, scene_hit, occluder_distance);
     }
 }
 

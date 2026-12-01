@@ -1,4 +1,7 @@
-use nara_physics3d::{Collider3d, CollisionGroups3d, Physics3dPlugin, Sensor3d};
+use nara_physics3d::{
+    Collider3d, CollisionGroups3d, Physics3dPlugin, PhysicsError, PhysicsPose3d, PhysicsWorld3d,
+    RigidBody3d, Sensor3d,
+};
 
 use super::super::SpringArmCollision3d;
 use super::*;
@@ -80,6 +83,109 @@ fn spring_cast_filters_and_shortens_immediately_as_contact_moves() {
 }
 
 #[test]
+fn default_sweep_skips_target_and_descendants_but_hits_the_parent_platform() {
+    let mut app = app();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let platform = world
+        .spawn((
+            RigidBody3d::Kinematic,
+            Transform3d::from_translation(Vec3::Z * 4.0),
+            Collider3d::Cuboid {
+                half_extents: Vec3::new(1.0, 1.0, 0.25),
+            },
+        ))
+        .id();
+    let target = world
+        .spawn((
+            ChildOf(platform),
+            Transform3d::from_translation(Vec3::NEG_Z * 4.0),
+            Collider3d::Sphere { radius: 0.5 },
+        ))
+        .id();
+    let joint = world.spawn(ChildOf(target)).id();
+    world.spawn((
+        ChildOf(joint),
+        Transform3d::from_translation(Vec3::Z * 2.0),
+        Collider3d::Sphere { radius: 0.25 },
+    ));
+    let mut arm = SpringArmCamera3d::new(target, Vec3::Z * 8.0);
+    arm.collision = Some(SpringArmCollision3d::default());
+    let camera = world.spawn((Camera3d::default(), arm)).id();
+    app.step_fixed(STEP).unwrap();
+    assert_vec(camera_at(&app, camera).translation, Vec3::Z * 3.45);
+}
+
+#[test]
+fn player_subtree_skips_capsule_and_sibling_weapon_but_hits_the_scene_wall() {
+    let mut app = app();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let scene = world.spawn(Transform3d::IDENTITY).id();
+    let player = world
+        .spawn((
+            ChildOf(scene),
+            Collider3d::CapsuleY {
+                half_height: 0.5,
+                radius: 0.3,
+            },
+        ))
+        .id();
+    let pivot = world.spawn((ChildOf(player), Transform3d::IDENTITY)).id();
+    world.spawn((
+        ChildOf(player),
+        Transform3d::from_translation(Vec3::Z * 2.0),
+        Collider3d::Sphere { radius: 0.25 },
+    ));
+    world.spawn((
+        ChildOf(scene),
+        Transform3d::from_translation(Vec3::Z * 5.0),
+        Collider3d::Cuboid {
+            half_extents: Vec3::new(1.0, 1.0, 0.25),
+        },
+    ));
+    let mut arm = SpringArmCamera3d::new(pivot, Vec3::Z * 8.0);
+    arm.collision = Some(SpringArmCollision3d {
+        exclude_root: Some(player),
+        ..Default::default()
+    });
+    let camera = world.spawn((Camera3d::default(), arm)).id();
+    app.step_fixed(STEP).unwrap();
+    assert_vec(camera_at(&app, camera).translation, Vec3::Z * 4.45);
+
+    // The single-body override makes the weapon solid again.
+    let world = app.world_mut().unwrap();
+    let mut arm = world.get_mut::<SpringArmCamera3d>(camera).unwrap();
+    arm.collision.as_mut().unwrap().filter.exclude = Some(player);
+    app.step_fixed(STEP).unwrap();
+    assert_vec(camera_at(&app, camera).translation, Vec3::Z * 1.45);
+}
+
+#[test]
+fn unrelated_cyclic_exclusion_root_leaves_target_collidable() {
+    let mut app = app();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let root = world.spawn_empty().id();
+    let child = world.spawn(ChildOf(root)).id();
+    world.entity_mut(root).insert(ChildOf(child));
+    let target = world
+        .spawn((
+            Transform3d::from_translation(Vec3::X * 3.0),
+            Collider3d::Sphere { radius: 0.3 },
+        ))
+        .id();
+    let mut arm = SpringArmCamera3d::new(target, Vec3::Z * 8.0);
+    arm.collision = Some(SpringArmCollision3d {
+        exclude_root: Some(root),
+        ..Default::default()
+    });
+    let camera = world.spawn((Camera3d::default(), arm)).id();
+    app.step_fixed(STEP).unwrap();
+    assert_vec(camera_at(&app, camera).translation, Vec3::X * 3.0);
+}
+
+#[test]
 fn spring_sweeps_from_the_damped_pivot_not_the_unsmoothed_target() {
     let mut app = app();
     app.add_plugin(Physics3dPlugin).unwrap();
@@ -109,4 +215,69 @@ fn spring_sweeps_from_the_damped_pivot_not_the_unsmoothed_target() {
         camera.abs_diff_eq(Vec3::new(predicted_pivot, 0.0, 4.45), 0.0005),
         "{camera:?}"
     );
+}
+
+#[test]
+fn invalid_sweep_keeps_the_last_length_and_recovers_when_repaired() {
+    let mut app = app();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let target = world.spawn(Transform3d::IDENTITY).id();
+    let wall = world
+        .spawn((
+            Transform3d::from_translation(Vec3::Z * 3.0),
+            Collider3d::Cuboid {
+                half_extents: Vec3::new(1.0, 1.0, 0.25),
+            },
+        ))
+        .id();
+    let mut arm = SpringArmCamera3d::new(target, Vec3::Z * 5.0);
+    arm.extension_damping = 0.0;
+    arm.collision = Some(SpringArmCollision3d::default());
+    let camera = world.spawn((Camera3d::default(), arm)).id();
+    app.step_fixed(STEP).unwrap();
+    let shortened = Vec3::Z * 2.45;
+    assert_vec(camera_at(&app, camera).translation, shortened);
+
+    app.world_mut().unwrap().despawn(wall);
+    for radius in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let world = app.world_mut().unwrap();
+        let mut arm = world.get_mut::<SpringArmCamera3d>(camera).unwrap();
+        arm.collision.as_mut().unwrap().radius = radius;
+        app.step_fixed(STEP).unwrap();
+        assert_vec(camera_at(&app, camera).translation, shortened);
+    }
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SpringArmCamera3d>(camera)
+        .unwrap()
+        .collision = Some(SpringArmCollision3d::default());
+    app.step_fixed(STEP).unwrap();
+    assert_vec(camera_at(&app, camera).translation, Vec3::Z * 5.0);
+}
+
+#[test]
+fn unrepresentable_sphere_bounds_at_a_distant_pivot_do_not_fault_the_rig() {
+    let mut app = app();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    // At 2^25, the sphere's radius rounds away on X, but the arm's displacement on Z is exact.
+    let pivot = Vec3::X * 33_554_432.0;
+    let offset = Vec3::Z * 5.0;
+    let target = world.spawn(Transform3d::from_translation(pivot)).id();
+    let mut arm = SpringArmCamera3d::new(target, offset);
+    let collision = SpringArmCollision3d::default();
+    arm.collision = Some(collision);
+    let camera = world.spawn((Camera3d::default(), arm)).id();
+    app.step_fixed(STEP).unwrap();
+    let sphere = Collider3d::Sphere {
+        radius: collision.radius,
+    };
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    let start = PhysicsPose3d::new(pivot, Quat::IDENTITY);
+    assert_eq!(
+        physics.cast_shape(&sphere, start, offset, collision.filter),
+        Err(PhysicsError::InvalidCollider)
+    );
+    assert_vec(camera_at(&app, camera).translation, pivot + offset);
 }

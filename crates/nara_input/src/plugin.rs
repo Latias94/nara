@@ -1,5 +1,6 @@
 use nara_app::{
-    App, CoreStage, FrameCleanup, FrameCleanupSet, FrameIntent, FrameIntentSet, Plugin, PluginError,
+    App, CoreStage, FrameCleanup, FrameCleanupSet, FrameIngress, FrameIntent, FrameIntentSet,
+    Plugin, PluginError,
 };
 use nara_ecs::{
     Res, ResMut,
@@ -66,7 +67,7 @@ impl Plugin for InputPlugin {
         app.configure_sets(
             CoreStage::First,
             (
-                InputSet::ProjectInput,
+                InputSet::ProjectInput.after(FrameIngress),
                 InputSet::CaptureInput,
                 InputSet::RouteUi,
                 InputSet::QueryWorldPointer,

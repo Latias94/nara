@@ -112,6 +112,21 @@ fn ray_and_shape_sweeps_return_hits_from_the_committed_world() {
         exclude: Some(wall),
         ..default
     };
+    let sweep = |filter, skip| {
+        physics
+            .cast_shape_with_predicate(
+                &ball,
+                PhysicsPose3d::IDENTITY,
+                Vec3::X * 10.0,
+                filter,
+                |entity| entity != skip,
+            )
+            .unwrap()
+            .map(|hit| hit.entity)
+    };
+    assert_eq!(sweep(sensors, sensor), Some(wall));
+    assert_eq!(sweep(sensors, wall), Some(sensor));
+    assert_eq!(sweep(except_wall, sensor), None);
     assert!(
         physics
             .cast_ray(Vec3::ZERO, Vec3::X, 10.0, except_wall)

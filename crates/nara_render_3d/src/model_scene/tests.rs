@@ -367,6 +367,81 @@ fn model_app(source: RuntimeAssetSource) -> App {
     app
 }
 
+#[cfg(feature = "physics")]
+#[test]
+fn spring_arm_excludes_model_primitives_and_the_owning_capsule_but_hits_the_scene_wall() {
+    use nara_app::FixedTime;
+    use nara_input::InputPlugin;
+    use nara_physics3d::{Collider3d, Physics3dPlugin, PhysicsPose3d, PhysicsWorld3d};
+
+    use crate::{CameraRig3dPlugin, SpringArmCamera3d, SpringArmCollision3d};
+
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    app.add_plugins((InputPlugin, Physics3dPlugin, CameraRig3dPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let level = world.spawn(Transform3d::IDENTITY).id();
+    let player = world
+        .spawn((
+            ChildOf(level),
+            Collider3d::CapsuleY {
+                half_height: 0.5,
+                radius: 0.3,
+            },
+        ))
+        .id();
+    let target = world.spawn(ChildOf(player)).id();
+    let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+    let mut scene = ModelScene3d::new(model);
+    scene.overrides.collider = Some(MeshColliderMode::Bounds);
+    scene.instantiate(world, target).unwrap();
+
+    world.spawn((
+        ChildOf(level),
+        Transform3d::from_translation(Vec3::Z * 3.0),
+        Collider3d::Cuboid {
+            half_extents: Vec3::new(1.0, 1.0, 0.25),
+        },
+    ));
+    let pivot = Vec3::Y * 0.25;
+    let mut arm = SpringArmCamera3d::new(target, Vec3::Z * 6.0);
+    arm.pivot_offset = pivot;
+    arm.collision = Some(SpringArmCollision3d {
+        exclude_root: Some(player),
+        ..Default::default()
+    });
+    let camera = world.spawn((Camera3d::default(), arm)).id();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let world = app.world();
+    let overlaps = world
+        .resource::<PhysicsWorld3d>()
+        .overlap_shape(
+            &Collider3d::Sphere { radius: 0.25 },
+            PhysicsPose3d::new(pivot, nara_core::Quat::IDENTITY),
+            Default::default(),
+        )
+        .unwrap();
+    assert!(overlaps.contains(&player));
+    assert!(
+        overlaps
+            .iter()
+            .any(|&entity| world.get::<MeshCollider3d>(entity).is_some())
+    );
+    let pose = world.get::<Transform3d>(camera).unwrap();
+    assert!(pose.translation.abs_diff_eq(pivot + Vec3::Z * 2.45, 1e-4));
+
+    // Explicitly excluding only the capsule allows the model primitive to block the arm.
+    let world = app.world_mut().unwrap();
+    let mut arm = world.get_mut::<SpringArmCamera3d>(camera).unwrap();
+    arm.collision.as_mut().unwrap().filter.exclude = Some(player);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(
+        app.world().get::<Transform3d>(camera).unwrap().translation,
+        pivot
+    );
+}
+
 fn update_until(app: &mut App, ready: impl Fn(&World) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

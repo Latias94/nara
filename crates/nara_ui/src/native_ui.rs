@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use fret_core::{ChangeSource, InputEvent, UiAction, input::UiCue};
+use fret_core::{ChangeSource, InputEvent, PointerId, UiAction, input::UiCue};
 use nara_app::{App, CoreStage::First, FrameIntent, PluginError};
 use nara_audio::{AudioBusId, AudioClip, AudioMixer};
 use nara_ecs::{
@@ -10,7 +10,10 @@ use nara_ecs::{
         message::{Message, MessageWriter},
     },
 };
-use nara_input::{GamepadRumble, InputEdgeKind, InputFrame, InputSeatId, InputSet};
+use nara_input::{
+    ButtonTransitionPhase, GamepadRumble, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
+    InputSet, TouchPhase,
+};
 use nara_render_core::{ViewDimension, gpu::RenderPassRegistry, graph::PassId};
 use nara_window::{Window, WindowCursorHint};
 
@@ -30,6 +33,10 @@ pub const WORLD_UI_PASS: PassId = PassId("fret.ui.world");
 /// Chooses the game input seat that owns the mounted UI.
 #[derive(Debug, Default, Clone, Copy, Resource)]
 pub struct UiInputSeat(pub InputSeatId);
+
+/// HUD hits which may belong to a pointer already captured by a world document.
+#[derive(Default, Resource)]
+struct UncapturedScreenEdges(Vec<usize>);
 
 /// Ready audio clips bound to authored Fret cue names.
 #[derive(Default, Resource)]
@@ -51,6 +58,7 @@ pub struct UiCueEvent {
 pub(crate) fn install(app: &mut App, ui: &Ui) -> Result<(), PluginError> {
     app.init_resource::<UiInputSeat>()?
         .init_resource::<UiSounds>()?
+        .init_resource::<UncapturedScreenEdges>()?
         .init_resource::<world::WorldUiRoutes>()?
         .add_message::<UiCueEvent>()?
         .add_systems(
@@ -89,6 +97,22 @@ impl Ui {
             return Err(error);
         }
         Ok(())
+    }
+}
+
+impl UiDocument {
+    fn captures_pointer(&self, id: PointerId) -> bool {
+        self.tree().pointer_capture(id).is_some()
+            || self
+                .tree()
+                .drag_session()
+                .is_some_and(|drag| drag.pointer() == id)
+    }
+
+    pub(crate) fn blur_world_input(&mut self) {
+        self.dispatch(InputEvent::WindowFocus(false));
+        // Fret retains the focused node across native window deactivation.
+        self.set_focus(None);
     }
 }
 
@@ -161,12 +185,17 @@ fn route_ui(
     mut input: ResMut<InputFrame>,
     mut windows: Query<(&Window, &mut WindowCursorHint)>,
     mut output: Output,
+    mut uncaptured: ResMut<UncapturedScreenEdges>,
 ) {
     if input.is_resolved() {
         return;
     }
     let mut surfaces = ui.surfaces.borrow_mut();
     let mut detached = ui.detached_routes.borrow_mut();
+    uncaptured.0.clear();
+    let has_world = surfaces
+        .values()
+        .any(|surface| !surface.world_presented.is_empty());
     for (&id, surface) in surfaces.iter_mut().rev() {
         output.drain(id, &mut surface.document, None);
         let presentation = surface
@@ -207,24 +236,39 @@ fn route_ui(
         }
     }
     for index in 0..input.edges().len() {
+        let mut claimed = input.is_consumed(index);
+        let continuation = screen_continuation(&input.edges()[index].kind).filter(|_| has_world);
         for (&id, surface) in surfaces.iter_mut().rev() {
             if surface.route_owner.is_none() {
                 continue;
             }
             let edge = &input.edges()[index];
+            let incidental =
+                continuation.filter(|(pointer, _)| !surface.document.captures_pointer(*pointer));
             let capture = match edge.kind {
                 InputEdgeKind::PointerButton {
-                    phase: nara_input::ButtonTransitionPhase::Released,
+                    phase: ButtonTransitionPhase::Released,
                     ..
                 } => surface.document.mouse_capture_button(),
                 _ => None,
             };
-            if surface.routing.route_edge(
-                edge,
-                input.is_consumed(index),
-                capture,
-                |event, gamepad| output.dispatch(id, &mut surface.document, event, gamepad),
-            ) {
+            if surface
+                .routing
+                .route_edge(edge, claimed, capture, |event, gamepad| {
+                    output.dispatch(id, &mut surface.document, event, gamepad)
+                })
+                && !claimed
+            {
+                claimed = true;
+                if let Some((pointer, release)) = incidental
+                    && !surface.document.captures_pointer(pointer)
+                {
+                    uncaptured.0.push(index);
+                    // Picking needs the release ray before world UI settles the capture.
+                    if release {
+                        continue;
+                    }
+                }
                 input.consume(index);
             }
         }
@@ -257,4 +301,28 @@ fn route_ui(
         }
     }
     detached.clear();
+}
+
+fn screen_continuation(kind: &InputEdgeKind) -> Option<(PointerId, bool)> {
+    match *kind {
+        InputEdgeKind::PointerMoved { pointer, .. } if pointer == InputPointerId::PRIMARY => {
+            Some((PointerId::Mouse, false))
+        }
+        InputEdgeKind::PointerButton {
+            pointer,
+            phase: ButtonTransitionPhase::Released,
+            ..
+        } if pointer == InputPointerId::PRIMARY => Some((PointerId::Mouse, true)),
+        InputEdgeKind::Touch {
+            id,
+            phase: TouchPhase::Moved,
+            ..
+        } => Some((PointerId::Touch(id), false)),
+        InputEdgeKind::Touch {
+            id,
+            phase: TouchPhase::Ended,
+            ..
+        } => Some((PointerId::Touch(id), true)),
+        _ => None,
+    }
 }

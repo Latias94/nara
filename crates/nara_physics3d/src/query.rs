@@ -3,7 +3,7 @@ use nara_core::Vec3;
 use rapier3d::{
     math::Pose,
     parry::query::ShapeCastOptions,
-    prelude::{QueryFilter, QueryPipeline, Ray, SharedShape},
+    prelude::{Collider, QueryFilter, QueryPipeline, Ray, SharedShape},
 };
 
 use crate::{
@@ -99,9 +99,39 @@ impl PhysicsWorld3d {
         displacement: Vec3,
         filter: PhysicsQueryFilter3d,
     ) -> Result<Option<ShapeHit3d>, PhysicsError> {
+        self.sweep(self.queries(filter), shape, pose, displacement)
+    }
+
+    /// Sweeps as in [`Self::cast_shape`], additionally requiring `include` to accept the
+    /// collider's ECS entity. Rejected colliders do not block hits farther along the sweep.
+    pub fn cast_shape_with_predicate(
+        &self,
+        shape: &Collider3d,
+        pose: PhysicsPose3d,
+        displacement: Vec3,
+        filter: PhysicsQueryFilter3d,
+        include: impl Fn(Entity) -> bool,
+    ) -> Result<Option<ShapeHit3d>, PhysicsError> {
+        let predicate = |handle, _: &Collider| self.collider_entity(handle).is_some_and(&include);
+        let query = self.queries(filter);
+        self.sweep(
+            query.with_filter(query.filter.predicate(&predicate)),
+            shape,
+            pose,
+            displacement,
+        )
+    }
+
+    fn sweep(
+        &self,
+        query: QueryPipeline<'_>,
+        shape: &Collider3d,
+        pose: PhysicsPose3d,
+        displacement: Vec3,
+    ) -> Result<Option<ShapeHit3d>, PhysicsError> {
         let shape = shape.native_shape()?;
         let pose = validate_sweep(&shape, pose, displacement)?;
-        let hit = self.queries(filter).cast_shape(
+        let hit = query.cast_shape(
             &pose,
             native_vector(displacement),
             shape.as_ref(),

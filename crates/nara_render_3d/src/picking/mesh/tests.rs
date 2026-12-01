@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use nara_asset::model::{Indices, MeshAsset, MeshAttributes, MeshTopology, SubMeshRange};
+use nara_asset::model::{
+    Indices, Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
+    MeshTopology, SubMeshRange,
+};
 use nara_core::{Quat, Ray3d, Vec3};
 use nara_ecs::{ChildOf, Entity, Schedule, World, bevy_ecs::system::SystemState};
 use nara_scene::spatial::{
@@ -9,7 +12,7 @@ use nara_scene::spatial::{
 };
 
 use super::{MeshPicker, Pickable3d, RayPickHit3d};
-use crate::Mesh3d;
+use crate::{Mesh3d, StandardMaterial, geometry::cuboid};
 
 fn triangle(positions: [Vec3; 3]) -> Mesh3d {
     Mesh3d(Arc::new(
@@ -290,4 +293,93 @@ fn rejects_nonfinite_limits_and_invalid_models_without_losing_small_finite_model
     assert_eq!(hit.entity, tiny);
     assert_eq!(hit.distance, 3.0);
     assert_eq!(hit.normal, Vec3::NEG_Z);
+}
+
+#[test]
+fn panel_occlusion_skips_blended_hidden_and_uncovered_geometry() {
+    let mut world = World::new();
+    let cube = Mesh3d(cuboid(Vec3::splat(2.0)).unwrap());
+    world.spawn((cube.clone(), Transform3d::from_translation(Vec3::NEG_Z)));
+    let bounds = place(&mut world, &plane(), Pickable3d::Bounds, 1.0);
+    world.spawn((
+        cube.clone(),
+        Transform3d::from_translation(Vec3::Z),
+        StandardMaterial(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                alpha_mode: MaterialAlphaMode::Blend,
+                ..Default::default()
+            })
+            .unwrap(),
+        )),
+    ));
+    let hidden = world
+        .spawn((Transform3d::IDENTITY, Visibility::Hidden))
+        .id();
+    world.spawn((
+        cube,
+        Transform3d::from_translation(Vec3::Z * 1.5),
+        ChildOf(hidden),
+    ));
+    propagate(&mut world);
+
+    // The marked triangle's AABB covers this pixel, but the triangle itself misses.
+    let ray = Ray3d::new(Vec3::new(0.75, 0.75, 3.0), Vec3::NEG_Z).unwrap();
+    let mut state = SystemState::<MeshPicker>::new(&mut world);
+    let picker = state.get(&world).unwrap();
+    assert_eq!(picker.cast(ray, 4.0).unwrap().entity, bounds);
+    assert_eq!(picker.occluder_distance(ray, 4.0), Some(3.0));
+}
+
+#[test]
+fn opaque_triangle_backfaces_follow_the_material_even_on_a_reflected_mesh() {
+    let mut world = World::new();
+    let entity = world
+        .spawn((
+            plane(),
+            Pickable3d::Triangles,
+            Transform3d {
+                translation: Vec3::Z,
+                scale: Vec3::new(-1.0, 1.0, 1.0),
+                ..Transform3d::IDENTITY
+            },
+        ))
+        .id();
+    propagate(&mut world);
+    let mut state = SystemState::<MeshPicker>::new(&mut world);
+    let ray = forward(Vec3::ZERO);
+    let picker = state.get(&world).unwrap();
+    assert_eq!(picker.cast(ray, 1.0).unwrap().entity, entity);
+    assert_eq!(picker.occluder_distance(ray, 1.0), None);
+    let front = Ray3d::new(Vec3::Z * 2.0, Vec3::NEG_Z).unwrap();
+    assert_eq!(picker.occluder_distance(front, 1.0), Some(1.0));
+
+    world.entity_mut(entity).insert(StandardMaterial(Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            double_sided: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    )));
+    assert_eq!(
+        state.get(&world).unwrap().occluder_distance(ray, 1.0),
+        Some(1.0)
+    );
+}
+
+#[test]
+fn sorted_bounds_keep_equal_reported_hit_distances_at_the_inclusive_limit() {
+    let mut world = World::new();
+    let mesh = plane();
+    let first = place(&mut world, &mesh, Pickable3d::Triangles, 0.25);
+    let second = place(&mut world, &mesh, Pickable3d::Triangles, 0.25);
+    let expected = first.min(second);
+    world
+        .entity_mut(expected)
+        .insert(Transform3d::from_translation(Vec3::Z * 0.5));
+    propagate(&mut world);
+
+    // Both exact entries round to the same f32 as the limit. Entity order resolves the tie.
+    let limit = 16_777_216.0;
+    let hit = cast(&mut world, forward(Vec3::NEG_Z * limit), limit).unwrap();
+    assert_eq!((hit.entity, hit.distance), (expected, limit));
 }

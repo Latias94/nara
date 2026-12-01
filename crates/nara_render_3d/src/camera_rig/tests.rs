@@ -10,7 +10,7 @@ use nara_input::{
     InputWindowEvent, InputWindowId, KeyCode, MouseButton, MouseWheelUnit, TouchPhase,
 };
 use nara_render_core::RenderTarget;
-use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility};
 use nara_window::{PrimaryWindowId, WindowId};
 
 use crate::{Camera3d, Render3dPlugin};
@@ -68,6 +68,16 @@ fn button(
 fn cursor(position: Vec2) -> InputEdgeKind {
     InputEdgeKind::PointerMoved {
         pointer: InputPointerId::PRIMARY,
+        position,
+    }
+}
+
+fn wheel(unit: MouseWheelUnit, lines_or_pixels: f32, position: Option<Vec2>) -> InputEdgeKind {
+    InputEdgeKind::Wheel {
+        pointer: InputPointerId::PRIMARY,
+        delta: Vec2::Y * lines_or_pixels,
+        unit,
+        phase: TouchPhase::Moved,
         position,
     }
 }
@@ -137,6 +147,32 @@ fn fly_commands_use_scene_forward_and_up_with_bounded_diagonal_boost() {
         pose.orientation() * Vec3::NEG_Z,
         Vec3::new(0.5_f32.cos(), 0.5_f32.sin(), 0.0),
     );
+}
+
+#[test]
+fn fly_wraps_large_finite_look_deltas_and_ignores_nonfinite_look() {
+    use std::f32::consts::TAU;
+
+    let fly = FlyCamera3d::default();
+    for delta in [f32::MAX, -f32::MAX] {
+        let mut pose = Transform3d {
+            rotation: Quat::from_rotation_y(0.75),
+            ..Default::default()
+        };
+        let look = |x| FlyCameraCommand3d {
+            look_delta: Vec2::new(x, 0.0),
+            ..Default::default()
+        };
+        fly.apply(&mut pose, look(delta), 0.0);
+        assert!(pose.rotation.is_normalized());
+        let expected = Quat::from_rotation_y(0.75 + delta % TAU);
+        assert_vec(pose.rotation * Vec3::NEG_Z, expected * Vec3::NEG_Z);
+        let wrapped = pose;
+        for invalid in [f32::NAN, f32::INFINITY] {
+            fly.apply(&mut pose, look(invalid), 0.0);
+            assert_eq!(pose, wrapped);
+        }
+    }
 }
 
 #[test]
@@ -421,13 +457,7 @@ fn orbit_zoom(partitions: &[Duration], unit: MouseWheelUnit, scroll: f32) -> f32
         &mut app,
         WINDOW,
         InputSeatId::PRIMARY,
-        [InputEdgeKind::Wheel {
-            pointer: InputPointerId::PRIMARY,
-            delta: Vec2::Y * scroll,
-            unit,
-            phase: TouchPhase::Moved,
-            position: None,
-        }],
+        [wheel(unit, scroll, Some(Vec2::ZERO))],
     );
     for &step in partitions {
         app.update_with_delta(step).unwrap();
@@ -444,6 +474,77 @@ fn orbit_wheel_zoom_damps_independently_of_frame_partition() {
     let twice = orbit_zoom(&[STEP, STEP], MouseWheelUnit::Lines, 2.0);
     assert!((once - twice).abs() < 1e-4);
     assert!((once - orbit_zoom(&[STEP * 2], MouseWheelUnit::Pixels, 80.0)).abs() < 1e-4);
+}
+
+#[test]
+fn orbit_zoom_requires_a_located_scroll_unclaimed_by_the_hud() {
+    let (mut app, _, camera) = orbit_fixture();
+    consume_on_both_schedules(
+        &mut app,
+        |edge| matches!(edge.kind, InputEdgeKind::Wheel { position: Some(at), .. } if at == Vec2::X),
+    );
+    let scroll = || wheel(MouseWheelUnit::Lines, 1.0, None);
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [scroll(), cursor(Vec2::X), scroll()],
+    );
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world().get::<OrbitCamera3d>(camera).unwrap().distance,
+        10.0
+    );
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [cursor(Vec2::Y), scroll()],
+    );
+    app.step_fixed(STEP).unwrap();
+    assert!(app.world().get::<OrbitCamera3d>(camera).unwrap().distance < 10.0);
+}
+
+#[test]
+fn hidden_rigs_hold_their_pose_and_discard_held_controls() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let target = world.spawn(Transform3d::IDENTITY).id();
+    let mut orbit = OrbitCamera3d::default();
+    orbit.target = Some(target);
+    let cameras = [
+        world
+            .spawn((Camera3d::default(), FlyCamera3d::default()))
+            .id(),
+        world.spawn((Camera3d::default(), orbit)).id(),
+        world
+            .spawn((Camera3d::default(), SpringArmCamera3d::new(target, Vec3::Z)))
+            .id(),
+    ];
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [key(KeyCode::KeyW, Pressed)],
+    );
+    app.update_with_delta(STEP).unwrap();
+    let visible = cameras.map(|camera| camera_at(&app, camera));
+    let world = app.world_mut().unwrap();
+    for camera in cameras {
+        world.entity_mut(camera).insert(Visibility::Hidden);
+    }
+    world.get_mut::<Transform3d>(target).unwrap().translation = Vec3::X;
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(cameras.map(|camera| camera_at(&app, camera)), visible);
+
+    let world = app.world_mut().unwrap();
+    for camera in cameras {
+        world.entity_mut(camera).insert(Visibility::Visible);
+    }
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(camera_at(&app, cameras[0]), visible[0]);
+    assert_eq!(camera_at(&app, cameras[1]).translation.x, 1.0);
+    assert!(camera_at(&app, cameras[2]).translation.x > 0.0);
 }
 
 fn spring_follow(partitions: &[Duration]) -> Vec3 {

@@ -35,8 +35,8 @@ pub mod runtime_integration {
     pub use crate::frame::build_window_overlay_frame_packet;
     pub use crate::view::RenderExtractSet;
     pub use crate::world_pointer::{
-        WorldPointerHits3d, clear_presented_window_frame, clear_presented_world_frame,
-        publish_presented_world_frame,
+        PresentedDepthPanels, WorldPointerHits3d, clear_presented_window_frame,
+        clear_presented_world_frame, publish_presented_world_frame,
     };
 }
 

@@ -1,3 +1,5 @@
+use std::f32::consts::TAU;
+
 use nara_core::{Vec2, Vec3};
 use nara_ecs::Component;
 use nara_input::{InputFrame, InputSeatId, InputWindowId};
@@ -68,8 +70,12 @@ impl FlyCamera3d {
                 forward.y.atan2(horizontal) + command.look_delta.y,
                 self.pitch_limit,
             );
-            rotation = view_rotation(yaw + command.look_delta.x, pitch);
-            pose.rotation = rotation;
+            let yaw = (yaw + command.look_delta.x % TAU) % TAU;
+            let next = view_rotation(yaw, pitch);
+            if next.is_finite() {
+                rotation = next;
+                pose.rotation = rotation;
+            }
         }
         if command.movement.is_finite() {
             let axes = command.movement.clamp(Vec3::NEG_ONE, Vec3::ONE);

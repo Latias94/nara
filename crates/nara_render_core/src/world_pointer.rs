@@ -157,13 +157,17 @@ pub struct WorldRayHit3d {
     pub distance: f32,
 }
 
-/// Frame-local 3D pointer projections and optional scene occluders, indexed by input edge.
-///
-/// A query producer writes this before world UI routing. Both the world UI and the scene
-/// dispatcher then observe the same projection and closest scene intersection.
+/// Frame-local 3D pointer projections, gameplay hits, and panel occlusion distances by input edge.
 #[derive(Default, Resource)]
 pub struct WorldPointerHits3d {
-    edges: Vec<Option<(PresentedRay3d, Option<WorldRayHit3d>)>>,
+    edges: Vec<Option<PointerHit>>,
+}
+
+#[derive(Clone, Copy)]
+struct PointerHit {
+    ray: PresentedRay3d,
+    scene_hit: Option<WorldRayHit3d>,
+    occluder_distance: Option<f32>,
 }
 
 impl WorldPointerHits3d {
@@ -172,15 +176,91 @@ impl WorldPointerHits3d {
         self.edges.resize(edges, None);
     }
 
+    /// Publishes a gameplay hit when the producer has no panel depth query.
     pub fn set(&mut self, edge: usize, ray: PresentedRay3d, hit: Option<WorldRayHit3d>) {
+        self.set_with_occluder(edge, ray, hit, None);
+    }
+
+    /// Publishes both queries against the same ray. Either query can independently miss.
+    pub fn set_with_occluder(
+        &mut self,
+        edge: usize,
+        ray: PresentedRay3d,
+        scene_hit: Option<WorldRayHit3d>,
+        occluder_distance: Option<f32>,
+    ) {
         if let Some(entry) = self.edges.get_mut(edge) {
-            *entry = Some((ray, hit));
+            *entry = Some(PointerHit {
+                ray,
+                scene_hit,
+                occluder_distance: occluder_distance.filter(|d| d.is_finite() && *d >= 0.0),
+            });
         }
     }
 
+    /// Returns the presented ray and the closest hit allowed by the camera's gameplay filters.
     #[must_use]
     pub fn get(&self, edge: usize) -> Option<(PresentedRay3d, Option<WorldRayHit3d>)> {
-        self.edges.get(edge).copied().flatten()
+        let hit = self.edges.get(edge)?.as_ref()?;
+        Some((hit.ray, hit.scene_hit))
+    }
+
+    /// Returns the closest solid physics or visible opaque-mesh hit for an input edge.
+    #[must_use]
+    pub fn occluder_distance(&self, edge: usize) -> Option<f32> {
+        self.edges.get(edge)?.as_ref()?.occluder_distance
+    }
+}
+
+/// The views that displayed at least one depth-tested world panel in a presented frame.
+///
+/// Each window's presentation hook replaces its view list after a successful present.
+#[derive(Debug, Default, Resource)]
+pub struct PresentedDepthPanels {
+    windows: BTreeMap<WindowId, DepthPanelPresentation>,
+}
+
+#[derive(Debug, Default)]
+struct DepthPanelPresentation {
+    frame_index: u64,
+    views: Vec<RenderViewId>,
+}
+
+impl PresentedDepthPanels {
+    /// Publishes the depth-panel views for one successfully presented window frame.
+    pub fn publish(
+        world: &mut World,
+        window: WindowId,
+        frame_index: u64,
+        views: impl IntoIterator<Item = RenderViewId>,
+    ) {
+        let mut views = views.into_iter().peekable();
+        if views.peek().is_none() {
+            Self::clear(world, window);
+            return;
+        }
+        let mut panels = world.get_resource_or_init::<Self>();
+        let presentation = panels.windows.entry(window).or_default();
+        presentation.frame_index = frame_index;
+        presentation.views.clear();
+        presentation.views.extend(views);
+        presentation.views.sort_unstable();
+        presentation.views.dedup();
+    }
+
+    /// Clears all depth-panel registrations for one window.
+    pub fn clear(world: &mut World, window: WindowId) {
+        if let Some(mut panels) = world.get_resource_mut::<Self>() {
+            panels.windows.remove(&window);
+        }
+    }
+
+    /// Returns whether this exact presented view needs independent scene occlusion testing.
+    #[must_use]
+    pub fn contains(&self, window: WindowId, frame_index: u64, view: RenderViewId) -> bool {
+        self.windows.get(&window).is_some_and(|panels| {
+            panels.frame_index == frame_index && panels.views.binary_search(&view).is_ok()
+        })
     }
 }
 
@@ -334,12 +414,14 @@ pub fn publish_presented_world_frame(
         );
     } else {
         presented.windows.remove(&window.id);
+        PresentedDepthPanels::clear(world, window.id);
     }
 }
 
 /// Clears picking when the host suspends, closes, or otherwise retires the displayed target.
 pub fn clear_presented_world_frame(world: &mut World) {
     world.remove_resource::<PresentedWorldFrames>();
+    world.remove_resource::<PresentedDepthPanels>();
 }
 
 /// Retires the displayed geometry for a single window.
@@ -347,11 +429,13 @@ pub fn clear_presented_window_frame(world: &mut World, window: WindowId) {
     if let Some(mut presented) = world.get_resource_mut::<PresentedWorldFrames>() {
         presented.windows.remove(&window);
     }
+    PresentedDepthPanels::clear(world, window);
 }
 
 pub(crate) fn invalidate_window_presentation(
     events: Option<Res<WindowEvents>>,
     presented: Option<ResMut<PresentedWorldFrames>>,
+    panels: Option<ResMut<PresentedDepthPanels>>,
     windows: Query<&Window>,
     canvas: Option<Res<WorldCanvas>>,
 ) {
@@ -370,6 +454,14 @@ pub(crate) fn invalidate_window_presentation(
                     })
                 })
         });
+        if let Some(mut panels) = panels {
+            panels.windows.retain(|window, panel| {
+                presented
+                    .windows
+                    .get(window)
+                    .is_some_and(|frame| frame.frame_index == panel.frame_index)
+            });
+        }
     }
 }
 

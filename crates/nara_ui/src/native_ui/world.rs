@@ -1,25 +1,25 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fret_core::{InputEvent, PointerButton, PointerId};
 use nara_core::Vec2;
-use nara_ecs::{DetectChangesMut, NonSend, Query, Res, ResMut, Resource, SystemParam};
+use nara_ecs::{DetectChangesMut, Local, NonSend, Query, Res, ResMut, Resource, SystemParam};
 use nara_input::{
     ButtonTransitionPhase, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
     InputWindowEvent, TouchPhase,
 };
 use nara_render_core::{
-    PresentedRay3d, RenderViewId, WorldPointer, WorldRayHit3d,
-    runtime_integration::WorldPointerHits3d,
+    PresentedRay3d, RenderViewId, WorldPointer, runtime_integration::WorldPointerHits3d,
 };
 use nara_window::{Window, WindowCursorHint, WindowId};
 
 use crate::{
-    Ui, UiDocument, UiId, UiSurfaceMode,
+    Ui, UiId, UiSurfaceMode,
     input_route::{cursor_hint, mouse_button, wheel_delta},
+    overlay::PanelOrder,
     surface::Surface,
 };
 
-use super::{Output, UiInputSeat};
+use super::{Output, UiInputSeat, UncapturedScreenEdges};
 
 #[derive(Default, Resource)]
 pub(super) struct WorldUiRoutes {
@@ -27,13 +27,20 @@ pub(super) struct WorldUiRoutes {
     active: BTreeMap<(WindowId, Pointer), Route>,
     stale: BTreeMap<WindowId, u64>,
     dirty_cursors: BTreeSet<WindowId>,
-    candidates: Vec<Candidate>,
 }
 
 #[derive(SystemParam)]
 pub(super) struct Projection<'w, 's> {
     pointer: WorldPointer<'w, 's>,
     queries: Option<Res<'w, WorldPointerHits3d>>,
+    screen: Res<'w, UncapturedScreenEdges>,
+    scratch: Local<'s, RouteScratch>,
+}
+
+#[derive(Default)]
+struct RouteScratch {
+    focus: HashMap<WindowId, bool>,
+    candidates: Vec<Candidate>,
 }
 
 type Surfaces = BTreeMap<UiId, Surface>;
@@ -64,9 +71,8 @@ struct Route {
 
 #[derive(Clone, Copy)]
 struct Candidate {
-    ui: UiId,
+    order: PanelOrder,
     point: Vec2,
-    distance: f32,
 }
 
 enum Intent {
@@ -101,11 +107,14 @@ pub(super) fn route_world_ui(
     mut input: ResMut<InputFrame>,
     mut routes: ResMut<WorldUiRoutes>,
     mut windows: Query<(&Window, &mut WindowCursorHint)>,
-    projection: Projection<'_, '_>,
+    mut projection: Projection<'_, '_>,
     mut output: Output,
 ) {
     if input.is_resolved() {
         return;
+    }
+    for &index in &projection.screen.0 {
+        input.consume(index);
     }
     let mut surfaces = ui.surfaces.borrow_mut();
     if routes.active.is_empty()
@@ -120,9 +129,11 @@ pub(super) fn route_world_ui(
         active,
         stale,
         dirty_cursors,
-        candidates,
     } = &mut *routes;
     let seat_changed = std::mem::replace(old_seat, seat.0) != seat.0;
+    if seat_changed {
+        blur_presented(&mut surfaces, &mut output, None);
+    }
     stale.retain(|window, frame| projection.pointer.frame_index(*window) == Some(*frame));
     active.retain(|&(window, pointer), route| {
         let valid = !seat_changed
@@ -133,14 +144,17 @@ pub(super) fn route_world_ui(
                 })
             });
         if !valid {
-            exit(&mut surfaces, &mut output, pointer, *route);
+            if !seat_changed {
+                exit(&mut surfaces, &mut output, pointer, *route);
+            }
             if pointer == Pointer::Mouse {
                 dirty_cursors.insert(window);
             }
         }
         valid
     });
-    let mut focus = BTreeMap::new();
+    let RouteScratch { focus, candidates } = &mut *projection.scratch;
+    focus.clear();
     for index in 0..input.edges().len() {
         let edge = &input.edges()[index];
         let window = WindowId::new(edge.window.get());
@@ -150,6 +164,16 @@ pub(super) fn route_world_ui(
             } else if let Some(frame) = projection.pointer.frame_index(window) {
                 stale.insert(window, frame);
             }
+            let lost = matches!(
+                event,
+                InputWindowEvent::Focused(false)
+                    | InputWindowEvent::CloseRequested
+                    | InputWindowEvent::SurfaceRetired
+            );
+            if lost {
+                focus.insert(window, false);
+                blur_presented(&mut surfaces, &mut output, Some(window));
+            }
             if event != InputWindowEvent::Focused(true) {
                 if active.contains_key(&(window, Pointer::Mouse)) {
                     dirty_cursors.insert(window);
@@ -158,7 +182,9 @@ pub(super) fn route_world_ui(
                     if tracked_window != window {
                         return true;
                     }
-                    exit(&mut surfaces, &mut output, pointer, *route);
+                    if !lost {
+                        exit(&mut surfaces, &mut output, pointer, *route);
+                    }
                     false
                 });
             }
@@ -172,51 +198,72 @@ pub(super) fn route_world_ui(
         };
         let key = (window, pointer);
         let old = active.remove(&key);
-        let available = !input.is_consumed(index)
-            && !stale.contains_key(&window)
+        let available = !stale.contains_key(&window)
             && !matches!(intent, Intent::Cancel)
             && *focus.entry(window).or_insert_with(|| {
                 windows
                     .iter()
                     .any(|(candidate, _)| candidate.id == window && candidate.focused)
             });
-        if let Some(position) = position.filter(|_| available) {
-            let mut batch = Batch {
-                surfaces: &mut surfaces,
-                output: &mut output,
-                pointer,
-                intent: &intent,
-                seat: seat.0,
-            };
-            let query = match projection.queries.as_ref() {
-                Some(queries) => queries.get(index),
-                None => projection
+        let claimed = input.is_consumed(index);
+        let captured = old.filter(|route| route.captured);
+        let continues = captured.is_some() && projection.screen.0.binary_search(&index).is_ok();
+        let position = position.filter(|_| available && (!claimed || continues));
+        let query = position.and_then(|position| match &projection.queries {
+            Some(queries) => queries
+                .get(index)
+                .map(|(ray, _)| (ray, queries.occluder_distance(index))),
+            None => projection
+                .pointer
+                .ray_3d(window, position)
+                .map(|ray| (ray, None)),
+        });
+        let mut batch = Batch {
+            surfaces: &mut surfaces,
+            output: &mut output,
+            pointer,
+            intent: &intent,
+            seat: seat.0,
+        };
+        let (next, consumed) = if !available {
+            if let Some(route) = old {
+                exit(batch.surfaces, batch.output, pointer, route);
+            }
+            (None, false)
+        } else if let Some(route) = captured {
+            let ray = position.and_then(|position| {
+                projection
                     .pointer
-                    .ray_3d(window, position)
-                    .map(|ray| (ray, None)),
-            };
-            let (next, consumed) = if let Some(route) = old.filter(|route| route.captured) {
-                let ray = projection
-                    .pointer
-                    .captured_ray_3d(window, route.view, position);
-                batch.captured(route, ray, query)
-            } else {
-                batch.hover(old, query, candidates)
-            };
-            if let Some(next) = next {
-                active.insert(key, next);
+                    .captured_ray_3d(window, route.view, position)
+            });
+            batch.captured(route, ray, query, continues)
+        } else {
+            batch.hover(old, query, candidates)
+        };
+        if available
+            && (claimed || position.is_some())
+            && matches!(intent, Intent::Down(PointerButton::Primary))
+        {
+            // A HUD claim or a press passed on to the scene has no world document owner.
+            let owner = next.filter(|_| consumed).map(|route| route.ui);
+            for (&id, surface) in surfaces.iter_mut() {
+                if Some(id) != owner
+                    && surface.world_presented.contains_key(&window)
+                    && surface.document.tree().focused().is_some()
+                {
+                    surface.document.set_focus(None);
+                    output.drain(id, &mut surface.document, None);
+                }
             }
-            if consumed {
-                input.consume(index);
-            }
-            if pointer == Pointer::Mouse && (old.is_some() || next.is_some()) {
-                dirty_cursors.insert(window);
-            }
-        } else if let Some(route) = old {
-            exit(&mut surfaces, &mut output, pointer, route);
-            if pointer == Pointer::Mouse {
-                dirty_cursors.insert(window);
-            }
+        }
+        if let Some(next) = next {
+            active.insert(key, next);
+        }
+        if consumed {
+            input.consume(index);
+        }
+        if pointer == Pointer::Mouse && (old.is_some() || next.is_some()) {
+            dirty_cursors.insert(window);
         }
     }
     for (window, mut hint) in &mut windows {
@@ -231,12 +278,26 @@ pub(super) fn route_world_ui(
             let cursor = surface.routing.cursor();
             (owned && cursor != WindowCursorHint::Inherit).then_some(cursor)
         });
-        let world_cursor = active
-            .get(&(window.id, Pointer::Mouse))
-            .map(|route| route.cursor);
-        hint.set_if_neq(screen_cursor.or(world_cursor).unwrap_or_default());
+        let route = active.get(&(window.id, Pointer::Mouse));
+        let cursor = route
+            .filter(|route| route.captured)
+            .map(|route| route.cursor)
+            .or(screen_cursor)
+            .or_else(|| route.map(|route| route.cursor));
+        hint.set_if_neq(cursor.unwrap_or_default());
     }
     dirty_cursors.clear();
+}
+
+fn blur_presented(surfaces: &mut Surfaces, output: &mut Output, window: Option<WindowId>) {
+    for (&id, surface) in surfaces.iter_mut() {
+        if !surface.world_presented.is_empty()
+            && window.is_none_or(|window| surface.world_presented.contains_key(&window))
+        {
+            surface.document.blur_world_input();
+            output.drain(id, &mut surface.document, None);
+        }
+    }
 }
 
 struct Batch<'a, 'w> {
@@ -252,39 +313,68 @@ impl Batch<'_, '_> {
         &mut self,
         route: Route,
         ray: Option<PresentedRay3d>,
-        query: Option<(PresentedRay3d, Option<WorldRayHit3d>)>,
+        query: Option<(PresentedRay3d, Option<f32>)>,
+        screen_claimed: bool,
     ) -> (Option<Route>, bool) {
-        let hit = ray.and_then(|ray| {
-            self.surfaces
-                .get(&route.ui)?
-                .presented_world_mode(ray)?
-                .project_world_ray(ray.ray, false)
-        });
-        let Some(hit) = hit else {
+        let Some(surface) = self.surfaces.get(&route.ui) else {
+            return (None, false);
+        };
+        if self.pointer == Pointer::Mouse
+            && let Intent::Down(button) | Intent::Up(button) = self.intent
+            && surface
+                .document
+                .mouse_capture_button()
+                .is_some_and(|held| held != *button)
+        {
+            return (Some(route), false);
+        }
+        let Some((capture_ray, hit)) = ray.and_then(|ray| {
+            Candidate::project(route.ui, surface, ray, false).map(|hit| (ray, hit))
+        }) else {
+            if matches!(self.intent, Intent::Wheel(_)) {
+                return (Some(route), false);
+            }
+            if ray.is_some() && matches!(self.intent, Intent::Move) {
+                return (Some(route), true);
+            }
             exit(self.surfaces, self.output, self.pointer, route);
             return (None, true);
         };
-        if matches!(self.intent, Intent::Up(_))
-            && !query.is_some_and(|(ray, occluder)| {
-                ray.view == route.view
-                    && self
-                        .surfaces
-                        .get(&route.ui)
-                        .and_then(|surface| candidate_for(route.ui, surface, ray, occluder))
-                        .is_some()
-            })
-        {
-            exit(self.surfaces, self.output, self.pointer, route);
-            return (None, true);
+        let mut released_outside = false;
+        if matches!(self.intent, Intent::Up(_)) {
+            // The capture ray extends beyond its viewport. Only the topmost view can receive a click.
+            let in_bounds = Candidate::project(route.ui, surface, capture_ray, true).is_some();
+            let in_view = query.is_some_and(|(ray, _)| ray.view == route.view);
+            released_outside = !in_view || !in_bounds;
+            if (in_bounds && (screen_claimed || !in_view))
+                || query.is_some_and(|(ray, occluder)| {
+                    (ray.view == route.view && hit.occluded(occluder))
+                        || self.surfaces.iter().any(|(&id, surface)| {
+                            (id != route.ui || ray.view != route.view)
+                                && Candidate::visible(id, surface, ray, occluder).is_some_and(
+                                    |other| {
+                                        ray.view != route.view
+                                            || other.order.front_to_back(&hit.order).is_lt()
+                                    },
+                                )
+                        })
+                })
+            {
+                exit(self.surfaces, self.output, self.pointer, route);
+                return (None, true);
+            }
         }
-        let next = self.dispatch(route.ui, route.view, Vec2::new(hit.x, hit.y), Some(route));
-        ((!self.touch_ended()).then_some(next).flatten(), true)
+        let next = self.dispatch(route.ui, route.view, hit.point, Some(route));
+        (
+            next.filter(|next| !self.touch_ended() && (next.captured || !released_outside)),
+            true,
+        )
     }
 
     fn hover(
         &mut self,
         old: Option<Route>,
-        query: Option<(PresentedRay3d, Option<WorldRayHit3d>)>,
+        query: Option<(PresentedRay3d, Option<f32>)>,
         candidates: &mut Vec<Candidate>,
     ) -> (Option<Route>, bool) {
         if let Some((ray, occluder)) = query {
@@ -292,18 +382,13 @@ impl Batch<'_, '_> {
             candidates.extend(
                 self.surfaces
                     .iter()
-                    .filter_map(|(&ui, surface)| candidate_for(ui, surface, ray, occluder)),
+                    .filter_map(|(&ui, surface)| Candidate::visible(ui, surface, ray, occluder)),
             );
-            candidates.sort_unstable_by(|lhs, rhs| {
-                lhs.distance
-                    .total_cmp(&rhs.distance)
-                    .then_with(|| rhs.ui.cmp(&lhs.ui))
-            });
+            candidates.sort_unstable_by(|lhs, rhs| lhs.order.front_to_back(&rhs.order));
             for &candidate in candidates.iter() {
-                let previous = old.filter(|old| old.ui == candidate.ui && old.view == ray.view);
-                if let Some(route) =
-                    self.dispatch(candidate.ui, ray.view, candidate.point, previous)
-                {
+                let ui = candidate.order.ui;
+                let previous = old.filter(|old| old.ui == ui && old.view == ray.view);
+                if let Some(route) = self.dispatch(ui, ray.view, candidate.point, previous) {
                     if let Some(old) = old.filter(|old| old.ui != route.ui) {
                         exit(self.surfaces, self.output, self.pointer, old);
                     }
@@ -334,14 +419,16 @@ impl Batch<'_, '_> {
             self.intent.event(id, point, from),
             None,
         );
-        let captured = captures(&surface.document, id);
+        let captured = surface.document.captures_pointer(id);
         if !captured && !response.consumed {
-            self.output.dispatch(
-                ui,
-                &mut surface.document,
-                InputEvent::PointerCancel { id },
-                None,
-            );
+            if previous.is_none_or(|route| !route.captured) {
+                self.output.dispatch(
+                    ui,
+                    &mut surface.document,
+                    InputEvent::PointerCancel { id },
+                    None,
+                );
+            }
             return None;
         }
         Some(Route {
@@ -361,42 +448,40 @@ impl Batch<'_, '_> {
     }
 }
 
-fn candidate_for(
-    ui: UiId,
-    surface: &Surface,
-    ray: PresentedRay3d,
-    occluder: Option<WorldRayHit3d>,
-) -> Option<Candidate> {
-    let mode = surface.presented_world_mode(ray)?;
-    let hit = mode.intersect_world_ray(ray.ray)?;
-    if ray.far_distance.is_some_and(|far| hit.distance > far) {
-        return None;
-    }
-    if matches!(
-        mode,
-        UiSurfaceMode::WorldSpace3d {
-            depth_test: true,
-            ..
+impl Candidate {
+    fn project(ui: UiId, surface: &Surface, ray: PresentedRay3d, clipped: bool) -> Option<Self> {
+        let mode = surface.presented_world_mode(ray)?;
+        let UiSurfaceMode::WorldSpace3d { depth_test, .. } = mode else {
+            return None;
+        };
+        let hit = mode.project_world_ray(ray.ray, clipped)?;
+        if clipped && ray.far_distance.is_some_and(|far| hit.distance > far) {
+            return None;
         }
-    ) && occluder.is_some_and(|occluder| {
-        let tolerance = 8.0 * f32::EPSILON * hit.distance.max(1.0);
-        hit.distance > occluder.distance + tolerance
-    }) {
-        return None;
+        Some(Self {
+            order: PanelOrder {
+                ui,
+                depth_test,
+                distance: f64::from(hit.distance),
+            },
+            point: Vec2::new(hit.x, hit.y),
+        })
     }
-    Some(Candidate {
-        ui,
-        point: Vec2::new(hit.x, hit.y),
-        distance: hit.distance,
-    })
-}
 
-fn captures(document: &UiDocument, id: PointerId) -> bool {
-    document.tree().pointer_capture(id).is_some()
-        || document
-            .tree()
-            .drag_session()
-            .is_some_and(|drag| drag.pointer() == id)
+    fn visible(
+        ui: UiId,
+        surface: &Surface,
+        ray: PresentedRay3d,
+        occluder: Option<f32>,
+    ) -> Option<Self> {
+        Self::project(ui, surface, ray, true).filter(|hit| !hit.occluded(occluder))
+    }
+
+    fn occluded(self, occluder: Option<f32>) -> bool {
+        let distance = self.order.distance;
+        let tolerance = f64::from(8.0 * f32::EPSILON) * distance.max(1.0);
+        self.order.depth_test && occluder.is_some_and(|t| distance > f64::from(t) + tolerance)
+    }
 }
 
 fn exit(surfaces: &mut Surfaces, output: &mut Output, pointer: Pointer, route: Route) {

@@ -26,6 +26,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_projection(Mat4::IDENTITY)
+    }
+
+    fn with_projection(projection: Mat4) -> Self {
         let runtime = RuntimeInstance::start(App::new()).unwrap();
         let generation = runtime.generation();
         runtime.finish().unwrap();
@@ -38,6 +42,8 @@ impl Fixture {
             RayPick3dPlugin,
         ))
         .unwrap();
+        #[cfg(feature = "physics")]
+        app.add_plugin(nara_physics3d::Physics3dPlugin).unwrap();
         app.add_systems(
             First,
             consume_screen_pointer_moves.in_set(InputSet::RouteUi),
@@ -65,7 +71,7 @@ impl Fixture {
             camera_entity: camera,
             target: RenderTarget::PrimaryWindow,
             viewport: ViewportRect::new(0, 0, 100, 100).unwrap(),
-            mapping: ViewMapping3d::new(Mat4::IDENTITY).unwrap().into(),
+            mapping: ViewMapping3d::new(projection).unwrap().into(),
             order: 0,
             load: ViewLoadOp::Clear(Color::BLACK),
         });
@@ -87,6 +93,27 @@ impl Fixture {
             camera,
             view,
         }
+    }
+
+    fn present_depth_panel(&mut self) {
+        PresentedDepthPanels::publish(
+            self.app.world_mut().unwrap(),
+            WindowId::PRIMARY,
+            1,
+            [self.view],
+        );
+    }
+
+    fn hits(&self) -> &WorldPointerHits3d {
+        self.app.world().resource::<WorldPointerHits3d>()
+    }
+
+    fn move_mesh_to_z(&mut self, depth: f32) {
+        let world = self.app.world_mut().unwrap();
+        world
+            .entity_mut(self.mesh)
+            .insert(Transform3d::from_translation(Vec3::Z * depth));
+        self.app.step_fixed(Duration::from_millis(17)).unwrap();
     }
 
     fn send(
@@ -237,4 +264,160 @@ fn consumed_edges_and_retired_geometry_do_not_pick_the_scene() {
             .send(true, [button(Pressed, CENTER), button(Released, CENTER)])
             .is_empty()
     );
+}
+
+#[test]
+fn unmarked_wall_occludes_button_edges_without_a_pick_camera_and_after_camera_despawn() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    let mut fixture = Fixture::new();
+    let world = fixture.app.world_mut().unwrap();
+    world.entity_mut(fixture.mesh).remove::<Pickable3d>();
+    world.entity_mut(fixture.camera).remove::<RayPick3d>();
+    fixture.present_depth_panel();
+
+    for exact in [false, true] {
+        if exact {
+            fixture
+                .app
+                .world_mut()
+                .unwrap()
+                .entity_mut(fixture.camera)
+                .despawn();
+        }
+        let events = fixture.send(exact, [button(Pressed, CENTER), button(Released, CENTER)]);
+        assert!(events.is_empty());
+        for index in 0..2 {
+            let (ray, scene_hit) = fixture.hits().get(index).unwrap();
+            assert_eq!((ray.camera, ray.view), (fixture.camera, fixture.view));
+            assert_eq!(scene_hit, None);
+            assert_eq!(fixture.hits().occluder_distance(index), Some(0.25));
+        }
+    }
+}
+
+#[test]
+fn short_gameplay_range_and_presented_far_clip_bound_their_own_queries() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    let mut fixture = Fixture::new();
+    let world = fixture.app.world_mut().unwrap();
+    world
+        .get_mut::<RayPick3d>(fixture.camera)
+        .unwrap()
+        .max_distance = 0.125;
+    fixture.present_depth_panel();
+    // The orthographic ray runs from z=1 to z=0 and the box extends 0.25 toward the camera.
+    for (center_z, expected) in [(0.5, Some(0.25)), (-0.25, Some(1.0)), (-0.5, None)] {
+        fixture.move_mesh_to_z(center_z);
+        let events = fixture.send(true, [button(Pressed, CENTER), button(Released, CENTER)]);
+        assert!(events.is_empty());
+        for index in 0..2 {
+            let (ray, scene_hit) = fixture.hits().get(index).unwrap();
+            assert_eq!(ray.far_distance, Some(1.0));
+            assert_eq!(scene_hit, None);
+            assert_eq!(fixture.hits().occluder_distance(index), expected);
+        }
+    }
+}
+
+#[test]
+fn infinite_projection_occludes_beyond_the_default_gameplay_range() {
+    let projection =
+        nara_core::camera::rh::proj::directx::perspective_infinite_reverse(1.0, 1.0, 1.0);
+    let mut fixture = Fixture::with_projection(projection);
+    fixture.present_depth_panel();
+    fixture.move_mesh_to_z(-4096.0);
+    assert!(fixture.send(false, [pointer_move(CENTER)]).is_empty());
+    let (ray, scene_hit) = fixture.hits().get(0).unwrap();
+    assert_eq!(ray.far_distance, None);
+    assert_eq!(scene_hit, None);
+    assert_eq!(fixture.hits().occluder_distance(0), Some(4094.75));
+}
+
+#[test]
+fn panel_registrations_are_scoped_to_a_presented_window_frame_and_view() {
+    let mut fixture = Fixture::new();
+    let primary = WindowId::PRIMARY;
+    let other = WindowId::new(7);
+    let view = fixture.view;
+    let world = fixture.app.world_mut().unwrap();
+    PresentedDepthPanels::publish(world, other, 1, [view]);
+    for (frame, registered, expected) in [
+        (1, view.subview(2), None),
+        (2, view, None),
+        (1, view, Some(0.25)),
+    ] {
+        PresentedDepthPanels::publish(
+            fixture.app.world_mut().unwrap(),
+            primary,
+            frame,
+            [registered],
+        );
+        fixture.send(true, [pointer_move(CENTER)]);
+        assert_eq!(
+            fixture.hits().get(0).unwrap().1.unwrap().entity,
+            fixture.mesh
+        );
+        assert_eq!(fixture.hits().occluder_distance(0), expected);
+    }
+    let world = fixture.app.world_mut().unwrap();
+    PresentedDepthPanels::publish(world, primary, 1, []);
+    assert!(
+        world
+            .resource::<PresentedDepthPanels>()
+            .contains(other, 1, view)
+    );
+    PresentedDepthPanels::clear(world, other);
+    assert!(
+        !world
+            .resource::<PresentedDepthPanels>()
+            .contains(other, 1, view)
+    );
+    fixture.send(true, [pointer_move(CENTER)]);
+    assert_eq!(fixture.hits().occluder_distance(0), None);
+}
+
+#[cfg(feature = "physics")]
+#[test]
+fn panel_depth_uses_the_nearest_mesh_or_solid_and_gameplay_can_pick_a_sensor() {
+    use nara_physics3d::{Collider3d, Sensor3d};
+
+    let mut fixture = Fixture::new();
+    fixture.present_depth_panel();
+    let world = fixture.app.world_mut().unwrap();
+    let sensor = world
+        .spawn((
+            Collider3d::Cuboid {
+                half_extents: Vec3::splat(0.03125),
+            },
+            Transform3d::from_translation(Vec3::Z * 0.9375),
+            Sensor3d,
+        ))
+        .id();
+    world.spawn((
+        Collider3d::Cuboid {
+            half_extents: Vec3::splat(0.125),
+        },
+        Transform3d::from_translation(Vec3::Z * 0.5),
+    ));
+    world.entity_mut(fixture.camera).insert(RayPick3d {
+        max_distance: 0.125,
+        meshes: false,
+        physics: Some(PhysicsQueryFilter3d {
+            include_sensors: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    fixture.send(false, [pointer_move(CENTER)]);
+    let hit = fixture.hits().get(0).unwrap().1.unwrap();
+    assert_eq!((hit.entity, hit.distance), (sensor, 0.03125));
+    assert_eq!(fixture.hits().occluder_distance(0), Some(0.25));
+
+    let world = fixture.app.world_mut().unwrap();
+    world.entity_mut(fixture.mesh).despawn();
+    world.get_mut::<RayPick3d>(fixture.camera).unwrap().physics = None;
+    fixture.send(true, [pointer_move(CENTER)]);
+    assert_eq!(fixture.hits().get(0).unwrap().1, None);
+    assert_eq!(fixture.hits().occluder_distance(0), Some(0.375));
 }

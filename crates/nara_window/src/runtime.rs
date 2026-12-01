@@ -214,6 +214,10 @@ impl Plugin for WindowPlugin {
             app.insert_resource(PrimaryWindowId(primary_id))?;
             app.world_mut()?.spawn((window.clone(), PrimaryWindow));
         }
+        app.configure_sets(
+            CoreStage::First,
+            WindowSet::ApplyEvents.in_set(nara_app::FrameIngress),
+        )?;
         app.add_systems(
             CoreStage::First,
             apply_pending_window_events.in_set(WindowSet::ApplyEvents),

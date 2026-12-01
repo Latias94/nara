@@ -65,6 +65,11 @@ pub use time::{
     VirtualTime,
 };
 
+/// Applies platform state and invalidates stale presentation in [`CoreStage::First`]
+/// before native input is projected or routed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub struct FrameIngress;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ScheduleLabel)]
 pub struct FrameIntent;
 

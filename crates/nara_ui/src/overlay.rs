@@ -1,5 +1,6 @@
 use std::{
     cell::RefCell,
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
@@ -10,9 +11,10 @@ use fret_wgpu::{PassTargetKey, UiPassState, WgpuUiRenderer, ortho_projection};
 use nara_core::{Mat3, Mat4, Vec3, Vec4};
 use nara_ecs::{DetectChangesMut, World};
 use nara_render_core::{
-    RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderTarget, RenderViewId,
-    ViewportRect,
+    ExtractedView, RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderTarget,
+    RenderViewId, ViewportRect,
     gpu::{RenderPass, RenderPassContext, RenderPresentationHook, WgpuRenderError, wgpu},
+    runtime_integration::PresentedDepthPanels,
 };
 use nara_window::{
     Window, WindowCursorHint, WindowId, WindowImeRect, WindowImeState, WindowSafeAreaInsets,
@@ -32,6 +34,22 @@ pub(crate) enum OverlayKind {
     World,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PanelOrder {
+    pub(super) ui: UiId,
+    pub(super) depth_test: bool,
+    pub(super) distance: f64,
+}
+
+impl PanelOrder {
+    pub(super) fn front_to_back(&self, other: &Self) -> Ordering {
+        self.depth_test
+            .cmp(&other.depth_test)
+            .then_with(|| self.distance.total_cmp(&other.distance))
+            .then_with(|| other.ui.cmp(&self.ui))
+    }
+}
+
 pub(crate) struct FretOverlay {
     surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
     kind: OverlayKind,
@@ -39,6 +57,7 @@ pub(crate) struct FretOverlay {
     windows: BTreeSet<WindowId>,
     recorded: Vec<RecordedSurface>,
     touched: Vec<UiId>,
+    order: Vec<PanelOrder>,
 }
 
 struct RecordedSurface {
@@ -80,6 +99,7 @@ impl FretOverlay {
             windows: BTreeSet::new(),
             recorded: Vec::new(),
             touched: Vec::new(),
+            order: Vec::new(),
         }
     }
 }
@@ -113,7 +133,13 @@ impl RenderPass for FretOverlay {
                 .get(id)
                 .is_some_and(|surface| self.kind.owns(surface.mode))
         });
-        for (&id, surface) in &mut *surfaces {
+        self.kind
+            .draw_order(&surfaces, context.active_view(), &mut self.order);
+        for entry in &self.order {
+            let id = entry.ui;
+            let Some(surface) = surfaces.get_mut(&id) else {
+                continue;
+            };
             let Some(draw) = self.kind.project(surface.mode, context)? else {
                 continue;
             };
@@ -318,10 +344,32 @@ impl RenderPresentationHook for FretOverlay {
         });
         if matches!(self.kind, OverlayKind::World) {
             for surface in surfaces.values_mut() {
-                surface
+                if surface
                     .world_presented
-                    .retain(|_, presented| !presented.views.is_empty());
+                    .get(&window.id)
+                    .is_some_and(|previous| previous.views.is_empty())
+                {
+                    surface.world_presented.remove(&window.id);
+                    if surface.world_presented.is_empty() {
+                        surface.document.blur_world_input();
+                    }
+                }
             }
+            let views = surfaces
+                .values()
+                .filter_map(|surface| surface.world_presented.get(&window.id))
+                .filter(|present| {
+                    present.frame_index == frame.frame_index()
+                        && matches!(
+                            present.mode,
+                            UiSurfaceMode::WorldSpace3d {
+                                depth_test: true,
+                                ..
+                            }
+                        )
+                })
+                .flat_map(|present| present.views.iter().copied());
+            PresentedDepthPanels::publish(world, window.id, frame.frame_index(), views);
         }
         if matches!(self.kind, OverlayKind::Screen) {
             let mut screen_surfaces = surfaces.values().rev().filter(|surface| {
@@ -331,13 +379,23 @@ impl RenderPresentationHook for FretOverlay {
                         .is_some_and(|current| current.window == window.id)
             });
             let ime = screen_surfaces
-                .clone()
                 .find_map(|surface| ime_state(&surface.document))
                 .unwrap_or_default();
             set_ime(world, window.id, ime);
-            if screen_surfaces.next().is_none() {
-                clear_cursor(world, window.id);
+        }
+        // Screen hooks run first. Let the world hook settle the cursor after it publishes its views.
+        let has_pointer_surface = surfaces.values().any(|surface| match surface.mode {
+            UiSurfaceMode::ScreenOverlay { .. } => surface
+                .presented
+                .is_some_and(|present| present.window == window.id),
+            UiSurfaceMode::WorldSpace3d { .. } => {
+                matches!(self.kind, OverlayKind::Screen)
+                    || surface.world_presented.contains_key(&window.id)
             }
+            UiSurfaceMode::Offscreen(_) => false,
+        });
+        if !has_pointer_surface {
+            clear_cursor(world, window.id);
         }
         Ok(())
     }
@@ -351,7 +409,11 @@ impl RenderPresentationHook for FretOverlay {
             .values_mut()
             .filter(|surface| self.kind.owns(surface.mode))
         {
-            surface.world_presented.remove(&window);
+            if surface.world_presented.remove(&window).is_some()
+                && surface.world_presented.is_empty()
+            {
+                surface.document.blur_world_input();
+            }
             if surface
                 .presented
                 .is_some_and(|previous| previous.window == window)
@@ -359,9 +421,12 @@ impl RenderPresentationHook for FretOverlay {
                 surface.presented = None;
             }
         }
-        if matches!(self.kind, OverlayKind::Screen) {
-            set_ime(world, window, WindowImeState::default());
-            clear_cursor(world, window);
+        match self.kind {
+            OverlayKind::World => PresentedDepthPanels::clear(world, window),
+            OverlayKind::Screen => {
+                set_ime(world, window, WindowImeState::default());
+                clear_cursor(world, window);
+            }
         }
     }
 
@@ -381,6 +446,44 @@ struct DrawSurface {
 }
 
 impl OverlayKind {
+    fn draw_order(
+        self,
+        surfaces: &BTreeMap<UiId, Surface>,
+        view: Option<&ExtractedView>,
+        order: &mut Vec<PanelOrder>,
+    ) {
+        order.clear();
+        let near_plane = view.and_then(ExtractedView::mapping_3d).map(|camera| {
+            let clip = camera.world_to_clip_matrix();
+            // In reverse Z, W - Z measures signed depth from the near plane for both lens types.
+            clip.row(3).as_dvec4() - clip.row(2).as_dvec4()
+        });
+        for (&ui, surface) in surfaces
+            .iter()
+            .filter(|(_, surface)| self.owns(surface.mode))
+        {
+            let (depth_test, distance) = match surface.mode {
+                UiSurfaceMode::WorldSpace3d {
+                    transform,
+                    depth_test,
+                    ..
+                } => {
+                    let Some(plane) = near_plane else { continue };
+                    (depth_test, plane.dot(transform.w_axis.as_dvec4()))
+                }
+                _ => (false, 0.0),
+            };
+            order.push(PanelOrder {
+                ui,
+                depth_test,
+                distance,
+            });
+        }
+        if matches!(self, Self::World) {
+            order.sort_unstable_by(|a, b| b.front_to_back(a));
+        }
+    }
+
     fn owns(self, mode: UiSurfaceMode) -> bool {
         matches!(
             (self, mode),

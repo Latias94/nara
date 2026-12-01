@@ -82,7 +82,9 @@ impl Plugin for RenderPlugin {
             )?
             .add_systems(
                 CoreStage::First,
-                invalidate_window_presentation.after(WindowSet::ApplyEvents),
+                invalidate_window_presentation
+                    .after(WindowSet::ApplyEvents)
+                    .in_set(nara_app::FrameIngress),
             )?
             .add_systems(
                 CoreStage::Extract,

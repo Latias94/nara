@@ -133,7 +133,7 @@ impl RoutedInput {
                     delta,
                     unit,
                     phase,
-                    ..
+                    position: Some(_),
                 } if !consumed && phase != TouchPhase::Cancelled => {
                     controls.wheel += match unit {
                         MouseWheelUnit::Lines => delta.y,
