@@ -14,6 +14,10 @@ impl AssetLoader for ImageAssetLoader {
         Some(NpakEntryKind::Image)
     }
 
+    fn equivalent_on_reload(&self, previous: &ImageAsset, candidate: &ImageAsset) -> bool {
+        previous == candidate
+    }
+
     fn load(
         &self,
         bytes: &[u8],

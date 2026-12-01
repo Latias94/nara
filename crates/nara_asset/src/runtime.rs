@@ -382,6 +382,9 @@ fn prepare_asset_product_inner<L: AssetLoader>(
             dependencies: context.dependencies,
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             project_inputs: ProjectImportObservations {
+                root: source
+                    .project_import_watch_root()
+                    .map(|(directory, prefix)| (directory.to_path_buf(), prefix.to_owned())),
                 raw_products: context.raw_products,
                 imports: context
                     .project_imports
@@ -506,6 +509,7 @@ impl ProjectImportInputs {
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 #[derive(Default)]
 struct ProjectImportObservations {
+    root: Option<(std::path::PathBuf, String)>,
     raw_products: BTreeMap<AssetProductRef, blake3::Hash>,
     imports: BTreeMap<AssetId, Arc<ProjectImportInputs>>,
 }
@@ -541,13 +545,22 @@ fn record_project_import_observations(
     handle: RuntimeId,
     inputs: ProjectImportObservations,
 ) {
+    let mounted_root = world
+        .get_resource::<AssetServer>()
+        .and_then(|server| server.runtime.source.as_ref())
+        .and_then(RuntimeAssetSource::project_import_watch_root);
+    let observed_root = inputs
+        .root
+        .as_ref()
+        .map(|(directory, prefix)| (directory.as_path(), prefix.as_str()));
+    let belongs_to_mount = observed_root.is_some() && observed_root == mounted_root;
     if let Some(slot) = world
         .resource::<AssetStates>()
         .published_slot_revision(handle)
         .cloned()
         && let Some(mut imports) = world.get_resource_mut::<PublishedProjectImports>()
     {
-        if inputs.imports.is_empty() && inputs.raw_products.is_empty() {
+        if !belongs_to_mount || (inputs.imports.is_empty() && inputs.raw_products.is_empty()) {
             imports.entries.remove(&handle);
         } else {
             imports.entries.insert(handle, (slot, Arc::new(inputs)));

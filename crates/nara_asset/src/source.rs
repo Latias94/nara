@@ -29,7 +29,7 @@ pub fn read_asset(source: &dyn AssetSource, id: AssetId) -> io::Result<Vec<u8>> 
     source.read_bytes(&asset_id_path(id))
 }
 
-#[cfg(any(feature = "cooked", unix, windows))]
+#[cfg(any(unix, windows))]
 pub(crate) fn lookup_id<T>(
     path: &AssetPath,
     lookup: impl FnOnce(AssetId) -> Option<T>,
@@ -52,7 +52,7 @@ pub(crate) fn lookup_id<T>(
     Ok(entry)
 }
 
-#[cfg(any(feature = "cooked", unix, windows))]
+#[cfg(any(unix, windows))]
 pub(crate) fn check_root_dir<T>(
     path: &AssetPath,
     lookup: impl FnOnce(AssetId) -> Option<T>,

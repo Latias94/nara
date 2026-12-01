@@ -331,6 +331,12 @@ fn development_watch_refreshes_resident_products_and_preserves_handles() {
     let paint = load_asset_product_sync::<Material3dAsset>(world, obj.material).unwrap();
     let obj_image = load_asset_product_sync::<ImageAsset>(world, obj.albedo).unwrap();
     let gltf_image = load_asset_product_sync::<ImageAsset>(world, gltf.albedo).unwrap();
+    let gltf_revision = world
+        .resource::<Assets<ImageAsset>>()
+        .slot_revision(gltf_image);
+    let obj_revision = world
+        .resource::<Assets<ImageAsset>>()
+        .slot_revision(obj_image);
 
     fixture::edit_gltf_bin(root, EDITED_LIFT_Y).unwrap();
     update_until(&mut app, "glTF buffer reload", |app| {
@@ -345,6 +351,12 @@ fn development_watch_refreshes_resident_products_and_preserves_handles() {
         .get(lift)
         .unwrap();
     assert_lift(clip, EDITED_LIFT_Y);
+    assert_eq!(
+        app.world()
+            .resource::<Assets<ImageAsset>>()
+            .slot_revision(gltf_image),
+        gltf_revision
+    );
 
     fixture::edit_obj_mtl(root, EDITED_DIFFUSE).unwrap();
     update_until(&mut app, "OBJ material reload", |app| {
@@ -358,6 +370,12 @@ fn development_watch_refreshes_resident_products_and_preserves_handles() {
         .get(paint)
         .unwrap();
     assert_diffuse(material, EDITED_DIFFUSE, obj.albedo);
+    assert_eq!(
+        app.world()
+            .resource::<Assets<ImageAsset>>()
+            .slot_revision(obj_image),
+        obj_revision
+    );
 
     fs::write(
         root.join(fixture::ASSET_ROOT).join(fixture::OBJ_ALBEDO),

@@ -130,6 +130,34 @@ fn load_pair(world: &mut World, source: &RuntimeAssetSource) -> [Handle<Vec<u8>>
 }
 
 #[test]
+fn publishing_bytes_prepared_for_another_mount_drops_their_watch_inputs() {
+    let (old_project, _, old) = project(compound_registry(), b"old");
+    let (_new_project, _, new) = project(compound_registry(), b"new");
+    fs::write(old_project.path().join("assets/companion.bin"), b"old-raw").unwrap();
+    let mut app = app(&new, BytesLoader);
+    let world = app.world_mut().unwrap();
+    for (id, expected) in [(ENTRY, b"old".as_slice()), (COMPANION, b"old-raw")] {
+        let id = id.parse().unwrap();
+        let pending = prepare_asset(&old, id, &BytesLoader).unwrap();
+        let handle = load_asset_sync::<Vec<u8>>(world, id).unwrap();
+        let tracked = |world: &World| {
+            world
+                .resource::<PublishedProjectImports>()
+                .entries
+                .contains_key(&handle.id())
+        };
+        assert!(tracked(world));
+
+        pending.publish(world, handle).unwrap();
+        assert_eq!(
+            world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+            expected
+        );
+        assert!(!tracked(world));
+    }
+}
+
+#[test]
 fn path_independent_uncached_import_reads_by_id_and_refreshes_unchanged_source() {
     use std::sync::atomic::{AtomicU8, Ordering};
 

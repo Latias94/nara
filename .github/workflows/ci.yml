@@ -352,6 +352,7 @@ jobs:
           workspaces: . -> target
       - run: cargo check -p nara --locked --no-default-features --features runtime-core --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features headless --lib --target wasm32-unknown-unknown
+      - run: cargo check -p nara_scene --locked --no-default-features --features runtime --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features shader-wesl --lib --target wasm32-unknown-unknown
 
   clippy:
