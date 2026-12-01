@@ -9,19 +9,26 @@ pub(crate) struct RevisionIdentity {
 
 impl PartialEq for RevisionIdentity {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.store, &other.store)
-            && self.revision == other.revision
-            && match (&self.generation, &other.generation) {
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                (None, None) => true,
-                (Some(_), None) | (None, Some(_)) => false,
-            }
+        self.revision == other.revision && self.same_generation(other)
     }
 }
 
 impl Eq for RevisionIdentity {}
 
 impl RevisionIdentity {
+    pub(crate) fn is_resident(&self) -> bool {
+        self.generation.is_some()
+    }
+
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &other.store)
+            && match (&self.generation, &other.generation) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            }
+    }
+
     pub(crate) fn capture(store: &Arc<()>, entry: Option<&RevisionCounter>) -> Self {
         let (generation, revision) = entry.map_or((None, 0), |entry| {
             (Some(Arc::clone(&entry.generation)), entry.revision)

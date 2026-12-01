@@ -1,6 +1,6 @@
 use std::{cell::RefCell, sync::Arc};
 
-use nara_asset::{Assets, Handle, image::SamplerDescriptor};
+use nara_asset::{AssetSlotRevision, Assets, Handle, image::SamplerDescriptor};
 use nara_ecs::World;
 
 use crate::{
@@ -30,7 +30,8 @@ const PIPELINE_GRACE_FRAMES: u64 = 3;
 ///
 /// Register it with [`crate::gpu::RenderPassRegistry::register_post_process`] at either stage.
 /// The shader reads and writes premultiplied linear RGBA. The effect starts when its first
-/// shader is ready. A pending or rejected replacement keeps the last validated effect active.
+/// shader is ready. A pending or rejected replacement keeps the last validated effect active
+/// while the shader asset remains resident.
 pub struct CustomPostProcess {
     shader: Handle<PostProcessShaderAsset>,
     filter: Option<Box<TargetFilter>>,
@@ -110,7 +111,7 @@ impl CustomPostProcess {
         }
     }
 
-    /// Returns the diagnostic for a rejected replacement while the previous effect is active.
+    /// Returns the diagnostic for the current rejected shader or parameter layout.
     #[must_use]
     pub fn validation_error(&self) -> Option<String> {
         self.state
@@ -118,12 +119,6 @@ impl CustomPostProcess {
             .rejected
             .as_ref()
             .map(|rejected| rejected.error.to_string())
-    }
-
-    fn resolve<'a>(&self, world: &'a World) -> Option<&'a PostProcessShaderAsset> {
-        world
-            .get_resource::<Assets<PostProcessShaderAsset>>()?
-            .get(self.shader)
     }
 
     fn validate_parameters(
@@ -182,9 +177,12 @@ impl PostProcessPass for CustomPostProcess {
             return Ok(None);
         }
         let state = &mut *self.state.borrow_mut();
-        let Some(shader) = self.resolve(world) else {
-            state.pending = None;
-            state.rejected = None;
+        let Some(assets) = world.get_resource::<Assets<PostProcessShaderAsset>>() else {
+            state.clear_shader();
+            return Ok(None);
+        };
+        let Some(shader) = assets.get(self.shader) else {
+            state.clear_shader();
             return Ok(None);
         };
         if state
@@ -195,6 +193,13 @@ impl PostProcessPass for CustomPostProcess {
         {
             *state = CustomState::default();
         }
+        let revision = assets.slot_revision(self.shader);
+        if let Some(previous) = &state.revision
+            && !previous.same_generation(&revision)
+        {
+            state.clear_shader();
+        }
+        state.revision = Some(revision);
         // Planning precedes begin_frame. Touch pipelines in the frame that will use them.
         let frame = self.frame.saturating_add(1);
         let key = pipeline_key(shader);
@@ -233,8 +238,7 @@ impl PostProcessPass for CustomPostProcess {
             }
         };
         if !admitted && let (Some(gpu), Some(active)) = (&mut state.gpu, &state.active) {
-            gpu.pipelines
-                .get_or_try_create(active.key, frame, |_| Ok((active.pipeline.clone(), ())))?;
+            gpu.reuse_pipeline(active, frame)?;
         }
         Ok(state.active.is_some().then(Vec::new))
     }
@@ -298,6 +302,7 @@ struct ActiveEffect {
 
 #[derive(Default)]
 struct CustomState {
+    revision: Option<AssetSlotRevision>,
     gpu: Option<CustomGpu>,
     pending: Option<CustomGpu>,
     active: Option<ActiveEffect>,
@@ -311,6 +316,13 @@ struct RejectedEffect {
 }
 
 impl CustomState {
+    fn clear_shader(&mut self) {
+        self.revision = None;
+        self.pending = None;
+        self.active = None;
+        self.rejected = None;
+    }
+
     fn admit(
         &mut self,
         device: &wgpu::Device,
@@ -319,10 +331,15 @@ impl CustomState {
         frame: u64,
     ) -> Result<bool, WgpuRenderError> {
         let size = parameters.map(|parameters| parameters.layout.byte_size());
+        let key = pipeline_key(shader);
         let pipeline = if let Some(gpu) = self.gpu.as_mut().filter(|gpu| gpu.parameter_size == size)
         {
             self.pending = None;
-            gpu.plan_pipeline(device, shader, frame)?
+            if let Some(active) = self.active.as_ref().filter(|active| active.key == key) {
+                Some(gpu.reuse_pipeline(active, frame)?)
+            } else {
+                gpu.plan_pipeline(device, shader, frame)?
+            }
         } else {
             if self
                 .pending
@@ -345,7 +362,7 @@ impl CustomState {
             return Ok(false);
         };
         self.active = Some(ActiveEffect {
-            key: pipeline_key(shader),
+            key,
             pipeline,
             bytes: parameters.map(|parameters| Arc::clone(&parameters.bytes)),
         });
@@ -416,6 +433,17 @@ impl CustomGpu {
             uniform: None,
             bindings: BindingCache(Default::default()),
         }
+    }
+
+    fn reuse_pipeline(
+        &mut self,
+        active: &ActiveEffect,
+        frame: u64,
+    ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
+        // The active effect still owns its pipeline after the cache prunes an idle entry.
+        self.pipelines
+            .get_or_try_create(active.key, frame, |_| Ok((active.pipeline.clone(), ())))
+            .map(|(pipeline, ())| pipeline)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -604,4 +632,79 @@ fn create_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use nara_app::{App, RuntimeInstance};
+    use nara_asset::allocate_anonymous_handle;
+    use nara_window::{WindowId, WindowResolution};
+
+    use super::*;
+    use crate::{
+        RenderWindowPacket, gpu::GpuContext, runtime_integration::build_window_overlay_frame_packet,
+    };
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn reenabled_effect_reuses_its_active_pipeline_after_cache_pruning() {
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap();
+        let extent = Extent2d::new(1, 1).unwrap();
+        let runtime = RuntimeInstance::start(App::new()).unwrap();
+        let frame = build_window_overlay_frame_packet(
+            runtime.generation(),
+            1,
+            RenderWindowPacket {
+                id: WindowId::new(1),
+                resolution: WindowResolution::new(extent.width, extent.height),
+                present_mode: Default::default(),
+            },
+            None,
+        )
+        .unwrap();
+        let shader = PostProcessShaderAsset::from_wgsl(
+            r"
+            @group(0) @binding(0) var source: texture_2d<f32>;
+            @group(0) @binding(1) var linear_sampler: sampler;
+            @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                return vec4f(1.0);
+            }",
+        )
+        .unwrap();
+        let handle = allocate_anonymous_handle().unwrap();
+        let mut world = World::new();
+        world.init_resource::<Assets<PostProcessShaderAsset>>();
+        world
+            .resource_mut::<Assets<PostProcessShaderAsset>>()
+            .insert(handle, shader);
+        let enabled = Rc::new(Cell::new(true));
+        let filter = Rc::clone(&enabled);
+        let mut effect = CustomPostProcess::new(handle).with_target_filter(move |_| filter.get());
+        let plans_effect = |effect: &CustomPostProcess| {
+            effect
+                .plan(&world, &frame, extent, gpu.device())
+                .unwrap()
+                .is_some()
+        };
+        assert!(plans_effect(&effect));
+        effect.begin_frame();
+        let active = effect.state.get_mut().active.as_ref().unwrap();
+        let pipeline = active.pipeline.clone();
+        enabled.set(false);
+        for _ in 0..=PIPELINE_GRACE_FRAMES {
+            assert!(!plans_effect(&effect));
+            effect.begin_frame();
+        }
+        enabled.set(true);
+        assert!(plans_effect(&effect));
+        let active = effect.state.get_mut().active.as_ref().unwrap();
+        assert_eq!(active.pipeline, pipeline);
+        gpu.check_signal(&mut 0).unwrap();
+    }
 }

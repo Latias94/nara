@@ -413,7 +413,7 @@ fn custom_post_process_retains_the_last_good_effect_during_rejection() {
     assert_eq!(render(&mut renderer, &world).0, red);
     world
         .resource_mut::<Assets<PostProcessShaderAsset>>()
-        .insert(handle, incompatible);
+        .insert(handle, incompatible.clone());
     assert_eq!(render(&mut renderer, &world).0, red);
     let effect = renderer
         .passes_mut()
@@ -450,10 +450,24 @@ fn custom_post_process_retains_the_last_good_effect_during_rejection() {
     );
     world
         .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(handle, incompatible.clone());
+    assert!(
+        matches!(render_report(&mut renderer, &world), Err(WgpuRenderError::Validation(message)) if message.contains("renamed"))
+    );
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
         .insert(handle, good);
     let (green, work) = render(&mut renderer, &world);
     assert_eq!(green, [0, 255, 0, 255]);
     assert_no_native_creates(work);
+    {
+        let mut shaders = world.resource_mut::<Assets<PostProcessShaderAsset>>();
+        shaders.remove(handle);
+        shaders.insert(handle, incompatible);
+    }
+    assert!(
+        matches!(render_report(&mut renderer, &world), Err(WgpuRenderError::Validation(message)) if message.contains("renamed"))
+    );
     renderer.check_errors().unwrap();
 }
 

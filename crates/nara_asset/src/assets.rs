@@ -73,6 +73,16 @@ impl<T> Hash for Handle<T> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct AssetSlotRevision(RevisionIdentity);
 
+impl AssetSlotRevision {
+    /// Checks whether both revisions came from the same resident slot generation.
+    /// Replacing a value in place keeps its generation. Removing and re-inserting it starts a
+    /// new generation, even if no caller read the slot while it was empty.
+    #[must_use]
+    pub fn same_generation(&self, other: &Self) -> bool {
+        self.0.is_resident() && self.0.same_generation(&other.0)
+    }
+}
+
 impl Debug for AssetSlotRevision {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
