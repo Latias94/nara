@@ -219,7 +219,7 @@ impl PostProcessPass for CustomPostProcess {
             match result {
                 Ok(admitted) => admitted,
                 Err(error) => {
-                    state.pending = None;
+                    state.clear_candidate();
                     if matches!(
                         error,
                         WgpuRenderError::Validation(_) | WgpuRenderError::Capacity(_)
@@ -318,9 +318,17 @@ struct RejectedEffect {
 impl CustomState {
     fn clear_shader(&mut self) {
         self.revision = None;
-        self.pending = None;
+        self.clear_candidate();
         self.active = None;
         self.rejected = None;
+    }
+
+    fn clear_candidate(&mut self) {
+        self.pending = None;
+        #[cfg(target_family = "wasm")]
+        if let Some(gpu) = &mut self.gpu {
+            gpu.validation = None;
+        }
     }
 
     fn admit(
@@ -336,11 +344,20 @@ impl CustomState {
         {
             self.pending = None;
             if let Some(active) = self.active.as_ref().filter(|active| active.key == key) {
+                // The authored shader returned to the active version.
+                #[cfg(target_family = "wasm")]
+                {
+                    gpu.validation = None;
+                }
                 Some(gpu.reuse_pipeline(active, frame)?)
             } else {
                 gpu.plan_pipeline(device, shader, frame)?
             }
         } else {
+            #[cfg(target_family = "wasm")]
+            if let Some(gpu) = &mut self.gpu {
+                gpu.validation = None;
+            }
             if self
                 .pending
                 .as_ref()
@@ -389,7 +406,7 @@ fn pipeline_key(shader: &PostProcessShaderAsset) -> PipelineKey {
 struct CustomGpu {
     pipelines: RenderPipelineCache<PipelineKey>,
     #[cfg(target_family = "wasm")]
-    validation: Option<(PipelineKey, BrowserValidation)>,
+    validation: Option<BrowserValidation>,
     stock_vertex: Option<wgpu::ShaderModule>,
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
@@ -481,12 +498,13 @@ impl CustomGpu {
 
         let key = pipeline_key(shader);
         if let Some((pipeline, ())) = self.pipelines.resident(&key, frame) {
+            self.validation = None;
             return Ok(Some(pipeline));
         }
-        let validation = self
+        let mut validation = self
             .validation
             .take()
-            .and_then(|(previous, validation)| (previous == key).then_some(validation))
+            .filter(|validation| validation.key == key)
             .unwrap_or_else(|| {
                 let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let pipeline = create_pipeline(
@@ -495,40 +513,31 @@ impl CustomGpu {
                     &self.pipeline_layout,
                     &mut self.stock_vertex,
                 );
-                BrowserValidation::Pending {
+                BrowserValidation {
+                    key,
                     pipeline,
                     error: Box::pin(scope.pop()),
                 }
             });
-        let (pipeline, mut error) = match validation {
-            BrowserValidation::Pending { pipeline, error } => (pipeline, error),
-            BrowserValidation::Rejected(message) => return self.reject(key, message),
-        };
         // The browser resolves the error scope asynchronously. Schedule the effect only when
         // validation completes. The next render tick polls the same pipeline.
-        match error.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        match validation
+            .error
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
             Poll::Pending => {
-                self.validation = Some((key, BrowserValidation::Pending { pipeline, error }));
+                self.validation = Some(validation);
                 Ok(None)
             }
-            Poll::Ready(Some(error)) => self.reject(key, error.to_string()),
+            Poll::Ready(Some(error)) => Err(WgpuRenderError::Validation(error.to_string())),
             Poll::Ready(None) => {
                 let (pipeline, ()) = self
                     .pipelines
-                    .get_or_try_create(key, frame, |_| Ok((pipeline, ())))?;
+                    .get_or_try_create(key, frame, |_| Ok((validation.pipeline, ())))?;
                 Ok(Some(pipeline))
             }
         }
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn reject(
-        &mut self,
-        key: PipelineKey,
-        message: String,
-    ) -> Result<Option<wgpu::RenderPipeline>, WgpuRenderError> {
-        self.validation = Some((key, BrowserValidation::Rejected(message.clone())));
-        Err(WgpuRenderError::Validation(message))
     }
 
     fn upload_parameters(&mut self, context: &mut RenderPassContext<'_>, bytes: &Arc<[u8]>) {
@@ -583,12 +592,10 @@ impl CustomGpu {
 }
 
 #[cfg(target_family = "wasm")]
-enum BrowserValidation {
-    Pending {
-        pipeline: wgpu::RenderPipeline,
-        error: std::pin::Pin<Box<dyn std::future::Future<Output = Option<wgpu::Error>>>>,
-    },
-    Rejected(String),
+struct BrowserValidation {
+    key: PipelineKey,
+    pipeline: wgpu::RenderPipeline,
+    error: std::pin::Pin<Box<dyn std::future::Future<Output = Option<wgpu::Error>>>>,
 }
 
 fn create_pipeline(

@@ -75,8 +75,9 @@ pub struct AssetSlotRevision(RevisionIdentity);
 
 impl AssetSlotRevision {
     /// Checks whether both revisions came from the same resident slot generation.
-    /// Replacing a value in place keeps its generation. Removing and re-inserting it starts a
-    /// new generation, even if no caller read the slot while it was empty.
+    /// Replacing a value in place keeps its generation until the `u64` revision counter wraps.
+    /// Removing and re-inserting the value starts a new generation even if no caller read the
+    /// slot while it was empty. An empty slot has no resident generation.
     #[must_use]
     pub fn same_generation(&self, other: &Self) -> bool {
         self.0.is_resident() && self.0.same_generation(&other.0)
@@ -253,5 +254,39 @@ impl<T: Asset> Assets<T> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_generation_identifies_only_the_resident_slot() {
+        let mut assets = Assets::default();
+        let handle = Handle::new(AssetId::from_raw(1));
+        let other = Handle::new(AssetId::from_raw(2));
+        let missing = assets.slot_revision(handle);
+        assert!(!missing.same_generation(&assets.slot_revision(handle)));
+
+        assets.insert(handle, 10);
+        let first = assets.slot_revision(handle);
+        assets.insert(handle, 20);
+        let replacement = assets.slot_revision(handle);
+        assert_ne!(first, replacement);
+        assert!(first.same_generation(&replacement));
+        assert!(replacement.same_generation(&first));
+
+        assets.insert(other, 20);
+        assert!(!first.same_generation(&assets.slot_revision(other)));
+        let mut another_store = Assets::default();
+        another_store.insert(handle, 20);
+        assert!(!first.same_generation(&another_store.slot_revision(handle)));
+
+        assets.remove(handle);
+        assert!(!first.same_generation(&assets.slot_revision(handle)));
+        assert!(!missing.same_generation(&assets.slot_revision(handle)));
+        assets.insert(handle, 30);
+        assert!(!first.same_generation(&assets.slot_revision(handle)));
     }
 }
