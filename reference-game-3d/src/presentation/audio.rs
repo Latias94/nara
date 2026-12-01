@@ -10,11 +10,13 @@ use nara::{
         AudioBusId, AudioBusMeter, AudioError, AudioStreamFormat, PlaybackState, StreamPlayback,
     },
     ecs::bevy_ecs::error::Result as SystemResult,
+    input::ButtonTransitionPhase,
     prelude::*,
 };
 
 use crate::{
     GameResult,
+    pilot::{self, PilotRig},
     simulation::{self, Phase, Run},
 };
 
@@ -145,6 +147,8 @@ pub(crate) fn verify(source: RuntimeAssetSource) -> GameResult<()> {
     app.add_plugins(DefaultPlugins::headless())?;
     app.set_asset_source(source.clone())?;
     simulation::install(&mut app)?;
+    pilot::install(&mut app)?;
+    pilot::install_footstep_audio(&mut app)?;
     let relay = app.world().resource::<Run>().actors.relay;
     let origin = app
         .world()
@@ -204,10 +208,37 @@ pub(crate) fn verify(source: RuntimeAssetSource) -> GameResult<()> {
         (stream.position() > CROSSFADE && meter(mixer, &AudioBusId::BGM).peak_left > 0.01)
             .then_some(())
     })?;
+    let pilot = app.world().resource::<PilotRig>().player;
+    app.world_mut()?
+        .write_message(simulation::key_edge(
+            KeyCode::KeyW,
+            ButtonTransitionPhase::Pressed,
+        ))
+        .ok_or("the footstep probe could not move the pilot")?;
+    let mut heard_step = false;
+    for _ in 0..24 {
+        app.update_with_delta(FixedTime::DEFAULT_TIMESTEP)?;
+        let playback = app
+            .world()
+            .get::<AudioPlayback>(pilot)
+            .ok_or("pilot audio is missing")?;
+        if let Some(error) = playback.error() {
+            return Err(format!("pilot footstep audio failed: {error}").into());
+        }
+        if playback.state() == PlaybackState::Playing
+            && playback.position().is_some_and(|time| !time.is_zero())
+        {
+            heard_step = true;
+            break;
+        }
+    }
+    if !heard_step {
+        return Err("the cooked pilot did not play a footstep marker".into());
+    }
     app.finish()
         .map_err(|_| "could not retire the audio probe")?;
     println!(
-        "Relay Vault audio verified Vorbis, Opus crossfade, pause/resume, and listener rotation ({right:?} → {left:?})"
+        "Relay Vault audio verified Vorbis, Opus crossfade, pause/resume, spatial footsteps, and listener rotation ({right:?} → {left:?})"
     );
     Ok(())
 }

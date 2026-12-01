@@ -1,9 +1,11 @@
 """Build the original Relay Vault assets with Python 3 and FFmpeg (libvorbis and libopus).
 
 Run `python reference-game-3d/tools/generate_assets.py` from the repository root.
+Pass `--asset NAME` for each product to rebuild individually.
 Use the same Python/zlib and FFmpeg codec builds for byte-identical output.
 """
 
+import argparse
 import json
 import struct
 import subprocess
@@ -42,6 +44,8 @@ JOINTS = (
 PIVOTS = {name: pivot for name, _, pivot in JOINTS}
 PALETTE = {name: i for i, (name, _, _) in enumerate(JOINTS)}
 SIDES = (("L", -1), ("R", 1))
+VISOR_NODE = 2 + len(JOINTS)
+VISOR_Y = 1.237
 
 
 def subtract(a, b):
@@ -211,6 +215,7 @@ class Primitive:
 
 def robot_primitives(glb):
     enamel, alloy, rubber, cyan, amber = (Primitive(i == 0) for i in range(5))
+    visor = Primitive()
 
     rubber.box((0, 0.731, 0.02), (0.236, 0.150, 0.178), "Pelvis", upper="Chassis")
     alloy.box((0, 0.664, 0.02), (0.348, 0.137, 0.239), "Pelvis")
@@ -228,8 +233,11 @@ def robot_primitives(glb):
     enamel.box((0, 1.239, -0.027), (0.408, 0.249, 0.279), "OpticHead", bevel=0.039)
     alloy.box((0, 1.236, -0.156), (0.358, 0.152, 0.079), "OpticHead", bevel=0.019)
     rubber.box((0, 1.237, -0.194), (0.319, 0.112, 0.025), "OpticHead")
-    cyan.box((-0.060, 1.237, -0.209), (0.129, 0.058, 0.016), "OpticHead")
-    cyan.box((0.084, 1.237, -0.209), (0.057, 0.035, 0.016), "OpticHead")
+    visor.box((-0.060, VISOR_Y, -0.209), (0.129, 0.058, 0.016), "OpticHead")
+    visor.box((0.084, VISOR_Y, -0.209), (0.057, 0.035, 0.016), "OpticHead")
+    # Repeat the optic state on the back of the helmet for the follow camera.
+    rubber.box((0, VISOR_Y, 0.115), (0.240, 0.091, 0.032), "OpticHead")
+    visor.box((0, VISOR_Y, 0.133), (0.181, 0.052, 0.022), "OpticHead")
     amber.box((0.138, 1.221, -0.207), (0.021, 0.022, 0.012), "OpticHead")
     alloy.box((0.119, 1.355, 0.065), (0.078, 0.057, 0.076), "OpticHead")
     alloy.box((0.120, 1.422, 0.065), (0.024, 0.104, 0.024), "SensorMast")
@@ -259,7 +267,16 @@ def robot_primitives(glb):
         rubber.box((sign * 0.117, 0.025, -0.045), (0.210, 0.050, 0.307), foot)
         cyan.box((sign * 0.117, 0.069, -0.195), (0.107, 0.020, 0.024), foot)
 
-    return [part.encode(glb, i) for i, part in enumerate((enamel, alloy, rubber, cyan, amber))]
+    assembly = [part.encode(glb, i) for i, part in enumerate((enamel, alloy, rubber, cyan, amber))]
+    lenses = visor.encode(glb, material=3)
+    closed_height = 0.12
+    positions = [(0, (point[1] - VISOR_Y) * (closed_height - 1), 0) for point in visor.positions]
+    normals = [subtract(unit((x, y / closed_height, z)), (x, y, z)) for x, y, z in visor.normals]
+    lenses["targets"] = [{
+        "POSITION": glb.accessor(positions, "VEC3", target=34962, bounds=True),
+        "NORMAL": glb.accessor(normals, "VEC3", target=34962),
+    }]
+    return assembly, lenses
 
 
 # Hand-lettered RV06 service tag. Each glyph is a four-by-six bitmap.
@@ -376,7 +393,7 @@ def rig(glb):
     # Encode the authoring space's -Z front as glTF's +Z asset front. The pinned Baozi
     # adapter converts that basis back to Nara's -Z. Both mesh and skin share this node.
     nodes = [
-        {"name": "Relay Vault RV-06", "rotation": [0, 1, 0, 0], "children": [1, 2]},
+        {"name": "Relay Vault RV-06", "rotation": [0, 1, 0, 0], "children": [1, 2, VISOR_NODE]},
         {"name": "RV-06 skinned assembly", "mesh": 0, "skin": 0},
     ]
     inverse_binds = []
@@ -387,6 +404,7 @@ def rig(glb):
         nodes.append({"name": name, "translation": local})
         x, y, z = pivot
         inverse_binds.append((1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -x, -y, -z, 1))
+    nodes.append({"name": "RV-06 visor lamps", "mesh": 1, "skin": 0})
     return nodes, {
         "name": "RV-06 articulated maintenance rig",
         "inverseBindMatrices": glb.accessor(inverse_binds, "MAT4"),
@@ -423,6 +441,8 @@ def idle_pose(phase):
 
 
 def run_pose(phase):
+    # Delay heel contacts to 90 and 450 ms so the first step clears the 140 ms entry fade's midpoint.
+    phase -= pi / 4
     stride = cos(phase)
     bounce = (1 - cos(2 * phase)) / 2
     angles = {
@@ -479,24 +499,27 @@ def loop_frames(duration, steps, pose):
     return [(duration * i / steps, *pose(tau * (i % steps) / steps)) for i in range(steps + 1)]
 
 
-def animation(glb, name, frames):
+def animation(glb, name, frames, visor_keys=()):
     times = glb.accessor([(time,) for time, _, _ in frames], "SCALAR", bounds=True)
     samplers, channels = [], []
 
-    def track(joint, path, rows, kind):
-        channels.append({"sampler": len(samplers), "target": {"node": joint_node(joint), "path": path}})
-        samplers.append({"input": times, "output": glb.accessor(rows, kind), "interpolation": "LINEAR"})
+    def track(node, path, rows, kind, input_times=times):
+        channels.append({"sampler": len(samplers), "target": {"node": node, "path": path}})
+        samplers.append({"input": input_times, "output": glb.accessor(rows, kind), "interpolation": "LINEAR"})
 
     x, y, z = PIVOTS["Pelvis"]
-    track("Pelvis", "translation", [(x, y + height, z) for _, height, _ in frames], "VEC3")
+    track(joint_node("Pelvis"), "translation", [(x, y + height, z) for _, height, _ in frames], "VEC3")
     for joint in PALETTE:
-        track(joint, "rotation", [quaternion(angles[joint]) for _, _, angles in frames], "VEC4")
+        track(joint_node(joint), "rotation", [quaternion(angles[joint]) for _, _, angles in frames], "VEC4")
+    weights = ((0.0, 0.0), *visor_keys, (frames[-1][0], 0.0))
+    weight_times = glb.accessor([(time,) for time, _ in weights], "SCALAR", bounds=True)
+    track(VISOR_NODE, "weights", [(weight,) for _, weight in weights], "SCALAR", weight_times)
     return {"name": name, "channels": channels, "samplers": samplers}
 
 
 def robot_glb():
     glb = Glb()
-    primitives = robot_primitives(glb)
+    assembly, lenses = robot_primitives(glb)
     nodes, skin = rig(glb)
     images = [{"name": name, "mimeType": "image/png", "bufferView": glb.view(data)}
               for name, data in panel_maps()]
@@ -505,16 +528,21 @@ def robot_glb():
         "scene": 0,
         "scenes": [{"nodes": [0]}],
         "nodes": nodes,
-        "meshes": [{"name": "RV-06 multi-material assembly", "primitives": primitives}],
+        "meshes": [
+            {"name": "RV-06 multi-material assembly", "primitives": assembly},
+            {"name": "RV-06 visor", "primitives": [lenses], "weights": [0.0],
+             "extras": {"targetNames": ["Blink"]}},
+        ],
         "skins": [skin],
         "materials": materials(),
         "images": images,
         "textures": [{"sampler": 0, "source": i} for i in range(len(images))],
         "samplers": [{"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071}],
         "animations": [
-            animation(glb, "Idle", loop_frames(2.40, 12, idle_pose)),
+            animation(glb, "Idle", loop_frames(2.40, 12, idle_pose),
+                      ((0.125, 0), (0.185, 1), (0.235, 1), (0.340, 0))),
             animation(glb, "Run", loop_frames(0.72, 16, run_pose)),
-            animation(glb, "Jump", list(jump_frames())),
+            animation(glb, "Jump", list(jump_frames()), ((0.10, 0), (0.17, 0.68), (0.29, 0))),
         ],
     })
 
@@ -654,6 +682,25 @@ def relay_cue():
             attack = smoothstep(min(1, time / 0.006))
             tail = smoothstep(min(1, (length - frame - 1) / (0.022 * RATE)))
             signal[frame] += gain * attack * tail * exp(-decay * time) * (sin(phase) + 0.20 * sin(2.08 * phase))
+    return mono_wav(signal)
+
+
+def pilot_footstep():
+    length = round(0.145 * RATE)
+    noise = Random(606)
+    grit = 0.0
+    signal = []
+    for frame in range(length):
+        time = frame / RATE
+        grit += 0.24 * (noise.uniform(-1, 1) - grit)
+        impact = 0.62 * exp(-35 * time) * sin(tau * (60 * time + 0.85 * (1 - exp(-48 * time))))
+        plate = 0.19 * exp(-62 * time) * (sin(tau * 318 * time) + 0.34 * sin(tau * 587 * time))
+        envelope = smoothstep(min(1, time / 0.003, (length - frame - 1) / (0.015 * RATE)))
+        signal.append(envelope * (impact + plate + 0.48 * exp(-78 * time) * grit))
+    return mono_wav(signal)
+
+
+def mono_wav(signal):
     output = BytesIO()
     with wave.open(output, "wb") as wav:
         wav.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
@@ -663,19 +710,29 @@ def relay_cue():
 
 def main():
     assets = (
-        ("relay-robot.glb", 1, "nara.baozi", robot_glb()),
-        ("music-idle.ogg", 2, "nara.raw", ogg(standby_score(), ("-c:a", "libvorbis", "-q:a", "3"), 602)),
-        ("music-charged.opus", 3, "nara.raw", ogg(charged_score(),
+        ("relay-robot.glb", 1, "nara.baozi", robot_glb),
+        ("music-idle.ogg", 2, "nara.raw", lambda: ogg(standby_score(), ("-c:a", "libvorbis", "-q:a", "3"), 602)),
+        ("music-charged.opus", 3, "nara.raw", lambda: ogg(charged_score(),
              ("-c:a", "libopus", "-b:a", "72k", "-vbr", "constrained", "-mapping_family", "0"), 603)),
-        ("relay-cue.wav", 4, "nara.audio", relay_cue()),
+        ("relay-cue.wav", 4, "nara.audio", relay_cue),
+        ("pilot-footstep.wav", 5, "nara.audio", pilot_footstep),
     )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--asset", action="append", choices=[name for name, *_ in assets])
+    selected = parser.parse_args().asset
     ASSETS.mkdir(parents=True, exist_ok=True)
-    for name, slot, importer, payload in assets:
+    for name, slot, importer, generate in assets:
+        if selected and name not in selected:
+            continue
+        payload = generate()
         (ASSETS / name).write_bytes(payload)
-        (ASSETS / f"{name}.meta").write_bytes((
+        sidecar = ASSETS / f"{name}.meta"
+        meta = (
             f'AssetMeta(\n    id: "0193f300-657f-7000-8000-{slot:012d}",\n'
             f'    importer: "{importer}",\n    settings: (),\n)\n'
-        ).encode("ascii"))
+        ).encode("ascii")
+        if not sidecar.exists() or sidecar.read_bytes() != meta:
+            sidecar.write_bytes(meta)
         print(f"{name} ({len(payload):,} bytes)")
 
 

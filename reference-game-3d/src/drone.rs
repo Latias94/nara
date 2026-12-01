@@ -1,0 +1,101 @@
+use std::sync::Arc;
+
+use nara::{
+    asset::model::{Material3dAsset, Material3dDescriptor},
+    ecs::schedule::IntoScheduleConfigs,
+    prelude::*,
+    render3d::geometry,
+};
+
+use crate::{
+    GameResult,
+    simulation::{AdvanceRun, Phase, Run},
+};
+
+const VAULT_NAV: &str = "0193f300-657f-7000-8000-000000000006";
+const HOVER: Vec3 = Vec3::new(0.0, 0.62, 0.0);
+const PATROL_SPEED: f32 = 1.35;
+const STOPS: [Vec3; 3] = [
+    Vec3::new(1.28, 0.0, 3.2),
+    Vec3::new(2.52, 0.0, 5.55),
+    Vec3::new(-1.65, 0.0, 5.45),
+];
+
+#[derive(Resource)]
+struct Patrol(Vec<NavPath3d>);
+
+#[derive(Component)]
+pub(crate) struct MaintenanceDrone {
+    point: Vec3,
+    leg: usize,
+}
+
+pub(crate) fn install(app: &mut App) -> GameResult<()> {
+    let world = app.world_mut()?;
+    let handle = load_asset_sync::<NavMeshAsset>(world, VAULT_NAV.parse()?)?;
+    let mesh = world
+        .resource::<Assets<NavMeshAsset>>()
+        .get(handle)
+        .ok_or("the cooked maintenance mesh did not load")?;
+    let navigation = NavMeshQuery::new(Arc::new(mesh.clone()))?;
+    let mut routes = Vec::with_capacity(STOPS.len());
+    for (index, start) in STOPS.into_iter().enumerate() {
+        let end = STOPS[(index + 1) % STOPS.len()];
+        let route = navigation.find_path(start, end, 0.26).ok_or_else(|| {
+            format!("the maintenance drone has no route from {start:?} to {end:?}")
+        })?;
+        routes.push(route);
+    }
+    let point = routes[0].points()[0];
+    let mut agent = NavAgent3d::default();
+    agent.set_path(routes[0].clone());
+    world.spawn((
+        Name::new("Patrolling maintenance drone"),
+        MaintenanceDrone { point, leg: 0 },
+        agent,
+        Transform3d {
+            translation: point + HOVER,
+            scale: Vec3::new(1.0, 0.50, 1.12),
+            ..Default::default()
+        },
+        Mesh3d(geometry::sphere(0.24, 20, 12)?),
+        StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::rgb(0.18, 0.50, 0.60),
+            metallic: 0.38,
+            roughness: 0.33,
+            emissive: Vec3::new(0.04, 0.70, 0.93),
+            ..Default::default()
+        })?)),
+    ));
+    world.insert_resource(navigation);
+    world.insert_resource(Patrol(routes));
+    app.add_systems(
+        FixedUpdate,
+        patrol.in_set(FixedUpdateSet::Finalize).after(AdvanceRun),
+    )?;
+    Ok(())
+}
+
+fn patrol(
+    time: Res<FixedTime>,
+    run: Res<Run>,
+    routes: Res<Patrol>,
+    mut drones: Query<(&mut MaintenanceDrone, &mut NavAgent3d, &mut Transform3d)>,
+) {
+    if run.paused || run.phase == Phase::Won {
+        return;
+    }
+    for (mut drone, mut agent, mut pose) in &mut drones {
+        if agent.remaining().is_empty() {
+            drone.leg = (drone.leg + 1) % routes.0.len();
+            agent.set_path(routes.0[drone.leg].clone());
+        }
+        let next = agent.advance(drone.point, time.delta().as_secs_f32() * PATROL_SPEED);
+        let heading = next - drone.point;
+        drone.point = next;
+        pose.translation = next + HOVER;
+        if heading.x != 0.0 || heading.z != 0.0 {
+            pose.rotation = Quat::from_rotation_y((-heading.x).atan2(-heading.z));
+        }
+    }
+}

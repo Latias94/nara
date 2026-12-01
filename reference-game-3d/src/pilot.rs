@@ -3,15 +3,16 @@ use std::{collections::HashSet, time::Duration};
 use nara::{
     app::{App, CoreStage, FixedUpdateSet},
     asset::{
-        Handle, add_asset,
+        Assets, Handle, add_asset,
         image::{AnisotropyClamp, ImageFormat},
         load_asset_sync,
         model::ModelAsset,
     },
+    audio::{AudioClip, AudioPlayback, AudioPlayer, SpatialAudio3d},
     core::Vec3,
     ecs::{
         Entity, Query, Res, Resource, World, bevy_ecs::error::BevyError,
-        schedule::IntoScheduleConfigs,
+        bevy_ecs::message::MessageReader, schedule::IntoScheduleConfigs,
     },
     render3d::{
         MeshSkin3d, ModelAnimations, ModelInstance3d, ModelScene3d, StandardMaterial,
@@ -20,14 +21,15 @@ use nara::{
     scene::{
         Name,
         animation::{
-            AnimationSet, PropertyAnimationClip, PropertyPlaybackMode,
+            AnimationSet, PropertyAnimationClip, PropertyAnimationClipError, PropertyMarker,
+            PropertyPlaybackMode,
             graph::{
-                AnimCondition, AnimParam, AnimParameter, AnimationGraph, AnimationGraphError,
-                AnimationGraphPlayer, AnimationNode, AnimationState, ClipNode, StateMachineNode,
-                StateTransition,
+                AnimCondition, AnimParam, AnimParameter, AnimationEvent, AnimationGraph,
+                AnimationGraphError, AnimationGraphPlayer, AnimationNode, AnimationState, ClipNode,
+                StateMachineNode, StateTransition,
             },
         },
-        spatial::{ChildOf, Children, Transform3d},
+        spatial::{ChildOf, Children, MorphWeights3d, Transform3d},
     },
 };
 
@@ -37,14 +39,30 @@ use crate::{
 };
 
 const ROBOT: &str = "0193f300-657f-7000-8000-000000000001";
+const FOOTSTEP_CLIP: &str = "0193f300-657f-7000-8000-000000000005";
 const FADE: Duration = Duration::from_millis(140);
 const GROUNDED: &str = "grounded";
 const RUNNING: &str = "running";
+// Heel contacts in the Run cycle authored by generate_assets.py.
+const FOOTSTEPS: [(Duration, &str); 2] = [
+    (Duration::from_millis(90), "footstep.right"),
+    (Duration::from_millis(450), "footstep.left"),
+];
 
 #[derive(Resource)]
 pub(crate) struct PilotRig {
     pub(crate) player: Entity,
     pub(crate) joints: Vec<Entity>,
+    pub(crate) visor: Entity,
+    run_clip: Handle<PropertyAnimationClip>,
+}
+
+impl PilotRig {
+    pub(crate) fn is_footstep(&self, event: &AnimationEvent) -> bool {
+        event.entity == self.player
+            && event.clip == self.run_clip
+            && FOOTSTEPS.iter().any(|&(_, name)| name == event.marker_name)
+    }
 }
 
 pub(crate) fn install(app: &mut App) -> GameResult<()> {
@@ -61,7 +79,7 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
     let mut scene = ModelScene3d::new(model);
     scene.overrides.albedo_anisotropy = Some(AnisotropyClamp::new(8)?);
     scene.instantiate(world, visuals)?;
-    let rig_joints = validate_pilot(world, visuals)?;
+    let (joints, visor) = validate_pilot(world, visuals)?;
     let animations = world
         .get::<ModelAnimations>(visuals)
         .ok_or("the pilot model has no animation references")?;
@@ -70,14 +88,79 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
             .named(name)
             .ok_or_else(|| format!("Relay Vault's model has no {name} clip"))
     };
-    let graph = pilot_graph(clip("Idle")?, clip("Run")?, clip("Jump")?)?;
+    let (idle, run, jump) = (clip("Idle")?, clip("Run")?, clip("Jump")?);
+    let run = world
+        .resource::<Assets<PropertyAnimationClip>>()
+        .get(run)
+        .ok_or("the cooked Run clip is missing")?;
+    let marked_run = with_footsteps(run)?;
+    let run_clip = add_asset(world, marked_run)?;
+    let graph = pilot_graph(idle, run_clip, jump)?;
     let player = AnimationGraphPlayer::new(add_asset(world, graph)?);
     world.entity_mut(visuals).insert(player);
     world.insert_resource(PilotRig {
         player: visuals,
-        joints: rig_joints,
+        joints,
+        visor,
+        run_clip,
     });
     install_animation_tick(app)?;
+    Ok(())
+}
+
+pub(crate) fn install_footstep_audio(app: &mut App) -> GameResult<()> {
+    let world = app.world_mut()?;
+    let emitter = world
+        .get_resource::<PilotRig>()
+        .ok_or("install the Relay Vault pilot before its footstep audio")?
+        .player;
+    let clip = load_asset_sync::<AudioClip>(world, FOOTSTEP_CLIP.parse()?)?;
+    world.entity_mut(emitter).insert((
+        AudioPlayer {
+            autoplay: false,
+            volume: 0.64,
+            ..AudioPlayer::new(clip)
+        },
+        SpatialAudio3d {
+            min_distance: 2.0,
+            max_distance: 24.0,
+        },
+    ));
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        play_footsteps
+            .in_set(FixedUpdateSet::Prepare)
+            .after(AnimationSet::Fixed),
+    )?;
+    Ok(())
+}
+
+fn with_footsteps(
+    clip: &PropertyAnimationClip,
+) -> Result<PropertyAnimationClip, PropertyAnimationClipError> {
+    let mut markers = clip.markers().to_vec();
+    markers.extend(FOOTSTEPS.map(|(time, name)| PropertyMarker {
+        time,
+        name: name.into(),
+    }));
+    PropertyAnimationClip::new(
+        clip.duration(),
+        clip.mode(),
+        clip.tracks().to_vec(),
+        markers,
+    )
+}
+
+fn play_footsteps(
+    rig: Res<PilotRig>,
+    mut events: MessageReader<AnimationEvent>,
+    mut playback: Query<&mut AudioPlayback>,
+) -> Result<(), BevyError> {
+    for event in events.read() {
+        if rig.is_footstep(event) {
+            playback.get_mut(rig.player)?.play();
+        }
+    }
     Ok(())
 }
 
@@ -148,10 +231,25 @@ fn pilot_graph(
     )
 }
 
-fn validate_pilot(world: &World, root: Entity) -> GameResult<Vec<Entity>> {
+fn validate_pilot(world: &World, root: Entity) -> GameResult<(Vec<Entity>, Entity)> {
     let model = world
         .get::<ModelInstance3d>(root)
         .ok_or("the pilot model is missing")?;
+    let visor = model
+        .nodes()
+        .iter()
+        .copied()
+        .find(|&node| {
+            world
+                .get::<Name>(node)
+                .is_some_and(|name| name.0 == "RV-06 visor lamps")
+        })
+        .filter(|&node| {
+            world
+                .get::<MorphWeights3d>(node)
+                .is_some_and(|morph| morph.weights.len() == 1)
+        })
+        .ok_or("the cooked pilot needs a visor morph target")?;
     let mut joints = Vec::new();
     let mut materials = HashSet::new();
     let mut compressed_albedo = false;
@@ -185,7 +283,7 @@ fn validate_pilot(world: &World, root: Entity) -> GameResult<Vec<Entity>> {
     if !compressed_albedo {
         return Err("the cooked pilot needs a BC7 albedo with mipmaps and 8× anisotropy".into());
     }
-    Ok(joints)
+    Ok((joints, visor))
 }
 
 fn animate(
@@ -209,6 +307,12 @@ mod tests {
     use nara::{
         DefaultPlugins,
         app::FixedTime,
+        asset::{
+            AssetAppExt, RuntimeAssetMode, RuntimeAssetSource,
+            source::{MemoryAssetSource, asset_id_path},
+        },
+        audio::{AudioBusId, AudioListener3d, AudioMixer, PlaybackState},
+        ecs::bevy_ecs::message::Messages,
         input::{
             ButtonTransitionPhase::{Pressed, Released},
             KeyCode,
@@ -226,8 +330,7 @@ mod tests {
         app.add_plugins(DefaultPlugins::headless())?;
         simulation::install(&mut app)?;
         let world = app.world_mut()?;
-        let make_clip = |end_x| -> GameResult<PropertyAnimationClip> {
-            let duration = Duration::from_secs(1);
+        let make_clip = |end_x, duration| -> GameResult<PropertyAnimationClip> {
             let key = |time, x| {
                 PropertyKeyframe::new(time, KeyframeValue::Vec3(Vec3::X * x), Easing::Linear)
             };
@@ -244,15 +347,18 @@ mod tests {
                 vec![],
             )?)
         };
-        let idle = add_asset(world, make_clip(0.0)?)?;
-        let run = add_asset(world, make_clip(2.0)?)?;
-        let jump = add_asset(world, make_clip(1.0)?)?;
-        let graph = add_asset(world, pilot_graph(idle, run, jump)?)?;
+        let idle = add_asset(world, make_clip(0.0, Duration::from_secs(1))?)?;
+        let run = with_footsteps(&make_clip(2.0, Duration::from_millis(720))?)?;
+        let run_clip = add_asset(world, run)?;
+        let jump = add_asset(world, make_clip(1.0, Duration::from_secs(1))?)?;
+        let graph = add_asset(world, pilot_graph(idle, run_clip, jump)?)?;
         let player = AnimationGraphPlayer::new(graph);
         let entity = world.spawn((Transform3d::default(), player)).id();
         world.insert_resource(PilotRig {
             player: entity,
             joints: vec![],
+            visor: entity,
+            run_clip,
         });
         install_animation_tick(&mut app)?;
         Ok((app, entity))
@@ -273,6 +379,93 @@ mod tests {
         );
         digest.update(&x.to_bits().to_le_bytes());
         *digest.finalize().as_bytes()
+    }
+
+    #[test]
+    fn fixed_run_markers_play_spatial_footsteps_across_the_loop() -> GameResult<()> {
+        fn messages(world: &World) -> &Messages<AnimationEvent> {
+            world.resource::<Messages<AnimationEvent>>()
+        }
+
+        let (mut app, emitter) = test_pilot()?;
+        let mut source = MemoryAssetSource::new();
+        source.insert(
+            &asset_id_path(FOOTSTEP_CLIP.parse()?),
+            include_bytes!("../assets/pilot-footstep.wav"),
+        )?;
+        app.set_asset_source(RuntimeAssetSource::from_memory(
+            RuntimeAssetMode::Source,
+            source,
+        ))?;
+        let actor = app.world().resource::<Run>().actors.player;
+        let world = app.world_mut()?;
+        // Start on a clear lane behind the drone station so a wall cannot end the run early.
+        world.get_mut::<Transform3d>(actor).unwrap().translation =
+            Vec3::new(-2.2, simulation::START.y, 5.5);
+        world.spawn((
+            Transform3d::from_translation(Vec3::X * -4.0),
+            AudioListener3d,
+        ));
+        install_footstep_audio(&mut app)?;
+
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        let mut markers = messages(app.world()).get_cursor_current();
+        for _ in 0..12 {
+            app.update_with_delta(step)?;
+            assert!(markers.read(messages(app.world())).next().is_none());
+        }
+        assert_eq!(
+            app.world().get::<AudioPlayback>(emitter).unwrap().state(),
+            PlaybackState::Idle
+        );
+
+        app.world_mut()?
+            .write_message(key_edge(KeyCode::KeyD, Pressed))
+            .ok_or("input message queue is unavailable")?;
+        let mut contacts = Vec::new();
+        let mut audible = false;
+        for _ in 0..28 {
+            // Consume two fixed ticks per host frame and keep an independent marker cursor.
+            app.update_with_delta(step * 2)?;
+            let world = app.world();
+            let rig = world.resource::<PilotRig>();
+            for event in markers.read(messages(world)) {
+                assert!(rig.is_footstep(event));
+                assert_eq!(
+                    world.get::<AudioPlayback>(emitter).unwrap().state(),
+                    PlaybackState::Playing
+                );
+                contacts.push((event.time.as_millis(), event.marker_name.clone()));
+            }
+            audible |= world
+                .resource::<AudioMixer>()
+                .meter_snapshot()
+                .get(&AudioBusId::SFX)
+                .is_some_and(|meter| meter.peak_right > 0.01 && meter.peak_right > meter.peak_left);
+        }
+        let contacts: Vec<_> = contacts
+            .iter()
+            .map(|(time, name)| (*time, name.as_str()))
+            .collect();
+        assert_eq!(
+            contacts,
+            [
+                (90, "footstep.right"),
+                (450, "footstep.left"),
+                (90, "footstep.right"),
+            ]
+        );
+        assert!(audible);
+
+        app.world_mut()?
+            .write_message(key_edge(KeyCode::Space, Pressed))
+            .ok_or("input message queue is unavailable")?;
+        for _ in 0..14 {
+            app.update_with_delta(step)?;
+            assert!(!app.world().resource::<Run>().grounded);
+            assert!(markers.read(messages(app.world())).next().is_none());
+        }
+        Ok(())
     }
 
     #[test]

@@ -5,25 +5,26 @@ use std::{
 
 use nara::{
     core::camera::rh::view::look_to_mat4,
-    ecs::{DetectChangesMut, With, Without},
     prelude::*,
     render_wgpu::post_process::{Bloom2d, BloomMode, HdrSettings, PostProcess2d, ToneMapping},
+    render3d::{Fog3d, FogMode3d, GtaoSettings},
 };
 
 use crate::simulation::{GATE_CENTER, Run};
 
 mod audio;
-mod hud;
+pub(crate) mod hud;
+mod outline;
 mod vault;
 
 pub(crate) use audio::verify as verify_audio;
+pub(crate) use outline::ObjectiveMask;
+pub(crate) use vault::PulseSparks;
 
 const CAMERA_OFFSET: Vec3 = Vec3::new(1.9, 8.0, 9.9);
+const CAMERA_PIVOT: Vec3 = Vec3::new(0.0, 0.15, -1.35);
 const TERMINAL_POSITION: Vec3 = Vec3::new(2.53, 1.76, GATE_CENTER.z + 0.23);
 const TERMINAL_SIZE: Vec2 = Vec2::new(1.52, 0.76);
-
-#[derive(Component)]
-struct SurveyCamera;
 
 pub(crate) fn install(
     app: &mut App,
@@ -40,7 +41,10 @@ pub(crate) fn install(
     let player_transform = world
         .get::<Transform3d>(player)
         .ok_or("Relay Vault player has no transform")?;
-    let camera_position = follow_position(player_transform.translation);
+    let camera_position = player_transform.translation + CAMERA_PIVOT + CAMERA_OFFSET;
+    let mut arm = SpringArmCamera3d::new(player, CAMERA_OFFSET);
+    arm.pivot_offset = CAMERA_PIVOT;
+    arm.collision = Some(SpringArmCollision3d::default());
     let environment = vault_environment()?;
     world.insert_resource(HdrSettings {
         tone_mapping: ToneMapping::Aces,
@@ -72,15 +76,31 @@ pub(crate) fn install(
                 rotation: look_rotation(-CAMERA_OFFSET),
                 ..Default::default()
             },
+            arm,
+            RayPick3d {
+                max_distance: 60.0,
+                ..Default::default()
+            },
+            GtaoSettings {
+                radius: 0.85,
+                intensity: 0.60,
+            },
+            Fog3d {
+                mode: FogMode3d::Exponential { density: 0.042 },
+                color: Color::rgb(0.078, 0.12, 0.18),
+                base_height: 0.25,
+                height_falloff: 0.23,
+                ..Default::default()
+            },
             environment,
-            SurveyCamera,
         ))
         .id();
-    app.add_systems(Update, follow_player)?;
     vault::install(app)?;
     hud::install(app, target)?;
+    outline::install(app, camera, target)?;
     if audio {
         audio::install(app, source, camera)?;
+        crate::pilot::install_footstep_audio(app)?;
     }
     Ok(())
 }
@@ -90,30 +110,6 @@ fn look_rotation(direction: Vec3) -> Quat {
         .inverse()
         .to_scale_rotation_translation()
         .1
-}
-
-fn follow_position(player: Vec3) -> Vec3 {
-    // Keep part of the deck in view as the pilot reaches either end of it.
-    let focus = Vec3::new(
-        player.x * 0.76,
-        player.y * 0.42 + 0.25,
-        player.z * 0.76 - 0.65,
-    );
-    focus + CAMERA_OFFSET
-}
-
-fn follow_player(
-    run: Res<Run>,
-    actors: Query<&Transform3d, Without<SurveyCamera>>,
-    mut camera: Query<&mut Transform3d, With<SurveyCamera>>,
-) {
-    if let (Ok(player), Ok(mut camera)) = (actors.get(run.actors.player), camera.single_mut()) {
-        let pose = Transform3d {
-            translation: follow_position(player.translation),
-            ..*camera
-        };
-        camera.set_if_neq(pose);
-    }
 }
 
 fn vault_environment() -> Result<EnvironmentMap, nara::render3d::EnvironmentMapError> {

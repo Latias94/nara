@@ -9,7 +9,7 @@ use nara::{
         bevy_ecs::{
             self,
             error::BevyError,
-            message::{MessageReader, Messages},
+            message::{Message, MessageReader, MessageWriter, Messages},
             schedule::SystemSet,
         },
         schedule::IntoScheduleConfigs,
@@ -45,6 +45,8 @@ pub(crate) const RELAY_CENTER: Vec3 = Vec3::new(1.72, 1.18, -1.66);
 pub(crate) const RELAY_HALF: Vec3 = Vec3::new(0.22, 0.23, 0.06);
 pub(crate) const EXIT_CENTER: Vec3 = Vec3::new(0.0, 0.85, -5.50);
 pub(crate) const EXIT_HALF: Vec3 = Vec3::new(0.95, 0.85, 0.40);
+pub(crate) const DRONE_STATION_CENTER: Vec3 = Vec3::new(1.98, 0.32, 4.35);
+pub(crate) const DRONE_STATION_HALF: Vec3 = Vec3::new(0.42, 0.32, 0.38);
 pub(crate) const WALLS: [(Vec3, Vec3); 6] = [
     (Vec3::new(-3.50, 0.76, 0.0), Vec3::new(0.12, 0.76, 6.50)),
     (Vec3::new(3.50, 0.76, 0.0), Vec3::new(0.12, 0.76, 6.50)),
@@ -78,9 +80,10 @@ const LEFT: &str = "move-left";
 const RIGHT: &str = "move-right";
 const JUMP: &str = "jump";
 const FIRE: &str = "fire";
+const TERMINAL: &str = "terminal";
 const PAUSE: &str = "pause";
 const RESTART: &str = "restart";
-const PRESS_ACTIONS: [&str; 4] = [JUMP, FIRE, PAUSE, RESTART];
+const PRESS_ACTIONS: [&str; 5] = [JUMP, FIRE, TERMINAL, PAUSE, RESTART];
 
 const SOLID: u32 = 1 << 0;
 const PLAYER: u32 = 1 << 1;
@@ -137,6 +140,9 @@ impl Run {
 #[derive(Component)]
 pub(crate) struct Pulse;
 
+#[derive(Message)]
+pub(crate) struct PulseFired(pub(crate) Vec3);
+
 #[derive(Clone, Copy)]
 struct ActivePulse {
     entity: Entity,
@@ -155,6 +161,7 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
         (RIGHT, &[KeyCode::KeyD, KeyCode::ArrowRight]),
         (JUMP, &[KeyCode::Space]),
         (FIRE, &[KeyCode::KeyE]),
+        (TERMINAL, &[KeyCode::KeyF]),
         (PAUSE, &[KeyCode::Escape]),
         (RESTART, &[KeyCode::KeyR]),
     ] {
@@ -181,20 +188,21 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
     let actors = spawn_level(world, capsule);
     world.insert_resource(Run::new(actors));
     world.insert_resource(PlayerController(controller));
-    app.configure_sets(
-        CoreStage::FixedUpdate,
-        Physics3dSet::Step.run_if(physics_active),
-    )?
-    .add_systems(
-        CoreStage::FixedUpdate,
-        advance_run
-            .in_set(AdvanceRun)
-            .in_set(FixedUpdateSet::Prepare),
-    )?
-    .add_systems(
-        CoreStage::FixedUpdate,
-        resolve_collisions.in_set(FixedUpdateSet::Finalize),
-    )?;
+    app.add_message::<PulseFired>()?
+        .configure_sets(
+            CoreStage::FixedUpdate,
+            Physics3dSet::Step.run_if(physics_active),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            advance_run
+                .in_set(AdvanceRun)
+                .in_set(FixedUpdateSet::Prepare),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            resolve_collisions.in_set(FixedUpdateSet::Finalize),
+        )?;
     Ok(())
 }
 
@@ -243,7 +251,10 @@ fn spawn_level(world: &mut World, capsule: Collider3d) -> Actors {
         Transform3d::from_translation(RIDGE_CENTER),
         SOLID_GROUPS,
     ));
-    for (center, half) in WALLS {
+    for (center, half) in WALLS
+        .into_iter()
+        .chain([(DRONE_STATION_CENTER, DRONE_STATION_HALF)])
+    {
         world.spawn((
             cuboid(half),
             Transform3d::from_translation(center),
@@ -331,18 +342,18 @@ fn physics_active(run: Res<Run>) -> bool {
 
 fn advance_run(
     mut commands: Commands,
-    input: Res<FixedInput>,
-    time: Res<FixedTime>,
+    (input, time): (Res<FixedInput>, Res<FixedTime>),
     (physics, controller): (Res<PhysicsWorld3d>, Res<PlayerController>),
     mut run: ResMut<Run>,
     mut transforms: Query<&mut Transform3d>,
     mut joints: Query<&mut Joint3d>,
+    mut fired: MessageWriter<PulseFired>,
 ) -> Result<(), BevyError> {
     let Actors {
         player, gate, cell, ..
     } = run.actors;
     // A frame with no fixed tick clears its edges. The next tick still sees held actions.
-    let [jump, fire, pause, restart] = std::array::from_fn(|index| {
+    let [jump, fire, terminal, pause, restart] = std::array::from_fn(|index| {
         let action = PRESS_ACTIONS[index];
         let held = input.button(action);
         let was_held = std::mem::replace(&mut run.held_buttons[index], held);
@@ -415,11 +426,15 @@ fn advance_run(
     }
     run.running = run.grounded && movement.translation.dot(direction) > 0.001;
 
-    if run.phase == Phase::ChargeGate && fire && run.pulse.is_none() {
+    if run.phase == Phase::ChargeGate && terminal {
+        let mut hinge = joints.get_mut(gate)?;
+        release_gate(&mut commands, &mut run, &mut hinge);
+    } else if run.phase == Phase::ChargeGate && fire && run.pulse.is_none() {
         let muzzle = transform.translation + Vec3::Y * 0.20;
         let aim = RELAY_CENTER - muzzle;
         let direction = aim.try_normalize().unwrap_or(Vec3::NEG_Z);
         let start = muzzle + direction * (aim.length() * 0.5).min(0.38);
+        fired.write(PulseFired(start));
         let entity = commands
             .spawn((
                 Pulse,
@@ -449,6 +464,18 @@ fn retire_pulse(commands: &mut Commands, run: &mut Run) {
     if let Some(pulse) = run.pulse.take() {
         commands.entity(pulse.entity).despawn();
     }
+}
+
+fn release_gate(commands: &mut Commands, run: &mut Run, hinge: &mut Joint3d) {
+    retire_pulse(commands, run);
+    hinge.kind = JointKind3d::Revolute {
+        limits: Some([0.0, FRAC_PI_2]),
+    };
+    commands.entity(run.actors.gate).insert(ExternalForce3d {
+        torque: Vec3::Y * 24.0,
+        ..Default::default()
+    });
+    run.phase = Phase::Escape;
 }
 
 fn started(a: Entity, b: Entity) -> CollisionEvent {
@@ -482,15 +509,8 @@ fn resolve_collisions(
                     .pulse
                     .is_some_and(|pulse| event == started(pulse.entity, relay)) =>
             {
-                retire_pulse(&mut commands, &mut run);
-                joints.get_mut(gate)?.kind = JointKind3d::Revolute {
-                    limits: Some([0.0, FRAC_PI_2]),
-                };
-                commands.entity(gate).insert(ExternalForce3d {
-                    torque: Vec3::Y * 24.0,
-                    ..Default::default()
-                });
-                run.phase = Phase::Escape;
+                let mut hinge = joints.get_mut(gate)?;
+                release_gate(&mut commands, &mut run, &mut hinge);
             }
             Phase::Escape if event == started(player, exit) => {
                 run.phase = Phase::Won;

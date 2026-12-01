@@ -1,7 +1,7 @@
 # Relay Vault
 
 Guide a maintenance robot through a sealed relay vault. Jump the low ridge, collect the amber
-power cell, and fire a pulse to release the hinged gate. Follow the green floor lights through
+power cell, and fire a pulse or activate the gate terminal to release the hinged gate. Follow the green floor lights through
 the gate to the exit.
 
 | Control | Action |
@@ -9,12 +9,15 @@ the gate to the exit.
 | **WASD** or **arrows** | Move |
 | **Space** | Jump |
 | **E** | Fire the relay pulse after collecting the power cell |
+| **F** or click **Activate relay** | Use the world terminal after collecting the power cell |
 | **Esc** | Pause or resume |
 | **R** | Restart the run |
+| **F3** | Open developer controls, including navigation geometry and active routes |
 
 ## Play from the repository
 
-From the repository root, cook the vault lighting scene, its work-light prefab, the authored GLB, music, and cue before running the game.
+From the repository root, cook the vault lighting scene, its work-light prefab, the authored GLB,
+navigation, and audio before running the game.
 
 ```text
 cargo run --locked -p nara_project --features baozi-importer -- cook reference-game-3d --trusted
@@ -34,18 +37,22 @@ Run `relay-vault` (`relay-vault.exe` on Windows) from the export directory. The 
 `game.npak` beside itself. The export uses cooked products and the standalone runtime.
 
 - `--verify-replay` records the complete fixed-step route and verifies it in a fresh simulation.
-- `--verify-3d` drives the rig through Idle, Run, and Jump, reads back the GPU output, and checks
-  steady frames for zero new GPU textures and buffers.
+- `--verify-3d` drives Idle, Run, and Jump, verifies the visor morph and footstep markers, and
+  checks the cooked patrol, pulse particles, objective mask, and steady GPU allocations.
 - `--verify-audio` runs both packaged streams on the mock mixer and checks pause, crossfade,
   and the effect of rotating the 3D listener.
-- `--verify-window` uses the native game runner and exits after eight qualifying presentations.
+- `--verify-window` verifies the screen HUD intercepts clicks, a collider blocks the terminal from
+  receiving clicks, and a visible terminal releases the gate. It then waits for eight consecutive
+  presentations with no new GPU buffers or textures.
 
 ## Engine paths
 
 The pilot uses a Baozi-cooked joint palette, multiple PBR materials, and an animation graph
 with Idle, Run, and Jump states. The renderer uses 8× anisotropic sampling on the mipmapped
 albedo, HDR image-based lighting, cascaded directional and local shadows, 4× MSAA, and bloom
-with ACES tone mapping.
+with ACES tone mapping. The spring-arm camera sweeps a sphere against solid geometry. GTAO and
+height fog give the deck depth, while a floor decal marks the relay and a depth-tested mask drives
+the objective outline.
 
 The model spawner assembles the rig, materials, and animation targets from the cooked model.
 With a mounted archive and `DefaultPlugins`, a game can request and spawn the same model in two lines.
@@ -59,12 +66,16 @@ let robot = world.spawn(ModelScene3d::new(model)).id();
 
 After the hierarchy is available, call `ModelAnimations::named` to look up authored clips for
 the graph. The pilot drives its state from the same grounded and running values used by the game.
+Run markers trigger a spatial footstep cue, and the cooked skin carries the animated visor morph.
 The lighting scene mounts a work-light prefab and overrides its intensity and position.
 
 The character controller queries triangle-mesh and convex geometry on fixed ticks. A CCD
 projectile triggers the relay through the shared collision event stream and releases a revolute
 joint. An oriented camera supplies the spatial audio listener. The Vorbis and Opus music tracks
 crossfade when the gate opens, and pausing suspends the master bus.
+
+The maintenance drone follows Polyanya routes over the cooked `vault.nav.ron` surface. Its patrol
+stays on the near side of the movable gate and routes around the static maintenance station.
 
 To regenerate the original game assets, run `python reference-game-3d/tools/generate_assets.py`
 with FFmpeg available on `PATH`.

@@ -201,7 +201,7 @@ jobs:
         if: matrix.suite == 'core'
         run: >-
           cargo nextest run --locked -p nara -p nara_app -p nara_asset -p nara_editor_core -p nara_import_baozi
-          -p nara_input -p nara_scene -p nara_core -p nara_audio -p nara_physics2d -p nara_physics3d -p nara_project
+          -p nara_input -p nara_scene -p nara_core -p nara_audio -p nara_physics2d -p nara_physics3d -p nara_nav -p nara_project
           -p nara_reflect -p nara_render_core -p nara_render_2d -p nara_ui -p nara_window --lib --bin nara --test vfs --test mock_audio --test mock_stream
           --test fixed_physics --test platformer --test queries --test lifecycle --test code_first_images --test direct_input --test action_map_definition
           --test schema_registration --test clip --test sprite_animation --test generation_workflow
@@ -214,7 +214,7 @@ jobs:
           --test project_material_reload --test project_ui_reload
           --features nara/scene-cook,nara/physics-2d,nara_asset/tasks,nara_asset/cook,nara_asset/image-import,nara_asset/hot-reload,nara_input/gamepad,nara_project/delivery,nara_scene/cook,nara_scene/runtime,nara_scene/save,nara_reflect/serde,nara_reflect/postcard,nara_render_2d/animation,nara_render_2d/material-authoring,nara_render_2d/sprite-render,nara_render_2d/sprite-source-hydration,nara_ui/runtime
           --features nara_audio/scene-runtime,nara_input/serde,nara_window/winit
-          --features nara/physics-3d,nara/replay,nara/profiling,nara/shader-wesl,nara_project/baozi-importer,nara_ui/fret-authoring
+          --features nara/physics-3d,nara/replay,nara/profiling,nara/shader-wesl,nara_nav/nav-bake,nara_project/baozi-importer,nara_ui/fret-authoring
           --no-tests fail --no-fail-fast
       - name: Test audio device startup fallback
         if: matrix.suite == 'core'
@@ -229,7 +229,7 @@ jobs:
         run: >-
           cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d -p nara_ui --lib
           --features nara_render_core/winit,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_ui/wgpu
-          --features nara/debug-draw,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara_render_3d/shader-wesl
+          --features nara/debug-draw,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara_render_3d/physics,nara_render_3d/shader-wesl
           -E 'package(nara_render_3d) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail --no-fail-fast
       - name: Test offscreen WGPU passes on software Vulkan
         if: matrix.suite == 'render'
@@ -287,6 +287,7 @@ jobs:
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-replay
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-3d
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-audio
+          xvfb-run -a cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-window
 
   reference-game:
     name: Reference game
@@ -353,6 +354,7 @@ jobs:
       - run: cargo check -p nara --locked --no-default-features --features runtime-core --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features headless --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara_scene --locked --no-default-features --features runtime --lib --target wasm32-unknown-unknown
+      - run: cargo check -p nara_nav --locked --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features shader-wesl --lib --target wasm32-unknown-unknown
 
   clippy:

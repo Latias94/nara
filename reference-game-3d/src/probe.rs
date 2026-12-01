@@ -6,6 +6,7 @@ use std::{
 
 use nara::{
     app::FixedTime,
+    ecs::bevy_ecs::message::{MessageCursor, Messages},
     input::ButtonTransitionPhase,
     prelude::*,
     render_core::{ExtractedViews, RenderFrameBuilder, RenderFrameTarget},
@@ -14,26 +15,43 @@ use nara::{
         desktop::{DesktopPresentation, DesktopPresentedFrame},
         wgpu,
     },
-    scene::animation::graph::AnimationGraphPlayer,
+    scene::{
+        animation::graph::{AnimationEvent, AnimationGraphPlayer},
+        spatial::MorphWeights3d,
+    },
 };
 
 use crate::{
-    GameResult, install_game,
+    GameResult,
+    drone::MaintenanceDrone,
+    install_game,
     pilot::PilotRig,
-    simulation::{Run, key_edge},
+    presentation::{ObjectiveMask, PulseSparks},
+    simulation::{Phase, Run, key_edge},
 };
 
 const STEP: Duration = Duration::from_millis(17);
 const GPU_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_WARM_FRAMES: usize = 8;
 
+mod terminal;
+
 pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    terminal::install(app)?;
+    let deadline = Instant::now() + Duration::from_secs(45);
     let mut last: Option<DesktopPresentedFrame> = None;
     let mut warm_frames = 0;
     app.add_systems(
         Last,
-        move |presentation: Res<DesktopPresentation>, mut exit: ResMut<AppExitRequests>| {
+        move |presentation: Res<DesktopPresentation>,
+              terminal: Res<terminal::TerminalProbe>,
+              mut exit: ResMut<AppExitRequests>| {
+            if !terminal.passed() {
+                if Instant::now() >= deadline {
+                    exit.request_exit();
+                }
+                return;
+            }
             if let Some(frame) = presentation.latest().filter(|frame| Some(*frame) != last) {
                 if !last.is_some_and(|previous| {
                     previous.frame_index.checked_add(1) == Some(frame.frame_index)
@@ -90,6 +108,13 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
     let mut pose_changes = 0;
     let mut changed_pixels = 0;
     let mut consecutive_warm = 0;
+    let mut objective_pixels = 0;
+    let mut blink_peak = 0.0_f32;
+    let mut footsteps = 0;
+    let mut markers = MessageCursor::<AnimationEvent>::default();
+    let mut drone_origin = None;
+    let mut drone_moved = false;
+    let mut pulse_particles = false;
     for frame_index in 1..=80 {
         match frame_index {
             18 => key(&mut runtime, KeyCode::KeyW, ButtonTransitionPhase::Pressed)?,
@@ -100,6 +125,15 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
                 ButtonTransitionPhase::Released,
             )?,
             36 => key(&mut runtime, KeyCode::KeyW, ButtonTransitionPhase::Released)?,
+            42 => {
+                runtime.with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| {
+                        world.resource_mut::<Run>().phase = Phase::ChargeGate
+                    });
+                })?;
+                key(&mut runtime, KeyCode::KeyE, ButtonTransitionPhase::Pressed)?;
+            }
+            43 => key(&mut runtime, KeyCode::KeyE, ButtonTransitionPhase::Released)?,
             _ => {}
         }
         runtime.drive(STEP)?;
@@ -108,6 +142,27 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
         let player = world
             .get::<AnimationGraphPlayer>(rig.player)
             .ok_or("pilot animation graph player is missing")?;
+        let visor = world
+            .get::<MorphWeights3d>(rig.visor)
+            .and_then(|morph| morph.weights.first())
+            .copied()
+            .ok_or("the cooked visor has no morph weight")?;
+        blink_peak = blink_peak.max(visor);
+        footsteps += markers
+            .read(world.resource::<Messages<AnimationEvent>>())
+            .filter(|event| rig.is_footstep(event))
+            .count();
+        let mut drone_query = world
+            .try_query::<(&MaintenanceDrone, &Transform3d)>()
+            .ok_or("the maintenance drone did not spawn")?;
+        let (_, drone_pose) = drone_query.single(world)?;
+        let origin = *drone_origin.get_or_insert(drone_pose.translation);
+        drone_moved |= origin.distance_squared(drone_pose.translation) > 0.55 * 0.55;
+        if let Some(mut emitters) = world.try_query::<(&PulseSparks, &ParticleEmitter3d)>() {
+            pulse_particles |= emitters
+                .iter(world)
+                .any(|(_, emitter)| emitter.live_count() > 0);
+        }
         if let Some(error) = player.error() {
             return Err(format!("pilot animation graph failed: {error}").into());
         }
@@ -137,15 +192,27 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
         let work = output.report.work;
         if frame_index >= 3 {
             if work.created_buffer_calls != 0 || work.created_texture_calls != 0 {
+                if !(42..=43).contains(&frame_index) {
+                    return Err(format!(
+                        "Relay Vault allocated GPU resources on steady frame {frame_index}: {work:?}"
+                    )
+                    .into());
+                }
+                consecutive_warm = 0;
+            } else {
+                consecutive_warm += 1;
+            }
+        }
+        if frame_index == 17 {
+            rest = read(&gpu, &output, image.image())?;
+            let mask = read(&gpu, &output, world.resource::<ObjectiveMask>().image)?;
+            objective_pixels = mask.iter().filter(|pixel| pixel[0] == 255).count();
+            if objective_pixels < 8 || objective_pixels >= mask.len() / 20 {
                 return Err(format!(
-                    "Relay Vault allocated GPU resources on steady frame {frame_index}: {work:?}"
+                    "the objective mask contains {objective_pixels} covered pixels"
                 )
                 .into());
             }
-            consecutive_warm += 1;
-        }
-        if frame_index == 17 {
-            rest = read(&gpu, &output)?;
             let colors = rest.iter().collect::<BTreeSet<_>>();
             if colors.len() < 96 || rest.iter().any(|pixel| pixel[3] != 255) {
                 return Err(format!(
@@ -155,7 +222,7 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
                 .into());
             }
         } else if frame_index == 35 {
-            let moving = read(&gpu, &output)?;
+            let moving = read(&gpu, &output, image.image())?;
             changed_pixels = rest
                 .iter()
                 .zip(moving.iter())
@@ -200,6 +267,8 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
             && consecutive_warm >= MIN_WARM_FRAMES
             && motion_states.len() == 3
             && airborne
+            && pulse_particles
+            && drone_moved
         {
             break;
         }
@@ -209,13 +278,17 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
         || motion_states.len() != 3
         || !airborne
         || pose_changes < 2
+        || blink_peak < 0.90
+        || footsteps == 0
+        || !pulse_particles
+        || !drone_moved
     {
-        return Err(format!("Relay Vault GPU probe: {consecutive_warm} consecutive warm frames, {changed_pixels} changed pixels, states {motion_states:?}, airborne {airborne}, {pose_changes} changed joint poses").into());
+        return Err(format!("Relay Vault GPU probe: {consecutive_warm} consecutive warm frames, {changed_pixels} changed pixels, states {motion_states:?}, airborne {airborne}, {pose_changes} changed joint poses, visor peak {blink_peak}, {footsteps} footsteps, particles {pulse_particles}, drone moving {drone_moved}").into());
     }
     renderer.check_errors()?;
     runtime.finish()?;
     println!(
-        "{:?}: Relay Vault rendered Idle, Run, and Jump, with {pose_changes} changed joint poses, {changed_pixels} changed pixels, and {consecutive_warm} consecutive frames without new GPU buffers or textures",
+        "{:?}: Relay Vault verified Idle, Run and Jump, {pose_changes} changed joint poses, {changed_pixels} changed pixels, visor peak {blink_peak}, {footsteps} footsteps, {objective_pixels} mask pixels, pulse sparks, drone patrol and {consecutive_warm} allocation-free GPU frames",
         gpu.adapter().get_info().backend
     );
     Ok(())
@@ -255,10 +328,16 @@ fn wait(gpu: &GpuContext, submission: wgpu::SubmissionIndex) -> GameResult<()> {
     Ok(())
 }
 
-fn read(gpu: &GpuContext, output: &RenderFrameOutput) -> GameResult<Vec<[u8; 4]>> {
-    let [(_, image)] = output.images.as_slice() else {
-        return Err("expected one Relay Vault image".into());
-    };
+fn read(
+    gpu: &GpuContext,
+    output: &RenderFrameOutput,
+    handle: Handle<RenderImage2d>,
+) -> GameResult<Vec<[u8; 4]>> {
+    let (_, image) = output
+        .images
+        .iter()
+        .find(|(packet, _)| packet.image() == handle)
+        .ok_or("Relay Vault did not render the requested image")?;
     let texture = image
         .native_texture()
         .ok_or("Relay Vault image is unavailable")?;

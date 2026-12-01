@@ -12,14 +12,16 @@ resolver = "3"
 
 [features]
 default = ["desktop"]
-desktop = ["nara/audio-device"]
+desktop = ["nara/audio-device", "nara/debug-hud"]
 
 [dependencies]
 blake3 = "1"
+bytemuck = "1"
 nara = { path = "..", default-features = false, features = [
     "3d",
     "audio",
     "desktop-winit",
+    "nav-3d",
     "presentation-ui",
     "replay",
     "scene-cooked",

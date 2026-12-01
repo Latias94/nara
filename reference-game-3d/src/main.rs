@@ -2,6 +2,7 @@ use std::{error::Error, ffi::OsStr, path::PathBuf};
 
 use nara::prelude::*;
 
+mod drone;
 mod pilot;
 mod presentation;
 mod probe;
@@ -72,13 +73,15 @@ fn install_game(
 ) -> GameResult<()> {
     app.set_asset_source(source.clone())?;
     simulation::install(app)?;
+    drone::install(app)?;
     pilot::install(app)?;
     presentation::install(app, target, source, audio)
 }
 
 fn run_window(source: RuntimeAssetSource, verify: bool) -> GameResult<()> {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins::new(TITLE).with_window_size(1120, 720))?;
+    app.add_plugins(DefaultPlugins::new(TITLE).with_window_size(1120, 720))?
+        .add_plugin(nara::ui::UiDebugHudPlugin)?;
     install_game(&mut app, RenderTarget::PrimaryWindow, &source, true)?;
     if verify {
         probe::install_window(&mut app)?;
@@ -88,7 +91,9 @@ fn run_window(source: RuntimeAssetSource, verify: bool) -> GameResult<()> {
         if exit != AppExit::Success {
             return Err("Relay Vault closed or timed out before it presented its scene".into());
         }
-        println!("Relay Vault presented its playable scene");
+        println!(
+            "Relay Vault verified screen priority, terminal occlusion, terminal activation, and eight allocation-free presentations"
+        );
     }
     Ok(())
 }

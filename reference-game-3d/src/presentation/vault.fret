@@ -14,11 +14,12 @@ state "vault.pulse_in_flight" #false
 
 computed "vault.won" "{vault.phase == 'won'}"
 computed "vault.open" "{vault.phase == 'open' || vault.won}"
+computed "vault.can_activate_terminal" "{vault.phase == 'charge' && !vault.paused}"
 computed "vault.objective" """
     {vault.paused ? 'Paused. Press Esc to resume.'
         : (vault.won ? 'Vault cleared. Press R to start a new run.'
         : (vault.open ? 'Pass through the gate and reach the green exit.'
-        : (vault.phase == 'charge' ? 'Press E to fire a pulse at the blue relay.'
+        : (vault.phase == 'charge' ? 'Click Activate relay at the gate or press E to fire a pulse.'
         : 'Jump the ridge and collect the amber power cell.')))}
     """
 computed "vault.cell" "{vault.phase == 'locked' ? 'Missing' : 'Secured'}"
@@ -167,7 +168,7 @@ style ".terminal" {
     border-width 3
     border-color $edge
     radius 8
-    pointer-events "none"
+    pointer-events "box-none"
 }
 
 style ".terminal-accent" {
@@ -177,17 +178,44 @@ style ".terminal-accent" {
     inset-start 9
     width 6
     radius 3
+    pointer-events "none"
 }
 
 style ".terminal-title" {
     font-size 24
     font-weight 700
     color $muted
+    pointer-events "none"
 }
 
 style ".terminal-status" {
-    font-size 58
+    font-size 42
     font-weight 700
+    pointer-events "none"
+}
+
+style ".terminal-button" {
+    align-self "start"
+    align-items "center"
+    justify-content "center"
+    width 180
+    height 36
+    bg $cyan
+    border-width 1
+    border-color $cyan
+    radius 5
+    color "#091a23"
+    font-size 19
+    font-weight 700
+}
+
+style ".terminal-button:hover" { bg "#c4f8fb"; }
+style ".terminal-button:active" { bg "#60bdca"; }
+style ".terminal-button:focus-visible" { border-color $ink; }
+style ".terminal-button:disabled" {
+    bg "#263b45"
+    border-color $edge
+    color $muted
 }
 
 template "VaultHud" {
@@ -235,5 +263,6 @@ template "GateTerminal" {
         box class="terminal-accent" bg="{vault.signal}"
         text class="terminal-title" value="RELAY GATE"
         text class="terminal-status" value="{vault.gate}" color="{vault.signal}"
+        button id="activate-terminal" class="terminal-button" label="Activate relay" disabled="{!vault.can_activate_terminal}" on-click="vault.activate-terminal"
     }
 }

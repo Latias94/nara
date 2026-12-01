@@ -26,6 +26,12 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 - Hostless Fret game UI with ECS bindings, typed Cook assets, and window, offscreen, and world-space
   overlays. The standalone Open-GPUI editor supports scene authoring.
 - Enable `debug-hud` and add `UiDebugHudPlugin` for F3 frame and GPU pass metrics and F12 inspection of game UI geometry.
+- Orbit, fly, and spring-arm cameras, with sphere-sweep collision for third-person follow. `RayPick3d`
+  routes pointer input through the presented Fret overlays before collider and opt-in mesh picks.
+- `nav-3d` loads cooked NNAV surfaces, projects onto overlapping floors in 3D, and finds any-angle
+  paths. Cook bakes `.nav.ron` recipes, and `nav-bake` exposes collider and mesh baking in Rust.
+- Relay Vault exercises world-terminal input, visor morphs, spatial footsteps, a navigation patrol,
+  and objective outlines, fog, GTAO, decals, and pulse particles.
 
 ### Migration from development snapshots
 

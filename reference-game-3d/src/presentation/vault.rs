@@ -2,23 +2,30 @@ use std::{error::Error, sync::Arc};
 
 use nara::{
     asset::model::{Material3dAsset, Material3dDescriptor},
-    ecs::{Added, DetectChangesMut, Local, With},
+    ecs::{Added, DetectChangesMut, Local, With, bevy_ecs::message::MessageReader},
     prelude::*,
-    render3d::geometry,
+    render3d::{
+        geometry,
+        vfx::{DecalCoverage3d, LifetimeCurve, ParticleSettings3d, ParticleShape3d},
+    },
     scene::switch_scene_sync,
 };
 
 use crate::simulation::{
-    Actors, CELL_RADIUS, EXIT_HALF, FLOOR_CENTER, FLOOR_HALF, GATE_CENTER, GATE_HALF, PULSE_RADIUS,
-    Phase, Pulse, RIDGE_CENTER, RIDGE_HALF, Run, WALLS,
+    Actors, CELL_RADIUS, DRONE_STATION_CENTER, DRONE_STATION_HALF, EXIT_HALF, FLOOR_CENTER,
+    FLOOR_HALF, GATE_CENTER, GATE_HALF, PULSE_RADIUS, Phase, Pulse, PulseFired, RIDGE_CENTER,
+    RIDGE_HALF, Run, WALLS,
 };
 
-use super::{TERMINAL_POSITION, TERMINAL_SIZE};
+use super::{TERMINAL_POSITION, TERMINAL_SIZE, outline::OutlineGeometry};
 
 const LIGHTING: &str = "0193f300-657f-7000-8000-000000000101";
 
 #[derive(Component)]
 struct PowerCell;
+
+#[derive(Component)]
+pub(crate) struct PulseSparks;
 
 #[derive(Component)]
 enum Signal {
@@ -64,6 +71,7 @@ pub(super) fn install(app: &mut App) -> Result<(), Box<dyn Error>> {
     spawn_cell(world, cell, &parts);
     spawn_relay(world, relay, &parts);
     spawn_exit(world, exit, &parts);
+    spawn_effects(world);
     world.insert_resource(parts.signals);
     app.add_systems(Update, (update_signals, draw_pulses))?;
     Ok(())
@@ -158,7 +166,8 @@ fn spawn_structure(world: &mut World, root: Entity, parts: &Parts) {
         signals,
         ..
     } = parts;
-    parts.block(world, root, deck, FLOOR_CENTER, FLOOR_HALF * 2.0);
+    let floor = parts.block(world, root, deck, FLOOR_CENTER, FLOOR_HALF * 2.0);
+    world.entity_mut(floor).insert(OutlineGeometry::Occluder);
     for row in -5..=5 {
         parts.block(
             world,
@@ -194,7 +203,8 @@ fn spawn_structure(world: &mut World, root: Entity, parts: &Parts) {
         }
     }
     for (center, half) in WALLS {
-        parts.block(world, root, frame, center, half * 2.0);
+        let wall = parts.block(world, root, frame, center, half * 2.0);
+        world.entity_mut(wall).insert(OutlineGeometry::Occluder);
         parts.block(
             world,
             root,
@@ -204,7 +214,23 @@ fn spawn_structure(world: &mut World, root: Entity, parts: &Parts) {
         );
     }
 
-    parts.block(world, root, steel, RIDGE_CENTER, RIDGE_HALF * 2.0);
+    let ridge = parts.block(world, root, steel, RIDGE_CENTER, RIDGE_HALF * 2.0);
+    world.entity_mut(ridge).insert(OutlineGeometry::Occluder);
+    let station = parts.block(
+        world,
+        root,
+        frame,
+        DRONE_STATION_CENTER,
+        DRONE_STATION_HALF * 2.0,
+    );
+    world.entity_mut(station).insert(OutlineGeometry::Occluder);
+    parts.block(
+        world,
+        root,
+        &signals.standby,
+        DRONE_STATION_CENTER + Vec3::Y * DRONE_STATION_HALF.y,
+        Vec3::new(0.61, 0.055, 0.53),
+    );
     let crest = RIDGE_CENTER + Vec3::Y * (RIDGE_HALF.y + 0.01);
     for step in -4..=4 {
         parts.block(
@@ -247,7 +273,8 @@ fn spawn_gate(world: &mut World, gate: Entity, parts: &Parts) {
         signals,
         ..
     } = parts;
-    parts.block(world, gate, frame, Vec3::ZERO, GATE_HALF * 2.0);
+    let door = parts.block(world, gate, frame, Vec3::ZERO, GATE_HALF * 2.0);
+    world.entity_mut(door).insert(OutlineGeometry::Occluder);
     for rib in -2..=2 {
         for face in [-1.0, 1.0] {
             let center = Vec3::new(0.0, rib as f32 * 0.31, face * GATE_HALF.z);
@@ -294,7 +321,7 @@ fn spawn_cell(world: &mut World, cell: Entity, parts: &Parts) {
             ChildOf(cell),
         ))
         .id();
-    spawn_part(
+    let orb = spawn_part(
         world,
         charge,
         &signals.orb,
@@ -302,6 +329,10 @@ fn spawn_cell(world: &mut World, cell: Entity, parts: &Parts) {
         Vec3::ZERO,
         Vec3::splat(CELL_RADIUS * 2.0),
     );
+    world.entity_mut(orb).insert((
+        OutlineGeometry::Objective(Phase::FindCell),
+        Pickable3d::Triangles,
+    ));
     for side in [-1.0, 1.0] {
         parts.block(
             world,
@@ -334,13 +365,14 @@ fn spawn_relay(world: &mut World, relay: Entity, parts: &Parts) {
         Vec3::new(0.0, -0.63, -0.15),
         Vec3::new(0.26, 0.93, 0.26),
     );
-    parts.block(
+    let housing = parts.block(
         world,
         relay,
         frame,
         Vec3::new(0.0, 0.0, -0.10),
         Vec3::new(0.58, 0.60, 0.26),
     );
+    world.entity_mut(housing).insert(OutlineGeometry::Occluder);
     let lens = spawn_part(
         world,
         relay,
@@ -349,7 +381,11 @@ fn spawn_relay(world: &mut World, relay: Entity, parts: &Parts) {
         Vec3::new(0.0, 0.0, 0.07),
         Vec3::new(0.43, 0.43, 0.16),
     );
-    world.entity_mut(lens).insert(Signal::Relay);
+    world.entity_mut(lens).insert((
+        Signal::Relay,
+        OutlineGeometry::Objective(Phase::ChargeGate),
+        Pickable3d::Triangles,
+    ));
     for side in [-1.0, 1.0] {
         parts.block(
             world,
@@ -442,11 +478,58 @@ fn update_signals(
     }
 }
 
+fn spawn_effects(world: &mut World) {
+    world.spawn((
+        Decal3d {
+            half_extents: Vec3::new(0.76, 0.54, 0.075),
+            color: Color::rgba(0.06, 0.47, 0.49, 0.32),
+            coverage: DecalCoverage3d::Ellipse { feather: 0.24 },
+            ..Default::default()
+        },
+        Transform3d {
+            translation: Vec3::new(1.72, 0.02, -1.12),
+            rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            ..Default::default()
+        },
+    ));
+    world.spawn((
+        PulseSparks,
+        ParticleEmitter3d::new(ParticleSettings3d {
+            shape: ParticleShape3d::VelocityStretched {
+                stretch_seconds: 0.035,
+            },
+            rate: 0.0,
+            lifetime: 0.34,
+            velocity: Vec3::Y * 0.8,
+            velocity_spread: Vec3::new(1.45, 1.10, 1.45),
+            gravity: Vec3::NEG_Y * 1.4,
+            drag: 1.3,
+            size: LifetimeCurve::linear(0.055, 0.014),
+            color: LifetimeCurve::linear(
+                Color::rgb(0.15, 2.6, 3.8),
+                Color::rgba(0.02, 0.55, 0.82, 0.0),
+            ),
+            soft_depth: 0.095,
+            max_particles: 32,
+            seed: 417,
+            ..Default::default()
+        }),
+    ));
+}
+
 fn draw_pulses(
     mut commands: Commands,
     materials: Res<SignalMaterials>,
     pulses: Query<Entity, Added<Pulse>>,
+    mut fired: MessageReader<PulseFired>,
+    mut sparks: Query<(&mut Transform3d, &mut ParticleEmitter3d), With<PulseSparks>>,
 ) {
+    if let Ok((mut pose, mut emitter)) = sparks.single_mut() {
+        for event in fired.read() {
+            pose.translation = event.0;
+            emitter.burst(24);
+        }
+    }
     for pulse in &pulses {
         commands.spawn((
             materials.orb.clone(),

@@ -1,0 +1,15 @@
+(
+    settings: (agent_radius: 0.24, agent_height: 0.72, max_step_height: 0.16),
+    geometry: [
+        // Static deck, ridge, perimeter, partition, and maintenance station.
+        Cuboid(center: (0.0, -0.20, 0.0), half_extents: (3.60, 0.20, 6.50)),
+        Cuboid(center: (0.0, 0.22, 2.30), half_extents: (3.43, 0.22, 0.32)),
+        Cuboid(center: (-3.50, 0.76, 0.0), half_extents: (0.12, 0.76, 6.50)),
+        Cuboid(center: (3.50, 0.76, 0.0), half_extents: (0.12, 0.76, 6.50)),
+        Cuboid(center: (0.0, 0.76, 6.40), half_extents: (3.60, 0.76, 0.10)),
+        Cuboid(center: (0.0, 0.76, -6.40), half_extents: (3.60, 0.76, 0.10)),
+        Cuboid(center: (-2.47, 1.10, -2.20), half_extents: (1.13, 1.10, 0.14)),
+        Cuboid(center: (2.47, 1.10, -2.20), half_extents: (1.13, 1.10, 0.14)),
+        Cuboid(center: (1.98, 0.32, 4.35), half_extents: (0.42, 0.32, 0.38)),
+    ],
+)
