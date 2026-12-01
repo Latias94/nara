@@ -88,6 +88,7 @@ impl RenderViewPass for Gpu3dPass {
         self.vfx.abort_frame();
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.abort_frame();
+            gpu.reflection_buffer.clear_target();
             if let Some(gtao) = &mut gpu.gtao {
                 gtao.clear_pending();
             }

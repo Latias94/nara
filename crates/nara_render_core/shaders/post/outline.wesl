@@ -1,5 +1,8 @@
+import package::post::sanitize::sanitize_post_color;
+
 fn mask_at(mask: texture_2d<f32>, p: vec2i, last: vec2i) -> f32 {
-    return clamp(textureLoad(mask, clamp(p, vec2i(0), last), 0).r, 0.0, 1.0);
+    let coverage = textureLoad(mask, clamp(p, vec2i(0), last), 0).r;
+    return sanitize_post_color(vec4f(vec3f(0.0), coverage), 0.0).a;
 }
 
 fn sobel_edge(mask: texture_2d<f32>, p: vec2i) -> f32 {

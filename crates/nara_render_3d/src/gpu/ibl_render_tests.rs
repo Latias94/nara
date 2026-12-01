@@ -531,7 +531,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
     };
     use nara_render_core::gpu::GpuDeviceRequirements;
 
-    use crate::{AmbientLight, ProceduralSky, Skybox};
+    use crate::{AmbientLight, ProceduralSky, ReflectionProbe3d, Skybox};
 
     let mut world = World::new();
     world.insert_resource(HdrSettings::default());
@@ -783,7 +783,8 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
         })
         .id();
     let ambient_base = render(&mut world, white.clone()).0[36];
-    let ambient_sheen = render(&mut world, fabric.clone()).0[36];
+    let ambient_pixels = render(&mut world, fabric.clone()).0;
+    let ambient_sheen = ambient_pixels[36];
     assert!(ambient_base[0] > 128);
     assert!(
         ambient_base[0].abs_diff(ambient_sheen[0]) <= 1
@@ -792,16 +793,55 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
         "ambient-only sheen: {ambient_base:?} -> {ambient_sheen:?}"
     );
 
-    world.despawn(ambient);
-    let sky = Color::rgb(0.4, 0.4, 0.4);
-    world.entity_mut(camera).insert(Skybox {
+    let blue = Color::rgb(0.0, 0.0, 1.25);
+    let blue_environment =
+        EnvironmentMap::equirectangular(2, 1, vec![[blue.r, blue.g, blue.b]; 2]).unwrap();
+    let probe = world
+        .spawn((
+            ReflectionProbe3d::new(blue_environment.clone(), Vec3::splat(0.3)),
+            GlobalTransform3d::IDENTITY,
+        ))
+        .id();
+    let probe_pixels = render(&mut world, fabric.clone()).0;
+    // The middle texel is inside the box. Its right neighbor is outside the box
+    // but within the clustering sphere.
+    assert_eq!(
+        probe_pixels[37], ambient_pixels[37],
+        "outside probe coverage"
+    );
+    world.despawn(probe);
+
+    let skybox = |sky| Skybox {
         procedural: Some(ProceduralSky {
             zenith: sky,
             horizon: sky,
             ground: sky,
         }),
         ..Default::default()
-    });
+    };
+    world.entity_mut(camera).insert(skybox(blue));
+    let procedural = render(&mut world, fabric.clone()).0[36];
+    world
+        .entity_mut(camera)
+        .remove::<Skybox>()
+        .insert(blue_environment);
+    let baked = render(&mut world, fabric.clone()).0[36];
+    for (source, pixel) in [
+        ("probe", probe_pixels[36]),
+        ("procedural", procedural),
+        ("baked", baked),
+    ] {
+        assert!(
+            pixel[0].abs_diff(ambient_sheen[0]) <= 1 && pixel[2] > ambient_sheen[2] + 3,
+            "{source} with ambient sheen: {ambient_sheen:?} -> {pixel:?}"
+        );
+    }
+
+    world.despawn(ambient);
+    world
+        .entity_mut(camera)
+        .remove::<EnvironmentMap>()
+        .insert(skybox(Color::rgb(0.4, 0.4, 0.4)));
     let sky_base = render(&mut world, white).0[36];
     let sky_sheen = render(&mut world, fabric).0[36];
     assert!(

@@ -131,6 +131,10 @@ fn affine_projector_contains_all_corners_after_rotation_scale_and_shear() {
     }
     let singular = transform * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0));
     assert!(Decal::new(Entity::PLACEHOLDER, settings, singular).is_none());
+    let extreme = Mat4::from_scale(Vec3::new(1.0, 1.0, f32::MIN_POSITIVE / 16.0));
+    assert!(Decal::new(Entity::PLACEHOLDER, settings, extreme).is_none());
+    let overflow = Mat4::from_scale(Vec3::splat(1.0e14));
+    assert!(Decal::new(Entity::PLACEHOLDER, settings, overflow).is_none());
 }
 
 #[test]

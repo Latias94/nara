@@ -13,7 +13,11 @@ use crate::{
     shader::{PostProcessShaderAsset, builtin},
 };
 
-use super::{PostProcessPass, SceneComposite, pipeline::BindingCache};
+use super::{
+    PostProcessPass, SceneComposite,
+    effects::{TargetFilter, accepts_target},
+    pipeline::BindingCache,
+};
 
 #[cfg(not(target_family = "wasm"))]
 use crate::gpu::validate_custom_pipeline;
@@ -29,6 +33,7 @@ const PIPELINE_GRACE_FRAMES: u64 = 3;
 /// shader is ready. A pending or rejected replacement keeps the last validated effect active.
 pub struct CustomPostProcess {
     shader: Handle<PostProcessShaderAsset>,
+    filter: Option<Box<TargetFilter>>,
     parameters: Option<Parameters>,
     state: RefCell<CustomState>,
     frame: u64,
@@ -40,10 +45,22 @@ impl CustomPostProcess {
     pub fn new(shader: Handle<PostProcessShaderAsset>) -> Self {
         Self {
             shader,
+            filter: None,
             parameters: None,
             state: RefCell::default(),
             frame: 0,
         }
+    }
+
+    /// Chooses destinations using their logical target and captured views.
+    /// By default the effect runs only on targets with world views.
+    #[must_use]
+    pub fn with_target_filter(
+        mut self,
+        filter: impl Fn(&RenderFramePacket) -> bool + 'static,
+    ) -> Self {
+        self.filter = Some(Box::new(filter));
+        self
     }
 
     /// Supplies a value whose encase layout must match the shader's binding 2 struct.
@@ -70,11 +87,13 @@ impl CustomPostProcess {
                 layout.byte_size()
             )));
         }
-        if self
-            .parameters
-            .as_ref()
-            .is_none_or(|old| old.layout != layout || old.bytes.as_ref() != bytes.as_slice())
+        if let Some(current) = &mut self.parameters
+            && current.layout == layout
         {
+            if current.bytes.as_ref() != bytes.as_slice() {
+                current.bytes = bytes.into();
+            }
+        } else {
             self.parameters = Some(Parameters {
                 layout,
                 bytes: bytes.into(),
@@ -98,7 +117,7 @@ impl CustomPostProcess {
             .borrow()
             .rejected
             .as_ref()
-            .map(|(_, message)| message.clone())
+            .map(|rejected| rejected.error.to_string())
     }
 
     fn resolve<'a>(&self, world: &'a World) -> Option<&'a PostProcessShaderAsset> {
@@ -136,12 +155,16 @@ impl CustomPostProcess {
                 )));
             }
         }
-        if expected.is_some_and(|layout| {
-            u64::from(layout.byte_size()) > device.limits().max_uniform_buffer_binding_size
-        }) {
-            return Err(WgpuRenderError::Capacity(
-                "custom post-process parameter uniform",
-            ));
+        if let Some(layout) = expected {
+            let limits = device.limits();
+            if u64::from(layout.byte_size()) > limits.max_uniform_buffer_binding_size
+                || limits.max_bindings_per_bind_group <= 2
+                || limits.max_uniform_buffers_per_shader_stage == 0
+            {
+                return Err(WgpuRenderError::Capacity(
+                    "custom post-process parameter uniform",
+                ));
+            }
         }
         Ok(())
     }
@@ -151,14 +174,19 @@ impl PostProcessPass for CustomPostProcess {
     fn plan(
         &self,
         world: &World,
-        _frame: &RenderFramePacket,
+        frame: &RenderFramePacket,
         _extent: Extent2d,
         device: &wgpu::Device,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        if !accepts_target(self.filter.as_deref(), frame) {
+            return Ok(None);
+        }
+        let state = &mut *self.state.borrow_mut();
         let Some(shader) = self.resolve(world) else {
+            state.pending = None;
+            state.rejected = None;
             return Ok(None);
         };
-        let mut state = self.state.borrow_mut();
         if state
             .gpu
             .as_ref()
@@ -167,23 +195,46 @@ impl PostProcessPass for CustomPostProcess {
         {
             *state = CustomState::default();
         }
+        // Planning precedes begin_frame. Touch pipelines in the frame that will use them.
+        let frame = self.frame.saturating_add(1);
         let key = pipeline_key(shader);
-        if state
-            .rejected
-            .as_ref()
-            .is_none_or(|(rejected, _)| *rejected != key)
+        let admitted = if let Some(rejected) = &state.rejected
+            && rejected.key == key
+            && &rejected.device == device
         {
-            let expected = shader.parameter_layout();
-            let result = self
-                .validate_parameters(expected, device)
-                .and_then(|()| state.admit(device, shader, self.parameters.as_ref(), self.frame));
-            if let Err(error) = result {
-                if state.active.is_none() {
-                    return Err(error);
-                }
-                state.pending = None;
-                state.rejected = Some((key, error.to_string()));
+            if state.active.is_none() {
+                return Err(rejected.error.clone());
             }
+            false
+        } else {
+            state.rejected = None;
+            let result = self
+                .validate_parameters(shader.parameter_layout(), device)
+                .and_then(|()| state.admit(device, shader, self.parameters.as_ref(), frame));
+            match result {
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    state.pending = None;
+                    if matches!(
+                        error,
+                        WgpuRenderError::Validation(_) | WgpuRenderError::Capacity(_)
+                    ) {
+                        state.rejected = Some(RejectedEffect {
+                            key,
+                            device: device.clone(),
+                            error: error.clone(),
+                        });
+                    }
+                    if state.active.is_none() {
+                        return Err(error);
+                    }
+                    false
+                }
+            }
+        };
+        if !admitted && let (Some(gpu), Some(active)) = (&mut state.gpu, &state.active) {
+            gpu.pipelines
+                .get_or_try_create(active.key, frame, |_| Ok((active.pipeline.clone(), ())))?;
         }
         Ok(state.active.is_some().then(Vec::new))
     }
@@ -240,6 +291,7 @@ struct Parameters {
 }
 
 struct ActiveEffect {
+    key: PipelineKey,
     pipeline: wgpu::RenderPipeline,
     bytes: Option<Arc<[u8]>>,
 }
@@ -249,7 +301,13 @@ struct CustomState {
     gpu: Option<CustomGpu>,
     pending: Option<CustomGpu>,
     active: Option<ActiveEffect>,
-    rejected: Option<(PipelineKey, String)>,
+    rejected: Option<RejectedEffect>,
+}
+
+struct RejectedEffect {
+    key: PipelineKey,
+    device: wgpu::Device,
+    error: WgpuRenderError,
 }
 
 impl CustomState {
@@ -259,7 +317,7 @@ impl CustomState {
         shader: &PostProcessShaderAsset,
         parameters: Option<&Parameters>,
         frame: u64,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> Result<bool, WgpuRenderError> {
         let size = parameters.map(|parameters| parameters.layout.byte_size());
         let pipeline = if let Some(gpu) = self.gpu.as_mut().filter(|gpu| gpu.parameter_size == size)
         {
@@ -283,14 +341,15 @@ impl CustomState {
             }
             pipeline
         };
-        if let Some(pipeline) = pipeline {
-            self.active = Some(ActiveEffect {
-                pipeline,
-                bytes: parameters.map(|parameters| Arc::clone(&parameters.bytes)),
-            });
-            self.rejected = None;
-        }
-        Ok(())
+        let Some(pipeline) = pipeline else {
+            return Ok(false);
+        };
+        self.active = Some(ActiveEffect {
+            key: pipeline_key(shader),
+            pipeline,
+            bytes: parameters.map(|parameters| Arc::clone(&parameters.bytes)),
+        });
+        Ok(true)
     }
 }
 

@@ -5,6 +5,13 @@ pub mod builtin {
     include!(concat!(env!("OUT_DIR"), "/builtins.rs"));
 }
 
+#[cfg(all(
+    feature = "authoring",
+    feature = "material",
+    feature = "shader-wesl",
+    any(unix, windows)
+))]
+mod import;
 #[cfg(feature = "shader-wesl")]
 mod lowering;
 #[cfg(feature = "material")]
@@ -17,6 +24,13 @@ pub(crate) mod wgsl;
 #[cfg(any(feature = "material", feature = "shader-wesl"))]
 const MAX_SHADER_SOURCE_BYTES: usize = 1024 * 1024;
 
+#[cfg(all(
+    feature = "authoring",
+    feature = "material",
+    feature = "shader-wesl",
+    any(unix, windows)
+))]
+pub use self::import::{lower_project_wesl, register_post_process_wesl_importer};
 #[cfg(all(feature = "material", feature = "runtime"))]
 pub use self::post_process::PostProcessShaderLoader;
 #[cfg(feature = "material")]

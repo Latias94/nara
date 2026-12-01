@@ -237,6 +237,303 @@ fn custom_passes_read_scene_radiance_before_and_display_linear_after_tone_mappin
     renderer.check_errors().unwrap();
 }
 
+fn overlay_only_packet(extent: Extent2d) -> RenderFramePacket {
+    let runtime = RuntimeInstance::start(App::new()).unwrap();
+    crate::runtime_integration::build_window_overlay_frame_packet(
+        runtime.generation(),
+        1,
+        crate::RenderWindowPacket {
+            id: WindowId::new(2),
+            resolution: WindowResolution::new(extent.width, extent.height),
+            present_mode: Default::default(),
+        },
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn custom_post_process_skips_overlay_only_targets_by_default() {
+    use crate::{gpu::CustomPostProcess, shader::PostProcessShaderAsset};
+    use nara_asset::{Assets, allocate_anonymous_handle};
+
+    let extent = Extent2d::new(1, 1).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let packet = overlay_only_packet(extent)
+        .with_image_target(image)
+        .unwrap();
+    let overlay_target = packet.logical_target();
+    let with_view = window_packet(extent, None, Color::WHITE)
+        .with_image_target(image)
+        .unwrap();
+    assert_ne!(overlay_target, with_view.logical_target());
+    let mut world = World::new();
+    let shader = PostProcessShaderAsset::from_wgsl(
+        r"
+        @group(0) @binding(0) var source: texture_2d<f32>;
+        @group(0) @binding(1) var linear_sampler: sampler;
+        @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
+            return vec4f(1.0, 0.0, 0.0, 1.0);
+        }",
+    )
+    .unwrap();
+    let handle = allocate_anonymous_handle().unwrap();
+    world.init_resource::<Assets<PostProcessShaderAsset>>();
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(handle, shader);
+
+    let id = PassId("test.targeted_authored_effect");
+    let mut renderer = gpu();
+    let input = RenderInput::capture(&world, packet);
+    let with_view = RenderInput::capture(&world, with_view);
+    let context = renderer.context().clone();
+    let render = |renderer: &mut Renderer, input: &RenderInput| {
+        let (output, report) = renderer.render_to_image(&world, input).unwrap();
+        let pixel = read(
+            context.device(),
+            context.queue(),
+            output.native_texture().unwrap(),
+            extent,
+        )[0];
+        (pixel, report.targets[0].draw_calls)
+    };
+
+    let baseline = render(&mut renderer, &input);
+    renderer
+        .passes_mut()
+        .register_post_process(id, AFTER, CustomPostProcess::new(handle))
+        .unwrap();
+    assert_eq!(render(&mut renderer, &input), baseline);
+    assert_eq!(render(&mut renderer, &with_view).0, [255, 0, 0, 255]);
+
+    renderer.passes_mut().remove_post_process(id).unwrap();
+    renderer
+        .passes_mut()
+        .register_post_process(
+            id,
+            AFTER,
+            CustomPostProcess::new(handle)
+                .with_target_filter(move |frame| frame.logical_target() == overlay_target),
+        )
+        .unwrap();
+    assert_eq!(render(&mut renderer, &input).0, [255, 0, 0, 255]);
+    assert_eq!(render(&mut renderer, &with_view).0, [255; 4]);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn custom_post_process_retains_the_last_good_effect_during_rejection() {
+    use crate::{
+        gpu::CustomPostProcess, material::MaterialParameters, shader::PostProcessShaderAsset,
+    };
+    use nara_asset::{Assets, allocate_anonymous_handle};
+
+    #[derive(MaterialParameters)]
+    struct Tint {
+        #[material(id = "rgba")]
+        rgba: glam::Vec4,
+    }
+
+    let good = PostProcessShaderAsset::from_wgsl(
+        r"
+        @group(0) @binding(0) var source: texture_2d<f32>;
+        @group(0) @binding(1) var linear_sampler: sampler;
+        struct Tint { rgba: vec4f }
+        @group(0) @binding(2) var<uniform> tint: Tint;
+        @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
+            return tint.rgba;
+        }",
+    )
+    .unwrap();
+    let incompatible =
+        PostProcessShaderAsset::from_wgsl(good.wgsl().replace("rgba", "renamed")).unwrap();
+    let handle = allocate_anonymous_handle().unwrap();
+    let mut world = World::new();
+    world.init_resource::<Assets<PostProcessShaderAsset>>();
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(handle, incompatible.clone());
+
+    let id = PassId("test.rejected_authored_effect");
+    let extent = Extent2d::new(1, 1).unwrap();
+    let input = RenderInput::capture(&world, window_packet(extent, None, Color::BLACK));
+    let mut renderer = gpu();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    renderer
+        .passes_mut()
+        .register_post_process(
+            id,
+            AFTER,
+            CustomPostProcess::new(handle)
+                .with_parameters(&Tint {
+                    rgba: glam::Vec4::new(1.0, 0.0, 0.0, 1.0),
+                })
+                .unwrap(),
+        )
+        .unwrap();
+    let render_report = |renderer: &mut Renderer, world: &World| {
+        renderer.render_to_view(
+            world,
+            &input,
+            RenderTargetView {
+                view: &target.view,
+                format: target.texture.format(),
+                extent,
+            },
+        )
+    };
+    let render = |renderer: &mut Renderer, world: &World| {
+        let report = render_report(renderer, world).unwrap();
+        let gpu = renderer.context();
+        (
+            read(gpu.device(), gpu.queue(), &target.texture, extent)[0],
+            report.work,
+        )
+    };
+    for _ in 0..2 {
+        assert!(
+            matches!(render_report(&mut renderer, &world), Err(WgpuRenderError::Validation(message)) if message.contains("renamed"))
+        );
+        assert!(
+            renderer
+                .passes_mut()
+                .post_process_mut::<CustomPostProcess>(id)
+                .unwrap()
+                .validation_error()
+                .is_some_and(|message| message.contains("renamed"))
+        );
+    }
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(handle, good.clone());
+    let red = [255, 0, 0, 255];
+    assert_eq!(render(&mut renderer, &world).0, red);
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(handle, incompatible);
+    assert_eq!(render(&mut renderer, &world).0, red);
+    let effect = renderer
+        .passes_mut()
+        .post_process_mut::<CustomPostProcess>(id)
+        .unwrap();
+    let rejection = effect.validation_error().unwrap();
+    assert!(rejection.contains("renamed"));
+    effect
+        .set_parameters(&Tint {
+            rgba: glam::Vec4::new(0.0, 1.0, 0.0, 1.0),
+        })
+        .unwrap();
+    assert_eq!(
+        effect.validation_error().as_deref(),
+        Some(rejection.as_str())
+    );
+    for _ in 0..8 {
+        let (pixel, work) = render(&mut renderer, &world);
+        assert_eq!(pixel, red);
+        assert_no_native_creates(work);
+    }
+
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .remove(handle);
+    assert_eq!(render(&mut renderer, &world).0, [0, 0, 0, 255]);
+    assert!(
+        renderer
+            .passes_mut()
+            .post_process_mut::<CustomPostProcess>(id)
+            .unwrap()
+            .validation_error()
+            .is_none()
+    );
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(handle, good);
+    let (green, work) = render(&mut renderer, &world);
+    assert_eq!(green, [0, 255, 0, 255]);
+    assert_no_native_creates(work);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn custom_post_process_checks_binding_capacity_before_creating_a_candidate() {
+    use crate::{
+        gpu::{CustomPostProcess, GpuDeviceRequirements},
+        material::MaterialParameters,
+        shader::PostProcessShaderAsset,
+    };
+    use nara_asset::{Assets, allocate_anonymous_handle};
+
+    #[derive(MaterialParameters)]
+    struct Tint {
+        #[material(id = "rgba")]
+        rgba: glam::Vec4,
+    }
+
+    let source = r"
+        @group(0) @binding(0) var source: texture_2d<f32>;
+        @group(0) @binding(1) var linear_sampler: sampler;
+        @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
+            return vec4f(1.0, 0.0, 0.0, 1.0);
+        }";
+    let gpu = GpuContext::request_with_requirements(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+        GpuDeviceRequirements {
+            required_limits: wgpu::Limits {
+                max_bindings_per_bind_group: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let extent = Extent2d::new(1, 1).unwrap();
+    let frame = window_packet(extent, None, Color::BLACK);
+    let mut world = World::new();
+    let handle = allocate_anonymous_handle().unwrap();
+    world.init_resource::<Assets<PostProcessShaderAsset>>();
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(handle, PostProcessShaderAsset::from_wgsl(source).unwrap());
+    let mut effect = CustomPostProcess::new(handle);
+    assert!(
+        effect
+            .plan(&world, &frame, extent, gpu.device())
+            .unwrap()
+            .is_some()
+    );
+
+    let with_uniform = source.replace("@fragment", "struct Tint { rgba: vec4f }\n@group(0) @binding(2) var<uniform> tint: Tint;\n@fragment").replace("vec4f(1.0, 0.0, 0.0, 1.0)", "tint.rgba");
+    let with_uniform = PostProcessShaderAsset::from_wgsl(with_uniform).unwrap();
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(handle, with_uniform);
+    effect
+        .set_parameters(&Tint {
+            rgba: glam::Vec4::ONE,
+        })
+        .unwrap();
+    for _ in 0..2 {
+        assert!(
+            effect
+                .plan(&world, &frame, extent, gpu.device())
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            effect
+                .validation_error()
+                .is_some_and(|message| message.contains("capacity"))
+        );
+        effect.begin_frame();
+    }
+    gpu.check_signal(&mut 0).unwrap();
+}
+
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn fxaa_softens_a_diagonal_world_edge() {
@@ -342,14 +639,152 @@ fn fxaa_softens_black_coverage_edges_in_a_translucent_image() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn fxaa_falls_back_when_the_dominant_metric_cannot_filter() {
+    const SIDE: u32 = 17;
+    let extent = Extent2d::new(SIDE, SIDE).unwrap();
+    let renderer = gpu();
+    let draw = stock_shader_readback(&renderer, extent, "fs_fxaa", &[]);
+    let center = (8 * SIDE + 8) as usize;
+    for dominant_luma in [true, false] {
+        let mut texels = (0..SIDE)
+            .flat_map(|y| {
+                (0..SIDE).map(move |x| -> [u16; 4] {
+                    let (luma, alpha) = if dominant_luma {
+                        (0, if x >= y { 0x3c00 } else { 0x3400 })
+                    } else {
+                        (if x >= y { 0x3000 } else { 0x2400 }, 0x3c00)
+                    };
+                    [luma, luma, luma, alpha]
+                })
+            })
+            .collect::<Vec<_>>();
+        // The strongest contrast is an isolated center pixel with a zero corner gradient.
+        // The weaker contrast is a diagonal edge whose direction still crosses the pixel.
+        if dominant_luma {
+            texels[center][..3].fill(0x3c00);
+        } else {
+            texels[center][3] = 0x3000;
+        }
+        let pixel = draw(&texels)[center];
+        if dominant_luma {
+            assert!((0x3401..0x3c00).contains(&pixel[3]), "coverage: {pixel:x?}");
+        } else {
+            assert!((0x2401..0x3000).contains(&pixel[0]), "luma: {pixel:x?}");
+        }
+    }
+
+    // The luma gradient is nonzero here, but its taps stay on the flat center row.
+    let flat_row = (0..SIDE)
+        .flat_map(|y| {
+            (0..SIDE).map(move |x| {
+                let alpha = if y < 8 && x >= 8 { 0x3c00 } else { 0x3800 };
+                [u16::from(y < 8) * 0x3800, 0, 0, alpha]
+            })
+        })
+        .collect::<Vec<_>>();
+    let pixel = draw(&flat_row)[center];
+    assert!((0x3801..0x3c00).contains(&pixel[3]), "flat row: {pixel:x?}");
+    renderer.context().check_signal(&mut 0).unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn fxaa_checks_wide_taps_against_both_local_ranges() {
+    const SIDE: usize = 17;
+    let extent = Extent2d::new(SIDE as u32, SIDE as u32).unwrap();
+    let renderer = gpu();
+    let draw = stock_shader_readback(&renderer, extent, "fs_fxaa", &[]);
+    let center = 8 * SIDE + 8;
+    for (luma_edge, distance) in [(true, 4), (false, 4), (true, 1), (false, 1)] {
+        let outlier = center + distance;
+        let mut texels: Vec<_> = (0..SIDE)
+            .flat_map(|y| {
+                let (luma, alpha) = if luma_edge {
+                    (u16::from(y <= 8) * 0x3800, 0x3c00)
+                } else {
+                    (0, if y <= 8 { 0x3c00 } else { 0x3800 })
+                };
+                [[luma, luma, luma, alpha]; SIDE]
+            })
+            .collect();
+        if luma_edge {
+            texels[outlier][3] = 0x3800;
+        } else {
+            texels[outlier][..3].fill(0x3c00);
+        }
+        assert_eq!(
+            draw(&texels)[center],
+            texels[center],
+            "luma edge: {luma_edge}, distance: {distance}"
+        );
+    }
+    renderer.context().check_signal(&mut 0).unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn fxaa_clamps_hdr_highlights_before_interpolating_taps() {
     let extent = Extent2d::new(17, 17).unwrap();
     let renderer = gpu();
+    let draw = stock_shader_readback(&renderer, extent, "fs_fxaa", &[]);
+    let mut finite = (0..17)
+        .flat_map(|y| {
+            (0..17).map(move |x| {
+                let step = u16::from(x >= y) * 0x3c00;
+                [step, step, 0, 0x3c00]
+            })
+        })
+        .collect::<Vec<_>>();
+    let peak = 8 * 17 + 8;
+    finite[peak] = [0x7bff, 0, 0, 0x3c00];
+    finite[peak + 1] = [0; 4];
+    let mut nonfinite = finite.clone();
+    nonfinite[peak] = [0x7c00, 0xfc00, 0x7e00, 0x7c00];
+    nonfinite[peak + 1][3] = 0xfe00;
+    let bounded = draw(&finite);
+    assert_eq!(draw(&nonfinite), bounded);
+    assert!((1..0x3c00).contains(&bounded[5 * 17 + 5][1]));
+    renderer.context().check_signal(&mut 0).unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn vignette_sanitizes_nonfinite_color_before_darkening() {
+    let extent = Extent2d::new(3, 3).unwrap();
+    let renderer = gpu();
+    let gpu = renderer.context();
+    let params = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue()
+        .write_buffer(&params, 0, bytemuck::bytes_of(&[1.0f32, 0.0, 0.0, 0.0]));
+    let parameters = [wgpu::BindGroupEntry {
+        binding: 2,
+        resource: params.as_entire_binding(),
+    }];
+    let draw = stock_shader_readback(&renderer, extent, "fs_vignette", &parameters);
+    let finite = draw(&[[0x7bff, 0xfbff, 0, 0x3c00]; 9]);
+    let actual = draw(&[[0x7c00, 0xfc00, 0xfe00, 0x7c00]; 9]);
+    assert_eq!(finite, actual);
+    assert_eq!(actual[4], [0x7bff, 0xfbff, 0, 0x3c00]);
+    assert!(actual[0][..3].iter().all(|value| value & 0x7fff == 0));
+    gpu.check_signal(&mut 0).unwrap();
+}
+
+fn stock_shader_readback<'a>(
+    renderer: &'a Renderer,
+    extent: Extent2d,
+    fragment: &str,
+    extra: &[wgpu::BindGroupEntry<'_>],
+) -> impl Fn(&[[u16; 4]]) -> Vec<[u16; 4]> + use<'a> {
     let gpu = renderer.context();
     let device = gpu.device();
-    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let target = ReadbackTarget::new(renderer, extent, wgpu::TextureFormat::Rgba16Float);
     let source = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("test HDR FXAA source"),
+        label: Some("test stock effect source"),
         size: size(extent),
         mip_level_count: 1,
         sample_count: 1,
@@ -362,62 +797,81 @@ fn fxaa_clamps_hdr_highlights_before_interpolating_taps() {
         device,
         target.texture.format(),
         crate::shader::builtin::POST_EFFECTS,
-        ["vs_main", "fs_fxaa"],
+        ["vs_main", fragment],
     );
     let view = source.create_view(&Default::default());
+    let entries = [wgpu::BindGroupEntry {
+        binding: 0,
+        resource: wgpu::BindingResource::TextureView(&view),
+    }];
     let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::TextureView(&view),
-        }],
+        entries: &[&entries[..], extra].concat(),
     });
-    let texels = (0..17)
-        .flat_map(|y| {
-            (0..17).map(move |x| {
-                [
-                    u16::from(x >= y) * 0x3c00,
-                    u16::from(x >= y) * 0x3c00,
-                    0,
-                    0x3c00,
-                ]
-            })
-        })
-        .collect::<Vec<_>>();
-    let render = |peak: u16| {
-        let mut texels = texels.clone();
-        texels[8 * 17 + 8][0] = peak;
+    move |texels| {
         gpu.queue().write_texture(
             source.as_image_copy(),
-            bytemuck::cast_slice(&texels),
+            bytemuck::cast_slice(texels),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(17 * 8),
-                rows_per_image: Some(17),
+                bytes_per_row: Some(extent.width * 8),
+                rows_per_image: Some(extent.height),
             },
             size(extent),
         );
         let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = crate::gpu::begin_color_pass(
-                &mut encoder,
-                &target.view,
-                "test HDR FXAA",
-                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-            );
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bindings, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        gpu.queue().submit([encoder.finish()]);
-        read(device, gpu.queue(), &target.texture, extent)
-    };
-    let bounded = render(0x7bff);
-    let overflowing = render(0x7c00);
-    assert_eq!(overflowing, bounded);
-    assert!((1..255).contains(&bounded[5 * 17 + 5][1]));
-    gpu.check_signal(&mut 0).unwrap();
+        let mut pass = crate::gpu::begin_color_pass(
+            &mut encoder,
+            &target.view,
+            "test stock effect",
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        );
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bindings, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+
+        // Inspect the half-float channels directly. An unorm render target can hide NaN.
+        let row_bytes = extent.width * 8;
+        let stride = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(stride) * u64::from(extent.height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            size(extent),
+        );
+        let submission = gpu.queue().submit([encoder.finish()]);
+        let (mapped, received) = mpsc::channel();
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            mapped.send(result).unwrap()
+        });
+        wait(device, Some(submission));
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        slice
+            .get_mapped_range()
+            .unwrap()
+            .chunks_exact(stride as usize)
+            .flat_map(|row| bytemuck::cast_slice::<u8, [u16; 4]>(&row[..row_bytes as usize]))
+            .copied()
+            .collect()
+    }
 }
 
 #[test]

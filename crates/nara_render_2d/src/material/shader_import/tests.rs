@@ -21,7 +21,7 @@ use nara_scene::spatial::{SpatialPlugin, Transform2d};
 
 use crate::{Camera2d, Camera2dPlugin, gpu::tests::read};
 
-use super::register_wesl_importers;
+use nara_render_core::shader::register_post_process_wesl_importer;
 
 const SHADER: &str = "0193a100-1111-7000-8000-000000000067";
 const TUNING: &str = "0193a100-1111-7000-8000-000000000068";
@@ -78,7 +78,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
         .unwrap();
     }
     let mut importers = nara_asset::ImporterRegistry::new();
-    register_wesl_importers(&mut importers).unwrap();
+    register_post_process_wesl_importer(&mut importers).unwrap();
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,

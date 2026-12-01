@@ -66,6 +66,8 @@ Cook accepts sprite hooks in `.wgsl` or `.wesl` and complete post-process shader
 Use `package::` for asset-root imports and `nara::` for embedded shader helpers. Put conditional
 flags in the shader sidecar with `settings: (features: {"FEATURE": true})`. Development source
 mounts can register `render2d::material::register_wesl_importers` and watch entry and module edits.
+The `shader-authoring` feature also exposes `render_core::shader::register_post_process_wesl_importer`
+for projects that only need the `.post.wesl` importer.
 The archive stores WGSL. See the [shader architecture](docs/architecture/adr/ADR-003-shared-gpu-rendering-and-color.md#shader-modules).
 
 ## Quick Start

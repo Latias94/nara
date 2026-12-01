@@ -12,9 +12,9 @@ use super::{
     pipeline::{BindingCache, FullscreenPipeline},
 };
 
-type TargetFilter = dyn Fn(&RenderFramePacket) -> bool;
+pub(super) type TargetFilter = dyn Fn(&RenderFramePacket) -> bool;
 
-fn accepts_target(filter: Option<&TargetFilter>, frame: &RenderFramePacket) -> bool {
+pub(super) fn accepts_target(filter: Option<&TargetFilter>, frame: &RenderFramePacket) -> bool {
     filter.map_or_else(|| !frame.views().is_empty(), |filter| filter(frame))
 }
 
@@ -59,7 +59,9 @@ impl PostProcessPass for Fxaa {
         context: &mut RenderPassContext<'_>,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        self.effect.record(context, pass, Effect::Fxaa)
+        let source = stock_source(context, pass)?;
+        self.effect.record(context, source, Effect::Fxaa);
+        Ok(())
     }
 
     fn clear_caches(&mut self) {
@@ -237,6 +239,7 @@ impl PostProcessPass for ColorGrading {
         context: &mut RenderPassContext<'_>,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
+        let source = stock_source(context, pass)?;
         if self
             .lut
             .as_ref()
@@ -255,12 +258,13 @@ impl PostProcessPass for ColorGrading {
         };
         self.effect.record(
             context,
-            pass,
+            source,
             Effect::ColorGrading {
                 lut: &lut.view,
                 parameters: [domain, 0.0, 0.0, 0.0],
             },
-        )
+        );
+        Ok(())
     }
 
     fn clear_caches(&mut self) {
@@ -343,11 +347,13 @@ impl PostProcessPass for Vignette {
         context: &mut RenderPassContext<'_>,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
+        let source = stock_source(context, pass)?;
         self.effect.record(
             context,
-            pass,
+            source,
             Effect::Vignette([self.intensity, self.smoothness, self.roundness, 0.0]),
-        )
+        );
+        Ok(())
     }
 
     fn clear_caches(&mut self) {
@@ -456,6 +462,7 @@ impl PostProcessPass for SelectionOutline {
         context: &mut RenderPassContext<'_>,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
+        let source = stock_source(context, pass)?;
         let mask = match self.source {
             MaskSource::External(_) => self.mask.take(),
             MaskSource::FrameImage(image) => context.frame_image(image).cloned(),
@@ -469,18 +476,32 @@ impl PostProcessPass for SelectionOutline {
         }
         self.effect.record(
             context,
-            pass,
+            source,
             Effect::SelectionOutline {
                 mask: &mask,
                 color: self.color,
             },
-        )
+        );
+        Ok(())
     }
 
     fn clear_caches(&mut self) {
         self.effect = EffectState::default();
         self.mask = None;
     }
+}
+
+fn stock_source<'a>(
+    context: &RenderPassContext<'_>,
+    pass: GraphPass<'a>,
+) -> Result<&'a wgpu::TextureView, WgpuRenderError> {
+    let source = pass.read(0)?.target;
+    if source.format != SceneComposite::FORMAT || context.target.format != SceneComposite::FORMAT {
+        return Err(WgpuRenderError::InvalidTarget(
+            "invalid stock post-process format",
+        ));
+    }
+    Ok(source.view)
 }
 
 fn validate_mask(
@@ -594,18 +615,16 @@ impl EffectState {
     fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        pass: GraphPass<'_>,
+        source: &wgpu::TextureView,
         effect: Effect<'_>,
-    ) -> Result<(), WgpuRenderError> {
-        let source = pass.read(0)?.target.view;
+    ) {
         let device = context.device;
         if self.uses_another_device(device) {
             self.native = None;
         }
-        if self.native.is_none() {
-            self.native = Some(EffectGpu::new(device, context.target.format, &effect)?);
-        }
-        let native = self.native.as_mut().expect("effect initialized");
+        let native = self
+            .native
+            .get_or_insert_with(|| EffectGpu::new(device, &effect));
         if let Some(data) = effect.parameters() {
             let uniform = native
                 .uniform
@@ -651,7 +670,6 @@ impl EffectState {
             .pipeline
             .draw_to(context.encoder, context.target.view, &[group]);
         context.record_draw_calls(1);
-        Ok(())
     }
 }
 
@@ -697,18 +715,9 @@ struct EffectGpu {
 }
 
 impl EffectGpu {
-    fn new(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        effect: &Effect<'_>,
-    ) -> Result<Self, WgpuRenderError> {
+    fn new(device: &wgpu::Device, effect: &Effect<'_>) -> Self {
         use crate::gpu::{sampler_layout_entry, texture_layout_entry};
 
-        if format != SceneComposite::FORMAT {
-            return Err(WgpuRenderError::InvalidTarget(
-                "invalid stock post-process format",
-            ));
-        }
         let (label, fragment) = effect.entry();
         let mut entries = vec![texture_layout_entry(0)];
         let sampler = effect.uses_sampler().then(|| {
@@ -746,7 +755,7 @@ impl EffectGpu {
             label: Some("nara_post_effects"),
             source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::POST_EFFECTS.into()),
         });
-        Ok(Self {
+        Self {
             device: device.clone(),
             layout,
             sampler,
@@ -755,12 +764,12 @@ impl EffectGpu {
                 device,
                 &shader,
                 &pipeline_layout,
-                format,
+                SceneComposite::FORMAT,
                 label,
                 ["vs_main", fragment],
                 None,
             ),
             bindings: BindingCache(HashMap::new()),
-        })
+        }
     }
 }

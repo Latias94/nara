@@ -120,6 +120,22 @@ fn decals_project_onto_visible_opaque_depth_before_translucency() {
     let receiver = probe.pixel(&pixels, Vec3::ZERO);
     assert_eq!(receiver, probe.pixel(&pixels, Vec3::Y * 0.65));
     assert!(receiver[0] > 100);
+
+    // Cluster row 4 starts at 4 * 64 / 9, inside pixel row 28. The projector covers
+    // the standard 4x sample at (0.375, 0.125) in row 3. The pixel center is in row 4.
+    let units_per_pixel = 2.0 / 64.0;
+    let sample_point = Vec3::new(32.375 - 32.0, 32.0 - 28.125, 0.0) * units_per_pixel;
+    world.get_mut::<Decal3d>(decal).unwrap().half_extents =
+        Vec3::new(0.25, 0.10, 0.05) * units_per_pixel;
+    world.get_mut::<Transform3d>(decal).unwrap().translation = sample_point;
+    spatial.run(&mut world);
+    let (output, _) = probe.render(&world, 12);
+    let pixels = read_image(&probe.gpu, &output);
+    let hit = probe.pixel(&pixels, sample_point);
+    assert!(
+        hit[0] > receiver[0] + 10 && hit[1] < receiver[1] && hit[1] == hit[2],
+        "decal at a cluster boundary: {receiver:?} -> {hit:?}"
+    );
     probe.renderer.check_errors().unwrap();
 }
 

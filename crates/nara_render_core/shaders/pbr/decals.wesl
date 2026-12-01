@@ -102,7 +102,6 @@ fn decal_footprint(decal: DecalData, world: vec3f) -> f32 {
 @fragment
 fn fs_decals(fragment: DecalVertex, @if(DECAL_MSAA) @builtin(sample_index) sample: u32) -> @location(0) vec4f {
     let pixel = vec2i(fragment.position.xy);
-    let center = vec2f(pixel) + 0.5;
     @if(!DECAL_MSAA) let sample = 0u;
     let depth = depth_at(pixel, sample);
     if !(depth > 0.0) {
@@ -110,15 +109,19 @@ fn fs_decals(fragment: DecalVertex, @if(DECAL_MSAA) @builtin(sample_index) sampl
     }
 
     let ndc_per_pixel = vec2f(2.0, -2.0) / vec2f(decal_view.viewport.zw);
+    let viewport_origin = vec2f(decal_view.viewport.xy);
+    let clip_origin = vec2f(-1.0, 1.0);
     @if(DECAL_MSAA) let clip = fragment.clip;
-    @if(!DECAL_MSAA) let clip = (center - vec2f(decal_view.viewport.xy)) * ndc_per_pixel + vec2f(-1.0, 1.0);
+    @if(DECAL_MSAA) let raster = (clip - clip_origin) / ndc_per_pixel + viewport_origin;
+    @if(!DECAL_MSAA) let raster = vec2f(pixel) + 0.5;
+    @if(!DECAL_MSAA) let clip = (raster - viewport_origin) * ndc_per_pixel + clip_origin;
     let homogeneous = decal_view.clip_to_relative * vec4f(clip, depth, 1.0);
     if !(homogeneous.w > 0.0) {
         discard;
     }
     let relative = homogeneous.xyz / homogeneous.w;
     let world = relative + decal_view.fog_camera.eye.xyz;
-    let cell = cluster_cell(center, world, decal_view.cluster);
+    let cell = cluster_cell(raster, world, decal_view.cluster);
     let start = decal_clusters[cell];
     var end = decal_clusters[cell + 1u];
     if start == end {

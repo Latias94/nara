@@ -54,12 +54,13 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibi
     let no_v = clamp(dot(n, v), 0.0, 1.0);
     let sheen_strength = clamp(max(sheen.color.r, max(sheen.color.g, sheen.color.b)), 0.0, 1.0);
     var sheen_view_albedo = 0.0;
+    var sheen_light = vec3f(0.0);
     if has_sheen {
         sheen_view_albedo = brdf_lookup(no_v, sheen.roughness).z;
+        sheen_light = sheen.color * view.ambient.rgb * (sheen_view_albedo * ao * visibility);
     }
     var indirect = view.ambient.rgb * base * ((1.0 - metal) * visibility);
     var coat_light = vec3f(0.0);
-    var sheen_light = vec3f(0.0);
     if view.counts.y != 0u || reflection_data.info.x != 0u {
         let specular = specular_environment(n, v, rough, f0, input.position.xy, input.world);
         let ks = clamp(specular.reflectance, vec3(0.0), vec3(1.0));
@@ -77,8 +78,6 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibi
             let radiance = environment_radiance(n, v, spread, input.position.xy, input.world);
             sheen_light += sheen.color * radiance * (sheen_view_albedo * ao * specular_occlusion(no_v, visibility, spread));
         }
-    } else if has_sheen {
-        sheen_light += sheen.color * view.ambient.rgb * (sheen_view_albedo * ao * visibility);
     }
     var outgoing = indirect * (ao * (1.0 - sheen_strength * sheen_view_albedo));
     let rotation = shadow_rotation(input.position.xy);

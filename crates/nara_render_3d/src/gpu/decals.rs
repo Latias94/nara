@@ -88,12 +88,12 @@ impl Decal {
             return None;
         }
         let world_from_local = Mat3::from_mat4(transform) * Mat3::from_diagonal(decal.half_extents);
-        let determinant = world_from_local.determinant();
-        if determinant == 0.0 || !determinant.is_finite() {
+        let center = transform.w_axis;
+        // An overflowing determinant can give try_inverse a finite zero matrix.
+        if !center.is_finite() || !world_from_local.determinant().is_finite() {
             return None;
         }
-        let local_from_center = world_from_local.inverse();
-        let center = transform.w_axis;
+        let local_from_center = world_from_local.try_inverse()?;
         let [x, y, z] = [
             world_from_local.x_axis,
             world_from_local.y_axis,
@@ -106,9 +106,6 @@ impl Decal {
             .into_iter()
             .map(|corner| corner.length())
             .fold(0.0, f64::max) as f32;
-        if !local_from_center.is_finite() || !center.is_finite() {
-            return None;
-        }
         let bounds = BoundingSphere::new(center.truncate(), radius)?;
         let [r, g, b, a] = color;
         Some(Self {

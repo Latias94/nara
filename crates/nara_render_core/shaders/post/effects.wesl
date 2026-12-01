@@ -2,6 +2,7 @@ import package::core::color::{linear_to_srgb, srgb_to_linear};
 import package::post::fullscreen::fullscreen_position;
 import package::post::fxaa::fxaa;
 import package::post::outline::sobel_edge;
+import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
 import package::post::vignette::vignette_multiplier;
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -22,7 +23,7 @@ fn fs_fxaa(@builtin(position) position: vec4f) -> @location(0) vec4f {
 
 @fragment
 fn fs_color_grading(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let color = textureLoad(source, vec2i(position.xy), 0);
+    let color = sanitize_post_color(textureLoad(source, vec2i(position.xy), 0), 0.0);
     if color.a <= 0.0 {
         return vec4f(0.0);
     }
@@ -39,19 +40,18 @@ fn fs_color_grading(@builtin(position) position: vec4f) -> @location(0) vec4f {
 
 @fragment
 fn fs_vignette(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let color = textureLoad(source, vec2i(position.xy), 0);
+    let color = sanitize_post_color(textureLoad(source, vec2i(position.xy), 0), -POST_HALF_FLOAT_MAX);
     let extent = vec2f(textureDimensions(source));
     let uv = position.xy / extent;
     let aspect = extent / min(extent.x, extent.y);
     let radial_scale = mix(vec2f(1.0), aspect, parameters.z);
-    let rgb = clamp(color.rgb, vec3f(-65504.0), vec3f(65504.0));
-    return vec4f(rgb * vignette_multiplier(uv, radial_scale, parameters.x, parameters.y), color.a);
+    return vec4f(color.rgb * vignette_multiplier(uv, radial_scale, parameters.x, parameters.y), color.a);
 }
 
 @fragment
 fn fs_selection_outline(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(position.xy);
-    let color = textureLoad(source, pixel, 0);
+    let color = sanitize_post_color(textureLoad(source, pixel, 0), -POST_HALF_FLOAT_MAX);
     let outline = parameters * sobel_edge(selection_mask, pixel);
     return outline + color * (1.0 - outline.a);
 }
