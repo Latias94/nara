@@ -236,12 +236,27 @@ impl ViewMapping3d {
     /// Starts on the near plane and supports both finite and infinite far planes.
     #[must_use]
     pub fn ray(self, clip: Vec2) -> Option<Ray3d> {
+        self.ray_range(clip).map(|(ray, _)| ray)
+    }
+
+    pub(crate) fn ray_range(self, clip: Vec2) -> Option<(Ray3d, Option<f32>)> {
         let near = self.clip_to_world * clip.extend(1.0).extend(1.0);
         let far = self.clip_to_world * clip.extend(0.0).extend(1.0);
         let origin = near.truncate() / near.w;
         // The far plane can be at infinity, in which case far.w is zero.
         let direction = far.truncate() - origin * far.w;
-        Ray3d::new(origin, direction)
+        let ray = Ray3d::new(origin, direction)?;
+        let distance = if far.w == 0.0 {
+            None
+        } else {
+            let distance =
+                (direction.as_dvec3() / f64::from(far.w)).dot(ray.direction().as_dvec3());
+            if !distance.is_finite() || distance < 0.0 {
+                return None;
+            }
+            (distance <= f64::from(f32::MAX)).then_some(distance as f32)
+        };
+        Some((ray, distance))
     }
 }
 

@@ -2,6 +2,7 @@
 
 mod authored;
 mod camera;
+pub mod camera_rig;
 mod components;
 mod environment_map;
 mod fog;
@@ -10,11 +11,15 @@ mod gpu;
 mod gtao;
 pub mod material;
 mod model_scene;
+pub mod picking;
 mod reflection_probe;
 mod skin;
 pub mod vfx;
 
 pub use camera::{Camera3d, MsaaSamples, Projection3d};
+#[cfg(feature = "physics")]
+pub use camera_rig::SpringArmCollision3d;
+pub use camera_rig::{CameraRig3dPlugin, FlyCamera3d, OrbitCamera3d, SpringArmCamera3d};
 pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError};
 pub use fog::{Fog3d, FogMode3d};
@@ -26,6 +31,7 @@ pub use model_scene::{
     ModelSceneFailure, ModelSceneOverrides,
 };
 pub use nara_scene::components::MeshColliderMode;
+pub use picking::{Pickable3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin};
 pub use reflection_probe::ReflectionProbe3d;
 pub use skin::{MeshSkin3d, MeshSkinError};
 

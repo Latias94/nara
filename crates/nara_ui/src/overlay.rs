@@ -1,4 +1,8 @@
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use fret_core::layout::{Edges, ViewportMetrics};
 use fret_render::{ColorTransfer, UiSurface};
@@ -6,7 +10,8 @@ use fret_wgpu::{PassTargetKey, UiPassState, WgpuUiRenderer, ortho_projection};
 use nara_core::{Mat3, Mat4, Vec3, Vec4};
 use nara_ecs::{DetectChangesMut, World};
 use nara_render_core::{
-    RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderTarget, ViewportRect,
+    RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderTarget, RenderViewId,
+    ViewportRect,
     gpu::{RenderPass, RenderPassContext, RenderPresentationHook, WgpuRenderError, wgpu},
 };
 use nara_window::{
@@ -15,7 +20,7 @@ use nara_window::{
 
 use crate::{
     Ui, UiDocument, UiFrameWork, UiId, UiPresentation, UiSurfaceMode,
-    surface::{Surface, world_panel_model},
+    surface::{Surface, WorldUiPresentation, world_panel_model},
 };
 
 mod resources;
@@ -31,9 +36,15 @@ pub(crate) struct FretOverlay {
     surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
     kind: OverlayKind,
     gpu: BTreeMap<UiId, SurfaceGpu>,
-    window: Option<WindowId>,
-    recorded: Vec<(UiId, UiPresentation)>,
+    windows: BTreeSet<WindowId>,
+    recorded: Vec<RecordedSurface>,
     touched: Vec<UiId>,
+}
+
+struct RecordedSurface {
+    id: UiId,
+    presented: UiPresentation,
+    world: Option<(RenderViewId, UiSurfaceMode, u64)>,
 }
 
 struct SurfaceGpu {
@@ -66,7 +77,7 @@ impl FretOverlay {
             surfaces: Rc::clone(&ui.surfaces),
             kind,
             gpu: BTreeMap::new(),
-            window: None,
+            windows: BTreeSet::new(),
             recorded: Vec::new(),
             touched: Vec::new(),
         }
@@ -85,6 +96,7 @@ impl RenderPass for FretOverlay {
         for id in self.touched.drain(..) {
             if let Some(surface) = surfaces.get_mut(&id) {
                 surface.presented = None;
+                surface.world_presented.clear();
             }
         }
     }
@@ -223,14 +235,21 @@ impl RenderPass for FretOverlay {
                 glyphs: surface.document.draw_list().glyphs().len(),
             };
             if let RenderFrameTarget::Window(window) = target {
-                self.recorded.push((
+                self.recorded.push(RecordedSurface {
                     id,
-                    UiPresentation {
+                    presented: UiPresentation {
                         window: window.id,
                         frame_index: stamp.1,
                         work: surface.work,
                     },
-                ));
+                    world: if matches!(self.kind, OverlayKind::World) {
+                        context.active_view().map(|view| {
+                            (view.id, surface.mode, surface.document.prepared_revision())
+                        })
+                    } else {
+                        None
+                    },
+                });
             }
         }
         Ok(())
@@ -255,7 +274,7 @@ impl RenderPresentationHook for FretOverlay {
         let RenderFrameTarget::Window(window) = frame.target() else {
             return Ok(());
         };
-        self.window = Some(window.id);
+        self.windows.insert(window.id);
         let mut surfaces = self.surfaces.borrow_mut();
         for surface in surfaces
             .values_mut()
@@ -267,16 +286,43 @@ impl RenderPresentationHook for FretOverlay {
             {
                 surface.presented = None;
             }
+            if let Some(previous) = surface.world_presented.get_mut(&window.id) {
+                previous.views.clear();
+            }
         }
-        self.recorded.retain(|&(id, presented)| {
+        self.recorded.retain(|record| {
+            let presented = record.presented;
             if presented.window != window.id || presented.frame_index != frame.frame_index() {
                 return true;
             }
-            if let Some(surface) = surfaces.get_mut(&id) {
+            if let Some(surface) = surfaces.get_mut(&record.id)
+                && self.kind.owns(surface.mode)
+            {
                 surface.presented = Some(presented);
+                if let Some((view, mode, layout_revision)) = record.world {
+                    let current = surface.world_presented.entry(window.id).or_insert_with(|| {
+                        WorldUiPresentation {
+                            frame_index: presented.frame_index,
+                            layout_revision,
+                            mode,
+                            views: Vec::new(),
+                        }
+                    });
+                    current.frame_index = presented.frame_index;
+                    current.layout_revision = layout_revision;
+                    current.mode = mode;
+                    current.views.push(view);
+                }
             }
             false
         });
+        if matches!(self.kind, OverlayKind::World) {
+            for surface in surfaces.values_mut() {
+                surface
+                    .world_presented
+                    .retain(|_, presented| !presented.views.is_empty());
+            }
+        }
         if matches!(self.kind, OverlayKind::Screen) {
             let mut screen_surfaces = surfaces.values().rev().filter(|surface| {
                 matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
@@ -298,13 +344,14 @@ impl RenderPresentationHook for FretOverlay {
 
     fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
         self.recorded
-            .retain(|(_, previous)| previous.window != window);
+            .retain(|record| record.presented.window != window);
         for surface in self
             .surfaces
             .borrow_mut()
             .values_mut()
             .filter(|surface| self.kind.owns(surface.mode))
         {
+            surface.world_presented.remove(&window);
             if surface
                 .presented
                 .is_some_and(|previous| previous.window == window)
@@ -319,7 +366,7 @@ impl RenderPresentationHook for FretOverlay {
     }
 
     fn on_surface_detached(&mut self, world: &mut World) {
-        if let Some(window) = self.window.take() {
+        for window in std::mem::take(&mut self.windows) {
             self.on_surface_invalidated(world, window);
         }
     }

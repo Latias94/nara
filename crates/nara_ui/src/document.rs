@@ -38,6 +38,8 @@ pub struct UiDocument {
     draw_list: DrawList,
     scratch_draw_list: DrawList,
     prepared: Option<(ViewportMetrics, f32, u64)>,
+    #[cfg(feature = "wgpu")]
+    prepared_revision: u64,
     resources: Arc<UiResources>,
     registered_fonts: Vec<Blob<u8>>,
     font_epoch: u64,
@@ -87,6 +89,8 @@ impl UiDocument {
             draw_list: DrawList::new(),
             scratch_draw_list: DrawList::new(),
             prepared: None,
+            #[cfg(feature = "wgpu")]
+            prepared_revision: 0,
             resources: Arc::default(),
             registered_fonts: Vec::new(),
             font_epoch: 0,
@@ -268,6 +272,10 @@ impl UiDocument {
                 mem::swap(&mut self.draw_list, &mut self.scratch_draw_list);
             }
             self.prepared = Some(inputs);
+            #[cfg(feature = "wgpu")]
+            {
+                self.prepared_revision = self.prepared_revision.wrapping_add(1);
+            }
         }
         self.tree.clear_dirty();
         Ok(())
@@ -291,6 +299,11 @@ impl UiDocument {
     /// Returns the last prepared commands and glyphs.
     pub fn draw_list(&self) -> &DrawList {
         &self.draw_list
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) const fn prepared_revision(&self) -> u64 {
+        self.prepared_revision
     }
 
     /// Resolves a glyph font ID from this document's draw list.

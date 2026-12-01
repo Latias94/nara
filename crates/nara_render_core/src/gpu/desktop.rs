@@ -19,7 +19,9 @@ use nara_window::{
 use crate::{
     Extent2d, ExtractedViews, RENDER_PLUGIN_ID, RenderFrame, RenderFrameBuilder,
     RenderFramePacketError, RenderFrameTarget, WorldInputMapping2d,
-    runtime_integration::{clear_presented_world_frame, publish_presented_world_frame},
+    runtime_integration::{
+        clear_presented_window_frame, clear_presented_world_frame, publish_presented_world_frame,
+    },
 };
 
 use super::{
@@ -366,7 +368,7 @@ impl DesktopPresentationDriver {
     }
 
     fn clear_display(&mut self, world: &mut World, window: WindowId) {
-        clear_presented_world_frame(world);
+        clear_presented_window_frame(world, window);
         #[cfg(feature = "render-diagnostics")]
         if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
             diagnostics.clear();

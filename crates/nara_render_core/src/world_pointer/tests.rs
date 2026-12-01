@@ -5,14 +5,15 @@ use nara_window::WindowResolution;
 use super::invalidate_window_presentation;
 use crate::{
     Color, ExtractedView, ExtractedViews, RenderFramePacket, RenderFrameTarget, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
-    WorldCanvas, WorldInputMapping2d, WorldPointer, build_render_frame_packet_with_world_canvas,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewMapping3d,
+    ViewportRect, WorldCanvas, WorldInputMapping2d, WorldPointer,
+    build_render_frame_packet_with_world_canvas,
     runtime_integration::{
         build_window_overlay_frame_packet, clear_presented_world_frame,
         publish_presented_world_frame,
     },
 };
-use nara_core::{Mat3, Vec2};
+use nara_core::{Mat3, Mat4, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_window::{Window, WindowEvent, WindowEvents};
 
@@ -230,6 +231,102 @@ fn picking_resolves_subviews_and_excludes_shared_maximum_edges() {
         assert_eq!(pointer.window_to_world_in_view(left_id, seam), None);
         assert!(pointer.window_to_world_in_view(right_id, seam).is_some());
     }
+}
+
+#[test]
+fn presented_3d_rays_stay_window_scoped_and_choose_the_topmost_view() {
+    let viewport = ViewportRect::new(0, 0, 1000, 650).unwrap();
+    let mut fixture = PointerFixture::new(None, &[viewport]);
+    let secondary = Window {
+        id: nara_window::WindowId::new(12),
+        ..fixture.window.clone()
+    };
+    fixture.world.spawn(secondary.clone());
+    let overlay = fixture.world.spawn_empty().id();
+    let generation = fixture
+        .frame
+        .source_generation()
+        .runtime_generation()
+        .unwrap();
+    let base = ExtractedView {
+        mapping: ViewMapping3d::new(Mat4::IDENTITY).unwrap().into(),
+        ..fixture.frame.views()[0]
+    };
+    let top = ExtractedView {
+        id: fixture.id.subview(1),
+        camera_entity: overlay,
+        viewport: ViewportRect::new(300, 100, 400, 400).unwrap(),
+        order: 2,
+        load: ViewLoadOp::Load,
+        mapping: ViewMapping3d::new(Mat4::from_translation(Vec3::NEG_X * 3.0))
+            .unwrap()
+            .into(),
+        ..base
+    };
+    let mut views = ExtractedViews::default();
+    views.push(base);
+    views.push(top);
+    let mut secondary_views = ExtractedViews::default();
+    secondary_views.push(ExtractedView {
+        id: fixture.id.subview(2),
+        target: RenderTarget::Window(secondary.id),
+        ..base
+    });
+    let frame = |window: &Window, index, views: &ExtractedViews| {
+        build_render_frame_packet_with_world_canvas(
+            generation,
+            index,
+            Some(window.id),
+            [window],
+            views,
+            None,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let primary_frame = frame(&fixture.window, 17, &views);
+    let second_frame = frame(&secondary, 18, &secondary_views);
+    publish_presented_world_frame(
+        &mut fixture.world,
+        &primary_frame,
+        Some(WorldInputMapping2d::identity()),
+    );
+    publish_presented_world_frame(
+        &mut fixture.world,
+        &second_frame,
+        Some(WorldInputMapping2d::identity()),
+    );
+    let pointer = fixture.pointer.get(&fixture.world).unwrap();
+    let center = Vec2::new(250.0, 150.0);
+    let ray = pointer.ray_3d(fixture.window.id, center).unwrap();
+    assert_eq!(
+        (ray.frame_index, ray.view, ray.camera),
+        (17, top.id, overlay)
+    );
+    assert_eq!(ray.ray.origin(), Vec3::new(3.0, 0.0, 1.0));
+    assert_eq!(ray.ray.direction(), Vec3::NEG_Z);
+    assert_eq!(ray.far_distance, Some(1.0));
+    let fallback = Vec2::new(50.0, 50.0);
+    assert_eq!(
+        pointer.ray_3d(fixture.window.id, fallback).unwrap().view,
+        base.id
+    );
+    assert_eq!(
+        pointer
+            .captured_ray_3d(fixture.window.id, top.id, fallback)
+            .unwrap()
+            .view,
+        top.id
+    );
+    assert_eq!(
+        pointer.ray_3d(secondary.id, center).unwrap().frame_index,
+        18
+    );
+
+    publish_presented_world_frame(&mut fixture.world, &primary_frame, None);
+    let pointer = fixture.pointer.get(&fixture.world).unwrap();
+    assert!(pointer.ray_3d(fixture.window.id, center).is_none());
+    assert!(pointer.ray_3d(secondary.id, center).is_some());
 }
 
 #[test]

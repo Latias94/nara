@@ -24,6 +24,12 @@ pub enum InputSet {
     CaptureInput,
     /// Routes `InputFrame` before gameplay resolution. Exact steps route in `FrameIntent`.
     RouteUi,
+    /// Projects unclaimed pointer edges through the displayed 3D views.
+    QueryWorldPointer,
+    /// Offers projected pointer edges to depth-sorted world-space UI.
+    RouteWorldUi,
+    /// Dispatches scene picks for pointer edges not claimed by UI.
+    PickWorld,
     /// Resolves gameplay actions in `PreUpdate`, before `FrameIntent` and `FixedUpdate`.
     ResolveActions,
 }
@@ -63,6 +69,9 @@ impl Plugin for InputPlugin {
                 InputSet::ProjectInput,
                 InputSet::CaptureInput,
                 InputSet::RouteUi,
+                InputSet::QueryWorldPointer,
+                InputSet::RouteWorldUi,
+                InputSet::PickWorld,
             )
                 .chain(),
         )?
@@ -72,6 +81,9 @@ impl Plugin for InputPlugin {
                 InputSet::ProjectInput,
                 InputSet::CaptureInput,
                 InputSet::RouteUi,
+                InputSet::QueryWorldPointer,
+                InputSet::RouteWorldUi,
+                InputSet::PickWorld,
                 InputSet::ResolveActions,
             )
                 .chain()

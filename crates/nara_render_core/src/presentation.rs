@@ -151,13 +151,17 @@ impl DisplayMapping2d {
 
     #[must_use]
     pub fn panel_to_uv(self, point: [f32; 2]) -> Option<[f32; 2]> {
-        self.content.contains(point).then(|| {
-            std::array::from_fn(|axis| {
-                self.uv.min[axis]
-                    + (point[axis] - self.content.min[axis])
-                        / (self.content.max[axis] - self.content.min[axis])
-                        * (self.uv.max[axis] - self.uv.min[axis])
-            })
+        self.content
+            .contains(point)
+            .then(|| self.panel_to_uv_unclipped(point))
+    }
+
+    fn panel_to_uv_unclipped(self, point: [f32; 2]) -> [f32; 2] {
+        std::array::from_fn(|axis| {
+            self.uv.min[axis]
+                + (point[axis] - self.content.min[axis])
+                    / (self.content.max[axis] - self.content.min[axis])
+                    * (self.uv.max[axis] - self.uv.min[axis])
         })
     }
 
@@ -174,12 +178,14 @@ impl DisplayMapping2d {
 
     #[must_use]
     pub fn panel_to_target(self, point: [f32; 2]) -> Option<[f32; 2]> {
-        self.panel_to_uv(point).map(|uv| {
-            [
-                uv[0] * self.target.width as f32,
-                uv[1] * self.target.height as f32,
-            ]
-        })
+        self.content
+            .contains(point)
+            .then(|| self.panel_to_target_unclipped(point))
+    }
+
+    pub(crate) fn panel_to_target_unclipped(self, point: [f32; 2]) -> [f32; 2] {
+        let [u, v] = self.panel_to_uv_unclipped(point);
+        [u * self.target.width as f32, v * self.target.height as f32]
     }
 }
 

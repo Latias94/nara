@@ -22,6 +22,8 @@ use crate::{
     surface::UiActionEvent,
 };
 
+mod world;
+
 pub const SCREEN_UI_PASS: PassId = PassId("fret.ui.screen");
 pub const WORLD_UI_PASS: PassId = PassId("fret.ui.world");
 
@@ -49,9 +51,22 @@ pub struct UiCueEvent {
 pub(crate) fn install(app: &mut App, ui: &Ui) -> Result<(), PluginError> {
     app.init_resource::<UiInputSeat>()?
         .init_resource::<UiSounds>()?
+        .init_resource::<world::WorldUiRoutes>()?
         .add_message::<UiCueEvent>()?
-        .add_systems(First, route_ui.in_set(InputSet::RouteUi))?
-        .add_systems(FrameIntent, route_ui.in_set(InputSet::RouteUi))?;
+        .add_systems(
+            First,
+            (
+                route_ui.in_set(InputSet::RouteUi),
+                world::route_world_ui.in_set(InputSet::RouteWorldUi),
+            ),
+        )?
+        .add_systems(
+            FrameIntent,
+            (
+                route_ui.in_set(InputSet::RouteUi),
+                world::route_world_ui.in_set(InputSet::RouteWorldUi),
+            ),
+        )?;
     let world = app.world_mut()?;
     world.init_non_send::<RenderPassRegistry>();
     ui.install_overlays(world.non_send_mut::<RenderPassRegistry>().as_mut())

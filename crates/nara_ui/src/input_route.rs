@@ -250,16 +250,11 @@ impl RouteState {
             } if *pointer == primary && *phase != TouchPhase::Cancelled && *delta != Vec2::ZERO => {
                 self.mouse = Some(*position);
                 let [x, y] = position.to_array();
-                let factor = match unit {
-                    MouseWheelUnit::Lines => LOGICAL_PIXELS_PER_WHEEL_LINE,
-                    MouseWheelUnit::Pixels => 1.0,
-                };
-                // Nara reports the wheel direction. Fret takes a scroll offset delta.
                 Some(InputEvent::Wheel {
                     id: mouse,
                     x,
                     y,
-                    delta: (-*delta * factor).to_array(),
+                    delta: wheel_delta(*delta, *unit),
                 })
             }
             Text(text) => self.text_event(text),
@@ -417,7 +412,15 @@ fn pointer_button(
     }
 }
 
-fn mouse_button(button: MouseButton) -> PointerButton {
+pub(crate) fn wheel_delta(delta: Vec2, unit: MouseWheelUnit) -> [f32; 2] {
+    let factor = match unit {
+        MouseWheelUnit::Lines => LOGICAL_PIXELS_PER_WHEEL_LINE,
+        MouseWheelUnit::Pixels => 1.0,
+    };
+    (-delta * factor).to_array()
+}
+
+pub(crate) fn mouse_button(button: MouseButton) -> PointerButton {
     match button {
         MouseButton::Left => PointerButton::Primary,
         MouseButton::Right => PointerButton::Secondary,
@@ -505,7 +508,7 @@ fn gamepad_event(button: GamepadButton) -> Option<InputEvent> {
     Some(InputEvent::Navigate { direction, device })
 }
 
-fn cursor_hint(icon: FretCursor) -> WindowCursorHint {
+pub(crate) fn cursor_hint(icon: FretCursor) -> WindowCursorHint {
     use WindowCursorHint::{Fallback, Inherit, Override};
     match icon {
         FretCursor::Default => Inherit,

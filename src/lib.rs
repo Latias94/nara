@@ -143,14 +143,18 @@ pub mod prelude {
     };
     #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::{Camera2d, Camera2dPlugin};
+    #[cfg(all(feature = "render-3d", feature = "physics-3d"))]
+    pub use nara_render_3d::SpringArmCollision3d;
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::vfx::{Billboard3d, Decal3d, ParticleEmitter3d, Ribbon3d, Trail3d};
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
-        AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Fog3d, FogMode3d, GtaoSettings,
-        Material3d, Mesh3d, MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d,
-        ModelScene3d, ModelSceneOverrides, MsaaSamples, PointLight, ProceduralSky, Projection3d,
-        ReflectionProbe3d, Render3dPlugin, SkinnedMesh, Skybox, SpotLight, StandardMaterial,
+        AmbientLight, Camera3d, CameraRig3dPlugin, DirectionalLight, EnvironmentMap, FlyCamera3d,
+        Fog3d, FogMode3d, GtaoSettings, Material3d, Mesh3d, MeshColliderMode, MeshSkin3d,
+        ModelAnimations, ModelInstance3d, ModelScene3d, ModelSceneOverrides, MsaaSamples,
+        OrbitCamera3d, Pickable3d, PointLight, PointerPickEvent3d, ProceduralSky, Projection3d,
+        RayPick3d, RayPick3dPlugin, ReflectionProbe3d, Render3dPlugin, SkinnedMesh, Skybox,
+        SpotLight, SpringArmCamera3d, StandardMaterial,
     };
     #[cfg(any(
         feature = "runtime-2d",

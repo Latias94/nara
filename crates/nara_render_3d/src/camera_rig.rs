@@ -1,0 +1,189 @@
+//! Frame-driven rigs for root [`Camera3d`] entities.
+
+mod fly;
+mod input;
+mod orbit;
+mod spring_arm;
+
+pub use fly::{FlyCamera3d, FlyCameraCommand3d};
+pub use orbit::OrbitCamera3d;
+pub use spring_arm::SpringArmCamera3d;
+#[cfg(feature = "physics")]
+pub use spring_arm::SpringArmCollision3d;
+
+use std::f32::consts::FRAC_PI_2;
+
+use nara_app::{
+    App, CoreStage, FixedUpdateSet, FrameExecutionStart, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId, RealTime, VirtualTime,
+};
+use nara_core::{Quat, Vec3};
+use nara_ecs::{
+    ChildOf, DetectChangesMut, Entity, Has, IntoScheduleConfigs, Or, Query, Res, SystemParam, With,
+    bevy_ecs::{
+        self, error::BevyError, query::QueryData, schedule::common_conditions::any_match_filter,
+    },
+};
+use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputWindowId};
+#[cfg(feature = "physics")]
+use nara_physics3d::PhysicsWorld3d;
+use nara_scene::spatial::{GlobalTransform3d, Transform3d, propagate_spatial_3d};
+use nara_window::PrimaryWindowId;
+
+use crate::{Camera3d, RENDER_3D_PLUGIN_ID};
+
+/// Installs the stock camera controller systems. Add a single rig alongside [`Camera3d`] on
+/// a scene root. Follow targets may be anywhere in the 3D scene hierarchy.
+///
+/// Rigs advance once per elapsed frame before view extraction, or once after an exact fixed step.
+/// Follow targets should be written before the corresponding scene spatial propagation.
+/// Stock fly and orbit controls see only the selected seat's unconsumed input in the target window.
+/// Image targets never read stock controls. Disable stock input on inactive rigs that share a
+/// window and seat.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CameraRig3dPlugin;
+
+/// Stable ID for the stock 3D camera controller plugin.
+pub const CAMERA_RIG_3D_PLUGIN_ID: PluginId = PluginId::new("nara.render.3d.camera-rig");
+
+impl Plugin for CameraRig3dPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        const DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(CAMERA_RIG_3D_PLUGIN_ID, PluginCategory::Render)
+                .requires_plugins(&[INPUT_PLUGIN_ID, RENDER_3D_PLUGIN_ID]);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.add_systems(
+            CoreStage::Extract,
+            advance_rigs.before(propagate_spatial_3d),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            (advance_rigs, propagate_spatial_3d)
+                .chain()
+                .after(FixedUpdateSet::Finalize)
+                .run_if(exact_step)
+                .run_if(any_match_filter::<HasRig>),
+        )?;
+        Ok(())
+    }
+}
+
+fn exact_step(now: Res<RealTime>, start: Option<Res<FrameExecutionStart>>) -> bool {
+    start.is_none_or(|start| start.frame() != now.frame)
+}
+
+#[derive(QueryData)]
+#[query_data(mutable)]
+struct RigCamera {
+    entity: Entity,
+    camera: Option<&'static Camera3d>,
+    child: Has<ChildOf>,
+    pose: &'static mut Transform3d,
+    fly: Option<&'static mut FlyCamera3d>,
+    orbit: Option<&'static mut OrbitCamera3d>,
+    spring: Option<&'static mut SpringArmCamera3d>,
+}
+
+type HasRig = Or<(
+    With<FlyCamera3d>,
+    With<OrbitCamera3d>,
+    With<SpringArmCamera3d>,
+)>;
+
+#[derive(SystemParam)]
+struct RigFrame<'w, 's> {
+    time: Res<'w, VirtualTime>,
+    input: Res<'w, InputFrame>,
+    primary: Option<Res<'w, PrimaryWindowId>>,
+    #[cfg(feature = "physics")]
+    physics: Option<Res<'w, PhysicsWorld3d>>,
+    world_poses: Query<'w, 's, &'static GlobalTransform3d>,
+    cameras: Query<'w, 's, RigCamera, HasRig>,
+}
+
+fn advance_rigs(mut frame: RigFrame) -> Result<(), BevyError> {
+    let primary = frame.primary.as_ref().map(|primary| primary.0);
+    let seconds = frame.time.delta_seconds();
+    for mut rig in &mut frame.cameras {
+        let active = !rig.child && rig.camera.is_some_and(|camera| camera.enabled);
+        let window = rig
+            .camera
+            .filter(|_| active)
+            .and_then(|camera| camera.target.window_id(primary))
+            .map(|window| InputWindowId::new(window.get()));
+        let target_position = |target| {
+            (target != rig.entity)
+                .then(|| frame.world_poses.get(target).ok())
+                .flatten()
+                .map(GlobalTransform3d::translation)
+        };
+        let mut next = *rig.pose;
+        match (rig.fly, rig.orbit, rig.spring) {
+            (Some(mut fly), None, None) => {
+                let command = fly.command(window, &frame.input);
+                if seconds > 0.0 && command != FlyCameraCommand3d::default() {
+                    fly.apply(&mut next, command, seconds);
+                }
+            }
+            (None, Some(mut orbit), None) => {
+                let controls = orbit.controls(window, &frame.input);
+                if active
+                    && let Some(origin) = orbit.target.map_or(Some(Vec3::ZERO), target_position)
+                {
+                    let controls = if seconds > 0.0 {
+                        controls
+                    } else {
+                        Default::default()
+                    };
+                    orbit.advance(&mut next, origin, controls, seconds);
+                }
+            }
+            (None, None, Some(mut spring)) if active => {
+                if let Some(target) = target_position(spring.target) {
+                    spring.advance(
+                        &mut next,
+                        target,
+                        seconds,
+                        #[cfg(feature = "physics")]
+                        frame.physics.as_deref(),
+                    )?;
+                }
+            }
+            (fly, orbit, _) => {
+                if let Some(mut fly) = fly {
+                    fly.command(None, &frame.input);
+                }
+                if let Some(mut orbit) = orbit {
+                    orbit.controls(None, &frame.input);
+                }
+            }
+        }
+        rig.pose.set_if_neq(next);
+    }
+    Ok(())
+}
+
+const MAX_PITCH: f32 = FRAC_PI_2 - 0.001;
+
+fn clamp_pitch(pitch: f32, limit: f32) -> f32 {
+    let limit = limit.clamp(0.0, MAX_PITCH);
+    pitch.clamp(-limit, limit)
+}
+
+fn view_rotation(yaw: f32, pitch: f32) -> Quat {
+    Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)
+}
+
+fn damping_weight(damping: f32, seconds: f32) -> f32 {
+    if damping > 0.0 {
+        -(-damping * seconds).exp_m1()
+    } else {
+        1.0
+    }
+}
+
+#[cfg(test)]
+mod tests;

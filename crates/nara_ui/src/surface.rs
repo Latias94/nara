@@ -4,11 +4,13 @@ use std::{
     rc::Rc,
 };
 
-use fret_core::{Ray3, UiAction, WorldUiHit, WorldUiQuad, ray_plane_to_ui_point};
+use fret_core::{UiAction, WorldUiHit};
 use nara_asset::Handle;
 use nara_core::{Mat4, Ray3d, Vec2, Vec3};
 use nara_ecs::bevy_ecs::{self, message::Message};
 use nara_render_core::{Extent2d, RenderImage2d, RenderTarget};
+#[cfg(feature = "wgpu")]
+use nara_render_core::{PresentedRay3d, RenderViewId};
 use nara_window::WindowId;
 
 use crate::UiDocument;
@@ -39,6 +41,10 @@ impl UiSurfaceMode {
     /// Use that distance to resolve occlusion against the scene's picking results.
     #[must_use]
     pub fn intersect_world_ray(self, ray: Ray3d) -> Option<WorldUiHit> {
+        self.project_world_ray(ray, true)
+    }
+
+    pub(crate) fn project_world_ray(self, ray: Ray3d, clipped: bool) -> Option<WorldUiHit> {
         let Self::WorldSpace3d {
             transform,
             size_meters,
@@ -50,21 +56,36 @@ impl UiSurfaceMode {
             return None;
         };
         let model = world_panel_model(transform, size_meters, resolution)?;
-        let hit = ray_plane_to_ui_point(
-            Ray3 {
-                origin: ray.origin().to_array(),
-                dir: ray.direction().to_array(),
-            },
-            WorldUiQuad {
-                origin: model.transform_point3(Vec3::ZERO).to_array(),
-                right: model.transform_vector3(Vec3::X).to_array(),
-                down: model.transform_vector3(Vec3::NEG_Y).to_array(),
-                width_px: resolution.width as f32,
-                height_px: resolution.height as f32,
-                pixels_per_unit: 1.0,
-            },
-        )?;
-        (double_sided || hit.front_facing).then_some(hit)
+        let right = model.x_axis.truncate().as_dvec3();
+        let down = -model.y_axis.truncate().as_dvec3();
+        let normal = right.cross(down);
+        let normal_squared = normal.length_squared();
+        let direction = ray.direction().as_dvec3();
+        let denominator = normal.dot(direction);
+        let front_facing = denominator > 0.0;
+        if (!double_sided && !front_facing) || denominator.abs() <= 1e-6 * normal_squared.sqrt() {
+            return None;
+        }
+        let origin = ray.origin().as_dvec3() - model.w_axis.truncate().as_dvec3();
+        let distance = -origin.dot(normal) / denominator;
+        let local = origin + direction * distance;
+        let x = local.cross(down).dot(normal) / normal_squared + f64::from(resolution.width) * 0.5;
+        let y =
+            right.cross(local).dot(normal) / normal_squared + f64::from(resolution.height) * 0.5;
+        let (x, y, distance) = (x as f32, y as f32, distance as f32);
+        (distance.is_finite()
+            && distance >= 0.0
+            && x.is_finite()
+            && y.is_finite()
+            && (!clipped
+                || ((0.0..=resolution.width as f32).contains(&x)
+                    && (0.0..=resolution.height as f32).contains(&y))))
+        .then_some(WorldUiHit {
+            x,
+            y,
+            distance,
+            front_facing,
+        })
     }
 }
 
@@ -135,6 +156,8 @@ impl Ui {
                     document,
                     mode,
                     presented: None,
+                    #[cfg(feature = "wgpu")]
+                    world_presented: BTreeMap::new(),
                     work: UiFrameWork::default(),
                     asset: None,
                     reload_error: None,
@@ -194,6 +217,12 @@ impl Ui {
             return false;
         };
         if mode != surface.mode {
+            #[cfg(feature = "wgpu")]
+            if !matches!(mode, UiSurfaceMode::WorldSpace3d { .. })
+                || !matches!(surface.mode, UiSurfaceMode::WorldSpace3d { .. })
+            {
+                surface.world_presented.clear();
+            }
             surface.mode = mode;
             surface.presented = None;
         }
@@ -205,6 +234,8 @@ pub(crate) struct Surface {
     pub(crate) document: UiDocument,
     pub(crate) mode: UiSurfaceMode,
     pub(crate) presented: Option<UiPresentation>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) world_presented: BTreeMap<WindowId, WorldUiPresentation>,
     pub(crate) work: UiFrameWork,
     pub(crate) asset: Option<crate::mounted_asset::MountedAsset>,
     pub(crate) reload_error: Option<String>,
@@ -214,4 +245,32 @@ pub(crate) struct Surface {
     pub(crate) routing: crate::input_route::RouteState,
     #[cfg(feature = "wgpu")]
     pub(crate) route_owner: Option<(WindowId, nara_input::InputSeatId)>,
+}
+
+#[cfg(feature = "wgpu")]
+pub(crate) struct WorldUiPresentation {
+    pub(crate) frame_index: u64,
+    pub(crate) layout_revision: u64,
+    pub(crate) mode: UiSurfaceMode,
+    pub(crate) views: Vec<RenderViewId>,
+}
+
+#[cfg(feature = "wgpu")]
+impl Surface {
+    pub(crate) fn presented_world_mode(&self, ray: PresentedRay3d) -> Option<UiSurfaceMode> {
+        self.world_mode_for(ray.window, ray.frame_index, ray.view)
+    }
+
+    pub(crate) fn world_mode_for(
+        &self,
+        window: WindowId,
+        frame_index: u64,
+        view: RenderViewId,
+    ) -> Option<UiSurfaceMode> {
+        let presented = self.world_presented.get(&window)?;
+        (presented.frame_index == frame_index
+            && presented.layout_revision == self.document.prepared_revision()
+            && presented.views.contains(&view))
+        .then_some(presented.mode)
+    }
 }

@@ -13,6 +13,24 @@ fn physics_app() -> App {
 }
 
 #[test]
+fn equal_distance_ray_hits_use_entity_order() {
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    let shape = Collider3d::Sphere { radius: 1.0 };
+    let pose = Transform3d::from_translation(Vec3::X * 3.0);
+    let first = world.spawn((shape.clone(), pose)).id();
+    let second = world.spawn((shape, pose)).id();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let hit = app
+        .world()
+        .resource::<PhysicsWorld3d>()
+        .cast_ray(Vec3::ZERO, Vec3::X, 2.0, PhysicsQueryFilter3d::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.distance, 2.0);
+    assert_eq!(hit.entity, first.min(second));
+}
+#[test]
 fn ray_and_shape_sweeps_return_hits_from_the_committed_world() {
     let mut app = physics_app();
     let ball = Collider3d::Sphere { radius: 0.5 };

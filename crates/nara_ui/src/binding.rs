@@ -185,11 +185,14 @@ fn install<M>(
     app.add_message::<UiActionEvent>()?;
     if !app.world().contains_resource::<Bindings>() {
         app.init_resource::<Bindings>()?
-            .add_systems(CoreStage::First, apply_commits.after(InputSet::RouteUi))?
+            .add_systems(
+                CoreStage::First,
+                apply_commits.after(InputSet::RouteWorldUi),
+            )?
             .add_systems(
                 FrameIntent,
                 apply_commits
-                    .after(InputSet::RouteUi)
+                    .after(InputSet::RouteWorldUi)
                     .in_set(FrameIntentSet::Prepare),
             )?;
     }

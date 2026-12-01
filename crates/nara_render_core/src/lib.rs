@@ -34,7 +34,10 @@ mod world_pointer;
 pub mod runtime_integration {
     pub use crate::frame::build_window_overlay_frame_packet;
     pub use crate::view::RenderExtractSet;
-    pub use crate::world_pointer::{clear_presented_world_frame, publish_presented_world_frame};
+    pub use crate::world_pointer::{
+        WorldPointerHits3d, clear_presented_window_frame, clear_presented_world_frame,
+        publish_presented_world_frame,
+    };
 }
 
 pub use canvas::{WorldCanvas, WorldCanvasFrame};
@@ -68,4 +71,4 @@ pub use view::{
 };
 pub use view_id::RenderViewId;
 #[cfg(feature = "runtime")]
-pub use world_pointer::{WorldInputMapping2d, WorldPointer};
+pub use world_pointer::{PresentedRay3d, WorldInputMapping2d, WorldPointer, WorldRayHit3d};

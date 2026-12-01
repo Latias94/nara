@@ -169,6 +169,10 @@ impl PluginGroup for DefaultPlugins {
         let plugins = plugins.add_default::<nara_ui::UiPlugin>();
         #[cfg(feature = "render-3d")]
         let plugins = plugins.add_default::<nara_render_3d::Render3dPlugin>();
+        #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
+        let plugins = plugins
+            .add_default::<nara_render_3d::CameraRig3dPlugin>()
+            .add_default::<nara_render_3d::RayPick3dPlugin>();
         #[cfg(feature = "physics-2d")]
         let plugins = plugins.add_default::<nara_physics2d::Physics2dPlugin>();
         #[cfg(feature = "physics-3d")]

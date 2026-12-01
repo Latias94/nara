@@ -46,7 +46,7 @@ pub struct ShapeHit3d {
 impl PhysicsWorld3d {
     /// Casts a solid ray. The direction is normalized so `max_distance` uses scene units.
     ///
-    /// A ray starting inside a solid collider hits at distance zero.
+    /// A ray starting inside a solid collider hits at distance zero. Ties use entity order.
     pub fn cast_ray(
         &self,
         origin: Vec3,
@@ -64,18 +64,29 @@ impl PhysicsWorld3d {
         }
         let ray = Ray::new(native_vector(origin), native_vector(direction));
         // The native BVH uses a strict upper bound, so admit hits exactly at the endpoint.
-        let hit = self
-            .queries(filter)
-            .cast_ray_and_get_normal(&ray, max_distance.next_up(), true);
-        Ok(hit
+        let query = self.queries(filter);
+        let Some((_, nearest)) = query
+            .cast_ray_and_get_normal(&ray, max_distance.next_up(), true)
             .filter(|(_, hit)| hit.time_of_impact <= max_distance)
-            .and_then(|(handle, hit)| {
+        else {
+            return Ok(None);
+        };
+        Ok(query
+            .intersect_ray(ray, nearest.time_of_impact.next_up(), true)
+            .filter(|(_, _, hit)| hit.time_of_impact <= nearest.time_of_impact)
+            .filter_map(|(handle, _, hit)| {
                 Some(RayHit3d {
                     entity: self.collider_entity(handle)?,
                     distance: hit.time_of_impact,
                     point: origin + direction * hit.time_of_impact,
                     normal: scene_vector(hit.normal),
                 })
+            })
+            .min_by(|first, second| {
+                first
+                    .distance
+                    .total_cmp(&second.distance)
+                    .then_with(|| first.entity.cmp(&second.entity))
             }))
     }
 

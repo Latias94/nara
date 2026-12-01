@@ -1,14 +1,14 @@
 //! World-space input through the last presented window geometry.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-use nara_core::{Mat3, Vec2};
-use nara_ecs::{Commands, Entity, Query, Res, Resource, SystemParam, World};
-use nara_window::{Window, WindowEvent, WindowEvents};
+use nara_core::{Mat3, Ray3d, Vec2, Vec3};
+use nara_ecs::{Entity, Query, Res, ResMut, Resource, SystemParam, World};
+use nara_window::{Window, WindowEvent, WindowEvents, WindowId};
 
 use crate::{
     ExtractedView, RenderFramePacket, RenderFrameTarget, RenderViewId, RenderWindowPacket,
-    WorldCanvas, WorldCanvasFrame,
+    ViewLoadOp, WorldCanvas, WorldCanvasFrame,
 };
 
 /// A frozen affine inverse from final-target physical pixels to original-target physical pixels.
@@ -56,7 +56,7 @@ impl WorldInputMapping2d {
 /// excluded. Resizing or retiring the target clears the mapping until the next present.
 #[derive(SystemParam)]
 pub struct WorldPointer<'w, 's> {
-    presented: Option<Res<'w, PresentedWorldFrame>>,
+    presented: Option<Res<'w, PresentedWorldFrames>>,
     windows: Query<'w, 's, &'static Window>,
     canvas: Option<Res<'w, WorldCanvas>>,
 }
@@ -80,23 +80,136 @@ impl WorldPointer<'_, '_> {
             .window_to_world(logical_position, |view| view.id == view_id)
     }
 
+    /// Projects a logical window point through the last drawn 3D view covering that point.
+    #[must_use]
+    pub fn ray_3d(&self, window: WindowId, logical_position: Vec2) -> Option<PresentedRay3d> {
+        let frame = self.presented_in(window)?;
+        let point = frame.raster_point(logical_position)?;
+        let view = frame
+            .pickable_views()
+            .rev()
+            .find(|view| view.mapping_3d().is_some() && contains_raster(view, point))?;
+        frame.ray(view, point)
+    }
+
+    /// Projects through a specific presented view, even outside its viewport.
+    /// Intended for a pointer already captured by that view, not for hit testing.
+    #[must_use]
+    pub fn captured_ray_3d(
+        &self,
+        window: WindowId,
+        view: RenderViewId,
+        logical_position: Vec2,
+    ) -> Option<PresentedRay3d> {
+        let frame = self.presented_in(window)?;
+        let view = frame
+            .pickable_views()
+            .find(|candidate| candidate.id == view)?;
+        frame.ray(view, frame.raster_point_unclipped(logical_position)?)
+    }
+
+    /// Whether the displayed target still contains the given 3D view.
+    #[must_use]
+    pub fn is_3d_view_presented(&self, window: WindowId, view: RenderViewId) -> bool {
+        self.presented_in(window).is_some_and(|frame| {
+            frame
+                .pickable_views()
+                .any(|candidate| candidate.id == view && candidate.mapping_3d().is_some())
+        })
+    }
+
+    /// The frame index of the window's current world geometry, if still valid.
+    #[must_use]
+    pub fn frame_index(&self, window: WindowId) -> Option<u64> {
+        Some(self.presented_in(window)?.frame_index)
+    }
+
     fn presented(&self) -> Option<&PresentedWorldFrame> {
-        let frame = self.presented.as_deref()?;
+        self.presented_in(self.presented.as_ref()?.latest?)
+    }
+
+    fn presented_in(&self, window: WindowId) -> Option<&PresentedWorldFrame> {
+        let frame = self.presented.as_ref()?.windows.get(&window)?;
         frame
             .matches_geometry(&self.windows, self.canvas.as_deref().copied())
             .then_some(frame)
     }
 }
 
-#[derive(Debug, Resource)]
-pub(crate) struct PresentedWorldFrame {
+/// A ray starting at the near plane of a particular successfully presented view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentedRay3d {
+    pub window: WindowId,
+    pub frame_index: u64,
+    pub camera: Entity,
+    pub view: RenderViewId,
+    pub ray: Ray3d,
+    /// Distance to the far clip plane along this ray. `None` denotes an infinite far plane.
+    pub far_distance: Option<f32>,
+}
+
+/// A world-space scene intersection. Distances are measured from the ray origin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldRayHit3d {
+    pub entity: Entity,
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub distance: f32,
+}
+
+/// Frame-local 3D pointer projections and optional scene occluders, indexed by input edge.
+///
+/// A query producer writes this before world UI routing. Both the world UI and the scene
+/// dispatcher then observe the same projection and closest scene intersection.
+#[derive(Default, Resource)]
+pub struct WorldPointerHits3d {
+    edges: Vec<Option<(PresentedRay3d, Option<WorldRayHit3d>)>>,
+}
+
+impl WorldPointerHits3d {
+    pub fn begin_batch(&mut self, edges: usize) {
+        self.edges.clear();
+        self.edges.resize(edges, None);
+    }
+
+    pub fn set(&mut self, edge: usize, ray: PresentedRay3d, hit: Option<WorldRayHit3d>) {
+        if let Some(entry) = self.edges.get_mut(edge) {
+            *entry = Some((ray, hit));
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self, edge: usize) -> Option<(PresentedRay3d, Option<WorldRayHit3d>)> {
+        self.edges.get(edge).copied().flatten()
+    }
+}
+
+#[derive(Debug, Default, Resource)]
+pub(crate) struct PresentedWorldFrames {
+    latest: Option<WindowId>,
+    windows: BTreeMap<WindowId, PresentedWorldFrame>,
+}
+
+#[derive(Debug)]
+struct PresentedWorldFrame {
     window: RenderWindowPacket,
+    frame_index: u64,
     canvas: Option<WorldCanvasFrame>,
     input_mapping: WorldInputMapping2d,
     views: Arc<[ExtractedView]>,
 }
 
 impl PresentedWorldFrame {
+    fn pickable_views(&self) -> std::slice::Iter<'_, ExtractedView> {
+        // A later clear erases the entire color target, including earlier viewport regions.
+        let first = self
+            .views
+            .iter()
+            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
+            .unwrap_or(0);
+        self.views[first..].iter()
+    }
+
     fn matches_geometry(&self, windows: &Query<&Window>, canvas: Option<WorldCanvas>) -> bool {
         self.canvas.map(WorldCanvasFrame::canvas) == canvas
             && windows.iter().any(|window| {
@@ -111,9 +224,40 @@ impl PresentedWorldFrame {
         position: Vec2,
         matches_view: impl Fn(&ExtractedView) -> bool,
     ) -> Option<Vec2> {
+        let raster_point = self.raster_point(position)?;
+        let view = self.views.iter().find(|view| {
+            view.mapping_2d().is_some() && matches_view(view) && contains_raster(view, raster_point)
+        })?;
+        view.viewport_to_world(raster_point)
+            .filter(|point| point.is_finite())
+    }
+
+    fn ray(&self, view: &ExtractedView, point: Vec2) -> Option<PresentedRay3d> {
+        let (ray, far_distance) = view
+            .mapping_3d()?
+            .ray_range(crate::viewport_physical_to_clip(view.viewport, point)?)?;
+        Some(PresentedRay3d {
+            window: self.window.id,
+            frame_index: self.frame_index,
+            camera: view.camera_entity,
+            view: view.id,
+            ray,
+            far_distance,
+        })
+    }
+
+    fn raster_point(&self, position: Vec2) -> Option<Vec2> {
+        self.raster_point_impl(position, true)
+    }
+
+    fn raster_point_unclipped(&self, position: Vec2) -> Option<Vec2> {
+        self.raster_point_impl(position, false)
+    }
+
+    fn raster_point_impl(&self, position: Vec2, clipped: bool) -> Option<Vec2> {
         let resolution = self.window.resolution;
         let scale = resolution.scale_factor as f32;
-        if !scale.is_finite() || scale <= 0.0 {
+        if !position.is_finite() || !scale.is_finite() || scale <= 0.0 {
             return None;
         }
         let extent = Vec2::new(
@@ -121,43 +265,41 @@ impl PresentedWorldFrame {
             resolution.physical_height as f32,
         );
         let final_physical = position * scale;
-        if !contains(final_physical, Vec2::ZERO, extent) {
+        if clipped && !contains(final_physical, Vec2::ZERO, extent) {
             return None;
         }
         let source_physical = self
             .input_mapping
             .final_to_source_physical()
             .transform_point2(final_physical);
-        if !contains(source_physical, Vec2::ZERO, extent) {
+        if clipped && !contains(source_physical, Vec2::ZERO, extent) {
             return None;
         }
         let raster_point = if let Some(canvas) = self.canvas {
             let mapping = canvas.mapping();
             let logical = source_physical / mapping.pixels_per_point();
             let rect = mapping.content_rect();
-            if !contains(
-                logical,
-                Vec2::from_array(rect.min),
-                Vec2::from_array(rect.max),
-            ) {
+            let min = Vec2::from_array(rect.min);
+            let max = Vec2::from_array(rect.max);
+            if clipped && !contains(logical, min, max) {
                 return None;
             }
-            Vec2::from_array(mapping.panel_to_target(logical.to_array())?)
+            Vec2::from_array(mapping.panel_to_target_unclipped(logical.to_array()))
         } else {
             source_physical
         };
-        let view = self.views.iter().find(|view| {
-            let viewport = view.viewport;
-            let min = Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
-            let max = Vec2::new(
-                (u64::from(viewport.physical_x) + u64::from(viewport.physical_width)) as f32,
-                (u64::from(viewport.physical_y) + u64::from(viewport.physical_height)) as f32,
-            );
-            view.mapping_2d().is_some() && matches_view(view) && contains(raster_point, min, max)
-        })?;
-        view.viewport_to_world(raster_point)
-            .filter(|point| point.is_finite())
+        raster_point.is_finite().then_some(raster_point)
     }
+}
+
+fn contains_raster(view: &ExtractedView, point: Vec2) -> bool {
+    let viewport = view.viewport;
+    let min = Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
+    let max = Vec2::new(
+        (u64::from(viewport.physical_x) + u64::from(viewport.physical_width)) as f32,
+        (u64::from(viewport.physical_y) + u64::from(viewport.physical_height)) as f32,
+    );
+    contains(point, min, max)
 }
 
 fn contains(point: Vec2, min: Vec2, max: Vec2) -> bool {
@@ -167,7 +309,8 @@ fn contains(point: Vec2, min: Vec2, max: Vec2) -> bool {
 /// Publishes the camera mapping after the host successfully presents this window packet.
 ///
 /// Pass `None` when the rendered output has no declared inverse mapping. This and a successful
-/// overlay with no world views clear picking. Offscreen image packets leave window picking alone.
+/// overlay with no world views clear picking for this window. Offscreen image packets leave
+/// window picking alone.
 pub fn publish_presented_world_frame(
     world: &mut World,
     packet: &RenderFramePacket,
@@ -176,45 +319,57 @@ pub fn publish_presented_world_frame(
     let RenderFrameTarget::Window(window) = packet.target() else {
         return;
     };
+    let mut presented = world.get_resource_or_init::<PresentedWorldFrames>();
+    presented.latest = Some(window.id);
     if let Some(input_mapping) = mapping.filter(|_| !packet.views().is_empty()) {
-        world.insert_resource(PresentedWorldFrame {
-            window,
-            canvas: packet.world_canvas(),
-            input_mapping,
-            views: packet.shared_views(),
-        });
+        presented.windows.insert(
+            window.id,
+            PresentedWorldFrame {
+                window,
+                frame_index: packet.frame_index(),
+                canvas: packet.world_canvas(),
+                input_mapping,
+                views: packet.shared_views(),
+            },
+        );
     } else {
-        clear_presented_world_frame(world);
+        presented.windows.remove(&window.id);
     }
 }
 
 /// Clears picking when the host suspends, closes, or otherwise retires the displayed target.
 pub fn clear_presented_world_frame(world: &mut World) {
-    world.remove_resource::<PresentedWorldFrame>();
+    world.remove_resource::<PresentedWorldFrames>();
+}
+
+/// Retires the displayed geometry for a single window.
+pub fn clear_presented_window_frame(world: &mut World, window: WindowId) {
+    if let Some(mut presented) = world.get_resource_mut::<PresentedWorldFrames>() {
+        presented.windows.remove(&window);
+    }
 }
 
 pub(crate) fn invalidate_window_presentation(
     events: Option<Res<WindowEvents>>,
-    presented: Option<Res<PresentedWorldFrame>>,
+    presented: Option<ResMut<PresentedWorldFrames>>,
     windows: Query<&Window>,
     canvas: Option<Res<WorldCanvas>>,
-    mut commands: Commands,
 ) {
-    if let Some(frame) = presented
-        && (!frame.matches_geometry(&windows, canvas.as_deref().copied())
-            || events.is_some_and(|events| {
-                events.as_slice().iter().any(|event| {
-                    event.window_id() == frame.window.id
-                        && matches!(
-                            event,
-                            WindowEvent::Resized { .. }
-                                | WindowEvent::ScaleFactorChanged { .. }
-                                | WindowEvent::Closed { .. }
-                        )
+    if let Some(mut presented) = presented {
+        presented.windows.retain(|_, frame| {
+            frame.matches_geometry(&windows, canvas.as_deref().copied())
+                && !events.as_ref().is_some_and(|events| {
+                    events.as_slice().iter().any(|event| {
+                        event.window_id() == frame.window.id
+                            && matches!(
+                                event,
+                                WindowEvent::Resized { .. }
+                                    | WindowEvent::ScaleFactorChanged { .. }
+                                    | WindowEvent::Closed { .. }
+                            )
+                    })
                 })
-            }))
-    {
-        commands.remove_resource::<PresentedWorldFrame>();
+        });
     }
 }
 
