@@ -1,7 +1,13 @@
 //! World-space editor overlays for a Nara render target.
 
 mod geometry;
+mod overlay3d;
 mod pipeline;
+
+pub use overlay3d::{
+    DepthMode3d, EditorOverlay3dPass, GizmoHighlight3d, GizmoShape3d, GizmoVisual3d,
+    OverlayFrame3d, OverlayGrid3d, OverlayPrimitive3d, OverlayState3d, gizmo_3d_primitives,
+};
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod native_tests;
