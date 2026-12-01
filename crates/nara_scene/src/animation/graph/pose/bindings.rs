@@ -4,7 +4,7 @@ use std::{
 };
 
 use bevy_ecs::{entity::Entity, world::World};
-use nara_core::Vec4;
+use nara_core::{Quat, Vec4};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
 
 use crate::{
@@ -44,6 +44,19 @@ impl Field {
 
     pub fn rest(&self) -> Result<&KeyframeValue, AnimationGraphError> {
         self.rest.as_ref().ok_or_else(|| self.missing_rest())
+    }
+
+    pub(super) fn rest_in_kind(&self, authored: &KeyframeValue) -> Option<KeyframeValue> {
+        use KeyframeValue as Value;
+
+        // The binding survives clip changes. Both schema shapes describe the same XYZW channels.
+        Some(match (self.rest.as_ref()?, authored) {
+            (Value::Vec4(channels), Value::Quat(_)) => {
+                Value::Quat(Quat::from_array(channels.to_array()))
+            }
+            (Value::Quat(rotation), Value::Vec4(_)) => Value::Vec4(Vec4::from(*rotation)),
+            (rest, _) => rest.clone(),
+        })
     }
 
     pub(super) fn missing_rest(&self) -> AnimationGraphError {
@@ -155,20 +168,6 @@ impl<'a> BindingFields<'a> {
         }
         axes
     }
-
-    pub(super) fn rest_for(self, field: &Field, authored: &KeyframeValue) -> Option<KeyframeValue> {
-        if field.is_whole_rotation() {
-            // The binding survives clip changes. Project the same saved rotation in the clip's kind.
-            let transform = self
-                .bound
-                .transforms_3d
-                .get(&field.target)
-                .or_else(|| self.pending.transforms_3d.get(&field.target))?;
-            read_transform3d_rest(transform, &field.path, authored).ok()
-        } else {
-            field.rest.clone()
-        }
-    }
 }
 
 impl Bindings {
@@ -222,6 +221,10 @@ impl Bindings {
             .find(target, &track.component, path)
             .unwrap_or_else(|| {
                 let authored = &track.keyframes()[0].value;
+                let registered_rest = || {
+                    read_registered_rest(world, target, &track.component, &track.path, authored)
+                        .ok()
+                };
                 // Capture the whole native transform before a write so later axes see the same rest.
                 let rest = match track.component.as_str() {
                     Transform2d::COMPONENT_ID => {
@@ -229,30 +232,29 @@ impl Bindings {
                             let transform = world.get::<Transform2d>(target)?;
                             Some(&*pending.transforms_2d.entry(target).or_insert(*transform))
                         });
-                        read_registered_rest(world, target, &track.component, &track.path, authored)
-                            .ok()
-                            .and_then(|rest| {
-                                rest.or_else(|| {
-                                    read_component_field(transform?, &track.path, authored).ok()
-                                })
+                        registered_rest().and_then(|rest| {
+                            rest.or_else(|| {
+                                read_component_field(transform?, &track.path, authored).ok()
                             })
+                        })
                     }
-                    Transform3d::COMPONENT_ID => self
-                        .transforms_3d
-                        .get(&target)
-                        .or_else(|| {
+                    Transform3d::COMPONENT_ID => {
+                        let transform = self.transforms_3d.get(&target).or_else(|| {
                             let transform = world.get::<Transform3d>(target)?;
                             Some(&*pending.transforms_3d.entry(target).or_insert(*transform))
+                        });
+                        registered_rest().and_then(|rest| {
+                            rest.or_else(|| {
+                                // Restoration writes the original channels, including nonunit rotations.
+                                let authored = if track.path.top_level_field() == Some("rotation") {
+                                    &KeyframeValue::Vec4(Vec4::ZERO)
+                                } else {
+                                    authored
+                                };
+                                read_transform3d_rest(transform?, &track.path, authored).ok()
+                            })
                         })
-                        .and_then(|transform| {
-                            // Restoration writes the original channels, including nonunit rotations.
-                            let authored = if track.path.top_level_field() == Some("rotation") {
-                                &KeyframeValue::Vec4(Vec4::ZERO)
-                            } else {
-                                authored
-                            };
-                            read_transform3d_rest(transform, &track.path, authored).ok()
-                        }),
+                    }
                     _ => read_rest_property(world, target, &track.component, &track.path, authored)
                         .ok(),
                 };

@@ -58,13 +58,29 @@ impl MotionScratch {
         mode: LayerMode,
         weight: f64,
         local_mask: bool,
-    ) -> Result<Motion, AnimationGraphError> {
+    ) -> Result<Option<Motion>, AnimationGraphError> {
         let len = upper.masks.len - usize::from(local_mask);
         // The local mask decides how much lower motion to keep. Enclosing masks only
         // affect the contributions that make it out of this layer.
-        let opacity = weight * self.coverage(Some(upper), len, upper.masks.len);
+        let local_coverage = self.coverage(Some(upper), len, upper.masks.len);
+        let opacity = weight * local_coverage;
+        if opacity == 0.0 {
+            return Ok(base);
+        }
+        let mut weights = [0.0; MAX_DEPTH];
+        let weights = &mut weights[..len];
+        let Some(base) = base else {
+            // With no lower track, blend from identity here and pass the enclosing coverage on.
+            for (index, coverage) in weights.iter_mut().enumerate() {
+                *coverage = (self.coverage(Some(upper), index, upper.masks.len) / local_coverage)
+                    .clamp(0.0, 1.0);
+            }
+            return self
+                .store(scale(upper.delta, opacity, 1.0), weights)
+                .map(Some);
+        };
         let coverages = |index| {
-            let lower = self.coverage(base, index, len);
+            let lower = self.coverage(Some(base), index, len);
             let upper = weight * self.coverage(Some(upper), index, upper.masks.len);
             match mode {
                 LayerMode::Additive => (lower, upper, lower.max(upper)),
@@ -75,18 +91,16 @@ impl MotionScratch {
             }
         };
         let (lower_weight, upper_weight, total) = coverages(0);
-        let lower = base.map_or(RootMotionDelta::IDENTITY, |motion| motion.delta);
         let delta = match mode {
             LayerMode::Additive => {
-                scale(lower, lower_weight, total).then(scale(upper.delta, upper_weight, total))
+                scale(base.delta, lower_weight, total).then(scale(upper.delta, upper_weight, total))
             }
-            LayerMode::Override => mix(lower, upper.delta, ratio(upper_weight, total)),
+            LayerMode::Override => mix(base.delta, upper.delta, ratio(upper_weight, total)),
         };
-        let mut weights = [0.0; MAX_DEPTH];
-        for (index, dst) in weights[..len].iter_mut().enumerate() {
-            *dst = coverages(index).2;
+        for (index, coverage) in weights.iter_mut().enumerate() {
+            *coverage = coverages(index).2.min(1.0);
         }
-        self.store(delta, &weights[..len])
+        self.store(delta, weights).map(Some)
     }
 
     pub(in crate::animation::graph) fn join(

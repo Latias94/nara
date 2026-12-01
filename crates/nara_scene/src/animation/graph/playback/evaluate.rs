@@ -172,13 +172,13 @@ impl<'a, 's> Evaluation<'a, 's> {
                 base.layer(&mut overlay, *mode, weight, mask.as_ref(), fields)?;
                 self.scratch.poses.fold_axes(&mut base, fields)?;
                 if let Some(motion) = overlay.motion {
-                    base.motion = Some(self.scratch.motions.layer(
+                    base.motion = self.scratch.motions.layer(
                         base.motion,
                         motion,
                         *mode,
                         weight,
                         mask.is_some(),
-                    )?);
+                    )?;
                 }
                 self.scratch.poses.recycle(overlay);
                 Ok(base)

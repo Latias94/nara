@@ -56,7 +56,7 @@ impl Sample {
     }
 
     fn from_rest(upper: &Self, binding: &Field, fields: BindingFields<'_>) -> Option<Self> {
-        let mut rest = fields.rest_for(binding, &upper.value)?;
+        let mut rest = binding.rest_in_kind(&upper.value)?;
         if let KeyframeValue::Quat(rotation) = &mut rest {
             if !rotation.is_finite() {
                 return None;
@@ -70,12 +70,16 @@ impl Sample {
                 *rotation = yaw_free_tilt(*rotation);
             }
         }
-        Some(Self {
+        Some(Self::rest(rest, upper.authored))
+    }
+
+    fn rest(rest: KeyframeValue, authored: Option<EntityUuid>) -> Self {
+        Self {
             value: rest.clone(),
             reference: rest,
-            authored: upper.authored,
+            authored,
             uses_rest: true,
-        })
+        }
     }
 
     fn axis(
@@ -470,22 +474,38 @@ impl Pose {
                 continue;
             }
             let axes = fields.vector_axes(binding);
-            if axes == [None; 4] {
+            let active_axis = |axis| overlay.get(&axis).filter(|sample| weight_at(sample) != 0.0);
+            let has_lower_axis = axes
+                .iter()
+                .flatten()
+                .any(|axis| self.fields.contains_key(axis));
+            if !has_lower_axis
+                && !axes
+                    .iter()
+                    .flatten()
+                    .any(|&axis| active_axis(axis).is_some())
+            {
                 continue;
             }
             let previous = self.fields.remove(&key);
             let had_whole = previous.is_some();
             let mut lower = previous
-                .or_else(|| Sample::from_rest(upper, binding, fields))
+                .or_else(|| {
+                    if has_lower_axis && binding.is_whole_rotation() {
+                        // The lower axes animate raw channels of the saved rotation.
+                        let rest = binding.rest_in_kind(&KeyframeValue::Vec4(Vec4::ZERO))?;
+                        Some(Sample::rest(rest, upper.authored))
+                    } else {
+                        Sample::from_rest(upper, binding, fields)
+                    }
+                })
                 .ok_or_else(|| binding.missing_rest())?;
             // Both whole and axis tracks blend against the pre-layer channels. An active upper
             // axis can still override its channel in the whole result at commit.
             for (axis, axis_key) in axes.into_iter().enumerate() {
                 let Some(axis_key) = axis_key else { continue };
                 let axis_binding = fields.field(axis_key);
-                let axis_upper = overlay
-                    .get(&axis_key)
-                    .filter(|sample| weight_at(sample) != 0.0);
+                let axis_upper = active_axis(axis_key);
                 if let Some(axis_lower) = self.fields.get(&axis_key) {
                     lower.merge_axis(axis, axis_lower, axis_binding)?;
                     if axis_upper.is_none() {

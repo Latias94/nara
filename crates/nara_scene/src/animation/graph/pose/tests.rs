@@ -240,6 +240,67 @@ fn an_overlapping_rotation_axis_uses_raw_rest_channels() {
 }
 
 #[test]
+fn a_whole_rotation_layer_blends_from_unmodified_rest_channels_beside_a_base_axis() {
+    let mut fixture = Fixture::new(Transform3d {
+        rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 2.0),
+        ..Transform3d::IDENTITY
+    });
+    let (mut lower, _) = fixture.pose([("rotation.x", Value::F32(0.25), Value::F32(0.125))]);
+    let before = fixture.commit(&lower).rotation;
+    fixture.bound.commit(&mut fixture.pending);
+
+    let identity = Value::Quat(Quat::IDENTITY);
+    let (mut upper, [whole]) = fixture.pose([("rotation", identity.clone(), identity)]);
+    let weight = 1.0 / 1024.0;
+    lower
+        .layer(
+            &mut upper,
+            LayerMode::Override,
+            weight,
+            None,
+            fixture.fields(),
+        )
+        .unwrap();
+
+    assert_eq!(before.to_array(), [0.25, 0.0, 0.0, 2.0]);
+    let expected = Vec4::from(before).lerp(Vec4::W, weight as f32);
+    assert_eq!(
+        fixture.commit(&lower).rotation.to_array(),
+        expected.to_array()
+    );
+    assert_eq!(
+        lower.fields[&whole].reference,
+        Value::Vec4(Vec4::new(0.125, 0.0, 0.0, 2.0).lerp(Vec4::W, weight as f32))
+    );
+}
+
+#[test]
+fn an_inactive_rotation_axis_does_not_require_rest_for_a_full_override() {
+    let mut fixture = Fixture::new(Transform3d {
+        rotation: Quat::from_xyzw(0.0, 0.0, 0.0, f32::NAN),
+        ..Transform3d::IDENTITY
+    });
+    let _ = fixture.pose([("rotation.x", Value::F32(0.0), Value::F32(0.0))]);
+    fixture.bound.commit(&mut fixture.pending);
+
+    let identity = Value::Quat(Quat::IDENTITY);
+    let (mut upper, [whole]) = fixture.pose([("rotation", identity.clone(), identity)]);
+    assert!(fixture.fields().field(whole).rest().is_err());
+    fixture
+        .world
+        .get_mut::<Transform3d>(fixture.entity)
+        .unwrap()
+        .rotation = Quat::from_rotation_y(0.25);
+    let mut lower = PoseScratch::default().take();
+    lower
+        .layer(&mut upper, LayerMode::Override, 1.0, None, fixture.fields())
+        .unwrap();
+
+    assert!(!lower.fields[&whole].uses_rest);
+    assert_eq!(fixture.commit(&lower).rotation, Quat::IDENTITY);
+}
+
+#[test]
 fn an_axis_mixes_with_each_whole_rotation_channel() {
     let mut fixture = Fixture::new(Transform3d::IDENTITY);
     let a = Value::Quat(Quat::IDENTITY);
@@ -309,6 +370,30 @@ fn write_only_prepared_property_accepts_full_override_without_restoration() {
     assert!(!pose.fields[&key].uses_rest);
     assert_eq!(pose.fields[&key].reference, Value::F32(2.));
     assert_eq!(fixture.commit(&pose).translation.x, 8.);
+}
+
+#[test]
+fn a_registered_3d_reader_supplies_the_rest_for_a_whole_rotation_layer() {
+    let mut fixture = Fixture::new(Transform3d::IDENTITY);
+    let mut appliers = PropertyAppliers::default();
+    appliers.register_prepared_with_rest(
+        Transform3d::COMPONENT_ID,
+        |_, _, _, _| Ok(PreparedPropertyWrite::Unhandled),
+        |_, _, _| Ok(true),
+        |_, _, _, _| Ok(Some(Value::Quat(Quat::from_rotation_y(0.8)))),
+    );
+    fixture.world.insert_resource(appliers);
+    let identity = Value::Quat(Quat::IDENTITY);
+    let (upper, _) = fixture.pose([("rotation", identity.clone(), identity)]);
+    let mut lower = PoseScratch::default().take();
+    fixture.layer(&mut lower, upper, LayerMode::Override);
+
+    assert!(
+        fixture
+            .commit(&lower)
+            .rotation
+            .abs_diff_eq(Quat::from_rotation_y(0.4), 1e-6)
+    );
 }
 
 #[test]
