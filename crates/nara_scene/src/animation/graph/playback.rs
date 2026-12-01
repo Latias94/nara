@@ -32,6 +32,8 @@ use crate::{
 };
 
 mod evaluate;
+#[cfg(test)]
+mod tests;
 
 use evaluate::{Evaluation, Influence};
 
@@ -284,6 +286,8 @@ pub(in crate::animation) struct TickScratch {
     machine_triggers: HashSet<(usize, usize)>,
     visited_machines: Vec<bool>,
     pending_bindings: Bindings,
+    despawned_targets: Vec<Entity>,
+    binding_remap: Vec<Option<usize>>,
     layer_only: Vec<usize>,
     restoring: Vec<usize>,
     field_order: Vec<usize>,
@@ -350,12 +354,38 @@ fn advance(
     scratch.entities.extend(query.iter(world));
     for index in 0..scratch.entities.len() {
         let entity = scratch.entities[index];
-        let Some(player) = world.get::<AnimationGraphPlayer>(entity) else {
+        let Some(mut player) = world.get::<AnimationGraphPlayer>(entity) else {
             continue;
         };
         if player.clock != clock {
             continue;
         }
+
+        scratch.despawned_targets.clear();
+        scratch
+            .despawned_targets
+            .extend(player.bindings.despawned(world, entity));
+        if !scratch.despawned_targets.is_empty() {
+            let Some(mut cached) = world.get_mut::<AnimationGraphPlayer>(entity) else {
+                continue;
+            };
+            let cached = cached.bypass_change_detection();
+            cached
+                .bindings
+                .remove_despawned(&scratch.despawned_targets, &mut scratch.binding_remap);
+            cached.layer_only.retain_mut(|index| {
+                let Some(retained) = scratch.binding_remap[*index] else {
+                    return false;
+                };
+                *index = retained;
+                true
+            });
+            let Some(current) = world.get::<AnimationGraphPlayer>(entity) else {
+                continue;
+            };
+            player = current;
+        }
+
         let mut motion = RootMotionDelta::IDENTITY;
         if player.playing {
             match prepare(world, entity, player, scratch, delta) {
@@ -367,6 +397,7 @@ fn advance(
                     }
                 }
             }
+            scratch.pending_bindings.clear();
         }
         if let Some(mut root) = world.get_mut::<RootMotion3d>(entity)
             && root.delta() != motion
@@ -471,7 +502,6 @@ fn prepare(
     scratch.machine_triggers.clear();
     scratch.visited_machines.clear();
     scratch.visited_machines.resize(data.nodes.len(), false);
-    scratch.pending_bindings.clear();
     scratch.motions.clear();
     scratch.masks.clear();
     scratch.influences.clear();
@@ -502,7 +532,7 @@ fn prepare(
     scratch.restoring.clear();
     for &index in &player.layer_only {
         let field = binding(index);
-        if pose.covers(index, fields) || world.get_entity(field.target).is_err() {
+        if pose.covers(index, fields) {
             continue;
         }
         let rest = field.rest()?;

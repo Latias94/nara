@@ -285,6 +285,43 @@ impl Bindings {
         }
     }
 
+    pub fn despawned<'a>(
+        &'a self,
+        world: &'a World,
+        owner: Entity,
+    ) -> impl Iterator<Item = Entity> + 'a {
+        let entities = world.entities();
+        self.keys
+            .keys()
+            .copied()
+            .filter(move |&target| target != owner && !entities.contains_spawned(target))
+    }
+
+    pub fn remove_despawned(&mut self, targets: &[Entity], remap: &mut Vec<Option<usize>>) {
+        for target in targets {
+            self.keys.remove(target);
+            self.transforms_2d.remove(target);
+            self.transforms_3d.remove(target);
+        }
+
+        remap.clear();
+        let mut next = 0;
+        self.fields.retain(|field| {
+            let retained = self
+                .keys
+                .get_mut(&field.target)
+                .and_then(|components| components.get_mut(&field.component))
+                .and_then(|paths| paths.get_mut(field.path.segments()))
+                .map(|index| {
+                    *index = next;
+                    next += 1;
+                    *index
+                });
+            remap.push(retained);
+            retained.is_some()
+        });
+    }
+
     pub fn clear(&mut self) {
         self.keys.clear();
         self.fields.clear();

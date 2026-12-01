@@ -28,13 +28,13 @@ use crate::{
 
 const EPSILON: f32 = 1e-5;
 
-fn app() -> App {
+pub(super) fn app() -> App {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, AnimationPlugin)).unwrap();
     app
 }
 
-fn ms(millis: u64) -> Duration {
+pub(super) fn ms(millis: u64) -> Duration {
     Duration::from_millis(millis)
 }
 
@@ -54,7 +54,7 @@ fn track<C: Schema>(
     .unwrap()
 }
 
-fn translation(
+pub(super) fn translation(
     target: Option<EntityUuid>,
     keys: impl IntoIterator<Item = (u64, Vec3)>,
 ) -> PropertyTrack {
@@ -99,7 +99,7 @@ fn clip(
     .unwrap()
 }
 
-fn once(
+pub(super) fn once(
     world: &mut World,
     length: u64,
     tracks: impl IntoIterator<Item = PropertyTrack>,
@@ -108,7 +108,7 @@ fn once(
     ClipNode::new(add_asset(world, clip).unwrap()).into()
 }
 
-fn graph(
+pub(super) fn graph(
     world: &mut World,
     root: AnimationNode,
     parameters: impl IntoIterator<Item = AnimParameter>,
@@ -143,11 +143,11 @@ fn transition(from: usize, to: usize) -> StateTransition {
     }
 }
 
-fn player(app: &App, entity: Entity) -> &AnimationGraphPlayer {
+pub(super) fn player(app: &App, entity: Entity) -> &AnimationGraphPlayer {
     app.world().get::<AnimationGraphPlayer>(entity).unwrap()
 }
 
-fn set_parameter(app: &mut App, entity: Entity, name: &str, value: AnimParam) {
+pub(super) fn set_parameter(app: &mut App, entity: Entity, name: &str, value: AnimParam) {
     app.world_mut()
         .unwrap()
         .get_mut::<AnimationGraphPlayer>(entity)
@@ -163,7 +163,7 @@ fn assert_state(app: &App, entity: Entity, state: &str, elapsed: u64) {
     assert_eq!(player.state_elapsed(), Some(ms(elapsed)));
 }
 
-fn pose(app: &App, entity: Entity) -> Transform3d {
+pub(super) fn pose(app: &App, entity: Entity) -> Transform3d {
     *app.world().get::<Transform3d>(entity).unwrap()
 }
 
