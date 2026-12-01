@@ -159,3 +159,71 @@ fn sprite_rest_uses_the_source_until_the_runtime_sprite_exists() {
         .insert(Sprite::from_color(Vec2::ONE, Color::BLACK));
     assert_eq!(read_tint(&world), KeyframeValue::Color(Color::BLACK));
 }
+
+#[test]
+fn an_inactive_sprite_layer_restores_after_hydration_without_blocking_the_base() {
+    use KeyframeValue::{F32, Vec2 as Size};
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, AnimationPlugin, SpritePropertyAnimationPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let base = clip(
+        world,
+        vec![track(Transform2d::COMPONENT_ID, "z", F32(0.0), F32(10.0))],
+    );
+    let layer = clip(
+        world,
+        vec![track(
+            SPRITE_COMPONENT_ID,
+            "size",
+            Size(Vec2::splat(10.0)),
+            Size(Vec2::splat(10.0)),
+        )],
+    );
+    let graph = AnimationGraph::new(
+        AnimationNode::AddLayer(AddLayerNode {
+            base: Box::new(base),
+            layer: Box::new(layer),
+            mask: None,
+            mode: LayerMode::Override,
+            weight: LayerWeight::Parameter("layer".into()),
+        }),
+        [AnimParameter::new("layer", AnimParam::Float(0.5))],
+    )
+    .unwrap();
+    let graph = add_asset(world, graph).unwrap();
+    let entity = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(2.0), Color::WHITE),
+            SpriteSource::default(),
+            Transform2d::default(),
+            AnimationGraphPlayer::new(graph),
+        ))
+        .id();
+    app.step_fixed(Duration::from_millis(25)).unwrap();
+    assert_eq!(
+        app.world().get::<Sprite>(entity).unwrap().size,
+        Vec2::splat(6.0)
+    );
+    let world = app.world_mut().unwrap();
+    world.entity_mut(entity).remove::<Sprite>();
+    world
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .set_parameter("layer", AnimParam::Float(0.0))
+        .unwrap();
+
+    app.step_fixed(Duration::from_millis(25)).unwrap();
+    assert_eq!(app.world().get::<Transform2d>(entity).unwrap().z, 5.0);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .insert(Sprite::from_color(Vec2::splat(6.0), Color::WHITE));
+    app.step_fixed(Duration::from_millis(25)).unwrap();
+    assert_eq!(app.world().get::<Transform2d>(entity).unwrap().z, 7.5);
+    assert_eq!(
+        app.world().get::<Sprite>(entity).unwrap().size,
+        Vec2::splat(2.0)
+    );
+}

@@ -51,12 +51,17 @@ impl Fixture {
     }
 
     fn fields(&self) -> BindingFields<'_> {
-        self.bound.with_pending(&self.pending)
+        self.bound
+            .with_pending(&self.pending)
+            .with_world(&self.world, None)
     }
 
     fn layer(&self, lower: &mut Pose, mut upper: Pose, mode: LayerMode) {
         lower
-            .layer(&mut upper, mode, 0.5, None, 1.0, self.fields())
+            .layer(&mut upper, mode, 0.5, None, self.fields())
+            .unwrap();
+        PoseScratch::default()
+            .fold_axes(lower, self.fields())
             .unwrap();
     }
 
@@ -73,9 +78,14 @@ impl Fixture {
                 value: Cow::Borrowed(&pose.fields[&key].value),
             }
         });
-        let writes = stage_properties(&self.world, samples, |_, target| Ok(Some(target)))
-            .unwrap()
-            .unwrap();
+        let writes = stage_properties(
+            &self.world,
+            samples,
+            |_, target| Ok(Some(target)),
+            |_| false,
+        )
+        .unwrap()
+        .unwrap();
         for write in writes {
             write.commit(&mut self.world);
         }
@@ -91,15 +101,17 @@ fn vector(x: f32, y: f32, z: f32) -> Value {
 fn axis_layer_uses_the_lower_vector_value_and_reference() {
     for (whole, axis) in [("translation", "translation.x"), ("scale", "scale.x")] {
         let mut fixture = Fixture::new(Transform3d::IDENTITY);
-        let (mut lower, _) = fixture.pose([(whole, vector(10., 20., 30.), vector(6., 12., 18.))]);
+        let (mut lower, [whole]) =
+            fixture.pose([(whole, vector(10., 20., 30.), vector(6., 12., 18.))]);
         fixture.bound.commit(&mut fixture.pending);
         let (upper, [axis]) = fixture.pose([(axis, Value::F32(18.), Value::F32(10.))]);
 
         fixture.layer(&mut lower, upper, LayerMode::Override);
 
-        let sample = &lower.fields[&axis];
-        assert_eq!(sample.value, Value::F32(14.));
-        assert_eq!(sample.reference, Value::F32(8.));
+        assert!(!lower.fields.contains_key(&axis));
+        let sample = &lower.fields[&whole];
+        assert_eq!(sample.value, vector(14., 20., 30.));
+        assert_eq!(sample.reference, vector(8., 12., 18.));
         assert!(!sample.uses_rest);
     }
 }
@@ -155,6 +167,96 @@ fn same_layer_axes_override_the_vector_using_pre_layer_channels() {
 }
 
 #[test]
+fn blends_combine_whole_vectors_and_axes_with_per_channel_coverage() {
+    for crossfade in [false, true] {
+        let mut fixture = Fixture::new(Transform3d::IDENTITY);
+        let (left, [whole, x]) = fixture.pose([
+            ("translation", vector(0., 9., 21.), vector(0., 9., 21.)),
+            ("translation.x", Value::F32(12.), Value::F32(4.)),
+        ]);
+        let (middle, _) = fixture.pose([("translation.x", Value::F32(28.), Value::F32(8.))]);
+        let (right, _) =
+            fixture.pose([("translation", vector(50., 60., 72.), vector(20., 30., 42.))]);
+        let mut inputs = vec![(0.25, left), (0.25, middle), (0.5, right)];
+        let mut scratch = PoseScratch::default();
+        let pose = if crossfade {
+            scratch.crossfade(&mut inputs, fixture.fields())
+        } else {
+            scratch.blend(&mut inputs, fixture.fields())
+        }
+        .unwrap();
+
+        assert!(!pose.fields.contains_key(&x));
+        assert_eq!(pose.fields[&whole].value, vector(35., 43., 55.));
+        assert_eq!(pose.fields[&whole].reference, vector(13., 23., 35.));
+    }
+}
+
+#[test]
+fn layered_rotation_axes_preserve_raw_channels_when_blended_with_a_whole_quaternion() {
+    let mut fixture = Fixture::new(Transform3d::IDENTITY);
+    let identity = Value::Quat(Quat::IDENTITY);
+    let (mut left, [whole]) = fixture.pose([("rotation", identity.clone(), identity.clone())]);
+    let (upper, [x, w]) = fixture.pose([
+        ("rotation.x", Value::F32(0.6), Value::F32(0.4)),
+        ("rotation.w", Value::F32(0.5), Value::F32(0.75)),
+    ]);
+    fixture.layer(&mut left, upper, LayerMode::Override);
+    assert!(!left.fields.contains_key(&x));
+    assert!(!left.fields.contains_key(&w));
+    let (right, _) = fixture.pose([("rotation", identity.clone(), identity)]);
+    let mut scratch = PoseScratch::default();
+    let pose = scratch
+        .crossfade(&mut vec![(0.5, left), (0.5, right)], fixture.fields())
+        .unwrap();
+
+    assert_eq!(
+        pose.fields[&whole].value,
+        Value::Vec4(Vec4::new(0.15, 0.0, 0.0, 0.875))
+    );
+    assert_eq!(
+        pose.fields[&whole].reference,
+        Value::Vec4(Vec4::new(0.1, 0.0, 0.0, 0.9375))
+    );
+}
+
+#[test]
+fn an_overlapping_rotation_axis_uses_raw_rest_channels() {
+    let mut fixture = Fixture::new(Transform3d {
+        rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 2.0),
+        ..Transform3d::IDENTITY
+    });
+    let identity = Value::Quat(Quat::IDENTITY);
+    let (upper, [whole, _]) = fixture.pose([
+        ("rotation", identity.clone(), identity),
+        ("rotation.w", Value::F32(4.0), Value::F32(4.0)),
+    ]);
+    let mut lower = PoseScratch::default().take();
+
+    fixture.layer(&mut lower, upper, LayerMode::Override);
+
+    assert_eq!(lower.fields[&whole].value, Value::Vec4(Vec4::W * 3.0));
+    assert_eq!(fixture.commit(&lower).rotation.w, 3.0);
+}
+
+#[test]
+fn an_axis_mixes_with_each_whole_rotation_channel() {
+    let mut fixture = Fixture::new(Transform3d::IDENTITY);
+    let a = Value::Quat(Quat::IDENTITY);
+    let b = Value::Quat(Quat::from_xyzw(1.0, 0.0, 0.0, 0.0));
+    let (first, [whole]) = fixture.pose([("rotation", a.clone(), a)]);
+    let (second, _) = fixture.pose([("rotation", b.clone(), b)]);
+    let (third, _) = fixture.pose([("rotation.x", Value::F32(0.0), Value::F32(0.0))]);
+    let mut inputs = vec![(0.25, first), (0.25, second), (0.5, third)];
+    let mut scratch = PoseScratch::default();
+    let pose = scratch.blend(&mut inputs, fixture.fields()).unwrap();
+    assert_eq!(
+        pose.fields[&whole].value,
+        Value::Vec4(Vec4::new(0.25, 0.0, 0.0, 0.5))
+    );
+}
+
+#[test]
 fn write_only_prepared_property_accepts_full_override_without_restoration() {
     const COMPONENT: &str = "test.WriteOnly";
     let mut fixture = Fixture::new(Transform3d::IDENTITY);
@@ -193,7 +295,7 @@ fn write_only_prepared_property_accepts_full_override_without_restoration() {
         upper
             .fields
             .insert(key, Sample::new(Value::F32(8.), Value::F32(2.), None));
-        lower.layer(&mut upper, mode, weight, None, 1.0, fixture.fields())?;
+        lower.layer(&mut upper, mode, weight, None, fixture.fields())?;
         Ok::<_, AnimationGraphError>(lower)
     };
 
@@ -277,19 +379,20 @@ fn crossfade_orders_rotation_values_and_references_while_blend_stays_weighted() 
     let weights = [0.2, 0.3, 0.5];
     let mut scratch = PoseScratch::default();
     for crossfade in [false, true] {
-        let inputs = std::array::from_fn::<_, 3, _>(|i| {
-            let (pose, _) = fixture.pose([(
-                "rotation",
-                Value::Quat(rotations[i]),
-                Value::Quat(references[i]),
-            )]);
-            (weights[i], pose)
-        });
-        let field = |key| fixture.fields().field(key);
+        let mut inputs: Vec<_> = (0..3)
+            .map(|i| {
+                let (pose, _) = fixture.pose([(
+                    "rotation",
+                    Value::Quat(rotations[i]),
+                    Value::Quat(references[i]),
+                )]);
+                (weights[i], pose)
+            })
+            .collect();
         let pose = if crossfade {
-            scratch.crossfade(inputs, field)
+            scratch.crossfade(&mut inputs, fixture.fields())
         } else {
-            scratch.blend(inputs, field)
+            scratch.blend(&mut inputs, fixture.fields())
         }
         .unwrap();
         let sample = &pose.fields[&0];

@@ -54,6 +54,7 @@ fn sample_delta(
 ) -> Option<RootMotionDelta> {
     let context = RootMotionContext {
         root: Entity::PLACEHOLDER,
+        root_is_owner: true,
         mode: RootMotionMode::Full3d,
         frame: ParentFrame::IDENTITY,
     };
@@ -74,13 +75,15 @@ fn assert_delta(actual: RootMotionDelta, expected: RootMotionDelta) {
         expected.translation,
         actual.translation,
     );
-    assert!(actual.rotation.is_normalized());
+    assert_rotation(actual.rotation, expected.rotation);
+}
+
+fn assert_rotation(actual: Quat, expected: Quat) {
+    const EPSILON: f32 = 1e-5;
+    assert!(actual.is_normalized());
     assert!(
-        actual.rotation.abs_diff_eq(expected.rotation, EPSILON)
-            || actual.rotation.abs_diff_eq(-expected.rotation, EPSILON),
-        "rotation: expected {:?}, got {:?}",
-        expected.rotation,
-        actual.rotation,
+        actual.abs_diff_eq(expected, EPSILON) || actual.abs_diff_eq(-expected, EPSILON),
+        "rotation: expected {expected:?}, got {actual:?}",
     );
 }
 
@@ -211,7 +214,7 @@ fn planar_motion_extracts_horizontal_walk_and_yaw_while_retaining_bob_and_tilt()
     let end = Vec3::new(5.0, 8.0, -1.0);
     let initial_yaw = Quat::from_rotation_y(0.4);
     let final_yaw = Quat::from_rotation_y(1.2);
-    let initial_rotation = initial_yaw * Quat::from_rotation_x(0.5);
+    let initial_tilt = Quat::from_rotation_x(0.5);
     let final_tilt = Quat::from_rotation_z(-0.3);
     let translation = track(
         "translation",
@@ -221,7 +224,7 @@ fn planar_motion_extracts_horizontal_walk_and_yaw_while_retaining_bob_and_tilt()
     );
     let rotation = track(
         "rotation",
-        KeyframeValue::Quat(initial_rotation),
+        KeyframeValue::Quat(initial_yaw * initial_tilt),
         KeyframeValue::Quat(final_yaw * final_tilt),
         DURATION,
     );
@@ -252,7 +255,7 @@ fn planar_motion_extracts_horizontal_walk_and_yaw_while_retaining_bob_and_tilt()
         },
         RootMotionDelta {
             translation: Vec3::new(start.x, end.y, start.z),
-            rotation: initial_yaw * final_tilt,
+            rotation: final_tilt,
         },
     );
     assert_delta(
@@ -262,7 +265,7 @@ fn planar_motion_extracts_horizontal_walk_and_yaw_while_retaining_bob_and_tilt()
         },
         RootMotionDelta {
             translation: start,
-            rotation: initial_rotation,
+            rotation: initial_tilt,
         },
     );
 
@@ -298,6 +301,66 @@ fn planar_motion_extracts_horizontal_walk_and_yaw_while_retaining_bob_and_tilt()
         RootMotionDelta::IDENTITY,
     );
     assert_eq!(sample(ping_pong, 180, 4_180), RootMotionDelta::IDENTITY);
+}
+
+#[test]
+fn planar_rotation_samples_drop_clip_yaw_only_for_the_owner() {
+    let mut world = World::new();
+    let live_yaw = Quat::from_rotation_y(0.9);
+    let owner_pose = Transform3d {
+        rotation: live_yaw,
+        ..Transform3d::IDENTITY
+    };
+    let owner = world.spawn(owner_pose).id();
+    let child = world.spawn(ChildOf(owner)).id();
+    let mapped_root = world.spawn_empty().id();
+    let reference_tilt = Quat::from_rotation_x(0.5);
+    let current_tilt = Quat::from_rotation_z(-0.3);
+    let path = "rotation".parse().unwrap();
+
+    for (start_yaw, end_yaw) in [(0.4, 1.2), (-0.9, -1.7)] {
+        let start_yaw = Quat::from_rotation_y(start_yaw);
+        let end_yaw = Quat::from_rotation_y(end_yaw);
+        let rotation = track(
+            "rotation",
+            KeyframeValue::Quat(start_yaw * reference_tilt),
+            KeyframeValue::Quat(end_yaw * current_tilt),
+            DURATION,
+        );
+        let sample = |root| {
+            RootMotionContext::new(&world, owner, root, RootMotionMode::PlanarXZAndYaw)
+                .unwrap()
+                .sample(
+                    (None, Some(&rotation)),
+                    DURATION,
+                    PropertyPlaybackMode::Once,
+                    Duration::ZERO,
+                    DURATION,
+                    false,
+                )
+                .unwrap()
+                .residual_rotation
+                .unwrap()
+        };
+
+        let (current, reference) = sample(owner);
+        assert_rotation(current, current_tilt);
+        assert_rotation(reference, reference_tilt);
+        assert_eq!([current.y, reference.y], [0.0; 2]);
+
+        let mut pose_rotation = KeyframeValue::Quat(current);
+        preserve_owner_plane(&owner_pose, &path, &mut pose_rotation);
+        let KeyframeValue::Quat(applied) = pose_rotation else {
+            panic!("expected a quaternion rotation");
+        };
+        assert_rotation(applied, live_yaw * current_tilt);
+
+        for root in [child, mapped_root] {
+            let (current, reference) = sample(root);
+            assert_rotation(current, start_yaw * current_tilt);
+            assert_rotation(reference, start_yaw * reference_tilt);
+        }
+    }
 }
 
 #[test]

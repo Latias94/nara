@@ -18,7 +18,7 @@ use nara_reflect::Schema;
 use super::{
     AnimParam, AnimationEvent, AnimationGraph, AnimationGraphError, RootMotion3d, RootMotionDelta,
     definition::Node,
-    pose::{Bindings, PoseScratch, Sample},
+    pose::{Bindings, Motion, MotionScratch, PoseScratch, Sample},
     root_motion::{RootMotionContext, preserve_owner_plane},
 };
 use crate::{
@@ -33,7 +33,7 @@ use crate::{
 
 mod evaluate;
 
-use evaluate::{ActiveMask, Evaluation, Influence};
+use evaluate::{Evaluation, Influence};
 
 /// Advances an independent instance of a shared animation graph.
 /// On the same entity, this player owns sampling while a property player is suspended.
@@ -225,6 +225,7 @@ impl Clone for NodeState {
             (Self::Machine(target), Self::Machine(source)) => {
                 target.current = source.current;
                 target.age = source.age;
+                target.cycles = source.cycles;
                 target.fade.elapsed = source.fade.elapsed;
                 target.fade.duration = source.fade.duration;
                 target.fade.sources.clone_from(&source.fade.sources);
@@ -238,6 +239,7 @@ impl Clone for NodeState {
 struct MachineState {
     current: usize,
     age: Duration,
+    cycles: f64,
     fade: Fade,
 }
 
@@ -283,9 +285,11 @@ pub(in crate::animation) struct TickScratch {
     visited_machines: Vec<bool>,
     pending_bindings: Bindings,
     layer_only: Vec<usize>,
+    restoring: Vec<usize>,
     field_order: Vec<usize>,
     poses: PoseScratch,
-    masks: Vec<ActiveMask>,
+    motions: MotionScratch,
+    masks: Vec<usize>,
     influences: Vec<Influence>,
     events: BinaryHeap<QueuedEvent>,
     ordered_events: Vec<AnimationEvent>,
@@ -468,6 +472,7 @@ fn prepare(
     scratch.visited_machines.clear();
     scratch.visited_machines.resize(data.nodes.len(), false);
     scratch.pending_bindings.clear();
+    scratch.motions.clear();
     scratch.masks.clear();
     scratch.influences.clear();
     scratch.events.clear();
@@ -489,9 +494,12 @@ fn prepare(
     };
 
     let mut pose = Evaluation::new(world, entity, player, data, root, scratch).evaluate(delta)?;
-    let motion = pose.motion.unwrap_or_default();
+    let motion = pose
+        .motion
+        .map_or_else(RootMotionDelta::default, Motion::delta);
     let fields = player.bindings.with_pending(&scratch.pending_bindings);
     let binding = |index| player.bindings.field(&scratch.pending_bindings, index);
+    scratch.restoring.clear();
     for &index in &player.layer_only {
         let field = binding(index);
         if pose.covers(index, fields) || world.get_entity(field.target).is_err() {
@@ -501,9 +509,10 @@ fn prepare(
         if read_rest_property(world, field.target, &field.component, &field.path, rest).is_ok() {
             pose.fields
                 .insert(index, Sample::new(rest.clone(), rest.clone(), None));
+            scratch.restoring.push(index);
         }
     }
-    if root.is_some_and(|root| root.keeps_owner_plane(entity))
+    if root.is_some_and(|root| root.keeps_owner_plane())
         && let Some(owner) = world.get::<Transform3d>(entity)
     {
         for (&index, sample) in &mut pose.fields {
@@ -523,7 +532,7 @@ fn prepare(
         let field = binding(index);
         let sample = &pose.fields[&index];
         PropertySample {
-            target: field.target,
+            target: index,
             component: &field.component,
             path: &field.path,
             value: Cow::Borrowed(&sample.value),
@@ -536,7 +545,20 @@ fn prepare(
             .copied()
             .filter(|index| pose.fields[index].uses_rest),
     );
-    let writes = stage_properties(world, samples, |_, target| Ok(Some(target)));
+    let writes = stage_properties(
+        world,
+        samples,
+        |_, index| Ok(Some(binding(index).target)),
+        |index| {
+            if scratch.restoring.contains(&index) {
+                // An inactive layer can restore after hydration while the base keeps playing.
+                scratch.layer_only.push(index);
+                true
+            } else {
+                false
+            }
+        },
+    );
     scratch.poses.recycle(pose);
     let writes = writes
         .map_err(|error| match error {

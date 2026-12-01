@@ -1,4 +1,4 @@
-use std::{borrow::Cow, time::Duration};
+use std::{borrow::Cow, ops::ControlFlow, time::Duration};
 
 use bevy_ecs::{component::Component, world::World};
 use nara_app::App;
@@ -226,7 +226,7 @@ fn indexed_morph_staging_produces_one_commit_per_target_and_rejects_nonfinite_sa
         })
     };
     let resolve = |_: &World, target| Ok(Some(target));
-    let writes = stage_properties(&world, samples(), resolve)
+    let writes = stage_properties(&world, samples(), resolve, |_| false)
         .unwrap()
         .unwrap();
     assert_eq!(writes.len(), 2);
@@ -250,14 +250,20 @@ fn indexed_morph_staging_produces_one_commit_per_target_and_rejects_nonfinite_sa
         stage_properties(
             &world,
             samples().chain([invalid(b, f32::INFINITY)]),
-            resolve
+            resolve,
+            |_| false,
         ),
         Err(PropertyAnimationError::Schema(ComponentCodecError::Value(
             ComponentValueError::NonFiniteFloat
         )))
     ));
     assert!(matches!(
-        stage_properties(&world, samples().chain([invalid(missing, 0.0)]), resolve),
+        stage_properties(
+            &world,
+            samples().chain([invalid(missing, 0.0)]),
+            resolve,
+            |_| false
+        ),
         Err(PropertyAnimationError::MissingComponent(
             MorphWeights3d::COMPONENT_ID
         ))
@@ -390,7 +396,7 @@ fn marker_scan_budgets_count_rejections_and_emissions_separately_across_calls() 
         &mut budget,
         |offset, _| {
             offsets.push(offset);
-            false
+            ControlFlow::Continue(false)
         },
     );
     scan_markers(
@@ -402,7 +408,7 @@ fn marker_scan_budgets_count_rejections_and_emissions_separately_across_calls() 
         &mut budget,
         |offset, _| {
             offsets.push(offset);
-            true
+            ControlFlow::Continue(true)
         },
     );
     assert_eq!(offsets, [0, 1, 4, 4]);
@@ -418,7 +424,7 @@ fn marker_scan_budgets_count_rejections_and_emissions_separately_across_calls() 
         &mut budget,
         |offset, _| {
             offsets.push(offset);
-            false
+            ControlFlow::Continue(false)
         },
     );
     scan_markers(

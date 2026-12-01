@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap, fmt, time::Duration};
+use std::{borrow::Cow, collections::HashMap, fmt, ops::ControlFlow, time::Duration};
 
 use bevy_ecs::{
     change_detection::DetectChangesMut,
@@ -52,7 +52,9 @@ pub(super) use blend::BlendValue;
 use playback::Playback;
 use property3d::{TransformField3d, morph_weight_index, prepare_morph_weight};
 pub(crate) use rest::{ReadSchemaProperty, read_schema_field};
-pub(super) use rest::{read_rest_property, read_transform3d_rest};
+pub(super) use rest::{
+    read_component_field, read_registered_rest, read_rest_property, read_transform3d_rest,
+};
 pub(super) use staging::CommitProperty;
 use staging::{CommitCallback, PropertyBatch};
 
@@ -541,6 +543,7 @@ enum PropertyApplier {
         prepare: PrepareProperty,
         validate: ValidateProperty,
         read_rest: Option<ReadPropertyRest>,
+        native_transform: bool,
     },
 }
 
@@ -559,19 +562,23 @@ impl fmt::Debug for PropertyAppliers {
 impl Default for PropertyAppliers {
     fn default() -> Self {
         let mut writers = Self(HashMap::new());
-        writers.register_prepared(
+        writers.0.insert(
             Transform2d::COMPONENT_ID,
-            transform_property,
-            |row, path, value| {
-                validate_typed_property::<Transform2d>(
-                    transform_field(path, value)?.is_some(),
-                    || {
-                        // Both source types require a transform when inserted by Bevy.
-                        row.get::<Transform2d>().is_some()
-                            || row.get::<Camera2dSource>().is_some()
-                            || row.get::<TilemapSource>().is_some()
-                    },
-                )
+            PropertyApplier::Prepared {
+                prepare: transform_property,
+                validate: |row, path, value| {
+                    validate_typed_property::<Transform2d>(
+                        transform_field(path, value)?.is_some(),
+                        || {
+                            // Both source types require a transform when inserted by Bevy.
+                            row.get::<Transform2d>().is_some()
+                                || row.get::<Camera2dSource>().is_some()
+                                || row.get::<TilemapSource>().is_some()
+                        },
+                    )
+                },
+                read_rest: None,
+                native_transform: true,
             },
         );
         writers.register_prepared(
@@ -607,6 +614,7 @@ impl PropertyAppliers {
                 prepare,
                 validate,
                 read_rest: None,
+                native_transform: false,
             },
         );
     }
@@ -626,12 +634,25 @@ impl PropertyAppliers {
                 prepare,
                 validate,
                 read_rest: Some(read_rest),
+                native_transform: false,
             },
         );
     }
 
     fn get(&self, component: &ComponentTypeId) -> Option<PropertyApplier> {
         self.0.get(component.as_str()).copied()
+    }
+
+    pub(super) fn has_transform_override(&self, component: &ComponentTypeId) -> bool {
+        self.get(component).is_some_and(|applier| {
+            !matches!(
+                applier,
+                PropertyApplier::Prepared {
+                    native_transform: true,
+                    ..
+                }
+            )
+        })
     }
 }
 
@@ -749,7 +770,7 @@ fn apply_properties<'a, T: Copy>(
     resolve_target: impl Fn(&World, T) -> Result<Option<Entity>, PropertyAnimationError>,
 ) -> Result<bool, PropertyAnimationError> {
     if !immediate {
-        let Some(writes) = stage_properties(world, samples, resolve_target)? else {
+        let Some(writes) = stage_properties(world, samples, resolve_target, |_| false)? else {
             return Ok(false);
         };
         for write in writes {
@@ -785,6 +806,7 @@ pub(super) fn stage_properties<'a, T: Copy>(
     world: &World,
     samples: impl Iterator<Item = PropertySample<'a, T>>,
     resolve_target: impl Fn(&World, T) -> Result<Option<Entity>, PropertyAnimationError>,
+    mut skip_waiting: impl FnMut(T) -> bool,
 ) -> Result<Option<Vec<CommitProperty>>, PropertyAnimationError> {
     let mut staged = PropertyBatch::default();
     let appliers = world.get_resource::<PropertyAppliers>();
@@ -798,7 +820,7 @@ pub(super) fn stage_properties<'a, T: Copy>(
                 sample.component.clone(),
             ));
         }
-        if !staged.stage(world, target, &sample, applier)? {
+        if !staged.stage(world, target, &sample, applier)? && !skip_waiting(sample.target) {
             return Ok(None);
         }
     }
@@ -1226,7 +1248,7 @@ pub(super) fn visit_markers(
         &mut budget,
         |offset, marker| {
             visit(offset, marker);
-            true
+            ControlFlow::Continue(true)
         },
     );
 }
@@ -1250,7 +1272,7 @@ impl MarkerBudget {
     }
 }
 
-/// Visits crossed markers in clip traversal order. The visitor returns true for an emission.
+/// Visits crossed markers in clip traversal order. The visitor counts an emission or stops.
 pub(super) fn scan_markers(
     clip: &PropertyAnimationClip,
     mode: PropertyPlaybackMode,
@@ -1258,7 +1280,7 @@ pub(super) fn scan_markers(
     before: Duration,
     after: Duration,
     budget: &mut MarkerBudget,
-    mut visit: impl FnMut(u128, &PropertyMarker) -> bool,
+    mut visit: impl FnMut(u128, &PropertyMarker) -> ControlFlow<(), bool>,
 ) {
     let markers = clip.markers();
     if markers.is_empty() || !budget.available() {
@@ -1281,7 +1303,10 @@ pub(super) fn scan_markers(
     let crosses_start = |offset| offset > from || first && offset == 0;
     let mut scan = |offset, marker: &PropertyMarker| {
         budget.scans_left -= 1;
-        budget.emissions_left -= usize::from(visit(offset, marker));
+        let ControlFlow::Continue(emitted) = visit(offset, marker) else {
+            return false;
+        };
+        budget.emissions_left -= usize::from(emitted);
         budget.available()
     };
     for index in first_cycle..=final_cycle {

@@ -27,6 +27,8 @@ pub enum RootMotionMode {
 /// For a descendant root, the current local transforms on the `ChildOf` chain up to the graph
 /// owner supply the motion basis. This basis starts below the owner. A root on the owner itself
 /// or a mapped root in a separate hierarchy uses the clip's local frame.
+/// Descendant extraction uses the authored root orientation as part of its starting frame.
+/// A rig with a compensating rotation on the root bone should use clips authored in that frame.
 #[derive(Component, Debug, Default)]
 pub struct RootMotion3d {
     root: Option<EntityUuid>,
@@ -116,6 +118,7 @@ type RootTracks<'a> = (Option<&'a PropertyTrack>, Option<&'a PropertyTrack>);
 #[derive(Clone, Copy)]
 pub(super) struct RootMotionContext {
     root: Entity,
+    root_is_owner: bool,
     mode: RootMotionMode,
     frame: ParentFrame,
 }
@@ -124,7 +127,8 @@ pub(super) struct RootMotionSample {
     pub(super) delta: RootMotionDelta,
     /// Current and reference values in the root transform's local coordinates.
     pub(super) residual_translation: Option<(Vec3, Vec3)>,
-    /// Current and reference values in the root transform's local coordinates.
+    /// Current and reference orientations in the root transform's local coordinates.
+    /// Both are yaw-free tilt when a planar root is on the owner.
     pub(super) residual_rotation: Option<(Quat, Quat)>,
 }
 
@@ -137,20 +141,26 @@ impl RootMotionContext {
     ) -> Option<Self> {
         world.get_entity(owner).ok()?;
         world.get_entity(root).ok()?;
-        let frame = if owner == root {
+        let root_is_owner = root == owner;
+        let frame = if root_is_owner {
             ParentFrame::IDENTITY
         } else {
             ParentFrame::for_root(world, owner, root)?
         };
-        Some(Self { root, mode, frame })
+        Some(Self {
+            root,
+            root_is_owner,
+            mode,
+            frame,
+        })
     }
 
     pub(super) fn root(&self) -> Entity {
         self.root
     }
 
-    pub(super) fn keeps_owner_plane(&self, owner: Entity) -> bool {
-        self.root == owner && self.mode == RootMotionMode::PlanarXZAndYaw
+    pub(super) fn keeps_owner_plane(&self) -> bool {
+        self.root_is_owner && self.mode == RootMotionMode::PlanarXZAndYaw
     }
 
     pub(super) fn sample(
@@ -193,8 +203,18 @@ impl RootMotionContext {
                 sampled.residual_translation = Some((translation, reference.translation));
             }
             if tracks.1.is_some() {
-                let rotation = self.frame.tilt_residual(phase.rotation, reference.rotation);
-                sampled.residual_rotation = Some((rotation, reference.rotation));
+                sampled.residual_rotation = Some(if self.keeps_owner_plane() {
+                    // Blend tilt in a common frame before applying the owner's live yaw.
+                    (
+                        yaw_free_tilt(phase.rotation),
+                        yaw_free_tilt(reference.rotation),
+                    )
+                } else {
+                    (
+                        self.frame.tilt_residual(phase.rotation, reference.rotation),
+                        reference.rotation,
+                    )
+                });
             }
         }
         Some(sampled)
@@ -355,6 +375,13 @@ fn yaw(rotation: Quat) -> Quat {
     } else {
         Quat::from_xyzw(0.0, (y / length) as f32, 0.0, (w / length) as f32)
     }
+}
+
+pub(super) fn yaw_free_tilt(rotation: Quat) -> Quat {
+    let mut tilt = yaw(rotation).as_dquat().conjugate() * rotation.as_dquat();
+    // The swing has no Y component. Clear any residue from the rounded twist.
+    tilt.y = 0.0;
+    tilt.normalize().as_quat()
 }
 
 fn sample_displacement(

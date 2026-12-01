@@ -7,7 +7,7 @@ use super::{AnimationGraphError, blend_space::BlendSpace2d};
 use crate::animation::{PropertyAnimationClip, PropertyPlaybackMode};
 
 const MAX_NODES: usize = 1024;
-const MAX_DEPTH: usize = 32;
+pub(super) const MAX_DEPTH: usize = 32;
 
 /// A named runtime parameter. A trigger starts clear and stays set until a transition uses it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -245,7 +245,8 @@ pub struct StateTransition {
     pub conditions: Vec<AnimCondition>,
     /// Minimum state age in clip lengths, including values above one for looping states.
     /// An independent blend uses its longest contributing child. A phase-synchronized blend
-    /// uses its weighted period. A layer uses its base.
+    /// accumulates cycles using its weighted period during each state activation. Resuming an
+    /// outgoing state's clip phase starts a new exit clock. A layer uses its base.
     pub exit_time: Option<f32>,
     /// A zero-duration cut starts the destination from the beginning. A crossfade can
     /// resume a destination that still contributes to the current mixture.

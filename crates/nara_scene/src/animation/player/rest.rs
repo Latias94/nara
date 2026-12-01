@@ -28,16 +28,7 @@ pub(in crate::animation) fn read_rest_property(
     authored: &KeyframeValue,
 ) -> Result<KeyframeValue, PropertyAnimationError> {
     use KeyframeValue as Value;
-    if let Some(PropertyApplier::Prepared {
-        read_rest: Some(read),
-        ..
-    }) = world
-        .get_resource::<PropertyAppliers>()
-        .and_then(|appliers| appliers.get(component))
-        && let Some(value) = read(world, target, path, authored)?
-    {
-        let value = match_authored_kind(path, authored, value)?;
-        check_finite(&value)?;
+    if let Some(value) = read_registered_rest(world, target, component, path, authored)? {
         return Ok(value);
     }
     let value = match component.as_str() {
@@ -70,6 +61,31 @@ pub(in crate::animation) fn read_rest_property(
         }
     };
     match_authored_kind(path, authored, value)
+}
+
+pub(in crate::animation) fn read_registered_rest(
+    world: &World,
+    target: Entity,
+    component: &ComponentTypeId,
+    path: &ComponentFieldPath,
+    authored: &KeyframeValue,
+) -> Result<Option<KeyframeValue>, PropertyAnimationError> {
+    let Some(PropertyApplier::Prepared {
+        read_rest: Some(read),
+        ..
+    }) = world
+        .get_resource::<PropertyAppliers>()
+        .and_then(|appliers| appliers.get(component))
+    else {
+        return Ok(None);
+    };
+    read(world, target, path, authored)?
+        .map(|value| {
+            let value = match_authored_kind(path, authored, value)?;
+            check_finite(&value)?;
+            Ok(value)
+        })
+        .transpose()
 }
 
 /// Reads a saved transform in the authored kind. Quaternion tracks blend its spatial orientation.
@@ -109,10 +125,18 @@ pub(crate) fn read_schema_field<T: Schema>(
     path: &ComponentFieldPath,
     authored: &KeyframeValue,
 ) -> Result<KeyframeValue, PropertyAnimationError> {
-    use KeyframeValue as Value;
     let component = world
         .get::<T>(target)
         .ok_or(PropertyAnimationError::MissingComponent(T::COMPONENT_ID))?;
+    read_component_field(component, path, authored)
+}
+
+pub(in crate::animation) fn read_component_field<T: Schema>(
+    component: &T,
+    path: &ComponentFieldPath,
+    authored: &KeyframeValue,
+) -> Result<KeyframeValue, PropertyAnimationError> {
+    use KeyframeValue as Value;
     let raw = component.get_field(path)?;
     let value = (&raw).into();
     let field = path.to_string();

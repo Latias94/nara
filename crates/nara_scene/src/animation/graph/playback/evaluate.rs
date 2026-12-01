@@ -1,20 +1,21 @@
-use std::time::Duration;
+use std::{ops::ControlFlow, time::Duration};
 
 use bevy_ecs::{entity::Entity, world::World};
 use nara_asset::{Assets, Handle};
 use nara_core::Vec2;
 
 use super::{
-    AnimationGraphPlayer, EvalError, MachineState, NodeState, QueuedEvent, TickScratch, missing,
+    AnimationGraphPlayer, EvalError, Fade, MachineState, NodeState, QueuedEvent, TickScratch,
+    missing,
 };
 use crate::animation::{
     KeyframeValue, PropertyAnimationClip, PropertyPlaybackMode,
     graph::{
         AnimParam, AnimationEvent, AnimationGraphError, BlendTimeSync, BoneMask, ClipNode,
-        LayerMode, RootMotionDelta,
+        LayerMode,
         blend_space::weights_1d,
         definition::{Condition, GraphData, Machine, Node, Transition, Weight},
-        pose::{Bindings, MotionBlend, Pose, RootChannel, Sample, root_channel, valid_motion},
+        pose::{Bindings, MotionBlend, Pose, RootChannel, Sample, root_channel},
         root_motion::RootMotionContext,
     },
     player::{MarkerBudget, sample_time, scan_markers, scene_target},
@@ -41,11 +42,6 @@ struct SyncStep {
     before: f64,
     after: f64,
     period: Duration,
-}
-
-pub(super) struct ActiveMask {
-    node: usize,
-    root_weight: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -158,29 +154,32 @@ impl<'a, 's> Evaluation<'a, 's> {
                     return Ok(base);
                 }
                 if mask.is_some() {
-                    self.scratch.masks.push(ActiveMask {
-                        node: slot,
-                        root_weight: 0.0,
-                    });
+                    self.scratch.masks.push(slot);
                 }
                 let overlay = self.visit_influenced(*layer, span, Influence::Constant(weight));
-                let root_weight = if mask.is_some() {
-                    self.scratch
-                        .masks
-                        .pop()
-                        .map_or(0.0, |mask| f64::from(mask.root_weight))
-                } else {
-                    1.0
-                };
+                if mask.is_some() {
+                    self.scratch.masks.pop();
+                }
                 let mut overlay = overlay?;
-                base.layer(
-                    &mut overlay,
-                    *mode,
-                    weight,
-                    mask.as_ref(),
-                    root_weight,
-                    self.bindings.with_pending(&self.scratch.pending_bindings),
-                )?;
+                let planar_owner = self
+                    .root
+                    .filter(RootMotionContext::keeps_owner_plane)
+                    .map(|_| self.entity);
+                let fields = self
+                    .bindings
+                    .with_pending(&self.scratch.pending_bindings)
+                    .with_world(self.world, planar_owner);
+                base.layer(&mut overlay, *mode, weight, mask.as_ref(), fields)?;
+                self.scratch.poses.fold_axes(&mut base, fields)?;
+                if let Some(motion) = overlay.motion {
+                    base.motion = Some(self.scratch.motions.layer(
+                        base.motion,
+                        motion,
+                        *mode,
+                        weight,
+                        mask.is_some(),
+                    )?);
+                }
                 self.scratch.poses.recycle(overlay);
                 Ok(base)
             }
@@ -195,13 +194,15 @@ impl<'a, 's> Evaluation<'a, 's> {
         time_sync: BlendTimeSync,
         span: Span,
     ) -> Result<Pose, EvalError> {
+        let mut phase_cycles = 0.0;
         let sync = if time_sync == BlendTimeSync::Phase {
             if let Some(period) = self.weighted_period(&weights)? {
                 let before = match self.scratch.nodes[slot] {
                     NodeState::Blend { cycles } => cycles,
                     _ => 0.0,
                 };
-                let after = before + span.len().as_secs_f64() / period.as_secs_f64();
+                phase_cycles = span.len().as_secs_f64() / period.as_secs_f64();
+                let after = before + phase_cycles;
                 self.scratch.nodes[slot] = NodeState::Blend { cycles: after };
                 Some(SyncStep {
                     before,
@@ -221,20 +222,41 @@ impl<'a, 's> Evaluation<'a, 's> {
         let Some((child, weight)) = active.next() else {
             return Ok(self.scratch.poses.take());
         };
-        let first = self.visit_blend_child(child, span, weight, sync)?;
+        let mut first = self.visit_blend_child(child, span, weight, sync)?;
         if active.peek().is_none() {
+            first.phase_cycles = phase_cycles;
             return Ok(first);
         }
-        let mut poses = [Some((weight, first)), None, None];
-        for ((child, weight), pose) in active.zip(&mut poses[1..]) {
-            *pose = Some((weight, self.visit_blend_child(child, span, weight, sync)?));
+        let mut inputs = self.scratch.poses.take_inputs();
+        inputs.push((weight, first));
+        for (child, weight) in active {
+            match self.visit_blend_child(child, span, weight, sync) {
+                Ok(pose) => inputs.push((weight, pose)),
+                Err(error) => {
+                    self.scratch.poses.recycle_inputs(inputs);
+                    return Err(error);
+                }
+            }
         }
-        Ok(self
-            .scratch
-            .poses
-            .blend(poses.into_iter().flatten(), |index| {
-                self.bindings.field(&self.scratch.pending_bindings, index)
-            })?)
+        let fields = self
+            .bindings
+            .with_pending(&self.scratch.pending_bindings)
+            .with_world(self.world, None);
+        let motion = if self.root.is_some() {
+            let mut motion = MotionBlend::new(self.scratch.masks.len());
+            for (weight, pose) in &inputs {
+                motion.add(pose.motion, *weight, &self.scratch.motions);
+            }
+            motion.finish(&mut self.scratch.motions)?
+        } else {
+            None
+        };
+        let pose = self.scratch.poses.blend(&mut inputs, fields);
+        self.scratch.poses.recycle_inputs(inputs);
+        let mut pose = pose?;
+        pose.motion = motion;
+        pose.phase_cycles = phase_cycles;
+        Ok(pose)
     }
 
     fn visit_blend_child(
@@ -286,9 +308,11 @@ impl<'a, 's> Evaluation<'a, 's> {
             _ => None,
         };
         let mode = node.mode.unwrap_or(clip.mode());
+        let length = cycle_length(clip, mode);
         let (before, mut after, speed, first) = match sync {
-            Some(sync) if node.speed > 0.0 => {
-                let length = cycle_length(clip, mode);
+            Some(sync)
+                if finite_period(length, node.speed).is_some_and(|period| !period.is_zero()) =>
+            {
                 (
                     seconds(sync.before * length),
                     seconds(sync.after * length),
@@ -315,32 +339,51 @@ impl<'a, 's> Evaluation<'a, 's> {
         let phase = sample_time(after, clip.duration(), mode);
         let mut pose = self.scratch.poses.take();
         let mut root_tracks = (None, None);
+        let mut masked_root_tracks = (None, None);
         for tracks in clip
             .tracks()
             .chunk_by(|a, b| a.target_child == b.target_child)
         {
             let authored = tracks[0].target_child;
-            if self
+            let masked = self
                 .scratch
                 .masks
                 .iter()
-                .any(|mask| bone_mask(self.data, mask.node).weight(authored) == 0.0)
-            {
+                .any(|&slot| bone_mask(self.data, slot).weight(authored) == 0.0);
+            if masked && self.root.is_none() {
                 continue;
             }
             let target = match authored {
+                Some(authored) if masked => {
+                    let Ok((_, target)) = scene_target(self.world, self.entity, authored) else {
+                        continue;
+                    };
+                    target
+                }
                 Some(authored) => scene_target(self.world, self.entity, authored)?.1,
                 None => self.entity,
             };
+            let is_root = self.root.is_some_and(|root| root.root() == target);
             for track in tracks {
-                if self.root.as_ref().is_some_and(|root| root.root() == target)
-                    && let Some(channel) = root_channel(track)?
-                {
-                    match channel {
-                        RootChannel::Translation => root_tracks.0 = Some(track),
-                        RootChannel::Rotation => root_tracks.1 = Some(track),
+                let channel = if is_root {
+                    match root_channel(track) {
+                        Err(_) if masked => None,
+                        result => result?,
                     }
                 } else {
+                    None
+                };
+                if let Some(channel) = channel {
+                    let tracks = if masked {
+                        &mut masked_root_tracks
+                    } else {
+                        &mut root_tracks
+                    };
+                    match channel {
+                        RootChannel::Translation => tracks.0 = Some(track),
+                        RootChannel::Rotation => tracks.1 = Some(track),
+                    }
+                } else if !masked {
                     let binding = self.bindings.bind(
                         &mut self.scratch.pending_bindings,
                         self.world,
@@ -351,17 +394,23 @@ impl<'a, 's> Evaluation<'a, 's> {
                 }
             }
         }
+        let coverage_tracks = [
+            root_tracks.0.or(masked_root_tracks.0),
+            root_tracks.1.or(masked_root_tracks.1),
+        ];
         if let Some(root) = self.root
-            && (root_tracks.0.is_some() || root_tracks.1.is_some())
+            && coverage_tracks.iter().any(Option::is_some)
         {
-            // Authored aliases can reach the same physical root. Use the greatest participating
-            // weight when its translation and rotation are addressed through different aliases.
-            for scope in &mut self.scratch.masks {
-                let mask = bone_mask(self.data, scope.node);
-                for track in [root_tracks.0, root_tracks.1].into_iter().flatten() {
-                    scope.root_weight = scope.root_weight.max(mask.weight(track.target_child));
-                }
-            }
+            // Each clip supplies one rigid displacement. Use the stronger root channel if that
+            // clip addresses translation and rotation through different aliases.
+            let weights = self.scratch.masks.iter().map(|&slot| {
+                let mask = bone_mask(self.data, slot);
+                coverage_tracks
+                    .into_iter()
+                    .flatten()
+                    .map(|track| f64::from(mask.weight(track.target_child)))
+                    .fold(0.0, f64::max)
+            });
             let motion = root
                 .sample(
                     root_tracks,
@@ -408,7 +457,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                     ),
                 );
             }
-            pose.motion = Some(motion.delta);
+            pose.motion = Some(self.scratch.motions.sample(motion.delta, weights));
         }
         self.scratch.nodes[slot] = NodeState::Clip {
             elapsed: after,
@@ -434,6 +483,13 @@ impl<'a, 's> Evaluation<'a, 's> {
                         seconds(offset.saturating_sub(before.as_nanos()) as f64 / (1e9 * speed))
                     };
                     let time = span.start.saturating_add(local).min(span.end);
+                    let events = &mut self.scratch.events;
+                    if events.len() == MARKER_EMISSIONS_PER_TICK
+                        && events.peek().is_some_and(|last| last.order.0 <= time)
+                    {
+                        // Later markers in this clip cannot enter the chronological queue.
+                        return ControlFlow::Break(());
+                    }
                     let weight: f64 = influences
                         .iter()
                         .map(|influence| influence.at(time))
@@ -441,11 +497,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                     if weight > 0.0 && weight >= self.marker_threshold {
                         let order = (time, self.marker_order);
                         self.marker_order += 1;
-                        let events = &mut self.scratch.events;
                         if events.len() == MARKER_EMISSIONS_PER_TICK {
-                            if events.peek().is_some_and(|last| last.order <= order) {
-                                return false;
-                            }
                             events.pop();
                         }
                         events.push(QueuedEvent {
@@ -457,9 +509,9 @@ impl<'a, 's> Evaluation<'a, 's> {
                                 time: marker.time,
                             },
                         });
-                        true
+                        ControlFlow::Continue(true)
                     } else {
-                        false
+                        ControlFlow::Continue(false)
                     }
                 },
             );
@@ -494,6 +546,7 @@ impl<'a, 's> Evaluation<'a, 's> {
             },
         };
         let mut motion = None;
+        let mut phase_cycles = 0.0;
         let mut remaining = span;
         let mut allow_immediate =
             !std::mem::replace(&mut self.scratch.visited_machines[slot], true);
@@ -523,7 +576,8 @@ impl<'a, 's> Evaluation<'a, 's> {
                         ..remaining
                     },
                 )?;
-                motion = join_motion(motion, prefix.motion)?;
+                motion = self.scratch.motions.join(motion, prefix.motion)?;
+                phase_cycles += prefix.phase_cycles;
                 self.scratch.poses.recycle(prefix);
             }
             let destination = machine.states[rule.to].1;
@@ -545,12 +599,14 @@ impl<'a, 's> Evaluation<'a, 's> {
             }
             state.current = rule.to;
             state.age = Duration::ZERO;
+            state.cycles = 0.0;
             state.fade.elapsed = Duration::ZERO;
             state.fade.duration = rule.crossfade;
             remaining.start = start;
         }
         let mut pose = self.machine_pose(machine, &mut state, remaining)?;
-        pose.motion = join_motion(motion, pose.motion)?;
+        pose.motion = self.scratch.motions.join(motion, pose.motion)?;
+        pose.phase_cycles += phase_cycles;
         self.scratch.nodes[slot] = NodeState::Machine(state);
         Ok(pose)
     }
@@ -562,11 +618,22 @@ impl<'a, 's> Evaluation<'a, 's> {
         span: Span,
     ) -> Result<Pose, EvalError> {
         state.age = state.age.saturating_add(span.len());
-        let destination = machine.states[state.current].1;
-        let fade = &mut state.fade;
-        if fade.duration.is_zero() {
-            return self.visit(destination, span);
-        }
+        let pose = if state.fade.duration.is_zero() {
+            self.visit(machine.states[state.current].1, span)?
+        } else {
+            self.fade_pose(machine, state.current, &mut state.fade, span)?
+        };
+        state.cycles += pose.phase_cycles;
+        Ok(pose)
+    }
+
+    fn fade_pose(
+        &mut self,
+        machine: &'a Machine,
+        current: usize,
+        fade: &mut Fade,
+        span: Span,
+    ) -> Result<Pose, EvalError> {
         let fade_end = span
             .start
             .saturating_add(fade.duration - fade.elapsed)
@@ -575,28 +642,30 @@ impl<'a, 's> Evaluation<'a, 's> {
             end: fade_end,
             ..span
         };
-        let mut motion = MotionBlend::default();
+        let mut motion = MotionBlend::new(self.scratch.masks.len());
+        let mut phase_cycles = 0.0;
         let mut inputs = self.scratch.poses.take_inputs();
-        let missing_destination = (!fade
-            .sources
-            .iter()
-            .any(|&(index, _)| index == state.current))
-        .then_some((state.current, 0.0));
+        let missing_destination =
+            (!fade.sources.iter().any(|&(index, _)| index == current)).then_some((current, 0.0));
         for (index, from) in fade.sources.iter().copied().chain(missing_destination) {
             let influence = Influence::Crossfade {
                 span_start: span.start,
                 elapsed: fade.elapsed,
                 duration: fade.duration,
                 from,
-                to: if index == state.current { 1.0 } else { 0.0 },
+                to: if index == current { 1.0 } else { 0.0 },
             };
             let mut pose = self.visit_influenced(machine.states[index].1, shared, influence)?;
+            if index == current {
+                phase_cycles = pose.phase_cycles;
+            }
             let end_weight = influence.at(fade_end);
             // The sources move together during the shared interval. Compose only the
             // destination's remaining displacement, after it reaches full influence.
             motion.add(
                 pose.motion.take(),
                 (influence.at(span.start) + end_weight) * 0.5,
+                &self.scratch.motions,
             );
             if end_weight > 0.0 && fade_end == span.end {
                 inputs.push((end_weight, pose));
@@ -604,7 +673,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                 self.scratch.poses.recycle(pose);
             }
         }
-        let motion = motion.finish()?;
+        let motion = motion.finish(&mut self.scratch.motions)?;
         fade.elapsed += shared.len();
         if fade.elapsed == fade.duration {
             fade.duration = Duration::ZERO;
@@ -613,24 +682,29 @@ impl<'a, 's> Evaluation<'a, 's> {
         if fade_end < span.end {
             self.scratch.poses.recycle_inputs(inputs);
             let mut pose = self.visit(
-                destination,
+                machine.states[current].1,
                 Span {
                     start: fade_end,
                     ..span
                 },
             )?;
-            pose.motion = join_motion(motion, pose.motion)?;
+            pose.motion = self.scratch.motions.join(motion, pose.motion)?;
+            pose.phase_cycles += phase_cycles;
             return Ok(pose);
         }
-        let mut pose = if inputs.len() == 1 {
-            inputs.pop().unwrap().1
+        let pose = if inputs.len() == 1 {
+            Ok(inputs.pop().unwrap().1)
         } else {
-            self.scratch.poses.crossfade(inputs.drain(..), |index| {
-                self.bindings.field(&self.scratch.pending_bindings, index)
-            })?
+            let fields = self
+                .bindings
+                .with_pending(&self.scratch.pending_bindings)
+                .with_world(self.world, None);
+            self.scratch.poses.crossfade(&mut inputs, fields)
         };
         self.scratch.poses.recycle_inputs(inputs);
+        let mut pose = pose?;
         pose.motion = motion;
+        pose.phase_cycles = phase_cycles;
         Ok(pose)
     }
 
@@ -644,7 +718,17 @@ impl<'a, 's> Evaluation<'a, 's> {
     ) -> Result<Option<(Duration, &'a Transition)>, EvalError> {
         let mut earliest = None;
         let mut duration = None;
-        let state_slot = machine.states[state.current].1;
+        let state_node = self.clock_node(machine.states[state.current].1);
+        let phase_clock = matches!(
+            state_node,
+            Node::Blend1D {
+                time_sync: BlendTimeSync::Phase,
+                ..
+            } | Node::Blend2D {
+                time_sync: BlendTimeSync::Phase,
+                ..
+            }
+        );
         for rule in &machine.transitions {
             if (rule.to == state.current && rule.from != Some(state.current))
                 || rule.from.is_some_and(|from| from != state.current)
@@ -656,25 +740,23 @@ impl<'a, 's> Evaluation<'a, 's> {
                 continue;
             }
             let delay = match rule.exit_time {
+                Some(time) if time > 0.0 && phase_clock && f64::from(time) <= state.cycles => {
+                    Duration::ZERO
+                }
                 Some(time) if time > 0.0 => {
                     let period = match duration {
                         Some(duration) => duration,
-                        None => *duration.insert(self.cycle_duration(state_slot)?),
+                        None => *duration.insert(self.cycle_duration(state_node)?),
                     };
                     let Some(period) = period else { continue };
                     let time = f64::from(time);
-                    if let Some(cycles) = self.synchronized_cycles(state_slot) {
-                        let remaining = (time - cycles).max(0.0);
-                        let Ok(delay) =
-                            Duration::try_from_secs_f64(period.as_secs_f64() * remaining)
-                        else {
+                    if phase_clock {
+                        let Ok(delay) = Duration::try_from_secs_f64(
+                            period.as_secs_f64() * (time - state.cycles),
+                        ) else {
                             continue;
                         };
-                        if remaining == 0.0 {
-                            Duration::ZERO
-                        } else {
-                            delay.max(Duration::from_nanos(1))
-                        }
+                        delay.max(Duration::from_nanos(1))
                     } else {
                         let Ok(exit) = Duration::try_from_secs_f64(period.as_secs_f64() * time)
                         else {
@@ -696,42 +778,28 @@ impl<'a, 's> Evaluation<'a, 's> {
         Ok(earliest)
     }
 
-    fn synchronized_cycles(&self, slot: usize) -> Option<f64> {
-        match &self.data.nodes[slot].kind {
-            Node::Blend1D {
-                time_sync: BlendTimeSync::Phase,
-                ..
+    fn clock_node(&self, mut slot: usize) -> &'a Node {
+        loop {
+            match &self.data.nodes[slot].kind {
+                Node::Layer { base, .. } => slot = *base,
+                Node::Machine(machine) => {
+                    let current = match &self.scratch.nodes[slot] {
+                        NodeState::Machine(state) => state.current,
+                        _ => machine.initial,
+                    };
+                    slot = machine.states[current].1;
+                }
+                node => return node,
             }
-            | Node::Blend2D {
-                time_sync: BlendTimeSync::Phase,
-                ..
-            } => Some(match self.scratch.nodes[slot] {
-                NodeState::Blend { cycles } => cycles,
-                _ => 0.0,
-            }),
-            Node::Layer { base, .. } => self.synchronized_cycles(*base),
-            Node::Machine(machine) => {
-                self.synchronized_cycles(self.current_state_slot(slot, machine))
-            }
-            _ => None,
         }
     }
 
-    fn current_state_slot(&self, slot: usize, machine: &Machine) -> usize {
-        let current = match &self.scratch.nodes[slot] {
-            NodeState::Machine(state) => state.current,
-            _ => machine.initial,
-        };
-        machine.states[current].1
-    }
-
-    fn cycle_duration(&self, slot: usize) -> Result<Option<Duration>, EvalError> {
-        let node = &self.data.nodes[slot].kind;
+    fn cycle_duration(&self, node: &Node) -> Result<Option<Duration>, EvalError> {
         match node {
             Node::Clip(node) => {
                 let clip = self.clip(node.clip)?;
                 let length = cycle_length(clip, node.mode.unwrap_or(clip.mode()));
-                Ok(Duration::try_from_secs_f64(length / f64::from(node.speed)).ok())
+                Ok(finite_period(length, node.speed))
             }
             Node::Blend1D { time_sync, .. } | Node::Blend2D { time_sync, .. } => {
                 let weights = self.blend_weights(node);
@@ -741,7 +809,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                 let mut duration = Duration::ZERO;
                 for (child, weight) in weights {
                     if weight > 0.0 {
-                        let Some(period) = self.cycle_duration(child)? else {
+                        let Some(period) = self.cycle_duration(self.clock_node(child))? else {
                             return Ok(None);
                         };
                         duration = duration.max(period);
@@ -749,8 +817,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                 }
                 Ok(Some(duration))
             }
-            Node::Layer { base, .. } => self.cycle_duration(*base),
-            Node::Machine(machine) => self.cycle_duration(self.current_state_slot(slot, machine)),
+            Node::Layer { .. } | Node::Machine(_) => unreachable!("clock node is a clip or blend"),
         }
     }
 
@@ -759,7 +826,7 @@ impl<'a, 's> Evaluation<'a, 's> {
         let mut total = 0.0;
         for &(child, weight) in weights {
             if weight > 0.0
-                && let Some(duration) = self.cycle_duration(child)?
+                && let Some(duration) = self.cycle_duration(self.clock_node(child))?
                 && !duration.is_zero()
             {
                 time += duration.as_secs_f64() * weight;
@@ -851,12 +918,6 @@ fn cycle_length(clip: &PropertyAnimationClip, mode: PropertyPlaybackMode) -> f64
     }
 }
 
-fn join_motion(
-    a: Option<RootMotionDelta>,
-    b: Option<RootMotionDelta>,
-) -> Result<Option<RootMotionDelta>, AnimationGraphError> {
-    match (a, b) {
-        (Some(a), Some(b)) => valid_motion(a.then(b)).map(Some),
-        _ => Ok(a.or(b)),
-    }
+fn finite_period(length: f64, speed: f32) -> Option<Duration> {
+    Duration::try_from_secs_f64(length / f64::from(speed)).ok()
 }

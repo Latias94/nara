@@ -108,17 +108,16 @@ impl<'a> BlendValue<'a> {
         value: Cow<'a, KeyframeValue>,
         weight: f64,
     ) -> Result<(), PropertyAnimationError> {
-        if matches!(self.value.as_ref(), KeyframeValue::Quat(_))
-            && matches!(value.as_ref(), KeyframeValue::Quat(_))
+        if let (KeyframeValue::Quat(start), KeyframeValue::Quat(end)) =
+            (self.value.as_ref(), value.as_ref())
         {
             // State fades preserve the same interpolation as new sources fade in from zero.
             self.weight += weight;
             let progress = (weight / self.weight) as f32;
-            self.value = Cow::Owned(
-                self.value
-                    .interpolate(value.as_ref(), progress)
-                    .into_owned(),
-            );
+            if start.is_normalized() && end.is_normalized() {
+                self.value =
+                    Cow::Owned(KeyframeValue::Quat(start.slerp(*end, progress).normalize()));
+            }
             Ok(())
         } else {
             self.add(path, value, weight)

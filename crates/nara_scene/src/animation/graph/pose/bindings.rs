@@ -9,10 +9,12 @@ use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeI
 
 use crate::{
     animation::{
-        KeyframeValue, PropertyTrack,
-        player::{read_rest_property, read_transform3d_rest},
+        KeyframeValue, PropertyAppliers, PropertyTrack,
+        player::{
+            read_component_field, read_registered_rest, read_rest_property, read_transform3d_rest,
+        },
     },
-    spatial::Transform3d,
+    spatial::{Transform2d, Transform3d},
 };
 
 use super::AnimationGraphError;
@@ -24,7 +26,8 @@ type Components = BTreeMap<ComponentTypeId, Paths>;
 pub(in crate::animation::graph) struct Bindings {
     keys: BTreeMap<Entity, Components>,
     fields: Vec<Field>,
-    transforms: BTreeMap<Entity, Transform3d>,
+    transforms_2d: BTreeMap<Entity, Transform2d>,
+    transforms_3d: BTreeMap<Entity, Transform3d>,
 }
 
 pub(in crate::animation::graph) struct Field {
@@ -50,7 +53,7 @@ impl Field {
         }
     }
 
-    fn is_whole_rotation(&self) -> bool {
+    pub(super) fn is_whole_rotation(&self) -> bool {
         self.component.as_str() == Transform3d::COMPONENT_ID
             && self.path.top_level_field() == Some("rotation")
     }
@@ -58,18 +61,20 @@ impl Field {
     pub(super) fn vector_path(&self) -> Option<VectorPath> {
         use ComponentFieldPathSegment::Field;
 
-        if self.component.as_str() != Transform3d::COMPONENT_ID {
-            return None;
-        }
         let [Field(field), suffix @ ..] = self.path.segments() else {
             return None;
         };
-        if !matches!(field.as_str(), "translation" | "scale") {
-            return None;
-        }
+        let width = match (self.component.as_str(), field.as_str()) {
+            (Transform2d::COMPONENT_ID, "translation" | "scale") => 2,
+            (Transform3d::COMPONENT_ID, "translation" | "scale") => 3,
+            (Transform3d::COMPONENT_ID, "rotation") => 4,
+            _ => return None,
+        };
         match suffix {
             [] => Some(VectorPath::Whole),
-            [Field(axis)] => vector_axis(axis).map(VectorPath::Axis),
+            [Field(axis)] => vector_axis(axis)
+                .filter(|&index| index < width)
+                .map(VectorPath::Axis),
             _ => None,
         }
     }
@@ -85,6 +90,7 @@ fn vector_axis(axis: &str) -> Option<usize> {
         "x" => Some(0),
         "y" => Some(1),
         "z" => Some(2),
+        "w" => Some(3),
         _ => None,
     }
 }
@@ -93,11 +99,28 @@ fn vector_axis(axis: &str) -> Option<usize> {
 pub(in crate::animation::graph) struct BindingFields<'a> {
     bound: &'a Bindings,
     pending: &'a Bindings,
+    appliers: Option<&'a PropertyAppliers>,
+    planar_owner: Option<Entity>,
 }
 
 impl<'a> BindingFields<'a> {
     pub(super) fn field(self, index: usize) -> &'a Field {
         self.bound.field(self.pending, index)
+    }
+
+    pub fn with_world(mut self, world: &'a World, planar_owner: Option<Entity>) -> Self {
+        self.appliers = world.get_resource::<PropertyAppliers>();
+        self.planar_owner = planar_owner;
+        self
+    }
+
+    pub(super) fn can_fold_axes(self, field: &Field) -> bool {
+        self.appliers
+            .is_none_or(|appliers| !appliers.has_transform_override(&field.component))
+    }
+
+    pub(super) fn is_planar_owner_rotation(self, field: &Field) -> bool {
+        self.planar_owner == Some(field.target) && field.is_whole_rotation()
     }
 
     pub(super) fn find(self, field: &Field, path: &[ComponentFieldPathSegment]) -> Option<usize> {
@@ -110,8 +133,8 @@ impl<'a> BindingFields<'a> {
             })
     }
 
-    pub(super) fn vector_axes(self, field: &Field) -> [Option<usize>; 3] {
-        let mut axes = [None; 3];
+    pub(super) fn vector_axes(self, field: &Field) -> [Option<usize>; 4] {
+        let mut axes = [None; 4];
         let prefix = field.path.segments();
         for (bindings, offset) in [(self.bound, 0), (self.pending, self.bound.fields.len())] {
             let Some(paths) = bindings.paths(field.target, &field.component) else {
@@ -123,8 +146,8 @@ impl<'a> BindingFields<'a> {
                 let Some(suffix) = path.strip_prefix(prefix) else {
                     break;
                 };
-                if let [ComponentFieldPathSegment::Field(axis)] = suffix
-                    && let Some(axis) = vector_axis(axis)
+                if let [ComponentFieldPathSegment::Field(_)] = suffix
+                    && let Some(VectorPath::Axis(axis)) = bindings.fields[index].vector_path()
                 {
                     axes[axis] = Some(offset + index);
                 }
@@ -138,9 +161,9 @@ impl<'a> BindingFields<'a> {
             // The binding survives clip changes. Project the same saved rotation in the clip's kind.
             let transform = self
                 .bound
-                .transforms
+                .transforms_3d
                 .get(&field.target)
-                .or_else(|| self.pending.transforms.get(&field.target))?;
+                .or_else(|| self.pending.transforms_3d.get(&field.target))?;
             read_transform3d_rest(transform, &field.path, authored).ok()
         } else {
             field.rest.clone()
@@ -153,7 +176,8 @@ impl Bindings {
         Self {
             keys: BTreeMap::new(),
             fields: Vec::new(),
-            transforms: BTreeMap::new(),
+            transforms_2d: BTreeMap::new(),
+            transforms_3d: BTreeMap::new(),
         }
     }
 
@@ -197,33 +221,40 @@ impl Bindings {
         let index = pending
             .find(target, &track.component, path)
             .unwrap_or_else(|| {
-                let rest = if track.component.as_str() == Transform3d::COMPONENT_ID {
-                    // A later axis track must also see the original value after a whole-vector write.
-                    self.transforms
+                let authored = &track.keyframes()[0].value;
+                // Capture the whole native transform before a write so later axes see the same rest.
+                let rest = match track.component.as_str() {
+                    Transform2d::COMPONENT_ID => {
+                        let transform = self.transforms_2d.get(&target).or_else(|| {
+                            let transform = world.get::<Transform2d>(target)?;
+                            Some(&*pending.transforms_2d.entry(target).or_insert(*transform))
+                        });
+                        read_registered_rest(world, target, &track.component, &track.path, authored)
+                            .ok()
+                            .and_then(|rest| {
+                                rest.or_else(|| {
+                                    read_component_field(transform?, &track.path, authored).ok()
+                                })
+                            })
+                    }
+                    Transform3d::COMPONENT_ID => self
+                        .transforms_3d
                         .get(&target)
-                        .copied()
                         .or_else(|| {
                             let transform = world.get::<Transform3d>(target)?;
-                            Some(*pending.transforms.entry(target).or_insert(*transform))
+                            Some(&*pending.transforms_3d.entry(target).or_insert(*transform))
                         })
                         .and_then(|transform| {
                             // Restoration writes the original channels, including nonunit rotations.
                             let authored = if track.path.top_level_field() == Some("rotation") {
                                 &KeyframeValue::Vec4(Vec4::ZERO)
                             } else {
-                                &track.keyframes()[0].value
+                                authored
                             };
-                            read_transform3d_rest(&transform, &track.path, authored).ok()
-                        })
-                } else {
-                    read_rest_property(
-                        world,
-                        target,
-                        &track.component,
-                        &track.path,
-                        &track.keyframes()[0].value,
-                    )
-                    .ok()
+                            read_transform3d_rest(transform, &track.path, authored).ok()
+                        }),
+                    _ => read_rest_property(world, target, &track.component, &track.path, authored)
+                        .ok(),
                 };
                 pending.push(Field {
                     target,
@@ -247,13 +278,16 @@ impl Bindings {
         BindingFields {
             bound: self,
             pending,
+            appliers: None,
+            planar_owner: None,
         }
     }
 
     pub fn clear(&mut self) {
         self.keys.clear();
         self.fields.clear();
-        self.transforms.clear();
+        self.transforms_2d.clear();
+        self.transforms_3d.clear();
     }
 
     pub fn commit(&mut self, pending: &mut Self) {
@@ -264,7 +298,8 @@ impl Bindings {
                 self.push(field);
             }
             pending.keys.clear();
-            self.transforms.append(&mut pending.transforms);
+            self.transforms_2d.append(&mut pending.transforms_2d);
+            self.transforms_3d.append(&mut pending.transforms_3d);
         }
     }
 }

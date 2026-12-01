@@ -1,14 +1,15 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     time::Duration,
 };
 
-use nara_core::{Color, EntityUuid, Quat};
+use nara_core::{Color, EntityUuid, Quat, Vec4};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, Schema};
 
 use super::{
-    AnimationGraphError, BoneMask, LayerMode, RootMotionDelta, root_motion::mirror_rotation,
+    AnimationGraphError, BoneMask, LayerMode,
+    root_motion::{mirror_rotation, yaw_free_tilt},
 };
 use crate::{
     animation::{KeyframeValue, PropertyAnimationError, PropertyTrack, player::BlendValue},
@@ -16,10 +17,12 @@ use crate::{
 };
 
 mod bindings;
+mod motion;
 #[cfg(test)]
 mod tests;
 
 pub(super) use bindings::{BindingFields, Bindings, Field};
+pub(super) use motion::{Motion, MotionBlend, MotionScratch};
 
 use bindings::VectorPath;
 
@@ -27,7 +30,8 @@ type Fields = HashMap<usize, Sample>;
 
 pub(super) struct Pose {
     pub(super) fields: Fields,
-    pub(super) motion: Option<RootMotionDelta>,
+    pub(super) motion: Option<Motion>,
+    pub(super) phase_cycles: f64,
 }
 
 pub(super) struct Sample {
@@ -52,7 +56,20 @@ impl Sample {
     }
 
     fn from_rest(upper: &Self, binding: &Field, fields: BindingFields<'_>) -> Option<Self> {
-        let rest = fields.rest_for(binding, &upper.value)?;
+        let mut rest = fields.rest_for(binding, &upper.value)?;
+        if let KeyframeValue::Quat(rotation) = &mut rest {
+            if !rotation.is_finite() {
+                return None;
+            }
+            *rotation = Transform3d {
+                rotation: *rotation,
+                ..Transform3d::IDENTITY
+            }
+            .orientation();
+            if fields.is_planar_owner_rotation(binding) {
+                *rotation = yaw_free_tilt(*rotation);
+            }
+        }
         Some(Self {
             value: rest.clone(),
             reference: rest,
@@ -61,49 +78,77 @@ impl Sample {
         })
     }
 
-    fn vec3_axis(
+    fn axis(
         &self,
         axis: usize,
         authored: Option<EntityUuid>,
         binding: &Field,
     ) -> Result<Self, AnimationGraphError> {
-        let (KeyframeValue::Vec3(value), KeyframeValue::Vec3(reference)) =
-            (&self.value, &self.reference)
-        else {
-            return Err(PropertyAnimationError::WrongValue(binding.path.clone()).into());
+        let read = |value| {
+            vector_channel(value, axis)
+                .map(KeyframeValue::F32)
+                .ok_or_else(|| PropertyAnimationError::WrongValue(binding.path.clone()))
         };
         Ok(Self {
-            value: KeyframeValue::F32(value[axis]),
-            reference: KeyframeValue::F32(reference[axis]),
+            value: read(&self.value)?,
+            reference: read(&self.reference)?,
             authored,
             uses_rest: self.uses_rest,
         })
     }
 
-    fn set_vec3_axis(
+    fn merge_axis(
         &mut self,
         axis: usize,
         sample: &Self,
         binding: &Field,
     ) -> Result<(), AnimationGraphError> {
-        let (
-            KeyframeValue::Vec3(value),
-            KeyframeValue::Vec3(reference),
-            KeyframeValue::F32(axis_value),
-            KeyframeValue::F32(axis_reference),
-        ) = (
-            &mut self.value,
-            &mut self.reference,
-            &sample.value,
-            &sample.reference,
-        )
-        else {
-            return Err(PropertyAnimationError::WrongValue(binding.path.clone()).into());
-        };
-        value[axis] = *axis_value;
-        reference[axis] = *axis_reference;
+        merge_vector_channel(&mut self.value, &sample.value, axis)
+            .and_then(|()| merge_vector_channel(&mut self.reference, &sample.reference, axis))
+            .ok_or_else(|| PropertyAnimationError::WrongValue(binding.path.clone()))?;
         Ok(())
     }
+
+    fn use_rotation_channels(&mut self) {
+        for value in [&mut self.value, &mut self.reference] {
+            if let KeyframeValue::Quat(rotation) = value {
+                *value = KeyframeValue::Vec4(Vec4::from(*rotation));
+            }
+        }
+    }
+}
+
+fn vector_channel(value: &KeyframeValue, axis: usize) -> Option<f32> {
+    let channels: &[f32] = match value {
+        KeyframeValue::Vec2(value) => value.as_ref(),
+        KeyframeValue::Vec3(value) => value.as_ref(),
+        KeyframeValue::Vec4(value) => value.as_ref(),
+        KeyframeValue::Quat(value) => return value.to_array().get(axis).copied(),
+        _ => return None,
+    };
+    channels.get(axis).copied()
+}
+
+fn merge_vector_channel(
+    value: &mut KeyframeValue,
+    upper: &KeyframeValue,
+    axis: usize,
+) -> Option<()> {
+    let KeyframeValue::F32(upper) = *upper else {
+        return None;
+    };
+    // Rotation axes are raw authored channels. Quaternion interpolation requires unit inputs.
+    if let KeyframeValue::Quat(rotation) = value {
+        *value = KeyframeValue::Vec4(Vec4::from(*rotation));
+    }
+    let channels: &mut [f32] = match value {
+        KeyframeValue::Vec2(value) => value.as_mut(),
+        KeyframeValue::Vec3(value) => value.as_mut(),
+        KeyframeValue::Vec4(value) => value.as_mut(),
+        _ => return None,
+    };
+    *channels.get_mut(axis)? = upper;
+    Some(())
 }
 
 #[derive(Default)]
@@ -111,6 +156,10 @@ pub(super) struct PoseScratch {
     fields: Vec<Fields>,
     inputs: Vec<Vec<(f64, Pose)>>,
     mixed: HashMap<usize, MixedSample>,
+    axes: Vec<AxisOverlap>,
+    projected_axes: HashMap<usize, [Option<AxisProjection>; 4]>,
+    projected_samples: Vec<(usize, Sample)>,
+    rotation_channels: HashSet<usize>,
 }
 
 struct MixedSample {
@@ -120,11 +169,49 @@ struct MixedSample {
     uses_rest: bool,
 }
 
+#[derive(Clone, Copy)]
+struct AxisOverlap {
+    key: usize,
+    parent: usize,
+    axis: usize,
+}
+
+#[derive(Clone, Copy)]
+struct AxisProjection {
+    key: usize,
+    authored: Option<EntityUuid>,
+}
+
+impl AxisOverlap {
+    fn find(key: usize, fields: BindingFields<'_>) -> Option<Self> {
+        let field = fields.field(key);
+        let path = field.path.segments();
+        if path.len() == 2
+            && let Some(VectorPath::Axis(axis)) = field.vector_path()
+        {
+            let parent = fields.find(field, &path[..1])?;
+            Some(Self { key, parent, axis })
+        } else {
+            None
+        }
+    }
+
+    fn fold(self, pose: &mut Pose, fields: BindingFields<'_>) -> Result<(), AnimationGraphError> {
+        let upper = pose.fields.remove(&self.key).expect("collected axis");
+        let lower = pose
+            .fields
+            .get_mut(&self.parent)
+            .expect("collected whole vector");
+        lower.merge_axis(self.axis, &upper, fields.field(self.key))
+    }
+}
+
 impl PoseScratch {
     pub(super) fn take(&mut self) -> Pose {
         Pose {
             fields: self.fields.pop().unwrap_or_default(),
             motion: None,
+            phase_cycles: 0.0,
         }
     }
 
@@ -144,26 +231,45 @@ impl PoseScratch {
         self.inputs.push(inputs);
     }
 
-    pub(super) fn blend<'a>(
+    pub(super) fn fold_axes(
         &mut self,
-        poses: impl IntoIterator<Item = (f64, Pose)>,
-        field: impl Fn(usize) -> &'a Field,
-    ) -> Result<Pose, AnimationGraphError> {
-        self.blend_with(poses, field, false)
+        pose: &mut Pose,
+        fields: BindingFields<'_>,
+    ) -> Result<(), AnimationGraphError> {
+        self.axes.clear();
+        self.axes
+            .extend(pose.fields.iter().filter_map(|(&key, axis)| {
+                let overlap = AxisOverlap::find(key, fields)?;
+                let whole = pose.fields.get(&overlap.parent)?;
+                (axis.authored == whole.authored && fields.can_fold_axes(fields.field(key)))
+                    .then_some(overlap)
+            }));
+        for overlap in self.axes.drain(..) {
+            overlap.fold(pose, fields)?;
+        }
+        Ok(())
     }
 
-    pub(super) fn crossfade<'a>(
+    pub(super) fn blend(
         &mut self,
-        poses: impl IntoIterator<Item = (f64, Pose)>,
-        field: impl Fn(usize) -> &'a Field,
+        poses: &mut Vec<(f64, Pose)>,
+        fields: BindingFields<'_>,
     ) -> Result<Pose, AnimationGraphError> {
-        self.blend_with(poses, field, true)
+        self.blend_with(poses, fields, false)
     }
 
-    fn blend_with<'a>(
+    pub(super) fn crossfade(
         &mut self,
-        poses: impl IntoIterator<Item = (f64, Pose)>,
-        field: impl Fn(usize) -> &'a Field,
+        poses: &mut Vec<(f64, Pose)>,
+        fields: BindingFields<'_>,
+    ) -> Result<Pose, AnimationGraphError> {
+        self.blend_with(poses, fields, true)
+    }
+
+    fn blend_with(
+        &mut self,
+        poses: &mut Vec<(f64, Pose)>,
+        fields: BindingFields<'_>,
         ordered_rotations: bool,
     ) -> Result<Pose, AnimationGraphError> {
         let add = if ordered_rotations {
@@ -172,11 +278,49 @@ impl PoseScratch {
             BlendValue::add
         };
         self.mixed.clear();
-        let mut motion = MotionBlend::default();
-        for (weight, mut pose) in poses {
+        self.rotation_channels.clear();
+        self.projected_axes.clear();
+        for (_, pose) in poses.iter().filter(|(weight, _)| *weight > 0.0) {
+            for (&key, sample) in &pose.fields {
+                if let Some(overlap) = AxisOverlap::find(key, fields) {
+                    self.projected_axes.entry(overlap.parent).or_default()[overlap.axis]
+                        .get_or_insert(AxisProjection {
+                            key,
+                            authored: sample.authored,
+                        });
+                    if fields.field(overlap.parent).is_whole_rotation() {
+                        self.rotation_channels.insert(overlap.parent);
+                    }
+                } else if matches!(sample.value, KeyframeValue::Vec4(_))
+                    && fields.field(key).is_whole_rotation()
+                {
+                    self.rotation_channels.insert(key);
+                }
+            }
+        }
+        for (weight, mut pose) in poses.drain(..) {
             if weight > 0.0 {
-                motion.add(pose.motion, weight);
-                for (key, sample) in pose.fields.drain() {
+                // Each source contributes once per axis. An explicit channel takes precedence
+                // over the same source's whole vector, and other sources fill it by projection.
+                self.projected_samples.clear();
+                for (&key, whole) in &pose.fields {
+                    let Some(axes) = self.projected_axes.get(&key) else {
+                        continue;
+                    };
+                    for (axis, projection) in axes.iter().enumerate() {
+                        if let Some(AxisProjection { key, authored }) = *projection
+                            && !pose.fields.contains_key(&key)
+                        {
+                            let sample = whole.axis(axis, authored, fields.field(key))?;
+                            self.projected_samples.push((key, sample));
+                        }
+                    }
+                }
+                pose.fields.extend(self.projected_samples.drain(..));
+                for (key, mut sample) in pose.fields.drain() {
+                    if self.rotation_channels.contains(&key) {
+                        sample.use_rotation_channels();
+                    }
                     let value = Cow::Owned(sample.value);
                     let reference = Cow::Owned(sample.reference);
                     match self.mixed.entry(key) {
@@ -190,7 +334,7 @@ impl PoseScratch {
                         }
                         Entry::Occupied(mut slot) => {
                             let mixed = slot.get_mut();
-                            let path = &field(key).path;
+                            let path = &fields.field(key).path;
                             add(&mut mixed.value, path, value, weight)?;
                             add(&mut mixed.reference, path, reference, weight)?;
                             mixed.uses_rest &= sample.uses_rest;
@@ -212,7 +356,7 @@ impl PoseScratch {
                 },
             )
         }));
-        pose.motion = motion.finish()?;
+        self.fold_axes(&mut pose, fields)?;
         Ok(pose)
     }
 }
@@ -257,7 +401,6 @@ impl Pose {
         mode: LayerMode,
         weight: f64,
         mask: Option<&BoneMask>,
-        root_weight: f64,
         fields: BindingFields<'_>,
     ) -> Result<(), AnimationGraphError> {
         let weight_at = |sample: &Sample| {
@@ -275,7 +418,7 @@ impl Pose {
                 && let Some(parent) = fields.find(binding, &binding.path.segments()[..1])
                 && let Some(base) = self.fields.get(&parent)
             {
-                Some(base.vec3_axis(axis, upper.authored, binding)?)
+                Some(base.axis(axis, upper.authored, binding)?)
             } else {
                 None
             };
@@ -293,6 +436,13 @@ impl Pose {
                     }
                 }
             };
+            if binding.is_whole_rotation()
+                && (matches!(base.value, KeyframeValue::Vec4(_))
+                    || matches!(upper.value, KeyframeValue::Vec4(_)))
+            {
+                base.use_rotation_channels();
+                upper.use_rotation_channels();
+            }
             match mode {
                 LayerMode::Additive => {
                     base.value = additive(&base.value, &upper, binding, weight)?;
@@ -303,17 +453,6 @@ impl Pose {
                         override_value(&base.reference, &upper.reference, &binding.path, weight)?;
                 }
             }
-        }
-        if let Some(upper) = overlay.motion {
-            let weight = weight * root_weight;
-            let base = self.motion.unwrap_or_default();
-            let motion = match mode {
-                LayerMode::Additive => {
-                    base.then(mix_motion(RootMotionDelta::IDENTITY, upper, weight))
-                }
-                LayerMode::Override => mix_motion(base, upper, weight),
-            };
-            self.motion = Some(valid_motion(motion)?);
         }
         Ok(())
     }
@@ -331,12 +470,12 @@ impl Pose {
                 continue;
             }
             let axes = fields.vector_axes(binding);
-            if axes == [None; 3] {
+            if axes == [None; 4] {
                 continue;
             }
-            let mut lower = self
-                .fields
-                .remove(&key)
+            let previous = self.fields.remove(&key);
+            let had_whole = previous.is_some();
+            let mut lower = previous
                 .or_else(|| Sample::from_rest(upper, binding, fields))
                 .ok_or_else(|| binding.missing_rest())?;
             // Both whole and axis tracks blend against the pre-layer channels. An active upper
@@ -348,12 +487,17 @@ impl Pose {
                     .get(&axis_key)
                     .filter(|sample| weight_at(sample) != 0.0);
                 if let Some(axis_lower) = self.fields.get(&axis_key) {
-                    lower.set_vec3_axis(axis, axis_lower, axis_binding)?;
+                    lower.merge_axis(axis, axis_lower, axis_binding)?;
                     if axis_upper.is_none() {
                         self.fields.remove(&axis_key);
                     }
                 } else if let Some(axis_upper) = axis_upper {
-                    let axis_lower = lower.vec3_axis(axis, axis_upper.authored, axis_binding)?;
+                    let axis_lower = if had_whole {
+                        lower.axis(axis, axis_upper.authored, axis_binding)?
+                    } else {
+                        Sample::from_rest(axis_upper, axis_binding, fields)
+                            .ok_or_else(|| axis_binding.missing_rest())?
+                    };
                     self.fields.insert(axis_key, axis_lower);
                 }
             }
@@ -436,33 +580,6 @@ fn additive(
         .ok_or(AnimationGraphError::NonFiniteSample)
 }
 
-#[derive(Default)]
-pub(super) struct MotionBlend {
-    motion: RootMotionDelta,
-    has_motion: bool,
-    weight: f64,
-}
-
-impl MotionBlend {
-    pub(super) fn add(&mut self, motion: Option<RootMotionDelta>, weight: f64) {
-        if weight > 0.0 {
-            self.weight += weight;
-            self.has_motion |= motion.is_some();
-            self.motion = mix_motion(
-                self.motion,
-                motion.unwrap_or_default(),
-                weight / self.weight,
-            );
-        }
-    }
-
-    pub(super) fn finish(self) -> Result<Option<RootMotionDelta>, AnimationGraphError> {
-        self.has_motion
-            .then(|| valid_motion(self.motion))
-            .transpose()
-    }
-}
-
 fn mirror_value<'a>(
     track: &PropertyTrack,
     value: Cow<'a, KeyframeValue>,
@@ -508,23 +625,4 @@ pub(super) fn root_channel(
         }
         _ => Ok(None),
     }
-}
-
-pub(super) fn mix_motion(a: RootMotionDelta, b: RootMotionDelta, progress: f64) -> RootMotionDelta {
-    RootMotionDelta {
-        translation: a
-            .translation
-            .as_dvec3()
-            .lerp(b.translation.as_dvec3(), progress)
-            .as_vec3(),
-        rotation: a.rotation.slerp(b.rotation, progress as f32).normalize(),
-    }
-}
-
-pub(super) fn valid_motion(
-    motion: RootMotionDelta,
-) -> Result<RootMotionDelta, AnimationGraphError> {
-    (motion.translation.is_finite() && motion.rotation.is_finite())
-        .then_some(motion)
-        .ok_or(AnimationGraphError::NonFiniteSample)
 }
