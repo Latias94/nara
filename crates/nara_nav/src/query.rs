@@ -3,10 +3,13 @@ use std::sync::Arc;
 use glam::DVec3;
 use nara_core::Vec3;
 use nara_ecs::Resource;
-use polyanya::{Coords, Mesh, Polygon, Vertex};
 use rstar::{AABB, PointDistance, RTree, RTreeObject};
 
 use crate::{NavMeshAsset, NavMeshError};
+
+mod corridor;
+mod funnel;
+use corridor::TriangleGraph;
 
 /// Terrain-height waypoints, including the projected start and destination.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,37 +32,13 @@ pub struct NavMeshQuery(Option<SurfaceQuery>);
 #[derive(Debug)]
 struct SurfaceQuery {
     asset: Arc<NavMeshAsset>,
-    solver: Mesh,
+    graph: TriangleGraph,
     surfaces: RTree<SurfaceTriangle>,
 }
 
 impl NavMeshQuery {
     pub fn new(asset: Arc<NavMeshAsset>) -> Result<Self, NavMeshError> {
-        let mut neighbors = vec![Vec::new(); asset.vertices().len()];
-        for (index, triangle) in asset.triangles().iter().enumerate() {
-            for &vertex in triangle {
-                neighbors[vertex as usize].push(index as u32);
-            }
-        }
-        let vertices = asset
-            .vertices()
-            .iter()
-            .zip(neighbors)
-            .map(|(point, neighbors)| {
-                Vertex::new(nara_core::Vec2::new(point.x, point.z), neighbors)
-            })
-            .collect();
-        let polygons = asset
-            .triangles()
-            .iter()
-            .map(|triangle| Polygon::new(triangle.to_vec(), false))
-            .collect();
-        let mut solver = Mesh::new(vertices, polygons)?;
-        solver.layers[0].set_heights(asset.vertices().iter().map(|vertex| vertex.y).collect())?;
-        solver.reorder_neighbors_ccw_and_fix_corners();
-        solver.update_is_one_way();
-        // Surface projection already snaps exact endpoints. Keep Polyanya's identity lookup local.
-        solver.set_search_steps(1);
+        let graph = TriangleGraph::new(&asset);
         let surfaces = RTree::bulk_load(
             asset
                 .triangles()
@@ -73,7 +52,7 @@ impl NavMeshQuery {
         );
         Ok(Self(Some(SurfaceQuery {
             asset,
-            solver,
+            graph,
             surfaces,
         })))
     }
@@ -89,7 +68,7 @@ impl NavMeshQuery {
         self.0
             .as_ref()?
             .project(point, max_distance)
-            .map(|point| point.position)
+            .map(|point| point.position.as_vec3())
     }
 
     /// Finds an any-angle route over the connected surface. Both endpoints can snap by at most
@@ -100,26 +79,22 @@ impl NavMeshQuery {
         let start = surface.project(start, max_snap_distance)?;
         let goal = surface.project(goal, max_snap_distance)?;
         if start.triangle == goal.triangle {
-            return Some(NavPath3d {
-                points: vec![start.position, goal.position],
-            });
+            let mut points = vec![start.position.as_vec3()];
+            let end = goal.position.as_vec3();
+            if points[0] != end {
+                points.push(end);
+            }
+            return Some(NavPath3d { points });
         }
-        let path = surface
-            .solver
-            .path(surface.coords(start)?, surface.coords(goal)?)?;
-        let mut points = path.path_with_height(start.position, goal.position, &surface.solver)?;
-        if points.iter().any(|point| !point.is_finite()) {
-            return None;
-        }
-        points.insert(0, start.position);
-        points.dedup();
+        let portals = surface.graph.corridor(&surface.asset, start, goal)?;
+        let points = funnel::pull(&surface.asset, &portals, start.position, goal.position);
         Some(NavPath3d { points })
     }
 }
 
 #[derive(Clone, Copy)]
 struct Projection {
-    position: Vec3,
+    position: DVec3,
     triangle: u32,
 }
 
@@ -143,23 +118,8 @@ impl SurfaceQuery {
             .chain([first])
             .min_by_key(|surface| surface.index)?;
         Some(Projection {
-            position: surface.closest(point).as_vec3(),
+            position: surface.closest(point),
             triangle: surface.index,
-        })
-    }
-
-    fn coords(&self, point: Projection) -> Option<Coords> {
-        let on_triangle = |position: Vec3| {
-            self.solver
-                .get_closest_points(position)
-                .into_iter()
-                .find(|coordinate| coordinate.polygon() == point.triangle)
-        };
-        on_triangle(point.position).or_else(|| {
-            // f64 projection rounded to scene coordinates can land just outside a shared edge.
-            let triangle = self.asset.triangles()[point.triangle as usize];
-            let [a, b, c] = triangle.map(|index| self.asset.vertices()[index as usize]);
-            on_triangle(point.position.lerp((a + b + c) / 3.0, 0.0001))
         })
     }
 }
@@ -181,7 +141,7 @@ impl SurfaceTriangle {
         let u = offset.cross(ac).dot(normal) / denominator;
         let v = ab.cross(offset).dot(normal) / denominator;
         if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
-            return a + ab * u + ac * v;
+            return point - normal * (offset.dot(normal) / denominator);
         }
         let on_edge = |first: DVec3, second: DVec3| {
             let direction = second - first;

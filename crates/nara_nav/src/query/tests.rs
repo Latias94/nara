@@ -3,6 +3,171 @@ use nara_core::Vec3;
 use super::*;
 
 #[test]
+fn projected_ridge_endpoints_stay_on_the_portal_until_waypoint_emission() {
+    for base in [Vec3::ZERO, Vec3::new(10_000.0, 0.0, 10_000.0)] {
+        let vertices = [
+            Vec3::new(0., 2., 0.),
+            Vec3::new(6., 2., 4.),
+            Vec3::new(0., 0., 6.),
+            Vec3::new(6., 0., 0.),
+        ]
+        .map(|p| p + base);
+        let query = NavMeshQuery::new(Arc::new(
+            NavMeshAsset::new(vertices.to_vec(), vec![[0, 1, 2], [0, 3, 1]]).unwrap(),
+        ))
+        .unwrap();
+        for step in 1..=23 {
+            let source = base + Vec3::new(1.0 + step as f32 / 16.0, 3.0, 0.7 + step as f32 / 24.0);
+            let start = query.project(source, 2.0).unwrap();
+            for goal in [vertices[2], vertices[3]] {
+                assert_eq!(
+                    query.find_path(source, goal, 2.0).unwrap().points(),
+                    &[start, goal]
+                );
+                assert_eq!(
+                    query.find_path(goal, source, 2.0).unwrap().points(),
+                    &[goal, start]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn curved_hallway_follows_the_inner_arc_between_tangent_segments() {
+    const SECTIONS: usize = 120;
+    for offset in [Vec3::ZERO, Vec3::new(10_000., 0., 10_000.)] {
+        let mut vertices = Vec::new();
+        let mut faces = Vec::new();
+        for section in 0..=SECTIONS {
+            let angle = std::f64::consts::PI * section as f64 / SECTIONS as f64;
+            let (z, x) = angle.sin_cos();
+            let direction = Vec3::new(x as f32, 0., z as f32);
+            vertices.extend([offset + direction * 8.0, offset + direction * 9.0]);
+            if section > 0 {
+                let i = section as u32 * 2;
+                faces.extend([[i - 2, i - 1, i + 1], [i - 2, i + 1, i]]);
+            }
+        }
+        let start = (vertices[0] + vertices[1]) * 0.5;
+        let goal = (vertices[2 * SECTIONS] + vertices[2 * SECTIONS + 1]) * 0.5;
+        let inner: Vec<_> = vertices.iter().step_by(2).copied().collect();
+        let query =
+            NavMeshQuery::new(Arc::new(NavMeshAsset::new(vertices, faces).unwrap())).unwrap();
+        for (from, to) in [(start, goal), (goal, start)] {
+            let path = query.find_path(from, to, 0.001).unwrap();
+            let points = path.points();
+            let turns = &points[1..points.len() - 1];
+            assert!(
+                turns.len() > SECTIONS / 2 && turns.len() < SECTIONS,
+                "{points:?}"
+            );
+            assert!(turns.iter().all(|p| inner.contains(p)), "{points:?}");
+            let tangent = (turns[0] - from).normalize();
+            let edge = (turns[1] - turns[0]).normalize();
+            assert!(tangent.dot(edge) > 0.999, "{points:?}");
+        }
+    }
+}
+
+#[test]
+fn grounded_agent_follows_a_lifted_path_at_sixty_hz_and_respects_floor_height() {
+    let mut agent = crate::NavAgent3d::default();
+    let route = NavPath3d {
+        points: vec![
+            Vec3::Y * 0.075,
+            Vec3::new(1.0, 0.075, 0.0),
+            Vec3::new(1.0, 3.0, 1.0),
+        ],
+    };
+    agent.set_path(route.clone());
+    assert_eq!(agent.advance(route.points()[0], 0.0), route.points()[0]);
+    assert_eq!(agent.advance_xz(Vec3::ZERO, 0.0, 0.1), Vec3::ZERO);
+    assert_eq!(agent.remaining(), route.points());
+    let mut position = Vec3::ZERO;
+    for frame in 1..=20 {
+        position = agent.advance_xz(position, 3.0 / 60.0, 0.1);
+        assert!(position.abs_diff_eq(Vec3::X * (frame as f32 * 0.05), 1e-6));
+    }
+    assert_eq!(
+        agent.advance_xz(position, 2.0, 0.1),
+        Vec3::new(1.0, 0.0, 1.0)
+    );
+    assert_eq!(agent.remaining(), &route.points()[2..]);
+    assert_eq!(
+        agent.advance_xz(route.points()[2], 0.05, 0.1),
+        route.points()[2]
+    );
+    assert!(agent.remaining().is_empty());
+}
+
+#[test]
+fn diagonal_boundary_endpoints_work_at_large_world_coordinates() {
+    let base = Vec3::new(10_000.0, 0.0, 10_000.0);
+    let vertices = [
+        Vec3::ZERO,
+        Vec3::X * 4.0,
+        Vec3::Z * 4.0,
+        Vec3::new(4.0, 0.0, 4.0),
+    ]
+    .map(|p| base + p)
+    .to_vec();
+    let query = NavMeshQuery::new(Arc::new(
+        NavMeshAsset::new(vertices, vec![[0, 1, 2], [1, 3, 2]]).unwrap(),
+    ))
+    .unwrap();
+    let goal = base + Vec3::new(3.75, 0.0, 3.75);
+    for step in 0..=256 {
+        let x = step as f32 / 64.0;
+        let start = base + Vec3::new(x, 0.0, 4.0 - x);
+        assert_eq!(
+            query.find_path(start, goal, 0.0).unwrap().points(),
+            &[start, goal]
+        );
+    }
+    assert_eq!(query.find_path(goal, goal, 0.0).unwrap().points(), &[goal]);
+}
+
+#[test]
+fn stacked_gallery_revisits_the_same_corners_on_the_upper_floor() {
+    // Two stories around an open square courtyard. The last side of the lower gallery
+    // rises to the upper one, whose first inner corner lies directly above the start.
+    let corners = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)];
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    for (section, (x, z)) in corners.into_iter().cycle().take(8).enumerate() {
+        let y = if section < 4 { 0.0 } else { 3.0 };
+        vertices.extend([Vec3::new(x, y, z), Vec3::new(3.0 * x, y, 3.0 * z)]);
+        if section > 0 {
+            let i = 2 * section as u32;
+            triangles.extend([[i - 2, i - 1, i + 1], [i - 2, i + 1, i]]);
+        }
+    }
+    let start = vertices[0];
+    let goal = Vec3::new(2.0, 3.0, -2.0);
+    let query =
+        NavMeshQuery::new(Arc::new(NavMeshAsset::new(vertices, triangles).unwrap())).unwrap();
+    let path = query.find_path(start, goal, 0.0).unwrap();
+    let points = path.points();
+    let upper = points
+        .iter()
+        .position(|p| *p == start + Vec3::Y * 3.0)
+        .unwrap();
+    assert!(points[upper..].iter().all(|p| p.y == 3.0), "{points:?}");
+    for (x, z) in [corners[1], corners[2]] {
+        assert!(
+            points[..upper].contains(&Vec3::new(x, 0.0, z)),
+            "{points:?}"
+        );
+        assert!(
+            points[upper..].contains(&Vec3::new(x, 3.0, z)),
+            "{points:?}"
+        );
+    }
+    assert_eq!(points.last(), Some(&goal));
+}
+
+#[test]
 fn overlapping_floors_keep_height_and_do_not_cross_without_a_portal() {
     let ground = [
         Vec3::ZERO,
@@ -32,6 +197,31 @@ fn overlapping_floors_keep_height_and_do_not_cross_without_a_portal() {
             .is_none()
     );
     assert!(query.project(Vec3::new(1.0, 1.0, 1.0), 0.99).is_none());
+}
+
+#[test]
+fn an_oblique_crease_interpolates_the_height_at_the_crossed_edge_parameter() {
+    let goal = Vec3::new(2.0, 0.0, 1.0);
+    let mesh = NavMeshAsset::new(
+        vec![
+            Vec3::ZERO,
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 4.0, 2.0),
+            goal,
+        ],
+        vec![[0, 1, 2], [1, 3, 2]],
+    )
+    .unwrap();
+    let query = NavMeshQuery::new(Arc::new(mesh)).unwrap();
+    let route = query.find_path(Vec3::ZERO, goal, 0.0).unwrap();
+    let [start, ridge, end] = route.points() else {
+        panic!("{route:?}")
+    };
+    assert_eq!((*start, *end), (Vec3::ZERO, goal));
+    assert!(
+        ridge.abs_diff_eq(Vec3::new(4.0, 4.0, 2.0) / 3.0, 1e-6),
+        "{ridge:?}"
+    );
 }
 
 #[test]

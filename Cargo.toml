@@ -98,6 +98,7 @@ notify = "=8.2.0"
 naga = { version = "=30.0.2", features = ["wgsl-in"] }
 raw-window-handle = "0.6"
 ron = "0.12.3"
+rstar = "=0.13.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 spade = "2.15.1"

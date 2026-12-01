@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
+use nara_app::{App, FixedTime};
 use nara_core::Quat;
+use nara_physics3d::{Physics3dPlugin, Sensor3d};
 
 use crate::NavMeshQuery;
 
@@ -20,6 +22,28 @@ fn obstacle() -> NavBakeGeometry {
             .unwrap();
     }
     geometry
+}
+
+#[test]
+fn loose_contour_faces_are_filtered_without_losing_shared_portals() {
+    let vertices = vec![
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::Z,
+        Vec3::X + Vec3::Z,
+        Vec3::new(0.5, 1.0, 0.0),
+        Vec3::X * f32::MIN_POSITIVE,
+    ];
+    let degenerate = [[0, 1, 1], [0, 4, 1], [0, 5, 2]];
+    assert!(matches!(
+        bake_faces(vertices.clone(), &degenerate),
+        Err(NavBakeError::Empty)
+    ));
+    let mut faces = degenerate.to_vec();
+    faces.extend([[0, 1, 2], [2, 1, 3]]);
+    let mesh = bake_faces(vertices, &faces).unwrap();
+    assert_eq!(mesh.triangles(), &[[0, 1, 2], [2, 1, 3]]);
+    assert_eq!(mesh.edges().filter(|(_, portal)| *portal).count(), 1);
 }
 
 #[test]
@@ -59,4 +83,203 @@ fn excessively_fine_voxels_are_rejected_before_building_the_heightfield() {
         }),
         Err(NavBakeError::TooLarge)
     ));
+}
+
+#[test]
+fn a_thin_tall_agent_can_cross_every_region_portal_on_a_sloped_ramp() {
+    // Two wide landings give the watershed separate regions on either side of the narrow ramp.
+    let mut geometry = NavBakeGeometry::default();
+    for (x0, x1, y0, y1, half_width) in [
+        (-0.9, -0.3, 0.0, 0.0, 0.28),
+        (-0.3, 0.3, 0.0, 0.24, 0.08),
+        (0.3, 0.9, 0.24, 0.24, 0.28),
+    ] {
+        geometry
+            .extend_triangles(
+                &[
+                    Vec3::new(x0, y0, -half_width),
+                    Vec3::new(x0, y0, half_width),
+                    Vec3::new(x1, y1, half_width),
+                    Vec3::new(x1, y1, -half_width),
+                ],
+                &[[0, 1, 2], [0, 2, 3]],
+                Affine3A::IDENTITY,
+            )
+            .unwrap();
+    }
+    let settings = NavBakeSettings {
+        agent_radius: 0.02,
+        agent_height: 1.75,
+        ..Default::default()
+    };
+    let source = geometry.clone().build_polygons(settings).unwrap();
+    let mesh = geometry.bake(settings).unwrap();
+    assert_eq!(mesh.triangles().len(), source.polygon_count());
+    let mut portals = 0;
+    let mut crosses_region = false;
+    for (polygon, neighbors) in source.polygon_neighbors.chunks_exact(3).enumerate() {
+        for &neighbor in neighbors {
+            if neighbor == PolygonNavmesh::NO_CONNECTION || usize::from(neighbor) <= polygon {
+                continue;
+            }
+            let neighbor = usize::from(neighbor);
+            let other = &mesh.triangles()[neighbor];
+            let shared = mesh.triangles()[polygon]
+                .iter()
+                .filter(|vertex| other.contains(vertex))
+                .count();
+            assert_eq!(shared, 2, "broken portal between {polygon} and {neighbor}");
+            crosses_region |= source.regions[polygon] != source.regions[neighbor];
+            portals += 1;
+        }
+    }
+    assert!(crosses_region, "the ramp must join distinct Recast regions");
+    assert_eq!(mesh.edges().filter(|(_, portal)| *portal).count(), portals);
+
+    let nav = NavMeshQuery::new(Arc::new(mesh)).unwrap();
+    let low = Vec3::new(-0.7, 0.0, 0.0);
+    let high = Vec3::new(0.7, 0.24, 0.0);
+    for (from, to) in [(low, high), (high, low)] {
+        let route = nav.find_path(from, to, 0.025).unwrap();
+        assert!(route.points().first().unwrap().distance(from) <= 0.025);
+        assert!(route.points().last().unwrap().distance(to) <= 0.025);
+    }
+}
+
+#[test]
+fn voxel_bounds_distinguish_empty_grids_from_elevation_overflow() {
+    let settings = NavBakeSettings {
+        agent_radius: 0.25,
+        agent_height: 0.75,
+        max_step_height: 0.25,
+        ..Default::default()
+    };
+    for extent in [Vec3::new(0.01, 1.0, 1.0), Vec3::new(1.0, 1.0, 0.01)] {
+        assert!(matches!(
+            settings.config(Aabb3d::new(Vec3::ZERO, extent)),
+            Err(NavBakeError::Empty)
+        ));
+    }
+    // With 1/16-unit voxels the padded height is exact at the supported ceiling.
+    let cell_height = 0.0625;
+    let top = 65_000.0 * cell_height - settings.agent_height - cell_height;
+    let bounds = |y| Aabb3d {
+        min: Vec3::ZERO,
+        max: Vec3::new(1.0, y, 1.0),
+    };
+    assert!(settings.config(bounds(top)).is_ok());
+    assert!(matches!(
+        settings.config(bounds(top + cell_height)),
+        Err(NavBakeError::TooLarge)
+    ));
+}
+
+#[test]
+fn clearance_requires_three_voxels_and_a_step_below_agent_height() {
+    let bounds = Aabb3d::new(Vec3::ZERO, Vec3::ONE);
+    let settings = NavBakeSettings {
+        agent_radius: 0.25,
+        agent_height: 3.0 / 16.0,
+        max_step_height: 0.0,
+        ..Default::default()
+    };
+    assert_eq!(settings.config(bounds).unwrap().walkable_height, 3);
+    let thin_agent = NavBakeSettings {
+        agent_radius: 0.02,
+        agent_height: 1.75,
+        max_step_height: 1.7,
+        ..settings
+    };
+    let config = thin_agent.config(bounds).unwrap();
+    assert!(u32::from(config.walkable_height) + u32::from(config.walkable_climb) <= 255);
+    for invalid in [
+        NavBakeSettings {
+            agent_height: 2.0 / 16.0,
+            ..settings
+        },
+        NavBakeSettings {
+            max_step_height: settings.agent_height,
+            ..settings
+        },
+    ] {
+        assert!(matches!(
+            invalid.config(bounds),
+            Err(NavBakeError::InvalidSettings)
+        ));
+    }
+}
+
+#[test]
+fn static_physics_appends_only_solid_static_colliders_in_entity_order() {
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let mut solids: Vec<_> = (1..=8)
+        .map(|size| {
+            let shape = Collider3d::Cuboid {
+                half_extents: Vec3::splat(size as f32 * 0.1),
+            };
+            (world.spawn(shape.clone()).id(), shape)
+        })
+        .collect();
+    world.entity_mut(solids[0].0).insert(RigidBody3d::Static);
+    let sphere = Collider3d::Sphere { radius: 1.0 };
+    world.spawn((sphere.clone(), Sensor3d));
+    let dynamic = world.spawn((sphere.clone(), RigidBody3d::Dynamic)).id();
+    let kinematic = world.spawn((sphere, RigidBody3d::Kinematic)).id();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    assert_eq!(physics.colliders().count(), solids.len() + 3);
+    for (entity, kind) in [
+        (dynamic, RigidBody3d::Dynamic),
+        (kinematic, RigidBody3d::Kinematic),
+    ] {
+        assert_eq!(
+            physics
+                .colliders()
+                .find(|c| c.entity == entity)
+                .unwrap()
+                .body,
+            kind
+        );
+    }
+    let mut actual = obstacle();
+    let mut expected = actual.clone();
+    solids.sort_unstable_by_key(|(entity, _)| *entity);
+    for (_, shape) in solids {
+        expected
+            .extend_collider(&shape, PhysicsPose3d::IDENTITY)
+            .unwrap();
+    }
+    actual.extend_static_physics(physics).unwrap();
+    assert_eq!(actual.vertices, expected.vertices);
+    assert_eq!(actual.indices, expected.indices);
+}
+
+#[test]
+fn static_physics_restores_the_input_when_a_later_collider_exceeds_the_limit() {
+    let shape = Collider3d::Cuboid {
+        half_extents: Vec3::ONE,
+    };
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn(shape.clone());
+    world.spawn(shape.clone());
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+
+    let mut geometry = NavBakeGeometry::default();
+    geometry
+        .extend_collider(&shape, PhysicsPose3d::IDENTITY)
+        .unwrap();
+    let count = MAX_SOURCE_ROWS - geometry.indices.len();
+    geometry.indices.resize(count, geometry.indices[0]);
+    let vertices = geometry.vertices.clone();
+    assert!(matches!(
+        geometry.extend_static_physics(app.world().resource::<PhysicsWorld3d>()),
+        Err(NavBakeError::TooLarge)
+    ));
+    assert_eq!(geometry.vertices, vertices);
+    assert_eq!(geometry.indices.len(), count);
 }

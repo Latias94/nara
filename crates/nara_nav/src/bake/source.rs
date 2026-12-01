@@ -22,7 +22,7 @@ impl AssetImporter for NavImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.nav-mesh.nnav.v1.rerecast-1.0.0"
+        "nara.nav-mesh.nnav.v1.rerecast-1.0.0.bake-v2"
     }
 
     fn extensions(&self) -> &[&str] {

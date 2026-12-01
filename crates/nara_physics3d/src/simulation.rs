@@ -43,10 +43,11 @@ pub struct PhysicsWorld3d {
     joints: JointState,
 }
 
-/// The authored shape and world pose of a collider from the last completed step.
+/// The shape, world pose, and body type of a collider from the last completed step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColliderGeometry3d<'a> {
     pub entity: Entity,
+    pub body: RigidBody3d,
     pub shape: &'a Collider3d,
     pub pose: PhysicsPose3d,
     pub sensor: bool,
@@ -100,11 +101,19 @@ impl PhysicsWorld3d {
     /// Iterates committed colliders, including sensors.
     pub fn colliders(&self) -> impl Iterator<Item = ColliderGeometry3d<'_>> + '_ {
         self.bodies.iter().filter_map(|(&entity, entry)| {
-            let entry = entry.collider.as_ref()?;
-            let collider = self.native.colliders.get(entry.handle)?;
+            let shape = entry.collider.as_ref()?;
+            let collider = self.native.colliders.get(shape.handle)?;
+            let body = match self.native.bodies[entry.handle].body_type() {
+                RigidBodyType::Fixed => RigidBody3d::Static,
+                RigidBodyType::Dynamic => RigidBody3d::Dynamic,
+                RigidBodyType::KinematicPositionBased | RigidBodyType::KinematicVelocityBased => {
+                    RigidBody3d::Kinematic
+                }
+            };
             Some(ColliderGeometry3d {
                 entity,
-                shape: &entry.spec,
+                body,
+                shape: &shape.spec,
                 pose: PhysicsPose3d::from_native(collider.position()),
                 sensor: collider.is_sensor(),
             })

@@ -161,8 +161,8 @@ if __name__ == "__main__":
     for profile, other in (("2d", "3d"), ("3d", "2d")):
         opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other})$"
         if profile == "2d":
-            opposite += r"|^(?:nara_nav|polyanya)$"
-        desktop = rf"^(?:winit|nara_ui|nara_audio|{native_devices})$"
+            opposite += r"|^nara_nav$"
+        desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{native_devices})$"
         check_dependencies(
             "nara", re.compile(rf"{opposite}|{desktop}|{fret}"),
             "--no-default-features", "--features", profile,
@@ -172,8 +172,15 @@ if __name__ == "__main__":
         )
         check_game_ui("nara", "--no-default-features", "--features", f"full-{profile}")
     navigation = packages("-p", "nara", "--no-default-features", "--features", "full-3d", edges="normal")
-    if not {"nara_nav", "polyanya"} <= navigation:
-        raise SystemExit("full-3d must include cooked navigation and its pathfinding runtime")
+    if "nara_nav" not in navigation:
+        raise SystemExit("full-3d must include cooked navigation")
+    nav_presentation = rf"{fret}|^(?:wgpu|winit|nara_ui|nara_render_.*)$"
+    check_dependencies("nara_nav", re.compile(nav_presentation), "--all-features")
+    check_dependencies("nara_nav", re.compile(
+        rf"{nav_presentation}|^(?:rerecast|polyanya|geo|rayon|ron|serde|nara_physics3d|zstd-sys)$"
+    ))
+    check_dependencies("nara", re.compile(r"^zstd-sys$"), "--target", "wasm32-unknown-unknown",
+                       "--no-default-features", "--features", "nav-3d")
     shader_compiler = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
     for profile in ("2d", "3d", "full-2d", "full-3d"):
         check_dependencies(

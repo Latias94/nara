@@ -9,14 +9,13 @@ description = "Cooked three-dimensional navigation meshes and steering for Nara.
 [dependencies]
 glam.workspace = true
 nara_app.workspace = true
-nara_asset = { workspace = true, features = ["runtime", "cooked"] }
+nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_physics3d = { workspace = true, optional = true }
-polyanya = { version = "=0.18.0", default-features = false }
 rerecast = { version = "=1.0.0", optional = true }
 ron = { workspace = true, optional = true }
-rstar = "0.13"
+rstar.workspace = true
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 

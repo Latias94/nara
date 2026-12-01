@@ -32,20 +32,73 @@ impl NavAgent3d {
     /// Advances by at most `distance` scene units, following turns even when a step spans
     /// several waypoints. The caller applies the result to its transform or motion controller.
     #[must_use]
-    pub fn advance(&mut self, mut position: Vec3, mut distance: f32) -> Vec3 {
-        if !position.is_finite() || !distance.is_finite() || distance < 0.0 {
+    pub fn advance(&mut self, position: Vec3, distance: f32) -> Vec3 {
+        self.follow(position, distance, None)
+    }
+
+    /// Advances in XZ, leaving the caller's ground height to its physics controller. At a
+    /// waypoint, waits for the ground to come within `vertical_tolerance` before moving on.
+    #[must_use]
+    pub fn advance_xz(&mut self, position: Vec3, distance: f32, vertical_tolerance: f32) -> Vec3 {
+        if !vertical_tolerance.is_finite() || vertical_tolerance < 0.0 {
             return position;
         }
+        self.follow(position, distance, Some(vertical_tolerance))
+    }
+
+    fn follow(
+        &mut self,
+        mut position: Vec3,
+        distance: f32,
+        vertical_tolerance: Option<f32>,
+    ) -> Vec3 {
+        if !position.is_finite() || !distance.is_finite() || distance <= 0.0 {
+            return position;
+        }
+        let mut distance = f64::from(distance);
         while let Some(&target) = self.remaining().first() {
-            let offset = target - position;
+            let waypoint = if vertical_tolerance.is_some() {
+                target.with_y(position.y)
+            } else {
+                target
+            };
+            let offset = waypoint.as_dvec3() - position.as_dvec3();
             let remaining = offset.length();
             if distance < remaining {
-                return position + offset * (distance / remaining);
+                return (position.as_dvec3() + offset * (distance / remaining)).as_vec3();
             }
-            position = target;
+            position = waypoint;
+            if vertical_tolerance.is_some_and(|tolerance| (target.y - position.y).abs() > tolerance)
+            {
+                break;
+            }
             self.next += 1;
             distance -= remaining;
         }
         position
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{NavMeshAsset, NavMeshQuery};
+
+    #[test]
+    fn extreme_finite_positions_advance_without_overflow_or_skipping_waypoints() {
+        let mesh = NavMeshAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).unwrap();
+        let route = NavMeshQuery::new(Arc::new(mesh))
+            .unwrap()
+            .find_path(Vec3::ZERO, Vec3::X, 0.0)
+            .unwrap();
+        let start = Vec3::X * f32::MAX;
+        let step = f32::MAX * 0.5;
+        let mut agent = NavAgent3d::default();
+        agent.set_path(route.clone());
+        assert_eq!(agent.advance(start, step), Vec3::X * step);
+        assert_eq!(agent.advance_xz(start, step, 0.1), Vec3::X * step);
+        assert_eq!(agent.remaining(), route.points());
     }
 }

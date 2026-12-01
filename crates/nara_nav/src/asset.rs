@@ -39,27 +39,31 @@ pub enum NavMeshError {
     InvalidTriangle(usize),
     #[error("navigation edge {0:?} is used by overlapping or non-manifold faces")]
     InvalidEdge([u32; 2]),
-    #[error(transparent)]
-    Query(#[from] polyanya::MeshError),
 }
 
 impl NavMeshAsset {
     /// Validates a walkable triangle mesh. Winding is normalized to counterclockwise in XZ.
     /// Use the same vertex indices on both sides of a traversable edge.
-    pub fn new(vertices: Vec<Vec3>, mut triangles: Vec<[u32; 3]>) -> Result<Self, NavMeshError> {
+    pub fn new(
+        mut vertices: Vec<Vec3>,
+        mut triangles: Vec<[u32; 3]>,
+    ) -> Result<Self, NavMeshError> {
         validate_counts(vertices.len(), triangles.len())?;
-        for (index, vertex) in vertices.iter().enumerate() {
+        for (index, vertex) in vertices.iter_mut().enumerate() {
             if !vertex.is_finite() || vertex.abs().max_element() > MAX_COORDINATE {
                 return Err(NavMeshError::InvalidVertex(index));
             }
+            *vertex = vertex.map(|v| if v == 0.0 { 0.0 } else { v });
         }
         let mut edges = BTreeMap::new();
         for (index, triangle) in triangles.iter_mut().enumerate() {
             let [Some(&a), Some(&b), Some(&c)] = triangle.map(|i| vertices.get(i as usize)) else {
                 return Err(NavMeshError::InvalidTriangle(index));
             };
-            let area = (b - a).cross(c - a).y;
-            if area == 0.0 || !area.is_finite() {
+            let area = (b.as_dvec3() - a.as_dvec3())
+                .cross(c.as_dvec3() - a.as_dvec3())
+                .y;
+            if area.abs() <= f64::from(f32::MIN_POSITIVE) {
                 return Err(NavMeshError::InvalidTriangle(index));
             }
             if area > 0.0 {
@@ -182,6 +186,21 @@ fn validate_counts(vertices: usize, triangles: usize) -> Result<(), NavMeshError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_zero_has_one_encoding_and_subnormal_xz_area_is_rejected() {
+        let make = |a, b| NavMeshAsset::new(vec![a, b, Vec3::Z], vec![[0, 1, 2]]);
+        assert_eq!(
+            make(-Vec3::ZERO, Vec3::X).unwrap().encode_cooked(),
+            make(Vec3::ZERO, Vec3::X).unwrap().encode_cooked()
+        );
+        for width in [f32::from_bits(1), f32::MIN_POSITIVE] {
+            assert!(matches!(
+                make(Vec3::ZERO, Vec3::X * width),
+                Err(NavMeshError::InvalidTriangle(0))
+            ));
+        }
+    }
 
     #[test]
     fn wire_roundtrip_and_rejects_bad_shape_before_query_construction() {
