@@ -33,6 +33,7 @@ const UNUSED: &str = "0193a100-1111-7000-8000-000000000006";
 const VALID_SHADER: &str = "fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> { return sampled * tint * material_parameters.color; }";
 
 mod fret;
+mod nav;
 mod wesl;
 
 #[test]

@@ -152,14 +152,16 @@ if __name__ == "__main__":
     fret = r"fret(?:[-_]|$)"
     fret_host = r"fret[-_]host(?:[-_]|$)"
     shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$|{model_parser}|{fret_host}")
-    export_assets = re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image|block_compression|serde_json)$")
+    export_assets = re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image|block_compression|serde_json|rerecast)$")
     native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     check_dependencies(
-        "nara", re.compile(rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_window|nara_audio|nara_ui|wgpu|winit|{native_devices})$"),
+        "nara", re.compile(rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_nav|nara_window|nara_audio|nara_ui|wgpu|winit|{native_devices})$"),
         "--no-default-features", "--features", "headless",
     )
     for profile, other in (("2d", "3d"), ("3d", "2d")):
         opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other})$"
+        if profile == "2d":
+            opposite += r"|^(?:nara_nav|polyanya)$"
         desktop = rf"^(?:winit|nara_ui|nara_audio|{native_devices})$"
         check_dependencies(
             "nara", re.compile(rf"{opposite}|{desktop}|{fret}"),
@@ -169,6 +171,9 @@ if __name__ == "__main__":
             "nara", re.compile(opposite), "--no-default-features", "--features", f"full-{profile}",
         )
         check_game_ui("nara", "--no-default-features", "--features", f"full-{profile}")
+    navigation = packages("-p", "nara", "--no-default-features", "--features", "full-3d", edges="normal")
+    if not {"nara_nav", "polyanya"} <= navigation:
+        raise SystemExit("full-3d must include cooked navigation and its pathfinding runtime")
     shader_compiler = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
     for profile in ("2d", "3d", "full-2d", "full-3d"):
         check_dependencies(

@@ -441,6 +441,9 @@ impl Cooker {
             NpakEntryKind::PropertyAnimation => {
                 PropertyAnimationClip::from_cooked(&bytes).map_err(|error| asset.error(error))?;
             }
+            NpakEntryKind::NavMesh => {
+                nara_nav::NavMeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            }
             NpakEntryKind::Mesh => {
                 let mesh = MeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 if !mesh.morph_targets().is_empty() {

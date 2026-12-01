@@ -24,6 +24,8 @@ pub enum NpakEntryKind {
     FretAtlas = 17,
     /// A complete cooked WGSL module with Fret's `QUAD_SHADER_PRELUDE` prepended.
     FretShader = 18,
+    /// An indexed walkable 3D surface encoded as NNAV.
+    NavMesh = 19,
 }
 
 impl NpakEntryKind {
@@ -47,6 +49,7 @@ impl NpakEntryKind {
             16 => Some(Self::FretBundle),
             17 => Some(Self::FretAtlas),
             18 => Some(Self::FretShader),
+            19 => Some(Self::NavMesh),
             _ => None,
         }
     }

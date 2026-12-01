@@ -177,6 +177,8 @@ impl PluginGroup for DefaultPlugins {
         let plugins = plugins.add_default::<nara_physics2d::Physics2dPlugin>();
         #[cfg(feature = "physics-3d")]
         let plugins = plugins.add_default::<nara_physics3d::Physics3dPlugin>();
+        #[cfg(feature = "nav-3d")]
+        let plugins = plugins.add_default::<nara_nav::Nav3dPlugin>();
 
         #[cfg(all(
             feature = "desktop-winit",

@@ -9,6 +9,8 @@ pub use nara_asset::watch as asset_watch;
 pub use nara_audio as audio;
 #[cfg(feature = "runtime-input")]
 pub use nara_input as input;
+#[cfg(feature = "nav-3d")]
+pub use nara_nav as nav;
 #[cfg(feature = "physics-2d")]
 pub use nara_physics2d as physics2d;
 #[cfg(feature = "physics-3d")]
@@ -106,6 +108,8 @@ pub mod prelude {
         InputDeviceKind, KeyCode, MouseButton, MouseWheel, MouseWheelUnit, PointerState,
         RadialDeadZone, RebindPolicy, TextInput, TouchInput, TouchPhase,
     };
+    #[cfg(feature = "nav-3d")]
+    pub use nara_nav::{Nav3dPlugin, NavAgent3d, NavMeshAsset, NavMeshQuery, NavPath3d};
     #[cfg(feature = "physics-2d")]
     pub use nara_physics2d::CollisionEvent;
     #[cfg(feature = "physics-2d")]
@@ -122,10 +126,10 @@ pub mod prelude {
     #[cfg(feature = "physics-3d")]
     pub use nara_physics3d::{
         Ccd3d, CharacterAutostep3d, CharacterConfig3d, CharacterController3d, CharacterMovement3d,
-        Collider3d, ColliderGeometry3d, CollisionGroups3d, Damping3d, ExternalForce3d,
-        ExternalImpulse3d, GravityScale3d, Joint3d, JointKind3d, LockedAxes3d, Physics3dPlugin,
-        Physics3dSet, PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d,
-        RigidBody3d, Sensor3d, Teleport3d, Velocity3d,
+        Collider3d, ColliderGeometry3d, ColliderMesh3d, CollisionGroups3d, Damping3d,
+        ExternalForce3d, ExternalImpulse3d, GravityScale3d, Joint3d, JointKind3d, LockedAxes3d,
+        Physics3dPlugin, Physics3dSet, PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d,
+        PhysicsWorld3d, RigidBody3d, Sensor3d, Teleport3d, Velocity3d,
     };
     pub use nara_reflect::{RegisterSchema, Schema};
     #[cfg(feature = "runtime-2d")]

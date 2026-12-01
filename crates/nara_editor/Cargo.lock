@@ -3282,6 +3282,7 @@ dependencies = [
  "nara_material_derive",
  "nara_window",
  "pollster 0.4.0",
+ "serde",
  "thiserror 2.0.21",
  "wesl",
  "wgpu",

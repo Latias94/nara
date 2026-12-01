@@ -21,6 +21,8 @@ Organize Nara around the headless core, game runtime, and project and editor lay
 - Build the stock shader library with WESL 0.3 in `nara_render_core` and embed validated WGSL.
   Cook and development source mounts enable `shader-wesl`. Standalone game profiles keep the
   WESL compiler out of their linked dependency graphs. Code-first games can opt in explicitly.
+- `nav-3d` links the cooked `nara_nav` runtime. `full-3d` includes it, and `3d` projects can opt in.
+  The Recast baker is available to Cook and applications that enable `nav-bake`.
 - Keep engine and reference packages at the workspace release version, including standalone
   manifests and local package identities in the active lockfiles. `ci/check_boundaries.py`
   verifies these versions and the runtime dependency graph.
@@ -31,7 +33,7 @@ Organize Nara around the headless core, game runtime, and project and editor lay
 - Keep the old baseline in Git at `legacy/v0-imgui-reference` and `legacy/v0-pre-slim`. Delete
   superseded code when the owning phase retires it. Keep the active feature graph free of `legacy-*`.
 
-Nara v0.1.0 has 25 crates under `crates/`. The main workspace contains 23 of them and the root
+Nara v0.1.0 has 26 crates under `crates/`. The main workspace contains 24 of them and the root
 facade. The standalone editor workspace contains `nara_editor` and `nara_editor_viewport`.
 Keep the facade within 1,500 lines and review regular crates above 30,000 lines. Target cold CI
 under 15 minutes and warm CI under 3 minutes. Maintain one active roadmap, at most 25 active

@@ -15,6 +15,10 @@ use rapier3d::{
 
 use crate::{PhysicsError, native_vector, nonnegative_finite, positive_finite};
 
+mod triangulate;
+
+pub use triangulate::ColliderMesh3d;
+
 /// One collision shape at the entity's origin, with dimensions in scene units.
 ///
 /// A parent can change the world translation. Orientation composes the authored rotations along

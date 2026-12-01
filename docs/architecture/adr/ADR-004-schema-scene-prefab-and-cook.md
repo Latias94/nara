@@ -56,6 +56,9 @@ inspector, prefab overrides, and property animation. Use compact `PackedU16`, `P
 - NMAT3 v3 stores PBR and unlit shading models, clearcoat and sheen parameters, and each
   texture slot's effective UV set and affine transform. Re-cook products from older versions
   of these model, mesh, and material formats.
+- Recast bakes `.nav.ron` recipes to NNAV v1. It stores little-endian XYZ vertices and triangle
+  indices. Shared indexed XYZ edges connect walkable regions, and endpoint projection uses
+  3D proximity to select a floor. Games load the same NNAV product through `NavMeshAsset`.
 - Cook image products to NIMG v2 with an explicit mip count and tightly packed levels. PNGs
   default to RGBA8 and can opt into mip generation. Model textures use a role-appropriate
   filter and may use BC7, BC5, or BC4 when the base extent is block-aligned. A device without

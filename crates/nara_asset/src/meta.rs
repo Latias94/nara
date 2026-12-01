@@ -21,6 +21,8 @@ pub(crate) const SPRITE_ANIMATION_IMPORTER: &str = "nara.sprite-animation";
 #[cfg(any(unix, windows))]
 pub(crate) const PROPERTY_ANIMATION_IMPORTER: &str = "nara.property-animation";
 #[cfg(any(unix, windows))]
+pub(crate) const NAV_MESH_IMPORTER: &str = "nara.nav-mesh";
+#[cfg(any(unix, windows))]
 pub(crate) const SHADER_IMPORTER: &str = "nara.shader";
 #[cfg(any(unix, windows))]
 pub(crate) const WESL_SHADER_IMPORTER: &str = "nara.shader-wesl";

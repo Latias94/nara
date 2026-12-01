@@ -32,6 +32,7 @@ members = [
     "crates/nara_import_baozi",
     "crates/nara_input",
     "crates/nara_material_derive",
+    "crates/nara_nav",
     "crates/nara_project",
     "crates/nara_physics",
     "crates/nara_physics2d",
@@ -64,6 +65,7 @@ nara_editor_core = { path = "crates/nara_editor_core" }
 nara_import_baozi = { path = "crates/nara_import_baozi" }
 nara_input = { path = "crates/nara_input" }
 nara_material_derive = { path = "crates/nara_material_derive" }
+nara_nav = { path = "crates/nara_nav" }
 nara_physics = { path = "crates/nara_physics" }
 nara_physics2d = { path = "crates/nara_physics2d" }
 nara_physics3d = { path = "crates/nara_physics3d" }
@@ -128,6 +130,7 @@ nara_audio = { workspace = true, optional = true }
 nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
+nara_nav = { workspace = true, optional = true }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true }
@@ -147,7 +150,7 @@ headless = ["runtime-core", "replay"]
 2d = ["physics-2d", "render-2d"]
 3d = ["physics-3d", "render-3d", "runtime-input"]
 full-2d = ["2d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
-full-3d = ["3d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
+full-3d = ["3d", "nav-3d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
 runtime-core = [
     "dep:nara_app",
     "nara_app/diagnostics",
@@ -200,6 +203,8 @@ audio-device = ["audio", "nara_audio/device"]
 audio-pipewire = ["audio-device", "nara_audio/pipewire"]
 physics-2d = ["runtime-2d", "dep:nara_physics2d"]
 physics-3d = ["scene-3d", "dep:nara_physics3d", "nara_render_3d?/physics"]
+nav-3d = ["scene-3d", "dep:nara_nav"]
+nav-bake = ["nav-3d", "nara_nav/nav-bake"]
 gamepad = ["runtime-input", "nara_input/gamepad"]
 render-wgpu = ["runtime-window", "dep:nara_render_core", "nara_render_core/wgpu", "nara_render_2d?/wgpu"]
 serde = [

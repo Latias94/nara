@@ -25,7 +25,7 @@ use thiserror::Error;
 pub use character::{
     CharacterAutostep3d, CharacterConfig3d, CharacterController3d, CharacterMovement3d,
 };
-pub use collider::{Collider3d, CollisionGroups3d, PhysicsMaterial3d};
+pub use collider::{Collider3d, ColliderMesh3d, CollisionGroups3d, PhysicsMaterial3d};
 pub use dynamics::{
     Ccd3d, Damping3d, ExternalForce3d, ExternalImpulse3d, GravityScale3d, LockedAxes3d, Velocity3d,
 };

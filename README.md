@@ -51,11 +51,13 @@ Choose a profile with `--no-default-features --features <profile>` when building
 | `2d` | 2D runtime, input, Rapier 2D, sprites, tiles, and WGPU rendering |
 | `3d` | 3D runtime, input, Rapier 3D, cameras, and WGPU PBR rendering |
 | `full-2d` | 2D profile, Winit, game HUD, cooked scenes, replay, `audio-pipewire`, and gamepads |
-| `full-3d` | 3D profile, Winit, game HUD, cooked scenes, replay, `audio-pipewire`, and gamepads |
+| `full-3d` | 3D profile, Winit, game HUD, cooked scenes and navigation, replay, `audio-pipewire`, and gamepads |
 | `audio-device` | Native device audio, with ALSA on Linux |
 | `audio-pipewire` | Device audio with native PipeWire and fallback to ALSA on Linux |
 | `presentation-ui` | Built-in WGPU HUD presentation. Enables `render-wgpu`. |
 | `shader-wesl` | Development and code-first compilation of modular WESL shaders |
+| `nav-3d` | Cooked 3D navigation meshes, height-aware routing, and waypoint steering |
+| `nav-bake` | Recast baking for `.nav.ron` recipes and code-first collider or mesh inputs |
 
 Use `nara::prelude::*` for common game types. The renderer modules are `nara::render2d` and
 `nara::render3d`. Use `nara::render_core` for shared frame types and `nara::render_wgpu` for
@@ -69,6 +71,12 @@ mounts can register `render2d::material::register_wesl_importers` and watch entr
 The `shader-authoring` feature also exposes `render_core::shader::register_post_process_wesl_importer`
 for projects that only need the `.post.wesl` importer.
 The archive stores WGSL. See the [shader architecture](docs/architecture/adr/ADR-003-shared-gpu-rendering-and-color.md#shader-modules).
+
+For navigation, add a `.nav.ron` recipe to the delivery assets. The
+[Relay Vault recipe](reference-game-3d/assets/vault.nav.ron) defines agent clearance and static
+geometry. Cook stores an NNAV product. Load it as `NavMeshAsset`, build a `NavMeshQuery` from it,
+and pass the resulting paths to `NavAgent3d`. A game can use `nav-bake` to generate the same
+product from static colliders or render meshes in code.
 
 ## Quick Start
 

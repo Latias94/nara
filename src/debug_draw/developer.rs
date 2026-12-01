@@ -52,9 +52,44 @@ fn extract_geometry(world: &mut World) {
             if layers.skeletons {
                 skeletons(&mut geometry.three_d, _world);
             }
+            #[cfg(feature = "nav-3d")]
+            if layers.navigation {
+                navigation(&mut geometry.three_d, _world);
+            }
             let _ = layers;
         },
     );
+}
+
+#[cfg(feature = "nav-3d")]
+fn navigation(draw: &mut super::DebugDraw3d, world: &World) {
+    use nara_core::{Color, Vec3};
+    use nara_nav::{NavAgent3d, NavMeshQuery};
+    use nara_scene::spatial::GlobalTransform3d;
+
+    const LIFT: Vec3 = Vec3::new(0.0, 0.025, 0.0);
+    if let Some(mesh) = world
+        .get_resource::<NavMeshQuery>()
+        .and_then(NavMeshQuery::mesh)
+    {
+        for ([a, b], portal) in mesh.edges() {
+            let color = if portal {
+                Color::rgb(0.08, 0.56, 0.54)
+            } else {
+                Color::rgb(0.22, 0.96, 0.61)
+            };
+            draw.line(a + LIFT, b + LIFT, color);
+        }
+    }
+    if let Some(mut agents) = world.try_query::<(&GlobalTransform3d, &NavAgent3d)>() {
+        for (pose, agent) in agents.iter(world) {
+            let mut start = pose.translation();
+            for &end in agent.remaining() {
+                draw.line(start + LIFT, end + LIFT, Color::rgb(1.0, 0.75, 0.21));
+                start = end;
+            }
+        }
+    }
 }
 
 #[cfg(feature = "render-3d")]
