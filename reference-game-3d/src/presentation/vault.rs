@@ -114,7 +114,9 @@ impl Parts {
         center: Vec3,
         size: Vec3,
     ) -> Entity {
-        spawn_part(world, parent, &self.cube, material, center, size)
+        let entity = spawn_part(world, parent, &self.cube, material, center, size);
+        world.entity_mut(entity).insert(OutlineGeometry::Occluder);
+        entity
     }
 }
 
@@ -166,8 +168,7 @@ fn spawn_structure(world: &mut World, root: Entity, parts: &Parts) {
         signals,
         ..
     } = parts;
-    let floor = parts.block(world, root, deck, FLOOR_CENTER, FLOOR_HALF * 2.0);
-    world.entity_mut(floor).insert(OutlineGeometry::Occluder);
+    parts.block(world, root, deck, FLOOR_CENTER, FLOOR_HALF * 2.0);
     for row in -5..=5 {
         parts.block(
             world,
@@ -203,8 +204,7 @@ fn spawn_structure(world: &mut World, root: Entity, parts: &Parts) {
         }
     }
     for (center, half) in WALLS {
-        let wall = parts.block(world, root, frame, center, half * 2.0);
-        world.entity_mut(wall).insert(OutlineGeometry::Occluder);
+        parts.block(world, root, frame, center, half * 2.0);
         parts.block(
             world,
             root,
@@ -214,16 +214,14 @@ fn spawn_structure(world: &mut World, root: Entity, parts: &Parts) {
         );
     }
 
-    let ridge = parts.block(world, root, steel, RIDGE_CENTER, RIDGE_HALF * 2.0);
-    world.entity_mut(ridge).insert(OutlineGeometry::Occluder);
-    let station = parts.block(
+    parts.block(world, root, steel, RIDGE_CENTER, RIDGE_HALF * 2.0);
+    parts.block(
         world,
         root,
         frame,
         DRONE_STATION_CENTER,
         DRONE_STATION_HALF * 2.0,
     );
-    world.entity_mut(station).insert(OutlineGeometry::Occluder);
     parts.block(
         world,
         root,
@@ -273,8 +271,7 @@ fn spawn_gate(world: &mut World, gate: Entity, parts: &Parts) {
         signals,
         ..
     } = parts;
-    let door = parts.block(world, gate, frame, Vec3::ZERO, GATE_HALF * 2.0);
-    world.entity_mut(door).insert(OutlineGeometry::Occluder);
+    parts.block(world, gate, frame, Vec3::ZERO, GATE_HALF * 2.0);
     for rib in -2..=2 {
         for face in [-1.0, 1.0] {
             let center = Vec3::new(0.0, rib as f32 * 0.31, face * GATE_HALF.z);
@@ -365,14 +362,13 @@ fn spawn_relay(world: &mut World, relay: Entity, parts: &Parts) {
         Vec3::new(0.0, -0.63, -0.15),
         Vec3::new(0.26, 0.93, 0.26),
     );
-    let housing = parts.block(
+    parts.block(
         world,
         relay,
         frame,
         Vec3::new(0.0, 0.0, -0.10),
         Vec3::new(0.58, 0.60, 0.26),
     );
-    world.entity_mut(housing).insert(OutlineGeometry::Occluder);
     let lens = spawn_part(
         world,
         relay,

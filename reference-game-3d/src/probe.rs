@@ -6,7 +6,10 @@ use std::{
 
 use nara::{
     app::FixedTime,
-    ecs::bevy_ecs::message::{MessageCursor, Messages},
+    ecs::{
+        NonSend,
+        bevy_ecs::message::{MessageCursor, Messages},
+    },
     input::ButtonTransitionPhase,
     prelude::*,
     render_core::{ExtractedViews, RenderFrameBuilder, RenderFrameTarget},
@@ -45,6 +48,8 @@ pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
         Last,
         move |presentation: Res<DesktopPresentation>,
               terminal: Res<terminal::TerminalProbe>,
+              ui: NonSend<Ui>,
+              surfaces: Res<crate::presentation::hud::VaultUi>,
               mut exit: ResMut<AppExitRequests>| {
             if !terminal.passed() {
                 if Instant::now() >= deadline {
@@ -65,6 +70,19 @@ pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
                     && frame.world_instances > 10
                     && frame.work.created_buffer_calls == 0
                     && frame.work.created_texture_calls == 0
+                    && surfaces.hud.is_some_and(|hud| {
+                        [surfaces.terminal, hud].into_iter().all(|id| {
+                            ui.presentation(id).is_some_and(|surface| {
+                                let work = surface.work;
+                                surface.window == frame.window
+                                    && surface.frame_index == frame.frame_index
+                                    && work.new_buffers == 0
+                                    && work.new_textures == 0
+                                    && work.instance_upload_bytes == 0
+                                    && work.atlas_upload_bytes == 0
+                            })
+                        })
+                    })
                 {
                     warm_frames += 1;
                 } else {

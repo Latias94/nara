@@ -143,6 +143,9 @@ pub(crate) struct Pulse;
 #[derive(Message)]
 pub(crate) struct PulseFired(pub(crate) Vec3);
 
+#[derive(Message)]
+pub(crate) struct RunRestarted;
+
 #[derive(Clone, Copy)]
 struct ActivePulse {
     entity: Entity,
@@ -189,6 +192,7 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
     world.insert_resource(Run::new(actors));
     world.insert_resource(PlayerController(controller));
     app.add_message::<PulseFired>()?
+        .add_message::<RunRestarted>()?
         .configure_sets(
             CoreStage::FixedUpdate,
             Physics3dSet::Step.run_if(physics_active),
@@ -347,7 +351,7 @@ fn advance_run(
     mut run: ResMut<Run>,
     mut transforms: Query<&mut Transform3d>,
     mut joints: Query<&mut Joint3d>,
-    mut fired: MessageWriter<PulseFired>,
+    (mut fired, mut restarted): (MessageWriter<PulseFired>, MessageWriter<RunRestarted>),
 ) -> Result<(), BevyError> {
     let Actors {
         player, gate, cell, ..
@@ -378,6 +382,7 @@ fn advance_run(
             held_buttons: run.held_buttons,
             ..Run::new(run.actors)
         };
+        restarted.write(RunRestarted);
         return Ok(());
     }
     if pause && run.phase != Phase::Won {

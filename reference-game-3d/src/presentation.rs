@@ -1,16 +1,17 @@
-use std::{
-    error::Error,
-    f32::consts::{PI, TAU},
-};
+use std::f32::consts::{PI, TAU};
 
 use nara::{
     core::camera::rh::view::look_to_mat4,
+    ecs::{bevy_ecs::schedule::common_conditions::on_message, schedule::IntoScheduleConfigs},
     prelude::*,
     render_wgpu::post_process::{Bloom2d, BloomMode, HdrSettings, PostProcess2d, ToneMapping},
     render3d::{Fog3d, FogMode3d, GtaoSettings},
 };
 
-use crate::simulation::{GATE_CENTER, Run};
+use crate::{
+    GameResult,
+    simulation::{AdvanceRun, GATE_CENTER, Run, RunRestarted},
+};
 
 mod audio;
 pub(crate) mod hud;
@@ -18,11 +19,11 @@ mod outline;
 mod vault;
 
 pub(crate) use audio::verify as verify_audio;
-pub(crate) use outline::ObjectiveMask;
+pub(crate) use outline::{ObjectiveMask, OutlineGeometry};
 pub(crate) use vault::PulseSparks;
 
 const CAMERA_OFFSET: Vec3 = Vec3::new(1.9, 8.0, 9.9);
-const CAMERA_PIVOT: Vec3 = Vec3::new(0.0, 0.15, -1.35);
+const CAMERA_PIVOT: Vec3 = Vec3::new(0.0, 0.15, 0.0);
 const TERMINAL_POSITION: Vec3 = Vec3::new(2.53, 1.76, GATE_CENTER.z + 0.23);
 const TERMINAL_SIZE: Vec2 = Vec2::new(1.52, 0.76);
 
@@ -31,7 +32,19 @@ pub(crate) fn install(
     target: RenderTarget,
     source: &RuntimeAssetSource,
     audio: bool,
-) -> Result<(), Box<dyn Error>> {
+) -> GameResult<()> {
+    let camera = install_camera(app, target)?;
+    vault::install(app)?;
+    hud::install(app, target)?;
+    outline::install(app, camera, target)?;
+    if audio {
+        audio::install(app, source, camera)?;
+        crate::pilot::install_footstep_audio(app)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<Entity> {
     let world = app.world_mut()?;
     let player = world
         .get_resource::<Run>()
@@ -43,8 +56,13 @@ pub(crate) fn install(
         .ok_or("Relay Vault player has no transform")?;
     let camera_position = player_transform.translation + CAMERA_PIVOT + CAMERA_OFFSET;
     let mut arm = SpringArmCamera3d::new(player, CAMERA_OFFSET);
+    // Keep the sweep origin inside the player capsule even when rounding a wall or gate.
     arm.pivot_offset = CAMERA_PIVOT;
-    arm.collision = Some(SpringArmCollision3d::default());
+    arm.follow_damping = 0.0;
+    arm.collision = Some(SpringArmCollision3d {
+        padding: 0.02,
+        ..Default::default()
+    });
     let environment = vault_environment()?;
     world.insert_resource(HdrSettings {
         tone_mapping: ToneMapping::Aces,
@@ -95,14 +113,18 @@ pub(crate) fn install(
             environment,
         ))
         .id();
-    vault::install(app)?;
-    hud::install(app, target)?;
-    outline::install(app, camera, target)?;
-    if audio {
-        audio::install(app, source, camera)?;
-        crate::pilot::install_footstep_audio(app)?;
-    }
-    Ok(())
+    app.add_systems(
+        FixedUpdate,
+        (move |mut arms: Query<&mut SpringArmCamera3d>| {
+            if let Ok(mut arm) = arms.get_mut(camera) {
+                arm.reset();
+            }
+        })
+        .in_set(FixedUpdateSet::Prepare)
+        .after(AdvanceRun)
+        .run_if(on_message::<RunRestarted>),
+    )?;
+    Ok(camera)
 }
 
 fn look_rotation(direction: Vec3) -> Quat {

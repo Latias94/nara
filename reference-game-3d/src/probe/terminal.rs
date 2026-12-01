@@ -40,9 +40,22 @@ enum Stage {
     PrepareBlocker,
     WaitForPause,
     ScreenClick(Click),
-    ResetPauseKey { window: WindowId, tick: u64 },
+    ResetPauseKey {
+        window: WindowId,
+        tick: u64,
+    },
     WaitForResume,
     OccludedClick(Click),
+    ShortRangeClick {
+        click: Click,
+        camera: Entity,
+        previous: RayPick3d,
+    },
+    NoPickClick {
+        click: Click,
+        camera: Entity,
+        previous: RayPick3d,
+    },
     WaitForRemoval(Entity),
     TerminalClick(Click),
     WaitForEscape(u64),
@@ -88,6 +101,7 @@ struct Presented<'w, 's> {
     views: Res<'w, ExtractedViews>,
     windows: Query<'w, 's, &'static Window>,
     pointer: WorldPointer<'w, 's>,
+    cameras: Query<'w, 's, &'static RayPick3d>,
 }
 
 impl Presented<'_, '_> {
@@ -336,6 +350,48 @@ impl TerminalProbe {
                 if run.phase != Phase::ChargeGate {
                     return Err("the occluded click activated the terminal".into());
                 }
+                let camera = presented
+                    .pointer
+                    .ray_3d(click.window, click.logical)
+                    .ok_or("the presented terminal ray disappeared")?
+                    .camera;
+                let previous = *presented
+                    .cameras
+                    .get(camera)
+                    .map_err(|_| "missing gameplay pick settings")?;
+                commands.entity(camera).insert(RayPick3d {
+                    max_distance: 0.0,
+                    ..previous
+                });
+                input.click(click);
+                Stage::ShortRangeClick {
+                    click,
+                    camera,
+                    previous,
+                }
+            }
+            Stage::ShortRangeClick {
+                click,
+                camera,
+                previous,
+            } => {
+                input.receipt(click, terminal).verify(false, &[], 0)?;
+                commands.entity(camera).remove::<RayPick3d>();
+                input.click(click);
+                Stage::NoPickClick {
+                    click,
+                    camera,
+                    previous,
+                }
+            }
+            Stage::NoPickClick {
+                click,
+                camera,
+                previous,
+            } => {
+                input.receipt(click, terminal).verify(false, &[], 0)?;
+                commands.entity(camera).insert(previous);
+                let blocker = self.blocker.ok_or("the probe collider is missing")?;
                 commands.entity(blocker).despawn();
                 self.blocker = None;
                 Stage::WaitForRemoval(blocker)

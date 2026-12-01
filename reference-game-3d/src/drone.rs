@@ -2,20 +2,21 @@ use std::sync::Arc;
 
 use nara::{
     asset::model::{Material3dAsset, Material3dDescriptor},
-    ecs::schedule::IntoScheduleConfigs,
+    ecs::{bevy_ecs::message::MessageReader, schedule::IntoScheduleConfigs},
     prelude::*,
     render3d::geometry,
 };
 
 use crate::{
     GameResult,
-    simulation::{AdvanceRun, Phase, Run},
+    presentation::OutlineGeometry,
+    simulation::{AdvanceRun, Phase, Run, RunRestarted},
 };
 
-const VAULT_NAV: &str = "0193f300-657f-7000-8000-000000000006";
+pub(crate) const VAULT_NAV: &str = "0193f300-657f-7000-8000-000000000006";
 const HOVER: Vec3 = Vec3::new(0.0, 0.62, 0.0);
 const PATROL_SPEED: f32 = 1.35;
-const STOPS: [Vec3; 3] = [
+pub(crate) const STOPS: [Vec3; 3] = [
     Vec3::new(1.28, 0.0, 3.2),
     Vec3::new(2.52, 0.0, 5.55),
     Vec3::new(-1.65, 0.0, 5.45),
@@ -23,6 +24,21 @@ const STOPS: [Vec3; 3] = [
 
 #[derive(Resource)]
 struct Patrol(Vec<NavPath3d>);
+
+impl Patrol {
+    fn start(&self) -> (MaintenanceDrone, NavAgent3d, Transform3d) {
+        let first = &self.0[0];
+        let point = first.points()[0];
+        let mut agent = NavAgent3d::default();
+        agent.set_path(first.clone());
+        let pose = Transform3d {
+            translation: point + HOVER,
+            scale: Vec3::new(1.0, 0.50, 1.12),
+            ..Default::default()
+        };
+        (MaintenanceDrone { point, leg: 0 }, agent, pose)
+    }
+}
 
 #[derive(Component)]
 pub(crate) struct MaintenanceDrone {
@@ -46,18 +62,11 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
         })?;
         routes.push(route);
     }
-    let point = routes[0].points()[0];
-    let mut agent = NavAgent3d::default();
-    agent.set_path(routes[0].clone());
+    let routes = Patrol(routes);
     world.spawn((
         Name::new("Patrolling maintenance drone"),
-        MaintenanceDrone { point, leg: 0 },
-        agent,
-        Transform3d {
-            translation: point + HOVER,
-            scale: Vec3::new(1.0, 0.50, 1.12),
-            ..Default::default()
-        },
+        routes.start(),
+        OutlineGeometry::Occluder,
         Mesh3d(geometry::sphere(0.24, 20, 12)?),
         StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
             base_color: Color::rgb(0.18, 0.50, 0.60),
@@ -68,10 +77,10 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
         })?)),
     ));
     world.insert_resource(navigation);
-    world.insert_resource(Patrol(routes));
+    world.insert_resource(routes);
     app.add_systems(
         FixedUpdate,
-        patrol.in_set(FixedUpdateSet::Finalize).after(AdvanceRun),
+        patrol.in_set(FixedUpdateSet::Prepare).after(AdvanceRun),
     )?;
     Ok(())
 }
@@ -80,8 +89,16 @@ fn patrol(
     time: Res<FixedTime>,
     run: Res<Run>,
     routes: Res<Patrol>,
+    mut restarts: MessageReader<RunRestarted>,
     mut drones: Query<(&mut MaintenanceDrone, &mut NavAgent3d, &mut Transform3d)>,
 ) {
+    if !restarts.is_empty() {
+        restarts.clear();
+        for (mut drone, mut agent, mut pose) in &mut drones {
+            (*drone, *agent, *pose) = routes.start();
+        }
+        return;
+    }
     if run.paused || run.phase == Phase::Won {
         return;
     }

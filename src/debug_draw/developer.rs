@@ -1,5 +1,5 @@
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_ecs::World;
+use nara_ecs::{IntoScheduleConfigs, World};
 use nara_render_core::gpu::DeveloperDebugGeometry;
 
 use super::DebugDrawLayers;
@@ -15,7 +15,10 @@ impl Plugin for DeveloperGeometryPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.add_systems(CoreStage::Extract, extract_geometry)?;
+        let extract = extract_geometry.after(nara_scene::spatial::propagate_spatial);
+        #[cfg(feature = "scene-3d")]
+        let extract = extract.after(nara_scene::spatial::propagate_spatial_3d);
+        app.add_systems(CoreStage::Extract, extract)?;
         Ok(())
     }
 }
@@ -68,6 +71,15 @@ fn navigation(draw: &mut super::DebugDraw3d, world: &World) {
     use nara_scene::spatial::GlobalTransform3d;
 
     const LIFT: Vec3 = Vec3::new(0.0, 0.025, 0.0);
+    if let Some(mut agents) = world.try_query::<(&GlobalTransform3d, &NavAgent3d)>() {
+        for (pose, agent) in agents.iter(world) {
+            let mut start = pose.translation();
+            for &end in agent.remaining() {
+                draw.line(start + LIFT, end + LIFT, Color::rgb(1.0, 0.75, 0.21));
+                start = end;
+            }
+        }
+    }
     if let Some(mesh) = world
         .get_resource::<NavMeshQuery>()
         .and_then(NavMeshQuery::mesh)
@@ -79,15 +91,6 @@ fn navigation(draw: &mut super::DebugDraw3d, world: &World) {
                 Color::rgb(0.22, 0.96, 0.61)
             };
             draw.line(a + LIFT, b + LIFT, color);
-        }
-    }
-    if let Some(mut agents) = world.try_query::<(&GlobalTransform3d, &NavAgent3d)>() {
-        for (pose, agent) in agents.iter(world) {
-            let mut start = pose.translation();
-            for &end in agent.remaining() {
-                draw.line(start + LIFT, end + LIFT, Color::rgb(1.0, 0.75, 0.21));
-                start = end;
-            }
         }
     }
 }

@@ -21,8 +21,9 @@ See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), 
 - UUID sidecars identify assets. Baozi imports glTF, GLB, OBJ, PLY, and STL, with atomic hot reload
   and BC4, BC5, and BC7 mip baking. Adapters without BC support use CPU decoding. The `nara` CLI provides
   `new`, `check`, `schema`, `play`, `cook`, and `export`.
-- `nara_ui` supplies a built-in game HUD. A separate example hosts Fret's GPU renderer. The native
-  Open-GPUI editor provides a WGPU scene view, dockable panels, schema editing, and supervised Play.
+- `nara_ui` mounts hostless Fret documents as screen HUDs, offscreen images, and interactive 3D
+  panels. They share the game's input routing and WGPU device. The native Open-GPUI editor provides
+  a WGPU scene view, dockable panels, schema editing, and supervised Play.
 
 ## Platform Support Matrix
 

@@ -25,7 +25,7 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Renders the active objective and the level geometry that can occlude it into a mask.
 #[derive(Component)]
-pub(super) enum OutlineGeometry {
+pub(crate) enum OutlineGeometry {
     Occluder,
     Objective(Phase),
 }
@@ -68,6 +68,7 @@ pub(super) fn install(app: &mut App, camera: Entity, target: RenderTarget) -> Ga
 fn resize_mask(
     mask: Res<ObjectiveMask>,
     primary: Option<Res<PrimaryWindowId>>,
+    canvas: Option<Res<WorldCanvas>>,
     windows: Query<&Window>,
     mut targets: ResMut<RenderImageTargets>,
 ) {
@@ -77,7 +78,8 @@ fn resize_mask(
             .window_id(primary.map(|primary| primary.0))
             .and_then(|id| {
                 let resolution = windows.iter().find(|window| window.id == id)?.resolution;
-                Extent2d::new(resolution.physical_width, resolution.physical_height)
+                let extent = Extent2d::new(resolution.physical_width, resolution.physical_height)?;
+                Some(canvas.as_ref().map_or(extent, |canvas| canvas.extent()))
             }),
     };
     let Some(packet) = extent.and_then(|extent| RenderImagePacket::new(mask.image, extent).ok())
@@ -102,7 +104,7 @@ struct MaskPass {
     camera: Entity,
     vertices: Vec<[f32; 4]>,
     occluders: u32,
-    pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pipeline: Option<(wgpu::Device, wgpu::TextureFormat, wgpu::RenderPipeline)>,
 }
 
 impl RenderPass for MaskPass {
@@ -192,11 +194,15 @@ impl RenderPass for MaskPass {
         if self
             .pipeline
             .as_ref()
-            .is_none_or(|(cached, _)| *cached != format)
+            .is_none_or(|(device, cached, _)| device != context.device || *cached != format)
         {
-            self.pipeline = Some((format, pipeline(context.device, format)));
+            self.pipeline = Some((
+                context.device.clone(),
+                format,
+                pipeline(context.device, format),
+            ));
         }
-        let (_, pipeline) = self
+        let (_, _, pipeline) = self
             .pipeline
             .as_ref()
             .expect("selection pipeline was created");
@@ -284,7 +290,10 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderP
             compilation_options: Default::default(),
             targets: &[Some(format.into())],
         }),
-        primitive: Default::default(),
+        primitive: wgpu::PrimitiveState {
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH,
             depth_write_enabled: Some(true),
