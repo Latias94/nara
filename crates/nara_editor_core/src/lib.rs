@@ -11,6 +11,7 @@ pub mod play;
 mod project;
 pub mod value_draft;
 pub mod viewport;
+pub mod viewport3d;
 
 pub use document::{
     EditorCommand, EditorDocument, EditorError, EditorGesture, EditorSession, PrefabFieldOverride,
