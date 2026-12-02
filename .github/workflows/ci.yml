@@ -353,10 +353,22 @@ jobs:
           workspaces: . -> target
       - run: cargo check -p nara --locked --no-default-features --features runtime-core --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features headless --lib --target wasm32-unknown-unknown
+      - run: cargo check -p nara --locked --no-default-features --features 2d --lib --target wasm32-unknown-unknown
+      - run: cargo check -p nara --locked --no-default-features --features 3d --lib --target wasm32-unknown-unknown
+      - run: cargo check -p nara --locked --no-default-features --features full-2d --lib --target wasm32-unknown-unknown
+      - run: cargo check -p nara --locked --no-default-features --features full-3d --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara_scene --locked --no-default-features --features runtime --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara_nav --locked --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features nav-3d --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features shader-wesl --lib --target wasm32-unknown-unknown
+      - name: Check Night Relay on Wasm
+        run: cargo check --manifest-path reference-game/Cargo.toml --locked --no-default-features --features desktop --bin game --target wasm32-unknown-unknown
+      - name: Check Relay Vault on Wasm
+        run: cargo check --manifest-path reference-game-3d/Cargo.toml --locked --no-default-features --features desktop --bin relay-vault --target wasm32-unknown-unknown
+      - name: Check a generated starter on Wasm
+        run: |
+          cargo run --locked -p nara_project --no-default-features --features workflow -- new "$RUNNER_TEMP/wasm-game" --package wasm-game --nara-checkout .
+          cargo check --manifest-path "$RUNNER_TEMP/wasm-game/Cargo.toml" --no-default-features --features desktop --bin game --target wasm32-unknown-unknown
 
   clippy:
     name: Clippy (${{ matrix.project }})

@@ -13,13 +13,18 @@ use crate::{
     simulation::{AdvanceRun, GATE_CENTER, Run, RunRestarted},
 };
 
+#[cfg_attr(target_arch = "wasm32", path = "presentation/web_audio.rs")]
 mod audio;
 pub(crate) mod hud;
 mod outline;
 mod vault;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use audio::verify as verify_audio;
-pub(crate) use outline::{ObjectiveMask, OutlineGeometry};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use outline::ObjectiveMask;
+pub(crate) use outline::OutlineGeometry;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use vault::PulseSparks;
 
 const CAMERA_OFFSET: Vec3 = Vec3::new(1.9, 8.0, 9.9);

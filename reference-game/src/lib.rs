@@ -76,7 +76,14 @@ mod campaign;
 pub mod desktop;
 #[cfg(all(feature = "simulation", feature = "source"))]
 pub mod headless;
-#[cfg(all(feature = "simulation", any(feature = "source", feature = "desktop")))]
+#[cfg(all(
+    feature = "simulation",
+    any(
+        feature = "source",
+        all(feature = "desktop", not(target_arch = "wasm32")),
+        test
+    )
+))]
 mod route;
 #[cfg(any(
     feature = "schema",

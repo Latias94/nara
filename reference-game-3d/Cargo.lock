@@ -322,7 +322,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-time",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -992,7 +992,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2149,12 +2149,15 @@ name = "nara_asset"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "js-sys",
  "lz4_flex",
  "nara_app",
  "nara_core",
  "nara_ecs",
+ "ruzstd",
  "thiserror 2.0.21",
  "uuid",
+ "wasm-bindgen",
  "zstd",
 ]
 
@@ -2169,10 +2172,13 @@ dependencies = [
  "nara_core",
  "nara_reflect",
  "nara_scene",
+ "send_wrapper",
  "symphonia",
  "symphonia-metadata",
  "symphonia-opus",
  "thiserror 2.0.21",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -2349,10 +2355,12 @@ name = "nara_render_core"
 version = "0.1.0"
 dependencies = [
  "bcdec_rs",
+ "bevy_platform",
  "blake3",
  "bytemuck",
  "encase",
  "glam 0.33.12",
+ "js-sys",
  "naga",
  "nara_app",
  "nara_asset",
@@ -2362,6 +2370,8 @@ dependencies = [
  "nara_window",
  "pollster",
  "thiserror 2.0.21",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wesl",
  "wgpu",
 ]
@@ -2410,12 +2420,16 @@ name = "nara_window"
 version = "0.1.0"
 dependencies = [
  "bevy_ecs",
+ "bevy_platform",
+ "js-sys",
  "nara_app",
  "nara_core",
  "nara_ecs",
  "nara_input",
  "raw-window-handle",
  "thiserror 2.0.21",
+ "wasm-bindgen",
+ "web-sys",
  "windows-sys 0.61.2",
  "winit",
 ]
@@ -3491,7 +3505,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3499,6 +3513,15 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a252f5e20f038fe7b4ea53e073e65398d652c864cc162fc77c56c2f13717b888"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "safe_arch"
@@ -3968,7 +3991,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4158,6 +4181,12 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typeid"
@@ -4724,7 +4753,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

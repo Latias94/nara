@@ -1,3 +1,5 @@
+#[cfg(any(not(target_arch = "wasm32"), test))]
+use nara::ui::UiId;
 use nara::{
     app::RuntimeTimeSettings,
     audio::AudioBusId,
@@ -10,7 +12,7 @@ use nara::{
     },
     input::{InputSeatId, InputWindowId},
     prelude::*,
-    ui::{FretAction, UiActionEvent, UiId, UiValue, core::EditPhase},
+    ui::{FretAction, UiActionEvent, UiValue, core::EditPhase},
 };
 
 use crate::{
@@ -135,6 +137,7 @@ impl MenuFlow {
         self.sync_view = true;
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(super) fn ui_id(&self) -> Option<UiId> {
         self.view.as_ref().map(View::id)
     }

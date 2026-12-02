@@ -1,6 +1,8 @@
 //! Winit and WGPU presentation for Night Relay.
 
-use std::{error::Error, io, path::Path};
+use std::error::Error;
+#[cfg(not(target_arch = "wasm32"))]
+use std::{io, path::Path};
 
 use nara::{
     app::{FrameCleanup, FrameIntent, FrameIntentSet},
@@ -11,33 +13,45 @@ use nara::{
     },
     input::{ActionPhase, InputBinding},
     prelude::*,
-    render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
     render2d::{animation::SpriteAnimationUpdateSet, sprite::SpriteSourceHydrationSet},
-    save::{SaveError, SaveStore},
     scene::spatial::propagate_spatial,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use nara::{
+    render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
+    save::{SaveError, SaveStore},
     ui::{Ui, UiPresentation},
     window::WindowId,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::campaign::{PROGRESS_SLOT, SaveSnapshot};
 use crate::{
     GamePlugin, PilotInput, TITLE, WINDOW_SIZE,
     audio::MENU_BUS,
-    campaign::{Campaign, PROGRESS_SLOT, SaveSnapshot, Sector, resolve_switch},
+    campaign::{Campaign, Sector, resolve_switch},
     scene_roles::register_scene_roles,
     simulation::{ArenaInstance, GameplayActive, gameplay_active},
 };
 
-#[cfg(feature = "source")]
+#[cfg(all(feature = "source", not(target_arch = "wasm32")))]
 mod editor_play;
 mod fonts;
 mod hud;
 mod menu;
+#[cfg(not(target_arch = "wasm32"))]
 mod probe;
-#[cfg(feature = "hot-reload")]
+#[cfg(all(feature = "hot-reload", not(target_arch = "wasm32")))]
 mod reload;
 mod settings;
 mod world;
 
+#[cfg(target_arch = "wasm32")]
+pub fn web_app() -> Result<App, Box<dyn Error>> {
+    title_app(Campaign::default())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run(verify_first_present: bool) -> Result<(), Box<dyn Error>> {
     if verify_first_present {
         return run_smoke(probe::Smoke::FirstPresent);
@@ -54,18 +68,22 @@ pub fn run(verify_first_present: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_gameplay() -> Result<(), Box<dyn Error>> {
     run_smoke(probe::Smoke::Pickup)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_r1(save_dir: &Path) -> Result<(), Box<dyn Error>> {
     verify_campaign(save_dir, probe::CampaignRun::Arrival)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_r2(save_dir: &Path) -> Result<(), Box<dyn Error>> {
     verify_campaign(save_dir, probe::CampaignRun::BothSectors)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_r3(save_dir: &Path) -> Result<(), Box<dyn Error>> {
     match std::fs::read_dir(save_dir) {
         Ok(mut entries) => {
@@ -81,6 +99,7 @@ pub fn verify_r3(save_dir: &Path) -> Result<(), Box<dyn Error>> {
     probe::verify_r3(&mut app, save_dir)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn verify_campaign(save_dir: &Path, run: probe::CampaignRun) -> Result<(), Box<dyn Error>> {
     let store = SaveStore::in_dir(save_dir);
     match store.load::<SaveSnapshot>(run.save_slot()) {
@@ -98,6 +117,7 @@ fn verify_campaign(save_dir: &Path, run: probe::CampaignRun) -> Result<(), Box<d
     probe::verify_campaign(&mut app, save_dir, run)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_smoke(probe: probe::Smoke) -> Result<(), Box<dyn Error>> {
     let mut app = desktop_app(true, None)?;
     app.insert_resource(Campaign::default())?;
@@ -107,9 +127,12 @@ fn run_smoke(probe: probe::Smoke) -> Result<(), Box<dyn Error>> {
 
 fn title_app(
     mut campaign: Campaign,
-    settings_store: Option<SaveStore>,
+    #[cfg(not(target_arch = "wasm32"))] settings_store: Option<SaveStore>,
 ) -> Result<App, Box<dyn Error>> {
+    #[cfg(not(target_arch = "wasm32"))]
     let mut app = desktop_app(true, settings_store)?;
+    #[cfg(target_arch = "wasm32")]
+    let mut app = desktop_app()?;
     campaign.sector = Sector::One;
     app.insert_resource(campaign)?;
     install_current_runtime(&mut app, Sector::One)?;
@@ -118,6 +141,13 @@ fn title_app(
     Ok(app)
 }
 
+#[cfg(target_arch = "wasm32")]
+fn install_current_runtime(app: &mut App, sector: Sector) -> Result<(), Box<dyn Error>> {
+    let source = RuntimeAssetSource::from_web_preload()?.ok_or("game.npak was not preloaded")?;
+    install_cooked(app, source, sector)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn install_current_runtime(app: &mut App, sector: Sector) -> Result<(), Box<dyn Error>> {
     let archive = std::env::current_exe()?.with_file_name("game.npak");
     #[cfg(feature = "source")]
@@ -127,16 +157,25 @@ fn install_current_runtime(app: &mut App, sector: Sector) -> Result<(), Box<dyn 
     install_archive(app, &archive, sector)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn install_archive(app: &mut App, path: &Path, sector: Sector) -> Result<(), Box<dyn Error>> {
     let source = RuntimeAssetSource::from_npak(path)
         .map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    install_cooked(app, source, sector)
+}
+
+fn install_cooked(
+    app: &mut App,
+    source: RuntimeAssetSource,
+    sector: Sector,
+) -> Result<(), Box<dyn Error>> {
     app.set_asset_source(source)?;
     switch_scene_sync(app.world_mut()?, sector.asset()?)?;
     app.add_plugins(GamePlugin)?;
     Ok(())
 }
 
-#[cfg(feature = "source")]
+#[cfg(all(feature = "source", not(target_arch = "wasm32")))]
 pub fn run_editor_play(scene_path: &Path) -> Result<(), Box<dyn Error>> {
     let mut app = desktop_app(false, None)?;
     app.insert_resource(Campaign::default())?;
@@ -144,7 +183,7 @@ pub fn run_editor_play(scene_path: &Path) -> Result<(), Box<dyn Error>> {
     editor_play::run(app)
 }
 
-#[cfg(feature = "source")]
+#[cfg(all(feature = "source", not(target_arch = "wasm32")))]
 fn install_source(
     app: &mut App,
     snapshot: Option<&Path>,
@@ -190,7 +229,7 @@ fn install_source(
     Ok(())
 }
 
-#[cfg(feature = "source")]
+#[cfg(all(feature = "source", not(target_arch = "wasm32")))]
 fn open_development_assets(root: &Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
     use nara::{
         asset::{AssetLoadError, ImporterRegistry},
@@ -209,16 +248,18 @@ fn open_development_assets(root: &Path) -> Result<RuntimeAssetSource, Box<dyn Er
 }
 
 fn desktop_app(
-    process_owned_gamepad: bool,
-    settings_store: Option<SaveStore>,
+    #[cfg(not(target_arch = "wasm32"))] process_owned_gamepad: bool,
+    #[cfg(not(target_arch = "wasm32"))] settings_store: Option<SaveStore>,
 ) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     let plugins = DefaultPlugins::new(TITLE).with_window_size(WINDOW_SIZE.0, WINDOW_SIZE.1);
-    app.add_plugins(if process_owned_gamepad {
+    #[cfg(not(target_arch = "wasm32"))]
+    let plugins = if process_owned_gamepad {
         plugins.without_gamepad()
     } else {
         plugins
-    })?;
+    };
+    app.add_plugins(plugins)?;
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if process_owned_gamepad {
         app.add_plugin(nara::input::GamepadPlugin::process_owned(true))?;
@@ -228,7 +269,12 @@ fn desktop_app(
         .add_bus(AudioBusId::new(MENU_BUS))?;
     register_scene_roles(&mut app)?;
     app.insert_resource(world::post_process())?;
-    settings::install(app.world_mut()?, settings_store).map_err(|error| error.to_string())?;
+    settings::install(
+        app.world_mut()?,
+        #[cfg(not(target_arch = "wasm32"))]
+        settings_store,
+    )
+    .map_err(|error| error.to_string())?;
     app.add_systems(
         Startup,
         (hud::setup, fonts::register_hud, hud::update).chain(),
@@ -298,16 +344,19 @@ fn read_controls(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn presented_hud_glyphs(frame: &DesktopPresentedFrame, hud: Option<UiPresentation>) -> u64 {
     hud.filter(|hud| hud.window == frame.window && hud.frame_index == frame.frame_index)
         .map_or(0, |hud| hud.work.glyphs as u64)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn hud_presentation(world: &World) -> Option<UiPresentation> {
     let hud = world.get_resource::<hud::HudState>()?;
     world.get_non_send::<Ui>()?.presentation(hud.id())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_game_frame(frame: &DesktopPresentedFrame, glyphs: u64) -> bool {
     frame.window == WindowId::PRIMARY
         && frame.direct_surface
@@ -315,6 +364,7 @@ fn is_game_frame(frame: &DesktopPresentedFrame, glyphs: u64) -> bool {
         && frame.world_instances > 0
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn presented_game(
     presentation: &DesktopPresentation,
     hud: Option<UiPresentation>,

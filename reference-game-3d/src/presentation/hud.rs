@@ -1,5 +1,7 @@
 use std::error::Error;
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+use nara::ui::core::{NodeId, UiTree};
 use nara::{
     core::Mat4,
     ecs::{
@@ -9,9 +11,7 @@ use nara::{
     input::{ButtonTransitionPhase, InputEdge, InputEdgeKind},
     prelude::*,
     ui::{
-        FretAction, Ui, UiActionEvent, UiDocument, UiId, UiSurfaceMode, UiValue,
-        core::{NodeId, UiTree},
-        parse_blueprint,
+        FretAction, Ui, UiActionEvent, UiDocument, UiId, UiSurfaceMode, UiValue, parse_blueprint,
     },
 };
 
@@ -19,6 +19,7 @@ use crate::simulation::{Phase, Pulse, Run};
 
 use super::{TERMINAL_POSITION, TERMINAL_SIZE};
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) const TERMINAL_BUTTON: &str = "activate-terminal";
 pub(crate) const TERMINAL_ACTION: &str = "vault.activate-terminal";
 
@@ -41,6 +42,7 @@ pub(crate) fn terminal_surface() -> UiSurfaceMode {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn authored_node(tree: &UiTree, root: NodeId, key: &str) -> Option<NodeId> {
     if tree.key(root) == Some(key) {
         return Some(root);

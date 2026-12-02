@@ -179,8 +179,11 @@ if __name__ == "__main__":
     check_dependencies("nara_nav", re.compile(
         rf"{nav_presentation}|^(?:rerecast|polyanya|geo|rayon|ron|serde|nara_physics3d|zstd-sys)$"
     ))
-    check_dependencies("nara", re.compile(r"^zstd-sys$"), "--target", "wasm32-unknown-unknown",
-                       "--no-default-features", "--features", "nav-3d")
+    for profile in ("headless", "2d", "3d", "full-2d", "full-3d", "nav-3d"):
+        check_dependencies(
+            "nara", re.compile(r"^zstd-sys$"), "--target", "wasm32-unknown-unknown",
+            "--no-default-features", "--features", profile,
+        )
     shader_compiler = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
     for profile in ("2d", "3d", "full-2d", "full-3d"):
         check_dependencies(

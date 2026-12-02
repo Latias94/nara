@@ -52,7 +52,9 @@ const FOOTSTEPS: [(Duration, &str); 2] = [
 #[derive(Resource)]
 pub(crate) struct PilotRig {
     pub(crate) player: Entity,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) joints: Vec<Entity>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) visor: Entity,
     run_clip: Handle<PropertyAnimationClip>,
 }

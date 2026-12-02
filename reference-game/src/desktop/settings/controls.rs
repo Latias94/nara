@@ -209,6 +209,7 @@ impl Bindings {
         Ok(())
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(super) fn recover_keyboard(
         mut keys: [KeyCode; CONTROL_COUNT],
     ) -> Option<[KeyCode; CONTROL_COUNT]> {
@@ -224,6 +225,7 @@ impl Bindings {
         Some(keys)
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(super) fn recover_gamepad(
         mut buttons: [GamepadButton; CONTROL_COUNT],
     ) -> Option<[GamepadButton; CONTROL_COUNT]> {
@@ -281,6 +283,7 @@ impl Bindings {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn distinct<T: Eq>(values: &[T]) -> bool {
     values
         .iter()

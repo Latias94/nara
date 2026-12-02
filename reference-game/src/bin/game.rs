@@ -1,10 +1,23 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::error::Error;
 
-#[cfg(feature = "source")]
+#[cfg(all(not(target_arch = "wasm32"), feature = "source"))]
 const USAGE: &str = "game [--verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --editor-play <scene-path>]";
-#[cfg(not(feature = "source"))]
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "source")))]
 const USAGE: &str = "game [--verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir>]";
 
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    match nara_reference_game::desktop::web_app() {
+        Ok(mut app) => {
+            // The Winit runner reports failures once it owns the app.
+            let _ = app.run();
+        }
+        Err(error) => nara::window::report_web_error(&error.to_string()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
     let mut arguments = std::env::args_os().skip(1);
     let argument = arguments.next();

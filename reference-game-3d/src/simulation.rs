@@ -1,7 +1,6 @@
 use std::{error::Error, f32::consts::FRAC_PI_2, time::Duration};
 
 use nara::{
-    DefaultPlugins,
     app::{App, CoreStage, FixedTime, FixedUpdateSet},
     core::{Quat, Vec3},
     ecs::{
@@ -9,16 +8,12 @@ use nara::{
         bevy_ecs::{
             self,
             error::BevyError,
-            message::{Message, MessageReader, MessageWriter, Messages},
+            message::{Message, MessageReader, MessageWriter},
             schedule::SystemSet,
         },
         schedule::IntoScheduleConfigs,
     },
-    input::{
-        ActionBinding, ActionId, ActionMap, ActionMaps, ButtonTransitionPhase, InputEdge,
-        InputEdgeKind, InputSeatId, InputWindowId, KeyCode,
-        replay::{FixedInput, FixedInputReplay},
-    },
+    input::{ActionBinding, ActionId, ActionMap, ActionMaps, KeyCode, replay::FixedInput},
     physics3d::{
         Ccd3d, CharacterConfig3d, CharacterController3d, Collider3d, CollisionEvent,
         CollisionGroups3d, Damping3d, ExternalForce3d, GravityScale3d, Joint3d, JointKind3d,
@@ -27,6 +22,13 @@ use nara::{
     },
     scene::spatial::Transform3d,
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+use nara::ecs::bevy_ecs::message::Messages;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+use nara::input::{ButtonTransitionPhase, InputEdge, InputEdgeKind, InputSeatId, InputWindowId};
+#[cfg(not(target_arch = "wasm32"))]
+use nara::{DefaultPlugins, input::replay::FixedInputReplay};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub(crate) struct AdvanceRun;
@@ -72,6 +74,7 @@ const JUMP_SPEED: f32 = 5.40;
 const GRAVITY: f32 = 18.0;
 const PULSE_SPEED: f32 = 66.0;
 const PULSE_LIFETIME: Duration = Duration::from_millis(300);
+#[cfg(not(target_arch = "wasm32"))]
 const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
 
 const FORWARD: &str = "move-forward";
@@ -528,6 +531,7 @@ fn resolve_collisions(
 }
 
 /// A synthetic keyboard edge for the same seat and window as desktop play.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) const fn key_edge(key: KeyCode, phase: ButtonTransitionPhase) -> InputEdge {
     InputEdge::new(
         InputWindowId::PRIMARY,
@@ -536,6 +540,7 @@ pub(crate) const fn key_edge(key: KeyCode, phase: ButtonTransitionPhase) -> Inpu
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn verify_replay() -> GameResult<()> {
     let mut record = headless_app()?;
     record
@@ -627,6 +632,7 @@ pub(crate) fn verify_replay() -> GameResult<()> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn headless_app() -> GameResult<App> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::headless())?;
@@ -634,6 +640,7 @@ fn headless_app() -> GameResult<App> {
     Ok(app)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn prove_route(app: &mut App) -> GameResult<()> {
     use ButtonTransitionPhase::{Pressed, Released};
     use KeyCode::{KeyE, KeyS, KeyW, Space};
@@ -761,6 +768,7 @@ fn prove_route(app: &mut App) -> GameResult<()> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn send_key(app: &mut App, key: KeyCode, phase: ButtonTransitionPhase) -> GameResult<()> {
     app.world_mut()?
         .write_message(key_edge(key, phase))
@@ -768,6 +776,7 @@ fn send_key(app: &mut App, key: KeyCode, phase: ButtonTransitionPhase) -> GameRe
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn step(app: &mut App, ticks: usize) -> GameResult<()> {
     for _ in 0..ticks {
         app.step_fixed(STEP)?;
@@ -775,6 +784,7 @@ fn step(app: &mut App, ticks: usize) -> GameResult<()> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn pose(app: &App, entity: Entity) -> GameResult<Transform3d> {
     app.world()
         .get::<Transform3d>(entity)
@@ -782,6 +792,7 @@ fn pose(app: &App, entity: Entity) -> GameResult<Transform3d> {
         .ok_or_else(|| format!("missing pose for {entity:?}").into())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn require(app: &App, condition: bool, message: &str) -> GameResult<()> {
     if condition {
         return Ok(());
@@ -797,6 +808,7 @@ fn require(app: &App, condition: bool, message: &str) -> GameResult<()> {
     .into())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn digest(world: &World) -> [u8; 32] {
     let run = world.resource::<Run>();
     let actors = run.actors;
@@ -849,5 +861,5 @@ fn digest(world: &World) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
