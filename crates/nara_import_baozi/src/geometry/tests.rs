@@ -4,6 +4,8 @@ use nara_asset::{
 };
 use nara_core::{Vec2, Vec3};
 
+use crate::{ModelImportReport, import_with_report};
+
 use super::*;
 
 mod reimport;
@@ -19,7 +21,7 @@ fn prepared(path: &str, source: impl AsRef<[u8]>) -> Scene {
     let import = baozi::Importer::default()
         .read_bytes(path, source.as_ref())
         .unwrap();
-    prepare(import.scene, import.format.id).unwrap()
+    prepare(import.scene, import.format.id, &mut Vec::new()).unwrap()
 }
 
 fn import_glb(bytes: &[u8]) -> Result<ImportedBundle, ImportError> {
@@ -33,6 +35,16 @@ fn import_model(path: &str, bytes: &[u8]) -> Result<ImportedBundle, ImportError>
         bytes,
         &ImportContext::new(&meta, "test").with_source_path(&path),
     )
+}
+
+fn import_report(path: &str, bytes: &[u8]) -> ModelImportReport {
+    let path = AssetSourcePath::new(path).unwrap();
+    let meta = meta();
+    import_with_report(
+        bytes,
+        &ImportContext::new(&meta, "test").with_source_path(&path),
+    )
+    .unwrap()
 }
 
 fn encode_scene(scene: &Scene, format: &str) -> (ModelAsset, Vec<ImportedProduct>) {
@@ -49,8 +61,15 @@ fn encode_scene(scene: &Scene, format: &str) -> (ModelAsset, Vec<ImportedProduct
         })
         .collect();
     let mut products = Vec::new();
-    let EncodedGeometry { nodes, .. } =
-        encode(scene, format, &ctx, &materials, &mut products).unwrap();
+    let EncodedGeometry { nodes, .. } = encode(
+        scene,
+        format,
+        &ctx,
+        &materials,
+        &mut products,
+        &mut Vec::new(),
+    )
+    .unwrap();
     assert!(nodes.len() >= scene.nodes.len());
     for ((_, source), node) in scene.nodes_iter().zip(&nodes) {
         assert_eq!(node.name, source.name.as_deref().unwrap_or_default());
@@ -355,9 +374,22 @@ fn gltf_without_normals_cooks_flat_faces_and_ignores_authored_tangents() {
         {"bufferView":1,"componentType":5126,"count":4,"type":"VEC4"},
         {"bufferView":2,"componentType":5123,"count":6,"type":"SCALAR"}
       ],
-      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TANGENT":1},"indices":2}]}]
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"\u0054ANGENT":1},"indices":2}]}]
     }"#;
-    let bundle = import_glb(&glb(json, buffer)).unwrap();
+    let report = import_report("assets/model.glb", &glb(json, buffer));
+    assert_eq!(
+        report.warnings,
+        [
+            GeometryRepairKind::IgnoredTangentsWithoutNormals,
+            GeometryRepairKind::SynthesizedFlatNormals
+        ]
+        .map(|kind| ModelImportWarning::GeometryRepair {
+            mesh_ordinal: 0,
+            primitive: 0,
+            kind,
+        })
+    );
+    let bundle = report.bundle;
     let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
     let mesh = MeshAsset::from_cooked(
         &bundle
@@ -418,9 +450,10 @@ fn tangent_generation_falls_back_per_primitive_and_keeps_authored_tangents() {
       ]}]
     }"#;
     let tangents = |json| {
-        let bundle = import_glb(&glb(json, buffer.clone())).unwrap();
+        let report = import_report("assets/model.glb", &glb(json, buffer.clone()));
+        let bundle = report.bundle;
         let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
-        model.nodes()[0]
+        let tangents = model.nodes()[0]
             .primitives
             .iter()
             .map(|primitive| {
@@ -428,12 +461,14 @@ fn tangent_generation_falls_back_per_primitive_and_keeps_authored_tangents() {
                     MeshAsset::from_cooked(&bundle.get(primitive.mesh).unwrap().bytes).unwrap();
                 mesh.attributes().tangents.clone()
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (tangents, report.warnings)
     };
     let generated = Vec3::NEG_X.extend(1.0);
     let authored = Vec3::Y.extend(-1.0);
+    let (prepared, warnings) = tangents(json.as_slice());
     assert_eq!(
-        tangents(json.as_slice()),
+        prepared,
         [
             Some(vec![generated; 3]),
             None,
@@ -441,6 +476,21 @@ fn tangent_generation_falls_back_per_primitive_and_keeps_authored_tangents() {
             Some(vec![authored; 3]),
             Some(vec![generated; 3])
         ]
+    );
+    use GeometryRepairKind::{DerivativeTangentBasis, GeneratedTangents};
+    assert_eq!(
+        warnings,
+        [
+            (0, GeneratedTangents),
+            (1, DerivativeTangentBasis),
+            (2, DerivativeTangentBasis),
+            (4, GeneratedTangents)
+        ]
+        .map(|(primitive, kind)| ModelImportWarning::GeometryRepair {
+            mesh_ordinal: 0,
+            primitive,
+            kind
+        })
     );
 
     let (header, _) = std::str::from_utf8(json)
@@ -450,7 +500,30 @@ fn tangent_generation_falls_back_per_primitive_and_keeps_authored_tangents() {
     let singleton = format!(
         r#"{header}"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":3}},"material":0}}]}}]}}"#,
     );
-    assert_eq!(tangents(singleton.as_bytes()), [None]);
+    assert_eq!(tangents(singleton.as_bytes()).0, [None]);
+}
+
+#[test]
+fn reports_baozi_warnings_with_their_original_locations() {
+    let report = import_report(
+        "assets/triangle.obj",
+        b"v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl MissingPaint\nf 1 2 3\n",
+    );
+    let warning = report
+        .warnings
+        .iter()
+        .find(|warning| warning.code() == "obj.material_missing")
+        .unwrap();
+    let ModelImportWarning::Baozi(diagnostic) = warning else {
+        panic!("expected the original Baozi diagnostic: {warning:?}");
+    };
+    assert!(diagnostic.message.contains("MissingPaint"));
+    let location = diagnostic.location.as_ref().unwrap();
+    assert_eq!(
+        location.path.as_ref().unwrap().as_str(),
+        "assets/triangle.obj"
+    );
+    assert_eq!(location.line, Some(4));
 }
 
 #[test]
@@ -536,7 +609,15 @@ fn gltf_skin_rejects_a_fifth_positive_influence_without_emitting_products() {
     let meta = meta();
     let ctx = ImportContext::new(&meta, "test");
     let mut products = Vec::new();
-    let error = encode(&scene, "gltf", &ctx, &HashMap::new(), &mut products).unwrap_err();
+    let error = encode(
+        &scene,
+        "gltf",
+        &ctx,
+        &HashMap::new(),
+        &mut products,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
     assert!(
         error
             .to_string()

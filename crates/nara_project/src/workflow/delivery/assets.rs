@@ -36,7 +36,7 @@ use nara_scene::{
     cooked::CookedScene,
 };
 
-use super::{DeliveryError, DeliveryReport, check_stop};
+use super::{DeliveryError, DeliveryReport, ExportTarget, check_stop};
 
 pub(super) mod importers;
 
@@ -107,6 +107,7 @@ impl Cooker {
     pub(super) fn open(
         project: &Path,
         asset_root: &str,
+        target: ExportTarget,
         scan_mode: AssetScanMode,
         project_schemas: ComponentSchemaCatalog,
         importers: ImporterRegistry,
@@ -136,7 +137,7 @@ impl Cooker {
             catalog,
             cache,
             importers,
-            platform: host_platform(),
+            platform: target.platform(),
             cache_hits: 0,
             cache_misses: 0,
         })
@@ -148,11 +149,11 @@ impl Cooker {
         assets: &[AssetId],
         stop: &mut impl FnMut() -> bool,
     ) -> Result<Pack, DeliveryError> {
-        let mut pending: BTreeSet<_> = scenes
+        let mut pending: BTreeMap<_, _> = scenes
             .iter()
             .chain(assets)
             .copied()
-            .map(AssetProductRef::primary)
+            .map(|id| (AssetProductRef::primary(id), None))
             .collect();
         let mut imported = BTreeSet::new();
         let mut pack = BTreeMap::new();
@@ -160,33 +161,38 @@ impl Cooker {
         for &id in scenes {
             links.require_primary(id, id, NpakEntryKind::Scene);
         }
-        while let Some(reference) = pending.pop_first() {
+        while let Some((reference, owner)) = pending.pop_first() {
             check_stop(stop)?;
             let id = reference.source_id();
             if imported.insert(id) {
-                let source = self.asset(id)?;
+                let source = self.asset(id).map_err(|error| match error {
+                    DeliveryError::MissingAsset(_) if owner.is_some() => {
+                        self.missing_product(reference, owner)
+                    }
+                    error => error,
+                })?;
                 let (bundle, hit) = self.cook_asset(source, &mut links)?;
                 for product in bundle.into_products() {
                     let product_ref = product.reference;
                     let (payload, dependencies) = self.pack_product(source, product, &mut links)?;
                     pack.insert(product_ref, payload);
-                    pending.extend(
-                        dependencies
-                            .into_iter()
-                            .filter(|reference| !pack.contains_key(reference)),
-                    );
+                    for dependency in dependencies {
+                        if !pack.contains_key(&dependency) {
+                            pending.entry(dependency).or_insert(Some(product_ref));
+                        }
+                    }
                 }
                 self.cache_hits += usize::from(hit);
                 self.cache_misses += usize::from(!hit);
             }
             if !pack.contains_key(&reference) {
-                return Err(DeliveryError::MissingProduct(reference));
+                return Err(self.missing_product(reference, owner));
             }
         }
         for (owner, reference, expected) in links.product_kinds {
             let actual = pack
                 .get(&reference)
-                .ok_or(DeliveryError::MissingProduct(reference))?
+                .ok_or_else(|| self.missing_product(reference, Some(owner)))?
                 .kind;
             if actual != expected {
                 return Err(DeliveryError::WrongProductKind {
@@ -202,7 +208,7 @@ impl Cooker {
             let actual = links
                 .image_extents
                 .get(&page.image)
-                .ok_or(DeliveryError::MissingProduct(page.image))?;
+                .ok_or_else(|| self.missing_product(page.image, Some(owner)))?;
             if *actual != page.size {
                 return Err(self.asset(owner.source_id())?.error(format!(
                     "Fret atlas {owner} page {index} declares {}x{} for image {}, whose cooked extent is {}x{}",
@@ -225,7 +231,7 @@ impl Cooker {
             let payload = |reference| {
                 pack.get(&reference)
                     .map(|payload| payload.bytes.as_slice())
-                    .ok_or(DeliveryError::MissingProduct(reference))
+                    .ok_or_else(|| self.missing_product(reference, Some(owner)))
             };
             let asset = self.asset(owner.source_id())?;
             let skeleton = match skeletons.entry(skeleton) {
@@ -250,10 +256,10 @@ impl Cooker {
                 })?;
         }
         for map in links.tilemaps {
-            let tiles = *links
-                .tile_counts
-                .get(&AssetProductRef::primary(map.tileset))
-                .ok_or(DeliveryError::MissingAsset(map.tileset))?;
+            let tileset = AssetProductRef::primary(map.tileset);
+            let tiles = *links.tile_counts.get(&tileset).ok_or_else(|| {
+                self.missing_product(tileset, Some(AssetProductRef::primary(map.scene)))
+            })?;
             if usize::from(map.largest_cell) > tiles {
                 return Err(self.asset(map.scene)?.error(format!(
                     "tilemap on {} selects tile {} from tileset '{}' with {tiles} tiles",
@@ -603,6 +609,24 @@ impl Cooker {
             }
         }
         Ok((bytes, hit))
+    }
+
+    fn missing_product(
+        &self,
+        reference: AssetProductRef,
+        owner: Option<AssetProductRef>,
+    ) -> DeliveryError {
+        let source_path = |product: AssetProductRef| {
+            self.database
+                .record_for_stable_id(product.source_id().into())
+                .map(|record| record.path().to_string())
+        };
+        DeliveryError::MissingProduct {
+            reference,
+            source_path: source_path(reference),
+            owner,
+            owner_path: owner.and_then(source_path),
+        }
     }
 
     fn asset(&self, id: AssetId) -> Result<Source<'_>, DeliveryError> {

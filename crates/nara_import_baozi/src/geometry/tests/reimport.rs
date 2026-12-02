@@ -107,7 +107,13 @@ fn import_blender(gltf: &str) -> ImportedBundle {
 
 #[test]
 fn blender_reexport_preserves_every_named_product_node_and_animation_target() {
-    let original = import_blender(&blender_gltf(false));
+    let original = import_report("assets/blender.gltf", blender_gltf(false).as_bytes());
+    assert!(!original.warnings.iter().any(|warning| matches!(
+        warning,
+        ModelImportWarning::DuplicateMaterialName { .. }
+            | ModelImportWarning::DuplicateNodeName { .. }
+    )));
+    let original = original.bundle;
     let reexported = import_blender(&blender_gltf(true));
     let source = original.primary().reference.source_id();
     let armor = named_material_product(source, "Armor").unwrap();
@@ -216,7 +222,9 @@ fn gltf_duplicate_names_never_claim_named_identities() {
         .replace("\"decoy.png\"", "\"albedo.png\"")
         .replace("\"BodyNode\"", "\"Bone\"")
         .replace("\"HelmetNode\"", "\"Bone\"");
-    let bundle = import_blender(&gltf);
+    let report = import_report("assets/blender.gltf", gltf.as_bytes());
+    let bundle = report.bundle;
+    assert_eq!(bundle, import_blender(&gltf));
     let source = bundle.primary().reference.source_id();
     for key in [
         "material:gltf:1",
@@ -250,6 +258,32 @@ fn gltf_duplicate_names_never_claim_named_identities() {
     assert!(model.nodes().iter().all(|node| node.id != ambiguous));
     let meta = meta();
     let ctx = ImportContext::new(&meta, "test");
+    let duplicates: Vec<_> = report
+        .warnings
+        .into_iter()
+        .filter(|warning| {
+            matches!(
+                warning,
+                ModelImportWarning::DuplicateMaterialName { .. }
+                    | ModelImportWarning::DuplicateNodeName { .. }
+            )
+        })
+        .collect();
+    let materials = [1, 2].map(|ordinal| ModelImportWarning::DuplicateMaterialName {
+        name: "Metal".to_owned(),
+        count: 2,
+        ordinal,
+        product: ctx
+            .named_subproduct(&format!("material:gltf:{ordinal}"))
+            .unwrap(),
+    });
+    let nodes = [6, 7].map(|ordinal| ModelImportWarning::DuplicateNodeName {
+        name: "Bone".to_owned(),
+        count: 2,
+        ordinal,
+        node: crate::node_id(&ctx, &format!("node:gltf:{ordinal}")).unwrap(),
+    });
+    assert_eq!(duplicates, [materials, nodes].concat());
     let bones: Vec<_> = model
         .nodes()
         .iter()
@@ -347,7 +381,8 @@ fn gltf_ambiguous_ancestor_disqualifies_unique_descendant_paths() {
         {"name": "Child"}
       ]
     }"#;
-    let bundle = import_blender(gltf);
+    let report = import_report("assets/blender.gltf", gltf.as_bytes());
+    let bundle = report.bundle;
     let source = bundle.primary().reference.source_id();
     let meta = meta();
     let ctx = ImportContext::new(&meta, "test");
@@ -370,5 +405,21 @@ fn gltf_ambiguous_ancestor_disqualifies_unique_descendant_paths() {
     assert_ne!(
         actual[6],
         named_node_id(source, &["Twin", "Child"]).unwrap()
+    );
+    let fallbacks: Vec<_> = report
+        .warnings
+        .into_iter()
+        .filter(|warning| matches!(warning, ModelImportWarning::NodePathFallback { .. }))
+        .collect();
+    assert_eq!(
+        fallbacks,
+        [("Leaf", 3, 1), ("Child", 6, 4)].map(|(name, ordinal, ancestor)| {
+            ModelImportWarning::NodePathFallback {
+                name: name.to_owned(),
+                ordinal,
+                node: expected[ordinal as usize],
+                ancestor: expected[ancestor],
+            }
+        })
     );
 }

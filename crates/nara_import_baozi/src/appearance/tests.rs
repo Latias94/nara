@@ -225,8 +225,8 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
     let ctx = ImportContext::new(&meta, "pc");
     let mut products = Vec::new();
     let format = report.format.id;
-    let scene = super::super::geometry::prepare(report.scene, format).unwrap();
-    let refs = encode(&scene, format, &ctx, &mut products).unwrap();
+    let scene = super::super::geometry::prepare(report.scene, format, &mut Vec::new()).unwrap();
+    let refs = encode(&scene, format, &ctx, &mut products, &mut Vec::new()).unwrap();
     let selected = ctx.named_subproduct("material:name:Surface").unwrap();
     let implicit = ctx.named_subproduct("material:gltf:default").unwrap();
     let product = |reference| {
@@ -396,8 +396,8 @@ fn gltf_unnamed_external_uri_image_survives_decoy_prepend_and_rejects_duplicate_
         );
         let mut products = Vec::new();
         let format = report.format.id;
-        let scene = super::super::geometry::prepare(report.scene, format).unwrap();
-        encode(&scene, format, &ctx, &mut products).unwrap();
+        let scene = super::super::geometry::prepare(report.scene, format, &mut Vec::new()).unwrap();
+        encode(&scene, format, &ctx, &mut products, &mut Vec::new()).unwrap();
         let material_ref = ctx.named_subproduct("material:name:Panel").unwrap();
         let material_bytes = &products
             .iter()
@@ -524,7 +524,14 @@ fn obj_uses_rough_diffuse_and_the_mtl_qualified_image() {
     let meta = meta();
     let ctx = ImportContext::new(&meta, "pc");
     let mut products = Vec::new();
-    encode(&report.scene, report.format.id, &ctx, &mut products).unwrap();
+    encode(
+        &report.scene,
+        report.format.id,
+        &ctx,
+        &mut products,
+        &mut Vec::new(),
+    )
+    .unwrap();
     assert_eq!(products.len(), 2);
     let material = products
         .iter()
@@ -559,9 +566,15 @@ fn unsupported_mtl_sampling_reports_the_binding_and_leaves_products_untouched() 
     let ctx = ImportContext::new(&meta, "pc");
     let mut products = Vec::new();
     let report = obj("-clamp on ");
-    let error = encode(&report.scene, report.format.id, &ctx, &mut products)
-        .unwrap_err()
-        .to_string();
+    let error = encode(
+        &report.scene,
+        report.format.id,
+        &ctx,
+        &mut products,
+        &mut Vec::new(),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         error.contains("Diffuse texture") && error.contains("Decal addressing"),
         "{error}"
@@ -583,6 +596,7 @@ fn a_declared_but_unavailable_mtl_image_fails_conversion() {
         &report.scene,
         report.format.id,
         &ImportContext::new(&meta, "pc"),
+        &mut Vec::new(),
         &mut Vec::new(),
     )
     .unwrap_err();

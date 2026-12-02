@@ -19,6 +19,8 @@ use nara_asset::{
 };
 use nara_core::{Color, Vec2, Vec3};
 
+use super::ModelImportWarning;
+
 mod images;
 #[cfg(test)]
 mod tests;
@@ -30,6 +32,7 @@ pub(super) fn encode(
     format: &str,
     ctx: &ImportContext<'_>,
     products: &mut Vec<ImportedProduct>,
+    warnings: &mut Vec<ModelImportWarning>,
 ) -> Result<HashMap<MaterialId, AssetProductRef>, ImportError> {
     validate_uv_sets(scene)?;
     let mut materials = HashMap::with_capacity(scene.materials.len());
@@ -74,6 +77,16 @@ pub(super) fn encode(
                 ));
             }
         };
+        if let ("gltf", Some(ordinal), Some(name)) = (format, source_index, material.name.as_ref())
+            && let Some(&count @ 2..) = name_counts.get(name.as_str())
+        {
+            warnings.push(ModelImportWarning::DuplicateMaterialName {
+                name: name.clone(),
+                count,
+                ordinal,
+                product: reference,
+            });
+        }
         let mut emission_strength = 1.0;
         for binding in &material.bindings {
             use TextureRole::*;

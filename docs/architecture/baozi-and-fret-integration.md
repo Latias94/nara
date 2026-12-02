@@ -107,6 +107,12 @@ IDs. Extra mesh placements use their parent UUID and a local ordinal. The adapte
 ordinal keys for unnamed or ambiguous items. Named references do not fall through to those keys
 after a rename or a newly ambiguous name. Animation names still use Baozi's document-wide count.
 
+Authoring tools can call `nara_import_baozi::import_with_report` to inspect duplicate-name
+fallbacks, including the affected product keys and node IDs, and locate geometry repairs by
+mesh and primitive ordinal. The report also carries Baozi's warning codes and source locations.
+When a re-export removes a referenced product, Cook identifies the source and the scene or
+asset that references it.
+
 The cache key includes the adapter version `nara.baozi.v1`. The primary model ID comes from its
 source sidecar. The adapter retains typed Baozi errors with their reported path and error code.
 [Baozi source-ordinal change](https://github.com/Latias94/baozi/commit/447bb53f)

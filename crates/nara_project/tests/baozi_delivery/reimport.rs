@@ -69,9 +69,19 @@ fn blender_reimport_keeps_authored_product_links_and_reports_missing_materials()
         write_glb(&panel_path, &edit, bin_chunk);
         let error = cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
         assert!(
-            matches!(error, DeliveryError::MissingProduct(reference) if reference == paint),
+            matches!(error, DeliveryError::MissingProduct {
+                reference,
+                source_path: Some(ref source_path),
+                owner: Some(owner),
+                owner_path: Some(ref owner_path),
+            } if reference == paint && source_path == "assets/panel.glb"
+                && owner == primary(SCENE_ID) && owner_path == "assets/reimport.scene.ron"),
             "{error}"
         );
+        let message = error.to_string();
+        assert!(message.contains(&paint.to_string()));
+        assert!(message.contains("from 'assets/panel.glb'"));
+        assert!(message.contains("referenced by 'assets/reimport.scene.ron'"));
         assert_eq!(fs::read(&after.archive).unwrap(), good_archive);
     }
 }

@@ -25,7 +25,10 @@ workflow. Leave project orchestration outside the shipping game graph.
   Step once applied. Stop belongs to process supervision. Editing history and the original scene
   stay in the editor.
 - List the stable IDs of the entry scenes under `[delivery]` in `nara.toml`. Cook uses that list to
-  write `.nara/game.npak`. Export builds the selected game target for the current host and places
-  the executable and `game.npak` in a new directory. The build uses the target's required features
-  and `[delivery].features` with Cargo defaults disabled. Verify the packaged game from a clean
-  directory before claiming standalone delivery.
+  write `.nara/game.npak`. Export publishes a native executable or a WebGPU bundle alongside
+  `game.npak` in a new directory. Web export uses `[delivery].web_features` when set. Each build
+  adds the required features and disables Cargo defaults. The host runs `nara_schema` with the
+  selected delivery features and the schema binary's required features. Release Schema cache
+  keys include the host and delivery platforms, and model and other import bundles use the
+  delivery platform in their import cache keys. Verify the packaged game from a clean directory
+  before claiming standalone delivery.

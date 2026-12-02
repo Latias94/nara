@@ -7,6 +7,7 @@ mod tests;
 mod web;
 
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Write as _},
     path::{self, Path, PathBuf},
@@ -29,7 +30,7 @@ use super::{
     schema::{read_at, refresh_at},
 };
 use crate::{
-    ProjectDelivery,
+    ProjectDelivery, ProjectManifest,
     play::{BuildError, BuildEvent, BuildRequest, ProjectTrust, build_interruptible},
 };
 
@@ -46,6 +47,15 @@ pub enum ExportTarget {
 }
 
 impl ExportTarget {
+    /// Platform key passed to importers and used for delivery caches.
+    #[must_use]
+    pub fn platform(self) -> String {
+        match self {
+            Self::Host => assets::host_platform(),
+            Self::Web => web::TARGET.to_owned(),
+        }
+    }
+
     fn features(self, profile: &ProjectDelivery) -> &[String] {
         match self {
             Self::Host => &profile.features,
@@ -70,7 +80,7 @@ pub enum DeliveryError {
     #[error("declare the stable entry scene IDs in [delivery] in nara.toml")]
     MissingDeliveryProfile,
     #[error(
-        "the {id} asset at {path} has no matching Schema for '{component}' version {version}. Verify that the component is registered and run `nara cook --trusted` to refresh the release delivery Schema cache"
+        "the {id} asset at {path} has no matching Schema for '{component}' version {version}. Verify that `nara_schema` registers the component for this delivery profile and rerun Cook or Export with `--trusted`"
     )]
     MissingComponentSchema {
         id: AssetId,
@@ -132,8 +142,17 @@ pub enum DeliveryError {
     AssetScan(#[from] AssetScanError),
     #[error("asset {0} is not in the project asset database")]
     MissingAsset(AssetId),
-    #[error("the selected source did not import product {0}")]
-    MissingProduct(AssetProductRef),
+    #[error(
+        "missing product {reference}{source_asset}{requested_by}. Check the source and update any stale product reference",
+        source_asset = .source_path.as_ref().map(|path| format!(" from '{path}'")).unwrap_or_default(),
+        requested_by = product_owner(*.owner, .owner_path.as_deref()),
+    )]
+    MissingProduct {
+        reference: AssetProductRef,
+        source_path: Option<String>,
+        owner: Option<AssetProductRef>,
+        owner_path: Option<String>,
+    },
     #[error("expected {expected} for asset {id} at {path}, found {importer}")]
     AssetImporter {
         id: AssetId,
@@ -162,6 +181,14 @@ pub enum DeliveryError {
     Import(#[from] ImportError),
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+fn product_owner(owner: Option<AssetProductRef>, path: Option<&str>) -> String {
+    match (owner, path) {
+        (Some(owner), Some(path)) => format!(", referenced by '{path}' ({owner})"),
+        (Some(owner), None) => format!(", referenced by {owner}"),
+        (None, _) => String::new(),
+    }
 }
 
 impl From<PrefabError> for DeliveryError {
@@ -214,11 +241,12 @@ pub fn cook_project_with_importers(
     let manifest = read_project_manifest(&project)?;
     let profile = manifest
         .delivery
+        .as_ref()
         .ok_or(DeliveryError::MissingDeliveryProfile)?;
     let mut cooker = prepare(
         &project,
-        &manifest.paths.assets,
-        &profile,
+        &manifest,
+        ExportTarget::Host,
         trust,
         importers,
         &mut stop,
@@ -265,17 +293,6 @@ pub fn export_project_for_target(
         stop,
         emit,
     )
-}
-
-/// Builds and publishes a static WebGPU site with the standard project importers.
-pub fn export_project_web(
-    project: &Path,
-    output: &Path,
-    trust: ProjectTrust,
-    stop: impl FnMut() -> bool,
-    emit: impl FnMut(BuildEvent),
-) -> Result<DeliveryReport, DeliveryError> {
-    export_project_for_target(project, output, ExportTarget::Web, trust, stop, emit)
 }
 
 /// Exports an executable and cooked products using the supplied source importers.
@@ -346,13 +363,7 @@ pub fn export_project_for_target_with_importers(
         None
     };
     let mut cooker = prepare(
-        &project,
-        &manifest.paths.assets,
-        profile,
-        trust,
-        importers,
-        &mut stop,
-        &mut emit,
+        &project, &manifest, target, trust, importers, &mut stop, &mut emit,
     )?;
     let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
     let artifacts = tempfile::tempdir_in(&parent)?;
@@ -415,40 +426,56 @@ pub fn export_project_for_target_with_importers(
 
 fn prepare(
     project: &Path,
-    asset_root: &str,
-    profile: &ProjectDelivery,
+    manifest: &ProjectManifest,
+    target: ExportTarget,
     trust: ProjectTrust,
     importers: ImporterRegistry,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<Cooker, DeliveryError> {
     check_stop(stop)?;
+    let profile = manifest
+        .delivery
+        .as_ref()
+        .ok_or(DeliveryError::MissingDeliveryProfile)?;
     let project_schemas = if profile.scenes.is_empty() && profile.assets.is_empty() {
         ComponentSchemaCatalog::default()
     } else {
-        load_schemas(project, profile, trust, stop, emit)?
+        load_schemas(project, profile, target, trust, stop, emit)?
     };
     let scan_mode = match trust {
         ProjectTrust::Trusted => AssetScanMode::Discover,
         ProjectTrust::Untrusted => AssetScanMode::ReadOnly,
     };
-    Cooker::open(project, asset_root, scan_mode, project_schemas, importers)
+    Cooker::open(
+        project,
+        &manifest.paths.assets,
+        target,
+        scan_mode,
+        project_schemas,
+        importers,
+    )
 }
 
 fn load_schemas(
     project: &Path,
     profile: &ProjectDelivery,
+    target: ExportTarget,
     trust: ProjectTrust,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<ComponentSchemaCatalog, DeliveryError> {
     let trusted = trust == ProjectTrust::Trusted;
+    let fallback = || match target {
+        ExportTarget::Host => Ok(read_schema_cache(project)?.unwrap_or_default()),
+        ExportTarget::Web => Ok(ComponentSchemaCatalog::default()),
+    };
     if !trusted && !project.join("Cargo.toml").try_exists()? {
-        return Ok(read_schema_cache(project)?.unwrap_or_default());
+        return fallback();
     }
     let package = CargoPackage::read(project)?;
     let game = package.default_binary();
-    let mut features = build_features(&package, game, &profile.features);
+    let mut features = build_features(&package, game, target.features(profile));
     features.extend(
         package
             .required_features(SCHEMA_BINARY)
@@ -457,9 +484,10 @@ fn load_schemas(
     );
     features.sort_unstable();
     features.dedup();
-    let cache = schema_cache_path(package.name(), game, &features);
+    let cache = schema_cache_path(target, package.name(), game, &features);
     if trusted && package.has_binary(project, SCHEMA_BINARY) {
         let artifacts = tempfile::tempdir()?;
+        // Run nara_schema on the host with the delivery target's features.
         let request = BuildRequest {
             features: &features,
             release: true,
@@ -473,16 +501,17 @@ fn load_schemas(
     if let Some(catalog) = read_at(project, &cache)? {
         return Ok(catalog);
     }
-    Ok(read_schema_cache(project)?.unwrap_or_default())
+    fallback()
 }
 
-fn schema_cache_path(package: &str, game: &str, features: &[&str]) -> String {
+fn schema_cache_path(target: ExportTarget, package: &str, game: &str, features: &[&str]) -> String {
     let mut digest = blake3::Hasher::new();
     digest.update(b"nara.delivery.schema.release.v1\0");
-    let platform = assets::host_platform();
-    for piece in [platform.as_str(), package, game]
+    let host = assets::host_platform();
+    let platform = target.platform();
+    for piece in [host.as_str(), platform.as_str(), package, game]
         .into_iter()
-        .chain(features.iter().copied())
+        .chain(features.iter().copied().collect::<BTreeSet<_>>())
     {
         digest.update(&(piece.len() as u64).to_le_bytes());
         digest.update(piece.as_bytes());

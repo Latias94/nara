@@ -146,7 +146,9 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             } else {
                 ProjectTrust::Untrusted
             };
-            return deliver(|stop, emit| cook_project(&project, trust, stop, emit));
+            return deliver(|stop, emit| {
+                cook_project(&project, trust, stop, emit).map_err(Box::new)
+            });
         }
         #[cfg(feature = "delivery")]
         Command::Export {
@@ -163,6 +165,7 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                     stop,
                     emit,
                 )
+                .map_err(Box::new)
             });
         }
     }
@@ -174,7 +177,7 @@ fn deliver(
     run: impl FnOnce(
         &mut dyn FnMut() -> bool,
         &mut dyn FnMut(BuildEvent),
-    ) -> Result<DeliveryReport, DeliveryError>,
+    ) -> Result<DeliveryReport, Box<DeliveryError>>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let interrupted = watch_interrupt()?;
     let console = WorkflowConsole::start()?;
@@ -183,8 +186,9 @@ fn deliver(
     });
     console.finish(&interrupted);
     let report = match result {
+        Ok(report) => report,
         Err(error) if error.is_interrupted() => return Ok(ExitCode::from(130)),
-        result => result?,
+        Err(error) => return Err(error),
     };
     let stdout = &mut io::stdout().lock();
     writeln!(

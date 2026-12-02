@@ -14,10 +14,13 @@ use uuid::Uuid;
 mod animation;
 mod appearance;
 mod geometry;
+mod gltf_diagnostics;
 mod io;
+mod report;
 
 /// Importer ID written in model source sidecars.
 pub use nara_asset::MODEL_IMPORTER as IMPORTER_ID;
+pub use report::{GeometryRepairKind, ModelImportReport, ModelImportWarning};
 
 /// Registers STL, OBJ, PLY, glTF, and GLB source discovery and conversion.
 pub fn register(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
@@ -40,28 +43,56 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn import(&self, bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
-        let report = io::read(bytes, ctx)?;
-        let format = report.format.id;
-        let scene = geometry::prepare(report.scene, format)?;
-        let mut products = Vec::new();
-        let materials = appearance::encode(&scene, format, ctx, &mut products)?;
-        let geometry::EncodedGeometry {
-            nodes,
-            instance_nodes,
-        } = geometry::encode(&scene, format, ctx, &materials, &mut products)?;
-        let clips = animation::encode(&scene, ctx, &nodes, &instance_nodes, &mut products)?;
-        let model = ModelAsset::with_animations(nodes, clips).map_err(ImportError::adapter)?;
-        let primary = ImportedProduct::new(
-            AssetProductRef::primary(ctx.source_id()),
-            NpakEntryKind::Model,
-            model.encode_cooked().map_err(ImportError::adapter)?,
-            model
-                .dependencies()
-                .map(|(reference, _)| reference)
-                .collect(),
-        );
-        ImportedBundle::new(primary, products)
+        Ok(import_with_report(bytes, ctx)?.bundle)
     }
+}
+
+/// Imports model bytes and reports recoverable issues alongside the cooked products.
+/// Warnings are available for the current import only.
+pub fn import_with_report(
+    bytes: &[u8],
+    ctx: &ImportContext<'_>,
+) -> Result<ModelImportReport, ImportError> {
+    let report = io::read(bytes, ctx)?;
+    let format = report.format.id;
+    let mut warnings = report
+        .diagnostics
+        .into_iter()
+        .filter(|diagnostic| diagnostic.severity == baozi::Severity::Warning)
+        .map(ModelImportWarning::Baozi)
+        .collect();
+    if format == "gltf" {
+        gltf_diagnostics::record_ignored_tangents(bytes, &report.scene, &mut warnings);
+    }
+    let scene = geometry::prepare(report.scene, format, &mut warnings)?;
+    let mut products = Vec::new();
+    let materials = appearance::encode(&scene, format, ctx, &mut products, &mut warnings)?;
+    let geometry::EncodedGeometry {
+        nodes,
+        instance_nodes,
+    } = geometry::encode(
+        &scene,
+        format,
+        ctx,
+        &materials,
+        &mut products,
+        &mut warnings,
+    )?;
+    let clips = animation::encode(&scene, ctx, &nodes, &instance_nodes, &mut products)?;
+    let model = ModelAsset::with_animations(nodes, clips).map_err(ImportError::adapter)?;
+    let primary = ImportedProduct::new(
+        AssetProductRef::primary(ctx.source_id()),
+        NpakEntryKind::Model,
+        model.encode_cooked().map_err(ImportError::adapter)?,
+        model
+            .dependencies()
+            .map(|(reference, _)| reference)
+            .collect(),
+    );
+    Ok(ModelImportReport {
+        bundle: ImportedBundle::new(primary, products)?,
+        warnings,
+    })
 }
 
 fn node_id(ctx: &ImportContext<'_>, name: &str) -> Result<EntityUuid, ImportError> {

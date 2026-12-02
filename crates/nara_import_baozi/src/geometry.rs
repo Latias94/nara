@@ -7,7 +7,7 @@ use baozi::{
         ConvertSpace, GenerateNormals, NormalMode, OptimizeMeshes, PassContext, PostProcessPass,
         Triangulate,
     },
-    scene::{Material, MaterialId, MorphMode, NodeId},
+    scene::{Material, MaterialId, MorphMode, NodeId, TopologyKind},
 };
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
@@ -18,7 +18,7 @@ use nara_asset::{
 };
 use nara_core::{Affine3A, AssetId, EntityUuid, Mat4};
 
-use super::name_counts;
+use super::{GeometryRepairKind, ModelImportWarning, name_counts};
 
 mod attachment;
 mod mesh;
@@ -26,7 +26,11 @@ mod skin;
 #[cfg(test)]
 mod tests;
 
-pub(super) fn prepare(mut scene: Scene, format: &str) -> Result<Scene, ImportError> {
+pub(super) fn prepare(
+    mut scene: Scene,
+    format: &str,
+    warnings: &mut Vec<ModelImportWarning>,
+) -> Result<Scene, ImportError> {
     let mut pass = PassContext::new();
     Triangulate
         .run(&mut scene, &mut pass)
@@ -68,10 +72,36 @@ pub(super) fn prepare(mut scene: Scene, format: &str) -> Result<Scene, ImportErr
             max_angle_radians: std::f32::consts::PI,
         }
     };
+    let missing_normals: Vec<_> = scene
+        .meshes_iter()
+        .flat_map(|(id, mesh)| {
+            mesh.primitives
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, primitive)| {
+                    (primitive.topology == TopologyKind::Triangles && primitive.normals.is_none())
+                        .then_some((id, index))
+                })
+        })
+        .collect();
+    let kind = match mode {
+        NormalMode::Flat => GeometryRepairKind::SynthesizedFlatNormals,
+        _ => GeometryRepairKind::SynthesizedSmoothNormals,
+    };
     GenerateNormals::new(mode)
         .run(&mut scene, &mut pass)
         .map_err(ImportError::adapter)?;
-    mesh::prepare_tangents(&mut scene)?;
+    for (id, primitive) in missing_normals {
+        if scene[id].primitives[primitive].normals.is_some() {
+            warnings.push(ModelImportWarning::GeometryRepair {
+                mesh_ordinal: mesh_source_index(&scene, id)
+                    .map_or(id.index(), |index| index as usize),
+                primitive,
+                kind,
+            });
+        }
+    }
+    mesh::prepare_tangents(&mut scene, warnings)?;
     scene.validate().map_err(ImportError::adapter)?;
     debug_assert_eq!(scene.space, SceneSpace::WGPU);
     Ok(scene)
@@ -89,11 +119,12 @@ pub(super) fn encode(
     ctx: &ImportContext<'_>,
     materials: &HashMap<MaterialId, AssetProductRef>,
     products: &mut Vec<ImportedProduct>,
+    warnings: &mut Vec<ModelImportWarning>,
 ) -> Result<EncodedGeometry, ImportError> {
-    let (named_nodes, mesh_names, skin_names) =
+    let (node_identities, mesh_names, skin_names) =
         if format == "gltf" {
             (
-                named_node_ids(scene, ctx.source_id()),
+                node_identities(scene, ctx.source_id()),
                 name_counts(scene.meshes_iter().filter_map(|(id, mesh)| {
                     mesh_source_index(scene, id).and(mesh.name.as_deref())
                 })),
@@ -106,18 +137,35 @@ pub(super) fn encode(
         };
     let mut nodes = Vec::with_capacity(scene.nodes.len());
     for (index, node) in scene.nodes_iter() {
-        let id = match named_nodes.get(index.index()).copied().flatten() {
-            Some(id) => id,
-            None => super::node_id(
-                ctx,
-                &source_key(
-                    "node",
-                    format,
-                    node_source_index(scene, index),
-                    index.index(),
-                ),
-            )?,
+        let identity = node_identities
+            .get(index.index())
+            .copied()
+            .unwrap_or_default();
+        let id = match identity {
+            NodeIdentity::Named(id) => id,
+            _ => ordinal_node_id(scene, ctx, format, index)?,
         };
+        if let (Some(ordinal), Some(name)) = (node_source_index(scene, index), node.name.as_ref()) {
+            match identity {
+                NodeIdentity::Duplicate(count) => {
+                    warnings.push(ModelImportWarning::DuplicateNodeName {
+                        name: name.clone(),
+                        count,
+                        ordinal,
+                        node: id,
+                    });
+                }
+                NodeIdentity::Ancestor(ancestor) => {
+                    warnings.push(ModelImportWarning::NodePathFallback {
+                        name: name.clone(),
+                        ordinal,
+                        node: id,
+                        ancestor: ordinal_node_id(scene, ctx, format, ancestor)?,
+                    });
+                }
+                _ => {}
+            }
+        }
         nodes.push(ModelNode {
             id,
             name: node.name.clone().unwrap_or_default(),
@@ -305,8 +353,29 @@ fn source_key(kind: &str, format: &str, source: Option<u32>, row: usize) -> Stri
     }
 }
 
-fn named_node_ids(scene: &Scene, source: AssetId) -> Vec<Option<EntityUuid>> {
-    let mut ids = vec![None; scene.nodes.len()];
+fn ordinal_node_id(
+    scene: &Scene,
+    ctx: &ImportContext<'_>,
+    format: &str,
+    id: NodeId,
+) -> Result<EntityUuid, ImportError> {
+    super::node_id(
+        ctx,
+        &source_key("node", format, node_source_index(scene, id), id.index()),
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+enum NodeIdentity {
+    #[default]
+    Ordinal,
+    Named(EntityUuid),
+    Duplicate(usize),
+    Ancestor(NodeId),
+}
+
+fn node_identities(scene: &Scene, source: AssetId) -> Vec<NodeIdentity> {
+    let mut identities = vec![NodeIdentity::Ordinal; scene.nodes.len()];
     let mut roots = Vec::new();
     let mut children = vec![Vec::new(); scene.nodes.len()];
     for (id, node) in scene.nodes_iter() {
@@ -320,39 +389,41 @@ fn named_node_ids(scene: &Scene, source: AssetId) -> Vec<Option<EntityUuid>> {
         }
     }
 
-    // Derive paths top-down in O(nodes + total name bytes). Any unnamed, generated, or ambiguous
-    // sibling is omitted from the queue, disqualifying its entire subtree to ordinal IDs.
-    let mut pending: Vec<(Option<EntityUuid>, &[NodeId])> = vec![(None, &roots)];
-    while let Some((parent_id, siblings)) = pending.pop() {
+    let mut pending = vec![(None, None, roots.as_slice())];
+    while let Some((parent_id, ancestor, siblings)) = pending.pop() {
         let counts = name_counts(
             siblings
                 .iter()
                 .filter_map(|&id| scene.node(id)?.name.as_deref()),
         );
         for &id in siblings {
-            if node_source_index(scene, id).is_none() {
-                continue;
-            }
-            let Some(name) = scene.node(id).and_then(|node| node.name.as_deref()) else {
-                continue;
+            let name = node_source_index(scene, id).and(scene[id].name.as_deref());
+            let identity = match name.and_then(|name| counts.get(name).map(|&count| (name, count)))
+            {
+                Some((_, count @ 2..)) => NodeIdentity::Duplicate(count),
+                Some((name, 1)) => match ancestor {
+                    Some(ancestor) => NodeIdentity::Ancestor(ancestor),
+                    None => parent_id
+                        .map_or_else(
+                            || named_node_id(source, &[name]),
+                            |parent| named_node_child_id(parent, name),
+                        )
+                        .map_or(NodeIdentity::Ordinal, NodeIdentity::Named),
+                },
+                _ => NodeIdentity::Ordinal,
             };
-            if counts.get(name) != Some(&1) {
-                continue;
-            }
-            let derived = match parent_id {
-                Some(parent) => named_node_child_id(parent, name),
-                None => named_node_id(source, &[name]),
-            };
-            if let Some(node_id) = derived {
-                ids[id.index()] = Some(node_id);
-                let sub = &children[id.index()];
-                if !sub.is_empty() {
-                    pending.push((Some(node_id), sub));
-                }
+            identities[id.index()] = identity;
+            let children = &children[id.index()];
+            if !children.is_empty() {
+                let (parent_id, ancestor) = match identity {
+                    NodeIdentity::Named(id) => (Some(id), None),
+                    _ => (None, Some(ancestor.unwrap_or(id))),
+                };
+                pending.push((parent_id, ancestor, children));
             }
         }
     }
-    ids
+    identities
 }
 
 #[derive(Debug, thiserror::Error)]

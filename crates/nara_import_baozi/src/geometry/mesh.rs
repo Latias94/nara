@@ -17,20 +17,32 @@ use nara_asset::{
 };
 use nara_core::{Vec2, Vec3, Vec4};
 
+use crate::{GeometryRepairKind, ModelImportWarning};
+
 use super::{invalid, narrow};
 
-pub(super) fn prepare_tangents(scene: &mut Scene) -> Result<(), ImportError> {
+pub(super) fn prepare_tangents(
+    scene: &mut Scene,
+    warnings: &mut Vec<ModelImportWarning>,
+) -> Result<(), ImportError> {
     let mut scratch = Scene {
         space: scene.space,
         ..Scene::default()
     };
     scratch.meshes.push(LogicalMesh::default());
     let generate = GenerateTangents::default();
-    for primitive in scene
+    let primitives = scene
         .meshes
         .iter_mut()
-        .flat_map(|mesh| &mut mesh.primitives)
-    {
+        .enumerate()
+        .flat_map(|(index, mesh)| {
+            let ordinal = mesh.source_index.map_or(index, |source| source as usize);
+            mesh.primitives
+                .iter_mut()
+                .enumerate()
+                .map(move |(index, primitive)| (ordinal, index, primitive))
+        });
+    for (mesh_ordinal, index, primitive) in primitives {
         let uses_uv0_normal_map = primitive.material.is_some_and(|id| {
             scene.materials[id.index()].bindings.iter().any(|binding| {
                 matches!(
@@ -42,23 +54,33 @@ pub(super) fn prepare_tangents(scene: &mut Scene) -> Result<(), ImportError> {
         if primitive.topology != TopologyKind::Triangles
             || primitive.tangents.is_some()
             || !uses_uv0_normal_map
-            || has_mixed_normal_orientation(primitive)
         {
             continue;
         }
         // Apply the scene pass to one primitive so a synthesized fallback leaves just that
         // primitive to the renderer's derivative basis. Move the source streams into the pass.
-        scratch.meshes[0].primitives.push(mem::take(primitive));
-        let mut pass = PassContext::new();
-        let result = generate.run(&mut scratch, &mut pass);
-        *primitive = scratch.meshes[0]
-            .primitives
-            .pop()
-            .expect("one tangent input");
-        result.map_err(ImportError::adapter)?;
-        if !pass.diagnostics().is_empty() {
-            primitive.tangents = None;
+        if !has_mixed_normal_orientation(primitive) {
+            scratch.meshes[0].primitives.push(mem::take(primitive));
+            let mut pass = PassContext::new();
+            let result = generate.run(&mut scratch, &mut pass);
+            *primitive = scratch.meshes[0]
+                .primitives
+                .pop()
+                .expect("one tangent input");
+            result.map_err(ImportError::adapter)?;
+            if !pass.diagnostics().is_empty() {
+                primitive.tangents = None;
+            }
         }
+        warnings.push(ModelImportWarning::GeometryRepair {
+            mesh_ordinal,
+            primitive: index,
+            kind: if primitive.tangents.is_some() {
+                GeometryRepairKind::GeneratedTangents
+            } else {
+                GeometryRepairKind::DerivativeTangentBasis
+            },
+        });
     }
     Ok(())
 }

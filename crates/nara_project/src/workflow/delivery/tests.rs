@@ -34,6 +34,7 @@ const VALID_SHADER: &str = "fn material_fragment(sampled: vec4<f32>, tint: vec4<
 
 mod fret;
 mod nav;
+mod targets;
 mod wesl;
 
 #[test]
@@ -962,8 +963,18 @@ fn offline_cook_prefers_the_matching_release_catalog_regardless_of_mtime() {
     fs::write(project.join("Cargo.toml"), "[package]\nname = 'fixture'\n").unwrap();
     fs::create_dir_all(project.join("src/bin")).unwrap();
     fs::write(project.join("src/bin/nara_schema.rs"), "fn main() {}\n").unwrap();
-    let release_cache = project.join(schema_cache_path("fixture", "game", &[]));
-    let other_release_cache = project.join(schema_cache_path("fixture", "game", &["other"]));
+    let release_cache = project.join(schema_cache_path(
+        ExportTarget::Host,
+        "fixture",
+        "game",
+        &[],
+    ));
+    let other_release_cache = project.join(schema_cache_path(
+        ExportTarget::Host,
+        "fixture",
+        "game",
+        &["other"],
+    ));
     let dev_cache = project.join(SCHEMA_CACHE_PATH);
 
     let fresh = ComponentSchemaCatalog::from_components([ComponentSchema::new(
@@ -1156,8 +1167,8 @@ fn schema_selection_respects_cargo_auto_targets_and_caches_the_release_profile()
     let second = CargoPackage::read(root.path()).unwrap();
     assert!(!second.has_binary(root.path(), SCHEMA_BINARY));
     assert_ne!(
-        schema_cache_path("fixture", "game", &["desktop"]),
-        schema_cache_path("fixture", "game", &["arena", "desktop"])
+        schema_cache_path(ExportTarget::Host, "fixture", "game", &["desktop"]),
+        schema_cache_path(ExportTarget::Host, "fixture", "game", &["arena", "desktop"])
     );
 }
 
