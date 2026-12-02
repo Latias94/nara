@@ -1,10 +1,13 @@
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use std::io::{self, Write as _};
-#[cfg(any(unix, windows))]
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+};
+#[cfg(any(unix, windows))]
+use std::{
+    io,
+    path::{Path, PathBuf},
 };
 
 use nara_core::{AssetId, EntityUuid, vfs::AssetPath};
@@ -16,6 +19,8 @@ use nara_scene::authoring::{
     SceneAsset, SceneComponent, SceneDocument, SceneDocumentError, SceneEntity, SceneSchemaRebind,
     prefab::{ExpandedScene, PrefabError, PrefabOverrideError},
 };
+#[cfg(any(unix, windows))]
+use nara_scene::authoring::{document_digest, read_document_digest};
 use thiserror::Error;
 
 use crate::{EditorRegistry, SelectionState};
@@ -112,6 +117,9 @@ pub enum EditorError {
     StaleGesture,
     #[error("save requires a document path")]
     NoPath,
+    #[cfg(any(unix, windows))]
+    #[error("document '{}' changed on disk; reload it before saving to this path", .0.display())]
+    ExternalModification(PathBuf),
     #[error("the external file has a different document ID")]
     ReloadedDocumentId,
     #[error("reloading changed sources would invalidate an undo or redo state: {0}")]
@@ -124,6 +132,8 @@ pub struct EditorDocument {
     scene: SceneDocument,
     #[cfg(any(unix, windows))]
     path: Option<PathBuf>,
+    #[cfg(any(unix, windows))]
+    baseline_hash: Option<[u8; 32]>,
 }
 
 impl EditorDocument {
@@ -134,6 +144,8 @@ impl EditorDocument {
             scene,
             #[cfg(any(unix, windows))]
             path: None,
+            #[cfg(any(unix, windows))]
+            baseline_hash: None,
         })
     }
 
@@ -142,15 +154,16 @@ impl EditorDocument {
         Self::open_with(path, &[])
     }
 
+    /// Opens with built-in schemas and rebinds decodable components from the project catalog.
     #[cfg(any(unix, windows))]
     pub fn open_with(
         path: impl AsRef<Path>,
         schemas: &[ComponentSchema],
     ) -> Result<Self, EditorError> {
         let path = path.as_ref();
-        let mut document = Self::new(read_editor_source(path, schemas)?)?;
-        document.path = Some(path.to_path_buf());
-        Ok(document)
+        let (mut scene, digest) = SceneDocument::read_with_digest(path, &[])?;
+        scene.resolve_unknown_components(schemas)?;
+        Self::from_disk(scene, path.to_owned(), digest)
     }
 
     #[cfg(any(unix, windows))]
@@ -158,9 +171,21 @@ impl EditorDocument {
         path: PathBuf,
         schemas: &[ComponentSchema],
     ) -> Result<Self, EditorError> {
-        let mut document = Self::new(SceneDocument::read_with(&path, schemas)?)?;
-        document.path = Some(path);
-        Ok(document)
+        let (scene, digest) = SceneDocument::read_with_digest(&path, schemas)?;
+        Self::from_disk(scene, path, digest)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn from_disk(
+        scene: SceneDocument,
+        path: PathBuf,
+        digest: [u8; 32],
+    ) -> Result<Self, EditorError> {
+        Ok(Self {
+            path: Some(path),
+            baseline_hash: Some(digest),
+            ..Self::new(scene)?
+        })
     }
 
     pub fn scene(&self) -> &SceneDocument {
@@ -341,8 +366,9 @@ impl EditorSession {
     }
 
     /// Installs externally prepared sources without clearing the local Undo history. A changed
-    /// clean scene adds an Undo step. Dirty scenes keep their authored rows and can still pick up
-    /// a moved save location or updated prefab dependencies.
+    /// clean scene adds an Undo step. Reloads that change only the baseline bytes return `true`
+    /// without adding an Undo step. Dirty scenes keep their authored rows and save baseline, and
+    /// can still pick up a moved save location or updated prefab dependencies.
     #[cfg(any(unix, windows))]
     pub fn reload_sources(
         &mut self,
@@ -350,13 +376,12 @@ impl EditorSession {
         replacements: BTreeMap<AssetId, SceneDocument>,
     ) -> Result<bool, EditorError> {
         self.require_idle()?;
+        let accept_disk = !self.is_dirty();
         let changed_scene = match &disk {
             Some(disk) if disk.scene.id != self.document.scene.id => {
                 return Err(EditorError::ReloadedDocumentId);
             }
-            Some(disk) if !self.is_dirty() && self.document.scene != disk.scene => {
-                Some(&disk.scene)
-            }
+            Some(disk) if accept_disk && self.document.scene != disk.scene => Some(&disk.scene),
             _ => None,
         };
         let scene = changed_scene.unwrap_or(&self.document.scene);
@@ -396,10 +421,17 @@ impl EditorSession {
             }
             self.prune_selection();
         }
+        let mut baseline_changed = false;
         if let Some(disk) = disk {
-            self.document.path = disk.path;
+            if accept_disk {
+                self.document.path = disk.path;
+                baseline_changed = self.document.baseline_hash != disk.baseline_hash;
+                self.document.baseline_hash = disk.baseline_hash;
+            } else if let Some(path) = disk.path {
+                self.document.path = Some(path);
+            }
         }
-        Ok(changed)
+        Ok(changed || baseline_changed)
     }
 
     /// Preserves a live selection when an asynchronously prepared session is published.
@@ -583,11 +615,56 @@ impl EditorSession {
     #[cfg(any(unix, windows))]
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), EditorError> {
         self.require_idle()?;
-        self.document
+        let path = path.as_ref();
+        let conflict = || EditorError::ExternalModification(path.to_owned());
+        let io_error = |source| SceneDocumentError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        let create_new = match self.document.baseline_hash {
+            None => true,
+            Some(expected) => match read_document_digest(path) {
+                Ok(found) if found == expected => false,
+                Ok(_) => return Err(conflict()),
+                Err(SceneDocumentError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::FileTooLarge =>
+                {
+                    return Err(conflict());
+                }
+                Err(SceneDocumentError::Io { ref source, .. })
+                    if source.kind() == io::ErrorKind::NotFound
+                        && !self
+                            .document
+                            .path()
+                            .is_some_and(|current| same_target_path(current, path)) =>
+                {
+                    true
+                }
+                Err(error) => return Err(error.into()),
+            },
+        };
+        if create_new {
+            match path.symlink_metadata() {
+                Ok(_) => return Err(conflict()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(error).into()),
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            return self.save_new(path).map_err(|error| match error {
+                EditorError::Scene(SceneDocumentError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    conflict()
+                }
+                error => error,
+            });
+        }
+        let source = self
+            .document
             .scene
-            .write_with(path.as_ref(), self.registry.catalog().components())?;
-        self.document.path = Some(path.as_ref().to_path_buf());
-        self.saved_revision = Some(self.history.revision());
+            .to_ron_for_path(path, self.registry.catalog().components())?;
+        nara_core::vfs::write_atomic(path, source.as_bytes()).map_err(io_error)?;
+        self.record_save(path, document_digest(source.as_bytes()));
         Ok(())
     }
 
@@ -599,18 +676,20 @@ impl EditorSession {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(crate) fn stage_new(&self, path: &Path) -> Result<tempfile::NamedTempFile, EditorError> {
+    pub(crate) fn stage_new(&self, path: &Path) -> Result<StagedDocument, EditorError> {
         self.require_idle()?;
         let source = self
             .document
             .scene
-            .to_ron_with(self.registry.catalog().components())?;
-        stage_new_file(path, source.as_bytes()).map_err(|source| {
-            SceneDocumentError::Io {
+            .to_ron_for_path(path, self.registry.catalog().components())?;
+        let file =
+            stage_new_file(path, source.as_bytes()).map_err(|source| SceneDocumentError::Io {
                 path: path.to_owned(),
                 source,
-            }
-            .into()
+            })?;
+        Ok(StagedDocument {
+            file,
+            digest: document_digest(source.as_bytes()),
         })
     }
 
@@ -618,17 +697,24 @@ impl EditorSession {
     pub(crate) fn publish_new(
         &mut self,
         path: &Path,
-        staging: tempfile::NamedTempFile,
+        staging: StagedDocument,
     ) -> Result<(), EditorError> {
         staging
+            .file
             .persist_noclobber(path)
             .map_err(|error| SceneDocumentError::Io {
                 path: path.to_owned(),
                 source: error.error,
             })?;
-        self.document.path = Some(path.to_owned());
-        self.saved_revision = Some(self.history.revision());
+        self.record_save(path, staging.digest);
         Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    fn record_save(&mut self, path: &Path, digest: [u8; 32]) {
+        self.document.path = Some(path.to_owned());
+        self.document.baseline_hash = Some(digest);
+        self.saved_revision = Some(self.history.revision());
     }
 
     fn require_idle(&self) -> Result<(), EditorError> {
@@ -679,13 +765,57 @@ impl EditorSession {
     }
 }
 
+#[cfg(any(unix, windows))]
+fn document_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(any(unix, windows))]
+fn same_target_path(current: &Path, candidate: &Path) -> bool {
+    let (Ok(current_parent), Ok(candidate_parent), Some(current_name), Some(candidate_name)) = (
+        document_parent(current).canonicalize(),
+        document_parent(candidate).canonicalize(),
+        current.file_name(),
+        candidate.file_name(),
+    ) else {
+        return current == candidate;
+    };
+    if current_parent != candidate_parent {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        current_name.to_string_lossy().to_uppercase()
+            == candidate_name.to_string_lossy().to_uppercase()
+    }
+    #[cfg(not(windows))]
+    {
+        current_name == candidate_name
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) struct StagedDocument {
+    file: tempfile::NamedTempFile,
+    digest: [u8; 32],
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn stage_new_file(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut staging = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(windows)]
+    if !path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| AssetPath::new(name).is_ok())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a portable filename",
+        ));
+    }
+    let mut staging = tempfile::NamedTempFile::new_in(document_parent(path))?;
     staging.write_all(bytes)?;
     staging.as_file().sync_all()?;
     Ok(staging)

@@ -323,3 +323,161 @@ fn active_gesture_is_reported_before_asset_validation_or_prefab_lookup() {
     assert!(session.cancel_gesture(&gesture));
     assert!(!session.can_undo());
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn project_drops_validate_importers_and_accept_an_explicitly_repaired_model() {
+    use std::fs;
+
+    use nara_asset::AssetMeta;
+
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("nara.toml"),
+        "[project]\nname = 'Test'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    let assets = directory.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+
+    let raw = source("Raw.GLB");
+    let raw_sidecar = assets.join("Raw.GLB.meta");
+    let settings_comment = "/* Preserve the authored scale */";
+    let raw_meta = format!(
+        "AssetMeta(id: \"{}\", importer: \"nara.raw\", settings: {{\"scale\": {settings_comment} 2}})\n",
+        raw.id
+    );
+    fs::write(assets.join(raw.hint.as_str()), []).unwrap();
+    fs::write(&raw_sidecar, &raw_meta).unwrap();
+    for name in ["Ready.ply", "Image.png", "Readme.txt"] {
+        fs::write(assets.join(name), []).unwrap();
+    }
+
+    let wrong_id = "88888888-8888-4888-8888-888888888888".parse().unwrap();
+    fs::write(assets.join("Wrong.glb"), []).unwrap();
+    fs::write(
+        assets.join("Wrong.glb.meta"),
+        format!("AssetMeta(id: \"{wrong_id}\", importer: \"nara.prefab\", settings: ())\n"),
+    )
+    .unwrap();
+
+    let prefab_hint = AssetPath::new("Prop.PREFAB.RON").unwrap();
+    let mut prefab = SceneDocument::new("77777777-7777-4777-8777-777777777777".parse().unwrap());
+    prefab.entities.push(SceneEntity::new(entity(10), "Root"));
+    prefab.write(assets.join(prefab_hint.as_str())).unwrap();
+    prefab.write(assets.join("Main.scene.ron")).unwrap();
+
+    let wrong_prefab_id = "88888888-8888-4888-8888-888888888889".parse().unwrap();
+    prefab.write(assets.join("Wrong.prefab.ron")).unwrap();
+    fs::write(
+        assets.join("Wrong.prefab.ron.meta"),
+        format!("AssetMeta(id: \"{wrong_prefab_id}\", importer: \"nara.baozi\", settings: ())\n"),
+    )
+    .unwrap();
+
+    let mut project = EditorProject::open(directory.path()).unwrap();
+    project.rescan_assets().unwrap();
+    assert_eq!(project.asset_importer(raw.id), Some("nara.raw"));
+    assert_eq!(fs::read_to_string(&raw_sidecar).unwrap(), raw_meta);
+
+    let mut session = session();
+    let before = session.document().scene().clone();
+    let placement = ground_placement();
+    let asset_id = |name: &str| {
+        project
+            .asset_reference(&AssetPath::new(name).unwrap())
+            .unwrap()
+            .id
+    };
+    let readme = asset_id("Readme.txt");
+    let ready = asset_id("Ready.ply");
+    let prefab_id = asset_id(prefab_hint.as_str());
+    for name in ["Image.png", "Readme.txt", "Main.scene.ron"] {
+        assert!(matches!(
+            commit_project_asset_drop_3d(&project, &mut session, entity(1), asset_id(name), placement),
+            Err(AssetDropError3D::UnsupportedAsset(path)) if path.as_str() == name
+        ));
+    }
+    for (asset, expected_path, expected_importer) in [
+        (raw.id, raw.hint.as_str(), "nara.raw"),
+        (wrong_id, "Wrong.glb", "nara.prefab"),
+        (wrong_prefab_id, "Wrong.prefab.ron", "nara.baozi"),
+    ] {
+        assert!(matches!(
+            commit_project_asset_drop_3d(&project, &mut session, entity(1), asset, placement),
+            Err(AssetDropError3D::UnsupportedImporter { path, importer })
+                if path.as_str() == expected_path && importer == expected_importer
+        ));
+    }
+    let missing = "99999999-9999-4999-8999-999999999999".parse().unwrap();
+    assert!(matches!(
+        commit_project_asset_drop_3d(&project, &mut session, entity(1), missing, placement),
+        Err(AssetDropError3D::MissingAsset(id)) if id == missing
+    ));
+    let gesture = session.begin_gesture().unwrap();
+    for asset in [ready, missing] {
+        assert!(matches!(
+            commit_project_asset_drop_3d(&project, &mut session, entity(1), asset, placement),
+            Err(AssetDropError3D::Edit(EditorError::GestureActive))
+        ));
+    }
+    assert!(session.cancel_gesture(&gesture));
+    assert_eq!(session.document().scene(), &before);
+    assert!(!session.can_undo());
+
+    assert_eq!(project.asset_importer(readme), Some("nara.raw"));
+    assert_eq!(project.asset_importer(ready), Some("nara.baozi"));
+    for asset in [readme, ready, missing] {
+        assert!(!project.repair_misregistered_model_sidecar(asset).unwrap());
+    }
+    assert!(project.repair_misregistered_model_sidecar(raw.id).unwrap());
+    assert_eq!(project.asset_reference(&raw.hint), Some(raw.clone()));
+    assert_eq!(project.asset_importer(raw.id), Some("nara.baozi"));
+    let repaired = AssetMeta::from_ron(fs::read_to_string(&raw_sidecar).unwrap()).unwrap();
+    assert_eq!(repaired.id(), raw.id.into());
+    assert_eq!(repaired.importer(), "nara.baozi");
+    assert!(repaired.as_ron().contains(settings_comment));
+    assert_eq!(
+        repaired
+            .settings::<std::collections::BTreeMap<String, u32>>()
+            .unwrap()["scale"],
+        2
+    );
+    assert!(!project.repair_misregistered_model_sidecar(raw.id).unwrap());
+
+    for (id, model) in [(entity(1), raw.id), (entity(2), ready)] {
+        assert_eq!(
+            commit_project_asset_drop_3d(&project, &mut session, id, model, placement).unwrap(),
+            id
+        );
+        let row = session
+            .document()
+            .scene()
+            .entities
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert_eq!(
+            row.typed::<ModelScene3dSource>().unwrap().unwrap().model,
+            AssetProductRef::primary(model)
+        );
+        check_one_undo_and_redo(&mut session, &before);
+        assert!(session.undo().unwrap());
+    }
+
+    session.set_prefabs([(prefab_id, prefab)].into()).unwrap();
+    assert_eq!(
+        commit_project_asset_drop_3d(&project, &mut session, entity(3), prefab_id, placement)
+            .unwrap(),
+        entity(3)
+    );
+    assert_eq!(
+        session.document().scene().entities[0]
+            .prefab
+            .as_ref()
+            .unwrap()
+            .asset,
+        prefab_id
+    );
+    check_one_undo_and_redo(&mut session, &before);
+}

@@ -7,7 +7,8 @@ use std::{
 
 use nara_asset::{
     AssetDatabaseError, AssetMeta, AssetMetaError, AssetRecord, AssetScanError, AssetScanMode,
-    AssetSourceKind, AssetSourcePath, ProjectAssetDatabase,
+    AssetSourceKind, AssetSourcePath, MODEL_IMPORTER, ProjectAssetDatabase, RAW_IMPORTER,
+    model::is_model_extension,
 };
 use nara_core::{
     AssetId, DocumentId, UuidIdError,
@@ -59,6 +60,8 @@ pub enum ProjectError {
     MissingPrefab(AssetId),
     #[error("prefab {0} has changed on disk; refresh Assets and try again")]
     PrefabChanged(AssetId),
+    #[error("asset or sidecar '{}' changed on disk; refresh Assets before repairing it", .0.display())]
+    AssetSidecarChanged(PathBuf),
     #[error("scene or prefab asset {0} is no longer present in the project")]
     MissingDocument(AssetId),
     #[error("more than one scene or prefab uses asset ID {0}")]
@@ -196,6 +199,70 @@ impl EditorProject {
 
     pub fn asset_database(&self) -> &ProjectAssetDatabase {
         &self.database
+    }
+
+    /// Returns the importer declared by the asset's indexed sidecar.
+    pub fn asset_importer(&self, id: AssetId) -> Option<&str> {
+        Some(
+            self.database
+                .record_for_stable_id(id.into())?
+                .meta()?
+                .importer(),
+        )
+    }
+
+    /// Explicitly upgrades a raw model sidecar, preserving its stable identity and settings.
+    /// Returns `false` for assets that do not need this repair.
+    pub fn repair_misregistered_model_sidecar(
+        &mut self,
+        id: AssetId,
+    ) -> Result<bool, ProjectError> {
+        let Some(record) = self.database.record_for_stable_id(id.into()) else {
+            return Ok(false);
+        };
+        let Some(meta) = record.meta().filter(|meta| meta.importer() == RAW_IMPORTER) else {
+            return Ok(false);
+        };
+        if !record
+            .path()
+            .as_str()
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| is_model_extension(extension))
+        {
+            return Ok(false);
+        }
+
+        let repaired = meta.with_importer(MODEL_IMPORTER)?;
+        let mut database = self.database.clone();
+        database.remove_exact(record);
+        database.insert(AssetRecord::from_meta(
+            record.path().clone(),
+            repaired.clone(),
+        ))?;
+
+        let mut asset = self.directory.clone();
+        asset.extend(record.path().as_str().split('/'));
+        let mut sidecar = self.directory.clone();
+        sidecar.extend(record.path().meta_path().split('/'));
+        if !is_exact_file(&asset) {
+            return Err(ProjectError::AssetSidecarChanged(asset));
+        }
+        if !is_exact_file(&sidecar) {
+            return Err(ProjectError::AssetSidecarChanged(sidecar));
+        }
+        let source = read_small(&sidecar).map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidData
+            | io::ErrorKind::FileTooLarge
+            | io::ErrorKind::NotFound
+            | io::ErrorKind::InvalidInput => ProjectError::AssetSidecarChanged(sidecar.clone()),
+            _ => error.into(),
+        })?;
+        if source != meta.as_ron() {
+            return Err(ProjectError::AssetSidecarChanged(sidecar));
+        }
+        write_atomic(&sidecar, repaired.as_ron().as_bytes())?;
+        self.database = database;
+        Ok(true)
     }
 
     pub fn refresh_assets(&mut self) -> Result<(), ProjectError> {
@@ -348,6 +415,7 @@ impl EditorProject {
     }
 
     /// Resolves a named document again before an overwrite. A move with its sidecar is accepted.
+    /// The session checks the document's raw bytes when writing to the returned path.
     pub fn document_save_path(
         &mut self,
         asset: AssetId,

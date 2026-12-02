@@ -16,10 +16,12 @@ use crate::{
     ProjectAssetDatabase, StableAssetId,
     meta::{
         FRET_ATLAS_IMPORTER, FRET_DOCUMENT_IMPORTER, FRET_SHADER_IMPORTER, IMAGE_IMPORTER,
-        MATERIAL_IMPORTER, MAX_META_BYTES, NAV_MESH_IMPORTER, POST_PROCESS_SHADER_IMPORTER,
-        PREFAB_IMPORTER, PROPERTY_ANIMATION_IMPORTER, RAW_IMPORTER, SCENE_IMPORTER,
-        SHADER_IMPORTER, SPRITE_ANIMATION_IMPORTER, TILESET_IMPORTER, WESL_SHADER_IMPORTER,
+        MATERIAL_IMPORTER, MAX_META_BYTES, MODEL_IMPORTER, NAV_MESH_IMPORTER,
+        POST_PROCESS_SHADER_IMPORTER, PREFAB_IMPORTER, PROPERTY_ANIMATION_IMPORTER, RAW_IMPORTER,
+        SCENE_IMPORTER, SHADER_IMPORTER, SPRITE_ANIMATION_IMPORTER, TILESET_IMPORTER,
+        WESL_SHADER_IMPORTER,
     },
+    model::is_model_extension,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -344,6 +346,11 @@ fn default_importer(path: &AssetSourcePath) -> &'static str {
         POST_PROCESS_SHADER_IMPORTER
     } else if name.ends_with(".wesl") {
         WESL_SHADER_IMPORTER
+    } else if name
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| is_model_extension(extension))
+    {
+        MODEL_IMPORTER
     } else {
         RAW_IMPORTER
     }

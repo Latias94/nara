@@ -1,5 +1,7 @@
-use nara_asset::AssetProductRef;
-use nara_core::{EntityUuid, Quat, Vec3, vfs::AssetPath};
+use nara_asset::{AssetProductRef, model::is_model_extension};
+#[cfg(any(unix, windows))]
+use nara_asset::{MODEL_IMPORTER, PREFAB_IMPORTER};
+use nara_core::{AssetId, EntityUuid, Quat, Vec3, vfs::AssetPath};
 use nara_reflect::Schema;
 use nara_scene::{
     authoring::{
@@ -12,12 +14,15 @@ use nara_scene::{
 use thiserror::Error;
 
 use super::{GridSnap3D, PanelPoint, ViewportCamera3D, dot, narrow_vec3};
+#[cfg(any(unix, windows))]
+use crate::EditorProject;
 use crate::{EditorCommand, EditorError, EditorSession};
 
 #[cfg(test)]
 mod tests;
 
 const MIN_GROUND_SINE: f64 = 0.02;
+const PREFAB_SUFFIX: &str = ".prefab.ron";
 
 /// A hit on a surface under the drop cursor, in world coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -133,15 +138,73 @@ fn surface_rotation([x, y, z]: [f64; 3]) -> Quat {
 pub enum AssetDropError3D {
     #[error("asset '{0}' is not a supported 3D model or prefab source")]
     UnsupportedAsset(AssetPath),
+    #[error("asset {0} is not registered in the project")]
+    MissingAsset(AssetId),
+    #[error("asset '{0}' has no indexed sidecar importer")]
+    MissingImporter(AssetPath),
+    #[error("asset '{path}' has importer '{importer}', which does not match a supported 3D source")]
+    UnsupportedImporter { path: AssetPath, importer: String },
     #[error(transparent)]
     Component(#[from] SceneComponentError),
     #[error(transparent)]
     Edit(#[from] EditorError),
 }
 
+/// Resolves a drop by project asset ID and checks the indexed sidecar against its source type.
+/// Prefabs and their dependencies must already be loaded in the session's prefab library.
+#[cfg(any(unix, windows))]
+pub fn commit_project_asset_drop_3d(
+    project: &EditorProject,
+    session: &mut EditorSession,
+    entity: EntityUuid,
+    asset_id: AssetId,
+    preview: PlacementPreview3D,
+) -> Result<EntityUuid, AssetDropError3D> {
+    if session.gesture_active() {
+        return Err(EditorError::GestureActive.into());
+    }
+    let path = project
+        .asset_hint(asset_id)
+        .ok_or(AssetDropError3D::MissingAsset(asset_id))?;
+    let Some((_, is_prefab)) = drop_source(&path) else {
+        return Err(AssetDropError3D::UnsupportedAsset(path));
+    };
+    let importer = project
+        .asset_importer(asset_id)
+        .ok_or_else(|| AssetDropError3D::MissingImporter(path.clone()))?;
+    if !matches!(
+        (is_prefab, importer),
+        (true, PREFAB_IMPORTER) | (false, MODEL_IMPORTER)
+    ) {
+        return Err(AssetDropError3D::UnsupportedImporter {
+            path,
+            importer: importer.to_owned(),
+        });
+    }
+    commit_asset_drop_3d(
+        session,
+        entity,
+        SceneAsset {
+            id: asset_id,
+            hint: path,
+        },
+        preview,
+    )
+}
+
+fn drop_source(path: &AssetPath) -> Option<(&str, bool)> {
+    let filename = path.as_str().rsplit('/').next()?;
+    if filename.to_ascii_lowercase().ends_with(PREFAB_SUFFIX) {
+        return Some((&filename[..filename.len() - PREFAB_SUFFIX.len()], true));
+    }
+    let (stem, extension) = filename.rsplit_once('.')?;
+    is_model_extension(extension).then_some((stem, false))
+}
+
 /// Spawns a model source or prefab root and declares its asset alias as one Undoable edit.
 /// The caller supplies a fresh entity ID. Prefab documents and their dependencies must already
-/// be loaded in the session's prefab library.
+/// be loaded in the session's prefab library. Project-backed callers can validate the sidecar
+/// importer with `commit_project_asset_drop_3d`.
 pub fn commit_asset_drop_3d(
     session: &mut EditorSession,
     entity: EntityUuid,
@@ -151,23 +214,8 @@ pub fn commit_asset_drop_3d(
     if session.gesture_active() {
         return Err(EditorError::GestureActive.into());
     }
-    let filename = asset.hint.as_str().rsplit('/').next().unwrap_or_default();
-    let lowercase = filename.to_ascii_lowercase();
-    let prefab = lowercase.ends_with(".prefab.ron");
-    let stem = if prefab {
-        &filename[..filename.len() - ".prefab.ron".len()]
-    } else {
-        match filename.rsplit_once('.') {
-            Some((stem, extension))
-                if matches!(
-                    extension.to_ascii_lowercase().as_str(),
-                    "glb" | "gltf" | "obj" | "ply" | "stl"
-                ) =>
-            {
-                stem
-            }
-            _ => return Err(AssetDropError3D::UnsupportedAsset(asset.hint)),
-        }
+    let Some((stem, prefab)) = drop_source(&asset.hint) else {
+        return Err(AssetDropError3D::UnsupportedAsset(asset.hint));
     };
     let name = if stem.trim().is_empty() {
         if prefab { "Prefab" } else { "Model" }

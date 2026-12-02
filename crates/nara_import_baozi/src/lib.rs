@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use nara_asset::{
     AssetImporter, AssetProductRef, ImportContext, ImportError, ImportedBundle, ImportedProduct,
-    ImporterRegistry, NpakEntryKind, model::ModelAsset,
+    ImporterRegistry, MODEL_EXTENSIONS, NpakEntryKind, model::ModelAsset,
 };
 use nara_core::EntityUuid;
 use uuid::Uuid;
@@ -17,7 +17,7 @@ mod geometry;
 mod io;
 
 /// Importer ID written in model source sidecars.
-pub const IMPORTER_ID: &str = "nara.baozi";
+pub use nara_asset::MODEL_IMPORTER as IMPORTER_ID;
 
 /// Registers STL, OBJ, PLY, glTF, and GLB source discovery and conversion.
 pub fn register(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
@@ -36,7 +36,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn extensions(&self) -> &[&str] {
-        &["glb", "gltf", "obj", "ply", "stl"]
+        MODEL_EXTENSIONS
     }
 
     fn import(&self, bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {

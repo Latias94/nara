@@ -15,6 +15,8 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use nara_core::{Aabb3d, Mat4, Ray3d, Vec2, Vec3};
 
 pub use crate::viewport::{PanelPoint, PanelSize};
+#[cfg(any(unix, windows))]
+pub use drop::commit_project_asset_drop_3d;
 pub use drop::{AssetDropError3D, PlacementPreview3D, PlacementSurface3D, commit_asset_drop_3d};
 pub use gizmo::{
     AngleSnap3D, Gizmo3D, GizmoDelta3D, GizmoDrag3D, GizmoGeometry3D, GizmoHandle3D,

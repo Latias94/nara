@@ -29,6 +29,12 @@ pub fn read_asset(source: &dyn AssetSource, id: AssetId) -> io::Result<Vec<u8>> 
     source.read_bytes(&asset_id_path(id))
 }
 
+/// Computes the BLAKE3 digest of the exact source bytes.
+#[must_use]
+pub fn content_digest(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
+}
+
 #[cfg(any(unix, windows))]
 pub(crate) fn lookup_id<T>(
     path: &AssetPath,

@@ -75,6 +75,40 @@ fn default_discovery_uses_fret_importers_and_preserves_existing_sidecars() {
 }
 
 #[test]
+fn default_discovery_registers_models_and_preserves_existing_raw_sidecars() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let models = [
+        "assets/ship.glb",
+        "assets/ship.GLTF",
+        "assets/ship.obj",
+        "assets/ship.PLY",
+        "assets/ship.stl",
+    ];
+    for file in models {
+        write(root, file, []);
+    }
+    let existing = fixture_meta("nara.raw");
+    write(root, "assets/old.glb", []);
+    write(root, "assets/old.glb.meta", &existing);
+
+    let database = scan(root, AssetScanMode::Discover).unwrap();
+    for model in models {
+        let record = database.record_for_path(&path(model)).unwrap();
+        assert_eq!(record.meta().unwrap().importer(), "nara.baozi", "{model}");
+        assert_eq!(
+            record.source_kind(),
+            &AssetSourceKind::Other("nara.baozi".into())
+        );
+    }
+    assert_eq!(scan(root, AssetScanMode::ReadOnly).unwrap(), database);
+    assert_eq!(
+        fs::read_to_string(root.join("assets/old.glb.meta")).unwrap(),
+        existing
+    );
+}
+
+#[test]
 fn discovery_indexes_project_paths_and_moving_the_sidecar_preserves_identity() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();

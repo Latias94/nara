@@ -52,8 +52,11 @@ pub use load_state::{
     AssetEvent, AssetEventKind, AssetEvents, AssetState, AssetStateError, AssetStates,
     AssetVersion, LoadState,
 };
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+pub use meta::RAW_IMPORTER;
 #[cfg(feature = "authoring")]
-pub use meta::{AssetMeta, AssetMetaError};
+pub use meta::{AssetMeta, AssetMetaError, MODEL_IMPORTER, PREFAB_IMPORTER};
+pub use model::MODEL_EXTENSIONS;
 pub use nara_core::source::{
     AssetPathError, AssetSourcePath, StableAssetId, StableAssetIdError,
     StableAssetIdGenerationError,

@@ -11,7 +11,8 @@ pub(crate) const IMAGE_IMPORTER: &str = "nara.image";
 pub(crate) const AUDIO_IMPORTER: &str = "nara.audio";
 pub(crate) const FONT_IMPORTER: &str = "nara.font";
 pub(crate) const SCENE_IMPORTER: &str = "nara.scene";
-pub(crate) const PREFAB_IMPORTER: &str = "nara.prefab";
+pub const PREFAB_IMPORTER: &str = "nara.prefab";
+pub const MODEL_IMPORTER: &str = "nara.baozi";
 #[cfg(any(unix, windows))]
 pub(crate) const MATERIAL_IMPORTER: &str = "nara.material";
 #[cfg(any(unix, windows))]
@@ -35,7 +36,7 @@ pub(crate) const FRET_ATLAS_IMPORTER: &str = "nara.fret-atlas";
 #[cfg(any(unix, windows))]
 pub(crate) const FRET_SHADER_IMPORTER: &str = "nara.fret-shader";
 #[cfg(any(unix, windows))]
-pub(crate) const RAW_IMPORTER: &str = "nara.raw";
+pub const RAW_IMPORTER: &str = "nara.raw";
 
 /// The stable identity and importer settings stored in a source file's `.meta` sidecar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +51,19 @@ struct MetaDocument {
     id: StableAssetId,
     importer: String,
     settings: Box<RawValue>,
+}
+
+impl MetaDocument {
+    fn to_ron(&self) -> Result<String, ron::Error> {
+        let mut source = ron::ser::to_string_pretty(
+            self,
+            ron::ser::PrettyConfig::default()
+                .struct_names(true)
+                .new_line("\n"),
+        )?;
+        source.push('\n');
+        Ok(source)
+    }
 }
 
 impl AssetMeta {
@@ -82,6 +96,13 @@ impl AssetMeta {
     #[must_use]
     pub fn importer(&self) -> &str {
         &self.document.importer
+    }
+
+    /// Produces a canonical sidecar with a new importer, retaining the ID and settings.
+    pub fn with_importer(&self, importer: &str) -> Result<Self, AssetMetaError> {
+        let mut document = self.document.clone();
+        document.importer = importer.to_owned();
+        Self::from_ron(document.to_ron().map_err(AssetMetaError::Serialize)?)
     }
 
     /// Returns the exact sidecar text, including comments and whitespace.
@@ -117,13 +138,7 @@ impl AssetMeta {
             importer: importer.to_owned(),
             settings: RawValue::from_rust(&())?,
         };
-        let mut source = ron::ser::to_string_pretty(
-            &document,
-            ron::ser::PrettyConfig::default()
-                .struct_names(true)
-                .new_line("\n"),
-        )?;
-        source.push('\n');
+        let source = document.to_ron()?;
         Ok(Self { document, source })
     }
 }
@@ -134,6 +149,7 @@ pub enum AssetMetaError {
     TooLarge,
     Utf8(std::str::Utf8Error),
     Ron(Box<SpannedError>),
+    Serialize(ron::Error),
     NilId,
     InvalidImporter,
 }
@@ -144,6 +160,9 @@ impl fmt::Display for AssetMetaError {
             Self::TooLarge => formatter.write_str("asset sidecar exceeds 64 KiB"),
             Self::Utf8(_) => formatter.write_str("asset sidecar is not UTF-8"),
             Self::Ron(error) => write!(formatter, "invalid RON: {error}"),
+            Self::Serialize(error) => {
+                write!(formatter, "could not serialize asset sidecar: {error}")
+            }
             Self::NilId => formatter.write_str("asset id must not be nil"),
             Self::InvalidImporter => formatter.write_str(
                 "asset importer must be nonempty and contain no whitespace or control characters",
@@ -157,6 +176,7 @@ impl Error for AssetMetaError {
         match self {
             Self::Utf8(error) => Some(error),
             Self::Ron(error) => Some(error.as_ref()),
+            Self::Serialize(error) => Some(error),
             Self::TooLarge | Self::NilId | Self::InvalidImporter => None,
         }
     }

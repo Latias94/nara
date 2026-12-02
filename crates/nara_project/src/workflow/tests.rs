@@ -570,13 +570,36 @@ fn check_discovers_and_reuses_asset_sidecars() {
     .unwrap();
     fs::write(project.join("Cargo.toml"), "[package]\nname = 'my-game'\n").unwrap();
     fs::create_dir(project.join("content")).unwrap();
-    fs::write(project.join("content/player.png"), []).unwrap();
+    let sources = [
+        ("content/player.png", "nara.image"),
+        ("content/ship.glb", "nara.baozi"),
+        ("content/ship.GLTF", "nara.baozi"),
+        ("content/ship.obj", "nara.baozi"),
+        ("content/ship.PLY", "nara.baozi"),
+        ("content/ship.stl", "nara.baozi"),
+    ];
+    for (path, _) in sources {
+        fs::write(project.join(path), []).unwrap();
+    }
 
+    let scan = || {
+        ProjectAssetDatabase::scan(
+            project,
+            &[AssetSourcePath::new("content").unwrap()],
+            AssetScanMode::ReadOnly,
+        )
+        .unwrap()
+    };
     super::check_project(project).unwrap();
-    let meta = project.join("content/player.png.meta");
-    let admitted = fs::read(&meta).unwrap();
+    let admitted = scan();
+    for (path, importer) in sources {
+        let record = admitted
+            .record_for_path(&AssetSourcePath::new(path).unwrap())
+            .unwrap();
+        assert_eq!(record.meta().unwrap().importer(), importer, "{path}");
+    }
     super::check_project(project).unwrap();
-    assert_eq!(fs::read(meta).unwrap(), admitted);
+    assert_eq!(scan(), admitted);
 }
 
 #[test]

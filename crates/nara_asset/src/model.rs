@@ -38,6 +38,17 @@ pub use runtime_loader::{
 };
 pub use skeleton::{MAX_SKELETON_JOINTS, SkeletonAsset, SkeletonAssetError, SkeletonJoint};
 
+/// Filename extensions recognized by the built-in model importer.
+pub const MODEL_EXTENSIONS: &[&str] = &["glb", "gltf", "obj", "ply", "stl"];
+
+/// Tests a filename extension, without a leading dot, case-insensitively.
+#[must_use]
+pub fn is_model_extension(extension: &str) -> bool {
+    MODEL_EXTENSIONS
+        .iter()
+        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+}
+
 /// Derives the product identity for a unique, nonempty authored animation name.
 #[must_use]
 pub fn named_animation_product(source: nara_core::AssetId, name: &str) -> Option<AssetProductRef> {

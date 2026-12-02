@@ -645,3 +645,34 @@ fn raw_ron_constructor_accepts_one_value_and_serializes_as_ron() {
     assert_eq!(ron::to_string(&raw).unwrap(), raw.as_ron());
     assert!(RawRon::from_ron("Changed(1) Other").is_err());
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn native_document_reads_and_digests_require_bounded_regular_files() {
+    use std::{fs::File, io::ErrorKind};
+
+    use nara_scene::authoring::read_document_digest;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("oversized.scene.ron");
+    File::create(&path)
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+
+    for (path, kind) in [
+        (path.as_path(), ErrorKind::FileTooLarge),
+        (directory.path(), ErrorKind::InvalidInput),
+    ] {
+        for error in [
+            SceneDocument::read(path).unwrap_err(),
+            read_document_digest(path).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                SceneDocumentError::Io { path: rejected, source }
+                    if rejected == path && source.kind() == kind
+            ));
+        }
+    }
+}

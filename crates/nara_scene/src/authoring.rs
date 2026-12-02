@@ -16,10 +16,12 @@ use std::{
 };
 #[cfg(any(unix, windows))]
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read as _},
     path::{Path, PathBuf},
 };
 
+pub use nara_asset::source::content_digest as document_digest;
 use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
 use nara_reflect::{
     ComponentCodecError, ComponentSchema, ComponentSchemaVersion, ComponentTypeId,
@@ -28,6 +30,69 @@ use nara_reflect::{
 use ron::value::RawValue;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+#[cfg(any(unix, windows))]
+const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Hashes up to 64 MiB of raw scene or prefab bytes without decoding the RON.
+#[cfg(any(unix, windows))]
+pub fn read_document_digest(path: &Path) -> Result<[u8; 32], SceneDocumentError> {
+    Ok(document_digest(&read_document_bytes(path)?))
+}
+
+#[cfg(any(unix, windows))]
+fn read_document_bytes(path: &Path) -> Result<Vec<u8>, SceneDocumentError> {
+    let read = || {
+        check_document_file(path.metadata()?)?;
+        let file = fs::File::open(path)?;
+        check_document_file(file.metadata()?)?;
+        let mut bytes = Vec::new();
+        file.take(DOCUMENT_BYTE_LIMIT + 1).read_to_end(&mut bytes)?;
+        check_document_size(bytes.len() as u64)?;
+        Ok(bytes)
+    };
+    read().map_err(|source| document_io(path, source))
+}
+
+#[cfg(any(unix, windows))]
+fn check_document_file(metadata: fs::Metadata) -> io::Result<()> {
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    check_document_size(metadata.len())
+}
+
+#[cfg(any(unix, windows))]
+fn read_document_text(path: &Path) -> Result<String, SceneDocumentError> {
+    String::from_utf8(read_document_bytes(path)?).map_err(|error| {
+        document_io(
+            path,
+            io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()),
+        )
+    })
+}
+
+#[cfg(any(unix, windows))]
+fn check_document_size(size: u64) -> io::Result<()> {
+    if size > DOCUMENT_BYTE_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "scene document exceeds 64 MiB",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn document_io(path: &Path, source: io::Error) -> SceneDocumentError {
+    SceneDocumentError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
 
 /// A source scene or prefab. Entity order has no meaning in the file format.
 #[derive(Debug, Clone, PartialEq)]
@@ -77,12 +142,18 @@ impl SceneDocument {
         path: impl AsRef<Path>,
         schemas: &[ComponentSchema],
     ) -> Result<Self, SceneDocumentError> {
-        let path = path.as_ref();
-        let source = fs::read_to_string(path).map_err(|source| SceneDocumentError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        Self::parse_with(&source, schemas)
+        Self::parse_with(&read_document_text(path.as_ref())?, schemas)
+    }
+
+    /// Parses a native document and hashes the exact bytes used for parsing.
+    #[cfg(any(unix, windows))]
+    pub fn read_with_digest(
+        path: impl AsRef<Path>,
+        schemas: &[ComponentSchema],
+    ) -> Result<(Self, [u8; 32]), SceneDocumentError> {
+        let source = read_document_text(path.as_ref())?;
+        let digest = document_digest(source.as_bytes());
+        Ok((Self::parse_with(&source, schemas)?, digest))
     }
 
     /// Produces canonical scene RON using built-in schemas.
@@ -109,6 +180,18 @@ impl SceneDocument {
         schemas: &[ComponentSchema],
     ) -> Result<(), SceneDocumentError> {
         let path = path.as_ref();
+        let source = self.to_ron_for_path(path, schemas)?;
+        nara_core::vfs::write_atomic(path, source.as_bytes())
+            .map_err(|source| document_io(path, source))
+    }
+
+    /// Encodes the bytes for a native save. A `.prefab.ron` path uses the `Prefab` document name.
+    #[cfg(any(unix, windows))]
+    pub fn to_ron_for_path(
+        &self,
+        path: &Path,
+        schemas: &[ComponentSchema],
+    ) -> Result<String, SceneDocumentError> {
         let kind = if path.file_name().is_some_and(|name| {
             name.to_string_lossy()
                 .to_ascii_lowercase()
@@ -119,12 +202,8 @@ impl SceneDocument {
             wire::DocumentKind::Scene
         };
         let source = self.encode(schemas, kind)?;
-        nara_core::vfs::write_atomic(path, source.as_bytes()).map_err(|source| {
-            SceneDocumentError::Io {
-                path: path.to_owned(),
-                source,
-            }
-        })
+        check_document_size(source.len() as u64).map_err(|error| document_io(path, error))?;
+        Ok(source)
     }
 
     fn encode(
