@@ -93,7 +93,11 @@ impl FrameData {
         let environments = scene.environments(context.device);
         let local_lights = &scene.lights[scene.directional_count..];
         let empty_clusters = append(bytes, bytemuck::bytes_of(&0u32), storage_alignment)?;
-        let local_atlas = AtlasLayout::for_scene(scene, context.device)?;
+        let local_atlas = if view_draws.needs_lighting() {
+            AtlasLayout::for_scene(scene, context.device)?
+        } else {
+            None
+        };
         let mut shadow_views = Vec::new();
         let mut tiles = [TileData::zeroed(); MAX_TILES as usize];
         if let Some(atlas) = local_atlas {
@@ -140,7 +144,7 @@ impl FrameData {
             let probes = environments.probes(scene);
             let has_lights = !local_lights.is_empty();
             let has_probes = probes.len() != 0;
-            let cluster_words = if !batches.is_empty() && (has_lights || has_probes) {
+            let cluster_words = if batches.needs_lighting() && (has_lights || has_probes) {
                 let grid = ClusterGrid::new(camera, view.viewport);
                 data.cluster = grid.view;
                 let (words, probe_offset) = cluster_lists.pack_view(

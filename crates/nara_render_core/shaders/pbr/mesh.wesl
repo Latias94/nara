@@ -1,8 +1,9 @@
 import package::core::math::unit;
 import package::pbr::bindings::{
-    SurfaceData, base_image, base_sampler, draws, emissive_image, emissive_sampler, lights,
-    metal_rough_image, metal_rough_sampler, normal_image, normal_sampler, occlusion_image,
-    occlusion_sampler, surfaces, view,
+    SHADING_AMBIENT_OCCLUSION, SHADING_LIT, SHADING_NORMALS, SHADING_UNLIT, SurfaceData, base_image,
+    base_sampler, draws, emissive_image, emissive_sampler, lights, metal_rough_image,
+    metal_rough_sampler, normal_image, normal_sampler, occlusion_image, occlusion_sampler,
+    surfaces, view,
 };
 import package::pbr::brdf::{direct_brdf, fresnel};
 import package::pbr::charlie::{CharlieSmith, charlie_lambda, charlie_smith};
@@ -33,9 +34,56 @@ fn specular_occlusion(no_v: f32, visibility: f32, roughness: f32) -> f32 {
     return clamp(pow(base, exp2(-16.0 * alpha - 1.0)) - 1.0 + visibility, 0.0, 1.0);
 }
 
-fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibility: f32, g: MaterialGradients) -> vec3f {
-    let geometric = unit(cross(g.dy, g.dx), vec3f(0.0, 1.0, 0.0));
-    let base_normal = unit(input.normal * select(-1.0, 1.0, front), geometric);
+fn surface_ao(input: Varyings, surface: SurfaceData, g: MaterialGradients) -> f32 {
+    let occlusion = sample_material(occlusion_image, occlusion_sampler, material_coordinates(input, surface, g, 3u)).r;
+    return mix(1.0, occlusion, surface.surface.w);
+}
+
+fn surface_normal(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool, base_normal: vec3f) -> vec3f {
+    return mapped_normal(input, surface, g, front, base_normal, 2u, surface.surface.z, normal_image, normal_sampler);
+}
+
+fn surface_visibility(pixel: vec2f, opaque_depth: bool) -> f32 {
+    // Resolved opaque depth does not describe translucent surfaces.
+    if opaque_depth {
+        return gtao_visibility(pixel);
+    }
+    return 1.0;
+}
+
+fn geometric_normal(g: MaterialGradients) -> vec3f {
+    return unit(cross(g.dy, g.dx), vec3f(0.0, 1.0, 0.0));
+}
+
+fn facing_normal(input: Varyings, front: bool, geometric: vec3f) -> vec3f {
+    return unit(input.normal * select(-1.0, 1.0, front), geometric);
+}
+
+fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, opaque_depth: bool) -> vec3f {
+    let shading = view.reflection_view.z;
+    if shading == SHADING_LIT {
+        let g = material_gradients(input);
+        return shade_lit(input, surface, base, front, surface_visibility(input.position.xy, opaque_depth), g);
+    }
+    if shading == SHADING_UNLIT {
+        return base;
+    }
+    let g = material_gradients(input);
+    if shading == SHADING_AMBIENT_OCCLUSION {
+        let ao = surface_ao(input, surface, g);
+        return vec3f(clamp(ao * surface_visibility(input.position.xy, opaque_depth), 0.0, 1.0));
+    }
+    if shading == SHADING_NORMALS {
+        let base_normal = facing_normal(input, front, geometric_normal(g));
+        let n = surface_normal(input, surface, g, front, base_normal);
+        return clamp(n * 0.5 + vec3f(0.5), vec3f(0.0), vec3f(1.0));
+    }
+    return base;
+}
+
+fn shade_lit(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibility: f32, g: MaterialGradients) -> vec3f {
+    let geometric = geometric_normal(g);
+    let base_normal = facing_normal(input, front, geometric);
     if surface.flags.w != 0u {
         let unlit = MaterialInput(input.world, base_normal, input.uv0, input.uv1, base, base, 1.0, 0.0);
         return apply_fog(material_color(unlit), input.world);
@@ -43,9 +91,9 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibi
     let metal_rough = sample_material(metal_rough_image, metal_rough_sampler, material_coordinates(input, surface, g, 1u));
     let metal = clamp(surface.surface.x * metal_rough.b, 0.0, 1.0);
     let rough = clamp(surface.surface.y * metal_rough.g, 0.045, 1.0);
-    let ao = mix(1.0, sample_material(occlusion_image, occlusion_sampler, material_coordinates(input, surface, g, 3u)).r, surface.surface.w);
+    let ao = surface_ao(input, surface, g);
     let emissive = sample_material(emissive_image, emissive_sampler, material_coordinates(input, surface, g, 4u)).rgb;
-    let n = mapped_normal(input, surface, g, front, base_normal, 2u, surface.surface.z, normal_image, normal_sampler);
+    let n = surface_normal(input, surface, g, front, base_normal);
     let v = unit(select(-view.forward.xyz, view.eye.xyz - input.world, view.eye.w != 0.0), n);
     let f0 = mix(vec3(0.04), base, metal);
     let coat = coat_layer(input, surface, g, front, base_normal);
@@ -132,16 +180,14 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibi
 fn fs_opaque(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let surface = surfaces[draws[input.draw_index].surface_index];
     let base = base_color(input, surface);
-    let g = material_gradients(input);
-    return vec4(shade(input, surface, base.rgb, front, gtao_visibility(input.position.xy), g), 1.0);
+    return vec4(shade(input, surface, base.rgb, front, true), 1.0);
 }
 
 @fragment
 fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let surface = surfaces[draws[input.draw_index].surface_index];
     let base = base_color(input, surface);
-    let g = material_gradients(input);
-    let shaded = shade(input, surface, base.rgb, front, gtao_visibility(input.position.xy), g);
+    let shaded = shade(input, surface, base.rgb, front, true);
     if base.a < surface.emissive_cutoff.w {
         discard;
     }
@@ -152,9 +198,7 @@ fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) 
 fn fs_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let surface = surfaces[draws[input.draw_index].surface_index];
     let base = base_color(input, surface);
-    let g = material_gradients(input);
-    // Resolved opaque depth does not describe the transparent surface being shaded here.
-    return vec4(shade(input, surface, base.rgb, front, 1.0, g) * base.a, base.a);
+    return vec4(shade(input, surface, base.rgb, front, false) * base.a, base.a);
 }
 
 @fragment
@@ -179,6 +223,12 @@ fn apply_depth_mask(input: Varyings) {
 @fragment
 fn fs_depth_mask(input: Varyings) {
     apply_depth_mask(input);
+}
+
+@if(DEPTH_MASK)
+@fragment
+fn fs_wireframe() -> @location(0) vec4f {
+    return vec4f(0.18, 0.85, 0.96, 1.0);
 }
 
 @if(DEPTH_MASK)

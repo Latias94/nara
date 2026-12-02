@@ -36,6 +36,8 @@ mod readback;
 mod reflections;
 mod scene;
 mod schedule;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod shading_render_tests;
 mod shadow_pass;
 mod shadows;
 mod vfx;
@@ -47,12 +49,12 @@ use frame::FrameData;
 use gtao::GtaoPipelines;
 use ibl::IblCache;
 use material::{Alpha, ImageBindings};
-use mesh::{MeshKey, Vertex, mesh_upload, pack_vertices};
+use mesh::{MeshKey, Vertex, index_ranges, mesh_upload, pack_vertices, upload_wireframe_indices};
 use msaa::MsaaPipelines;
 use pipeline::{MeshPipeline, Pipelines};
 use raster::ShadowFallback;
 use reflections::ReflectionBuffer;
-use scene::{Background, Scene, index_ranges};
+use scene::{Background, Scene};
 use shadow_pass::ShadowCommand;
 use vfx::GpuVfx;
 
@@ -86,7 +88,7 @@ impl Gpu3dPass {
         }
         let decal_frusta = self.scene.view_order.iter().filter_map(|&id| {
             let batches = self.draws.view(id).ok()?;
-            if batches.opaque().is_empty() {
+            if !batches.needs_lighting() || batches.opaque().is_empty() {
                 return None;
             }
             Frustum::from_clip_matrix(batches.camera.mapping.world_to_clip_matrix())
@@ -387,7 +389,13 @@ impl DeviceData {
                 self.pipelines
                     .mesh(key, format, samples, frame, material.custom.as_ref())?
             }
-            DrawPass::Depth(samples) => self.pipelines.depth(key, samples, frame)?,
+            DrawPass::Wireframe(format, samples) => {
+                self.pipelines
+                    .wireframe(key.topology, format, samples, frame)?
+            }
+            DrawPass::Depth(samples, biased) => {
+                self.pipelines.depth(key, samples, biased, frame)?
+            }
             DrawPass::Outline(samples) => {
                 let occluded = draw.outline.ok_or(WgpuRenderError::InvalidTarget(
                     "3D outline draw requires a marker",
@@ -396,17 +404,22 @@ impl DeviceData {
             }
             DrawPass::Shadow => self.pipelines.shadow(key, frame)?,
         };
-        let textures = if !matches!(pass, DrawPass::Scene(..)) && material.alpha == Alpha::Opaque {
-            None
-        } else {
-            Some(self.images.material(
-                context,
-                &self.pipelines.material_layout,
-                &material.images,
-                frame,
-            )?)
+        let uses_textures = match pass {
+            DrawPass::Scene(..) => true,
+            DrawPass::Wireframe(..) => false,
+            _ => material.alpha != Alpha::Opaque,
         };
-        let mesh = if let Some(mesh) = self.meshes.resident(&draw.mesh, frame) {
+        let textures = uses_textures
+            .then(|| {
+                self.images.material(
+                    context,
+                    &self.pipelines.material_layout,
+                    &material.images,
+                    frame,
+                )
+            })
+            .transpose()?;
+        let mut mesh = if let Some(mesh) = self.meshes.resident(&draw.mesh, frame) {
             mesh
         } else {
             pack_vertices(&draw.mesh.0, &mut self.vertex_scratch);
@@ -414,11 +427,22 @@ impl DeviceData {
             self.meshes
                 .get_or_upload(context, draw.mesh.clone(), upload, frame)?
         };
+        let wireframe_edges = matches!(pass, DrawPass::Wireframe(..))
+            && key.topology == wgpu::PrimitiveTopology::TriangleList;
+        if wireframe_edges && mesh.wireframe_indices.is_none() {
+            mesh.wireframe_indices = Some(self.meshes.wireframe_indices(
+                context,
+                &draw.mesh,
+                frame,
+                |context, mesh| upload_wireframe_indices(context, &draw.mesh.0, mesh),
+            )?);
+        }
         Ok(DrawCommand {
             index,
             mesh,
             pipeline,
             textures,
+            wireframe_edges,
         })
     }
 
@@ -500,7 +524,8 @@ fn begin_depth_pass<'a>(
 #[derive(Clone, Copy)]
 enum DrawPass {
     Scene(wgpu::TextureFormat, MsaaSamples),
-    Depth(MsaaSamples),
+    Wireframe(wgpu::TextureFormat, MsaaSamples),
+    Depth(MsaaSamples, bool),
     Outline(MsaaSamples),
     Shadow,
 }
@@ -510,6 +535,7 @@ struct DrawCommand {
     mesh: GpuMesh,
     pipeline: wgpu::RenderPipeline,
     textures: Option<wgpu::BindGroup>,
+    wireframe_edges: bool,
 }
 
 impl DrawCommand {
@@ -525,7 +551,12 @@ impl DrawCommand {
         instances: Range<u32>,
         parameters: Option<&wgpu::BindGroup>,
     ) -> usize {
-        let Some(indices) = &self.mesh.indices else {
+        let indices = if self.wireframe_edges {
+            &self.mesh.wireframe_indices
+        } else {
+            &self.mesh.indices
+        };
+        let Some(indices) = indices.as_ref().filter(|indices| indices.count != 0) else {
             return 0;
         };
         pass.set_pipeline(&self.pipeline);
@@ -537,6 +568,10 @@ impl DrawCommand {
         }
         pass.set_vertex_buffer(0, self.mesh.vertex_buffer.slice(..));
         pass.set_index_buffer(indices.buffer.slice(..), indices.format);
+        if self.wireframe_edges {
+            pass.draw_indexed(0..indices.count, 0, instances);
+            return 1;
+        }
         let mut draws = 0;
         for range in index_ranges(&scene.draws[self.index].mesh.0) {
             pass.draw_indexed(range, 0, instances.clone());

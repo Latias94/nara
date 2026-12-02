@@ -16,7 +16,7 @@ mod reflection_probe;
 mod skin;
 pub mod vfx;
 
-pub use camera::{Camera3d, MsaaSamples, Projection3d};
+pub use camera::{Camera3d, CameraShading3d, MsaaSamples, Projection3d};
 #[cfg(feature = "physics")]
 pub use camera_rig::SpringArmCollision3d;
 pub use camera_rig::{CameraRig3dPlugin, FlyCamera3d, OrbitCamera3d, SpringArmCamera3d};

@@ -62,8 +62,9 @@ enum PipelineKind {
         MsaaSamples,
         Option<[u8; 32]>,
     ),
+    Wireframe(MeshPipeline, wgpu::TextureFormat, MsaaSamples),
     Sky(wgpu::TextureFormat, MsaaSamples),
-    Depth(MeshPipeline, MsaaSamples),
+    Depth(MeshPipeline, MsaaSamples, bool),
     Outline(MeshPipeline, MsaaSamples, bool),
     Shadow(MeshPipeline),
 }
@@ -285,6 +286,25 @@ impl Pipelines {
         self.get(PipelineKind::Sky(format, samples), frame, None)
     }
 
+    pub(super) fn wireframe(
+        &mut self,
+        topology: wgpu::PrimitiveTopology,
+        format: wgpu::TextureFormat,
+        samples: MsaaSamples,
+        frame: u64,
+    ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
+        let key = MeshPipeline {
+            topology: match topology {
+                wgpu::PrimitiveTopology::TriangleList => wgpu::PrimitiveTopology::LineList,
+                other => other,
+            },
+            alpha: Alpha::Opaque,
+            double_sided: true,
+            reflected: false,
+        };
+        self.get(PipelineKind::Wireframe(key, format, samples), frame, None)
+    }
+
     pub(super) fn shadow(
         &mut self,
         key: MeshPipeline,
@@ -297,9 +317,10 @@ impl Pipelines {
         &mut self,
         key: MeshPipeline,
         samples: MsaaSamples,
+        biased: bool,
         frame: u64,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
-        self.get(PipelineKind::Depth(key, samples), frame, None)
+        self.get(PipelineKind::Depth(key, samples, biased), frame, None)
     }
 
     pub(super) fn outline(
@@ -346,6 +367,15 @@ impl Pipelines {
                     },
                     Some(color_target(format, key.alpha == Alpha::Blend)),
                 ),
+                PipelineKind::Wireframe(key, format, _) => (
+                    &self.depth_pipeline_layout,
+                    "vs_mesh",
+                    Some("fs_wireframe"),
+                    key.primitive(),
+                    false,
+                    wgpu::CompareFunction::GreaterEqual,
+                    Some(color_target(format, false)),
+                ),
                 PipelineKind::Sky(format, _) => (
                     &self.sky_pipeline_layout,
                     "vs_sky",
@@ -355,7 +385,7 @@ impl Pipelines {
                     wgpu::CompareFunction::Always,
                     Some(color_target(format, true)),
                 ),
-                PipelineKind::Depth(key, _) => (
+                PipelineKind::Depth(key, _, _) => (
                     if key.alpha == Alpha::Mask {
                         &self.masked_depth_pipeline_layout
                     } else {
@@ -419,8 +449,9 @@ impl Pipelines {
             let targets = [target];
             let samples = match kind {
                 PipelineKind::Mesh(_, _, samples, _)
+                | PipelineKind::Wireframe(_, _, samples)
                 | PipelineKind::Sky(_, samples)
-                | PipelineKind::Depth(_, samples)
+                | PipelineKind::Depth(_, samples, _)
                 | PipelineKind::Outline(_, samples, _) => samples,
                 PipelineKind::Shadow(_) => MsaaSamples::Off,
             };
@@ -444,14 +475,29 @@ impl Pipelines {
                         depth_write_enabled: Some(write),
                         depth_compare: Some(compare),
                         stencil: Default::default(),
-                        bias: if matches!(kind, PipelineKind::Shadow(_)) {
-                            wgpu::DepthBiasState {
-                                constant: -1,
-                                slope_scale: -1.5,
-                                clamp: 0.0,
+                        bias: match kind {
+                            PipelineKind::Shadow(key)
+                                if key.topology == wgpu::PrimitiveTopology::TriangleList =>
+                            {
+                                wgpu::DepthBiasState {
+                                    constant: -1,
+                                    slope_scale: -1.5,
+                                    clamp: 0.0,
+                                }
                             }
-                        } else {
-                            Default::default()
+                            // Push wireframe prepass triangles slightly away in reverse-Z so
+                            // exact-vertex wireframe lines win GreaterEqual even on sloped planes.
+                            // WebGPU forbids non-zero depth bias on non-triangle topologies.
+                            PipelineKind::Depth(key, _, true)
+                                if key.topology == wgpu::PrimitiveTopology::TriangleList =>
+                            {
+                                wgpu::DepthBiasState {
+                                    constant: -2,
+                                    slope_scale: -1.5,
+                                    clamp: 0.0,
+                                }
+                            }
+                            _ => Default::default(),
                         },
                     }),
                     multisample: wgpu::MultisampleState {
@@ -562,6 +608,7 @@ mod tests {
             if stock {
                 expected.extend([
                     ("fs_depth_mask", ShaderStage::Fragment),
+                    ("fs_wireframe", ShaderStage::Fragment),
                     ("fs_outline", ShaderStage::Fragment),
                     ("fs_outline_mask", ShaderStage::Fragment),
                     ("fs_outline_blend", ShaderStage::Fragment),
@@ -581,27 +628,18 @@ mod tests {
                     "{}",
                     entry.name,
                 );
-                if matches!(
-                    entry.name.as_str(),
-                    "vs_mesh" | "fs_opaque" | "fs_mask" | "fs_blend"
-                ) || entry.name.starts_with("fs_outline")
-                {
-                    assert_pbr_entry_budget(&module, entry, entry_info);
+                assert_pbr_entry_budget(&module, entry, entry_info);
+                if entry.name == "vs_mesh" {
+                    let output = entry.function.result.as_ref().unwrap();
+                    let position = Some(Binding::BuiltIn(BuiltIn::Position { invariant: true }));
+                    match &module.types[output.ty].inner {
+                        TypeInner::Struct { members, .. } => {
+                            assert!(members.iter().any(|member| member.binding == position));
+                        }
+                        _ => assert_eq!(output.binding, position),
+                    }
                 }
             }
-            let mesh = module
-                .entry_points
-                .iter()
-                .find(|entry| entry.name == "vs_mesh")
-                .unwrap();
-            let output = mesh.function.result.as_ref().unwrap();
-            let TypeInner::Struct { members, .. } = &module.types[output.ty].inner else {
-                panic!("the mesh vertex entry must return its raster varyings");
-            };
-            assert!(members.iter().any(|member| matches!(
-                member.binding,
-                Some(Binding::BuiltIn(BuiltIn::Position { invariant: true }))
-            )));
         }
     }
 

@@ -385,10 +385,14 @@ impl<K: Clone + Eq + Hash, V: Clone> CacheEntries<K, V> {
     }
 
     fn resident(&mut self, key: &K, frame: u64) -> Option<V> {
+        self.resident_mut(key, frame).map(|value| value.clone())
+    }
+
+    fn resident_mut(&mut self, key: &K, frame: u64) -> Option<&mut V> {
         let (value, used_at) = self.entries.get_mut(key)?;
         self.sequence += 1;
         *used_at = (frame, self.sequence);
-        Some(value.clone())
+        Some(value)
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&K, u64) -> bool) {

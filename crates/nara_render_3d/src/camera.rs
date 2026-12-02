@@ -170,6 +170,29 @@ impl MsaaSamples {
     }
 }
 
+/// Selects how a camera displays 3D mesh surfaces.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum CameraShading3d {
+    /// Use the authored material, lights, shadows, and fog.
+    #[default]
+    Lit = 0,
+    /// Show base color with the material's alpha coverage.
+    Unlit = 1,
+    /// Draw mesh edges against the opaque depth prepass.
+    Wireframe = 4,
+    /// Encode the mapped world-space normal from -1..=1 into RGB.
+    Normals = 2,
+    /// Show material occlusion and the opaque surface's GTAO visibility, when enabled.
+    AmbientOcclusion = 3,
+}
+
+impl CameraShading3d {
+    pub(crate) fn uses_gtao(self) -> bool {
+        matches!(self, Self::Lit | Self::AmbientOcclusion)
+    }
+}
+
 /// A 3D scene camera using the entity's completed [`GlobalTransform3d`].
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
 #[require(Transform3d, CameraViewIdentity)]
@@ -187,6 +210,7 @@ pub struct Camera3d {
     /// Fixed projection aspect ratio, when authored independently of the destination.
     pub aspect_ratio: Option<f32>,
     pub msaa: MsaaSamples,
+    pub shading: CameraShading3d,
     pub order: i32,
 }
 
@@ -200,6 +224,7 @@ impl Default for Camera3d {
             projection: Projection3d::default(),
             aspect_ratio: None,
             msaa: MsaaSamples::default(),
+            shading: CameraShading3d::default(),
             order: 0,
         }
     }

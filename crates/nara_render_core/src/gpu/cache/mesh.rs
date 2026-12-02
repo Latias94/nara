@@ -15,6 +15,8 @@ pub struct GpuMesh {
     pub vertex_buffer: wgpu::Buffer,
     pub vertex_count: u32,
     pub indices: Option<GpuMeshIndexBuffer>,
+    /// Optional line indices sharing the original vertex buffer.
+    pub wireframe_indices: Option<GpuMeshIndexBuffer>,
 }
 
 /// An index buffer and the metadata required to bind and draw it.
@@ -23,6 +25,24 @@ pub struct GpuMeshIndexBuffer {
     pub buffer: wgpu::Buffer,
     pub format: wgpu::IndexFormat,
     pub count: u32,
+}
+
+impl GpuMeshIndexBuffer {
+    /// Uploads nonempty, tightly packed indices without creating a vertex buffer.
+    pub fn upload(
+        ctx: &mut RenderPassContext<'_>,
+        label: &'static str,
+        bytes: &[u8],
+        format: wgpu::IndexFormat,
+    ) -> Result<Self, WgpuRenderError> {
+        let layout = buffer_layout(
+            bytes,
+            u64::from(format.byte_size()),
+            ctx.device.limits().max_buffer_size,
+            label,
+        )?;
+        create_indices(ctx, label, bytes, format, layout)
+    }
 }
 
 /// Bounded, device-local residency for immutable vertex and index buffers.
@@ -69,6 +89,32 @@ impl<K: Clone + Eq + Hash> GpuMeshCache<K> {
         self.check_device(ctx.device)?;
         self.meshes
             .get_or_try_create(key, frame, || upload_mesh(ctx, upload))
+    }
+
+    /// Creates line indices once per resident mesh. They share the mesh's eviction lifetime.
+    ///
+    /// Requires a nonzero cache capacity so the mesh remains resident after [`Self::get_or_upload`];
+    /// returns [`WgpuRenderError::Validation`] if `key` is not currently resident.
+    pub fn wireframe_indices(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        key: &K,
+        frame: u64,
+        create: impl FnOnce(
+            &mut RenderPassContext<'_>,
+            &GpuMesh,
+        ) -> Result<GpuMeshIndexBuffer, WgpuRenderError>,
+    ) -> Result<GpuMeshIndexBuffer, WgpuRenderError> {
+        self.check_device(ctx.device)?;
+        let mesh = self.meshes.resident_mut(key, frame).ok_or_else(|| {
+            WgpuRenderError::Validation("wireframe requires a resident mesh".into())
+        })?;
+        if let Some(indices) = &mesh.wireframe_indices {
+            return Ok(indices.clone());
+        }
+        let indices = create(ctx, mesh)?;
+        mesh.wireframe_indices = Some(indices.clone());
+        Ok(indices)
     }
 
     /// Releases cache-owned handles to meshes outside the given frame window.
@@ -121,20 +167,28 @@ fn upload_mesh(
         upload.vertices,
     )?;
     let indices = indices
-        .map(|(bytes, format, layout)| {
-            let buffer =
-                create_buffer(ctx, INDICES, wgpu::BufferUsages::INDEX, layout.size, bytes)?;
-            Ok::<_, WgpuRenderError>(GpuMeshIndexBuffer {
-                buffer,
-                format,
-                count: layout.count,
-            })
-        })
+        .map(|(bytes, format, layout)| create_indices(ctx, INDICES, bytes, format, layout))
         .transpose()?;
     Ok(GpuMesh {
         vertex_buffer,
         vertex_count: vertex.count,
         indices,
+        wireframe_indices: None,
+    })
+}
+
+fn create_indices(
+    ctx: &mut RenderPassContext<'_>,
+    label: &'static str,
+    bytes: &[u8],
+    format: wgpu::IndexFormat,
+    layout: BufferLayout,
+) -> Result<GpuMeshIndexBuffer, WgpuRenderError> {
+    let buffer = create_buffer(ctx, label, wgpu::BufferUsages::INDEX, layout.size, bytes)?;
+    Ok(GpuMeshIndexBuffer {
+        buffer,
+        format,
+        count: layout.count,
     })
 }
 

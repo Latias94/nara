@@ -20,10 +20,10 @@ use nara_scene::{
 };
 
 use crate::{
-    AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, Fog3d, GtaoSettings, Mesh3d,
-    MeshSkin3d, ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, PointLight, ProceduralSky,
-    SkinnedMesh, Skybox, SpotLight, StandardMaterial, model_scene::ModelMorphWeights,
-    resolve_image_product,
+    AmbientLight, Camera3d, CameraShading3d, DirectionalLight, EnvironmentMap, Fog3d, GtaoSettings,
+    Mesh3d, MeshSkin3d, ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, PointLight,
+    ProceduralSky, SkinnedMesh, Skybox, SpotLight, StandardMaterial,
+    model_scene::ModelMorphWeights, resolve_image_product,
 };
 
 use super::{
@@ -136,7 +136,7 @@ pub(super) struct ViewData {
     sky_ground: [f32; 4],
     fog: ViewFog,
     pub(super) cluster: ClusterView,
-    // Camera index in the reflection slot table, then the probe table's word offset.
+    // Camera reflection slot index, probe cluster word offset, camera shading mode, reserved.
     pub(super) reflection_view: [u32; 4],
 }
 
@@ -181,6 +181,7 @@ pub(super) struct Scene {
 
 pub(super) struct ViewSettings {
     pub(super) samples: MsaaSamples,
+    pub(super) shading: CameraShading3d,
     pub(super) background: Option<Background>,
     pub(super) gtao: Option<GtaoSettings>,
     fog: Option<Fog3d>,
@@ -246,9 +247,9 @@ impl Scene {
             .iter()
             .filter(|view| view.mapping_3d().is_some())
         {
-            let samples = world
-                .get::<Camera3d>(view.camera_entity)
-                .map_or(MsaaSamples::Off, |camera| camera.msaa);
+            let camera = world.get::<Camera3d>(view.camera_entity);
+            let samples = camera.map_or(MsaaSamples::Off, |camera| camera.msaa);
+            let shading = camera.map_or(CameraShading3d::Lit, |camera| camera.shading);
             let hdr = world.get::<EnvironmentMap>(view.camera_entity).cloned();
             let sky = world.get::<Skybox>(view.camera_entity).copied();
             let environment = world.get::<EnvironmentMapSource>(view.camera_entity);
@@ -277,11 +278,12 @@ impl Scene {
                 view.id,
                 ViewSettings {
                     samples,
+                    shading,
                     background,
                     gtao: world
                         .get::<GtaoSettings>(view.camera_entity)
                         .copied()
-                        .filter(|settings| settings.is_active()),
+                        .filter(|settings| shading.uses_gtao() && settings.is_active()),
                     fog: world.get::<Fog3d>(view.camera_entity).copied(),
                 },
             );
@@ -313,9 +315,10 @@ impl Scene {
             .iter()
             .filter_map(|&id| {
                 let view = draws.view(id).ok()?;
-                (!view.is_empty())
-                    .then(|| Frustum::from_clip_matrix(view.camera.mapping.world_to_clip_matrix()))
-                    .flatten()
+                if !view.needs_lighting() {
+                    return None;
+                }
+                Frustum::from_clip_matrix(view.camera.mapping.world_to_clip_matrix())
             })
             .collect();
         if !frusta.is_empty() {
@@ -548,7 +551,12 @@ impl Scene {
     }
 
     pub(super) fn view_fog(&self, id: RenderViewId, camera: Camera) -> ViewFog {
-        let Some(fog) = self.views.get(&id).and_then(|settings| settings.fog) else {
+        let Some(fog) = self
+            .views
+            .get(&id)
+            .filter(|settings| settings.shading == CameraShading3d::Lit)
+            .and_then(|settings| settings.fog)
+        else {
             return ViewFog::default();
         };
         let toward_sun = self
@@ -562,10 +570,7 @@ impl Scene {
     }
 
     pub(super) fn view_data(&self, view: &ExtractedView, camera: Camera) -> ViewData {
-        let background = self
-            .views
-            .get(&view.id)
-            .and_then(|settings| settings.background.as_ref());
+        let settings = self.views.get(&view.id);
         let mut data = ViewData {
             world_to_clip: camera.mapping.world_to_clip_matrix().to_cols_array_2d(),
             clip_to_world: camera.mapping.clip_to_world_matrix().to_cols_array_2d(),
@@ -579,9 +584,15 @@ impl Scene {
                 self.directional_count as u32,
             ],
             fog: self.view_fog(view.id, camera),
+            reflection_view: [
+                0,
+                0,
+                settings.map_or(CameraShading3d::Lit, |view| view.shading) as u32,
+                0,
+            ],
             ..ViewData::zeroed()
         };
-        if let Some(sky) = background {
+        if let Some(sky) = settings.and_then(|view| view.background.as_ref()) {
             data.sky_color = sky_color(sky.color);
             if sky.hdr.is_some() {
                 data.counts[1] = 3;
@@ -770,20 +781,6 @@ impl Camera {
     pub(super) fn distance(self, world: Vec3) -> f32 {
         (world - self.near_center).dot(self.depth_axis)
     }
-}
-
-pub(super) fn index_ranges(
-    mesh: &nara_asset::model::MeshAsset,
-) -> impl Iterator<Item = Range<u32>> + '_ {
-    mesh.submeshes()
-        .is_empty()
-        .then(|| 0..mesh.indices().len() as u32)
-        .into_iter()
-        .chain(
-            mesh.submeshes()
-                .iter()
-                .map(|range| range.first_index..range.first_index + range.index_count),
-        )
 }
 
 #[cfg(test)]

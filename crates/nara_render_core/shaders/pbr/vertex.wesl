@@ -18,6 +18,10 @@ struct Varyings {
 
 @vertex
 fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
+    return mesh_varyings(base, vertex_index, instance);
+}
+
+fn mesh_varyings(base: Vertex, vertex_index: u32, instance: u32) -> Varyings {
     let draw_index = instance_draws[instance];
     let draw = draws[draw_index];
     let vertex = morph_vertex(base, vertex_index, draw.morph, true);

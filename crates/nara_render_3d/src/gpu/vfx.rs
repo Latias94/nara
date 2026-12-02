@@ -10,9 +10,8 @@ use crate::vfx::{VfxScene, VfxStyle};
 
 use super::{
     fog::ViewFog,
-    mesh::{MeshKey, Vertex, mesh_upload, pack_vertices},
+    mesh::{MeshKey, Vertex, index_ranges, mesh_upload, pack_vertices},
     pipeline::{DEPTH_FORMAT, MeshPipeline},
-    scene::index_ranges,
     validate_viewport,
 };
 

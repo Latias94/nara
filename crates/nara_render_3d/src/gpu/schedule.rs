@@ -11,6 +11,7 @@ use super::{
     local_shadows::{self, AtlasLayout},
     msaa,
     pipeline::{DEPTH_FORMAT, OUTLINE_FORMAT},
+    scene::ViewSettings,
     shadows, validate_viewport,
 };
 
@@ -41,8 +42,7 @@ pub(super) fn plan(
     let settings = renderer.scene.views.get(&view.id);
     let background = settings.and_then(|settings| settings.background.as_ref());
     let load = matches!(view.load, ViewLoadOp::Load);
-    let has_opaque = !batches.opaque().is_empty();
-    let needs_gtao = has_opaque && settings.is_some_and(|view| view.gtao.is_some());
+    let needs_gtao = needs_gtao(batches, settings);
     let needs_decals = has_decals(renderer, batches);
     let needs_vfx = !renderer.vfx_scene.is_empty();
     let transparent = !batches.transparent().is_empty() || needs_vfx;
@@ -85,7 +85,7 @@ pub(super) fn plan(
 
     let mut csm = None;
     let mut atlas = None;
-    if !batches.is_empty() {
+    if batches.needs_lighting() {
         let resolution = shadows::resolution(graph.device());
         if batches.cascades(&renderer.scene, resolution).is_some() {
             let map = graph.transient("3d.cascades", shadows::descriptor(resolution));
@@ -289,7 +289,11 @@ fn plan_outline(
 }
 
 pub(super) fn has_decals(renderer: &Gpu3dPass, batches: &super::ViewBatches) -> bool {
-    !renderer.decal_scene.is_empty() && !batches.opaque().is_empty()
+    batches.needs_lighting() && !renderer.decal_scene.is_empty() && !batches.opaque().is_empty()
+}
+
+pub(super) fn needs_gtao(batches: &super::ViewBatches, settings: Option<&ViewSettings>) -> bool {
+    !batches.opaque().is_empty() && settings.is_some_and(|view| view.gtao.is_some())
 }
 
 const fn depth_descriptor(

@@ -22,7 +22,11 @@ static STOCK_ENTRY_POINTS: LazyLock<Result<EntryPoints, String>> = LazyLock::new
         .filter(|entry| {
             !matches!(
                 entry.name.as_str(),
-                "fs_depth_mask" | "fs_outline" | "fs_outline_mask" | "fs_outline_blend"
+                "fs_depth_mask"
+                    | "fs_wireframe"
+                    | "fs_outline"
+                    | "fs_outline_mask"
+                    | "fs_outline_blend"
             )
         })
         .map(|entry| (entry.name, entry.stage))

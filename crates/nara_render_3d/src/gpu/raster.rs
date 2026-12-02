@@ -1,10 +1,10 @@
 use nara_render_core::gpu::{GraphPass, RenderPassContext, RenderTargetView, WgpuRenderError};
 
-use crate::MsaaSamples;
+use crate::{CameraShading3d, MsaaSamples};
 
 use super::{
-    DeviceData, DrawPass, ViewRecord, begin_depth_pass, color_load, pipeline::DEPTH_FORMAT,
-    scene::Background, set_viewport, vfx::VfxDraws,
+    DeviceData, DrawPass, ViewRecord, begin_depth_pass, color_load, ibl::IblBindings,
+    pipeline::DEPTH_FORMAT, scene::Background, schedule, set_viewport, vfx::VfxDraws,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -23,7 +23,15 @@ impl DeviceData {
         let view = record
             .data
             .depth_view(context.device, &self.pipelines, record.view.id)?;
-        self.prepare_commands(context, record, batches, DrawPass::Depth(record.samples))?;
+        self.prepare_commands(
+            context,
+            record,
+            batches,
+            DrawPass::Depth(
+                record.samples,
+                record.batches.shading == CameraShading3d::Wireframe,
+            ),
+        )?;
         let mut pass = begin_depth_pass(context.encoder, "nara_3d_depth_prepass", depth.view);
         set_viewport(&mut pass, record.view.viewport);
         pass.set_bind_group(0, &view, &[]);
@@ -76,15 +84,72 @@ impl DeviceData {
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let has_draws = !record.batches.is_empty();
-        let has_csm = has_draws && !record.data.cascades(record.view.id).is_empty();
-        let has_atlas = has_draws && record.data.local_atlas.is_some();
-        let has_gtao = !record.batches.opaque().is_empty()
-            && record
-                .scene
-                .views
-                .get(&record.view.id)
-                .is_some_and(|view| view.gtao.is_some());
+        let attachments = ColorAttachments::new(
+            graph,
+            record.samples == MsaaSamples::X4 && !record.transparent && !record.decals,
+            color_load(record.view.load),
+        )?;
+        let wireframe = record.batches.shading == CameraShading3d::Wireframe;
+        let mut sky = None;
+        let mut bindings = None;
+        if !wireframe || record.background.is_some() {
+            let reflections =
+                self.reflection_buffer
+                    .upload(context, &mut self.ibl, record.scene)?;
+            let ibl = self
+                .ibl
+                .bindings(context, record.background.and_then(Background::ibl_source))?;
+            if !wireframe {
+                bindings = Some(self.mesh_view(context, record, graph, &ibl, &reflections)?);
+            }
+            if let Some(background) = record.background {
+                let pipeline =
+                    self.pipelines
+                        .sky(attachments.color.format, record.samples, record.frame)?;
+                let binding = record.data.sky_view(
+                    context,
+                    &self.pipelines,
+                    &mut self.images,
+                    (record.view.id, background.image.as_ref()),
+                    &ibl,
+                    &reflections,
+                )?;
+                sky = Some((pipeline, binding));
+            }
+        }
+        let bindings = match bindings {
+            Some(bindings) => bindings,
+            None => record
+                .data
+                .depth_view(context.device, &self.pipelines, record.view.id)?,
+        };
+        self.record_color(
+            context,
+            record,
+            attachments,
+            &bindings,
+            ColorLayer::Opaque(
+                sky.as_ref()
+                    .map(|(pipeline, bindings)| (pipeline, bindings)),
+            ),
+        )?;
+        self.color_bindings = record.transparent.then_some(bindings);
+        Ok(())
+    }
+
+    fn mesh_view(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: GraphPass<'_>,
+        ibl: &IblBindings,
+        reflections: &wgpu::Buffer,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let lit = record.batches.needs_lighting();
+        let has_csm = lit && !record.data.cascades(record.view.id).is_empty();
+        let has_atlas = lit && record.data.local_atlas.is_some();
+        let has_gtao =
+            schedule::needs_gtao(record.batches, record.scene.views.get(&record.view.id));
         let csm = has_csm.then(|| graph.read(1)).transpose()?;
         let atlas = has_atlas
             .then(|| graph.read(1 + usize::from(has_csm)))
@@ -110,52 +175,13 @@ impl DeviceData {
         } else {
             context.white_image()?
         };
-        let reflections = self
-            .reflection_buffer
-            .upload(context, &mut self.ibl, record.scene)?;
-        let ibl = self
-            .ibl
-            .bindings(context, record.background.and_then(Background::ibl_source))?;
-        let bindings = record.data.view(
+        record.data.view(
             context.device,
             &self.pipelines,
             record.view.id,
             maps,
-            (&ibl, &ambient_visibility, &reflections),
-        )?;
-        let attachments = ColorAttachments::new(
-            graph,
-            record.samples == MsaaSamples::X4 && !record.transparent && !record.decals,
-            color_load(record.view.load),
-        )?;
-        let sky = if let Some(background) = record.background {
-            let pipeline =
-                self.pipelines
-                    .sky(attachments.color.format, record.samples, record.frame)?;
-            let binding = record.data.sky_view(
-                context,
-                &self.pipelines,
-                &mut self.images,
-                (record.view.id, background.image.as_ref()),
-                &ibl,
-                &reflections,
-            )?;
-            Some((pipeline, binding))
-        } else {
-            None
-        };
-        self.record_color(
-            context,
-            record,
-            attachments,
-            &bindings,
-            ColorLayer::Opaque(
-                sky.as_ref()
-                    .map(|(pipeline, bindings)| (pipeline, bindings)),
-            ),
-        )?;
-        self.color_bindings = record.transparent.then_some(bindings);
-        Ok(())
+            (ibl, &ambient_visibility, reflections),
+        )
     }
 
     pub(super) fn record_transparent(
@@ -194,12 +220,13 @@ impl DeviceData {
             ColorLayer::Opaque(_) => (record.batches.opaque(), "nara_3d_opaque_sky"),
             ColorLayer::Transparent(_) => (record.batches.transparent(), "nara_3d_transparent"),
         };
-        self.prepare_commands(
-            context,
-            record,
-            batches,
-            DrawPass::Scene(attachments.color.format, record.samples),
-        )?;
+        let wireframe = record.batches.shading == CameraShading3d::Wireframe;
+        let draw_pass = if wireframe {
+            DrawPass::Wireframe(attachments.color.format, record.samples)
+        } else {
+            DrawPass::Scene(attachments.color.format, record.samples)
+        };
+        self.prepare_commands(context, record, batches, draw_pass)?;
         let mut pass = attachments.begin(context.encoder, label);
         set_viewport(&mut pass, record.view.viewport);
         let mut draws = 0;
@@ -226,7 +253,11 @@ impl DeviceData {
                 &mut pass,
                 record.scene,
                 batch.instances.clone(),
-                record.data.parameters(draw.material),
+                if wireframe {
+                    None
+                } else {
+                    record.data.parameters(draw.material)
+                },
             );
         }
         let vfx_instances = if let ColorLayer::Transparent(Some(vfx)) = &mut layer {

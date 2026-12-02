@@ -18,9 +18,15 @@ struct ViewData {
     sky_ground: vec4<f32>,
     fog: ViewFog,
     cluster: ClusterView,
-    // Camera reflection slot index and the first word of the probe cluster table.
+    // Camera reflection slot index, probe cluster word offset, camera shading mode, reserved.
     reflection_view: vec4u,
 };
+
+// Match CameraShading3d on the host. Wireframe uses separate raster entry points.
+const SHADING_LIT = 0u;
+const SHADING_UNLIT = 1u;
+const SHADING_NORMALS = 2u;
+const SHADING_AMBIENT_OCCLUSION = 3u;
 
 struct Light {
     position_range: vec4<f32>,

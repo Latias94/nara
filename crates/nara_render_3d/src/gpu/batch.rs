@@ -3,6 +3,8 @@ use std::{cell::OnceCell, collections::HashMap, ops::Range};
 use nara_render_core::{RenderFramePacket, RenderViewId, gpu::WgpuRenderError};
 use nara_scene::spatial::Frustum;
 
+use crate::CameraShading3d;
+
 use super::{
     material::Alpha,
     mesh::MeshKey,
@@ -49,6 +51,10 @@ impl ViewDraws {
                 view.id,
                 ViewBatches {
                     camera,
+                    shading: scene
+                        .views
+                        .get(&view.id)
+                        .map_or(CameraShading3d::Lit, |view| view.shading),
                     batches,
                     outlines,
                     transparent,
@@ -67,10 +73,15 @@ impl ViewDraws {
             "3D pass requires a valid 3D projection and frustum",
         ))
     }
+
+    pub(super) fn needs_lighting(&self) -> bool {
+        self.views.values().any(ViewBatches::needs_lighting)
+    }
 }
 
 pub(super) struct ViewBatches {
     pub(super) camera: Camera,
+    pub(super) shading: CameraShading3d,
     batches: Vec<DrawBatch>,
     pub(super) outlines: Vec<DrawBatch>,
     transparent: usize,
@@ -82,6 +93,10 @@ impl ViewBatches {
         self.batches.is_empty()
     }
 
+    pub(super) fn needs_lighting(&self) -> bool {
+        self.shading == CameraShading3d::Lit && !self.is_empty()
+    }
+
     pub(super) fn opaque(&self) -> &[DrawBatch] {
         &self.batches[..self.transparent]
     }
@@ -91,6 +106,9 @@ impl ViewBatches {
     }
 
     pub(super) fn cascades(&self, scene: &Scene, resolution: u32) -> Option<&Cascades> {
+        if !self.needs_lighting() {
+            return None;
+        }
         self.cascades
             .get_or_init(|| Cascades::new(scene, self.camera, resolution))
             .as_ref()

@@ -79,7 +79,7 @@ fn mapped_normal(input: Varyings, surface: SurfaceData, g: MaterialGradients, fr
         let du = coord.dx;
         let dv = coord.dy;
         let determinant = du.x * dv.y - du.y * dv.x;
-        if determinant == 0.0 {
+        if !(abs(determinant) > 0.0) {
             return n;
         }
         tangent = (g.dx * dv.y - g.dy * du.y) * sign(determinant);
