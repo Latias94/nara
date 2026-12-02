@@ -80,6 +80,123 @@ fn document() -> UiDocument {
     .unwrap()
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
+    use nara_render_core::gpu::{
+        GpuContext, GpuDeviceRequirements, RenderInput, RenderTargetView, Renderer,
+    };
+
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    let expected = match std::env::var("WGPU_BACKEND").as_deref() {
+        Ok("vulkan") => Some((wgpu::Backends::VULKAN, wgpu::Backend::Vulkan)),
+        Ok("dx12") => Some((wgpu::Backends::DX12, wgpu::Backend::Dx12)),
+        _ => None,
+    };
+    if let Some((backends, _)) = expected {
+        descriptor.backends = backends;
+    }
+    let gpu = GpuContext::request_with_requirements(
+        wgpu::Instance::new(descriptor),
+        None,
+        GpuDeviceRequirements {
+            required_features: WgpuUiRenderer::required_features(),
+            required_limits: WgpuUiRenderer::required_limits(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    if let Some((_, backend)) = expected {
+        assert_eq!(gpu.adapter().get_info().backend, backend);
+    }
+    let window = Window {
+        resolution: WindowResolution::new(160, 80),
+        ..Default::default()
+    };
+    let extent = Extent2d::new(160, 80).unwrap();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let color = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("Fret overlay test color"),
+        size: wgpu::Extent3d {
+            width: extent.width,
+            height: extent.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let color_view = color.create_view(&Default::default());
+    let mut ui = Ui::default();
+    let panel = ui.mount(
+        UiDocument::new(
+            crate::parse_blueprint(
+                r##"template Hud { text value="Fret" color="#ffffff" width=96 height=32; }"##,
+            )
+            .unwrap(),
+            "Hud",
+        )
+        .unwrap(),
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+    );
+    let mut renderer = Renderer::new(gpu.clone());
+    ui.install_overlays(renderer.passes_mut()).unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let world = World::new();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        viewport: ViewportRect::from_extent(extent).unwrap(),
+        ..view(Mat4::IDENTITY)
+    });
+
+    for index in 1..=3 {
+        let packet = build_render_frame_packet_for_source(
+            generation,
+            index,
+            Some(window.id),
+            [&window],
+            &views,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let input = RenderInput::capture(&world, packet);
+        renderer
+            .render_to_view(
+                &world,
+                &input,
+                RenderTargetView {
+                    view: &color_view,
+                    format,
+                    extent,
+                },
+            )
+            .unwrap();
+        gpu.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        renderer.check_errors().unwrap();
+        let work = ui.work(panel).unwrap();
+        assert!(work.draw_calls > 0 && work.glyphs > 0);
+        if index == 1 {
+            assert!(work.instance_upload_bytes > 0 && work.atlas_upload_bytes > 0);
+        } else {
+            assert_eq!(
+                (work.instance_upload_bytes, work.atlas_upload_bytes),
+                (0, 0)
+            );
+            assert_eq!((work.new_buffers, work.new_textures), (0, 0));
+        }
+    }
+}
+
 fn at(center: Vec3, tested: bool) -> UiSurfaceMode {
     UiSurfaceMode::WorldSpace3d {
         transform: Mat4::from_translation(center),

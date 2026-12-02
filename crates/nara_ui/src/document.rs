@@ -1,21 +1,23 @@
 use std::{mem, sync::Arc};
 
+#[cfg(feature = "wgpu")]
+use fret_core::NodeKind;
 use fret_core::{
-    DirtyFlags, InputEvent, InputResponse, NodeId, NodeStyle, PointerButton, PointerEvents,
-    PointerId, UiAction, UiCue, UiTree,
-    layout::{AvailableSpace, EdgeInsets, Length, SafeEdge, Size, ViewportMetrics, layout_tree},
-    paint::extract_draw_list,
+    ImeQuery, InputEvent, InputResponse, NodeId, PointerButton, PointerEvents, PointerId, SeatId,
+    UiAction, UiCue, UiTree,
+    layout::{EdgeInsets, LayoutPass, Length, SafeEdge, ViewportMetrics},
+    paint::{PaintCache, extract_draw_list},
     text::{Blob, GenericFamily, TextLayoutCache},
 };
 use fret_data::{
     BlueprintError, DataStore, UiBlueprint,
-    patch::{MountedBlueprint, mount_blueprint, patch_blueprint},
+    frame::SurfaceFrame,
+    patch::{MountOptions, MountedBlueprint, patch_blueprint},
 };
-use fret_render::DrawList;
+use fret_render::{DrawList, UiSurface};
 #[cfg(feature = "wgpu")]
-use fret_render::{DrawCmd, NineSliceInsets, TextureId, UvRect};
-#[cfg(feature = "wgpu")]
-use fret_wgpu::atlas::FontSource;
+use fret_render::{FontResolver, FontSource, NineSliceInsets, TextureId, UvRect};
+use fret_widgets::{UiSurfaceRuntime, WIDGET_TAGS, Widgets};
 #[cfg(feature = "wgpu")]
 use std::collections::HashMap;
 
@@ -34,15 +36,17 @@ pub struct UiDocument {
     tree: UiTree,
     data: DataStore,
     mounted: MountedBlueprint,
+    widgets: Widgets,
     text: TextLayoutCache,
+    paint: PaintCache,
     draw_list: DrawList,
     scratch_draw_list: DrawList,
-    prepared: Option<(ViewportMetrics, f32, u64)>,
+    draw_fingerprint: u64,
+    prepared: Option<(ViewportMetrics, f32, bool)>,
     #[cfg(feature = "wgpu")]
     prepared_revision: u64,
     resources: Arc<UiResources>,
     registered_fonts: Vec<Blob<u8>>,
-    font_epoch: u64,
     input_handler: Option<InputHandler>,
     #[cfg(feature = "wgpu")]
     atlas_regions: AtlasRegions,
@@ -52,26 +56,31 @@ impl UiDocument {
     /// Mounts a named template and sets up the bundled sans-serif font.
     pub fn new(blueprint: UiBlueprint, template: &str) -> Result<Self, BlueprintError> {
         let mut tree = UiTree::new();
+        tree.set_cue_capacity(1_024);
         let mut data = DataStore::new();
-        let mounted = mount_blueprint(&mut tree, &mut data, blueprint, template, None)?;
-        tree.set_style(
-            mounted.root(),
-            NodeStyle {
-                pointer_events: PointerEvents::BoxNone,
-                padding: EdgeInsets {
-                    left: Some(Length::SafeInset(SafeEdge::Left, 0.0)),
-                    top: Length::SafeInset(SafeEdge::Top, 0.0),
-                    right: Some(Length::SafeInset(SafeEdge::Right, 0.0)),
-                    bottom: Length::SafeInset(SafeEdge::Bottom, 0.0),
-                    ..EdgeInsets::ZERO
-                },
-                ..NodeStyle::default()
+        let mounted = blueprint.compile(WIDGET_TAGS)?.mount(
+            &mut tree,
+            &mut data,
+            template,
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
             },
-        )
-        .map_err(|error| BlueprintError {
-            span: Default::default(),
-            message: error.to_string(),
-        })?;
+        )?;
+        tree.node_mut(mounted.root())
+            .and_then(|mut root| {
+                root.edit_style(|style| {
+                    style.pointer_events = PointerEvents::BoxNone;
+                    style.padding = EdgeInsets {
+                        left: Some(Length::SafeInset(SafeEdge::Left, 0.0)),
+                        top: Length::SafeInset(SafeEdge::Top, 0.0),
+                        right: Some(Length::SafeInset(SafeEdge::Right, 0.0)),
+                        bottom: Length::SafeInset(SafeEdge::Bottom, 0.0),
+                        ..EdgeInsets::ZERO
+                    };
+                })
+            })
+            .map_err(|error| BlueprintError::new(Default::default(), error.to_string()))?;
 
         let mut text = TextLayoutCache::new();
         let fonts = text.font_collection_mut();
@@ -81,19 +90,22 @@ impl UiDocument {
             families.into_iter().map(|(id, _)| id),
         );
 
+        let draw_list = DrawList::new();
         Ok(Self {
             tree,
             data,
             mounted,
+            widgets: Widgets::default(),
             text,
-            draw_list: DrawList::new(),
+            paint: PaintCache::new(),
+            draw_fingerprint: draw_list.fingerprint(),
+            draw_list,
             scratch_draw_list: DrawList::new(),
             prepared: None,
             #[cfg(feature = "wgpu")]
             prepared_revision: 0,
             resources: Arc::default(),
             registered_fonts: Vec::new(),
-            font_epoch: 0,
             input_handler: None,
             #[cfg(feature = "wgpu")]
             atlas_regions: AtlasRegions::new(),
@@ -123,11 +135,6 @@ impl UiDocument {
         self.tree.set_focus(node);
     }
 
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn set_input_seat(&mut self, seat: nara_input::InputSeatId) {
-        self.tree.set_input_seat(seat.get());
-    }
-
     /// Registers a validated game font as a sans-serif fallback or named family.
     pub fn register_font_face(&mut self, font: &crate::FontFace) {
         self.register_font(Blob::new(font.shared_bytes()));
@@ -155,19 +162,12 @@ impl UiDocument {
                     families.into_iter().map(|(id, _)| id),
                 );
             }
-            self.invalidate_text_layout();
-            self.font_epoch = self.font_epoch.wrapping_add(1);
         }
         self.resources = resources;
     }
 
     pub(crate) fn resources(&self) -> &Arc<UiResources> {
         &self.resources
-    }
-
-    #[cfg(feature = "wgpu")]
-    pub(crate) const fn font_epoch(&self) -> u64 {
-        self.font_epoch
     }
 
     #[cfg(feature = "wgpu")]
@@ -208,68 +208,81 @@ impl UiDocument {
         scale: f32,
         elapsed_seconds: f32,
     ) -> Result<(), BlueprintError> {
-        self.mounted.flush(&mut self.tree, &mut self.data)?;
-        let delta = self.mounted.take_delta();
-        for node in delta.removed {
-            self.text.remove(node);
+        let [width, height] = metrics.size;
+        self.prepare_surface(
+            metrics,
+            UiSurface::ScreenOverlay {
+                width,
+                height,
+                scale_factor: scale,
+            },
+            elapsed_seconds,
+        )
+    }
+
+    pub(crate) fn prepare_surface(
+        &mut self,
+        metrics: ViewportMetrics,
+        surface: UiSurface,
+        elapsed_seconds: f32,
+    ) -> Result<(), BlueprintError> {
+        UiSurfaceRuntime {
+            frame: SurfaceFrame {
+                tree: &mut self.tree,
+                store: &mut self.data,
+                text: &mut self.text,
+                paint_cache: &mut self.paint,
+                draw_list: &mut self.scratch_draw_list,
+            },
+            widgets: &mut self.widgets,
         }
-        for node in delta.props_changed {
-            if self
-                .tree
-                .kind(node)
-                .is_some_and(|kind| kind.text_content().is_none())
-            {
-                self.text.remove(node);
-            }
-        }
+        .flush([&mut self.mounted])?;
         if self.tree.has_active_animations() {
-            self.tree.tick_animations(elapsed_seconds);
+            let _ = self.tree.tick_animations(elapsed_seconds);
         }
 
-        let font_revision = self.text.font_db_rev();
-        if self
-            .prepared
-            .is_some_and(|(_, old_scale, old_font_revision)| {
-                old_scale != scale || old_font_revision != font_revision
-            })
+        let scale = surface.scale_factor();
+        let inputs = (
+            metrics,
+            scale,
+            matches!(surface, UiSurface::ScreenOverlay { .. }),
+        );
+        if self.prepared != Some(inputs)
+            || self.tree.has_dirty_visuals()
+            || self.draw_list.font_scope() != self.text.font_scope()
         {
-            self.invalidate_text_layout();
-        }
-        let inputs = (metrics, scale, font_revision);
-        if self.prepared != Some(inputs) || self.tree.has_dirty_visuals() {
             let root = self.root();
-            layout_tree(
-                &mut self.tree,
-                metrics,
-                |node, kind, style, known, available| {
-                    let Some(content) = kind.text_content() else {
-                        return Size::ZERO;
-                    };
-                    let width = known
-                        .width
-                        .map_or(available.width, AvailableSpace::Definite);
-                    let (width, height) = self
-                        .text
-                        .measure_intrinsic(node, content, style, width, scale);
-                    Size { width, height }
-                },
+            self.tree.layout(
+                LayoutPass::new(metrics)
+                    .for_surface(surface)
+                    .with_text(&mut self.text, scale),
             );
+            self.widgets.sync_layout(&mut self.tree);
+            self.tree.reconcile_active_pointer_hover();
+            #[cfg(feature = "wgpu")]
+            let atlas_nodes = map_atlas_nodes(&mut self.tree, root, &self.atlas_regions);
             extract_draw_list(
                 &self.tree,
                 root,
                 &mut self.text,
+                &mut self.paint,
                 scale,
                 &mut self.scratch_draw_list,
             );
             #[cfg(feature = "wgpu")]
-            if !self.atlas_regions.is_empty() {
-                apply_atlas_regions(&mut self.scratch_draw_list, &self.atlas_regions);
+            for (id, original) in atlas_nodes {
+                self.tree
+                    .node_mut(id)
+                    .and_then(|mut node| node.set_kind(original))
+                    .map_err(|error| BlueprintError::new(Default::default(), error.to_string()))?;
             }
             // Input can dirty paint even when the renderer would receive the same commands.
-            if self.draw_list.commands() != self.scratch_draw_list.commands()
-                || self.draw_list.glyphs() != self.scratch_draw_list.glyphs()
+            let fingerprint = self.scratch_draw_list.fingerprint();
+            if self.draw_fingerprint != fingerprint
+                || self.draw_list.font_scope() != self.scratch_draw_list.font_scope()
             {
                 mem::swap(&mut self.draw_list, &mut self.scratch_draw_list);
+                self.draw_fingerprint = fingerprint;
             }
             self.prepared = Some(inputs);
             #[cfg(feature = "wgpu")]
@@ -279,21 +292,6 @@ impl UiDocument {
         }
         self.tree.clear_dirty();
         Ok(())
-    }
-
-    fn invalidate_text_layout(&mut self) {
-        // Taffy's leaf measurements must be refreshed along with the Fret text cache.
-        let mut nodes = vec![self.root()];
-        while let Some(node) = nodes.pop() {
-            if self
-                .tree
-                .kind(node)
-                .is_some_and(|kind| kind.text_content().is_some())
-            {
-                self.tree.mark_dirty(node, DirtyFlags::LAYOUT);
-            }
-            nodes.extend_from_slice(self.tree.children(node));
-        }
     }
 
     /// Returns the last prepared commands and glyphs.
@@ -309,17 +307,15 @@ impl UiDocument {
     /// Resolves a glyph font ID from this document's draw list.
     #[cfg(feature = "wgpu")]
     pub fn font(&self, id: u32) -> Option<FontSource<'_>> {
-        let font = self.text.font(id)?;
-        Some(FontSource {
-            data: font.face.data.data(),
-            index: font.face.index,
-            normalized_coords: &font.normalized_coords,
-            embolden: font.synthesis.embolden(),
-            skew_degrees: font.synthesis.skew(),
-        })
+        self.text.resolve_font(id)
     }
 
-    /// Installs document-specific input handling. The handler may delegate to `UiTree::dispatch_input`.
+    /// Returns IME geometry in the document's logical coordinates after layout.
+    pub fn ime_query(&mut self) -> Option<ImeQuery> {
+        self.tree.ime_query(self.root(), &mut self.text)
+    }
+
+    /// Installs document-specific input handling. The handler may delegate to [`UiTree::dispatch`].
     pub fn set_input_handler(&mut self, handler: InputHandler) {
         self.input_handler = Some(handler);
     }
@@ -327,10 +323,49 @@ impl UiDocument {
     /// Routes an input event in surface-local logical coordinates.
     pub fn dispatch(&mut self, event: InputEvent) -> InputResponse {
         let root = self.root();
+        let seat = event.seat();
+        // Native mouse and keyboard events use Fret's primary seat. Seed a controller's
+        // focus from that cursor when the player switches devices for the first time.
+        if seat != SeatId::PRIMARY
+            && self.tree.focused_for_seat(seat).is_none()
+            && let Some(node) = self.tree.focused()
+        {
+            let _ = self.tree.set_focus_for_seat(root, seat, node);
+        }
         match self.input_handler {
             Some(handler) => handler(&mut self.tree, &mut self.data, root, event),
-            None => self.tree.dispatch_input(root, event),
+            None => {
+                let unclaimed_press = match event {
+                    InputEvent::PointerDown { id, .. } if !self.captures_pointer(id) => Some(id),
+                    _ => None,
+                };
+                let response =
+                    self.widgets
+                        .dispatch(&mut self.tree, root, event, Default::default());
+                if !response.consumed
+                    && let Some(id) = unclaimed_press
+                    && !self.captures_pointer(id)
+                    && (response.target.is_none() || matches!(id, PointerId::Touch(_)))
+                {
+                    // A missed press has no owner. Keep hover on an unclaimed hit.
+                    let _ = self.widgets.dispatch(
+                        &mut self.tree,
+                        root,
+                        InputEvent::PointerCancel { id },
+                        Default::default(),
+                    );
+                }
+                response
+            }
         }
+    }
+
+    pub(crate) fn captures_pointer(&self, id: PointerId) -> bool {
+        self.tree.pointer_capture(id).is_some()
+            || self
+                .tree
+                .drag_session()
+                .is_some_and(|drag| drag.pointer() == id)
     }
 
     /// Returns the button that owns the current mouse capture or drag, if any.
@@ -354,21 +389,36 @@ impl UiDocument {
     }
 
     pub fn drain_cues(&mut self) -> Vec<UiCue> {
-        self.tree.drain_cues()
+        self.tree.drain_cues().collect()
     }
 }
 
 #[cfg(feature = "wgpu")]
-fn apply_atlas_regions(draw_list: &mut DrawList, regions: &AtlasRegions) {
-    for command in draw_list.commands_mut() {
-        let (texture, uv, nine_slice) = match command {
-            DrawCmd::Sprite {
+fn map_atlas_nodes(
+    tree: &mut UiTree,
+    root: NodeId,
+    regions: &AtlasRegions,
+) -> Vec<(NodeId, NodeKind)> {
+    if regions.is_empty() {
+        return Vec::new();
+    }
+    // Resolve the atlas before Fret extracts its sprite paint, including fit and mirroring.
+    // Restore the logical texture IDs after extraction so bindings keep their original values.
+    let mut originals = Vec::new();
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        pending.extend_from_slice(tree.children(id));
+        let Some(original) = tree.kind(id) else {
+            continue;
+        };
+        let mut mapped = original.clone();
+        let (texture, uv, nine_slice) = match &mut mapped {
+            NodeKind::Sprite {
                 texture,
                 uv,
                 nine_slice,
-                ..
             } => (texture, uv, Some(nine_slice)),
-            DrawCmd::ExternalTexture { texture, uv, .. } => (texture, uv, None),
+            NodeKind::Viewport { texture, uv, .. } => (texture, uv, None),
             _ => continue,
         };
         let Some(&(page, region)) = regions.get(texture) else {
@@ -385,6 +435,7 @@ fn apply_atlas_regions(draw_list: &mut DrawList, regions: &AtlasRegions) {
                     right,
                     top,
                     bottom,
+                    inset_scale: 1.0,
                 });
         }
         let width = right - left;
@@ -396,7 +447,14 @@ fn apply_atlas_regions(draw_list: &mut DrawList, regions: &AtlasRegions) {
             u1: left + uv.u1 * width,
             v1: top + uv.v1 * height,
         };
+        let original = original.clone();
+        if let Ok(mut node) = tree.node_mut(id)
+            && node.set_kind(mapped).is_ok()
+        {
+            originals.push((id, original));
+        }
     }
+    originals
 }
 
 #[cfg(test)]

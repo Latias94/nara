@@ -4,7 +4,8 @@ use std::{
 };
 
 use fret_core::{
-    ActiveInputDevice, InputEvent, InputResponse, NavDirection, PointerButton, PointerId,
+    ActiveInputDevice, InputEvent, InputResponse, NavDirection, PointerButton, PointerId, SeatId,
+    Utf16Range,
     input::{CursorIcon as FretCursor, HapticKind, KeyCode as FretKey, KeyStroke, Modifiers},
 };
 use nara_core::Vec2;
@@ -28,8 +29,7 @@ pub(crate) struct RouteState {
     stale_presentation: Option<(WindowId, u64)>,
     mouse: Option<Vec2>,
     touches: BTreeMap<u64, Vec2>,
-    modifiers: [bool; 8],
-    alt_graph_keys: BTreeSet<KeyCode>,
+    modifiers: ModifierState,
     last_key_accepts_text: Option<(KeyCode, bool)>,
     cursor: Option<WindowCursorHint>,
     last_cursor: WindowCursorHint,
@@ -53,13 +53,13 @@ impl RouteState {
         self.last_key_accepts_text = None;
     }
 
-    /// Pass the current Fret mouse press, capture, or drag owner when routing a mouse release.
+    /// Pass the button that owns the current Fret mouse capture or drag when routing buttons.
     pub(crate) fn route_edge(
         &mut self,
         edge: &InputEdge,
         consumed: bool,
         pressed_button: Option<PointerButton>,
-        mut dispatch: impl FnMut(InputEvent, Option<u64>) -> InputResponse,
+        mut dispatch: impl FnMut(InputEvent, Option<u64>) -> (InputResponse, FretCursor),
     ) -> bool {
         let Some(presented @ (window, _)) = self.presentation else {
             return false;
@@ -83,8 +83,7 @@ impl RouteState {
                     self.focused = false;
                     self.clear_mouse();
                     self.touches.clear();
-                    self.modifiers = [false; 8];
-                    self.alt_graph_keys.clear();
+                    self.modifiers = ModifierState::default();
                     dispatch(InputEvent::WindowFocus(false), None);
                 }
                 InputWindowEvent::Resized { .. } | InputWindowEvent::ScaleFactorChanged { .. } => {
@@ -130,9 +129,16 @@ impl RouteState {
         let Some(event) = self.translate(edge, consumed, current, pressed_button) else {
             if consumed {
                 self.last_key_accepts_text = pressed_key.map(|key| (key, false));
-                if matches!(edge.kind, InputEdgeKind::PointerMoved { pointer, .. } if pointer == InputPointerId::PRIMARY)
+                if self.mouse.is_some()
+                    && matches!(edge.kind, InputEdgeKind::PointerMoved { pointer, .. } if pointer == InputPointerId::PRIMARY)
                 {
                     self.clear_mouse();
+                    dispatch(
+                        InputEvent::PointerLeave {
+                            id: PointerId::Mouse,
+                        },
+                        None,
+                    );
                 }
             }
             return false;
@@ -148,10 +154,10 @@ impl RouteState {
             InputEdgeKind::Gamepad { gamepad, .. } => Some(gamepad),
             _ => None,
         };
-        let response = dispatch(event, gamepad);
+        let (response, cursor) = dispatch(event, gamepad);
         self.last_key_accepts_text = pressed_key.map(|key| (key, response.accepts_text));
         if mouse_response {
-            self.set_cursor(cursor_hint(response.cursor));
+            self.set_cursor(cursor_hint(cursor));
         }
         response.consumed
     }
@@ -194,19 +200,27 @@ impl RouteState {
             ),
             PointerLeft { pointer } if *pointer == primary => {
                 self.clear_mouse();
-                Some(InputEvent::PointerCancel { id: mouse })
+                Some(if pressed_button.is_some() {
+                    InputEvent::PointerCancel { id: mouse }
+                } else {
+                    InputEvent::PointerLeave { id: mouse }
+                })
+            }
+            // An unrelated chord must never end the gesture that owns the pointer.
+            PointerButton {
+                pointer, button, ..
+            } if *pointer == primary
+                && pressed_button.is_some_and(|held| held != mouse_button(*button)) =>
+            {
+                None
             }
             // Loss and rebinding can end a press without a usable release position.
             PointerButton {
                 pointer,
-                button,
                 phase: Released,
                 position,
+                ..
             } if *pointer == primary && current && (consumed || position.is_none()) => {
-                // Fret cancels the entire pointer, so preserve unrelated captures and drags.
-                if pressed_button.is_some_and(|pressed| pressed != mouse_button(*button)) {
-                    return None;
-                }
                 self.clear_mouse();
                 Some(InputEvent::PointerCancel { id: mouse })
             }
@@ -219,11 +233,9 @@ impl RouteState {
             _ if consumed || !current => None,
             PointerMoved { pointer, position } if *pointer == primary => {
                 let previous = self.mouse.replace(*position).unwrap_or(*position);
-                let [x, y] = position.to_array();
                 Some(InputEvent::PointerMove {
                     id: mouse,
-                    x,
-                    y,
+                    point: position.to_array(),
                     delta: (*position - previous).to_array(),
                 })
             }
@@ -249,12 +261,11 @@ impl RouteState {
                 position: Some(position),
             } if *pointer == primary && *phase != TouchPhase::Cancelled && *delta != Vec2::ZERO => {
                 self.mouse = Some(*position);
-                let [x, y] = position.to_array();
                 Some(InputEvent::Wheel {
                     id: mouse,
-                    x,
-                    y,
+                    point: position.to_array(),
                     delta: wheel_delta(*delta, *unit),
+                    modifiers: self.modifiers.current(),
                 })
             }
             Text(text) => self.text_event(text),
@@ -266,7 +277,7 @@ impl RouteState {
                 selection_utf16: cursor.and_then(|(anchor, caret)| {
                     let start = text.get(..anchor.min(caret))?.encode_utf16().count();
                     let end = text.get(..anchor.max(caret))?.encode_utf16().count();
-                    Some(start..end)
+                    Some(Utf16Range::new(start, end))
                 }),
             }),
             Ime(ImeEventKind::Commit(_) | ImeEventKind::Disabled) => Some(InputEvent::ImePreedit {
@@ -280,7 +291,7 @@ impl RouteState {
                         phase: Pressed,
                     },
                 ..
-            } => gamepad_event(*button),
+            } => gamepad_event(*button, SeatId(self.seat.get())),
             _ => None,
         }
     }
@@ -293,30 +304,20 @@ impl RouteState {
         consumed: bool,
         current: bool,
     ) -> Option<InputEvent> {
-        let alt_graph = match phase {
-            Pressed => {
-                if reported_alt_graph {
-                    self.alt_graph_keys.insert(key);
-                }
-                reported_alt_graph
-            }
-            Released => self.alt_graph_keys.remove(&key) || reported_alt_graph,
-        };
-        let modifier = modifier_index(key);
-        if let Some(index) = modifier {
-            self.modifiers[index] = phase == Pressed && !consumed && !alt_graph;
-        }
+        let modifier = self
+            .modifiers
+            .update(key, phase, reported_alt_graph, consumed);
         if consumed || !current {
             return None;
         }
-        let stroke = KeyStroke {
-            key: if alt_graph || modifier.is_some() {
+        let stroke = KeyStroke::logical(
+            if modifier {
                 FretKey::Modifier
             } else {
                 fret_key(key)?
             },
-            modifiers: self.key_modifiers(),
-        };
+            self.modifiers.current(),
+        );
         Some(match phase {
             Pressed => InputEvent::KeyDown {
                 stroke,
@@ -326,27 +327,8 @@ impl RouteState {
         })
     }
 
-    fn key_modifiers(&self) -> Modifiers {
-        let [
-            shift_left,
-            shift_right,
-            ctrl_left,
-            ctrl_right,
-            alt_left,
-            alt_right,
-            meta_left,
-            meta_right,
-        ] = self.modifiers;
-        Modifiers {
-            shift: shift_left || shift_right,
-            ctrl: ctrl_left || ctrl_right,
-            alt: alt_left || alt_right,
-            meta: meta_left || meta_right,
-        }
-    }
-
     fn text_event(&self, text: &str) -> Option<InputEvent> {
-        let modifiers = self.key_modifiers();
+        let modifiers = self.modifiers.current();
         if modifiers.ctrl || modifiers.meta || (!cfg!(target_os = "macos") && modifiers.alt) {
             return None;
         }
@@ -378,11 +360,9 @@ impl RouteState {
             }
             TouchPhase::Moved if !consumed => {
                 let previous = std::mem::replace(self.touches.get_mut(&id)?, position);
-                let [x, y] = position.to_array();
                 Some(InputEvent::PointerMove {
                     id: pointer,
-                    x,
-                    y,
+                    point: position.to_array(),
                     delta: (position - previous).to_array(),
                 })
             }
@@ -405,10 +385,10 @@ fn pointer_button(
     phase: ButtonTransitionPhase,
     position: Vec2,
 ) -> InputEvent {
-    let [x, y] = position.to_array();
+    let point = position.to_array();
     match phase {
-        Pressed => InputEvent::PointerDown { id, x, y, button },
-        Released => InputEvent::PointerUp { id, x, y, button },
+        Pressed => InputEvent::PointerDown { id, point, button },
+        Released => InputEvent::PointerUp { id, point, button },
     }
 }
 
@@ -426,6 +406,56 @@ pub(crate) fn mouse_button(button: MouseButton) -> PointerButton {
         MouseButton::Right => PointerButton::Secondary,
         MouseButton::Middle => PointerButton::Middle,
         MouseButton::Other(id) => PointerButton::Other(id),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ModifierState {
+    held: [bool; 8],
+    alt_graph_keys: BTreeSet<KeyCode>,
+}
+
+impl ModifierState {
+    pub(crate) fn update(
+        &mut self,
+        key: KeyCode,
+        phase: ButtonTransitionPhase,
+        reported_alt_graph: bool,
+        consumed: bool,
+    ) -> bool {
+        let alt_graph = match phase {
+            Pressed => {
+                if reported_alt_graph {
+                    self.alt_graph_keys.insert(key);
+                }
+                reported_alt_graph
+            }
+            Released => self.alt_graph_keys.remove(&key) || reported_alt_graph,
+        };
+        let modifier = modifier_index(key);
+        if let Some(index) = modifier {
+            self.held[index] = phase == Pressed && !consumed && !alt_graph;
+        }
+        alt_graph || modifier.is_some()
+    }
+
+    pub(crate) fn current(&self) -> Modifiers {
+        let [
+            shift_left,
+            shift_right,
+            ctrl_left,
+            ctrl_right,
+            alt_left,
+            alt_right,
+            meta_left,
+            meta_right,
+        ] = self.held;
+        Modifiers {
+            shift: shift_left || shift_right,
+            ctrl: ctrl_left || ctrl_right,
+            alt: alt_left || alt_right,
+            meta: meta_left || meta_right,
+        }
     }
 }
 
@@ -494,18 +524,22 @@ fn fret_key(key: KeyCode) -> Option<FretKey> {
     })
 }
 
-fn gamepad_event(button: GamepadButton) -> Option<InputEvent> {
+fn gamepad_event(button: GamepadButton, seat: SeatId) -> Option<InputEvent> {
     let device = ActiveInputDevice::Gamepad;
     let direction = match button {
-        GamepadButton::South => return Some(InputEvent::Confirm { device }),
-        GamepadButton::East => return Some(InputEvent::Cancel { device }),
+        GamepadButton::South => return Some(InputEvent::Confirm { device, seat }),
+        GamepadButton::East => return Some(InputEvent::Cancel { device, seat }),
         GamepadButton::DPadUp => NavDirection::Up,
         GamepadButton::DPadDown => NavDirection::Down,
         GamepadButton::DPadLeft => NavDirection::Left,
         GamepadButton::DPadRight => NavDirection::Right,
         _ => return None,
     };
-    Some(InputEvent::Navigate { direction, device })
+    Some(InputEvent::Navigate {
+        direction,
+        device,
+        seat,
+    })
 }
 
 pub(crate) fn cursor_hint(icon: FretCursor) -> WindowCursorHint {

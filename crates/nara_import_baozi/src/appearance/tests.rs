@@ -13,6 +13,26 @@ use super::*;
 const PIXELS: [u8; 8] = [96, 144, 192, 128, 192, 144, 96, 255];
 const OBJ: &[u8] = b"mtllib mats/palette.mtl\nusemtl paint\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";
 
+#[test]
+fn newly_parsed_gltf_transmission_extensions_are_rejected() {
+    let mut material = Material::pbr_metallic_roughness(Default::default());
+    material.dispersion = Some(0.5);
+    assert!(matches!(
+        material_descriptor(&material, "gltf"),
+        Err(MaterialIssue::UnsupportedExtension(
+            "KHR_materials_dispersion"
+        ))
+    ));
+    material.dispersion = None;
+    material.diffuse_transmission = Some(Default::default());
+    assert!(matches!(
+        material_descriptor(&material, "gltf"),
+        Err(MaterialIssue::UnsupportedExtension(
+            "KHR_materials_diffuse_transmission"
+        ))
+    ));
+}
+
 fn png() -> Vec<u8> {
     encode_png(&PIXELS, 1, 2)
 }

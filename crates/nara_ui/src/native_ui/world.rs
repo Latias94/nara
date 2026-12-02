@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use fret_core::{InputEvent, PointerButton, PointerId};
+use fret_core::{InputEvent, PointerButton, PointerId, input::Modifiers};
 use nara_core::Vec2;
 use nara_ecs::{DetectChangesMut, Local, NonSend, Query, Res, ResMut, Resource, SystemParam};
 use nara_input::{
     ButtonTransitionPhase, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
-    InputWindowEvent, TouchPhase,
+    InputWindowEvent, KeyboardContext, TouchPhase,
 };
 use nara_render_core::{
     PresentedRay3d, RenderViewId, WorldPointer, runtime_integration::WorldPointerHits3d,
@@ -14,7 +14,7 @@ use nara_window::{Window, WindowCursorHint, WindowId};
 
 use crate::{
     Ui, UiId, UiSurfaceMode,
-    input_route::{cursor_hint, mouse_button, wheel_delta},
+    input_route::{ModifierState, cursor_hint, mouse_button, wheel_delta},
     overlay::PanelOrder,
     surface::Surface,
 };
@@ -27,6 +27,7 @@ pub(super) struct WorldUiRoutes {
     active: BTreeMap<(WindowId, Pointer), Route>,
     stale: BTreeMap<WindowId, u64>,
     dirty_cursors: BTreeSet<WindowId>,
+    modifiers: HashMap<WindowId, ModifierState>,
 }
 
 #[derive(SystemParam)]
@@ -79,23 +80,35 @@ enum Intent {
     Move,
     Down(PointerButton),
     Up(PointerButton),
-    Wheel([f32; 2]),
+    Wheel([f32; 2], Modifiers),
     Cancel,
 }
 
 impl Intent {
     fn event(&self, id: PointerId, point: Vec2, previous: Vec2) -> InputEvent {
-        let [x, y] = point.to_array();
+        let point_array = point.to_array();
         match *self {
             Self::Move => InputEvent::PointerMove {
                 id,
-                x,
-                y,
+                point: point_array,
                 delta: (point - previous).to_array(),
             },
-            Self::Down(button) => InputEvent::PointerDown { id, x, y, button },
-            Self::Up(button) => InputEvent::PointerUp { id, x, y, button },
-            Self::Wheel(delta) => InputEvent::Wheel { id, x, y, delta },
+            Self::Down(button) => InputEvent::PointerDown {
+                id,
+                point: point_array,
+                button,
+            },
+            Self::Up(button) => InputEvent::PointerUp {
+                id,
+                point: point_array,
+                button,
+            },
+            Self::Wheel(delta, modifiers) => InputEvent::Wheel {
+                id,
+                point: point_array,
+                delta,
+                modifiers,
+            },
             Self::Cancel => InputEvent::PointerCancel { id },
         }
     }
@@ -117,11 +130,11 @@ pub(super) fn route_world_ui(
         input.consume(index);
     }
     let mut surfaces = ui.surfaces.borrow_mut();
-    if routes.active.is_empty()
-        && !surfaces
+    let route_pointers = !routes.active.is_empty()
+        || surfaces
             .values()
-            .any(|surface| !surface.world_presented.is_empty())
-    {
+            .any(|surface| !surface.world_presented.is_empty());
+    if !route_pointers && input.edges().is_empty() && routes.seat == seat.0 {
         return;
     }
     let WorldUiRoutes {
@@ -129,9 +142,11 @@ pub(super) fn route_world_ui(
         active,
         stale,
         dirty_cursors,
+        modifiers,
     } = &mut *routes;
     let seat_changed = std::mem::replace(old_seat, seat.0) != seat.0;
     if seat_changed {
+        modifiers.clear();
         blur_presented(&mut surfaces, &mut output, None);
     }
     stale.retain(|window, frame| projection.pointer.frame_index(*window) == Some(*frame));
@@ -172,6 +187,7 @@ pub(super) fn route_world_ui(
             );
             if lost {
                 focus.insert(window, false);
+                modifiers.remove(&window);
                 blur_presented(&mut surfaces, &mut output, Some(window));
             }
             if event != InputWindowEvent::Focused(true) {
@@ -193,7 +209,22 @@ pub(super) fn route_world_ui(
         if edge.seat != seat.0 {
             continue;
         }
-        let Some((pointer, intent, position)) = pointer_intent(&edge.kind) else {
+        if let InputEdgeKind::Key { key, phase } = edge.kind {
+            modifiers.entry(window).or_default().update(
+                key,
+                phase,
+                matches!(edge.keyboard_context, Some(KeyboardContext::AltGraph)),
+                input.is_consumed(index),
+            );
+            continue;
+        }
+        if !route_pointers {
+            continue;
+        }
+        let keys = modifiers
+            .get(&window)
+            .map_or_else(Modifiers::default, ModifierState::current);
+        let Some((pointer, intent, position)) = pointer_intent(&edge.kind, keys) else {
             continue;
         };
         let key = (window, pointer);
@@ -209,21 +240,26 @@ pub(super) fn route_world_ui(
         let captured = old.filter(|route| route.captured);
         let continues = captured.is_some() && projection.screen.0.binary_search(&index).is_ok();
         let position = position.filter(|_| available && (!claimed || continues));
-        let query = position.and_then(|position| match &projection.queries {
-            Some(queries) => queries
-                .get(index)
-                .map(|(ray, _)| (ray, queries.occluder_distance(index))),
-            None => projection
-                .pointer
-                .ray_3d(window, position)
-                .map(|ray| (ray, None)),
-        });
+        let query = position
+            .and_then(|position| match &projection.queries {
+                Some(queries) => queries
+                    .get(index)
+                    .map(|(ray, _)| (ray, queries.occluder_distance(index))),
+                None => projection
+                    .pointer
+                    .ray_3d(window, position)
+                    .map(|ray| (ray, None)),
+            })
+            .filter(|(ray, _)| {
+                ray.window == window
+                    && projection.pointer.frame_index(window) == Some(ray.frame_index)
+                    && projection.pointer.is_3d_view_presented(window, ray.view)
+            });
         let mut batch = Batch {
             surfaces: &mut surfaces,
             output: &mut output,
             pointer,
             intent: &intent,
-            seat: seat.0,
         };
         let (next, consumed) = if !available {
             if let Some(route) = old {
@@ -305,7 +341,6 @@ struct Batch<'a, 'w> {
     output: &'a mut Output<'w>,
     pointer: Pointer,
     intent: &'a Intent,
-    seat: InputSeatId,
 }
 
 impl Batch<'_, '_> {
@@ -331,7 +366,7 @@ impl Batch<'_, '_> {
         let Some((capture_ray, hit)) = ray.and_then(|ray| {
             Candidate::project(route.ui, surface, ray, false).map(|hit| (ray, hit))
         }) else {
-            if matches!(self.intent, Intent::Wheel(_)) {
+            if matches!(self.intent, Intent::Wheel(..)) {
                 return (Some(route), false);
             }
             if ray.is_some() && matches!(self.intent, Intent::Move) {
@@ -412,7 +447,6 @@ impl Batch<'_, '_> {
         let surface = self.surfaces.get_mut(&ui)?;
         let id = self.pointer.id();
         let from = previous.map_or(point, |route| route.point);
-        surface.document.set_input_seat(self.seat);
         let response = self.output.dispatch(
             ui,
             &mut surface.document,
@@ -425,7 +459,7 @@ impl Batch<'_, '_> {
                 self.output.dispatch(
                     ui,
                     &mut surface.document,
-                    InputEvent::PointerCancel { id },
+                    InputEvent::PointerLeave { id },
                     None,
                 );
             }
@@ -436,7 +470,7 @@ impl Batch<'_, '_> {
             view,
             point,
             captured,
-            cursor: cursor_hint(response.cursor),
+            cursor: cursor_hint(surface.document.tree().cursor_icon(id)),
         })
     }
 
@@ -480,7 +514,7 @@ impl Candidate {
     fn occluded(self, occluder: Option<f32>) -> bool {
         let distance = self.order.distance;
         let tolerance = f64::from(8.0 * f32::EPSILON) * distance.max(1.0);
-        self.order.depth_test && occluder.is_some_and(|t| distance > f64::from(t) + tolerance)
+        self.order.depth_test && occluder.is_some_and(|t| distance + tolerance >= f64::from(t))
     }
 }
 
@@ -489,13 +523,20 @@ fn exit(surfaces: &mut Surfaces, output: &mut Output, pointer: Pointer, route: R
         output.dispatch(
             route.ui,
             &mut surface.document,
-            InputEvent::PointerCancel { id: pointer.id() },
+            if route.captured {
+                InputEvent::PointerCancel { id: pointer.id() }
+            } else {
+                InputEvent::PointerLeave { id: pointer.id() }
+            },
             None,
         );
     }
 }
 
-fn pointer_intent(kind: &InputEdgeKind) -> Option<(Pointer, Intent, Option<Vec2>)> {
+fn pointer_intent(
+    kind: &InputEdgeKind,
+    modifiers: Modifiers,
+) -> Option<(Pointer, Intent, Option<Vec2>)> {
     let mouse = InputPointerId::PRIMARY;
     let (pointer, intent, position) = match *kind {
         InputEdgeKind::PointerMoved { pointer, position } if pointer == mouse => {
@@ -530,7 +571,7 @@ fn pointer_intent(kind: &InputEdgeKind) -> Option<(Pointer, Intent, Option<Vec2>
         {
             (
                 Pointer::Mouse,
-                Intent::Wheel(wheel_delta(delta, unit)),
+                Intent::Wheel(wheel_delta(delta, unit), modifiers),
                 position,
             )
         }

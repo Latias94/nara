@@ -163,7 +163,7 @@ fn find_node(tree: &UiTree, parent: NodeId, authored_id: &str) -> Option<NodeId>
 
 fn set(data: &mut DataStore, name: &str, value: UiValue) {
     let path = data.path(name);
-    data.set(path, value);
+    let _ = data.set(path, value);
 }
 
 fn value<'a>(data: &'a DataStore, name: &str) -> Option<&'a UiValue> {

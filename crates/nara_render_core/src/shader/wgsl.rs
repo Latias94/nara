@@ -46,23 +46,26 @@ pub(super) fn validate(
     source: &str,
     origin: impl Fn(usize) -> Option<String>,
 ) -> Result<ModuleInfo, String> {
-    Validator::new(ValidationFlags::all(), Capabilities::default())
-        .validate(module)
-        .map_err(|error| {
-            let location = error.location(source);
-            let message = if source.len() <= MAX_ANNOTATED_SOURCE_BYTES
-                && error.spans().len() <= MAX_DIAGNOSTIC_SPANS
-            {
-                error.emit_to_string(source)
-            } else {
-                compiler_summary(&error, location)
-            };
-            let mapped = error
-                .spans()
-                .take(MAX_DIAGNOSTIC_SPANS)
-                .find_map(|(span, _)| origin(span.to_range()?.start));
-            diagnostic_at(message, mapped)
-        })
+    Validator::new(
+        ValidationFlags::all(),
+        Capabilities::default() | Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+    )
+    .validate(module)
+    .map_err(|error| {
+        let location = error.location(source);
+        let message = if source.len() <= MAX_ANNOTATED_SOURCE_BYTES
+            && error.spans().len() <= MAX_DIAGNOSTIC_SPANS
+        {
+            error.emit_to_string(source)
+        } else {
+            compiler_summary(&error, location)
+        };
+        let mapped = error
+            .spans()
+            .take(MAX_DIAGNOSTIC_SPANS)
+            .find_map(|(span, _)| origin(span.to_range()?.start));
+        diagnostic_at(message, mapped)
+    })
 }
 
 fn diagnostic_at(message: String, origin: Option<String>) -> String {

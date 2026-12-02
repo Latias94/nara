@@ -129,8 +129,9 @@ material. PLY validates and skips extra declared elements and list properties.
 template and keeps its retained Fret state. `mount_ui_asset` loads the same template and its typed
 resources from an NPAK. During development, enable `ui-authoring` and `asset-watch`, register the
 Fret importers on the project source, and install `ProjectImportWatchPlugin` after `AssetPlugin`.
-A texture such as `texture="ui.atlas.json#panel"` resolves to the cooked sprite region and its
-nine-slice insets. `ui.wgsl` and `ui.wesl` assets use the Fret custom quad interface.
+A texture such as `texture="ui.atlas.json/panel"` resolves to the cooked sprite region and its
+nine-slice insets. Use a portable relative sprite name after the atlas path. `ui.wgsl` and
+`ui.wesl` assets use the Fret custom quad interface.
 
 [First game](../../examples/first_game.rs) · [Fret authoring](../../crates/nara_ui/src/authoring.rs)
 

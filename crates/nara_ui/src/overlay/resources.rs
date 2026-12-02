@@ -5,7 +5,9 @@ use std::{
 
 use fret_data::{DataStore, UiValue};
 use fret_render::{AlphaMode, ColorTransfer, MaterialId, TextureId};
-use fret_wgpu::{ExternalTextureDesc, MaterialDesc, PassTargetKey, WgpuUiRenderer};
+use fret_wgpu::{
+    ExternalTextureDesc, MaterialDesc, PassTargetKey, TextureSamplerDesc, WgpuUiRenderer,
+};
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError, validate_custom_pipeline, wgpu};
 
 use crate::{UiDocument, document::AtlasRegions, mounted_asset::UiResources};
@@ -20,9 +22,13 @@ pub(super) struct RenderResources {
 
 pub(super) struct StagedResources {
     snapshot: Arc<UiResources>,
-    target: PassTargetKey,
-    pipelines: Vec<(String, wgpu::RenderPipeline)>,
+    targets: Vec<StagedTarget>,
     textures: Option<StagedTextures>,
+}
+
+struct StagedTarget {
+    key: PassTargetKey,
+    pipelines: Vec<(String, wgpu::RenderPipeline)>,
 }
 
 #[derive(Default)]
@@ -52,18 +58,32 @@ impl RenderResources {
             .snapshot
             .as_ref()
             .is_none_or(|snapshot| !Arc::ptr_eq(snapshot, current));
-        if !changed && self.targets.contains(&target) {
+        // Layer passes and backdrop replay can draw the same material with different attachments.
+        let prefix = PassTargetKey::new(target.color_format()).with_cull_mode(target.cull_mode());
+        let mut targets = Vec::<StagedTarget>::new();
+        for key in [Some(target), renderer.isolated_layer_target(), Some(prefix)]
+            .into_iter()
+            .flatten()
+        {
+            if (!changed && self.targets.contains(&key))
+                || targets.iter().any(|entry| entry.key == key)
+            {
+                continue;
+            }
+            let pipelines = current
+                .shaders
+                .iter()
+                .map(|(name, shader)| {
+                    let pipeline =
+                        material_pipeline(renderer, context.device, key, name, shader.wgsl())?;
+                    Ok((name.clone(), pipeline))
+                })
+                .collect::<Result<Vec<_>, WgpuRenderError>>()?;
+            targets.push(StagedTarget { key, pipelines });
+        }
+        if !changed && targets.is_empty() {
             return Ok(None);
         }
-        let pipelines = current
-            .shaders
-            .iter()
-            .map(|(name, shader)| {
-                let pipeline =
-                    material_pipeline(renderer, context.device, target, name, shader.wgsl())?;
-                Ok((name.clone(), pipeline))
-            })
-            .collect::<Result<Vec<_>, WgpuRenderError>>()?;
         let textures = if changed {
             let mut textures = StagedTextures::default();
             for (name, image) in &current.images {
@@ -84,7 +104,7 @@ impl RenderResources {
                 textures.bindings.push((name.clone(), first));
                 for (sprite, region) in atlas.sprites() {
                     let page = TextureId(first.0 + u32::from(region.page));
-                    sprite_bindings.push((format!("{name}#{sprite}"), page, region));
+                    sprite_bindings.push((format!("{name}/{sprite}"), page, region));
                 }
             }
             for (index, (name, page, region)) in sprite_bindings.into_iter().enumerate() {
@@ -100,8 +120,7 @@ impl RenderResources {
         };
         Ok(Some(StagedResources {
             snapshot: Arc::clone(current),
-            target,
-            pipelines,
+            targets,
             textures,
         }))
     }
@@ -114,8 +133,7 @@ impl RenderResources {
     ) {
         let StagedResources {
             snapshot,
-            target,
-            pipelines,
+            targets,
             textures,
         } = staged;
         if let Some(textures) = textures {
@@ -129,7 +147,7 @@ impl RenderResources {
                 renderer.register_external_texture(TextureId(texture_count), texture_desc(view));
             }
             for id in texture_count..self.texture_count {
-                renderer.unregister_external_texture(TextureId(id + 1));
+                let _ = renderer.unregister_external_texture(TextureId(id + 1));
             }
             self.texture_count = texture_count;
             self.targets.clear();
@@ -137,47 +155,52 @@ impl RenderResources {
                 if snapshot.shaders.contains_key(name) {
                     true
                 } else {
-                    renderer.unregister_material(*id);
+                    let _ = renderer.unregister_material(*id);
                     false
                 }
             });
         }
-        for (name, pipeline) in pipelines {
-            let material = renderer.register_material(
-                &name,
-                MaterialDesc {
-                    target,
-                    pipeline,
-                    shader_clipped: true,
-                    batchable: true,
-                    extra_layout: None,
-                },
-            );
-            set(
-                document.data_mut(),
-                &name,
-                UiValue::I64(i64::from(material.0)),
-            );
-            self.material_ids.insert(name, material);
+        for StagedTarget { key, pipelines } in targets {
+            for (name, pipeline) in pipelines {
+                let material = renderer.register_material(
+                    &name,
+                    MaterialDesc {
+                        target: key,
+                        pipeline,
+                        shader_clipped: true,
+                        batchable: true,
+                        extra_layouts: [None; 3],
+                    },
+                );
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    self.material_ids.entry(name)
+                {
+                    set(
+                        document.data_mut(),
+                        entry.key(),
+                        UiValue::I64(i64::from(material.0)),
+                    );
+                    entry.insert(material);
+                }
+            }
+            self.targets.insert(key);
         }
-        self.targets.insert(target);
         self.snapshot = Some(snapshot);
     }
 }
 
 fn set(data: &mut DataStore, name: &str, value: UiValue) {
-    let path = data.path(name);
-    data.set(path, value);
+    let path = data.path(&format!("$asset::{name}"));
+    let _ = data.set(path, value);
 }
 
 fn texture_desc(view: wgpu::TextureView) -> ExternalTextureDesc {
-    ExternalTextureDesc {
+    ExternalTextureDesc::new(
         view,
-        transfer: ColorTransfer::Linear,
-        alpha: AlphaMode::Straight,
-        filter: wgpu::FilterMode::Linear,
-        owner: None,
-    }
+        ColorTransfer::Linear,
+        AlphaMode::Straight,
+        TextureSamplerDesc::LINEAR,
+    )
 }
 
 fn material_pipeline(
@@ -194,7 +217,7 @@ fn material_pipeline(
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(name),
-            bind_group_layouts: &renderer.material_layouts().map(Some),
+            bind_group_layouts: &[Some(renderer.material_layout())],
             immediate_size: 0,
         });
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -208,17 +231,12 @@ fn material_pipeline(
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleStrip,
+                cull_mode: target.cull_mode(),
                 ..Default::default()
             },
-            depth_stencil: target.depth_format.map(|format| wgpu::DepthStencilState {
-                format,
-                depth_write_enabled: Some(false),
-                depth_compare: target.effective_depth_compare(),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
+            depth_stencil: target.depth_stencil(),
             multisample: wgpu::MultisampleState {
-                count: target.sample_count,
+                count: target.sample_count(),
                 ..Default::default()
             },
             fragment: Some(wgpu::FragmentState {
@@ -226,7 +244,7 @@ fn material_pipeline(
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: target.color_format,
+                    format: target.color_format(),
                     blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],

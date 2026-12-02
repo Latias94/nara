@@ -1,8 +1,8 @@
 use nara::ui::{
     UiValue,
     core::{
-        ActiveInputDevice, ChangeSource, CommitPolicy, CursorIcon, EditPhase, InputEvent,
-        InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton,
+        ActiveInputDevice, ChangeSource, CommitPolicy, EditMode, EditPhase, EventKind, InputEvent,
+        InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton, SeatId,
         UiAction, UiTree, ValueEdit,
         behaviors::{NavNeighbors, NavTarget},
     },
@@ -24,7 +24,8 @@ pub(super) fn dispatch(
     root: NodeId,
     mut event: InputEvent,
 ) -> InputResponse {
-    let previous_focus = tree.focused();
+    let seat = event.seat();
+    let previous_focus = tree.focused_for_seat(seat);
     let cancel = matches!(event, InputEvent::Cancel { .. }) || plain_key(&event, KeyCode::Escape);
     let adjusting = value(data, GAMEPAD_ADJUSTING) == Some(&UiValue::Bool(true));
     if adjusting && cancel {
@@ -36,19 +37,23 @@ pub(super) fn dispatch(
         };
     }
     if previous_focus.is_none() && confirms(&event) {
-        // A confirm on a newly opened menu uses the first enabled control.
-        tree.dispatch_input(
-            root,
-            InputEvent::KeyDown {
-                stroke: KeyStroke {
-                    key: KeyCode::Tab,
-                    modifiers: Modifiers::default(),
-                },
+        // Seed focus on the seat issuing the confirm.
+        let focus_event = match event {
+            InputEvent::Confirm { device, seat } if seat != SeatId::PRIMARY => {
+                InputEvent::Navigate {
+                    direction: NavDirection::Down,
+                    device,
+                    seat,
+                }
+            }
+            _ => InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Tab, Modifiers::default()),
                 repeat: false,
             },
-        );
+        };
+        let _ = tree.dispatch(root, focus_event, Default::default());
     }
-    let focused = tree.focused();
+    let focused = tree.focused_for_seat(seat);
     let editor = focused.filter(|&node| is_callsign(tree, node) && tree.is_text_editing(node));
     let submit = editor.filter(|&node| {
         plain_key(&event, KeyCode::Enter) && tree.marked_range_utf16(node).is_none()
@@ -59,12 +64,13 @@ pub(super) fn dispatch(
     {
         let bounded = bounded_commit(tree, node, text);
         if bounded.is_empty() {
-            let mut response = tree.dispatch_input(
+            let mut response = tree.dispatch(
                 root,
                 InputEvent::ImePreedit {
                     text: "".into(),
                     selection_utf16: None,
                 },
+                Default::default(),
             );
             response.consumed = true;
             return response;
@@ -87,23 +93,23 @@ pub(super) fn dispatch(
                 NavDirection::Down => &mut neighbors.down,
             } = NavTarget::Block;
         }
-        tree.set_nav_neighbors(node, neighbors);
+        tree.set_nav_neighbors(node, Some(neighbors));
     }
     let pointer = gain_sample(tree, &event);
     let reset_adjustment = matches!(
         event,
         InputEvent::WindowFocus(false) | InputEvent::PointerDown { .. }
     );
-    let mut response = tree.dispatch_input(root, event);
-    let source = tree.active_input_device().source();
+    let mut response = tree.dispatch_surface_pointer(root, event, Default::default());
+    let source = tree.active_input_device_for_seat(seat).source();
 
     if cancel
         && !response.consumed
         && let Some(&screen) = tree.children(root).first()
     {
-        response.consumed = tree.trigger(screen, "cancel", source);
+        response.consumed = tree.trigger(screen, &EventKind::Cancel, source);
     }
-    let new_focus = tree.focused();
+    let new_focus = tree.focused_for_seat(seat);
     if adjusting && (reset_adjustment || new_focus != previous_focus) {
         set(data, GAMEPAD_ADJUSTING, UiValue::Bool(false));
     }
@@ -148,7 +154,6 @@ pub(super) fn dispatch(
         if captured.is_none() {
             trigger(tree, data, node, "menu-confirm", pointer_source);
         }
-        response.cursor = CursorIcon::EwResize;
     }
     if let Some((node, control)) = adjustable
         && let Some(direction) =
@@ -160,13 +165,6 @@ pub(super) fn dispatch(
     }
     if let Some(node) = tree.input_activation() {
         response.consumed |= activate(tree, data, node, source);
-    }
-    if response
-        .target
-        .and_then(|node| picker_arrow(tree, node))
-        .is_some()
-    {
-        response.cursor = CursorIcon::Pointer;
     }
     response
 }
@@ -299,14 +297,16 @@ fn gain_sample(tree: &UiTree, event: &InputEvent) -> Option<(Option<NodeId>, f32
     let (id, x) = match *event {
         InputEvent::PointerDown {
             id,
-            x,
+            point: [x, _],
             button: PointerButton::Primary,
             ..
         } => return Some((None, x, id.source())),
-        InputEvent::PointerMove { id, x, .. }
+        InputEvent::PointerMove {
+            id, point: [x, _], ..
+        }
         | InputEvent::PointerUp {
             id,
-            x,
+            point: [x, _],
             button: PointerButton::Primary,
             ..
         } => (id, x),
@@ -332,7 +332,7 @@ fn change(
             node,
             property,
             ValueEdit {
-                value: next.clone(),
+                mode: EditMode::Absolute(next.clone()),
                 phase: EditPhase::Commit,
                 trigger: CommitPolicy::Change,
                 source_kind: source,
@@ -361,12 +361,14 @@ fn adjustment_direction(event: &InputEvent, gamepad_adjusting: bool) -> Option<N
                 KeyStroke {
                     key: KeyCode::Arrow(direction @ (NavDirection::Left | NavDirection::Right)),
                     modifiers,
+                    ..
                 },
             ..
         } if !modifiers.shortcut() => Some(*direction),
         InputEvent::Navigate {
             direction,
             device: ActiveInputDevice::Gamepad,
+            ..
         } if gamepad_adjusting => Some(*direction),
         _ => None,
     }
@@ -382,7 +384,7 @@ fn bounded_commit(tree: &UiTree, node: NodeId, text: &str) -> String {
     let replaced = tree
         .marked_range_utf16(node)
         .or_else(|| tree.selected_range_utf16(node))
-        .and_then(|range| tree.text_for_range(node, range))
+        .and_then(|range| tree.text_for_range_utf16(node, range))
         .map_or(0, |text| text.chars().count());
     let remaining =
         CALLSIGN_MAX_CHARS.saturating_sub(draft.chars().count().saturating_sub(replaced));
@@ -403,6 +405,7 @@ fn trigger(
     tree.emit_action(UiAction::Trigger {
         source: node,
         action,
+        payload: None,
         source_kind: source,
     });
 }

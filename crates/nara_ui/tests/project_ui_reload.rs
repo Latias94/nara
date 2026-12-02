@@ -20,8 +20,8 @@ use nara_ui::{
     FontFace, FretAction, Ui, UiDocument, UiId, UiPlugin, UiSurfaceMode, UiValue,
     authoring::register_fret_importers,
     core::{
-        ChangeSource, EditPhase, ImeQuery, InputEvent, KeyCode, KeyStroke, NavDirection, NodeKind,
-        layout::ViewportMetrics,
+        ChangeSource, EditMode, EditPhase, ImeQuery, InputEvent, KeyCode, KeyStroke, NavDirection,
+        NodeKind, Utf16Range, layout::ViewportMetrics,
     },
     mount_ui_asset,
 };
@@ -37,7 +37,7 @@ fn hud(title: &str) -> String {
         r#"import "panels/status.fret" as=panel
 extern "callsign" "string"
 template Hud {{
-    box width=280 height=140 flex-direction=column {{
+    box id=panel width=280 height=140 flex-direction=column {{
         text id=title height=24 value="{title}"
         use "panel::Status"
         text-input id=callsign width=240 height=36 bind:value="{{callsign}}"
@@ -85,16 +85,13 @@ fn watch_project(project: &Path) -> Result<App, Box<dyn Error>> {
 
 fn press(key: KeyCode) -> InputEvent {
     InputEvent::KeyDown {
-        stroke: KeyStroke {
-            key,
-            modifiers: Default::default(),
-        },
+        stroke: KeyStroke::logical(key, Default::default()),
         repeat: false,
     }
 }
 
 fn metrics() -> ViewportMetrics {
-    ViewportMetrics::new((360.0, 240.0))
+    ViewportMetrics::new([360.0, 240.0])
 }
 
 fn labels(document: &UiDocument) -> [&str; 2] {
@@ -150,12 +147,15 @@ fn wait_for(
     }
 }
 
-fn assert_composition(document: &UiDocument, ime: &ImeQuery) {
+fn assert_composition(document: &mut UiDocument, ime: &ImeQuery) {
     let tree = document.tree();
     assert_eq!(tree.focused(), Some(ime.node));
     assert_eq!(tree.key(ime.node), Some("callsign"));
-    assert_eq!(tree.selected_range_utf16(ime.node), Some(6..6));
-    assert_eq!(tree.ime_query().as_ref(), Some(ime));
+    assert_eq!(
+        tree.selected_range_utf16(ime.node),
+        Some(Utf16Range::new(6, 6))
+    );
+    assert_eq!(document.ime_query().as_ref(), Some(ime));
 }
 
 fn wait_for_reload(
@@ -218,7 +218,7 @@ fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
         document.register_font_face(&FontFace::from_bytes(FONT.to_vec(), 0)?);
         let data = document.data_mut();
         let path = data.path("callsign");
-        data.set(path, UiValue::Str("Beacon".into()));
+        assert!(data.set(path, UiValue::Str("Beacon".into())));
         document.prepare(metrics(), 1.0, 0.0)?;
         assert_eq!(labels(&document), ["Relay", "Ready"]);
 
@@ -228,24 +228,24 @@ fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
                 .dispatch(press(KeyCode::Arrow(NavDirection::Left)))
                 .consumed
         );
-        assert_eq!(document.tree().selected_range_utf16(input), Some(5..5));
+        assert_eq!(
+            document.tree().selected_range_utf16(input),
+            Some(Utf16Range::new(5, 5))
+        );
         assert!(
             document
                 .dispatch(InputEvent::ImePreedit {
                     text: "中继".into(),
-                    selection_utf16: Some(1..1),
+                    selection_utf16: Some(Utf16Range::new(1, 1)),
                 })
                 .consumed
         );
         document.prepare(metrics(), 1.0, 0.0)?;
-        let ime = document
-            .tree()
-            .ime_query()
-            .expect("focused CJK composition");
+        let ime = document.ime_query().expect("focused CJK composition");
         assert_eq!(ime.node, input);
-        assert_eq!(ime.marked_range_utf16, Some(5..7));
+        assert_eq!(ime.marked_range_utf16, Some(Utf16Range::new(5, 7)));
         assert!(ime.cursor_area.width > 0.0 && ime.cursor_area.height > 0.0);
-        assert_composition(&document, &ime);
+        assert_composition(&mut document, &ime);
         (path, ime, document.draw_list().cache_key())
     };
 
@@ -266,7 +266,7 @@ fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
         let mut ui = app.world_mut()?.non_send_mut::<Ui>();
         let mut document = ui.document_mut(surface).unwrap();
         document.prepare(metrics(), 1.0, 0.0)?;
-        assert_composition(&document, &ime);
+        assert_composition(&mut document, &ime);
         let current = document.draw_list().cache_key();
         assert_ne!(current, painted);
         painted = current;
@@ -286,7 +286,7 @@ fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
         document.prepare(metrics(), 1.0, 0.0)?;
         assert_eq!(labels(&document), ["Flight controls", "Check in"]);
         assert_eq!(document.draw_list().cache_key(), painted);
-        assert_composition(&document, &ime);
+        assert_composition(&mut document, &ime);
     }
 
     fs::write(assets.join(STATUS_FILE), status("Cleared"))?;
@@ -302,7 +302,7 @@ fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
         let mut document = ui.document_mut(surface).unwrap();
         document.prepare(metrics(), 1.0, 0.0)?;
         assert_ne!(document.draw_list().cache_key(), painted);
-        assert_composition(&document, &ime);
+        assert_composition(&mut document, &ime);
         assert!(
             document
                 .dispatch(InputEvent::TextCommit("航路".into()))
@@ -313,7 +313,7 @@ fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
             [FretAction::SetPath {
                 source: ime.node,
                 path,
-                value: UiValue::Str("Beaco航路n".into()),
+                mode: EditMode::Absolute(UiValue::Str("Beaco航路n".into())),
                 phase: EditPhase::Commit,
                 source_kind: ChangeSource::Keyboard,
             }]
@@ -331,12 +331,12 @@ fn project_watch_rebinds_an_imported_document_with_a_broken_previous_shader()
     const OLD_ID: &str = "0193a100-1111-7000-8000-000000000030";
     const NEW_ID: &str = "0193a100-1111-7000-8000-000000000033";
     const SHADER: &str = r#"
-@vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
-    return quad_vertex(vertex, instance, 0.0);
+@vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
+    return fret_quad_vertex(vertex, instance, 0.0);
 }
-@fragment fn fs_main(input: QuadVertex) -> @location(0) vec4f {
-    if outside_clip(input, instances[input.instance].clip_rect) { discard; }
-    return target_color(vec4f(1.0));
+@fragment fn fs_main(input: FretVertex) -> @location(0) vec4f {
+    let item = fret_instances[input.instance];
+    return fret_target_color(vec4f(fret_clip_coverage(input, item.clip) * fret_material_opacity(item)));
 }
 "#;
     let template =

@@ -6,9 +6,11 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, load_blueprint};
+use fret_data::asset::{
+    AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint,
+};
 use fret_data::atlas::ResourceMap;
-use fret_render::TextureId;
+use fret_render::Rect;
 use nara_asset::{
     AssetImporter, AssetProductRef, AssetSourcePath, ImportContext, ImportDependencyIo,
     ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
@@ -41,7 +43,7 @@ impl AssetImporter for DocumentImporter {
 
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> =
-            LazyLock::new(|| format!("nara.fret.v1.{}", crate::kit::fingerprint()));
+            LazyLock::new(|| format!("nara.fret.v2.0.0-5a5e2fbf.{}", crate::kit::fingerprint()));
         VERSION.as_str()
     }
 
@@ -68,21 +70,28 @@ impl AssetImporter for DocumentImporter {
             source: &source,
             read_error: None,
         };
-        let document = load_blueprint(&mut provider, &entry)
-            .map_err(|diagnostic| match provider.read_error.take() {
-                Some(source) => ImportError::adapter(DocumentReadError { diagnostic, source }),
-                None => ImportError::adapter(diagnostic),
+        let LoadOutcome::Ready(document) =
+            load_blueprint(&mut provider, &entry).map_err(|diagnostic| {
+                match provider.read_error.take() {
+                    Some(source) => ImportError::adapter(DocumentReadError { diagnostic, source }),
+                    None => ImportError::adapter(diagnostic),
+                }
             })?
-            .ok_or_else(|| ImportError::adapter("Fret document dependencies are pending"))?;
+        else {
+            return Err(ImportError::adapter(
+                "Fret document dependencies are pending",
+            ));
+        };
         let manifest = document.extract_manifest().map_err(ImportError::adapter)?;
         let mut resources = BTreeMap::new();
         for asset in manifest.assets {
             let uri = asset.name.as_str();
+            // A sprite URI appends a portable path to its cooked atlas source path.
+            let uri = uri
+                .to_ascii_lowercase()
+                .find(".atlas.json/")
+                .map_or(uri, |end| &uri[..end + ".atlas.json".len()]);
             if provider.documents.contains_key(uri) || resources.contains_key(uri) {
-                continue;
-            }
-            let uri = uri.split_once('#').map_or(uri, |(uri, _)| uri);
-            if resources.contains_key(uri) {
                 continue;
             }
             let Some(kind) = referenced_kind(uri)? else {
@@ -195,7 +204,7 @@ impl AssetImporter for AtlasImporter {
         "nara.fret-atlas"
     }
     fn version(&self) -> &str {
-        "nara.fret-atlas.v1"
+        "nara.fret-atlas.v2"
     }
     fn extensions(&self) -> &[&str] {
         &["atlas.json"]
@@ -213,8 +222,7 @@ impl AssetImporter for AtlasImporter {
             .dependency_io()
             .ok_or(ImportError::NoProjectSource)?;
         let uri = AssetUri::new(source.entry_path()).map_err(ImportError::adapter)?;
-        let map = ResourceMap::from_tex_packer(&uri, bytes, TextureId(0))
-            .map_err(ImportError::adapter)?;
+        let map = ResourceMap::from_tex_packer(&uri, bytes).map_err(ImportError::adapter)?;
         let pages = map
             .pages()
             .iter()
@@ -229,13 +237,24 @@ impl AssetImporter for AtlasImporter {
         let sprites = map
             .sprites()
             .map(|(name, sprite)| {
-                let uv = sprite.uv;
+                if sprite.rotated || sprite.is_trimmed() {
+                    return Err(ImportError::adapter(format!(
+                        "Fret atlas sprite '{name}' requires an unrotated, untrimmed frame"
+                    )));
+                }
+                let [width, height] = sprite.source_size;
+                let placement = map
+                    .placement(name, Rect::new(0.0, 0.0, width as f32, height as f32))
+                    .ok_or_else(|| {
+                        ImportError::adapter(format!("missing Fret atlas sprite '{name}'"))
+                    })?;
+                let uv = placement.uv;
                 Ok((
                     name.to_owned(),
                     FretAtlasSprite {
-                        page: u16::try_from(sprite.texture.0).map_err(ImportError::adapter)?,
+                        page: placement.page,
                         uv: [uv.u0, uv.v0, uv.u1, uv.v1],
-                        nine_slice: sprite
+                        nine_slice: placement
                             .nine_slice
                             .map(|insets| [insets.left, insets.right, insets.top, insets.bottom]),
                     },

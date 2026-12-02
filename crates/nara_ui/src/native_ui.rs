@@ -101,14 +101,6 @@ impl Ui {
 }
 
 impl UiDocument {
-    fn captures_pointer(&self, id: PointerId) -> bool {
-        self.tree().pointer_capture(id).is_some()
-            || self
-                .tree()
-                .drag_session()
-                .is_some_and(|drag| drag.pointer() == id)
-    }
-
     pub(crate) fn blur_world_input(&mut self) {
         self.dispatch(InputEvent::WindowFocus(false));
         // Fret retains the focused node across native window deactivation.
@@ -144,8 +136,10 @@ impl Output<'_> {
                 UiAction::Trigger { action, .. } => {
                     document.data().action_interner().resolve(*action)
                 }
-                UiAction::SetPath { path, .. } => document.data().resolve_path(*path),
-                UiAction::DragDrop { .. } => None,
+                UiAction::SetPath { path, .. } => document
+                    .data()
+                    .resolve_path(document.data().row_source_path(*path)),
+                _ => None,
             }
             .map(str::to_owned);
             self.actions.write(UiActionEvent {
@@ -213,7 +207,6 @@ fn route_ui(
                 );
             }
             surface.route_owner = owner;
-            surface.document.set_input_seat(seat.0);
             let focused = owner.is_some_and(|(window, _)| {
                 windows
                     .iter()
@@ -246,16 +239,19 @@ fn route_ui(
             let incidental =
                 continuation.filter(|(pointer, _)| !surface.document.captures_pointer(*pointer));
             let capture = match edge.kind {
-                InputEdgeKind::PointerButton {
-                    phase: ButtonTransitionPhase::Released,
-                    ..
-                } => surface.document.mouse_capture_button(),
+                InputEdgeKind::PointerButton { .. } | InputEdgeKind::PointerLeft { .. } => {
+                    surface.document.mouse_capture_button()
+                }
                 _ => None,
             };
             if surface
                 .routing
                 .route_edge(edge, claimed, capture, |event, gamepad| {
-                    output.dispatch(id, &mut surface.document, event, gamepad)
+                    let response = output.dispatch(id, &mut surface.document, event, gamepad);
+                    (
+                        response,
+                        surface.document.tree().cursor_icon(PointerId::Mouse),
+                    )
                 })
                 && !claimed
             {

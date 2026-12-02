@@ -114,7 +114,7 @@ fn update_status(
             ),
         ] {
             let path = data.path(path);
-            data.set(path, value);
+            let _ = data.set(path, value);
         }
     }
 }

@@ -1,5 +1,9 @@
-use fret_core::{ChangeSource, EditPhase, HapticKind, KeyCode, KeyStroke, NavDirection};
+use fret_core::{
+    ChangeSource, EditMode, EditPhase, HapticKind, KeyCode, KeyStroke, NavDirection, Utf16Range,
+};
 use fret_data::{UiValue, parse_blueprint};
+#[cfg(feature = "wgpu")]
+use fret_render::DrawCmd;
 
 use super::*;
 
@@ -9,7 +13,7 @@ const SOURCE: &str = r##"
 style "button:hover" { bg "#334455"; }
 extern "callsign" "string"
 template Hud {
-    box width=200 height=120 flex-direction=column {
+    box id=panel width=200 height=120 flex-direction=column {
         text id=title width=160 height=26 value="Relay"
         text-input id=callsign width=140 height=34 bind:value="{callsign}"
         button id=pulse width=120 height=34 label="Pulse" on-click="hud.pulse" cue-click="audio/click.wav" haptic=light
@@ -18,25 +22,59 @@ template Hud {
 "##;
 
 fn metrics() -> ViewportMetrics {
-    ViewportMetrics::new((360.0, 240.0))
+    ViewportMetrics::new([360.0, 240.0])
 }
 
 fn press(key: KeyCode) -> InputEvent {
     InputEvent::KeyDown {
-        stroke: KeyStroke {
-            key,
-            modifiers: Default::default(),
-        },
+        stroke: KeyStroke::logical(key, Default::default()),
         repeat: false,
     }
 }
 
-fn center(document: &UiDocument, node: NodeId) -> (f32, f32) {
+fn center(document: &UiDocument, node: NodeId) -> [f32; 2] {
     let bounds = document.tree().bounds(node).unwrap();
-    (
+    [
         bounds.x + bounds.width * 0.5,
         bounds.y + bounds.height * 0.5,
-    )
+    ]
+}
+
+#[test]
+fn unclaimed_secondary_click_keeps_mouse_hover() -> Result<(), BlueprintError> {
+    let mut document = UiDocument::new(parse_blueprint(SOURCE)?, "Hud")?;
+    document.prepare(metrics(), 1.0, 0.0)?;
+    let panel = document.tree().children(document.root())[0];
+    let button = document.tree().children(panel)[2];
+    let point = center(&document, button);
+    let id = PointerId::Mouse;
+    document.dispatch(InputEvent::PointerMove {
+        id,
+        point,
+        delta: [8.0, 0.0],
+    });
+    assert!(
+        document
+            .tree()
+            .pseudo_state(button)
+            .contains(fret_core::PseudoState::HOVERED)
+    );
+    assert!(
+        !document
+            .dispatch(InputEvent::PointerDown {
+                id,
+                point,
+                button: PointerButton::Secondary,
+            })
+            .consumed
+    );
+    assert!(
+        document
+            .tree()
+            .pseudo_state(button)
+            .contains(fret_core::PseudoState::HOVERED)
+    );
+    Ok(())
 }
 
 #[test]
@@ -47,7 +85,7 @@ fn redundant_paint_keeps_the_draw_list_cache_key() -> Result<(), BlueprintError>
     let root = document.root();
     let panel = document.tree().children(root)[0];
     let [title, _, button] = document.tree().children(panel).try_into().unwrap();
-    assert_eq!(document.tree().hit_test(root, 340.0, 200.0), None);
+    assert_eq!(document.tree().hit_test(root, [340.0, 200.0]), None);
     let glyph = document.draw_list().glyphs()[0];
     assert_eq!(
         document
@@ -60,11 +98,10 @@ fn redundant_paint_keeps_the_draw_list_cache_key() -> Result<(), BlueprintError>
         FIRA_SANS
     );
 
-    let (x, y) = center(&document, title);
+    let point = center(&document, title);
     let hover = document.dispatch(InputEvent::PointerMove {
         id: PointerId::Mouse,
-        x,
-        y,
+        point,
         delta: [8.0, 0.0],
     });
     assert_eq!(hover.target, Some(title));
@@ -72,11 +109,10 @@ fn redundant_paint_keeps_the_draw_list_cache_key() -> Result<(), BlueprintError>
     document.prepare(metrics(), 1.0, 0.016)?;
     assert_eq!(document.draw_list().cache_key(), initial);
 
-    let (x, y) = center(&document, button);
+    let point = center(&document, button);
     let hover = document.dispatch(InputEvent::PointerMove {
         id: PointerId::Mouse,
-        x,
-        y,
+        point,
         delta: [0.0, 8.0],
     });
     assert_eq!(hover.target, Some(button));
@@ -90,8 +126,7 @@ fn redundant_paint_keeps_the_draw_list_cache_key() -> Result<(), BlueprintError>
         document
             .dispatch(InputEvent::PointerDown {
                 id: PointerId::Mouse,
-                x,
-                y,
+                point,
                 button: PointerButton::Primary,
             })
             .consumed
@@ -104,8 +139,7 @@ fn redundant_paint_keeps_the_draw_list_cache_key() -> Result<(), BlueprintError>
         document
             .dispatch(InputEvent::PointerUp {
                 id: PointerId::Mouse,
-                x,
-                y,
+                point,
                 button: PointerButton::Primary,
             })
             .consumed
@@ -128,7 +162,7 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
     let mut document = UiDocument::new(parse_blueprint(SOURCE)?, "Hud")?;
     document.register_font(Blob::new(Arc::new(CALLSIGN_FONT)));
     let path = document.data_mut().path("callsign");
-    document.data_mut().set(path, UiValue::Str("Beacon".into()));
+    assert!(document.data_mut().set(path, UiValue::Str("Beacon".into())));
     document.prepare(metrics(), 1.0, 0.0)?;
 
     let input = document.dispatch(press(KeyCode::Tab)).target.unwrap();
@@ -138,20 +172,26 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
             .dispatch(press(KeyCode::Arrow(NavDirection::Left)))
             .consumed
     );
-    assert_eq!(document.tree().selected_range_utf16(input), Some(5..5));
+    assert_eq!(
+        document.tree().selected_range_utf16(input),
+        Some(Utf16Range::new(5, 5))
+    );
     assert!(
         document
             .dispatch(InputEvent::ImePreedit {
                 text: "中继".into(),
-                selection_utf16: Some(1..1),
+                selection_utf16: Some(Utf16Range::new(1, 1)),
             })
             .consumed
     );
     document.prepare(metrics(), 1.0, 0.0)?;
-    let ime = document.tree().ime_query().unwrap();
-    assert_eq!(ime.marked_range_utf16, Some(5..7));
+    let ime = document.ime_query().unwrap();
+    assert_eq!(ime.marked_range_utf16, Some(Utf16Range::new(5, 7)));
     assert!(ime.cursor_area.width > 0.0);
-    assert_eq!(document.tree().selected_range_utf16(input), Some(6..6));
+    assert_eq!(
+        document.tree().selected_range_utf16(input),
+        Some(Utf16Range::new(6, 6))
+    );
     let initial = document.draw_list().cache_key();
 
     let changed = SOURCE.replace("Relay", "Flight controls");
@@ -160,8 +200,11 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
     let current = document.draw_list().cache_key();
     assert_ne!(current, initial);
     assert_eq!(document.tree().focused(), Some(input));
-    assert_eq!(document.tree().ime_query(), Some(ime.clone()));
-    assert_eq!(document.tree().selected_range_utf16(input), Some(6..6));
+    assert_eq!(document.ime_query(), Some(ime.clone()));
+    assert_eq!(
+        document.tree().selected_range_utf16(input),
+        Some(Utf16Range::new(6, 6))
+    );
 
     assert!(
         document
@@ -170,8 +213,11 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
     );
     document.prepare(metrics(), 1.0, 0.0)?;
     assert_eq!(document.draw_list().cache_key(), current);
-    assert_eq!(document.tree().ime_query(), Some(ime));
-    assert_eq!(document.tree().selected_range_utf16(input), Some(6..6));
+    assert_eq!(document.ime_query(), Some(ime));
+    assert_eq!(
+        document.tree().selected_range_utf16(input),
+        Some(Utf16Range::new(6, 6))
+    );
 
     assert!(
         document
@@ -183,7 +229,7 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
         [UiAction::SetPath {
             source: input,
             path,
-            value: UiValue::Str("Beaco航路n".into()),
+            mode: EditMode::Absolute(UiValue::Str("Beaco航路n".into())),
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Keyboard,
         }]
@@ -251,13 +297,13 @@ template Hud { box class=pulse width=64 height=24 bg="#334455"; }
 #[test]
 fn atlas_sprite_binding_uses_the_page_region_and_slice_insets() -> Result<(), BlueprintError> {
     let source = r#"template Hud {
-        nine_slice width=60 height=40 texture="hud.atlas.json#panel"
+        nine_slice width=60 height=40 texture="hud.atlas.json/panel"
     }"#;
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
     let sprite = TextureId(7);
     let page = TextureId(2);
-    let path = document.data_mut().path("hud.atlas.json#panel");
-    document.data_mut().set(path, UiValue::Texture(sprite));
+    let path = document.data_mut().path("$asset::hud.atlas.json/panel");
+    assert!(document.data_mut().set(path, UiValue::Texture(sprite)));
     document.set_atlas_regions(AtlasRegions::from([(
         sprite,
         (
@@ -277,10 +323,11 @@ fn atlas_sprite_binding_uses_the_page_region_and_slice_insets() -> Result<(), Bl
             .commands()
             .iter()
             .any(|cmd| matches!(cmd,
-        DrawCmd::Sprite { texture, uv, nine_slice: Some(slice), .. }
+        DrawCmd::Sprite { texture, uv, paint: Some(paint), .. }
         if *texture == page
             && [uv.u0, uv.v0, uv.u1, uv.v1] == [0.125, 0.25, 0.5, 0.75]
-            && [slice.left, slice.right, slice.top, slice.bottom] == [2.0, 3.0, 4.0, 5.0]))
+            && document.draw_list().texture_paint(*paint).unwrap().nine_slice.is_some_and(|slice|
+                [slice.left, slice.right, slice.top, slice.bottom] == [2.0, 3.0, 4.0, 5.0])))
     );
     let key = document.draw_list().cache_key();
     document.prepare(metrics(), 1.0, 0.0)?;

@@ -49,3 +49,51 @@ pub(crate) fn fingerprint() -> blake3::Hash {
     }
     digest.finalize()
 }
+
+#[cfg(test)]
+mod tests {
+    use fret_data::asset::{
+        AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint,
+    };
+
+    use super::*;
+
+    struct AppKit;
+
+    impl AssetProvider for AppKit {
+        fn fetch(&mut self, uri: &str) -> AssetStatus {
+            match document(uri) {
+                Some(bytes) => AssetStatus::Ready {
+                    bytes: AssetBytes::Static(bytes),
+                    rev: 1,
+                },
+                None => AssetStatus::NotFound,
+            }
+        }
+
+        fn revision(&self, uri: &str) -> Option<u64> {
+            document(uri).map(|_| 1)
+        }
+    }
+
+    #[test]
+    fn every_app_document_loads_with_its_imports() {
+        assert_eq!(DOCUMENTS.len(), 22);
+        for &(path, bytes) in DOCUMENTS {
+            assert_eq!(document(path), Some(bytes));
+            let uri = AssetUri::new(path).unwrap();
+            let LoadOutcome::Ready(blueprint) =
+                load_blueprint(&mut AppKit, &uri).unwrap_or_else(|error| panic!("{path}: {error}"))
+            else {
+                panic!("{path}: unresolved imports");
+            };
+            blueprint
+                .extract_manifest()
+                .unwrap_or_else(|error| panic!("{path}: {error}"));
+            #[cfg(feature = "runtime")]
+            blueprint
+                .compile(fret_widgets::WIDGET_TAGS)
+                .unwrap_or_else(|error| panic!("{path}: {error}"));
+        }
+    }
+}

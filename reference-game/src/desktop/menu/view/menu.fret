@@ -10,11 +10,11 @@ tokens {
     hover "#375b68"
 }
 
-state "menu.note" ""
-state "menu.unlocked" #false
-state "menu.sector" 0
-state "menu.cleared" #false
-state "menu.callsign_placeholder" #false
+extern "menu.note" "string"
+extern "menu.unlocked" "bool"
+extern "menu.sector" "int"
+extern "menu.cleared" "bool"
+extern "menu.callsign_placeholder" "bool"
 
 extern "settings.master" "float"
 extern "settings.sfx" "float"
@@ -150,6 +150,7 @@ style ".picker" {
 }
 
 style ".picker-arrow" {
+    cursor "pointer"
     width "17%"
     height "100%"
     align-items "center"
@@ -225,6 +226,10 @@ style ".volume-readout" {
     font-size 15
     text-align "end"
     color $muted
+}
+
+style ".volume-slider" {
+    cursor "ew-resize"
 }
 
 style ".volume-track" {
@@ -389,7 +394,7 @@ template "Settings" {
                             text class="section-heading" value="Audio"
                             box class="row setting-row" {
                                 text class="setting-label" value="Master volume"
-                                box id="master" class="control stretch-control" focusable=#true bind:gain="{settings.master}" {
+                                box id="master" class="control stretch-control volume-slider" focusable=#true bind:gain="{settings.master}" {
                                     box class="volume-track"
                                     box class="volume-track volume-fill" width="{settings.master * 100}%"
                                     box class="volume-thumb" inset-start="{settings.master * 94}%"
@@ -398,7 +403,7 @@ template "Settings" {
                             }
                             box class="row setting-row" {
                                 text class="setting-label" value="Effects volume"
-                                box id="sfx" class="control stretch-control" focusable=#true bind:gain="{settings.sfx}" {
+                                box id="sfx" class="control stretch-control volume-slider" focusable=#true bind:gain="{settings.sfx}" {
                                     box class="volume-track"
                                     box class="volume-track volume-fill" width="{settings.sfx * 100}%"
                                     box class="volume-thumb" inset-start="{settings.sfx * 94}%"

@@ -8,9 +8,9 @@ tokens {
     panel "#0c1b24f5"
 }
 
-state "vault.phase" "locked"
-state "vault.paused" #false
-state "vault.pulse_in_flight" #false
+extern "vault.phase" "string"
+extern "vault.paused" "bool"
+extern "vault.pulse_in_flight" "bool"
 
 computed "vault.won" "{vault.phase == 'won'}"
 computed "vault.open" "{vault.phase == 'open' || vault.won}"

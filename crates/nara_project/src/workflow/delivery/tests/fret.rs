@@ -57,7 +57,7 @@ fn cook_packages_a_fret_template_atlas_image_and_complete_shader() {
         COMPONENT,
         "nara.fret",
         r#"
-        template Panel { sprite width=10 height=10 texture="status.atlas.json#tile"; }
+        template Panel { sprite width=10 height=10 texture="status.atlas.json/tile"; }
     "#,
     );
     write(
@@ -77,12 +77,13 @@ fn cook_packages_a_fret_template_atlas_image_and_complete_shader() {
         "nara.fret-shader",
         r#"
         import nara::core::math::unit;
-        @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
-            return quad_vertex(vertex, instance, 0.0);
+        @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
+            return fret_quad_vertex(vertex, instance, 0.0);
         }
-        @fragment fn fs_main(input: QuadVertex) -> @location(0) vec4f {
-            if outside_clip(input, instances[input.instance].clip_rect) { discard; }
-            return target_color(vec4f(unit(vec3f(1.0), vec3f(0.0)), 1.0));
+        @fragment fn fs_main(input: FretVertex) -> @location(0) vec4f {
+            let item = fret_instances[input.instance];
+            let opacity = fret_clip_coverage(input, item.clip) * fret_material_opacity(item);
+            return fret_target_color(vec4f(unit(vec3f(1.0), vec3f(0.0)), 1.0) * opacity);
         }
     "#,
     );
@@ -110,7 +111,7 @@ fn cook_packages_a_fret_template_atlas_image_and_complete_shader() {
             .is_ok()
     );
     let shader = FretShaderAsset::from_cooked(&read(SHADER, NpakEntryKind::FretShader)).unwrap();
-    assert!(shader.wgsl().contains("struct QuadVertex"));
+    assert!(shader.wgsl().contains("struct FretVertex"));
     assert!(!shader.wgsl().contains("import "));
     nara_ui::authoring::validate_fret_shader(shader.wgsl()).unwrap();
     nara_ui::load_fret_blueprint(&doc).unwrap();

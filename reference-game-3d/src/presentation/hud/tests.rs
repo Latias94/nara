@@ -36,25 +36,25 @@ fn click_terminal(app: &mut App) {
     let mut ui = world.non_send_mut::<Ui>();
     let mut document = ui.document_mut(terminal).unwrap();
     document
-        .prepare(ViewportMetrics::new((320.0, 160.0)), 1.0, 0.0)
+        .prepare(ViewportMetrics::new([320.0, 160.0]), 1.0, 0.0)
         .unwrap();
     let node = authored_node(document.tree(), document.root(), TERMINAL_BUTTON)
         .expect("missing terminal button");
     let bounds = document.tree().visual_bounds(node).unwrap();
     assert!(bounds.width >= 100.0 && bounds.height >= 32.0);
     assert!(bounds.y + bounds.height <= 160.0);
-    let x = bounds.x + bounds.width * 0.5;
-    let y = bounds.y + bounds.height * 0.5;
+    let point = [
+        bounds.x + bounds.width * 0.5,
+        bounds.y + bounds.height * 0.5,
+    ];
     document.dispatch(InputEvent::PointerDown {
         id: PointerId::Mouse,
-        x,
-        y,
+        point,
         button: PointerButton::Primary,
     });
     document.dispatch(InputEvent::PointerUp {
         id: PointerId::Mouse,
-        x,
-        y,
+        point,
         button: PointerButton::Primary,
     });
 }

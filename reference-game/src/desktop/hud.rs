@@ -76,7 +76,7 @@ pub(super) fn update(
     let data = document.data_mut();
     let mut set = |name, value| {
         let path = data.path(name);
-        data.set(path, value);
+        let _ = data.set(path, value);
     };
 
     let controls = active.as_ref().and(settings.as_ref());
@@ -222,10 +222,10 @@ mod tests {
             ("hud.shield_fraction", UiValue::F64(0.75)),
         ] {
             let path = data.path(name);
-            data.set(path, value);
+            let _ = data.set(path, value);
         }
         document
-            .prepare(ViewportMetrics::new((520.0, 460.0)), 1.0, 0.0)
+            .prepare(ViewportMetrics::new([520.0, 460.0]), 1.0, 0.0)
             .unwrap();
 
         let tree = document.tree();

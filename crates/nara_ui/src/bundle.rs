@@ -4,14 +4,20 @@ use std::sync::Arc;
 
 use fret_data::{
     BlueprintError, UiBlueprint,
-    asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, InvalidAssetUri, load_blueprint},
+    asset::{
+        AssetBytes, AssetProvider, AssetStatus, AssetUri, InvalidAssetUri, LoadOutcome,
+        load_blueprint,
+    },
 };
 use nara_asset::fret::FretDocumentAsset;
 
 /// Resolves a cooked bundle with the same Fret importer used by the project pipeline.
 pub fn load_fret_blueprint(asset: &FretDocumentAsset) -> Result<UiBlueprint, FretBundleParseError> {
     let uri = AssetUri::new(asset.entry().as_str())?;
-    load_blueprint(&mut BundleProvider(asset), &uri)?.ok_or(FretBundleParseError::Incomplete)
+    match load_blueprint(&mut BundleProvider(asset), &uri)? {
+        LoadOutcome::Ready(blueprint) => Ok(blueprint),
+        LoadOutcome::Pending { .. } => Err(FretBundleParseError::Incomplete),
+    }
 }
 
 struct BundleProvider<'a>(&'a FretDocumentAsset);

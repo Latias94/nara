@@ -22,7 +22,7 @@ mod skin;
 mod tests;
 
 pub(super) fn prepare(mut scene: Scene, format: &str) -> Result<Scene, ImportError> {
-    let mut pass = PassContext::new(None);
+    let mut pass = PassContext::new();
     Triangulate
         .run(&mut scene, &mut pass)
         .map_err(ImportError::adapter)?;

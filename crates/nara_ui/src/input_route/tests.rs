@@ -47,7 +47,7 @@ fn route_events(route: &mut RouteState, edge: &InputEdge) -> Vec<InputEvent> {
     let mut events = Vec::new();
     assert!(!route.route_edge(edge, false, None, |event, _| {
         events.push(event);
-        InputResponse::default()
+        (InputResponse::default(), FretCursor::Default)
     }));
     events
 }
@@ -147,7 +147,7 @@ fn consumed_or_positionless_releases_cancel_only_their_own_capture() {
         let mut events = Vec::new();
         assert!(!route.route_edge(&release, consumed, owner, |event, _| {
             events.push(event);
-            InputResponse::default()
+            (InputResponse::default(), FretCursor::Default)
         }));
         assert_eq!(events.len(), usize::from(cancels));
         if cancels {
@@ -171,10 +171,30 @@ fn consumed_or_positionless_releases_cancel_only_their_own_capture() {
                 }
             );
             cancelled = true;
-            InputResponse::default()
+            (InputResponse::default(), FretCursor::Default)
         })
     );
     assert!(cancelled);
+}
+
+#[test]
+fn motion_claimed_by_an_upper_overlay_leaves_the_previous_hover_once() {
+    let mut route = route_state();
+    route_events(&mut route, &edge(motion()));
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        assert!(!route.route_edge(&edge(motion()), true, None, |event, _| {
+            events.push(event);
+            (InputResponse::default(), FretCursor::Default)
+        }));
+    }
+    assert_eq!(
+        events,
+        [InputEvent::PointerLeave {
+            id: PointerId::Mouse
+        }]
+    );
+    assert_eq!(route.take_cursor(), Some(WindowCursorHint::Inherit));
 }
 
 #[test]
@@ -195,11 +215,14 @@ fn paired_text_uses_the_press_decision_within_its_batch() {
     assert!(!route.route_edge(&press, true, None, |_, _| panic!("consumed key dispatched")));
     assert!(route_events(&mut route, &text).is_empty());
 
-    assert!(route.route_edge(&press, false, None, |_, _| InputResponse {
-        accepts_text: true,
-        consumed: true,
-        ..Default::default()
-    }));
+    assert!(route.route_edge(&press, false, None, |_, _| (
+        InputResponse {
+            accepts_text: true,
+            consumed: true,
+            ..Default::default()
+        },
+        FretCursor::Default,
+    )));
     assert_eq!(
         route_events(&mut route, &text),
         [InputEvent::TextCommit("k".into())]
@@ -224,10 +247,7 @@ fn alt_graph_allows_text_without_masking_other_modifiers() {
     assert_eq!(
         route_events(&mut route, &edge(key(KeyCode::AltRight, Released))),
         [InputEvent::KeyUp {
-            stroke: KeyStroke {
-                key: FretKey::Modifier,
-                modifiers: Modifiers::default()
-            },
+            stroke: KeyStroke::logical(FretKey::Modifier, Modifiers::default()),
         }]
     );
 }
@@ -250,14 +270,17 @@ fn wheel_preserves_event_position_and_ime_uses_utf16_selection() {
             route_events(&mut route, &wheel),
             [InputEvent::Wheel {
                 id: PointerId::Mouse,
-                x: POINT.x,
-                y: POINT.y,
+                point: POINT.to_array(),
                 delta,
+                modifiers: Modifiers::default(),
             }]
         );
     }
 
-    for (cursor, selection_utf16) in [(Some((5, 1)), Some(1..3)), (Some((2, 5)), None)] {
+    for (cursor, selection_utf16) in [
+        (Some((5, 1)), Some(Utf16Range::new(1, 3))),
+        (Some((2, 5)), None),
+    ] {
         let text = "A🦊漢";
         let preedit = edge(InputEdgeKind::Ime(ImeEventKind::Preedit {
             text: text.into(),
@@ -308,9 +331,8 @@ fn all_fret_cursors_map_to_host_hint_layers() {
         (FretCursor::ZoomIn, Override(CursorIcon::ZoomIn)),
         (FretCursor::ZoomOut, Override(CursorIcon::ZoomOut)),
     ] {
-        route.route_edge(&edge(motion()), false, None, |_, _| InputResponse {
-            cursor,
-            ..Default::default()
+        route.route_edge(&edge(motion()), false, None, |_, _| {
+            (InputResponse::default(), cursor)
         });
         assert_eq!(route.take_cursor(), Some(hint));
         assert_eq!(route.take_cursor(), None);
@@ -328,16 +350,18 @@ fn gamepad_press_carries_its_device_for_targeted_haptics() {
         })
     };
     let device = ActiveInputDevice::Gamepad;
+    let seat = SeatId(SEAT.get());
     for (button, expected) in [
         (
             GamepadButton::DPadRight,
             InputEvent::Navigate {
                 direction: NavDirection::Right,
                 device,
+                seat,
             },
         ),
-        (GamepadButton::South, InputEvent::Confirm { device }),
-        (GamepadButton::East, InputEvent::Cancel { device }),
+        (GamepadButton::South, InputEvent::Confirm { device, seat }),
+        (GamepadButton::East, InputEvent::Cancel { device, seat }),
     ] {
         assert!(route.route_edge(
             &button_edge(button, Pressed),
@@ -354,10 +378,13 @@ fn gamepad_press_carries_its_device_for_targeted_haptics() {
                         duration: Duration::from_millis(60),
                     })
                 );
-                InputResponse {
-                    consumed: true,
-                    ..Default::default()
-                }
+                (
+                    InputResponse {
+                        consumed: true,
+                        ..Default::default()
+                    },
+                    FretCursor::Default,
+                )
             }
         ));
         assert!(route_events(&mut route, &button_edge(button, Released)).is_empty());

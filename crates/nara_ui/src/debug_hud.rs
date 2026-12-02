@@ -408,6 +408,7 @@ impl DebugHud {
                         NodeKind::Sprite { .. } => "Sprite",
                         NodeKind::Viewport { .. } => "Viewport",
                         NodeKind::Custom { .. } => "Custom quad",
+                        NodeKind::Icon(_) => "Icon",
                     })
                 })
                 .unwrap_or("Node");
@@ -458,7 +459,7 @@ fn row(index: usize, field: &str, value: UiValue) -> UiValue {
 
 fn set(data: &mut DataStore, name: &str, value: UiValue) {
     let path = data.path(name);
-    data.set(path, value);
+    let _ = data.set(path, value);
 }
 
 fn text(value: impl Into<Arc<str>>) -> UiValue {

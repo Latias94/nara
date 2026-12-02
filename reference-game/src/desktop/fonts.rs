@@ -101,7 +101,7 @@ mod tests {
                 document.register_font_face(face);
             }
             document
-                .prepare(ViewportMetrics::new((360.0, 120.0)), 1.0, 0.0)
+                .prepare(ViewportMetrics::new([360.0, 120.0]), 1.0, 0.0)
                 .unwrap();
             let glyphs = document.draw_list().glyphs();
             assert_eq!(glyphs.len(), sample.chars().count());

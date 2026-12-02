@@ -109,9 +109,12 @@ impl Fixture {
         mode: UiSurfaceMode,
         view: RenderViewId,
     ) -> UiId {
-        document
-            .prepare(ViewportMetrics::new((100.0, 100.0)), 1.0, 0.0)
-            .unwrap();
+        let metrics = ViewportMetrics::new([100.0, 100.0]);
+        if let Some((surface, _)) = mode.world_surface() {
+            document.prepare_surface(metrics, surface, 0.0).unwrap();
+        } else {
+            document.prepare(metrics, 1.0, 0.0).unwrap();
+        }
         let revision = document.prepared_revision();
         let mut ui = self.app.world_mut().unwrap().non_send_mut::<Ui>();
         let ui_id = ui.mount(document, mode);
@@ -260,7 +263,79 @@ fn screen_then_nearest_presented_world_panel_claim_the_edge_in_both_schedules() 
         depth_test: true,
     };
     ui.set_surface(near, moved);
-    assert_eq!(fixture.click(true), ["near"]);
+    assert_eq!(fixture.click(true), ["far"]);
+}
+
+#[test]
+fn unpresented_world_panel_leaves_the_press_for_the_scene() {
+    let mut fixture = Fixture::new();
+    let mode = panel(0.5, true);
+    let document = UiDocument::new(
+        parse_blueprint(r#"template Hud { button width=100 height=100 on-click="blind"; }"#)
+            .unwrap(),
+        "Hud",
+    )
+    .unwrap();
+    let surface = fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .non_send_mut::<Ui>()
+        .mount(document, mode);
+    fixture
+        .app
+        .add_systems(
+            nara_app::CoreStage::First,
+            (|frame: Res<InputFrame>| {
+                assert_eq!(frame.edges().len(), 2);
+                assert!((0..2).all(|index| !frame.is_consumed(index)));
+            })
+            .in_set(nara_input::InputSet::PickWorld),
+        )
+        .unwrap();
+    assert!(fixture.click(false).is_empty());
+    assert_eq!(fixture.capture(surface), None);
+}
+
+#[test]
+fn changing_world_geometry_cancels_capture_and_clears_hover_before_representing() {
+    let mut fixture = Fixture::new();
+    let surface = fixture.mount("panel", panel(0.5, true), fixture.view);
+    fixture.send(
+        [moved(CENTER), button(MouseButton::Left, Pressed, CENTER)],
+        false,
+    );
+    assert_eq!(fixture.capture(surface), Some(PointerButton::Primary));
+    let hovered = |fixture: &Fixture| {
+        let document = fixture
+            .app
+            .world()
+            .non_send::<Ui>()
+            .document(surface)
+            .unwrap();
+        let node = document.tree().children(document.root())[0];
+        document
+            .tree()
+            .pseudo_state(node)
+            .contains(PseudoState::HOVERED)
+    };
+    assert!(hovered(&fixture));
+    assert!(
+        fixture
+            .app
+            .world_mut()
+            .unwrap()
+            .non_send_mut::<Ui>()
+            .set_surface(surface, panel(0.6, true))
+    );
+    assert_eq!(fixture.capture(surface), None);
+    assert!(!hovered(&fixture));
+    assert!(
+        fixture
+            .send([button(MouseButton::Left, Released, CENTER)], true)
+            .is_empty()
+    );
+    assert!(fixture.click(false).is_empty());
 }
 
 #[test]
@@ -282,6 +357,15 @@ fn panel_occlusion_is_independent_of_gameplay_hits() {
         .unwrap()
         .non_send_mut::<Ui>()
         .unmount(overlay);
+    assert!(fixture.click(true).is_empty());
+    let mut queries = fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<WorldPointerHits3d>();
+    for index in 0..2 {
+        queries.set_with_occluder(index, ray, None, Some(1.0 - 0.8));
+    }
     assert!(fixture.click(true).is_empty());
     let sensor = WorldRayHit3d {
         entity: fixture.camera,
@@ -339,15 +423,15 @@ fn captured_slider_commits_unclipped_release_after_a_hud_hover() {
         if let InputEvent::PointerUp {
             id,
             button: PointerButton::Primary,
-            x,
+            point: [x, _],
             ..
         } = &event
             && tree.pointer_capture(*id).is_some()
         {
             let path = data.path("release_x");
-            data.set(path, UiValue::F64(f64::from(*x)));
+            assert!(data.set(path, UiValue::F64(f64::from(*x))));
         }
-        tree.dispatch_input(root, event)
+        tree.dispatch_surface_pointer(root, event, Default::default())
     }
     let mut fixture = Fixture::new();
     let slider = fixture.mount_source(r#"template Hud { button width=100 height=100 on-pointer-move="slider.preview" on-pointer-up="slider.commit" on-click="click"; }"#,
@@ -418,6 +502,45 @@ fn screen_hud_cancels_an_in_bounds_world_release() {
     );
     assert_eq!(fixture.capture(owner), None);
     assert_eq!(fixture.click(false), ["owner"]);
+}
+
+#[test]
+fn secondary_chord_preserves_primary_screen_capture_through_release() {
+    let mut fixture = Fixture::new();
+    let hud = fixture.mount(
+        "hud.click",
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+        fixture.view,
+    );
+    let panel = fixture.mount("panel.click", panel(0.5, true), fixture.view);
+    assert!(
+        fixture
+            .send([button(MouseButton::Left, Pressed, CENTER)], false)
+            .is_empty()
+    );
+    assert_eq!(fixture.capture(hud), Some(PointerButton::Primary));
+
+    assert!(
+        fixture
+            .send(
+                [
+                    button(MouseButton::Right, Pressed, CENTER),
+                    button(MouseButton::Right, Released, CENTER),
+                ],
+                false
+            )
+            .is_empty()
+    );
+    assert_eq!(fixture.capture(hud), Some(PointerButton::Primary));
+    assert_eq!(fixture.capture(panel), None);
+
+    assert_eq!(
+        fixture.send([button(MouseButton::Left, Released, CENTER)], false),
+        ["hud.click"]
+    );
+    assert_eq!(fixture.capture(hud), None);
 }
 
 #[test]
@@ -524,59 +647,41 @@ fn move_past_an_oblique_panel_horizon_preserves_capture_until_pointer_left() {
 }
 
 #[test]
-fn stock_slider_stop_activates_on_click_and_ignores_an_off_panel_release() {
-    let source = concat!(
-        include_str!("../../../assets/fret-ui-app/themes/dark.fret"),
-        "\n",
-        include_str!("../../../assets/fret-ui-app/components/slider.fret"),
-        "\n",
-        r#"template Hud { box width=100 height=100 flex-direction="column" align-items="stretch" {
-            use "Slider" label="Level" value="{level}" stops="{levels}"
-        } }"#,
-    );
+fn authored_slider_commits_in_world_space_and_clears_capture_on_pointer_leave() {
+    let source = r#"template Hud { box width=100 height=100 flex-direction="column" align-items="stretch" {
+            slider id=level-slider width=100 height=100 bind:value="{level}" min=0 max=100 step=1 {
+                box id=level-track part=track width=100 height=100 {
+                    box part=fill
+                    box part=thumb width=10 height=10
+                }
+            }
+        } }"#;
     let mut document = UiDocument::new(parse_blueprint(source).unwrap(), "Hud").unwrap();
     let data = document.data_mut();
     let level = data.path("level");
-    data.set(level, UiValue::I64(1));
-    let levels = data.path("levels");
-    data.set(
-        levels,
-        UiValue::List([UiValue::I64(1), UiValue::I64(2)].into_iter().collect()),
-    );
+    assert!(data.set(level, UiValue::F64(0.0)));
     let mut fixture = Fixture::new();
     let id = fixture.mount_document(document, panel(0.5, true), fixture.view);
-    let snapshot = fixture
-        .app
-        .world()
-        .non_send::<Ui>()
-        .document(id)
-        .unwrap()
-        .tree()
-        .snapshot(Default::default());
-    let stop = snapshot
-        .nodes
-        .iter()
-        .find(|node| node.semantics.role == fret_core::semantics::SemanticsRole::Button)
-        .unwrap()
-        .bounds;
-    let point = Vec2::new(stop.x + stop.width / 2.0, stop.y + stop.height / 2.0);
+    let point = Vec2::new(55.0, 50.0);
     assert_eq!(
-        fixture.send(click_at(point), false),
-        ["fret-ui-app.slider.set"]
+        fixture
+            .send(click_at(point), false)
+            .last()
+            .map(String::as_str),
+        Some("level")
     );
     fixture.send([button(MouseButton::Left, Pressed, point)], true);
     assert_eq!(fixture.capture(id), Some(PointerButton::Primary));
     assert!(
         fixture
             .send(
-                [button(
-                    MouseButton::Left,
-                    Released,
-                    Vec2::new(120.0, point.y)
-                )],
+                [InputEdgeKind::PointerLeft {
+                    pointer: InputPointerId::PRIMARY
+                }],
                 true
             )
-            .is_empty()
+            .iter()
+            .all(|name| name == "level")
     );
     assert_eq!(fixture.capture(id), None);
 }
@@ -664,9 +769,9 @@ fn focus_loss_retirement_and_seat_changes_blur_every_presented_document() {
     ) -> InputResponse {
         if event == InputEvent::WindowFocus(false) {
             let path = data.path("blurred");
-            data.set(path, UiValue::Bool(true));
+            assert!(data.set(path, UiValue::Bool(true)));
         }
-        tree.dispatch_input(root, event)
+        tree.dispatch_surface_pointer(root, event, Default::default())
     }
     for event in [
         Some(InputWindowEvent::Focused(false)),

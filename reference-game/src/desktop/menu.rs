@@ -12,7 +12,10 @@ use nara::{
     },
     input::{InputSeatId, InputWindowId},
     prelude::*,
-    ui::{FretAction, UiActionEvent, UiValue, core::EditPhase},
+    ui::{
+        FretAction, UiActionEvent, UiValue,
+        core::{EditMode, EditPhase},
+    },
 };
 
 use crate::{
@@ -242,7 +245,7 @@ impl MenuFlow {
         };
         match event.action {
             FretAction::SetPath {
-                value,
+                mode: EditMode::Absolute(value),
                 phase: EditPhase::Commit,
                 ..
             } => {

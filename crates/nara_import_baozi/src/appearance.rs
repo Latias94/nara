@@ -157,6 +157,11 @@ fn material_descriptor(
             material.transmission.is_some(),
             "KHR_materials_transmission",
         ),
+        (material.dispersion.is_some(), "KHR_materials_dispersion"),
+        (
+            material.diffuse_transmission.is_some(),
+            "KHR_materials_diffuse_transmission",
+        ),
         (material.volume.is_some(), "KHR_materials_volume"),
         (material.specular.is_some(), "KHR_materials_specular"),
         (

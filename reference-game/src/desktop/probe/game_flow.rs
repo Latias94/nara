@@ -28,7 +28,7 @@ use nara::{
     save::SaveStore,
     ui::{
         FretAction, Ui, UiActionEvent, UiDocument, UiId, UiValue,
-        core::{EditPhase, NodeId, UiTree, semantics::SemanticsFlags, text::TextContent},
+        core::{EditMode, EditPhase, NodeId, UiTree, semantics::SemanticsFlags, text::TextContent},
     },
     window::{Window, WindowId, WindowImeRect, WindowImeState, WindowMode},
 };
@@ -261,7 +261,7 @@ impl Verification {
             .filter(|event| {
                 event.name.as_deref() == Some(CALLSIGN_PATH)
                     && matches!(&event.action, FretAction::SetPath {
-                        phase: EditPhase::Commit, value: UiValue::Str(value), ..
+                        phase: EditPhase::Commit, mode: EditMode::Absolute(UiValue::Str(value)), ..
                     } if value.as_ref() == CALLSIGN)
             })
             .count();
@@ -786,7 +786,7 @@ fn frame_matches(document: &UiDocument, screen: Screen) -> bool {
     bounds.width > 0.0
         && bounds.height > 0.0
         && tree
-            .hit_test(document.root(), bounds.x + 2.0, bounds.y + 2.0)
+            .hit_test(document.root(), [bounds.x + 2.0, bounds.y + 2.0])
             .is_none()
 }
 
@@ -816,7 +816,7 @@ fn hit_node(document: &UiDocument, node: NodeId, [x, y]: [f32; 2]) -> Option<Vec
     }
     // Screen overlays and input edges both use logical client coordinates.
     let point = Vec2::new(bounds.x + bounds.width * x, bounds.y + bounds.height * y);
-    let hit = tree.hit_test(document.root(), point.x, point.y);
+    let hit = tree.hit_test(document.root(), point.to_array());
     successors(hit, |&hit| tree.parent(hit))
         .any(|hit| hit == node)
         .then_some(point)
@@ -879,7 +879,7 @@ fn has_callsign_glyphs(
         };
         let actual_marked = tree
             .marked_range_utf16(node)
-            .and_then(|range| tree.text_for_range(node, range));
+            .and_then(|range| tree.text_for_range_utf16(node, range));
         // Glyph positions and layout bounds share coordinates before scroll transforms.
         node_text(tree, node) == Some(expected)
             && actual_marked == marked
@@ -897,11 +897,14 @@ fn has_callsign_glyphs(
 
 fn ime_candidate(world: &mut World, id: UiId, window: WindowId) -> Option<WindowImeRect> {
     let expected = {
-        let document = document(world, id)?;
-        let tree = document.tree();
-        let query = tree.ime_query()?;
+        let mut ui = world.non_send_mut::<Ui>();
+        let mut document = ui.document_mut(id)?;
+        let query = document.ime_query()?;
         let area = query.cursor_area;
-        if tree.key(query.node) != Some(CALLSIGN_FIELD) || area.width <= 0.0 || area.height <= 0.0 {
+        if document.tree().key(query.node) != Some(CALLSIGN_FIELD)
+            || area.width <= 0.0
+            || area.height <= 0.0
+        {
             return None;
         }
         WindowImeRect::new([area.x, area.y], [area.width, area.height])

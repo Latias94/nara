@@ -308,7 +308,7 @@ fn window_safe_area_preserves_physical_insets_at_double_dpi() {
     let ui = world.non_send::<Ui>();
     let hud = ui.document(hud).unwrap();
     let root = hud.root();
-    let [_, _, padding, content] = hud.tree().box_model(root).unwrap();
+    let [_, _, padding, content] = hud.tree().box_model(root).unwrap().rects();
     assert_eq!(
         [
             content.x - padding.x,
@@ -318,9 +318,9 @@ fn window_safe_area_preserves_physical_insets_at_double_dpi() {
         ],
         [6.0, 9.0, 2.0, 4.0]
     );
-    let hit = hud.tree().hit_test(root, 7.0, 10.0).unwrap();
+    let hit = hud.tree().hit_test(root, [7.0, 10.0]).unwrap();
     assert_eq!(hud.tree().key(hit), Some("marker"));
-    assert_eq!(hud.tree().hit_test(root, 5.5, 10.0), None);
+    assert_eq!(hud.tree().hit_test(root, [5.5, 10.0]), None);
 
     let pixels = readback(&context, &target);
     for (x, y) in [(12, 18), (27, 29)] {
@@ -712,7 +712,7 @@ fn bind_atlas(document: &mut UiDocument, size: u32, space: ImageColorSpace, pixe
 fn set_value(document: &mut UiDocument, name: &str, value: UiValue) {
     let data = document.data_mut();
     let path = data.path(name);
-    data.set(path, value);
+    let _ = data.set(path, value);
 }
 
 fn screen(target: RenderTarget) -> UiSurfaceMode {

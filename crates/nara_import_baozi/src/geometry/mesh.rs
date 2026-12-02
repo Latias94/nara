@@ -49,7 +49,7 @@ pub(super) fn prepare_tangents(scene: &mut Scene) -> Result<(), ImportError> {
         // Apply the scene pass to one primitive so a synthesized fallback leaves just that
         // primitive to the renderer's derivative basis. Move the source streams into the pass.
         scratch.meshes[0].primitives.push(mem::take(primitive));
-        let mut pass = PassContext::new(None);
+        let mut pass = PassContext::new();
         let result = generate.run(&mut scratch, &mut pass);
         *primitive = scratch.meshes[0]
             .primitives
@@ -104,7 +104,7 @@ pub(super) fn convert(
                 primitive,
                 limits.max_vertices,
                 limits.max_indices,
-                &PassContext::new(None),
+                &PassContext::new(),
             )
             .map_err(ImportError::adapter)?,
         )
@@ -148,10 +148,17 @@ pub(super) fn convert(
         .map(|attribute| {
             if !matches!(
                 attribute.basis,
-                TangentBasis::SignInW | TangentBasis::MikkTSpace | TangentBasis::MikkTSpaceUv(0)
+                TangentBasis::SignInW | TangentBasis::MikkTSpace(0)
             ) {
                 return Err(invalid("Nara requires signed tangents for UV set 0"));
             }
+            // Baozi generates an image-up bitangent. Nara's generated basis follows
+            // increasing V like the derivative fallback, while authored signs are preserved.
+            let sign_scale = if matches!(attribute.basis, TangentBasis::MikkTSpace(0)) {
+                -1.0
+            } else {
+                1.0
+            };
             attribute
                 .values
                 .iter()
@@ -159,7 +166,7 @@ pub(super) fn convert(
                     if sign != 1.0 && sign != -1.0 {
                         return Err(invalid("tangent handedness must be -1 or +1"));
                     }
-                    Ok(unit([x, y, z], "tangent")?.extend(sign))
+                    Ok(unit([x, y, z], "tangent")?.extend(sign * sign_scale))
                 })
                 .collect::<Result<_, _>>()
         })

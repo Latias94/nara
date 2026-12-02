@@ -1,15 +1,16 @@
 use std::sync::Arc;
 
 use nara::ui::core::{
-    ActiveInputDevice, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
-    PointerButton, PointerId, PseudoState, UiAction, layout::ViewportMetrics, text::Blob,
+    ActiveInputDevice, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers,
+    NavDirection, PointerButton, PointerId, PseudoState, SeatId, UiAction, Utf16Range,
+    layout::ViewportMetrics, text::Blob,
 };
 
 use super::*;
 
 fn prepare(document: &mut UiDocument) {
     document
-        .prepare(ViewportMetrics::new((768.0, 480.0)), 1.5, 0.0)
+        .prepare(ViewportMetrics::new([768.0, 480.0]), 1.5, 0.0)
         .unwrap();
 }
 
@@ -19,20 +20,20 @@ fn node(document: &UiDocument, key: &str) -> NodeId {
 
 fn button(document: &mut UiDocument, key: &str, fraction: f32, pressed: bool) {
     let bounds = document.tree().visual_bounds(node(document, key)).unwrap();
-    let x = bounds.x + bounds.width * fraction;
-    let y = bounds.y + bounds.height * 0.5;
+    let point = [
+        bounds.x + bounds.width * fraction,
+        bounds.y + bounds.height * 0.5,
+    ];
     let event = if pressed {
         InputEvent::PointerDown {
             id: PointerId::Mouse,
-            x,
-            y,
+            point,
             button: PointerButton::Primary,
         }
     } else {
         InputEvent::PointerUp {
             id: PointerId::Mouse,
-            x,
-            y,
+            point,
             button: PointerButton::Primary,
         }
     };
@@ -89,6 +90,7 @@ fn menu_confirmation_and_cancel_emit_the_page_actions() {
             Page::Paused,
             InputEvent::Confirm {
                 device: ActiveInputDevice::Gamepad,
+                seat: SeatId::PRIMARY,
             },
             "resume",
         ),
@@ -96,6 +98,7 @@ fn menu_confirmation_and_cancel_emit_the_page_actions() {
             Page::Result { cleared: false },
             InputEvent::Confirm {
                 device: ActiveInputDevice::Gamepad,
+                seat: SeatId::PRIMARY,
             },
             "retry",
         ),
@@ -103,6 +106,7 @@ fn menu_confirmation_and_cancel_emit_the_page_actions() {
             Page::Result { cleared: true },
             InputEvent::Confirm {
                 device: ActiveInputDevice::Gamepad,
+                seat: SeatId::PRIMARY,
             },
             "title",
         ),
@@ -110,6 +114,7 @@ fn menu_confirmation_and_cancel_emit_the_page_actions() {
             Page::Settings,
             InputEvent::Cancel {
                 device: ActiveInputDevice::Gamepad,
+                seat: SeatId::PRIMARY,
             },
             "back",
         ),
@@ -145,22 +150,19 @@ fn settings_preserve_gesture_updates_and_retained_scroll_on_sync() {
     button(&mut document, "master", 0.36, true);
     document.dispatch(InputEvent::PointerMove {
         id: PointerId::Mouse,
-        x: bounds.x + bounds.width * 0.62,
-        y: bounds.y - 50.0,
+        point: [bounds.x + bounds.width * 0.62, bounds.y - 50.0],
         delta: [30.0, -60.0],
     });
     button(&mut document, "master", 0.49, false);
     document.dispatch(InputEvent::KeyDown {
-        stroke: KeyStroke {
-            key: KeyCode::Arrow(NavDirection::Left),
-            modifiers: Modifiers::default(),
-        },
+        stroke: KeyStroke::logical(KeyCode::Arrow(NavDirection::Left), Modifiers::default()),
         repeat: false,
     });
     assert!(
         document
             .dispatch(InputEvent::Confirm {
-                device: ActiveInputDevice::Gamepad
+                device: ActiveInputDevice::Gamepad,
+                seat: SeatId::PRIMARY,
             })
             .consumed
     );
@@ -168,14 +170,16 @@ fn settings_preserve_gesture_updates_and_retained_scroll_on_sync() {
         document
             .dispatch(InputEvent::Navigate {
                 direction: NavDirection::Up,
-                device: ActiveInputDevice::Gamepad
+                device: ActiveInputDevice::Gamepad,
+                seat: SeatId::PRIMARY,
             })
             .consumed
     );
     assert!(
         document
             .dispatch(InputEvent::Cancel {
-                device: ActiveInputDevice::Gamepad
+                device: ActiveInputDevice::Gamepad,
+                seat: SeatId::PRIMARY,
             })
             .consumed
     );
@@ -186,7 +190,8 @@ fn settings_preserve_gesture_updates_and_retained_scroll_on_sync() {
     assert!(
         document
             .dispatch(InputEvent::Confirm {
-                device: ActiveInputDevice::Gamepad
+                device: ActiveInputDevice::Gamepad,
+                seat: SeatId::PRIMARY,
             })
             .consumed
     );
@@ -243,23 +248,26 @@ fn callsign_preedit_stays_local_and_commits_a_bounded_unicode_value() {
     let callsign = node(&document, "callsign");
     click(&mut document, "callsign", 0.5);
     document.dispatch(InputEvent::KeyDown {
-        stroke: KeyStroke {
-            key: KeyCode::Character("a".into()),
-            modifiers: Modifiers {
+        stroke: KeyStroke::logical(
+            KeyCode::Character("a".into()),
+            Modifiers {
                 ctrl: true,
                 ..Default::default()
             },
-        },
+        ),
         repeat: false,
     });
     document.dispatch(InputEvent::ImePreedit {
         text: "かな夜航".into(),
-        selection_utf16: Some(4..4),
+        selection_utf16: Some(Utf16Range::new(4, 4)),
     });
     prepare(&mut document);
-    let ime = document.tree().ime_query().unwrap();
+    let ime = document.ime_query().unwrap();
     assert!(ime.cursor_area.width > 0.0 && ime.cursor_area.height > 0.0);
-    assert_eq!(document.tree().marked_range_utf16(callsign), Some(0..4));
+    assert_eq!(
+        document.tree().marked_range_utf16(callsign),
+        Some(Utf16Range::new(0, 4))
+    );
     assert!(host_edits(&mut document).is_empty());
     assert_eq!(
         value(document.data(), "settings.callsign").and_then(UiValue::as_str),
@@ -278,7 +286,7 @@ fn callsign_preedit_stays_local_and_commits_a_bounded_unicode_value() {
     );
     document.dispatch(InputEvent::ImePreedit {
         text: "かな".into(),
-        selection_utf16: Some(2..2),
+        selection_utf16: Some(Utf16Range::new(2, 2)),
     });
     document.dispatch(InputEvent::ImePreedit {
         text: "".into(),
@@ -291,10 +299,7 @@ fn callsign_preedit_stays_local_and_commits_a_bounded_unicode_value() {
     assert!(host_edits(&mut document).is_empty());
 
     document.dispatch(InputEvent::KeyDown {
-        stroke: KeyStroke {
-            key: KeyCode::Enter,
-            modifiers: Modifiers::default(),
-        },
+        stroke: KeyStroke::logical(KeyCode::Enter, Modifiers::default()),
         repeat: false,
     });
     assert!(has_trigger(&mut document, "callsign-submit"));
@@ -310,9 +315,12 @@ fn scroll_settings(document: &mut UiDocument, y: f32) {
         document
             .dispatch(InputEvent::Wheel {
                 id: PointerId::Mouse,
-                x: viewport.x + viewport.width * 0.5,
-                y: viewport.y + viewport.height * 0.5,
+                point: [
+                    viewport.x + viewport.width * 0.5,
+                    viewport.y + viewport.height * 0.5
+                ],
                 delta: [0.0, y],
+                modifiers: Modifiers::default(),
             })
             .consumed
     );
@@ -325,7 +333,7 @@ fn host_edits(document: &mut UiDocument) -> Vec<(String, UiValue)> {
         .filter_map(|action| {
             let UiAction::SetPath {
                 path,
-                value,
+                mode: EditMode::Absolute(value),
                 phase: EditPhase::Commit,
                 ..
             } = action

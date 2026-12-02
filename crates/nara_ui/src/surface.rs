@@ -4,7 +4,8 @@ use std::{
     rc::Rc,
 };
 
-use fret_core::{UiAction, WorldUiHit};
+use fret_core::{Ray3, UiAction, WorldUiFace, WorldUiHit, WorldUiQuad};
+use fret_render::UiSurface;
 use nara_asset::Handle;
 use nara_core::{Mat4, Ray3d, Vec2, Vec3};
 use nara_ecs::bevy_ecs::{self, message::Message};
@@ -45,6 +46,20 @@ impl UiSurfaceMode {
     }
 
     pub(crate) fn project_world_ray(self, ray: Ray3d, clipped: bool) -> Option<WorldUiHit> {
+        let (surface, double_sided) = self.world_surface()?;
+        let quad = WorldUiQuad::from_surface(surface)?;
+        let ray = Ray3 {
+            origin: ray.origin().to_array(),
+            dir: ray.direction().to_array(),
+        };
+        if clipped {
+            quad.pick(ray, (!double_sided).then_some(WorldUiFace::Back))
+        } else {
+            quad.project_capture(ray)
+        }
+    }
+
+    pub(crate) fn world_surface(self) -> Option<(UiSurface, bool)> {
         let Self::WorldSpace3d {
             transform,
             size_meters,
@@ -55,58 +70,26 @@ impl UiSurfaceMode {
         else {
             return None;
         };
-        let model = world_panel_model(transform, size_meters, resolution)?;
-        let right = model.x_axis.truncate().as_dvec3();
-        let down = -model.y_axis.truncate().as_dvec3();
-        let normal = right.cross(down);
-        let normal_squared = normal.length_squared();
-        let direction = ray.direction().as_dvec3();
-        let denominator = normal.dot(direction);
-        let front_facing = denominator > 0.0;
-        if (!double_sided && !front_facing) || denominator.abs() <= 1e-6 * normal_squared.sqrt() {
+        if !size_meters.is_finite()
+            || size_meters.min_element() <= 0.0
+            || !transform.is_finite()
+            || resolution.is_empty()
+        {
             return None;
         }
-        let origin = ray.origin().as_dvec3() - model.w_axis.truncate().as_dvec3();
-        let distance = -origin.dot(normal) / denominator;
-        let local = origin + direction * distance;
-        let x = local.cross(down).dot(normal) / normal_squared + f64::from(resolution.width) * 0.5;
-        let y =
-            right.cross(local).dot(normal) / normal_squared + f64::from(resolution.height) * 0.5;
-        let (x, y, distance) = (x as f32, y as f32, distance as f32);
-        (distance.is_finite()
-            && distance >= 0.0
-            && x.is_finite()
-            && y.is_finite()
-            && (!clipped
-                || ((0.0..=resolution.width as f32).contains(&x)
-                    && (0.0..=resolution.height as f32).contains(&y))))
-        .then_some(WorldUiHit {
-            x,
-            y,
-            distance,
-            front_facing,
-        })
+        let (width, height) = (resolution.width as f32, resolution.height as f32);
+        let scale = Vec3::new(size_meters.x / width, size_meters.y / height, 1.0);
+        let surface = UiSurface::WorldSpace3D {
+            width,
+            height,
+            pixels_per_unit: 1.0,
+            // A document can be painted by several cameras in one frame. Keep one layout.
+            raster_scale: 1.0,
+            model_matrix: (transform * Mat4::from_scale(scale)).to_cols_array_2d(),
+        };
+        WorldUiQuad::from_surface(surface)?;
+        Some((surface, double_sided))
     }
-}
-
-pub(crate) fn world_panel_model(
-    transform: Mat4,
-    size_meters: Vec2,
-    resolution: Extent2d,
-) -> Option<Mat4> {
-    if !size_meters.is_finite()
-        || size_meters.min_element() <= 0.0
-        || !transform.is_finite()
-        || resolution.is_empty()
-    {
-        return None;
-    }
-    let scale = Vec3::new(
-        size_meters.x / resolution.width as f32,
-        size_meters.y / resolution.height as f32,
-        1.0,
-    );
-    Some(transform * Mat4::from_scale(scale))
 }
 
 /// The GPU work attributed to one UI surface.
@@ -176,9 +159,17 @@ impl Ui {
     pub fn unmount(&mut self, id: UiId) -> Option<UiDocument> {
         let surface = self.surfaces.borrow_mut().remove(&id)?;
         #[cfg(feature = "wgpu")]
-        if let Some((window, _)) = surface.route_owner {
-            self.detached_routes.get_mut().insert(window);
-        }
+        let surface = {
+            let mut surface = surface;
+            if let Some((window, _)) = surface.route_owner {
+                self.detached_routes.get_mut().insert(window);
+                let _ = surface
+                    .document
+                    .dispatch(fret_core::InputEvent::WindowFocus(false));
+            }
+            surface.invalidate_world_input();
+            surface
+        };
         Some(surface.document)
     }
 
@@ -218,11 +209,7 @@ impl Ui {
         };
         if mode != surface.mode {
             #[cfg(feature = "wgpu")]
-            if !matches!(mode, UiSurfaceMode::WorldSpace3d { .. })
-                || !matches!(surface.mode, UiSurfaceMode::WorldSpace3d { .. })
-            {
-                surface.world_presented.clear();
-            }
+            surface.invalidate_world_input();
             surface.mode = mode;
             surface.presented = None;
         }
@@ -257,6 +244,13 @@ pub(crate) struct WorldUiPresentation {
 
 #[cfg(feature = "wgpu")]
 impl Surface {
+    pub(crate) fn invalidate_world_input(&mut self) {
+        if !self.world_presented.is_empty() {
+            self.world_presented.clear();
+            self.document.blur_world_input();
+        }
+    }
+
     pub(crate) fn presented_world_mode(&self, ray: PresentedRay3d) -> Option<UiSurfaceMode> {
         self.world_mode_for(ray.window, ray.frame_index, ray.view)
     }
@@ -270,6 +264,7 @@ impl Surface {
         let presented = self.world_presented.get(&window)?;
         (presented.frame_index == frame_index
             && presented.layout_revision == self.document.prepared_revision()
+            && presented.mode == self.mode
             && presented.views.contains(&view))
         .then_some(presented.mode)
     }

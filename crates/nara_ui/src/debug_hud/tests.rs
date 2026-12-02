@@ -20,7 +20,7 @@ fn shortcuts_toggle_separate_overlays_and_inspect_presented_game_geometry() {
         "Game",
     )
     .unwrap();
-    game.prepare(ViewportMetrics::new((640.0, 400.0)), 1.0, 0.0)
+    game.prepare(ViewportMetrics::new([640.0, 400.0]), 1.0, 0.0)
         .unwrap();
     let node = game.tree().children(game.root())[0];
     let bounds = game.tree().visual_bounds(node).unwrap();
@@ -84,6 +84,7 @@ fn shortcuts_toggle_separate_overlays_and_inspect_presented_game_geometry() {
             action: UiAction::Trigger {
                 source: node,
                 action: ActionId(0),
+                payload: None,
                 source_kind: ChangeSource::Mouse,
             },
         });
@@ -238,7 +239,7 @@ fn present_metrics(app: &mut App) -> (UiId, Vec2) {
     let surface = surfaces.get_mut(&id).unwrap();
     let document = &mut surface.document;
     document
-        .prepare(ViewportMetrics::new((640.0, 480.0)), 1.0, 0.0)
+        .prepare(ViewportMetrics::new([640.0, 480.0]), 1.0, 0.0)
         .unwrap();
     let tree = document.tree();
     let mut nodes = vec![document.root()];

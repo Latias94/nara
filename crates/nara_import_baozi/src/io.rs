@@ -1,7 +1,7 @@
-use std::{fmt, sync::Arc};
+use std::fmt;
 
 use baozi::{
-    AssetIo, AssetPath, ImportLimits, ImportMode, ImportReport, Importer, IoError,
+    AssetIo, AssetPath, ImportLimits, ImportMode, ImportReport, Importer, IoError, SharedBytes,
     formats::{
         gltf::{GltfOptions, GltfTangentsWithoutNormals},
         obj::ObjMaterialOptions,
@@ -15,26 +15,28 @@ pub(super) fn read(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportReport
     let dependencies = ctx.dependency_io();
     let importer = Importer::default()
         .with_mode(ImportMode::Strict)
-        .with_limits(ImportLimits {
-            max_file_bytes: ImportDependencyIo::MAX_FILE_BYTES as u64,
-            max_depth: 1_024,
-            ..Default::default()
-        })
-        .with_option(GltfOptions {
-            tangents_without_normals: GltfTangentsWithoutNormals::Ignore,
-            ..Default::default()
-        })
-        .with_option(ObjMaterialOptions {
-            diffuse_only_textures: true,
-            last_definition_wins: true,
-            tokenize_mtllib: true,
-            allow_missing_companions: dependencies.is_some(),
-            allow_undefined_materials: true,
-        })
-        .with_option(PlyOptions {
-            allow_unknown_elements: true,
-            allow_unknown_list_properties: true,
-        });
+        .with_limits(
+            ImportLimits::default()
+                .with_max_file_bytes(ImportDependencyIo::MAX_FILE_BYTES as u64)
+                .with_max_depth(1_024),
+        )
+        .with_option(
+            GltfOptions::default()
+                .with_tangents_without_normals(GltfTangentsWithoutNormals::Ignore),
+        )
+        .with_option(
+            ObjMaterialOptions::default()
+                .with_diffuse_only_textures(true)
+                .with_last_definition_wins(true)
+                .with_tokenize_mtllib(true)
+                .with_allow_missing_companions(dependencies.is_some())
+                .with_allow_undefined_materials(true),
+        )
+        .with_option(
+            PlyOptions::default()
+                .with_allow_unknown_elements(true)
+                .with_allow_unknown_list_properties(true),
+        );
     let Some(dependencies) = dependencies else {
         let path = ctx.source_path().map_or("model", AssetSourcePath::as_str);
         return importer.read_bytes(path, bytes).map_err(read_error);
@@ -42,7 +44,7 @@ pub(super) fn read(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportReport
     let entry = AssetPath::new(dependencies.entry_path()).map_err(ImportError::adapter)?;
     let authority = ProjectIo {
         entry: entry.clone(),
-        primary: Arc::from(bytes),
+        primary: bytes.into(),
         dependencies,
     };
     let report = importer
@@ -80,14 +82,14 @@ impl fmt::Display for BaoziReadError {
 
 struct ProjectIo {
     entry: AssetPath,
-    primary: Arc<[u8]>,
+    primary: SharedBytes,
     dependencies: ImportDependencyIo,
 }
 
 impl AssetIo for ProjectIo {
     fn open(&self, path: &AssetPath) -> Result<AssetHandle, IoError> {
         if path == &self.entry {
-            return Ok(AssetHandle::Bytes(Arc::clone(&self.primary)));
+            return Ok(AssetHandle::Bytes(self.primary.clone()));
         }
         // Baozi can reuse these immutable bytes across reads. Nara fingerprints the same
         // complete payload before handing it off, including data the decoder never visits.

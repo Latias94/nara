@@ -137,11 +137,17 @@ fn validate_material_interface(module: &naga::Module) -> Result<(), String> {
         }
     }
     if module.global_variables.iter().any(|(_, variable)| {
-        variable
-            .binding
-            .is_some_and(|binding| binding.group > 1 || binding.binding != 0)
+        variable.binding.is_some_and(|binding| {
+            let name = variable.name.as_deref();
+            !matches!(
+                (binding.group, binding.binding, name),
+                (0, 0, Some("fret_globals"))
+                    | (0, 1, Some("fret_instances"))
+                    | (0, 2, Some("fret_clips"))
+            )
+        })
     }) {
-        return Err("Fret materials use the standard groups 0 and 1 with binding 0".into());
+        return Err("Fret materials use the standard frame bindings in group 0".into());
     }
     Ok(())
 }
