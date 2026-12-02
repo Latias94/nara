@@ -13,6 +13,70 @@ mod cooked;
 #[cfg(all(feature = "runtime", feature = "cooked"))]
 mod runtime;
 
+#[test]
+fn named_model_products_use_disjoint_keys_and_reject_empty_names() {
+    let source = "036d94a6-5967-11ed-aebe-0242ac120002".parse().unwrap();
+    let name = "géométrie/骨:0";
+    for (reference, key) in [
+        (
+            named_material_product(source, name),
+            format!("material:name:{name}"),
+        ),
+        (
+            named_mesh_product(source, name, 2),
+            format!("mesh:name:{name}:2"),
+        ),
+        (
+            named_skinned_mesh_product(source, name, 2),
+            format!("mesh:name:{name}:2:skinned"),
+        ),
+        (
+            named_skeleton_product(source, name),
+            format!("skeleton:name:{name}"),
+        ),
+    ] {
+        assert_eq!(reference, AssetProductRef::named(source, &key));
+    }
+    assert_ne!(
+        named_mesh_product(source, name, 0),
+        named_mesh_product(source, name, 2)
+    );
+    assert_eq!(named_material_product(source, ""), None);
+    assert_eq!(named_mesh_product(source, "", 0), None);
+    assert_eq!(named_skinned_mesh_product(source, "", 0), None);
+    assert_eq!(named_skeleton_product(source, ""), None);
+}
+
+#[test]
+fn named_node_paths_derive_inductively_and_preserve_segment_boundaries() {
+    let source: AssetId = "036d94a6-5967-11ed-aebe-0242ac120002".parse().unwrap();
+    let root_namespace = Uuid::new_v5(&source.as_uuid(), b"node:path");
+    let first = Uuid::new_v5(&root_namespace, "é/根".as_bytes());
+    let expected = Uuid::new_v5(&first, b"b");
+    let root_id = named_node_id(source, &["é/根"]).unwrap();
+    assert_eq!(root_id, EntityUuid::try_from_uuid(first).unwrap());
+    assert_eq!(
+        named_node_id(source, &["é/根", "b"]),
+        EntityUuid::try_from_uuid(expected).ok(),
+    );
+    assert_eq!(
+        named_node_child_id(root_id, "b"),
+        named_node_id(source, &["é/根", "b"]),
+    );
+    assert_ne!(
+        named_node_id(source, &["a/b"]),
+        named_node_id(source, &["a", "b"])
+    );
+    assert_ne!(
+        named_node_id(source, &["a/b", "c"]),
+        named_node_id(source, &["a", "b/c"]),
+    );
+    assert_eq!(named_node_id(source, &[]), None);
+    assert_eq!(named_node_id(source, &["Root", ""]), None);
+    assert_eq!(named_node_id(source, &["", "Leaf"]), None);
+    assert_eq!(named_node_child_id(root_id, ""), None);
+}
+
 fn positions() -> Vec<Vec3> {
     vec![
         Vec3::new(-1.0, 0.0, 3.0),

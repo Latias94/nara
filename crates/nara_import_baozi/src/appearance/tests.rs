@@ -227,7 +227,7 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
     let format = report.format.id;
     let scene = super::super::geometry::prepare(report.scene, format).unwrap();
     let refs = encode(&scene, format, &ctx, &mut products).unwrap();
-    let selected = ctx.named_subproduct("material:gltf:1").unwrap();
+    let selected = ctx.named_subproduct("material:name:Surface").unwrap();
     let implicit = ctx.named_subproduct("material:gltf:default").unwrap();
     let product = |reference| {
         products
@@ -266,7 +266,7 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
     assert_eq!(base.image, d.emissive_texture.unwrap().image);
     assert_eq!(
         base.image,
-        ctx.named_subproduct("image:srgb:gltf:1").unwrap()
+        ctx.named_subproduct("image:srgb:uri:shared.png").unwrap()
     );
     assert_eq!(base.uv_set, TextureUvSet::Uv0);
     assert_eq!(normal.uv_set, TextureUvSet::Uv1);
@@ -303,6 +303,131 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
         assert_eq!((tail.extent.width, tail.extent.height), (1, 1));
         assert_eq!(tail.bytes.len(), format.bytes_per_block() as usize);
     }
+}
+
+#[test]
+fn gltf_image_keys_keep_name_uri_and_index_namespaces_disjoint() {
+    use baozi::scene::{Image, ImageData};
+
+    let pixels = png();
+    let mut scene = Scene::new();
+    let names_and_uris = [
+        (Some("shared.png"), Some("named.png"), "name:shared.png"),
+        (Some("repeated"), Some("shared.png"), "uri:shared.png"),
+        (Some("repeated"), Some("twice.png"), "gltf:2"),
+        (None, Some("twice.png"), "gltf:3"),
+        (Some(""), None, "gltf:4"),
+        (Some("gltf:4"), None, "name:gltf:4"),
+    ];
+    let ids = names_and_uris.map(|(name, uri, _)| {
+        let mut image = Image::new(ImageData::Encoded {
+            bytes: pixels.as_slice().into(),
+            media_type: Some("image/png".into()),
+            uri: uri.map(str::to_owned),
+        });
+        image.name = name.map(str::to_owned);
+        image.source_index = Some(scene.images.len() as u32);
+        scene.add_image(image)
+    });
+
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "pc");
+    let mut images = images::Images::new(&scene, "gltf");
+    for (id, (_, _, key)) in ids.into_iter().zip(names_and_uris) {
+        assert_eq!(
+            images
+                .request(&scene, "gltf", &ctx, id, ImageProfile::Srgb)
+                .unwrap(),
+            ctx.named_subproduct(&format!("image:srgb:{key}")).unwrap(),
+        );
+    }
+    let mut products = Vec::new();
+    images.encode("gltf", &mut products).unwrap();
+    assert_eq!(products.len(), ids.len());
+}
+
+#[test]
+fn gltf_unnamed_external_uri_image_survives_decoy_prepend_and_rejects_duplicate_uris() {
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "pc");
+    let encode_gltf = |images_json: &str, textures_json: &str, material_tex_index: usize| {
+        let emissive = if material_tex_index == 1 {
+            r#", "emissiveTexture": {"index": 0}"#
+        } else {
+            ""
+        };
+        let json = format!(
+            r#"{{
+              "asset": {{"version": "2.0"}},
+              "scene": 0,
+              "scenes": [{{"nodes": [0]}}],
+              "nodes": [{{"mesh": 0}}],
+              "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "material": 0}}]}}],
+              "buffers": [{{"uri": "mesh.bin", "byteLength": 60}}],
+              "bufferViews": [
+                {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                {{"buffer": 0, "byteOffset": 36, "byteLength": 24}}
+              ],
+              "accessors": [
+                {{"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 3, "min": [0, 0, 0], "max": [1, 1, 0]}},
+                {{"bufferView": 1, "componentType": 5126, "type": "VEC2", "count": 3}}
+              ],
+              "images": [{images_json}],
+              "textures": [{textures_json}],
+              "materials": [{{"name": "Panel", "pbrMetallicRoughness": {{"baseColorTexture": {{"index": {material_tex_index}}}}}{emissive}}}]
+            }}"#
+        );
+        let positions = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let uvs = [0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0];
+        let buffer: Vec<u8> = positions
+            .into_iter()
+            .chain(uvs)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let pixels = png();
+        let report = import(
+            "panel.gltf",
+            &[
+                ("panel.gltf", json.as_bytes()),
+                ("mesh.bin", &buffer),
+                ("albedo.png", &pixels),
+                ("decoy.png", &pixels),
+            ],
+        );
+        let mut products = Vec::new();
+        let format = report.format.id;
+        let scene = super::super::geometry::prepare(report.scene, format).unwrap();
+        encode(&scene, format, &ctx, &mut products).unwrap();
+        let material_ref = ctx.named_subproduct("material:name:Panel").unwrap();
+        let material_bytes = &products
+            .iter()
+            .find(|product| product.reference == material_ref)
+            .unwrap()
+            .bytes;
+        let material = Material3dAsset::from_cooked(material_bytes).unwrap();
+        material.descriptor().base_color_texture.unwrap().image
+    };
+
+    let original = encode_gltf(r#"{"uri": "albedo.png"}"#, r#"{"source": 0}"#, 0);
+    let reordered = encode_gltf(
+        r#"{"uri": "decoy.png"}, {"uri": "albedo.png"}"#,
+        r#"{"source": 0}, {"source": 1}"#,
+        1,
+    );
+    let expected_uri = ctx.named_subproduct("image:srgb:uri:albedo.png").unwrap();
+    assert_eq!(original, expected_uri);
+    assert_eq!(reordered, expected_uri);
+
+    let duplicate = encode_gltf(
+        r#"{"uri": "albedo.png"}, {"uri": "albedo.png"}"#,
+        r#"{"source": 0}, {"source": 1}"#,
+        1,
+    );
+    assert_eq!(
+        duplicate,
+        ctx.named_subproduct("image:srgb:gltf:1").unwrap()
+    );
+    assert_ne!(duplicate, expected_uri);
 }
 
 #[test]

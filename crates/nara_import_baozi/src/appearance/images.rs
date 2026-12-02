@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, io::Cursor};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::Cursor,
+};
 
 use baozi::{
     Scene,
@@ -24,8 +27,11 @@ const MAX_ENCODED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
 const MAX_PIXELS: u64 = 16_777_216;
 
-#[derive(Default)]
-pub(super) struct Images<'scene>(BTreeMap<String, ImageVariants<'scene>>);
+pub(super) struct Images<'scene> {
+    variants: BTreeMap<String, ImageVariants<'scene>>,
+    names: HashMap<&'scene str, usize>,
+    uris: HashMap<&'scene str, usize>,
+}
 
 struct ImageVariants<'scene> {
     source: &'scene Image,
@@ -100,6 +106,26 @@ fn reconstructible([red, green, blue, _]: &[u8; 4]) -> bool {
 }
 
 impl<'scene> Images<'scene> {
+    pub(super) fn new(scene: &'scene Scene, format: &str) -> Self {
+        let (names, uris) = if format == "gltf" {
+            (
+                crate::name_counts(scene.images_iter().filter_map(|(id, image)| {
+                    image_source_index(scene, id).and(image.name.as_deref())
+                })),
+                crate::name_counts(scene.images_iter().filter_map(|(id, image)| {
+                    image_source_index(scene, id).and(external_uri(image))
+                })),
+            )
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
+        Self {
+            variants: BTreeMap::new(),
+            names,
+            uris,
+        }
+    }
+
     pub(super) fn request(
         &mut self,
         scene: &'scene Scene,
@@ -109,11 +135,22 @@ impl<'scene> Images<'scene> {
         profile: ImageProfile,
     ) -> Result<AssetProductRef, ImportError> {
         let source = &scene[id];
-        let identity = image_identity(scene, format, id)?;
-        let variants = self.0.entry(identity.clone()).or_insert(ImageVariants {
-            source,
-            products: BTreeMap::new(),
-        });
+        let identity = match format {
+            "gltf" => self.gltf_identity(source, image_source_index(scene, id)),
+            // Baozi keeps the resolved path as the OBJ image name, including the MTL directory.
+            "obj" => source.name.as_deref().map(|path| format!("obj:{path}")),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            ImportError::adapter(ConversionError("image has no source identity".into()))
+        })?;
+        let variants = self
+            .variants
+            .entry(identity.clone())
+            .or_insert(ImageVariants {
+                source,
+                products: BTreeMap::new(),
+            });
         if let Some(reference) = variants.products.get(&profile) {
             return Ok(*reference);
         }
@@ -122,12 +159,27 @@ impl<'scene> Images<'scene> {
         Ok(reference)
     }
 
+    fn gltf_identity(&self, image: &Image, source_index: Option<u32>) -> Option<String> {
+        let source_index = source_index?;
+        if let Some(name) = image.name.as_deref()
+            && self.names.get(name) == Some(&1)
+        {
+            return Some(format!("name:{name}"));
+        }
+        if let Some(uri) = external_uri(image)
+            && self.uris.get(uri) == Some(&1)
+        {
+            return Some(format!("uri:{uri}"));
+        }
+        Some(format!("gltf:{source_index}"))
+    }
+
     pub(super) fn encode(
         self,
         format: &str,
         products: &mut Vec<ImportedProduct>,
     ) -> Result<(), ImportError> {
-        for (identity, variants) in self.0 {
+        for (identity, variants) in self.variants {
             variants.encode(format, products).map_err(|source| {
                 ImportError::adapter(ImageConversionError { identity, source })
             })?;
@@ -172,15 +224,12 @@ impl ImageVariants<'_> {
     }
 }
 
-fn image_identity(scene: &Scene, format: &str, id: ImageId) -> Result<String, ImportError> {
-    let identity = match format {
-        "gltf" => image_source_index(scene, id).map(|index| format!("gltf:{index}")),
-        // Baozi keeps the resolved path as the OBJ image name, including the MTL directory.
-        "obj" => scene[id].name.as_deref().map(|path| format!("obj:{path}")),
+fn external_uri(image: &Image) -> Option<&str> {
+    match &image.data {
+        ImageData::Encoded { uri, .. } => uri.as_deref(),
+        ImageData::External { uri, .. } => Some(uri.as_str()),
         _ => None,
-    };
-    identity
-        .ok_or_else(|| ImportError::adapter(ConversionError("image has no source identity".into())))
+    }
 }
 
 fn decode(bytes: &[u8], media_type: Option<&str>) -> Result<RgbaImage, ImageError> {

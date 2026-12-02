@@ -14,7 +14,7 @@ use nara_asset::{
     image::{AddressMode, FilterMode, ImageColorSpace, MipmapFilterMode, SamplerDescriptor},
     model::{
         Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, ShadingModel3d,
-        TextureUvSet, UvTransform2d,
+        TextureUvSet, UvTransform2d, named_material_product,
     },
 };
 use nara_core::{Color, Vec2, Vec3};
@@ -34,22 +34,37 @@ pub(super) fn encode(
     validate_uv_sets(scene)?;
     let mut materials = HashMap::with_capacity(scene.materials.len());
     let mut staged = Vec::with_capacity(scene.materials.len());
-    let mut images = images::Images::default();
+    let mut images = images::Images::new(scene, format);
+    let name_counts = if format == "gltf" {
+        super::name_counts(scene.materials_iter().filter_map(|(id, material)| {
+            material_source_index(scene, id).and(material.name.as_deref())
+        }))
+    } else {
+        HashMap::new()
+    };
     for (id, material) in scene.materials_iter() {
         let source_index = material_source_index(scene, id);
         let index = source_index.map_or(id.index(), |source| source as usize);
         let mut descriptor = material_descriptor(material, format)
             .map_err(|reason| material_error(material, index, reason))?;
-        let name = match (format, source_index) {
-            ("gltf", Some(index)) => format!("material:gltf:{index}"),
-            ("gltf", None) => "material:gltf:default".into(),
-            ("stl", _) => "material:stl:default".into(),
+        let reference = match (format, source_index) {
+            ("gltf", Some(index)) => material
+                .name
+                .as_deref()
+                .filter(|name| name_counts.get(name) == Some(&1))
+                .and_then(|name| named_material_product(ctx.source_id(), name))
+                .map_or_else(
+                    || ctx.named_subproduct(&format!("material:gltf:{index}")),
+                    Ok,
+                )?,
+            ("gltf", None) => ctx.named_subproduct("material:gltf:default")?,
+            ("stl", _) => ctx.named_subproduct("material:stl:default")?,
             ("obj", _) => {
                 let name = material
                     .name
                     .as_deref()
                     .ok_or_else(|| material_error(material, index, "OBJ material has no name"))?;
-                format!("material:obj:{name}")
+                ctx.named_subproduct(&format!("material:obj:{name}"))?
             }
             _ => {
                 return Err(material_error(
@@ -59,7 +74,6 @@ pub(super) fn encode(
                 ));
             }
         };
-        let reference = ctx.named_subproduct(&name)?;
         let mut emission_strength = 1.0;
         for binding in &material.bindings {
             use TextureRole::*;

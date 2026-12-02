@@ -11,9 +11,14 @@ use baozi::{
 };
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
-    model::{ModelNode, ModelPrimitive, ModelSkin},
+    model::{
+        ModelNode, ModelPrimitive, ModelSkin, named_mesh_product, named_node_child_id,
+        named_node_id, named_skeleton_product, named_skinned_mesh_product,
+    },
 };
-use nara_core::{Affine3A, EntityUuid, Mat4};
+use nara_core::{Affine3A, AssetId, EntityUuid, Mat4};
+
+use super::name_counts;
 
 mod attachment;
 mod mesh;
@@ -85,10 +90,36 @@ pub(super) fn encode(
     materials: &HashMap<MaterialId, AssetProductRef>,
     products: &mut Vec<ImportedProduct>,
 ) -> Result<EncodedGeometry, ImportError> {
+    let (named_nodes, mesh_names, skin_names) =
+        if format == "gltf" {
+            (
+                named_node_ids(scene, ctx.source_id()),
+                name_counts(scene.meshes_iter().filter_map(|(id, mesh)| {
+                    mesh_source_index(scene, id).and(mesh.name.as_deref())
+                })),
+                name_counts(scene.skins_iter().filter_map(|(id, skin)| {
+                    skin_source_index(scene, id).and(skin.name.as_deref())
+                })),
+            )
+        } else {
+            (Vec::new(), HashMap::new(), HashMap::new())
+        };
     let mut nodes = Vec::with_capacity(scene.nodes.len());
     for (index, node) in scene.nodes_iter() {
+        let id = match named_nodes.get(index.index()).copied().flatten() {
+            Some(id) => id,
+            None => super::node_id(
+                ctx,
+                &source_key(
+                    "node",
+                    format,
+                    node_source_index(scene, index),
+                    index.index(),
+                ),
+            )?,
+        };
         nodes.push(ModelNode {
-            id: node_id(scene, format, ctx, index)?,
+            id,
             name: node.name.clone().unwrap_or_default(),
             parent: node.parent.map(|parent| parent.0),
             local_transform: affine(node.transform.to_matrix())?,
@@ -105,16 +136,28 @@ pub(super) fn encode(
     let mut shortest_palettes = HashMap::new();
     for instance in &scene.mesh_instances {
         let Some(id) = instance.skin else { continue };
-        let source = &scene[id];
         let skin = match skins.entry(id) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(skin::encode(
-                source,
-                &source_key("skeleton", format, skin_source_index(scene, id), id.index()),
-                &nodes,
-                ctx,
-                &mut staged,
-            )?),
+            Entry::Vacant(entry) => {
+                let source = &scene[id];
+                let source_index = skin_source_index(scene, id);
+                let reference = source_index
+                    .and(source.name.as_deref())
+                    .filter(|name| skin_names.get(name) == Some(&1))
+                    .and_then(|name| named_skeleton_product(ctx.source_id(), name))
+                    .map_or_else(
+                        || {
+                            ctx.named_subproduct(&source_key(
+                                "skeleton",
+                                format,
+                                source_index,
+                                id.index(),
+                            ))
+                        },
+                        Ok,
+                    )?;
+                entry.insert(skin::encode(source, reference, &nodes, &mut staged)?)
+            }
         };
         // Validating against the shortest palette checks every numeric joint slot for all
         // skinned placements of the same mesh.
@@ -130,6 +173,7 @@ pub(super) fn encode(
     }
 
     let mut meshes = HashMap::new();
+    let mut extra_placements = HashMap::new();
     let mut instance_nodes = Vec::with_capacity(scene.mesh_instances.len());
     for instance in &scene.mesh_instances {
         if instance.instance_transforms.is_some() {
@@ -156,6 +200,10 @@ pub(super) fn encode(
                 }
                 let skeleton = skin.map(|_| &skins[&shortest_palettes[&instance.mesh].0].asset);
                 let key = source_key("mesh", format, source_index, instance.mesh.index());
+                let name = source_index
+                    .and(mesh.name.as_deref())
+                    .filter(|name| mesh_names.get(name) == Some(&1));
+                let variant = if skeleton.is_some() { ":skinned" } else { "" };
                 let mut primitives = Vec::with_capacity(mesh.primitives.len());
                 for (index, primitive) in mesh.primitives.iter().enumerate() {
                     let asset = mesh::convert(primitive, &mesh.default_morph_weights, skeleton)
@@ -165,8 +213,18 @@ pub(super) fn encode(
                             source,
                         })
                         .map_err(ImportError::adapter)?;
-                    let variant = if skeleton.is_some() { ":skinned" } else { "" };
-                    let reference = ctx.named_subproduct(&format!("{key}:{index}{variant}"))?;
+                    let reference = name
+                        .and_then(|name| {
+                            if skeleton.is_some() {
+                                named_skinned_mesh_product(ctx.source_id(), name, index)
+                            } else {
+                                named_mesh_product(ctx.source_id(), name, index)
+                            }
+                        })
+                        .map_or_else(
+                            || ctx.named_subproduct(&format!("{key}:{index}{variant}")),
+                            Ok,
+                        )?;
                     let material =
                         primitive
                             .material
@@ -208,9 +266,17 @@ pub(super) fn encode(
             instance_nodes.push(index);
         } else {
             // An additional placement has a palette and morph weights in its own model row.
+            let key = if format == "gltf" {
+                let ordinal = extra_placements.entry(instance.node).or_insert(0_usize);
+                let key = format!("node:instance:{}:{ordinal}", nodes[index].id);
+                *ordinal += 1;
+                key
+            } else {
+                source_key("node", format, None, nodes.len())
+            };
             instance_nodes.push(nodes.len());
             nodes.push(ModelNode {
-                id: super::node_id(ctx, &source_key("node", format, None, nodes.len()))?,
+                id: super::node_id(ctx, &key)?,
                 name: mesh.name.clone().unwrap_or_default(),
                 parent: Some(instance.node.0),
                 local_transform: Affine3A::IDENTITY,
@@ -239,16 +305,54 @@ fn source_key(kind: &str, format: &str, source: Option<u32>, row: usize) -> Stri
     }
 }
 
-fn node_id(
-    scene: &Scene,
-    format: &str,
-    ctx: &ImportContext<'_>,
-    id: NodeId,
-) -> Result<EntityUuid, ImportError> {
-    super::node_id(
-        ctx,
-        &source_key("node", format, node_source_index(scene, id), id.index()),
-    )
+fn named_node_ids(scene: &Scene, source: AssetId) -> Vec<Option<EntityUuid>> {
+    let mut ids = vec![None; scene.nodes.len()];
+    let mut roots = Vec::new();
+    let mut children = vec![Vec::new(); scene.nodes.len()];
+    for (id, node) in scene.nodes_iter() {
+        match node.parent {
+            Some(parent) => {
+                if let Some(siblings) = children.get_mut(parent.index()) {
+                    siblings.push(id);
+                }
+            }
+            None => roots.push(id),
+        }
+    }
+
+    // Derive paths top-down in O(nodes + total name bytes). Any unnamed, generated, or ambiguous
+    // sibling is omitted from the queue, disqualifying its entire subtree to ordinal IDs.
+    let mut pending: Vec<(Option<EntityUuid>, &[NodeId])> = vec![(None, &roots)];
+    while let Some((parent_id, siblings)) = pending.pop() {
+        let counts = name_counts(
+            siblings
+                .iter()
+                .filter_map(|&id| scene.node(id)?.name.as_deref()),
+        );
+        for &id in siblings {
+            if node_source_index(scene, id).is_none() {
+                continue;
+            }
+            let Some(name) = scene.node(id).and_then(|node| node.name.as_deref()) else {
+                continue;
+            };
+            if counts.get(name) != Some(&1) {
+                continue;
+            }
+            let derived = match parent_id {
+                Some(parent) => named_node_child_id(parent, name),
+                None => named_node_id(source, &[name]),
+            };
+            if let Some(node_id) = derived {
+                ids[id.index()] = Some(node_id);
+                let sub = &children[id.index()];
+                if !sub.is_empty() {
+                    pending.push((Some(node_id), sub));
+                }
+            }
+        }
+    }
+    ids
 }
 
 #[derive(Debug, thiserror::Error)]

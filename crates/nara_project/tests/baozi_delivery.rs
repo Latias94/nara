@@ -44,6 +44,8 @@ use nara_scene::{
 mod extended;
 #[path = "fixtures/baozi/mod.rs"]
 mod fixture;
+#[path = "baozi_delivery/reimport.rs"]
+mod reimport;
 
 const ALBEDO: [u8; 4] = [219, 94, 43, 255];
 const EDITED_ALBEDO: [u8; 4] = [35, 148, 222, 255];

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use baozi::scene::Skin;
 use nara_asset::{
-    AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
+    AssetProductRef, ImportError, ImportedProduct, NpakEntryKind,
     model::{MAX_SKELETON_JOINTS, ModelNode, SkeletonAsset, SkeletonJoint},
 };
 use nara_core::{Affine3A, Mat4};
@@ -17,14 +17,13 @@ pub(super) struct EncodedSkin {
 
 pub(super) fn encode(
     skin: &Skin,
-    key: &str,
+    reference: AssetProductRef,
     nodes: &[ModelNode],
-    ctx: &ImportContext<'_>,
     products: &mut Vec<ImportedProduct>,
 ) -> Result<EncodedSkin, ImportError> {
     if !(1..=MAX_SKELETON_JOINTS).contains(&skin.joints.len()) {
         return Err(invalid(format!(
-            "{key} has an unsupported joint count {}",
+            "skeleton {reference} has an unsupported joint count {}",
             skin.joints.len()
         )));
     }
@@ -33,7 +32,7 @@ pub(super) fn encode(
     for (slot, &joint) in joints.iter().enumerate() {
         if palette_slots.insert(joint, node_index(slot)?).is_some() {
             return Err(invalid(format!(
-                "{key} repeats model node {joint} in its palette"
+                "skeleton {reference} repeats model node {joint} in its palette"
             )));
         }
     }
@@ -77,7 +76,6 @@ pub(super) fn encode(
         });
     }
     let asset = SkeletonAsset::new(skeleton).map_err(ImportError::adapter)?;
-    let reference = ctx.named_subproduct(key)?;
     products.push(ImportedProduct::new(
         reference,
         NpakEntryKind::Skeleton,

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet, TryReserveError};
 
 use nara_core::{Affine3A, EntityUuid};
+use uuid::Uuid;
 
 use crate::{AssetProductRef, NpakEntryKind};
 
@@ -44,6 +45,74 @@ pub fn named_animation_product(source: nara_core::AssetId, name: &str) -> Option
         return None;
     }
     AssetProductRef::named(source, &format!("animation:name:{name}"))
+}
+
+/// Derives the product identity for a unique, nonempty authored material name.
+#[must_use]
+pub fn named_material_product(source: nara_core::AssetId, name: &str) -> Option<AssetProductRef> {
+    if name.is_empty() {
+        return None;
+    }
+    AssetProductRef::named(source, &format!("material:name:{name}"))
+}
+
+/// Derives a rigid primitive's product identity from a unique, nonempty authored mesh name.
+#[must_use]
+pub fn named_mesh_product(
+    source: nara_core::AssetId,
+    name: &str,
+    primitive: usize,
+) -> Option<AssetProductRef> {
+    if name.is_empty() {
+        return None;
+    }
+    AssetProductRef::named(source, &format!("mesh:name:{name}:{primitive}"))
+}
+
+/// Derives a skinned primitive's product identity from a unique, nonempty authored mesh name.
+#[must_use]
+pub fn named_skinned_mesh_product(
+    source: nara_core::AssetId,
+    name: &str,
+    primitive: usize,
+) -> Option<AssetProductRef> {
+    if name.is_empty() {
+        return None;
+    }
+    AssetProductRef::named(source, &format!("mesh:name:{name}:{primitive}:skinned"))
+}
+
+/// Derives the product identity for a unique, nonempty authored skin name.
+#[must_use]
+pub fn named_skeleton_product(source: nara_core::AssetId, name: &str) -> Option<AssetProductRef> {
+    if name.is_empty() {
+        return None;
+    }
+    AssetProductRef::named(source, &format!("skeleton:name:{name}"))
+}
+
+/// Derives a node UUID from a unique root-to-node path of nonempty authored names.
+#[must_use]
+pub fn named_node_id(source: nara_core::AssetId, path: &[&str]) -> Option<EntityUuid> {
+    let (&root, rest) = path.split_first()?;
+    if root.is_empty() {
+        return None;
+    }
+    let namespace = Uuid::new_v5(&source.as_uuid(), b"node:path");
+    let mut id = EntityUuid::try_from_uuid(Uuid::new_v5(&namespace, root.as_bytes())).ok()?;
+    for &segment in rest {
+        id = named_node_child_id(id, segment)?;
+    }
+    Some(id)
+}
+
+/// Extends a named node UUID by one nonempty authored child name.
+#[must_use]
+pub fn named_node_child_id(parent: EntityUuid, name: &str) -> Option<EntityUuid> {
+    if name.is_empty() {
+        return None;
+    }
+    EntityUuid::try_from_uuid(Uuid::new_v5(&parent.as_uuid(), name.as_bytes())).ok()
 }
 
 /// One independently drawable mesh and its optional material.

@@ -6,6 +6,8 @@ use nara_core::{Vec2, Vec3};
 
 use super::*;
 
+mod reimport;
+
 fn meta() -> AssetMeta {
     AssetMeta::from_ron(
         r#"(id: "036d94a6-5967-11ed-aebe-0242ac120002", importer: "nara.baozi", settings: ())"#,
@@ -50,8 +52,7 @@ fn encode_scene(scene: &Scene, format: &str) -> (ModelAsset, Vec<ImportedProduct
     let EncodedGeometry { nodes, .. } =
         encode(scene, format, &ctx, &materials, &mut products).unwrap();
     assert!(nodes.len() >= scene.nodes.len());
-    for ((id, source), node) in scene.nodes_iter().zip(&nodes) {
-        assert_eq!(node.id, node_id(scene, format, &ctx, id).unwrap());
+    for ((_, source), node) in scene.nodes_iter().zip(&nodes) {
         assert_eq!(node.name, source.name.as_deref().unwrap_or_default());
     }
     (ModelAsset::new(nodes).unwrap(), products)
@@ -233,6 +234,12 @@ fn gltf_keeps_the_previous_hierarchy_depth_limit() {
     let leaf = model.nodes().last().unwrap();
     assert_eq!(leaf.name, "Leaf");
     assert_eq!(leaf.parent, Some(DEPTH as u32 - 2));
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "test");
+    assert_eq!(
+        leaf.id,
+        super::super::node_id(&ctx, &format!("node:gltf:{}", DEPTH - 1)).unwrap()
+    );
 }
 
 #[test]
@@ -257,7 +264,7 @@ fn gltf_node_and_mesh_keys_follow_the_source_object_through_scene_selection() {
     let ctx = ImportContext::new(&meta, "test");
     let schema_key = ctx.named_subproduct("mesh:gltf:1:0").unwrap();
     let legacy_key = ctx.named_subproduct("mesh:0:0").unwrap();
-    let node_uuid = super::super::node_id(&ctx, "node:gltf:1").unwrap();
+    let node_uuid = named_node_id(ctx.source_id(), &["Stable"]).unwrap();
     for selected in ["0", "1"] {
         let bytes = glb(
             json.replace("SceneIndex", selected).as_bytes(),

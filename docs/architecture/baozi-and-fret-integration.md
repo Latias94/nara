@@ -98,12 +98,19 @@ both backends.
 ### Source identity and binary STL compatibility
 
 Baozi exposes the source ordinals of glTF nodes, meshes, skins, materials, images, cameras, lights,
-and animations through typed accessors. Nara derives product keys from these ordinals independently
-of the order of rows in the selected scene. NMDL v3 uses new keys for glTF meshes, skins, unnamed
-or duplicate-name clips, and generated node UUIDs. Projects with explicit references to those
-old products or model nodes must reselect the targets after Cook. Document-unique clip names,
-materials, images, and primary model IDs keep their keys. The adapter retains the original typed
-Baozi error and its reported path and error code.
+and animations through typed accessors. Within the imported scene, Nara uses unique nonempty
+names for materials, meshes, and skins. An image uses its unique name, then its unique external
+URI, then its source ordinal. A model node uses its root-to-node name path derived inductively
+per segment when it and every ancestor along that path are uniquely named among their siblings;
+any unnamed, generated, or ambiguous ancestor disqualifies its entire subtree to source-ordinal
+IDs. Extra mesh placements use their parent UUID and a local ordinal. The adapter uses distinct
+ordinal keys for unnamed or ambiguous items. Named references do not fall through to those keys
+after a rename or a newly ambiguous name. Animation names still use Baozi's document-wide count.
+
+Importer version `nara.baozi.v8` invalidates earlier cache entries without changing the cooked
+formats or the primary model ID. After Cook, reselect explicit references to former ordinal
+products or node UUIDs that now use names. The adapter retains typed Baozi errors with their
+reported path and error code.
 [Baozi source-ordinal change](https://github.com/Latias94/baozi/commit/447bb53f)
 
 OBJ mesh and node keys also use a new namespace. Baozi now assigns geometry rows by object,

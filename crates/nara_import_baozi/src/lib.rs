@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(any(unix, windows))]
 
+use std::collections::HashMap;
+
 use nara_asset::{
     AssetImporter, AssetProductRef, ImportContext, ImportError, ImportedBundle, ImportedProduct,
     ImporterRegistry, NpakEntryKind, model::ModelAsset,
@@ -30,7 +32,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.baozi.v7"
+        "nara.baozi.v8"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -65,4 +67,12 @@ impl AssetImporter for BaoziImporter {
 fn node_id(ctx: &ImportContext<'_>, name: &str) -> Result<EntityUuid, ImportError> {
     let uuid = Uuid::new_v5(&ctx.source_id().as_uuid(), name.as_bytes());
     EntityUuid::try_from_uuid(uuid).map_err(ImportError::adapter)
+}
+
+fn name_counts<'name>(names: impl Iterator<Item = &'name str>) -> HashMap<&'name str, usize> {
+    let mut counts = HashMap::new();
+    for name in names.filter(|name| !name.is_empty()) {
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    counts
 }
