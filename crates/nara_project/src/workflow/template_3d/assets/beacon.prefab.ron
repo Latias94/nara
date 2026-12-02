@@ -1,0 +1,17 @@
+Prefab(
+    version: 1,
+    id: "{document}",
+    entities: [
+        (
+            id: "{entity}",
+            name: "Beacon",
+            component_versions: {{"game.Turntable": 1}},
+            components: {{
+                "nara.Transform3d": (),
+                "nara.PointLight": (color: (1.0, 0.58, 0.22, 1.0), intensity: 8.0, range: 5.0),
+                "nara.Collider3dSource": (shape: "cuboid", half_extents: (0.5, 0.9, 0.35)),
+                "game.Turntable": (radians_per_second: 0.25),
+            }},
+        ),
+    ],
+)

@@ -1,0 +1,41 @@
+[package]
+name = {package}
+version = "0.1.0"
+edition = {edition}
+rust-version = {rust_version}
+default-run = {game_binary}
+autobins = false
+
+[workspace]
+resolver = "3"
+
+[lib]
+name = "game_components"
+
+[features]
+default = ["source", "schema"]
+source = ["nara/scene-cook"]
+schema = ["nara/serde"]
+desktop = [
+    "nara/asset-cooked",
+    "nara/scene-cooked",
+    "nara/render-3d",
+    "nara/physics-3d",
+    "nara/desktop-winit",
+]
+
+[dependencies]
+nara = {{ path = {checkout}, default-features = false, features = ["runtime-core"] }}
+
+[[bin]]
+name = {game_binary}
+path = "src/main.rs"
+required-features = [{desktop_feature}]
+
+[[bin]]
+name = {schema_binary}
+path = "src/bin/nara_schema.rs"
+required-features = ["schema"]
+
+[patch.crates-io]
+winit = {{ path = {winit_path} }}

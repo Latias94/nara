@@ -3,6 +3,7 @@ use std::{
     path::PathBuf,
 };
 
+use nara_project::workflow::StarterTemplate;
 #[cfg(feature = "delivery")]
 use nara_project::workflow::delivery::ExportTarget;
 
@@ -14,6 +15,7 @@ pub(super) enum Command {
         destination: PathBuf,
         package: String,
         checkout: PathBuf,
+        template: StarterTemplate,
     },
     Check(PathBuf),
     Schema {
@@ -148,6 +150,7 @@ fn parse_new(
 ) -> Result<Command, String> {
     let mut package = None;
     let mut checkout = None;
+    let mut template = None;
     while let Some(option) = arguments.next() {
         match option.to_str() {
             Some("--package") if package.is_none() => {
@@ -156,6 +159,15 @@ fn parse_new(
             Some("--nara-checkout") if checkout.is_none() => {
                 checkout = Some(path_arg(&mut arguments, "--nara-checkout")?)
             }
+            Some("--template") if template.is_none() => {
+                template = Some(match text_arg(&mut arguments, "--template")?.as_str() {
+                    "2d" => StarterTemplate::TwoD,
+                    "3d" => StarterTemplate::ThreeD,
+                    other => {
+                        return Err(format!("unknown starter template {other:?}. Use 2d or 3d"));
+                    }
+                });
+            }
             _ => return Err(unknown_option(&option)),
         }
     }
@@ -163,6 +175,7 @@ fn parse_new(
         destination,
         package: package.ok_or("new requires --package <name>")?,
         checkout: checkout.ok_or("new requires --nara-checkout <path>")?,
+        template: template.unwrap_or_default(),
     })
 }
 
@@ -241,7 +254,57 @@ fn unknown_option(option: &OsStr) -> String {
 mod tests {
     #[cfg(feature = "delivery")]
     use super::ExportTarget;
-    use super::{Command, parse};
+    use super::{Command, StarterTemplate, parse};
+
+    fn parse_starter(options: &[&str]) -> Result<Command, String> {
+        parse(
+            [
+                "new",
+                "demo",
+                "--package",
+                "demo",
+                "--nara-checkout",
+                "engine",
+            ]
+            .into_iter()
+            .chain(options.iter().copied())
+            .map(Into::into),
+        )
+    }
+
+    #[test]
+    fn new_defaults_to_2d_and_selects_an_explicit_template() {
+        for (options, expected) in [
+            ([].as_slice(), StarterTemplate::TwoD),
+            (["--template", "2d"].as_slice(), StarterTemplate::TwoD),
+            (["--template", "3d"].as_slice(), StarterTemplate::ThreeD),
+        ] {
+            assert!(matches!(
+                parse_starter(options).unwrap(),
+                Command::New { template, .. } if template == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn new_rejects_repeated_or_unknown_templates() {
+        assert_eq!(
+            parse_starter(&["--template", "2d", "--template", "3d"]).unwrap_err(),
+            "unexpected or repeated argument \"--template\""
+        );
+        assert_eq!(
+            parse_starter(&["--template", "4d"]).unwrap_err(),
+            "unknown starter template \"4d\". Use 2d or 3d"
+        );
+        assert_eq!(
+            parse_starter(&["--template"]).unwrap_err(),
+            "missing or invalid value for --template"
+        );
+        assert_eq!(
+            parse_starter(&["--template", "--package"]).unwrap_err(),
+            "missing or invalid value for --template"
+        );
+    }
 
     #[test]
     fn only_explicit_trust_enables_execution() {

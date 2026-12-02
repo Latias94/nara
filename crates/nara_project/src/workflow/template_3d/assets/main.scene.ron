@@ -1,0 +1,39 @@
+Scene(
+    version: 1,
+    id: "{document}",
+    assets: {{
+        "beacon": (id: "{prefab_asset}", hint: "beacon.prefab.ron"),
+    }},
+    entities: [
+        (
+            id: "{skylight}",
+            name: "Skylight",
+            components: {{
+                "nara.Transform3d": (rotation: (-0.5, 0.0, 0.0, 0.8660254)),
+                "nara.DirectionalLight": (color: (0.86, 0.94, 1.0, 1.0), intensity: 2.0, shadows_enabled: true),
+            }},
+        ),
+        (
+            id: "{ambient}",
+            name: "Ambient fill",
+            components: {{"nara.AmbientLight": (color: (0.62, 0.76, 1.0, 1.0), intensity: 0.25)}},
+        ),
+        (
+            id: "{floor}",
+            name: "Floor",
+            components: {{
+                "nara.Transform3d": (translation: (0.0, -0.15, 0.0)),
+                "nara.Collider3dSource": (shape: "cuboid", half_extents: (3.0, 0.15, 3.0)),
+            }},
+        ),
+        (
+            id: "{beacon}",
+            name: "Spinning beacon",
+            prefab: "@beacon",
+            overrides: {{
+                "nara.Transform3d.translation": (0.85, 0.9, 0.2),
+                "game.Turntable.radians_per_second": 0.75,
+            }},
+        ),
+    ],
+)

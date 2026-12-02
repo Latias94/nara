@@ -2734,6 +2734,7 @@ dependencies = [
  "nara_asset",
  "nara_audio",
  "nara_core",
+ "nara_ecs",
  "nara_import_baozi",
  "nara_nav",
  "nara_reflect",

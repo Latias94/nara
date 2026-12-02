@@ -120,16 +120,21 @@ def check_release_files():
     for name in ("LICENSE-APACHE", "LICENSE-MIT"):
         if not Path(name).is_file():
             raise SystemExit(f"The workspace is missing {name}")
-    starter = Path("crates/nara_project/src/workflow/template/Cargo.toml.in")
-    manifest = tomllib.loads(starter.read_text(encoding="utf-8").format_map(
-        defaultdict(lambda: '"placeholder"'),
-    ))
-    if any(
-        name == "wgpu" or (isinstance(source, dict) and source.get("package") == "wgpu")
-        for registry in manifest.get("patch", {}).values()
-        for name, source in registry.items()
+    for starter in (
+        Path("crates/nara_project/src/workflow/template/Cargo.toml.in"),
+        Path("crates/nara_project/src/workflow/template_3d/Cargo.toml.in"),
     ):
-        raise SystemExit(f"{starter} overrides the registry WGPU release")
+        manifest = tomllib.loads(
+            starter.read_text(encoding="utf-8").format_map(
+                defaultdict(lambda: '"placeholder"'),
+            )
+        )
+        if any(
+            name == "wgpu" or (isinstance(source, dict) and source.get("package") == "wgpu")
+            for registry in manifest.get("patch", {}).values()
+            for name, source in registry.items()
+        ):
+            raise SystemExit(f"{starter} overrides the registry WGPU release")
 
 
 def check_linux_audio():

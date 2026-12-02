@@ -42,6 +42,30 @@ impl Transform3d {
         }
     }
 
+    /// Builds a unit-scale pose with local `-Z` facing `target`, using `up` to set the roll.
+    /// Returns `None` for non-finite inputs, a degenerate direction, or an invalid or nearly
+    /// parallel up vector.
+    #[must_use]
+    pub fn looking_at(translation: Vec3, target: Vec3, up: Vec3) -> Option<Self> {
+        if !translation.is_finite() || !target.is_finite() || !up.is_finite() {
+            return None;
+        }
+        let direction = (target.as_dvec3() - translation.as_dvec3()).try_normalize()?;
+        let up = up.as_dvec3().try_normalize()?;
+        let right = direction.cross(up);
+        if right.length_squared() <= f64::from(f32::EPSILON) {
+            return None;
+        }
+        let right = right.normalize();
+        let true_up = right.cross(direction);
+        let basis = Mat3::from_cols(right.as_vec3(), true_up.as_vec3(), (-direction).as_vec3());
+        Some(Self {
+            translation,
+            rotation: Quat::from_mat3(&basis).normalize(),
+            ..Self::IDENTITY
+        })
+    }
+
     /// Decomposes a finite affine transform into translation, rotation, and signed scale.
     /// Returns `None` for shear or scale outside the finite `f32` range. Zero scale leaves the
     /// orientation around the corresponding collapsed axes underdetermined.

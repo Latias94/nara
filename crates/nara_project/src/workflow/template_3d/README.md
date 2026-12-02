@@ -1,0 +1,33 @@
+# Nara 3D starter
+
+Run `nara play . --trusted` from the project directory to open a window with a spinning beacon.
+`assets/main.scene.ron` mounts `assets/beacon.prefab.ron` and overrides its position and
+`game.Turntable.radians_per_second`. Edit the scene or prefab, save, and restart Play to see the
+changes. The game builds cuboid meshes from the authored collider sizes in `src/main.rs`.
+Keep each `.meta` file with its asset when moving or renaming it.
+
+```text
+nara check .
+nara schema . --trusted
+nara cook . --trusted
+```
+
+Check validates the manifests and asset sidecars. Schema runs the headless exporter and updates
+`.nara/schema_cache.json`. Cook writes `.nara/game.npak`. Use `--trusted` only for a project whose
+Cargo and Rust code you trust to run. The Cargo manifest points to the local Nara checkout.
+
+## Export
+
+```text
+nara export . --out ../my-game-desktop --trusted
+nara export . --target web --out ../my-game-web --trusted
+```
+
+For desktop, distribute `game.exe` (Windows) or `game` (macOS/Linux) beside `game.npak`. For web,
+install the `wasm32-unknown-unknown` Rust target and the `wasm-bindgen-cli` version reported by
+Export. Serve the output directory over HTTPS or localhost, for example with
+`python -m http.server --directory ../my-game-web`, and open it in a WebGPU-capable browser.
+Both exports disable Cargo defaults, so the game loads cooked assets without the source importer.
+
+If you change the entry scene, update its asset ID in `[delivery].scenes` in `nara.toml` and
+`ENTRY_SCENE` in `src/main.rs`.

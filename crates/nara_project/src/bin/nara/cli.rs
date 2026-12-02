@@ -25,7 +25,7 @@ use nara_project::{
     },
     workflow::{
         CargoPackage, SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, check_project,
-        create_project, read_schema_cache, refresh_schema_interruptible,
+        create_project_with_template, read_schema_cache, refresh_schema_interruptible,
     },
 };
 
@@ -37,11 +37,12 @@ const HELP: &str = "\
 Nara project workflow
 
 Usage:
-  nara new <destination> --package <name> --nara-checkout <path>
+  nara new <destination> --package <name> --nara-checkout <path> [--template <2d|3d>]
   nara check <project>
   nara schema <project> [--trusted]
   nara play <project> --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
 
+New creates a 2D starter by default.
 Check validates the project manifests and creates missing asset sidecars. Schema
 reads the last cache by default. With --trusted it builds and runs the exporter.
 Play builds and runs Cargo's default-run target or game, with the target's
@@ -89,8 +90,9 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             destination,
             package,
             checkout,
+            template,
         } => {
-            create_project(&destination, &package, &checkout)?;
+            create_project_with_template(&destination, &package, &checkout, template)?;
             writeln!(io::stdout().lock(), "Created {}.", destination.display())?;
         }
         Command::Check(project) => {

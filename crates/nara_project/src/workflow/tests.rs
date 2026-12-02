@@ -5,8 +5,9 @@ use nara_core::AssetId;
 use nara_reflect::ComponentSchemaCatalog;
 
 use super::{
-    ProjectTrust, SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, create_project,
-    read_schema_cache, refresh_schema, schema::finish_refresh,
+    ProjectTrust, SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, StarterTemplate,
+    create_project, create_project_with_template, read_schema_cache, refresh_schema,
+    schema::finish_refresh,
 };
 use crate::{
     EditorPlayMode, ProjectManifest,
@@ -181,6 +182,285 @@ fn starters_generate_fresh_ids_and_resolve_their_own_assets() {
 }
 
 #[test]
+fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let checkout = temp.path().join("engine with spaces");
+    let project = temp.path().join("my-game");
+    local_checkout(&checkout);
+    create_project_with_template(&project, "my-game", &checkout, StarterTemplate::ThreeD).unwrap();
+
+    let read = |path| fs::read_to_string(project.join(path)).unwrap();
+    let cargo: toml::Value = toml::from_str(&read("Cargo.toml")).unwrap();
+    assert_eq!(cargo["package"]["rust-version"].as_str(), Some("1.97.1"));
+    assert_eq!(cargo["lib"]["name"].as_str(), Some("game_components"));
+    let dependencies = cargo["dependencies"].as_table().unwrap();
+    assert_eq!(dependencies.len(), 1);
+    assert_eq!(dependencies["nara"]["path"].as_str(), checkout.to_str());
+    assert_eq!(
+        dependencies["nara"]["default-features"].as_bool(),
+        Some(false)
+    );
+    let patches = cargo["patch"]["crates-io"].as_table().unwrap();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(
+        patches["winit"]["path"].as_str(),
+        checkout.join("vendor/winit").to_str()
+    );
+    let features = |name: &str| {
+        cargo["features"][name]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(features("default"), ["source", "schema"]);
+    assert_eq!(features("source"), ["nara/scene-cook"]);
+    assert_eq!(features("schema"), ["nara/serde"]);
+    assert_eq!(
+        features("desktop"),
+        [
+            "nara/asset-cooked",
+            "nara/scene-cooked",
+            "nara/render-3d",
+            "nara/physics-3d",
+            "nara/desktop-winit",
+        ]
+    );
+
+    assert!(read("src/lib.rs").contains("id = \"game.Turntable\", version = 1"));
+    let main = read("src/main.rs");
+    for expected in ["from_web_preload", "Turntable", "switch_scene_sync"] {
+        assert!(main.contains(expected), "missing {expected}");
+    }
+    let schema = read("src/bin/nara_schema.rs");
+    for expected in [
+        "DefaultPlugins::headless()",
+        "register_schema::<Turntable>",
+        "schema_json",
+    ] {
+        assert!(schema.contains(expected), "missing {expected}");
+    }
+    let package = super::CargoPackage::read(&project).unwrap();
+    assert_eq!(package.default_binary(), super::GAME_BINARY);
+    assert_eq!(
+        package.required_features(super::GAME_BINARY),
+        [super::DESKTOP_FEATURE]
+    );
+    assert_eq!(package.required_features(SCHEMA_BINARY), ["schema"]);
+    let manifest = super::check_project(&project).unwrap();
+    assert_eq!(manifest.project.name, "my-game");
+    assert_eq!(manifest.project.version, "0.1.0");
+    assert_eq!(manifest.paths.assets, "assets");
+    assert!(manifest.window.is_none());
+    assert_eq!(manifest.editor.play, EditorPlayMode::External);
+    assert_eq!(manifest.delivery.unwrap().scenes.len(), 1);
+}
+
+#[test]
+fn starter_3d_generates_fresh_ids_and_cooks_cleanly() {
+    use nara_reflect::{ComponentSchemaVersion, ComponentTypeId};
+    use nara_scene::authoring::SceneDocument;
+
+    let temp = tempfile::tempdir().unwrap();
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut generated = BTreeSet::new();
+    for directory in ["first", "second"] {
+        let project = temp.path().join(directory);
+        create_project_with_template(&project, "my-game", &checkout, StarterTemplate::ThreeD)
+            .unwrap();
+        let assets = ProjectAssetDatabase::scan(
+            &project,
+            &[AssetSourcePath::new("assets").unwrap()],
+            AssetScanMode::ReadOnly,
+        )
+        .unwrap();
+        assert_eq!(assets.len(), 2);
+        let [scene_asset, prefab_asset] = [
+            ("assets/main.scene.ron", AssetSourceKind::Scene),
+            ("assets/beacon.prefab.ron", AssetSourceKind::Prefab),
+        ]
+        .map(|(path, kind)| {
+            let path = AssetSourcePath::new(path).unwrap();
+            let record = assets.record_for_path(&path).unwrap();
+            assert_eq!(record.source_kind(), &kind);
+            AssetId::try_from(record.stable_id()).unwrap()
+        });
+        let manifest = super::read_project_manifest(&project).unwrap();
+        assert_eq!(manifest.delivery.unwrap().scenes, [scene_asset]);
+        let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
+        assert!(main.contains(&format!("const ENTRY_SCENE: &str = \"{scene_asset}\";")));
+
+        let mut scene = SceneDocument::read(project.join("assets/main.scene.ron")).unwrap();
+        let mut prefab = SceneDocument::read(project.join("assets/beacon.prefab.ron")).unwrap();
+        assert_eq!(scene.entities.len(), 4);
+        assert_eq!(prefab.entities.len(), 1);
+        for id in [
+            scene_asset.as_uuid(),
+            prefab_asset.as_uuid(),
+            scene.id.as_uuid(),
+            prefab.id.as_uuid(),
+        ]
+        .into_iter()
+        .chain(
+            scene
+                .entities
+                .iter()
+                .chain(&prefab.entities)
+                .map(|row| row.id.as_uuid()),
+        ) {
+            assert_eq!(id.get_version_num(), 7);
+            assert!(generated.insert(id), "reused UUID {id}");
+        }
+        assert_eq!(scene.assets["beacon"].id, prefab_asset);
+        assert_eq!(scene.assets["beacon"].hint.as_str(), "beacon.prefab.ron");
+        let mount = scene
+            .entities
+            .iter()
+            .find_map(|row| row.prefab.as_ref())
+            .unwrap();
+        assert_eq!(mount.asset, prefab_asset);
+        assert_eq!(
+            prefab.entities[0].components[&ComponentTypeId::new("game.Turntable")].version(),
+            ComponentSchemaVersion::ONE
+        );
+        for document in [&mut scene, &mut prefab] {
+            document.entities.sort_unstable_by_key(|row| row.id);
+            assert_eq!(
+                SceneDocument::parse(&document.to_ron().unwrap()).unwrap(),
+                *document
+            );
+        }
+
+        #[cfg(feature = "delivery")]
+        assert_starter_3d_cook(&project, scene_asset, &scene, &prefab);
+    }
+}
+
+#[cfg(feature = "delivery")]
+fn assert_starter_3d_cook(
+    project: &Path,
+    scene_asset: AssetId,
+    scene: &nara_scene::authoring::SceneDocument,
+    prefab: &nara_scene::authoring::SceneDocument,
+) {
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, AssetProductRef, RuntimeAssetSource, prepare_asset_product,
+    };
+    use nara_core::Vec3;
+    use nara_reflect::{ComponentRegistryPlugin, Schema};
+    use nara_scene::{
+        Name, RegisterSceneComponent, SceneAssetLoader, SceneManager, ScenePlugin,
+        components::{AmbientLight, Collider3dSource, DirectionalLight, PointLight, Transform3d},
+        switch_scene_asset_sync, switch_scene_sync,
+    };
+
+    #[derive(nara_ecs::Component, Default, Schema)]
+    #[schema(id = "game.Turntable", version = 1, default, alias = "Turntable")]
+    struct Turntable {
+        #[schema(alias = "Radians per second")]
+        radians_per_second: f32,
+    }
+
+    let catalog =
+        ComponentSchemaCatalog::from_components([Turntable::type_schema().unwrap()]).unwrap();
+    let cache = project.join(SCHEMA_CACHE_PATH);
+    fs::create_dir(cache.parent().unwrap()).unwrap();
+    fs::write(cache, catalog.to_json_string().unwrap()).unwrap();
+    let report = super::delivery::cook_project(
+        project,
+        ProjectTrust::Untrusted,
+        || false,
+        |_| panic!("untrusted Cook must not build project code"),
+    )
+    .unwrap();
+    assert_eq!(report.assets, 1);
+    let source = RuntimeAssetSource::from_npak(&report.archive).unwrap();
+    let cooked = prepare_asset_product(
+        &source,
+        AssetProductRef::primary(scene_asset),
+        &SceneAssetLoader::default(),
+    )
+    .unwrap();
+    assert!(cooked.value().asset_dependencies().is_empty());
+
+    let mut app = App::new();
+    app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+        .unwrap()
+        .register_scene_component::<Turntable>()
+        .unwrap();
+    let verify = |app: &App, instance| {
+        let world = app.world();
+        let entities = world.resource::<SceneManager>().entities(instance).unwrap();
+        let entity = |name| {
+            let row = scene.entities.iter().find(|row| row.name == name).unwrap();
+            entities[&row.id]
+        };
+        assert_eq!(entities.len(), scene.entities.len());
+        for row in &scene.entities {
+            assert_eq!(
+                world.get::<Name>(entities[&row.id]).unwrap().as_str(),
+                row.name
+            );
+        }
+        assert!(
+            world
+                .get::<DirectionalLight>(entity("Skylight"))
+                .unwrap()
+                .shadows_enabled
+        );
+        assert_eq!(
+            world
+                .get::<Transform3d>(entity("Skylight"))
+                .unwrap()
+                .rotation,
+            nara_core::Quat::from_xyzw(-0.5, 0.0, 0.0, 0.8660254)
+        );
+        assert_eq!(
+            world
+                .get::<AmbientLight>(entity("Ambient fill"))
+                .unwrap()
+                .intensity,
+            0.25
+        );
+        let floor = entity("Floor");
+        let collider = world.get::<Collider3dSource>(floor).unwrap();
+        assert_eq!(collider.shape, "cuboid");
+        assert_eq!(collider.half_extents, Vec3::new(3.0, 0.15, 3.0));
+        assert_eq!(
+            world.get::<Transform3d>(floor).unwrap().translation,
+            Vec3::new(0.0, -0.15, 0.0)
+        );
+        let beacon = entity("Spinning beacon");
+        assert_eq!(
+            world.get::<Collider3dSource>(beacon).unwrap(),
+            &prefab.entities[0].typed().unwrap().unwrap()
+        );
+        assert_eq!(
+            world.get::<PointLight>(beacon).unwrap(),
+            &prefab.entities[0].typed().unwrap().unwrap()
+        );
+        assert_eq!(
+            world.get::<Transform3d>(beacon).unwrap().translation,
+            Vec3::new(0.85, 0.9, 0.2)
+        );
+        assert_eq!(
+            world.get::<Turntable>(beacon).unwrap().radians_per_second,
+            0.75
+        );
+    };
+    app.set_asset_source(source).unwrap();
+    let instance =
+        switch_scene_asset_sync(app.world_mut().unwrap(), scene_asset, cooked.value()).unwrap();
+    verify(&app, instance);
+    app.set_asset_source(RuntimeAssetSource::from_project_dir(project, "assets").unwrap())
+        .unwrap();
+    let instance = switch_scene_sync(app.world_mut().unwrap(), scene_asset).unwrap();
+    verify(&app, instance);
+}
+
+#[test]
 fn existing_project_is_never_overwritten() {
     let temp = tempfile::tempdir().unwrap();
     let checkout = temp.path().join("engine");
@@ -189,6 +469,10 @@ fn existing_project_is_never_overwritten() {
     fs::write(temp.path().join("nara.toml"), existing_manifest).unwrap();
 
     assert!(create_project(temp.path(), "existing", &checkout).is_err());
+    assert!(
+        create_project_with_template(temp.path(), "existing", &checkout, StarterTemplate::ThreeD)
+            .is_err()
+    );
     assert_eq!(
         fs::read_to_string(temp.path().join("nara.toml")).unwrap(),
         existing_manifest

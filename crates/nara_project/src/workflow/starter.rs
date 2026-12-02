@@ -20,6 +20,14 @@ const STARTER_IMAGE: &[u8] = &[
     0xae, 0x42, 0x60, 0x82,
 ];
 
+/// The game and authored assets to scaffold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StarterTemplate {
+    #[default]
+    TwoD,
+    ThreeD,
+}
+
 #[derive(Debug, Error)]
 pub enum StarterError {
     #[error("invalid starter package name {0:?}")]
@@ -46,17 +54,36 @@ pub enum StarterError {
 
 /// Creates a code-first 2D project in a new directory using a local Nara checkout.
 ///
-/// `package` starts with an ASCII letter and uses ASCII letters, digits, `-`, or `_`.
-/// `nara` and the `nara_` prefix are reserved for the engine. `destination` must have an
-/// existing parent and must not exist. The generated workspace uses absolute local dependency
-/// paths and the checkout's Winit patch. This operation writes source files without running Cargo.
+/// See [`create_project_with_template`] for the project creation requirements.
 pub fn create_project(
     destination: &Path,
     package: &str,
     nara_checkout: &Path,
 ) -> Result<(), StarterError> {
+    create_project_with_template(destination, package, nara_checkout, StarterTemplate::TwoD)
+}
+
+/// Creates a code-first project from the selected starter using a local Nara checkout.
+///
+/// `package` starts with an ASCII letter and uses ASCII letters, digits, `-`, or `_`.
+/// `nara` and the `nara_` prefix are reserved for the engine. `destination` must have an
+/// existing parent and must not exist. The generated workspace uses absolute local dependency
+/// paths and the checkout's Winit patch. This operation writes source files without running Cargo.
+pub fn create_project_with_template(
+    destination: &Path,
+    package: &str,
+    nara_checkout: &Path,
+    template: StarterTemplate,
+) -> Result<(), StarterError> {
     validate_package(package)?;
-    let cargo_manifest = cargo_manifest(package, nara_checkout)?;
+    let cargo = cargo_manifest(package, nara_checkout, template)?;
+    match template {
+        StarterTemplate::TwoD => write_2d(destination, package, &cargo),
+        StarterTemplate::ThreeD => write_3d(destination, package, &cargo),
+    }
+}
+
+fn write_2d(destination: &Path, package: &str, cargo: &str) -> Result<(), StarterError> {
     let new_id = || try_uuid_v7().map_err(StarterError::Identity);
     let scene_asset = new_id()?;
     let prefab_asset = new_id()?;
@@ -89,7 +116,6 @@ pub fn create_project(
     let image_meta = format!(include_str!("template/white.png.meta"), id = image_asset);
     let main = include_str!("template/main.rs").replace("{entry_scene}", &scene_asset.to_string());
     let files = [
-        (".gitignore", "/target/\n/.nara/\n".as_bytes()),
         ("README.md", include_bytes!("template/README.md").as_slice()),
         ("nara.toml", project_manifest.as_bytes()),
         ("assets/main.scene.ron", scene.as_bytes()),
@@ -104,13 +130,63 @@ pub fn create_project(
             "src/bin/nara_schema.rs",
             include_bytes!("template/nara_schema.rs"),
         ),
-        ("Cargo.toml", cargo_manifest.as_bytes()),
     ];
 
-    write_project(destination, &files).map_err(|source| StarterError::Create {
-        destination: destination.to_path_buf(),
-        source,
-    })
+    write_project(destination, cargo, &files)
+}
+
+fn write_3d(destination: &Path, package: &str, cargo: &str) -> Result<(), StarterError> {
+    let new_id = || try_uuid_v7().map_err(StarterError::Identity);
+    let scene_asset = new_id()?;
+    let prefab_asset = new_id()?;
+    let project_manifest = format!(
+        include_str!("template_3d/nara.toml.in"),
+        name = toml_string(package),
+        scene_asset = scene_asset,
+    );
+    let scene = format!(
+        include_str!("template_3d/assets/main.scene.ron"),
+        document = new_id()?,
+        prefab_asset = prefab_asset,
+        skylight = new_id()?,
+        ambient = new_id()?,
+        floor = new_id()?,
+        beacon = new_id()?,
+    );
+    let prefab = format!(
+        include_str!("template_3d/assets/beacon.prefab.ron"),
+        document = new_id()?,
+        entity = new_id()?,
+    );
+    let scene_meta = format!(
+        include_str!("template_3d/assets/main.scene.ron.meta"),
+        id = scene_asset,
+    );
+    let prefab_meta = format!(
+        include_str!("template_3d/assets/beacon.prefab.ron.meta"),
+        id = prefab_asset,
+    );
+    let main =
+        include_str!("template_3d/src/main.rs").replace("{entry_scene}", &scene_asset.to_string());
+    let files = [
+        (
+            "README.md",
+            include_bytes!("template_3d/README.md").as_slice(),
+        ),
+        ("nara.toml", project_manifest.as_bytes()),
+        ("assets/main.scene.ron", scene.as_bytes()),
+        ("assets/main.scene.ron.meta", scene_meta.as_bytes()),
+        ("assets/beacon.prefab.ron", prefab.as_bytes()),
+        ("assets/beacon.prefab.ron.meta", prefab_meta.as_bytes()),
+        ("src/lib.rs", include_bytes!("template_3d/src/lib.rs")),
+        (
+            "src/bin/nara_schema.rs",
+            include_bytes!("template_3d/src/bin/nara_schema.rs"),
+        ),
+        ("src/main.rs", main.as_bytes()),
+    ];
+
+    write_project(destination, cargo, &files)
 }
 
 fn validate_package(name: &str) -> Result<(), StarterError> {
@@ -128,7 +204,11 @@ fn validate_package(name: &str) -> Result<(), StarterError> {
     Ok(())
 }
 
-fn cargo_manifest(package: &str, checkout: &Path) -> Result<String, StarterError> {
+fn cargo_manifest(
+    package: &str,
+    checkout: &Path,
+    template: StarterTemplate,
+) -> Result<String, StarterError> {
     let checkout = path::absolute(checkout).map_err(StarterError::CheckoutIo)?;
     let manifest =
         fs::read_to_string(checkout.join("Cargo.toml")).map_err(StarterError::CheckoutIo)?;
@@ -145,17 +225,25 @@ fn cargo_manifest(package: &str, checkout: &Path) -> Result<String, StarterError
 
     let winit_path = checkout.join(field("patch.crates-io.winit.path")?);
     fs::metadata(winit_path.join("Cargo.toml")).map_err(StarterError::CheckoutIo)?;
-    Ok(format!(
-        include_str!("template/Cargo.toml.in"),
-        package = toml_string(package),
-        edition = toml_string(field("package.edition")?),
-        rust_version = toml_string(field("package.rust-version")?),
-        game_binary = toml_string(GAME_BINARY),
-        schema_binary = toml_string(SCHEMA_BINARY),
-        desktop_feature = toml_string(DESKTOP_FEATURE),
-        checkout = toml_path(&checkout)?,
-        winit_path = toml_path(&winit_path)?,
-    ))
+    macro_rules! render {
+        ($path:literal) => {
+            format!(
+                include_str!($path),
+                package = toml_string(package),
+                edition = toml_string(field("package.edition")?),
+                rust_version = toml_string(field("package.rust-version")?),
+                game_binary = toml_string(GAME_BINARY),
+                schema_binary = toml_string(SCHEMA_BINARY),
+                desktop_feature = toml_string(DESKTOP_FEATURE),
+                checkout = toml_path(&checkout)?,
+                winit_path = toml_path(&winit_path)?,
+            )
+        };
+    }
+    Ok(match template {
+        StarterTemplate::TwoD => render!("template/Cargo.toml.in"),
+        StarterTemplate::ThreeD => render!("template_3d/Cargo.toml.in"),
+    })
 }
 
 fn toml_path(path: &Path) -> Result<String, StarterError> {
@@ -168,8 +256,16 @@ fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_owned()).to_string()
 }
 
-fn write_project(destination: &Path, files: &[(&str, &[u8])]) -> io::Result<()> {
-    fs::create_dir(destination)?;
+fn write_project(
+    destination: &Path,
+    cargo: &str,
+    files: &[(&str, &[u8])],
+) -> Result<(), StarterError> {
+    let create_error = |source| StarterError::Create {
+        destination: destination.to_path_buf(),
+        source,
+    };
+    fs::create_dir(destination).map_err(create_error)?;
     let mut directories = Vec::new();
     let mut written = Vec::new();
     let result = (|| {
@@ -178,7 +274,11 @@ fn write_project(destination: &Path, files: &[(&str, &[u8])]) -> io::Result<()> 
             fs::create_dir(&path)?;
             directories.push(path);
         }
-        for (name, contents) in files {
+        let common = [
+            (".gitignore", "/target/\n/.nara/\n".as_bytes()),
+            ("Cargo.toml", cargo.as_bytes()),
+        ];
+        for (name, contents) in files.iter().copied().chain(common) {
             let path = destination.join(name);
             let mut file = File::create_new(&path)?;
             written.push(path);
@@ -195,5 +295,5 @@ fn write_project(destination: &Path, files: &[(&str, &[u8])]) -> io::Result<()> 
         }
         let _ = fs::remove_dir(destination);
     }
-    result
+    result.map_err(create_error)
 }

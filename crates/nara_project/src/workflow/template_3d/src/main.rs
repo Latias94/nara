@@ -1,0 +1,101 @@
+use std::{error::Error, sync::Arc};
+
+use game_components::Turntable;
+use nara::{
+    asset::model::{Material3dAsset, Material3dDescriptor},
+    prelude::{
+        App, AssetAppExt, Camera3d, Color, DefaultPlugins, Mesh3d, Quat, Query,
+        RegisterSceneComponent, Res, RuntimeAssetSource, StandardMaterial, Transform3d, Update,
+        Vec3, VirtualTime,
+    },
+    render3d::geometry::cuboid,
+    scene::{SceneManager, components::Collider3dSource},
+};
+
+const ENTRY_SCENE: &str = "{entry_scene}";
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    match build_app() {
+        Ok(mut app) => {
+            let _ = app.run();
+        }
+        Err(error) => nara::window::report_web_error(&error.to_string()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> Result<(), Box<dyn Error>> {
+    build_app()?.run()?;
+    Ok(())
+}
+
+fn build_app() -> Result<App, Box<dyn Error>> {
+    #[cfg(target_arch = "wasm32")]
+    let source = RuntimeAssetSource::from_web_preload()?.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "game.npak was not preloaded")
+    })?;
+    #[cfg(all(not(target_arch = "wasm32"), feature = "source"))]
+    let source = RuntimeAssetSource::from_project_dir(std::env::current_dir()?, "assets")?;
+    #[cfg(all(not(target_arch = "wasm32"), not(feature = "source")))]
+    let source = {
+        let path = std::env::current_exe()?.with_file_name("game.npak");
+        RuntimeAssetSource::from_npak(&path)
+            .map_err(|error| format!("could not open {}: {error}", path.display()))?
+    };
+
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")))?;
+    app.set_asset_source(source)?;
+    app.register_scene_component::<Turntable>()?;
+
+    let world = app.world_mut()?;
+    world.spawn((
+        Camera3d {
+            clear_color: Some(Color::rgb(0.025, 0.04, 0.07)),
+            ..Default::default()
+        },
+        Transform3d::looking_at(Vec3::new(5.0, 3.8, 5.8), Vec3::new(0.0, 0.35, 0.0), Vec3::Y)
+            .ok_or("invalid starter camera pose")?,
+    ));
+
+    let instance = nara::scene::switch_scene_sync(world, ENTRY_SCENE.parse()?)?;
+    let entities: Vec<_> = world
+        .resource::<SceneManager>()
+        .entities(instance)
+        .ok_or("entry scene did not activate")?
+        .values()
+        .copied()
+        .collect();
+    for entity in entities {
+        let Some(collider) = world.get::<Collider3dSource>(entity) else {
+            continue;
+        };
+        if collider.shape != "cuboid" {
+            continue;
+        }
+        let mesh = cuboid(collider.half_extents * 2.0)?;
+        let base_color = if world.get::<Turntable>(entity).is_some() {
+            Color::rgb(0.95, 0.38, 0.08)
+        } else {
+            Color::rgb(0.16, 0.24, 0.32)
+        };
+        let material = Material3dAsset::new(Material3dDescriptor {
+            base_color,
+            ..Default::default()
+        })?;
+        world
+            .entity_mut(entity)
+            .insert((Mesh3d(mesh), StandardMaterial(Arc::new(material))));
+    }
+
+    app.add_systems(Update, spin)?;
+    Ok(app)
+}
+
+fn spin(time: Res<VirtualTime>, mut beacons: Query<(&mut Transform3d, &Turntable)>) {
+    for (mut transform, turntable) in &mut beacons {
+        let angle = turntable.radians_per_second * time.delta_seconds();
+        transform.rotation = Quat::from_rotation_y(angle) * transform.orientation();
+    }
+}

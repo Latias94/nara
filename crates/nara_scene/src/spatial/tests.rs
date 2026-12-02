@@ -34,6 +34,48 @@ fn model_affines_round_trip_orthogonal_signed_and_collapsed_scales() {
 }
 
 #[test]
+fn looking_at_aims_local_negative_z_and_rejects_degenerate_bases() {
+    use nara_core::Vec3;
+
+    let eye = Vec3::new(5.0, 3.8, 5.8);
+    let target = Vec3::new(0.0, 0.35, 0.0);
+    let camera = super::Transform3d::looking_at(eye, target, 2.0 * Vec3::Y).unwrap();
+    assert_eq!(camera.translation, eye);
+    assert_eq!(camera.scale, Vec3::ONE);
+    assert!(camera.rotation.is_normalized());
+    assert!((camera.rotation * Vec3::NEG_Z).abs_diff_eq((target - eye).normalize(), 1e-6));
+    assert!((camera.rotation * Vec3::X).dot(Vec3::Y).abs() < 1e-6);
+
+    // Extreme finite magnitudes avoid subnormal-squared panics and f32 length_squared overflow.
+    for (tiny_or_huge, expected_dir) in [
+        (Vec3::new(4.5e-23, 0.0, 0.0), Vec3::X),
+        (Vec3::new(1.0e20, 0.0, 0.0), Vec3::X),
+    ] {
+        let pose = super::Transform3d::looking_at(Vec3::ZERO, tiny_or_huge, Vec3::Y).unwrap();
+        assert!(pose.rotation.is_normalized());
+        assert!((pose.rotation * Vec3::NEG_Z).abs_diff_eq(expected_dir, 1e-6));
+    }
+    let tiny_up =
+        super::Transform3d::looking_at(Vec3::ZERO, Vec3::NEG_Z, Vec3::new(0.0, 4.5e-23, 0.0))
+            .unwrap();
+    assert!(tiny_up.rotation.is_normalized());
+    assert!((tiny_up.rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::NEG_Z, 1e-6));
+
+    for (origin, target, up) in [
+        (eye, eye, Vec3::Y),
+        (eye, eye + Vec3::Y, Vec3::Y),
+        (eye, eye - Vec3::Y, Vec3::Y),
+        (eye, eye + Vec3::new(1e-5, 1.0, 0.0), Vec3::Y),
+        (eye, target, Vec3::ZERO),
+        (Vec3::NAN, target, Vec3::Y),
+        (eye, Vec3::INFINITY, Vec3::Y),
+        (eye, target, Vec3::NEG_INFINITY),
+    ] {
+        assert!(super::Transform3d::looking_at(origin, target, up).is_none());
+    }
+}
+
+#[test]
 fn mixed_hierarchy_composes_each_dimension_and_updates_reparented_branches() {
     use bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
     use nara_core::{Quat, Vec3};

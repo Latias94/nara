@@ -16,7 +16,8 @@ tempfile = "3.27"
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 nara_app.workspace = true
 nara_asset = { workspace = true, features = ["hot-reload"] }
-nara_scene = { workspace = true, features = ["runtime"] }
+nara_ecs.workspace = true
+nara_scene = { workspace = true, features = ["authoring", "runtime"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 blake3 = { workspace = true, optional = true }

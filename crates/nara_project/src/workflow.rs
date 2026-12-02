@@ -12,7 +12,10 @@ pub use schema::{
     SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, read_schema_cache, refresh_schema,
     refresh_schema_interruptible,
 };
-pub use starter::{DESKTOP_FEATURE, GAME_BINARY, StarterError, create_project};
+pub use starter::{
+    DESKTOP_FEATURE, GAME_BINARY, StarterError, StarterTemplate, create_project,
+    create_project_with_template,
+};
 
 #[cfg(test)]
 mod tests;
