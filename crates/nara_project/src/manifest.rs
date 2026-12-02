@@ -83,8 +83,10 @@ pub struct ProjectDelivery {
     /// Additional asset IDs to cook even when no scene refers to them.
     #[serde(deserialize_with = "asset_ids")]
     pub assets: Vec<AssetId>,
-    /// Features added to the game target's required features with Cargo defaults disabled.
+    /// Features added to the game binary's required features with Cargo defaults disabled.
     pub features: Vec<String>,
+    /// Replaces `features` when exporting for the web. The binary's required features still apply.
+    pub web_features: Option<Vec<String>>,
 }
 
 fn asset_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<AssetId>, D::Error> {

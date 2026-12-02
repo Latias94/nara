@@ -1048,29 +1048,76 @@ fn export_guards_destination_and_trust_before_running_cargo() {
     fs::create_dir(&output).unwrap();
     let present = output.join("present.txt");
     fs::write(&present, "keep me").unwrap();
-    let export = |trust| {
-        export_project(
+    let export = |target, trust| {
+        export_project_for_target(
             temp.path(),
             &output,
+            target,
             trust,
             || false,
             |_| panic!("unexpected build"),
         )
     };
-    assert!(matches!(
-        export(ProjectTrust::Untrusted).unwrap_err(),
-        DeliveryError::UntrustedProject
-    ));
-    assert!(matches!(
-        export(ProjectTrust::Trusted).unwrap_err(),
-        DeliveryError::DestinationExists(_)
-    ));
+    for target in [ExportTarget::Host, ExportTarget::Web] {
+        assert!(matches!(
+            export(target, ProjectTrust::Untrusted).unwrap_err(),
+            DeliveryError::UntrustedProject
+        ));
+        assert!(matches!(
+            export(target, ProjectTrust::Trusted).unwrap_err(),
+            DeliveryError::DestinationExists(_)
+        ));
+    }
     assert_eq!(fs::read_to_string(present).unwrap(), "keep me");
+    let cancelled = temp.path().join("cancelled");
+    assert!(
+        export_project_for_target(
+            temp.path(),
+            &cancelled,
+            ExportTarget::Web,
+            ProjectTrust::Trusted,
+            || true,
+            |_| panic!("unexpected build"),
+        )
+        .unwrap_err()
+        .is_interrupted()
+    );
+    assert!(!cancelled.exists());
     assert!(
         cook_project(temp.path(), ProjectTrust::Untrusted, || true, |_| {})
             .unwrap_err()
             .is_interrupted()
     );
+}
+
+#[test]
+fn web_feature_overrides_preserve_binary_requirements_and_can_be_empty() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname = 'fixture'\n[[bin]]\nname = 'game'\nrequired-features = ['runtime']\n",
+    )
+    .unwrap();
+    let package = CargoPackage::read(root.path()).unwrap();
+    let manifest =
+        "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\nfeatures = ['native']\n";
+    for (override_field, expected) in [
+        ("", &["native", "runtime"][..]),
+        ("web_features = []", &["runtime"][..]),
+        (
+            "web_features = ['browser', 'runtime']",
+            &["browser", "runtime"][..],
+        ),
+    ] {
+        let profile = crate::ProjectManifest::parse_toml(&format!("{manifest}{override_field}"))
+            .unwrap()
+            .delivery
+            .unwrap();
+        let features =
+            |target: ExportTarget| build_features(&package, "game", target.features(&profile));
+        assert_eq!(features(ExportTarget::Host), ["native", "runtime"]);
+        assert_eq!(features(ExportTarget::Web), expected);
+    }
 }
 
 #[test]

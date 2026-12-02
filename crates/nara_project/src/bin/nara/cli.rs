@@ -16,7 +16,7 @@ use std::{
 
 #[cfg(feature = "delivery")]
 use nara_project::workflow::delivery::{
-    DeliveryError, DeliveryReport, cook_project, export_project,
+    DeliveryError, DeliveryReport, cook_project, export_project_for_target,
 };
 use nara_project::{
     play::{
@@ -52,11 +52,12 @@ declared required features. Trusted commands can execute project code.
 const DELIVERY_HELP: &str = "
 Delivery:
   nara cook <project> [--trusted]
-  nara export <project> --out <new directory> --trusted
+  nara export <project> [--target <host|web>] --out <new directory> --trusted
 
 Cook uses the last compatible Schema cache unless --trusted refreshes it.
-Export builds the release game with Cargo defaults disabled and packages it
-with game.npak.
+Export builds the release game with Cargo defaults disabled. The default host
+target packages an executable with game.npak. The web target packages a static
+WebGPU site with the same cooked archive.
 ";
 #[cfg(not(feature = "delivery"))]
 const DELIVERY_HELP: &str = "";
@@ -146,9 +147,20 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             return deliver(|stop, emit| cook_project(&project, trust, stop, emit));
         }
         #[cfg(feature = "delivery")]
-        Command::Export { project, output } => {
+        Command::Export {
+            project,
+            output,
+            target,
+        } => {
             return deliver(|stop, emit| {
-                export_project(&project, &output, ProjectTrust::Trusted, stop, emit)
+                export_project_for_target(
+                    &project,
+                    &output,
+                    target,
+                    ProjectTrust::Trusted,
+                    stop,
+                    emit,
+                )
             });
         }
     }

@@ -3,6 +3,9 @@ use std::{
     path::PathBuf,
 };
 
+#[cfg(feature = "delivery")]
+use nara_project::workflow::delivery::ExportTarget;
+
 #[derive(Debug)]
 pub(super) enum Command {
     Help,
@@ -31,6 +34,7 @@ pub(super) enum Command {
     Export {
         project: PathBuf,
         output: PathBuf,
+        target: ExportTarget,
     },
 }
 
@@ -111,10 +115,20 @@ fn parse_export(
 ) -> Result<Command, String> {
     let mut trusted = false;
     let mut output = None;
+    let mut target = None;
     while let Some(option) = arguments.next() {
         match option.to_str() {
             Some("--trusted") if !trusted => trusted = true,
             Some("--out") if output.is_none() => output = Some(path_arg(&mut arguments, "--out")?),
+            Some("--target") if target.is_none() => {
+                target = Some(match text_arg(&mut arguments, "--target")?.as_str() {
+                    "host" => ExportTarget::Host,
+                    "web" => ExportTarget::Web,
+                    other => {
+                        return Err(format!("unknown export target {other:?}. Use host or web"));
+                    }
+                });
+            }
             _ => return Err(unknown_option(&option)),
         }
     }
@@ -124,6 +138,7 @@ fn parse_export(
     Ok(Command::Export {
         project,
         output: output.ok_or("export requires --out <directory>")?,
+        target: target.unwrap_or_default(),
     })
 }
 
@@ -224,6 +239,8 @@ fn unknown_option(option: &OsStr) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "delivery")]
+    use super::ExportTarget;
     use super::{Command, parse};
 
     #[test]
@@ -251,8 +268,63 @@ mod tests {
         assert!(parse(["export", ".", "--out", "dist"].map(Into::into)).is_err());
         assert!(matches!(
             parse(["export", ".", "--trusted", "--out", "dist"].map(Into::into)).unwrap(),
-            Command::Export { output, .. } if output.to_str() == Some("dist")
+            Command::Export { output, target: ExportTarget::Host, .. }
+                if output.to_str() == Some("dist")
         ));
+    }
+
+    #[cfg(feature = "delivery")]
+    #[test]
+    fn export_accepts_only_host_or_web_as_an_explicit_target() {
+        let parse_target = |target| {
+            parse(
+                [
+                    "export",
+                    ".",
+                    "--target",
+                    target,
+                    "--out",
+                    "dist",
+                    "--trusted",
+                ]
+                .map(Into::into),
+            )
+        };
+        assert!(matches!(
+            parse_target("host").unwrap(),
+            Command::Export {
+                target: ExportTarget::Host,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_target("web").unwrap(),
+            Command::Export {
+                target: ExportTarget::Web,
+                ..
+            }
+        ));
+        assert!(parse_target("wasm32-unknown-unknown").is_err());
+        assert!(
+            parse(["export", ".", "--target", "web", "--out", "dist"].map(Into::into)).is_err()
+        );
+        assert!(
+            parse(
+                [
+                    "export",
+                    ".",
+                    "--target",
+                    "web",
+                    "--target",
+                    "host",
+                    "--out",
+                    "dist",
+                    "--trusted"
+                ]
+                .map(Into::into),
+            )
+            .is_err()
+        );
     }
 
     #[test]

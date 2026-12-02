@@ -1,6 +1,6 @@
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs, io,
     num::NonZeroU32,
     path::{self, Path, PathBuf},
@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use super::{OutputLine, OutputStream, ProjectTrust, Run};
 
-/// Selects one binary from a package for an incremental Cargo build for the current host.
+/// Selects one binary from a package for an incremental Cargo build.
 #[derive(Debug, Clone, Copy)]
 pub struct BuildRequest<'paths> {
     pub project_dir: &'paths Path,
@@ -21,6 +21,8 @@ pub struct BuildRequest<'paths> {
     pub manifest_path: &'paths Path,
     pub package: &'paths str,
     pub binary: &'paths str,
+    /// Cargo target. Defaults to `host-tuple` regardless of the project's default build target.
+    pub target: Option<&'paths str>,
     pub features: &'paths [&'paths str],
     pub release: bool,
     pub no_default_features: bool,
@@ -35,10 +37,28 @@ impl<'paths> BuildRequest<'paths> {
             manifest_path: Path::new("Cargo.toml"),
             package,
             binary,
+            target: None,
             features: &[],
             release: false,
             no_default_features: false,
             artifact_directory: None,
+        }
+    }
+
+    pub(crate) fn canonical_manifest(&self, directory: &Path) -> Result<PathBuf, BuildError> {
+        let manifest = directory.join(self.manifest_path).canonicalize()?;
+        if !manifest.starts_with(directory) {
+            return Err(BuildError::ManifestOutsideProject);
+        }
+        Ok(manifest)
+    }
+
+    pub(crate) fn append_feature_arguments(&self, arguments: &mut Vec<OsString>) {
+        if self.no_default_features {
+            arguments.push("--no-default-features".into());
+        }
+        if !self.features.is_empty() {
+            arguments.push(format!("--features={}", self.features.join(",")).into());
         }
     }
 }
@@ -162,31 +182,22 @@ pub fn build_interruptible(
         return Err(BuildError::Interrupted);
     }
     let directory = request.project_dir.canonicalize()?;
-    let manifest = directory.join(request.manifest_path).canonicalize()?;
-    if !manifest.starts_with(&directory) {
-        return Err(BuildError::ManifestOutsideProject);
-    }
+    let manifest = request.canonical_manifest(&directory)?;
     let cargo = cargo_executable()?;
-    let mut arguments: Vec<OsString> = [
-        "build",
-        "--message-format=json",
-        "--target=host-tuple",
-        "--manifest-path",
-    ]
-    .map(OsString::from)
-    .into();
-    arguments.push(manifest.as_os_str().to_owned());
-    arguments.push(format!("--package={}", request.package).into());
-    arguments.push(format!("--bin={}", request.binary).into());
+    let target = request.target.unwrap_or("host-tuple");
+    let mut arguments: Vec<OsString> = vec![
+        "build".into(),
+        "--message-format=json".into(),
+        format!("--target={target}").into(),
+        "--manifest-path".into(),
+        manifest.as_os_str().to_owned(),
+        format!("--package={}", request.package).into(),
+        format!("--bin={}", request.binary).into(),
+    ];
     if request.release {
         arguments.push("--release".into());
     }
-    if request.no_default_features {
-        arguments.push("--no-default-features".into());
-    }
-    if !request.features.is_empty() {
-        arguments.push(format!("--features={}", request.features.join(",")).into());
-    }
+    request.append_feature_arguments(&mut arguments);
     let artifact_directory = request
         .artifact_directory
         .map(Path::canonicalize)
@@ -383,10 +394,14 @@ fn diagnostic_code<'input, D: Deserializer<'input>>(
     Ok(Option::<Code>::deserialize(deserializer)?.map(|code| code.code))
 }
 
-fn cargo_executable() -> io::Result<PathBuf> {
+pub(crate) fn cargo_executable() -> io::Result<PathBuf> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let path = Path::new(&cargo);
-    if path.file_name() != Some(cargo.as_os_str()) {
+    program_path(&cargo)
+}
+
+pub(crate) fn program_path(program: &OsStr) -> io::Result<PathBuf> {
+    let path = Path::new(program);
+    if path.file_name() != Some(program) {
         return path::absolute(path);
     }
     let mut name = path.to_path_buf();

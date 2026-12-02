@@ -76,6 +76,8 @@ fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     }
     assert!(project.join("src/bin/nara_schema.rs").is_file());
     assert!(!project.join("src/source.rs").exists());
+    let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
+    assert!(main.contains("RuntimeAssetSource::from_web_preload()?"));
 
     let manifest = super::check_project(&project).unwrap();
     assert_eq!(manifest.project.name, "my-game");
@@ -83,7 +85,9 @@ fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     assert_eq!(manifest.paths.assets, "assets");
     assert!(manifest.window.is_none());
     assert_eq!(manifest.editor.play, EditorPlayMode::External);
-    assert_eq!(manifest.delivery.unwrap().scenes.len(), 1);
+    let delivery = manifest.delivery.unwrap();
+    assert_eq!(delivery.scenes.len(), 1);
+    assert!(delivery.web_features.is_none());
 }
 
 #[test]

@@ -22,21 +22,23 @@ fn artifact(manifest: &Path, binary: &str, kind: &str, executable: &Path) -> Out
 #[test]
 fn uses_cargos_fresh_executable_only_for_the_selected_binary_and_package() {
     let manifest = fs::canonicalize(env::current_exe().unwrap()).unwrap();
-    let executable = manifest.with_file_name("game executable");
     let other = manifest.with_file_name("other");
     let other_manifest = manifest.parent().unwrap();
-    let mut messages = BuildMessages::new(&manifest, "game");
-    for record in [
-        artifact(&manifest, "other", "bin", &other),
-        artifact(&manifest, "game", "example", &other),
-        artifact(other_manifest, "game", "bin", &other),
-        artifact(&manifest, "game", "bin", &executable),
-        artifact(&manifest, "game", "bin", &executable),
-        stdout(json!({ "reason": "build-finished", "success": true })),
-    ] {
-        messages.push(record, &mut |event| panic!("unexpected event: {event:?}"));
+    for name in ["game executable", "game.wasm"] {
+        let executable = manifest.with_file_name(name);
+        let mut messages = BuildMessages::new(&manifest, "game");
+        for record in [
+            artifact(&manifest, "other", "bin", &other),
+            artifact(&manifest, "game", "example", &other),
+            artifact(other_manifest, "game", "bin", &other),
+            artifact(&manifest, "game", "bin", &executable),
+            artifact(&manifest, "game", "bin", &executable),
+            stdout(json!({ "reason": "build-finished", "success": true })),
+        ] {
+            messages.push(record, &mut |event| panic!("unexpected event: {event:?}"));
+        }
+        assert_eq!(messages.finish(ExitStatus::default()).unwrap(), executable);
     }
-    assert_eq!(messages.finish(ExitStatus::default()).unwrap(), executable);
 }
 
 #[test]

@@ -16,6 +16,14 @@ directory. The export builds with `--no-default-features --features desktop` and
 scene and texture. If you change the entry scene, update its asset ID in `[delivery].scenes` in
 `nara.toml` and `ENTRY_SCENE` in `src/main.rs`.
 
+Run `nara export . --target web --out ../my-game-web --trusted` to export for WebGPU. Install the
+`wasm32-unknown-unknown` Rust target and the `wasm-bindgen-cli` version reported by Export. Serve the
+whole output directory over HTTPS or on localhost, for example with
+`python -m http.server --directory ../my-game-web`, then open it in Chromium or Edge with WebGPU
+enabled. The browser preloads `game.npak` before the generated Wasm module starts.
+`[delivery].web_features` can override `[delivery].features` for the web build. Binary-required
+features are included in both builds.
+
 ## Project checks and Schema
 
 Run `nara check .` to validate the project manifest, Cargo package, and source assets. The project

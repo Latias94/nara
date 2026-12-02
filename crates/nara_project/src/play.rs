@@ -22,6 +22,8 @@ pub use build::{
     BuildDiagnostic, BuildError, BuildEvent, BuildRequest, DiagnosticSpan, build,
     build_interruptible,
 };
+#[cfg(feature = "delivery")]
+pub(crate) use build::{cargo_executable, program_path};
 use output::LinePipe;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -192,6 +194,17 @@ pub(crate) fn capture_stdout(
         stdout.and(stderr)
     })?;
     Ok((status, bytes))
+}
+
+#[cfg(feature = "delivery")]
+pub(crate) fn run_tool(
+    directory: &Path,
+    executable: &Path,
+    arguments: &[OsString],
+    stop: impl FnMut() -> bool,
+    mut emit: impl FnMut(OutputLine),
+) -> io::Result<ExitStatus> {
+    Run::spawn(directory, executable, arguments)?.wait(stop, &mut emit)
 }
 
 struct Run {

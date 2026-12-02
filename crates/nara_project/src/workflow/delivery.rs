@@ -1,14 +1,16 @@
-//! Incremental, source-independent game delivery for the current host.
+//! Incremental, source-independent game delivery for the host and web.
 
 mod assets;
 mod publish;
 #[cfg(test)]
 mod tests;
+mod web;
 
 use std::{
     fs,
     io::{self, Write as _},
     path::{self, Path, PathBuf},
+    process::ExitStatus,
 };
 
 use nara_asset::{
@@ -31,13 +33,31 @@ use crate::{
     play::{BuildError, BuildEvent, BuildRequest, ProjectTrust, build_interruptible},
 };
 
-/// File placed beside the standalone executable.
+/// Cooked archive placed beside the host executable or web game.
 pub const GAME_ARCHIVE: &str = "game.npak";
 const PROJECT_STATE: &str = ".nara";
+
+/// The platform for a standalone game export.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ExportTarget {
+    #[default]
+    Host,
+    Web,
+}
+
+impl ExportTarget {
+    fn features(self, profile: &ProjectDelivery) -> &[String] {
+        match self {
+            Self::Host => &profile.features,
+            Self::Web => profile.web_features.as_deref().unwrap_or(&profile.features),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct DeliveryReport {
     pub archive: PathBuf,
+    /// The native executable for a host export or `game_bg.wasm` for a web export.
     pub executable: Option<PathBuf>,
     pub bytes: u64,
     pub assets: usize,
@@ -66,6 +86,38 @@ pub enum DeliveryError {
     DestinationExists(PathBuf),
     #[error("the exported game must have a filename distinct from {GAME_ARCHIVE}")]
     InvalidExecutableName,
+    #[error(
+        "the active Rust toolchain is missing {target}. Run `rustup target add {target}` in the project directory",
+        target = web::TARGET,
+    )]
+    MissingWebTarget,
+    #[error(
+        "expected one wasm-bindgen version in the selected game's web dependencies, found {found}"
+    )]
+    WasmBindgenDependency { found: String },
+    #[error(
+        "wasm-bindgen was not found on PATH. Run `cargo install --locked wasm-bindgen-cli --version {required}`"
+    )]
+    MissingWasmBindgen { required: String },
+    #[error(
+        "the game uses wasm-bindgen {required}, but the CLI reports {installed:?}. Run `cargo install --locked wasm-bindgen-cli --version {required} --force` or put a matching CLI on PATH"
+    )]
+    WasmBindgenVersion { required: String, installed: String },
+    #[error("could not run {tool} for web export: {source}")]
+    WebToolIo {
+        tool: &'static str,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{tool} failed during web export ({status}). See its diagnostics")]
+    WebToolFailed {
+        tool: &'static str,
+        status: ExitStatus,
+    },
+    #[error("Cargo did not report a .wasm artifact for web export: {}", .0.display())]
+    InvalidWasmArtifact(PathBuf),
+    #[error("wasm-bindgen did not produce a nonempty file at {}", .0.display())]
+    IncompleteWebBundle(PathBuf),
     #[error(transparent)]
     Project(#[from] ProjectCheckError),
     #[error(transparent)]
@@ -158,7 +210,20 @@ pub fn cook_project_with_importers(
     mut emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
     let project = project.canonicalize()?;
-    let (profile, mut cooker) = prepare(&project, trust, importers, &mut stop, &mut emit)?;
+    check_stop(&mut stop)?;
+    let manifest = read_project_manifest(&project)?;
+    let profile = manifest
+        .delivery
+        .ok_or(DeliveryError::MissingDeliveryProfile)?;
+    let mut cooker = prepare(
+        &project,
+        &manifest.paths.assets,
+        &profile,
+        trust,
+        importers,
+        &mut stop,
+        &mut emit,
+    )?;
     let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
     let state = project.join(PROJECT_STATE);
     let archive = state.join(GAME_ARCHIVE);
@@ -178,13 +243,66 @@ pub fn export_project(
     stop: impl FnMut() -> bool,
     emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
-    export_project_with_importers(project, output, trust, default_importers()?, stop, emit)
+    export_project_for_target(project, output, ExportTarget::Host, trust, stop, emit)
+}
+
+/// Builds and publishes a release for the host or for a static WebGPU site.
+/// Both targets use the same Cook pipeline. The destination must not exist.
+pub fn export_project_for_target(
+    project: &Path,
+    output: &Path,
+    target: ExportTarget,
+    trust: ProjectTrust,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    export_project_for_target_with_importers(
+        project,
+        output,
+        target,
+        trust,
+        default_importers()?,
+        stop,
+        emit,
+    )
+}
+
+/// Builds and publishes a static WebGPU site with the standard project importers.
+pub fn export_project_web(
+    project: &Path,
+    output: &Path,
+    trust: ProjectTrust,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    export_project_for_target(project, output, ExportTarget::Web, trust, stop, emit)
 }
 
 /// Exports an executable and cooked products using the supplied source importers.
 pub fn export_project_with_importers(
     project: &Path,
     output: &Path,
+    trust: ProjectTrust,
+    importers: ImporterRegistry,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    export_project_for_target_with_importers(
+        project,
+        output,
+        ExportTarget::Host,
+        trust,
+        importers,
+        stop,
+        emit,
+    )
+}
+
+/// Exports a host executable or static WebGPU site using the supplied source importers.
+pub fn export_project_for_target_with_importers(
+    project: &Path,
+    output: &Path,
+    target: ExportTarget,
     trust: ProjectTrust,
     importers: ImporterRegistry,
     mut stop: impl FnMut() -> bool,
@@ -206,30 +324,75 @@ pub fn export_project_with_importers(
     let parent = parent.canonicalize()?;
     let output = parent.join(name);
     let project = project.canonicalize()?;
-    let (profile, mut cooker) = prepare(&project, trust, importers, &mut stop, &mut emit)?;
-    let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
+    check_stop(&mut stop)?;
+    let manifest = read_project_manifest(&project)?;
+    let profile = manifest
+        .delivery
+        .as_ref()
+        .ok_or(DeliveryError::MissingDeliveryProfile)?;
     let package = CargoPackage::read(&project)?;
     let binary = package.default_binary();
-    let features = build_features(&package, binary, &profile.features);
-    let artifacts = tempfile::tempdir_in(&parent)?;
+    let features = build_features(&package, binary, target.features(profile));
     let request = BuildRequest {
         features: &features,
         release: true,
         no_default_features: true,
-        artifact_directory: Some(artifacts.path()),
+        target: (target == ExportTarget::Web).then_some(web::TARGET),
         ..BuildRequest::new(&project, package.name(), binary)
     };
-    let executable = build_interruptible(&request, trust, &mut stop, &mut emit)?;
-    let executable_name = executable
-        .file_name()
-        .filter(|name| {
-            !name
-                .as_encoded_bytes()
-                .eq_ignore_ascii_case(GAME_ARCHIVE.as_bytes())
-        })
-        .ok_or(DeliveryError::InvalidExecutableName)?;
+    let bindgen = if target == ExportTarget::Web {
+        Some(web::preflight(&request, &mut stop, &mut emit)?)
+    } else {
+        None
+    };
+    let mut cooker = prepare(
+        &project,
+        &manifest.paths.assets,
+        profile,
+        trust,
+        importers,
+        &mut stop,
+        &mut emit,
+    )?;
+    let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
+    let artifacts = tempfile::tempdir_in(&parent)?;
     let temporary = tempfile::tempdir_in(&parent)?;
-    fs::copy(&executable, temporary.path().join(executable_name))?;
+    let request = BuildRequest {
+        artifact_directory: Some(artifacts.path()),
+        ..request
+    };
+    let executable_name = match bindgen {
+        None => {
+            let executable = build_interruptible(&request, trust, &mut stop, &mut emit)?;
+            let name = executable
+                .file_name()
+                .filter(|name| {
+                    !name
+                        .as_encoded_bytes()
+                        .eq_ignore_ascii_case(GAME_ARCHIVE.as_bytes())
+                })
+                .ok_or(DeliveryError::InvalidExecutableName)?;
+            fs::copy(&executable, temporary.path().join(name))?;
+            name.to_owned()
+        }
+        Some(bindgen) => {
+            web::stage(
+                &request,
+                temporary.path(),
+                &bindgen,
+                trust,
+                &mut stop,
+                &mut emit,
+            )?;
+            let title = manifest
+                .window
+                .as_ref()
+                .and_then(|window| window.title.as_deref())
+                .unwrap_or(&manifest.project.name);
+            web::write_page(temporary.path(), title)?;
+            web::GAME_WASM.into()
+        }
+    };
     let archive = fs::File::create_new(temporary.path().join(GAME_ARCHIVE))?;
     let bytes = write_archive(&pack, &archive)?;
     drop(archive);
@@ -252,33 +415,24 @@ pub fn export_project_with_importers(
 
 fn prepare(
     project: &Path,
+    asset_root: &str,
+    profile: &ProjectDelivery,
     trust: ProjectTrust,
     importers: ImporterRegistry,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
-) -> Result<(ProjectDelivery, Cooker), DeliveryError> {
+) -> Result<Cooker, DeliveryError> {
     check_stop(stop)?;
-    let manifest = read_project_manifest(project)?;
-    let profile = manifest
-        .delivery
-        .ok_or(DeliveryError::MissingDeliveryProfile)?;
     let project_schemas = if profile.scenes.is_empty() && profile.assets.is_empty() {
         ComponentSchemaCatalog::default()
     } else {
-        load_schemas(project, &profile, trust, stop, emit)?
+        load_schemas(project, profile, trust, stop, emit)?
     };
     let scan_mode = match trust {
         ProjectTrust::Trusted => AssetScanMode::Discover,
         ProjectTrust::Untrusted => AssetScanMode::ReadOnly,
     };
-    let cooker = Cooker::open(
-        project,
-        &manifest.paths.assets,
-        scan_mode,
-        project_schemas,
-        importers,
-    )?;
-    Ok((profile, cooker))
+    Cooker::open(project, asset_root, scan_mode, project_schemas, importers)
 }
 
 fn load_schemas(
