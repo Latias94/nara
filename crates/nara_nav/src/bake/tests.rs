@@ -158,7 +158,7 @@ fn voxel_bounds_distinguish_empty_grids_from_elevation_overflow() {
     };
     for extent in [Vec3::new(0.01, 1.0, 1.0), Vec3::new(1.0, 1.0, 0.01)] {
         assert!(matches!(
-            settings.config(Aabb3d::new(Vec3::ZERO, extent)),
+            settings.config(Aabb3d::new([0.0; 3], extent.to_array())),
             Err(NavBakeError::Empty)
         ));
     }
@@ -166,8 +166,8 @@ fn voxel_bounds_distinguish_empty_grids_from_elevation_overflow() {
     let cell_height = 0.0625;
     let top = 65_000.0 * cell_height - settings.agent_height - cell_height;
     let bounds = |y| Aabb3d {
-        min: Vec3::ZERO,
-        max: Vec3::new(1.0, y, 1.0),
+        min: [0.0; 3].into(),
+        max: [1.0, y, 1.0].into(),
     };
     assert!(settings.config(bounds(top)).is_ok());
     assert!(matches!(
@@ -178,7 +178,7 @@ fn voxel_bounds_distinguish_empty_grids_from_elevation_overflow() {
 
 #[test]
 fn clearance_requires_three_voxels_and_a_step_below_agent_height() {
-    let bounds = Aabb3d::new(Vec3::ZERO, Vec3::ONE);
+    let bounds = Aabb3d::new([0.0; 3], [1.0; 3]);
     let settings = NavBakeSettings {
         agent_radius: 0.25,
         agent_height: 3.0 / 16.0,

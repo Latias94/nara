@@ -286,9 +286,14 @@ fn collision_messages_survive_every_fixed_tick_of_a_catch_up_frame() {
 #[test]
 fn ccd_can_be_enabled_and_removed_on_a_live_projectile() {
     let mut app = physics_app();
-    app.world_mut().unwrap().spawn(Collider2d::Box {
-        half_extents: Vec2::new(0.025, 2.0),
-    });
+    // Fast dynamic bodies sweep static colliders automatically in Rapier 0.36; use a kinematic
+    // thin obstacle so toggling Ccd2d distinguishes continuous vs discrete stepping.
+    app.world_mut().unwrap().spawn((
+        RigidBody2d::Kinematic,
+        Collider2d::Box {
+            half_extents: Vec2::new(0.025, 2.0),
+        },
+    ));
     let projectile = app
         .world_mut()
         .unwrap()

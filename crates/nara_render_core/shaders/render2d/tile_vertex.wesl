@@ -12,8 +12,7 @@ struct TileView {
 };
 
 @if(TILE_IMMEDIATE)
-// Build-time lowering converts this WESL 0.3 placeholder to Naga 30's immediate address space.
-var<private> tile_view: TileView;
+var<immediate> tile_view: TileView;
 @else
 @group(2) @binding(0) var<uniform> tile_view: TileView;
 

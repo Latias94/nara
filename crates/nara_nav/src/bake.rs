@@ -200,10 +200,11 @@ impl NavBakeGeometry {
     pub fn bake(self, settings: NavBakeSettings) -> Result<NavMeshAsset, NavBakeError> {
         let polygons = self.build_polygons(settings)?;
         let scale = Vec3::new(polygons.cell_size, polygons.cell_height, polygons.cell_size);
+        let origin = Vec3::from_array(polygons.aabb.min.to_array());
         let vertices = polygons
             .vertices
             .iter()
-            .map(|vertex| polygons.aabb.min + vertex.as_vec3() * scale)
+            .map(|vertex| origin + Vec3::from_array(vertex.as_vec3().to_array()) * scale)
             .collect();
         // Recast triangulates the contours with three vertices per polygon. Shared indices
         // already describe both sides of every portal, including edges between regions.
@@ -217,8 +218,16 @@ impl NavBakeGeometry {
         }
         let mut mesh = TriMesh {
             area_types: vec![AreaType::NOT_WALKABLE; self.indices.len()],
-            vertices: self.vertices,
-            indices: self.indices,
+            vertices: self
+                .vertices
+                .into_iter()
+                .map(|vertex| vertex.to_array().into())
+                .collect(),
+            indices: self
+                .indices
+                .into_iter()
+                .map(|triangle| triangle.to_array().into())
+                .collect(),
         };
         let config = settings.config(mesh.compute_aabb().ok_or(NavBakeError::Empty)?)?;
         mesh.mark_walkable_triangles(config.walkable_slope_angle);

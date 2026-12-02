@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 bevy_ecs = { workspace = true, optional = true }
-bevy_platform = { version = "=0.20.0", optional = true, default-features = false, features = ["std"] }
+bevy_platform = { workspace = true, optional = true, features = ["std"] }
 nara_app = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 raw-window-handle = { workspace = true, optional = true }
@@ -20,7 +20,7 @@ nara_input = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-bevy_platform = { version = "=0.20.0", optional = true, default-features = false, features = ["web"] }
+bevy_platform = { workspace = true, optional = true, features = ["web"] }
 js-sys = { version = "0.3", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 web-sys = { version = "0.3", optional = true, features = [

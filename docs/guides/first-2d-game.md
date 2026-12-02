@@ -1,6 +1,6 @@
 # Your first 2D game
 
-From the Nara checkout, create a standalone Cargo workspace using Rust 1.95 or newer. Its scene
+From the Nara checkout, create a standalone Cargo workspace using Rust 1.97.1 or newer. Its scene
 is loaded from RON and displays a rotating sprite driven by a Rust system.
 
 ```text

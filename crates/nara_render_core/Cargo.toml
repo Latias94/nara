@@ -7,11 +7,11 @@ license.workspace = true
 
 [dependencies]
 bcdec_rs = { version = "=0.2.1", optional = true }
-bevy_platform = { version = "=0.20.0", optional = true }
+bevy_platform = { workspace = true, optional = true, features = ["std"] }
 blake3.workspace = true
 bytemuck = { workspace = true, optional = true }
 encase = { workspace = true, optional = true }
-glam = { workspace = true, optional = true, features = ["encase-012"] }
+glam = { workspace = true, optional = true, features = ["encase-013"] }
 naga = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset.workspace = true
@@ -28,7 +28,7 @@ wgpu = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-bevy_platform = { version = "=0.20.0", features = ["web"], optional = true }
+bevy_platform = { workspace = true, features = ["std", "web"], optional = true }
 js-sys = { version = "0.3", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }

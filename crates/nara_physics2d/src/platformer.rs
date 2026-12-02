@@ -5,13 +5,12 @@ use std::{
 
 use nara_core::Vec2;
 use rapier2d::{
-    control::{CharacterAutostep, CharacterLength, KinematicCharacterController},
     math::{Pose, Vector},
     parry::{
         bounding_volume::BoundingVolume,
-        query::{ShapeCastOptions, cast_shapes, contact},
+        query::{ShapeCastHit, ShapeCastOptions, cast_shapes, contact},
     },
-    prelude::{Collider, ColliderHandle, QueryPipeline, Shape, SharedShape},
+    prelude::{Collider, ColliderHandle, QueryFilterFlags, QueryPipeline, Shape, SharedShape},
 };
 
 use crate::{
@@ -27,6 +26,10 @@ const GROUND_PREDICTION: f32 = 0.05;
 // One-way support is limited to normals within 45 degrees of up.
 const ONE_WAY_GROUND_DOT: f32 = FRAC_1_SQRT_2;
 const ONE_WAY_EPSILON: f32 = 1.0e-5;
+const NORMAL_NUDGE: f32 = 1.0e-4;
+const SWEEP_MIN_STEP: f32 = 1.0e-5;
+const SLOPE_EPSILON: f32 = 1.0e-5;
+const MAX_SWEEP_ITERS: usize = 20;
 
 /// Optional automatic traversal of small steps.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,23 +113,6 @@ impl PlatformerCharacter {
             config,
         })
     }
-
-    fn controller(&self) -> KinematicCharacterController {
-        KinematicCharacterController {
-            up: native_vector(self.config.up),
-            offset: CharacterLength::Absolute(self.config.margin),
-            max_slope_climb_angle: self.config.max_slope_climb_angle,
-            min_slope_slide_angle: self.config.min_slope_slide_angle,
-            autostep: self.config.autostep.map(|step| CharacterAutostep {
-                max_height: CharacterLength::Absolute(step.max_height),
-                min_width: CharacterLength::Absolute(step.min_width),
-                include_dynamic_bodies: step.include_dynamic_bodies,
-            }),
-            // Probe both solid and one-way geometry before picking a surface to snap to.
-            snap_to_ground: None,
-            ..Default::default()
-        }
-    }
 }
 
 /// The outcome of a platformer movement query.
@@ -147,17 +133,14 @@ pub struct PlatformerMovement {
 }
 
 impl PlatformerMovement {
-    fn record_solid(&mut self, normal: Vector, controller: &KinematicCharacterController) {
+    fn record_solid(&mut self, normal: Vector, up: Vector, max_slope_climb_angle: f32) {
         self.collision_count += 1;
-        let facing = normal.dot(controller.up);
+        let facing = normal.dot(up);
         if facing < -GROUND_DOT {
             self.hit_ceiling = true;
         } else {
             let angle = facing.clamp(-1.0, 1.0).acos();
-            if self.wall_normal.is_none()
-                && angle > 0.0
-                && angle >= controller.max_slope_climb_angle
-            {
+            if self.wall_normal.is_none() && angle > 0.0 && angle >= max_slope_climb_angle {
                 self.wall_normal = Some(scene_vector(normal));
             }
         }
@@ -275,20 +258,18 @@ impl<'a> PlatformerSweep<'a> {
         desired: Vector,
         seconds: f32,
     ) -> Result<PlatformerMovement, PhysicsError> {
-        let controller = self.character.controller();
-        let up = controller.up;
+        let up = native_vector(self.character.config.up);
         let margin = self.character.config.margin;
-        let probe = cast_options(margin + controller.normal_nudge_factor, GROUND_PREDICTION);
+        let probe = cast_options(margin + NORMAL_NUDGE, GROUND_PREDICTION);
         let starting_ground = self.ground_hit(&pose, probe, None);
         let mut result = PlatformerMovement::default();
-        let (mut translation, landed) =
-            self.sweep_movement(&controller, pose, desired, &mut result);
+        let (mut translation, landed) = self.sweep_movement(pose, desired, &mut result);
         let desired_up = desired.dot(up);
         let moved_up = translation.dot(up);
         let taking_off = !landed && desired_up > 0.0 && moved_up > 0.0;
         let mut ground = None;
         if desired_up <= 0.0
-            && moved_up <= 0.0
+            && moved_up <= NORMAL_NUDGE + SWEEP_MIN_STEP
             && let Some(snap) = self.character.config.snap_to_ground
             && starting_ground.is_some()
             && let Some(hit) = self.ground_hit(
@@ -321,8 +302,7 @@ impl<'a> PlatformerSweep<'a> {
             let obstacles = self.without_collider(support.collider);
             // The support moves with the character during this sweep. Its old pose would block
             // descending lifts, so sweep against other obstacles and probe it in its own frame.
-            let (carried, carried_landed) =
-                obstacles.sweep_movement(&controller, end, carry, &mut result);
+            let (carried, carried_landed) = obstacles.sweep_movement(end, carry, &mut result);
             translation += carried;
             if !taking_off || carried_landed {
                 let carried_end = Pose::from_translation(carried) * end;
@@ -358,13 +338,12 @@ impl<'a> PlatformerSweep<'a> {
 
     fn sweep_movement(
         &self,
-        controller: &KinematicCharacterController,
         pose: Pose,
         desired: Vector,
         result: &mut PlatformerMovement,
     ) -> (Vector, bool) {
-        let up = controller.up;
-        match self.sweep_solids(controller, pose, desired, result) {
+        let up = native_vector(self.character.config.up);
+        match self.sweep_solids(pose, desired, result) {
             SweepMovement::Complete {
                 translation,
                 solid_grounded,
@@ -387,16 +366,12 @@ impl<'a> PlatformerSweep<'a> {
                 let climb = tangent * fraction;
                 let landing_pose = Pose::from_translation(translation) * pose;
                 // Solid deflection can send the slide back into one-way support.
-                let climbed = self
-                    .sweep_solids(controller, landing_pose, climb, result)
-                    .translation();
+                let climbed = self.sweep_solids(landing_pose, climb, result).translation();
                 let mut translation = translation + climbed;
                 if fraction < 1.0 && climbed.dot(up) + ONE_WAY_EPSILON >= rise_to_top {
                     let top_pose = Pose::from_translation(translation) * pose;
                     let across = lateral - climb.reject_from_normalized(up);
-                    translation += self
-                        .sweep_solids(controller, top_pose, across, result)
-                        .translation();
+                    translation += self.sweep_solids(top_pose, across, result).translation();
                 }
                 (translation, true)
             }
@@ -405,52 +380,202 @@ impl<'a> PlatformerSweep<'a> {
 
     fn sweep_solids(
         &self,
-        controller: &KinematicCharacterController,
         pose: Pose,
         desired: Vector,
         result: &mut PlatformerMovement,
     ) -> SweepMovement {
+        let config = self.character.config;
+        let up = native_vector(config.up);
+        let shape = self.character.shape.as_ref();
+        let mut translation = Vector::ZERO;
+        let mut remaining = desired;
         let mut previous = Vector::ZERO;
-        let mut landing = None;
         let mut solid_grounded = false;
-        let movement = controller.move_shape(
-            // This sweep handles geometry only. Apply the selected support's motion separately.
-            0.0,
-            &self.solids,
-            self.character.shape.as_ref(),
-            &pose,
-            desired,
-            |hit| {
-                if landing.is_some() {
-                    return;
-                }
-                landing = self.one_way_landing(
-                    pose,
-                    previous,
-                    hit.translation_applied,
-                    hit.translation_remaining,
-                );
-                previous = hit.translation_applied;
-                if landing.is_none() {
-                    let normal = hit.hit.normal1;
-                    // Contact grounds a landing. Rapier's ground prediction can still see
-                    // the starting platform during a short takeoff.
-                    solid_grounded |= normal.dot(controller.up) >= GROUND_DOT;
-                    result.record_solid(normal, controller);
-                }
-            },
-        );
-        let landing = landing
-            .or_else(|| self.one_way_landing(pose, previous, movement.translation, Vector::ZERO));
-        if let Some(landing) = landing {
+
+        for _ in 0..MAX_SWEEP_ITERS {
+            let dist = remaining.length();
+            if dist <= SWEEP_MIN_STEP {
+                break;
+            }
+            let dir = remaining / dist;
+            let current_pose = Pose::from_translation(translation) * pose;
+            let Some((handle, hit)) = self.solids.cast_shape(
+                &current_pose,
+                dir,
+                shape,
+                cast_options(config.margin, dist),
+            ) else {
+                translation += remaining;
+                break;
+            };
+
+            let allowed = dir * hit.time_of_impact;
+            translation += allowed;
+            remaining -= allowed;
+            if let Some(landing) = self.one_way_landing(pose, previous, translation, remaining) {
+                result.collision_count += 1;
+                return landing;
+            }
+            previous = translation;
+
+            let hit_pose = Pose::from_translation(translation) * pose;
+            let normal = self.refine_hit_normal(handle, &hit, &hit_pose, dir);
+            solid_grounded |= normal.dot(up) >= GROUND_DOT;
+            result.record_solid(normal, up, config.max_slope_climb_angle);
+
+            let facing = normal.dot(up);
+            let angle = facing.clamp(-1.0, 1.0).acos();
+            let is_ceiling = facing < -GROUND_DOT;
+            let is_wall = angle >= config.max_slope_climb_angle && !is_ceiling;
+            let is_nonslip_slope = angle <= config.min_slope_slide_angle;
+
+            if is_wall && self.try_autostep(handle, &hit_pose, up, &mut translation, &mut remaining)
+            {
+                previous = translation;
+                continue;
+            }
+
+            remaining =
+                slide_along_surface(desired, remaining, normal, up, is_wall, is_nonslip_slope);
+        }
+
+        if let Some(landing) = self.one_way_landing(pose, previous, translation, Vector::ZERO) {
             result.collision_count += 1;
             landing
         } else {
             SweepMovement::Complete {
-                translation: movement.translation,
+                translation,
                 solid_grounded,
             }
         }
+    }
+
+    fn refine_hit_normal(
+        &self,
+        handle: ColliderHandle,
+        hit: &ShapeCastHit,
+        hit_pose: &Pose,
+        dir: Vector,
+    ) -> Vector {
+        let base = hit.normal1.try_normalize().unwrap_or(hit.normal1);
+        let Some(collider) = self.solids.colliders.get(handle) else {
+            return base;
+        };
+        let collider_pose = *collider.position();
+        let (part_pose, part_shape): (Pose, &dyn Shape) =
+            if let Some(compound) = collider.shape().as_compound() {
+                let Some((local_pose, sub)) = compound.shapes().get(hit.subshape1 as usize) else {
+                    return base;
+                };
+                (collider_pose * *local_pose, sub.as_ref())
+            } else {
+                (collider_pose, collider.shape())
+            };
+        let margin = self.character.config.margin;
+        let Ok(Some(found)) = contact(
+            &part_pose,
+            part_shape,
+            hit_pose,
+            self.character.shape.as_ref(),
+            margin + 2.0e-3,
+        ) else {
+            return base;
+        };
+        if found.dist > margin + 1.0e-3 {
+            return base;
+        }
+        // `parry2d::query::contact` already returns `normal1` in world space.
+        let Some(refined) = found.normal1.try_normalize() else {
+            return base;
+        };
+        if refined.dot(dir) < 0.0 && refined.dot(base) >= 0.9 {
+            refined
+        } else {
+            base
+        }
+    }
+
+    fn try_autostep(
+        &self,
+        stair_handle: ColliderHandle,
+        character_pos: &Pose,
+        up: Vector,
+        translation: &mut Vector,
+        remaining: &mut Vector,
+    ) -> bool {
+        let Some(autostep) = self.character.config.autostep else {
+            return false;
+        };
+        let margin = self.character.config.margin;
+        let max_height = autostep.max_height + margin;
+        let min_width = autostep.min_width + margin;
+        let mut queries = self.solids;
+        if !autostep.include_dynamic_bodies {
+            if queries
+                .colliders
+                .get(stair_handle)
+                .and_then(|co| co.parent())
+                .and_then(|body| queries.bodies.get(body))
+                .is_some_and(|body| body.is_dynamic())
+            {
+                return false;
+            }
+            queries.filter.flags |= QueryFilterFlags::EXCLUDE_DYNAMIC;
+        }
+        let Some(horizontal_dir) = (*remaining - up * remaining.dot(up)).try_normalize() else {
+            return false;
+        };
+        let shape = self.character.shape.as_ref();
+        if queries
+            .cast_shape(character_pos, up, shape, cast_options(margin, max_height))
+            .is_some()
+        {
+            return false;
+        }
+        let shifted = Pose::from_parts(
+            character_pos.translation + up * max_height,
+            character_pos.rotation,
+        );
+        if queries
+            .cast_shape(
+                &shifted,
+                horizontal_dir,
+                shape,
+                cast_options(margin, min_width),
+            )
+            .is_some()
+        {
+            return false;
+        }
+        let landing_probe = Pose::from_parts(
+            shifted.translation + horizontal_dir * min_width,
+            shifted.rotation,
+        );
+        let Some((drop_handle, hit)) =
+            queries.cast_shape(&landing_probe, -up, shape, cast_options(margin, max_height))
+        else {
+            return false;
+        };
+        let step_height = max_height - hit.time_of_impact;
+        if step_height <= SWEEP_MIN_STEP {
+            return false;
+        }
+        let drop_pose = Pose::from_translation(-up * hit.time_of_impact) * landing_probe;
+        let hit_normal = self.refine_hit_normal(drop_handle, &hit, &drop_pose, -up);
+        let vertical_rem = up * remaining.dot(up);
+        let horizontal_rem = *remaining - vertical_rem;
+        let slope_motion =
+            project_tangent(horizontal_rem, hit_normal) + project_tangent(vertical_rem, hit_normal);
+        let angle = hit_normal.dot(up).clamp(-1.0, 1.0).acos();
+        if slope_motion.dot(up) >= 0.0 && angle > self.character.config.max_slope_climb_angle {
+            return false;
+        }
+        let step = up * step_height;
+        *remaining -= step;
+        let horizontal_nudge = horizontal_dir * horizontal_dir.dot(*remaining).min(min_width);
+        *remaining -= horizontal_nudge;
+        *translation += step + horizontal_nudge;
+        true
     }
 
     fn one_way_landing(
@@ -606,6 +731,49 @@ impl<'a> PlatformerSweep<'a> {
         }
         nearest
     }
+}
+
+fn project_tangent(vector: Vector, normal: Vector) -> Vector {
+    let (vx, vy) = (f64::from(vector.x), f64::from(vector.y));
+    let (nx, ny) = (f64::from(normal.x), f64::from(normal.y));
+    let n2 = nx * nx + ny * ny;
+    if n2 <= f64::EPSILON {
+        return vector;
+    }
+    let dot = (vx * nx + vy * ny) / n2;
+    if dot < 0.0 {
+        Vector::new((vx - dot * nx) as f32, (vy - dot * ny) as f32)
+    } else {
+        vector
+    }
+}
+
+fn slide_along_surface(
+    desired: Vector,
+    remaining: Vector,
+    normal: Vector,
+    up: Vector,
+    is_wall: bool,
+    is_nonslip_slope: bool,
+) -> Vector {
+    let slide = project_tangent(remaining, normal);
+    let horiz_input = desired - up * desired.dot(up);
+    let horiz_slide = project_tangent(horiz_input, normal);
+    let eps = SLOPE_EPSILON * remaining.length().max(1.0);
+    let horiz_eps = SLOPE_EPSILON * horiz_input.length().max(1.0);
+    let climbing = slide.dot(up) > eps;
+    let climbing_intent = desired.dot(up) > SLOPE_EPSILON;
+    let slipping = slide.dot(up) < -eps;
+    let slipping_intent = horiz_slide.dot(up) < -horiz_eps;
+
+    let allowed = if (is_wall && climbing && !climbing_intent)
+        || (is_nonslip_slope && slipping && !slipping_intent)
+    {
+        normal * remaining.dot(normal).max(0.0)
+    } else {
+        slide
+    };
+    allowed + normal * NORMAL_NUDGE
 }
 
 fn cast_options(margin: f32, distance: f32) -> ShapeCastOptions {

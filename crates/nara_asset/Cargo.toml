@@ -9,7 +9,7 @@ license.workspace = true
 blake3.workspace = true
 block_compression = { version = "=0.11.0", default-features = false, features = ["bc15", "bc7"], optional = true }
 image = { workspace = true, optional = true }
-lz4_flex = { version = "0.13", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"], optional = true }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"], optional = true }
 nara_app = { workspace = true, optional = true }
 nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
@@ -19,7 +19,7 @@ thiserror.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-zstd = { version = "0.13", default-features = false, optional = true }
+zstd = { version = "0.14", default-features = false, optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 ruzstd = { version = "0.9", optional = true }

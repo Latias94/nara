@@ -4,9 +4,10 @@ use rapier2d::prelude::{LockedAxes, PhysicsWorld, RigidBody, RigidBodyHandle};
 
 use crate::{PhysicsError, native_vector, nonnegative_finite, scene_vector};
 
-/// Enables continuous collision detection for a dynamic [`crate::RigidBody2d`].
+/// Enables full continuous collision detection for a dynamic [`crate::RigidBody2d`].
 ///
-/// Use it for fast bodies that can cross thin obstacles in one step. Adding or removing the
+/// Fast dynamic bodies already sweep static colliders automatically; adding this component upgrades
+/// the body to also sweep kinematic and dynamic obstacles across a step. Adding or removing the
 /// component changes the setting at the next fixed step.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Ccd2d;

@@ -6,7 +6,10 @@ use std::{
 };
 
 use nara::{
-    app::{App, RuntimeControl, RuntimeControlRequestResult, RuntimeControlStatus, RuntimeControlTicket, RuntimeInstance},
+    app::{
+        App, RuntimeControl, RuntimeControlRequestResult, RuntimeControlStatus,
+        RuntimeControlTicket, RuntimeInstance,
+    },
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentationDriver},
     winit::{WinitControlFlow, WinitRunProgress, WinitRunner},
 };
@@ -37,7 +40,10 @@ pub(crate) fn run(app: App) -> GameResult<()> {
     let mut pending = None::<(Command, RuntimeControlTicket)>;
     let protocol = (|| -> GameResult<()> {
         loop {
-            if input.as_ref().is_some_and(|input| input.reader.is_finished()) {
+            if input
+                .as_ref()
+                .is_some_and(|input| input.reader.is_finished())
+            {
                 session.request_close();
                 session.execute();
                 break;
@@ -50,8 +56,12 @@ pub(crate) fn run(app: App) -> GameResult<()> {
                         pending = None;
                         if progress == WinitRunProgress::Running {
                             match command.control {
-                                RuntimeControl::Pause => session.set_control_flow(WinitControlFlow::Wait)?,
-                                RuntimeControl::Resume => session.set_control_flow(WinitControlFlow::Poll)?,
+                                RuntimeControl::Pause => {
+                                    session.set_control_flow(WinitControlFlow::Wait)?
+                                }
+                                RuntimeControl::Resume => {
+                                    session.set_control_flow(WinitControlFlow::Poll)?
+                                }
                                 RuntimeControl::StepFixedTick
                                 | RuntimeControl::Stop
                                 | RuntimeControl::RetryClose => {}
@@ -61,7 +71,10 @@ pub(crate) fn run(app: App) -> GameResult<()> {
                     }
                     status => {
                         pending = None;
-                        eprintln!("editor control {:?} did not complete: {status:?}", command.control);
+                        eprintln!(
+                            "editor control {:?} did not complete: {status:?}",
+                            command.control
+                        );
                     }
                 }
             }
@@ -72,9 +85,11 @@ pub(crate) fn run(app: App) -> GameResult<()> {
             }
             if !ready {
                 let world = session.runtime().world();
-                if !world.resource::<DesktopPresentation>().latest().is_some_and(|frame| {
-                    frame.direct_surface && frame.world_instances > 0
-                }) {
+                if !world
+                    .resource::<DesktopPresentation>()
+                    .latest()
+                    .is_some_and(|frame| frame.direct_surface && frame.world_instances > 0)
+                {
                     continue;
                 }
                 report("ready")?;
@@ -84,9 +99,14 @@ pub(crate) fn run(app: App) -> GameResult<()> {
                 && let Ok(command) = input.commands.try_recv()
             {
                 match session.request_control(command.control) {
-                    RuntimeControlRequestResult::Accepted(ticket) => pending = Some((command, ticket)),
+                    RuntimeControlRequestResult::Accepted(ticket) => {
+                        pending = Some((command, ticket))
+                    }
                     RuntimeControlRequestResult::Rejected(reason) => {
-                        eprintln!("editor control {:?} was rejected: {reason:?}", command.control);
+                        eprintln!(
+                            "editor control {:?} was rejected: {reason:?}",
+                            command.control
+                        );
                     }
                 }
             }
@@ -97,7 +117,9 @@ pub(crate) fn run(app: App) -> GameResult<()> {
         session.request_close();
         session.execute();
     }
-    let retired = session.into_retired().map_err(|_| "could not finish retiring the Relay Vault window")?;
+    let retired = session
+        .into_retired()
+        .map_err(|_| "could not finish retiring the Relay Vault window")?;
     protocol?;
     retired.result?;
     Ok(())
@@ -116,11 +138,13 @@ impl EditorInput {
             return Ok(None);
         }
         let (sender, commands) = mpsc::sync_channel(16);
-        let reader = thread::Builder::new().name("editor-control-stdin".into()).spawn(move || {
-            if let Err(error) = read_commands(stdin.lock(), sender) {
-                eprintln!("could not read editor controls: {error}");
-            }
-        })?;
+        let reader = thread::Builder::new()
+            .name("editor-control-stdin".into())
+            .spawn(move || {
+                if let Err(error) = read_commands(stdin.lock(), sender) {
+                    eprintln!("could not read editor controls: {error}");
+                }
+            })?;
         Ok(Some(Self { commands, reader }))
     }
 }
@@ -172,9 +196,15 @@ mod tests {
     #[test]
     fn only_complete_protocol_commands_are_admitted() -> io::Result<()> {
         let (sender, receiver) = mpsc::sync_channel(3);
-        read_commands(&b"pause\r\nstep extra\n\xff\nstep\nresume\npause"[..], sender)?;
+        read_commands(
+            &b"pause\r\nstep extra\n\xff\nstep\nresume\npause"[..],
+            sender,
+        )?;
         assert_eq!(
-            receiver.into_iter().map(|command| (command.control, command.reply)).collect::<Vec<_>>(),
+            receiver
+                .into_iter()
+                .map(|command| (command.control, command.reply))
+                .collect::<Vec<_>>(),
             [
                 (RuntimeControl::Pause, "paused"),
                 (RuntimeControl::StepFixedTick, "stepped"),

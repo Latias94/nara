@@ -1177,3 +1177,111 @@ fn jump_timers_expire_consume_all_windows_and_replay_deterministically() {
     assert!(!disabled.tick(step, true, false));
     assert!(disabled.tick(step, true, true));
 }
+
+#[test]
+fn rotated_23_degree_ramp_stays_climbable_without_double_rotating_normal() {
+    let mut app = physics_app();
+    let angle = 23.0_f32.to_radians();
+    app.world_mut().unwrap().spawn((
+        Collider2d::Box {
+            half_extents: Vec2::new(4.0, 0.25),
+        },
+        Transform2d {
+            translation: Vec2::new(0.0, -0.25),
+            rotation: angle,
+            ..Default::default()
+        },
+    ));
+    app.step_fixed(STEP).unwrap();
+
+    let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
+    let normal = Vec2::new(-angle.sin(), angle.cos());
+    let start = Vec2::new(0.0, -0.25) + normal * (0.25 + 0.25 + 0.01);
+    let motion = move_at(&app, &character, start, Vec2::new(0.4, -0.02));
+    assert!(
+        motion.grounded && motion.wall_normal.is_none(),
+        "{motion:?}"
+    );
+    assert!(
+        motion.translation.x > 0.30 && motion.translation.y > 0.10,
+        "{motion:?}"
+    );
+    let actual_slope = (motion.translation.y / motion.translation.x).atan();
+    assert!(
+        (actual_slope - angle).abs() < 0.05,
+        "actual={actual_slope}, expected={angle}"
+    );
+}
+
+#[test]
+fn autostep_does_not_embed_into_thin_curb_over_a_drop() {
+    let mut app = physics_app();
+    // Thin 0.15-tall, 0.04-wide curb at x=0.50 with empty drop behind it.
+    app.world_mut().unwrap().spawn((
+        Collider2d::Box {
+            half_extents: Vec2::new(0.02, 0.075),
+        },
+        Transform2d::from_xy(0.50, 0.075),
+    ));
+    app.step_fixed(STEP).unwrap();
+
+    let shape = Collider2d::Box {
+        half_extents: Vec2::new(0.20, 0.25),
+    };
+    let character = PlatformerCharacter::new(
+        shape,
+        PlatformerConfig {
+            autostep: Some(PlatformerAutostep {
+                max_height: 0.25,
+                min_width: 0.50,
+                include_dynamic_bodies: false,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Character right edge starts at 0.47 (0.01 margin from curb left edge at 0.48).
+    let start = Vec2::new(0.27, 0.26);
+    let motion = move_at(&app, &character, start, Vec2::new(0.10, 0.0));
+    assert!(
+        motion.translation.x < 0.01 && motion.wall_normal.is_some(),
+        "character must stop at thin curb over a drop instead of penetrating it: {motion:?}"
+    );
+}
+
+#[test]
+fn snap_to_ground_works_when_walking_off_a_flat_floor_with_downward_gravity() {
+    let mut app = physics_app();
+    app.world_mut().unwrap().spawn((
+        Collider2d::Box {
+            half_extents: Vec2::new(1.0, 0.25),
+        },
+        Transform2d::from_xy(0.0, -0.25),
+    ));
+    app.world_mut().unwrap().spawn((
+        Collider2d::Box {
+            half_extents: Vec2::new(2.0, 0.25),
+        },
+        Transform2d::from_xy(3.0, -0.45),
+    ));
+    app.step_fixed(STEP).unwrap();
+
+    let character = PlatformerCharacter::new(
+        CIRCLE,
+        PlatformerConfig {
+            snap_to_ground: Some(0.30),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let motion = move_at(
+        &app,
+        &character,
+        Vec2::new(0.8, 0.26),
+        Vec2::new(1.2, -0.01),
+    );
+    assert!(
+        motion.grounded && motion.translation.y < -0.15,
+        "{motion:?}"
+    );
+}

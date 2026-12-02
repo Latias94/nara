@@ -18,7 +18,7 @@ Organize Nara around the headless core, game runtime, and project and editor lay
   Require one `wgpu` package identity per lockfile. Run
   `cargo tree --locked --workspace --all-features --invert wgpu --depth 1` to detect an ambiguous
   package selection and list the workspace packages that use WGPU.
-- Build the stock shader library with WESL 0.3 in `nara_render_core` and embed validated WGSL.
+- Build the stock shader library with WESL 0.6 in `nara_render_core` and embed validated WGSL.
   Cook and development source mounts enable `shader-wesl`. Standalone game profiles keep the
   WESL compiler out of their linked dependency graphs. Code-first games can opt in explicitly.
 - `nav-3d` links the cooked `nara_nav` runtime. `full-3d` includes it, and `3d` projects can opt in.

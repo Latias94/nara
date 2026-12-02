@@ -61,7 +61,9 @@ pub(super) fn install(app: &mut App) -> Result<(), Box<dyn Error>> {
     } = world.resource::<Run>().actors;
     world
         .run_system_once(propagate_spatial_3d)
-        .map_err(|error| format!("could not propagate the vault's authored transforms: {error:?}"))?;
+        .map_err(|error| {
+            format!("could not propagate the vault's authored transforms: {error:?}")
+        })?;
     let parts = Parts::new()?;
     let structure = world
         .spawn((Name::new("Vault structure"), Transform3d::default()))

@@ -178,6 +178,27 @@ fn mutually_published_project_modules_fail_before_following_the_reexport() {
 }
 
 #[test]
+fn project_imports_remain_local_under_wesl_visibility_rules() {
+    let entry = WeslSource::new(
+        "fx/main.wesl",
+        "import super::bridge::shade;\n@fragment fn main() -> @location(0) vec4f { return shade(); }",
+    );
+    for (import, diagnostic) in [
+        ("import", "visibility"),
+        ("public import", "`public import` is not supported"),
+    ] {
+        let error = compile_wesl(entry, |path, _| {
+            assert_eq!(path, "fx/bridge.wesl");
+            Ok(format!("{import} super::main::shade;"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(diagnostic), "{error}");
+        assert!(error.contains("bridge"), "{error}");
+    }
+}
+
+#[test]
 fn library_fingerprint_is_independent_of_checkout_line_endings() {
     let path = "nara::core::math";
     let lf = "// Café\nconst PI: f32 = 3.14;\n";
@@ -258,4 +279,20 @@ fn a_conditional_error_keeps_the_imported_module_snapshot() {
     .to_string();
     assert_eq!(reads, 1);
     assert!(error.contains("fx/color.wesl:1:"), "{error}");
+}
+
+#[test]
+fn lower_wesl_reports_duplicate_declarations_without_panicking() {
+    let source = "import nara::core::math::PI;\nfn helper() -> f32 { return 1.0; }\nfn helper() -> f32 { return PI; }\n";
+    let error = lower_wesl(
+        WeslSource::new("fx/dup.wesl", source),
+        |_, _| unreachable!(),
+    )
+    .err()
+    .expect("duplicate declaration must fail")
+    .to_string();
+    assert!(
+        error.contains("helper") && error.contains("fx/dup.wesl:3:"),
+        "{error}"
+    );
 }

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-bevy_platform = { version = "=0.20.0", default-features = false }
+bevy_platform.workspace = true
 bevy_tasks = { workspace = true, optional = true }
 nara_core = { workspace = true, optional = true }
 nara_ecs.workspace = true
@@ -17,7 +17,7 @@ tracing = { workspace = true, optional = true }
 bevy_tasks = { workspace = true, features = ["multi_threaded"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-bevy_platform = { version = "=0.20.0", default-features = false, features = ["web"] }
+bevy_platform = { workspace = true, features = ["web"] }
 
 [features]
 default = []

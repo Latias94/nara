@@ -328,8 +328,13 @@ fn refresh_joint_contacts(native: &mut PhysicsWorld, bodies: [RigidBodyHandle; 2
     for handle in bodies {
         for &collider in native.bodies[handle].colliders() {
             let collider = &mut native.colliders[collider];
-            // Ask the narrow phase to revisit existing pairs when joint contact filtering changes.
-            collider.set_position(*collider.position());
+            // Contact recycling skips pairs with only position changes; marking GROUPS forces the
+            // narrow phase to re-evaluate joint contact filtering on existing pairs.
+            let groups = collider.collision_groups();
+            let toggled =
+                InteractionGroups::new(!groups.memberships, groups.filter, groups.test_mode);
+            collider.set_collision_groups(toggled);
+            collider.set_collision_groups(groups);
         }
     }
 }
@@ -457,8 +462,9 @@ impl Default for RapierEvents {
     fn default() -> Self {
         let (collision_tx, collisions) = mpsc::channel();
         let (force_tx, _) = mpsc::channel();
+        let (tear_tx, _) = mpsc::channel();
         Self {
-            collector: ChannelEventCollector::new(collision_tx, force_tx),
+            collector: ChannelEventCollector::new(collision_tx, force_tx, tear_tx),
             collisions,
         }
     }

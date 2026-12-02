@@ -105,7 +105,7 @@ impl PhysicsWorld3d {
             let collider = self.native.colliders.get(shape.handle)?;
             let body = match self.native.bodies[entry.handle].body_type() {
                 RigidBodyType::Fixed => RigidBody3d::Static,
-                RigidBodyType::Dynamic => RigidBody3d::Dynamic,
+                RigidBodyType::Dynamic | RigidBodyType::SoftFrame => RigidBody3d::Dynamic,
                 RigidBodyType::KinematicPositionBased | RigidBodyType::KinematicVelocityBased => {
                     RigidBody3d::Kinematic
                 }
@@ -429,8 +429,9 @@ impl Default for RapierEvents {
     fn default() -> Self {
         let (collision_tx, collisions) = mpsc::channel();
         let (force_tx, _) = mpsc::channel();
+        let (tear_tx, _) = mpsc::channel();
         Self {
-            collector: ChannelEventCollector::new(collision_tx, force_tx),
+            collector: ChannelEventCollector::new(collision_tx, force_tx, tear_tx),
             collisions,
         }
     }

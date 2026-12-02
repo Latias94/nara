@@ -2,7 +2,7 @@
 name = "nara"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.97.1"
 license = "MIT OR Apache-2.0"
 description = "An open-source game engine written in Rust."
 repository.workspace = true
@@ -50,7 +50,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.97.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/nara"
 
@@ -79,40 +79,41 @@ nara_scene = { path = "crates/nara_scene" }
 nara_ui = { path = "crates/nara_ui", default-features = false }
 nara_window = { path = "crates/nara_window" }
 
-bevy_ecs = { version = "=0.20.0", default-features = false, features = ["std", "async_executor", "backtrace"] }
-bevy_tasks = { version = "=0.20.0", default-features = false }
-bevy_ecs_macro_logic = "=0.20.0"
-bevy_macro_utils = "=0.20.0"
+bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std", "async_executor", "backtrace"] }
+bevy_platform = { version = "=0.20.1", default-features = false }
+bevy_tasks = { version = "=0.20.1", default-features = false }
+bevy_ecs_macro_logic = "=0.20.1"
+bevy_macro_utils = "=0.20.1"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
-encase = "=0.12.1"
+encase = "=0.13.0"
 fret-core = { git = "https://github.com/Latias94/fret", rev = "5a5e2fbf9a97d17be61e3597dd537e54cbf43558", features = ["complex-scripts"] }
 fret-data = { git = "https://github.com/Latias94/fret", rev = "5a5e2fbf9a97d17be61e3597dd537e54cbf43558" }
 fret-render = { git = "https://github.com/Latias94/fret", rev = "5a5e2fbf9a97d17be61e3597dd537e54cbf43558" }
 fret-wgpu = { git = "https://github.com/Latias94/fret", rev = "5a5e2fbf9a97d17be61e3597dd537e54cbf43558" }
 fret-widgets = { git = "https://github.com/Latias94/fret", rev = "5a5e2fbf9a97d17be61e3597dd537e54cbf43558" }
-glam = { version = "0.33", features = ["serde"] }
-getrandom = { version = "0.3.4", features = ["std"] }
+glam = { version = "0.34", features = ["serde"] }
+getrandom = { version = "0.4.3", features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-notify = "=8.2.0"
+notify = "=9.0.0"
 naga = { version = "=30.0.2", features = ["wgsl-in"] }
 raw-window-handle = "0.6"
 ron = "0.12.3"
-rstar = "=0.13.1"
+rstar = "=0.14.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 spade = "2.15.1"
-swash = "=0.2.6"
+swash = "=0.2.10"
 thiserror = "2"
 ttf-parser = { version = "=0.25.1", default-features = false, features = ["std"] }
-toml = "1.1"
+toml = "1.2"
 tracing = "0.1"
-uuid = "1.23.4"
-wesl = "=0.3.2"
+uuid = "1.29.3"
+wesl = "=0.6.0"
 winit = { version = "=0.30.13", path = "vendor/winit" }
-pollster = "0.4"
-rapier2d = { version = "=0.33.0", default-features = false, features = ["dim2", "f32", "std"] }
-rapier3d = { version = "=0.33.0", default-features = false, features = ["dim3", "f32", "std"] }
+pollster = "1.0"
+rapier2d = { version = "=0.36.1", default-features = false, features = ["dim2", "f32", "std"] }
+rapier3d = { version = "=0.36.1", default-features = false, features = ["dim3", "f32", "std"] }
 proc-macro-crate = "3.5"
 proc-macro2 = "1"
 quote = "1"

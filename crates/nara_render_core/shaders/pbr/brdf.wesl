@@ -1,10 +1,10 @@
 import package::core::math::{PI, unit};
 
-fn fresnel(f0: vec3<f32>, cos_theta: f32) -> vec3<f32> {
+public fn fresnel(f0: vec3<f32>, cos_theta: f32) -> vec3<f32> {
     return f0 + (vec3(1.0) - f0) * pow(1.0 - cos_theta, 5.0);
 }
 
-fn direct_brdf(
+public fn direct_brdf(
     albedo: vec3<f32>, f0: vec3<f32>, metal: f32, roughness: f32,
     n: vec3<f32>, v: vec3<f32>, l: vec3<f32>,
 ) -> vec3<f32> {

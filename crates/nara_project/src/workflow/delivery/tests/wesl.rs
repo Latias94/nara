@@ -141,7 +141,7 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
         registry.importer_for_path(&post_path),
         Some("nara.post-process-shader")
     );
-    for (id, abi) in [("nara.shader-wesl", 1), ("nara.post-process-shader", 2)] {
+    for (id, abi) in [("nara.shader-wesl", 2), ("nara.post-process-shader", 3)] {
         let version = format!("nara.wesl.wgsl.v{abi}.{}", wesl_library_fingerprint());
         assert_eq!(registry.get(id).unwrap().version(), version);
     }

@@ -1,7 +1,11 @@
 use std::{env, error::Error, fmt::Write as _, fs, path::Path, process::ExitCode};
 
 use naga::valid::{Capabilities, ValidationFlags, Validator};
-use wesl::{Feature, ManglerKind, ModulePath, VirtualResolver, Wesl};
+use wesl::{
+    CompileOptions, Feature, Features, ManglerKind,
+    resolver::{FileResolver, VirtualResolver},
+    syntax::ModulePath,
+};
 
 #[path = "src/shader/lowering.rs"]
 mod lowering;
@@ -21,6 +25,7 @@ fn main() -> ExitCode {
 fn build() -> Result<(), Box<dyn Error>> {
     let shaders = Path::new("shaders");
     println!("cargo:rerun-if-changed={}", shaders.display());
+    let resolver = FileResolver::new(shaders);
     let out = env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?;
     let out = Path::new(&out);
     let mut builtins = String::new();
@@ -45,14 +50,11 @@ fn build() -> Result<(), Box<dyn Error>> {
         ("DECALS", "pbr::decals"),
         ("DECALS_MSAA", "pbr::decals"),
     ] {
-        let mut compiler = Wesl::new(shaders);
-        compiler
-            .set_options(lowering::options())
-            .set_missing_feature_behavior(Feature::Error)
-            .set_mangler(ManglerKind::None);
+        let mut options = compiler_options();
+        options.mangler = ManglerKind::None;
         let capabilities = if entry == "render2d::tile_vertex" {
             let immediate = name == "TILE_VERTEX_IMMEDIATE";
-            compiler.set_feature("TILE_IMMEDIATE", immediate);
+            options.features.set("TILE_IMMEDIATE", immediate);
             if immediate {
                 Capabilities::IMMEDIATES
             } else {
@@ -60,27 +62,18 @@ fn build() -> Result<(), Box<dyn Error>> {
             }
         } else {
             if entry == "pbr::mesh" {
-                compiler.set_feature("DEPTH_MASK", name == "PBR");
+                options.features.set("DEPTH_MASK", name == "PBR");
             } else if entry == "pbr::decals" {
-                compiler.set_feature("DECAL_MSAA", name == "DECALS_MSAA");
+                options.features.set("DECAL_MSAA", name == "DECALS_MSAA");
             } else if entry == "pbr::vfx" {
-                compiler.set_feature("VFX_MSAA", name == "PBR_VFX_MSAA");
+                options.features.set("VFX_MSAA", name == "PBR_VFX_MSAA");
             }
             Capabilities::default()
         };
         let root = format!("package::{entry}").parse()?;
-        let mut compiled = compiler
-            .compile(&root)
+        let mut compiled = wesl::compile(&root, &options, &resolver)
             .map_err(|error| format!("{name}: {error}"))?;
-        let mut wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
-        if name == "TILE_VERTEX_IMMEDIATE" {
-            const PLACEHOLDER: &str = "var<private> tile_view: TileView;";
-            if wgsl.matches(PLACEHOLDER).count() != 1 {
-                return Err("TILE_VERTEX_IMMEDIATE: expected one tile view declaration".into());
-            }
-            // The WESL 0.3 parser predates the WGPU 30 immediate address space.
-            wgsl = wgsl.replace(PLACEHOLDER, "var<immediate> tile_view: TileView;");
-        }
+        let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
         validate_wgsl(name, &wgsl, capabilities)?;
 
         let hook = match name {
@@ -126,6 +119,18 @@ fn validate_wgsl(
     Ok(module)
 }
 
+fn compiler_options() -> CompileOptions {
+    CompileOptions {
+        strip: false,
+        validate: false,
+        features: Features {
+            default: Feature::Error,
+            ..Features::default()
+        },
+        ..CompileOptions::default()
+    }
+}
+
 fn write_public_helpers(shaders: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
     // Resolve the public catalog in isolation to catch dependencies on internal stock modules.
     let mut resolver = VirtualResolver::new();
@@ -146,14 +151,9 @@ fn write_public_helpers(shaders: &Path, out: &Path) -> Result<(), Box<dyn Error>
         roots.push((name, path));
     }
 
-    let mut compiler = Wesl::new_barebones().set_custom_resolver(resolver);
-    compiler
-        .set_options(lowering::options())
-        .set_missing_feature_behavior(Feature::Error)
-        .set_mangler(ManglerKind::Escape);
+    let options = compiler_options();
     for (name, root) in roots {
-        let compiled = compiler
-            .compile(&root)
+        let compiled = wesl::compile(&root, &options, &resolver)
             .map_err(|error| format!("{name}: {error}"))?;
         let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
         let module = validate_wgsl(&name, &wgsl, Capabilities::empty())?;

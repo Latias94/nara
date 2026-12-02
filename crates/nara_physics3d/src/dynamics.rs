@@ -59,7 +59,8 @@ impl Default for GravityScale3d {
     }
 }
 
-/// Enables continuous collision detection for a dynamic body.
+/// Enables full continuous collision detection for a dynamic body against kinematic and dynamic
+/// obstacles in addition to static colliders.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Ccd3d;
 

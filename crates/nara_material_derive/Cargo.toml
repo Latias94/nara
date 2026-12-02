@@ -9,7 +9,7 @@ license.workspace = true
 proc-macro = true
 
 [dependencies]
-encase_derive_impl = "=0.12.1"
+encase_derive_impl = "=0.13.0"
 proc-macro-crate.workspace = true
 proc-macro2.workspace = true
 quote.workspace = true

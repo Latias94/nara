@@ -14,7 +14,7 @@ a new image and repaints the viewport.
 
 ## Run on Windows
 
-Use Rust 1.95 and compatible sibling Nara and Open-GPUI v2 checkouts. The example has its own
+Use Rust 1.97.1 and compatible sibling Nara and Open-GPUI v2 checkouts. The example has its own
 Cargo workspace and takes local Open-GPUI path dependencies. The commands below start at the
 Nara repository root.
 

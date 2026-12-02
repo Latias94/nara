@@ -1,16 +1,20 @@
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::HashSet,
     ops::Range,
     sync::LazyLock,
 };
 
 use nara_core::vfs::AssetPath;
 use wesl::{
-    BasicSourceMap, CompileOptions, Diagnostic, ManglerKind, ModulePath, ResolveError, Resolver,
-    SourceMap, VirtualResolver, Wesl,
-    syntax::{PathOrigin, TranslationUnit},
+    Features, Resolver,
+    error::{Diagnostic, ResolveError, ValidateError},
+    mangler::EscapeMangler,
+    pass::{self, CompilerDriver, Module, UsedItems},
+    resolver::VirtualResolver,
+    sourcemap::{BasicSourceMap, SourceMap, SourceMapper},
+    syntax::{Attribute, ImportContent, ModulePath, PathOrigin, TranslationUnit, Visibility},
 };
 
 use super::{MAX_SHADER_SOURCE_BYTES, lowering, wgsl};
@@ -125,8 +129,8 @@ impl LoweredWesl {
             .mappings
             .iter()
             .find(|mapping| mapping.wgsl.contains(&offset))?;
-        let source = self.source_map.get_source(&original.module)?;
-        let path = self.source_map.get_display_name(&original.module)?;
+        let source = self.source_map.source(&original.module)?;
+        let path = self.source_map.display_name(&original.module)?;
         if !source.is_char_boundary(original.offset) {
             return None;
         }
@@ -161,7 +165,7 @@ pub enum WeslError {
 /// Resolves WESL imports and translates a shader or hook into WGSL.
 ///
 /// Project modules are read through the supplied callback with a portable asset-root-relative
-/// path and byte limit. Project sources cannot re-export imports with `@publish`.
+/// path and byte limit. Imports are local to the module and cannot be re-exported.
 /// The `nara::` namespace exposes the `core::math`, `core::color`, `pbr::brdf`, and
 /// `post::fullscreen` helpers. Callers must validate the result against the complete renderer
 /// interface before GPU use.
@@ -265,31 +269,32 @@ fn lower<'reader>(
         root: &root,
         root_path: source.path,
         remaining: Cell::new((MAX_PROJECT_MODULES - 1, remaining_bytes)),
-        project_modules: RefCell::default(),
         read_import: RefCell::new(read_import),
     };
-    let mut compiler = Wesl::new_barebones().set_custom_resolver(resolver);
-    compiler
-        .set_options(CompileOptions {
-            validate: validate_modules,
-            ..lowering::options()
-        })
-        .set_features(source.features.iter().copied())
-        .set_mangler(ManglerKind::Escape)
-        .use_sourcemap(true);
-    let lowered = compiler
-        .compile(&root)
-        .map_err(|error| WeslError::Lowering {
+    let mut features = Features::default();
+    for &(name, enabled) in source.features {
+        features.set(name, enabled);
+    }
+    let mut compiler = ProjectCompiler {
+        resolver: SourceMapper::new(root.clone(), &resolver, &EscapeMangler),
+        features,
+        validate_modules,
+    };
+    let lowered = compiler.compile();
+    let source_map = compiler.resolver.finish();
+    let lowered = lowered.map_err(|error| {
+        let diagnostic = error.diagnostic().with_sourcemap(&source_map);
+        WeslError::Lowering {
             path: source.path.to_owned(),
-            message: wgsl::bounded_diagnostic(error.to_string()),
-        })?;
-    let source_map = lowered.sourcemap.unwrap_or_default();
+            message: wgsl::bounded_diagnostic(diagnostic.colored(false).to_string()),
+        }
+    })?;
     let mut mappings = Vec::new();
     let wgsl = lowering::emit(&lowered.syntax, |ident, offset, wgsl| {
         if let Some(ident) = ident {
             let module = source_map
-                .get_decl(&ident.name())
-                .map_or(&root, |(module, _)| module);
+                .item(&ident.name())
+                .map_or(&root, |entry| &entry.path);
             mappings.push(DeclarationLocation {
                 wgsl,
                 module: module.clone(),
@@ -308,21 +313,89 @@ fn lower<'reader>(
     })
 }
 
+struct ProjectCompiler<'a> {
+    resolver: SourceMapper<'a>,
+    features: Features,
+    validate_modules: bool,
+}
+
+impl CompilerDriver for ProjectCompiler<'_> {
+    fn main_path(&self) -> &ModulePath {
+        &self.resolver.main_path
+    }
+
+    fn load_module(&mut self, path: &ModulePath) -> Result<TranslationUnit, wesl::Error> {
+        let annotate = |diagnostic: Diagnostic| -> wesl::Error {
+            diagnostic
+                .with_module_path(path.clone(), self.resolver.display_name(path))
+                .into()
+        };
+        let mut module = pass::load_module(path, &self.resolver)?;
+        if path.origin == PathOrigin::Absolute {
+            check_project_imports(&mut module).map_err(annotate)?;
+        }
+        pass::condcomp(&mut module, &self.features)
+            .map_err(|error| annotate(error.diagnostic()))?;
+        check_duplicate_declarations(&module).map_err(annotate)?;
+        pass::retarget_idents(&mut module);
+        if self.validate_modules {
+            pass::validate_wesl(&module).map_err(annotate)?;
+        }
+        Ok(module)
+    }
+
+    fn module_usage_analysis(
+        &self,
+        module: &Module,
+        already_used: &mut UsedItems,
+        to_analyze: &mut UsedItems,
+    ) -> Result<(), wesl::Error> {
+        pass::module_usage_analysis(module, already_used, to_analyze, false)?;
+        for declaration in &module.syntax.global_declarations {
+            if let Some(ident) = lowering::declaration_ident(declaration) {
+                self.usage_analysis(
+                    module,
+                    &ident.name(),
+                    Visibility::Private,
+                    already_used,
+                    to_analyze,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn link(
+        &self,
+        modules: &mut Vec<Module>,
+        used_items: &UsedItems,
+    ) -> Result<TranslationUnit, wesl::Error> {
+        pass::retarget_modules(modules, used_items, &self.resolver);
+        for module in modules.iter_mut() {
+            if &module.path != self.main_path() {
+                pass::mangle(&mut module.syntax, &module.path, &self.resolver);
+            }
+        }
+        let unit = pass::link(modules, None);
+        if self.validate_modules {
+            pass::validate_wgsl(&unit)?;
+        }
+        Ok(unit)
+    }
+}
+
 struct ProjectResolver<'source, 'reader> {
     embedded: VirtualResolver<'source>,
     root: &'source ModulePath,
     root_path: &'source str,
     remaining: Cell<(usize, usize)>,
-    project_modules: RefCell<BTreeMap<String, String>>,
     read_import: RefCell<&'reader mut ReadImport<'reader>>,
 }
 
 impl Resolver for ProjectResolver<'_, '_> {
     fn resolve_source<'a>(&'a self, path: &ModulePath) -> Result<Cow<'a, str>, ResolveError> {
         if path == self.root {
-            let source = self.embedded.resolve_source(path)?;
-            check_project_imports(path, self.root_path, &source)?;
-            return Ok(source);
+            return self.embedded.resolve_source(path);
         }
         if matches!(&path.origin, PathOrigin::Package(package) if package == "nara") {
             return self.embedded.resolve_source(path).map_err(|_| {
@@ -332,10 +405,6 @@ impl Resolver for ProjectResolver<'_, '_> {
         let error = |reason| ResolveError::ModuleNotFound(path.clone(), reason);
         let file = project_module_path(path)
             .ok_or_else(|| error("expected a project or nara module".into()))?;
-        // WESL reopens a module when formatting a conditional translation error.
-        if let Some(source) = self.project_modules.borrow().get(&file) {
-            return Ok(Cow::Owned(source.clone()));
-        }
         let (modules, bytes) = self.remaining.get();
         if modules == 0 || bytes == 0 {
             return Err(error(
@@ -347,11 +416,7 @@ impl Resolver for ProjectResolver<'_, '_> {
         let bytes = bytes
             .checked_sub(source.len())
             .ok_or_else(|| error("WESL project sources exceed 1 MiB".into()))?;
-        check_project_imports(path, &file, &source)?;
         self.remaining.set((modules - 1, bytes));
-        self.project_modules
-            .borrow_mut()
-            .insert(file, source.clone());
         Ok(Cow::Owned(source))
     }
 
@@ -364,24 +429,71 @@ impl Resolver for ProjectResolver<'_, '_> {
     }
 }
 
-fn check_project_imports(path: &ModulePath, file: &str, source: &str) -> Result<(), ResolveError> {
-    // WESL's source-map wrapper forwards source resolution and parses the returned text itself.
-    // Inspect only possible matches and let the compiler report any syntax errors as usual.
-    if source.contains("publish")
-        && let Ok(module) = source.parse::<TranslationUnit>()
-        && let Some(attribute) = module
-            .imports
-            .iter()
-            .flat_map(|import| &import.attributes)
-            .find(|attribute| attribute.is_publish())
-    {
-        return Err(Diagnostic::from(wesl::Error::Custom(
-            "`@publish import` is not supported in project shaders".into(),
-        ))
-        .with_module_path(path.clone(), Some(file.to_owned()))
-        .with_source(source.to_owned())
-        .with_span(attribute.span())
-        .into());
+fn check_duplicate_declarations(module: &TranslationUnit) -> Result<(), Diagnostic> {
+    fn check_import_content(
+        content: &ImportContent,
+        seen: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        match content {
+            ImportContent::Item(item) => {
+                let name = item
+                    .rename
+                    .as_ref()
+                    .unwrap_or(&item.ident)
+                    .name()
+                    .to_string();
+                if !seen.insert(name.clone()) {
+                    return Err(name);
+                }
+            }
+            ImportContent::Collection(items) => {
+                for item in items {
+                    check_import_content(&item.content, seen)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let duplicate = |name: String| {
+        Diagnostic::from(wesl::Error::ValidateError(ValidateError::Duplicate(
+            name.clone(),
+        )))
+        .with_declaration(name)
+    };
+    let mut seen = HashSet::new();
+    for import in &module.imports {
+        if let Err(name) = check_import_content(&import.content, &mut seen) {
+            return Err(duplicate(name));
+        }
+    }
+    for declaration in &module.global_declarations {
+        if let Some(id) = lowering::declaration_ident(declaration) {
+            let name = id.name().to_string();
+            if !seen.insert(name.clone()) {
+                return Err(duplicate(name).with_span(declaration.span()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_project_imports(module: &mut TranslationUnit) -> Result<(), Diagnostic> {
+    for import in &mut module.imports {
+        if let Some(attribute) = import.attributes.iter().find(|attribute| {
+            matches!(attribute.node(), Attribute::Custom(custom) if custom.name == "publish")
+        }) {
+            return Err(Diagnostic::from(wesl::Error::Custom(
+                "`@publish import` is not supported in project shaders".into(),
+            ))
+            .with_span(attribute.span()));
+        }
+        if import.visibility == Visibility::Public {
+            return Err(Diagnostic::from(wesl::Error::Custom(
+                "`public import` is not supported in project shaders".into(),
+            )));
+        }
+        import.visibility = Visibility::Private;
     }
     Ok(())
 }

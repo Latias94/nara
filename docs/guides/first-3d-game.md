@@ -1,7 +1,7 @@
 # Your first 3D game
 
 Start with [Relay Vault](../../reference-game-3d/README.md) for a complete 3D game, or use the
-[PBR demo](../../examples/pbr_demo.rs) for a smaller rendering example. Use Rust 1.95 or newer.
+[PBR demo](../../examples/pbr_demo.rs) for a smaller rendering example. Use Rust 1.97.1 or newer.
 
 ## Launch a 3D scene
 

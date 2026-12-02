@@ -1,17 +1,16 @@
 use std::ops::Range;
 
-use wesl::{
-    CompileOptions,
-    syntax::{GlobalDeclaration, Ident, TranslationUnit},
-};
+use wesl::syntax::{GlobalDeclaration, Ident, TranslationUnit};
 
-pub(crate) fn options() -> CompileOptions {
-    CompileOptions {
-        // Keep unused declarations so Naga can inspect the whole author's interface.
-        strip: false,
-        // Material hooks reference stock declarations supplied after translation.
-        validate: false,
-        ..CompileOptions::default()
+pub(crate) fn declaration_ident(declaration: &GlobalDeclaration) -> Option<&Ident> {
+    match declaration {
+        GlobalDeclaration::Declaration(value) => Some(&value.ident),
+        GlobalDeclaration::TypeAlias(value) => Some(&value.ident),
+        GlobalDeclaration::Struct(value) => Some(&value.ident),
+        GlobalDeclaration::Function(value) => Some(&value.ident),
+        GlobalDeclaration::Void
+        | GlobalDeclaration::ConstAssert(_)
+        | GlobalDeclaration::Compound(_) => None,
     }
 }
 
@@ -37,17 +36,8 @@ pub(crate) fn emit(
     let mut declarations: Vec<_> = unit
         .global_declarations
         .iter()
-        .filter_map(|node| {
-            let ident = match node.node() {
-                GlobalDeclaration::Void => return None,
-                GlobalDeclaration::ConstAssert(_) => None,
-                GlobalDeclaration::Declaration(value) => Some(&value.ident),
-                GlobalDeclaration::TypeAlias(value) => Some(&value.ident),
-                GlobalDeclaration::Struct(value) => Some(&value.ident),
-                GlobalDeclaration::Function(value) => Some(&value.ident),
-            };
-            Some((node.to_string(), ident, node.span().start))
-        })
+        .filter(|node| !node.is_void())
+        .map(|node| (node.to_string(), declaration_ident(node), node.span().start))
         .collect();
     declarations.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     for (text, ident, original_offset) in declarations {

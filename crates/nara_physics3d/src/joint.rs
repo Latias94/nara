@@ -4,8 +4,8 @@ use bevy_ecs::{
     prelude::{Entity, Query},
 };
 use rapier3d::prelude::{
-    GenericJoint, GenericJointBuilder, ImpulseJointHandle, JointAxesMask, JointAxis, PhysicsWorld,
-    RigidBodyHandle,
+    GenericJoint, GenericJointBuilder, ImpulseJointHandle, InteractionGroups, JointAxesMask,
+    JointAxis, PhysicsWorld, RigidBodyHandle,
 };
 
 use crate::{PhysicsError, PhysicsPose3d};
@@ -173,11 +173,13 @@ fn remove_joint(native: &mut PhysicsWorld, handle: ImpulseJointHandle) {
 }
 
 fn refresh_contacts(native: &mut PhysicsWorld, body: RigidBodyHandle) {
-    // Rapier rechecks joint filtering when either collider's narrow-phase state changes.
+    // Contact recycling skips pairs with only position changes; marking GROUPS forces the narrow
+    // phase to re-evaluate joint contact filtering on existing pairs.
     for &handle in native.bodies[body].colliders() {
         let collider = &mut native.colliders[handle];
-        if let Some(&offset) = collider.position_wrt_parent() {
-            collider.set_position_wrt_parent(offset);
-        }
+        let groups = collider.collision_groups();
+        let toggled = InteractionGroups::new(!groups.memberships, groups.filter, groups.test_mode);
+        collider.set_collision_groups(toggled);
+        collider.set_collision_groups(groups);
     }
 }

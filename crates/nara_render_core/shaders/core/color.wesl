@@ -1,6 +1,6 @@
 // Stephen Hill's ACES RRT and ODT fit for linear sRGB primaries.
 // https://github.com/TheRealMJP/BakingLab/blob/master/BakingLab/ACES.hlsl
-fn aces_fitted(rgb: vec3f) -> vec3f {
+public fn aces_fitted(rgb: vec3f) -> vec3f {
     let input_matrix = mat3x3f(
         vec3f(0.59719, 0.07600, 0.02840),
         vec3f(0.35458, 0.90834, 0.13383),
@@ -19,7 +19,7 @@ fn aces_fitted(rgb: vec3f) -> vec3f {
 
 // Troy Sobotka's AgX with the base contrast fit from Benjamin Wrensch's minimal implementation.
 // https://iolite-engine.com/blog_posts/minimal_agx_implementation
-fn agx(rgb: vec3f) -> vec3f {
+public fn agx(rgb: vec3f) -> vec3f {
     let inset = mat3x3f(
         vec3f(0.84247906, 0.04232824, 0.04237565),
         vec3f(0.07843360, 0.87846864, 0.07843360),
@@ -38,12 +38,12 @@ fn agx(rgb: vec3f) -> vec3f {
     // Decode the base look to display-linear light. An sRGB attachment encodes it on store.
     return pow(saturate(outset * contrast), vec3f(2.2));
 }
-fn linear_to_srgb(linear: vec3f) -> vec3f {
+public fn linear_to_srgb(linear: vec3f) -> vec3f {
     return select(1.055 * pow(max(linear, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055,
         linear * 12.92, linear <= vec3f(0.0031308));
 }
 
-fn srgb_to_linear(encoded: vec3f) -> vec3f {
+public fn srgb_to_linear(encoded: vec3f) -> vec3f {
     return select(pow((max(encoded, vec3f(0.0)) + 0.055) / 1.055, vec3f(2.4)),
         encoded / 12.92, encoded <= vec3f(0.04045));
 }

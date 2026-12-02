@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use encase_derive_impl::syn as encase_syn;
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
@@ -149,8 +150,7 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
             #ident: #support::material_parameter_from_values::<#ty>(#id, values)?
         });
     }
-    let encase_root = parse_quote!(#support::encase);
-    let shader_type = uniform_implementation(&input, &encase_root)?;
+    let shader_type = uniform_implementation(&input, quote!(#support::encase))?;
     Ok(quote! {
         #shader_type
 
@@ -193,17 +193,21 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
 /// Delegates uniform layout and writing without opting into Encase's unrelated buffer readers.
 /// Transparent type groups leave aliases to Rust rather than Encase's syntactic ArrayLength
 /// special case. Semantic reconstruction remains owned by `from_parameter_values`.
-fn uniform_implementation(input: &DeriveInput, root: &Path) -> Result<TokenStream2> {
-    let mut input = input.clone();
-    if let Data::Struct(data) = &mut input.data {
+fn uniform_implementation(input: &DeriveInput, root: TokenStream2) -> Result<TokenStream2> {
+    let convert_error = |error: encase_syn::Error| Error::new(error.span(), error);
+    let mut input: encase_syn::DeriveInput =
+        encase_syn::parse2(quote!(#input)).map_err(convert_error)?;
+    let root = encase_syn::parse2(root).map_err(convert_error)?;
+    if let encase_syn::Data::Struct(data) = &mut input.data {
         for field in &mut data.fields {
-            field.ty = syn::Type::Group(syn::TypeGroup {
+            field.ty = encase_syn::Type::Group(encase_syn::TypeGroup {
+                attrs: Vec::new(),
                 group_token: Default::default(),
                 elem: Box::new(field.ty.clone()),
             });
         }
     }
-    let generated = encase_derive_impl::derive_shader_type(input, root);
+    let generated = encase_derive_impl::derive_shader_type(input, &root);
     let mut generated: syn::File = syn::parse2(generated)?;
     generated.items.retain(|item| {
         !matches!(item, syn::Item::Impl(implementation)

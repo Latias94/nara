@@ -51,7 +51,9 @@ fn main() -> GameResult<()> {
             Some("--help" | "-h") => {
                 println!("Usage: {USAGE}");
                 #[cfg(feature = "editor-play")]
-                println!("       relay-vault [--archive <game.npak>] --editor-play <snapshot.scene.ron>");
+                println!(
+                    "       relay-vault [--archive <game.npak>] --editor-play <snapshot.scene.ron>"
+                );
                 return Ok(());
             }
             Some("--archive") if archive.is_none() => {
@@ -60,7 +62,9 @@ fn main() -> GameResult<()> {
             #[cfg(feature = "editor-play")]
             Some("--editor-play") if snapshot.is_none() => {
                 snapshot = Some(PathBuf::from(
-                    arguments.next().ok_or("--editor-play requires a scene snapshot path")?,
+                    arguments
+                        .next()
+                        .ok_or("--editor-play requires a scene snapshot path")?,
                 ));
             }
             Some("--verify-3d" | "--verify-audio" | "--verify-replay" | "--verify-window")

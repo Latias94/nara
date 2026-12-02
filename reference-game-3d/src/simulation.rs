@@ -261,7 +261,9 @@ fn install_authored_room(world: &mut World) -> GameResult<(Entity, Entity)> {
         return Err("the amber power cell must be a sensor".into());
     }
     let visibility = world.get::<Visibility>(cell).copied().unwrap_or_default();
-    world.entity_mut(station).insert((station_collider, SOLID_GROUPS));
+    world
+        .entity_mut(station)
+        .insert((station_collider, SOLID_GROUPS));
     world
         .entity_mut(cell)
         .insert((cell_collider.clone(), groups(TRIGGER, PLAYER)));

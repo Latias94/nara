@@ -102,12 +102,13 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
 ## Shader modules
 
 - Author stock shaders under `crates/nara_render_core/shaders`. The build lowers each root and
-  permutation with WESL 0.3 and validates the emitted WGSL with Naga 30.0.2. Render passes use the
+  permutation with WESL 0.6 and validates the emitted WGSL with Naga 30.0.2. Render passes use the
   generated text. Both uniform and immediate tile projections and both stock and custom material
   bases are checked at build time.
 - `shader-wesl` enables virtual compilation of game shaders. The public helpers are
   `nara::core::math`, `nara::core::color`, `nara::pbr::brdf`, and `nara::post::fullscreen`.
-  Use `package::` for modules in the project asset root. Project imports cannot use `@publish`.
+  Use `package::` for modules in the project asset root. Project imports are local to each module
+  and cannot be re-exported.
   WESL lowers imports and feature flags before material validation. Diagnostics identify
   the source file and declaration line.
 - Code-first materials accept plain WGSL and lowered WESL through the same 2D and 3D contracts.

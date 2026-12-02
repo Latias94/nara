@@ -413,9 +413,14 @@ fn invalid_body_keeps_its_impulse_queued_until_repaired() {
 fn ccd_checks_motion_through_a_thin_wall() {
     let mut app = physics_app();
     let world = app.world_mut().unwrap();
-    world.spawn(Collider3d::Cuboid {
-        half_extents: Vec3::new(0.025, 1.0, 5.0),
-    });
+    // Fast dynamic bodies sweep static colliders automatically in Rapier 0.36; use a kinematic
+    // thin obstacle so Ccd3d distinguishes continuous vs discrete stepping.
+    world.spawn((
+        RigidBody3d::Kinematic,
+        Collider3d::Cuboid {
+            half_extents: Vec3::new(0.025, 1.0, 5.0),
+        },
+    ));
     let shot = |z| {
         (
             Collider3d::Sphere { radius: 0.1 },

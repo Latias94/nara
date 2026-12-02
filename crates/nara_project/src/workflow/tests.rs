@@ -26,7 +26,7 @@ fn local_checkout(root: &Path) {
 [package]
 name = "nara"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.97.1"
 
 [patch.crates-io]
 winit = { path = "vendor/winit" }
@@ -46,6 +46,7 @@ fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
 
     let cargo: toml::Value =
         toml::from_str(&fs::read_to_string(project.join("Cargo.toml")).unwrap()).unwrap();
+    assert_eq!(cargo["package"]["rust-version"].as_str(), Some("1.97.1"));
     let dependency = &cargo["dependencies"]["nara"];
     let patches = &cargo["patch"]["crates-io"];
     assert_eq!(dependency["path"].as_str(), checkout.to_str());
@@ -99,6 +100,10 @@ fn starter_works_with_the_live_checkout() {
 
     let cargo: toml::Value =
         toml::from_str(&fs::read_to_string(project.join("Cargo.toml")).unwrap()).unwrap();
+    assert_eq!(
+        cargo["package"]["rust-version"].as_str(),
+        Some(env!("CARGO_PKG_RUST_VERSION"))
+    );
     let patches = cargo["patch"]["crates-io"].as_table().unwrap();
     assert_eq!(patches.len(), 1);
     assert!(patches.contains_key("winit"));

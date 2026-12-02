@@ -69,7 +69,11 @@ pub(super) fn mount_snapshot(
     let nav_id: AssetId = VAULT_NAV.parse()?;
     let root = AssetSourcePath::new("assets")?;
     let directory = DirAssetSource::new(project)?;
-    let database = ProjectAssetDatabase::scan(project, std::slice::from_ref(&root), AssetScanMode::ReadOnly)?;
+    let database = ProjectAssetDatabase::scan(
+        project,
+        std::slice::from_ref(&root),
+        AssetScanMode::ReadOnly,
+    )?;
     let recipe_meta = database
         .record_for_stable_id(nav_id.into())
         .and_then(|row| row.meta())
@@ -78,7 +82,9 @@ pub(super) fn mount_snapshot(
     let sources = ProjectAssetSource::new(&directory, &database);
     let context = ImportContext::new(recipe_meta, "snapshot")
         .with_project_source(&sources, AssetPathScope::under(root));
-    let io = context.dependency_io().ok_or("the vault navigation recipe has no asset root")?;
+    let io = context
+        .dependency_io()
+        .ok_or("the vault navigation recipe has no asset root")?;
     let recipe = io.read_path(RECIPE, MAX_NAV_RECIPE_SOURCE_BYTES)?;
 
     let schemas = ComponentSchemaCatalog::from_components(builtin_component_schemas()?)?;
@@ -96,7 +102,10 @@ pub(super) fn mount_snapshot(
     let mut files = MemoryAssetSource::new();
     files.insert(&asset_id_path(scene_id), cooked.bytes)?;
     files.insert(&asset_id_path(nav_id), nav.encode_cooked())?;
-    let kinds = [(scene_id, NpakEntryKind::Scene), (nav_id, NpakEntryKind::NavMesh)];
+    let kinds = [
+        (scene_id, NpakEntryKind::Scene),
+        (nav_id, NpakEntryKind::NavMesh),
+    ];
     Ok(RuntimeAssetSource::new(SnapshotMount {
         base,
         overlay: RuntimeAssetSource::from_memory_with_kinds(RuntimeAssetMode::Cooked, files, kinds),
@@ -130,7 +139,8 @@ impl RuntimeAssetBackend for SnapshotMount {
         id: AssetId,
         expected: Option<NpakEntryKind>,
     ) -> Result<Vec<u8>, AssetLoadError> {
-        self.source(AssetProductRef::primary(id)).read_asset(id, expected)
+        self.source(AssetProductRef::primary(id))
+            .read_asset(id, expected)
     }
 
     fn read_product(

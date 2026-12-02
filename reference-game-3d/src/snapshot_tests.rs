@@ -37,7 +37,10 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
     let project = EditorProject::open(root)?;
     assert_eq!(project.manifest().editor.play, EditorPlayMode::Snapshot);
     let document = project.open_document(&AssetPath::new(ROOM)?)?;
-    let scene_path = document.path().expect("an opened scene has a path").to_owned();
+    let scene_path = document
+        .path()
+        .expect("an opened scene has a path")
+        .to_owned();
     let saved_source = fs::read(&scene_path)?;
     let registry = EditorRegistry::new(builtin_component_schemas()?, Default::default())?;
     let prefabs = project.load_prefabs(document.scene(), registry.catalog().components())?;
@@ -67,7 +70,11 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
         assert_station(&baseline, old_station, MOVED_STATION)?;
         assert_cell(&baseline, old_cell);
         let straight = patrol_leg(&baseline);
-        assert_eq!(straight.len(), 2, "original patrol leg is not straight: {straight:?}");
+        assert_eq!(
+            straight.len(),
+            2,
+            "original patrol leg is not straight: {straight:?}"
+        );
         assert!(segment_hit(&baseline, straight[0], straight[1])?.is_none());
         walk_to_original_cell(&mut baseline, old_cell)?;
         assert_eq!(phase(&baseline), Phase::ChargeGate);
@@ -83,7 +90,10 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
         assert_cell(&app, old_cell);
         let detour = patrol_leg(&app);
         assert_detour(&app, &straight, &detour)?;
-        (detour, product(&preview, drone::VAULT_NAV, NpakEntryKind::NavMesh)?)
+        (
+            detour,
+            product(&preview, drone::VAULT_NAV, NpakEntryKind::NavMesh)?,
+        )
     };
     let base_nav = product(&base, drone::VAULT_NAV, NpakEntryKind::NavMesh)?;
     assert_ne!(base_nav, moved_nav);
@@ -93,7 +103,10 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
     let (preview_scene, preview_pickup) = {
         let preview = mount(&session, &prefabs, root, &snapshot_path, base)?;
         assert_eq!(fs::read(&scene_path)?, saved_source);
-        assert_eq!(product(&preview, drone::VAULT_NAV, NpakEntryKind::NavMesh)?, moved_nav);
+        assert_eq!(
+            product(&preview, drone::VAULT_NAV, NpakEntryKind::NavMesh)?,
+            moved_nav
+        );
         (
             product(&preview, VAULT_SCENE, NpakEntryKind::Scene)?,
             verify_moved_room(&preview, old_station, old_cell, &detour)?,
@@ -114,15 +127,22 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
     assert!(!session.is_dirty());
     assert_ne!(fs::read(&scene_path)?, saved_source);
     let shipping = cook_archive(root)?;
-    assert_eq!(product(&shipping, VAULT_SCENE, NpakEntryKind::Scene)?, preview_scene);
-    assert_eq!(product(&shipping, drone::VAULT_NAV, NpakEntryKind::NavMesh)?, moved_nav);
+    assert_eq!(
+        product(&shipping, VAULT_SCENE, NpakEntryKind::Scene)?,
+        preview_scene
+    );
+    assert_eq!(
+        product(&shipping, drone::VAULT_NAV, NpakEntryKind::NavMesh)?,
+        moved_nav
+    );
     let shipping_pickup = verify_moved_room(&shipping, old_station, old_cell, &detour)?;
     assert_eq!(shipping_pickup, preview_pickup);
     Ok(())
 }
 
 #[test]
-fn resized_actors_keep_their_geometry_on_restart_and_the_pedestal_stays_visible() -> GameResult<()> {
+fn resized_actors_keep_their_geometry_on_restart_and_the_pedestal_stays_visible() -> GameResult<()>
+{
     let temporary = copy_project()?;
     let root = temporary.path();
     let base = cook_archive(root)?;
@@ -139,8 +159,10 @@ fn resized_actors_keep_their_geometry_on_restart_and_the_pedestal_stays_visible(
     let radius = 0.45;
     let cell_center = MOVED_CELL.with_y(1.125);
     let parent_center = Vec3::new(-0.5, 0.5, 2.0);
-    let mut parent =
-        SceneEntity::new("0193f300-657f-7000-8000-000000000117".parse()?, "Cell mount");
+    let mut parent = SceneEntity::new(
+        "0193f300-657f-7000-8000-000000000117".parse()?,
+        "Cell mount",
+    );
     parent.set(&Transform3d::from_translation(parent_center))?;
     let cell = authored_row(&mut document, AMBER_CELL.parse()?);
     cell.parent = Some(parent.id);
@@ -297,8 +319,10 @@ fn malformed_snapshots_report_room_contract_violations() -> GameResult<()> {
     }
 
     let mut scaled_parent = document;
-    let mut parent =
-        SceneEntity::new("0193f300-657f-7000-8000-000000000117".parse()?, "Cell mount");
+    let mut parent = SceneEntity::new(
+        "0193f300-657f-7000-8000-000000000117".parse()?,
+        "Cell mount",
+    );
     parent.set(&Transform3d {
         scale: Vec3::ZERO,
         ..Default::default()
@@ -358,9 +382,17 @@ fn translate(session: &mut EditorSession, entity: EntityUuid, translation: Vec3)
 }
 
 fn position(session: &EditorSession, entity: EntityUuid) -> Vec3 {
-    session.document().scene().entities.iter()
-        .find(|row| row.id == entity).unwrap()
-        .typed::<Transform3d>().unwrap().unwrap().translation
+    session
+        .document()
+        .scene()
+        .entities
+        .iter()
+        .find(|row| row.id == entity)
+        .unwrap()
+        .typed::<Transform3d>()
+        .unwrap()
+        .unwrap()
+        .translation
 }
 
 fn mount(
@@ -370,9 +402,13 @@ fn mount(
     snapshot: &Path,
     base: RuntimeAssetSource,
 ) -> GameResult<RuntimeAssetSource> {
-    flatten_snapshot(session.document().scene(), prefabs, session.registry().catalog())?
-        .ok_or("Relay Vault's prefabs did not flatten for Play")?
-        .write(snapshot)?;
+    flatten_snapshot(
+        session.document().scene(),
+        prefabs,
+        session.registry().catalog(),
+    )?
+    .ok_or("Relay Vault's prefabs did not flatten for Play")?
+    .write(snapshot)?;
     editor_play::mount_snapshot(root, snapshot, base)
 }
 
@@ -382,7 +418,8 @@ fn product(source: &RuntimeAssetSource, id: &str, kind: NpakEntryKind) -> GameRe
 
 fn room_app(source: &RuntimeAssetSource) -> GameResult<App> {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins::headless())?.add_plugins(RenderPlugin::default())?;
+    app.add_plugins(DefaultPlugins::headless())?
+        .add_plugins(RenderPlugin::default())?;
     install_game(&mut app, RenderTarget::PrimaryWindow, source, false)?;
     step(&mut app, 12)?;
     let world = app.world();
@@ -395,7 +432,13 @@ fn room_app(source: &RuntimeAssetSource) -> GameResult<App> {
 }
 
 fn assert_visual(world: &World, entity: Entity, center: Vec3) {
-    assert_eq!(world.get::<GlobalTransform3d>(entity).unwrap().translation(), center);
+    assert_eq!(
+        world
+            .get::<GlobalTransform3d>(entity)
+            .unwrap()
+            .translation(),
+        center
+    );
     assert!(world.get::<Mesh3d>(entity).is_some());
     assert!(world.get::<StandardMaterial>(entity).is_some());
     assert!(world.get::<InheritedVisibility>(entity).unwrap().get());
@@ -405,9 +448,19 @@ fn assert_station(app: &App, center: Vec3, empty: Vec3) -> GameResult<()> {
     let world = app.world();
     let station = world.resource::<Run>().actors.station;
     assert_visual(world, station, center);
-    assert!(matches!(world.get::<OutlineGeometry>(station), Some(OutlineGeometry::Occluder)));
+    assert!(matches!(
+        world.get::<OutlineGeometry>(station),
+        Some(OutlineGeometry::Occluder)
+    ));
     let physics = world.resource::<PhysicsWorld3d>();
-    let down = |point| physics.cast_ray(point + Vec3::Y, Vec3::NEG_Y, 1.0, PhysicsQueryFilter3d::default());
+    let down = |point| {
+        physics.cast_ray(
+            point + Vec3::Y,
+            Vec3::NEG_Y,
+            1.0,
+            PhysicsQueryFilter3d::default(),
+        )
+    };
     let hit = down(center)?.expect("station must be solid at its authored position");
     assert_eq!(hit.entity, station);
     assert!(hit.point.abs_diff_eq(center + Vec3::Y * 0.32, 1e-4));
@@ -426,10 +479,12 @@ fn assert_cell(app: &App, center: Vec3) {
 }
 
 fn patrol_leg(app: &App) -> Vec<Vec3> {
-    app.world().resource::<NavMeshQuery>()
+    app.world()
+        .resource::<NavMeshQuery>()
         .find_path(drone::STOPS[1], drone::STOPS[2], 0.26)
         .expect("the maintenance drone must still reach both stops")
-        .points().to_vec()
+        .points()
+        .to_vec()
 }
 
 fn segment_hit(app: &App, start: Vec3, end: Vec3) -> GameResult<Option<Entity>> {
@@ -451,11 +506,17 @@ fn segment_hit(app: &App, start: Vec3, end: Vec3) -> GameResult<Option<Entity>> 
 fn assert_detour(app: &App, straight: &[Vec3], detour: &[Vec3]) -> GameResult<()> {
     let station = app.world().resource::<Run>().actors.station;
     assert_eq!(segment_hit(app, straight[0], straight[1])?, Some(station));
-    assert!(detour.len() > 2, "blocked patrol leg did not detour: {detour:?}");
+    assert!(
+        detour.len() > 2,
+        "blocked patrol leg did not detour: {detour:?}"
+    );
     assert!(detour[0].abs_diff_eq(straight[0], 1e-4));
     assert!(detour[detour.len() - 1].abs_diff_eq(straight[1], 1e-4));
     for segment in detour.windows(2) {
-        assert!(segment_hit(app, segment[0], segment[1])?.is_none(), "detour crosses solid geometry: {segment:?}");
+        assert!(
+            segment_hit(app, segment[0], segment[1])?.is_none(),
+            "detour crosses solid geometry: {segment:?}"
+        );
     }
     Ok(())
 }
@@ -468,7 +529,8 @@ fn step(app: &mut App, ticks: usize) -> GameResult<()> {
 }
 
 fn key(app: &mut App, key: KeyCode, phase: ButtonTransitionPhase) -> GameResult<()> {
-    app.world_mut()?.write_message(simulation::key_edge(key, phase))
+    app.world_mut()?
+        .write_message(simulation::key_edge(key, phase))
         .ok_or("Relay Vault input queue is unavailable")?;
     Ok(())
 }
@@ -479,7 +541,10 @@ fn phase(app: &App) -> Phase {
 
 fn player_position(app: &App) -> Vec3 {
     let world = app.world();
-    world.get::<Transform3d>(world.resource::<Run>().actors.player).unwrap().translation
+    world
+        .get::<Transform3d>(world.resource::<Run>().actors.player)
+        .unwrap()
+        .translation
 }
 
 fn walk_to_original_cell(app: &mut App, original: Vec3) -> GameResult<()> {
@@ -497,7 +562,10 @@ fn walk_to_original_cell(app: &mut App, original: Vec3) -> GameResult<()> {
     }
     key(app, KeyCode::KeyW, Released)?;
     step(app, 25)?;
-    assert!(player_position(app).abs_diff_eq(original, 0.08), "player never reached the original cell at {original:?}");
+    assert!(
+        player_position(app).abs_diff_eq(original, 0.08),
+        "player never reached the original cell at {original:?}"
+    );
     Ok(())
 }
 
@@ -540,13 +608,27 @@ fn verify_moved_room(
     assert_eq!(patrol_leg(&app), detour);
 
     walk_to_original_cell(&mut app, old_cell)?;
-    assert_eq!(phase(&app), Phase::FindCell, "picked up a cell at its old position");
+    assert_eq!(
+        phase(&app),
+        Phase::FindCell,
+        "picked up a cell at its old position"
+    );
     restart(&mut app)?;
     pick_up_cell_to_left(&mut app)?;
-    let pickup = (app.world().resource::<FixedTime>().tick(), player_position(&app));
-    assert!(pickup.1.distance(MOVED_CELL) < 0.61, "picked up the cell from {:?}", pickup.1);
+    let pickup = (
+        app.world().resource::<FixedTime>().tick(),
+        player_position(&app),
+    );
+    assert!(
+        pickup.1.distance(MOVED_CELL) < 0.61,
+        "picked up the cell from {:?}",
+        pickup.1
+    );
     let cell = app.world().resource::<Run>().actors.cell;
-    assert_eq!(app.world().get::<Visibility>(cell), Some(&Visibility::Hidden));
+    assert_eq!(
+        app.world().get::<Visibility>(cell),
+        Some(&Visibility::Hidden)
+    );
     assert!(app.world().get::<Collider3d>(cell).is_none());
     restart(&mut app)?;
     assert_eq!(app.world().resource::<Run>().actors.cell, cell);
