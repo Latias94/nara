@@ -8,6 +8,8 @@ use crate::NavMeshQuery;
 
 use super::*;
 
+mod authored_scene;
+
 fn obstacle() -> NavBakeGeometry {
     let mut geometry = NavBakeGeometry::default();
     for (center, half_extents) in [

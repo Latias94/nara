@@ -40,7 +40,12 @@ pub(super) fn hydrate_bodies(mut commands: Commands, sources: BodySources) {
             "static" => RigidBody3d::Static,
             "kinematic" => RigidBody3d::Kinematic,
             "dynamic" => RigidBody3d::Dynamic,
-            _ => continue,
+            _ => {
+                commands
+                    .entity(entity)
+                    .try_remove::<(AuthoredBody, RigidBody3d)>();
+                continue;
+            }
         };
         commands.entity(entity).try_insert((body, AuthoredBody));
     }
@@ -107,52 +112,60 @@ pub(super) fn hydrate_colliders(
             }) {
                 let _ = server.load_product::<MeshAsset>(reference);
             }
-        } else if (source.is_changed() || authored.is_none())
-            && let Some(collider) = primitive(&source)
-        {
-            commands
-                .entity(entity)
-                .try_remove::<MeshCollider3d>()
-                .try_insert((collider, AuthoredCollider(None)));
+        } else if source.is_changed() || authored.is_none() {
+            if let Some(collider) = Collider3d::from_source(&source) {
+                commands
+                    .entity(entity)
+                    .try_remove::<MeshCollider3d>()
+                    .try_insert((collider, AuthoredCollider(None)));
+            } else if source.is_changed() {
+                commands
+                    .entity(entity)
+                    .try_remove::<(AuthoredCollider, Collider3d, MeshCollider3d)>();
+            }
         }
     }
 }
 
-fn primitive(source: &Collider3dSource) -> Option<Collider3d> {
-    Some(match source.shape.as_str() {
-        "cuboid" => Collider3d::Cuboid {
-            half_extents: source.half_extents,
-        },
-        "sphere" => Collider3d::Sphere {
-            radius: source.radius,
-        },
-        "capsule_y" => Collider3d::CapsuleY {
-            radius: source.radius,
-            half_height: source.half_height,
-        },
-        "cylinder_y" => Collider3d::CylinderY {
-            radius: source.radius,
-            half_height: source.half_height,
-        },
-        "convex_hull" => Collider3d::ConvexHull {
-            points: source.vertices.as_slice().into(),
-        },
-        "trimesh" => {
-            let (indices, remainder) = source.indices.0.as_chunks::<3>();
-            if !remainder.is_empty() {
-                return None;
+impl Collider3d {
+    /// Converts an authored local shape. Asset-backed mesh modes require a separate mesh load.
+    #[must_use]
+    pub fn from_source(source: &Collider3dSource) -> Option<Self> {
+        Some(match source.shape.as_str() {
+            "cuboid" => Self::Cuboid {
+                half_extents: source.half_extents,
+            },
+            "sphere" => Self::Sphere {
+                radius: source.radius,
+            },
+            "capsule_y" => Self::CapsuleY {
+                radius: source.radius,
+                half_height: source.half_height,
+            },
+            "cylinder_y" => Self::CylinderY {
+                radius: source.radius,
+                half_height: source.half_height,
+            },
+            "convex_hull" => Self::ConvexHull {
+                points: source.vertices.as_slice().into(),
+            },
+            "trimesh" => {
+                let (indices, remainder) = source.indices.0.as_chunks::<3>();
+                if !remainder.is_empty() {
+                    return None;
+                }
+                Self::TriMesh {
+                    vertices: source.vertices.as_slice().into(),
+                    indices: indices.into(),
+                }
             }
-            Collider3d::TriMesh {
-                vertices: source.vertices.as_slice().into(),
-                indices: indices.into(),
-            }
-        }
-        "heightfield" => Collider3d::Heightfield {
-            rows: source.heightfield_rows as usize,
-            columns: source.heightfield_columns as usize,
-            heights: source.heights.0.as_slice().into(),
-            scale: source.heightfield_scale,
-        },
-        _ => return None,
-    })
+            "heightfield" => Self::Heightfield {
+                rows: source.heightfield_rows as usize,
+                columns: source.heightfield_columns as usize,
+                heights: source.heights.0.as_slice().into(),
+                scale: source.heightfield_scale,
+            },
+            _ => return None,
+        })
+    }
 }

@@ -142,6 +142,46 @@ fn authored_collision_and_motion_are_applied_before_the_first_step_and_removed_o
 }
 
 #[test]
+fn invalid_authored_edits_remove_stale_body_and_collider_components() {
+    let mut app = physics_app();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody3dSource {
+                mode: "kinematic".into(),
+            },
+            Collider3dSource::default(),
+        ))
+        .id();
+    tick(&mut app, 1);
+    assert_eq!(
+        physics(&app).colliders().next().unwrap().body,
+        RigidBody3d::Kinematic
+    );
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<RigidBody3dSource>(entity)
+        .unwrap()
+        .mode = "invalid".into();
+    tick(&mut app, 1);
+    assert!(app.world().get::<RigidBody3d>(entity).is_none());
+    assert_eq!(
+        physics(&app).colliders().next().unwrap().body,
+        RigidBody3d::Static
+    );
+
+    let world = app.world_mut().unwrap();
+    let mut source = world.get_mut::<Collider3dSource>(entity).unwrap();
+    source.shape = "trimesh".into();
+    source.indices.0.extend([0, 1]);
+    tick(&mut app, 1);
+    assert!(app.world().get::<Collider3d>(entity).is_none());
+    assert!(physics(&app).colliders().next().is_none());
+}
+
+#[test]
 fn dynamic_pose_uses_the_fixed_delta_and_solver_authority() {
     let mut app = physics_app();
     let scale = Vec3::new(2.0, 3.0, 4.0);

@@ -1,13 +1,17 @@
 //! Authoring and optional runtime baking with Recast.
 
+mod scene;
 mod source;
 
-pub use source::register_nav_importers;
+pub use source::{
+    MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides, register_nav_importers,
+};
 
 use glam::Vec3A;
 use nara_asset::model::{MeshAsset, MeshTopology};
-use nara_core::{Affine3A, UVec3, Vec3};
+use nara_core::{Affine3A, EntityUuid, UVec3, Vec3};
 use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsWorld3d, RigidBody3d};
+use nara_scene::authoring::{SceneComponentError, SceneDocumentError};
 use rerecast::{
     Aabb3d, AreaType, Config, ConfigBuilder, HeightfieldBuilder, PolygonNavmesh, TriMesh,
 };
@@ -59,6 +63,20 @@ pub enum NavBakeError {
     TooLarge,
     #[error("navigation baking found no walkable triangles")]
     Empty,
+    #[error("invalid navigation scene: {0}")]
+    Scene(#[source] Box<SceneDocumentError>),
+    #[error("navigation scene entity {entity}: {source}")]
+    SceneComponent {
+        entity: EntityUuid,
+        #[source]
+        source: Box<SceneComponentError>,
+    },
+    #[error("navigation scene entity {0} has an unresolved prefab")]
+    UnexpandedPrefab(EntityUuid),
+    #[error("navigation scene entity {0} has a non-finite transform")]
+    InvalidSceneTransform(EntityUuid),
+    #[error("navigation scene entity {entity} uses unsupported collider shape '{shape}'")]
+    UnsupportedSceneCollider { entity: EntityUuid, shape: String },
     #[error("navigation baking failed during {step}: {source}")]
     Recast {
         step: &'static str,

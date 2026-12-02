@@ -2739,6 +2739,8 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_physics3d",
+ "nara_reflect",
+ "nara_scene",
  "rerecast",
  "ron",
  "rstar",

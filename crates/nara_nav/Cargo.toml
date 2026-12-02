@@ -13,6 +13,8 @@ nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_physics3d = { workspace = true, optional = true }
+nara_reflect = { workspace = true, optional = true }
+nara_scene = { workspace = true, optional = true, features = ["authoring"] }
 rerecast = { version = "=1.0.0", optional = true }
 ron = { workspace = true, optional = true }
 rstar.workspace = true
@@ -20,4 +22,12 @@ serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [features]
-nav-bake = ["dep:rerecast", "dep:ron", "dep:serde", "dep:nara_physics3d", "nara_asset/authoring"]
+nav-bake = [
+    "dep:rerecast",
+    "dep:ron",
+    "dep:serde",
+    "dep:nara_physics3d",
+    "dep:nara_reflect",
+    "dep:nara_scene",
+    "nara_asset/authoring",
+]
