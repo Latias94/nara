@@ -15,7 +15,7 @@ mod material;
 mod mesh;
 
 const SKELETON_VERSION: u16 = 1;
-const MODEL_VERSION: u16 = 3;
+const MODEL_VERSION: u16 = 1;
 const SKELETON_MAGIC: &[u8] = b"NSKL";
 const MODEL_MAGIC: &[u8] = b"NMDL";
 const AFFINE_BYTES: usize = 12 * size_of::<f32>();
@@ -94,7 +94,7 @@ impl SkeletonAsset {
 }
 
 impl ModelAsset {
-    /// Encodes NMDL v3. A little-endian `u16` version and `u32` node count follow the magic.
+    /// Encodes NMDL v1. A little-endian `u16` version and `u32` node count follow the magic.
     /// Each node starts with its UUID and the parent, transform, and name in NSKL row order.
     /// An optional skin contains the skeleton product, a `u32` joint count, and one `u32`
     /// node index per palette slot. A `u32` primitive count precedes each primitive's mesh
@@ -160,8 +160,7 @@ impl ModelAsset {
         Ok(bytes)
     }
 
-    /// Decodes exactly one NMDL v3 payload and validates the hierarchy and product links.
-    /// Re-cook earlier versions before loading them.
+    /// Decodes exactly one NMDL v1 payload and validates the hierarchy and product links.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedModelAssetError> {
         let mut reader = Reader::open_version(bytes, MODEL_MAGIC, MODEL_VERSION)?;
         let count = reader.count()?;

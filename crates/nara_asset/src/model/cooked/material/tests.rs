@@ -66,7 +66,7 @@ fn nmat3_preserves_advanced_factors_and_all_ten_texture_slots() {
     };
     let asset = Material3dAsset::new(descriptor.clone()).unwrap();
     let bytes = asset.encode_cooked().unwrap();
-    assert_eq!(&bytes[..7], b"NMAT3\x03\x00");
+    assert_eq!(&bytes[..7], b"NMAT3\x01\x00");
     let extended = [0.75, 0.25, -0.5, 0.125, 0.375, 0.875, 0.625];
     assert!(
         bytes[EXTENDED_FACTORS..ALPHA_TAG]
@@ -134,7 +134,7 @@ fn nmat3_preserves_unlit_with_identity_uvs_and_neutral_layer_defaults() {
 }
 
 #[test]
-fn nmat3_rejects_old_versions_bad_magic_truncation_and_trailing_data() {
+fn nmat3_rejects_unsupported_versions_bad_magic_truncation_and_trailing_data() {
     let bytes = Material3dAsset::default().encode_cooked().unwrap();
     for len in 0..bytes.len() {
         assert!(
@@ -146,7 +146,7 @@ fn nmat3_rejects_old_versions_bad_magic_truncation_and_trailing_data() {
         );
     }
     let mut invalid = bytes.clone();
-    for version in [0_u16, 1, 2, 4, u16::MAX] {
+    for version in [0_u16, 2, 3, 4, u16::MAX] {
         invalid[5..7].copy_from_slice(&version.to_le_bytes());
         assert!(matches!(
             Material3dAsset::from_cooked(&invalid),

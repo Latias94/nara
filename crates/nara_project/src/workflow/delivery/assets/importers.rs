@@ -71,7 +71,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     register(
         &mut importers,
         FONT,
-        "nara.font.sfnt.v2",
+        "nara.font.sfnt.v1",
         nara_ui::MAX_FONT_CONTAINER_BYTES,
         NpakEntryKind::Font,
         |bytes, _| {
@@ -82,7 +82,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     register(
         &mut importers,
         TILESET,
-        "nara.tileset.ntls.v2",
+        "nara.tileset.ntls.v1",
         MAX_TILESET_SOURCE_BYTES,
         NpakEntryKind::TileSet,
         |bytes, _| {
@@ -109,7 +109,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     register(
         &mut importers,
         PROPERTY_ANIMATION,
-        "nara.property-animation.npan.v2",
+        "nara.property-animation.npan.v1",
         MAX_PROPERTY_ANIMATION_SOURCE_BYTES,
         NpakEntryKind::PropertyAnimation,
         |bytes, _| {

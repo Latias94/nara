@@ -33,37 +33,34 @@ inspector, prefab overrides, and property animation. Use compact `PackedU16`, `P
   payloads and contiguous packed arrays. Instantiate ECS components without an intermediate value tree.
   Derived Schema declares the native Postcard codec in the catalog. A handwritten Schema must
   declare a matching codec before it can be cooked or registered for native loading.
-- NSCN version 3 stores exact 32-byte asset product keys and shared animation target scopes.
-  Schema references preserve explicit product selection through RON and Postcard. Re-cook older
-  scene archives to use the new dependency table.
-- NPAN version 2 adds 3D vectors, four-channel vectors, quaternion rotations, and cubic Hermite
+- NSCN v1 stores exact 32-byte asset product keys and shared animation target scopes.
+  Schema references preserve explicit product selection through RON and Postcard.
+- NPAN v1 supports 3D vectors, four-channel vectors, quaternion rotations, and cubic Hermite
   tracks. Unit quaternions use shortest-arc interpolation on eased tracks. Cubic derivatives use
-  value units per second, and cubic rotation samples are normalized. Re-cook property animation
-  clips to upgrade from version 1.
+  value units per second, and cubic rotation samples are normalized.
 - Runtime animation graphs compose NPAN clips using the same target scopes and Schema writers.
   Games construct the shared graph asset in Rust and keep parameters, clocks, and root-motion
   deltas on each instance. Marker messages and clocks advance after the pose writes succeed.
-- Place cooked products in a deterministic `.npak` archive. The `NPAK` version 2 directory uses
+- Place cooked products in a deterministic `.npak` archive. The NPAK v1 directory uses
   a source UUID followed by a product UUID. A nil product UUID selects the primary product.
   Entries use raw, LZ4, or Zstd blocks and support independent reads. Use `UUID` and `UUID.UUID`
   as the flat virtual names for primary and auxiliary products in archives and memory sources.
 - Mesh, skeleton, 3D material, and model products use `NMSH`, `NSKL`, `NMAT3`, and `NMDL`.
-  Product links refer to the archive's exact keys. NMDL v3 stores node UUIDs, skin palette
+  Product links refer to the archive's exact keys. NMDL v1 stores node UUIDs, skin palette
   bindings, morph weight overrides, cameras, and punctual lights. Camera and light attachments
-  retain their node-local axes. NMSH v2 stores dense or sparse position, normal, and tangent
-  deltas together with the default weights. NPAN v2 stores morph-weight animation in indexed
+  retain their node-local axes. NMSH v1 stores dense or sparse position, normal, and tangent
+  deltas together with the default weights. NPAN v1 stores morph-weight animation in indexed
   scalar tracks. Export packages these products for loading through Nara's runtime codecs.
-- NMAT3 v3 stores PBR and unlit shading models, clearcoat and sheen parameters, and each
-  texture slot's effective UV set and affine transform. Re-cook products from older versions
-  of these model, mesh, and material formats.
+- NMAT3 v1 stores PBR and unlit shading models, clearcoat and sheen parameters, and each
+  texture slot's effective UV set and affine transform.
 - Recast bakes `.nav.ron` recipes to NNAV v1. It stores little-endian XYZ vertices and triangle
   indices. Shared indexed XYZ edges connect walkable regions, and endpoint projection uses
   3D proximity to select a floor. Games load the same NNAV product through `NavMeshAsset`.
-- Cook image products to NIMG v2 with an explicit mip count and tightly packed levels. PNGs
+- Cook image products to NIMG v1 with an explicit mip count and tightly packed levels. PNGs
   default to RGBA8 and can opt into mip generation. Model textures use a role-appropriate
   filter and may use BC7, BC5, or BC4 when the base extent is block-aligned. A device without
-  BC support expands those formats during upload. NMAT3 and NTLS preserve the sampler's
-  mip selection and 1×–16× anisotropy limit. Re-cook NIMG and NTLS version 1 products.
+  BC support expands those formats during upload. NMAT3 v1 and NTLS v1 preserve the sampler's
+  mip selection and 1×–16× anisotropy limit.
 - Cook sprite material descriptors to stable shader UUIDs and linear RGBA uniforms. Lower `.wesl`
   hooks and validate them against the same 2D material interface as `.wgsl` hooks. The `Shader`
   NPAK entry holds UTF-8 WGSL. A `.post.wesl` entry lowers to a complete WGSL module and uses the

@@ -1,4 +1,4 @@
-//! NPAK v2 cooked asset archives.
+//! NPAK v1 cooked asset archives.
 //!
 //! All integers are little-endian. The 26-byte header is `NPAK`, version `u16`, entry count
 //! `u32`, TOC offset `u64`, and TOC length `u64`. The data region follows immediately. Entries
@@ -9,7 +9,7 @@
 //! uncompressed length `u64`, and compression `u32`. Compression is zero for raw bytes, one
 //! for a bare LZ4 block, and two for a single standard Zstd frame. Compressed payloads are
 //! independent, dictionary-free, and smaller than their decoded lengths. Zstd frames declare
-//! their decoded size. Zero-length entries are raw. Re-cook version 1 archives.
+//! their decoded size. Zero-length entries are raw.
 
 use std::{
     borrow::Cow,
@@ -41,7 +41,7 @@ pub use crate::NpakEntryKind;
 #[cfg(not(target_family = "wasm"))]
 pub use write::{NpakInput, encode_npak, write_npak};
 
-pub const NPAK_VERSION: u16 = 2;
+pub const NPAK_VERSION: u16 = 1;
 pub const MAX_NPAK_ENTRIES: usize = 262_144;
 pub const MAX_NPAK_ENTRY_BYTES: usize = 256 * 1024 * 1024;
 /// Bounds block length accumulation and output offsets on 32-bit readers as well.

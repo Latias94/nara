@@ -1,4 +1,4 @@
-# Nara v2 architecture
+# Nara architecture
 
 Nara builds a Rust-first 2D and 3D game engine with a standalone game runtime and a separate editor.
 This overview describes the current implementation. The [unified engine roadmap](../plans/v0.1.0-unified-engine-master-plan.md)
@@ -32,6 +32,9 @@ Dependencies point inward toward the headless core. The [workspace ADR](adr/ADR-
 governs package counts and dependency checks. The [Open-GPUI package table](../plans/v2-refactor-master-plan.md#open-gpui-packages)
 lists the six framework packages. The [integration notes](baozi-and-fret-integration.md) record
 the Baozi import and Fret overlay contracts.
+
+Cook writes v1 payloads into NPAK v1 archives. The project-local `NIC1` cache stores complete
+import bundles with their dependency manifests.
 
 ## Accepted decisions
 

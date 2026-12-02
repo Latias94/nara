@@ -530,8 +530,8 @@ impl Cooker {
             fingerprint.update(id.as_uuid().as_bytes());
             fingerprint.update(hash.as_bytes());
         }
-        let version = format!("nara.scene.nscn.v3.{}", fingerprint.finalize().to_hex());
-        let (bytes, hit) = self.cached(asset, source, &version, |_| {
+        let version = format!("nara.scene.nscn.v1.{}", fingerprint.finalize().to_hex());
+        let (bytes, hit) = self.cached(asset, source, &version, NpakEntryKind::Scene, |_| {
             cook_flattened_scene(&expanded.document, &self.catalog)
                 .map(|scene| scene.bytes)
                 .map_err(|error| match error {
@@ -663,6 +663,7 @@ impl Cooker {
         asset: Source<'_>,
         source: Vec<u8>,
         version: &str,
+        kind: NpakEntryKind,
         produce: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, DeliveryError>,
     ) -> Result<(Vec<u8>, bool), DeliveryError> {
         let key = ImportCacheKey::new(
@@ -672,17 +673,38 @@ impl Cooker {
             &self.platform,
         );
         let mut miss = false;
-        let bytes = self
+        let bundle = self
             .cache
-            .get_or_insert_with(key, || {
+            .get_or_insert_bundle_with(key, || {
                 miss = true;
-                produce(source)
+                let bytes = produce(source)?;
+                ImportedBundle::new(
+                    ImportedProduct::new(
+                        AssetProductRef::primary(asset.id),
+                        kind,
+                        bytes,
+                        Vec::new(),
+                    ),
+                    Vec::new(),
+                )
+                .map_err(|error| asset.error(error))
             })
             .map_err(|error| match error {
                 ImportCacheError::Io(error) => asset.error(error),
                 ImportCacheError::Produce(error) => error,
             })?;
-        Ok((bytes, !miss))
+        if bundle.source_id() != asset.id
+            || bundle.primary().kind != kind
+            || !bundle.primary().dependencies.is_empty()
+            || !bundle.subproducts().is_empty()
+        {
+            return Err(asset.error("cached bundle does not match the requested single product"));
+        }
+        let primary = bundle
+            .into_products()
+            .next()
+            .ok_or_else(|| asset.error("cached bundle is missing its primary product"))?;
+        Ok((primary.bytes, !miss))
     }
 }
 

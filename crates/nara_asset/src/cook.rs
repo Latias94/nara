@@ -10,7 +10,7 @@ pub use cache::{ImportCache, ImportCacheError, ImportCacheKey};
 use crate::{AssetMeta, image::decode_png_source};
 
 /// Version of the PNG-to-NIMG importer, for cache keys.
-pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.png-rgba8.v2";
+pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.png-rgba8.v1";
 
 /// Decodes source PNG bytes and encodes base pixels and any generated mips as NIMG.
 pub fn cook_png(source: &[u8], meta: &AssetMeta) -> Result<Vec<u8>, ImageImportError> {

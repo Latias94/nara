@@ -10,13 +10,13 @@ use crate::model::{
 };
 
 const MAGIC: &[u8] = b"NMSH";
-const VERSION: u16 = 2;
+const VERSION: u16 = 1;
 const ATTRIBUTE_BYTES: [usize; 6] = [12, 16, 8, 8, 16, 24];
 const VEC3_BYTES: usize = 3 * size_of::<f32>();
 const SPARSE_DELTA_BYTES: usize = size_of::<u32>() + VEC3_BYTES;
 
 impl MeshAsset {
-    /// Encodes NMSH v2. The header holds the magic, `u16` version, `u16` stream flags,
+    /// Encodes NMSH v1. The header holds the magic, `u16` version, `u16` stream flags,
     /// `u32` vertex and index counts, one-byte topology and index width, and `u32` submesh
     /// and morph target counts. Positions and indices are followed by the enabled streams
     /// in flag order, then submesh `(first_index, index_count)` pairs. A skin row contains
@@ -114,7 +114,7 @@ impl MeshAsset {
         Ok(bytes)
     }
 
-    /// Decodes NMSH v2. Re-cook earlier versions before loading them.
+    /// Decodes NMSH v1.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedModelAssetError> {
         let mut reader = Reader::open_version(bytes, MAGIC, VERSION)?;
         let flags = u16::from_le_bytes(reader.array()?);

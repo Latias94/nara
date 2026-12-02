@@ -9,7 +9,7 @@ use crate::animation::AnimationTargetBindings;
 use super::CookedSceneError;
 
 pub(crate) const MAGIC: &[u8; 4] = b"NSCN";
-pub(crate) const VERSION: u16 = 3;
+pub(crate) const VERSION: u16 = 1;
 pub(crate) const HEADER_LEN: usize = 32;
 const UUID_LEN: usize = 16;
 const PRODUCT_REF_LEN: usize = 32;

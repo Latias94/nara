@@ -14,10 +14,10 @@ use super::{CookedModelAssetError, InvalidCooked, Reader, write_floats};
 mod tests;
 
 const MAGIC: &[u8] = b"NMAT3";
-const VERSION: u16 = 3;
+const VERSION: u16 = 1;
 
 impl Material3dAsset {
-    /// Encodes NMAT3 v3. After the magic and little-endian `u16` version, the factors are
+    /// Encodes NMAT3 v1. After the magic and little-endian `u16` version, the factors are
     /// little-endian `f32`: linear base RGBA, metallic, roughness, linear emissive RGB, base
     /// normal scale, occlusion strength, clearcoat factor, clearcoat roughness, clearcoat normal
     /// scale, linear sheen RGB, and sheen roughness. Then come the alpha tag (0 opaque, 1 mask
@@ -75,8 +75,8 @@ impl Material3dAsset {
         Ok(bytes)
     }
 
-    /// Decodes one NMAT3 v3 material and validates its factors, UV transforms, samplers, and
-    /// texture references. Re-cook older products before loading them.
+    /// Decodes one NMAT3 v1 material and validates its factors, UV transforms, samplers, and
+    /// texture references.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedModelAssetError> {
         let mut reader = Reader::open_version(bytes, MAGIC, VERSION)?;
         let [r, g, b, a, metallic, roughness] = reader.floats()?;

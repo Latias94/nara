@@ -13,6 +13,8 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
   `Material3d`, bloom, and ACES tone mapping.
 - Modular WESL shaders with shared math, color, BRDF, and fullscreen helpers. Cook lowers
   authored WESL to validated WGSL for shipping games.
+- NPAK v1 archives with v1 cooked formats and a local `NIC1` cache for import bundles and their
+  input manifests.
 - Baozi import of glTF, GLB, OBJ, PLY, and STL with compound hot reload and BC4, BC5, and BC7
   mip baking. Cook and Export preserve glTF morph animation, camera and light attachments,
   unlit, clearcoat, sheen, and per-slot UV transforms for the runtime.
@@ -59,10 +61,10 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 - `CustomPostProcess::new` selects targets with world views. Use `with_target_filter` to opt in a
   target without world views.
 - Resolve crates.io `wgpu = "=30.0.2"` in Nara, Fret, and Open-GPUI integrations that exchange WGPU types.
-- Run Cook or Export again to regenerate `NMDL` v3, `NMAT3` v3, `NMSH` v2, `NIMG` v2, and `NTLS` v2 products.
-- After re-cooking, reselect explicit glTF mesh, skin, and unnamed or duplicate-name clip
-  product references and OBJ mesh product references. Rebind references to old glTF or OBJ
-  model-node UUIDs.
+- Reselect explicit references to glTF meshes, skins, and unnamed or duplicate-name clips and to
+  OBJ meshes. Rebind references to glTF and OBJ model-node UUIDs from development snapshots.
+- Delete `.nara/cache/` and re-run Cook or Export to rebuild `v1` cooked archives and unified `NIC1`
+  import cache entries from pre-`v0.1.0` development snapshots.
 
 ### Platform verification
 

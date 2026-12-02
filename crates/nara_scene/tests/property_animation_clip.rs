@@ -32,7 +32,7 @@ const SOURCE: &str = r#"PropertyAnimationClip(
 )"#;
 
 #[cfg(feature = "cooked")]
-const NPAN_BOOL_CLIP: &[u8] = b"NPAN\x02\x00\x01\x00\x09\0\0\0\0\0\0\0\x01\0\x01\0\
+const NPAN_BOOL_CLIP: &[u8] = b"NPAN\x01\x00\x01\x00\x09\0\0\0\0\0\0\0\x01\0\x01\0\
     \x00\x09\x00game.Gate\x04\x00open\x03\x00\x01\0\0\0\
     \x02\0\0\0\0\0\0\0\x00\x01\
     \x09\0\0\0\0\0\0\0\x03\0end";
@@ -255,7 +255,7 @@ fn cubic_spline_source_and_npan_store_derivatives_in_seconds() {
     )"#;
     let clip = PropertyAnimationClip::from_ron(source).unwrap();
     let bytes = clip.encode_cooked().unwrap();
-    assert_eq!(&bytes[..6], b"NPAN\x02\x00");
+    assert_eq!(&bytes[..6], b"NPAN\x01\x00");
     let decoded = PropertyAnimationClip::from_cooked(&bytes).unwrap();
     assert_eq!(decoded, clip);
     assert_eq!(
@@ -407,7 +407,7 @@ fn keyframe_budget_applies_across_the_clip() {
 
 #[cfg(feature = "cooked")]
 #[test]
-fn npan_v2_matches_the_wire_and_preserves_all_value_types() {
+fn npan_v1_matches_the_wire_and_preserves_all_value_types() {
     let golden = PropertyAnimationClip::new(
         Duration::from_nanos(9),
         PropertyPlaybackMode::Loop,
@@ -502,11 +502,13 @@ fn npan_rejects_truncation_unknown_tags_and_invalid_extents() {
         );
     }
     let mut wrong_version = NPAN_BOOL_CLIP.to_vec();
-    wrong_version[4] = 1;
-    assert!(matches!(
-        PropertyAnimationClip::from_cooked(&wrong_version),
-        Err(PropertyAnimationClipError::UnsupportedVersion(1))
-    ));
+    for version in [0u16, 2] {
+        wrong_version[4..6].copy_from_slice(&version.to_le_bytes());
+        assert!(matches!(
+            PropertyAnimationClip::from_cooked(&wrong_version),
+            Err(PropertyAnimationClipError::UnsupportedVersion(found)) if found == version
+        ));
+    }
 
     let mut noncanonical_path = NPAN_BOOL_CLIP.to_vec();
     noncanonical_path.splice(32..38, *b"\x08\x00[\"open\"]");

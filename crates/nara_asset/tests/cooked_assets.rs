@@ -88,7 +88,7 @@ fn archive_matches_the_fixed_wire_and_sorts_payloads_by_product_key_bytes() {
     );
     assert_eq!(
         &bytes[..33],
-        b"NPAK\x02\x00\x04\x00\x00\x00\x21\x00\x00\x00\x00\x00\x00\x00\
+        b"NPAK\x01\x00\x04\x00\x00\x00\x21\x00\x00\x00\x00\x00\x00\x00\
           \x10\x01\x00\x00\x00\x00\x00\x00abcqxyz"
     );
     let expected = [
@@ -156,13 +156,15 @@ fn archive_matches_the_fixed_wire_and_sorts_payloads_by_product_key_bytes() {
 }
 
 #[test]
-fn archive_requires_v2() {
-    let v1 = b"NPAK\x01\x00\x00\x00\x00\x00\x1a\x00\x00\x00\x00\x00\x00\x00\
-               \x00\x00\x00\x00\x00\x00\x00\x00";
-    assert!(matches!(
-        NpakArchive::from_bytes(v1.as_slice()),
-        Err(NpakError::UnsupportedVersion(1))
-    ));
+fn archive_requires_v1() {
+    let mut bytes = encode_npak(&[]).unwrap();
+    for version in [0u16, 2] {
+        bytes[4..6].copy_from_slice(&version.to_le_bytes());
+        assert!(matches!(
+            NpakArchive::from_bytes(bytes.as_slice()),
+            Err(NpakError::UnsupportedVersion(found)) if found == version
+        ));
+    }
 }
 
 #[test]
@@ -413,10 +415,18 @@ fn image_payload_needs_no_png_decoder_and_checks_its_extent_and_exact_length() {
     let bytes = image.encode_cooked().unwrap();
     assert_eq!(
         &bytes[..20],
-        b"NIMG\x02\x00\x01\x02\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00"
+        b"NIMG\x01\x00\x01\x02\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00"
     );
     assert_eq!(ImageAsset::from_cooked(&bytes).unwrap(), image);
     assert!(ImageAsset::from_cooked(&bytes[..19]).is_err());
+    let mut wrong_version = bytes.clone();
+    for version in [0u16, 2] {
+        wrong_version[4..6].copy_from_slice(&version.to_le_bytes());
+        assert!(matches!(
+            ImageAsset::from_cooked(&wrong_version),
+            Err(CookedImageError::UnsupportedVersion(found)) if found == version
+        ));
+    }
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(ImageAsset::from_cooked(&trailing).is_err());

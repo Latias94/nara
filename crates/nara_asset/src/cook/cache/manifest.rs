@@ -1,4 +1,5 @@
-//! Contextual NIC2 payloads prefix the product records with a path-ordered input manifest.
+//! NIC1 prefixes its product records with a path-ordered input manifest. Explicit keys write
+//! an empty manifest.
 //! Each row contains a length-prefixed UTF-8 path, UUID, sidecar hash, and a flag followed
 //! by the content length and hash when the importer read file contents.
 

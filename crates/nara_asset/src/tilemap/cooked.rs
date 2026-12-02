@@ -8,14 +8,14 @@ use super::{
 };
 
 const MAGIC: &[u8; 4] = b"NTLS";
-const VERSION: u16 = 2;
+const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 64;
 const TILE_BYTES: usize = 5;
 const SOLID: u8 = 1;
 const ONE_WAY: u8 = 2;
 
 impl TileSetAsset {
-    /// Encodes the deterministic NTLS v2 format. Numeric fields are little-endian.
+    /// Encodes the deterministic NTLS v1 format. Numeric fields are little-endian.
     ///
     /// The 64-byte header holds `NTLS`, version `u16`, five sampler tags (min, mag, mipmap,
     /// U, V), an anisotropy clamp byte (1–16), 16 UUID bytes, columns and rows as `u32`,
@@ -59,8 +59,7 @@ impl TileSetAsset {
         Ok(bytes)
     }
 
-    /// Decodes an NTLS v2 payload after checking its header and exact record extent.
-    /// Re-cook v1 products before loading them.
+    /// Decodes an NTLS v1 payload after checking its header and exact record extent.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, TileSetAssetError> {
         let (header, records) = bytes
             .split_first_chunk::<HEADER_BYTES>()

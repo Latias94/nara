@@ -1,6 +1,6 @@
-//! NIC2 payloads use a little-endian `u32` product count, followed by the primary and its
-//! subproducts. A product record holds its 32-byte reference, `u64` kind, `u32` dependency
-//! count and `u32` byte length, then its dependency references and product bytes.
+//! After the manifest, NIC1 stores a little-endian `u32` product count, followed by the
+//! primary and its subproducts. A product record holds its 32-byte reference, `u64` kind,
+//! `u32` dependency count and `u32` byte length, then its dependency references and bytes.
 
 use std::io::{self, Write};
 
@@ -52,6 +52,9 @@ pub(super) fn write(output: &mut dyn Write, bundle: &ImportedBundle) -> io::Resu
 }
 
 pub(super) fn read(input: &mut PayloadReader) -> io::Result<ImportedBundle> {
+    if input.remaining() > MAX_BUNDLE_BYTES {
+        return Err(invalid("import bundle is too large"));
+    }
     let count = u32::from_le_bytes(read_array(input)?) as usize;
     if !(1..=MAX_NPAK_ENTRIES).contains(&count)
         || count as u64 * PRODUCT_HEADER_BYTES > input.remaining()

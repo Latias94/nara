@@ -29,7 +29,7 @@ impl AssetImporter for SpriteWeslImporter {
 
     fn version(&self) -> &str {
         static SPRITE: LazyLock<String> =
-            LazyLock::new(|| format!("nara.wesl.wgsl.v2.{}", wesl_library_fingerprint()));
+            LazyLock::new(|| format!("nara.wesl.wgsl.v1.{}", wesl_library_fingerprint()));
         &SPRITE
     }
 

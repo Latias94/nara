@@ -206,7 +206,7 @@ jobs:
           --test fixed_physics --test platformer --test queries --test lifecycle --test code_first_images --test direct_input --test action_map_definition
           --test schema_registration --test clip --test sprite_animation --test generation_workflow
           --test spatial_presentation --test editor_session --test project_authoring --test compact_asset_reference --test authoring
-          --test prefab --test schema_v2 --test project_asset_database --test compact_float_defaults --test derive_ui --test sampler_postcard
+          --test prefab --test schema --test project_asset_database --test compact_float_defaults --test derive_ui --test sampler_postcard
           --test math_schema --test messages --test states --test baozi_delivery --test shader_wesl_profile
           --test cooked --test cooked_assets --test tileset --test property_animation_clip --test animation_runtime --test animation_transactions --test animation_blending
           --test camera_rig --test particles --test import_cache --test import_image --test runtime_loading

@@ -267,7 +267,7 @@ fn prefab_cook_is_deterministic_and_matches_the_native_authored_components() {
         output.asset_dependencies,
         [250, 300, 500].map(|id| AssetProductRef::primary(asset(id)))
     );
-    assert_eq!(&output.bytes[..16], b"NSCN\x03\0\0\0\x03\0\0\0\x06\0\0\0");
+    assert_eq!(&output.bytes[..16], b"NSCN\x01\0\0\0\x03\0\0\0\x06\0\0\0");
 
     let cooked = CookedScene::parse(&output.bytes).unwrap();
     assert_eq!(cooked.asset_dependencies(), output.asset_dependencies);
@@ -398,7 +398,7 @@ fn rejects_broken_headers_identity_tables_and_truncation() {
         );
     }
     let mut changed = bytes.clone();
-    for version in [1_u16, 2, 4] {
+    for version in [0_u16, 2, 3, 4] {
         changed[4..6].copy_from_slice(&version.to_le_bytes());
         assert!(matches!(
             CookedScene::parse(&changed),

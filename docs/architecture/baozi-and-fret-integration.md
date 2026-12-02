@@ -7,9 +7,10 @@
 Baozi requests model companions through `AssetIo`. A glTF file can reference a binary buffer
 and images, and an OBJ file can reference an MTL file that has its own relative texture paths.
 Nara resolves those reads under the registered asset root and gives Baozi bounded, shared byte
-snapshots. The import cache fingerprints each complete snapshot. This covers data outside the
-ranges the parser uses and lets subsequent reads reuse the same bytes. A bundle with an
-unavailable optional companion bypasses persistent caching until its inputs can be verified.
+snapshots. The `NIC1` cache records each complete snapshot's fingerprint in the bundle's
+dependency manifest. This covers data outside the ranges the parser uses and lets subsequent
+reads reuse the same bytes. A bundle with an unavailable optional companion bypasses
+persistent caching until its inputs can be verified.
 [Baozi I/O adapter](../../crates/nara_import_baozi/src/io.rs)
 
 A save can leave a companion image temporarily invalid. A reload prepares every resident
@@ -22,7 +23,7 @@ The native watcher recovers an invalid OBJ texture on its original handle.
 
 ### Mapping to runtime products
 
-Skin weights address slots in an ordered joint palette. The imported model now stores the exact
+Skin weights address slots in an ordered joint palette. The imported model stores the exact
 model node for each palette slot and stable node UUIDs for animation targets. Standalone exports of GLB, glTF,
 OBJ, STL, and PLY passed DX12 and Vulkan readback, including visible skin animation in the
 GLB and glTF cases. Baozi runs during authoring and Cook. The exported game reads cooked
@@ -31,15 +32,14 @@ products with its own loaders. [Skin adapter](../../crates/nara_import_baozi/src
 
 The adapter normalizes animation keyframe quaternions in `f64` before storing them as `f32`.
 This preserves finite, nonzero rotations whose squared length would overflow or underflow in
-`f32`. Baozi import cache entries from the previous adapter version are rebuilt on use.
+`f32`.
 [Animation adapter](../../crates/nara_import_baozi/src/animation.rs)
 
-NMDL v3 stores cameras, punctual lights, and node morph weight overrides. NMSH v2 preserves
+NMDL v1 stores cameras, punctual lights, and node morph weight overrides. NMSH v1 preserves
 dense and sparse morph target deltas and mesh default weights. Morph animation is stored in
-indexed scalar NPAN tracks. NMAT3 v3 preserves unlit, clearcoat, sheen, and per-slot texture
+indexed scalar NPAN v1 tracks. NMAT3 v1 preserves unlit, clearcoat, sheen, and per-slot texture
 transforms. The PBR renderer uses those material parameters and texture mappings. Unsupported
 extensions such as `KHR_materials_transmission` and `KHR_materials_ior` return import errors.
-Re-cook projects with older mesh, model, and material products.
 [Geometry conversion](../../crates/nara_import_baozi/src/geometry.rs)
 · [Material conversion](../../crates/nara_import_baozi/src/appearance.rs)
 
@@ -107,15 +107,11 @@ IDs. Extra mesh placements use their parent UUID and a local ordinal. The adapte
 ordinal keys for unnamed or ambiguous items. Named references do not fall through to those keys
 after a rename or a newly ambiguous name. Animation names still use Baozi's document-wide count.
 
-Importer version `nara.baozi.v8` invalidates earlier cache entries without changing the cooked
-formats or the primary model ID. After Cook, reselect explicit references to former ordinal
-products or node UUIDs that now use names. The adapter retains typed Baozi errors with their
-reported path and error code.
+The cache key includes the adapter version `nara.baozi.v1`. The primary model ID comes from its
+source sidecar. The adapter retains typed Baozi errors with their reported path and error code.
 [Baozi source-ordinal change](https://github.com/Latias94/baozi/commit/447bb53f)
 
-OBJ mesh and node keys also use a new namespace. Baozi now assigns geometry rows by object,
-so an old key derived from a group row could select a different object. Reselect explicit OBJ
-mesh references and rebind OBJ node references after Cook. OBJ diffuse images are decoded by
+OBJ mesh and node keys are scoped to objects, not groups. OBJ diffuse images are decoded by
 their byte signatures because MTL supplies a filename in the texture declaration.
 [Geometry conversion](../../crates/nara_import_baozi/src/geometry.rs)
 

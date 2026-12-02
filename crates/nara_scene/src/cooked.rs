@@ -1,6 +1,6 @@
-//! Reads a flattened NSCN scene and inserts its typed components into Bevy ECS.
+//! Reads a flattened NSCN v1 scene and inserts its typed components into Bevy ECS.
 //!
-//! Version 3 uses little-endian integers. Its 32-byte header contains `NSCN`, the `u16` version
+//! Integers are little-endian. The 32-byte header contains `NSCN`, the `u16` version
 //! and flags, the `u32` entity and column counts, and a 16-byte schema-set digest. Flags are zero.
 //! A `u32` dependency count precedes the sorted 32-byte product references. Each reference
 //! contains the source UUID and the product UUID in byte order, with a nil UUID for the primary

@@ -50,7 +50,7 @@ fn fixture() -> TileSetAsset {
 fn cooked_tileset_matches_the_wire_and_reencodes_identically() {
     let asset = fixture();
     let bytes = asset.encode_cooked().unwrap();
-    assert_eq!(&bytes[..12], b"NTLS\x02\0\0\x01\x02\x01\x02\x10");
+    assert_eq!(&bytes[..12], b"NTLS\x01\0\0\x01\x02\x01\x02\x10");
     assert_eq!(&bytes[12..28], asset.image.as_uuid().as_bytes());
     assert_eq!(&bytes[60..64], &3u32.to_le_bytes());
     assert_eq!(
@@ -96,7 +96,7 @@ fn cooked_tileset_rejects_short_trailing_and_malformed_data() {
         );
     }
 
-    for version in [1u16, 3] {
+    for version in [0u16, 2] {
         let mut wrong_version = bytes.clone();
         wrong_version[4..6].copy_from_slice(&version.to_le_bytes());
         assert!(matches!(
@@ -212,7 +212,7 @@ fn source_rejects_bad_layout_image_and_excess_definitions() {
 
 #[cfg(feature = "cooked")]
 #[test]
-fn npak_v2_carries_tileset_tag_eight_alongside_existing_kinds() {
+fn npak_v1_carries_tileset_tag_eight_alongside_existing_kinds() {
     use nara_asset::cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak};
 
     let asset = fixture();
@@ -228,7 +228,7 @@ fn npak_v2_carries_tileset_tag_eight_alongside_existing_kinds() {
         ),
     ])
     .unwrap();
-    assert_eq!(&bytes[..6], b"NPAK\x02\0");
+    assert_eq!(&bytes[..6], b"NPAK\x01\0");
     assert_eq!(NpakEntryKind::TileSet as u64, 8);
     let archive = NpakArchive::from_bytes(bytes).unwrap();
     let payload = archive.read_kind(id, NpakEntryKind::TileSet).unwrap();

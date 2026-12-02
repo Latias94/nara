@@ -196,10 +196,10 @@ register the adapter with `nara_import_baozi::register` and mount the registry w
 their sources or companions change. Exported games load the model, meshes, materials, images,
 skins, and clips from `game.npak` with `scene-cooked`.
 
-Re-run Cook or Export for projects created with older cooked-format versions. The current
-versions are `NMDL` v3, `NMSH` v2, `NMAT3` v3, `NIMG` v2, and `NTLS` v2. The
-[integration notes](docs/architecture/baozi-and-fret-integration.md) cover Baozi import and
-Fret hosting separately.
+Cook writes NPAK v1 archives with v1 product formats, including NMDL, NMSH, NMAT3, NIMG, and
+NTLS. Its local `NIC1` cache stores import bundles and their input manifests. The
+[integration notes](docs/architecture/baozi-and-fret-integration.md) cover Baozi import and Fret
+hosting.
 
 ```text
 cargo run --locked -p nara_project --features baozi-importer --example write_baozi_fixture -- baozi-demo
@@ -275,7 +275,7 @@ cargo run --locked --example game_ui --features desktop-winit,debug-hud,audio --
 - `reference-game/` and `reference-game-3d/` contain Night Relay and Relay Vault.
 - `examples/game_ui/` demonstrates Fret game UI. `examples/shared-viewport/` demonstrates shared GPU hosting.
 - [`docs/guides/`](docs/guides/) contains game and editor guides.
-- [`docs/architecture/`](docs/architecture/overview.md) contains the v2 architecture and accepted ADRs.
+- [`docs/architecture/`](docs/architecture/overview.md) contains the architecture overview and accepted ADRs.
 - The [unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md) contains the active milestone gates.
 - [`CHANGELOG.md`](CHANGELOG.md) describes release changes and migration steps.
 

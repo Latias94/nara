@@ -18,6 +18,8 @@
   inputs before reusing the bundle. Importers with untracked inputs opt out of persistent caching.
   A temporarily unavailable optional companion keeps its bundle out of the cache until its inputs
   can be verified. Cook traverses product dependencies across sources and publishes one archive.
+- Each `NIC1` cache entry stores a BLAKE3 checksum, a dependency manifest, and the complete
+  import bundle. Explicit keys must account for every input and store an empty manifest.
 - WESL imports resolve through the asset-root-scoped companion reader. Edits to a shader entry
   or a resolved WESL module trigger a fresh material preparation in the development game. The
   import cache observes companion contents and sidecars as well as the embedded module library.

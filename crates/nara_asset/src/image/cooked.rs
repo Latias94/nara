@@ -6,7 +6,7 @@ use super::{
 };
 
 const MAGIC: &[u8; 4] = b"NIMG";
-const VERSION: u16 = 2;
+const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 20;
 
 #[derive(Debug, thiserror::Error)]
@@ -25,7 +25,7 @@ pub enum CookedImageError {
 }
 
 impl ImageAsset {
-    /// Encodes the NIMG v2 texture profile.
+    /// Encodes the NIMG v1 texture profile.
     ///
     /// The 20-byte header is `NIMG`, version `u16`, format `u8` (RGBA8 = 1, BC4 = 2,
     /// BC5 = 3, BC7 = 4), color space `u8` (sRGB = 1, linear = 2), width `u32`,
@@ -47,7 +47,7 @@ impl ImageAsset {
         Ok(bytes)
     }
 
-    /// Decodes a checked NIMG v2 payload without the authoring image decoder.
+    /// Decodes a checked NIMG v1 payload without the authoring image decoder.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedImageError> {
         let (prefix, _) = bytes
             .split_first_chunk::<6>()

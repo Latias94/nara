@@ -43,7 +43,7 @@ impl AssetImporter for DocumentImporter {
 
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> =
-            LazyLock::new(|| format!("nara.fret.v2.0.0-5a5e2fbf.{}", crate::kit::fingerprint()));
+            LazyLock::new(|| format!("nara.fret.v1.5a5e2fbf.{}", crate::kit::fingerprint()));
         VERSION.as_str()
     }
 
@@ -204,7 +204,7 @@ impl AssetImporter for AtlasImporter {
         "nara.fret-atlas"
     }
     fn version(&self) -> &str {
-        "nara.fret-atlas.v2"
+        "nara.fret-atlas.v1"
     }
     fn extensions(&self) -> &[&str] {
         &["atlas.json"]

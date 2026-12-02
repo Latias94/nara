@@ -76,6 +76,6 @@ by their schema declaration order. Native writes use `Prefab(...)` for `.prefab.
 
 ## Cooked scenes
 
-NSCN version 3 stores dependencies as 32-byte keys containing a source UUID and a product UUID.
-Primary products use a nil product UUID. Re-cook source scenes to replace version 1 and 2 outputs.
+NSCN v1 stores dependencies as 32-byte keys containing a source UUID and a product UUID.
+Primary products use a nil product UUID.
 The loader uses each exact key to find its product kind and preload the dependency.

@@ -295,7 +295,7 @@ impl ImageContentHash {
         pixels: &[u8],
     ) -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"nara.image.content.v2\0");
+        hasher.update(b"nara.image.content.v1\0");
         hasher.update(&extent.width.to_le_bytes());
         hasher.update(&extent.height.to_le_bytes());
         hasher.update(&[format.tag(), color.tag()]);

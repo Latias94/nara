@@ -487,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn core_asset_id_admission_preserves_legacy_nil_parsing() {
+    fn core_asset_id_admission_rejects_nil_stable_id() {
         let stable = StableAssetId::parse_str(STABLE_ID).unwrap();
         let admitted = AssetId::try_from(stable).unwrap();
         assert_eq!(admitted.as_uuid(), stable.as_uuid());

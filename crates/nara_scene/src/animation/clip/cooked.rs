@@ -12,7 +12,7 @@ use super::{
 };
 
 const MAGIC: [u8; 4] = *b"NPAN";
-const VERSION: u16 = 2;
+const VERSION: u16 = 1;
 const MAX_COOKED_BYTES: usize = 16 * 1024 * 1024;
 const KEYFRAME_HEADER_BYTES: usize = 9;
 const MIN_TRACK_BYTES: usize = 11 + KEYFRAME_HEADER_BYTES + 1;
@@ -21,7 +21,7 @@ const MIN_MARKER_BYTES: usize = 11;
 use PropertyAnimationClipError::InvalidCooked;
 
 impl PropertyAnimationClip {
-    /// Encodes deterministic NPAN v2. All numbers are little-endian and all times are `u64`
+    /// Encodes deterministic NPAN v1. All numbers are little-endian and all times are `u64`
     /// nanoseconds. Text is a `u16` byte length followed by UTF-8.
     ///
     /// The header stores `NPAN`, a `u16` version, a mode tag (`Once`, `Loop`, `PingPong`), a
@@ -71,7 +71,7 @@ impl PropertyAnimationClip {
         Ok(bytes)
     }
 
-    /// Reads exactly one validated NPAN v2 clip in canonical track and marker order.
+    /// Reads exactly one validated NPAN v1 clip in canonical track and marker order.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, PropertyAnimationClipError> {
         check_limit("cooked bytes", bytes.len(), MAX_COOKED_BYTES)?;
         let mut reader = Reader(bytes);
