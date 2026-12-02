@@ -115,6 +115,16 @@ Use `--trusted` for projects whose Rust and Cargo build code you trust to run. F
 [first 2D game guide](docs/guides/first-2d-game.md) or the [first 3D game guide](docs/guides/first-3d-game.md)
 to add assets and export a game.
 
+Use `nara inspect <project>` for a read-only inventory of the project, assets, and schema cache.
+Select a scene or prefab with `--scene` or an asset with `--asset`. Both selectors accept a UUID
+or an exact project-relative or asset-root-relative path. Enable `baozi-importer` to inspect
+model nodes, animation clips, and cooked product references in memory.
+
+`inspect`, `check`, `cook`, and `export` accept `--json` and write one versioned payload to stdout.
+Progress and build logs go to stderr. Inspection findings appear in `diagnostics` alongside the
+report. Completed inspections return success even when the report contains findings. Failed
+commands return a nonzero exit status with `ok: false` and structured diagnostics.
+
 To export a web bundle, install the Rust browser target and the `wasm-bindgen-cli` version that
 matches the game's lockfile. Both reference games use `0.2.130`.
 

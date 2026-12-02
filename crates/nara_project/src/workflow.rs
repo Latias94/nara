@@ -3,6 +3,8 @@
 mod check;
 #[cfg(feature = "delivery")]
 pub mod delivery;
+pub mod diagnostics;
+pub mod inspect;
 mod schema;
 mod starter;
 

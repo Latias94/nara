@@ -7,7 +7,7 @@ use baozi::scene::{
     AnimationTarget, AnimationValues, MeshInstanceId, NodeId,
 };
 use nara_asset::{
-    AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
+    ImportContext, ImportError, ImportedProduct, NpakEntryKind,
     model::{ModelNode, named_animation_product},
 };
 use nara_core::{EntityUuid, Quat, Vec3, Vec4};
@@ -20,6 +20,8 @@ use nara_scene::{
     },
     spatial::{MorphWeights3d, Transform3d},
 };
+
+use crate::ModelImportAnimation;
 
 #[derive(Debug, thiserror::Error)]
 enum AnimationError {
@@ -49,7 +51,7 @@ pub(super) fn encode(
     nodes: &[ModelNode],
     instance_nodes: &[usize],
     products: &mut Vec<ImportedProduct>,
-) -> Result<Vec<AssetProductRef>, ImportError> {
+) -> Result<Vec<ModelImportAnimation>, ImportError> {
     let mut name_counts = HashMap::new();
     for name in scene
         .animations
@@ -58,7 +60,7 @@ pub(super) fn encode(
     {
         *name_counts.entry(name).or_insert(0_usize) += 1;
     }
-    let encoded = scene
+    scene
         .animations_iter()
         .map(|(id, clip)| {
             let animation = encode_clip(clip, nodes, instance_nodes)?;
@@ -81,17 +83,18 @@ pub(super) fn encode(
                         ctx.named_subproduct(&key)?
                     }
                 };
-            Ok(ImportedProduct::new(
+            products.push(ImportedProduct::new(
                 reference,
                 NpakEntryKind::PropertyAnimation,
                 animation.encode_cooked().map_err(ImportError::adapter)?,
                 Vec::new(),
-            ))
+            ));
+            Ok(ModelImportAnimation {
+                name: clip.name.clone(),
+                clip: reference,
+            })
         })
-        .collect::<Result<Vec<_>, ImportError>>()?;
-    let references = encoded.iter().map(|product| product.reference).collect();
-    products.extend(encoded);
-    Ok(references)
+        .collect()
 }
 
 fn encode_clip(

@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+use serde::Serialize;
+
 #[cfg(feature = "delivery")]
 use nara_project::workflow::delivery::{
     DeliveryError, DeliveryReport, cook_project, export_project_for_target,
@@ -24,27 +26,32 @@ use nara_project::{
         PlayProcess, ProjectTrust, build_interruptible,
     },
     workflow::{
-        CargoPackage, SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, check_project,
-        create_project_with_template, read_schema_cache, refresh_schema_interruptible,
+        CargoPackage, ProjectCheckError, SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError,
+        check_project, create_project_with_template,
+        diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity},
+        inspect::{InspectError, inspect_asset, inspect_project, inspect_scene},
+        read_schema_cache, refresh_schema_interruptible,
     },
 };
 
 #[path = "args.rs"]
 mod args;
-use args::{Command, PlayOptions};
+use args::{Command, InspectTarget, PlayOptions};
 
 const HELP: &str = "\
 Nara project workflow
 
 Usage:
   nara new <destination> --package <name> --nara-checkout <path> [--template <2d|3d>]
-  nara check <project>
+  nara check <project> [--json]
+  nara inspect <project> [--scene <path|uuid> | --asset <path|uuid>] [--json]
   nara schema <project> [--trusted]
   nara play <project> --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
 
 New creates a 2D starter by default.
-Check validates the project manifests and creates missing asset sidecars. Schema
-reads the last cache by default. With --trusted it builds and runs the exporter.
+Check validates the project manifests and creates missing asset sidecars.
+Inspect reads manifests, assets, and cached schemas without changing the project.
+Schema reads the last cache by default. With --trusted it builds and runs the exporter.
 Play builds and runs Cargo's default-run target or game, with the target's
 declared required features. Trusted commands can execute project code.
 ";
@@ -52,8 +59,8 @@ declared required features. Trusted commands can execute project code.
 #[cfg(feature = "delivery")]
 const DELIVERY_HELP: &str = "
 Delivery:
-  nara cook <project> [--trusted]
-  nara export <project> [--target <host|web>] --out <new directory> --trusted
+  nara cook <project> [--trusted] [--json]
+  nara export <project> [--target <host|web>] --out <new directory> --trusted [--json]
 
 Cook uses the last compatible Schema cache unless --trusted refreshes it.
 Export builds the release game with Cargo defaults disabled. The default host
@@ -64,14 +71,34 @@ WebGPU site with the same cooked archive.
 const DELIVERY_HELP: &str = "";
 
 pub(super) fn run() -> ExitCode {
-    match args::parse(env::args_os().skip(1)) {
+    let arguments: Vec<_> = env::args_os().skip(1).collect();
+    let json = args::requests_json(&arguments);
+    match args::parse(arguments) {
         Ok(command) => match execute(command) {
             Ok(code) => code,
+            Err(error) if json => {
+                if let Some(error) = error.downcast_ref::<InspectError>() {
+                    return json_failure(error.diagnostics(), ExitCode::FAILURE);
+                }
+                let diagnostic = error.downcast_ref::<ProjectCheckError>().map_or_else(
+                    || Diagnostic::error("nara.cli.failed", "cli", error.to_string()),
+                    Diagnostic::from,
+                );
+                json_failure(&[diagnostic], ExitCode::FAILURE)
+            }
             Err(error) => {
                 let _ = writeln!(io::stderr().lock(), "error: {error}");
                 ExitCode::FAILURE
             }
         },
+        Err(error) if json => json_failure(
+            &[Diagnostic::error(
+                "nara.cli.invalid_arguments",
+                "cli",
+                error,
+            )],
+            ExitCode::from(2),
+        ),
         Err(error) => {
             let _ = writeln!(
                 io::stderr().lock(),
@@ -95,13 +122,22 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             create_project_with_template(&destination, &package, &checkout, template)?;
             writeln!(io::stdout().lock(), "Created {}.", destination.display())?;
         }
-        Command::Check(project) => {
+        Command::Check { project, json } => {
             check_project(&project)?;
-            writeln!(
-                io::stdout().lock(),
-                "Checked the project manifests and asset sidecars."
-            )?;
+            if json {
+                write_json(&OperationStatus::new(true, &[]))?;
+            } else {
+                writeln!(
+                    io::stdout().lock(),
+                    "Checked the project manifests and asset sidecars."
+                )?;
+            }
         }
+        Command::Inspect {
+            project,
+            target,
+            json,
+        } => show_inspection(&project, target, json)?,
         Command::Schema { project, refresh } => {
             let catalog = if refresh {
                 let package = CargoPackage::read(&project)?;
@@ -140,23 +176,26 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             game_args,
         } => return play(&project, &options, &game_args),
         #[cfg(feature = "delivery")]
-        Command::Cook { project, trusted } => {
+        Command::Cook {
+            project,
+            trusted,
+            json,
+        } => {
             let trust = if trusted {
                 ProjectTrust::Trusted
             } else {
                 ProjectTrust::Untrusted
             };
-            return deliver(|stop, emit| {
-                cook_project(&project, trust, stop, emit).map_err(Box::new)
-            });
+            return deliver(json, |stop, emit| cook_project(&project, trust, stop, emit));
         }
         #[cfg(feature = "delivery")]
         Command::Export {
             project,
             output,
             target,
+            json,
         } => {
-            return deliver(|stop, emit| {
+            return deliver(json, |stop, emit| {
                 export_project_for_target(
                     &project,
                     &output,
@@ -165,31 +204,180 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                     stop,
                     emit,
                 )
-                .map_err(Box::new)
             });
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
+#[derive(Serialize)]
+struct OperationStatus<'a> {
+    schema_version: u32,
+    ok: bool,
+    diagnostics: &'a [Diagnostic],
+}
+
+impl<'a> OperationStatus<'a> {
+    fn new(ok: bool, diagnostics: &'a [Diagnostic]) -> Self {
+        Self {
+            schema_version: DIAGNOSTICS_SCHEMA_VERSION,
+            ok,
+            diagnostics,
+        }
+    }
+}
+
+fn write_json(payload: &impl Serialize) -> io::Result<()> {
+    let json = serde_json::to_string_pretty(payload)?;
+    writeln!(io::stdout().lock(), "{json}")
+}
+
+fn json_failure(diagnostics: &[Diagnostic], code: ExitCode) -> ExitCode {
+    if let Err(error) = write_json(&OperationStatus::new(false, diagnostics)) {
+        let _ = writeln!(io::stderr().lock(), "error: {error}");
+    }
+    code
+}
+
+fn show_inspection(
+    project: &Path,
+    target: InspectTarget,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    match target {
+        InspectTarget::Project => {
+            let report = inspect_project(project)?;
+            print_inspection(&report, json, &report.diagnostics, || {
+                format!(
+                    "{} {} ({}). {} assets under {}. Cached schema: {}.",
+                    report.name,
+                    report.version,
+                    report.default_binary,
+                    report.assets.len(),
+                    report.assets_root,
+                    if report.schema_cache.available {
+                        format!("{} components", report.schema_cache.component_count)
+                    } else {
+                        "unavailable".into()
+                    },
+                )
+            })?;
+        }
+        InspectTarget::Scene(target) => {
+            let report = inspect_scene(project, &target)?;
+            print_inspection(&report, json, &report.diagnostics, || {
+                format!(
+                    "{} ({}). {} authored entities, {} declared assets. Expanded entities: {}.",
+                    report.path,
+                    report.document_id,
+                    report.entities.len(),
+                    report.declared_assets.len(),
+                    report
+                        .prefab_expansion
+                        .expanded_entity_count
+                        .map_or_else(|| "unavailable".into(), |count| count.to_string()),
+                )
+            })?;
+        }
+        InspectTarget::Asset(target) => {
+            let report = inspect_asset(project, &target)?;
+            print_inspection(&report, json, &report.diagnostics, || {
+                format!(
+                    "{} ({}). {} bytes, importer {}. {} products.",
+                    report.path,
+                    report.asset_id,
+                    report.byte_size,
+                    report.importer,
+                    report.products.len(),
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn print_inspection(
+    report: &impl Serialize,
+    json: bool,
+    diagnostics: &[Diagnostic],
+    summary: impl FnOnce() -> String,
+) -> io::Result<()> {
+    if json {
+        return write_json(report);
+    }
+    writeln!(io::stdout().lock(), "{}", summary())?;
+    let mut stderr = io::stderr().lock();
+    for diagnostic in diagnostics {
+        let level = match diagnostic.severity {
+            DiagnosticSeverity::Error => "error",
+            DiagnosticSeverity::Warning => "warning",
+            DiagnosticSeverity::Info => "info",
+        };
+        writeln!(
+            stderr,
+            "{level}[{}]: {}",
+            diagnostic.code, diagnostic.message
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "delivery")]
 fn deliver(
+    json: bool,
     run: impl FnOnce(
         &mut dyn FnMut() -> bool,
         &mut dyn FnMut(BuildEvent),
-    ) -> Result<DeliveryReport, Box<DeliveryError>>,
+    ) -> Result<DeliveryReport, DeliveryError>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let interrupted = watch_interrupt()?;
     let console = WorkflowConsole::start()?;
+    let mut diagnostics = Vec::new();
     let result = run(&mut || interrupted.load(Ordering::Relaxed), &mut |event| {
+        if json && let BuildEvent::Diagnostic { diagnostic, .. } = &event {
+            collect_build_diagnostics(diagnostic, &mut diagnostics);
+        }
         console.build(event)
     });
     console.finish(&interrupted);
+    diagnostics.sort_unstable();
     let report = match result {
         Ok(report) => report,
+        Err(error) if json => {
+            diagnostics.insert(0, Diagnostic::from(&error));
+            let code = if error.is_interrupted() {
+                ExitCode::from(130)
+            } else {
+                ExitCode::FAILURE
+            };
+            return Ok(json_failure(&diagnostics, code));
+        }
         Err(error) if error.is_interrupted() => return Ok(ExitCode::from(130)),
-        Err(error) => return Err(error),
+        Err(error) => return Err(Box::new(error)),
     };
+    if json {
+        #[derive(Serialize)]
+        struct DeliveryOutput<'a> {
+            #[serde(flatten)]
+            status: OperationStatus<'a>,
+            archive: std::borrow::Cow<'a, str>,
+            executable: Option<std::borrow::Cow<'a, str>>,
+            bytes: u64,
+            assets: usize,
+            cache_hits: usize,
+            cache_misses: usize,
+        }
+        write_json(&DeliveryOutput {
+            status: OperationStatus::new(true, &diagnostics),
+            archive: report.archive.to_string_lossy(),
+            executable: report.executable.as_deref().map(Path::to_string_lossy),
+            bytes: report.bytes,
+            assets: report.assets,
+            cache_hits: report.cache_hits,
+            cache_misses: report.cache_misses,
+        })?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let stdout = &mut io::stdout().lock();
     writeln!(
         stdout,
@@ -204,6 +392,14 @@ fn deliver(
         writeln!(stdout, "Exported {}.", executable.display())?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(feature = "delivery")]
+fn collect_build_diagnostics(diagnostic: &BuildDiagnostic, diagnostics: &mut Vec<Diagnostic>) {
+    diagnostics.push(Diagnostic::from(diagnostic));
+    for child in &diagnostic.children {
+        collect_build_diagnostics(child, diagnostics);
+    }
 }
 
 fn play(

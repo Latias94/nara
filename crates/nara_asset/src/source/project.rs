@@ -61,6 +61,19 @@ impl<'a> ProjectAssetSource<'a> {
 
 #[cfg(feature = "authoring")]
 impl ProjectAssetSource<'_> {
+    /// Opens an indexed source without following links and verifies its scanned sidecar.
+    pub fn open_verified_asset(&self, id: AssetId) -> io::Result<File> {
+        let record = self.record(id).ok_or(io::ErrorKind::NotFound)?;
+        let (file, meta) = open_indexed_source(self.directory, record)?;
+        if record.meta() != Some(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "asset sidecar changed since scanning",
+            ));
+        }
+        Ok(file)
+    }
+
     pub(crate) fn open_indexed_root(directory: &DirAssetSource) -> io::Result<File> {
         native::open_root(directory.root())
     }

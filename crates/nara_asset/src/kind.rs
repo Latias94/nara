@@ -1,5 +1,7 @@
 /// Stable type tags stored in the NPAK table of contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 #[repr(u64)]
 pub enum NpakEntryKind {
     Scene = 1,

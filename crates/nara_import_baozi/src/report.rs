@@ -6,6 +6,14 @@ use nara_core::EntityUuid;
 pub struct ModelImportReport {
     pub bundle: ImportedBundle,
     pub warnings: Vec<ModelImportWarning>,
+    pub animations: Vec<ModelImportAnimation>,
+}
+
+/// An authored animation name and the exact cooked clip it produced.
+#[derive(Debug)]
+pub struct ModelImportAnimation {
+    pub name: Option<String>,
+    pub clip: AssetProductRef,
 }
 
 /// An import decision that can affect appearance or references after re-export.

@@ -56,14 +56,14 @@ pub struct ProjectWindow {
     pub height: Option<NonZeroU32>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectEditor {
     pub play: EditorPlayMode,
 }
 
 /// How the editor launches the project's default game binary.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EditorPlayMode {
     /// Supervise an ordinary game process with its usual startup.
@@ -75,6 +75,13 @@ pub enum EditorPlayMode {
 
 /// Stable asset roots and additional Cargo features for standalone export.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(
+    all(
+        feature = "workflow",
+        any(target_os = "linux", target_os = "macos", windows)
+    ),
+    derive(serde::Serialize)
+)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectDelivery {
     /// Entry scene IDs from the corresponding `.scene.ron.meta` files.

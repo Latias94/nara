@@ -20,7 +20,7 @@ mod report;
 
 /// Importer ID written in model source sidecars.
 pub use nara_asset::MODEL_IMPORTER as IMPORTER_ID;
-pub use report::{GeometryRepairKind, ModelImportReport, ModelImportWarning};
+pub use report::{GeometryRepairKind, ModelImportAnimation, ModelImportReport, ModelImportWarning};
 
 /// Registers STL, OBJ, PLY, glTF, and GLB source discovery and conversion.
 pub fn register(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
@@ -78,7 +78,8 @@ pub fn import_with_report(
         &mut products,
         &mut warnings,
     )?;
-    let clips = animation::encode(&scene, ctx, &nodes, &instance_nodes, &mut products)?;
+    let animations = animation::encode(&scene, ctx, &nodes, &instance_nodes, &mut products)?;
+    let clips = animations.iter().map(|animation| animation.clip).collect();
     let model = ModelAsset::with_animations(nodes, clips).map_err(ImportError::adapter)?;
     let primary = ImportedProduct::new(
         AssetProductRef::primary(ctx.source_id()),
@@ -92,6 +93,7 @@ pub fn import_with_report(
     Ok(ModelImportReport {
         bundle: ImportedBundle::new(primary, products)?,
         warnings,
+        animations,
     })
 }
 

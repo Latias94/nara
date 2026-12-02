@@ -59,6 +59,20 @@ pub enum AssetScanError {
     Database(#[from] AssetDatabaseError),
 }
 
+/// An inventory of unambiguous assets and all rejected entries from a read-only scan.
+#[derive(Debug, Default)]
+pub struct AssetScanReport {
+    pub database: ProjectAssetDatabase,
+    pub errors: Vec<AssetScanError>,
+    byte_sizes: BTreeMap<AssetSourcePath, u64>,
+}
+
+impl AssetScanReport {
+    pub fn byte_size(&self, path: &AssetSourcePath) -> Option<u64> {
+        self.byte_sizes.get(path).copied()
+    }
+}
+
 impl ProjectAssetDatabase {
     /// Recursively indexes the selected project-relative source directories.
     ///
@@ -91,23 +105,14 @@ impl ProjectAssetDatabase {
         let project_root = project_root.as_ref();
         let source = DirAssetSource::new(project_root)
             .map_err(|error| io_error("open project directory", project_root, error))?;
-        let files = inventory(&source, roots)?;
+        let files = inventory(&source, roots, Err)?.files;
         let mut database = Self::default();
         let mut missing = Vec::new();
 
-        for path in files.iter().filter(|path| is_sidecar(path.as_str())) {
-            if let Some(base) = path.as_str().strip_suffix(".meta")
-                && !is_sidecar(base)
-                && files.contains(base)
-            {
-                continue;
-            }
-            return Err(AssetScanError::OrphanSidecar { path: path.clone() });
-        }
-
-        for path in files.iter().filter(|path| !is_sidecar(path.as_str())) {
+        report_orphans(&files, Err)?;
+        for path in files.keys().filter(|path| !is_sidecar(path.as_str())) {
             let sidecar = sidecar_path(path)?;
-            if files.contains(sidecar.as_str()) {
+            if files.contains_key(sidecar.as_str()) {
                 let meta = read_sidecar(&source, &sidecar)?;
                 database.insert(AssetRecord::from_meta(path.clone(), meta))?;
             } else {
@@ -126,29 +131,144 @@ impl ProjectAssetDatabase {
         }
         Ok(database)
     }
+
+    /// Uses the same admission rules as [`Self::scan`] and collects rejected entries without
+    /// creating sidecars. Neither member of a path or identity collision is indexed.
+    pub fn scan_read_only(
+        source: &DirAssetSource,
+        roots: &[AssetSourcePath],
+    ) -> Result<AssetScanReport, AssetScanError> {
+        let mut result = AssetScanReport::default();
+        let mut report = |error| {
+            result.errors.push(error);
+            Ok(())
+        };
+        let inventory = inventory(source, roots, &mut report)?;
+        report_orphans(&inventory.files, &mut report)?;
+
+        let mut ids = BTreeMap::new();
+        let mut duplicates = BTreeSet::new();
+        let mut candidates = Vec::new();
+        for (path, &byte_size) in &inventory.files {
+            if is_sidecar(path.as_str()) {
+                continue;
+            }
+            let read = || {
+                let sidecar = sidecar_path(path)?;
+                if !inventory.files.contains_key(sidecar.as_str()) {
+                    return Err(AssetScanError::MissingSidecar { path: path.clone() });
+                }
+                Ok((read_sidecar(source, &sidecar)?, sidecar))
+            };
+            let (meta, sidecar) = match read() {
+                Ok(pair) => pair,
+                Err(error) => {
+                    report(error)?;
+                    continue;
+                }
+            };
+            match ids.entry(meta.id()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(path);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    duplicates.insert(meta.id());
+                    report(
+                        AssetDatabaseError::DuplicateStableId {
+                            stable_id: meta.id(),
+                            existing_path: (*entry.get()).clone(),
+                            new_path: path.clone(),
+                        }
+                        .into(),
+                    )?;
+                }
+            }
+            if !inventory.is_colliding(path.as_str()) && !inventory.is_colliding(sidecar.as_str()) {
+                candidates.push((AssetRecord::from_meta(path.clone(), meta), byte_size));
+            }
+        }
+
+        for (record, byte_size) in candidates {
+            if !duplicates.contains(&record.stable_id()) {
+                result.byte_sizes.insert(record.path().clone(), byte_size);
+                result.database.insert(record)?;
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Default)]
+struct Inventory {
+    files: BTreeMap<AssetSourcePath, u64>,
+    collisions: BTreeSet<AssetSourcePath>,
+}
+
+impl Inventory {
+    fn is_colliding(&self, mut path: &str) -> bool {
+        loop {
+            if self.collisions.contains(path) {
+                return true;
+            }
+            let Some((parent, _)) = path.rsplit_once('/') else {
+                return false;
+            };
+            path = parent;
+        }
+    }
+}
+
+fn report_orphans(
+    files: &BTreeMap<AssetSourcePath, u64>,
+    mut report: impl FnMut(AssetScanError) -> Result<(), AssetScanError>,
+) -> Result<(), AssetScanError> {
+    for path in files.keys().filter(|path| is_sidecar(path.as_str())) {
+        if let Some(base) = path.as_str().strip_suffix(".meta")
+            && !is_sidecar(base)
+            && files.contains_key(base)
+        {
+            continue;
+        }
+        report(AssetScanError::OrphanSidecar { path: path.clone() })?;
+    }
+    Ok(())
 }
 
 fn inventory(
     source: &DirAssetSource,
     roots: &[AssetSourcePath],
-) -> Result<BTreeSet<AssetSourcePath>, AssetScanError> {
+    mut report: impl FnMut(AssetScanError) -> Result<(), AssetScanError>,
+) -> Result<Inventory, AssetScanError> {
     let mut pending = BTreeSet::new();
     for root in roots.iter().collect::<BTreeSet<_>>() {
-        if scan_root(source, root)? {
-            pending.insert(root.clone());
+        match scan_root(source, root) {
+            Ok(true) => {
+                pending.insert(root.clone());
+            }
+            Ok(false) => {}
+            Err(error) => report(error)?,
         }
     }
 
     let mut directories = BTreeSet::new();
-    let mut files = BTreeSet::new();
+    let mut inventory = Inventory::default();
     while let Some(relative) = pending.pop_first() {
         if !directories.insert(relative.clone()) {
             continue;
         }
         let directory = native_path(source, relative.as_str());
-        let mut entries = read_dir(&directory)?
-            .collect::<io::Result<Vec<_>>>()
-            .map_err(|error| io_error("list directory", &directory, error))?;
+        let entries = || {
+            read_dir(&directory)?
+                .collect::<io::Result<Vec<_>>>()
+                .map_err(|error| io_error("list directory", &directory, error))
+        };
+        let mut entries = match entries() {
+            Ok(entries) => entries,
+            Err(error) => {
+                report(error)?;
+                continue;
+            }
+        };
         entries.sort_by_cached_key(fs::DirEntry::file_name);
         let mut case_folded = BTreeMap::<String, AssetSourcePath>::new();
         for entry in entries {
@@ -156,41 +276,61 @@ fn inventory(
             if name.as_encoded_bytes().starts_with(b".") {
                 continue;
             }
-            let name = name
-                .to_str()
-                .ok_or_else(|| invalid_entry(entry.path(), "expected a UTF-8 filename"))?;
-            let path = logical_path(format!("{relative}/{name}"))?;
-            if let Some(existing_path) = case_folded.insert(name.to_lowercase(), path.clone()) {
-                return Err(AssetDatabaseError::CaseInsensitivePathCollision {
-                    existing_path,
-                    new_path: path,
+            let Some(name) = name.to_str() else {
+                report(invalid_entry(entry.path(), "expected a UTF-8 filename"))?;
+                continue;
+            };
+            let path = match logical_path(format!("{relative}/{name}")) {
+                Ok(path) => path,
+                Err(error) => {
+                    report(error)?;
+                    continue;
                 }
-                .into());
+            };
+            let folded = name.to_lowercase();
+            if let Some(existing_path) = case_folded.get(&folded) {
+                report(
+                    AssetDatabaseError::CaseInsensitivePathCollision {
+                        existing_path: existing_path.clone(),
+                        new_path: path.clone(),
+                    }
+                    .into(),
+                )?;
+                inventory
+                    .collisions
+                    .extend([existing_path.clone(), path.clone()]);
+            } else {
+                case_folded.insert(folded, path.clone());
             }
-            let metadata = entry
-                .metadata()
-                .map_err(|error| io_error("inspect asset entry", entry.path(), error))?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    report(io_error("inspect asset entry", entry.path(), error))?;
+                    continue;
+                }
+            };
             if is_sidecar(name) {
                 if !name.ends_with(".meta") || !is_regular_file(&metadata) {
-                    return Err(invalid_entry(
-                        entry.path(),
+                    report(invalid_entry(
+                        path.as_str(),
                         "expected a regular file with the exact suffix '.meta'",
-                    ));
+                    ))?;
+                } else {
+                    inventory.files.insert(path, metadata.len());
                 }
-                files.insert(path);
             } else if is_regular_file(&metadata) {
-                files.insert(path);
+                inventory.files.insert(path, metadata.len());
             } else if metadata.is_dir() && !is_link(&metadata) {
                 pending.insert(path);
             } else {
-                return Err(invalid_entry(
-                    entry.path(),
+                report(invalid_entry(
+                    path.as_str(),
                     "expected a regular file or directory without links",
-                ));
+                ))?;
             }
         }
     }
-    Ok(files)
+    Ok(inventory)
 }
 
 fn scan_root(source: &DirAssetSource, root: &AssetSourcePath) -> Result<bool, AssetScanError> {
@@ -426,6 +566,14 @@ fn is_regular_file(metadata: &fs::Metadata) -> bool {
 }
 
 pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
     metadata.file_type().is_symlink()
 }
 

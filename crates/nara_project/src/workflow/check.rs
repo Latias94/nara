@@ -27,8 +27,9 @@ pub enum ProjectCheckError {
     #[error("invalid {}: {source}", .path.display())]
     Parse {
         path: PathBuf,
+        line_column: Option<(usize, usize)>,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("invalid project asset directory '{0}'")]
     AssetDirectory(String),
@@ -152,5 +153,17 @@ fn read_manifest<T: serde::de::DeserializeOwned>(path: PathBuf) -> Result<T, Pro
         path: path.clone(),
         source,
     })?;
-    toml::from_str(&contents).map_err(|source| ProjectCheckError::Parse { path, source })
+    toml::from_str(&contents).map_err(|source| {
+        let line_column = source.span().and_then(|span| {
+            let prefix = contents.get(..span.start)?;
+            let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+            let column = prefix.rsplit('\n').next()?.chars().count() + 1;
+            Some((line, column))
+        });
+        ProjectCheckError::Parse {
+            path,
+            line_column,
+            source: Box::new(source),
+        }
+    })
 }

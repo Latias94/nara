@@ -29,7 +29,7 @@ nara_nav = { workspace = true, optional = true, features = ["nav-bake"] }
 nara_reflect = { workspace = true, optional = true, features = ["serde"] }
 nara_render_2d = { workspace = true, optional = true, features = ["animation-authoring", "material-authoring", "shader-wesl"] }
 nara_render_core = { workspace = true, optional = true, features = ["shader-wesl"] }
-nara_scene = { workspace = true, optional = true, features = ["cook"] }
+nara_scene = { workspace = true, optional = true, features = ["authoring"] }
 nara_ui = { workspace = true, optional = true, features = ["fret-authoring"] }
 serde_json = { workspace = true, optional = true }
 tempfile = { version = "3.27", optional = true }
@@ -58,11 +58,11 @@ delivery = [
     "dep:nara_nav",
     "dep:nara_render_2d",
     "dep:nara_render_core",
-    "dep:nara_scene",
     "dep:nara_ui",
     "dep:rustix",
     "dep:tempfile",
     "nara_asset/cook",
+    "nara_scene/cook",
     "windows-sys/Win32_Storage_FileSystem",
 ]
 workflow = [
@@ -70,6 +70,7 @@ workflow = [
     "dep:libc",
     "dep:nara_asset",
     "dep:nara_reflect",
+    "dep:nara_scene",
     "dep:serde_json",
     "dep:thiserror",
     "dep:windows-sys",

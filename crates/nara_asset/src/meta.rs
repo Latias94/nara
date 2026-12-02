@@ -111,6 +111,12 @@ impl AssetMeta {
         &self.source
     }
 
+    /// Returns the opaque importer settings as authored RON.
+    #[must_use]
+    pub fn settings_ron(&self) -> &str {
+        self.document.settings.get_ron()
+    }
+
     /// Decodes the settings as the importer's chosen type.
     ///
     /// Newly discovered assets start with `()`, which denotes importer defaults.

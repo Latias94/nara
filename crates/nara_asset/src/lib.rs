@@ -75,7 +75,7 @@ pub use runtime::{
     reload_asset_product_sync, set_runtime_asset_source,
 };
 #[cfg(all(feature = "authoring", any(unix, windows)))]
-pub use scan::{AssetScanError, AssetScanMode};
+pub use scan::{AssetScanError, AssetScanMode, AssetScanReport};
 pub use server::{AssetError, AssetServer};
 #[cfg(feature = "runtime")]
 pub use source::{RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource};
