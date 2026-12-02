@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 bcdec_rs = { version = "=0.2.1", optional = true }
+bevy_platform = { version = "=0.20.0", optional = true }
 blake3.workspace = true
 bytemuck = { workspace = true, optional = true }
 encase = { workspace = true, optional = true }
@@ -18,11 +19,22 @@ nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
 nara_material_derive = { workspace = true, optional = true }
 nara_window.workspace = true
-pollster = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 wesl = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+pollster = { workspace = true, optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+bevy_platform = { version = "=0.20.0", features = ["web"], optional = true }
+js-sys = { version = "0.3", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))'.dependencies]
+wgpu = { workspace = true, features = ["fragile-send-sync-non-atomic-wasm"], optional = true }
 
 [build-dependencies]
 naga.workspace = true
@@ -45,5 +57,5 @@ render-prepare = ["image"]
 wgpu = ["runtime", "material", "dep:bcdec_rs", "dep:bytemuck", "dep:pollster", "dep:wgpu"]
 gpu-timestamps = ["wgpu"]
 render-diagnostics = ["gpu-timestamps"]
-winit = ["wgpu", "nara_window/winit"]
+winit = ["wgpu", "nara_window/winit", "dep:bevy_platform", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 debug-draw = ["wgpu"]

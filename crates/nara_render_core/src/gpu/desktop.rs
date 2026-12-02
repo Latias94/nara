@@ -1,10 +1,8 @@
-//! Direct WGPU presentation for a native Winit session.
+//! Direct WGPU presentation for a Winit session.
 
-use std::{
-    fmt::Display,
-    time::{Duration, Instant},
-};
+use std::{fmt::Display, time::Duration};
 
+use bevy_platform::time::Instant;
 use nara_app::{
     App, AppExit, AppRunError, FrameExecutionStart, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, RuntimeGeneration, RuntimeInstance, RuntimeState,
@@ -31,6 +29,9 @@ use super::{
 
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(16);
+
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 /// Facts published after the rendered surface texture is handed to WGPU for presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +98,7 @@ impl Plugin for DesktopPresentationPlugin {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run(app: App) -> Result<AppExit, AppRunError> {
     let runtime = RuntimeInstance::start(app)?;
     let mut session = WinitRunner::default().start_with_presentation_on(
@@ -112,6 +114,16 @@ fn run(app: App) -> Result<AppExit, AppRunError> {
         .result
 }
 
+#[cfg(target_arch = "wasm32")]
+fn run(app: App) -> Result<AppExit, AppRunError> {
+    let runtime = RuntimeInstance::start(app).inspect_err(|error| {
+        nara_window::report_web_error(&error.to_string());
+    })?;
+    WinitRunner::default()
+        .spawn_with_presentation(runtime, Box::new(DesktopPresentationDriver::default()))?;
+    Ok(AppExit::Success)
+}
+
 /// Owns the GPU context and the surface lease for one Winit session.
 #[derive(Default)]
 pub struct DesktopPresentationDriver {
@@ -123,10 +135,14 @@ pub struct DesktopPresentationDriver {
     pending_registration_error: Option<String>,
     retiring: bool,
     device_loss_reported: bool,
+    #[cfg(target_arch = "wasm32")]
+    web: web::WebPresentation,
 }
 
 enum FrameProgress {
     Presented,
+    #[cfg(target_arch = "wasm32")]
+    Pending,
     Retry,
     Skipped,
 }
@@ -139,23 +155,31 @@ impl DesktopPresentationDriver {
         generation: RuntimeGeneration,
         now: Instant,
     ) -> Result<WinitPresentationProgress, AppRunError> {
+        #[cfg(target_arch = "wasm32")]
+        if self.web.is_device_pending() {
+            return Ok(WinitPresentationProgress::default());
+        }
         if let Some(index) = world
             .get_resource::<FrameExecutionStart>()
             .map(|start| start.frame())
             && self.last_frame != Some(index)
             && self.retry_at.is_none_or(|deadline| now >= deadline)
         {
-            self.retry_at = None;
             match self.draw_frame(world, handles, generation, index)? {
                 FrameProgress::Presented => {
+                    self.retry_at = None;
                     self.last_frame = Some(index);
                     return Ok(WinitPresentationProgress {
+                        #[cfg(not(target_arch = "wasm32"))]
                         next_wake: now.checked_add(GPU_POLL_INTERVAL),
                         ..Default::default()
                     });
                 }
+                #[cfg(target_arch = "wasm32")]
+                FrameProgress::Pending => return Ok(WinitPresentationProgress::default()),
                 FrameProgress::Retry => self.retry_at = now.checked_add(SURFACE_RETRY_INTERVAL),
                 FrameProgress::Skipped => {
+                    self.retry_at = None;
                     self.pending_registration_error = None;
                     self.last_frame = Some(index);
                 }
@@ -164,7 +188,8 @@ impl DesktopPresentationDriver {
         let mut next_wake = self.retry_at;
         if let Some(renderer) = &mut self.renderer {
             let polled = renderer.poll_gpu().map_err(desktop_error)?;
-            if !polled.is_queue_empty()
+            if !cfg!(target_arch = "wasm32")
+                && !polled.is_queue_empty()
                 && let Some(poll) = now.checked_add(GPU_POLL_INTERVAL)
             {
                 next_wake = Some(next_wake.map_or(poll, |retry| retry.min(poll)));
@@ -224,37 +249,11 @@ impl DesktopPresentationDriver {
         {
             self.discard_surface(world)?;
         }
-        if self.surface.is_none() {
-            let instance = self.renderer.as_ref().map_or_else(
-                || {
-                    wgpu::Instance::new(
-                        wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-                    )
-                },
-                |renderer| renderer.context().instance().clone(),
-            );
-            let surface = match DesktopSurface::new(&instance, handles, id) {
-                Ok(surface) => surface,
-                Err(error) => {
-                    record_error(world, error);
-                    return Ok(FrameProgress::Skipped);
-                }
-            };
-            if self.renderer.is_none() {
-                let context = GpuContext::request_with_requirements(
-                    instance,
-                    Some(surface.compatible_surface()),
-                    world
-                        .get_resource::<GpuDeviceRequirements>()
-                        .cloned()
-                        .unwrap_or_default(),
-                )
-                .map_err(desktop_error)?;
-                let mut renderer = Renderer::new(context);
-                renderer.adopt_passes(world).map_err(desktop_error)?;
-                self.renderer = Some(renderer);
-            }
-            self.surface = Some(surface);
+        if !self.ensure_presentation(world, handles, id)? {
+            #[cfg(target_arch = "wasm32")]
+            return Ok(FrameProgress::Pending);
+            #[cfg(not(target_arch = "wasm32"))]
+            return Ok(FrameProgress::Skipped);
         }
 
         let packet = frame.packets().iter().find(|packet| {
@@ -336,23 +335,94 @@ impl DesktopPresentationDriver {
         if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
             diagnostics.presented(renderer, packet, &report);
         }
-        let mut observation = world.get_resource_or_init::<DesktopPresentation>();
-        observation.last_error = self.pending_registration_error.take();
-        #[cfg(feature = "gpu-timestamps")]
-        if let Some(timing) = renderer.latest_gpu_timing() {
-            observation.gpu_timing = Some(timing);
+        {
+            let mut observation = world.get_resource_or_init::<DesktopPresentation>();
+            observation.last_error = self.pending_registration_error.take();
+            #[cfg(feature = "gpu-timestamps")]
+            if let Some(timing) = renderer.latest_gpu_timing() {
+                observation.gpu_timing = Some(timing);
+            }
+            observation.latest = Some(DesktopPresentedFrame {
+                window: id,
+                frame_index: index,
+                surface_generation,
+                extent,
+                present_mode,
+                direct_surface: packet.world_canvas().is_none(),
+                world_instances: report.world_instances(packet.target()),
+                work: report.work,
+            });
         }
-        observation.latest = Some(DesktopPresentedFrame {
-            window: id,
-            frame_index: index,
-            surface_generation,
-            extent,
-            present_mode,
-            direct_surface: packet.world_canvas().is_none(),
-            world_instances: report.world_instances(packet.target()),
-            work: report.work,
-        });
+        #[cfg(target_arch = "wasm32")]
+        self.web.notify_ready();
         Ok(FrameProgress::Presented)
+    }
+
+    fn ensure_presentation(
+        &mut self,
+        world: &mut World,
+        handles: &BackendWindowHandles,
+        id: WindowId,
+    ) -> Result<bool, AppRunError> {
+        if self.surface.is_none() {
+            let instance = self
+                .renderer
+                .as_ref()
+                .map(|renderer| renderer.context().instance());
+            #[cfg(target_arch = "wasm32")]
+            let instance = instance.or_else(|| self.web.pending_instance());
+            let instance = instance.cloned().unwrap_or_else(new_instance);
+            let surface = match DesktopSurface::new(&instance, handles, id) {
+                Ok(surface) => surface,
+                Err(error) => {
+                    #[cfg(target_arch = "wasm32")]
+                    return Err(desktop_error(error));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        record_error(world, &error);
+                        return Ok(false);
+                    }
+                }
+            };
+            if self.renderer.is_none() {
+                let requirements = world
+                    .get_resource::<GpuDeviceRequirements>()
+                    .cloned()
+                    .unwrap_or_default();
+                #[cfg(target_arch = "wasm32")]
+                self.web.request_device(instance, requirements);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.install_renderer(
+                    world,
+                    GpuContext::request_with_requirements(
+                        instance,
+                        Some(surface.compatible_surface()),
+                        requirements,
+                    )
+                    .map_err(desktop_error)?,
+                )?;
+            }
+            self.surface = Some(surface);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.renderer.is_none() {
+            let Some(result) = self.web.take_device() else {
+                return Ok(false);
+            };
+            self.install_renderer(world, result.map_err(desktop_error)?)?;
+        }
+        Ok(true)
+    }
+
+    fn install_renderer(
+        &mut self,
+        world: &mut World,
+        context: GpuContext,
+    ) -> Result<(), AppRunError> {
+        let mut renderer = Renderer::new(context);
+        renderer.adopt_passes(world).map_err(desktop_error)?;
+        self.renderer = Some(renderer);
+        Ok(())
     }
 
     fn adopt_late_passes(&mut self, world: &mut World) {
@@ -395,6 +465,11 @@ impl DesktopPresentationDriver {
 }
 
 impl WinitPresentationDriver for DesktopPresentationDriver {
+    #[cfg(target_arch = "wasm32")]
+    fn set_maintenance_wake(&mut self, wake: nara_window::winit::WinitMaintenanceWake) {
+        self.web.set_maintenance_wake(wake);
+    }
+
     fn maintain(
         &mut self,
         runtime: &mut RuntimeInstance,
@@ -414,6 +489,10 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                     } else {
                         Ok(WinitPresentationProgress::default())
                     };
+                    #[cfg(target_arch = "wasm32")]
+                    if let Err(error) = &progress {
+                        record_error(world, error);
+                    }
                     if !live || progress.is_err() {
                         self.retiring = true;
                         self.device_loss_reported = progress.is_err()
@@ -452,8 +531,15 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
     ) -> Result<bool, AppRunError> {
         self.retiring = true;
         let mut completion = Ok(());
+        #[cfg(target_arch = "wasm32")]
+        self.web.cancel_device_request();
         if let Some(renderer) = &mut self.renderer {
             if !renderer.context().is_lost() {
+                #[cfg(target_arch = "wasm32")]
+                if !self.web.is_queue_retired(renderer.context().queue()) {
+                    return Ok(false);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
                 match renderer.context().device().poll(wgpu::PollType::Wait {
                     submission_index: None,
                     timeout: Some(GPU_POLL_INTERVAL),
@@ -523,7 +609,18 @@ fn frame_error(world: &mut World, error: WgpuRenderError) -> Result<FrameProgres
 }
 
 fn desktop_error(error: impl Display) -> AppRunError {
-    AppRunError::runner(format!("WGPU desktop presentation failed: {error}"))
+    AppRunError::runner(format!("WGPU window presentation failed: {error}"))
+}
+
+fn new_instance() -> wgpu::Instance {
+    #[cfg(target_arch = "wasm32")]
+    let descriptor = wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::BROWSER_WEBGPU,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    wgpu::Instance::new(descriptor)
 }
 
 fn record_error(world: &mut World, error: impl Display) {
@@ -532,5 +629,5 @@ fn record_error(world: &mut World, error: impl Display) {
         .last_error = Some(error.to_string());
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests;

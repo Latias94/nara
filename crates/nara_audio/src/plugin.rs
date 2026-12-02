@@ -23,6 +23,7 @@ const DECLARATION: PluginDeclaration =
 ///
 /// The default runs with a deterministic mock clock. [`AudioPlugin::device`] selects the
 /// default output device when available and keeps mock playback available when it cannot open.
+/// In a browser, a user gesture resumes Web Audio when autoplay is blocked.
 /// When `AssetPlugin` is installed, it also registers the clip loader. Install `AssetPlugin`
 /// first to load clips synchronously during app setup.
 /// With the `scene-runtime` feature, install `ScenePlugin` first to load scenes containing

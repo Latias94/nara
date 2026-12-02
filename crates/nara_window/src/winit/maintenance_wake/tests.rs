@@ -34,6 +34,19 @@ fn pending_notifications_share_one_event_until_acknowledged() {
 }
 
 #[test]
+fn synchronous_delivery_can_acknowledge_and_rearm() {
+    let state = MaintenanceWakeState::default();
+    for _ in 0..2 {
+        assert!(state.notify_reentrant(|| {
+            assert!(state.acknowledge());
+            true
+        }));
+        assert!(!state.is_pending());
+    }
+    assert_eq!(state.acknowledgements(), 2);
+}
+
+#[test]
 fn refused_delivery_and_retirement_permanently_reject_notifications() {
     for pending in [false, true] {
         let state = MaintenanceWakeState::default();

@@ -1,4 +1,4 @@
-#![cfg(feature = "cooked")]
+#![cfg(all(feature = "cooked", not(target_family = "wasm")))]
 
 use std::{io, sync::Arc};
 
@@ -18,6 +18,42 @@ use nara_core::{
 
 fn id(value: u128) -> AssetId {
     AssetId::try_from_uuid(uuid::Uuid::from_u128(value)).unwrap()
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn runtime_source_reads_raw_lz4_and_zstd_from_shared_bytes() {
+    use nara_asset::{RuntimeAssetMode, RuntimeAssetSource};
+
+    let data = b"Nara cooked assets".repeat(256);
+    let compressions = [
+        NpakCompression::None,
+        NpakCompression::Lz4,
+        NpakCompression::Zstd,
+    ];
+    let entries = std::array::from_fn::<_, 3, _>(|index| {
+        NpakInput::new(
+            id(index as u128 + 1),
+            NpakEntryKind::Raw,
+            &data,
+            compressions[index],
+        )
+    });
+    let bytes: Arc<[u8]> = encode_npak(&entries).unwrap().into();
+    let archive = NpakArchive::from_bytes(bytes.clone()).unwrap();
+    let source = RuntimeAssetSource::from_npak_bytes(bytes).unwrap();
+    assert_eq!(source.backend().mode(), RuntimeAssetMode::Cooked);
+    for (index, compression) in compressions.into_iter().enumerate() {
+        let id = id(index as u128 + 1);
+        assert_eq!(archive.entry(id).unwrap().compression, compression);
+        assert_eq!(
+            source
+                .backend()
+                .read_asset(id, Some(NpakEntryKind::Raw))
+                .unwrap(),
+            data
+        );
+    }
 }
 
 fn product(source: u128, product: u128) -> AssetProductRef {

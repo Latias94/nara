@@ -1,7 +1,7 @@
 use std::{convert::Infallible, sync::Mutex, time::Duration};
 
-#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
-use kira::backend::cpal::CpalBackend;
+#[cfg(all(feature = "device", not(target_family = "wasm")))]
+use kira::backend::cpal::CpalBackend as DeviceBackend;
 use kira::{
     AudioManager, AudioManagerSettings, ResourceLimitReached,
     backend::{Backend as KiraBackend, Renderer},
@@ -10,21 +10,47 @@ use kira::{
 
 use crate::AudioOutput;
 
+#[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+mod web;
+#[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+use web::WebAudioBackend as DeviceBackend;
+
 pub(super) enum OutputBackend {
-    #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
-    Device(Box<AudioManager<CpalBackend>>),
+    #[cfg(all(
+        feature = "device",
+        any(
+            not(target_family = "wasm"),
+            all(target_arch = "wasm32", target_os = "unknown")
+        )
+    ))]
+    Device(Box<AudioManager<DeviceBackend>>),
     Mock(Box<AudioManager<MockBackend>>),
 }
 
 impl OutputBackend {
-    #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "device",
+        any(
+            not(target_family = "wasm"),
+            all(target_arch = "wasm32", target_os = "unknown")
+        )
+    ))]
     pub(super) fn device(main_track_builder: MainTrackBuilder) -> Result<Self, String> {
-        AudioManager::new(AudioManagerSettings {
+        AudioManager::<DeviceBackend>::new(AudioManagerSettings {
             main_track_builder,
             ..Default::default()
         })
         .map(|manager| Self::Device(Box::new(manager)))
         .map_err(|error| error.to_string())
+    }
+
+    #[cfg(all(
+        feature = "device",
+        target_family = "wasm",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    pub(super) fn device(_: MainTrackBuilder) -> Result<Self, String> {
+        Err("audio device output is unavailable on this target".to_owned())
     }
 
     pub(super) fn mock(main_track_builder: MainTrackBuilder) -> Self {
@@ -39,7 +65,13 @@ impl OutputBackend {
 
     pub(super) fn output(&self) -> AudioOutput {
         match self {
-            #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                feature = "device",
+                any(
+                    not(target_family = "wasm"),
+                    all(target_arch = "wasm32", target_os = "unknown")
+                )
+            ))]
             Self::Device(_) => AudioOutput::Device,
             Self::Mock(_) => AudioOutput::Mock,
         }
@@ -50,7 +82,13 @@ impl OutputBackend {
         builder: TrackBuilder,
     ) -> Result<TrackHandle, ResourceLimitReached> {
         match self {
-            #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                feature = "device",
+                any(
+                    not(target_family = "wasm"),
+                    all(target_arch = "wasm32", target_os = "unknown")
+                )
+            ))]
             Self::Device(manager) => manager.add_sub_track(builder),
             Self::Mock(manager) => manager.add_sub_track(builder),
         }
@@ -58,7 +96,13 @@ impl OutputBackend {
 
     pub(super) fn advance_mock(&mut self, elapsed: Duration) {
         match self {
-            #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                feature = "device",
+                any(
+                    not(target_family = "wasm"),
+                    all(target_arch = "wasm32", target_os = "unknown")
+                )
+            ))]
             Self::Device(_) => (),
             Self::Mock(manager) => manager.backend_mut().advance(elapsed),
         }

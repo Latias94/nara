@@ -30,13 +30,15 @@ use nara_core::{
     AssetId,
     vfs::{AssetPath, AssetSource},
 };
-use zstd::zstd_safe;
 
 use crate::{AssetProductRef, ImportedProductId, source::asset_product_path};
 
+#[cfg(not(target_family = "wasm"))]
 mod write;
+mod zstd_decode;
 
 pub use crate::NpakEntryKind;
+#[cfg(not(target_family = "wasm"))]
 pub use write::{NpakInput, encode_npak, write_npak};
 
 pub const NPAK_VERSION: u16 = 2;
@@ -316,31 +318,7 @@ impl NpakArchive {
                 lz4_flex::block::decompress_into(&encoded, &mut decoded)
                     .map_err(|source| NpakError::Decompress { reference, source })?
             }
-            NpakCompression::Zstd => {
-                let frame_len = zstd_frame_len(&encoded)
-                    .map_err(|source| NpakError::DecompressZstd { reference, source })?;
-                if frame_len > expected as u64 {
-                    return Err(NpakError::DecompressZstd {
-                        reference,
-                        source: io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Zstd frame exceeds the declared NPAK entry size",
-                        ),
-                    });
-                }
-                if frame_len < expected as u64 {
-                    return Err(NpakError::DecodedLength {
-                        reference,
-                        actual: frame_len as usize,
-                        expected,
-                    });
-                }
-                resize_bytes(&mut decoded, expected)?;
-                // Single-pass decoding uses the size-checked destination as its history buffer.
-                zstd_safe::decompress(decoded.as_mut_slice(), &encoded)
-                    .map_err(zstd_error)
-                    .map_err(|source| NpakError::DecompressZstd { reference, source })?
-            }
+            NpakCompression::Zstd => return zstd_decode::decode(&encoded, expected, reference),
         };
         if actual != expected {
             return Err(NpakError::DecodedLength {
@@ -484,29 +462,6 @@ fn read_toc(reader: &mut (impl Read + Seek), len: u64) -> Result<Vec<NpakEntry>,
         return Err(NpakError::InvalidHeader("unused bytes in the data region"));
     }
     Ok(entries)
-}
-
-fn zstd_frame_len(encoded: &[u8]) -> io::Result<u64> {
-    if !encoded.starts_with(b"\x28\xb5\x2f\xfd")
-        || zstd_safe::find_frame_compressed_size(encoded).map_err(zstd_error)? != encoded.len()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected one standard Zstd frame",
-        ));
-    }
-    zstd_safe::get_frame_content_size(encoded)
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid Zstd frame content size",
-            )
-        })?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Zstd frame has no content size"))
-}
-
-fn zstd_error(code: usize) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, zstd_safe::get_error_name(code))
 }
 
 fn read_array<const LEN: usize>(reader: &mut impl Read) -> io::Result<[u8; LEN]> {

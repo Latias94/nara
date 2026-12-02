@@ -1,4 +1,4 @@
-//! Native desktop gamepads and their input routes.
+//! Platform gamepads and their input routes.
 
 use std::{
     cell::RefCell,
@@ -9,8 +9,8 @@ use std::{
 };
 
 use nara_app::{
-    App, CoreStage, FrameCleanup, FrameIntent, FrameIntentSet, Plugin, PluginCategory,
-    PluginDeclaration, PluginError, PluginId, RuntimeCloseContext, RuntimeCloseParticipant,
+    App, CoreStage, FrameIntent, FrameIntentSet, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId, RuntimeCloseContext, RuntimeCloseParticipant,
     RuntimeCloseParticipantError, RuntimeCloseParticipantId, RuntimeCloseProgress,
     RuntimeFaultDetail, StartupStage,
 };
@@ -22,21 +22,27 @@ use nara_ecs::{
 
 use crate::{
     GamepadInputKind, INPUT_PLUGIN_ID, InputEdge, InputEdgeKind, InputSeatId, InputSet,
-    InputWindowId,
-    actions::resolve_actions,
-    plugin::{clear_frame, needs_input_projection},
+    InputWindowId, plugin::needs_input_projection,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use {
+    crate::{actions::resolve_actions, plugin::clear_frame},
+    nara_app::FrameCleanup,
 };
 
 #[cfg(target_os = "macos")]
 mod apple;
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux"))]
 mod controls;
 mod devices;
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux"))]
 mod gilrs;
+#[cfg(not(target_arch = "wasm32"))]
 mod rumble;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 #[cfg(target_os = "macos")]
 use apple::{Backend, DeviceId};
@@ -44,8 +50,10 @@ use devices::InventoryState;
 pub use devices::{
     GamepadAssignmentError, GamepadDevice, GamepadDeviceToken, GamepadDevices, GamepadRoute,
 };
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux"))]
 use gilrs::{Backend, DeviceId};
+#[cfg(target_arch = "wasm32")]
+use web::{Backend, DeviceId};
 
 pub const GAMEPAD_PLUGIN_ID: PluginId = PluginId::new("nara.gamepad");
 const DECLARATION: PluginDeclaration =
@@ -65,22 +73,24 @@ enum BackendEvent {
     Connected(DeviceInfo),
     Disconnected(DeviceId),
     Input(DeviceId, GamepadInputKind),
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux"))]
     Skipped,
 }
 
-/// Polls the platform's native gamepad backend before input projection.
-/// The default uses reusable Windows Gaming Input or macOS GameController and assigns new
-/// connections to the primary seat. On Linux standalone games select process ownership.
+/// Polls platform gamepads before input projection and assigns new connections to the primary seat.
+/// The default uses Windows Gaming Input, macOS GameController, or the browser Gamepad API.
+/// On Linux, standalone games select process ownership.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct GamepadPlugin {
     pub default_route: Option<GamepadRoute>,
     pub max_devices: usize,
     pub max_events_per_frame: usize,
+    #[cfg(not(target_arch = "wasm32"))]
     ownership: BackendOwnership,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy)]
 enum BackendOwnership {
     Reusable,
@@ -95,6 +105,7 @@ impl GamepadPlugin {
             default_route,
             max_devices: 16,
             max_events_per_frame: 256,
+            #[cfg(not(target_arch = "wasm32"))]
             ownership: BackendOwnership::Reusable,
         }
     }
@@ -104,14 +115,22 @@ impl GamepadPlugin {
     /// for final shutdown. Enable force feedback to request rumble on capable devices.
     /// Gilrs rounds pulses to its 50 ms tick with a minimum of two ticks.
     /// On macOS, compatible GameController devices use CoreHaptics when opted in.
+    /// On the web, this selects the same input provider as the default and rumble is unavailable.
     #[must_use]
     pub const fn process_owned(force_feedback: bool) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = force_feedback;
+            Self::new(Some(PRIMARY_ROUTE))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         Self {
             ownership: BackendOwnership::Process { force_feedback },
             ..Self::new(Some(PRIMARY_ROUTE))
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     const fn force_feedback(self) -> bool {
         matches!(
             self.ownership,
@@ -131,8 +150,7 @@ impl GamepadPlugin {
         {
             return Err(PluginError::SetupFailed {
                 plugin: GAMEPAD_PLUGIN_ID,
-                message: "Native gamepads require 1..=64 devices and 1..=4096 events per frame"
-                    .into(),
+                message: "Gamepads require 1..=64 devices and 1..=4096 events per frame".into(),
             });
         }
         let owner = Arc::new(());
@@ -173,6 +191,7 @@ impl GamepadPlugin {
                 .before(InputSet::ProjectInput)
                 .run_if(needs_input_projection),
         )?;
+        #[cfg(not(target_arch = "wasm32"))]
         if self.force_feedback() {
             app.add_systems(
                 FrameCleanup,
@@ -210,10 +229,13 @@ struct Native {
 
 impl Native {
     fn poll_stop_output(&mut self) -> RuntimeCloseProgress {
+        #[cfg(not(target_arch = "wasm32"))]
         let progress = self
             .backend
             .as_mut()
             .map_or(RuntimeCloseProgress::Complete, Backend::poll_stop_output);
+        #[cfg(target_arch = "wasm32")]
+        let progress = RuntimeCloseProgress::Complete;
         if progress != RuntimeCloseProgress::Pending {
             drop(self.backend.take());
         }
@@ -327,10 +349,13 @@ fn update_route(
         return;
     }
     if let Some(route) = device.emitted_route {
+        #[cfg(not(target_arch = "wasm32"))]
         backend.stop_rumble(device);
         send(output, route, device.id(), GamepadInputKind::Disconnected);
     }
     if let Some(route) = device.route {
+        #[cfg(target_arch = "wasm32")]
+        backend.reset_samples(device.native);
         send(output, route, device.id(), GamepadInputKind::Connected);
     }
     device.emitted_route = device.route;
@@ -354,11 +379,22 @@ fn poll_native(
     let Some(backend) = backend.as_mut() else {
         return Ok(());
     };
+    #[cfg(target_arch = "wasm32")]
+    backend.begin_poll();
     for device in &mut devices.devices {
         update_route(&mut output, device, backend);
     }
     for _ in 0..config.max_events_per_frame {
-        match backend.next_event() {
+        #[cfg(target_arch = "wasm32")]
+        let event = backend.next_event(|id| {
+            devices
+                .devices
+                .iter()
+                .any(|device| device.native == id && device.emitted_route.is_some())
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let event = backend.next_event();
+        match event {
             Some(BackendEvent::Connected(info)) => {
                 if let Some(index) = connect(&mut devices, config, next_id, info).map_err(fault)? {
                     update_route(&mut output, &mut devices.devices[index], backend);
@@ -371,6 +407,7 @@ fn poll_native(
                     .position(|device| device.native == id)
                 {
                     let device = devices.devices.remove(index);
+                    #[cfg(not(target_arch = "wasm32"))]
                     backend.stop_rumble(&device);
                     if let Some(route) = device.emitted_route {
                         send(
@@ -403,11 +440,12 @@ fn poll_native(
                     send(&mut output, route, device.id(), kind);
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(any(windows, target_os = "linux"))]
             Some(BackendEvent::Skipped) => (),
             None => break,
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     backend.finish_poll();
     Ok(())
 }
@@ -424,6 +462,7 @@ impl RuntimeCloseParticipant for NativeGamepads {
             devices.devices.clear();
             devices.state = InventoryState::Closed;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(backend) = &mut native.backend {
             backend.begin_stop_output();
         }

@@ -9,6 +9,7 @@ mod debug;
 #[cfg(all(
     feature = "winit",
     any(
+        all(target_arch = "wasm32", target_os = "unknown"),
         target_os = "windows",
         target_os = "macos",
         target_os = "linux",
@@ -29,7 +30,13 @@ mod output;
 mod pass;
 pub mod post_process;
 mod renderer;
-#[cfg(all(feature = "winit", not(target_family = "wasm")))]
+#[cfg(all(
+    feature = "winit",
+    any(
+        not(target_family = "wasm"),
+        all(target_arch = "wasm32", target_os = "unknown")
+    )
+))]
 mod surface;
 mod texture_cache;
 #[cfg(feature = "gpu-timestamps")]
@@ -58,7 +65,13 @@ pub use post_process::{
     PostProcessStage, ScreenFade2d, SelectionOutline, Vignette, Vignette2d,
 };
 pub use renderer::{RenderFrameOutput, RenderInput, RenderReport, Renderer};
-#[cfg(all(feature = "winit", not(target_family = "wasm")))]
+#[cfg(all(
+    feature = "winit",
+    any(
+        not(target_family = "wasm"),
+        all(target_arch = "wasm32", target_os = "unknown")
+    )
+))]
 pub use surface::{DesktopSurface, SurfaceAcquisition, SurfaceError, SurfaceFrame};
 pub use texture_cache::{PooledTextureDescriptor, TextureCache, TextureCacheStats, TextureLease};
 #[cfg(feature = "gpu-timestamps")]

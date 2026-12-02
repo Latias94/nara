@@ -25,17 +25,17 @@ impl PluginGroup for MinimalPlugins {
 /// Installs the game plugins selected by the enabled Cargo features.
 #[derive(Clone, Debug)]
 pub struct DefaultPlugins {
-    #[cfg(all(
-        feature = "desktop-winit",
-        feature = "render-wgpu",
-        not(target_family = "wasm")
-    ))]
+    #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
     window: Option<nara_window::Window>,
     #[cfg(all(
         feature = "desktop-winit",
         feature = "render-wgpu",
         feature = "gamepad",
-        any(windows, target_os = "macos")
+        any(
+            windows,
+            target_os = "macos",
+            all(target_arch = "wasm32", target_os = "unknown")
+        )
     ))]
     gamepad: bool,
 }
@@ -47,26 +47,22 @@ impl Default for DefaultPlugins {
 }
 
 impl DefaultPlugins {
-    /// Uses a native window when Winit and WGPU are enabled.
+    /// Uses a Winit window or browser canvas when Winit and WGPU are enabled.
     pub fn new(title: impl Into<String>) -> Self {
-        #[cfg(not(all(
-            feature = "desktop-winit",
-            feature = "render-wgpu",
-            not(target_family = "wasm")
-        )))]
+        #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
         let _ = title;
         Self {
-            #[cfg(all(
-                feature = "desktop-winit",
-                feature = "render-wgpu",
-                not(target_family = "wasm")
-            ))]
+            #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
             window: Some(nara_window::Window::new(title, Default::default())),
             #[cfg(all(
                 feature = "desktop-winit",
                 feature = "render-wgpu",
                 feature = "gamepad",
-                any(windows, target_os = "macos")
+                any(
+                    windows,
+                    target_os = "macos",
+                    all(target_arch = "wasm32", target_os = "unknown")
+                )
             ))]
             gamepad: true,
         }
@@ -75,17 +71,17 @@ impl DefaultPlugins {
     /// Drives the game without opening a window or a physical audio device.
     pub const fn headless() -> Self {
         Self {
-            #[cfg(all(
-                feature = "desktop-winit",
-                feature = "render-wgpu",
-                not(target_family = "wasm")
-            ))]
+            #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
             window: None,
             #[cfg(all(
                 feature = "desktop-winit",
                 feature = "render-wgpu",
                 feature = "gamepad",
-                any(windows, target_os = "macos")
+                any(
+                    windows,
+                    target_os = "macos",
+                    all(target_arch = "wasm32", target_os = "unknown")
+                )
             ))]
             gamepad: false,
         }
@@ -97,7 +93,11 @@ impl DefaultPlugins {
             feature = "desktop-winit",
             feature = "render-wgpu",
             feature = "gamepad",
-            any(windows, target_os = "macos")
+            any(
+                windows,
+                target_os = "macos",
+                all(target_arch = "wasm32", target_os = "unknown")
+            )
         ))]
         {
             let mut plugins = self;
@@ -108,18 +108,18 @@ impl DefaultPlugins {
             feature = "desktop-winit",
             feature = "render-wgpu",
             feature = "gamepad",
-            any(windows, target_os = "macos")
+            any(
+                windows,
+                target_os = "macos",
+                all(target_arch = "wasm32", target_os = "unknown")
+            )
         )))]
         self
     }
 
     /// Sets the initial width and height for a desktop run.
     pub fn with_window_size(self, width: u32, height: u32) -> Self {
-        #[cfg(all(
-            feature = "desktop-winit",
-            feature = "render-wgpu",
-            not(target_family = "wasm")
-        ))]
+        #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
         {
             let mut plugins = self;
             if let Some(window) = &mut plugins.window {
@@ -127,11 +127,7 @@ impl DefaultPlugins {
             }
             plugins
         }
-        #[cfg(not(all(
-            feature = "desktop-winit",
-            feature = "render-wgpu",
-            not(target_family = "wasm")
-        )))]
+        #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
         {
             let _ = (width, height);
             self
@@ -183,10 +179,26 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(all(
             feature = "desktop-winit",
             feature = "render-wgpu",
-            not(target_family = "wasm")
+            any(
+                all(target_arch = "wasm32", target_os = "unknown"),
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            )
         ))]
         if let Some(window) = self.window {
-            #[cfg(all(feature = "gamepad", any(windows, target_os = "macos")))]
+            #[cfg(all(
+                feature = "gamepad",
+                any(
+                    windows,
+                    target_os = "macos",
+                    all(target_arch = "wasm32", target_os = "unknown")
+                )
+            ))]
             let plugins = if self.gamepad {
                 plugins.add_default::<nara_input::GamepadPlugin>()
             } else {
@@ -206,7 +218,16 @@ impl PluginGroup for DefaultPlugins {
 #[cfg(all(
     feature = "desktop-winit",
     feature = "render-wgpu",
-    not(target_family = "wasm")
+    any(
+        all(target_arch = "wasm32", target_os = "unknown"),
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )
 ))]
 mod desktop {
     use nara_app::PluginGroupBuilder;

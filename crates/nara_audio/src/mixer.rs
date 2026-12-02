@@ -122,19 +122,19 @@ pub struct AudioMixer {
 }
 
 impl AudioMixer {
-    /// Opens the default desktop output when the `device` feature is enabled.
-    /// A device startup failure leaves a working [`AudioOutput::Mock`] mixer. After a
-    /// successful start, Kira's desktop backend owns device reconnection.
+    /// Opens the default output when the `device` feature is enabled.
+    /// A device startup failure leaves a working [`AudioOutput::Mock`] mixer.
+    /// Kira's desktop backend owns device reconnection after a successful start.
     pub fn new() -> Result<Self, AudioError> {
-        #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+        #[cfg(feature = "device")]
         {
             Self::open_device(OutputBackend::device)
         }
-        #[cfg(not(all(feature = "device", not(target_arch = "wasm32"))))]
+        #[cfg(not(feature = "device"))]
         Self::mock()
     }
 
-    #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+    #[cfg(feature = "device")]
     fn open_device(
         open: impl FnOnce(MainTrackBuilder) -> Result<OutputBackend, String>,
     ) -> Result<Self, AudioError> {
@@ -575,7 +575,7 @@ pub(super) fn tween(duration: Duration) -> Tween {
     }
 }
 
-#[cfg(all(test, feature = "device", not(target_arch = "wasm32")))]
+#[cfg(all(test, feature = "device"))]
 mod tests {
     use super::*;
 

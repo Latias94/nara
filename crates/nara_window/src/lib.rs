@@ -1,7 +1,7 @@
 //! Backend-independent window data and events.
 //!
 //! The `runtime` feature enables App/ECS integration and native handle ownership.
-//! The `winit` feature adds the native desktop event loop on supported targets.
+//! The `winit` feature adds the desktop or browser event loop on supported targets.
 
 use std::collections::{BTreeMap, btree_map::Values};
 
@@ -16,6 +16,7 @@ mod runtime;
 #[cfg(all(
     feature = "winit",
     any(
+        all(target_arch = "wasm32", target_os = "unknown"),
         target_os = "windows",
         target_os = "macos",
         target_os = "linux",
@@ -26,6 +27,9 @@ mod runtime;
     )
 ))]
 pub mod winit;
+
+#[cfg(all(feature = "winit", target_arch = "wasm32", target_os = "unknown"))]
+pub use winit::report_web_error;
 
 #[cfg(feature = "runtime")]
 pub use runtime::*;

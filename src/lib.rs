@@ -35,7 +35,19 @@ pub use nara_scene::save;
 pub use nara_ui as ui;
 #[cfg(feature = "runtime-window")]
 pub use nara_window as window;
-#[cfg(all(feature = "desktop-winit", not(target_family = "wasm")))]
+#[cfg(all(
+    feature = "desktop-winit",
+    any(
+        all(target_arch = "wasm32", target_os = "unknown"),
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )
+))]
 pub use nara_window::winit;
 #[cfg(feature = "runtime-core")]
 pub use {nara_app as app, nara_asset as asset, nara_core as core, nara_ecs as ecs};

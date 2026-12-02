@@ -1,4 +1,6 @@
-use crate::{Window, WindowMode};
+#[cfg(any(not(target_arch = "wasm32"), test))]
+use crate::Window;
+use crate::WindowMode;
 use nara_app::AppRunError;
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::{
@@ -7,6 +9,7 @@ use winit::{
     window::{Fullscreen, Window as WinitWindow},
 };
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(super) fn initial_fullscreen(
     window: &Window,
     primary_monitor: Option<MonitorHandle>,

@@ -19,7 +19,7 @@ impl GamepadRoute {
     }
 }
 
-/// Identifies one current native connection in its original inventory.
+/// Identifies one current connection in its original inventory.
 ///
 /// Tokens have no constructor, serialization or persistent hardware identity. A reconnect,
 /// including one with the same native label, produces a different token.
@@ -37,7 +37,7 @@ impl PartialEq for GamepadDeviceToken {
 
 impl Eq for GamepadDeviceToken {}
 
-/// Read-only metadata for a currently connected native device.
+/// Read-only metadata for a currently connected gamepad.
 #[derive(Debug)]
 pub struct GamepadDevice {
     pub(super) token: GamepadDeviceToken,
@@ -94,7 +94,7 @@ impl Error for GamepadAssignmentError {}
 
 /// Bounded connected-device inventory and explicit per-device assignment owner.
 ///
-/// Changes take effect at the start of the next native input poll. Unassignment stays in effect
+/// Changes take effect at the start of the next input poll. Unassignment stays in effect
 /// for that connection until explicitly changed.
 #[derive(Debug, Resource)]
 pub struct GamepadDevices {
@@ -113,7 +113,7 @@ pub(super) enum InventoryState {
 }
 
 impl GamepadDevices {
-    /// Whether the native backend started successfully, even if no controller is connected yet.
+    /// Whether the platform backend started successfully, even if no controller is connected yet.
     #[must_use]
     pub fn is_available(&self) -> bool {
         self.state == InventoryState::Active

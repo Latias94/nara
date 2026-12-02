@@ -9,6 +9,7 @@
 //! WAV, Ogg Vorbis, and cooked NAUD clips. [`AudioClipSource`] resolves a stable clip ID into
 //! an ECS player with the same transport as a player created in code. Spatial audio reads
 //! propagated scene transforms. 2D playback also supports [`AudioPosition2d`] as a fallback.
+//! Static clips and mixer buses share the same implementation for desktop and Web Audio output.
 
 mod backend;
 mod clip;

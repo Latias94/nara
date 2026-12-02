@@ -17,7 +17,16 @@ ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v5"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 zstd = { version = "0.13", default-features = false, optional = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+ruzstd = { version = "0.9", optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = { version = "0.3", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 getrandom = { workspace = true, optional = true }
@@ -38,6 +47,7 @@ windows-sys = { workspace = true, optional = true, features = [
 
 [dev-dependencies]
 ron.workspace = true
+ruzstd = "0.9"
 serde_json.workspace = true
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
@@ -47,7 +57,7 @@ tempfile = "3.27"
 default = []
 authoring = ["serde", "dep:getrandom", "dep:ron", "dep:rustix", "dep:tempfile", "dep:windows-sys"]
 cook = ["authoring", "cooked", "dep:image", "mip-bake"]
-cooked = ["dep:lz4_flex", "dep:zstd"]
+cooked = ["dep:js-sys", "dep:lz4_flex", "dep:ruzstd", "dep:wasm-bindgen", "dep:zstd"]
 hot-reload = ["image-import", "dep:notify"]
 image-import = ["runtime", "dep:image"]
 mip-bake = ["dep:block_compression"]

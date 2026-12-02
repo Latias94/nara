@@ -99,6 +99,7 @@ impl DesktopSurface {
         self.lease.surface_generation()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn compatible_surface(&self) -> &wgpu::Surface<'static> {
         &self.handle
     }
@@ -117,8 +118,14 @@ impl DesktopSurface {
         }
         let maximum = context.device().limits().max_texture_dimension_2d;
         let caps = self.handle.get_capabilities(context.adapter());
-        let config =
-            configuration(&caps, extent, requested, maximum).ok_or(SurfaceError::Unsupported)?;
+        let config = configuration(
+            &caps,
+            extent,
+            requested,
+            maximum,
+            cfg!(target_family = "wasm"),
+        )
+        .ok_or(SurfaceError::Unsupported)?;
         self.handle.configure(context.device(), &config);
         self.configured = Some(ConfiguredSurface {
             extent,
@@ -187,6 +194,7 @@ fn configuration(
     extent: Extent2d,
     requested: PresentMode,
     maximum: u32,
+    browser: bool,
 ) -> Option<wgpu::SurfaceConfiguration> {
     if extent.is_empty() || extent.width > maximum || extent.height > maximum {
         return None;
@@ -200,7 +208,9 @@ fn configuration(
         PresentMode::Immediate => wgpu::PresentMode::Immediate,
         PresentMode::Mailbox => wgpu::PresentMode::Mailbox,
     };
-    let present_mode = if matches!(
+    let present_mode = if browser {
+        wgpu::PresentMode::Fifo
+    } else if matches!(
         requested,
         wgpu::PresentMode::AutoVsync | wgpu::PresentMode::AutoNoVsync
     ) || caps.present_modes.contains(&requested)
@@ -220,7 +230,11 @@ fn configuration(
         desired_maximum_frame_latency: 2,
         present_mode,
         alpha_mode: wgpu::CompositeAlphaMode::Auto,
-        view_formats: vec![format.add_srgb_suffix()],
+        view_formats: if format != format.add_srgb_suffix() {
+            vec![format.add_srgb_suffix()]
+        } else {
+            vec![]
+        },
     })
 }
 
@@ -244,11 +258,33 @@ mod tests {
             (PresentMode::Mailbox, wgpu::PresentMode::Fifo),
             (PresentMode::AutoNoVsync, wgpu::PresentMode::AutoNoVsync),
         ] {
-            let config = configuration(&caps, extent, requested, 320).unwrap();
+            let config = configuration(&caps, extent, requested, 320, false).unwrap();
             assert_eq!(config.present_mode, expected);
             assert_eq!(config.format, wgpu::TextureFormat::Bgra8Unorm);
             assert_eq!(config.view_formats, [wgpu::TextureFormat::Bgra8UnormSrgb]);
             assert_eq!(config.usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        }
+    }
+
+    #[test]
+    fn browser_uses_fifo_and_omits_duplicate_srgb_view_format() {
+        let extent = Extent2d::new(320, 180).unwrap();
+        for (format, view_formats) in [
+            (
+                wgpu::TextureFormat::Rgba8Unorm,
+                vec![wgpu::TextureFormat::Rgba8UnormSrgb],
+            ),
+            (wgpu::TextureFormat::Rgba8UnormSrgb, vec![]),
+        ] {
+            let caps = wgpu::SurfaceCapabilities {
+                formats: vec![format],
+                present_modes: vec![wgpu::PresentMode::Fifo],
+                ..Default::default()
+            };
+            let config = configuration(&caps, extent, PresentMode::AutoNoVsync, 320, true).unwrap();
+            assert_eq!(config.format, format);
+            assert_eq!(config.view_formats, view_formats);
+            assert_eq!(config.present_mode, wgpu::PresentMode::Fifo);
         }
     }
 
@@ -273,9 +309,11 @@ mod tests {
                 height: 321,
             },
         ] {
-            assert!(configuration(&caps, extent, PresentMode::Fifo, 320).is_none());
+            assert!(configuration(&caps, extent, PresentMode::Fifo, 320, false).is_none());
         }
         let extent = Extent2d::new(320, 180).unwrap();
-        assert!(configuration(&Default::default(), extent, PresentMode::Fifo, 320).is_none());
+        assert!(
+            configuration(&Default::default(), extent, PresentMode::Fifo, 320, false).is_none()
+        );
     }
 }

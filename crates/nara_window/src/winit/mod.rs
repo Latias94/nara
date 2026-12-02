@@ -1,7 +1,8 @@
-//! Winit runner and native window adapter for nara.
+//! Winit runners for desktop windows and browser canvases.
 //!
-//! A process owner can create one [`WinitEventLoop`] and move it through sequential native
-//! sessions. Only [`WinitSession::into_retired`] releases it, after Runtime, presentation,
+//! On the web, `WinitRunner::spawn_with_presentation` starts the browser event loop.
+//! On desktop, a process owner can move one `WinitEventLoop` through sequential native
+//! sessions. Only `WinitSession::into_retired` releases it, after Runtime, presentation,
 //! providers and native windows have all retired. An incomplete session retains the pump.
 //!
 //! Logical retirement leaves the physical loop running. In pinned Winit 0.30.13, Windows resets
@@ -21,6 +22,10 @@ mod keyboard;
 mod maintenance_wake;
 #[cfg(all(test, target_os = "windows"))]
 mod native_tests;
+#[cfg(target_arch = "wasm32")]
+mod web;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub use web::report_web_error;
 mod window_controls;
 mod window_mode;
 
@@ -30,11 +35,15 @@ pub use keyboard::{
 };
 pub use maintenance_wake::WinitMaintenanceWake;
 
-/// Presentation integration supplied by the desktop runner.
+/// Presentation integration supplied by the Winit runner.
 ///
 /// The driver retains outstanding render work through shutdown and retires the original native
 /// surfaces even if the runtime has already stopped.
 pub trait WinitPresentationDriver {
+    /// Installs the browser event loop wake used by asynchronous presentation initialization.
+    #[cfg(target_arch = "wasm32")]
+    fn set_maintenance_wake(&mut self, _wake: WinitMaintenanceWake) {}
+
     fn maintain(
         &mut self,
         runtime: &mut RuntimeInstance,
@@ -64,53 +73,49 @@ use window_controls::NativeWindowControls;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::backend::WindowPresentationRequirement;
 use crate::{
     Window, WindowEvent, WindowId, WindowResolution,
-    backend::{
-        BackendWindowHandles, WindowHandleProvider, WindowPresentationRequirement,
-        WindowTargetPhase,
-    },
+    backend::{BackendWindowHandles, WindowHandleProvider, WindowTargetPhase},
     push_window_driver_event,
 };
+use bevy_platform::time::Instant;
 use nara_app::{
-    AppExit, AppRunError, RuntimeControl, RuntimeControlRejection, RuntimeControlRequestResult,
-    RuntimeControlStatus, RuntimeControlTicket, RuntimeDriveError, RuntimeDriverScope,
-    RuntimeFault, RuntimeFrameKind, RuntimeInstance, RuntimeScopeError, RuntimeScopeOutcome,
-    RuntimeState, RuntimeTimeContinuation, RuntimeTimeContinuationError,
-    RuntimeTimeContinuationRejection,
+    AppExit, AppRunError, RuntimeControl, RuntimeControlRequestResult, RuntimeDriveError,
+    RuntimeDriverScope, RuntimeFault, RuntimeFrameKind, RuntimeInstance, RuntimeScopeError,
+    RuntimeState,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use nara_app::{
+    RuntimeControlRejection, RuntimeControlStatus, RuntimeControlTicket, RuntimeScopeOutcome,
+    RuntimeTimeContinuation, RuntimeTimeContinuationError, RuntimeTimeContinuationRejection,
 };
 use nara_ecs::{Entity, bevy_ecs::message::Messages};
 use nara_input::{
     ButtonTransitionPhase, InputEdge, InputEdgeKind, InputPointerId, InputSeatId, InputWindowEvent,
     InputWindowId, KeyCode, KeyboardContext, MouseButton,
 };
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use winit::keyboard::{KeyCode as WinitKeyCode, PhysicalKey};
+#[cfg(not(target_arch = "wasm32"))]
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
+    event_loop::ControlFlow,
+    platform::pump_events::{EventLoopExtPumpEvents, PumpStatus},
+};
+use winit::{
     event::{
         ElementState, MouseButton as WinitMouseButton, RawKeyEvent, WindowEvent as WinitWindowEvent,
     },
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{Key, NamedKey},
     window::{Window as WinitWindow, WindowId as WinitWindowId},
 };
-
-#[cfg(any(
-    target_os = "windows",
-    target_os = "macos",
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd"
-))]
-use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 
 const DEFAULT_NATIVE_RETIREMENT_BUDGET: Duration = Duration::from_secs(5);
 const RUNTIME_CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -134,8 +139,16 @@ enum WinitShutdownState {
 #[derive(Debug)]
 enum WinitUserEvent {
     MaintenanceWake(SessionWakeId),
+    #[cfg(target_arch = "wasm32")]
+    WebInput(WindowId, web::WebInput),
     #[cfg(all(test, target_os = "windows"))]
     NativeTest(native_tests::NativeTestEvent),
+}
+
+fn build_event_loop() -> Result<EventLoop<WinitUserEvent>, AppRunError> {
+    EventLoop::<WinitUserEvent>::with_user_event()
+        .build()
+        .map_err(|error| AppRunError::runner(format!("failed to create winit event loop: {error}")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +169,7 @@ impl WinitShutdownState {
 ///
 /// No native loop, event proxy or raw handle is exposed through this API.
 #[must_use = "retain the physical event loop to run subsequent native sessions"]
+#[cfg(not(target_arch = "wasm32"))]
 pub struct WinitEventLoop {
     event_loop: EventLoop<WinitUserEvent>,
     resumed: bool,
@@ -164,6 +178,7 @@ pub struct WinitEventLoop {
     next_wake_id: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WinitEventLoop {
     /// Creates the process's physical event loop on its native main thread.
     ///
@@ -171,12 +186,7 @@ impl WinitEventLoop {
     ///
     /// Winit requires the main thread and may panic if called from another thread.
     pub fn new() -> Result<Self, AppRunError> {
-        EventLoop::<WinitUserEvent>::with_user_event()
-            .build()
-            .map(Self::from_native)
-            .map_err(|error| {
-                AppRunError::runner(format!("failed to create winit event loop: {error}"))
-            })
+        build_event_loop().map(Self::from_native)
     }
 
     fn from_native(event_loop: EventLoop<WinitUserEvent>) -> Self {
@@ -194,10 +204,11 @@ impl WinitEventLoop {
             .next_wake_id
             .checked_add(1)
             .ok_or_else(|| AppRunError::runner("winit session wake identity exhausted"))?;
-        app.session_wake_id = Some(SessionWakeId(self.next_wake_id));
+        app.bind_event_proxy(
+            self.event_loop.create_proxy(),
+            SessionWakeId(self.next_wake_id),
+        );
         self.next_wake_id = next;
-        app.event_proxy = Some(self.event_loop.create_proxy());
-        app.maintenance_wake = Some(Arc::new(MaintenanceWakeState::default()));
         self.event_loop
             .set_control_flow(app.control_flow.into_winit());
         Ok(())
@@ -277,6 +288,7 @@ impl WinitEventLoop {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Debug for WinitEventLoop {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -285,6 +297,7 @@ impl std::fmt::Debug for WinitEventLoop {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct WinitHandoffDrain<'a> {
     resumed: &'a mut bool,
     received_event: bool,
@@ -292,6 +305,7 @@ struct WinitHandoffDrain<'a> {
     maintenance_wake: Option<SessionWakeId>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ApplicationHandler<WinitUserEvent> for WinitHandoffDrain<'_> {
     fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
         *self.resumed = true;
@@ -320,7 +334,7 @@ impl ApplicationHandler<WinitUserEvent> for WinitHandoffDrain<'_> {
     }
 }
 
-/// Native event-loop runner configuration.
+/// Winit event-loop runner configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinitRunner {
     pub control_flow: WinitControlFlow,
@@ -336,13 +350,16 @@ impl WinitRunner {
         }
     }
 
-    /// Keeps native windows hidden and non-activating until [`WinitSession::reveal`].
+    /// Controls initial visibility and focus on desktop windows or a browser canvas.
     #[must_use]
     pub fn with_initial_visibility(mut self, visible: bool) -> Self {
         self.initial_visibility = visible;
         self
     }
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+impl WinitRunner {
     /// Runs an explicit platform-only session with no presentation owner.
     ///
     /// A Runtime declaring a presentation requirement needs concrete presentation assembly
@@ -414,6 +431,7 @@ impl WinitRunner {
 
 /// Progress of the original native session, including retained incomplete cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
 pub enum WinitRunProgress {
     Running,
     Retiring,
@@ -427,6 +445,7 @@ pub enum WinitRunProgress {
 /// blocks until retirement or incomplete cleanup, and explicitly retries an incomplete close.
 /// Dropping an unfinished session makes one best-effort close attempt and releases its owners.
 #[must_use = "an incomplete native session must retain and retire its owners"]
+#[cfg(not(target_arch = "wasm32"))]
 pub struct WinitSession {
     app: Option<WinitApp>,
     event_loop: Option<WinitEventLoop>,
@@ -435,6 +454,7 @@ pub struct WinitSession {
 
 /// Terminal result and stopped Runtime, available only after all native owners have retired.
 #[derive(Debug)]
+#[cfg(not(target_arch = "wasm32"))]
 pub struct WinitRetiredSession {
     pub runtime: RuntimeInstance,
     pub result: Result<AppExit, AppRunError>,
@@ -444,6 +464,7 @@ pub struct WinitRetiredSession {
     pub event_loop: Option<WinitEventLoop>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Debug for WinitSession {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -455,6 +476,7 @@ impl std::fmt::Debug for WinitSession {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WinitSession {
     fn start(mut app: WinitApp, mut event_loop: Option<WinitEventLoop>) -> Self {
         if event_loop.is_none() && app.primary_failure.is_none() {
@@ -511,16 +533,7 @@ impl WinitSession {
     /// session on the same pump cannot acquire an old hint. No operation result is conveyed.
     #[must_use]
     pub fn maintenance_wake(&self) -> Option<WinitMaintenanceWake> {
-        let app = self.app.as_ref().filter(|app| app.is_healthy_live())?;
-        let state = app
-            .maintenance_wake
-            .as_ref()
-            .filter(|state| state.is_live())?;
-        Some(WinitMaintenanceWake::new(
-            app.event_proxy.as_ref()?.clone(),
-            app.session_wake_id?,
-            state.clone(),
-        ))
+        self.app.as_ref()?.maintenance_wake()
     }
 
     /// Changes native frame cadence without changing Runtime pause or elapsed time.
@@ -903,6 +916,7 @@ impl WinitSession {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for WinitSession {
     fn drop(&mut self) {
         if let Some(app) = self.app.as_ref() {
@@ -921,8 +935,10 @@ impl Drop for WinitSession {
 }
 
 /// An explicit platform-only control, never selected by inspecting missing render resources.
+#[cfg(not(target_arch = "wasm32"))]
 struct NoPresentationDriver;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WinitPresentationDriver for NoPresentationDriver {
     fn maintain(
         &mut self,
@@ -953,12 +969,13 @@ impl Default for WinitRunner {
 /// Event-loop scheduling mode exposed without leaking winit types into nara APIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WinitControlFlow {
-    /// Drive Runtime frames continuously at native service boundaries.
+    /// Drive Runtime frames continuously at desktop service boundaries or browser redraws.
     Poll,
     /// Drive frames for native window/input demand; service presentation wakes without a frame.
     Wait,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WinitControlFlow {
     fn into_winit(self) -> ControlFlow {
         match self {
@@ -979,6 +996,10 @@ struct WinitApp {
     paused_frame_complete: bool,
     initial_visibility: bool,
     window_controls: Option<NativeWindowControls>,
+    #[cfg(target_arch = "wasm32")]
+    web_canvas: Option<web::WebCanvas>,
+    #[cfg(target_arch = "wasm32")]
+    web_initialized: bool,
     exit: AppExit,
     primary_failure: Option<AppRunError>,
     presentation_failure: Option<AppRunError>,
@@ -989,10 +1010,12 @@ struct WinitApp {
     control_flow: WinitControlFlow,
     native_retirement_budget: Duration,
     retirement_deadline: Option<Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
     cleanup_incomplete: bool,
     presentation_next_wake: Option<Instant>,
     presentation_retired: bool,
     providers_released: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     boundary_serviced: bool,
     runtime_close_incomplete_observed: bool,
     native_resumed: bool,
@@ -1030,6 +1053,10 @@ impl WinitApp {
             paused_frame_complete: false,
             initial_visibility: true,
             window_controls: None,
+            #[cfg(target_arch = "wasm32")]
+            web_canvas: None,
+            #[cfg(target_arch = "wasm32")]
+            web_initialized: false,
             exit: AppExit::Success,
             primary_failure,
             presentation_failure: None,
@@ -1040,10 +1067,12 @@ impl WinitApp {
             control_flow,
             native_retirement_budget,
             retirement_deadline: None,
+            #[cfg(not(target_arch = "wasm32"))]
             cleanup_incomplete: false,
             presentation_next_wake: None,
             presentation_retired: false,
             providers_released: false,
+            #[cfg(not(target_arch = "wasm32"))]
             boundary_serviced: false,
             runtime_close_incomplete_observed: false,
             native_resumed: false,
@@ -1094,6 +1123,7 @@ impl WinitApp {
     fn request_frame(&mut self) {
         self.paused_frame_complete = false;
         self.frame_requested = true;
+        #[cfg(not(target_arch = "wasm32"))]
         for window in self.platform_windows.values() {
             window.request_redraw();
         }
@@ -1111,22 +1141,35 @@ impl WinitApp {
                 "native window target is already registered",
             ));
         }
-        let fullscreen = window_mode::initial_fullscreen(window, event_loop.primary_monitor())?;
-        let (initial_fullscreen, deferred_fullscreen) = if self.initial_visibility {
-            (fullscreen, None)
-        } else {
-            (None, fullscreen)
-        };
         let attributes = WinitWindow::default_attributes()
             .with_title(window.title.clone())
-            .with_inner_size(PhysicalSize::new(
-                window.resolution.physical_width,
-                window.resolution.physical_height,
-            ))
             .with_resizable(window.resizable)
             .with_visible(self.initial_visibility)
-            .with_active(self.initial_visibility)
-            .with_fullscreen(initial_fullscreen);
+            .with_active(self.initial_visibility);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (attributes, deferred_fullscreen) = {
+            let fullscreen = window_mode::initial_fullscreen(window, event_loop.primary_monitor())?;
+            let (initial, deferred) = if self.initial_visibility {
+                (fullscreen, None)
+            } else {
+                (None, fullscreen)
+            };
+            let attributes = attributes
+                .with_inner_size(PhysicalSize::new(
+                    window.resolution.physical_width,
+                    window.resolution.physical_height,
+                ))
+                .with_fullscreen(initial);
+            (attributes, deferred)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (attributes, deferred_fullscreen) = (
+            self.web_canvas
+                .as_ref()
+                .ok_or_else(|| AppRunError::runner("browser canvas is missing"))?
+                .window_attributes(attributes),
+            None,
+        );
 
         let platform_window = event_loop.create_window(attributes).map_err(|error| {
             AppRunError::runner(format!("failed to create native window: {error}"))
@@ -1151,20 +1194,26 @@ impl WinitApp {
             window.mode,
             deferred_fullscreen,
         ));
-        self.input_focused = platform_window.has_focus();
-        if self.input_installed() {
-            self.submit_input(
-                window_id,
-                InputEdgeKind::Window(InputWindowEvent::Focused(self.input_focused)),
-            )?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.input_focused = platform_window.has_focus();
+            if self.input_installed() {
+                self.submit_input(
+                    window_id,
+                    InputEdgeKind::Window(InputWindowEvent::Focused(self.input_focused)),
+                )?;
+            }
         }
         self.with_driver_scope(|scope| {
             push_window_driver_event(scope, WindowEvent::Created { window_id })
         })?;
+        #[cfg(target_arch = "wasm32")]
+        self.attach_web_input(window_id, &platform_window)?;
 
         self.sync_window_controls()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn service_boundary_transition(&mut self, now: Instant) -> EventLoopDirective {
         if self.shutdown.is_started() {
             return self.poll_native_shutdown_once(now);
@@ -1230,6 +1279,7 @@ impl WinitApp {
             self.record_primary_failure(error);
             return self.begin_shutdown_transition(now);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if self.control_flow == WinitControlFlow::Poll {
             for window in self.platform_windows.values() {
                 window.request_redraw();
@@ -1281,7 +1331,10 @@ impl WinitApp {
     }
 
     fn maintain_presentation(&mut self, now: Instant) -> bool {
-        self.boundary_serviced = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.boundary_serviced = true;
+        }
         match self
             .presentation
             .maintain(&mut self.runtime, &self.backend_windows, now)
@@ -1312,6 +1365,27 @@ impl WinitApp {
         }
     }
 
+    fn bind_event_proxy(&mut self, proxy: EventLoopProxy<WinitUserEvent>, wake_id: SessionWakeId) {
+        self.event_proxy = Some(proxy);
+        self.session_wake_id = Some(wake_id);
+        self.maintenance_wake = Some(Arc::new(MaintenanceWakeState::default()));
+    }
+
+    fn maintenance_wake(&self) -> Option<WinitMaintenanceWake> {
+        if !self.is_healthy_live() {
+            return None;
+        }
+        let state = self
+            .maintenance_wake
+            .as_ref()
+            .filter(|state| state.is_live())?;
+        Some(WinitMaintenanceWake::new(
+            self.event_proxy.as_ref()?.clone(),
+            self.session_wake_id?,
+            state.clone(),
+        ))
+    }
+
     fn handle_maintenance_wake(&mut self, wake_id: SessionWakeId) -> bool {
         if !self.is_healthy_live() || self.session_wake_id != Some(wake_id) {
             return false;
@@ -1327,6 +1401,7 @@ impl WinitApp {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn handle_window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -1512,7 +1587,7 @@ impl WinitApp {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     fn apply_physical_keyboard_driver_event(
         &mut self,
         event: RawKeyEvent,
@@ -1639,6 +1714,7 @@ impl WinitApp {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: AppRunError) {
         self.record_primary_failure(error);
         self.begin_shutdown(event_loop);
@@ -1675,6 +1751,7 @@ impl WinitApp {
         .reduce(AppRunError::runner_teardown)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn begin_shutdown(&mut self, event_loop: &ActiveEventLoop) {
         let directive = self.begin_shutdown_transition(Instant::now());
         apply_event_loop_directive(event_loop, directive);
@@ -1718,6 +1795,7 @@ impl WinitApp {
         self.poll_native_shutdown_once(now)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn prepare_retirement_retry(&mut self, now: Instant) {
         if self.shutdown == WinitShutdownState::Running {
             self.begin_shutdown_transition(now);
@@ -1773,6 +1851,8 @@ impl WinitApp {
                 // On Windows the last Arc Drop posts a destruction message. The Winit mapping
                 // deliberately survives this point until that message has actually been pumped.
                 self.platform_windows.remove(&window_id);
+                #[cfg(target_arch = "wasm32")]
+                self.retire_web_window(window_id);
             } else {
                 released = false;
                 self.record_native_retirement_failure(AppRunError::runner(
@@ -1785,6 +1865,9 @@ impl WinitApp {
         self.platform_windows
             .retain(|window_id, _| self.owned_window_ids.contains(window_id));
         self.providers_released = released;
+        #[cfg(target_arch = "wasm32")]
+        self.nara_windows_by_winit
+            .retain(|_, id| self.platform_windows.contains_key(id));
     }
 
     fn poll_native_shutdown_transition(&mut self, now: Instant) -> EventLoopDirective {
@@ -1829,6 +1912,7 @@ impl WinitApp {
         wake
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn pump_timeout(&self, now: Instant) -> Option<Duration> {
         if self.shutdown.is_started() {
             Some(self.retirement_wake(now).saturating_duration_since(now))
@@ -1938,6 +2022,7 @@ impl WinitApp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn apply_event_loop_directive(event_loop: &ActiveEventLoop, directive: EventLoopDirective) {
     match directive {
         EventLoopDirective::None => {}
@@ -1952,6 +2037,7 @@ fn apply_event_loop_directive(event_loop: &ActiveEventLoop, directive: EventLoop
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn bounded_pump_timeout(timeout: Option<Duration>, max_wait: Option<Duration>) -> Option<Duration> {
     match (timeout, max_wait) {
         (Some(timeout), Some(max_wait)) => Some(timeout.min(max_wait)),
@@ -1960,6 +2046,7 @@ fn bounded_pump_timeout(timeout: Option<Duration>, max_wait: Option<Duration>) -
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ApplicationHandler<WinitUserEvent> for WinitApp {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: winit::event::StartCause) {
         // A reused physical loop may already be resumed and will not emit another Resumed.
@@ -2104,7 +2191,7 @@ fn configured_window_target(runtime: &RuntimeInstance) -> Result<(Entity, &Windo
     Ok(window)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn configured_primary_window(runtime: &RuntimeInstance) -> Result<Window, AppRunError> {
     configured_window_target(runtime).map(|(_, window)| window.clone())
 }
@@ -2156,5 +2243,5 @@ pub fn convert_mouse_button(button: WinitMouseButton) -> MouseButton {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

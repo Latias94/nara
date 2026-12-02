@@ -15,7 +15,12 @@ mod gamepad;
 mod keys;
 #[cfg(all(
     feature = "gamepad",
-    any(windows, target_os = "linux", target_os = "macos")
+    any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        all(target_arch = "wasm32", target_os = "unknown")
+    )
 ))]
 mod native_gamepad;
 mod physical;
@@ -50,7 +55,12 @@ pub use gamepad::{GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind};
 pub use keys::KeyCode;
 #[cfg(all(
     feature = "gamepad",
-    any(windows, target_os = "linux", target_os = "macos")
+    any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        all(target_arch = "wasm32", target_os = "unknown")
+    )
 ))]
 pub use native_gamepad::{
     GAMEPAD_PLUGIN_ID, GamepadAssignmentError, GamepadDevice, GamepadDeviceToken, GamepadDevices,

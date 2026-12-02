@@ -125,8 +125,20 @@ impl GpuContext {
     pub async fn request_async_with_requirements(
         instance: wgpu::Instance,
         compatible_surface: Option<&wgpu::Surface<'_>>,
-        mut requirements: GpuDeviceRequirements,
+        requirements: GpuDeviceRequirements,
     ) -> Result<Self, WgpuRenderError> {
+        Self::request_with_device_wake(instance, compatible_surface, requirements, None).await
+    }
+
+    pub(super) async fn request_with_device_wake(
+        instance: wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'_>>,
+        mut requirements: GpuDeviceRequirements,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, WgpuRenderError> {
+        #[cfg(target_family = "wasm")]
+        let force_fallback_adapter = false;
+        #[cfg(not(target_family = "wasm"))]
         let force_fallback_adapter = match std::env::var("NARA_WGPU_FORCE_FALLBACK").as_deref() {
             Ok("1") => true,
             Ok("0") | Err(std::env::VarError::NotPresent) => false,
@@ -144,24 +156,40 @@ impl GpuContext {
             })
             .await
             .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
-        let optional_immediate_size = requirements.optional_immediate_size;
         let supported_features = adapter.features();
         requirements.required_features |=
             supported_features & wgpu::Features::TEXTURE_COMPRESSION_BC;
-        if optional_immediate_size > requirements.required_limits.max_immediate_size
-            && supported_features.contains(wgpu::Features::IMMEDIATES)
-            && adapter.limits().max_immediate_size >= optional_immediate_size
+        #[cfg(not(target_family = "wasm"))]
         {
-            requirements
-                .required_features
-                .insert(wgpu::Features::IMMEDIATES);
-            requirements.required_limits.max_immediate_size = optional_immediate_size;
+            let optional_immediate_size = requirements.optional_immediate_size;
+            if optional_immediate_size > requirements.required_limits.max_immediate_size
+                && supported_features.contains(wgpu::Features::IMMEDIATES)
+                && adapter.limits().max_immediate_size >= optional_immediate_size
+            {
+                requirements
+                    .required_features
+                    .insert(wgpu::Features::IMMEDIATES);
+                requirements.required_limits.max_immediate_size = optional_immediate_size;
+            }
+            #[cfg(feature = "gpu-timestamps")]
+            if supported_features.contains(super::timing::FEATURES) {
+                requirements
+                    .required_features
+                    .insert(super::timing::FEATURES);
+            }
         }
-        #[cfg(feature = "gpu-timestamps")]
-        if supported_features.contains(super::timing::FEATURES) {
+        #[cfg(target_family = "wasm")]
+        {
+            requirements.required_features &=
+                supported_features & wgpu::Features::all_webgpu_mask();
             requirements
                 .required_features
-                .insert(super::timing::FEATURES);
+                .remove(wgpu::Features::IMMEDIATES);
+            requirements.required_limits = requirements
+                .required_limits
+                .or_worse_values_from(&adapter.limits());
+            requirements.required_limits.zero_native_only();
+            requirements.required_limits.max_immediate_size = 0;
         }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -175,15 +203,26 @@ impl GpuContext {
 
         let lost = Arc::new(AtomicBool::new(false));
         let loss_signal = Arc::clone(&lost);
-        device.set_device_lost_callback(move |_, _| loss_signal.store(true, Ordering::Release));
+        let loss_wake = wake.clone();
+        device.set_device_lost_callback(move |_, _| {
+            loss_signal.store(true, Ordering::Release);
+            if let Some(wake) = &loss_wake {
+                wake();
+            }
+        });
         let errors = Arc::new(Mutex::new((0_u64, String::new())));
         let error_signal = Arc::clone(&errors);
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-            let mut latest = error_signal
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            latest.0 = latest.0.wrapping_add(1);
-            latest.1 = error.to_string();
+            {
+                let mut latest = error_signal
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                latest.0 = latest.0.wrapping_add(1);
+                latest.1 = error.to_string();
+            }
+            if let Some(wake) = &wake {
+                wake();
+            }
         }));
 
         Ok(Self {
@@ -240,6 +279,7 @@ impl GpuContext {
 }
 
 /// Uses a validation scope only for application-supplied shader code and its pipeline.
+#[cfg(not(target_family = "wasm"))]
 pub fn validate_custom_pipeline<T>(
     device: &wgpu::Device,
     create: impl FnOnce() -> T,
@@ -260,4 +300,13 @@ pub fn validate_custom_pipeline<T>(
             "shader or pipeline validation is still pending".into(),
         )),
     }
+}
+
+/// Browser pipeline errors reach the device observer asynchronously after Naga validation.
+#[cfg(target_family = "wasm")]
+pub fn validate_custom_pipeline<T>(
+    _device: &wgpu::Device,
+    create: impl FnOnce() -> T,
+) -> Result<T, WgpuRenderError> {
+    Ok(create())
 }

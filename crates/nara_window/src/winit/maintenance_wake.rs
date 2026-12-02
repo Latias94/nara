@@ -3,10 +3,10 @@ use super::{EventLoopProxy, SessionWakeId, WinitUserEvent};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
-/// A cloneable maintenance-only hint for one original native session.
+/// A cloneable maintenance-only hint for one original Winit session.
 ///
 /// This handle may be sent to another thread. It carries no work, Runtime, window or graphics
 /// authority. The original consumer remains responsible for checking its pending work.
@@ -41,11 +41,16 @@ impl WinitMaintenanceWake {
     /// then remain revoked, including after the physical pump moves to another session.
     #[must_use]
     pub fn notify(&self) -> bool {
-        self.state.notify(|| {
+        let send = || {
             self.proxy
                 .send_event(WinitUserEvent::MaintenanceWake(self.wake_id))
                 .is_ok()
-        })
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let accepted = self.state.notify(send);
+        #[cfg(target_arch = "wasm32")]
+        let accepted = self.state.notify_reentrant(send);
+        accepted
     }
 }
 
@@ -65,6 +70,7 @@ pub(super) struct MaintenanceWakeState {
 }
 
 impl MaintenanceWakeState {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn notify(&self, send: impl FnOnce() -> bool) -> bool {
         let mut status = self
             .status
@@ -83,6 +89,28 @@ impl MaintenanceWakeState {
                 }
             }
         }
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn notify_reentrant(&self, send: impl FnOnce() -> bool) -> bool {
+        // A web event proxy can invoke a consumer in the same JS turn. Publish the pending
+        // hint before dispatch and release the lock before that consumer can acknowledge it.
+        {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match *status {
+                WakeStatus::Revoked => return false,
+                WakeStatus::Pending => return true,
+                WakeStatus::Idle => *status = WakeStatus::Pending,
+            }
+        }
+        let sent = send();
+        if !sent {
+            self.revoke();
+        }
+        sent
     }
 
     pub(super) fn acknowledge(&self) -> bool {

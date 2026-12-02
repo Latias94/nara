@@ -180,7 +180,17 @@ impl WinitApp {
                 .get_resource::<InputCapture>()
                 .is_some_and(|capture| capture.blocks_ime(InputWindowId::new(id.get())))
             && self.backend_windows.is_surface_target_active(id);
+        #[cfg(target_arch = "wasm32")]
+        let previous_area = controls.ime_area;
         let disabled = controls.apply_ime(native, allowed, intent.candidate_rect);
+        #[cfg(target_arch = "wasm32")]
+        if let Some(canvas) = self.web_canvas.as_ref() {
+            canvas.sync_ime(
+                allowed,
+                controls.ime_area,
+                previous_area != controls.ime_area,
+            )?;
+        }
         if disabled && self.input_focused && !controls.close_pending {
             // Some backends drop the native context without sending a Disabled event. Input
             // projection deduplicates this notification if the backend also sends one.
