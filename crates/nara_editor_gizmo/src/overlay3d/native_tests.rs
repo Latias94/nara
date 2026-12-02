@@ -1,7 +1,7 @@
 use std::{cell::RefCell, f32::consts::FRAC_PI_4, rc::Rc, sync::mpsc, time::Duration};
 
 use nara_core::{
-    Quat, Vec2,
+    Affine3A, Quat, Vec2,
     camera::rh::{proj::directx, view::look_at_mat4},
 };
 use nara_ecs::{Entity, World};
@@ -126,6 +126,124 @@ fn gizmos_dim_against_off_and_x4_depth_and_reuse_gpu_storage() {
                     "{samples} samples frame {index}"
                 );
             }
+            drop(output);
+            wait(&gpu, report.submission);
+        }
+        renderer.check_errors().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn scene_debug_overlays_draw_against_off_and_x4_depth_and_reuse_gpu_storage() {
+    let gpu = gpu();
+    let world = World::new();
+    let (view, extent, input) = scene(&world);
+    let point = |x, y| world_at_pixel(view, x, y, 0.5);
+    let depth = DepthMode3d::DepthTested;
+    let mut primitives = collider_3d_primitives(
+        Affine3A::from_translation(point(72.0, 28.0)),
+        ColliderOverlay3d::Box {
+            half_extents: Vec3::new(1.5, 0.3, 0.3),
+        },
+        OverlayStroke::new(RED, 2.0),
+        depth,
+    );
+    primitives.extend(skeleton_3d_primitives(
+        &[BoneOverlay3d {
+            parent: point(23.0, 48.0),
+            child: point(59.0, 48.0),
+            selected: true,
+        }],
+        depth,
+    ));
+    let vertices = [
+        point(29.5, 60.5),
+        point(53.5, 60.5),
+        point(53.5, 74.5),
+        point(29.5, 74.5),
+        point(116.5, 60.5),
+        point(116.5, 74.5),
+    ];
+    primitives.extend(navmesh_3d_primitives(
+        &vertices,
+        &[&[0, 1, 2, 3], &[1, 4, 5, 2]],
+        Color::rgba(0.0, 1.0, 0.0, 0.5),
+        OverlayStroke::new(BLUE, 2.0),
+        OverlayStroke::new(Color::WHITE, 2.0),
+        0.025,
+        depth,
+    ));
+    primitives.extend(light_3d_primitives(
+        LightOverlay3d::Point {
+            position: point(44.5, 91.5),
+            range: 0.5,
+            color: Color::rgb(0.0, 1.0, 1.0),
+        },
+        depth,
+    ));
+    let frustum_eye = point(56.0, 91.5);
+    let frustum_target = point(110.0, 91.5);
+    let frustum_up = (point(56.0, 81.5) - frustum_eye).normalize();
+    let frustum_clip_to_world = (directx::perspective_infinite_reverse(0.8, 0.05, 0.2)
+        * look_at_mat4(frustum_eye, frustum_target, frustum_up))
+    .inverse();
+    primitives.extend(camera_frustum_3d_primitives(
+        frustum_clip_to_world,
+        OverlayStroke::new(Color::rgb(1.0, 0.0, 1.0), 2.0),
+        depth,
+    ));
+    let frame = OverlayFrame3d {
+        view: Some(view.id),
+        grid: None,
+        primitives,
+    };
+
+    for samples in [1, 4] {
+        let (mut renderer, state) = renderer(&gpu, samples);
+        state.update(frame.clone());
+        let (output, _) = renderer.render_to_image(&world, &input).unwrap();
+        let pixels = read(&gpu, output.native_texture().unwrap());
+        let at = |x, y| pixels[(y * extent.width + x) as usize];
+        for (overlay, rows, expected) in [
+            ("collider", 20..37, [255, 0, 0, 255]),
+            ("selected bone", 44..53, [255, 211, 108, 255]),
+            ("navmesh fill", 61..74, [0, 188, 0, 255]),
+            ("point light", 82..102, [0, 255, 255, 255]),
+            ("camera frustum", 82..102, [255, 0, 255, 255]),
+        ] {
+            let coverage = rows
+                .flat_map(|y| (8..72).map(move |x| at(x, y)))
+                .filter(|pixel| {
+                    pixel
+                        .iter()
+                        .zip(expected)
+                        .all(|(actual, expected)| actual.abs_diff(expected) <= 3)
+                })
+                .count();
+            assert!(
+                coverage >= 10,
+                "{samples} samples {overlay}: {coverage} pixels"
+            );
+        }
+        assert_eq!(at(53, 67), [0, 0, 255, 255], "navmesh shared edge");
+        assert_eq!(at(29, 67), [255; 4], "navmesh boundary edge");
+        assert!(
+            (8..104).all(|y| (72..136).all(|x| at(x, y) == BLACK)),
+            "{samples} samples: collider and navmesh behind the wall"
+        );
+        drop(output);
+
+        for index in 1..=8 {
+            let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+            assert_eq!(
+                report.work.created_buffer_calls, 0,
+                "{samples} samples frame {index}"
+            );
+            assert_eq!(
+                report.work.created_texture_calls, 0,
+                "{samples} samples frame {index}"
+            );
             drop(output);
             wait(&gpu, report.submission);
         }

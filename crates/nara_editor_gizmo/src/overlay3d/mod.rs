@@ -1,3 +1,6 @@
+//! World-space geometry and rendering for 3D editor overlays.
+
+pub mod debug;
 mod geometry;
 mod gizmo;
 mod pipeline;
@@ -16,6 +19,11 @@ use nara_render_core::{
 
 use crate::OverlayStroke;
 
+pub use debug::{
+    BoneOverlay3d, ColliderOverlay3d, LightOverlay3d, NavMeshOverlay3d,
+    camera_frustum_3d_primitives, collider_3d_primitives, light_3d_primitives,
+    navmesh_3d_primitives, skeleton_3d_primitives,
+};
 use geometry::Vertex;
 pub use gizmo::{GizmoHighlight3d, GizmoShape3d, GizmoVisual3d, gizmo_3d_primitives};
 use pipeline::{PipelineCache, Stage};
