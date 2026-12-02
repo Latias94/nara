@@ -230,9 +230,15 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
 
     assert!(read("src/lib.rs").contains("id = \"game.Turntable\", version = 1"));
     let main = read("src/main.rs");
-    for expected in ["from_web_preload", "Turntable", "switch_scene_sync"] {
+    for expected in [
+        "from_web_preload",
+        "Turntable",
+        "switch_scene_sync",
+        "editor_play::run",
+    ] {
         assert!(main.contains(expected), "missing {expected}");
     }
+    assert!(project.join("src/editor_play.rs").is_file());
     let schema = read("src/bin/nara_schema.rs");
     for expected in [
         "DefaultPlugins::headless()",
@@ -253,7 +259,11 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     assert_eq!(manifest.project.version, "0.1.0");
     assert_eq!(manifest.paths.assets, "assets");
     assert!(manifest.window.is_none());
-    assert_eq!(manifest.editor.play, EditorPlayMode::External);
+    assert_eq!(manifest.editor.play, EditorPlayMode::Snapshot);
+    assert_eq!(
+        toml::from_str::<toml::Value>(&read("nara.toml")).unwrap()["editor"]["play"].as_str(),
+        Some("snapshot")
+    );
     assert_eq!(manifest.delivery.unwrap().scenes.len(), 1);
 }
 

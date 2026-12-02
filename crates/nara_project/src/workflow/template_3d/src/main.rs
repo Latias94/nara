@@ -12,11 +12,14 @@ use nara::{
     scene::{SceneManager, components::Collider3dSource},
 };
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "source"))]
+mod editor_play;
+
 const ENTRY_SCENE: &str = "{entry_scene}";
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
-    match build_app() {
+    match web_app() {
         Ok(mut app) => {
             let _ = app.run();
         }
@@ -24,26 +27,34 @@ fn main() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn main() -> Result<(), Box<dyn Error>> {
-    build_app()?.run()?;
-    Ok(())
-}
-
-fn build_app() -> Result<App, Box<dyn Error>> {
-    #[cfg(target_arch = "wasm32")]
+#[cfg(target_arch = "wasm32")]
+fn web_app() -> Result<App, Box<dyn Error>> {
     let source = RuntimeAssetSource::from_web_preload()?.ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "game.npak was not preloaded")
     })?;
-    #[cfg(all(not(target_arch = "wasm32"), feature = "source"))]
-    let source = RuntimeAssetSource::from_project_dir(std::env::current_dir()?, "assets")?;
-    #[cfg(all(not(target_arch = "wasm32"), not(feature = "source")))]
+    build_app(source)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(feature = "source")]
+    let source = {
+        if let Some(snapshot) = editor_play::snapshot_argument(std::env::args_os().skip(1))? {
+            return editor_play::run(&snapshot);
+        }
+        RuntimeAssetSource::from_project_dir(std::env::current_dir()?, "assets")?
+    };
+    #[cfg(not(feature = "source"))]
     let source = {
         let path = std::env::current_exe()?.with_file_name("game.npak");
         RuntimeAssetSource::from_npak(&path)
             .map_err(|error| format!("could not open {}: {error}", path.display()))?
     };
+    build_app(source)?.run()?;
+    Ok(())
+}
 
+fn build_app(source: RuntimeAssetSource) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")))?;
     app.set_asset_source(source)?;

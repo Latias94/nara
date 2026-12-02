@@ -25,7 +25,23 @@ cargo run --locked --manifest-path reference-game-3d/Cargo.toml
 ```
 
 On Linux, install the [desktop audio build dependencies](../README.md#linux-dependencies). Use
-`-- --archive <game.npak>` to select a different cooked archive.
+`-- --archive <game.npak>` to select a cooked archive explicitly. Otherwise, the game prefers
+the project's `.nara/game.npak` when launched from the checkout and uses the archive beside
+the binary in an export directory.
+
+### Snapshot Play
+
+The editor launches the default development build with `--editor-play <snapshot.scene.ron>`.
+Snapshot Play cooks the edited scene, expands project prefabs, and bakes navigation against the
+snapshot. Models, textures, and audio load directly from `assets/`, so new files with sidecars
+are available on the next launch without an archive.
+
+The game searches for a project in `NARA_PROJECT_ROOT`, the snapshot's parent directories,
+the working directory, and its `reference-game-3d` subdirectory, in that order. When supplied,
+`--archive <game.npak>` also provides a last-resort project location via its parent directories.
+The snapshot scene and baked navigation take priority, then the project owns all products of
+each source it registers. An explicit archive supplies products whose source IDs are absent
+from the project.
 
 ## Export and verify
 

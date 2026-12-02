@@ -184,6 +184,10 @@ fn write_3d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
             include_bytes!("template_3d/src/bin/nara_schema.rs"),
         ),
         ("src/main.rs", main.as_bytes()),
+        (
+            "src/editor_play.rs",
+            include_bytes!("template_3d/src/editor_play.rs"),
+        ),
     ];
 
     write_project(destination, cargo, &files)

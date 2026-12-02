@@ -1,6 +1,9 @@
 use std::error::Error;
 #[cfg(not(target_arch = "wasm32"))]
-use std::{ffi::OsStr, path::PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 use nara::prelude::*;
 
@@ -76,8 +79,13 @@ fn main() -> GameResult<()> {
         }
     }
     #[cfg(feature = "editor-play")]
-    if snapshot.is_some() && mode.is_some() {
-        return Err("--editor-play cannot be combined with a verification mode".into());
+    if let Some(snapshot) = snapshot {
+        if mode.is_some() {
+            return Err("--editor-play cannot be combined with a verification mode".into());
+        }
+        let project = editor_play::project_root(&snapshot, archive.as_deref())?;
+        let source = editor_play::mount_snapshot(&project, &snapshot, archive.as_deref())?;
+        return editor_play::run(window_app(&source)?);
     }
     let archive = archive.map_or_else(default_archive, Ok)?;
     let source = RuntimeAssetSource::from_npak(&archive).map_err(|error| {
@@ -86,12 +94,6 @@ fn main() -> GameResult<()> {
             archive.display()
         )
     })?;
-    #[cfg(feature = "editor-play")]
-    if let Some(snapshot) = snapshot {
-        let project = editor_play::project_root(&archive, &snapshot)?;
-        let source = editor_play::mount_snapshot(&project, &snapshot, source)?;
-        return editor_play::run(window_app(&source)?);
-    }
     match mode.as_deref().and_then(OsStr::to_str) {
         Some("--verify-3d") => probe::verify_gpu(source),
         Some("--verify-audio") => presentation::verify_audio(source),
@@ -103,17 +105,18 @@ fn main() -> GameResult<()> {
 #[cfg(not(target_arch = "wasm32"))]
 fn default_archive() -> std::io::Result<PathBuf> {
     let packaged = std::env::current_exe()?.with_file_name("game.npak");
-    if packaged.is_file() {
-        return Ok(packaged);
-    }
-    let current = std::env::current_dir()?;
-    for root in [&current, &current.join("reference-game-3d")] {
+    Ok(select_default_archive(&std::env::current_dir()?, packaged))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn select_default_archive(current: &Path, packaged: PathBuf) -> PathBuf {
+    for root in [current, &current.join("reference-game-3d")] {
         let cooked = root.join(".nara/game.npak");
         if root.join("nara.toml").is_file() && cooked.is_file() {
-            return Ok(cooked);
+            return cooked;
         }
     }
-    Ok(packaged)
+    packaged
 }
 
 fn install_game(

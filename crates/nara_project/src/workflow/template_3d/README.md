@@ -6,6 +6,11 @@ Run `nara play . --trusted` from the project directory to open a window with a s
 changes. The game builds cuboid meshes from the authored collider sizes in `src/main.rs`.
 Keep each `.meta` file with its asset when moving or renaming it.
 
+Editor Play uses the current scene snapshot. The development game receives
+`--editor-play <snapshot.scene.ron>` and mounts it as the entry scene, using project assets and
+prefabs. When running from outside the project, set `NARA_PROJECT_ROOT` to the directory that
+contains `nara.toml` and `assets/`.
+
 ```text
 nara check .
 nara schema . --trusted

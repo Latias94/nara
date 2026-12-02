@@ -2291,7 +2291,9 @@ dependencies = [
  "blake3",
  "bytemuck",
  "nara",
+ "nara_asset",
  "nara_editor_core",
+ "nara_import_baozi",
  "nara_project",
  "tempfile",
 ]

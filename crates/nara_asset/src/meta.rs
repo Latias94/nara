@@ -10,7 +10,7 @@ pub(crate) const MAX_META_BYTES: usize = 64 * 1024;
 pub(crate) const IMAGE_IMPORTER: &str = "nara.image";
 pub(crate) const AUDIO_IMPORTER: &str = "nara.audio";
 pub(crate) const FONT_IMPORTER: &str = "nara.font";
-pub(crate) const SCENE_IMPORTER: &str = "nara.scene";
+pub const SCENE_IMPORTER: &str = "nara.scene";
 pub const PREFAB_IMPORTER: &str = "nara.prefab";
 pub const MODEL_IMPORTER: &str = "nara.baozi";
 #[cfg(any(unix, windows))]

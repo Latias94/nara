@@ -1,15 +1,23 @@
 use std::{collections::BTreeMap, fs, io, path::Path};
 
 use nara::{
-    asset::NpakEntryKind,
+    asset::{
+        AssetPath as RuntimeAssetPath, AssetProductRef, NpakEntryKind, RuntimeAssetMode,
+        cooked::{NpakCompression, NpakInput, encode_npak},
+        image::ImageAsset,
+        model::{Material3dAsset, MeshAsset, ModelAsset},
+    },
+    audio::AudioStreamFormat,
     core::{EntityUuid, vfs::AssetPath},
     input::ButtonTransitionPhase,
     prelude::*,
     reflect::{ComponentTypeId, Schema},
     scene::{
-        SceneManager,
-        authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
-        components::{Collider3dSource, RigidBody3dSource},
+        SceneAsset, SceneManager,
+        authoring::{
+            SceneAsset as SceneAssetAlias, SceneDocument, SceneEntity, builtin_component_schemas,
+        },
+        components::{Collider3dSource, ModelScene3dSource, RigidBody3dSource},
     },
 };
 use nara_editor_core::{
@@ -29,6 +37,182 @@ use crate::{
 const ROOM: &str = "vault-lighting.scene.ron";
 const MOVED_STATION: Vec3 = Vec3::new(0.435, 0.32, 5.50);
 const MOVED_CELL: Vec3 = Vec3::new(-1.50, 0.85, 4.50);
+
+#[test]
+fn snapshot_mount_imports_project_products_without_an_archive() -> GameResult<()> {
+    let temporary = copy_project()?;
+    let root = temporary.path();
+    let snapshot = root.join("assets").join(ROOM);
+    let source = editor_play::mount_snapshot(root, &snapshot, None)?;
+    let backend = source.backend();
+    let id = |path| -> GameResult<AssetId> {
+        let path = RuntimeAssetPath::new(path)?;
+        backend
+            .resolve_path(&path)
+            .ok_or_else(|| format!("missing asset {path}").into())
+    };
+
+    let scene = product(&source, VAULT_SCENE, NpakEntryKind::Scene)?;
+    assert!(scene.starts_with(b"NSCN"));
+    let nav = product(&source, drone::VAULT_NAV, NpakEntryKind::NavMesh)?;
+    assert!(!NavMeshAsset::from_cooked(&nav)?.triangles().is_empty());
+    let app = room_app(&source)?;
+    assert_eq!(patrol_leg(&app).len(), 2);
+    assert_imported_model(&source, AssetProductRef::primary(id("relay-robot.glb")?))?;
+
+    for file in ["relay-cue.wav", "pilot-footstep.wav"] {
+        let audio = backend.read_product(
+            AssetProductRef::primary(id(file)?),
+            Some(NpakEntryKind::Audio),
+        )?;
+        assert_eq!(audio.mode, RuntimeAssetMode::Cooked);
+        assert!(!AudioClip::from_cooked(&audio.bytes)?.duration().is_zero());
+    }
+    for (file, format) in [
+        ("music-idle.ogg", AudioStreamFormat::Vorbis),
+        ("music-charged.opus", AudioStreamFormat::Opus),
+    ] {
+        let track = backend.read_asset(id(file)?, Some(NpakEntryKind::Raw))?;
+        assert_eq!(AudioStream::from_bytes(track)?.format(), format);
+    }
+    assert!(!root.join("game.npak").exists());
+    assert!(!root.join(".nara").exists());
+    Ok(())
+}
+
+#[test]
+fn snapshot_resolves_a_new_glb_and_its_auxiliary_products_without_cook() -> GameResult<()> {
+    let temporary = copy_project()?;
+    let root = temporary.path();
+    let assets = root.join("assets");
+    let file = "preview-robot.glb";
+    let id: AssetId = "0193f300-657f-7000-8000-000000000201".parse()?;
+    let reference = AssetProductRef::primary(id);
+    fs::copy(assets.join("relay-robot.glb"), assets.join(file))?;
+    fs::write(
+        assets.join("preview-robot.glb.meta"),
+        format!(r#"AssetMeta(id: "{id}", importer: "nara.baozi", settings: ())"#),
+    )?;
+    let mut document = SceneDocument::read(assets.join(ROOM))?;
+    document.assets.insert(
+        "preview_robot".into(),
+        SceneAssetAlias {
+            id,
+            hint: AssetPath::new(file)?,
+        },
+    );
+    let mut robot = SceneEntity::new(
+        "0193f300-657f-7000-8000-000000000202".parse()?,
+        "Preview robot",
+    );
+    robot.set(&Transform3d::from_translation(Vec3::X))?;
+    robot.set(&ModelScene3dSource {
+        model: reference,
+        material: None,
+        enable_cameras: false,
+        enable_shadows: false,
+        animation_root: None,
+        collider: "none".into(),
+    })?;
+    document.entities.push(robot);
+    let snapshot = root.join("preview.scene.ron");
+    document.write(&snapshot)?;
+
+    let source = editor_play::mount_snapshot(root, &snapshot, None)?;
+    let scene = SceneAsset::from_cooked(product(&source, VAULT_SCENE, NpakEntryKind::Scene)?)?;
+    assert!(scene.asset_dependencies().contains(&reference));
+    assert_imported_model(&source, reference)?;
+    let _app = room_app(&source)?;
+    assert!(!root.join(".nara").exists());
+    Ok(())
+}
+
+#[test]
+fn snapshot_resolves_a_new_png_image_without_cook() -> GameResult<()> {
+    let temporary = copy_project()?;
+    let root = temporary.path();
+    let assets = root.join("assets");
+    let id: AssetId = "0193f300-657f-7000-8000-000000000209".parse()?;
+    // Minimal valid 1x1 opaque white RGBA PNG.
+    const ONE_BY_ONE_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x09, 0xFB, 0x03, 0xFD, 0x2A, 0x9A, 0x4F, 0x08, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    fs::write(assets.join("preview-swatch.png"), ONE_BY_ONE_PNG)?;
+    fs::write(
+        assets.join("preview-swatch.png.meta"),
+        format!(r#"AssetMeta(id: "{id}", importer: "nara.image", settings: ())"#),
+    )?;
+    let snapshot = assets.join(ROOM);
+    let source = editor_play::mount_snapshot(root, &snapshot, None)?;
+    let payload = source
+        .backend()
+        .read_product(AssetProductRef::primary(id), Some(NpakEntryKind::Image))?;
+    assert_eq!(payload.mode, RuntimeAssetMode::Cooked);
+    let image = ImageAsset::from_cooked(&payload.bytes)?;
+    assert_eq!((image.extent().width, image.extent().height), (1, 1));
+    assert!(!root.join(".nara").exists());
+    Ok(())
+}
+
+#[test]
+fn explicit_archive_only_supplies_products_without_project_sources() -> GameResult<()> {
+    let temporary = copy_project()?;
+    let root = temporary.path();
+    let snapshot = root.join("assets").join(ROOM);
+    let archive = root.join("explicit.npak");
+    let archive_only = "0193f300-657f-7000-8000-000000000203";
+    let idle_track = "0193f300-657f-7000-8000-000000000002";
+    let entries = [
+        (VAULT_SCENE, NpakEntryKind::Scene, &b"stale scene"[..]),
+        (idle_track, NpakEntryKind::Raw, &b"stale music"[..]),
+        (archive_only, NpakEntryKind::Raw, &b"archive only"[..]),
+    ]
+    .map(|(id, kind, bytes)| {
+        NpakInput::new(id.parse().unwrap(), kind, bytes, NpakCompression::None)
+    });
+    fs::write(&archive, encode_npak(&entries)?)?;
+
+    let source = editor_play::mount_snapshot(root, &snapshot, Some(&archive))?;
+    assert!(product(&source, VAULT_SCENE, NpakEntryKind::Scene)?.starts_with(b"NSCN"));
+    assert!(product(&source, idle_track, NpakEntryKind::Raw)?.starts_with(b"OggS"));
+    assert_eq!(
+        product(&source, archive_only, NpakEntryKind::Raw)?,
+        b"archive only"
+    );
+    Ok(())
+}
+
+fn assert_imported_model(
+    source: &RuntimeAssetSource,
+    reference: AssetProductRef,
+) -> GameResult<()> {
+    let backend = source.backend();
+    let payload = backend.read_product(reference, Some(NpakEntryKind::Model))?;
+    assert_eq!(payload.mode, RuntimeAssetMode::Cooked);
+    assert!(payload.bytes.starts_with(b"NMDL"));
+    let model = ModelAsset::from_cooked(&payload.bytes)?;
+    let (mesh, material) = model
+        .nodes()
+        .iter()
+        .flat_map(|node| &node.primitives)
+        .find_map(|primitive| Some((primitive.mesh, primitive.material?)))
+        .expect("the robot must have a textured primitive");
+    for product in [mesh, material] {
+        assert_eq!(product.source_id(), reference.source_id());
+        assert!(!product.is_primary());
+    }
+    MeshAsset::from_cooked(&backend.read_product(mesh, Some(NpakEntryKind::Mesh))?.bytes)?;
+    Material3dAsset::from_cooked(
+        &backend
+            .read_product(material, Some(NpakEntryKind::Material3d))?
+            .bytes,
+    )?;
+    Ok(())
+}
 
 #[test]
 fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> GameResult<()> {
@@ -51,15 +235,15 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
     let old_cell = position(&session, cell);
     assert!(!session.is_dirty());
 
-    let base = cook_archive(root)?;
-    let straight = {
+    let (straight, base_nav) = {
+        let base = cook_archive(root)?;
         assert!(
             SceneDocument::read(&scene_path)?
                 .entities
                 .iter()
                 .any(|row| row.prefab.is_some())
         );
-        let unflattened = editor_play::mount_snapshot(root, &scene_path, base.clone())?;
+        let unflattened = editor_play::mount_snapshot(root, &scene_path, None)?;
         for (id, kind) in [
             (VAULT_SCENE, NpakEntryKind::Scene),
             (drone::VAULT_NAV, NpakEntryKind::NavMesh),
@@ -78,13 +262,13 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
         assert!(segment_hit(&baseline, straight[0], straight[1])?.is_none());
         walk_to_original_cell(&mut baseline, old_cell)?;
         assert_eq!(phase(&baseline), Phase::ChargeGate);
-        straight
+        (straight, product(&base, drone::VAULT_NAV, NpakEntryKind::NavMesh)?)
     };
 
     let snapshot_path = root.join("preview.scene.ron");
     translate(&mut session, station, MOVED_STATION)?;
     let (detour, moved_nav) = {
-        let preview = mount(&session, &prefabs, root, &snapshot_path, base.clone())?;
+        let preview = mount(&session, &prefabs, root, &snapshot_path)?;
         let app = room_app(&preview)?;
         assert_station(&app, MOVED_STATION, old_station)?;
         assert_cell(&app, old_cell);
@@ -95,13 +279,12 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
             product(&preview, drone::VAULT_NAV, NpakEntryKind::NavMesh)?,
         )
     };
-    let base_nav = product(&base, drone::VAULT_NAV, NpakEntryKind::NavMesh)?;
     assert_ne!(base_nav, moved_nav);
 
     translate(&mut session, cell, MOVED_CELL)?;
     assert!(session.is_dirty());
     let (preview_scene, preview_pickup) = {
-        let preview = mount(&session, &prefabs, root, &snapshot_path, base)?;
+        let preview = mount(&session, &prefabs, root, &snapshot_path)?;
         assert_eq!(fs::read(&scene_path)?, saved_source);
         assert_eq!(
             product(&preview, drone::VAULT_NAV, NpakEntryKind::NavMesh)?,
@@ -145,7 +328,6 @@ fn resized_actors_keep_their_geometry_on_restart_and_the_pedestal_stays_visible(
 {
     let temporary = copy_project()?;
     let root = temporary.path();
-    let base = cook_archive(root)?;
     let mut document = SceneDocument::read(root.join("assets").join(ROOM))?;
     let half_extents = Vec3::new(0.56, 0.44, 0.48);
     let station_center = Vec3::new(1.98, half_extents.y, 4.35);
@@ -176,7 +358,7 @@ fn resized_actors_keep_their_geometry_on_restart_and_the_pedestal_stays_visible(
     let snapshot = root.join("resized.scene.ron");
     document.write(&snapshot)?;
 
-    let preview = editor_play::mount_snapshot(root, &snapshot, base)?;
+    let preview = editor_play::mount_snapshot(root, &snapshot, None)?;
     let mut app = room_app(&preview)?;
     let actors = app.world().resource::<Run>().actors;
     let assert_sizes = |app: &App| {
@@ -271,14 +453,13 @@ fn resized_actors_keep_their_geometry_on_restart_and_the_pedestal_stays_visible(
 fn malformed_snapshots_report_room_contract_violations() -> GameResult<()> {
     let temporary = copy_project()?;
     let root = temporary.path();
-    let base = cook_archive(root)?;
     let document = SceneDocument::read(root.join("assets").join(ROOM))?;
     let snapshot = root.join("invalid.scene.ron");
 
     let mut wrong_id = document.clone();
     wrong_id.id = "0193f300-657f-7000-8000-000000000118".parse()?;
     wrong_id.write(&snapshot)?;
-    let error = editor_play::mount_snapshot(root, &snapshot, base.clone())
+    let error = editor_play::mount_snapshot(root, &snapshot, None)
         .expect_err("the wrong scene ID must be rejected")
         .to_string();
     assert!(
@@ -288,7 +469,7 @@ fn malformed_snapshots_report_room_contract_violations() -> GameResult<()> {
 
     let reject_room = |invalid: &SceneDocument, expected: &str| -> GameResult<()> {
         invalid.write(&snapshot)?;
-        let mounted = editor_play::mount_snapshot(root, &snapshot, base.clone())?;
+        let mounted = editor_play::mount_snapshot(root, &snapshot, None)?;
         let error = room_app(&mounted).err().expect("invalid room started");
         assert!(error.to_string().contains(expected), "{error}");
         Ok(())
@@ -400,7 +581,6 @@ fn mount(
     prefabs: &BTreeMap<AssetId, SceneDocument>,
     root: &Path,
     snapshot: &Path,
-    base: RuntimeAssetSource,
 ) -> GameResult<RuntimeAssetSource> {
     flatten_snapshot(
         session.document().scene(),
@@ -409,7 +589,7 @@ fn mount(
     )?
     .ok_or("Relay Vault's prefabs did not flatten for Play")?
     .write(snapshot)?;
-    editor_play::mount_snapshot(root, snapshot, base)
+    editor_play::mount_snapshot(root, snapshot, None)
 }
 
 fn product(source: &RuntimeAssetSource, id: &str, kind: NpakEntryKind) -> GameResult<Vec<u8>> {

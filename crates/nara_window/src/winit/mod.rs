@@ -22,6 +22,8 @@ mod keyboard;
 mod maintenance_wake;
 #[cfg(all(test, target_os = "windows"))]
 mod native_tests;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod supervised;
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

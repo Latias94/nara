@@ -13,7 +13,14 @@ resolver = "3"
 [features]
 default = ["desktop", "editor-play"]
 desktop = ["nara/audio-device", "nara/debug-hud"]
-editor-play = ["desktop", "nara/scene-cook", "nara/nav-bake"]
+editor-play = [
+    "desktop",
+    "dep:nara_asset",
+    "dep:nara_import_baozi",
+    "nara/asset-image-import",
+    "nara/nav-bake",
+    "nara/scene-cook",
+]
 
 [dependencies]
 blake3 = "1"
@@ -27,6 +34,10 @@ nara = { path = "..", default-features = false, features = [
     "replay",
     "scene-cooked",
 ] }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+nara_asset = { path = "../crates/nara_asset", optional = true, features = ["cook"] }
+nara_import_baozi = { path = "../crates/nara_import_baozi", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 nara_editor_core = { path = "../crates/nara_editor_core" }
