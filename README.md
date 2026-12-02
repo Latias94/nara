@@ -1,13 +1,34 @@
 # Nara
 
-Nara is an open-source game engine written in Rust. Its game runtime is exercised by the
-Night Relay 2D reference game and the Relay Vault 3D reference game. APIs and project formats
-are still evolving.
+> **Write with Rust and AI. Polish visually. Ship lean 2D and 3D games to desktop and WebGPU.**
 
-Rust is the complete first-party game-authoring language, with `bevy_ecs` as the simulation substrate.
-The standalone game runtime and editor share an engine and ship as separate products.
+Nara is an open-source 2D and 3D game engine written in Rust for developers, small teams, and
+human-plus-AI workflows. Scenes, prefabs, sidecars, and typed schemas stay deterministic and
+machine-readable so AI coding agents can inspect, edit, and verify games cleanly, while humans
+edit scenes in a lightweight native editor with a live viewport, schema inspector, and supervised
+Play. The standalone game runtime ships lean desktop executables and static WebGPU web bundles,
+free of editor and authoring dependencies.
+
+Rust is the first-party game-authoring language on `bevy_ecs` 0.20, with modular compile-time
+plugin and runtime schema seams designed to grow cleanly without bloating core builds. Its runtime
+is exercised by the Night Relay 2D reference game and the Relay Vault 3D reference game. APIs and
+project formats are still evolving ahead of `v0.1.0`.
+
 See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), and
 [unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md).
+
+## Why Nara
+
+- **Deterministic source of truth**: Plain RON scenes and prefabs, UUID `.meta` sidecars, and
+  `#[derive(Schema)]` catalogs keep diffs small, tooling predictable, and unknown components intact.
+- **Built for fast verification**: Deterministic fixed-step simulation, input replay, and offscreen
+  WGPU rendering support repeatable headless checks for both CI and AI-assisted iteration.
+- **Lean shipping games**: Separate `headless`, `2d`, `3d`, `full-2d`, and `full-3d` profiles keep
+  editor UI, model parsers, and the WESL authoring compiler out of exported desktop executables
+  and static WebGPU bundles.
+- **Visual authoring without lock-in**: A dedicated editor core (`nara_editor_core`), world-space
+  gizmos, live asset hot reload, and supervised Play keep editing and runtime execution cleanly
+  isolated.
 
 ## Current Product Slice
 

@@ -48,16 +48,26 @@ import bundles with their dependency manifests.
 | [ADR-006](adr/ADR-006-project-workflow-and-supervised-play.md) | CLI, external project Schema discovery, Play, and Export |
 | [ADR-007](adr/ADR-007-editor-architecture-and-ui-seam.md) | Editor ownership and UI integration boundaries |
 | [ADR-008](adr/ADR-008-game-ui-and-future-convergence.md) | Game UI and criteria for adopting it in the editor |
+| [ADR-009](adr/ADR-009-agent-tooling-and-verification-contract.md) | Agent tooling, headless inspection, and verification contract |
+| [ADR-010](adr/ADR-010-modular-plugins-editor-extensions-and-scripting-seams.md) | Modular plugins, editor extensions, and optional scripting seams |
 
 ## Extension seams
 
 1. `Transform3d` uses the shared scene hierarchy and supplies world poses to 3D rendering and simulation.
 2. `RenderGraph` schedules declared resource dependencies and reuses transient storage. Renderers
    share frame capture and register overlays through `RenderPassRegistry`.
-3. Canonical `FieldPath` access allows keyframe animation and tweens to address Schema properties.
-4. UUID asset identity and target-aware cooking allow additional storage and compression profiles.
-5. Headless fixed steps allow dedicated servers, replay, and multiplayer simulation.
-6. Schema and `EditorRegistry` provide typed seams for future scripting and editor extensions.
+3. Canonical `FieldPath` access drives Inspector editing, prefab overrides, and property
+   animation today, and anchors the opt-in runtime schema capabilities in
+   [ADR-010](adr/ADR-010-modular-plugins-editor-extensions-and-scripting-seams.md).
+4. UUID asset identity, importer registries, and target-aware cooking allow additional storage,
+   remediation, and compression profiles.
+5. Headless fixed steps, deterministic replay, and offscreen image capture support dedicated
+   servers, automated CI verification, and the agent tooling contracts in
+   [ADR-009](adr/ADR-009-agent-tooling-and-verification-contract.md).
+6. `Schema` metadata and `EditorRegistry` power typed authoring today, while
+   [ADR-010](adr/ADR-010-modular-plugins-editor-extensions-and-scripting-seams.md) governs
+   opt-in runtime capabilities, typed action descriptors, optional scripting plugins, and
+   editor extensions.
 7. The editor core, pure Rust interaction models, world-space overlays, and game UI let the editor
    shell evolve independently of the domain logic.
 
