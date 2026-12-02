@@ -1,6 +1,6 @@
 use std::error::Error;
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(not(target_arch = "wasm32"))]
 use nara::ui::core::{NodeId, UiTree};
 use nara::{
     core::Mat4,
@@ -19,7 +19,7 @@ use crate::simulation::{Phase, Pulse, Run};
 
 use super::{TERMINAL_POSITION, TERMINAL_SIZE};
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const TERMINAL_BUTTON: &str = "activate-terminal";
 pub(crate) const TERMINAL_ACTION: &str = "vault.activate-terminal";
 
@@ -42,7 +42,7 @@ pub(crate) fn terminal_surface() -> UiSurfaceMode {
     }
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn authored_node(tree: &UiTree, root: NodeId, key: &str) -> Option<NodeId> {
     if tree.key(root) == Some(key) {
         return Some(root);
@@ -166,5 +166,5 @@ fn route_menu_actions(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

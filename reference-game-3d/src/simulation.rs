@@ -20,35 +20,43 @@ use nara::{
         Physics3dSet, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Sensor3d,
         Teleport3d, Velocity3d,
     },
-    scene::spatial::Transform3d,
+    scene::{
+        SceneManager,
+        components::{Collider3dSource, RigidBody3dSource},
+        spatial::{ChildOf, Transform3d, Visibility},
+        switch_scene_sync,
+    },
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 use nara::ecs::bevy_ecs::message::Messages;
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(not(target_arch = "wasm32"))]
 use nara::input::{ButtonTransitionPhase, InputEdge, InputEdgeKind, InputSeatId, InputWindowId};
 #[cfg(not(target_arch = "wasm32"))]
-use nara::{DefaultPlugins, input::replay::FixedInputReplay};
+use nara::{
+    DefaultPlugins,
+    asset::{AssetAppExt, RuntimeAssetSource},
+    input::replay::FixedInputReplay,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub(crate) struct AdvanceRun;
 
 type GameResult<T> = Result<T, Box<dyn Error>>;
 
+pub(crate) const VAULT_SCENE: &str = "0193f300-657f-7000-8000-000000000101";
+pub(crate) const STATION: &str = "0193f300-657f-7000-8000-000000000115";
+pub(crate) const AMBER_CELL: &str = "0193f300-657f-7000-8000-000000000116";
 pub(crate) const FLOOR_HALF: Vec3 = Vec3::new(3.6, 0.20, 6.50);
 pub(crate) const FLOOR_CENTER: Vec3 = Vec3::new(0.0, -FLOOR_HALF.y, 0.0);
 pub(crate) const RIDGE_CENTER: Vec3 = Vec3::new(0.0, 0.22, 2.30);
 pub(crate) const RIDGE_HALF: Vec3 = Vec3::new(3.43, 0.22, 0.32);
 pub(crate) const GATE_CENTER: Vec3 = Vec3::new(0.0, 1.10, -2.20);
 pub(crate) const GATE_HALF: Vec3 = Vec3::new(1.22, 1.075, 0.105);
-pub(crate) const CELL_CENTER: Vec3 = Vec3::new(0.0, 0.85, 0.60);
-pub(crate) const CELL_RADIUS: f32 = 0.30;
 pub(crate) const RELAY_CENTER: Vec3 = Vec3::new(1.72, 1.18, -1.66);
 pub(crate) const RELAY_HALF: Vec3 = Vec3::new(0.22, 0.23, 0.06);
 pub(crate) const EXIT_CENTER: Vec3 = Vec3::new(0.0, 0.85, -5.50);
 pub(crate) const EXIT_HALF: Vec3 = Vec3::new(0.95, 0.85, 0.40);
-pub(crate) const DRONE_STATION_CENTER: Vec3 = Vec3::new(1.98, 0.32, 4.35);
-pub(crate) const DRONE_STATION_HALF: Vec3 = Vec3::new(0.42, 0.32, 0.38);
 pub(crate) const WALLS: [(Vec3, Vec3); 6] = [
     (Vec3::new(-3.50, 0.76, 0.0), Vec3::new(0.12, 0.76, 6.50)),
     (Vec3::new(3.50, 0.76, 0.0), Vec3::new(0.12, 0.76, 6.50)),
@@ -99,6 +107,7 @@ const PLAYER_GROUPS: CollisionGroups3d = groups(PLAYER, SOLID | TRIGGER);
 #[derive(Clone, Copy)]
 pub(crate) struct Actors {
     pub(crate) player: Entity,
+    pub(crate) station: Entity,
     pub(crate) gate: Entity,
     pub(crate) cell: Entity,
     pub(crate) relay: Entity,
@@ -158,6 +167,12 @@ struct ActivePulse {
 #[derive(Resource)]
 struct PlayerController(CharacterController3d);
 
+#[derive(Resource)]
+struct CellRestState {
+    collider: Collider3d,
+    visibility: Visibility,
+}
+
 pub(crate) fn install(app: &mut App) -> GameResult<()> {
     let mut bindings = Vec::new();
     for (action, keys) in [
@@ -191,7 +206,8 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
         },
     )?;
     let world = app.world_mut()?;
-    let actors = spawn_level(world, capsule);
+    let (station, cell) = install_authored_room(world)?;
+    let actors = spawn_level(world, capsule, station, cell);
     world.insert_resource(Run::new(actors));
     world.insert_resource(PlayerController(controller));
     app.add_message::<PulseFired>()?
@@ -213,6 +229,72 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
     Ok(())
 }
 
+fn install_authored_room(world: &mut World) -> GameResult<(Entity, Entity)> {
+    let instance = switch_scene_sync(world, VAULT_SCENE.parse()?)?;
+    let rows = world
+        .resource::<SceneManager>()
+        .entities(instance)
+        .ok_or("the authored vault room did not activate")?;
+    let station = *rows
+        .get(&STATION.parse()?)
+        .ok_or("the vault scene is missing the maintenance station")?;
+    let cell = *rows
+        .get(&AMBER_CELL.parse()?)
+        .ok_or("the vault scene is missing the amber power cell")?;
+    validate_room_actor(world, station, "maintenance station", "half_extents")?;
+    validate_room_actor(world, cell, "amber power cell", "radius")?;
+    let collider = |entity| {
+        world
+            .get::<Collider3dSource>(entity)
+            .and_then(Collider3d::from_source)
+    };
+    let Some(station_collider @ Collider3d::Cuboid { .. }) = collider(station) else {
+        return Err("the maintenance station requires an authored cuboid".into());
+    };
+    if world.get::<Sensor3d>(station).is_some() {
+        return Err("the maintenance station must be solid".into());
+    }
+    let Some(cell_collider @ Collider3d::Sphere { .. }) = collider(cell) else {
+        return Err("the amber power cell requires an authored sphere".into());
+    };
+    if world.get::<Sensor3d>(cell).is_none() {
+        return Err("the amber power cell must be a sensor".into());
+    }
+    let visibility = world.get::<Visibility>(cell).copied().unwrap_or_default();
+    world.entity_mut(station).insert((station_collider, SOLID_GROUPS));
+    world
+        .entity_mut(cell)
+        .insert((cell_collider.clone(), groups(TRIGGER, PLAYER)));
+    world.insert_resource(CellRestState {
+        collider: cell_collider,
+        visibility,
+    });
+    Ok((station, cell))
+}
+
+fn validate_room_actor(world: &World, entity: Entity, name: &str, size: &str) -> GameResult<()> {
+    if world
+        .get::<RigidBody3dSource>(entity)
+        .is_some_and(|body| body.mode != "static")
+    {
+        return Err(format!("the {name} must use a static RigidBody3dSource").into());
+    }
+    let mut current = Some(entity);
+    while let Some(ancestor) = current {
+        if world
+            .get::<Transform3d>(ancestor)
+            .is_some_and(|transform| !transform.scale.abs_diff_eq(Vec3::ONE, 1e-4))
+        {
+            return Err(format!(
+                "the {name} and its ancestors must use unit scale; resize via Collider3dSource.{size}"
+            )
+            .into());
+        }
+        current = world.get::<ChildOf>(ancestor).map(ChildOf::parent);
+    }
+    Ok(())
+}
+
 const fn groups(memberships: u32, filters: u32) -> CollisionGroups3d {
     CollisionGroups3d {
         memberships,
@@ -224,7 +306,7 @@ const fn cuboid(half_extents: Vec3) -> Collider3d {
     Collider3d::Cuboid { half_extents }
 }
 
-fn spawn_level(world: &mut World, capsule: Collider3d) -> Actors {
+fn spawn_level(world: &mut World, capsule: Collider3d, station: Entity, cell: Entity) -> Actors {
     let Vec3 { x, y, z } = FLOOR_HALF;
     world.spawn((
         Collider3d::TriMesh {
@@ -258,10 +340,7 @@ fn spawn_level(world: &mut World, capsule: Collider3d) -> Actors {
         Transform3d::from_translation(RIDGE_CENTER),
         SOLID_GROUPS,
     ));
-    for (center, half) in WALLS
-        .into_iter()
-        .chain([(DRONE_STATION_CENTER, DRONE_STATION_HALF)])
-    {
+    for (center, half) in WALLS {
         world.spawn((
             cuboid(half),
             Transform3d::from_translation(center),
@@ -275,16 +354,6 @@ fn spawn_level(world: &mut World, capsule: Collider3d) -> Actors {
             RigidBody3d::Kinematic,
             capsule,
             PLAYER_GROUPS,
-        ))
-        .id();
-    let cell = world
-        .spawn((
-            Transform3d::from_translation(CELL_CENTER),
-            Collider3d::Sphere {
-                radius: CELL_RADIUS,
-            },
-            Sensor3d,
-            groups(TRIGGER, PLAYER),
         ))
         .id();
     let relay = world
@@ -336,6 +405,7 @@ fn spawn_level(world: &mut World, capsule: Collider3d) -> Actors {
 
     Actors {
         player,
+        station,
         gate,
         cell,
         relay,
@@ -350,7 +420,11 @@ fn physics_active(run: Res<Run>) -> bool {
 fn advance_run(
     mut commands: Commands,
     (input, time): (Res<FixedInput>, Res<FixedTime>),
-    (physics, controller): (Res<PhysicsWorld3d>, Res<PlayerController>),
+    (physics, controller, cell_rest): (
+        Res<PhysicsWorld3d>,
+        Res<PlayerController>,
+        Res<CellRestState>,
+    ),
     mut run: ResMut<Run>,
     mut transforms: Query<&mut Transform3d>,
     mut joints: Query<&mut Joint3d>,
@@ -377,9 +451,9 @@ fn advance_run(
         commands
             .entity(gate)
             .insert((Velocity3d::default(), ExternalForce3d::default()));
-        commands.entity(cell).insert(Collider3d::Sphere {
-            radius: CELL_RADIUS,
-        });
+        commands
+            .entity(cell)
+            .insert((cell_rest.collider.clone(), cell_rest.visibility));
         joints.get_mut(gate)?.kind = JointKind3d::Fixed;
         *run = Run {
             held_buttons: run.held_buttons,
@@ -502,6 +576,7 @@ fn resolve_collisions(
         cell,
         relay,
         exit,
+        station: _,
     } = run.actors;
     for &event in collisions.read() {
         if run.paused {
@@ -509,7 +584,10 @@ fn resolve_collisions(
         }
         match run.phase {
             Phase::FindCell if event == started(player, cell) => {
-                commands.entity(cell).remove::<Collider3d>();
+                commands
+                    .entity(cell)
+                    .remove::<Collider3d>()
+                    .insert(Visibility::Hidden);
                 run.phase = Phase::ChargeGate;
             }
             Phase::ChargeGate
@@ -531,7 +609,7 @@ fn resolve_collisions(
 }
 
 /// A synthetic keyboard edge for the same seat and window as desktop play.
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn key_edge(key: KeyCode, phase: ButtonTransitionPhase) -> InputEdge {
     InputEdge::new(
         InputWindowId::PRIMARY,
@@ -541,8 +619,8 @@ pub(crate) const fn key_edge(key: KeyCode, phase: ButtonTransitionPhase) -> Inpu
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn verify_replay() -> GameResult<()> {
-    let mut record = headless_app()?;
+pub(crate) fn verify_replay(source: &RuntimeAssetSource) -> GameResult<()> {
+    let mut record = headless_app(source)?;
     record
         .world_mut()?
         .resource_mut::<FixedInputReplay>()
@@ -584,7 +662,7 @@ pub(crate) fn verify_replay() -> GameResult<()> {
         .finish()
         .map_err(|_| "could not retire the recording app")?;
 
-    let mut playback = headless_app()?;
+    let mut playback = headless_app(source)?;
     playback
         .world_mut()?
         .resource_mut::<FixedInputReplay>()
@@ -633,9 +711,10 @@ pub(crate) fn verify_replay() -> GameResult<()> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn headless_app() -> GameResult<App> {
+pub(crate) fn headless_app(source: &RuntimeAssetSource) -> GameResult<App> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::headless())?;
+    app.set_asset_source(source.clone())?;
     install(&mut app)?;
     Ok(app)
 }

@@ -11,8 +11,9 @@ publish = false
 resolver = "3"
 
 [features]
-default = ["desktop"]
+default = ["desktop", "editor-play"]
 desktop = ["nara/audio-device", "nara/debug-hud"]
+editor-play = ["desktop", "nara/scene-cook", "nara/nav-bake"]
 
 [dependencies]
 blake3 = "1"
@@ -26,6 +27,11 @@ nara = { path = "..", default-features = false, features = [
     "replay",
     "scene-cooked",
 ] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_editor_core = { path = "../crates/nara_editor_core" }
+nara_project = { path = "../crates/nara_project", features = ["baozi-importer"] }
+tempfile = "3.27"
 
 [[bin]]
 name = "relay-vault"

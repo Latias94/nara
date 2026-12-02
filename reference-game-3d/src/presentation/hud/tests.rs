@@ -9,9 +9,8 @@ use nara::{
 use super::*;
 
 fn mounted() -> App {
-    let mut app = App::new();
-    app.add_plugins(DefaultPlugins::headless()).unwrap();
-    crate::simulation::install(&mut app).unwrap();
+    let mut app =
+        crate::simulation::headless_app(&crate::test_support::cooked_room().unwrap()).unwrap();
     install(&mut app, RenderTarget::PrimaryWindow).unwrap();
     app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
     app

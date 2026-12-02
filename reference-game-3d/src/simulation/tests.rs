@@ -18,7 +18,11 @@ use super::*;
 
 #[test]
 fn scripted_escape_records_and_replays() -> GameResult<()> {
-    verify_replay()
+    verify_replay(&crate::test_support::cooked_room()?)
+}
+
+fn test_app() -> GameResult<App> {
+    headless_app(&crate::test_support::cooked_room()?)
 }
 
 #[test]
@@ -26,7 +30,7 @@ fn held_keys_survive_a_frame_without_a_fixed_tick_and_pause_freezes_the_jump() -
     use ButtonTransitionPhase::{Pressed, Released};
     use KeyCode::{ArrowUp, Escape, Space};
 
-    let mut app = headless_app()?;
+    let mut app = test_app()?;
     step(&mut app, 12)?;
     let player = app.world().resource::<Run>().actors.player;
     send_key(&mut app, ArrowUp, Pressed)?;
@@ -63,7 +67,7 @@ fn held_keys_survive_a_frame_without_a_fixed_tick_and_pause_freezes_the_jump() -
 fn restart_after_escape_restores_the_same_actors_and_colliders() -> GameResult<()> {
     use ButtonTransitionPhase::{Pressed, Released};
 
-    let mut app = headless_app()?;
+    let mut app = test_app()?;
     prove_route(&mut app)?;
     let actors = app.world().resource::<Run>().actors;
     send_key(&mut app, KeyCode::KeyW, Released)?;
@@ -102,7 +106,7 @@ fn restart_after_escape_restores_the_same_actors_and_colliders() -> GameResult<(
 
 #[test]
 fn survey_camera_clears_the_gate_at_golden_checkpoints() -> GameResult<()> {
-    let mut app = headless_app()?;
+    let mut app = test_app()?;
     let camera = presentation::install_camera(&mut app, RenderTarget::PrimaryWindow)?;
     let actors = app.world().resource::<Run>().actors;
     step(&mut app, 1)?;
@@ -194,7 +198,7 @@ fn patrol_state(app: &App, drone: Entity) -> (Transform3d, Vec<Vec3>) {
 
 #[test]
 fn restart_resets_camera_and_patrol_in_the_same_fixed_tick() -> GameResult<()> {
-    let mut app = headless_app()?;
+    let mut app = test_app()?;
     let camera = presentation::install_camera(&mut app, RenderTarget::PrimaryWindow)?;
     let drone = install_test_patrol(&mut app)?;
     let player = app.world().resource::<Run>().actors.player;
@@ -237,9 +241,9 @@ fn restart_resets_camera_and_patrol_in_the_same_fixed_tick() -> GameResult<()> {
 
 #[test]
 fn patrol_repeats_each_leg_across_different_host_frame_rates() -> GameResult<()> {
-    let mut exact = headless_app()?;
+    let mut exact = test_app()?;
     let exact_drone = install_test_patrol(&mut exact)?;
-    let mut batched = headless_app()?;
+    let mut batched = test_app()?;
     let batched_drone = install_test_patrol(&mut batched)?;
     let mut destinations = Vec::new();
     // At 60 Hz these batches cover a full lap and the beginning of the next.

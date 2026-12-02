@@ -2,27 +2,24 @@ use std::{error::Error, sync::Arc};
 
 use nara::{
     asset::model::{Material3dAsset, Material3dDescriptor},
-    ecs::{Added, DetectChangesMut, Local, With, bevy_ecs::message::MessageReader},
+    ecs::{
+        Added, Local, With,
+        bevy_ecs::{message::MessageReader, system::RunSystemOnce},
+    },
     prelude::*,
     render3d::{
         geometry,
         vfx::{DecalCoverage3d, LifetimeCurve, ParticleSettings3d, ParticleShape3d},
     },
-    scene::switch_scene_sync,
+    scene::spatial::propagate_spatial_3d,
 };
 
 use crate::simulation::{
-    Actors, CELL_RADIUS, DRONE_STATION_CENTER, DRONE_STATION_HALF, EXIT_HALF, FLOOR_CENTER,
-    FLOOR_HALF, GATE_CENTER, GATE_HALF, PULSE_RADIUS, Phase, Pulse, PulseFired, RIDGE_CENTER,
-    RIDGE_HALF, Run, WALLS,
+    Actors, EXIT_HALF, FLOOR_CENTER, FLOOR_HALF, GATE_CENTER, GATE_HALF, PULSE_RADIUS, Phase,
+    Pulse, PulseFired, RIDGE_CENTER, RIDGE_HALF, Run, WALLS,
 };
 
 use super::{TERMINAL_POSITION, TERMINAL_SIZE, outline::OutlineGeometry};
-
-const LIGHTING: &str = "0193f300-657f-7000-8000-000000000101";
-
-#[derive(Component)]
-struct PowerCell;
 
 #[derive(Component)]
 pub(crate) struct PulseSparks;
@@ -54,21 +51,25 @@ struct Parts {
 
 pub(super) fn install(app: &mut App) -> Result<(), Box<dyn Error>> {
     let world = app.world_mut()?;
-    switch_scene_sync(world, LIGHTING.parse()?)?;
     let Actors {
+        station,
         gate,
         cell,
         relay,
         exit,
         ..
     } = world.resource::<Run>().actors;
+    world
+        .run_system_once(propagate_spatial_3d)
+        .map_err(|error| format!("could not propagate the vault's authored transforms: {error:?}"))?;
     let parts = Parts::new()?;
     let structure = world
         .spawn((Name::new("Vault structure"), Transform3d::default()))
         .id();
     spawn_structure(world, structure, &parts);
+    spawn_station(world, station, &parts)?;
     spawn_gate(world, gate, &parts);
-    spawn_cell(world, cell, &parts);
+    spawn_cell(world, structure, cell, &parts)?;
     spawn_relay(world, relay, &parts);
     spawn_exit(world, exit, &parts);
     spawn_effects(world);
@@ -215,20 +216,6 @@ fn spawn_structure(world: &mut World, root: Entity, parts: &Parts) {
     }
 
     parts.block(world, root, steel, RIDGE_CENTER, RIDGE_HALF * 2.0);
-    parts.block(
-        world,
-        root,
-        frame,
-        DRONE_STATION_CENTER,
-        DRONE_STATION_HALF * 2.0,
-    );
-    parts.block(
-        world,
-        root,
-        &signals.standby,
-        DRONE_STATION_CENTER + Vec3::Y * DRONE_STATION_HALF.y,
-        Vec3::new(0.61, 0.055, 0.53),
-    );
     let crest = RIDGE_CENTER + Vec3::Y * (RIDGE_HALF.y + 0.01);
     for step in -4..=4 {
         parts.block(
@@ -264,6 +251,25 @@ fn spawn_structure(world: &mut World, root: Entity, parts: &Parts) {
     );
 }
 
+fn spawn_station(world: &mut World, station: Entity, parts: &Parts) -> Result<(), Box<dyn Error>> {
+    let Some(&Collider3d::Cuboid { half_extents }) = world.get::<Collider3d>(station) else {
+        return Err("the maintenance station has no cuboid collider".into());
+    };
+    world.entity_mut(station).insert((
+        Mesh3d(geometry::cuboid(half_extents * 2.0)?),
+        parts.frame.clone(),
+        OutlineGeometry::Occluder,
+    ));
+    parts.block(
+        world,
+        station,
+        &parts.signals.standby,
+        Vec3::Y * half_extents.y,
+        Vec3::new(half_extents.x * 1.45, 0.055, half_extents.z * 1.39),
+    );
+    Ok(())
+}
+
 fn spawn_gate(world: &mut World, gate: Entity, parts: &Parts) {
     let Parts {
         frame,
@@ -288,57 +294,49 @@ fn spawn_gate(world: &mut World, gate: Entity, parts: &Parts) {
     world.entity_mut(lock).insert(Signal::Gate);
 }
 
-fn spawn_cell(world: &mut World, cell: Entity, parts: &Parts) {
+fn spawn_cell(
+    world: &mut World,
+    structure: Entity,
+    cell: Entity,
+    parts: &Parts,
+) -> Result<(), Box<dyn Error>> {
+    let Some(&Collider3d::Sphere { radius }) = world.get::<Collider3d>(cell) else {
+        return Err("the amber power cell has no sphere collider".into());
+    };
+    let center = world
+        .get::<GlobalTransform3d>(cell)
+        .ok_or("the amber power cell has no world transform")?
+        .translation();
     let Parts {
         frame,
         steel,
         signals,
         ..
     } = parts;
-    parts.block(
-        world,
-        cell,
-        frame,
-        Vec3::Y * -0.805,
-        Vec3::new(0.99, 0.09, 0.92),
-    );
-    parts.block(
-        world,
-        cell,
-        steel,
-        Vec3::Y * -0.74,
-        Vec3::new(0.72, 0.04, 0.66),
-    );
-    let charge = world
-        .spawn((
-            Name::new("Power cell"),
-            Transform3d::default(),
-            PowerCell,
-            Visibility::Inherited,
-            ChildOf(cell),
-        ))
-        .id();
-    let orb = spawn_part(
-        world,
-        charge,
-        &signals.orb,
-        &signals.amber,
-        Vec3::ZERO,
-        Vec3::splat(CELL_RADIUS * 2.0),
-    );
-    world.entity_mut(orb).insert((
+    for (material, height, size) in [
+        (frame, 0.045, Vec3::new(0.99, 0.09, 0.92)),
+        (steel, 0.11, Vec3::new(0.72, 0.04, 0.66)),
+    ] {
+        let slab = parts.block(world, structure, material, center.with_y(height), size);
+        world.entity_mut(slab).insert(Visibility::Inherited);
+    }
+    world.entity_mut(cell).insert((
+        Mesh3d(geometry::sphere(radius, 16, 8)?),
+        signals.amber.clone(),
         OutlineGeometry::Objective(Phase::FindCell),
         Pickable3d::Triangles,
     ));
+    let scale = radius / 0.30;
     for side in [-1.0, 1.0] {
         parts.block(
             world,
-            charge,
+            cell,
             frame,
-            Vec3::Y * (side * 0.28),
-            Vec3::new(0.31, 0.087, 0.31),
+            Vec3::Y * (side * 0.28 * scale),
+            Vec3::new(0.31, 0.087, 0.31) * scale,
         );
     }
+    Ok(())
 }
 
 fn spawn_relay(world: &mut World, relay: Entity, parts: &Parts) {
@@ -446,7 +444,6 @@ fn update_signals(
     run: Res<Run>,
     materials: Res<SignalMaterials>,
     mut last_phase: Local<Option<Phase>>,
-    mut cell: Query<&mut Visibility, With<PowerCell>>,
     mut signals: Query<(&Signal, &mut StandardMaterial)>,
 ) {
     let phase = run.phase;
@@ -454,13 +451,6 @@ fn update_signals(
         return;
     }
     *last_phase = Some(phase);
-    if let Ok(mut visibility) = cell.single_mut() {
-        visibility.set_if_neq(if phase == Phase::FindCell {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        });
-    }
     for (signal, mut material) in &mut signals {
         let next = match (signal, phase) {
             (_, Phase::Escape | Phase::Won) => &materials.green,

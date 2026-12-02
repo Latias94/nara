@@ -41,5 +41,22 @@ Scene(
                 ),
             },
         ),
+        (
+            id: "0193f300-657f-7000-8000-000000000115",
+            name: "Maintenance station",
+            components: {
+                "nara.Transform3d": (translation: (1.98, 0.32, 4.35)),
+                "nara.Collider3dSource": (shape: "cuboid", half_extents: (0.42, 0.32, 0.38)),
+            },
+        ),
+        (
+            id: "0193f300-657f-7000-8000-000000000116",
+            name: "Amber power cell",
+            components: {
+                "nara.Transform3d": (translation: (0.0, 0.85, 0.60)),
+                "nara.Collider3dSource": (shape: "sphere", radius: 0.30),
+                "nara.Sensor3d": (),
+            },
+        ),
     ],
 )

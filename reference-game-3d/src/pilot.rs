@@ -304,10 +304,9 @@ fn animate(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use nara::{
-        DefaultPlugins,
         app::FixedTime,
         asset::{
             AssetAppExt, RuntimeAssetMode, RuntimeAssetSource,
@@ -328,9 +327,7 @@ mod tests {
     use crate::simulation::{self, key_edge};
 
     fn test_pilot() -> GameResult<(App, Entity)> {
-        let mut app = App::new();
-        app.add_plugins(DefaultPlugins::headless())?;
-        simulation::install(&mut app)?;
+        let mut app = simulation::headless_app(&crate::test_support::cooked_room()?)?;
         let world = app.world_mut()?;
         let make_clip = |end_x, duration| -> GameResult<PropertyAnimationClip> {
             let key = |time, x| {

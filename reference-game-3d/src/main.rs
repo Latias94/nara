@@ -5,11 +5,17 @@ use std::{ffi::OsStr, path::PathBuf};
 use nara::prelude::*;
 
 mod drone;
+#[cfg(all(not(target_arch = "wasm32"), feature = "editor-play"))]
+mod editor_play;
 mod pilot;
 mod presentation;
 #[cfg(not(target_arch = "wasm32"))]
 mod probe;
 mod simulation;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "editor-play"))]
+mod snapshot_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test_support;
 
 type GameResult<T> = Result<T, Box<dyn Error>>;
 const TITLE: &str = "Relay Vault";
@@ -37,15 +43,25 @@ fn web_app() -> GameResult<App> {
 fn main() -> GameResult<()> {
     let mut archive = None;
     let mut mode = None;
+    #[cfg(feature = "editor-play")]
+    let mut snapshot = None;
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
             Some("--help" | "-h") => {
                 println!("Usage: {USAGE}");
+                #[cfg(feature = "editor-play")]
+                println!("       relay-vault [--archive <game.npak>] --editor-play <snapshot.scene.ron>");
                 return Ok(());
             }
             Some("--archive") if archive.is_none() => {
                 archive = Some(PathBuf::from(arguments.next().ok_or(USAGE)?));
+            }
+            #[cfg(feature = "editor-play")]
+            Some("--editor-play") if snapshot.is_none() => {
+                snapshot = Some(PathBuf::from(
+                    arguments.next().ok_or("--editor-play requires a scene snapshot path")?,
+                ));
             }
             Some("--verify-3d" | "--verify-audio" | "--verify-replay" | "--verify-window")
                 if mode.is_none() =>
@@ -55,8 +71,9 @@ fn main() -> GameResult<()> {
             _ => return Err(USAGE.into()),
         }
     }
-    if mode.as_deref() == Some(OsStr::new("--verify-replay")) {
-        return simulation::verify_replay();
+    #[cfg(feature = "editor-play")]
+    if snapshot.is_some() && mode.is_some() {
+        return Err("--editor-play cannot be combined with a verification mode".into());
     }
     let archive = archive.map_or_else(default_archive, Ok)?;
     let source = RuntimeAssetSource::from_npak(&archive).map_err(|error| {
@@ -65,9 +82,16 @@ fn main() -> GameResult<()> {
             archive.display()
         )
     })?;
+    #[cfg(feature = "editor-play")]
+    if let Some(snapshot) = snapshot {
+        let project = editor_play::project_root(&archive, &snapshot)?;
+        let source = editor_play::mount_snapshot(&project, &snapshot, source)?;
+        return editor_play::run(window_app(&source)?);
+    }
     match mode.as_deref().and_then(OsStr::to_str) {
         Some("--verify-3d") => probe::verify_gpu(source),
         Some("--verify-audio") => presentation::verify_audio(source),
+        Some("--verify-replay") => simulation::verify_replay(&source),
         mode => run_window(source, mode == Some("--verify-window")),
     }
 }
