@@ -120,10 +120,28 @@ Select a scene or prefab with `--scene` or an asset with `--asset`. Both selecto
 or an exact project-relative or asset-root-relative path. Enable `baozi-importer` to inspect
 model nodes, animation clips, and cooked product references in memory.
 
-`inspect`, `check`, `cook`, and `export` accept `--json` and write one versioned payload to stdout.
+`inspect`, `check`, `cook`, `export`, `shot`, and `replay` accept `--json` and write one versioned payload to stdout.
 Progress and build logs go to stderr. Inspection findings appear in `diagnostics` alongside the
 report. Completed inspections return success even when the report contains findings. Failed
 commands return a nonzero exit status with `ok: false` and structured diagnostics.
+
+Build the optional GPU helper with `cargo build --locked --features tool-shot --bin nara-shot`.
+Use `nara shot <project> --out shot.png --json` to capture the first delivery scene from
+`.nara/game.npak`. Select another scene by path or UUID with `--scene`. Use `--archive` for a
+specific archive or `--cook` to bake one. `--cook --trusted` permits the project schema exporter to run.
+Set `NARA_SHOT_BIN` or pass `--helper` if the matching helper is installed separately. Capture
+reports include the resolved camera, time step, GPU adapter and file hashes. Use `--compare` with
+`--max-mean-abs-error`, `--max-outlier-ratio`, or `--max-channel-diff` to enforce image budgets.
+PNG output uses sRGB with straight alpha by default (`srgb-straight`). Use `srgb-opaque` to
+composite over black and save opaque sRGB. The capture timeout defaults to 120 seconds and can
+be changed with `--timeout-secs`.
+Captures render cooked components. Geometry and effects created by game code require a game-owned probe.
+
+Use `nara replay compare <expected.json> <actual.json> --json` to locate the first differing tick.
+Metadata differences appear as warnings even when simulation digests agree. Games can implement
+`nara replay <project> --trusted --log <expected.json> --json` by reading the log from
+`NARA_REPLAY_LOG` and serializing `FixedInputReplay::verification_report` to `NARA_REPLAY_REPORT_OUT`.
+The game supplies its own digest and provenance and stops after the final tick or first failure.
 
 To export a web bundle, install the Rust browser target and the `wasm-bindgen-cli` version that
 matches the game's lockfile. Both reference games use `0.2.130`.

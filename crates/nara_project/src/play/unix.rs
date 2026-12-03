@@ -1,5 +1,5 @@
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, PipeReader, PipeWriter, Read},
     mem::MaybeUninit,
     os::{fd::AsRawFd, unix::process::CommandExt as _},
@@ -118,6 +118,7 @@ pub(super) fn spawn(
     directory: &Path,
     executable: &Path,
     arguments: &[OsString],
+    environment: &[(&str, &OsStr)],
     stdin: PipeReader,
     stdout: PipeWriter,
     stderr: PipeWriter,
@@ -126,6 +127,7 @@ pub(super) fn spawn(
     command
         .current_dir(directory)
         .args(arguments)
+        .envs(environment.iter().copied())
         .stdin(stdin)
         .stdout(stdout)
         .stderr(stderr);

@@ -1,0 +1,169 @@
+use std::{collections::BTreeSet, ffi::OsString, ops::Deref, path::PathBuf, time::Duration};
+
+use nara::{app::FixedTime, core::visual_verification::CaptureSettings};
+
+pub const HELP: &str = "\
+Capture a cooked Nara scene to PNG without opening a window.
+
+Usage: nara-shot --archive <path.npak> --out <image.png> [options]
+  --scene <uuid|archive-path>       Select a scene. Omit for a single-scene archive.
+  --width <px> --height <px>        Target dimensions (default 1280 x 720).
+  --steps <n> --frames <n>          Fixed steps and render frames (default 1 each).
+  --fixed-dt-ms <ms>                Fixed timestep (default 1/60 second).
+  --camera-3d <px,py,pz:tx,ty,tz[:fov_deg]>
+  --camera-2d <x,y[:zoom]>           Override the active authored camera.
+  --default-light                   Add neutral light to an unlit 3D scene.
+  --color-conversion <srgb-straight|srgb-opaque>
+  --backend <auto|dx12|vulkan|metal|gl>
+  --compare <ref.png>                Compare at the same dimensions. Requires a --max-* budget.
+  --channel-tolerance <u8>           Per-channel threshold for counting outliers (default 2).
+  --max-channel-diff <u8>
+  --max-mean-abs-error <0..255>
+  --max-outlier-ratio <0..1>
+  --json                            Write a versioned JSON report to stdout.
+  -h, --help                        Print this message.
+  -V, --version                     Print the executable version.
+";
+
+#[derive(Debug)]
+pub enum Command {
+    Help,
+    Version,
+    Capture(Box<Options>),
+}
+
+#[derive(Debug)]
+pub struct Options {
+    pub archive: PathBuf,
+    pub scene: Option<String>,
+    pub out: PathBuf,
+    settings: CaptureSettings,
+}
+
+impl Options {
+    pub fn fixed_dt(&self) -> Duration {
+        self.fixed_dt_ms.map_or(FixedTime::DEFAULT_TIMESTEP, |ms| {
+            Duration::from_secs_f64(ms / 1000.0)
+        })
+    }
+}
+
+impl Deref for Options {
+    type Target = CaptureSettings;
+
+    fn deref(&self) -> &Self::Target {
+        &self.settings
+    }
+}
+
+pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
+    if let [only] = arguments.as_slice() {
+        match only.to_str() {
+            Some("--version" | "-V") => return Ok(Command::Version),
+            Some("--help" | "-h") => return Ok(Command::Help),
+            _ => {}
+        }
+    }
+    let (mut archive, mut out, mut scene) = (None, None, None);
+    let mut settings = CaptureSettings::default();
+    let mut seen = BTreeSet::new();
+    let mut arguments = arguments.into_iter();
+    while let Some(option) = arguments.next() {
+        let flag = option
+            .into_string()
+            .map_err(|_| "expected a UTF-8 capture option")?;
+        if !seen.insert(flag.clone()) {
+            return Err(format!("repeated option {flag}"));
+        }
+        match flag.as_str() {
+            "--json" => continue,
+            "--archive" | "--out" | "--scene" => {
+                let value = arguments
+                    .next()
+                    .filter(|value| {
+                        !value.is_empty() && !value.as_encoded_bytes().starts_with(b"--")
+                    })
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                match flag.as_str() {
+                    "--archive" => archive = Some(value.into()),
+                    "--out" => out = Some(value.into()),
+                    _ => {
+                        scene = Some(
+                            value
+                                .into_string()
+                                .map_err(|_| "--scene requires a UTF-8 value")?,
+                        )
+                    }
+                }
+            }
+            _ => settings.parse_option(&flag, &mut arguments)?,
+        }
+    }
+    settings.validate()?;
+    Ok(Command::Capture(Box::new(Options {
+        archive: archive.ok_or("capture requires --archive <path.npak>")?,
+        out: out.ok_or("capture requires --out <image.png>")?,
+        scene,
+        settings,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capture(options: &[&str]) -> Result<Command, String> {
+        parse(
+            ["--archive", "scene.npak", "--out", "shot.png"]
+                .into_iter()
+                .chain(options.iter().copied())
+                .map(Into::into)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn defaults_and_bounds() {
+        let Command::Capture(options) = capture(&[]).unwrap() else {
+            panic!("expected capture")
+        };
+        assert_eq!(
+            (options.width, options.height, options.steps, options.frames),
+            (1280, 720, 1, 1)
+        );
+        assert_eq!(options.fixed_dt(), FixedTime::DEFAULT_TIMESTEP);
+        for args in [
+            ["--width", "0"],
+            ["--height", "4097"],
+            ["--steps", "10001"],
+            ["--frames", "0"],
+            ["--fixed-dt-ms", "NaN"],
+            ["--max-outlier-ratio", "0.1"],
+            ["--color-conversion", "srgb-premultiplied"],
+        ] {
+            assert!(capture(&args).is_err(), "accepted {args:?}");
+        }
+    }
+
+    #[test]
+    fn camera_overrides_validate_coordinates_projection_and_exclusivity() {
+        for args in [
+            ["--camera-2d", "inf,3"],
+            ["--camera-2d", "1,2:0"],
+            ["--camera-2d", "1,2:1e-40"],
+            ["--camera-3d", "1,2,3:1,2,3"],
+            ["--camera-3d", "1,2,3:0,0,0:171"],
+        ] {
+            assert!(capture(&args).is_err(), "accepted {args:?}");
+        }
+        assert!(capture(&["--camera-2d", "0,0", "--camera-3d", "0,1,0:0,0,0"]).is_err());
+        assert!(capture(&["--camera-3d", "0,1,0:0,0,0"]).is_ok());
+    }
+
+    #[test]
+    fn comparisons_require_an_explicit_maximum() {
+        assert!(capture(&["--compare", "ref.png"]).is_err());
+        assert!(capture(&["--compare", "ref.png", "--channel-tolerance", "2"]).is_err());
+        assert!(capture(&["--compare", "ref.png", "--max-channel-diff", "0"]).is_ok());
+    }
+}

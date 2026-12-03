@@ -365,6 +365,9 @@ impl<'a, 's> Evaluation<'a, 's> {
             };
             let is_root = self.root.is_some_and(|root| root.root() == target);
             for track in tracks {
+                if crate::cooked::skipped_component(self.world, target, &track.component) {
+                    continue;
+                }
                 let channel = if is_root {
                     match root_channel(track) {
                         Err(_) if masked => None,

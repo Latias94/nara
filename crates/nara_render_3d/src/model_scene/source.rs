@@ -1,4 +1,4 @@
-use nara_asset::AssetServer;
+use nara_asset::{Asset, AssetProductRef, AssetServer, Handle, load_asset_product_sync};
 use nara_ecs::{
     Component, Entity, EntityWorldMut, World,
     bevy_ecs::query::{Or, With},
@@ -7,11 +7,18 @@ use nara_scene::components::ModelScene3dSource;
 
 use super::{
     Attempt, ModelScene3d, ModelSceneError, ModelSceneFailure, ModelSceneOverrides,
-    assets::{mount_generation, request_product},
+    assets::{LoadMode, mount_generation, request_product},
 };
 
 #[derive(Component)]
 struct HydratedModel;
+
+#[derive(Component, PartialEq)]
+struct AppliedModelSource {
+    source: ModelScene3dSource,
+    mount: Option<u64>,
+    request: ModelScene3d,
+}
 
 #[derive(Component)]
 pub(super) struct RejectedModelSource {
@@ -28,6 +35,7 @@ pub(super) fn hydrate(world: &mut World) {
         Option<&ModelSceneFailure>,
     ), Or<(
         With<ModelScene3dSource>,
+        With<AppliedModelSource>,
         With<HydratedModel>,
         With<RejectedModelSource>,
     )>>();
@@ -45,24 +53,39 @@ pub(super) fn hydrate(world: &mut World) {
         .collect();
     for (entity, source) in sources {
         let Some(source) = source else {
-            let mut entity = world.entity_mut(entity);
-            clear_rejection(&mut entity);
-            if entity.contains::<HydratedModel>() {
-                entity.remove::<(HydratedModel, ModelScene3d)>();
+            if let Ok(mut entity) = world.get_entity_mut(entity) {
+                clear_rejection(&mut entity);
+                entity.remove::<AppliedModelSource>();
+                if entity.contains::<HydratedModel>() {
+                    entity.remove::<(HydratedModel, ModelScene3d)>();
+                }
             }
             continue;
         };
-        let resolved = resolve(world, &source);
-        let mut entity = world.entity_mut(entity);
+        let resolved = resolve(world, &source, LoadMode::Deferred);
+        let Ok(mut entity) = world.get_entity_mut(entity) else {
+            continue;
+        };
         match resolved {
             Ok(request) => {
                 clear_rejection(&mut entity);
-                if entity.get::<ModelScene3d>() != Some(&request) {
+                let snapshot = AppliedModelSource {
+                    source,
+                    mount,
+                    request,
+                };
+                if entity.get::<AppliedModelSource>() == Some(&snapshot)
+                    && entity.contains::<ModelScene3d>()
+                {
+                    continue;
+                }
+                if entity.get::<ModelScene3d>() != Some(&snapshot.request) {
                     if !entity.contains::<ModelScene3d>() {
                         entity.insert(HydratedModel);
                     }
-                    entity.insert(request);
+                    entity.insert(snapshot.request.clone());
                 }
+                entity.insert(snapshot);
             }
             Err(error) => {
                 entity.insert((
@@ -72,6 +95,33 @@ pub(super) fn hydrate(world: &mut World) {
             }
         }
     }
+}
+
+pub(super) fn instantiate(world: &mut World, root: Entity) -> Result<(), ModelSceneError> {
+    let entity = world
+        .get_entity(root)
+        .map_err(|_| ModelSceneError::MissingRoot(root))?;
+    let owns_model = !entity.contains::<ModelScene3d>();
+    let source = entity
+        .get::<ModelScene3dSource>()
+        .cloned()
+        .ok_or(ModelSceneError::MissingSource(root))?;
+    let request = resolve(world, &source, LoadMode::Immediate)?;
+    request.clone().instantiate(world, root)?;
+    let mount = mount_generation(world);
+    let mut entity = world
+        .get_entity_mut(root)
+        .map_err(|_| ModelSceneError::MissingRoot(root))?;
+    clear_rejection(&mut entity);
+    entity.insert(AppliedModelSource {
+        source,
+        mount,
+        request,
+    });
+    if owns_model {
+        entity.insert(HydratedModel);
+    }
+    Ok(())
 }
 
 fn clear_rejection(entity: &mut EntityWorldMut<'_>) {
@@ -89,6 +139,7 @@ fn clear_rejection(entity: &mut EntityWorldMut<'_>) {
 fn resolve(
     world: &mut World,
     source: &ModelScene3dSource,
+    mode: LoadMode,
 ) -> Result<ModelScene3d, ModelSceneError> {
     let animation_root = source
         .animation_root()
@@ -96,10 +147,10 @@ fn resolve(
     let collider = source
         .collider_mode()
         .map_err(|error| ModelSceneError::InvalidSource(error.to_string()))?;
-    let model = request_product(world, source.model, AssetServer::load_product);
+    let model = load_product(world, source.model, mode);
     let material = source
         .material
-        .map(|reference| request_product(world, reference, AssetServer::load_product))
+        .map(|reference| load_product(world, reference, mode))
         .transpose();
     Ok(ModelScene3d {
         model: model?,
@@ -112,4 +163,16 @@ fn resolve(
             ..Default::default()
         },
     })
+}
+
+fn load_product<T: Asset>(
+    world: &mut World,
+    reference: AssetProductRef,
+    mode: LoadMode,
+) -> Result<Handle<T>, ModelSceneError> {
+    let handle = match mode {
+        LoadMode::Deferred => request_product(world, reference, AssetServer::load_product)?,
+        LoadMode::Immediate => load_asset_product_sync(world, reference)?,
+    };
+    Ok(handle)
 }

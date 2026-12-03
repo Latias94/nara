@@ -70,6 +70,11 @@ impl ModelScene3d {
         );
         Ok(())
     }
+
+    /// Loads an authored model and its linked products before returning its live hierarchy.
+    pub fn instantiate_authored(world: &mut World, root: Entity) -> Result<(), ModelSceneError> {
+        source::instantiate(world, root)
+    }
 }
 
 /// Instance settings applied while resolving the model's linked products.
@@ -166,6 +171,8 @@ impl ModelAnimations {
 pub enum ModelSceneError {
     #[error("model root {0:?} does not exist")]
     MissingRoot(Entity),
+    #[error("model root {0:?} has no ModelScene3dSource")]
+    MissingSource(Entity),
     #[error("model handle {0:?} has no resident value")]
     MissingModel(nara_asset::AssetId),
     #[error("model asset {id:?} failed to load: {message}")]

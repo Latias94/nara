@@ -30,7 +30,7 @@ use nara_reflect::{
 use crate::{
     SceneManager, SceneMember, SceneRegistry, SceneUpdateSet,
     components::{AnimationSource, Camera2dSource, TilemapSource},
-    cooked::{PreparedScene, PreparedSceneRow},
+    cooked::{PreparedScene, PreparedSceneRow, skipped_component},
     spatial::{MorphWeights3d, Transform2d, Transform3d, Visibility},
 };
 
@@ -643,6 +643,9 @@ pub fn validate_prepared_animation(
             })
             .transpose()?;
         let target = target.as_ref().unwrap_or(&owner);
+        if target.skipped_component(&track.component) {
+            continue;
+        }
         let applier = appliers.get(&track.component);
         for keyframe in track.keyframes() {
             if let Some(applier) = applier
@@ -731,6 +734,9 @@ pub(super) fn stage_properties<'a, T: Copy>(
         let Some(target) = resolve_target(world, sample.target)? else {
             return Ok(None);
         };
+        if skipped_component(world, target, sample.component) {
+            continue;
+        }
         let applier = appliers.and_then(|appliers| appliers.get(sample.component));
         if !staged.stage(world, target, &sample, applier)? && !skip_waiting(sample.target) {
             return Ok(None);

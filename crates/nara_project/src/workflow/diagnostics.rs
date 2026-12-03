@@ -253,6 +253,13 @@ impl From<&BuildDiagnostic> for Diagnostic {
     }
 }
 
+pub fn collect_build_diagnostics(diagnostic: &BuildDiagnostic, diagnostics: &mut Vec<Diagnostic>) {
+    diagnostics.push(Diagnostic::from(diagnostic));
+    for child in &diagnostic.children {
+        collect_build_diagnostics(child, diagnostics);
+    }
+}
+
 impl From<&BuildError> for Diagnostic {
     fn from(error: &BuildError) -> Self {
         let (code, path) = match error {

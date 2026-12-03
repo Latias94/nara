@@ -125,7 +125,7 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
             project,
             &manifest,
             target,
-            trust,
+            trust.into(),
             importers.clone(),
             &mut || false,
             &mut emit,

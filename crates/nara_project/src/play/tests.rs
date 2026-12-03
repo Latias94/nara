@@ -127,6 +127,32 @@ fn successful_producer_is_collected_after_its_process_group_exits() {
     assert!(str::from_utf8(&stdout).unwrap().contains("producer output"));
 }
 
+#[cfg(feature = "delivery")]
+#[test]
+fn timed_capture_reaps_the_leader_and_its_descendant() {
+    let project = TestProject::new("hold");
+    let mut processes = None;
+    let error = capture_stdout_with_timeout(
+        project.0.path(),
+        &env::current_exe().unwrap(),
+        &helper_arguments("tree_helper"),
+        4096,
+        Duration::from_secs(2),
+        || false,
+        |_| {
+            if processes.is_none()
+                && let Ok(pid) = fs::read_to_string(project.0.path().join(READY_FILE))
+                && let Ok(pid) = pid.parse()
+            {
+                processes = Some(ProcessProbe::open(pid));
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(!processes.expect("descendant was started").active());
+}
+
 #[test]
 fn dropping_the_owner_terminates_the_contained_tree() {
     let project = TestProject::new("hold");

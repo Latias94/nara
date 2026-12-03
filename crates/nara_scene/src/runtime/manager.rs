@@ -19,7 +19,9 @@ use thiserror::Error;
 
 use crate::{
     components::TilemapSourceError,
-    cooked::{CookedScene, CookedSceneError, PreparedScene},
+    cooked::{
+        CookedScene, CookedSceneError, PreparedScene, SkippedComponent, UnknownComponentPolicy,
+    },
 };
 
 use super::{SceneAsset, SceneAssetError, SceneDependencyValidators, SceneRegistry};
@@ -537,16 +539,51 @@ pub fn switch_scene_asset_sync(
     scene_id: AssetId,
     asset: &SceneAsset,
 ) -> Result<SceneInstanceId, SceneError> {
+    switch_scene_asset_sync_with_options(world, scene_id, asset, SceneSpawnOptions::default())
+        .map(|outcome| outcome.instance)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SceneSpawnOptions {
+    pub unknown_components: UnknownComponentPolicy,
+    /// Preview hosts may lack loaders for products used only by game systems.
+    pub skip_unregistered_dependencies: bool,
+}
+
+#[derive(Debug)]
+pub struct SceneSpawnOutcome {
+    pub instance: SceneInstanceId,
+    pub skipped_components: Vec<SkippedComponent>,
+    pub skipped_dependencies: Vec<(AssetProductRef, NpakEntryKind)>,
+}
+
+/// Synchronously activates a scene with explicit preview loading options.
+pub fn switch_scene_asset_sync_with_options(
+    world: &mut World,
+    scene_id: AssetId,
+    asset: &SceneAsset,
+    options: SceneSpawnOptions,
+) -> Result<SceneSpawnOutcome, SceneError> {
     require_plugin(world)?;
     let scene = CookedScene::parse(asset.bytes())?;
-    let prepared = world.resource::<SceneRegistry>().prepare(
+    let prepared = world.resource::<SceneRegistry>().prepare_with_policy(
         &scene,
         scene_id,
         world.get_resource::<RuntimeAssetSource>(),
         None,
+        options.unknown_components,
     )?;
+    let mut skipped_dependencies = Vec::new();
     for &reference in asset.asset_dependencies() {
-        let handle = load_product_dependency_sync(world, reference)?;
+        let handle = match load_product_dependency_sync(world, reference) {
+            Err(AssetLoadError::Request(AssetError::MissingKindLoader(kind)))
+                if options.skip_unregistered_dependencies =>
+            {
+                skipped_dependencies.push((reference, kind));
+                continue;
+            }
+            result => result?,
+        };
         if !is_runtime_asset_resident(world, handle) {
             return Err(SceneError::DependencyNotResident {
                 scene_id,
@@ -555,12 +592,17 @@ pub fn switch_scene_asset_sync(
         }
     }
     validate_resident_dependencies(world, scene_id, &prepared)?;
+    let skipped_components = prepared.skipped_components().to_vec();
     // A synchronous switch enters the manager only after all fallible preparation succeeds.
     let mut manager = world.resource_mut::<SceneManager>();
     let instance = manager.reserve_instance(scene_id);
     manager.begin_switch(instance);
     if commit_scene(world, instance, scene_id, prepared) {
-        Ok(instance)
+        Ok(SceneSpawnOutcome {
+            instance,
+            skipped_components,
+            skipped_dependencies,
+        })
     } else {
         Err(SceneError::ActivationCancelled { scene_id })
     }

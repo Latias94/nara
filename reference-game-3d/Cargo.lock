@@ -2367,6 +2367,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom",
  "glam 0.34.3",
+ "libc",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -2430,6 +2431,7 @@ dependencies = [
  "nara_app",
  "nara_core",
  "nara_ecs",
+ "serde",
  "thiserror 2.0.21",
 ]
 
@@ -2511,6 +2513,7 @@ dependencies = [
  "nara_audio",
  "nara_core",
  "nara_import_baozi",
+ "nara_input",
  "nara_nav",
  "nara_reflect",
  "nara_render_2d",

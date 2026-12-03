@@ -39,6 +39,26 @@ use crate::{
 pub const GAME_ARCHIVE: &str = "game.npak";
 const PROJECT_STATE: &str = ".nara";
 
+pub(crate) fn project_archive(project: &Path) -> PathBuf {
+    project.join(PROJECT_STATE).join(GAME_ARCHIVE)
+}
+
+#[derive(Clone, Copy)]
+struct CookPolicy {
+    trust: ProjectTrust,
+    scan: AssetScanMode,
+}
+
+impl From<ProjectTrust> for CookPolicy {
+    fn from(trust: ProjectTrust) -> Self {
+        let scan = match trust {
+            ProjectTrust::Trusted => AssetScanMode::Discover,
+            ProjectTrust::Untrusted => AssetScanMode::ReadOnly,
+        };
+        Self { trust, scan }
+    }
+}
+
 /// The platform for a standalone game export.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ExportTarget {
@@ -255,6 +275,34 @@ pub fn cook_project_with_importers(
     project: &Path,
     trust: ProjectTrust,
     importers: ImporterRegistry,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    cook_with_policy(project, trust.into(), importers, stop, emit)
+}
+
+pub(crate) fn cook_project_read_only(
+    project: &Path,
+    trust: ProjectTrust,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    cook_with_policy(
+        project,
+        CookPolicy {
+            trust,
+            scan: AssetScanMode::ReadOnly,
+        },
+        default_importers()?,
+        stop,
+        emit,
+    )
+}
+
+fn cook_with_policy(
+    project: &Path,
+    policy: CookPolicy,
+    importers: ImporterRegistry,
     mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
@@ -269,14 +317,14 @@ pub fn cook_project_with_importers(
         &project,
         &manifest,
         ExportTarget::Host,
-        trust,
+        policy,
         importers,
         &mut stop,
         &mut emit,
     )?;
     let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
     let state = project.join(PROJECT_STATE);
-    let archive = state.join(GAME_ARCHIVE);
+    let archive = project_archive(&project);
     let temporary = tempfile::NamedTempFile::new_in(state)?;
     let bytes = write_archive(&pack, temporary.as_file())?;
     check_stop(&mut stop)?;
@@ -363,7 +411,13 @@ pub fn export_project_for_target_with_importers(
         None
     };
     let mut cooker = prepare(
-        &project, &manifest, target, trust, importers, &mut stop, &mut emit,
+        &project,
+        &manifest,
+        target,
+        trust.into(),
+        importers,
+        &mut stop,
+        &mut emit,
     )?;
     let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
     let artifacts = tempfile::tempdir_in(&parent)?;
@@ -428,7 +482,7 @@ fn prepare(
     project: &Path,
     manifest: &ProjectManifest,
     target: ExportTarget,
-    trust: ProjectTrust,
+    policy: CookPolicy,
     importers: ImporterRegistry,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
@@ -441,17 +495,13 @@ fn prepare(
     let project_schemas = if profile.scenes.is_empty() && profile.assets.is_empty() {
         ComponentSchemaCatalog::default()
     } else {
-        load_schemas(project, profile, target, trust, stop, emit)?
-    };
-    let scan_mode = match trust {
-        ProjectTrust::Trusted => AssetScanMode::Discover,
-        ProjectTrust::Untrusted => AssetScanMode::ReadOnly,
+        load_schemas(project, profile, target, policy.trust, stop, emit)?
     };
     Cooker::open(
         project,
         &manifest.paths.assets,
         target,
-        scan_mode,
+        policy.scan,
         project_schemas,
         importers,
     )

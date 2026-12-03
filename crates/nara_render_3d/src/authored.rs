@@ -17,10 +17,13 @@ use crate::{
     model_scene::share,
 };
 
+mod effects;
+
 #[derive(Component)]
 struct FromScene<T: Component>(PhantomData<T>);
 
 pub(crate) fn hydrate(world: &mut World) {
+    effects::hydrate(world);
     hydrate_cameras(world);
     sync_source(world, |world, entity, source: Fog3dSource| {
         let fog = Fog3d::from_source(&source);

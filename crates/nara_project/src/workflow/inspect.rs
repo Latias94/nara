@@ -280,6 +280,46 @@ struct Inspection {
     asset_root: AssetSourcePath,
 }
 
+#[cfg(feature = "delivery")]
+pub(super) fn resolve_shot_scene(
+    project_dir: &Path,
+    manifest: &ProjectManifest,
+    selector: Option<&str>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<AssetId, InspectError> {
+    let inspection = Inspection::scan(project_dir, manifest)?;
+    diagnostics.extend(inspection.diagnostics());
+    if let Some(selector) = selector {
+        if let Ok(id) = selector.parse() {
+            return Ok(id);
+        }
+        let asset = inspection.resolve(selector)?;
+        if asset.meta.importer() == "nara.scene" {
+            return Ok(asset.id);
+        }
+        return Err(asset
+            .locate(Diagnostic::error(
+                "nara.scene.wrong_importer",
+                "scene",
+                "The selected asset is not a scene",
+            ))
+            .into());
+    }
+    manifest
+        .delivery
+        .as_ref()
+        .and_then(|profile| profile.scenes.first())
+        .copied()
+        .ok_or_else(|| {
+            Diagnostic::error(
+                "nara.shot.scene_selection",
+                "shot",
+                "No entry scene is configured in nara.toml. Provide --scene <path|uuid>",
+            )
+            .into()
+        })
+}
+
 impl Inspection {
     fn open(project_dir: &Path) -> Result<Self, InspectError> {
         let manifest =

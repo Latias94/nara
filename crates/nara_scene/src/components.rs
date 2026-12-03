@@ -16,9 +16,11 @@ mod camera;
 pub(crate) mod links3d;
 mod physics3d;
 mod render3d;
+mod vfx3d;
 pub use camera::Camera2dSource;
 pub use physics3d::*;
 pub use render3d::*;
+pub use vfx3d::*;
 
 /// A source quad with linear tint and optional stable image and material IDs.
 #[derive(Component, Schema, Debug, Clone, PartialEq)]
@@ -337,6 +339,10 @@ pub fn builtin_component_schemas() -> Result<Vec<ComponentSchema>, ComponentCode
         Mesh3dSource::type_schema()?,
         StandardMaterialSource::type_schema()?,
         ModelScene3dSource::type_schema()?,
+        schema_with_initial::<Billboard3dSource>()?,
+        schema_with_initial::<Decal3dSource>()?,
+        schema_with_initial::<ParticleEmitter3dSource>()?,
+        schema_with_initial::<Trail3dSource>()?,
         schema_with_initial::<RigidBody3dSource>()?,
         schema_with_initial::<Collider3dSource>()?,
         schema_with_initial::<Sensor3d>()?,

@@ -5,7 +5,11 @@ mod check;
 pub mod delivery;
 pub mod diagnostics;
 pub mod inspect;
+#[cfg(feature = "replay")]
+pub mod replay;
 mod schema;
+#[cfg(feature = "delivery")]
+pub mod shot;
 mod starter;
 
 pub use crate::play::ProjectTrust;

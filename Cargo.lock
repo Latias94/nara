@@ -2483,6 +2483,8 @@ dependencies = [
 name = "nara"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "image",
  "nara_app",
  "nara_asset",
  "nara_audio",
@@ -2500,7 +2502,10 @@ dependencies = [
  "nara_ui",
  "nara_window",
  "raw-window-handle",
+ "serde_json",
+ "thiserror 2.0.21",
  "web-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2570,6 +2575,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom",
  "glam 0.34.3",
+ "libc",
  "ron",
  "serde",
  "serde_json",
@@ -2743,6 +2749,7 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_import_baozi",
+ "nara_input",
  "nara_nav",
  "nara_reflect",
  "nara_render_2d",

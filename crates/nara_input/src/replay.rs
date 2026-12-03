@@ -1,5 +1,7 @@
 //! Fixed-tick action capture and deterministic replay validation.
 
+mod report;
+
 use std::{collections::BTreeSet, ops::Deref, time::Duration};
 
 use nara_app::{
@@ -12,6 +14,14 @@ use crate::{
     ActionContext, ActionEdge, ActionId, ActionState, ActionValue, INPUT_PLUGIN_ID, InputSeatId,
     MAX_ACTION_BINDINGS, MAX_SEAT_ACTION_MAPS,
 };
+
+pub use report::{
+    REPLAY_REPORT_SCHEMA_VERSION, ReplayDivergence, ReplayDivergenceKind, ReplayVerificationReport,
+    ReplayVerificationStatus,
+};
+
+pub const NARA_REPLAY_LOG_ENV: &str = "NARA_REPLAY_LOG";
+pub const NARA_REPLAY_REPORT_ENV: &str = "NARA_REPLAY_REPORT_OUT";
 
 /// The resolved actions for this fixed step. Simulation systems can read it in place of
 /// `ActionState`. Live input and UI remain available through their normal resources.
@@ -58,10 +68,76 @@ pub struct RecordedTick {
     actions: RecordedActions,
 }
 
+/// Game-owned identity of the state and assets used to produce a replay.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct ReplayMetadata {
+    pub seed: Option<u64>,
+    pub scene_fingerprint: Option<String>,
+    pub cook_fingerprint: Option<String>,
+}
+
 /// The input and digest sequence for one contiguous stretch of fixed simulation.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ReplayLog(Vec<RecordedTick>);
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ReplayLog {
+    ticks: Vec<RecordedTick>,
+    metadata: ReplayMetadata,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ReplayLog {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::Deserialize as _;
+        use serde::de::{
+            MapAccess, SeqAccess, Visitor,
+            value::{MapAccessDeserializer, SeqAccessDeserializer},
+        };
+
+        #[derive(serde::Deserialize)]
+        struct Log {
+            ticks: Vec<RecordedTick>,
+            #[serde(default)]
+            metadata: ReplayMetadata,
+        }
+
+        impl From<Log> for ReplayLog {
+            fn from(Log { ticks, metadata }: Log) -> Self {
+                Self { ticks, metadata }
+            }
+        }
+
+        struct ReplayVisitor;
+        impl<'de> Visitor<'de> for ReplayVisitor {
+            type Value = ReplayLog;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a replay log or a legacy array of fixed ticks")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<ReplayLog, M::Error> {
+                Log::deserialize(MapAccessDeserializer::new(map)).map(Into::into)
+            }
+
+            fn visit_seq<S: SeqAccess<'de>>(self, seq: S) -> Result<ReplayLog, S::Error> {
+                let ticks = Vec::deserialize(SeqAccessDeserializer::new(seq))?;
+                Ok(ReplayLog {
+                    ticks,
+                    ..ReplayLog::default()
+                })
+            }
+        }
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_any(ReplayVisitor)
+        } else {
+            Log::deserialize(deserializer).map(Into::into)
+        }
+    }
+}
 
 impl ReplayLog {
     /// Maximum number of ticks in one recording or playback session.
@@ -73,21 +149,49 @@ impl ReplayLog {
 
     #[must_use]
     pub fn ticks(&self) -> &[RecordedTick] {
-        &self.0
+        &self.ticks
     }
 
-    fn is_valid(&self) -> bool {
-        (1..=Self::MAX_TICKS).contains(&self.0.len())
-            && self
-                .0
-                .windows(2)
-                .all(|pair| pair[0].tick.checked_add(1) == Some(pair[1].tick))
-            && self.0.iter().all(|tick| {
-                tick.tick != 0
-                    && !tick.delta.is_zero()
-                    && tick.actions.within_limits()
-                    && tick.actions.has_unique_held_keys()
-            })
+    #[must_use]
+    pub const fn metadata(&self) -> &ReplayMetadata {
+        &self.metadata
+    }
+
+    pub fn set_metadata(&mut self, metadata: ReplayMetadata) {
+        self.metadata = metadata;
+    }
+
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: ReplayMetadata) -> Self {
+        self.set_metadata(metadata);
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), ReplayError> {
+        self.validate_ticks().map_err(|_| ReplayError::InvalidLog)
+    }
+
+    fn validate_ticks(&self) -> Result<(), Option<u64>> {
+        if !(1..=Self::MAX_TICKS).contains(&self.ticks.len()) {
+            return Err(None);
+        }
+        let mut previous: Option<u64> = None;
+        for tick in &self.ticks {
+            if let Some(previous) = previous
+                && previous.checked_add(1) != Some(tick.tick)
+            {
+                return Err(Some(previous.saturating_add(1).min(tick.tick)));
+            }
+            if tick.tick == 0
+                || tick.delta.is_zero()
+                || !tick.actions.within_limits()
+                || !tick.actions.has_unique_held_keys()
+            {
+                return Err(Some(tick.tick));
+            }
+            previous = Some(tick.tick);
+        }
+        Ok(())
     }
 }
 
@@ -120,8 +224,16 @@ enum Mode {
 
 impl FixedInputReplay {
     pub fn start_recording(&mut self, digest: SimulationDigest) {
+        self.start_recording_with_metadata(digest, ReplayMetadata::default());
+    }
+
+    pub fn start_recording_with_metadata(
+        &mut self,
+        digest: SimulationDigest,
+        metadata: ReplayMetadata,
+    ) {
         self.mode = Mode::Recording {
-            log: ReplayLog::default(),
+            log: ReplayLog::default().with_metadata(metadata),
             digest,
         };
         self.error = None;
@@ -142,9 +254,7 @@ impl FixedInputReplay {
         log: ReplayLog,
         digest: SimulationDigest,
     ) -> Result<(), ReplayError> {
-        if !log.is_valid() {
-            return Err(ReplayError::InvalidLog);
-        }
+        log.validate()?;
         self.mode = Mode::Playing {
             log,
             digest,
@@ -161,7 +271,7 @@ impl FixedInputReplay {
         let Mode::Playing { log, cursor, .. } = &self.mode else {
             return None;
         };
-        Some((*cursor, log.0.len()))
+        Some((*cursor, log.ticks.len()))
     }
 
     /// Returns to live mode and immediately clears the supplied fixed input snapshot.
@@ -250,9 +360,12 @@ fn capture(
             .load_recorded(&live.recorded(time.steps_this_frame() == 1));
         return Ok(());
     };
+    if let Some(error) = replay.error {
+        return Err(BevyError::error(error));
+    }
     let tick = time.tick();
     let delta = time.delta();
-    let Some(entry) = log.0.get(*cursor) else {
+    let Some(entry) = log.ticks.get(*cursor) else {
         return Err(replay.fail(ReplayError::Exhausted { tick }));
     };
     if entry.tick != tick || entry.delta != delta {
@@ -269,7 +382,11 @@ fn capture(
 }
 
 fn verify(world: &mut World) -> Result<(), BevyError> {
-    let digest = match world.resource::<FixedInputReplay>().mode {
+    let replay = world.resource::<FixedInputReplay>();
+    if replay.error.is_some() {
+        return Ok(());
+    }
+    let digest = match replay.mode {
         Mode::Recording { digest, .. } | Mode::Playing { digest, .. } => digest,
         Mode::Live => return Ok(()),
     };
@@ -279,12 +396,12 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
         match &mut replay.mode {
             Mode::Recording { log, .. } => {
                 let actions = world.resource::<FixedInput>().0.recorded(true);
-                if log.0.len() == ReplayLog::MAX_TICKS || !actions.within_limits() {
+                if log.ticks.len() == ReplayLog::MAX_TICKS || !actions.within_limits() {
                     return Err(
                         replay.fail(ReplayError::RecordingLimitExceeded { tick: time.tick() })
                     );
                 }
-                log.0.push(RecordedTick {
+                log.ticks.push(RecordedTick {
                     tick: time.tick(),
                     delta: time.delta(),
                     digest: actual,
@@ -293,7 +410,7 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
             }
             Mode::Playing { log, cursor, .. } => {
                 let Some(entry) = log
-                    .0
+                    .ticks
                     .get(*cursor)
                     .filter(|entry| entry.tick == time.tick() && entry.delta == time.delta())
                 else {
@@ -370,6 +487,157 @@ mod tests {
                 phase,
             }))
             .unwrap();
+    }
+
+    fn sample_log() -> ReplayLog {
+        let mut app = fixture();
+        edit(&mut app).start_recording_with_metadata(
+            digest,
+            ReplayMetadata {
+                seed: Some(31),
+                ..Default::default()
+            },
+        );
+        for _ in 0..4 {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        edit(&mut app).finish_recording().unwrap()
+    }
+
+    #[test]
+    fn comparison_reports_the_first_difference_and_tick_counts() {
+        let expected = sample_log();
+        let matched = expected.compare(&expected);
+        assert_eq!(matched.status, ReplayVerificationStatus::Matched);
+        assert_eq!(matched.verified_ticks, 4);
+        assert_eq!(matched.expected_metadata.seed, Some(31));
+        assert!(matched.divergence.is_none());
+
+        let mut actual = expected.clone();
+        actual.ticks[1].digest[31] = 15;
+        actual.ticks[3].digest[0] = 42;
+        let report = expected.compare(&actual);
+        assert_eq!(report.status, ReplayVerificationStatus::Diverged);
+        assert_eq!(report.verified_ticks, 1);
+        let difference = report.divergence.unwrap();
+        assert_eq!(difference.tick, Some(2));
+        assert_eq!(difference.kind, ReplayDivergenceKind::Digest);
+        assert_eq!(difference.expected_digest.unwrap(), "00".repeat(32));
+        assert_eq!(
+            difference.actual_digest.unwrap(),
+            format!("{}0f", "00".repeat(31))
+        );
+
+        actual = expected.clone();
+        actual.ticks.truncate(2);
+        let report = expected.compare(&actual);
+        assert_eq!(report.status, ReplayVerificationStatus::LengthMismatch);
+        assert_eq!(
+            (report.expected_tick_count, report.actual_tick_count),
+            (4, 2)
+        );
+        assert_eq!(report.divergence.unwrap().tick, Some(3));
+    }
+
+    #[test]
+    fn comparison_validates_tick_order_and_deltas() {
+        let expected = sample_log();
+        let mut actual = expected.clone();
+        actual.ticks[2].delta = Duration::from_millis(20);
+        let report = expected.compare(&actual);
+        assert_eq!(report.status, ReplayVerificationStatus::TimeMismatch);
+        let difference = report.divergence.unwrap();
+        assert_eq!(difference.kind, ReplayDivergenceKind::Delta);
+        assert_eq!(difference.tick, Some(3));
+        assert_eq!(difference.actual_delta_ns, Some(20_000_000));
+
+        for tick in &mut actual.ticks {
+            tick.tick += 1;
+        }
+        let report = expected.compare(&actual);
+        assert_eq!(report.divergence.unwrap().kind, ReplayDivergenceKind::Tick);
+        actual.ticks.remove(1);
+        let report = expected.compare(&actual);
+        assert_eq!(report.status, ReplayVerificationStatus::InvalidLog);
+        assert_eq!(report.divergence.unwrap().tick, Some(3));
+        assert_eq!(
+            ReplayLog::default().compare(&expected).status,
+            ReplayVerificationStatus::InvalidLog
+        );
+    }
+
+    #[test]
+    fn compares_each_provenance_field_independently_of_the_simulation() {
+        let mut expected = sample_log();
+        expected.set_metadata(ReplayMetadata {
+            seed: Some(42),
+            scene_fingerprint: Some("scene-a".into()),
+            cook_fingerprint: Some("cook-a".into()),
+        });
+        let metadata = ReplayMetadata {
+            seed: Some(21),
+            scene_fingerprint: Some("scene-b".into()),
+            cook_fingerprint: None,
+        };
+        let report = expected.compare(&expected.clone().with_metadata(metadata.clone()));
+        assert_eq!(report.status, ReplayVerificationStatus::Matched);
+        assert_eq!(
+            report.metadata_mismatches,
+            ["seed", "scene_fingerprint", "cook_fingerprint"]
+        );
+        assert_eq!(&report.expected_metadata, expected.metadata());
+        assert_eq!(report.actual_metadata, metadata);
+    }
+
+    #[test]
+    fn invalid_baseline_has_no_actual_observations() {
+        let mut log = sample_log();
+        log.ticks.remove(1);
+        let report = ReplayVerificationReport::invalid_expected(&log);
+        assert_eq!(report.status, ReplayVerificationStatus::InvalidLog);
+        assert_eq!(report.expected_metadata.seed, Some(31));
+        assert_eq!(report.actual_metadata, ReplayMetadata::default());
+        assert_eq!(report.actual_tick_count, 0);
+        assert!(report.metadata_mismatches.is_empty());
+        assert_eq!(report.divergence.unwrap().tick, Some(2));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn legacy_json_arrays_and_objects_without_metadata_still_load() {
+        let log = sample_log();
+        for json in [
+            serde_json::json!(log.ticks()),
+            serde_json::json!({"ticks": log.ticks()}),
+        ] {
+            let decoded: ReplayLog = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded.ticks(), log.ticks());
+            assert_eq!(decoded.metadata(), &ReplayMetadata::default());
+        }
+    }
+
+    #[test]
+    fn playback_reports_incomplete_matched_and_exhausted_sessions() {
+        let expected = sample_log();
+        let mut app = fixture();
+        edit(&mut app)
+            .start_playback(expected.clone(), digest)
+            .unwrap();
+        let report = |app: &App| {
+            app.world()
+                .resource::<FixedInputReplay>()
+                .verification_report(expected.metadata().clone())
+                .unwrap()
+        };
+        assert_eq!(report(&app).status, ReplayVerificationStatus::Incomplete);
+        for _ in expected.ticks() {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        assert_eq!(report(&app), expected.compare(&expected));
+        assert!(app.step_fixed(FixedTime::DEFAULT_TIMESTEP).is_err());
+        let report = report(&app);
+        assert_eq!(report.status, ReplayVerificationStatus::Exhausted);
+        assert_eq!(report.divergence.unwrap().tick, Some(5));
     }
 
     #[test]
@@ -474,29 +742,32 @@ mod tests {
             gameplay.clone(),
             ActionValue::pressed(),
         );
-        let mut log = ReplayLog(vec![RecordedTick {
-            tick: 1,
-            delta: FixedTime::DEFAULT_TIMESTEP,
-            digest: [0; 32],
-            actions: RecordedActions {
-                held: vec![
-                    key.clone(),
-                    (
-                        InputSeatId::new(1),
-                        fire.clone(),
-                        gameplay,
-                        ActionValue::pressed(),
-                    ),
-                    (
-                        InputSeatId::PRIMARY,
-                        fire,
-                        ActionContext::new("menu").unwrap(),
-                        ActionValue::Axis(crate::AxisValue::ZERO),
-                    ),
-                ],
-                edges: Vec::new(),
-            },
-        }]);
+        let mut log = ReplayLog {
+            ticks: vec![RecordedTick {
+                tick: 1,
+                delta: FixedTime::DEFAULT_TIMESTEP,
+                digest: [0; 32],
+                actions: RecordedActions {
+                    held: vec![
+                        key.clone(),
+                        (
+                            InputSeatId::new(1),
+                            fire.clone(),
+                            gameplay,
+                            ActionValue::pressed(),
+                        ),
+                        (
+                            InputSeatId::PRIMARY,
+                            fire,
+                            ActionContext::new("menu").unwrap(),
+                            ActionValue::Axis(crate::AxisValue::ZERO),
+                        ),
+                    ],
+                    edges: Vec::new(),
+                },
+            }],
+            ..ReplayLog::default()
+        };
         let mut replay = FixedInputReplay::default();
         assert_eq!(
             replay.start_playback(ReplayLog::default(), digest),
@@ -504,7 +775,7 @@ mod tests {
         );
         replay.start_playback(log.clone(), digest).unwrap();
 
-        log.0[0].actions.held.push(key);
+        log.ticks[0].actions.held.push(key);
         assert_eq!(
             replay.start_playback(log, digest),
             Err(ReplayError::InvalidLog)
@@ -522,15 +793,18 @@ mod tests {
             value: ActionValue::pressed(),
             binding: None,
         };
-        let log = ReplayLog(vec![RecordedTick {
-            tick: 1,
-            delta: FixedTime::DEFAULT_TIMESTEP,
-            digest: [0; 32],
-            actions: RecordedActions {
-                held: Vec::new(),
-                edges: vec![edge; ReplayLog::MAX_EDGES_PER_TICK + 1],
-            },
-        }]);
+        let log = ReplayLog {
+            ticks: vec![RecordedTick {
+                tick: 1,
+                delta: FixedTime::DEFAULT_TIMESTEP,
+                digest: [0; 32],
+                actions: RecordedActions {
+                    held: Vec::new(),
+                    edges: vec![edge; ReplayLog::MAX_EDGES_PER_TICK + 1],
+                },
+            }],
+            ..ReplayLog::default()
+        };
         assert_eq!(
             FixedInputReplay::default().start_playback(log, digest),
             Err(ReplayError::InvalidLog)

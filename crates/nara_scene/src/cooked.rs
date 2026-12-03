@@ -46,6 +46,48 @@ use crate::animation::AnimationTargetScope;
 
 use wire::{Column, EntityRow, Reader};
 
+/// Controls whether missing component codecs prevent a cooked scene from spawning.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum UnknownComponentPolicy {
+    #[default]
+    Reject,
+    Skip,
+}
+
+/// NSCN v1 stores type hashes for columns. Unregistered component names are unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkippedComponent {
+    pub type_hash: u64,
+    pub row_count: usize,
+}
+
+#[derive(Default)]
+struct SkippedColumns {
+    summary: Vec<SkippedComponent>,
+    #[cfg(feature = "runtime")]
+    rows: BTreeMap<usize, Vec<u64>>,
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Component)]
+struct SkippedComponentTypes(Vec<u64>);
+
+#[cfg(feature = "runtime")]
+pub(crate) fn skipped_component(
+    world: &World,
+    entity: Entity,
+    component: &ComponentTypeId,
+) -> bool {
+    world
+        .get::<SkippedComponentTypes>(entity)
+        .is_some_and(|skipped| {
+            skipped
+                .0
+                .binary_search(&wire::type_hash(component.as_str()))
+                .is_ok()
+        })
+}
+
 /// A structurally validated NSCN scene borrowing its component payloads.
 #[derive(Debug)]
 pub struct CookedScene<'a> {
@@ -131,8 +173,19 @@ impl<'a> CookedScene<'a> {
         &self,
         registry: &CookedRegistry,
     ) -> Result<PreparedScene<'_>, CookedSceneError> {
+        self.prepare_with_policy(registry, UnknownComponentPolicy::Reject)
+    }
+
+    /// Prepares known columns with their usual schema and reference validation.
+    pub fn prepare_with_policy(
+        &self,
+        registry: &CookedRegistry,
+        unknown: UnknownComponentPolicy,
+    ) -> Result<PreparedScene<'_>, CookedSceneError> {
+        let mut skipped = SkippedColumns::default();
         let prepared = PreparedScene {
-            columns: registry.prepare(self)?,
+            columns: registry.prepare(self, unknown, &mut skipped)?,
+            skipped,
             entities: &self.entities,
             animation_targets: &self.animation_targets,
         };
@@ -158,11 +211,17 @@ impl<'a> CookedScene<'a> {
 /// The native component values and hierarchy decoded from a cooked scene.
 pub struct PreparedScene<'a> {
     columns: Vec<Box<dyn registry::ReadyColumn>>,
+    skipped: SkippedColumns,
     entities: &'a [EntityRow],
     animation_targets: &'a Arc<AnimationTargetBindings>,
 }
 
 impl PreparedScene<'_> {
+    #[must_use]
+    pub fn skipped_components(&self) -> &[SkippedComponent] {
+        &self.skipped.summary
+    }
+
     /// Visits scene rows in UUID order, matching the order of the instantiated entity map.
     pub fn rows(&self) -> impl ExactSizeIterator<Item = PreparedSceneRow<'_>> {
         (0..self.entities.len()).map(move |index| PreparedSceneRow { scene: self, index })
@@ -252,6 +311,13 @@ impl PreparedScene<'_> {
                     }),
             );
         }
+        #[cfg(feature = "runtime")]
+        world.insert_batch(
+            self.skipped
+                .rows
+                .into_iter()
+                .map(|(index, types)| (spawned[index], SkippedComponentTypes(types))),
+        );
         for column in self.columns {
             column.insert(world, &spawned);
         }
@@ -271,6 +337,19 @@ pub struct PreparedSceneRow<'a> {
 
 impl<'a> PreparedSceneRow<'a> {
     #[cfg(feature = "runtime")]
+    pub(crate) fn skipped_component(&self, component: &ComponentTypeId) -> bool {
+        self.scene
+            .skipped
+            .rows
+            .get(&self.index)
+            .is_some_and(|types| {
+                types
+                    .binary_search(&wire::type_hash(component.as_str()))
+                    .is_ok()
+            })
+    }
+
+    #[cfg(feature = "runtime")]
     pub(crate) fn asset_links_3d(&self) -> crate::components::links3d::Links3d<'a> {
         crate::components::links3d::Links3d {
             skybox: self.get(),
@@ -280,6 +359,9 @@ impl<'a> PreparedSceneRow<'a> {
             material: self.get(),
             model: self.get(),
             collider: self.get(),
+            billboard: self.get(),
+            particles: self.get(),
+            trail: self.get(),
         }
     }
 

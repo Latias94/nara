@@ -33,7 +33,7 @@ use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
     components::{AnimationSource, Camera2dSource},
     cook::cook_flattened_scene,
-    cooked::{CookedRegistry, CookedScene},
+    cooked::{CookedRegistry, CookedScene, UnknownComponentPolicy},
     spatial::{MorphWeights3d, Transform2d, Transform3d, Visibility},
     switch_scene_sync,
 };
@@ -1064,6 +1064,85 @@ fn prepared_validation_checks_native_schema_values_and_rejects_fake_visibility_s
             &appliers
         )
         .is_err()
+    );
+}
+
+#[test]
+fn preview_skips_tracks_only_on_rows_where_their_component_was_skipped() {
+    use nara_scene::{SceneAsset, SceneSpawnOptions, switch_scene_asset_sync_with_options};
+
+    let bytes = scene_fixture();
+    let cooked = CookedScene::parse(&bytes).unwrap();
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    assert!(cooked.prepare(&registry).is_err());
+    let prepared = cooked
+        .prepare_with_policy(&registry, UnknownComponentPolicy::Skip)
+        .unwrap();
+    let known = track(
+        Transform3d::COMPONENT_ID,
+        "translation.x",
+        [
+            (Duration::ZERO, KeyframeValue::F32(0.0)),
+            (STEP * 2, KeyframeValue::F32(8.0)),
+        ],
+    );
+    let mut unknown = track(
+        AnimatedFields::COMPONENT_ID,
+        "position.x",
+        [(Duration::ZERO, KeyframeValue::F32(1.0))],
+    );
+    let owner = entity_id(1);
+    assert!(
+        validate_prepared_animation(
+            &prepared,
+            owner,
+            &marked_clip(vec![unknown.clone()]),
+            &PropertyAppliers::default()
+        )
+        .is_err()
+    );
+    unknown.target_child = Some(entity_id(2));
+    let clip = marked_clip(vec![known, unknown]);
+    validate_prepared_animation(&prepared, owner, &clip, &PropertyAppliers::default()).unwrap();
+
+    let mut app = App::new();
+    app.add_plugins((
+        ComponentRegistryPlugin,
+        AssetPlugin,
+        ScenePlugin,
+        AnimationPlugin,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let scene = SceneAsset::from_cooked(bytes).unwrap();
+    let outcome = switch_scene_asset_sync_with_options(
+        world,
+        asset_id(1),
+        &scene,
+        SceneSpawnOptions {
+            unknown_components: UnknownComponentPolicy::Skip,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let owner = world
+        .resource::<SceneManager>()
+        .entities(outcome.instance)
+        .unwrap()[&owner];
+    let handle = add_asset(world, clip).unwrap();
+    world.entity_mut(owner).insert(AnimationPlayer::new(handle));
+    app.step_fixed(STEP).unwrap();
+    assert!(
+        app.world()
+            .get::<AnimationPlayer>(owner)
+            .unwrap()
+            .error()
+            .is_none()
+    );
+    assert_eq!(
+        app.world().get::<Transform3d>(owner).unwrap().translation.x,
+        4.0
     );
 }
 

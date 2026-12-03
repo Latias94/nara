@@ -25,9 +25,11 @@ use crate::{
     cooked::{CookedRegistry, CookedScene, CookedSceneError, PreparedScene},
 };
 
+use crate::cooked::UnknownComponentPolicy;
 pub use manager::{
     LiveEntityAddress, SceneError, SceneEvent, SceneInstanceId, SceneLoadProgress, SceneLoadState,
-    SceneManager, SceneMember, ScenePreloadId, switch_scene_asset_sync, switch_scene_sync,
+    SceneManager, SceneMember, ScenePreloadId, SceneSpawnOptions, SceneSpawnOutcome,
+    switch_scene_asset_sync, switch_scene_asset_sync_with_options, switch_scene_sync,
 };
 pub use tilemap::{ResolveTilemapAssets, TilemapAsset};
 
@@ -228,7 +230,24 @@ impl SceneRegistry {
         source: Option<&RuntimeAssetSource>,
         preload_source: Option<&RuntimeAssetSource>,
     ) -> Result<PreparedScene<'a>, SceneError> {
-        let prepared = scene.prepare(&self.native)?;
+        self.prepare_with_policy(
+            scene,
+            scene_id,
+            source,
+            preload_source,
+            UnknownComponentPolicy::Reject,
+        )
+    }
+
+    fn prepare_with_policy<'a>(
+        &self,
+        scene: &'a CookedScene<'_>,
+        scene_id: AssetId,
+        source: Option<&RuntimeAssetSource>,
+        preload_source: Option<&RuntimeAssetSource>,
+        unknown: UnknownComponentPolicy,
+    ) -> Result<PreparedScene<'a>, SceneError> {
+        let prepared = scene.prepare_with_policy(&self.native, unknown)?;
         // A remount leaves previously loaded handles bound to their original types.
         if let Some(preload_source) = preload_source
             && Some(preload_source) != source

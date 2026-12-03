@@ -27,11 +27,11 @@ use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, Schema};
 use nara_scene::{
     Name, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
     SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePreloadId,
-    SceneRegistry, SceneUpdateSet,
+    SceneRegistry, SceneSpawnOptions, SceneUpdateSet,
     authoring::{SceneDocument, SceneEntity, SpriteSource},
     cook::{cook_flattened_scene, cook_scene},
-    cooked::CookedSceneError,
-    switch_scene_asset_sync, switch_scene_sync,
+    cooked::{CookedSceneError, UnknownComponentPolicy},
+    switch_scene_asset_sync, switch_scene_asset_sync_with_options, switch_scene_sync,
 };
 
 const FIRST: &str = "0193f100-2222-7000-8000-000000000011";
@@ -73,6 +73,54 @@ fn app(source: RuntimeAssetSource) -> App {
 
 fn schemas() -> ComponentSchemaCatalog {
     ComponentSchemaCatalog::from_components([Sector::type_schema().unwrap()]).unwrap()
+}
+
+#[test]
+fn preview_spawns_known_columns_and_preserves_hierarchy_when_skipping_game_components() {
+    let source = pack(true);
+    let mut app = App::new();
+    app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+        .unwrap();
+    app.set_asset_source(source).unwrap();
+    let scene_id = FIRST.parse().unwrap();
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<SceneAsset>(world, scene_id).unwrap();
+    let asset = world
+        .resource::<Assets<SceneAsset>>()
+        .get(handle)
+        .unwrap()
+        .clone();
+    assert!(matches!(
+        switch_scene_asset_sync(world, scene_id, &asset),
+        Err(SceneError::Cooked(CookedSceneError::MissingSchema { .. }))
+    ));
+
+    let outcome = switch_scene_asset_sync_with_options(
+        world,
+        scene_id,
+        &asset,
+        SceneSpawnOptions {
+            unknown_components: UnknownComponentPolicy::Skip,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.skipped_components.len(), 1);
+    assert_eq!(outcome.skipped_components[0].row_count, 1);
+    assert!(outcome.skipped_dependencies.is_empty());
+    let entities = world
+        .resource::<SceneManager>()
+        .entities(outcome.instance)
+        .unwrap();
+    let [parent, child] = entities
+        .values()
+        .copied()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert!(world.get::<SpriteSource>(parent).is_some());
+    assert!(world.get::<Sector>(parent).is_none());
+    assert_eq!(world.get::<ChildOf>(child).unwrap().parent(), parent);
 }
 
 fn document(number: u32, image: Option<AssetId>) -> SceneDocument {

@@ -869,3 +869,96 @@ fn authored_request_rejection_is_reported_before_a_runtime_request_exists() {
     app.update_with_delta(Duration::ZERO).unwrap();
     assert!(app.world().get::<ModelSceneFailure>(root).is_none());
 }
+
+#[test]
+fn removing_a_source_keeps_a_preexisting_model_request_and_instance() {
+    let (reference, asset_source) = test_model();
+    let mut app = model_app(asset_source);
+    let world = app.world_mut().unwrap();
+    let handle = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+    let root = world.spawn(ModelScene3d::new(handle)).id();
+    world
+        .entity_mut(root)
+        .insert(authored_model(reference, None));
+    ModelScene3d::instantiate_authored(world, root).unwrap();
+    let nodes = world.get::<ModelInstance3d>(root).unwrap().nodes().to_vec();
+    world.entity_mut(root).remove::<ModelScene3dSource>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    assert_eq!(world.get::<ModelScene3d>(root).unwrap().model, handle);
+    assert_eq!(world.get::<ModelInstance3d>(root).unwrap().nodes(), nodes);
+}
+
+#[test]
+fn authored_effect_edits_keep_live_particles_and_points_and_reload_the_mesh() {
+    use std::sync::Arc;
+
+    use crate::vfx::{ParticleEmitter3d, ParticleShape3d, Trail3d};
+    use nara_scene::components::{ParticleEmitter3dSource, Trail3dSource};
+
+    let (reference, asset_source) = test_model();
+    let mut app = model_app(asset_source);
+    let mesh = AssetProductRef::named(reference.source_id(), "mesh").unwrap();
+    let world = app.world_mut().unwrap();
+    let mesh_handle = nara_asset::load_asset_product_sync::<MeshAsset>(world, mesh).unwrap();
+    let root = world
+        .spawn((
+            ParticleEmitter3d::default(),
+            ParticleEmitter3dSource {
+                mesh: Some(mesh),
+                rate: 0.0,
+                ..Default::default()
+            },
+            Trail3d::default(),
+            Trail3dSource::default(),
+        ))
+        .id();
+    let authored = world
+        .spawn((ParticleEmitter3dSource::default(), Trail3dSource::default()))
+        .id();
+    world.get_mut::<ParticleEmitter3d>(root).unwrap().burst(2);
+    app.update_with_delta(Duration::from_millis(10)).unwrap();
+    let world = app.world_mut().unwrap();
+    let ParticleShape3d::Mesh(original) =
+        &world.get::<ParticleEmitter3d>(root).unwrap().settings.shape
+    else {
+        panic!("mesh was not hydrated")
+    };
+    let original = Arc::clone(original);
+    let points = world.get::<Trail3d>(root).unwrap().point_count();
+    assert!(points > 0);
+    assert_eq!(
+        world.get::<ParticleEmitter3d>(root).unwrap().live_count(),
+        2
+    );
+    world
+        .resource_mut::<Assets<MeshAsset>>()
+        .insert(mesh_handle, original.as_ref().clone());
+    crate::authored::hydrate(world);
+    let ParticleShape3d::Mesh(mesh) = &world.get::<ParticleEmitter3d>(root).unwrap().settings.shape
+    else {
+        panic!("mesh was not hydrated")
+    };
+    assert!(!Arc::ptr_eq(mesh, &original));
+    world.get_mut::<ParticleEmitter3dSource>(root).unwrap().drag = 0.5;
+    world.get_mut::<Trail3dSource>(root).unwrap().min_distance = 0.1;
+    crate::authored::hydrate(world);
+    let emitter = world.get::<ParticleEmitter3d>(root).unwrap();
+    assert_eq!(emitter.live_count(), 2);
+    assert_eq!(emitter.settings.drag, 0.5);
+    assert_eq!(world.get::<Trail3d>(root).unwrap().point_count(), points);
+    assert_eq!(
+        world.get::<Trail3d>(root).unwrap().settings.min_distance,
+        0.1
+    );
+    for entity in [root, authored] {
+        world
+            .entity_mut(entity)
+            .remove::<(ParticleEmitter3dSource, Trail3dSource)>();
+    }
+    crate::authored::hydrate(world);
+    assert!(world.get::<ParticleEmitter3d>(root).is_some());
+    assert!(world.get::<Trail3d>(root).is_some());
+    assert!(world.get::<ParticleEmitter3d>(authored).is_none());
+    assert!(world.get::<Trail3d>(authored).is_none());
+}

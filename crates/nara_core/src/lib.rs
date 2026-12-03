@@ -6,6 +6,8 @@ pub mod identity;
 pub mod limits;
 pub mod source;
 pub mod vfs;
+#[cfg(all(feature = "visual-verification", any(unix, windows)))]
+pub mod visual_verification;
 
 pub use diagnostic::{Diagnostic, DiagnosticSeverity, SourceLoc};
 pub use geometry::{Aabb3d, BoundingSphere, Ray3d};

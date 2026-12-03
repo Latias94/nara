@@ -495,6 +495,9 @@ impl SceneEntity {
             material: self.typed()?.as_ref(),
             model: self.typed()?.as_ref(),
             collider: self.typed()?.as_ref(),
+            billboard: self.typed()?.as_ref(),
+            particles: self.typed()?.as_ref(),
+            trail: self.typed()?.as_ref(),
         }
         .iter()
         .map(|(_, reference, kind)| (reference, kind)))

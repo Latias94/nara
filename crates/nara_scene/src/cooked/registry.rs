@@ -19,17 +19,19 @@ use crate::animation::{
 use crate::{
     Name,
     components::{
-        AmbientLight, AnimationSource, AudioListener3d, Camera2dSource, Camera3dSource,
-        Collider3dSource, ColliderSource, DirectionalLight, EnvironmentMapSource, Fog3dSource,
-        Mesh3dSource, ModelScene3dSource, PointLight, Projection3dSource, ReflectionProbe3dSource,
+        AmbientLight, AnimationSource, AudioListener3d, Billboard3dSource, Camera2dSource,
+        Camera3dSource, Collider3dSource, ColliderSource, Decal3dSource, DirectionalLight,
+        EnvironmentMapSource, Fog3dSource, Mesh3dSource, ModelScene3dSource,
+        ParticleEmitter3dSource, PointLight, Projection3dSource, ReflectionProbe3dSource,
         RigidBody3dSource, Sensor3d, SkyboxSource, SpatialAudio3d, SpotLight, SpriteAnimatorSource,
-        SpriteSource, StandardMaterialSource, TilemapSource, Transform2d, Transform3d, Visibility,
+        SpriteSource, StandardMaterialSource, TilemapSource, Trail3dSource, Transform2d,
+        Transform3d, Visibility,
     },
     spatial::MorphWeights3d,
 };
 
 use super::{
-    CookedScene, CookedSceneError,
+    CookedScene, CookedSceneError, SkippedColumns, SkippedComponent, UnknownComponentPolicy,
     wire::{self, Column},
 };
 
@@ -113,6 +115,10 @@ impl CookedRegistry {
             .register::<Mesh3dSource>()?
             .register::<StandardMaterialSource>()?
             .register::<ModelScene3dSource>()?
+            .register::<Billboard3dSource>()?
+            .register::<Decal3dSource>()?
+            .register::<ParticleEmitter3dSource>()?
+            .register::<Trail3dSource>()?
             .register::<RigidBody3dSource>()?
             .register::<Collider3dSource>()?
             .register::<Sensor3d>()?
@@ -143,23 +149,40 @@ impl CookedRegistry {
     pub(super) fn prepare(
         &self,
         scene: &CookedScene<'_>,
+        unknown: UnknownComponentPolicy,
+        skipped: &mut SkippedColumns,
     ) -> Result<Vec<Box<dyn ReadyColumn>>, CookedSceneError> {
         let entries = scene
             .columns
             .iter()
             .map(|column| {
-                let entry =
-                    self.entries
-                        .get(&column.type_hash)
-                        .ok_or(CookedSceneError::MissingSchema {
-                            type_hash: column.type_hash,
+                let Some(entry) = self.entries.get(&column.type_hash) else {
+                    if unknown == UnknownComponentPolicy::Skip {
+                        column.read_rows(scene.entity_count(), |_index, _| {
+                            #[cfg(feature = "runtime")]
+                            skipped
+                                .rows
+                                .entry(_index)
+                                .or_default()
+                                .push(column.type_hash);
+                            Ok(())
                         })?;
+                        skipped.summary.push(SkippedComponent {
+                            type_hash: column.type_hash,
+                            row_count: column.row_count,
+                        });
+                        return Ok(None);
+                    }
+                    return Err(CookedSceneError::MissingSchema {
+                        type_hash: column.type_hash,
+                    });
+                };
                 if entry.schema_hash != column.schema_hash {
                     return Err(CookedSceneError::SchemaMismatch {
                         component: entry.component,
                     });
                 }
-                Ok(entry)
+                Ok(Some(entry))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -167,6 +190,7 @@ impl CookedRegistry {
             .columns
             .iter()
             .zip(entries)
+            .filter_map(|(column, entry)| Some((column, entry?)))
             .map(|(column, entry)| (entry.decode)(scene, column, entry))
             .collect()
     }

@@ -95,6 +95,7 @@ fret-widgets = { git = "https://github.com/Latias94/fret", rev = "5a5e2fbf9a97d1
 glam = { version = "0.34", features = ["serde"] }
 getrandom = { version = "0.4.3", features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"
 notify = "=9.0.0"
 naga = { version = "=30.0.2", features = ["wgsl-in"] }
 raw-window-handle = "0.6"
@@ -126,6 +127,8 @@ windows-sys = "0.61.2"
 winit = { path = "vendor/winit" }
 
 [dependencies]
+blake3 = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
 nara_audio = { workspace = true, optional = true }
@@ -142,9 +145,14 @@ nara_render_core = { workspace = true, optional = true, features = ["runtime"] }
 nara_scene = { workspace = true, optional = true }
 nara_ui = { workspace = true, optional = true, features = ["runtime"] }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 web-sys = { version = "0.3", optional = true, features = ["Storage", "Window"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = ["Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
 raw-window-handle.workspace = true
@@ -156,6 +164,7 @@ headless = ["runtime-core", "replay"]
 3d = ["physics-3d", "render-3d", "runtime-input"]
 full-2d = ["2d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
 full-3d = ["3d", "nav-3d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
+tool-shot = ["render-2d", "render-3d", "scene-cooked", "presentation-ui", "nara_core/visual-verification", "dep:blake3", "dep:image", "dep:serde_json", "dep:thiserror", "dep:windows-sys"]
 runtime-core = [
     "dep:nara_app",
     "nara_app/diagnostics",
@@ -223,6 +232,12 @@ serde = [
     "nara_render_core?/serde",
     "nara_window?/serde",
 ]
+
+[[bin]]
+name = "nara-shot"
+path = "tools/nara_shot/main.rs"
+required-features = ["tool-shot"]
+doc = false
 
 [[example]]
 name = "first_game"

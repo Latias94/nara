@@ -25,6 +25,7 @@ ctrlc = { version = "3.5", optional = true }
 nara_asset = { workspace = true, optional = true, features = ["authoring"] }
 nara_audio = { workspace = true, optional = true, features = ["authoring"] }
 nara_import_baozi = { workspace = true, optional = true }
+nara_input = { workspace = true, optional = true, features = ["replay", "serde"] }
 nara_nav = { workspace = true, optional = true, features = ["nav-bake"] }
 nara_reflect = { workspace = true, optional = true, features = ["serde"] }
 nara_render_2d = { workspace = true, optional = true, features = ["animation-authoring", "material-authoring", "shader-wesl"] }
@@ -36,7 +37,7 @@ tempfile = { version = "3.27", optional = true }
 thiserror = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-libc = { version = "0.2", optional = true }
+libc = { workspace = true, optional = true }
 rustix = { version = "1.1", optional = true, default-features = false, features = ["fs", "std"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -49,8 +50,9 @@ windows-sys = { workspace = true, optional = true, features = [
 ] }
 
 [features]
-default = ["delivery"]
+default = ["delivery", "replay"]
 baozi-importer = ["delivery", "dep:nara_import_baozi"]
+replay = ["workflow", "dep:nara_input", "dep:tempfile", "ctrlc/termination"]
 delivery = [
     "workflow",
     "dep:blake3",
@@ -62,6 +64,7 @@ delivery = [
     "dep:rustix",
     "dep:tempfile",
     "nara_asset/cook",
+    "nara_core/visual-verification",
     "nara_scene/cook",
     "windows-sys/Win32_Storage_FileSystem",
 ]
@@ -79,7 +82,7 @@ workflow = [
 [[bin]]
 name = "nara"
 path = "src/bin/nara.rs"
-required-features = ["workflow"]
+required-features = ["workflow", "replay"]
 # The CLI name shares the facade library's rustdoc output path.
 doc = false
 

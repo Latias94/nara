@@ -30,6 +30,9 @@ pub(super) fn apply_blend<'a>(
                 }
                 None => (None, owner),
             };
+            if super::skipped_component(world, entity, sample.component) {
+                continue;
+            }
             // If two aliases in one clip address the same field, its last track wins.
             clip_fields.insert((id, sample.component, sample.path), (entity, sample.value));
         }

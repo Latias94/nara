@@ -1,8 +1,9 @@
 use nara_asset::{AssetProductRef, NpakEntryKind};
 
 use super::{
-    Collider3dSource, EnvironmentMapSource, Mesh3dSource, ModelScene3dSource,
-    ReflectionProbe3dSource, SkyboxSource, StandardMaterialSource,
+    Billboard3dSource, Collider3dSource, EnvironmentMapSource, Mesh3dSource, ModelScene3dSource,
+    ParticleEmitter3dSource, ReflectionProbe3dSource, SkyboxSource, StandardMaterialSource,
+    Trail3dSource,
 };
 
 #[derive(Default)]
@@ -14,6 +15,9 @@ pub(crate) struct Links3d<'a> {
     pub material: Option<&'a StandardMaterialSource>,
     pub model: Option<&'a ModelScene3dSource>,
     pub collider: Option<&'a Collider3dSource>,
+    pub billboard: Option<&'a Billboard3dSource>,
+    pub particles: Option<&'a ParticleEmitter3dSource>,
+    pub trail: Option<&'a Trail3dSource>,
 }
 
 impl Links3d<'_> {
@@ -57,6 +61,26 @@ impl Links3d<'_> {
                 "Collider3dSource.mesh",
                 self.collider.and_then(|collider| collider.mesh),
                 Mesh,
+            ),
+            (
+                "Billboard3dSource.texture",
+                self.billboard.and_then(|source| source.texture),
+                Image,
+            ),
+            (
+                "ParticleEmitter3dSource.texture",
+                self.particles.and_then(|source| source.texture),
+                Image,
+            ),
+            (
+                "ParticleEmitter3dSource.mesh",
+                self.particles.and_then(|source| source.mesh),
+                Mesh,
+            ),
+            (
+                "Trail3dSource.texture",
+                self.trail.and_then(|source| source.texture),
+                Image,
             ),
         ]
         .into_iter()

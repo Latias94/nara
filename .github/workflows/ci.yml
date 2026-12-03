@@ -215,11 +215,14 @@ jobs:
           --test cooked --test cooked_assets --test tileset --test property_animation_clip --test animation_runtime --test animation_transactions --test animation_blending
           --test camera_rig --test particles --test import_cache --test import_image --test runtime_loading
           --test runtime_sprite_assets --test runtime_scene --test scene_3d --test scene_physics --test shared_collision_events
-          --test project_material_reload --test project_ui_reload
+          --test project_material_reload --test project_ui_reload --test cli_json --test replay_cli
           --features nara/scene-cook,nara/physics-2d,nara_asset/tasks,nara_asset/cook,nara_asset/image-import,nara_asset/hot-reload,nara_input/gamepad,nara_project/delivery,nara_scene/cook,nara_scene/runtime,nara_scene/save,nara_reflect/serde,nara_reflect/postcard,nara_render_2d/animation,nara_render_2d/material-authoring,nara_render_2d/sprite-render,nara_render_2d/sprite-source-hydration,nara_ui/runtime
           --features nara_audio/scene-runtime,nara_input/serde,nara_window/winit
           --features nara/physics-3d,nara/replay,nara/profiling,nara/shader-wesl,nara_nav/nav-bake,nara_project/baozi-importer,nara_ui/fret-authoring
           --no-tests fail --no-fail-fast
+      - name: Test offscreen capture helper without GPU
+        if: matrix.suite == 'core'
+        run: cargo nextest run --locked -p nara --bin nara-shot --features tool-shot --no-tests fail
       - name: Test audio device startup fallback
         if: matrix.suite == 'core'
         run: >-
@@ -373,7 +376,7 @@ jobs:
         run: |
           for template in 2d 3d; do
             starter="$RUNNER_TEMP/wasm-game-$template"
-            cargo run --locked -p nara_project --no-default-features --features workflow -- new "$starter" --package wasm-game --nara-checkout . --template "$template"
+            cargo run --locked -p nara_project --no-default-features --features replay -- new "$starter" --package wasm-game --nara-checkout . --template "$template"
             cargo check --manifest-path "$starter/Cargo.toml" --no-default-features --features desktop --bin game --target wasm32-unknown-unknown
           done
 

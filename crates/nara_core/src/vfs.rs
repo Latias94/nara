@@ -51,7 +51,7 @@ impl fmt::Display for AssetPath {
     }
 }
 
-fn is_portable_component(name: &str) -> bool {
+pub(crate) fn is_portable_component(name: &str) -> bool {
     if name.is_empty()
         || name.ends_with(['.', ' '])
         || name

@@ -10,7 +10,7 @@ mod native;
 mod output;
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, PipeWriter, Write},
     path::{self, Path, PathBuf},
     process::ExitStatus,
@@ -197,6 +197,55 @@ pub(crate) fn capture_stdout(
 }
 
 #[cfg(feature = "delivery")]
+pub(crate) fn capture_stdout_with_timeout(
+    directory: &Path,
+    executable: &Path,
+    arguments: &[OsString],
+    limit: usize,
+    timeout: Duration,
+    mut stop: impl FnMut() -> bool,
+    emit_stderr: impl FnMut(OutputLine),
+) -> io::Result<(ExitStatus, Vec<u8>)> {
+    let start = Instant::now();
+    let mut expired = false;
+    let result = capture_stdout(
+        directory,
+        executable,
+        arguments,
+        limit,
+        || {
+            if stop() {
+                return true;
+            }
+            expired |= start.elapsed() >= timeout;
+            expired
+        },
+        emit_stderr,
+    );
+    if expired {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "helper exceeded its time limit",
+        ))
+    } else {
+        result
+    }
+}
+
+#[cfg(feature = "replay")]
+pub(crate) fn run_tool_with_env(
+    directory: &Path,
+    executable: &Path,
+    arguments: &[OsString],
+    environment: &[(&str, &OsStr)],
+    stop: impl FnMut() -> bool,
+    mut emit: impl FnMut(OutputLine),
+) -> io::Result<ExitStatus> {
+    Run::spawn_configured(directory, executable, arguments, false, environment)?
+        .wait(stop, &mut emit)
+}
+
+#[cfg(feature = "delivery")]
 pub(crate) fn run_tool(
     directory: &Path,
     executable: &Path,
@@ -233,6 +282,16 @@ impl Run {
         arguments: &[OsString],
         controlled: bool,
     ) -> io::Result<Self> {
+        Self::spawn_configured(directory, executable, arguments, controlled, &[])
+    }
+
+    fn spawn_configured(
+        directory: &Path,
+        executable: &Path,
+        arguments: &[OsString],
+        controlled: bool,
+        environment: &[(&str, &OsStr)],
+    ) -> io::Result<Self> {
         let (stdin, stdin_writer) = io::pipe()?;
         let stdin_writer = controlled.then_some(stdin_writer);
         let (stdout, stdout_writer) = LinePipe::new(OutputStream::Stdout)?;
@@ -241,6 +300,7 @@ impl Run {
             directory,
             executable,
             arguments,
+            environment,
             stdin,
             stdout_writer,
             stderr_writer,

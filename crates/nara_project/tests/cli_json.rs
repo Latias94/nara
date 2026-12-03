@@ -1,5 +1,5 @@
 #![cfg(all(
-    feature = "workflow",
+    feature = "replay",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 
@@ -253,6 +253,235 @@ fn json_usage_errors_have_a_payload() {
     assert_eq!(
         failed["diagnostics"][0]["code"],
         "nara.cli.invalid_arguments"
+    );
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn shot_checks_the_helper_version_without_building_or_creating_sidecars() {
+    const SCENE: &str = "0193f300-657f-7000-8000-000000000101";
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    project(root, &format!("[delivery]\nscenes = ['{SCENE}']\n"));
+    fs::write(root.join("assets/untracked.bin"), b"no sidecar").unwrap();
+
+    let shot = |helper: &Path| {
+        cli(root)
+            .env("CARGO", root.join("unavailable-cargo"))
+            .args([
+                "shot",
+                ".",
+                "--archive",
+                "game.npak",
+                "--out",
+                "view.png",
+                "--helper",
+            ])
+            .arg(helper)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let missing = shot(&root.join("no-helper"));
+    let report = payload(&missing, false);
+    assert_eq!(report["diagnostics"][0]["code"], "nara.shot.helper_missing");
+    assert_eq!(
+        report["diagnostics"][1]["code"],
+        "nara.assets.missing_sidecar"
+    );
+
+    let wrong_version = shot(Path::new(env!("CARGO_BIN_EXE_nara")));
+    assert_eq!(
+        payload(&wrong_version, false)["diagnostics"][0]["code"],
+        "nara.shot.helper_version_mismatch"
+    );
+    assert!(!root.join("assets/untracked.bin.meta").exists());
+    assert!(!root.join(".nara").exists());
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn shot_rejects_invalid_capture_options_and_protected_outputs_before_cooking() {
+    let root = tempfile::tempdir().unwrap();
+    for options in [
+        vec!["--width", "0"],
+        vec!["--height", "4097"],
+        vec!["--steps", "10001"],
+        vec!["--frames", "0"],
+        vec!["--fixed-dt-ms", "NaN"],
+        vec!["--camera-2d", "0,0:1e-40"],
+        vec!["--camera-3d", "0,0,0:0,0,0"],
+        vec!["--color-conversion", "srgb-premultiplied"],
+        vec!["--backend", "unknown"],
+        vec!["--compare", "ref.png"],
+        vec!["--timeout-secs", "3601"],
+    ] {
+        let output = cli(root.path())
+            .args([
+                "shot",
+                ".",
+                "--out",
+                "result.png",
+                "--cook",
+                "--trusted",
+                "--json",
+            ])
+            .args(&options)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "accepted {options:?}");
+        assert_eq!(
+            payload(&output, false)["diagnostics"][0]["code"],
+            "nara.cli.invalid_arguments"
+        );
+    }
+    project(
+        root.path(),
+        "[delivery]\nscenes = ['0193f300-657f-7000-8000-000000000101']\n",
+    );
+    let baseline = root.path().join("ref.png");
+    let bytes = b"\x89PNG\r\n\x1a\n";
+    fs::write(&baseline, bytes).unwrap();
+    let output = cli(root.path())
+        .args([
+            "shot",
+            ".",
+            "--out",
+            "./ref.png",
+            "--archive",
+            "game.npak",
+            "--compare",
+            "ref.png",
+            "--max-channel-diff",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        payload(&output, false)["diagnostics"][0]["code"],
+        "nara.shot.output_failed"
+    );
+    assert_eq!(fs::read(baseline).unwrap(), bytes);
+    assert!(!root.path().join(".nara").exists());
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
+    use std::{
+        env,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    project(
+        root,
+        "[delivery]\nscenes = ['0193f300-657f-7000-8000-000000000101']\n",
+    );
+    fs::write(root.join("game.npak"), b"archive fixture").unwrap();
+    fs::write(root.join("ref.png"), b"reference fixture").unwrap();
+    fs::create_dir(root.join("tools")).unwrap();
+    let helper_path = format!("tools/probe{}", env::consts::EXE_SUFFIX);
+    let source = root.join("probe.rs");
+    fs::write(&source, include_str!("fixtures/shot_probe.rs")).unwrap();
+    let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let rustc = Command::new(compiler)
+        .env("SHOT_TEST_VERSION", env!("CARGO_PKG_VERSION"))
+        .args(["--edition=2024", "-o"])
+        .arg(root.join(&helper_path))
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        rustc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rustc.stderr)
+    );
+    let shot = |out| {
+        let mut command = cli(root);
+        command.args([
+            "shot",
+            ".",
+            "--archive",
+            "game.npak",
+            "--out",
+            out,
+            "--helper",
+            &helper_path,
+            "--compare",
+            "ref.png",
+            "--max-channel-diff",
+            "1",
+            "--json",
+        ]);
+        command
+    };
+    let result = shot("wait.png")
+        .args(["--timeout-secs", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        payload(&result, false)["diagnostics"][0]["code"],
+        "nara.shot.helper_timeout"
+    );
+    let result = shot("incomplete.png").output().unwrap();
+    assert_eq!(
+        payload(&result, false)["diagnostics"][0]["code"],
+        "nara.shot.invalid_helper_report"
+    );
+
+    #[cfg(unix)]
+    {
+        let ready = root.join("wait.ready");
+        fs::remove_file(&ready).unwrap();
+        let mut process = shot("wait.png")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !ready.exists() {
+            process.kill().unwrap();
+            process.wait().unwrap();
+            panic!("capture fixture did not start");
+        }
+        assert_eq!(
+            unsafe { libc::kill(process.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let result = process.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(130));
+        assert_eq!(
+            payload(&result, false)["diagnostics"][0]["code"],
+            "nara.shot.interrupted"
+        );
+    }
+
+    let mut process = shot("logs.png")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while process.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            process.kill().unwrap();
+            process.wait().unwrap();
+            panic!("capture blocked on stderr");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let result = process.wait_with_output().unwrap();
+    assert_eq!(
+        payload(&result, false)["diagnostics"][0]["code"],
+        "nara.shot.fixture"
     );
 }
 

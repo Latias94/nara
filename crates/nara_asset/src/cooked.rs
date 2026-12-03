@@ -201,13 +201,19 @@ impl NpakArchive {
                 io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file").into(),
             );
         }
-        let mut file = File::open(path)?;
+        Self::from_file(File::open(path)?)
+    }
+
+    /// Parses the directory of an already opened file and retains it for product reads.
+    #[cfg(any(unix, windows))]
+    pub fn from_file(mut file: File) -> Result<Self, NpakError> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(
                 io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file").into(),
             );
         }
+        file.seek(SeekFrom::Start(0))?;
         let entries = read_toc(&mut file, metadata.len())?;
         Ok(Self {
             entries,

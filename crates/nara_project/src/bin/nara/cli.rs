@@ -17,8 +17,10 @@ use std::{
 use serde::Serialize;
 
 #[cfg(feature = "delivery")]
-use nara_project::workflow::delivery::{
-    DeliveryError, DeliveryReport, cook_project, export_project_for_target,
+use nara_project::workflow::{
+    delivery::{DeliveryError, DeliveryReport, cook_project, export_project_for_target},
+    diagnostics::collect_build_diagnostics,
+    shot::capture_project,
 };
 use nara_project::{
     play::{
@@ -31,6 +33,7 @@ use nara_project::{
         diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity},
         inspect::{InspectError, inspect_asset, inspect_project, inspect_scene},
         read_schema_cache, refresh_schema_interruptible,
+        replay::{ReplayOutcome, compare_logs, run_project},
     },
 };
 
@@ -47,6 +50,8 @@ Usage:
   nara inspect <project> [--scene <path|uuid> | --asset <path|uuid>] [--json]
   nara schema <project> [--trusted]
   nara play <project> --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
+  nara replay compare <expected.json> <actual.json> [--json]
+  nara replay <project> --trusted --log <expected.json> [--bin <name>] [--features <list>] [--release] [--json] [-- <game args>]
 
 New creates a 2D starter by default.
 Check validates project manifests, discovers missing sidecars, and reports model remap diagnostics.
@@ -61,6 +66,10 @@ declared required features. Trusted commands can execute project code.
 const DELIVERY_HELP: &str = "
 Delivery:
   nara cook <project> [--trusted] [--json]
+  nara shot <project> --out <image.png> [--scene <path|uuid>] [--archive <path.npak> | --cook [--trusted]] [--helper <path>] [--timeout-secs <seconds>] [--json]
+    Capture options: --width, --height, --steps, --frames, --fixed-dt-ms, --camera-3d,
+    --camera-2d, --default-light, --color-conversion, --backend, --compare,
+    --channel-tolerance, --max-channel-diff, --max-mean-abs-error, --max-outlier-ratio.
   nara export <project> [--target <host|web>] --out <new directory> --trusted [--json]
 
 Cook uses the last compatible Schema cache unless --trusted refreshes it.
@@ -185,6 +194,74 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             options,
             game_args,
         } => return play(&project, &options, &game_args),
+        Command::ReplayCompare {
+            expected,
+            actual,
+            json,
+        } => return show_replay(&compare_logs(&expected, &actual), json),
+        Command::Replay {
+            project,
+            log,
+            options,
+            trust,
+            json,
+        } => {
+            let interrupted = watch_interrupt()?;
+            let console = WorkflowConsole::start()?;
+            let report = run_project(
+                &project,
+                &log,
+                &options,
+                trust,
+                || interrupted.load(Ordering::Relaxed),
+                |event| console.build(event),
+                |line| console.stderr(line),
+            );
+            if json {
+                let result = show_replay(&report, true);
+                console.finish_bounded(&interrupted);
+                return result;
+            }
+            console.finish(&interrupted);
+            return show_replay(&report, json);
+        }
+        #[cfg(feature = "delivery")]
+        Command::Shot {
+            project,
+            options,
+            json,
+        } => {
+            let interrupted = watch_interrupt()?;
+            let console = WorkflowConsole::start()?;
+            let report = capture_project(
+                &project,
+                &options,
+                || interrupted.load(Ordering::Relaxed),
+                |event| console.build(event),
+                |line| console.stderr(line),
+            );
+            if json {
+                let result = write_json(&report);
+                console.finish_bounded(&interrupted);
+                result?;
+            } else {
+                console.finish(&interrupted);
+                print_diagnostics(&report.diagnostics)?;
+                if let Some(out) = report
+                    .metadata
+                    .get("out")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    writeln!(
+                        io::stdout().lock(),
+                        "Captured {} × {} to {out}.",
+                        report.metadata["width"],
+                        report.metadata["height"]
+                    )?;
+                }
+            }
+            return Ok(operation_exit(report.ok, report.interrupted));
+        }
         #[cfg(feature = "delivery")]
         Command::Cook {
             project,
@@ -218,6 +295,32 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn show_replay(outcome: &ReplayOutcome, json: bool) -> Result<ExitCode, Box<dyn Error>> {
+    if json {
+        write_json(outcome)?;
+    } else {
+        print_diagnostics(&outcome.diagnostics)?;
+        if outcome.ok {
+            writeln!(
+                io::stdout().lock(),
+                "Replay matched {} fixed ticks.",
+                outcome.report.verified_ticks
+            )?;
+        }
+    }
+    Ok(operation_exit(outcome.ok, outcome.interrupted))
+}
+
+fn operation_exit(ok: bool, interrupted: bool) -> ExitCode {
+    if interrupted {
+        ExitCode::from(130)
+    } else if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 #[derive(Serialize)]
@@ -419,14 +522,6 @@ fn deliver(
     Ok(ExitCode::SUCCESS)
 }
 
-#[cfg(feature = "delivery")]
-fn collect_build_diagnostics(diagnostic: &BuildDiagnostic, diagnostics: &mut Vec<Diagnostic>) {
-    diagnostics.push(Diagnostic::from(diagnostic));
-    for child in &diagnostic.children {
-        collect_build_diagnostics(child, diagnostics);
-    }
-}
-
 fn play(
     project: &Path,
     options: &PlayOptions,
@@ -533,6 +628,11 @@ impl WorkflowConsole {
         self.send(ConsoleEvent::Game(line));
     }
 
+    fn stderr(&self, mut line: OutputLine) {
+        line.stream = OutputStream::Stderr;
+        self.game(line);
+    }
+
     fn send(&self, event: ConsoleEvent) {
         if matches!(self.sender.try_send(event), Err(TrySendError::Full(_))) {
             self.omitted.fetch_add(1, Ordering::Relaxed);
@@ -540,8 +640,20 @@ impl WorkflowConsole {
     }
 
     fn finish(self, interrupted: &AtomicBool) {
+        self.drain(interrupted, None);
+    }
+
+    fn finish_bounded(self, interrupted: &AtomicBool) {
+        self.drain(interrupted, Some(Duration::from_millis(150)));
+    }
+
+    fn drain(self, interrupted: &AtomicBool, timeout: Option<Duration>) {
         drop(self.sender);
-        while !self.writer.is_finished() && !interrupted.load(Ordering::Relaxed) {
+        let started = std::time::Instant::now();
+        while !self.writer.is_finished()
+            && !interrupted.load(Ordering::Relaxed)
+            && timeout.is_none_or(|timeout| started.elapsed() < timeout)
+        {
             thread::sleep(Duration::from_millis(10));
         }
         if self.writer.is_finished() {

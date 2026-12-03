@@ -3,9 +3,14 @@ use std::{
     path::PathBuf,
 };
 
-use nara_project::workflow::StarterTemplate;
 #[cfg(feature = "delivery")]
-use nara_project::workflow::delivery::ExportTarget;
+use nara_core::visual_verification::CaptureSettings;
+use nara_project::workflow::{ProjectTrust, StarterTemplate, replay::ReplayRunOptions};
+#[cfg(feature = "delivery")]
+use nara_project::workflow::{
+    delivery::ExportTarget,
+    shot::{ArchiveSelection, ShotOptions},
+};
 
 #[derive(Debug)]
 pub(super) enum Command {
@@ -34,6 +39,24 @@ pub(super) enum Command {
         project: PathBuf,
         options: PlayOptions,
         game_args: Vec<OsString>,
+    },
+    ReplayCompare {
+        expected: PathBuf,
+        actual: PathBuf,
+        json: bool,
+    },
+    Replay {
+        project: PathBuf,
+        log: PathBuf,
+        options: ReplayRunOptions,
+        trust: ProjectTrust,
+        json: bool,
+    },
+    #[cfg(feature = "delivery")]
+    Shot {
+        project: PathBuf,
+        options: ShotOptions,
+        json: bool,
     },
     #[cfg(feature = "delivery")]
     Cook {
@@ -65,14 +88,19 @@ pub(super) struct PlayOptions {
 }
 
 fn supports_json(command: &str) -> bool {
-    matches!(command, "check" | "inspect" | "cook" | "export")
+    matches!(command, "check" | "inspect" | "replay")
+        || cfg!(feature = "delivery") && matches!(command, "cook" | "export" | "shot")
 }
 
 pub(super) fn requests_json(arguments: &[OsString]) -> bool {
     let Some((command, options)) = arguments.split_first() else {
         return false;
     };
-    command.to_str().is_some_and(supports_json) && options.iter().any(|option| option == "--json")
+    command.to_str().is_some_and(supports_json)
+        && options
+            .iter()
+            .take_while(|option| *option != "--")
+            .any(|option| option == "--json")
 }
 
 pub(super) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
@@ -84,9 +112,9 @@ pub(super) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Com
     match command {
         "-h" | "--help" | "help" if arguments.next().is_none() => return Ok(Command::Help),
         "-V" | "--version" if arguments.next().is_none() => return Ok(Command::Version),
-        "new" | "check" | "inspect" | "schema" | "play" => {}
+        "new" | "check" | "inspect" | "schema" | "play" | "replay" => {}
         #[cfg(feature = "delivery")]
-        "cook" | "export" => {}
+        "cook" | "export" | "shot" => {}
         _ => return Err(format!("unknown command {command:?}")),
     }
     let path = path_arg(
@@ -121,12 +149,118 @@ pub(super) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Com
             refresh: optional_flag(arguments, "--trusted")?,
         }),
         "play" => parse_play(path, arguments),
+        "replay" => parse_replay(path, arguments),
+        #[cfg(feature = "delivery")]
+        "shot" => parse_shot(path, arguments),
         #[cfg(feature = "delivery")]
         "cook" => parse_cook(path, arguments),
         #[cfg(feature = "delivery")]
         "export" => parse_export(path, arguments),
         _ => Err(format!("unknown command {command:?}")),
     }
+}
+
+fn parse_replay(
+    project: PathBuf,
+    mut arguments: impl Iterator<Item = OsString>,
+) -> Result<Command, String> {
+    if project.as_os_str() == "compare" {
+        return Ok(Command::ReplayCompare {
+            expected: value_path(&mut arguments, "expected replay log")?,
+            actual: value_path(&mut arguments, "actual replay log")?,
+            json: optional_flag(arguments, "--json")?,
+        });
+    }
+    let mut trust = ProjectTrust::Untrusted;
+    let mut log = None;
+    let mut json = false;
+    let mut options = ReplayRunOptions::default();
+    while let Some(option) = arguments.next() {
+        match option.to_str() {
+            Some("--trusted") if trust == ProjectTrust::Untrusted => trust = ProjectTrust::Trusted,
+            Some("--json") if !json => json = true,
+            Some("--log") if log.is_none() => log = Some(value_path(&mut arguments, "--log")?),
+            Some("--release") if !options.release => options.release = true,
+            Some("--bin") if options.binary.is_none() => {
+                options.binary = Some(text_arg(&mut arguments, "--bin")?)
+            }
+            Some("--features") => push_features(&mut options.features, &mut arguments)?,
+            Some("--") => {
+                options.arguments = arguments.collect();
+                break;
+            }
+            _ => return Err(unknown_option(&option)),
+        }
+    }
+    Ok(Command::Replay {
+        project,
+        log: log.ok_or("replay requires --log <expected.json>")?,
+        options,
+        trust,
+        json,
+    })
+}
+
+#[cfg(feature = "delivery")]
+fn parse_shot(
+    project: PathBuf,
+    mut arguments: impl Iterator<Item = OsString>,
+) -> Result<Command, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut scene, mut out, mut archive, mut helper) = (None, None, None, None);
+    let mut settings = CaptureSettings::default();
+    let mut timeout_secs = 120;
+    while let Some(option) = arguments.next() {
+        let flag = option.to_str().ok_or_else(|| unknown_option(&option))?;
+        if !seen.insert(flag.to_owned()) {
+            return Err(unknown_option(&option));
+        }
+        match flag {
+            "--cook" | "--trusted" | "--json" => {}
+            "--scene" => scene = Some(text_arg(&mut arguments, flag)?),
+            "--out" => out = Some(value_path(&mut arguments, flag)?),
+            "--archive" => archive = Some(value_path(&mut arguments, flag)?),
+            "--helper" => helper = Some(value_path(&mut arguments, flag)?),
+            "--timeout-secs" => {
+                timeout_secs = text_arg(&mut arguments, flag)?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|seconds| (1..=3600).contains(seconds))
+                    .ok_or("--timeout-secs requires an integer in 1..=3600")?;
+            }
+            _ => settings.parse_option(flag, &mut arguments)?,
+        }
+    }
+    let cook = seen.contains("--cook");
+    let trusted = seen.contains("--trusted");
+    if cook && archive.is_some() {
+        return Err("--archive and --cook are mutually exclusive".into());
+    }
+    if trusted && !cook {
+        return Err("--trusted requires --cook for nara shot".into());
+    }
+    settings.validate()?;
+    let archive = match archive {
+        Some(path) => ArchiveSelection::Explicit(path),
+        None if cook => ArchiveSelection::Cook(if trusted {
+            ProjectTrust::Trusted
+        } else {
+            ProjectTrust::Untrusted
+        }),
+        None => ArchiveSelection::Existing,
+    };
+    Ok(Command::Shot {
+        project,
+        options: ShotOptions {
+            scene,
+            out: out.ok_or("shot requires --out <image.png>")?,
+            archive,
+            helper,
+            settings,
+            timeout: std::time::Duration::from_secs(timeout_secs),
+        },
+        json: seen.contains("--json"),
+    })
 }
 
 fn optional_flag(
@@ -285,15 +419,7 @@ fn parse_play(
                 options.binary = Some(text_arg(&mut arguments, "--bin")?)
             }
             Some("--features") => {
-                let list = text_arg(&mut arguments, "--features")?;
-                for feature in list.split(',').map(str::trim) {
-                    if feature.is_empty() {
-                        return Err(
-                            "--features requires a comma-separated list of feature names".into(),
-                        );
-                    }
-                    options.features.push(feature.to_owned());
-                }
+                push_features(&mut options.features, &mut arguments)?;
             }
             Some("--") => {
                 game_args = arguments.collect();
@@ -310,6 +436,19 @@ fn parse_play(
         options,
         game_args,
     })
+}
+
+fn push_features(
+    features: &mut Vec<String>,
+    arguments: &mut impl Iterator<Item = OsString>,
+) -> Result<(), String> {
+    for feature in text_arg(arguments, "--features")?.split(',').map(str::trim) {
+        if feature.is_empty() {
+            return Err("--features requires a comma-separated list of feature names".into());
+        }
+        features.push(feature.to_owned());
+    }
+    Ok(())
 }
 
 fn require_end(mut arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
@@ -335,6 +474,19 @@ fn text_arg(arguments: &mut impl Iterator<Item = OsString>, label: &str) -> Resu
         .and_then(|value| value.into_string().ok())
         .filter(|value| !value.is_empty() && !value.starts_with('-'))
         .ok_or_else(|| format!("missing or invalid value for {label}"))
+}
+
+fn value_path(
+    arguments: &mut impl Iterator<Item = OsString>,
+    label: &str,
+) -> Result<PathBuf, String> {
+    path_arg(arguments, label).and_then(|path| {
+        if path.as_os_str().as_encoded_bytes().starts_with(b"--") {
+            Err(format!("missing value for {label}"))
+        } else {
+            Ok(path)
+        }
+    })
 }
 
 fn unknown_option(option: &OsStr) -> String {

@@ -1,4 +1,5 @@
 use std::{
+    env,
     ffi::{OsStr, OsString, c_void},
     io::{self, PipeReader, PipeWriter, Read},
     mem::{offset_of, size_of, size_of_val},
@@ -27,12 +28,12 @@ use windows_sys::Win32::{
         },
         Pipes::PeekNamedPipe,
         Threading::{
-            CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
-            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-            InitializeProcThreadAttributeList, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-            UpdateProcThreadAttribute, WaitForSingleObject,
+            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+            INFINITE, InitializeProcThreadAttributeList, OpenProcess,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTF_USESTDHANDLES,
+            STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute, WaitForSingleObject,
         },
     },
 };
@@ -175,6 +176,7 @@ pub(super) fn spawn(
     directory: &Path,
     executable: &Path,
     arguments: &[OsString],
+    environment: &[(&str, &OsStr)],
     stdin: PipeReader,
     stdout: PipeWriter,
     stderr: PipeWriter,
@@ -182,6 +184,9 @@ pub(super) fn spawn(
     let application = wide(executable.as_os_str())?;
     let directory = wide(directory.as_os_str())?;
     let mut command_line = encode_command_line(executable, arguments)?;
+    let environment = (!environment.is_empty())
+        .then(|| environment_block(environment))
+        .transpose()?;
     let job = create_job()?;
     let inherited = [
         stdin.as_raw_handle(),
@@ -215,8 +220,10 @@ pub(super) fn spawn(
             null(),
             null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
-            null(),
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            environment
+                .as_ref()
+                .map_or(null(), |block| block.as_ptr().cast()),
             directory.as_ptr(),
             &startup.StartupInfo,
             &mut information,
@@ -235,6 +242,32 @@ pub(super) fn spawn(
         leader,
         terminating_members: Vec::new(),
     })
+}
+
+fn environment_block(overrides: &[(&str, &OsStr)]) -> io::Result<Vec<u16>> {
+    let mut variables: Vec<_> = env::vars_os()
+        .filter(|(name, _)| {
+            !overrides
+                .iter()
+                .any(|(key, _)| name.eq_ignore_ascii_case(key))
+        })
+        .collect();
+    variables.extend(
+        overrides
+            .iter()
+            .map(|(key, value)| (OsString::from(key), value.to_os_string())),
+    );
+    variables.sort_by_cached_key(|(name, _)| {
+        name.to_ascii_uppercase().encode_wide().collect::<Vec<_>>()
+    });
+    let mut block = Vec::new();
+    for (mut name, value) in variables {
+        name.push("=");
+        name.push(value);
+        block.extend(wide(&name)?);
+    }
+    block.push(0);
+    Ok(block)
 }
 
 pub(super) fn read_pipe(reader: &mut PipeReader, buffer: &mut [u8]) -> io::Result<usize> {

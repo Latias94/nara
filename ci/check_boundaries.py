@@ -74,7 +74,7 @@ def check_rust_sources():
     )
     files = subprocess.check_output(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-         "src", "crates", "examples", "reference-game", "reference-game-3d", "tests"],
+         "src", "crates", "examples", "reference-game", "reference-game-3d", "tests", "tools"],
         encoding="utf-8",
     ).split("\0")
     for path in sorted(set(files)):
