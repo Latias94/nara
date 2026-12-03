@@ -1,5 +1,7 @@
 //! Shared engine primitives that are independent from ECS and rendering.
 
+#[cfg(all(feature = "dev-channel", any(unix, windows)))]
+pub mod dev_channel;
 pub mod diagnostic;
 mod geometry;
 pub mod identity;

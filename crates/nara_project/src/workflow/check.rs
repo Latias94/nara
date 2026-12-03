@@ -103,6 +103,8 @@ pub struct CargoPackage {
     package: Package,
     #[serde(default, rename = "bin")]
     targets: Vec<Binary>,
+    #[serde(default)]
+    features: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl CargoPackage {
@@ -123,6 +125,10 @@ impl CargoPackage {
             .iter()
             .find(|target| target.name == binary)
             .map_or(&[], |target| &target.required_features)
+    }
+
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.features.contains_key(name)
     }
 
     #[cfg(feature = "delivery")]

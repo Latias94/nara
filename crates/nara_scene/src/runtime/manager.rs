@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound::{Excluded, Included, Unbounded},
+};
 
 use bevy_ecs::{
     entity::EntityHashSet,
@@ -499,10 +502,41 @@ impl SceneManager {
             return None;
         }
         let &entity = self.entities(address.instance)?.get(&address.entity)?;
-        let entry = world.get_entity(entity).ok()?;
-        (entry.get::<SceneMember>() == Some(&SceneMember(address.instance))
-            && entry.get::<SceneEntityIdentity>()?.0 == address)
-            .then_some(entity)
+        has_live_identity(world, address, entity).then_some(entity)
+    }
+
+    pub(super) fn live_entities_after<'a>(
+        &'a self,
+        world: &'a World,
+        instance: Option<SceneInstanceId>,
+        after: Option<LiveEntityAddress>,
+    ) -> impl Iterator<Item = (LiveEntityAddress, Entity)> + 'a {
+        let first = instance.max(after.map(|cursor| cursor.instance));
+        let last = instance.map_or(Unbounded, Included);
+        let in_range = instance.is_none_or(|instance| first <= Some(instance));
+        let instances = (self.world == Some(world.id()) && in_range).then(|| {
+            self.instances
+                .range((first.map_or(Unbounded, Included), last))
+        });
+        instances
+            .into_iter()
+            .flatten()
+            .filter(|(_, entry)| entry.state == SceneLoadState::Ready)
+            .flat_map(move |(&instance, entry)| {
+                let lower = after
+                    .filter(|cursor| cursor.instance == instance)
+                    .map_or(Unbounded, |cursor| Excluded(cursor.entity));
+                entry
+                    .entities
+                    .range((lower, Unbounded))
+                    .filter_map(move |(&uuid, &entity)| {
+                        let address = LiveEntityAddress {
+                            instance,
+                            entity: uuid,
+                        };
+                        has_live_identity(world, address, entity).then_some((address, entity))
+                    })
+            })
     }
 
     #[must_use]
@@ -517,6 +551,15 @@ impl SceneManager {
         let entry = self.instances.get(&instance)?;
         (entry.state == SceneLoadState::Ready).then_some(&entry.entities)
     }
+}
+
+fn has_live_identity(world: &World, address: LiveEntityAddress, entity: Entity) -> bool {
+    world.get_entity(entity).is_ok_and(|entry| {
+        entry.get::<SceneMember>() == Some(&SceneMember(address.instance))
+            && entry
+                .get::<SceneEntityIdentity>()
+                .is_some_and(|identity| identity.0 == address)
+    })
 }
 
 /// Immediately loads and activates an entry scene during app setup. A validation or loading error

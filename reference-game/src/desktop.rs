@@ -34,7 +34,7 @@ use crate::{
     simulation::{ArenaInstance, GameplayActive, gameplay_active},
 };
 
-#[cfg(all(feature = "source", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "editor-play", any(unix, windows)))]
 mod editor_play;
 mod fonts;
 mod hud;
@@ -193,7 +193,7 @@ fn install_cooked(
     Ok(())
 }
 
-#[cfg(all(feature = "source", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "editor-play", any(unix, windows)))]
 pub fn run_editor_play(scene_path: &Path) -> Result<(), Box<dyn Error>> {
     let mut app = desktop_app(false, None)?;
     app.insert_resource(Campaign::default())?;

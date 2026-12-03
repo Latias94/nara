@@ -130,6 +130,37 @@ fn load_pair(world: &mut World, source: &RuntimeAssetSource) -> [Handle<Vec<u8>>
 }
 
 #[test]
+fn product_overlay_keeps_import_watching_for_siblings_and_pins_its_override() {
+    let (_project, entry, source) = project(compound_registry(), b"saved|first");
+    let id = ENTRY.parse().unwrap();
+    let replacement = AssetProductRef::primary(id);
+    let watch_root = source
+        .project_import_watch_root()
+        .map(|(project, root)| (project.to_owned(), root.to_owned()));
+    let source = source.with_product_overrides(
+        [(replacement, NpakEntryKind::Raw, b"snapshot".to_vec())],
+        None,
+    );
+    assert_eq!(
+        source.project_import_watch_root(),
+        watch_root
+            .as_ref()
+            .map(|(project, root)| (project.as_path(), root.as_str()))
+    );
+    let mut app = app(&source, BytesLoader);
+    let world = app.world_mut().unwrap();
+    let [snapshot, sibling] = load_pair(world, &source);
+    let assets = world.resource::<Assets<Vec<u8>>>();
+    assert_eq!(assets.get(snapshot).unwrap(), b"snapshot");
+    assert_eq!(assets.get(sibling).unwrap(), b"first");
+    fs::write(entry, b"edited|second").unwrap();
+    refresh_project_import(world, &source, id).unwrap();
+    let assets = world.resource::<Assets<Vec<u8>>>();
+    assert_eq!(assets.get(snapshot).unwrap(), b"snapshot");
+    assert_eq!(assets.get(sibling).unwrap(), b"second");
+}
+
+#[test]
 fn publishing_bytes_prepared_for_another_mount_drops_their_watch_inputs() {
     let (old_project, _, old) = project(compound_registry(), b"old");
     let (_new_project, _, new) = project(compound_registry(), b"new");

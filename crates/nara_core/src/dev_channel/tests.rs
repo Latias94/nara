@@ -1,0 +1,280 @@
+use super::handshake::{AUTH_TIMEOUT, MAGIC, PROOF_BYTES};
+use super::*;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn wait_for_frame(
+    mut poll: impl FnMut() -> io::Result<Option<DevChannelFrame>>,
+) -> DevChannelFrame {
+    let start = Instant::now();
+    loop {
+        if let Some(frame) = poll().unwrap() {
+            return frame;
+        }
+        assert!(
+            start.elapsed() < TEST_TIMEOUT,
+            "no development channel frame arrived"
+        );
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+#[test]
+fn wrong_token_and_incomplete_handshake_leave_room_for_the_real_peer() {
+    let mut host = DevChannelHost::bind().unwrap();
+    let mut bootstrap = Vec::new();
+    host.write_bootstrap(&mut bootstrap).unwrap();
+    assert_eq!(bootstrap.len(), TOKEN_LINE_BYTES);
+    assert_eq!(bootstrap.last(), Some(&b'\n'));
+    assert_eq!(
+        host.write_bootstrap(Vec::new()).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+
+    let mut wrong = TcpStream::connect(host.address()).unwrap();
+    wrong.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    let mut wrong_handshake = [0; MAGIC.len() + PROOF_BYTES];
+    wrong_handshake[..MAGIC.len()].copy_from_slice(MAGIC);
+    wrong_handshake[MAGIC.len()..]
+        .copy_from_slice(&read_token(bootstrap.as_slice()).unwrap()[..PROOF_BYTES]);
+    wrong_handshake[MAGIC.len()] ^= 1;
+    wrong.write_all(&wrong_handshake).unwrap();
+    assert_eq!(wrong.read(&mut [0]).unwrap(), 0);
+    assert!(host.try_recv().unwrap().is_none());
+
+    let mut partial = TcpStream::connect(host.address()).unwrap();
+    partial.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    partial.write_all(MAGIC).unwrap();
+    let stalled: Vec<_> = (0..8)
+        .map(|_| TcpStream::connect(host.address()).unwrap())
+        .collect();
+    let started = Instant::now();
+    let client = DevChannelClient::connect(host.address(), bootstrap.as_slice()).unwrap();
+    assert!(started.elapsed() < AUTH_TIMEOUT);
+    client
+        .sender()
+        .send_frame(DevControlEvent::Ready.into_frame(0))
+        .unwrap();
+    let ready = wait_for_frame(|| host.try_recv());
+    assert_eq!(
+        DevControlEvent::from_frame(&ready).unwrap(),
+        DevControlEvent::Ready
+    );
+    assert_eq!(partial.read(&mut [0]).unwrap(), 0);
+    drop(stalled);
+    assert!(TcpStream::connect_timeout(&host.address(), TEST_TIMEOUT).is_err());
+}
+
+#[test]
+fn client_rejects_a_listener_without_the_host_proof() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let rogue = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut proof = [0; MAGIC.len() + PROOF_BYTES];
+        stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        stream.read_exact(&mut proof).unwrap();
+        assert_eq!(&proof[..4], MAGIC);
+        assert_eq!(proof[4..], [0x12; PROOF_BYTES]);
+        stream.write_all(&proof).unwrap();
+    });
+    let bootstrap = format!("{}{}\n", "12".repeat(PROOF_BYTES), "34".repeat(PROOF_BYTES));
+    let result = DevChannelClient::connect(address, bootstrap.as_bytes());
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+    rogue.join().unwrap();
+}
+
+#[test]
+fn control_telemetry_and_plugin_requests_share_one_connection() {
+    let mut host = DevChannelHost::bind().unwrap();
+    let mut bootstrap = Vec::new();
+    host.write_bootstrap(&mut bootstrap).unwrap();
+    let client = DevChannelClient::connect(host.address(), bootstrap.as_slice()).unwrap();
+    let game_sender = client.sender();
+    assert_eq!(
+        game_sender
+            .send_frame(DevControlEvent::Ready.into_frame(0))
+            .unwrap(),
+        1
+    );
+    wait_for_frame(|| host.try_recv());
+
+    let pause_sequence = host
+        .send_frame(DevControlCommand::Pause.into_frame())
+        .unwrap();
+    let plugin_sequence = host
+        .send_frame(DevChannelFrame::request(
+            "pilot.pose_3d-raw",
+            DevFrameEncoding::Json,
+            b"[4,2]".to_vec(),
+        ))
+        .unwrap();
+    let pause = wait_for_frame(|| client.try_recv());
+    assert_eq!(
+        DevControlCommand::from_frame(&pause).unwrap(),
+        DevControlCommand::Pause
+    );
+    let plugin = wait_for_frame(|| client.try_recv());
+    assert_eq!(plugin.sequence, pause.sequence + 1);
+    assert_eq!(plugin.encoding, DevFrameEncoding::Json);
+    assert_eq!(plugin.payload, b"[4,2]");
+
+    let telemetry = DevTelemetrySample {
+        frame_index: 12,
+        fixed_tick: 34,
+        paused: true,
+        frame_dt_ms: 16.0,
+    };
+    assert_eq!(game_sender.send_frame(telemetry.into_frame()).unwrap(), 2);
+    game_sender
+        .send_frame(DevControlEvent::Paused.into_frame(pause.sequence))
+        .unwrap();
+    game_sender
+        .send_frame(DevChannelFrame::ack(
+            plugin.sequence,
+            plugin.topic,
+            DevFrameEncoding::Binary,
+            vec![4, 2],
+        ))
+        .unwrap();
+    let mut frames = (0..3)
+        .map(|_| wait_for_frame(|| host.try_recv()))
+        .collect::<Vec<_>>();
+    let paused = frames.remove(
+        frames
+            .iter()
+            .position(|frame| frame.topic == TOPIC_CONTROL)
+            .unwrap(),
+    );
+    assert_eq!(paused.sequence, pause_sequence);
+    assert_eq!(
+        DevControlEvent::from_frame(&paused).unwrap(),
+        DevControlEvent::Paused
+    );
+    let sample = frames.remove(
+        frames
+            .iter()
+            .position(|frame| frame.topic == TOPIC_TELEMETRY)
+            .unwrap(),
+    );
+    assert_eq!(DevTelemetrySample::from_frame(&sample).unwrap(), telemetry);
+    let plugin = frames.pop().unwrap();
+    assert_eq!(
+        plugin,
+        DevChannelFrame::ack(
+            plugin_sequence,
+            "pilot.pose_3d-raw",
+            DevFrameEncoding::Binary,
+            vec![4, 2]
+        )
+    );
+
+    let sender = game_sender.clone();
+    drop(host);
+    let start = Instant::now();
+    loop {
+        match client.try_recv() {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+            Ok(None) => {}
+            result => panic!("unexpected frame after host closed: {result:?}"),
+        }
+        assert!(
+            start.elapsed() < TEST_TIMEOUT,
+            "client did not detect disconnect"
+        );
+        thread::sleep(POLL_INTERVAL);
+    }
+    drop(client);
+    assert_eq!(
+        sender
+            .send_frame(DevControlEvent::Ready.into_frame(0))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
+fn endpoints_reject_invalid_bootstraps_and_frame_lengths() {
+    let not_loopback = "192.0.2.1:43210".parse().unwrap();
+    assert!(
+        matches!(DevChannelClient::connect(not_loopback, &[][..]), Err(error) if error.kind() == io::ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        read_token(&[b'a'; 64][..]).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    let oversized_token = [b'a'; TOKEN_LINE_BYTES + 1];
+    assert_eq!(
+        read_token(oversized_token.as_slice()).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    for line_ending in ["\n", "\r\n"] {
+        let (mut read, mut write) = io::pipe().unwrap();
+        write
+            .write_all(format!("{}{line_ending}", "aB".repeat(TOKEN_BYTES)).as_bytes())
+            .unwrap();
+        let worker = thread::spawn(move || read_token(&mut read));
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(POLL_INTERVAL);
+        }
+        let finished_with_open_pipe = worker.is_finished();
+        drop(write);
+        assert_eq!(worker.join().unwrap().unwrap(), [0xab; TOKEN_BYTES]);
+        assert!(finished_with_open_pipe);
+    }
+
+    let mut frame =
+        DevChannelFrame::ack(42, "test.topic", DevFrameEncoding::Json, b"null".to_vec());
+    let mut bytes = Vec::new();
+    frame.write(&mut bytes).unwrap();
+    assert_eq!(
+        &bytes[..16],
+        &[26, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 10, 0, 5, 0]
+    );
+    assert_eq!(
+        DevChannelFrame::read(&mut bytes.as_slice()).unwrap(),
+        Some(frame.clone())
+    );
+    for (index, invalid) in [(12, 129), (14, 6), (15, 1), (16, b'.'), (25, b'/')] {
+        let mut bad = bytes.clone();
+        bad[index] = invalid;
+        assert_eq!(
+            DevChannelFrame::read(&mut bad.as_slice())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    for length in [12, MAX_DEV_FRAME_BYTES as u32 + 1, u32::MAX] {
+        assert_eq!(
+            DevChannelFrame::read(&mut length.to_le_bytes().as_slice())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    frame.payload.resize(MAX_DEV_FRAME_BYTES, 0);
+    assert_eq!(
+        frame.validate().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn a_full_bridge_payload_fits_with_its_framing() {
+    let frame = DevChannelFrame::ack(
+        1,
+        TOPIC_BRIDGE,
+        DevFrameEncoding::Binary,
+        vec![0; MAX_DEV_PAYLOAD_BYTES],
+    );
+    frame.validate().unwrap();
+    let mut encoded = Vec::new();
+    frame.write(&mut encoded).unwrap();
+    assert_eq!(
+        DevChannelFrame::read(&mut encoded.as_slice()).unwrap(),
+        Some(frame)
+    );
+}

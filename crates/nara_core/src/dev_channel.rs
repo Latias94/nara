@@ -1,0 +1,445 @@
+//! Authenticated, single-peer loopback transport for native development sessions.
+
+mod handshake;
+mod lanes;
+mod wire;
+
+use std::{
+    env,
+    io::{self, IsTerminal, Read, Write},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use handshake::{TOKEN_BYTES, TOKEN_LINE_BYTES, accept_peer, authenticate_host, read_token};
+use lanes::{Lane, Lanes, ORDER_CAPACITY};
+
+pub use wire::{
+    DevChannelFrame, DevControlCommand, DevControlEvent, DevFrameEncoding, DevFrameKind,
+    DevTelemetrySample, MAX_DEV_FRAME_BYTES, MAX_DEV_PAYLOAD_BYTES, TOPIC_BRIDGE, TOPIC_CONTROL,
+    TOPIC_TELEMETRY,
+};
+
+pub const DEV_CHANNEL_ADDR_ENV: &str = "NARA_DEV_CHANNEL_ADDR";
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Owns a fresh loopback listener until exactly one peer authenticates.
+pub struct DevChannelHost {
+    address: SocketAddr,
+    token: Option<[u8; TOKEN_BYTES]>,
+    accepted: Receiver<io::Result<DevChannelClient>>,
+    accept_worker: Option<JoinHandle<()>>,
+    cancel_accept: Arc<AtomicBool>,
+    peer: Option<DevChannelClient>,
+}
+
+impl DevChannelHost {
+    pub fn bind() -> io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = listener.local_addr()?;
+        let mut token = [0; TOKEN_BYTES];
+        getrandom::fill(&mut token).map_err(io::Error::other)?;
+        listener.set_nonblocking(true)?;
+        let (notify, accepted) = mpsc::sync_channel(1);
+        let cancel_accept = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&cancel_accept);
+        let accept_worker = thread::Builder::new()
+            .name("nara-dev-accept".into())
+            .spawn(move || {
+                let result = accept_peer(listener, &token, &cancelled)
+                    .and_then(DevChannelClient::from_stream);
+                let _ = notify.send(result);
+            })?;
+        Ok(Self {
+            address,
+            token: Some(token),
+            accepted,
+            accept_worker: Some(accept_worker),
+            cancel_accept,
+            peer: None,
+        })
+    }
+
+    pub const fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Transfers the one-use token to the child's stdin as a single hex line.
+    /// Pass the owned pipe writer so it closes when this call returns.
+    pub fn write_bootstrap(&mut self, mut output: impl Write) -> io::Result<()> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let token = self.token.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let mut line = [b'\n'; TOKEN_LINE_BYTES];
+        for (byte, pair) in token.iter().zip(line.chunks_exact_mut(2)) {
+            pair[0] = HEX[(byte >> 4) as usize];
+            pair[1] = HEX[(byte & 15) as usize];
+        }
+        output.write_all(&line)?;
+        output.flush()
+    }
+
+    /// Returns `WouldBlock` until the peer has authenticated or if its outbound queue is full.
+    pub fn send_frame(&mut self, frame: DevChannelFrame) -> io::Result<u64> {
+        self.peer()?
+            .ok_or(io::ErrorKind::WouldBlock)?
+            .sender()
+            .send_frame(frame)
+    }
+
+    /// Returns `Ok(None)` when no frame is ready, including while waiting for authentication.
+    pub fn try_recv(&mut self) -> io::Result<Option<DevChannelFrame>> {
+        match self.peer()? {
+            Some(peer) => peer.try_recv(),
+            None => Ok(None),
+        }
+    }
+
+    /// Reports whether a peer has completed authentication, even before sending its first frame.
+    pub fn is_connected(&mut self) -> io::Result<bool> {
+        self.peer().map(|peer| peer.is_some())
+    }
+
+    fn peer(&mut self) -> io::Result<Option<&DevChannelClient>> {
+        if self.peer.is_none() {
+            match self.accepted.try_recv() {
+                Ok(result) => self.peer = Some(result?),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+        Ok(self.peer.as_ref())
+    }
+}
+
+impl Drop for DevChannelHost {
+    fn drop(&mut self) {
+        self.cancel_accept.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.accept_worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Owns a connected endpoint. Dropping it closes the socket and cancels its workers.
+pub struct DevChannelClient {
+    sender: DevChannelSender,
+    link: Arc<Link>,
+    incoming: Lanes<Receiver<DevChannelFrame>>,
+    read_error: Arc<Mutex<Option<io::Error>>>,
+    reader: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl DevChannelClient {
+    /// Connects a supervised game using the address in its environment and its one-use stdin.
+    /// With no address, leaves stdin untouched and returns `None`.
+    pub fn connect_from_env() -> io::Result<Option<Self>> {
+        let Some(address) = env::var_os(DEV_CHANNEL_ADDR_ENV) else {
+            return Ok(None);
+        };
+        let address = address
+            .to_str()
+            .and_then(|text| text.parse().ok())
+            .ok_or_else(|| wire::invalid("invalid development channel address"))?;
+        check_loopback(address)?;
+        let stdin = io::stdin();
+        if stdin.is_terminal() {
+            return Err(wire::invalid(
+                "development channel bootstrap requires piped stdin",
+            ));
+        }
+        Self::connect(address, stdin.lock()).map(Some)
+    }
+
+    /// Reads one bounded token line and mutually authenticates a loopback connection.
+    pub fn connect(address: SocketAddr, bootstrap: impl Read) -> io::Result<Self> {
+        check_loopback(address)?;
+        let token = read_token(bootstrap)?;
+        let mut stream = TcpStream::connect_timeout(&address, WRITE_TIMEOUT)?;
+        authenticate_host(&mut stream, &token)?;
+        Self::from_stream(stream)
+    }
+
+    pub fn sender(&self) -> &DevChannelSender {
+        &self.sender
+    }
+
+    /// Gives controls priority over telemetry and plugin frames. Reports disconnect after the
+    /// queued frames have been read.
+    pub fn try_recv(&self) -> io::Result<Option<DevChannelFrame>> {
+        if let Some(frame) = self.incoming.try_recv() {
+            return Ok(Some(frame));
+        }
+        let mut error = self
+            .read_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match (self.incoming.try_recv(), error.as_mut()) {
+            (Some(frame), _) => Ok(Some(frame)),
+            (None, Some(error)) => Err(std::mem::replace(error, io::ErrorKind::BrokenPipe.into())),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Waits at most `timeout` for earlier queued frames to be written to the socket.
+    pub fn flush(&self, timeout: Duration) -> io::Result<()> {
+        let start = Instant::now();
+        let (notify, flushed) = mpsc::sync_channel(1);
+        let mut message = Outgoing::Flush(notify);
+        loop {
+            let result = self
+                .sender
+                .outgoing
+                .lock()
+                .map_err(|_| io::Error::other("development channel send queue poisoned"))?
+                .enqueue(Lane::Control, message);
+            match result {
+                Ok(()) => break,
+                Err(QueueError::Full(returned)) if start.elapsed() < timeout => {
+                    message = returned;
+                    thread::sleep(POLL_INTERVAL.min(timeout.saturating_sub(start.elapsed())));
+                }
+                Err(QueueError::Full(_)) => return Err(io::ErrorKind::TimedOut.into()),
+                Err(QueueError::Closed) => return Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+        flushed
+            .recv_timeout(timeout.saturating_sub(start.elapsed()))
+            .map_err(|error| {
+                match error {
+                    mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+                    mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
+                }
+                .into()
+            })
+    }
+
+    fn from_stream(stream: TcpStream) -> io::Result<Self> {
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+        let mut input = stream.try_clone()?;
+        let mut output = stream.try_clone()?;
+        let link = Arc::new(Link {
+            stream,
+            closed: AtomicBool::new(false),
+        });
+        let (send, send_queue) = lanes::channels();
+        let (order, ordered) = mpsc::sync_channel(ORDER_CAPACITY);
+        let (recv_queue, incoming) = lanes::channels();
+        let read_error = Arc::new(Mutex::new(None));
+        let writer_link = Arc::clone(&link);
+        let writer = thread::Builder::new()
+            .name("nara-dev-write".into())
+            .spawn(move || {
+                write_outgoing(&mut output, &send_queue, ordered, &writer_link);
+                writer_link.close();
+            })?;
+        let mut client = Self {
+            sender: DevChannelSender {
+                outgoing: Arc::new(Mutex::new(SendQueue {
+                    sequence: 0,
+                    queue: send,
+                    order,
+                })),
+                link: Arc::downgrade(&link),
+            },
+            link: Arc::clone(&link),
+            incoming,
+            read_error: Arc::clone(&read_error),
+            reader: None,
+            writer: Some(writer),
+        };
+        client.reader = Some(thread::Builder::new().name("nara-dev-read".into()).spawn(
+            move || {
+                let error = read_incoming(&mut input, &recv_queue, &link)
+                    .err()
+                    .unwrap_or_else(|| io::ErrorKind::BrokenPipe.into());
+                *read_error.lock().unwrap_or_else(|error| error.into_inner()) = Some(error);
+                link.close();
+            },
+        )?);
+        Ok(client)
+    }
+}
+
+impl Drop for DevChannelClient {
+    fn drop(&mut self) {
+        self.link.close();
+        for worker in [self.reader.take(), self.writer.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn check_loopback(address: SocketAddr) -> io::Result<()> {
+    if address.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "development channel requires a loopback address",
+        ))
+    }
+}
+
+#[derive(Clone)]
+pub struct DevChannelSender {
+    outgoing: Arc<Mutex<SendQueue>>,
+    link: Weak<Link>,
+}
+
+impl DevChannelSender {
+    /// Queues a validated frame without waiting for socket I/O. Events and requests receive
+    /// increasing local sequences. Acknowledgments echo the peer's request sequence.
+    pub fn send_frame(&self, mut frame: DevChannelFrame) -> io::Result<u64> {
+        frame.validate()?;
+        if self
+            .link
+            .upgrade()
+            .is_none_or(|link| link.closed.load(Ordering::Relaxed))
+        {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let mut outgoing = self
+            .outgoing
+            .lock()
+            .map_err(|_| io::Error::other("development channel send queue poisoned"))?;
+        let originates_here = frame.kind != DevFrameKind::Ack;
+        if originates_here {
+            frame.sequence = outgoing
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("development channel sequence exhausted"))?;
+        }
+        let sequence = frame.sequence;
+        outgoing
+            .enqueue(Lane::for_frame(&frame), Outgoing::Frame(frame))
+            .map_err(|error| match error {
+                QueueError::Full(_) => io::ErrorKind::WouldBlock,
+                QueueError::Closed => io::ErrorKind::BrokenPipe,
+            })?;
+        if originates_here {
+            outgoing.sequence = sequence;
+        }
+        Ok(sequence)
+    }
+}
+
+struct Link {
+    stream: TcpStream,
+    closed: AtomicBool,
+}
+
+impl Link {
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::Relaxed) {
+            let _ = self.stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+struct SendQueue {
+    sequence: u64,
+    queue: Lanes<SyncSender<Outgoing>>,
+    order: SyncSender<Lane>,
+}
+
+impl SendQueue {
+    /// Each order entry has a reserved lane slot until the writer takes it.
+    fn enqueue(&self, lane: Lane, message: Outgoing) -> Result<(), QueueError> {
+        self.queue
+            .get(lane)
+            .try_send(message)
+            .map_err(|error| match error {
+                TrySendError::Full(message) => QueueError::Full(message),
+                TrySendError::Disconnected(_) => QueueError::Closed,
+            })?;
+        self.order.try_send(lane).map_err(|_| QueueError::Closed)
+    }
+}
+
+enum QueueError {
+    Full(Outgoing),
+    Closed,
+}
+
+enum Outgoing {
+    Frame(DevChannelFrame),
+    Flush(SyncSender<()>),
+}
+
+fn write_outgoing(
+    stream: &mut TcpStream,
+    outgoing: &Lanes<Receiver<Outgoing>>,
+    order: Receiver<Lane>,
+    link: &Link,
+) {
+    while !link.closed.load(Ordering::Relaxed) {
+        let lane = match order.recv_timeout(POLL_INTERVAL) {
+            Ok(lane) => lane,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        match outgoing.get(lane).try_recv() {
+            Ok(Outgoing::Frame(frame)) => {
+                if frame.write(stream).is_err() {
+                    break;
+                }
+            }
+            Ok(Outgoing::Flush(flushed)) => {
+                let _ = flushed.try_send(());
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn read_incoming(
+    stream: &mut TcpStream,
+    incoming: &Lanes<SyncSender<DevChannelFrame>>,
+    link: &Link,
+) -> io::Result<()> {
+    let mut previous = 0;
+    while let Some(mut frame) = DevChannelFrame::read(stream)? {
+        if frame.kind != DevFrameKind::Ack {
+            if frame.sequence <= previous {
+                return Err(wire::invalid(
+                    "development channel sequence did not increase",
+                ));
+            }
+            previous = frame.sequence;
+        }
+        let lane = Lane::for_frame(&frame);
+        loop {
+            match incoming.get(lane).try_send(frame) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return Ok(()),
+                Err(TrySendError::Full(_)) if lane != Lane::Control => break,
+                Err(TrySendError::Full(returned)) => {
+                    if link.closed.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    frame = returned;
+                    thread::sleep(POLL_INTERVAL);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

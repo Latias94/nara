@@ -40,6 +40,23 @@ def check_game_ui(package, *features):
         raise SystemExit(f"{package} is missing hostless UI packages: {', '.join(missing)}")
 
 
+def check_play_features(*arguments, development=False):
+    graph = subprocess.check_output(
+        ["cargo", "tree", "--locked", "--color=never", "--edges", "normal,build",
+         "--prefix", "none", "--format", "{p}|{f}", *arguments],
+        text=True,
+    )
+    play = {"nara_core/dev-channel", "nara_window/supervised-play"}
+    found = set()
+    for line in graph.splitlines():
+        package, features = line.removesuffix(" (*)").rsplit("|", 1)
+        name = package.split(maxsplit=1)[0]
+        found.update(f"{name}/{feature}" for feature in features.split(","))
+    found &= play
+    if found != (play if development else set()):
+        raise SystemExit(f"Unexpected Play feature graph for {' '.join(arguments)}: {sorted(found)}")
+
+
 def check_locked_versions():
     expected = ("30.0.2", "registry+https://github.com/rust-lang/crates.io-index")
     root = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
@@ -189,6 +206,7 @@ if __name__ == "__main__":
             "nara", re.compile(r"^zstd-sys$"), "--target", "wasm32-unknown-unknown",
             "--no-default-features", "--features", profile,
         )
+        check_play_features("-p", "nara", "--no-default-features", "--features", profile)
     shader_compiler = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
     for profile in ("2d", "3d", "full-2d", "full-3d"):
         check_dependencies(
@@ -201,6 +219,10 @@ if __name__ == "__main__":
             f"nara-{game}", shader_compiler, "--manifest-path", f"{game}/Cargo.toml",
             "--no-default-features", "--features", "desktop", edges="normal",
         )
+        check_play_features("--manifest-path", f"{game}/Cargo.toml", "--no-default-features",
+                            "--features", "desktop")
+        check_play_features("--manifest-path", f"{game}/Cargo.toml", "--no-default-features",
+                            "--features", "editor-play", development=True)
     check_dependencies(
         "nara-shared-viewport", shader_compiler, "--manifest-path", "examples/shared-viewport/Cargo.toml",
         "--all-features", edges="normal",

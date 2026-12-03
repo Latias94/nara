@@ -125,11 +125,13 @@ without a readable baseline at launch, owns the scene rows for that Play session
 materials still follow their project assets. Play keeps progress in memory and leaves the snapshot
 and project assets on disk as supplied by the editor and watcher.
 
-The editor launches `game --editor-play <scene-path>` with piped stdin. It receives
-`NARA_EDITOR ready` after the first frame with world sprites and HUD. Send `pause`, `step`, or `resume`, one
-line at a time. The game replies with `NARA_EDITOR paused`, `NARA_EDITOR stepped`, or
-`NARA_EDITOR running` when the runtime applies that control. A step advances one fixed tick while
-paused. The supervisor owns process termination. Closing a piped stdin also retires the game.
+The editor builds with `editor-play` and launches `game --editor-play <scene-path>` with
+`NARA_DEV_CHANNEL_ADDR`. It delivers the
+one-use authentication token through stdin before closing the pipe. The game announces Ready on
+`nara.control` after the first frame with world sprites and HUD, then acknowledges Pause, Step,
+and Resume when the runtime applies them. A step advances one fixed tick while paused.
+`nara.telemetry` carries timing samples, and the Console streams ordinary game output. The game
+retires when the channel disconnects. The supervisor owns process termination.
 
 Set `NARA_RELOAD_TRACE=1` for measurement. Each changed revision emits `NIGHT_RELAY_RELOAD` with
 its application and native presentation frame indices, plus scene, image, material, audio,

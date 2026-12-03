@@ -3,10 +3,9 @@ use std::path::{self, Path, PathBuf};
 use nara::{
     app::App,
     asset::{
-        AssetLoadError, AssetMeta, AssetPath, AssetPathScope, AssetProductRef, AssetScanMode,
-        AssetSourcePath, ImportContext, ImporterRegistry, NpakEntryKind, ProjectAssetDatabase,
-        RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
-        source::{MemoryAssetSource, ProjectAssetSource, asset_id_path},
+        AssetPathScope, AssetProductRef, AssetScanMode, AssetSourcePath, ImportContext,
+        ImporterRegistry, NpakEntryKind, ProjectAssetDatabase, RuntimeAssetSource,
+        source::ProjectAssetSource,
     },
     audio::register_audio_importer,
     core::{AssetId, vfs::DirAssetSource},
@@ -127,12 +126,17 @@ pub(super) fn mount_snapshot(
     };
     let cooked = cook_flattened_scene(&scene, &schemas)?;
     let nav = bake_recipe_with_scene_overrides(&recipe, &context, &[(ROOM, &scene)])?;
-    let mut files = MemoryAssetSource::new();
-    files.insert(&asset_id_path(scene_id), cooked.bytes)?;
-    files.insert(&asset_id_path(nav_id), nav.encode_cooked())?;
-    let kinds = [
-        (scene_id, NpakEntryKind::Scene),
-        (nav_id, NpakEntryKind::NavMesh),
+    let overrides = [
+        (
+            AssetProductRef::primary(scene_id),
+            NpakEntryKind::Scene,
+            cooked.bytes,
+        ),
+        (
+            AssetProductRef::primary(nav_id),
+            NpakEntryKind::NavMesh,
+            nav.encode_cooked(),
+        ),
     ];
     let archive = archive
         .map(|path| {
@@ -140,12 +144,8 @@ pub(super) fn mount_snapshot(
                 .map_err(|error| format!("could not open {}: {error}", path.display()))
         })
         .transpose()?;
-    Ok(RuntimeAssetSource::new(SnapshotMount {
-        project: open_project_assets(project)?,
-        archive,
-        overlay: RuntimeAssetSource::from_memory_with_kinds(RuntimeAssetMode::Cooked, files, kinds),
-        replaced: kinds.map(|(id, _)| AssetProductRef::primary(id)),
-    }))
+    let project = open_project_assets(project)?;
+    Ok(project.with_product_overrides(overrides, archive))
 }
 
 fn open_project_assets(project: &Path) -> GameResult<RuntimeAssetSource> {
@@ -160,86 +160,6 @@ fn open_project_assets(project: &Path) -> GameResult<RuntimeAssetSource> {
         importers,
         "development",
     )?)
-}
-
-struct SnapshotMount {
-    project: RuntimeAssetSource,
-    archive: Option<RuntimeAssetSource>,
-    overlay: RuntimeAssetSource,
-    replaced: [AssetProductRef; 2],
-}
-
-impl SnapshotMount {
-    fn source(&self, reference: AssetProductRef) -> &dyn RuntimeAssetBackend {
-        if self.replaced.contains(&reference) {
-            return self.overlay.backend();
-        }
-        let project = self.project.backend();
-        match &self.archive {
-            Some(archive) if project.meta(reference.source_id()).is_none() => archive.backend(),
-            _ => project,
-        }
-    }
-}
-
-impl RuntimeAssetBackend for SnapshotMount {
-    fn mode(&self) -> RuntimeAssetMode {
-        self.project.backend().mode()
-    }
-
-    fn read_asset(
-        &self,
-        id: AssetId,
-        expected: Option<NpakEntryKind>,
-    ) -> Result<Vec<u8>, AssetLoadError> {
-        self.source(AssetProductRef::primary(id))
-            .read_asset(id, expected)
-    }
-
-    fn read_product(
-        &self,
-        reference: AssetProductRef,
-        expected: Option<NpakEntryKind>,
-    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-        self.source(reference).read_product(reference, expected)
-    }
-
-    fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
-        self.source(AssetProductRef::primary(id)).kind(id)
-    }
-
-    fn product_kind(
-        &self,
-        reference: AssetProductRef,
-    ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
-        self.source(reference).product_kind(reference)
-    }
-
-    fn validate_kind(
-        &self,
-        id: AssetId,
-        expected: NpakEntryKind,
-    ) -> Result<(), nara::asset::AssetError> {
-        self.source(AssetProductRef::primary(id))
-            .validate_kind(id, expected)
-    }
-
-    fn validate_product_kind(
-        &self,
-        reference: AssetProductRef,
-        expected: NpakEntryKind,
-    ) -> Result<(), nara::asset::AssetError> {
-        self.source(reference)
-            .validate_product_kind(reference, expected)
-    }
-
-    fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {
-        self.project.backend().resolve_path(path)
-    }
-
-    fn meta(&self, id: AssetId) -> Option<AssetMeta> {
-        self.project.backend().meta(id)
-    }
 }
 
 #[cfg(test)]

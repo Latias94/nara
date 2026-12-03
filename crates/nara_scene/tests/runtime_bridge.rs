@@ -17,11 +17,14 @@ use nara_scene::{
     LiveEntityAddress, SceneAsset, SceneInstanceId, SceneManager, SceneMember, ScenePlugin,
     bridge::{
         RUNTIME_BRIDGE_PROTOCOL_VERSION, RuntimeBatchRequest, RuntimeBatchResponse,
-        RuntimeBridgeError, RuntimeBridgeLimits, RuntimeBridgeSession, RuntimeListedEntity,
-        RuntimeOp, RuntimeOpResult, execute_runtime_batch,
+        RuntimeBridgeError, RuntimeBridgeLimits, RuntimeBridgeSession, RuntimeOp, RuntimeOpResult,
+        execute_runtime_batch,
     },
     switch_scene_asset_sync,
 };
+
+#[path = "runtime_bridge/scaling.rs"]
+mod scaling;
 
 const SCENE: &str = "4f99b200-2a5e-4872-8d3d-000000000100";
 const OTHER_SCENE: &str = "4f99b200-2a5e-4872-8d3d-000000000200";
@@ -137,9 +140,14 @@ impl Fixture {
     }
 }
 
-fn empty_columns_scene(entities: [EntityUuid; 2]) -> SceneAsset {
+fn empty_columns_scene<Entities>(entities: Entities) -> SceneAsset
+where
+    Entities: IntoIterator<Item = EntityUuid>,
+    Entities::IntoIter: ExactSizeIterator,
+{
+    let entities = entities.into_iter();
     let mut bytes = b"NSCN\x01\x00\x00\x00".to_vec();
-    bytes.extend(2_u32.to_le_bytes());
+    bytes.extend(u32::try_from(entities.len()).unwrap().to_le_bytes());
     bytes.extend(0_u32.to_le_bytes());
     bytes.extend(&blake3::hash(b"nara.nscn.schema-set.v1\0").as_bytes()[..16]);
     bytes.extend(0_u32.to_le_bytes());
@@ -189,13 +197,13 @@ fn write(
 fn list(
     instance: Option<SceneInstanceId>,
     required_components: Vec<ComponentTypeId>,
-    offset: usize,
+    after: Option<LiveEntityAddress>,
     limit: usize,
 ) -> RuntimeOp {
     RuntimeOp::ListEntities {
         instance,
         required_components,
-        offset,
+        after,
         limit,
     }
 }
@@ -303,10 +311,10 @@ fn exercise_foreign_host(execute: ExecuteBatch) {
             Some(revision),
             vec![
                 RuntimeOp::DescribeCapabilities,
-                list(None, vec![], 0, 1),
-                list(Some(first.instance), vec![], 1, 1),
-                list(None, vec![tune.clone(); 64], 0, 2),
-                list(None, vec![hidden.clone()], 0, 2),
+                list(None, vec![], None, 1),
+                list(Some(first.instance), vec![], Some(first), 1),
+                list(None, vec![tune.clone(); 64], None, 2),
+                list(None, vec![hidden.clone()], None, 2),
                 RuntimeOp::ReadComponent {
                     target: first,
                     component: hidden.clone(),
@@ -378,32 +386,28 @@ fn exercise_foreign_host(execute: ExecuteBatch) {
     assert_eq!(components[0].schema_version.get(), 2);
     assert_eq!(components[0].permissions, permissions);
     assert_eq!(actions, &[earlier, record.clone()]);
-    let first_row = RuntimeListedEntity {
-        address: first,
-        components: vec![tune.clone()],
-    };
     assert_eq!(
         first_page,
         &RuntimeOpResult::Entities {
-            entities: vec![first_row.clone()],
-            next_offset: Some(1)
+            entities: vec![first],
+            next_cursor: Some(first),
+            has_more: true,
         }
     );
     assert_eq!(
         second_page,
         &RuntimeOpResult::Entities {
-            entities: vec![RuntimeListedEntity {
-                address: second,
-                components: vec![]
-            }],
-            next_offset: None
+            entities: vec![second],
+            next_cursor: None,
+            has_more: false,
         }
     );
     assert_eq!(
         filtered,
         &RuntimeOpResult::Entities {
-            entities: vec![first_row],
-            next_offset: None
+            entities: vec![first],
+            next_cursor: None,
+            has_more: false,
         }
     );
     for (result, operation) in [
@@ -789,6 +793,13 @@ fn foreign_host_json_round_trip() {
     exercise_foreign_host(execute);
     exercise_dynamic_map(execute);
     exercise_isolated_dynamic_read(execute);
+    scaling::exercise_cursor_pages(execute);
+    scaling::exercise_transforms(execute);
+    scaling::exercise_transform_permissions(execute);
+    scaling::exercise_invalid_transform_writes(execute);
+    scaling::exercise_non_finite_transform_reads(execute);
+    scaling::exercise_transform_type_identity(execute);
+    scaling::exercise_default_quaternion(execute);
 }
 
 #[cfg(feature = "postcard")]
@@ -813,6 +824,14 @@ fn foreign_host_postcard_round_trip() {
     exercise_foreign_host(execute);
     exercise_dynamic_map(execute);
     exercise_isolated_dynamic_read(execute);
+    scaling::exercise_cursor_pages(execute);
+    scaling::exercise_transforms(execute);
+    scaling::exercise_transform_permissions(execute);
+    scaling::exercise_invalid_transform_writes(execute);
+    scaling::exercise_non_finite_transform_reads(execute);
+    scaling::exercise_non_finite_transform_writes(execute);
+    scaling::exercise_transform_type_identity(execute);
+    scaling::exercise_default_quaternion(execute);
 }
 
 #[test]
@@ -923,6 +942,7 @@ fn bad_envelopes_reject_all_mutations_and_pages_are_bounded() {
     let smallest = RuntimeBridgeLimits {
         max_batch_ops: 1,
         max_page_size: 1,
+        ..RuntimeBridgeLimits::default()
     };
     let current = RuntimeBridgeSession::open(world, smallest).unwrap();
     let other_session = RuntimeBridgeSession::open(&mut World::new(), smallest).unwrap();
@@ -969,7 +989,7 @@ fn bad_envelopes_reject_all_mutations_and_pages_are_bounded() {
     }
     let response = execute_runtime_batch(
         world,
-        request(current, None, vec![list(None, vec![], 0, 2)]),
+        request(current, None, vec![list(None, vec![], None, 2)]),
     );
     assert_eq!(
         response.results,
@@ -982,7 +1002,7 @@ fn bad_envelopes_reject_all_mutations_and_pages_are_bounded() {
         request(
             current,
             None,
-            vec![list(None, vec![component::<Tuning>(); 65], 0, 1)],
+            vec![list(None, vec![component::<Tuning>(); 65], None, 1)],
         ),
     );
     assert_eq!(
@@ -1049,7 +1069,7 @@ fn stale_entity_addresses_are_rejected_after_despawn_and_unload() {
             session,
             Some(revision),
             vec![
-                list(None, vec![], 0, 2),
+                list(None, vec![], None, 2),
                 write(first, component::<Tuning>(), "speed", 5),
             ],
         ),
@@ -1058,11 +1078,9 @@ fn stale_entity_addresses_are_rejected_after_despawn_and_unload() {
         response.results,
         [
             RuntimeOpResult::Entities {
-                entities: vec![RuntimeListedEntity {
-                    address: second,
-                    components: vec![]
-                }],
-                next_offset: None
+                entities: vec![second],
+                next_cursor: None,
+                has_more: false,
             },
             RuntimeOpResult::Error(RuntimeBridgeError::EntityNotLive(first)),
         ]
@@ -1082,7 +1100,7 @@ fn stale_entity_addresses_are_rejected_after_despawn_and_unload() {
             session,
             None,
             vec![
-                list(Some(second.instance), vec![], 0, 1),
+                list(Some(second.instance), vec![], None, 1),
                 RuntimeOp::ReadComponent {
                     target: second,
                     component: component::<Tuning>(),
@@ -1287,7 +1305,7 @@ mod byte_bridge_validation {
     fn entity_filter_and_action_argument_counts_are_bounded_on_the_wire() {
         let mut fixture = Fixture::new();
         let record = register_record_action(&mut fixture.app);
-        let oversized_filter = list(None, vec![component::<Tuning>(); 65], 0, 1);
+        let oversized_filter = list(None, vec![component::<Tuning>(); 65], None, 1);
         let oversized_args = (0..257)
             .map(|index| (format!("arg{index}"), ComponentValue::Null))
             .collect();
@@ -1296,6 +1314,34 @@ mod byte_bridge_validation {
             for &(encode, execute) in CODECS {
                 assert!(matches!(
                     execute(fixture.world(), &encode(&request)),
+                    Err(RuntimeBridgeCodecError::Decode(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn packed_transform_targets_and_values_are_bounded_on_the_wire() {
+        use nara_scene::bridge::MAX_BULK_TRANSFORMS;
+
+        let mut fixture = Fixture::new();
+        let target = fixture.first;
+        let maximum = MAX_BULK_TRANSFORMS as usize;
+        for operation in [
+            RuntimeOp::ReadTransforms2d {
+                targets: vec![target; maximum + 1],
+            },
+            RuntimeOp::WriteTransforms3d {
+                targets: vec![target],
+                values: vec![1.0; maximum * 10 + 1],
+            },
+        ] {
+            let request = request(fixture.session, None, vec![operation]);
+            for &(encode, execute) in CODECS {
+                let bytes = encode(&request);
+                assert!(bytes.len() < MAX_RUNTIME_BRIDGE_REQUEST_BYTES);
+                assert!(matches!(
+                    execute(fixture.world(), &bytes),
                     Err(RuntimeBridgeCodecError::Decode(_))
                 ));
             }
@@ -1323,6 +1369,84 @@ mod byte_bridge_validation {
             ));
         }
         assert!(fixture.world().resource::<ActionCalls>().0.is_empty());
+    }
+
+    #[test]
+    fn session_bulk_limits_reject_the_batch_before_earlier_operations_execute() {
+        let mut fixture = Fixture::new();
+        let target = fixture.first;
+        let record = register_record_action(&mut fixture.app);
+        let world = fixture.world();
+        let session = RuntimeBridgeSession::open(
+            world,
+            RuntimeBridgeLimits {
+                max_bulk_transforms: 1,
+                ..RuntimeBridgeLimits::default()
+            },
+        )
+        .unwrap();
+        for operation in [
+            RuntimeOp::ReadTransforms2d {
+                targets: vec![target; 2],
+            },
+            RuntimeOp::WriteTransforms3d {
+                targets: vec![target],
+                values: vec![1.0; 11],
+            },
+        ] {
+            let request = request(
+                session,
+                None,
+                vec![invoke(&record.id, count_arg(1)), operation],
+            );
+            for &(encode, execute) in CODECS {
+                assert!(matches!(
+                    execute(world, &encode(&request)),
+                    Err(RuntimeBridgeCodecError::Decode(_))
+                ));
+            }
+        }
+        assert!(world.resource::<ActionCalls>().0.is_empty());
+    }
+
+    #[test]
+    fn cumulative_page_budget_stops_later_operations() {
+        const PAGE_SIZE: u32 = 1_024;
+        let mut fixture = Fixture::new();
+        let record = register_record_action(&mut fixture.app);
+        let asset = empty_columns_scene((0..PAGE_SIZE).map(|index| {
+            format!("4f99b200-2a5e-4872-8d3d-{index:012x}")
+                .parse()
+                .unwrap()
+        }));
+        let world = fixture.world();
+        let instance =
+            switch_scene_asset_sync(world, OTHER_SCENE.parse().unwrap(), &asset).unwrap();
+        let session = RuntimeBridgeSession::open(
+            world,
+            RuntimeBridgeLimits {
+                max_page_size: PAGE_SIZE,
+                ..RuntimeBridgeLimits::default()
+            },
+        )
+        .unwrap();
+        let page = list(Some(instance), vec![], None, PAGE_SIZE as usize);
+        let mut operations = vec![invoke(&record.id, count_arg(1))];
+        operations.extend(std::iter::repeat_n(page, 250));
+        operations.push(invoke(&record.id, count_arg(2)));
+        let batch = request(session, None, operations);
+        for &(encode, execute) in CODECS {
+            assert!(matches!(
+                execute(world, &encode(&batch)),
+                Err(RuntimeBridgeCodecError::ResponseTooLarge)
+            ));
+        }
+        let native = execute_runtime_batch(world, batch);
+        assert_eq!(
+            native.error,
+            Some(RuntimeBridgeError::ResponseBudgetExceeded)
+        );
+        assert_eq!(world.resource::<ActionCalls>().0, vec![1; CODECS.len() + 1]);
     }
 
     #[cfg(feature = "serde")]

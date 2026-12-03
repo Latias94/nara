@@ -12,7 +12,7 @@ use nara::{
     scene::{SceneManager, components::Collider3dSource},
 };
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "source"))]
+#[cfg(all(feature = "editor-play", any(unix, windows)))]
 mod editor_play;
 
 const ENTRY_SCENE: &str = "{entry_scene}";
@@ -37,13 +37,12 @@ fn web_app() -> Result<App, Box<dyn Error>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(all(feature = "editor-play", any(unix, windows)))]
+    if let Some(snapshot) = editor_play::snapshot_argument(std::env::args_os().skip(1))? {
+        return editor_play::run(&snapshot);
+    }
     #[cfg(feature = "source")]
-    let source = {
-        if let Some(snapshot) = editor_play::snapshot_argument(std::env::args_os().skip(1))? {
-            return editor_play::run(&snapshot);
-        }
-        RuntimeAssetSource::from_project_dir(std::env::current_dir()?, "assets")?
-    };
+    let source = RuntimeAssetSource::from_project_dir(std::env::current_dir()?, "assets")?;
     #[cfg(not(feature = "source"))]
     let source = {
         let path = std::env::current_exe()?.with_file_name("game.npak");

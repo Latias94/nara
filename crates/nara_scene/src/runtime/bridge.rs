@@ -18,13 +18,21 @@ use thiserror::Error;
 
 use super::{LiveEntityAddress, SceneInstanceId, SceneManager};
 
+#[cfg(any(feature = "serde", feature = "postcard"))]
+mod request_decode;
+mod transforms;
+
+use crate::spatial::{Transform2d, Transform3d};
+
 pub const RUNTIME_BRIDGE_PROTOCOL_VERSION: u32 = 1;
+pub const MAX_BULK_TRANSFORMS: u32 = 4_096;
 const MAX_REQUIRED_COMPONENTS: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeBridgeLimits {
     pub max_batch_ops: u32,
     pub max_page_size: u32,
+    pub max_bulk_transforms: u32,
 }
 
 impl Default for RuntimeBridgeLimits {
@@ -32,7 +40,14 @@ impl Default for RuntimeBridgeLimits {
         Self {
             max_batch_ops: 256,
             max_page_size: 256,
+            max_bulk_transforms: MAX_BULK_TRANSFORMS,
         }
+    }
+}
+
+impl RuntimeBridgeLimits {
+    fn bulk_transform_cap(self) -> u32 {
+        self.max_bulk_transforms.min(MAX_BULK_TRANSFORMS)
     }
 }
 
@@ -109,6 +124,7 @@ pub struct RuntimeBatchRequest {
 )]
 pub enum RuntimeOp {
     DescribeCapabilities,
+    /// An address-ordered page starting strictly after the supplied address.
     ListEntities {
         instance: Option<SceneInstanceId>,
         #[cfg_attr(
@@ -116,11 +132,7 @@ pub enum RuntimeOp {
             serde(deserialize_with = "wire::deserialize_required_components")
         )]
         required_components: Vec<ComponentTypeId>,
-        #[cfg_attr(
-            any(feature = "serde", feature = "postcard"),
-            serde(with = "page_index")
-        )]
-        offset: usize,
+        after: Option<LiveEntityAddress>,
         #[cfg_attr(
             any(feature = "serde", feature = "postcard"),
             serde(with = "page_index")
@@ -159,6 +171,44 @@ pub enum RuntimeOp {
         )]
         args: BTreeMap<String, ComponentValue>,
     },
+    ReadTransforms2d {
+        #[cfg_attr(
+            any(feature = "serde", feature = "postcard"),
+            serde(deserialize_with = "wire::deserialize_transform_targets")
+        )]
+        targets: Vec<LiveEntityAddress>,
+    },
+    WriteTransforms2d {
+        #[cfg_attr(
+            any(feature = "serde", feature = "postcard"),
+            serde(deserialize_with = "wire::deserialize_transform_targets")
+        )]
+        targets: Vec<LiveEntityAddress>,
+        #[cfg_attr(
+            any(feature = "serde", feature = "postcard"),
+            serde(deserialize_with = "wire::deserialize_transform_values::<5, _>")
+        )]
+        values: Vec<f32>,
+    },
+    ReadTransforms3d {
+        #[cfg_attr(
+            any(feature = "serde", feature = "postcard"),
+            serde(deserialize_with = "wire::deserialize_transform_targets")
+        )]
+        targets: Vec<LiveEntityAddress>,
+    },
+    WriteTransforms3d {
+        #[cfg_attr(
+            any(feature = "serde", feature = "postcard"),
+            serde(deserialize_with = "wire::deserialize_transform_targets")
+        )]
+        targets: Vec<LiveEntityAddress>,
+        #[cfg_attr(
+            any(feature = "serde", feature = "postcard"),
+            serde(deserialize_with = "wire::deserialize_transform_values::<10, _>")
+        )]
+        values: Vec<f32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,16 +223,6 @@ pub struct RuntimeBatchResponse {
     /// A rejected envelope has an error and no operation results.
     pub error: Option<RuntimeBridgeError>,
     pub results: Vec<RuntimeOpResult>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    any(feature = "serde", feature = "postcard"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
-pub struct RuntimeListedEntity {
-    pub address: LiveEntityAddress,
-    pub components: Vec<ComponentTypeId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,14 +240,21 @@ pub enum RuntimeOpResult {
         actions: Vec<ActionDescriptor>,
     },
     Entities {
-        entities: Vec<RuntimeListedEntity>,
-        next_offset: Option<u32>,
+        entities: Vec<LiveEntityAddress>,
+        next_cursor: Option<LiveEntityAddress>,
+        has_more: bool,
     },
     Value(ComponentValue),
     Written,
     Inserted,
     Removed(bool),
     Error(RuntimeBridgeError),
+    Transforms2d {
+        values: Vec<f32>,
+    },
+    Transforms3d {
+        values: Vec<f32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -234,8 +281,6 @@ pub enum RuntimeBridgeError {
     TooManyOperations { maximum: u32 },
     #[error("entity page exceeds the limit of {maximum} entries")]
     PageTooLarge { maximum: u32 },
-    #[error("entity page offset exceeds the 32-bit range")]
-    PageOffsetOutOfRange,
     #[error("there is no scene manager in this world")]
     MissingSceneManager,
     #[error("scene instance {0:?} is not ready")]
@@ -248,6 +293,10 @@ pub enum RuntimeBridgeError {
     Action(#[from] RuntimeActionError),
     #[error("entity filter exceeds the limit of {maximum} component IDs")]
     TooManyRequiredComponents { maximum: u32 },
+    #[error("packed transform operation exceeds the limit of {maximum} targets")]
+    TooManyTransformTargets { maximum: u32 },
+    #[error("runtime bridge batch exceeds its response budget")]
+    ResponseBudgetExceeded,
 }
 
 /// Commits an ordered batch at an exclusive world boundary. Individual results acknowledge only
@@ -257,28 +306,57 @@ pub fn execute_runtime_batch(
     world: &mut World,
     request: RuntimeBatchRequest,
 ) -> RuntimeBatchResponse {
-    let result = check_request(world, &request);
-    let (error, results) = match result {
-        Ok(()) => {
-            let results = request
-                .operations
-                .into_iter()
-                .map(|operation| {
-                    check_stamp(world, request.session, request.expected_revision)
-                        .and_then(|limits| execute_operation(world, limits, operation))
-                        .unwrap_or_else(RuntimeOpResult::Error)
-                })
-                .collect();
-            (None, results)
+    execute_bounded(world, request, |_| true)
+}
+
+fn execute_bounded(
+    world: &mut World,
+    request: RuntimeBatchRequest,
+    mut measure: impl FnMut(&RuntimeOpResult) -> bool,
+) -> RuntimeBatchResponse {
+    let mut error = check_request(world, &request).err();
+    let mut results = Vec::new();
+    let mut budget = ResponseBudget(MAX_RUNTIME_BRIDGE_RESPONSE_BYTES);
+    if error.is_none() {
+        for operation in request.operations {
+            let measured = budget.reserve::<RuntimeOpResult>(1).and_then(|()| {
+                check_stamp(world, request.session, request.expected_revision)
+                    .and_then(|limits| execute_operation(world, limits, operation, &mut budget))
+            });
+            let result = match measured {
+                Err(RuntimeBridgeError::ResponseBudgetExceeded) => {
+                    error = Some(RuntimeBridgeError::ResponseBudgetExceeded);
+                    break;
+                }
+                Err(other) => RuntimeOpResult::Error(other),
+                Ok(result) => result,
+            };
+            if !measure(&result) {
+                error = Some(RuntimeBridgeError::ResponseBudgetExceeded);
+                break;
+            }
+            results.push(result);
         }
-        Err(error) => (Some(error), Vec::new()),
-    };
+    }
     RuntimeBatchResponse {
         protocol_version: RUNTIME_BRIDGE_PROTOCOL_VERSION,
         session: RuntimeBridgeSession::current(world).map_or(0, RuntimeBridgeSession::session_id),
         revision: revision(world),
         error,
         results,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ResponseBudget(usize);
+
+impl ResponseBudget {
+    fn reserve<T>(&mut self, count: usize) -> Result<(), RuntimeBridgeError> {
+        self.0 = self
+            .0
+            .checked_sub(count.saturating_mul(std::mem::size_of::<T>()))
+            .ok_or(RuntimeBridgeError::ResponseBudgetExceeded)?;
+        Ok(())
     }
 }
 
@@ -329,6 +407,7 @@ fn execute_operation(
     world: &mut World,
     limits: RuntimeBridgeLimits,
     operation: RuntimeOp,
+    budget: &mut ResponseBudget,
 ) -> Result<RuntimeOpResult, RuntimeBridgeError> {
     let capabilities = world
         .get_resource::<RuntimeCapabilities>()
@@ -344,16 +423,19 @@ fn execute_operation(
         RuntimeOp::ListEntities {
             instance,
             required_components,
-            offset,
+            after,
             limit,
         } => list_entities(
             world,
             &capabilities,
             limits,
             instance,
-            &required_components,
-            offset,
-            limit,
+            EntityPage {
+                required: &required_components,
+                after,
+                limit,
+            },
+            budget,
         )?,
         RuntimeOp::ReadComponent { target, component } => RuntimeOpResult::Value(
             capabilities.read_component(world, resolve(world, target)?, &component)?,
@@ -391,6 +473,32 @@ fn execute_operation(
         RuntimeOp::InvokeAction { action, args } => {
             RuntimeOpResult::Value(RuntimeActionRegistry::invoke_action(world, &action, args)?)
         }
+        RuntimeOp::ReadTransforms2d { targets } => RuntimeOpResult::Transforms2d {
+            values: transforms::read::<Transform2d>(
+                world,
+                &capabilities,
+                limits,
+                &targets,
+                budget,
+            )?,
+        },
+        RuntimeOp::WriteTransforms2d { targets, values } => {
+            transforms::write::<Transform2d>(world, &capabilities, limits, &targets, &values)?;
+            RuntimeOpResult::Written
+        }
+        RuntimeOp::ReadTransforms3d { targets } => RuntimeOpResult::Transforms3d {
+            values: transforms::read::<Transform3d>(
+                world,
+                &capabilities,
+                limits,
+                &targets,
+                budget,
+            )?,
+        },
+        RuntimeOp::WriteTransforms3d { targets, values } => {
+            transforms::write::<Transform3d>(world, &capabilities, limits, &targets, &values)?;
+            RuntimeOpResult::Written
+        }
     };
     Ok(result)
 }
@@ -407,21 +515,30 @@ fn resolve(world: &World, target: LiveEntityAddress) -> Result<Entity, RuntimeBr
         .ok_or(RuntimeBridgeError::EntityNotLive(target))
 }
 
+struct EntityPage<'a> {
+    required: &'a [ComponentTypeId],
+    after: Option<LiveEntityAddress>,
+    limit: usize,
+}
+
 fn list_entities(
     world: &World,
     capabilities: &RuntimeCapabilities,
     limits: RuntimeBridgeLimits,
     instance: Option<SceneInstanceId>,
-    required: &[ComponentTypeId],
-    offset: usize,
-    limit: usize,
+    page: EntityPage<'_>,
+    budget: &mut ResponseBudget,
 ) -> Result<RuntimeOpResult, RuntimeBridgeError> {
+    let EntityPage {
+        required,
+        after,
+        limit,
+    } = page;
     if limit > limits.max_page_size as usize {
         return Err(RuntimeBridgeError::PageTooLarge {
             maximum: limits.max_page_size,
         });
     }
-    let page_start = u32::try_from(offset).map_err(|_| RuntimeBridgeError::PageOffsetOutOfRange)?;
     if required.len() > MAX_REQUIRED_COMPONENTS as usize {
         return Err(RuntimeBridgeError::TooManyRequiredComponents {
             maximum: MAX_REQUIRED_COMPONENTS,
@@ -438,39 +555,23 @@ fn list_entities(
         return Err(RuntimeBridgeError::InstanceNotReady(instance));
     }
     let mut matches = manager
-        .ready_instances()
-        .filter(|(ready, _)| instance.is_none_or(|wanted| wanted == *ready))
-        .flat_map(|(instance, _)| {
-            manager
-                .entities(instance)
-                .into_iter()
-                .flat_map(BTreeMap::keys)
-                .map(move |&entity| LiveEntityAddress { instance, entity })
-        })
-        .filter_map(|address| {
-            let entity = manager.resolve_live_entity(world, address)?;
+        .live_entities_after(world, instance, after)
+        .filter_map(|(address, entity)| {
             required
                 .iter()
                 .all(|component| capabilities.contains(world, entity, component) == Ok(true))
-                .then_some((address, entity))
-        })
-        .skip(offset);
-    let entities: Vec<_> = matches
-        .by_ref()
-        .take(limit)
-        .map(|(address, entity)| RuntimeListedEntity {
-            address,
-            components: capabilities.list_entity_components(world, entity),
-        })
-        .collect();
-    let next_offset = if limit > 0 && matches.next().is_some() {
-        page_start.checked_add(entities.len() as u32)
-    } else {
-        None
-    };
+                .then_some(address)
+        });
+    let mut entities = Vec::new();
+    for address in matches.by_ref().take(limit) {
+        budget.reserve::<LiveEntityAddress>(1)?;
+        entities.push(address);
+    }
+    let has_more = matches.next().is_some();
     Ok(RuntimeOpResult::Entities {
+        next_cursor: entities.last().copied().filter(|_| has_more),
         entities,
-        next_offset,
+        has_more,
     })
 }
 
@@ -479,7 +580,6 @@ fn list_entities(
 pub const MAX_RUNTIME_BRIDGE_REQUEST_BYTES: usize = 1024 * 1024;
 
 /// Maximum encoded response length for either byte entry point.
-#[cfg(any(feature = "serde", feature = "postcard"))]
 pub const MAX_RUNTIME_BRIDGE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(any(feature = "serde", feature = "postcard"))]
@@ -511,12 +611,19 @@ pub fn execute_runtime_batch_json(
     world: &mut World,
     request_json: &[u8],
 ) -> Result<Vec<u8>, RuntimeBridgeCodecError> {
-    use nara_reflect::runtime_wire::{decode_json, encode_json_to_writer};
+    use nara_reflect::runtime_wire::{decode_json_seed, encode_json_to_writer};
 
     check_request_size(request_json)?;
-    let request = decode_json(request_json)
+    let request = decode_json_seed(request_json, request_decode::RequestSeed::new(world))
         .map_err(|error| RuntimeBridgeCodecError::Decode(error.to_string()))?;
-    let response = execute_runtime_batch(world, request);
+    let mut budget = wire::EncodedBudget::default();
+    let response = execute_bounded(world, request, |result| {
+        let _ = encode_json_to_writer(&mut budget, result);
+        !budget.exhausted
+    });
+    if response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded) {
+        return Err(RuntimeBridgeCodecError::ResponseTooLarge);
+    }
     let mut output = wire::ResponseWriter::default();
     let result = encode_json_to_writer(&mut output, &response);
     output.finish(result)
@@ -528,17 +635,25 @@ pub fn execute_runtime_batch_postcard(
     world: &mut World,
     request_bytes: &[u8],
 ) -> Result<Vec<u8>, RuntimeBridgeCodecError> {
-    use nara_reflect::runtime_wire::{decode_postcard_prefix, encode_postcard_to_writer};
+    use nara_reflect::runtime_wire::{decode_postcard_seed, encode_postcard_to_writer};
 
     check_request_size(request_bytes)?;
-    let (request, tail) = decode_postcard_prefix(request_bytes)
-        .map_err(|error| RuntimeBridgeCodecError::Decode(error.to_string()))?;
+    let (request, tail) =
+        decode_postcard_seed(request_bytes, request_decode::RequestSeed::new(world))
+            .map_err(|error| RuntimeBridgeCodecError::Decode(error.to_string()))?;
     if !tail.is_empty() {
         return Err(RuntimeBridgeCodecError::Decode(
             "trailing bytes after the batch".into(),
         ));
     }
-    let response = execute_runtime_batch(world, request);
+    let mut budget = wire::EncodedBudget::default();
+    let response = execute_bounded(world, request, |result| {
+        let _ = encode_postcard_to_writer(result, &mut budget);
+        !budget.exhausted
+    });
+    if response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded) {
+        return Err(RuntimeBridgeCodecError::ResponseTooLarge);
+    }
     let mut output = wire::ResponseWriter::default();
     let result = encode_postcard_to_writer(&response, &mut output).map(|_| ());
     output.finish(result)
@@ -554,11 +669,12 @@ mod wire {
     };
 
     use super::{
-        BTreeMap, ComponentTypeId, ComponentValue, MAX_REQUIRED_COMPONENTS,
-        MAX_RUNTIME_BRIDGE_RESPONSE_BYTES, RuntimeBridgeCodecError, RuntimeOp,
+        BTreeMap, ComponentTypeId, ComponentValue, LiveEntityAddress, MAX_BULK_TRANSFORMS,
+        MAX_REQUIRED_COMPONENTS, MAX_RUNTIME_BRIDGE_RESPONSE_BYTES, RuntimeBridgeCodecError,
+        RuntimeOp,
     };
 
-    const MAX_WIRE_OPERATIONS: usize = 4_096;
+    pub(super) const MAX_WIRE_OPERATIONS: usize = 4_096;
     const MAX_ACTION_ARGS: usize = 256;
 
     pub(super) fn deserialize_operations<'de, D: Deserializer<'de>>(
@@ -581,10 +697,95 @@ mod wire {
         })
     }
 
-    struct BoundedSequence<T> {
+    pub(super) fn deserialize_transform_targets<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<LiveEntityAddress>, D::Error> {
+        deserializer.deserialize_seq(BoundedSequence {
+            maximum: MAX_BULK_TRANSFORMS as usize,
+            name: "packed transform targets",
+            item: PhantomData,
+        })
+    }
+
+    pub(super) fn deserialize_transform_values<'de, const STRIDE: usize, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<f32>, D::Error> {
+        deserializer.deserialize_seq(BoundedSequence {
+            maximum: MAX_BULK_TRANSFORMS as usize * STRIDE,
+            name: "packed transform values",
+            item: PhantomData,
+        })
+    }
+
+    pub(super) struct BoundedSequence<T> {
         maximum: usize,
         name: &'static str,
         item: PhantomData<T>,
+    }
+
+    impl<T> BoundedSequence<T> {
+        pub(super) const fn new(maximum: usize, name: &'static str) -> Self {
+            Self {
+                maximum,
+                name,
+                item: PhantomData,
+            }
+        }
+
+        pub(super) fn deserialize_using<'de, D, S>(
+            self,
+            input: D,
+            item: S,
+        ) -> Result<Vec<T>, D::Error>
+        where
+            D: Deserializer<'de>,
+            S: DeserializeSeed<'de, Value = T> + Copy,
+        {
+            input.deserialize_seq(SeededSequence { bounds: self, item })
+        }
+
+        fn read<'de, A: SeqAccess<'de>>(
+            &self,
+            mut sequence: A,
+            mut next: impl FnMut(&mut A) -> Result<Option<T>, A::Error>,
+        ) -> Result<Vec<T>, A::Error> {
+            let hint = sequence.size_hint().unwrap_or_default();
+            let expected = SequenceLimit(self.maximum, self.name);
+            if hint > self.maximum {
+                return Err(de::Error::invalid_length(hint, &expected));
+            }
+            let mut items = Vec::with_capacity(hint);
+            while items.len() < self.maximum {
+                let Some(item) = next(&mut sequence)? else {
+                    return Ok(items);
+                };
+                if items.len() == items.capacity() {
+                    items.reserve_exact((items.len().max(4)).min(self.maximum - items.len()));
+                }
+                items.push(item);
+            }
+            sequence.next_element_seed(RejectExtra {
+                length: self.maximum + 1,
+                expected: &expected,
+            })?;
+            Ok(items)
+        }
+    }
+
+    struct SequenceLimit(usize, &'static str);
+
+    impl de::Expected for SequenceLimit {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "at most {} {}", self.0, self.1)
+        }
+    }
+
+    impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BoundedSequence<T> {
+        type Value = Vec<T>;
+
+        fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<Self::Value, D::Error> {
+            input.deserialize_seq(self)
+        }
     }
 
     impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSequence<T> {
@@ -594,23 +795,29 @@ mod wire {
             write!(formatter, "at most {} {}", self.maximum, self.name)
         }
 
-        fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Vec<T>, A::Error> {
-            let hint = sequence.size_hint().unwrap_or_default();
-            if hint > self.maximum {
-                return Err(de::Error::invalid_length(hint, &self));
-            }
-            let mut items = Vec::with_capacity(hint);
-            while items.len() < self.maximum {
-                let Some(item) = sequence.next_element()? else {
-                    return Ok(items);
-                };
-                items.push(item);
-            }
-            sequence.next_element_seed(RejectExtra {
-                length: self.maximum + 1,
-                expected: &self,
-            })?;
-            Ok(items)
+        fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Vec<T>, A::Error> {
+            self.read(sequence, |sequence| sequence.next_element())
+        }
+    }
+
+    struct SeededSequence<T, S> {
+        bounds: BoundedSequence<T>,
+        item: S,
+    }
+
+    impl<'de, T, S: DeserializeSeed<'de, Value = T> + Copy> Visitor<'de> for SeededSequence<T, S> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            de::Expected::fmt(
+                &SequenceLimit(self.bounds.maximum, self.bounds.name),
+                formatter,
+            )
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Self::Value, A::Error> {
+            self.bounds
+                .read(sequence, |sequence| sequence.next_element_seed(self.item))
         }
     }
 
@@ -660,6 +867,27 @@ mod wire {
                 entry.insert(map.next_value()?);
             }
             Ok(args)
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct EncodedBudget {
+        bytes: usize,
+        pub(super) exhausted: bool,
+    }
+
+    impl io::Write for EncodedBudget {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > MAX_RUNTIME_BRIDGE_RESPONSE_BYTES - self.bytes {
+                self.exhausted = true;
+                return Err(io::Error::other("response byte limit exceeded"));
+            }
+            self.bytes += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 

@@ -50,19 +50,38 @@ each operation. Omitting the revision selects the current scene revision, with l
 on each use. Entity pages sort by instance ID then entity UUID. Component filters require read
 grants. Deferred action calls are acknowledged when the host drains `RuntimeActionQueue`.
 
+`list_entities` seeks into the ordered instance and entity indexes. Pass a page's `next_cursor`
+as `after` to resume strictly after that address, even if it despawned. The result carries live
+addresses and `has_more`, which inspects at most one additional match. Without a revision guard,
+newly activated scenes can appear in later pages. Component edits and direct despawns can also
+change matches.
+
+`read_transforms2d`, `write_transforms2d`, `read_transforms3d`, and `write_transforms3d` use an
+ordered list of live targets and one `values` array of packed local `f32` rows. The 2D stride is
+`[tx, ty, rotation, sx, sy]` and leaves `z` depth intact. The 3D stride is
+`[tx, ty, tz, qx, qy, qz, qw, sx, sy, sz]`. Reads and writes require separate grants for the
+built-in Rust component covering translation, rotation, and scale. A near-zero 3D orientation
+reads as the identity quaternion. Writes
+validate the stride, finite values, and every target before mutation. They normalize 3D quaternions
+after checking for finite length greater than `1e-6`. Repeated targets apply in request order.
+Unchanged values preserve ECS change detection.
+
 `nara_scene/serde` enables JSON bytes and `nara_scene/postcard` enables Postcard bytes. Both limit
 requests to 1 MiB and responses to 4 MiB. The decoders accept up to 4,096 operations per batch,
-64 required component IDs per entity query, and 256 unique argument keys per action. Entity
-queries deduplicate component IDs before scanning. Session operation and page limits apply after
-decoding. Response encoding follows execution, so an encoding error can follow committed operations.
+64 required component IDs per entity query, 256 unique argument keys per action, and 4,096
+targets per packed transform operation. Entity queries deduplicate component IDs before scanning.
+The session's bulk transform cap also applies during decoding. It defaults to the wire ceiling
+of 4,096 targets. Session operation and page limits apply during execution. The bridge charges
+each result to the batch response budget and stops executing further operations when it runs out.
+Previously committed operations stay applied if execution or response encoding exceeds the budget.
 
 JSON uses externally tagged snake_case operations, snake_case component value kinds, and tagged
 component values with `type` and `value` fields. JSON guest codecs preserve 64-bit integer precision.
 Postcard encodes record fields and enum discriminants in declaration order, including
 `ComponentValueKind`. Dynamic component values use the `ComponentValue` variant order and 16-byte
-UUID payloads for references. Live addresses use a numeric instance ID and UUID text. Page offsets
-and limits are unsigned 32-bit integers in either encoding. The host owns transport and bindings
-for its guest platform.
+UUID payloads for references. Live addresses use a numeric instance ID and UUID text. Page limits
+are unsigned 32-bit integers. Packed values are flat number arrays in JSON and length-prefixed
+sequences of little-endian `f32` in Postcard. The host owns transport and guest bindings.
 
 ## Optional scripting languages as plugins
 
@@ -89,3 +108,5 @@ for its guest platform.
   channel with bounded requests, explicit acknowledgments, and separated read-only live
   inspection and permissioned, schedule-bounded live mutations. Local transport alone does
   not grant write authorization, and live mutations affect only the running game world.
+  Native Play uses the [framed channel](ADR-006-project-workflow-and-supervised-play.md#native-development-channel-v1)
+  and reserves `nara.bridge` for batch requests and responses.

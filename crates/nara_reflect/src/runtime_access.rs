@@ -1,6 +1,7 @@
 //! Explicit permissions for reflection on live ECS components.
 
 use std::{
+    any::TypeId,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -209,6 +210,7 @@ type InsertComponent =
 type RemoveComponent = fn(&mut World, Entity) -> Result<bool, RuntimeAccessError>;
 
 struct RegisteredComponent {
+    type_id: TypeId,
     schema: TypeSchema,
     permissions: RuntimeComponentPermissions,
     contains: fn(&World, Entity) -> bool,
@@ -268,6 +270,46 @@ impl RuntimeCapabilities {
     ) -> Result<(), RuntimeAccessError> {
         self.authorized(world, component, RuntimeAccessOperation::Read, None)?;
         Ok(())
+    }
+
+    /// Authorizes direct access to the registered Rust component and every requested field.
+    pub fn check_typed_access<T: Schema>(
+        &self,
+        operation: RuntimeAccessOperation,
+        fields: &[ComponentFieldPath],
+    ) -> Result<ComponentTypeId, RuntimeAccessError> {
+        let component = ComponentTypeId::new(T::COMPONENT_ID);
+        let allowed = self.components.get(&component).is_some_and(|entry| {
+            if entry.type_id != TypeId::of::<T>() {
+                return false;
+            }
+            let scope = match operation {
+                RuntimeAccessOperation::Read => &entry.permissions.read,
+                RuntimeAccessOperation::Write => &entry.permissions.write,
+                _ => return false,
+            };
+            if fields.is_empty() {
+                return matches!(scope, FieldScope::All);
+            }
+            fields.iter().all(|path| {
+                scope.permits(Some(path))
+                    && match operation {
+                        RuntimeAccessOperation::Read => declared_field(&entry.schema, path).is_ok(),
+                        RuntimeAccessOperation::Write => {
+                            editable_field(&entry.schema, path).is_ok()
+                        }
+                        _ => false,
+                    }
+            })
+        });
+        if allowed {
+            Ok(component)
+        } else {
+            Err(RuntimeAccessError::Unauthorized {
+                component,
+                operation,
+            })
+        }
     }
 
     pub fn contains(
@@ -444,6 +486,7 @@ impl RegisteredComponent {
             }
         }
         Ok(Self {
+            type_id: TypeId::of::<T>(),
             schema,
             permissions,
             contains: |world, entity| world.get::<T>(entity).is_some(),

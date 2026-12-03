@@ -5,6 +5,8 @@ use nara_ecs::Resource;
 
 use crate::{AssetError, AssetLoadError, AssetPath, AssetProductRef, NpakEntryKind};
 
+mod overlay;
+
 /// Selects the byte format the runtime loader should decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeAssetMode {
@@ -46,7 +48,7 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
         if !reference.is_primary() {
-            return Err(AssetLoadError::MissingProduct(reference));
+            return Err(AssetLoadError::NotFound { reference });
         }
         self.read_asset(reference.source_id(), expected)
             .map(|bytes| RuntimeAssetPayload::new(bytes, self.mode()))
@@ -108,6 +110,8 @@ pub struct RuntimeAssetSource {
     backend: Arc<dyn RuntimeAssetBackend>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     import_project: Option<Arc<ProjectBackend>>,
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    product_overrides: Arc<std::collections::BTreeSet<AssetProductRef>>,
 }
 
 impl RuntimeAssetSource {
@@ -116,6 +120,8 @@ impl RuntimeAssetSource {
             backend: Arc::new(backend),
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             import_project: None,
+            #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+            product_overrides: Arc::default(),
         }
     }
 
@@ -266,6 +272,7 @@ impl RuntimeAssetSource {
             return Ok(Self {
                 backend: project.clone(),
                 import_project: Some(project),
+                product_overrides: Arc::default(),
             });
         }
         Ok(Self::new(project))
@@ -274,6 +281,10 @@ impl RuntimeAssetSource {
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 impl RuntimeAssetSource {
+    pub(crate) fn has_product_override(&self, reference: AssetProductRef) -> bool {
+        self.product_overrides.contains(&reference)
+    }
+
     pub(crate) fn project_import_watch_root(&self) -> Option<(&std::path::Path, &str)> {
         let project = self.import_project.as_ref()?;
         Some((project.directory.root(), project.scope.prefix()?.as_str()))
@@ -322,8 +333,16 @@ impl RuntimeAssetBackend for MemoryBackend {
         id: AssetId,
         expected: Option<NpakEntryKind>,
     ) -> Result<Vec<u8>, AssetLoadError> {
+        let reference = AssetProductRef::primary(id);
         check_read_kind(self, id, expected)?;
-        super::read_asset(&self.files, id).map_err(|source| AssetLoadError::Read { id, source })
+        let bytes = super::read_asset(&self.files, id).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                AssetLoadError::NotFound { reference }
+            } else {
+                AssetLoadError::Read { id, source }
+            }
+        })?;
+        Ok(bytes)
     }
 
     fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
@@ -353,7 +372,13 @@ impl RuntimeAssetBackend for MemoryBackend {
         let bytes = self
             .files
             .read_bytes(&super::asset_product_path(reference))
-            .map_err(|source| AssetLoadError::ReadProduct { reference, source })?;
+            .map_err(|source| {
+                if source.kind() == std::io::ErrorKind::NotFound {
+                    AssetLoadError::NotFound { reference }
+                } else {
+                    AssetLoadError::ReadProduct { reference, source }
+                }
+            })?;
         Ok(RuntimeAssetPayload::new(bytes, self.mode))
     }
 }
@@ -372,11 +397,8 @@ impl RuntimeAssetBackend for ArchiveBackend {
         id: AssetId,
         kind: Option<NpakEntryKind>,
     ) -> Result<Vec<u8>, AssetLoadError> {
-        let bytes = match kind {
-            Some(kind) => self.0.read_kind(id, kind)?,
-            None => self.0.read(id)?,
-        };
-        Ok(bytes)
+        self.read_product(AssetProductRef::primary(id), kind)
+            .map(|payload| payload.bytes)
     }
 
     fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
@@ -395,10 +417,14 @@ impl RuntimeAssetBackend for ArchiveBackend {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-        let bytes = match expected {
-            Some(kind) => self.0.read_product_kind(reference, kind)?,
-            None => self.0.read_product(reference)?,
+        let result = match expected {
+            Some(kind) => self.0.read_product_kind(reference, kind),
+            None => self.0.read_product(reference),
         };
+        let bytes = result.map_err(|error| match error {
+            crate::cooked::NpakError::NotFound(reference) => AssetLoadError::NotFound { reference },
+            error => error.into(),
+        })?;
         Ok(RuntimeAssetPayload::new(bytes, self.mode()))
     }
 }
@@ -452,10 +478,10 @@ impl RuntimeAssetBackend for ProjectBackend {
         if let Some(import) = self.imported(reference)? {
             return import.read_product(reference, expected);
         }
-        if !reference.is_primary() {
-            return Err(AssetLoadError::MissingProduct(reference));
-        }
         let id = reference.source_id();
+        if !reference.is_primary() || self.database.record_for_stable_id(id.into()).is_none() {
+            return Err(AssetLoadError::NotFound { reference });
+        }
         if let Some(expected) = expected {
             self.validate_primary_kind(id, expected, self.source_kind(id))
                 .map_err(read_kind_error)?;
@@ -533,7 +559,7 @@ impl crate::runtime::ProjectImport {
         let product = self
             .bundle
             .get(reference)
-            .ok_or(AssetLoadError::MissingProduct(reference))?;
+            .ok_or(AssetLoadError::NotFound { reference })?;
         if let Some(expected) = expected {
             if reference.is_primary() {
                 validate_kind(reference.source_id(), expected, Some(product.kind))

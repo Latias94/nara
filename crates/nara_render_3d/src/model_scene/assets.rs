@@ -291,7 +291,7 @@ pub(super) fn linked_handle<T: Asset>(
         .ok_or(AssetLoadError::MissingPlugin)?;
     server
         .get_product_handle(reference)
-        .ok_or_else(|| AssetLoadError::MissingProduct(reference).into())
+        .ok_or_else(|| AssetLoadError::NotFound { reference }.into())
 }
 
 #[derive(Resource)]

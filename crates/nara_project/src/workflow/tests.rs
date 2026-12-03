@@ -217,6 +217,10 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     };
     assert_eq!(features("default"), ["source", "schema"]);
     assert_eq!(features("source"), ["nara/scene-cook"]);
+    assert_eq!(
+        features("editor-play"),
+        ["desktop", "source", "nara/supervised-play"]
+    );
     assert_eq!(features("schema"), ["nara/serde"]);
     assert_eq!(
         features("desktop"),
@@ -249,6 +253,7 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
         assert!(schema.contains(expected), "missing {expected}");
     }
     let package = super::CargoPackage::read(&project).unwrap();
+    assert!(package.has_feature("editor-play"));
     assert_eq!(package.default_binary(), super::GAME_BINARY);
     assert_eq!(
         package.required_features(super::GAME_BINARY),

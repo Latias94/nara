@@ -45,8 +45,8 @@ pub enum AssetLoadError {
         reference: AssetProductRef,
         source: io::Error,
     },
-    #[error("the runtime source does not contain asset product '{0}'")]
-    MissingProduct(AssetProductRef),
+    #[error("the runtime source does not contain asset product '{reference}'")]
+    NotFound { reference: AssetProductRef },
     #[cfg(feature = "authoring")]
     #[error("could not import asset product '{reference}': {source}")]
     ImportProduct {
@@ -157,14 +157,16 @@ impl AssetLoadContext<'_> {
         expected: NpakEntryKind,
     ) -> Result<(), AssetError> {
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-        if let Some(import) = self
-            .project_imports
-            .get(&reference.source_id())
-            .or_else(|| {
-                self.staged_imports
-                    .as_deref()
-                    .and_then(|imports| imports.get(&reference.source_id()))
-            })
+        if !self.source.has_product_override(reference)
+            && let Some(import) = self
+                .project_imports
+                .get(&reference.source_id())
+                .or_else(|| {
+                    self.staged_imports
+                        .as_deref()
+                        .and_then(|imports| imports.get(&reference.source_id()))
+                })
+            && import.bundle.get(reference).is_some()
         {
             return import.validate_product_kind(reference, expected);
         }
@@ -245,9 +247,11 @@ impl AssetLoadContext<'_> {
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-        {
+        if !self.source.has_product_override(reference) {
             let id = reference.source_id();
-            if let Some(import) = self.project_imports.get(&id) {
+            if let Some(import) = self.project_imports.get(&id)
+                && import.bundle.get(reference).is_some()
+            {
                 return import.read_product(reference, expected);
             }
             let import = match self
@@ -258,7 +262,9 @@ impl AssetLoadContext<'_> {
                 Some(import) => Some(Arc::clone(import)),
                 None => self.source.project_import(reference)?,
             };
-            if let Some(import) = import {
+            if let Some(import) = import
+                && import.bundle.get(reference).is_some()
+            {
                 let payload = import.read_product(reference, expected)?;
                 if let Some(staged) = self.staged_imports.as_deref_mut() {
                     staged.entry(id).or_insert_with(|| Arc::clone(&import));
@@ -1057,7 +1063,7 @@ pub(crate) fn refresh_project_import(
         .iter()
         .filter_map(|(&handle, (slot, inputs))| {
             let (reference, loader) = published_project_product(world, handle, slot)?;
-            (reference.source_id() == id)
+            (reference.source_id() == id && !source.has_product_override(reference))
                 .then(|| (reference, handle, loader.clone(), Arc::clone(inputs)))
         })
         .collect();
@@ -1151,7 +1157,7 @@ pub(crate) fn refresh_project_import(
         record_project_reload_failure(
             world,
             handle,
-            &AssetLoadError::MissingProduct(reference).to_string(),
+            &AssetLoadError::NotFound { reference }.to_string(),
         );
     }
     Ok(())

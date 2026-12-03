@@ -54,6 +54,46 @@ fn an_untrusted_project_cannot_launch_or_build() {
 }
 
 #[test]
+fn controlled_launch_preserves_child_startup_errors_when_stdin_closes() {
+    let mut host = DevChannelHost::bind().unwrap();
+    let (reader, writer) = io::pipe().unwrap();
+    drop(reader);
+    write_dev_bootstrap(&mut host, writer).unwrap();
+
+    let project = TestProject::new("early_exit");
+    let mut process = PlayProcess::launch_controlled(
+        project.0.path(),
+        &env::current_exe().unwrap(),
+        &helper_arguments("early_exit_helper"),
+        ProjectTrust::Trusted,
+    )
+    .unwrap();
+    let mut output = Vec::new();
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let status = loop {
+        if let Some(status) = process.poll(|line| output.push(line)).unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(POLL_INTERVAL);
+    };
+    assert_eq!(status.code(), Some(42));
+    assert_eq!(
+        process.channel_state(),
+        Some(PlayChannelState::Disconnected)
+    );
+    assert!(output.iter().any(|line| line.stream == OutputStream::Stderr
+        && line.text == "startup failed before authentication"));
+}
+
+#[test]
+#[ignore = "launched as a contained subprocess by the Play test"]
+fn early_exit_helper() {
+    eprintln!("startup failed before authentication");
+    std::process::exit(42);
+}
+
+#[test]
 fn stop_and_restart_reap_the_leader_and_terminate_a_descendant_without_output_pipes() {
     let project = TestProject::new("hold");
     let mut process = project.launch();

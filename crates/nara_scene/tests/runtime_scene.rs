@@ -1398,8 +1398,8 @@ fn source_scene_bakes_prefabs_to_identical_runtime_bytes() {
 }
 
 #[test]
-fn source_scene_keeps_transient_prefab_reads_in_the_loader_error_chain() {
-    use std::{error::Error, io};
+fn source_scene_keeps_missing_prefab_products_in_the_loader_error_chain() {
+    use std::error::Error;
 
     use nara_asset::AssetLoadError;
     use nara_scene::SceneAssetError;
@@ -1427,12 +1427,7 @@ fn source_scene_keeps_transient_prefab_reads_in_the_loader_error_chain() {
     let read_error = loader_error.source().unwrap();
     assert!(matches!(
         read_error.downcast_ref::<AssetLoadError>(),
-        Some(AssetLoadError::Read { id, .. }) if *id == prefab_id
+        Some(AssetLoadError::NotFound { reference })
+            if *reference == AssetProductRef::primary(prefab_id)
     ));
-    let io_error = read_error
-        .source()
-        .unwrap()
-        .downcast_ref::<io::Error>()
-        .unwrap();
-    assert_eq!(io_error.kind(), io::ErrorKind::NotFound);
 }

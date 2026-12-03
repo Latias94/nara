@@ -63,10 +63,11 @@ history throughout Play.
 play = "snapshot"
 ```
 
-The game reads `--editor-play PATH` and prints `NARA_EDITOR ready` after its first frame. When the
-editor sends `pause`, `resume`, or `step` on stdin, the game replies `NARA_EDITOR paused`,
-`NARA_EDITOR running`, or `NARA_EDITOR stepped` after applying it. Step advances one fixed tick.
-Night Relay implements this protocol in its development desktop build.
+If the game declares an `editor-play` Cargo feature, the editor enables it for snapshot Play.
+The game reads `--editor-play PATH` and announces Ready over the authenticated loopback
+development channel after its first frame. The same channel acknowledges Pause, Resume, and Step
+after the runtime applies them. Step advances one fixed tick. Night Relay implements the channel
+in its development desktop build. The Console streams ordinary game output.
 
 ## Verify the native workflow
 

@@ -1,9 +1,9 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::error::Error;
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "source"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "editor-play"))]
 const USAGE: &str = "game [--verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --editor-play <scene-path>]";
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "source")))]
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "editor-play")))]
 const USAGE: &str = "game [--verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir>]";
 
 #[cfg(target_arch = "wasm32")]
@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         (Some("--verify-r3"), Some(directory)) if arguments.next().is_none() => {
             nara_reference_game::desktop::verify_r3(std::path::Path::new(&directory))
         }
-        #[cfg(feature = "source")]
+        #[cfg(feature = "editor-play")]
         (Some("--editor-play"), Some(scene)) if arguments.next().is_none() => {
             nara_reference_game::desktop::run_editor_play(std::path::Path::new(&scene))
         }

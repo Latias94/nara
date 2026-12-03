@@ -59,6 +59,7 @@ runtime = [
     "dep:thiserror",
 ]
 serde = ["dep:serde"]
+supervised-play = ["winit", "nara_core/dev-channel"]
 winit = [
     "runtime",
     "dep:bevy_platform",

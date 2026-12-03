@@ -16,6 +16,7 @@ name = "game_components"
 default = ["source", "schema"]
 source = ["nara/scene-cook"]
 schema = ["nara/serde"]
+editor-play = ["desktop", "source", "nara/supervised-play"]
 desktop = [
     "nara/asset-cooked",
     "nara/scene-cooked",

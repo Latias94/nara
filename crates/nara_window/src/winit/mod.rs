@@ -22,7 +22,7 @@ mod keyboard;
 mod maintenance_wake;
 #[cfg(all(test, target_os = "windows"))]
 mod native_tests;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "supervised-play", any(unix, windows)))]
 pub mod supervised;
 #[cfg(target_arch = "wasm32")]
 mod web;

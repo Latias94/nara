@@ -2,15 +2,17 @@
 
 use std::{
     error::Error,
-    io::{self, BufRead, IsTerminal, Write},
-    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
-    thread::{self, JoinHandle},
-    time::Duration,
+    io, thread,
+    time::{Duration, Instant},
 };
 
 use nara_app::{
-    App, RuntimeControl, RuntimeControlRequestResult, RuntimeControlStatus, RuntimeControlTicket,
-    RuntimeInstance,
+    App, FixedTime, RealTime, RuntimeControl, RuntimeControlRequestResult, RuntimeControlStatus,
+    RuntimeControlTicket, RuntimeInstance, RuntimeState,
+};
+use nara_core::dev_channel::{
+    DevChannelClient, DevChannelFrame, DevChannelSender, DevControlCommand, DevControlEvent,
+    DevFrameKind, DevTelemetrySample, TOPIC_CONTROL,
 };
 use nara_ecs::World;
 
@@ -18,32 +20,46 @@ use super::{
     WinitControlFlow, WinitPresentationDriver, WinitRunProgress, WinitRunner, WinitSession,
 };
 
-/// Game-owned readiness and maintenance for a supervised desktop session.
+const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
+const FINAL_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct ChannelError(#[from] io::Error);
+
+/// Game-owned readiness, maintenance, and topic handling for supervised Play.
 pub trait SupervisedPlayHooks {
     /// Called after every live poll, including while the runtime is paused.
     fn on_running(&mut self, _session: &mut WinitSession) -> Result<(), Box<dyn Error>> {
         Ok(())
     }
 
-    /// Controls when the session announces readiness and starts accepting commands.
+    /// Controls when the session announces readiness and starts accepting requests.
     fn is_ready(&mut self, _world: &World) -> bool {
         true
     }
 
-    /// Called once immediately before the readiness acknowledgement.
+    /// Called once immediately before announcing readiness.
     fn on_ready(&mut self, _world: &World) {}
+
+    /// Handles a non-control frame on the runner thread at the live session boundary.
+    fn on_channel_frame(
+        &mut self,
+        _session: &mut WinitSession,
+        _frame: DevChannelFrame,
+        _responder: &DevChannelSender,
+    ) -> Result<(), Box<dyn Error>> {
+        Ok(())
+    }
 }
 
-/// Runs a desktop session with `NARA_EDITOR` acknowledgements on stdout.
-///
-/// Reads newline-delimited controls from piped stdin. A full queue drops additional commands
-/// so the reader can still reach EOF and close the session. Terminal stdin stays untouched.
+/// Runs a desktop session with optional authenticated Play controls and live topic dispatch.
 pub fn run_supervised_play(
     app: App,
     presentation: Box<dyn WinitPresentationDriver>,
     mut hooks: impl SupervisedPlayHooks,
 ) -> Result<(), Box<dyn Error>> {
-    let input = EditorInput::start()?;
+    let channel = DevChannelClient::connect_from_env()?;
     let runtime = RuntimeInstance::start(app)?;
     let mut session = WinitRunner::default().start_with_presentation_on(
         runtime,
@@ -51,224 +67,262 @@ pub fn run_supervised_play(
         Duration::from_secs(5),
         None,
     );
-    let protocol = drive_protocol(&mut session, input.as_ref(), &mut hooks);
-    if protocol.is_err() {
-        session.request_close();
-        session.execute();
-    }
+    let mut protocol = PlayProtocol::new(channel.as_ref());
+    let result = loop {
+        let progress = session.poll(Duration::from_millis(16));
+        if let Err(error) = protocol.advance(&mut session, progress, &mut hooks) {
+            session.request_close();
+            session.execute();
+            break Err(error);
+        }
+        if matches!(
+            progress,
+            WinitRunProgress::Retired | WinitRunProgress::Incomplete
+        ) {
+            break Ok(());
+        }
+    };
     let retired = session
         .into_retired()
         .map_err(|_| "could not finish retiring the desktop window")?;
-    protocol?;
+    result?;
     retired.result?;
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct EditorCommand {
-    control: RuntimeControl,
-    acknowledgement: &'static str,
-    flow: Option<WinitControlFlow>,
+struct PendingControl {
+    command: DevControlCommand,
+    sequence: u64,
+    ticket: RuntimeControlTicket,
 }
 
-fn drive_protocol(
-    session: &mut WinitSession,
-    input: Option<&EditorInput>,
-    hooks: &mut impl SupervisedPlayHooks,
-) -> Result<(), Box<dyn Error>> {
-    let mut ready = false;
-    let mut pending = None::<(EditorCommand, RuntimeControlTicket)>;
-    loop {
-        if input.is_some_and(|input| input.reader.is_finished()) {
-            session.request_close();
-            session.execute();
-            return Ok(());
+struct PlayProtocol<'channel> {
+    channel: Option<&'channel DevChannelClient>,
+    ready: bool,
+    pending: Option<PendingControl>,
+    reply: Option<(u64, DevControlEvent)>,
+    next_telemetry: Instant,
+}
+
+impl<'channel> PlayProtocol<'channel> {
+    fn new(channel: Option<&'channel DevChannelClient>) -> Self {
+        Self {
+            channel,
+            ready: false,
+            pending: None,
+            reply: None,
+            next_telemetry: Instant::now(),
         }
-        let progress = session.poll(Duration::from_millis(16));
-        if let Some((command, ticket)) = pending {
-            match session.control_status(ticket) {
-                Some(RuntimeControlStatus::Pending) => {}
-                Some(RuntimeControlStatus::Applied) => {
-                    pending = None;
-                    if progress == WinitRunProgress::Running
-                        && let Some(flow) = command.flow
-                    {
-                        session.set_control_flow(flow)?;
-                    }
-                    report(command.acknowledgement)?;
-                }
-                status => {
-                    pending = None;
-                    eprintln!(
-                        "editor control {:?} did not complete: {status:?}",
-                        command.control
-                    );
-                }
+    }
+
+    fn advance(
+        &mut self,
+        session: &mut WinitSession,
+        progress: WinitRunProgress,
+        hooks: &mut impl SupervisedPlayHooks,
+    ) -> Result<(), Box<dyn Error>> {
+        match self.service_boundary(session, progress, hooks) {
+            Err(error)
+                if error
+                    .downcast_ref::<ChannelError>()
+                    .is_some_and(|error| disconnected(&error.0)) =>
+            {
+                self.channel = None;
+                self.pending = None;
+                self.reply = None;
+                session.request_close();
+                Ok(())
             }
+            result => result,
         }
-        match progress {
-            WinitRunProgress::Running => {}
-            WinitRunProgress::Retiring => continue,
-            WinitRunProgress::Retired | WinitRunProgress::Incomplete => return Ok(()),
+    }
+
+    fn service_boundary(
+        &mut self,
+        session: &mut WinitSession,
+        progress: WinitRunProgress,
+        hooks: &mut impl SupervisedPlayHooks,
+    ) -> Result<(), Box<dyn Error>> {
+        self.complete_control(session, progress)?;
+        let stepped = self.send_reply(progress)?;
+        if self.reply.is_some() || progress != WinitRunProgress::Running {
+            return Ok(());
         }
         hooks.on_running(session)?;
-        if !ready {
-            let world = session.runtime().world();
-            if !hooks.is_ready(world) {
-                continue;
-            }
-            hooks.on_ready(world);
-            report("ready")?;
-            ready = true;
-        }
-        if let (None, Some(input)) = (pending, input)
-            && let Ok(command) = input.commands.try_recv()
-        {
-            match session.request_control(command.control) {
-                RuntimeControlRequestResult::Accepted(ticket) => pending = Some((command, ticket)),
-                RuntimeControlRequestResult::Rejected(reason) => {
-                    eprintln!(
-                        "editor control {:?} was rejected: {reason:?}",
-                        command.control
-                    );
+        if !self.ready && hooks.is_ready(session.runtime().world()) {
+            hooks.on_ready(session.runtime().world());
+            self.ready = true;
+            if self.channel.is_some() {
+                self.reply = Some((0, DevControlEvent::Ready));
+                self.send_reply(progress)?;
+                if self.reply.is_some() {
+                    return Ok(());
                 }
             }
         }
-    }
-}
-
-fn report(event: &str) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "NARA_EDITOR {event}")?;
-    stdout.flush()
-}
-
-struct EditorInput {
-    commands: Receiver<EditorCommand>,
-    reader: JoinHandle<()>,
-}
-
-impl EditorInput {
-    fn start() -> io::Result<Option<Self>> {
-        let stdin = io::stdin();
-        if stdin.is_terminal() {
-            return Ok(None);
-        }
-        let (sender, commands) = mpsc::sync_channel(16);
-        let reader = thread::Builder::new()
-            .name("editor-control-stdin".into())
-            .spawn(move || {
-                if let Err(error) = read_commands(stdin.lock(), sender) {
-                    eprintln!("could not read editor controls: {error}");
-                }
-            })?;
-        Ok(Some(Self { commands, reader }))
-    }
-}
-
-fn read_commands(mut input: impl BufRead, sender: SyncSender<EditorCommand>) -> io::Result<()> {
-    let mut line = [0; b"resume\r".len()];
-    let mut length = 0;
-    loop {
-        let bytes = match input.fill_buf() {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        if bytes.is_empty() {
+        let Some(channel) = self.channel else {
             return Ok(());
+        };
+        let now = Instant::now();
+        if self.ready && (stepped || now >= self.next_telemetry) {
+            report_telemetry(session.runtime(), channel.sender()).map_err(ChannelError::from)?;
+            self.next_telemetry = now + TELEMETRY_INTERVAL;
         }
-        let available = bytes.len();
-        for &byte in bytes {
-            if byte != b'\n' {
-                if let Some(slot) = line.get_mut(length) {
-                    *slot = byte;
+        for _ in 0..8 {
+            let Some(frame) = channel.try_recv().map_err(ChannelError::from)? else {
+                break;
+            };
+            if frame.topic == TOPIC_CONTROL {
+                if frame.kind == DevFrameKind::Request {
+                    self.request_control(session, &frame);
+                    self.send_reply(progress)?;
+                    break;
                 }
-                length = (length + 1).min(line.len() + 1);
-                continue;
-            }
-            let command = line.get(..length).and_then(parse_command);
-            length = 0;
-            if let Some(command) = command {
-                match sender.try_send(command) {
-                    Ok(()) | Err(TrySendError::Full(_)) => {}
-                    Err(TrySendError::Disconnected(_)) => return Ok(()),
-                }
+            } else if self.ready {
+                hooks.on_channel_frame(session, frame, channel.sender())?;
             }
         }
-        input.consume(available);
-    }
-}
-
-fn parse_command(line: &[u8]) -> Option<EditorCommand> {
-    let (control, acknowledgement, flow) = match line.strip_suffix(b"\r").unwrap_or(line) {
-        b"pause" => (
-            RuntimeControl::Pause,
-            "paused",
-            Some(WinitControlFlow::Wait),
-        ),
-        b"resume" => (
-            RuntimeControl::Resume,
-            "running",
-            Some(WinitControlFlow::Poll),
-        ),
-        b"step" => (RuntimeControl::StepFixedTick, "stepped", None),
-        _ => return None,
-    };
-    Some(EditorCommand {
-        control,
-        acknowledgement,
-        flow,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn control_input_admits_only_complete_protocol_lines() -> io::Result<()> {
-        let (sender, receiver) = mpsc::sync_channel(8);
-        let bytes = &b"pause\r\n\xff\nresume\rX\nstep\nstop\nstep extra\nresume\npause"[..];
-        read_commands(io::BufReader::with_capacity(3, bytes), sender)?;
-        let commands: Vec<_> = receiver
-            .into_iter()
-            .map(|command| (command.control, command.acknowledgement, command.flow))
-            .collect();
-        assert_eq!(
-            commands,
-            [
-                (
-                    RuntimeControl::Pause,
-                    "paused",
-                    Some(WinitControlFlow::Wait)
-                ),
-                (RuntimeControl::StepFixedTick, "stepped", None),
-                (
-                    RuntimeControl::Resume,
-                    "running",
-                    Some(WinitControlFlow::Poll)
-                ),
-            ]
-        );
         Ok(())
     }
 
-    #[test]
-    fn control_input_reaches_eof_with_a_full_queue() {
-        let (sender, commands) = mpsc::sync_channel(1);
-        let reader = thread::spawn(move || {
-            read_commands(&b"pause\nstep\nresume\n"[..], sender).unwrap();
-        });
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !reader.is_finished() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "queued controls blocked the stdin reader from reaching EOF"
-            );
-            thread::sleep(Duration::from_millis(1));
+    fn request_control(&mut self, session: &mut WinitSession, frame: &DevChannelFrame) {
+        let rejection = match DevControlCommand::from_frame(frame) {
+            Err(error) => error.to_string(),
+            Ok(_) if !self.ready => "the game is not ready".into(),
+            Ok(_) if self.pending.is_some() => "another control is pending".into(),
+            Ok(command) => match session.request_control(runtime_control(command)) {
+                RuntimeControlRequestResult::Accepted(ticket) => {
+                    self.pending = Some(PendingControl {
+                        command,
+                        sequence: frame.sequence,
+                        ticket,
+                    });
+                    return;
+                }
+                RuntimeControlRequestResult::Rejected(reason) => format!("{reason:?}"),
+            },
+        };
+        self.reply = Some((
+            frame.sequence,
+            DevControlEvent::Rejected { reason: rejection },
+        ));
+    }
+
+    fn complete_control(
+        &mut self,
+        session: &mut WinitSession,
+        progress: WinitRunProgress,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some(pending) = &self.pending else {
+            return Ok(());
+        };
+        if self.reply.is_some() {
+            return Ok(());
         }
-        assert_eq!(commands.try_recv().unwrap().control, RuntimeControl::Pause);
-        reader.join().unwrap();
+        let event = match session.control_status(pending.ticket) {
+            Some(RuntimeControlStatus::Pending) => return Ok(()),
+            Some(RuntimeControlStatus::Applied) => match pending.command {
+                DevControlCommand::Pause => {
+                    if progress == WinitRunProgress::Running {
+                        session.set_control_flow(WinitControlFlow::Wait)?;
+                    }
+                    DevControlEvent::Paused
+                }
+                DevControlCommand::Resume => {
+                    if progress == WinitRunProgress::Running {
+                        session.set_control_flow(WinitControlFlow::Poll)?;
+                    }
+                    DevControlEvent::Running
+                }
+                DevControlCommand::Step => DevControlEvent::Stepped,
+                DevControlCommand::Shutdown => DevControlEvent::Stopped,
+            },
+            status => DevControlEvent::Rejected {
+                reason: format!("runtime control did not complete: {status:?}"),
+            },
+        };
+        self.reply = Some((pending.sequence, event));
+        self.pending = None;
+        Ok(())
+    }
+
+    fn send_reply(&mut self, progress: WinitRunProgress) -> Result<bool, ChannelError> {
+        let Some(channel) = self.channel else {
+            return Ok(false);
+        };
+        let retiring = matches!(
+            progress,
+            WinitRunProgress::Retired | WinitRunProgress::Incomplete
+        );
+        let deadline = Instant::now() + FINAL_REPLY_TIMEOUT;
+        loop {
+            match send_pending_reply(&mut self.reply, |frame| channel.sender().send_frame(frame))? {
+                Some(event) => {
+                    if event == DevControlEvent::Stopped {
+                        channel.flush(deadline.saturating_duration_since(Instant::now()))?;
+                    }
+                    return Ok(event == DevControlEvent::Stepped);
+                }
+                None if self.reply.is_none() || !retiring => return Ok(false),
+                None if Instant::now() >= deadline => {
+                    return Err(ChannelError(io::ErrorKind::TimedOut.into()));
+                }
+                None => thread::sleep(Duration::from_millis(1)),
+            }
+        }
     }
 }
+
+fn send_pending_reply(
+    reply: &mut Option<(u64, DevControlEvent)>,
+    send: impl FnOnce(DevChannelFrame) -> io::Result<u64>,
+) -> io::Result<Option<DevControlEvent>> {
+    let Some((sequence, event)) = reply.as_ref() else {
+        return Ok(None);
+    };
+    match send(event.clone().into_frame(*sequence)) {
+        Ok(_) => Ok(reply.take().map(|(_, event)| event)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn runtime_control(command: DevControlCommand) -> RuntimeControl {
+    match command {
+        DevControlCommand::Pause => RuntimeControl::Pause,
+        DevControlCommand::Resume => RuntimeControl::Resume,
+        DevControlCommand::Step => RuntimeControl::StepFixedTick,
+        DevControlCommand::Shutdown => RuntimeControl::Stop,
+    }
+}
+
+fn report_telemetry(runtime: &RuntimeInstance, sender: &DevChannelSender) -> io::Result<()> {
+    let world = runtime.world();
+    let real = world
+        .get_resource::<RealTime>()
+        .copied()
+        .unwrap_or_default();
+    let sample = DevTelemetrySample {
+        frame_index: real.frame,
+        fixed_tick: world.get_resource::<FixedTime>().map_or(0, FixedTime::tick),
+        paused: runtime.state() == RuntimeState::Paused,
+        frame_dt_ms: real.delta.as_secs_f32() * 1_000.0,
+    };
+    match sender.send_frame(sample.into_frame()) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn disconnected(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
+#[cfg(test)]
+mod tests;

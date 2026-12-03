@@ -6,11 +6,7 @@ use std::{
 
 use game_components::Turntable;
 use nara::{
-    asset::{
-        AssetError, AssetLoadError, AssetMeta, AssetPath, AssetProductRef, NpakEntryKind,
-        PREFAB_IMPORTER, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
-        RuntimeAssetSource, SCENE_IMPORTER,
-    },
+    asset::{AssetProductRef, NpakEntryKind, PREFAB_IMPORTER, RuntimeAssetSource, SCENE_IMPORTER},
     core::AssetId,
     ecs::World,
     reflect::{ComponentSchemaCatalog, Schema},
@@ -75,15 +71,11 @@ fn project_root(snapshot: &Path) -> Result<PathBuf, Box<dyn Error>> {
         .find(|root| root.join("nara.toml").is_file() && root.join("assets").is_dir())
         .map(Path::to_path_buf)
         .ok_or_else(|| {
-            "could not find nara.toml and assets/ for the snapshot; set NARA_PROJECT_ROOT"
-                .into()
+            "could not find nara.toml and assets/ for the snapshot; set NARA_PROJECT_ROOT".into()
         })
 }
 
-fn mount_snapshot(
-    project: &Path,
-    snapshot: &Path,
-) -> Result<RuntimeAssetSource, Box<dyn Error>> {
+fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
     let entry: AssetId = ENTRY_SCENE.parse()?;
     let source = RuntimeAssetSource::from_project_dir(project, "assets")?;
     if source
@@ -105,9 +97,7 @@ fn mount_snapshot(
             .meta(id)
             .is_none_or(|meta| meta.importer() != PREFAB_IMPORTER)
         {
-            return Err(
-                format!("asset {id} does not use the {PREFAB_IMPORTER} importer").into(),
-            );
+            return Err(format!("asset {id} does not use the {PREFAB_IMPORTER} importer").into());
         }
         let bytes = backend.read_asset(id, None)?;
         Ok(SceneDocument::parse_with(
@@ -115,119 +105,24 @@ fn mount_snapshot(
             schemas.components(),
         )?)
     })?;
-    Ok(RuntimeAssetSource::new(SnapshotMount {
-        source,
-        entry,
-        scene: cooked.bytes,
-    }))
-}
-
-struct SnapshotMount {
-    source: RuntimeAssetSource,
-    entry: AssetId,
-    scene: Vec<u8>,
-}
-
-impl RuntimeAssetBackend for SnapshotMount {
-    fn mode(&self) -> RuntimeAssetMode {
-        RuntimeAssetMode::Source
-    }
-
-    fn read_asset(
-        &self,
-        id: AssetId,
-        kind: Option<NpakEntryKind>,
-    ) -> Result<Vec<u8>, AssetLoadError> {
-        Ok(self.read_product(AssetProductRef::primary(id), kind)?.bytes)
-    }
-
-    fn read_product(
-        &self,
-        reference: AssetProductRef,
-        kind: Option<NpakEntryKind>,
-    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-        if reference != AssetProductRef::primary(self.entry) {
-            return self.source.backend().read_product(reference, kind);
-        }
-        if let Some(expected) = kind.filter(|kind| *kind != NpakEntryKind::Scene) {
-            return Err(AssetLoadError::WrongKind {
-                id: self.entry,
-                expected,
-                actual: NpakEntryKind::Scene,
-            });
-        }
-        Ok(RuntimeAssetPayload::new(
-            self.scene.clone(),
-            RuntimeAssetMode::Cooked,
-        ))
-    }
-
-    fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
-        if id == self.entry {
-            Ok(Some(NpakEntryKind::Scene))
-        } else {
-            self.source.backend().kind(id)
-        }
-    }
-
-    fn product_kind(
-        &self,
-        reference: AssetProductRef,
-    ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
-        if reference == AssetProductRef::primary(self.entry) {
-            Ok(Some(NpakEntryKind::Scene))
-        } else {
-            self.source.backend().product_kind(reference)
-        }
-    }
-
-    fn validate_kind(&self, id: AssetId, expected: NpakEntryKind) -> Result<(), AssetError> {
-        if id == self.entry {
-            if expected == NpakEntryKind::Scene {
-                Ok(())
-            } else {
-                Err(AssetError::WrongRuntimeKind {
-                    id,
-                    expected,
-                    actual: NpakEntryKind::Scene,
-                })
-            }
-        } else {
-            self.source.backend().validate_kind(id, expected)
-        }
-    }
-
-    fn validate_product_kind(
-        &self,
-        reference: AssetProductRef,
-        expected: NpakEntryKind,
-    ) -> Result<(), AssetError> {
-        if reference == AssetProductRef::primary(self.entry) {
-            self.validate_kind(self.entry, expected)
-        } else {
-            self.source
-                .backend()
-                .validate_product_kind(reference, expected)
-        }
-    }
-
-    fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {
-        self.source.backend().resolve_path(path)
-    }
-
-    fn meta(&self, id: AssetId) -> Option<AssetMeta> {
-        self.source.backend().meta(id)
-    }
+    Ok(source.with_product_overrides(
+        [(
+            AssetProductRef::primary(entry),
+            NpakEntryKind::Scene,
+            cooked.bytes,
+        )],
+        None,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nara::asset::RuntimeAssetMode;
 
     #[test]
     fn parses_optional_snapshot_path() {
-        let parse =
-            |arguments: &[&str]| snapshot_argument(arguments.iter().map(OsString::from));
+        let parse = |arguments: &[&str]| snapshot_argument(arguments.iter().map(OsString::from));
         assert_eq!(parse(&[]), Ok(None));
         assert_eq!(
             parse(&["--editor-play", "drafts/beacon preview.scene.ron"]),
@@ -238,8 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn mounts_a_cooked_snapshot_with_the_project_prefab_and_schema()
-    -> Result<(), Box<dyn Error>> {
+    fn mounts_a_cooked_snapshot_with_the_project_prefab_and_schema() -> Result<(), Box<dyn Error>> {
         let project = Path::new(env!("CARGO_MANIFEST_DIR"));
         let snapshot = project.join("assets/main.scene.ron");
         let source = mount_snapshot(project, &snapshot)?;
