@@ -9,7 +9,7 @@ use std::{
 };
 
 use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
+    Deserialize, Deserializer, Serializer,
     de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
     ser::SerializeStruct,
 };
@@ -81,10 +81,10 @@ impl<'de> Visitor<'de> for FieldVisitor {
     }
 }
 
-impl<'de> Deserialize<'de> for ComponentValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_struct("ValueWire", &["type", "value"], ValueVisitor)
-    }
+pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ComponentValue, D::Error> {
+    deserializer.deserialize_struct("ValueWire", &["type", "value"], ValueVisitor)
 }
 
 struct ValueVisitor;
@@ -388,54 +388,57 @@ impl<'de> Visitor<'de> for StringKeyVisitor {
     }
 }
 
-impl Serialize for ComponentValue {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let tag = match self {
-            Self::Null => "null",
-            Self::Bool(_) => "bool",
-            Self::I64(_) => "i64",
-            Self::U64(_) => "u64",
-            Self::F64(_) => "f64",
-            Self::String(_) => "string",
-            Self::List(_) => "list",
-            Self::Map(_) => "map",
-            Self::AssetReference(_) => "asset_ref",
-            Self::EntityReference(_) => "entity_ref",
-            Self::PackedU16(_) => "packed_u16",
-            Self::PackedU32(_) => "packed_u32",
-            Self::PackedI32(_) => "packed_i32",
-            Self::PackedF32(_) => "packed_f32",
-            Self::Bytes(_) => "bytes",
-        };
-        let mut wire = serializer.serialize_struct(
-            "ComponentValue",
-            if matches!(self, Self::Null) { 1 } else { 2 },
-        )?;
-        wire.serialize_field("type", tag)?;
-        match self {
-            Self::Null => {}
-            Self::Bool(value) => wire.serialize_field("value", value)?,
-            Self::I64(value) => wire.serialize_field("value", value)?,
-            Self::U64(value) => wire.serialize_field("value", value)?,
-            Self::F64(value) => wire.serialize_field("value", value)?,
-            Self::String(value) => wire.serialize_field("value", value)?,
-            Self::List(value) => wire.serialize_field("value", value)?,
-            Self::Map(value) => wire.serialize_field("value", value)?,
-            Self::AssetReference(value) => wire.serialize_field("value", &value.to_string())?,
-            Self::EntityReference(value) => wire.serialize_field("value", &value.to_string())?,
-            Self::PackedU16(value) => wire.serialize_field("value", value)?,
-            Self::PackedU32(value) => wire.serialize_field("value", value)?,
-            Self::PackedI32(value) => wire.serialize_field("value", value)?,
-            Self::PackedF32(value) => {
-                if value.iter().any(|value| !value.is_finite()) {
-                    return Err(serde::ser::Error::custom(
-                        "packed float requires finite f32 values",
-                    ));
-                }
-                wire.serialize_field("value", value)?;
+pub(super) fn serialize<S: Serializer>(
+    value: &ComponentValue,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use ComponentValue as Value;
+
+    let tag = match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::I64(_) => "i64",
+        Value::U64(_) => "u64",
+        Value::F64(_) => "f64",
+        Value::String(_) => "string",
+        Value::List(_) => "list",
+        Value::Map(_) => "map",
+        Value::AssetReference(_) => "asset_ref",
+        Value::EntityReference(_) => "entity_ref",
+        Value::PackedU16(_) => "packed_u16",
+        Value::PackedU32(_) => "packed_u32",
+        Value::PackedI32(_) => "packed_i32",
+        Value::PackedF32(_) => "packed_f32",
+        Value::Bytes(_) => "bytes",
+    };
+    let mut wire = serializer.serialize_struct(
+        "ComponentValue",
+        if matches!(value, Value::Null) { 1 } else { 2 },
+    )?;
+    wire.serialize_field("type", tag)?;
+    match value {
+        Value::Null => {}
+        Value::Bool(value) => wire.serialize_field("value", value)?,
+        Value::I64(value) => wire.serialize_field("value", value)?,
+        Value::U64(value) => wire.serialize_field("value", value)?,
+        Value::F64(value) => wire.serialize_field("value", value)?,
+        Value::String(value) => wire.serialize_field("value", value)?,
+        Value::List(value) => wire.serialize_field("value", value)?,
+        Value::Map(value) => wire.serialize_field("value", value)?,
+        Value::AssetReference(value) => wire.serialize_field("value", &value.to_string())?,
+        Value::EntityReference(value) => wire.serialize_field("value", &value.to_string())?,
+        Value::PackedU16(value) => wire.serialize_field("value", value)?,
+        Value::PackedU32(value) => wire.serialize_field("value", value)?,
+        Value::PackedI32(value) => wire.serialize_field("value", value)?,
+        Value::PackedF32(value) => {
+            if value.iter().any(|value| !value.is_finite()) {
+                return Err(serde::ser::Error::custom(
+                    "packed float requires finite f32 values",
+                ));
             }
-            Self::Bytes(value) => wire.serialize_field("value", value)?,
+            wire.serialize_field("value", value)?;
         }
-        wire.end()
+        Value::Bytes(value) => wire.serialize_field("value", value)?,
     }
+    wire.end()
 }

@@ -9,8 +9,11 @@ use std::{
 use crate::ComponentTypeId;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(
+    any(feature = "serde", feature = "postcard"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(any(feature = "serde", feature = "postcard"), serde(transparent))]
 pub struct ComponentFieldPath {
     segments: Vec<ComponentFieldPathSegment>,
 }
@@ -283,63 +286,114 @@ impl ComponentFieldPathSegment {
     }
 }
 
-#[cfg(feature = "serde")]
+#[cfg(feature = "postcard")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "ComponentFieldPathSegment")]
+enum BinaryFieldPathSegment {
+    Field(String),
+    Index(u32),
+}
+
+#[cfg(any(feature = "serde", feature = "postcard"))]
 impl serde::Serialize for ComponentFieldPathSegment {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        use serde::ser::SerializeStruct;
-
-        let mut state = serializer.serialize_struct("ComponentFieldPathSegment", 2)?;
-        match self {
-            Self::Field(field) => {
-                state.serialize_field("kind", "field")?;
-                state.serialize_field("value", field)?;
-            }
-            Self::Index(index) => {
-                state.serialize_field("kind", "index")?;
-                state.serialize_field("value", index)?;
-            }
+        if serializer.is_human_readable() {
+            #[cfg(feature = "serde")]
+            return serialize_text_segment(self, serializer);
+            #[cfg(not(feature = "serde"))]
+            return Err(serde::ser::Error::custom(
+                "enable the serde feature for human-readable field paths",
+            ));
         }
-        state.end()
+        #[cfg(feature = "postcard")]
+        return BinaryFieldPathSegment::serialize(self, serializer);
+        #[cfg(not(feature = "postcard"))]
+        Err(serde::ser::Error::custom(
+            "enable the postcard feature for binary field paths",
+        ))
     }
 }
 
-#[cfg(feature = "serde")]
+#[cfg(any(feature = "serde", feature = "postcard"))]
 impl<'de> serde::Deserialize<'de> for ComponentFieldPathSegment {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            kind: String,
-            value: SegmentValue,
+        if deserializer.is_human_readable() {
+            #[cfg(feature = "serde")]
+            return deserialize_text_segment(deserializer);
+            #[cfg(not(feature = "serde"))]
+            return Err(serde::de::Error::custom(
+                "enable the serde feature for human-readable field paths",
+            ));
         }
+        #[cfg(feature = "postcard")]
+        return BinaryFieldPathSegment::deserialize(deserializer);
+        #[cfg(not(feature = "postcard"))]
+        Err(serde::de::Error::custom(
+            "enable the postcard feature for binary field paths",
+        ))
+    }
+}
 
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum SegmentValue {
-            Field(String),
-            Index(u32),
-        }
+#[cfg(feature = "serde")]
+fn serialize_text_segment<S: serde::Serializer>(
+    segment: &ComponentFieldPathSegment,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
 
-        let wire = Wire::deserialize(deserializer)?;
-        match (wire.kind.as_str(), wire.value) {
-            ("field", SegmentValue::Field(field)) => Ok(Self::Field(field)),
-            ("index", SegmentValue::Index(index)) => Ok(Self::Index(index)),
-            ("field", _) => Err(serde::de::Error::custom(
-                "component field path segment 'field' value must be a string",
-            )),
-            ("index", _) => Err(serde::de::Error::custom(
-                "component field path segment 'index' value must be an integer",
-            )),
-            (kind, _) => Err(serde::de::Error::custom(format!(
-                "unknown component field path segment kind '{kind}'"
-            ))),
+    let mut state = serializer.serialize_struct("ComponentFieldPathSegment", 2)?;
+    match segment {
+        ComponentFieldPathSegment::Field(field) => {
+            state.serialize_field("kind", "field")?;
+            state.serialize_field("value", field)?;
         }
+        ComponentFieldPathSegment::Index(index) => {
+            state.serialize_field("kind", "index")?;
+            state.serialize_field("value", index)?;
+        }
+    }
+    state.end()
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_text_segment<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ComponentFieldPathSegment, D::Error> {
+    use ComponentFieldPathSegment::{Field, Index};
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wire {
+        kind: String,
+        value: SegmentValue,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum SegmentValue {
+        Field(String),
+        Index(u32),
+    }
+
+    let wire = <Wire as serde::Deserialize>::deserialize(deserializer)?;
+    match (wire.kind.as_str(), wire.value) {
+        ("field", SegmentValue::Field(field)) => Ok(Field(field)),
+        ("index", SegmentValue::Index(index)) => Ok(Index(index)),
+        ("field", _) => Err(serde::de::Error::custom(
+            "component field path segment 'field' value must be a string",
+        )),
+        ("index", _) => Err(serde::de::Error::custom(
+            "component field path segment 'index' value must be an integer",
+        )),
+        (kind, _) => Err(serde::de::Error::custom(format!(
+            "unknown component field path segment kind '{kind}'"
+        ))),
     }
 }
 

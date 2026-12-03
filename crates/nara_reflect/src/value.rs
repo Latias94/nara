@@ -16,6 +16,8 @@ use crate::{
     schema::ComponentValueKind,
 };
 
+#[cfg(feature = "postcard")]
+mod binary_wire;
 #[cfg(feature = "serde")]
 mod wire;
 
@@ -37,7 +39,7 @@ impl ComponentFloat {
     }
 }
 
-#[cfg(feature = "serde")]
+#[cfg(any(feature = "serde", feature = "postcard"))]
 impl serde::Serialize for ComponentFloat {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -47,7 +49,7 @@ impl serde::Serialize for ComponentFloat {
     }
 }
 
-#[cfg(feature = "serde")]
+#[cfg(any(feature = "serde", feature = "postcard"))]
 impl<'de> serde::Deserialize<'de> for ComponentFloat {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -75,6 +77,46 @@ pub enum ComponentValue {
     PackedI32(Vec<i32>),
     PackedF32(Vec<f32>),
     Bytes(Vec<u8>),
+}
+
+#[cfg(any(feature = "serde", feature = "postcard"))]
+impl serde::Serialize for ComponentValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            #[cfg(feature = "serde")]
+            return wire::serialize(self, serializer);
+            #[cfg(not(feature = "serde"))]
+            return Err(serde::ser::Error::custom(
+                "enable the serde feature for human-readable component values",
+            ));
+        }
+        #[cfg(feature = "postcard")]
+        return binary_wire::serialize(self, serializer);
+        #[cfg(not(feature = "postcard"))]
+        Err(serde::ser::Error::custom(
+            "enable the postcard feature for binary component values",
+        ))
+    }
+}
+
+#[cfg(any(feature = "serde", feature = "postcard"))]
+impl<'de> serde::Deserialize<'de> for ComponentValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            #[cfg(feature = "serde")]
+            return wire::deserialize(deserializer);
+            #[cfg(not(feature = "serde"))]
+            return Err(serde::de::Error::custom(
+                "enable the serde feature for human-readable component values",
+            ));
+        }
+        #[cfg(feature = "postcard")]
+        return binary_wire::deserialize(deserializer);
+        #[cfg(not(feature = "postcard"))]
+        Err(serde::de::Error::custom(
+            "enable the postcard feature for binary component values",
+        ))
+    }
 }
 
 impl ComponentValue {

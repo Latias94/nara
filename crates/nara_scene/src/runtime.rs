@@ -1,3 +1,4 @@
+pub mod bridge;
 mod manager;
 mod tilemap;
 
@@ -25,8 +26,8 @@ use crate::{
 };
 
 pub use manager::{
-    SceneError, SceneEvent, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
-    SceneMember, ScenePreloadId, switch_scene_asset_sync, switch_scene_sync,
+    LiveEntityAddress, SceneError, SceneEvent, SceneInstanceId, SceneLoadProgress, SceneLoadState,
+    SceneManager, SceneMember, ScenePreloadId, switch_scene_asset_sync, switch_scene_sync,
 };
 pub use tilemap::{ResolveTilemapAssets, TilemapAsset};
 

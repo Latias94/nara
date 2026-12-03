@@ -123,7 +123,7 @@ impl<'a> CookedScene<'a> {
         world: &mut World,
         registry: &CookedRegistry,
     ) -> Result<BTreeMap<EntityUuid, Entity>, CookedSceneError> {
-        Ok(self.prepare(registry)?.spawn(world, || ()))
+        Ok(self.prepare(registry)?.spawn(world, |_| ()))
     }
 
     /// Decodes native columns and validates stored references for inspection before insertion.
@@ -228,10 +228,10 @@ impl PreparedScene<'_> {
     pub(crate) fn spawn<B: Bundle<Effect: NoBundleEffect>>(
         self,
         world: &mut World,
-        bundle: impl FnMut() -> B,
+        mut bundle: impl FnMut(EntityUuid) -> B,
     ) -> BTreeMap<EntityUuid, Entity> {
         let spawned: Vec<_> = world
-            .spawn_batch(std::iter::repeat_with(bundle).take(self.entities.len()))
+            .spawn_batch(self.entities.iter().map(|row| bundle(row.id)))
             .collect();
         world.insert_batch(self.entities.iter().enumerate().filter_map(|(index, row)| {
             row.parent

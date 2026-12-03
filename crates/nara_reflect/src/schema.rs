@@ -61,7 +61,7 @@ macro_rules! stable_schema_id {
 
         impl Error for $error_name {}
 
-        #[cfg(feature = "serde")]
+        #[cfg(any(feature = "serde", feature = "postcard"))]
         impl serde::Serialize for $name {
             fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
             where
@@ -71,7 +71,7 @@ macro_rules! stable_schema_id {
             }
         }
 
-        #[cfg(feature = "serde")]
+        #[cfg(any(feature = "serde", feature = "postcard"))]
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
             where
@@ -205,7 +205,7 @@ impl Default for ComponentSchemaVersion {
     }
 }
 
-#[cfg(feature = "serde")]
+#[cfg(any(feature = "serde", feature = "postcard"))]
 impl serde::Serialize for ComponentSchemaVersion {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -215,7 +215,7 @@ impl serde::Serialize for ComponentSchemaVersion {
     }
 }
 
-#[cfg(feature = "serde")]
+#[cfg(any(feature = "serde", feature = "postcard"))]
 impl<'de> serde::Deserialize<'de> for ComponentSchemaVersion {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -1877,9 +1877,33 @@ pub enum ComponentValueKind {
     Bytes,
 }
 
-#[cfg(feature = "serde")]
+#[cfg(any(feature = "serde", feature = "postcard"))]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "ComponentValueKind", rename_all = "snake_case")]
+enum BinaryComponentValueKind {
+    Null,
+    Bool,
+    I64,
+    U64,
+    F64,
+    String,
+    List,
+    Map,
+    AssetRef,
+    EntityRef,
+    PackedU16,
+    PackedU32,
+    PackedI32,
+    PackedF32,
+    Bytes,
+}
+
+#[cfg(any(feature = "serde", feature = "postcard"))]
 impl serde::Serialize for ComponentValueKind {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if !serializer.is_human_readable() {
+            return BinaryComponentValueKind::serialize(self, serializer);
+        }
         serializer.serialize_str(match self {
             Self::Null => "null",
             Self::Bool => "bool",
@@ -1900,9 +1924,12 @@ impl serde::Serialize for ComponentValueKind {
     }
 }
 
-#[cfg(feature = "serde")]
+#[cfg(any(feature = "serde", feature = "postcard"))]
 impl<'de> serde::Deserialize<'de> for ComponentValueKind {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !deserializer.is_human_readable() {
+            return BinaryComponentValueKind::deserialize(deserializer);
+        }
         match <String as serde::Deserialize>::deserialize(deserializer)?.as_str() {
             "null" => Ok(Self::Null),
             "bool" => Ok(Self::Bool),

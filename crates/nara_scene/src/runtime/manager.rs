@@ -6,6 +6,7 @@ use bevy_ecs::{
     hierarchy::{ChildOf, Children},
     prelude::{Component, Entity, Message, Messages, Mut, Resource, World},
     query::Allow,
+    world::WorldId,
 };
 use nara_asset::{
     AssetError, AssetId as RuntimeId, AssetLoadError, AssetProductRef, AssetServer,
@@ -23,12 +24,48 @@ use crate::{
 
 use super::{SceneAsset, SceneAssetError, SceneDependencyValidators, SceneRegistry};
 
+/// An instance identifier scoped to the current world. Persist only the authored UUIDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    any(feature = "serde", feature = "postcard"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct SceneInstanceId(u64);
+
+impl SceneInstanceId {
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Constructs a candidate instance ID to resolve in the receiving world.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+/// A live entity address valid only in the originating world or bridge session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    any(feature = "serde", feature = "postcard"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", feature = "postcard"),
+    serde(deny_unknown_fields)
+)]
+pub struct LiveEntityAddress {
+    pub instance: SceneInstanceId,
+    pub entity: EntityUuid,
+}
 
 /// Identifies an entity owned by a loaded scene, including its true ECS roots.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SceneMember(pub SceneInstanceId);
+
+#[derive(Component)]
+struct SceneEntityIdentity(LiveEntityAddress);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SceneLoadState {
@@ -254,6 +291,8 @@ struct Instance {
 #[derive(Default, Resource)]
 pub struct SceneManager {
     next: u64,
+    world: Option<WorldId>,
+    world_revision: u64,
     instances: BTreeMap<SceneInstanceId, Instance>,
     pending: BTreeMap<SceneInstanceId, PendingScene>,
     preloads: BTreeMap<ScenePreloadId, Preload>,
@@ -437,6 +476,37 @@ impl SceneManager {
     #[must_use]
     pub const fn main_instance(&self) -> Option<SceneInstanceId> {
         self.main
+    }
+
+    /// Changes when a scene activation or unload commits.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.world_revision
+    }
+
+    /// Enumerates active instances in ascending instance ID order.
+    pub fn ready_instances(&self) -> impl Iterator<Item = (SceneInstanceId, AssetId)> + '_ {
+        self.instances.iter().filter_map(|(&instance, entry)| {
+            (entry.state == SceneLoadState::Ready).then_some((instance, entry.scene_id))
+        })
+    }
+
+    #[must_use]
+    pub fn resolve_live_entity(&self, world: &World, address: LiveEntityAddress) -> Option<Entity> {
+        if self.world != Some(world.id()) {
+            return None;
+        }
+        let &entity = self.entities(address.instance)?.get(&address.entity)?;
+        let entry = world.get_entity(entity).ok()?;
+        (entry.get::<SceneMember>() == Some(&SceneMember(address.instance))
+            && entry.get::<SceneEntityIdentity>()?.0 == address)
+            .then_some(entity)
+    }
+
+    #[must_use]
+    pub fn address_of(&self, world: &World, entity: Entity) -> Option<LiveEntityAddress> {
+        let address = world.get::<SceneEntityIdentity>(entity)?.0;
+        (self.resolve_live_entity(world, address) == Some(entity)).then_some(address)
     }
 
     /// Returns the scene's initial entity mapping after it reaches `Ready`.
@@ -780,9 +850,15 @@ fn commit_scene(
     if !manager.instances.contains_key(&instance) {
         return false;
     }
-    let entities = prepared.spawn(world, || SceneMember(instance));
+    let entities = prepared.spawn(world, |entity| {
+        (
+            SceneMember(instance),
+            SceneEntityIdentity(LiveEntityAddress { instance, entity }),
+        )
+    });
     // Batch insertion invokes hooks but leaves their queued commands deferred.
     world.flush();
+    let world_id = world.id();
     let mut manager = world.resource_mut::<SceneManager>();
     let cancelled = manager.unload.contains(&instance) || promote && manager.main.is_some();
     let Some(entry) = manager.instances.get_mut(&instance) else {
@@ -795,6 +871,8 @@ fn commit_scene(
         return false;
     }
     entry.state = SceneLoadState::Ready;
+    manager.world = Some(world_id);
+    manager.world_revision = manager.world_revision.saturating_add(1);
     manager.pending.remove(&instance);
     if promote {
         manager.main = Some(instance);
@@ -829,6 +907,7 @@ fn unload(world: &mut World, instance: SceneInstanceId) {
     let Some(entry) = manager.instances.remove(&instance) else {
         return;
     };
+    manager.world_revision = manager.world_revision.saturating_add(1);
     manager.pending.remove(&instance);
     if manager.main == Some(instance) {
         manager.main = None;

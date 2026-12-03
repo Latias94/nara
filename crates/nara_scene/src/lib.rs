@@ -18,10 +18,11 @@ pub mod spatial;
 
 #[cfg(feature = "runtime")]
 pub use runtime::{
-    RegisterSceneComponent, ResolveTilemapAssets, SCENE_PLUGIN_ID, SceneAsset, SceneAssetError,
-    SceneAssetLoader, SceneError, SceneEvent, SceneInstanceId, SceneLoadProgress, SceneLoadState,
-    SceneManager, SceneMember, ScenePlugin, ScenePreloadId, SceneRegistry, SceneUpdateSet,
-    TilemapAsset, register_scene_dependency_validator, switch_scene_asset_sync, switch_scene_sync,
+    LiveEntityAddress, RegisterSceneComponent, ResolveTilemapAssets, SCENE_PLUGIN_ID, SceneAsset,
+    SceneAssetError, SceneAssetLoader, SceneError, SceneEvent, SceneInstanceId, SceneLoadProgress,
+    SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePreloadId, SceneRegistry,
+    SceneUpdateSet, TilemapAsset, bridge, register_scene_dependency_validator,
+    switch_scene_asset_sync, switch_scene_sync,
 };
 pub use spatial::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet, Visibility};
 

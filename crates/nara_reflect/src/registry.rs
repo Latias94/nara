@@ -171,7 +171,7 @@ impl ComponentSchemaCatalog {
     }
 }
 
-fn validate_schema(schema: &ComponentSchema) -> Result<(), ComponentRegistryError> {
+pub(crate) fn validate_schema(schema: &ComponentSchema) -> Result<(), ComponentRegistryError> {
     schema
         .id
         .validate()

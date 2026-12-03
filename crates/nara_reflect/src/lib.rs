@@ -57,6 +57,10 @@ mod packed;
 mod path;
 mod plugin;
 mod registry;
+pub mod runtime_access;
+pub mod runtime_actions;
+#[cfg(any(feature = "serde", feature = "postcard"))]
+pub mod runtime_wire;
 pub mod schema;
 mod value;
 mod value_ref;
@@ -85,6 +89,16 @@ pub use plugin::{
 #[cfg(feature = "serde")]
 pub use plugin::{SchemaExportError, schema_json};
 pub use registry::{ComponentRegistryError, validate_component_value};
+pub use runtime_access::{
+    FieldScope, RegisterRuntimeAccess, RuntimeAccessError, RuntimeAccessOperation,
+    RuntimeAccessRegistrationError, RuntimeCapabilities, RuntimeComponentCapability,
+    RuntimeComponentPermissions,
+};
+pub use runtime_actions::{
+    ActionDescriptor, ActionId, ActionIdError, ActionParamSchema, RegisterRuntimeAction,
+    RuntimeActionError, RuntimeActionQueue, RuntimeActionRegistrationError, RuntimeActionRegistry,
+    drain_runtime_action_queue,
+};
 pub use schema::{
     AliasError, CatalogFingerprint, CatalogFingerprintParseError, ComponentCapability,
     ComponentFieldEditorHint, ComponentFieldId, ComponentFieldIdError, ComponentFieldSchema,

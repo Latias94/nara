@@ -111,7 +111,7 @@ Scene(
         registry.register_builtins().unwrap();
         let scene = CookedScene::parse(&output.bytes).unwrap();
         let mut world = World::new();
-        let cameras = scene.prepare(&registry).unwrap().spawn(&mut world, || ());
+        let cameras = scene.prepare(&registry).unwrap().spawn(&mut world, |_| ());
         for row in &document.entities {
             let entity = cameras[&row.id];
             assert_eq!(

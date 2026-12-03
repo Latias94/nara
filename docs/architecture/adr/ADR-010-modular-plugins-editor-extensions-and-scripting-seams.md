@@ -34,6 +34,36 @@ native dynamic library ABI.
   and revision checks. Mutating requests re-verify session, instance, and expected version
   and reject stale writes; saves and source documents never persist `SceneInstanceId`.
 
+### Live batch protocol v1
+
+Games grant component access with `RegisterRuntimeAccess` and register handlers with
+`RegisterRuntimeAction`. An allowlisted component read returns a map keyed by canonical field
+paths. Each grant selects exactly the named path and its value. An `insert` grant authorizes
+initial construction of an absent component, including `read_only` fields filled from schema
+defaults or provided by the caller. `write_field` requires a write grant and rejects subsequent
+edits to `read_only` fields.
+
+The host opens a `nara_scene::bridge::RuntimeBridgeSession` and calls `execute_runtime_batch` at
+an exclusive world boundary. Results acknowledge operations in request order. Each operation can
+commit independently. An expected scene revision is checked before the batch and again before
+each operation. Omitting the revision selects the current scene revision, with live target lookup
+on each use. Entity pages sort by instance ID then entity UUID. Component filters require read
+grants. Deferred action calls are acknowledged when the host drains `RuntimeActionQueue`.
+
+`nara_scene/serde` enables JSON bytes and `nara_scene/postcard` enables Postcard bytes. Both limit
+requests to 1 MiB and responses to 4 MiB. The decoders accept up to 4,096 operations per batch,
+64 required component IDs per entity query, and 256 unique argument keys per action. Entity
+queries deduplicate component IDs before scanning. Session operation and page limits apply after
+decoding. Response encoding follows execution, so an encoding error can follow committed operations.
+
+JSON uses externally tagged snake_case operations, snake_case component value kinds, and tagged
+component values with `type` and `value` fields. JSON guest codecs preserve 64-bit integer precision.
+Postcard encodes record fields and enum discriminants in declaration order, including
+`ComponentValueKind`. Dynamic component values use the `ComponentValue` variant order and 16-byte
+UUID payloads for references. Live addresses use a numeric instance ID and UUID text. Page offsets
+and limits are unsigned 32-bit integers in either encoding. The host owns transport and bindings
+for its guest platform.
+
 ## Optional scripting languages as plugins
 
 - Scripting languages attach strictly as opt-in plugin crates layered over the explicit
