@@ -1,12 +1,12 @@
 #![cfg(all(feature = "cooked", not(target_family = "wasm")))]
 
-use std::{io, sync::Arc};
+use std::{io, io::Cursor, sync::Arc};
 
 use nara_asset::{
-    AssetProductRef, ImportedProductId,
+    AssetProductRef, CUSTOM_TAG_BIT, ImportedProductId,
     cooked::{
         MAX_NPAK_ENTRY_BYTES, NpakArchive, NpakCompression, NpakEntryKind, NpakError, NpakInput,
-        encode_npak,
+        encode_npak, write_npak,
     },
     image::{CookedImageError, ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
     source::{asset_id_path, asset_product_path, read_asset},
@@ -153,6 +153,68 @@ fn archive_matches_the_fixed_wire_and_sorts_payloads_by_product_key_bytes() {
         encode_npak(&[model_input, mesh_input, mesh_input]),
         Err(NpakError::DuplicateProduct(reference)) if reference == mesh
     ));
+}
+
+#[test]
+fn archive_round_trips_custom_kinds_and_rejects_reserved_tags() {
+    let reference = product(9, 1);
+    let bytes = b"cooked dialogue";
+    for kind in [
+        NpakEntryKind::custom("vendor.dialogue.v1").unwrap(),
+        NpakEntryKind::Custom(CUSTOM_TAG_BIT | 1),
+    ] {
+        let mut encoded = encode_npak(&[NpakInput::for_product(
+            reference,
+            kind,
+            bytes,
+            NpakCompression::None,
+        )])
+        .unwrap();
+        let archive = NpakArchive::from_bytes(encoded.as_slice()).unwrap();
+        assert_eq!(archive.entry_product(reference).unwrap().kind, kind);
+        assert_eq!(archive.read_product_kind(reference, kind).unwrap(), bytes);
+        assert!(matches!(
+            archive.read_product_kind(reference, NpakEntryKind::Raw),
+            Err(NpakError::WrongKind { actual, .. }) if actual == kind
+        ));
+
+        let kind_offset = 26 + bytes.len() + 32;
+        assert_eq!(
+            &encoded[kind_offset..kind_offset + 8],
+            &kind.to_wire().to_le_bytes()
+        );
+        for tag in [0u64, 20, 100] {
+            encoded[kind_offset..kind_offset + 8].copy_from_slice(&tag.to_le_bytes());
+            assert!(matches!(
+                NpakArchive::from_bytes(encoded.as_slice()),
+                Err(NpakError::InvalidEntry { index: 0, .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn archive_writer_rejects_invalid_custom_tags_before_writing() {
+    let mut output = Cursor::new(Vec::new());
+    let reference = AssetProductRef::primary(id(2));
+    let error = write_npak(
+        &mut output,
+        &[
+            NpakInput::new(id(1), NpakEntryKind::Raw, b"raw", NpakCompression::None),
+            NpakInput::for_product(
+                reference,
+                NpakEntryKind::Custom(1),
+                b"custom",
+                NpakCompression::None,
+            ),
+        ],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        NpakError::InvalidKind { reference: actual, kind: NpakEntryKind::Custom(1) } if actual == reference
+    ));
+    assert!(output.into_inner().is_empty());
 }
 
 #[test]

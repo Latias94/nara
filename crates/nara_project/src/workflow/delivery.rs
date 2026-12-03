@@ -128,6 +128,18 @@ pub enum DeliveryError {
     InvalidWasmArtifact(PathBuf),
     #[error("wasm-bindgen did not produce a nonempty file at {}", .0.display())]
     IncompleteWebBundle(PathBuf),
+    #[error("could not stage web_static_dir entry '{}': {source}", path.display())]
+    WebStatic {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("web_boot_module requires [delivery].web_static_dir to supply the module file")]
+    WebBootRequiresStaticDir,
+    #[error(
+        "web_boot_module {0:?} was not found in the web_static_dir contents. Check the path and letter casing"
+    )]
+    MissingWebBootModule(String),
     #[error(transparent)]
     Project(#[from] ProjectCheckError),
     #[error(transparent)]
@@ -357,7 +369,14 @@ pub fn export_project_for_target_with_importers(
         target: (target == ExportTarget::Web).then_some(web::TARGET),
         ..BuildRequest::new(&project, package.name(), binary)
     };
+    let temporary = tempfile::tempdir_in(&parent)?;
     let bindgen = if target == ExportTarget::Web {
+        let title = manifest
+            .window
+            .as_ref()
+            .and_then(|window| window.title.as_deref())
+            .unwrap_or(&manifest.project.name);
+        web::stage_page(&project, temporary.path(), profile, title, &mut stop)?;
         Some(web::preflight(&request, &mut stop, &mut emit)?)
     } else {
         None
@@ -367,7 +386,6 @@ pub fn export_project_for_target_with_importers(
     )?;
     let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
     let artifacts = tempfile::tempdir_in(&parent)?;
-    let temporary = tempfile::tempdir_in(&parent)?;
     let request = BuildRequest {
         artifact_directory: Some(artifacts.path()),
         ..request
@@ -395,12 +413,6 @@ pub fn export_project_for_target_with_importers(
                 &mut stop,
                 &mut emit,
             )?;
-            let title = manifest
-                .window
-                .as_ref()
-                .and_then(|window| window.title.as_deref())
-                .unwrap_or(&manifest.project.name);
-            web::write_page(temporary.path(), title)?;
             web::GAME_WASM.into()
         }
     };

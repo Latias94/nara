@@ -72,6 +72,12 @@ pub fn write_npak(
     let mut sorted = Vec::new();
     sorted.try_reserve_exact(count)?;
     for entry in entries {
+        if entry.kind.checked_to_wire().is_none() {
+            return Err(NpakError::InvalidKind {
+                reference: entry.reference,
+                kind: entry.kind,
+            });
+        }
         if entry.bytes.len() > MAX_NPAK_ENTRY_BYTES {
             return Err(NpakError::EntryTooLarge {
                 reference: entry.reference,
@@ -171,7 +177,7 @@ fn encode_payload<'a>(
 fn encode_row(entry: &NpakEntry) -> [u8; TOC_ROW_BYTES] {
     let mut row = [0; TOC_ROW_BYTES];
     row[..32].copy_from_slice(&entry.reference().to_bytes());
-    row[32..40].copy_from_slice(&(entry.kind as u64).to_le_bytes());
+    row[32..40].copy_from_slice(&entry.kind.to_wire().to_le_bytes());
     row[40..48].copy_from_slice(&entry.offset.to_le_bytes());
     row[48..56].copy_from_slice(&entry.stored_len.to_le_bytes());
     row[56..64].copy_from_slice(&entry.uncompressed_len.to_le_bytes());

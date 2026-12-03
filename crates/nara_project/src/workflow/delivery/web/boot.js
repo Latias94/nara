@@ -1,6 +1,8 @@
 const status = document.getElementById("nara-status");
+let startupFailed = false;
 
 globalThis.__nara_on_error = (error) => {
+  startupFailed = true;
   if (status.dataset.state === "error") return;
   status.dataset.state = "error";
   status.setAttribute("role", "alert");
@@ -30,13 +32,27 @@ try {
   if (!navigator.gpu) {
     throw new Error("WebGPU is unavailable. Use a browser with WebGPU and open the game over HTTPS or localhost.");
   }
-  const [{ default: init }, npak, wasm] = await Promise.all([
-    import("./game.js"),
+  const bootModule = document.querySelector('meta[name="nara-boot-module"]')?.content;
+  const [gameModule, npak, wasm] = await Promise.all([
+    bootModule ? undefined : import("./game.js"),
     fetchFile("./game.npak").then(async (file) => new Uint8Array(await file.arrayBuffer())),
     fetchFile("./game_bg.wasm"),
   ]);
-  globalThis.__nara_boot = { npak, canvasId: "nara-canvas" };
-  await init({ module_or_path: wasm });
+  const boot = { npak, canvasId: "nara-canvas", plugins: Object.create(null) };
+  globalThis.__nara_boot = boot;
+  if (gameModule) {
+    await gameModule.default({ module_or_path: wasm });
+  } else {
+    const hook = await import(bootModule);
+    if (typeof hook?.beforeInit === "function") {
+      await hook.beforeInit(boot);
+    }
+    const game = await import("./game.js");
+    const wasmInstance = await game.default({ module_or_path: wasm });
+    if (!startupFailed && typeof hook?.afterInit === "function") {
+      await hook.afterInit({ ...boot, game, wasm: wasmInstance });
+    }
+  }
 } catch (error) {
   globalThis.__nara_on_error(error);
 }

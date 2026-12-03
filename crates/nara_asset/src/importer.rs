@@ -11,6 +11,7 @@ use nara_core::{AssetId, vfs::AssetSource};
 
 use crate::{
     AssetMeta, AssetProductIdentityError, AssetProductRef, AssetSourcePath, NpakEntryKind,
+    ProductCompression,
 };
 
 #[cfg(any(unix, windows))]
@@ -225,6 +226,7 @@ pub struct ImportedProduct {
     pub kind: NpakEntryKind,
     pub bytes: Vec<u8>,
     pub dependencies: Vec<AssetProductRef>,
+    pub compression: ProductCompression,
 }
 
 impl ImportedProduct {
@@ -240,7 +242,15 @@ impl ImportedProduct {
             kind,
             bytes,
             dependencies,
+            compression: ProductCompression::Auto,
         }
+    }
+
+    /// Sets the preferred storage encoding. The archive may store incompressible data raw.
+    #[must_use]
+    pub fn with_compression(mut self, compression: ProductCompression) -> Self {
+        self.compression = compression;
+        self
     }
 }
 

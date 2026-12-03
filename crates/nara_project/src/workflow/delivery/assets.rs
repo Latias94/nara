@@ -6,7 +6,8 @@ use std::{
 
 use nara_asset::{
     AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetScanMode, AssetSourcePath,
-    ImportContext, ImportedBundle, ImportedProduct, ImporterRegistry, ProjectAssetDatabase,
+    ImportContext, ImportedBundle, ImportedProduct, ImporterRegistry, ProductCompression,
+    ProjectAssetDatabase,
     cook::{ImportCache, ImportCacheError, ImportCacheKey},
     cooked::{
         MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError, NpakInput, write_npak,
@@ -368,6 +369,7 @@ impl Cooker {
             kind,
             bytes,
             mut dependencies,
+            compression,
         } = product;
         let mut linked = Vec::new();
         let mut compress = bytes.len() >= 1_024;
@@ -422,6 +424,7 @@ impl Cooker {
                 ));
             }
             NpakEntryKind::Raw => {}
+            NpakEntryKind::Custom(_) => compress = true,
             NpakEntryKind::Audio => {
                 compress = matches!(
                     validate_cooked_audio(&bytes).map_err(|error| asset.error(error))?,
@@ -496,12 +499,13 @@ impl Cooker {
             dependencies.push(target);
             links.product_kinds.push((reference, target, expected));
         }
-        let compression = if !compress {
-            NpakCompression::None
-        } else if bytes.len() <= MAX_NPAK_LZ4_BYTES {
-            NpakCompression::Lz4
-        } else {
-            NpakCompression::Zstd
+        let compression = match compression {
+            ProductCompression::None => NpakCompression::None,
+            ProductCompression::Lz4 => NpakCompression::Lz4,
+            ProductCompression::Zstd => NpakCompression::Zstd,
+            ProductCompression::Auto if !compress => NpakCompression::None,
+            ProductCompression::Auto if bytes.len() <= MAX_NPAK_LZ4_BYTES => NpakCompression::Lz4,
+            ProductCompression::Auto => NpakCompression::Zstd,
         };
         Ok((
             Payload {

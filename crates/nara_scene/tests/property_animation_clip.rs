@@ -602,7 +602,7 @@ fn loader_reads_npak_tag_ten_and_rejects_wrong_kind_before_decode() {
 
     let id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
     let kind = NpakEntryKind::PropertyAnimation;
-    assert_eq!(kind as u64, 10);
+    assert_eq!(kind.to_wire(), 10);
     let bytes = encode_npak(&[NpakInput::new(
         id,
         kind,

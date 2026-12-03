@@ -47,7 +47,7 @@ pub use importer::ImportDependencyIo;
 pub use importer::{
     AssetImporter, ImportContext, ImportError, ImportedBundle, ImportedProduct, ImporterRegistry,
 };
-pub use kind::NpakEntryKind;
+pub use kind::{CUSTOM_TAG_BIT, CustomEntryKindError, NpakEntryKind, ProductCompression};
 pub use load_state::{
     AssetEvent, AssetEventKind, AssetEvents, AssetState, AssetStateError, AssetStates,
     AssetVersion, LoadState,

@@ -229,7 +229,7 @@ fn npak_v1_carries_tileset_tag_eight_alongside_existing_kinds() {
     ])
     .unwrap();
     assert_eq!(&bytes[..6], b"NPAK\x01\0");
-    assert_eq!(NpakEntryKind::TileSet as u64, 8);
+    assert_eq!(NpakEntryKind::TileSet.to_wire(), 8);
     let archive = NpakArchive::from_bytes(bytes).unwrap();
     let payload = archive.read_kind(id, NpakEntryKind::TileSet).unwrap();
     assert_eq!(TileSetAsset::from_cooked(&payload).unwrap(), asset);

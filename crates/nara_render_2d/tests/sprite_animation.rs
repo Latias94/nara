@@ -174,7 +174,7 @@ fn plugin_loads_sprite_animations_from_their_npak_kind() {
 
     let world = app.world_mut().unwrap();
     let handle = load_asset_sync::<SpriteAnimationSet>(world, id).unwrap();
-    assert_eq!(NpakEntryKind::SpriteAnimation as u64, 9);
+    assert_eq!(NpakEntryKind::SpriteAnimation.to_wire(), 9);
     assert_eq!(
         world.resource::<Assets<SpriteAnimationSet>>().get(handle),
         Some(&animation)

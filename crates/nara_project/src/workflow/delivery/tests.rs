@@ -159,6 +159,124 @@ fn cook_supplies_uuid_source_to_uncached_path_independent_importers() {
 }
 
 #[test]
+fn cook_preserves_custom_kinds_and_compression_across_cache_hits() {
+    use nara_asset::{
+        ImportedBundle, ImportedProduct, ProductCompression, cooked::MAX_NPAK_LZ4_BYTES,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path();
+    let manifest = project.join("nara.toml");
+    let project_header = "[project]\nname = 'Dialogue fixture'\nversion = '0.1.0'\n[delivery]\n";
+    fs::write(&manifest, format!("{project_header}assets = ['{ENTRY}']\n")).unwrap();
+    let root = project.join("assets");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("sample.dialogue"), b"a scene of dialogue").unwrap();
+    fs::write(
+        root.join("sample.dialogue.meta"),
+        format!(r#"AssetMeta(id: "{ENTRY}", importer: "vendor.dialogue", settings: ())"#),
+    )
+    .unwrap();
+
+    let kind = NpakEntryKind::custom("vendor.dialogue.v1").unwrap();
+    let mut importers = default_importers().unwrap();
+    importers
+        .register_limited_adapter("vendor.dialogue", "v1", 1024, move |_, ctx| {
+            let primary = AssetProductRef::primary(ctx.source_id());
+            ImportedBundle::new(
+                ImportedProduct::new(primary, kind, vec![7; 512], vec![]),
+                vec![
+                    ImportedProduct::new(
+                        ctx.named_subproduct("large")?,
+                        kind,
+                        vec![11; MAX_NPAK_LZ4_BYTES + 1],
+                        vec![],
+                    ),
+                    ImportedProduct::new(
+                        ctx.named_subproduct("raw")?,
+                        kind,
+                        vec![13; 2048],
+                        vec![],
+                    )
+                    .with_compression(ProductCompression::None),
+                    ImportedProduct::new(
+                        ctx.named_subproduct("zstd")?,
+                        kind,
+                        vec![17; 2048],
+                        vec![],
+                    )
+                    .with_compression(ProductCompression::Zstd),
+                ],
+            )
+        })
+        .unwrap();
+    let cook = || {
+        cook_project_with_importers(
+            project,
+            ProjectTrust::Untrusted,
+            importers.clone(),
+            || false,
+            |_| {},
+        )
+    };
+    let first = cook().unwrap();
+    let first_contents = fs::read(&first.archive).unwrap();
+    let second = cook().unwrap();
+    assert_eq!((first.cache_misses, second.cache_hits), (1, 1));
+    let contents = fs::read(&second.archive).unwrap();
+    assert_eq!(contents, first_contents);
+    let archive = NpakArchive::from_bytes(contents.clone()).unwrap();
+    let asset = ENTRY.parse().unwrap();
+    let meta = nara_asset::AssetMeta::from_ron(
+        fs::read_to_string(root.join("sample.dialogue.meta")).unwrap(),
+    )
+    .unwrap();
+    let ctx = nara_asset::ImportContext::new(&meta, "test");
+    let primary = AssetProductRef::primary(asset);
+    for (reference, compression, byte, len) in [
+        (primary, NpakCompression::Lz4, 7, 512),
+        (
+            ctx.named_subproduct("large").unwrap(),
+            NpakCompression::Zstd,
+            11,
+            MAX_NPAK_LZ4_BYTES + 1,
+        ),
+        (
+            ctx.named_subproduct("raw").unwrap(),
+            NpakCompression::None,
+            13,
+            2048,
+        ),
+        (
+            ctx.named_subproduct("zstd").unwrap(),
+            NpakCompression::Zstd,
+            17,
+            2048,
+        ),
+    ] {
+        assert_eq!(
+            archive.entry_product(reference).unwrap().compression,
+            compression
+        );
+        assert_eq!(
+            archive.read_product_kind(reference, kind).unwrap(),
+            vec![byte; len]
+        );
+    }
+    assert!(matches!(
+        archive.read_product_kind(primary, NpakEntryKind::Raw),
+        Err(nara_asset::cooked::NpakError::WrongKind { actual, .. }) if actual == kind
+    ));
+    fs::write(manifest, format!("{project_header}scenes = ['{ENTRY}']\n")).unwrap();
+    assert!(matches!(
+        cook(),
+        Err(DeliveryError::WrongProductKind { reference, expected: NpakEntryKind::Scene, actual, .. })
+            if reference == primary && actual == kind
+    ));
+    assert_eq!(fs::read(second.archive).unwrap(), contents);
+}
+
+#[test]
 fn custom_importer_cooks_all_products_and_follows_exact_dependencies() {
     use nara_asset::{
         AssetRef, ImportedBundle, ImportedProduct,
@@ -1099,6 +1217,151 @@ fn export_guards_destination_and_trust_before_running_cargo() {
             .unwrap_err()
             .is_interrupted()
     );
+}
+
+#[test]
+fn web_export_stages_nested_static_files_and_boot_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path();
+    let staging = project.join("staging");
+    fs::create_dir(&staging).unwrap();
+    for (path, bytes) in [
+        ("_framework/dotnet.js", b"export {};".as_slice()),
+        ("_framework/runtime/guest.wasm", b"\0asm\x01\0\0\0"),
+        (
+            "scripts/boot&guest.js",
+            b"export async function beforeInit(boot) {}",
+        ),
+    ] {
+        let file = project.join("web/static").join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+    }
+    let manifest = crate::ProjectManifest::parse_toml(
+        "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\nweb_static_dir = 'web/static'\nweb_boot_module = 'scripts/boot&guest.js'\n",
+    ).unwrap();
+    let profile = manifest.delivery.unwrap();
+    assert_eq!(
+        profile.web_boot_module.as_deref(),
+        Some("./scripts/boot&guest.js")
+    );
+    web::stage_page(
+        project,
+        &staging,
+        &profile,
+        &manifest.project.name,
+        &mut || false,
+    )
+    .unwrap();
+
+    let html = fs::read_to_string(staging.join("index.html")).unwrap();
+    assert!(
+        html.contains(r#"<meta name="nara-boot-module" content="./scripts/boot&amp;guest.js" />"#)
+    );
+    assert!(html.contains(r#"<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />"#));
+    for path in [
+        "_framework/dotnet.js",
+        "_framework/runtime/guest.wasm",
+        "scripts/boot&guest.js",
+    ] {
+        assert_eq!(
+            fs::read(staging.join(path)).unwrap(),
+            fs::read(project.join("web/static").join(path)).unwrap()
+        );
+    }
+}
+
+#[test]
+fn web_export_rejects_invalid_static_configuration_before_running_tools() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path();
+    let output = project.join("exported");
+    let static_dir = project.join("static");
+    let manifest = project.join("nara.toml");
+    fs::create_dir(&static_dir).unwrap();
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = 'fixture'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    let export = |delivery: &str| {
+        fs::write(
+            &manifest,
+            format!("[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\n{delivery}\n"),
+        )
+        .unwrap();
+        let error = export_project_for_target(
+            project,
+            &output,
+            ExportTarget::Web,
+            ProjectTrust::Trusted,
+            || false,
+            |_| panic!("invalid static configuration must fail before tools run"),
+        )
+        .unwrap_err();
+        assert!(!output.exists());
+        error
+    };
+    for directory in [
+        "",
+        "../escape",
+        "web/../escape",
+        "/absolute",
+        "C:/absolute",
+        "web/.private",
+    ] {
+        assert!(
+            export(&format!("web_static_dir = '{directory}'"))
+                .to_string()
+                .contains("web_static_dir")
+        );
+    }
+    for module in [
+        "../escape.js",
+        "https://example.com/guest.js",
+        "//example.com/guest.js",
+        "./my guest.js",
+        "./scripts/%2e%2e/boot.js",
+    ] {
+        assert!(
+            export(&format!(
+                "web_static_dir = 'static'\nweb_boot_module = '{module}'"
+            ))
+            .to_string()
+            .contains("web_boot_module")
+        );
+    }
+    assert!(matches!(
+        export("web_boot_module = './guest.js'"),
+        DeliveryError::WebBootRequiresStaticDir
+    ));
+    assert!(
+        matches!(export("web_static_dir = 'static'\nweb_boot_module = './guest.js'"), DeliveryError::MissingWebBootModule(module) if module == "./guest.js")
+    );
+
+    for reserved in [
+        "Boot.JS",
+        "INDEX.HTML",
+        "game.npak",
+        "Package.JSON",
+        "SnIpPeTs",
+    ] {
+        let path = static_dir.join(reserved);
+        if reserved == "SnIpPeTs" {
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("hook.js"), b"export {};").unwrap();
+        } else {
+            fs::write(&path, b"plugin file").unwrap();
+        }
+        let error = export("web_static_dir = 'static'");
+        assert!(
+            matches!(&error, DeliveryError::WebStatic { path, .. } if path.ends_with(reserved))
+        );
+        assert!(error.to_string().contains("reserved"), "{error}");
+        if reserved != "SnIpPeTs" {
+            fs::remove_file(path).unwrap();
+        }
+    }
 }
 
 #[test]

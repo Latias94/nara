@@ -95,6 +95,157 @@ fn mixed_case_authoring_suffixes_open_and_save_with_the_correct_wrappers() {
 }
 
 #[test]
+fn entry_scene_rewrites_preserve_raw_plugin_settings() {
+    let directory = project();
+    let path = directory.path().join(".nara.ron");
+    let scene = AssetPath::new("available.scene.ron").unwrap();
+    document(1)
+        .write(directory.path().join("assets").join(scene.as_str()))
+        .unwrap();
+    let tool = "Tool(\n    // Keep authored syntax.\n    mode: Experimental(Some(0xFE)),\n    presets: {\"a\": Vec3(1.0, 2.0, 3.0)},\n)";
+    fs::write(
+        &path,
+        format!("(plugins: {{\"vendor.tool\": {tool}, \"vendor.other\": ()}})"),
+    )
+    .unwrap();
+    let mut project = EditorProject::open(directory.path()).unwrap();
+    assert_eq!(project.plugin_settings_ron("vendor.tool"), Some(tool));
+    project.set_entry_scene(Some(scene.clone())).unwrap();
+    let mut reopened = EditorProject::open(directory.path()).unwrap();
+    assert_eq!(reopened.entry_scene(), Some(&scene));
+    assert_eq!(reopened.plugin_settings_ron("vendor.tool"), Some(tool));
+    assert_eq!(reopened.plugin_settings_ron("vendor.other"), Some("()"));
+
+    let replacement = "Tool(mode: Experimental(Some(0xCAFE)))";
+    reopened
+        .set_plugin_settings_ron("vendor.other", Some(replacement))
+        .unwrap();
+    project.set_entry_scene(None).unwrap();
+    assert_eq!(
+        project.plugin_settings_ron("vendor.other"),
+        Some(replacement)
+    );
+    project
+        .set_plugin_settings_ron("vendor.other", None)
+        .unwrap();
+    let reopened = EditorProject::open(directory.path()).unwrap();
+    assert!(reopened.entry_scene().is_none());
+    assert_eq!(reopened.plugin_settings_ron("vendor.tool"), Some(tool));
+    assert_eq!(reopened.plugin_settings_ron("vendor.other"), None);
+}
+
+#[test]
+fn editor_settings_reject_unknown_fields_and_invalid_plugin_keys() {
+    let directory = project();
+    for invalid in [
+        r#"(scnee: "game.scene.ron", plugins: {"vendor.tool": ()})"#,
+        r#"(plugins: {"": ()})"#,
+        r#"(plugins: {"vendor tool": ()})"#,
+        r#"(plugins: {"vendor\n.tool": ()})"#,
+    ] {
+        fs::write(directory.path().join(".nara.ron"), invalid).unwrap();
+        assert!(matches!(
+            EditorProject::open(directory.path()),
+            Err(ProjectError::Settings(_))
+        ));
+    }
+}
+
+#[test]
+fn oversized_ron_recursion_does_not_replace_editor_settings() {
+    let directory = project();
+    let path = directory.path().join(".nara.ron");
+    let original = r#"(plugins: {"vendor.tool": (limit: 12)})"#;
+    fs::write(&path, original).unwrap();
+    let mut project = EditorProject::open(directory.path()).unwrap();
+    let nested = format!("{}0{}", "[".repeat(64), "]".repeat(64));
+    assert!(ron::value::RawValue::from_ron(&nested).is_ok());
+
+    let error = project
+        .set_plugin_settings_ron("vendor.tool", Some(&nested))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ProjectError::Settings(ron::error::SpannedError {
+            code: ron::Error::ExceededRecursionLimit,
+            ..
+        })
+    ));
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+    assert_eq!(
+        project.plugin_settings_ron("vendor.tool"),
+        Some("(limit: 12)")
+    );
+    assert!(EditorProject::open(directory.path()).is_ok());
+}
+
+#[test]
+fn duplicate_editor_plugin_ids_are_rejected_by_name() {
+    let directory = project();
+    fs::write(
+        directory.path().join(".nara.ron"),
+        r#"(plugins: {"vendor.tool": (), "vendor.tool": (enabled: true)})"#,
+    )
+    .unwrap();
+
+    let Err(error @ ProjectError::Settings(_)) = EditorProject::open(directory.path()) else {
+        panic!("duplicate plugin IDs should fail to load");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains(r#"duplicate plugin ID "vendor.tool""#)
+    );
+}
+
+#[test]
+fn implicit_some_survives_entry_scene_and_plugin_setting_rewrites() {
+    #[derive(serde::Deserialize)]
+    struct PluginSettings {
+        plugins: BTreeMap<String, ToolSettings>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ToolSettings {
+        limit: Option<u32>,
+    }
+
+    let directory = project();
+    let path = directory.path().join(".nara.ron");
+    let scene = AssetPath::new("available.scene.ron").unwrap();
+    document(1)
+        .write(directory.path().join("assets").join(scene.as_str()))
+        .unwrap();
+    let tool = "(limit: 12)";
+    fs::write(
+        &path,
+        format!("#![enable(implicit_some)]\n(plugins: {{\"vendor.tool\": {tool}}})"),
+    )
+    .unwrap();
+    let read_plugins = || {
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("#![enable(implicit_some)]"));
+        ron::from_str::<PluginSettings>(&text).unwrap().plugins
+    };
+
+    let mut project = EditorProject::open(directory.path()).unwrap();
+    project.set_entry_scene(Some(scene.clone())).unwrap();
+    assert_eq!(read_plugins()["vendor.tool"].limit, Some(12));
+
+    let second = "(limit: 24)";
+    project
+        .set_plugin_settings_ron("vendor.other", Some(second))
+        .unwrap();
+    let plugins = read_plugins();
+    assert_eq!(plugins["vendor.tool"].limit, Some(12));
+    assert_eq!(plugins["vendor.other"].limit, Some(24));
+    let reopened = EditorProject::open(directory.path()).unwrap();
+    assert_eq!(reopened.entry_scene(), Some(&scene));
+    assert_eq!(reopened.plugin_settings_ron("vendor.tool"), Some(tool));
+    assert_eq!(reopened.plugin_settings_ron("vendor.other"), Some(second));
+}
+
+#[test]
 fn a_configured_entry_id_must_resolve_to_a_scene() {
     let directory = project();
     let assets = directory.path().join("assets");

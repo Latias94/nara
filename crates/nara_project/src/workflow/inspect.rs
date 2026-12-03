@@ -15,7 +15,7 @@ use nara_asset::{
 };
 use nara_core::{AssetId, EntityUuid, vfs::DirAssetSource};
 use nara_reflect::ComponentSchemaCatalog;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use thiserror::Error;
 
 #[cfg(not(feature = "baozi-importer"))]
@@ -67,10 +67,42 @@ pub struct ProjectInspection {
     pub assets_root: String,
     pub default_binary: String,
     pub editor: ProjectEditor,
+    #[serde(serialize_with = "serialize_delivery")]
     pub delivery: Option<ProjectDelivery>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugin_ids: Vec<String>,
     pub schema_cache: SchemaCacheInspection,
     pub assets: Vec<AssetSummary>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+fn serialize_delivery<S: Serializer>(
+    delivery: &Option<ProjectDelivery>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct DeliveryInspection<'a> {
+        scenes: &'a [AssetId],
+        assets: &'a [AssetId],
+        features: &'a [String],
+        web_features: Option<&'a [String]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        web_static_dir: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        web_boot_module: Option<&'a str>,
+    }
+
+    delivery
+        .as_ref()
+        .map(|profile| DeliveryInspection {
+            scenes: &profile.scenes,
+            assets: &profile.assets,
+            features: &profile.features,
+            web_features: profile.web_features.as_deref(),
+            web_static_dir: profile.web_static_dir.as_deref(),
+            web_boot_module: profile.web_boot_module.as_deref(),
+        })
+        .serialize(serializer)
 }
 
 #[derive(Debug, Serialize)]
@@ -163,6 +195,7 @@ pub fn inspect_project(project_dir: &Path) -> Result<ProjectInspection, InspectE
         default_binary: cargo.default_binary().into(),
         editor: manifest.editor,
         delivery: manifest.delivery,
+        plugin_ids: manifest.plugins.into_keys().collect(),
         schema_cache: SchemaCacheInspection {
             available: schema.is_some(),
             component_count: schema

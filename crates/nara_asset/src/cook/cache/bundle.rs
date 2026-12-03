@@ -1,11 +1,12 @@
 //! After the manifest, NIC1 stores a little-endian `u32` product count, followed by the
 //! primary and its subproducts. A product record holds its 32-byte reference, `u64` kind,
-//! `u32` dependency count and `u32` byte length, then its dependency references and bytes.
+//! `u32` dependency count and `u32` byte length with a two-bit compression hint, then its
+//! dependency references and bytes. The high bits are zero for legacy records and `Auto`.
 
 use std::io::{self, Write};
 
 use crate::{
-    AssetProductRef, NpakEntryKind,
+    AssetProductRef, NpakEntryKind, ProductCompression,
     cooked::{MAX_NPAK_ENTRIES, MAX_NPAK_ENTRY_BYTES},
     importer::{ImportedBundle, ImportedProduct},
 };
@@ -15,6 +16,9 @@ use super::{PayloadReader, read_array, read_bytes};
 pub(super) const MAX_BUNDLE_BYTES: u64 = 4 * MAX_NPAK_ENTRY_BYTES as u64;
 const REFERENCE_BYTES: u64 = 32;
 const PRODUCT_HEADER_BYTES: u64 = REFERENCE_BYTES + 8 + 4 + 4;
+const COMPRESSION_SHIFT: u32 = 30;
+const BYTE_COUNT_MASK: u32 = (1 << COMPRESSION_SHIFT) - 1;
+const _: () = assert!(MAX_NPAK_ENTRY_BYTES <= BYTE_COUNT_MASK as usize);
 
 pub(super) fn write(output: &mut dyn Write, bundle: &ImportedBundle) -> io::Result<()> {
     let count = bundle.subproducts().len() + 1;
@@ -22,6 +26,15 @@ pub(super) fn write(output: &mut dyn Write, bundle: &ImportedBundle) -> io::Resu
         return Err(invalid("import bundle has too many products"));
     }
     bundle.products().try_fold(4u64, |total, product| {
+        if product.kind.checked_to_wire().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "import product {} has invalid kind {:?}. Custom tags must set bit 63",
+                    product.reference, product.kind,
+                ),
+            ));
+        }
         if product.bytes.len() > MAX_NPAK_ENTRY_BYTES {
             return Err(invalid("import product is too large"));
         }
@@ -40,9 +53,11 @@ pub(super) fn write(output: &mut dyn Write, bundle: &ImportedBundle) -> io::Resu
     output.write_all(&(count as u32).to_le_bytes())?;
     for product in bundle.products() {
         output.write_all(&product.reference.to_bytes())?;
-        output.write_all(&(product.kind as u64).to_le_bytes())?;
+        output.write_all(&product.kind.to_wire().to_le_bytes())?;
         output.write_all(&(product.dependencies.len() as u32).to_le_bytes())?;
-        output.write_all(&(product.bytes.len() as u32).to_le_bytes())?;
+        let length_and_hint =
+            product.bytes.len() as u32 | ((product.compression as u32) << COMPRESSION_SHIFT);
+        output.write_all(&length_and_hint.to_le_bytes())?;
         for &dependency in &product.dependencies {
             output.write_all(&dependency.to_bytes())?;
         }
@@ -77,7 +92,14 @@ fn read_product(input: &mut PayloadReader) -> io::Result<ImportedProduct> {
     let reference = read_reference(input)?;
     let kind = kind_from_tag(u64::from_le_bytes(read_array(input)?))?;
     let dependency_count = u32::from_le_bytes(read_array(input)?);
-    let byte_count = u32::from_le_bytes(read_array(input)?);
+    let length_and_hint = u32::from_le_bytes(read_array(input)?);
+    let byte_count = length_and_hint & BYTE_COUNT_MASK;
+    let compression = match length_and_hint >> COMPRESSION_SHIFT {
+        0 => ProductCompression::Auto,
+        1 => ProductCompression::None,
+        2 => ProductCompression::Lz4,
+        _ => ProductCompression::Zstd,
+    };
     if byte_count as usize > MAX_NPAK_ENTRY_BYTES
         || u64::from(dependency_count) * REFERENCE_BYTES + u64::from(byte_count) > input.remaining()
     {
@@ -91,7 +113,7 @@ fn read_product(input: &mut PayloadReader) -> io::Result<ImportedProduct> {
         dependencies.push(read_reference(input)?);
     }
     let bytes = read_bytes(input, byte_count as usize)?;
-    Ok(ImportedProduct::new(reference, kind, bytes, dependencies))
+    Ok(ImportedProduct::new(reference, kind, bytes, dependencies).with_compression(compression))
 }
 
 fn read_reference(input: &mut PayloadReader) -> io::Result<AssetProductRef> {

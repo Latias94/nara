@@ -12,8 +12,9 @@ use std::{
 
 use nara_asset::{
     AssetImporter, AssetMeta, AssetPathScope, AssetProductRef, AssetScanMode, AssetSourcePath,
-    ImportContext, ImportDependencyIo, ImportError, ImportedBundle, ImportedProduct,
-    ImportedProductId, ImporterRegistry, NpakEntryKind, ProjectAssetDatabase,
+    CUSTOM_TAG_BIT, ImportContext, ImportDependencyIo, ImportError, ImportedBundle,
+    ImportedProduct, ImportedProductId, ImporterRegistry, NpakEntryKind, ProductCompression,
+    ProjectAssetDatabase,
     cook::{ImportCache, ImportCacheError, ImportCacheKey},
     source::{MemoryAssetSource, ProjectAssetSource, asset_id_path},
 };
@@ -265,6 +266,98 @@ fn explicit_keys_round_trip_exact_products_after_an_empty_manifest() {
         frame_cache_entry(&path, b"NIC1", BUNDLE_CHECKSUM_DOMAIN, payload)
     );
     assert_eq!(&payload[..8], &[0, 0, 0, 0, 3, 0, 0, 0]);
+    assert_eq!(&payload[40..56], b"\x0e\0\0\0\0\0\0\0\x02\0\0\0\x07\0\0\0");
+}
+
+#[test]
+fn nic1_preserves_custom_kinds_and_compression_hints_but_rejects_reserved_tags() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(root.path()).unwrap();
+    let key = ImportCacheKey::new(b"source", b"meta", "dialogue.v1", "pc");
+    let kind = NpakEntryKind::custom("vendor.dialogue.v1").unwrap();
+    let reference = AssetProductRef::primary(SOURCE_ID.parse().unwrap());
+    let product = |reference, kind, compression| {
+        ImportedProduct::new(reference, kind, b"dialogue".to_vec(), vec![])
+            .with_compression(compression)
+    };
+    let bundle = ImportedBundle::new(
+        product(reference, kind, ProductCompression::None),
+        [
+            ProductCompression::Lz4,
+            ProductCompression::Zstd,
+            ProductCompression::Auto,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, compression)| {
+            let subproduct =
+                ImportedProductId::subproduct(uuid::Uuid::from_u128(index as u128 + 1)).unwrap();
+            product(
+                AssetProductRef::from_asset_id(reference.source_id(), subproduct),
+                NpakEntryKind::Custom(CUSTOM_TAG_BIT | 1),
+                compression,
+            )
+        })
+        .collect(),
+    )
+    .unwrap();
+    cache
+        .get_or_insert_bundle_with(key, || Ok::<_, Infallible>(bundle.clone()))
+        .unwrap();
+    assert_eq!(cache.read_bundle(key).unwrap(), Some(bundle));
+
+    let path = cache_entry(root.path());
+    let bytes = fs::read(&path).unwrap();
+    let mut payload = bytes[CACHE_HEADER_BYTES..].to_vec();
+    let kind_offset = 4 + 4 + 32;
+    assert_eq!(
+        &payload[kind_offset..kind_offset + 8],
+        &kind.to_wire().to_le_bytes()
+    );
+    for tag in [0u64, 20, 100] {
+        payload[kind_offset..kind_offset + 8].copy_from_slice(&tag.to_le_bytes());
+        fs::write(
+            &path,
+            frame_cache_entry(&path, b"NIC1", BUNDLE_CHECKSUM_DOMAIN, &payload),
+        )
+        .unwrap();
+        let error = cache.read_bundle(key).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("unknown import product kind"));
+    }
+}
+
+#[test]
+fn nic1_writer_rejects_invalid_custom_tags_without_publishing() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(root.path()).unwrap();
+    let key = ImportCacheKey::new(b"source", b"meta", "dialogue.v1", "pc");
+    let reference = AssetProductRef::primary(SOURCE_ID.parse().unwrap());
+    let bundle = ImportedBundle::new(
+        ImportedProduct::new(
+            reference,
+            NpakEntryKind::Custom(1),
+            b"custom".to_vec(),
+            vec![],
+        ),
+        vec![],
+    )
+    .unwrap();
+    let error = cache
+        .get_or_insert_bundle_with(key, || Ok::<_, Infallible>(bundle))
+        .unwrap_err();
+
+    assert!(
+        matches!(error, ImportCacheError::Io(ref source) if source.kind() == io::ErrorKind::InvalidData)
+    );
+    assert!(error.to_string().contains("Custom(1)"));
+    assert_eq!(cache.read_bundle(key).unwrap(), None);
+    assert!(
+        fs::read_dir(root.path().join(".nara/cache"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
 }
 
 #[test]

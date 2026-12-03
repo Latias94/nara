@@ -1,10 +1,17 @@
-use std::num::NonZeroU32;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 use nara_core::{AssetId, vfs::AssetPath};
 use serde::{Deserialize, Deserializer, de::Error as _};
 
 /// The tooling metadata in `nara.toml`. Game settings are configured in Rust.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(
+    all(
+        feature = "workflow",
+        any(target_os = "linux", target_os = "macos", windows)
+    ),
+    derive(serde::Serialize)
+)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectManifest {
     pub project: ProjectInfo,
@@ -14,6 +21,13 @@ pub struct ProjectManifest {
     #[serde(default)]
     pub editor: ProjectEditor,
     pub delivery: Option<ProjectDelivery>,
+    /// Project-wide settings keyed by plugin ID. Each plugin owns its table's schema.
+    #[serde(
+        default,
+        deserialize_with = "plugin_tables",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub plugins: BTreeMap<String, toml::Table>,
 }
 
 impl ProjectManifest {
@@ -22,7 +36,7 @@ impl ProjectManifest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectInfo {
     #[serde(deserialize_with = "nonempty")]
@@ -31,7 +45,7 @@ pub struct ProjectInfo {
     pub version: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectPaths {
     /// Portable path relative to the project directory. Defaults to `assets`.
@@ -47,7 +61,7 @@ impl Default for ProjectPaths {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectWindow {
     #[serde(default, deserialize_with = "optional_nonempty")]
@@ -94,6 +108,76 @@ pub struct ProjectDelivery {
     pub features: Vec<String>,
     /// Replaces `features` when exporting for the web. The binary's required features still apply.
     pub web_features: Option<Vec<String>>,
+    /// A project-relative directory whose contents are copied to the root of the web bundle.
+    #[serde(deserialize_with = "web_static_directory")]
+    pub web_static_dir: Option<String>,
+    /// An optional ES module from `web_static_dir` with `beforeInit` and `afterInit` hooks.
+    #[serde(deserialize_with = "web_module")]
+    pub web_boot_module: Option<String>,
+}
+
+/// Plugin settings keys are nonempty and contain no whitespace or control characters.
+#[must_use]
+pub fn is_valid_plugin_id(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+fn plugin_tables<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, toml::Table>, D::Error> {
+    BTreeMap::<String, toml::Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(id, value)| {
+            if !is_valid_plugin_id(&id) {
+                return Err(D::Error::custom(format!(
+                    "invalid plugin ID {id:?}. Use a nonempty key without whitespace or control characters"
+                )));
+            }
+            match value {
+                toml::Value::Table(table) => Ok((id, table)),
+                other => Err(D::Error::custom(format!(
+                    "expected a table for plugin {id:?}, found {}", other.type_str()
+                ))),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn is_web_static_path(path: &str) -> bool {
+    AssetPath::new(path).is_ok()
+        && !path.split('/').any(|part| part.starts_with('.'))
+        && !path.chars().any(char::is_control)
+}
+
+fn web_static_directory<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let path = Option::<String>::deserialize(deserializer)?;
+    if path
+        .as_deref()
+        .is_some_and(|path| !is_web_static_path(path))
+    {
+        return Err(D::Error::custom(
+            "web_static_dir must be a nonempty portable project-relative directory without dot-prefixed components",
+        ));
+    }
+    Ok(path)
+}
+
+fn web_module<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let Some(value) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let path = value.strip_prefix("./").unwrap_or(&value);
+    if !is_web_static_path(path)
+        || path.chars().any(char::is_whitespace)
+        || path.contains(['%', '#'])
+    {
+        return Err(D::Error::custom(
+            "web_boot_module must be a portable relative module path such as './scripts/boot.js'",
+        ));
+    }
+    Ok(Some(format!("./{path}")))
 }
 
 fn asset_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<AssetId>, D::Error> {
@@ -105,8 +189,12 @@ fn asset_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<AssetId>,
 
 pub(crate) fn nonempty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let value = String::deserialize(deserializer)?;
+    validate_nonempty(value)
+}
+
+fn validate_nonempty<E: serde::de::Error>(value: String) -> Result<String, E> {
     if value.trim().is_empty() {
-        return Err(D::Error::custom("expected a nonempty string"));
+        return Err(E::custom("expected a nonempty string"));
     }
     Ok(value)
 }
@@ -114,11 +202,138 @@ pub(crate) fn nonempty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Str
 pub(crate) fn optional_nonempty<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
-    nonempty(deserializer).map(Some)
+    Option::<String>::deserialize(deserializer)?
+        .map(validate_nonempty)
+        .transpose()
 }
 
 fn asset_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let value = String::deserialize(deserializer)?;
     AssetPath::new(value.as_str()).map_err(D::Error::custom)?;
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROJECT: &str = "[project]\nname = 'Fixture'\nversion = '0.1.0'\n";
+
+    #[test]
+    fn manifest_accepts_only_namespaced_plugin_configuration() {
+        let source = format!(
+            "{PROJECT}\n[plugins.'vendor.csharp']\nframework = 'net10.0'\nflags = ['debug']\n[plugins.'vendor.csharp'.runtime]\nthreads = true\n"
+        );
+        let manifest = ProjectManifest::parse_toml(&source).unwrap();
+        let plugin = &manifest.plugins["vendor.csharp"];
+        assert_eq!(plugin["framework"].as_str(), Some("net10.0"));
+        assert_eq!(plugin["runtime"]["threads"].as_bool(), Some(true));
+        assert!(
+            ProjectManifest::parse_toml(PROJECT)
+                .unwrap()
+                .plugins
+                .is_empty()
+        );
+
+        for invalid in [
+            format!("typo = true\n{source}"),
+            format!("{PROJECT}typo = true\n"),
+            format!("{PROJECT}[paths]\nasssets = 'assets'\n"),
+            format!("{PROJECT}[editor]\nplai = 'external'\n"),
+            format!("{PROJECT}[delivery]\nweb_static_dirs = 'web'\n"),
+            format!("{PROJECT}[window]\nwidht = 320\n"),
+            format!("{PROJECT}[plugins]\n'vendor.tool' = true\n"),
+            format!("{PROJECT}[plugins.'']\n"),
+            format!("{PROJECT}[plugins.'vendor tool']\n"),
+            format!("{PROJECT}[plugins.\"vendor\\n.tool\"]\n"),
+        ] {
+            assert!(ProjectManifest::parse_toml(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn plugin_entries_require_tables_but_can_contain_datetimes() {
+        let source = format!("{PROJECT}[plugins]\n'vendor.tool' = 2026-12-03T08:00:00Z\n");
+        let error = ProjectManifest::parse_toml(&source)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(r#"expected a table for plugin "vendor.tool", found datetime"#),
+            "{error}"
+        );
+
+        let source =
+            format!("{PROJECT}[plugins.'vendor.tool']\nreleased_at = 2026-12-03T08:00:00Z\n");
+        let manifest = ProjectManifest::parse_toml(&source).unwrap();
+        assert!(manifest.plugins["vendor.tool"]["released_at"].is_datetime());
+    }
+
+    #[cfg(all(
+        feature = "workflow",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    #[test]
+    fn window_title_can_round_trip_through_json_as_null() {
+        let window = ProjectWindow {
+            width: NonZeroU32::new(640),
+            ..ProjectWindow::default()
+        };
+        let json = serde_json::to_value(&window).unwrap();
+        assert_eq!(json["title"], serde_json::Value::Null);
+        assert_eq!(
+            serde_json::from_value::<ProjectWindow>(json).unwrap(),
+            window
+        );
+        assert!(serde_json::from_str::<ProjectWindow>(r#"{"title":" "}"#).is_err());
+    }
+
+    #[cfg(all(
+        feature = "workflow",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    fn delivery_profiles() -> [ProjectDelivery; 2] {
+        [
+            ProjectDelivery::default(),
+            toml::from_str(
+                "scenes = ['f2ccaa32-1010-7000-8000-000000000001']\n\
+                 web_features = ['web']\n\
+                 web_static_dir = 'public'\n\
+                 web_boot_module = 'scripts/start.js'\n",
+            )
+            .unwrap(),
+        ]
+    }
+
+    #[cfg(all(
+        feature = "workflow",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    #[test]
+    fn delivery_profiles_round_trip_through_json_and_toml() {
+        for profile in delivery_profiles() {
+            let json = serde_json::to_string(&profile).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ProjectDelivery>(&json).unwrap(),
+                profile
+            );
+            let toml = toml::to_string(&profile).unwrap();
+            assert_eq!(toml::from_str::<ProjectDelivery>(&toml).unwrap(), profile);
+        }
+    }
+
+    #[cfg(all(
+        feature = "delivery",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    #[test]
+    fn delivery_profiles_round_trip_through_postcard() {
+        use nara_reflect::runtime_wire::{decode_postcard_prefix, encode_postcard};
+
+        for profile in delivery_profiles() {
+            let bytes = encode_postcard(&profile).unwrap();
+            let (decoded, remainder) = decode_postcard_prefix::<ProjectDelivery>(&bytes).unwrap();
+            assert_eq!(decoded, profile);
+            assert!(remainder.is_empty());
+        }
+    }
 }

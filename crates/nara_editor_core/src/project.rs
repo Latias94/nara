@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fmt,
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -14,13 +15,17 @@ use nara_core::{
     AssetId, DocumentId, UuidIdError,
     vfs::{AssetPath, DirAssetSource, write_atomic},
 };
-use nara_project::ProjectManifest;
+use nara_project::{ProjectManifest, is_valid_plugin_id};
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
 use nara_scene::authoring::{
     SceneAsset, SceneDocument, SceneDocumentError,
     prefab::{PrefabError, expand_prefabs_for_editor},
 };
-use serde::{Deserialize, Serialize};
+use ron::{extensions::Extensions, value::RawValue};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error as _, MapAccess, Visitor},
+};
 use thiserror::Error;
 
 use crate::{EditorDocument, EditorError, document::read_editor_source};
@@ -40,6 +45,8 @@ pub enum ProjectError {
     Settings(#[from] ron::error::SpannedError),
     #[error("could not serialize .nara.ron: {0}")]
     Serialize(#[from] ron::Error),
+    #[error("invalid plugin ID {0:?}. Use a nonempty key without whitespace or control characters")]
+    InvalidPluginId(String),
     #[error("{0} does not name an authored scene or prefab")]
     NotDocument(AssetPath),
     #[error("{0} does not name a project scene")]
@@ -115,15 +122,24 @@ pub struct EditorProject {
     manifest: ProjectManifest,
     entry_scene: Option<AssetPath>,
     entry_asset: Option<AssetId>,
+    plugins: BTreeMap<String, Box<RawValue>>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
+    #[serde(skip)]
+    extensions: Extensions,
     #[serde(skip_serializing_if = "Option::is_none")]
     scene: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scene_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "plugin_settings",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    plugins: BTreeMap<String, Box<RawValue>>,
 }
 
 impl EditorProject {
@@ -134,11 +150,7 @@ impl EditorProject {
         let asset_prefix = AssetSourcePath::new(manifest.paths.assets.as_str())
             .map_err(|_| ProjectError::AssetDirectory(manifest.paths.assets.clone()))?;
         let assets = directory.join(&manifest.paths.assets);
-        let settings = match read_small(&directory.join(SETTINGS)) {
-            Ok(source) => ron::from_str::<Settings>(&source)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Settings::default(),
-            Err(error) => return Err(error.into()),
-        };
+        let settings = read_settings(&directory)?;
         let entry_asset: Option<AssetId> =
             settings.scene_id.as_deref().map(str::parse).transpose()?;
         let entry_scene = if entry_asset.is_none() {
@@ -164,6 +176,7 @@ impl EditorProject {
             manifest,
             entry_scene,
             entry_asset,
+            plugins: settings.plugins,
         };
         project.install_database(database)?;
         if let Some(id) = entry_asset
@@ -184,6 +197,30 @@ impl EditorProject {
 
     pub fn entry_scene(&self) -> Option<&AssetPath> {
         self.entry_scene.as_ref()
+    }
+
+    /// Returns a plugin's raw project-local editor settings from `.nara.ron`.
+    pub fn plugin_settings_ron(&self, id: &str) -> Option<&str> {
+        self.plugins.get(id).map(|value| value.get_ron())
+    }
+
+    /// Saves a plugin's raw RON value, or removes the entry when `source` is `None`.
+    pub fn set_plugin_settings_ron(
+        &mut self,
+        id: &str,
+        source: Option<&str>,
+    ) -> Result<(), ProjectError> {
+        if !is_valid_plugin_id(id) {
+            return Err(ProjectError::InvalidPluginId(id.to_owned()));
+        }
+        let mut settings = read_settings(&self.directory)?;
+        if let Some(source) = source {
+            let value = RawValue::from_ron(source)?;
+            settings.plugins.insert(id.to_owned(), value.to_owned());
+        } else {
+            settings.plugins.remove(id);
+        }
+        self.write_settings(settings)
     }
 
     pub fn asset_source(&self) -> io::Result<DirAssetSource> {
@@ -727,17 +764,85 @@ impl EditorProject {
         } else {
             None
         };
-        let settings = Settings {
-            scene: scene.as_ref().map(ToString::to_string),
-            scene_id: asset.map(|asset| asset.to_string()),
-        };
-        let mut text = ron::ser::to_string_pretty(&settings, ron::ser::PrettyConfig::default())?;
-        text.push('\n');
-        write_atomic(&self.directory.join(SETTINGS), text.as_bytes())?;
+        let mut settings = read_settings(&self.directory)?;
+        settings.scene = scene.as_ref().map(ToString::to_string);
+        settings.scene_id = asset.map(|asset| asset.to_string());
+        self.write_settings(settings)?;
         self.entry_scene = scene;
         self.entry_asset = asset;
         Ok(())
     }
+
+    fn write_settings(&mut self, settings: Settings) -> Result<(), ProjectError> {
+        let config = ron::ser::PrettyConfig::default().extensions(settings.extensions);
+        let mut text = ron::ser::to_string_pretty(&settings, config)?;
+        text.push('\n');
+        if text.len() as u64 > SMALL_FILE_LIMIT {
+            return Err(
+                io::Error::new(io::ErrorKind::FileTooLarge, ".nara.ron exceeds 64 KiB").into(),
+            );
+        }
+        // A standalone raw value and the same value inside Settings use different recursion depths.
+        let settings = parse_settings(&text)?;
+        write_atomic(&self.directory.join(SETTINGS), text.as_bytes())?;
+        self.plugins = settings.plugins;
+        Ok(())
+    }
+}
+
+fn read_settings(directory: &Path) -> Result<Settings, ProjectError> {
+    match read_small(&directory.join(SETTINGS)) {
+        Ok(source) => Ok(parse_settings(&source)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn parse_settings(source: &str) -> Result<Settings, ron::error::SpannedError> {
+    let mut deserializer = ron::Deserializer::from_str(source)?;
+    let extensions = deserializer.extensions();
+    let mut settings =
+        Settings::deserialize(&mut deserializer).map_err(|error| deserializer.span_error(error))?;
+    deserializer
+        .end()
+        .map_err(|error| deserializer.span_error(error))?;
+    settings.extensions = extensions;
+    Ok(settings)
+}
+
+fn plugin_settings<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Box<RawValue>>, D::Error> {
+    struct PluginSettings;
+
+    impl<'de> Visitor<'de> for PluginSettings {
+        type Value = BTreeMap<String, Box<RawValue>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map of plugin IDs to RON values")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut settings = BTreeMap::new();
+            while let Some(id) = map.next_key::<String>()? {
+                if !is_valid_plugin_id(&id) {
+                    return Err(M::Error::custom(ProjectError::InvalidPluginId(id)));
+                }
+                match settings.entry(id) {
+                    Entry::Vacant(entry) => entry.insert(map.next_value()?),
+                    Entry::Occupied(entry) => {
+                        return Err(M::Error::custom(format!(
+                            "duplicate plugin ID {:?}",
+                            entry.key()
+                        )));
+                    }
+                };
+            }
+            Ok(settings)
+        }
+    }
+
+    deserializer.deserialize_map(PluginSettings)
 }
 
 fn is_scene_record(path: &AssetPath, record: &AssetRecord) -> bool {

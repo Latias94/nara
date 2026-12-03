@@ -145,7 +145,7 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     for id in ["nara.shader-wesl", "nara.post-process-shader"] {
         assert_eq!(registry.get(id).unwrap().version(), version);
     }
-    assert_eq!(NpakEntryKind::PostProcessShader as u64, 15);
+    assert_eq!(NpakEntryKind::PostProcessShader.to_wire(), 15);
 
     let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
     let first = cook();

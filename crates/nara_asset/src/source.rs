@@ -77,6 +77,11 @@ pub use project::ProjectAssetSource;
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub(crate) use project::{open_indexed_source, read_bounded};
 
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+mod directory;
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+pub use directory::{SourceDirectory, SourceDirectoryEntry};
+
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "runtime")]

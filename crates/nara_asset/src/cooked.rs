@@ -118,6 +118,11 @@ pub enum NpakError {
     TooManyEntries { count: usize },
     #[error("invalid NPAK entry {index}: {reason}")]
     InvalidEntry { index: usize, reason: &'static str },
+    #[error("NPAK product '{reference}' has invalid kind {kind:?}. Custom tags must set bit 63")]
+    InvalidKind {
+        reference: AssetProductRef,
+        kind: NpakEntryKind,
+    },
     #[error("NPAK contains duplicate product '{0}'")]
     DuplicateProduct(AssetProductRef),
     #[error("NPAK product '{reference}' exceeds the {MAX_NPAK_ENTRY_BYTES}-byte limit")]

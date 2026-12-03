@@ -61,6 +61,50 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 #[test]
+fn project_inspection_lists_plugin_ids_in_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    project(root);
+    let path = root.join("nara.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "{manifest}\n[plugins.'vendor.tool']\n[plugins.'vendor.csharp']\nfeature = 'dotnet'\n"
+        ),
+    )
+    .unwrap();
+    let report = serde_json::to_value(inspect_project(root).unwrap()).unwrap();
+    assert_eq!(
+        report["plugin_ids"],
+        serde_json::json!(["vendor.csharp", "vendor.tool"])
+    );
+    assert_eq!(report["delivery"]["web_features"][0], "browser");
+}
+
+#[test]
+fn project_inspection_omits_only_unset_web_extension_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    project(root);
+    let report = serde_json::to_value(inspect_project(root).unwrap()).unwrap();
+    assert!(report["delivery"].get("web_static_dir").is_none());
+    assert!(report["delivery"].get("web_boot_module").is_none());
+    assert_eq!(report["delivery"]["web_features"][0], "browser");
+
+    let path = root.join("nara.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("{manifest}web_static_dir = 'public'\nweb_boot_module = 'scripts/start.js'\n"),
+    )
+    .unwrap();
+    let report = serde_json::to_value(inspect_project(root).unwrap()).unwrap();
+    assert_eq!(report["delivery"]["web_static_dir"], "public");
+    assert_eq!(report["delivery"]["web_boot_module"], "./scripts/start.js");
+}
+
+#[test]
 fn project_inspection_collects_asset_errors_without_changes() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

@@ -38,7 +38,9 @@ impl FretDocumentAsset {
         }
         for (path, link) in &self.resources {
             put_string(&mut bytes, path.as_str());
-            bytes.push(link.kind as u8);
+            let tag = u8::try_from(link.kind.to_wire())
+                .map_err(|_| FretAssetError::UnsupportedLink(link.kind))?;
+            bytes.push(tag);
             bytes.extend_from_slice(&link.product.to_bytes());
         }
         Ok(bytes)

@@ -27,6 +27,9 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::WebToolFailed { .. } => ("web_tool_failed", "export"),
             Delivery::InvalidWasmArtifact(_) => ("invalid_wasm_artifact", "export"),
             Delivery::IncompleteWebBundle(_) => ("incomplete_web_bundle", "export"),
+            Delivery::WebStatic { .. } => ("web_static", "export"),
+            Delivery::WebBootRequiresStaticDir => ("web_boot_requires_static_dir", "export"),
+            Delivery::MissingWebBootModule(_) => ("missing_web_boot_module", "export"),
             Delivery::Schema(_) => ("schema", "schema"),
             Delivery::Catalog(_) => ("catalog", "schema"),
             Delivery::MissingComponentSchema { .. } => ("missing_component_schema", "schema"),
@@ -80,10 +83,13 @@ impl From<&DeliveryError> for Diagnostic {
                 diagnostic.asset_id = Some(*id);
             }
             Delivery::MissingAsset(id) => diagnostic.asset_id = Some(*id),
-            Delivery::MissingDeliveryProfile => diagnostic.path = Some("nara.toml".into()),
+            Delivery::MissingDeliveryProfile
+            | Delivery::WebBootRequiresStaticDir
+            | Delivery::MissingWebBootModule(_) => diagnostic.path = Some("nara.toml".into()),
             Delivery::DestinationExists(path)
             | Delivery::InvalidWasmArtifact(path)
-            | Delivery::IncompleteWebBundle(path) => diagnostic.path = Some(path_text(path)),
+            | Delivery::IncompleteWebBundle(path)
+            | Delivery::WebStatic { path, .. } => diagnostic.path = Some(path_text(path)),
             _ => {}
         }
         diagnostic

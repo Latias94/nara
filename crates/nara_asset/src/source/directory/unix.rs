@@ -1,0 +1,89 @@
+use std::{
+    ffi::OsStr,
+    fs::{self, File, Metadata},
+    io,
+    os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
+    path::Path,
+};
+
+use rustix::{
+    fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat},
+    io::Errno,
+};
+
+use super::{SourceDirectoryEntry, link_error};
+
+const READ_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
+
+pub(super) fn open_root(path: &Path, _list: bool) -> io::Result<File> {
+    Ok(open(path, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())
+        .map_err(open_error)?
+        .into())
+}
+
+pub(super) fn open_dir(parent: &File, name: &str, _list: bool) -> io::Result<File> {
+    Ok(
+        openat(parent, name, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())
+            .map_err(open_error)?
+            .into(),
+    )
+}
+
+pub(super) fn open_file(parent: &File, name: &str) -> io::Result<File> {
+    let file = File::from(openat(parent, name, READ_FLAGS, Mode::empty()).map_err(open_error)?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn open_error(error: Errno) -> io::Error {
+    match error {
+        Errno::LOOP => link_error(),
+        Errno::NOTDIR => io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "expected a directory without links",
+        ),
+        _ => error.into(),
+    }
+}
+
+pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SourceDirectoryEntry>> {
+    let mut entries = Vec::new();
+    for entry in Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            FileType::Unknown => {
+                FileType::from_raw_mode(statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode)
+            }
+            kind => kind,
+        };
+        entries.push(SourceDirectoryEntry {
+            name: OsStr::from_bytes(name.to_bytes()).to_owned(),
+            is_dir: kind == FileType::Directory,
+        });
+    }
+    Ok(entries)
+}
+
+pub(super) fn directory_id(directory: &File) -> io::Result<(u64, u64)> {
+    Ok(identity(&directory.metadata()?))
+}
+
+pub(super) fn directory_id_at(path: &Path) -> io::Result<(u64, u64)> {
+    Ok(identity(&fs::metadata(path)?))
+}
+
+fn identity(metadata: &Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}

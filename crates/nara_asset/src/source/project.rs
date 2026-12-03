@@ -9,6 +9,8 @@ use crate::{AssetRecord, ProjectAssetDatabase, StableAssetId};
 #[cfg(feature = "authoring")]
 use crate::{AssetMeta, meta::MAX_META_BYTES};
 
+#[cfg(feature = "authoring")]
+use super::SourceDirectory;
 use super::{AssetId, AssetPath, AssetSource, asset_id_path, check_root_dir, lookup_id};
 
 /// A native development directory viewed through its project's stable-ID index.
@@ -74,12 +76,12 @@ impl ProjectAssetSource<'_> {
         Ok(file)
     }
 
-    pub(crate) fn open_indexed_root(directory: &DirAssetSource) -> io::Result<File> {
-        native::open_root(directory.root())
+    fn open_indexed_root(directory: &DirAssetSource) -> io::Result<SourceDirectory> {
+        SourceDirectory::open_for_lookup(directory.root())
     }
 
     // Each lookup starts from the last opened directory. The pair shares one parent handle.
-    pub(crate) fn open_indexed_pair(root: &File, path: &str) -> io::Result<(File, File)> {
+    fn open_indexed_pair(root: &SourceDirectory, path: &str) -> io::Result<(File, File)> {
         let path = AssetPath::new(path)?;
         let (parents, name) = path
             .as_str()
@@ -87,15 +89,11 @@ impl ProjectAssetSource<'_> {
             .unwrap_or(("", path.as_str()));
         let mut parent = None;
         for component in parents.split_terminator('/') {
-            parent = Some(native::open_child(
-                parent.as_ref().unwrap_or(root),
-                component,
-                true,
-            )?);
+            parent = Some(parent.as_ref().unwrap_or(root).open_dir(component)?);
         }
         let parent = parent.as_ref().unwrap_or(root);
-        let file = native::open_child(parent, name, false)?;
-        let sidecar = native::open_child(parent, &format!("{name}.meta"), false)?;
+        let file = parent.open_file(name)?;
+        let sidecar = parent.open_file(&format!("{name}.meta"))?;
         Ok((file, sidecar))
     }
 
@@ -110,170 +108,6 @@ impl ProjectAssetSource<'_> {
             ));
         }
         Ok(meta)
-    }
-}
-
-#[cfg(all(feature = "authoring", unix))]
-mod native {
-    use std::{fs::File, io, path::Path};
-
-    use rustix::fs::{Mode, OFlags, open, openat};
-
-    const READ_FLAGS: OFlags = OFlags::RDONLY
-        .union(OFlags::CLOEXEC)
-        .union(OFlags::NOFOLLOW)
-        .union(OFlags::NONBLOCK);
-
-    pub(super) fn open_root(path: &Path) -> io::Result<File> {
-        Ok(open(path, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())?.into())
-    }
-
-    pub(super) fn open_child(parent: &File, name: &str, directory: bool) -> io::Result<File> {
-        let flags = READ_FLAGS
-            | if directory {
-                OFlags::DIRECTORY
-            } else {
-                OFlags::empty()
-            };
-        let file = File::from(openat(parent, name, flags, Mode::empty())?);
-        if !directory && !file.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a regular asset file",
-            ));
-        }
-        Ok(file)
-    }
-}
-
-#[cfg(all(feature = "authoring", windows))]
-mod native {
-    use std::{
-        fs::{File, OpenOptions},
-        io,
-        mem::size_of,
-        os::windows::{
-            fs::{MetadataExt, OpenOptionsExt},
-            io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        },
-        path::Path,
-        ptr,
-    };
-
-    use windows_sys::{
-        Wdk::{
-            Foundation::OBJECT_ATTRIBUTES,
-            Storage::FileSystem::{
-                FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-                FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
-            },
-        },
-        Win32::{
-            Foundation::{
-                INVALID_HANDLE_VALUE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
-                STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
-            },
-            Storage::FileSystem::{
-                FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-                FILE_TYPE_DISK, GetFileType, SYNCHRONIZE,
-            },
-            System::IO::IO_STATUS_BLOCK,
-        },
-    };
-
-    const DIRECTORY_ACCESS: u32 = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    const FILE_ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    const SHARING: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-
-    pub(super) fn open_root(path: &Path) -> io::Result<File> {
-        let file = OpenOptions::new()
-            .access_mode(DIRECTORY_ACCESS)
-            .share_mode(SHARING)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-        check_type(&file, true)?;
-        Ok(file)
-    }
-
-    pub(super) fn open_child(parent: &File, name: &str, directory: bool) -> io::Result<File> {
-        let mut wide: Vec<_> = name.encode_utf16().collect();
-        let byte_len = u16::try_from(wide.len() * size_of::<u16>())
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
-        let name = UNICODE_STRING {
-            Length: byte_len,
-            MaximumLength: byte_len,
-            Buffer: wide.as_mut_ptr(),
-        };
-        let attributes = OBJECT_ATTRIBUTES {
-            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-            RootDirectory: parent.as_raw_handle(),
-            ObjectName: &name,
-            Attributes: OBJ_DONT_REPARSE,
-            ..OBJECT_ATTRIBUTES::default()
-        };
-        let (access, kind) = if directory {
-            (DIRECTORY_ACCESS, FILE_DIRECTORY_FILE)
-        } else {
-            (FILE_ACCESS, FILE_NON_DIRECTORY_FILE)
-        };
-        let mut handle = ptr::null_mut();
-        let mut status_block = IO_STATUS_BLOCK::default();
-        // SAFETY: The borrowed parent and the name and output buffers live through the call.
-        // The name is one validated relative component. This synchronous call only opens files.
-        let status = unsafe {
-            NtCreateFile(
-                &mut handle,
-                access,
-                &attributes,
-                &mut status_block,
-                ptr::null(),
-                0,
-                SHARING,
-                FILE_OPEN,
-                kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-                ptr::null(),
-                0,
-            )
-        };
-        if status == STATUS_REPARSE_POINT_ENCOUNTERED {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        if status < 0 {
-            // SAFETY: This conversion accepts any NTSTATUS value and borrows no memory.
-            return Err(io::Error::from_raw_os_error(
-                unsafe { RtlNtStatusToDosError(status) } as i32,
-            ));
-        }
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        // SAFETY: A successful open returned a new handle which is now exclusively owned here.
-        let file = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
-        check_type(&file, directory)?;
-        Ok(file)
-    }
-
-    fn check_type(file: &File, directory: bool) -> io::Result<()> {
-        let metadata = file.metadata()?;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        // SAFETY: This borrows a live file handle for the duration of the call.
-        let disk_file = unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_DISK;
-        let expected_type = if directory {
-            metadata.is_dir()
-        } else {
-            metadata.is_file()
-        };
-        if !disk_file || !expected_type {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unexpected project asset file type",
-            ));
-        }
-        Ok(())
     }
 }
 

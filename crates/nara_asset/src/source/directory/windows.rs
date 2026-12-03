@@ -1,0 +1,270 @@
+use std::{
+    ffi::OsString,
+    fs::{File, OpenOptions},
+    io,
+    mem::{offset_of, size_of},
+    os::windows::{
+        ffi::OsStringExt as _,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::Path,
+    ptr,
+};
+
+use windows_sys::{
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            FILE_DIRECTORY_FILE, FILE_DIRECTORY_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileDirectoryInformation,
+            NtCreateFile, NtQueryDirectoryFile,
+        },
+    },
+    Win32::{
+        Foundation::{
+            INVALID_HANDLE_VALUE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_NO_MORE_FILES,
+            STATUS_NO_SUCH_FILE, STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
+        },
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+            FILE_TYPE_DISK, FileIdInfo, GetFileInformationByHandleEx, GetFileType, SYNCHRONIZE,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    },
+};
+
+use super::{SourceDirectoryEntry, link_error};
+
+const SHARING: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+fn directory_access(list: bool) -> u32 {
+    FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE | if list { FILE_LIST_DIRECTORY } else { 0 }
+}
+
+pub(super) fn open_root(path: &Path, list: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .access_mode(directory_access(list))
+        .share_mode(SHARING)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    check_type(&file, true)?;
+    Ok(file)
+}
+
+pub(super) fn open_dir(parent: &File, name: &str, list: bool) -> io::Result<File> {
+    open_child(parent, name, directory_access(list), true)
+}
+
+pub(super) fn open_file(parent: &File, name: &str) -> io::Result<File> {
+    open_child(
+        parent,
+        name,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        false,
+    )
+}
+
+fn open_child(parent: &File, name: &str, access: u32, directory: bool) -> io::Result<File> {
+    let mut wide: Vec<_> = name.encode_utf16().collect();
+    let byte_len =
+        u16::try_from(wide.len() * size_of::<u16>()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let name = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_DONT_REPARSE,
+        ..OBJECT_ATTRIBUTES::default()
+    };
+    let kind = if directory {
+        FILE_DIRECTORY_FILE
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    };
+    let mut handle = ptr::null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: The borrowed parent, name, and output buffers live through this synchronous open.
+    // The name is one validated relative component.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut status_block,
+            ptr::null(),
+            0,
+            SHARING,
+            FILE_OPEN,
+            kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    };
+    if status == STATUS_REPARSE_POINT_ENCOUNTERED {
+        return Err(link_error());
+    }
+    if status < 0 {
+        return Err(status_error(status));
+    }
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: A successful open returned a new handle which is now exclusively owned here.
+    let file = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
+    check_type(&file, directory)?;
+    Ok(file)
+}
+
+fn check_type(file: &File, directory: bool) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(link_error());
+    }
+    // SAFETY: This borrows a live file handle for the duration of the call.
+    let disk_file = unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_DISK;
+    let expected_type = if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    if !disk_file || !expected_type {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file or directory",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SourceDirectoryEntry>> {
+    #[repr(align(8))]
+    struct DirectoryBuffer([u8; 8192]);
+
+    let mut buffer = DirectoryBuffer([0; 8192]);
+    let mut entries = Vec::new();
+    let mut restart = true;
+    loop {
+        let mut result = IO_STATUS_BLOCK::default();
+        // SAFETY: The directory was opened synchronously. The aligned buffer and result
+        // block are writable for the entire call, with no event or callback registered.
+        let status = unsafe {
+            NtQueryDirectoryFile(
+                directory.as_raw_handle(),
+                ptr::null_mut(),
+                None,
+                ptr::null(),
+                &mut result,
+                buffer.0.as_mut_ptr().cast(),
+                buffer.0.len() as u32,
+                FileDirectoryInformation,
+                false,
+                ptr::null(),
+                restart,
+            )
+        };
+        if status == STATUS_NO_MORE_FILES || (restart && status == STATUS_NO_SUCH_FILE) {
+            return Ok(entries);
+        }
+        if status < 0 {
+            return Err(status_error(status));
+        }
+        let records = buffer
+            .0
+            .get(..result.Information)
+            .ok_or_else(invalid_directory_record)?;
+        read_directory_records(records, &mut entries)?;
+        restart = false;
+    }
+}
+
+fn read_directory_records(
+    mut records: &[u8],
+    entries: &mut Vec<SourceDirectoryEntry>,
+) -> io::Result<()> {
+    type Record = FILE_DIRECTORY_INFORMATION;
+    const NAME_OFFSET: usize = offset_of!(Record, FileName);
+
+    loop {
+        let next = record_u32(records, offset_of!(Record, NextEntryOffset))? as usize;
+        let record = if next == 0 {
+            records
+        } else {
+            records.get(..next).ok_or_else(invalid_directory_record)?
+        };
+        let attributes = record_u32(record, offset_of!(Record, FileAttributes))?;
+        let length = record_u32(record, offset_of!(Record, FileNameLength))? as usize;
+        let name = record
+            .get(NAME_OFFSET..)
+            .and_then(|rest| rest.get(..length))
+            .filter(|name| !name.is_empty() && name.len().is_multiple_of(size_of::<u16>()))
+            .ok_or_else(invalid_directory_record)?;
+        let wide: Vec<_> = name
+            .chunks_exact(2)
+            .map(|unit| u16::from_ne_bytes([unit[0], unit[1]]))
+            .collect();
+        let dot = u16::from(b'.');
+        if wide != [dot] && wide != [dot, dot] {
+            entries.push(SourceDirectoryEntry {
+                name: OsString::from_wide(&wide),
+                is_dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+            });
+        }
+        if next == 0 {
+            return Ok(());
+        }
+        records = &records[next..];
+    }
+}
+
+fn record_u32(record: &[u8], offset: usize) -> io::Result<u32> {
+    record
+        .get(offset..offset + size_of::<u32>())
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_ne_bytes)
+        .ok_or_else(invalid_directory_record)
+}
+
+fn invalid_directory_record() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid directory enumeration record",
+    )
+}
+
+fn status_error(status: i32) -> io::Error {
+    // SAFETY: This conversion accepts any NTSTATUS value and borrows no memory.
+    io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
+}
+
+pub(super) fn directory_id(directory: &File) -> io::Result<(u64, [u8; 16])> {
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: The directory handle is live and the destination matches the FileIdInfo class.
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            directory.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
+pub(super) fn directory_id_at(path: &Path) -> io::Result<(u64, [u8; 16])> {
+    let directory = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARING)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    directory_id(&directory)
+}

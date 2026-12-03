@@ -4,7 +4,7 @@ mod manifest;
 
 pub use manifest::{
     EditorPlayMode, ProjectDelivery, ProjectEditor, ProjectInfo, ProjectManifest, ProjectPaths,
-    ProjectWindow,
+    ProjectWindow, is_valid_plugin_id,
 };
 
 #[cfg(all(
