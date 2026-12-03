@@ -40,6 +40,7 @@ impl AtlasLayout {
     ) -> Result<Option<Self>, WgpuRenderError> {
         if scene.local_shadow_tile_count == 0
             || !scene
+                .instances
                 .draws
                 .iter()
                 .any(|draw| shadows::casts_shadow(scene, draw))

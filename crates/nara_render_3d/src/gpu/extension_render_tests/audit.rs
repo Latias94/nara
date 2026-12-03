@@ -96,6 +96,12 @@ fn selection_outline_requires_an_explicit_mask_dependency_per_target() {
                 &[(window.id, window_output.target().unwrap())],
             )
             .unwrap();
+        let slots = if width == 32 { 2 } else { 1 };
+        assert_eq!(output.report.work.dirty_draw_slots, slots);
+        assert_eq!(
+            output.report.work.draw_data_uploaded_bytes,
+            slots as u64 * 160
+        );
         assert_eq!(output.images[0].0, mask);
         assert_eq!(output.images[1].0, secondary);
         let primary = window_readback.read(&gpu, &window_output);

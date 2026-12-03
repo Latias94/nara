@@ -72,6 +72,7 @@ impl Plugin for Physics3dPlugin {
                     authored::hydrate_bodies,
                     authored::hydrate_colliders,
                     propagate_physics_spatial,
+                    simulation::collect_body_edits,
                     simulation::step_physics,
                     simulation::write_back_dynamic_state,
                     propagate_physics_spatial,
@@ -79,7 +80,9 @@ impl Plugin for Physics3dPlugin {
                     .chain()
                     .in_set(Physics3dSet::Step),
             )?;
-        register_spatial_3d(app.world_mut()?);
+        let world = app.world_mut()?;
+        register_spatial_3d(world);
+        simulation::register_structural_edits(world);
         Ok(())
     }
 }
@@ -90,6 +93,7 @@ fn propagate_physics_spatial(spatial: SpatialPropagation3d) {
 
 /// Determines which system controls an entity's position and orientation.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[component(summary_tick)]
 #[require(Transform3d)]
 pub enum RigidBody3d {
     /// The scene supplies the pose at the start of each step. A lone collider is also static.
@@ -107,6 +111,7 @@ pub enum RigidBody3d {
 /// Insert alongside a transform edit. Physics removes the marker when it accepts the pose.
 /// A teleported dynamic body keeps its velocities and can move again during that step.
 #[derive(Component, Clone, Copy, Debug, Default)]
+#[component(summary_tick)]
 pub struct Teleport3d;
 
 /// A rigid translation and quaternion orientation. Spatial queries use world space.

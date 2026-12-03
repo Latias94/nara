@@ -32,6 +32,7 @@ impl Default for RigidBody3dSource {
 
 /// Detects intersections without generating contact forces.
 #[derive(Component, Schema, Clone, Copy, Debug, Default)]
+#[component(summary_tick)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.Sensor3d",
@@ -174,6 +175,7 @@ pub enum MeshColliderMode {
 
 /// A request for physics to derive static collision from a shared mesh and its world scale.
 #[derive(Component, Clone, Debug)]
+#[component(summary_tick)]
 #[require(Transform3d)]
 pub struct MeshCollider3d {
     pub mesh: Arc<MeshAsset>,

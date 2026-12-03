@@ -20,7 +20,12 @@ validation in `nara_render_core`. `nara_ui` owns game HUD encoding under its `wg
 - Reuse owned image outputs, scene attachments, and pass scratch textures through one
   `TextureCache` per renderer. The configurable idle budget estimates format block bytes,
   mip levels and sample counts. Hold leases through queue completion and external sampling.
-  Reuse frame buffers with `FrameRingBuffer`.
+  Reuse transient frame buffers with `FrameRingBuffer`. Its cache budget counts both staging and
+  destination buffers, including pairs waiting on GPU work. The 3D pass retains a dense,
+  world-scoped instance table and a device-local draw buffer. It uploads coalesced dirty ranges
+  once per submission. Destinations share that buffer and prepare their own visibility lists,
+  outline masks, and frame-image bindings. Geometry bind groups reuse frame-ring buffers while
+  their binding ranges remain stable. A submission without 3D views releases instance residency.
   Rebuild `DirtyTileChunk` GPU data only for affected chunks. Keep synchronous pipeline validation
   out of frame submission and return device failures through the normal surface lifecycle.
 - `RenderGraph` builds one `CompiledRenderGraph` per physical destination. Each in-place update

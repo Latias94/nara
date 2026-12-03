@@ -3,27 +3,22 @@ use std::{
     collections::{HashMap, HashSet},
     f32::consts::FRAC_PI_4,
     ops::Range,
-    sync::Arc,
 };
 
 use bytemuck::{Pod, Zeroable};
-use nara_asset::{
-    image::ImageAsset,
-    model::{Material3dAsset, MeshTopology, VertexSkin},
-};
+use nara_asset::{image::ImageAsset, model::VertexSkin};
 use nara_core::{Aabb3d, Affine3A, Color, Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewLoadOp, ViewMapping3d};
 use nara_scene::{
     components::EnvironmentMapSource,
-    spatial::{Children, Frustum, GlobalTransform3d, InheritedVisibility, MorphWeights3d},
+    spatial::{Children, Frustum, GlobalTransform3d, InheritedVisibility},
 };
 
 use crate::{
-    AmbientLight, BaseColorRenderImage, Camera3d, CameraShading3d, DirectionalLight,
-    EnvironmentMap, Fog3d, GtaoSettings, Mesh3d, MeshSkin3d, ModelNode3d, ModelScene3d,
-    MsaaSamples, Outline3d, PointLight, ProceduralSky, SkinnedMesh, Skybox, SpotLight,
-    StandardMaterial, model_scene::ModelMorphWeights, resolve_image_product,
+    AmbientLight, Camera3d, CameraShading3d, DirectionalLight, EnvironmentMap, Fog3d, GtaoSettings,
+    ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, PointLight, ProceduralSky, Skybox,
+    SpotLight, resolve_image_product,
 };
 
 use super::{
@@ -31,31 +26,13 @@ use super::{
     clusters::ClusterView,
     fog::ViewFog,
     ibl::IblSource,
+    instances::InstanceTable,
     local_shadows::{LocalShadowLight, POINT_FACE_COUNT, can_project},
-    material::{Alpha, MaterialImages, SurfaceData},
-    mesh::MeshKey,
-    morph::MorphFrame,
     reflections::{Environments, Probe},
     shadows::CASCADE_COUNT,
 };
 
-type Matrix = [[f32; 4]; 4];
-
-// Keep in sync with pbr/bindings.wesl.
-const REFLECTED_TRANSFORM: u32 = 1 << 1;
-const REFLECTED_SKIN: u32 = 1 << 3;
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct DrawData {
-    pub(super) world_from_local: Matrix,
-    pub(super) normal_from_local: Matrix,
-    pub(super) skin_offset: u32,
-    pub(super) skin_count: u32,
-    pub(super) surface_index: u32,
-    pub(super) flags: u32,
-    morph: [u32; 4],
-}
+pub(super) type Matrix = [[f32; 4]; 4];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -140,32 +117,12 @@ pub(super) struct ViewData {
     pub(super) reflection_view: [u32; 4],
 }
 
-pub(super) struct Draw {
-    pub(super) mesh: MeshKey,
-    pub(super) material: usize,
-    pub(super) bounds: Option<Aabb3d>,
-    pub(super) center: Vec3,
-    pub(super) reflected: bool,
-    pub(super) double_sided: bool,
-    pub(super) outline: Option<bool>,
-}
-
-pub(super) struct Material {
-    pub(super) images: MaterialImages,
-    pub(super) alpha: Alpha,
-    pub(super) custom: Option<crate::Material3d>,
-}
-
 #[derive(Default)]
 pub(super) struct Scene {
-    pub(super) draws: Vec<Draw>,
+    pub(super) instances: InstanceTable,
     pub(super) has_outlines: bool,
     pub(super) first_outline_view: usize,
-    pub(super) draw_data: Vec<DrawData>,
-    pub(super) joints: Vec<Matrix>,
-    pub(super) materials: Vec<Material>,
-    pub(super) surface_data: Vec<SurfaceData>,
-    pub(super) morph: MorphFrame,
+    outlined: Option<HashMap<Entity, bool>>,
     pub(super) views: HashMap<RenderViewId, ViewSettings>,
     pub(super) view_order: Vec<RenderViewId>,
     environments: OnceCell<Environments>,
@@ -175,8 +132,6 @@ pub(super) struct Scene {
     pub(super) ambient: Vec3,
     pub(super) shadow_light: Option<usize>,
     pub(super) local_shadow_tile_count: u32,
-    skin_palette: Vec<Mat4>,
-    skin_joint_ranges: HashMap<MeshKey, Range<usize>>,
 }
 
 pub(super) struct ViewSettings {
@@ -220,16 +175,8 @@ impl Background {
 }
 
 impl Scene {
-    pub(super) fn clear(&mut self) {
-        self.draws.clear();
+    fn clear_target(&mut self) {
         self.has_outlines = false;
-        self.skin_joint_ranges
-            .retain(|mesh, _| Arc::strong_count(&mesh.0) > 1);
-        self.draw_data.clear();
-        self.joints.clear();
-        self.materials.clear();
-        self.surface_data.clear();
-        self.morph.clear();
         self.views.clear();
         self.view_order.clear();
         self.environments.take();
@@ -248,7 +195,7 @@ impl Scene {
         outlines: bool,
         feature_cameras: bool,
     ) {
-        self.clear();
+        self.clear_target();
         for view in frame
             .views()
             .iter()
@@ -305,23 +252,34 @@ impl Scene {
         if self.views.is_empty() {
             return;
         }
-        let outlined = if outlines {
+        if self.instances.sync(world) {
+            self.outlined = None;
+        }
+        if outlines {
             // A later scene clear replaces the entire attachment, including earlier view color.
             self.first_outline_view = frame
                 .views()
                 .iter()
                 .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
                 .unwrap_or(0);
-            capture_outlines(world)
-        } else {
-            HashMap::new()
-        };
-        self.capture_draws(world, &outlined);
+            let outlined = self.outlined.get_or_insert_with(|| capture_outlines(world));
+            self.has_outlines = outlined
+                .keys()
+                .any(|&entity| self.instances.contains(entity));
+        }
         self.capture_lights(world);
     }
 
+    pub(super) fn outline(&self, slot: usize) -> Option<bool> {
+        self.outlined
+            .as_ref()?
+            .get(&self.instances.draws[slot].entity)
+            .copied()
+            .filter(|_| self.has_outlines)
+    }
+
     pub(super) fn capture_probes(&mut self, world: &World, draws: &ViewDraws) {
-        if self.draws.is_empty() {
+        if self.instances.draws.is_empty() {
             return;
         }
         let frusta: Vec<_> = self
@@ -350,123 +308,6 @@ impl Scene {
     pub(super) fn environments(&self, device: &wgpu::Device) -> &Environments {
         self.environments
             .get_or_init(|| Environments::new(self, device))
-    }
-
-    fn capture_draws(&mut self, world: &World, outlined: &HashMap<Entity, bool>) {
-        let Some(mut query) =
-            world.try_query::<(Entity, &Mesh3d, &GlobalTransform3d, &InheritedVisibility)>()
-        else {
-            return;
-        };
-        let default = Material3dAsset::default();
-        let mut material_indices = HashMap::new();
-        for (entity, mesh, transform, visibility) in query.iter(world) {
-            let model = transform.matrix();
-            let determinant = model.determinant();
-            if !visibility.get() || !determinant.is_finite() || determinant == 0.0 {
-                continue;
-            }
-            let model_inverse = model.inverse();
-            let normal = model_inverse.transpose();
-            if !normal.is_finite() {
-                continue;
-            }
-            let material = world
-                .get::<StandardMaterial>(entity)
-                .map_or(&default, |material| &*material.0);
-            let custom = world.get::<crate::Material3d>(entity);
-            let descriptor = material.descriptor();
-            let render_image = world
-                .get::<BaseColorRenderImage>(entity)
-                .map(|image| image.0);
-            let material_key = (
-                std::ptr::from_ref(material),
-                render_image,
-                custom.map(|shader| (shader.digest(), shader.uniform_data())),
-            );
-            let material = *material_indices.entry(material_key).or_insert_with(|| {
-                let index = self.materials.len();
-                let images = MaterialImages::capture(world, descriptor, render_image);
-                self.surface_data.push(images.surface_data(descriptor));
-                self.materials.push(Material {
-                    images,
-                    alpha: descriptor.alpha_mode.into(),
-                    custom: custom.cloned(),
-                });
-                index
-            });
-
-            let skin = mesh.0.attributes().skin.as_deref();
-            let palette: &[Mat4] = if skin.is_none() {
-                &[]
-            } else if let Some(binding) = world.get::<MeshSkin3d>(entity) {
-                binding.write_palette(world, model_inverse, &mut self.skin_palette);
-                self.skin_palette.as_slice()
-            } else {
-                world
-                    .get::<SkinnedMesh>(entity)
-                    .map(SkinnedMesh::joint_matrices)
-                    .unwrap_or_default()
-            };
-            let mesh = MeshKey(Arc::clone(&mesh.0));
-            let weights = world.get::<MorphWeights3d>(entity).or_else(|| {
-                let source = world.get::<ModelMorphWeights>(entity)?;
-                world.get::<MorphWeights3d>(source.0)
-            });
-            let (morph, local_bounds) = self.morph.append(
-                &mesh,
-                weights.map_or(&[], |weights| weights.weights.as_slice()),
-            );
-            let winding = match skin {
-                Some(skin) if mesh.0.topology() == MeshTopology::TriangleList => {
-                    SkinWinding::from_palette(palette, || {
-                        self.skin_joint_ranges
-                            .entry(mesh.clone())
-                            .or_insert_with(|| skin_joint_range(skin))
-                            .clone()
-                    })
-                }
-                _ => SkinWinding::Positive,
-            };
-            let world_reflected = determinant < 0.0;
-            let skin_reflected = matches!(winding, SkinWinding::UniformReflection(_));
-            let palette = match winding {
-                SkinWinding::UniformReflection(joint) => std::slice::from_ref(&palette[joint]),
-                _ => palette,
-            };
-            let skin_offset = self.joints.len() as u32;
-            let skin_count = palette.len() as u32;
-            self.joints
-                .extend(palette.iter().map(Mat4::to_cols_array_2d));
-            let bounds = local_bounds.and_then(|local_bounds| {
-                if palette.is_empty() {
-                    local_bounds.transformed(transform.affine())
-                } else {
-                    skinned_bounds(local_bounds, transform.affine(), palette)
-                }
-            });
-            let outline = outlined.get(&entity).copied();
-            self.has_outlines |= outline.is_some();
-            self.draws.push(Draw {
-                mesh,
-                material,
-                bounds,
-                center: bounds.map_or_else(|| transform.translation(), Aabb3d::center),
-                reflected: world_reflected ^ skin_reflected,
-                double_sided: descriptor.double_sided || winding == SkinWinding::Uncertain,
-                outline,
-            });
-            self.draw_data.push(DrawData {
-                world_from_local: model.to_cols_array_2d(),
-                normal_from_local: normal.to_cols_array_2d(),
-                skin_offset,
-                skin_count,
-                surface_index: material as u32,
-                flags: (u32::from(world_reflected) * REFLECTED_TRANSFORM)
-                    | (u32::from(skin_reflected) * REFLECTED_SKIN),
-                morph,
-            });
-        }
     }
 
     fn capture_lights(&mut self, world: &World) {
@@ -706,14 +547,17 @@ fn radiance(color: Color, intensity: f32) -> Option<Vec3> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SkinWinding {
+pub(super) enum SkinWinding {
     Positive,
     UniformReflection(usize),
     Uncertain,
 }
 
 impl SkinWinding {
-    fn from_palette(palette: &[Mat4], joint_range: impl FnOnce() -> Range<usize>) -> Self {
+    pub(super) fn from_palette(
+        palette: &[Mat4],
+        joint_range: impl FnOnce() -> Range<usize>,
+    ) -> Self {
         let determinant = |pose: Mat4| Mat3::from_mat4(pose).as_dmat3().determinant();
         if palette.iter().all(|&pose| determinant(pose) > 0.0) {
             return Self::Positive;
@@ -735,7 +579,7 @@ impl SkinWinding {
     }
 }
 
-fn skin_joint_range(skin: &[VertexSkin]) -> Range<usize> {
+pub(super) fn skin_joint_range(skin: &[VertexSkin]) -> Range<usize> {
     let mut first = usize::MAX;
     let mut end = 0;
     for vertex in skin {
@@ -750,7 +594,7 @@ fn skin_joint_range(skin: &[VertexSkin]) -> Range<usize> {
     first.min(end)..end
 }
 
-fn skinned_bounds(bounds: Aabb3d, model: Affine3A, palette: &[Mat4]) -> Option<Aabb3d> {
+pub(super) fn skinned_bounds(bounds: Aabb3d, model: Affine3A, palette: &[Mat4]) -> Option<Aabb3d> {
     // Normalized nonnegative skin weights keep each vertex inside the union of the joint
     // bounds. Include the bind pose for vertices whose palette entries are unavailable.
     let bind_pose = bounds.transformed(model)?;
@@ -922,7 +766,11 @@ mod tests {
 
     #[test]
     fn negative_joints_can_blend_into_positive_winding() {
+        use std::sync::Arc;
+
         use nara_asset::model::{MeshAsset, MeshAttributes};
+
+        use crate::{Mesh3d, SkinnedMesh};
 
         let a = Mat4::from_scale(Vec3::new(-2.0, 1.0, 1.0));
         let b = Mat4::from_scale(Vec3::new(1.0, -2.0, 1.0));
@@ -957,11 +805,10 @@ mod tests {
             InheritedVisibility::VISIBLE,
         ));
         let mut scene = Scene::default();
-        scene.capture_draws(&world, &HashMap::new());
+        scene.instances.sync(&world);
 
-        assert!(scene.draws[0].double_sided);
-        assert!(!scene.draws[0].reflected);
-        assert_eq!(scene.draw_data[0].flags & REFLECTED_SKIN, 0);
-        assert_eq!(scene.draw_data[0].skin_count, 2);
+        assert!(scene.instances.draws[0].double_sided);
+        assert!(!scene.instances.draws[0].reflected);
+        assert_eq!(scene.instances.data[0].skin_count, 2);
     }
 }

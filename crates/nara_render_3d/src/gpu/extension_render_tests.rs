@@ -29,6 +29,7 @@ use crate::{
 use super::readback::{ImageReadback, wait_for_submission};
 
 mod audit;
+mod scale;
 
 const SAMPLE_MODES: [MsaaSamples; 2] = [MsaaSamples::Off, MsaaSamples::X4];
 const ORTHOGRAPHIC: Projection3d = Projection3d::Orthographic {
@@ -368,6 +369,12 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
             RenderTarget::Image(consumer.image())
         );
         let rendered = renderer.render_frame(&world, &frame_packet, &[]).unwrap();
+        let slots = if frame == 0 { 3 } else { 0 };
+        assert_eq!(rendered.report.work.dirty_draw_slots, slots);
+        assert_eq!(
+            rendered.report.work.draw_data_uploaded_bytes,
+            slots as u64 * 160
+        );
         if frame >= 2 {
             assert_allocation_free(&rendered.report);
         }
@@ -403,6 +410,7 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
         .remove::<BaseColorRenderImage>();
     let rendered = renderer.render_frame(&world, &frame, &[]).unwrap();
     assert_allocation_free(&rendered.report);
+    assert_eq!(rendered.report.work.draw_data_uploaded_bytes, 0);
     drop(rendered);
 
     // A wireframe material samples alpha only when its translucent outline is requested.

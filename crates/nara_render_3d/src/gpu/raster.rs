@@ -271,7 +271,7 @@ impl DeviceData {
         pass.set_bind_group(0, bindings, &[]);
         pass.set_bind_group(1, &record.data.geometry, &[]);
         for (command, batch) in self.commands.iter().zip(batches) {
-            let draw = &record.scene.draws[batch.draw];
+            let draw = &record.scene.instances.draws[batch.draw];
             if let ColorLayer::Transparent(Some(vfx)) = &mut layer {
                 let effect_draws =
                     vfx.draw_before(&mut pass, record.batches.camera.distance(draw.center));

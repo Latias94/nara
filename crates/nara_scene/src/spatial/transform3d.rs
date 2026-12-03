@@ -158,6 +158,7 @@ impl Default for Transform3d {
 /// A world-space affine transform maintained by the 3D spatial propagation pass.
 /// The affine matrix retains shear introduced by scaled and rotated ancestors.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct GlobalTransform3d(pub(super) Affine3A);
 
 impl GlobalTransform3d {

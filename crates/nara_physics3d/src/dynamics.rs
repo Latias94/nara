@@ -9,6 +9,7 @@ use crate::{PhysicsError, native_vector, nonnegative_finite, scene_vector};
 /// Omit it to keep the body's velocity in the solver. Inserting or editing it before the fixed
 /// step sets the body's velocity. Physics writes the resulting velocity back after the step.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[component(summary_tick)]
 pub struct Velocity3d {
     /// World-space velocity in scene units per second.
     pub linear: Vec3,
@@ -27,6 +28,7 @@ impl Velocity3d {
 
 /// World-space force at the center of mass and torque, applied every fixed step.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[component(summary_tick)]
 pub struct ExternalForce3d {
     pub force: Vec3,
     pub torque: Vec3,
@@ -37,6 +39,7 @@ pub struct ExternalForce3d {
 /// Physics zeroes the fields when applied. They remain queued while the body is invalid,
 /// nondynamic, or lacks a mass-supplying collider.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[component(summary_tick)]
 pub struct ExternalImpulse3d {
     pub impulse: Vec3,
     pub torque_impulse: Vec3,
@@ -44,6 +47,7 @@ pub struct ExternalImpulse3d {
 
 /// Dynamic body velocity damping, in inverse seconds. Both coefficients default to zero.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[component(summary_tick)]
 pub struct Damping3d {
     pub linear: f32,
     pub angular: f32,
@@ -51,6 +55,7 @@ pub struct Damping3d {
 
 /// Finite multiplier on gravity for a dynamic body. Defaults to `1.0`.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct GravityScale3d(pub f32);
 
 impl Default for GravityScale3d {
@@ -62,10 +67,12 @@ impl Default for GravityScale3d {
 /// Enables full continuous collision detection for a dynamic body against kinematic and dynamic
 /// obstacles in addition to static colliders.
 #[derive(Component, Clone, Copy, Debug, Default)]
+#[component(summary_tick)]
 pub struct Ccd3d;
 
 /// Locks translation and rotation about selected world axes on a dynamic body.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[component(summary_tick)]
 pub struct LockedAxes3d {
     pub lock_translation_x: bool,
     pub lock_translation_y: bool,

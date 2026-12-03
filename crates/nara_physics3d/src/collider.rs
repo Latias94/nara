@@ -24,6 +24,7 @@ pub use triangulate::ColliderMesh3d;
 /// A parent can change the world translation. Orientation composes the authored rotations along
 /// the hierarchy. Collider dimensions are independent of the scene's visual scale and shear.
 #[derive(Component, Clone, Debug, PartialEq)]
+#[component(summary_tick)]
 #[require(Transform3d)]
 pub enum Collider3d {
     Cuboid {
@@ -237,6 +238,7 @@ pub(super) fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<()
 /// Collider layer membership and interaction masks. A pair interacts when both masks agree.
 /// A collider without this component uses [`Self::ALL`].
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[component(summary_tick)]
 pub struct CollisionGroups3d {
     pub memberships: u32,
     pub filters: u32,
@@ -266,6 +268,7 @@ impl Default for CollisionGroups3d {
 
 /// Finite, nonnegative friction and restitution for a collider.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct PhysicsMaterial3d {
     pub friction: f32,
     pub restitution: f32,

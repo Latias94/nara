@@ -1,4 +1,4 @@
-use std::{cell::OnceCell, collections::HashMap, ops::Range};
+use std::{cell::OnceCell, collections::HashMap, ops::Range, sync::Arc};
 
 use nara_render_core::{RenderFramePacket, RenderViewId, gpu::WgpuRenderError};
 use nara_scene::spatial::Frustum;
@@ -7,14 +7,15 @@ use crate::CameraShading3d;
 
 use super::{
     material::Alpha,
-    mesh::MeshKey,
     scene::{Camera, Scene},
     shadows::Cascades,
 };
 
 #[derive(Default)]
 pub(super) struct ViewDraws {
-    views: HashMap<RenderViewId, ViewBatches>,
+    views: HashMap<RenderViewId, usize>,
+    batches: Vec<ViewBatches>,
+    scratch: BatchScratch,
     pub(super) instances: Vec<u32>,
     capacity_error: Option<&'static str>,
 }
@@ -27,6 +28,9 @@ impl ViewDraws {
     }
 
     fn capture(&mut self, scene: &Scene, frame: &RenderFramePacket) -> Result<(), &'static str> {
+        if let Some(error) = scene.instances.capacity_error {
+            return Err(error);
+        }
         for (index, view) in frame.views().iter().enumerate() {
             let Some(camera) = view.mapping_3d().and_then(Camera::new) else {
                 continue;
@@ -35,32 +39,56 @@ impl ViewDraws {
             else {
                 continue;
             };
-            let batches = append_view_batches(scene, camera, frustum, &mut self.instances)?;
-            let outlines = if scene.has_outlines && index >= scene.first_outline_view {
-                outline_batches(scene, &batches, &self.instances)
-            } else {
-                Vec::new()
-            };
-            let transparent = batches.partition_point(|batch| {
-                scene.materials[scene.draws[batch.draw].material].alpha != Alpha::Blend
+            let slot = self.views.len();
+            let shading = scene
+                .views
+                .get(&view.id)
+                .map_or(CameraShading3d::Lit, |view| view.shading);
+            if self.batches.len() == slot {
+                self.batches
+                    .try_reserve(1)
+                    .map_err(|_| "3D view draw lists")?;
+                self.batches.push(ViewBatches {
+                    camera,
+                    shading,
+                    batches: Vec::new(),
+                    outlines: Vec::new(),
+                    transparent: 0,
+                    cascades: OnceCell::new(),
+                });
+            }
+            let batches = &mut self.batches[slot];
+            batches.camera = camera;
+            batches.shading = shading;
+            batches.cascades.take();
+            self.scratch.append_view(
+                scene,
+                camera,
+                frustum,
+                &mut self.instances,
+                &mut batches.batches,
+            )?;
+            batches.outlines.clear();
+            if scene.has_outlines && index >= scene.first_outline_view {
+                outline_batches(
+                    scene,
+                    &batches.batches,
+                    &self.instances,
+                    &mut batches.outlines,
+                )?;
+            }
+            batches.transparent = batches.batches.partition_point(|batch| {
+                scene
+                    .instances
+                    .materials
+                    .get(scene.instances.draws[batch.draw].material)
+                    .alpha
+                    != Alpha::Blend
             });
             self.views
                 .try_reserve(1)
                 .map_err(|_| "3D view draw lists")?;
-            self.views.insert(
-                view.id,
-                ViewBatches {
-                    camera,
-                    shading: scene
-                        .views
-                        .get(&view.id)
-                        .map_or(CameraShading3d::Lit, |view| view.shading),
-                    batches,
-                    outlines,
-                    transparent,
-                    cascades: OnceCell::new(),
-                },
-            );
+            self.views.insert(view.id, slot);
         }
         Ok(())
     }
@@ -69,13 +97,18 @@ impl ViewDraws {
         if let Some(error) = self.capacity_error {
             return Err(WgpuRenderError::Capacity(error));
         }
-        self.views.get(&id).ok_or(WgpuRenderError::InvalidTarget(
-            "3D pass requires a valid 3D projection and frustum",
-        ))
+        self.views
+            .get(&id)
+            .map(|&slot| &self.batches[slot])
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "3D pass requires a valid 3D projection and frustum",
+            ))
     }
 
     pub(super) fn needs_lighting(&self) -> bool {
-        self.views.values().any(ViewBatches::needs_lighting)
+        self.views
+            .values()
+            .any(|&slot| self.batches[slot].needs_lighting())
     }
 }
 
@@ -124,15 +157,20 @@ pub(super) struct DrawBatch {
     pub(super) instances: Range<u32>,
 }
 
-fn outline_batches(scene: &Scene, batches: &[DrawBatch], instances: &[u32]) -> Vec<DrawBatch> {
-    let mut outlines = Vec::new();
+fn outline_batches(
+    scene: &Scene,
+    batches: &[DrawBatch],
+    instances: &[u32],
+    outlines: &mut Vec<DrawBatch>,
+) -> Result<(), &'static str> {
     for batch in batches {
         let mut start = batch.instances.start;
         let indices = &instances[start as usize..batch.instances.end as usize];
-        let outlined = |index: u32| scene.draws[index as usize].outline;
-        for run in indices.chunk_by(|&a, &b| outlined(a) == outlined(b)) {
+        let outlined = |index: u32| scene.outline(index as usize);
+        for run in indices.chunk_by(|&first, &second| outlined(first) == outlined(second)) {
             let end = start + run.len() as u32;
             if outlined(run[0]).is_some() {
+                outlines.try_reserve(1).map_err(|_| "3D outline batches")?;
                 outlines.push(DrawBatch {
                     draw: run[0] as usize,
                     instances: start..end,
@@ -141,76 +179,111 @@ fn outline_batches(scene: &Scene, batches: &[DrawBatch], instances: &[u32]) -> V
             start = end;
         }
     }
-    outlines
+    Ok(())
 }
 
 #[derive(PartialEq, Eq, Hash)]
-struct BatchKey<'a> {
-    mesh: &'a MeshKey,
+struct BatchKey {
+    mesh: usize,
     material: usize,
     reflected: bool,
 }
 
-fn append_view_batches(
-    scene: &Scene,
-    camera: Camera,
-    frustum: Frustum,
-    draw_indices: &mut Vec<u32>,
-) -> Result<Vec<DrawBatch>, &'static str> {
-    let mut visible: Vec<_> = scene
-        .draws
-        .iter()
-        .enumerate()
-        .filter(|(_, draw)| {
-            draw.bounds
-                .is_none_or(|bounds| frustum.intersects_aabb(bounds))
-        })
-        .map(|(index, draw)| {
-            let blend = scene.materials[draw.material].alpha == Alpha::Blend;
-            (index, blend, camera.distance(draw.center))
-        })
-        .collect();
-    visible.sort_unstable_by(|&(a, a_blend, a_distance), &(b, b_blend, b_distance)| {
-        a_blend
-            .cmp(&b_blend)
-            .then_with(|| {
-                if a_blend {
-                    b_distance.total_cmp(&a_distance)
-                } else {
-                    a_distance.total_cmp(&b_distance)
-                }
-            })
-            .then(a.cmp(&b))
-    });
-    append_batches(
-        visible.into_iter().map(|(index, blend, _)| {
-            let draw = &scene.draws[index];
-            let key = (!blend && draw.mesh.0.attributes().skin.is_none()).then_some(BatchKey {
-                mesh: &draw.mesh,
-                material: draw.material,
-                reflected: draw.reflected,
-            });
-            (index, key)
-        }),
-        draw_indices,
-    )
+#[derive(Default)]
+struct BatchScratch {
+    visible: Vec<(usize, bool, f32)>,
+    groups: HashMap<BatchKey, usize>,
+    members: Vec<(usize, u32)>,
 }
 
-fn append_batches<K: Eq + std::hash::Hash>(
-    visible: impl ExactSizeIterator<Item = (usize, Option<K>)>,
+impl BatchScratch {
+    fn append_view(
+        &mut self,
+        scene: &Scene,
+        camera: Camera,
+        frustum: Frustum,
+        draw_indices: &mut Vec<u32>,
+        batches: &mut Vec<DrawBatch>,
+    ) -> Result<(), &'static str> {
+        self.visible.clear();
+        for (index, draw) in scene.instances.draws.iter().enumerate() {
+            if draw
+                .bounds
+                .is_some_and(|bounds| !frustum.intersects_aabb(bounds))
+            {
+                continue;
+            }
+            self.visible
+                .try_reserve(1)
+                .map_err(|_| "3D visible draws")?;
+            let blend = scene.instances.materials.get(draw.material).alpha == Alpha::Blend;
+            self.visible
+                .push((index, blend, camera.distance(draw.center)));
+        }
+        self.visible.sort_unstable_by(
+            |&(first, first_blend, first_distance), &(second, second_blend, second_distance)| {
+                first_blend
+                    .cmp(&second_blend)
+                    .then_with(|| {
+                        if first_blend {
+                            second_distance.total_cmp(&first_distance)
+                        } else {
+                            first_distance.total_cmp(&second_distance)
+                        }
+                    })
+                    .then_with(|| {
+                        scene.instances.draws[first]
+                            .order
+                            .cmp(&scene.instances.draws[second].order)
+                    })
+            },
+        );
+        append_batches(
+            self.visible.iter().map(|&(index, blend, _)| {
+                let draw = &scene.instances.draws[index];
+                let key = (!blend && draw.mesh.0.attributes().skin.is_none()).then_some(BatchKey {
+                    mesh: Arc::as_ptr(&draw.mesh.0) as usize,
+                    material: draw.material,
+                    reflected: draw.reflected,
+                });
+                (index, key)
+            }),
+            draw_indices,
+            batches,
+            &mut self.groups,
+            &mut self.members,
+        )
+    }
+}
+
+fn append_batches(
+    visible: impl ExactSizeIterator<Item = (usize, Option<BatchKey>)>,
     draw_indices: &mut Vec<u32>,
-) -> Result<Vec<DrawBatch>, &'static str> {
+    batches: &mut Vec<DrawBatch>,
+    groups: &mut HashMap<BatchKey, usize>,
+    members: &mut Vec<(usize, u32)>,
+) -> Result<(), &'static str> {
     const CAPACITY: &str = "3D draw instances";
     let start = u32::try_from(draw_indices.len()).map_err(|_| CAPACITY)?;
     let count = u32::try_from(visible.len()).map_err(|_| CAPACITY)?;
     let end = start.checked_add(count).ok_or(CAPACITY)?;
-    let mut groups = HashMap::new();
-    let mut batches = Vec::<DrawBatch>::new();
-    let mut members = Vec::with_capacity(count as usize);
+    groups.clear();
+    batches.clear();
+    members.clear();
+    members.try_reserve(count as usize).map_err(|_| CAPACITY)?;
+    draw_indices
+        .try_reserve(count as usize)
+        .map_err(|_| CAPACITY)?;
     for (draw, key) in visible {
         let next = batches.len();
-        let index = key.map_or(next, |key| *groups.entry(key).or_insert(next));
+        let index = if let Some(key) = key {
+            groups.try_reserve(1).map_err(|_| CAPACITY)?;
+            *groups.entry(key).or_insert(next)
+        } else {
+            next
+        };
         if index == next {
+            batches.try_reserve(1).map_err(|_| CAPACITY)?;
             batches.push(DrawBatch {
                 draw,
                 instances: 0..0,
@@ -221,18 +294,18 @@ fn append_batches<K: Eq + std::hash::Hash>(
     }
 
     let mut cursor = start;
-    for batch in &mut batches {
+    for batch in batches.iter_mut() {
         let count = batch.instances.end;
         batch.instances = cursor..cursor;
         cursor += count;
     }
     draw_indices.resize(end as usize, 0);
-    for (index, draw) in members {
+    for &(index, draw) in members.iter() {
         let cursor = &mut batches[index].instances.end;
         draw_indices[*cursor as usize] = draw;
         *cursor += 1;
     }
-    Ok(batches)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -242,23 +315,34 @@ mod tests {
     #[test]
     fn static_groups_batch_across_gaps_and_other_draws_keep_their_order() {
         let mut indices = vec![42];
-        let batches = append_batches(
-            [
-                (7, Some("mesh-a")),
-                (9, Some("mesh-b")),
-                (3, Some("mesh-a")),
-                (6, None),
-                (4, None),
-            ]
-            .into_iter(),
-            &mut indices,
-        )
-        .unwrap();
-        assert_eq!(indices, [42, 7, 3, 9, 6, 4]);
-        let commands: Vec<_> = batches
-            .iter()
-            .map(|batch| (batch.draw, batch.instances.clone()))
-            .collect();
-        assert_eq!(commands, [(7, 1..3), (9, 3..4), (6, 4..5), (4, 5..6)]);
+        let mut batches = Vec::new();
+        let mut scratch = BatchScratch::default();
+        let key = |mesh| {
+            Some(BatchKey {
+                mesh,
+                material: 0,
+                reflected: false,
+            })
+        };
+        let mut allocation = None;
+        for _ in 0..3 {
+            indices.truncate(1);
+            append_batches(
+                [(7, key(1)), (9, key(2)), (3, key(1)), (6, None), (4, None)].into_iter(),
+                &mut indices,
+                &mut batches,
+                &mut scratch.groups,
+                &mut scratch.members,
+            )
+            .unwrap();
+            let pointers = (batches.as_ptr(), scratch.members.as_ptr(), indices.as_ptr());
+            assert_eq!(*allocation.get_or_insert(pointers), pointers);
+            assert_eq!(indices, [42, 7, 3, 9, 6, 4]);
+            let commands: Vec<_> = batches
+                .iter()
+                .map(|batch| (batch.draw, batch.instances.clone()))
+                .collect();
+            assert_eq!(commands, [(7, 1..3), (9, 3..4), (6, 4..5), (4, 5..6)]);
+        }
     }
 }

@@ -61,6 +61,10 @@ pub trait RenderPass {
 
 /// Draws one world view into the scene raster before post-processing and overlays.
 pub trait RenderViewPass: Any {
+    /// Starts CPU extraction for a submission, before discovering image reads or planning targets.
+    /// The hook also runs when no destination uses this pass's view dimension.
+    fn begin_frame_extraction(&mut self, _world: &World, _has_views: bool) {}
+
     /// Advances frame-local state after the renderer accepts the batch for recording.
     fn begin_frame(&mut self) {}
 
@@ -404,6 +408,22 @@ impl RenderPassRegistry {
         }
         for (_, _, pass) in &mut self.post_process {
             pass.begin_frame();
+        }
+    }
+
+    pub(super) fn begin_frame_extraction<'a>(
+        &mut self,
+        world: &World,
+        frames: impl Iterator<Item = &'a RenderFramePacket> + Clone,
+    ) {
+        for (dimension, pass) in &mut self.views {
+            let has_views = frames.clone().any(|frame| {
+                frame
+                    .views()
+                    .iter()
+                    .any(|view| view.dimension() == *dimension)
+            });
+            pass.begin_frame_extraction(world, has_views);
         }
     }
 
@@ -814,6 +834,23 @@ impl<'a> RenderPassContext<'a> {
             .upload(self.device, self.encoder, self.work, label, usage, bytes)
     }
 
+    /// The weak token expires when the frame ring stops retaining this buffer for reuse.
+    pub fn upload_buffer_with_residency(
+        &mut self,
+        label: &'static str,
+        usage: wgpu::BufferUsages,
+        bytes: &[u8],
+    ) -> Result<(wgpu::Buffer, std::sync::Weak<()>), WgpuRenderError> {
+        self.resources.uploads.upload_with_residency(
+            self.device,
+            self.encoder,
+            self.work,
+            label,
+            usage,
+            bytes,
+        )
+    }
+
     pub fn create_buffer(&mut self, desc: &wgpu::BufferDescriptor<'_>) -> wgpu::Buffer {
         self.work.created_buffer_calls += 1;
         self.device.create_buffer(desc)
@@ -828,6 +865,16 @@ impl<'a> RenderPassContext<'a> {
     pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
         self.queue.write_buffer(buffer, offset, bytes);
         self.work.issued_buffer_write_calls += 1;
+    }
+
+    /// Records persistent 3D instance uploads in the submission's work report.
+    pub fn record_draw_data_upload(&mut self, bytes: usize, dirty_slots: usize) {
+        self.work.draw_data_uploaded_bytes += bytes as u64;
+        self.work.dirty_draw_slots += dirty_slots;
+    }
+
+    pub fn record_geometry_bind_group_creation(&mut self) {
+        self.work.created_geometry_bind_group_calls += 1;
     }
 
     pub fn create_sampled_texture(

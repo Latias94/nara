@@ -1,8 +1,9 @@
-use std::{collections::HashMap, mem::size_of, num::NonZeroU64};
+use std::{collections::HashMap, mem::size_of, num::NonZeroU64, sync::Weak};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
 use nara_core::Mat4;
+use nara_ecs::bevy_ecs::world::WorldId;
 use nara_render_core::{
     RenderViewId,
     gpu::{RenderPassContext, WgpuRenderError},
@@ -15,13 +16,173 @@ use super::{
     batch::ViewDraws,
     clusters::{ClusterGrid, ClusterLists},
     ibl::IblBindings,
+    instances::{DrawData, InstanceTable},
     local_shadows::{AtlasLayout, MAX_TILES, TileData},
     material::{ImageBindings, SurfaceData},
     pipeline::Pipelines,
     reflections::Probe,
-    scene::{DrawData, LightData, Scene},
+    scene::{LightData, Scene},
     shadows::{self, CASCADE_COUNT},
 };
+
+#[derive(Default)]
+pub(super) struct InstanceBuffer {
+    resident: Option<(WorldId, wgpu::Buffer)>,
+    empty: Option<wgpu::Buffer>,
+}
+
+impl InstanceBuffer {
+    pub(super) fn release_resident(&mut self) -> bool {
+        self.resident.take().is_some()
+    }
+
+    pub(super) fn upload(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        table: &mut InstanceTable,
+    ) -> Result<&wgpu::Buffer, WgpuRenderError> {
+        const LABEL: &str = "3D draw buffer";
+        const STRIDE: u64 = size_of::<DrawData>() as u64;
+        let world = table
+            .world()
+            .ok_or(WgpuRenderError::InvalidTarget("missing 3D instance table"))?;
+        let limits = context.device.limits();
+        let max_slots = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size)
+            / STRIDE;
+        let required = table.data.len().max(1) as u64;
+        if required > max_slots {
+            return Err(WgpuRenderError::Capacity(LABEL));
+        }
+        let mut create = |slots| {
+            context.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(LABEL),
+                size: slots * STRIDE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        if table.data.is_empty() {
+            self.resident = None;
+            return Ok(self.empty.get_or_insert_with(|| create(1)));
+        }
+        let replace = self
+            .resident
+            .as_ref()
+            .is_none_or(|(resident_world, buffer)| {
+                *resident_world != world || buffer.size() / STRIDE < required
+            });
+        if replace {
+            let capacity = required.max(64).next_power_of_two().min(max_slots);
+            self.resident = Some((world, create(capacity)));
+        }
+        let (_, buffer) = self.resident.as_ref().expect("resident draw buffer");
+        if replace {
+            let bytes = bytemuck::cast_slice(&table.data);
+            if !bytes.is_empty() {
+                context.write_buffer(buffer, 0, bytes);
+                context.record_draw_data_upload(bytes.len(), table.data.len());
+            }
+        } else {
+            let mut slots = table.dirty.iter().copied().peekable();
+            let mut uploaded = 0;
+            while let Some(start) = slots.next() {
+                let mut end = start + 1;
+                while let Some(slot) = slots.next_if(|&slot| slot <= end + 2) {
+                    end = slot + 1;
+                }
+                let bytes = bytemuck::cast_slice(&table.data[start..end]);
+                context.write_buffer(buffer, start as u64 * STRIDE, bytes);
+                uploaded += bytes.len();
+            }
+            context.record_draw_data_upload(uploaded, table.dirty.len());
+        }
+        table.dirty.clear();
+        Ok(buffer)
+    }
+
+    #[cfg(test)]
+    pub(super) fn resident_size(&self) -> u64 {
+        self.resident
+            .as_ref()
+            .map_or(0, |(_, buffer)| buffer.size())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GeometryBindings {
+    draws: Option<wgpu::Buffer>,
+    entries: Vec<GeometryBinding>,
+}
+
+struct GeometryBinding {
+    buffer: wgpu::Buffer,
+    residency: Weak<()>,
+    ranges: [Binding; 4],
+    group: wgpu::BindGroup,
+}
+
+impl GeometryBindings {
+    pub(super) fn prune(&mut self) {
+        self.entries
+            .retain(|entry| entry.residency.strong_count() != 0);
+    }
+
+    fn get(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        layout: &wgpu::BindGroupLayout,
+        draws: &wgpu::Buffer,
+        (buffer, residency): (&wgpu::Buffer, Weak<()>),
+        ranges: [Binding; 4],
+    ) -> wgpu::BindGroup {
+        if self.draws.as_ref() != Some(draws) {
+            self.entries.clear();
+            self.draws = Some(draws.clone());
+        } else {
+            self.prune();
+        }
+        let slot = self
+            .entries
+            .iter()
+            .position(|entry| entry.buffer == *buffer);
+        if let Some(slot) = slot {
+            let entry = &self.entries[slot];
+            if entry.ranges == ranges {
+                return entry.group.clone();
+            }
+            self.entries.swap_remove(slot);
+        }
+        let [joints, instances, surfaces, morph] = ranges;
+        let group = context
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nara_3d_geometry"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: draws.as_entire_binding(),
+                    },
+                    joints.entry(1, buffer),
+                    instances.entry(2, buffer),
+                    surfaces.entry(3, buffer),
+                    morph.entry(4, buffer),
+                ],
+            });
+        context.record_geometry_bind_group_creation();
+        if residency.strong_count() != 0 {
+            self.entries.push(GeometryBinding {
+                buffer: buffer.clone(),
+                residency,
+                ranges,
+                group: group.clone(),
+            });
+        }
+        group
+    }
+}
 
 pub(super) struct FrameData {
     buffer: wgpu::Buffer,
@@ -82,9 +243,10 @@ impl FrameData {
         view_draws: &ViewDraws,
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
+        (draws, geometry): (&wgpu::Buffer, &mut GeometryBindings),
     ) -> Result<Self, WgpuRenderError> {
         bytes.clear();
-        if scene.morph.capacity_exceeded {
+        if scene.instances.morph.capacity_exceeded {
             return Err(WgpuRenderError::Capacity("3D morph streams"));
         }
         let limits = context.device.limits();
@@ -194,12 +356,14 @@ impl FrameData {
         }
 
         let parameters = scene
+            .instances
             .materials
+            .entries
             .iter()
             .map(|material| {
                 material
-                    .custom
                     .as_ref()
+                    .and_then(|material| material.custom.as_ref())
                     .and_then(Material3d::uniform_data)
                     .map(|data| {
                         if data.len() as u64 > limits.max_uniform_buffer_binding_size {
@@ -218,31 +382,27 @@ impl FrameData {
             append(bytes, data, storage_alignment)
         };
         let lights = storage(nonempty(&scene.lights, &LightData::zeroed()))?;
-        let draws = storage(nonempty(&scene.draw_data, &DrawData::zeroed()))?;
-        let joints = storage(nonempty(&scene.joints, &[[0.0f32; 4]; 4]))?;
+        let joints = storage(nonempty(&scene.instances.joints, &[[0.0f32; 4]; 4]))?;
         let local_shadow_tiles = storage(bytemuck::cast_slice(&tiles[..local_tile_count.max(1)]))?;
         let instances = storage(nonempty(&view_draws.instances, &0))?;
-        let surfaces = storage(nonempty(&scene.surface_data, &SurfaceData::zeroed()))?;
-        let morph = storage(nonempty(&scene.morph.words, &0))?;
+        let surfaces = storage(nonempty(
+            &scene.instances.materials.surfaces,
+            &SurfaceData::zeroed(),
+        ))?;
+        let morph = storage(nonempty(&scene.instances.morph.words, &0))?;
 
-        let buffer = context.upload_buffer(
+        let (buffer, residency) = context.upload_buffer_with_residency(
             "nara_3d_frame",
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
             bytes,
         )?;
-        let geometry = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_3d_geometry"),
-                layout: &pipelines.geometry_layout,
-                entries: &[
-                    draws.entry(0, &buffer),
-                    joints.entry(1, &buffer),
-                    instances.entry(2, &buffer),
-                    surfaces.entry(3, &buffer),
-                    morph.entry(4, &buffer),
-                ],
-            });
+        let geometry = geometry.get(
+            context,
+            &pipelines.geometry_layout,
+            draws,
+            (&buffer, residency),
+            [joints, instances, surfaces, morph],
+        );
         let parameters = parameters
             .into_iter()
             .map(|binding| {
@@ -411,7 +571,7 @@ impl FrameData {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Binding {
     offset: u64,
     size: NonZeroU64,

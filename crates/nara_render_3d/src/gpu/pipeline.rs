@@ -11,11 +11,12 @@ use crate::{Material3d, MsaaSamples, material::MATERIAL_UNIFORM_BINDING};
 
 use super::{
     ibl::VIEW_LAYOUT_ENTRIES,
+    instances::DrawData,
     local_shadows::TileData,
     material::{Alpha, SurfaceData, TEXTURE_SLOTS},
     mesh::Vertex,
     reflections::ReflectionData,
-    scene::{DrawData, LightData, ViewData},
+    scene::{LightData, ViewData},
 };
 
 pub(super) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;

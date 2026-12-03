@@ -22,7 +22,10 @@ pub(super) fn declare(
         let view = draws.view(id)?;
         let wireframe = view.shading == CameraShading3d::Wireframe;
         for batch in view.opaque().iter().chain(view.transparent()) {
-            let material = &scene.materials[scene.draws[batch.draw].material];
+            let material = scene
+                .instances
+                .materials
+                .get(scene.instances.draws[batch.draw].material);
             if let Some(image) = material.images.render_image
                 && (!wireframe || material.alpha == Alpha::Mask)
             {
@@ -31,7 +34,10 @@ pub(super) fn declare(
         }
         if wireframe {
             for batch in &view.outlines {
-                let material = &scene.materials[scene.draws[batch.draw].material];
+                let material = scene
+                    .instances
+                    .materials
+                    .get(scene.instances.draws[batch.draw].material);
                 if let Some(image) = material.images.render_image
                     && material.alpha == Alpha::Blend
                 {
@@ -44,8 +50,11 @@ pub(super) fn declare(
     // Masked casters sample base color in shadow maps even outside the camera's frustum.
     if !draws.needs_lighting()
         || !scene
+            .instances
             .materials
+            .entries
             .iter()
+            .flatten()
             .any(|material| material.alpha == Alpha::Mask && material.images.render_image.is_some())
     {
         return Ok(());
@@ -66,8 +75,8 @@ pub(super) fn declare(
             frusta.extend(light.projections()?.filter_map(Frustum::from_clip_matrix));
         }
     }
-    for draw in &scene.draws {
-        let material = &scene.materials[draw.material];
+    for draw in &scene.instances.draws {
+        let material = scene.instances.materials.get(draw.material);
         if let Some(image) = material.images.render_image
             && material.alpha == Alpha::Mask
             && shadows::casts_shadow(scene, draw)

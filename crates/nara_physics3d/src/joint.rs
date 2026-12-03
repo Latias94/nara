@@ -97,6 +97,8 @@ struct JointEntry {
 pub(super) struct JointState {
     entries: EntityHashMap<JointEntry>,
     errors: EntityHashMap<PhysicsError>,
+    retired: Vec<Entity>,
+    pending: Vec<(Entity, Joint3d)>,
 }
 
 impl JointState {
@@ -115,23 +117,31 @@ impl JointState {
         body_handle: impl Fn(Entity) -> Option<RigidBodyHandle>,
     ) {
         self.errors.clear();
-        self.entries.retain(|entity, entry| {
-            if joints.contains(*entity) {
-                true
-            } else {
-                remove_joint(native, entry.handle);
-                false
-            }
-        });
+        self.retired.extend(
+            self.entries
+                .keys()
+                .copied()
+                .filter(|&entity| !joints.contains(entity)),
+        );
         for (entity, &joint) in joints {
-            if self.entries.get(&entity).is_some_and(|entry| {
-                entry.spec == joint && native.impulse_joints.contains(entry.handle)
-            }) {
-                continue;
+            if let Some(entry) = self.entries.get(&entity) {
+                if entry.spec == joint && native.impulse_joints.contains(entry.handle) {
+                    continue;
+                }
+                self.retired.push(entity);
             }
+            self.pending.push((entity, joint));
+        }
+        let order = |entity: Entity| (entity.index_u32(), entity.to_bits());
+        self.retired.sort_unstable_by_key(|&entity| order(entity));
+        for entity in self.retired.drain(..) {
             if let Some(entry) = self.entries.remove(&entity) {
                 remove_joint(native, entry.handle);
             }
+        }
+        self.pending
+            .sort_unstable_by_key(|&(entity, _)| order(entity));
+        for (entity, joint) in self.pending.drain(..) {
             match insert_joint(native, joint, &body_handle) {
                 Ok(entry) => {
                     self.entries.insert(entity, entry);
@@ -141,6 +151,11 @@ impl JointState {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn handle(&self, entity: Entity) -> Option<ImpulseJointHandle> {
+        self.entries.get(&entity).map(|entry| entry.handle)
     }
 }
 

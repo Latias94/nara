@@ -18,12 +18,13 @@ impl MorphFrame {
     pub(super) fn clear(&mut self) {
         self.words.clear();
         self.capacity_exceeded = false;
-        self.meshes.retain(|mesh, data| {
-            if let Some(data) = data {
-                data.frame_offset = None;
-            }
-            std::sync::Arc::strong_count(&mesh.0) > 1
-        });
+        for data in self.meshes.values_mut().flatten() {
+            data.frame_offset = None;
+        }
+    }
+
+    pub(super) fn retain_meshes(&mut self, mut active: impl FnMut(&MeshKey) -> bool) {
+        self.meshes.retain(|mesh, _| active(mesh));
     }
 
     pub(super) fn append(&mut self, mesh: &MeshKey, weights: &[f32]) -> ([u32; 4], Option<Aabb3d>) {

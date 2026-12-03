@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::mpsc};
 
 use bevy_ecs::{
-    change_detection::{DetectChanges, Ref},
+    change_detection::{DetectChanges, Ref, Tick},
     entity::{EntityHashMap, EntityHashSet},
     entity_disabling::Disabled,
     prelude::{Commands, Entity, Has, Local, Messages, Or, Query, Res, ResMut, Resource, With},
@@ -29,6 +29,11 @@ use crate::{
     native_vector, normalize_rotation, scene_vector,
 };
 
+mod dirty;
+
+use dirty::DirtyBodies;
+pub(crate) use dirty::{collect_body_edits, register_structural_edits};
+
 /// The latest committed fixed-step physics state.
 ///
 /// ECS changes become queryable when the next [`crate::Physics3dSet::Step`] completes. Queries
@@ -41,6 +46,16 @@ pub struct PhysicsWorld3d {
     removed_colliders: Vec<ColliderHandle>,
     errors: EntityHashMap<PhysicsError>,
     joints: JointState,
+    initialized: bool,
+    awake: Vec<Entity>,
+    writeback: Vec<Entity>,
+    written: Vec<Entity>,
+    #[cfg(test)]
+    bodies_synced_last_tick: usize,
+    #[cfg(test)]
+    bodies_written_back_last_tick: usize,
+    #[cfg(test)]
+    body_rows_scanned_last_tick: usize,
 }
 
 /// The shape, world pose, and body type of a collider from the last completed step.
@@ -218,10 +233,14 @@ impl PhysicsWorld3d {
         }
 
         let entry = self.bodies.entry(entity).or_insert_with(|| BodyEntry {
-            handle: self
-                .native
-                .insert_body(RigidBodyBuilder::new(body_type).pose(pose)),
+            handle: self.native.insert_body(
+                RigidBodyBuilder::new(body_type)
+                    .pose(pose)
+                    .user_data(entity.to_bits().into()),
+            ),
             collider: None,
+            transform_written: None,
+            velocity_written: None,
         });
         let body = &self.native.bodies[entry.handle];
         let type_changed = body.body_type() != body_type;
@@ -292,11 +311,20 @@ impl PhysicsWorld3d {
             self.collider_entities.remove(&handle);
         }
     }
+
+    fn retire(&mut self, entity: Entity) {
+        if let Some(entry) = self.bodies.remove(&entity) {
+            entry.retire(&mut self.native, &mut self.removed_colliders);
+        }
+        self.errors.remove(&entity);
+    }
 }
 
 struct BodyEntry {
     handle: RigidBodyHandle,
     collider: Option<BodyCollider>,
+    transform_written: Option<Tick>,
+    velocity_written: Option<Tick>,
 }
 
 impl BodyEntry {
@@ -439,7 +467,7 @@ impl Default for RapierEvents {
 
 pub(super) fn step_physics(
     (time, mut physics): (Res<FixedTime>, ResMut<PhysicsWorld3d>),
-    bodies: Query<BodyInput, BodyFilter>,
+    (bodies, dirty): (Query<BodyInput, BodyFilter>, Res<DirtyBodies>),
     ancestors: SpatialAncestors,
     joints: Query<(Entity, &Joint3d)>,
     mut collisions: ResMut<Messages<CollisionEvent>>,
@@ -447,19 +475,41 @@ pub(super) fn step_physics(
     (events, mut visited): (Local<RapierEvents>, Local<EntityHashSet>),
 ) {
     let physics = &mut *physics;
-    physics.errors.clear();
-    physics.bodies.retain(|entity, entry| {
-        if bodies.contains(*entity) {
-            true
-        } else {
-            entry.retire(&mut physics.native, &mut physics.removed_colliders);
-            false
+    for entity in physics.written.drain(..) {
+        if let Some(entry) = physics.bodies.get_mut(&entity) {
+            entry.transform_written = None;
+            entry.velocity_written = None;
         }
-    });
-    for input in &bodies {
-        let (entity, teleport) = (input.entity, input.teleport);
+    }
+    physics.initialized = true;
+    #[cfg(test)]
+    {
+        physics.bodies_synced_last_tick = 0;
+        physics.body_rows_scanned_last_tick = dirty.scanned_rows;
+    }
+    for &entity in &dirty.ordered {
+        if !bodies.contains(entity) {
+            physics.retire(entity);
+        }
+    }
+    for &entity in &dirty.ordered {
+        let Ok(input) = bodies.get(entity) else {
+            continue;
+        };
+        let teleport = input.teleport;
+        #[cfg(test)]
+        {
+            physics.bodies_synced_last_tick += 1;
+        }
         match physics.synchronize(input, &ancestors, &mut visited) {
             Ok(consumed_impulse) => {
+                physics.errors.remove(&entity);
+                if physics
+                    .body_handle(entity)
+                    .is_some_and(|handle| physics.native.bodies[handle].is_dynamic())
+                {
+                    physics.writeback.push(entity);
+                }
                 if teleport {
                     commands.entity(entity).remove::<Teleport3d>();
                 }
@@ -468,9 +518,7 @@ pub(super) fn step_physics(
                 }
             }
             Err(error) => {
-                if let Some(entry) = physics.bodies.remove(&entity) {
-                    entry.retire(&mut physics.native, &mut physics.removed_colliders);
-                }
+                physics.retire(entity);
                 physics.errors.insert(entity, error);
             }
         }
@@ -494,35 +542,518 @@ pub(super) fn step_physics(
 }
 
 pub(super) fn write_back_dynamic_state(
-    physics: Res<PhysicsWorld3d>,
+    mut physics: ResMut<PhysicsWorld3d>,
     mut state: Query<(&mut Transform3d, Option<&mut Velocity3d>), With<RigidBody3d>>,
 ) {
-    for (&entity, entry) in &physics.bodies {
-        let body = &physics.native.bodies[entry.handle];
+    let PhysicsWorld3d {
+        native,
+        bodies,
+        awake,
+        writeback,
+        written: pending_stamps,
+        ..
+    } = &mut *physics;
+    writeback.append(awake);
+    awake.extend(native.islands.active_bodies().filter_map(|handle| {
+        let body = native.bodies.get(handle)?;
+        (body.is_dynamic() && !body.is_sleeping()).then(|| Entity::from_bits(body.user_data as u64))
+    }));
+    writeback.extend(awake.iter().copied());
+    writeback.sort_unstable_by_key(|entity| (entity.index_u32(), entity.to_bits()));
+    writeback.dedup();
+    #[cfg(test)]
+    let mut written = 0;
+    for entity in writeback.drain(..) {
+        let Some(entry) = bodies.get_mut(&entity) else {
+            continue;
+        };
+        let body = &native.bodies[entry.handle];
         if body.is_dynamic()
             && let Ok((mut transform, velocity)) = state.get_mut(entity)
         {
+            #[cfg(test)]
+            {
+                written += 1;
+            }
             let pose = PhysicsPose3d::from_native(body.position());
-            if transform.translation != pose.translation || transform.rotation != pose.rotation {
+            let pose_changed =
+                transform.translation != pose.translation || transform.rotation != pose.rotation;
+            if pose_changed {
                 transform.translation = pose.translation;
                 transform.rotation = pose.rotation;
+                entry.transform_written = Some(transform.last_changed());
             }
+            let mut velocity_changed = false;
             if let Some(mut velocity) = velocity {
                 let result = Velocity3d::from_native(body);
                 if *velocity != result {
                     *velocity = result;
+                    entry.velocity_written = Some(velocity.last_changed());
+                    velocity_changed = true;
                 }
             }
+            if pose_changed || velocity_changed {
+                pending_stamps.push(entity);
+            }
         }
+    }
+    #[cfg(test)]
+    {
+        physics.bodies_written_back_last_tick = written;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use nara_app::App;
 
     use super::*;
-    use crate::Physics3dPlugin;
+    use crate::{Damping3d, ExternalForce3d, Physics3dPlugin};
+
+    const BALL: Collider3d = Collider3d::Sphere { radius: 0.5 };
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.add_plugin(Physics3dPlugin).unwrap();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<PhysicsWorld3d>()
+            .set_gravity(Vec3::ZERO)
+            .unwrap();
+        app
+    }
+
+    fn tick(app: &mut App) {
+        app.step_fixed(Duration::from_millis(50)).unwrap();
+    }
+
+    fn physics(app: &App) -> &PhysicsWorld3d {
+        app.world().resource::<PhysicsWorld3d>()
+    }
+
+    #[test]
+    fn two_thousand_settled_bodies_do_no_sync_or_writeback_work() {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        world.spawn_batch((0..1_000).map(|index| {
+            (
+                RigidBody3d::Static,
+                BALL,
+                Transform3d::from_translation(Vec3::X * (index * 4) as f32),
+            )
+        }));
+        let dynamic: Vec<_> = world
+            .spawn_batch((0..1_000).map(|index| {
+                (
+                    RigidBody3d::Dynamic,
+                    BALL,
+                    Transform3d::from_translation(Vec3::X * (index * 4 + 2) as f32),
+                    Velocity3d::default(),
+                )
+            }))
+            .collect();
+        let unrelated: Vec<_> = world
+            .spawn_batch((0..2_000).map(|_| Transform3d::default()))
+            .collect();
+        tick(&mut app);
+        assert_eq!(physics(&app).bodies_synced_last_tick, 2_000);
+        assert_eq!(physics(&app).bodies_written_back_last_tick, 1_000);
+        for _ in 0..20 {
+            tick(&mut app);
+        }
+        assert!(dynamic.iter().all(|&entity| {
+            let physics = physics(&app);
+            physics.native.bodies[physics.body_handle(entity).unwrap()].is_sleeping()
+        }));
+        for entity in unrelated {
+            app.world_mut()
+                .unwrap()
+                .get_mut::<Transform3d>(entity)
+                .unwrap()
+                .translation = Vec3::X;
+        }
+        for _ in 0..8 {
+            tick(&mut app);
+            assert_eq!(physics(&app).bodies_synced_last_tick, 0);
+            assert_eq!(physics(&app).bodies_written_back_last_tick, 0);
+            assert_eq!(physics(&app).body_rows_scanned_last_tick, 0);
+        }
+        println!(
+            "2,000 bodies, 8 steady ticks: 0 rows scanned, 0 synchronizations, 0 write-backs per tick."
+        );
+    }
+
+    #[test]
+    fn custom_disabling_retires_and_restores_the_same_ecs_body() {
+        #[derive(bevy_ecs::prelude::Component)]
+        #[component(storage = "SparseSet")]
+        struct CustomDisabled;
+
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        world.register_disabling_component::<CustomDisabled>();
+        let entity = world.spawn((RigidBody3d::Static, BALL)).id();
+        tick(&mut app);
+        let handle = physics(&app).body_handle(entity).unwrap();
+        let collider = physics(&app).bodies[&entity]
+            .collider
+            .as_ref()
+            .unwrap()
+            .handle;
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .insert(CustomDisabled);
+        tick(&mut app);
+        assert!(physics(&app).body_handle(entity).is_none());
+        assert!(physics(&app).native.bodies.get(handle).is_none());
+        assert!(physics(&app).native.colliders.get(collider).is_none());
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .remove::<CustomDisabled>();
+        tick(&mut app);
+        let restored = physics(&app).body_handle(entity).unwrap();
+        assert_ne!(restored, handle);
+        assert_eq!(physics(&app).bodies_synced_last_tick, 1);
+        tick(&mut app);
+        assert_eq!(physics(&app).bodies_synced_last_tick, 0);
+        assert_eq!(physics(&app).body_rows_scanned_last_tick, 0);
+    }
+
+    #[test]
+    fn descendant_poses_follow_moving_reparented_and_detached_branches() {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let parent = world.spawn(Transform3d::default()).id();
+        let other = world
+            .spawn((
+                RigidBody3d::Static,
+                Transform3d::from_translation(Vec3::Y * 3.0),
+            ))
+            .id();
+        let branch = world.spawn(ChildOf(parent)).id();
+        let child = world
+            .spawn((
+                BALL,
+                RigidBody3d::Kinematic,
+                ChildOf(branch),
+                Transform3d::from_translation(Vec3::Z),
+            ))
+            .id();
+        tick(&mut app);
+        assert_eq!(physics(&app).body_pose(child).unwrap().translation, Vec3::Z);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(parent)
+            .unwrap()
+            .translation = Vec3::X;
+        tick(&mut app);
+        assert_eq!(physics(&app).bodies_synced_last_tick, 1);
+        assert_eq!(
+            physics(&app).body_pose(child).unwrap().translation,
+            Vec3::X + Vec3::Z
+        );
+        app.world_mut()
+            .unwrap()
+            .entity_mut(branch)
+            .insert(ChildOf(other));
+        tick(&mut app);
+        assert_eq!(
+            physics(&app).body_pose(child).unwrap().translation,
+            Vec3::Y * 3.0 + Vec3::Z
+        );
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(other)
+            .unwrap()
+            .translation = Vec3::Y * 4.0;
+        tick(&mut app);
+        assert_eq!(physics(&app).bodies_synced_last_tick, 2);
+        assert_eq!(
+            physics(&app).body_pose(child).unwrap().translation,
+            Vec3::Y * 4.0 + Vec3::Z
+        );
+        app.world_mut()
+            .unwrap()
+            .entity_mut(branch)
+            .remove::<ChildOf>();
+        tick(&mut app);
+        assert_eq!(physics(&app).body_pose(child).unwrap().translation, Vec3::Z);
+    }
+
+    #[test]
+    fn component_removals_retire_only_the_affected_handles() {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let body_only = world.spawn((RigidBody3d::Static, BALL)).id();
+        let collider_only = world.spawn((RigidBody3d::Kinematic, BALL)).id();
+        let despawned = world.spawn(BALL).id();
+        tick(&mut app);
+        let body_handle = physics(&app).body_handle(body_only).unwrap();
+        let removed_collider = physics(&app).bodies[&body_only]
+            .collider
+            .as_ref()
+            .unwrap()
+            .handle;
+        let collider_body_handle = physics(&app).body_handle(collider_only).unwrap();
+        let despawned_handle = physics(&app).body_handle(despawned).unwrap();
+        let world = app.world_mut().unwrap();
+        world.entity_mut(body_only).remove::<Collider3d>();
+        world.entity_mut(collider_only).remove::<RigidBody3d>();
+        world.despawn(despawned);
+        tick(&mut app);
+        let state = physics(&app);
+        assert_eq!(state.bodies_synced_last_tick, 2);
+        assert_eq!(state.body_handle(body_only), Some(body_handle));
+        assert!(state.native.colliders.get(removed_collider).is_none());
+        assert!(state.collider_entity(removed_collider).is_none());
+        assert_eq!(state.body_handle(collider_only), Some(collider_body_handle));
+        assert!(state.native.bodies[collider_body_handle].is_fixed());
+        assert!(state.native.bodies.get(despawned_handle).is_none());
+        assert!(state.body_handle(despawned).is_none());
+
+        app.world_mut()
+            .unwrap()
+            .entity_mut(body_only)
+            .remove::<RigidBody3d>();
+        for _ in 0..3 {
+            app.update_with_delta(Duration::ZERO).unwrap();
+        }
+        tick(&mut app);
+        assert!(physics(&app).native.bodies.get(body_handle).is_none());
+    }
+
+    #[test]
+    fn falling_asleep_publishes_the_last_pose_and_velocity_once() {
+        let mut app = app();
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                RigidBody3d::Dynamic,
+                BALL,
+                Velocity3d {
+                    linear: Vec3::X * 0.1,
+                    angular: Vec3::ZERO,
+                },
+                Damping3d {
+                    linear: 1.0,
+                    angular: 0.0,
+                },
+            ))
+            .id();
+        tick(&mut app);
+        let handle = physics(&app).body_handle(entity).unwrap();
+        let mut awake_ticks = 0;
+        for _ in 0..40 {
+            let velocity = *app.world().get::<Velocity3d>(entity).unwrap();
+            assert!(velocity.linear.x > 0.0);
+            tick(&mut app);
+            let state = physics(&app);
+            assert_eq!(state.bodies_synced_last_tick, 0);
+            assert_eq!(state.bodies_written_back_last_tick, 1);
+            if state.native.bodies[handle].is_sleeping() {
+                break;
+            }
+            awake_ticks += 1;
+        }
+        assert!(awake_ticks > 0 && physics(&app).native.bodies[handle].is_sleeping());
+        assert_eq!(
+            *app.world().get::<Velocity3d>(entity).unwrap(),
+            Velocity3d::default()
+        );
+        assert!(physics(&app).bodies[&entity].velocity_written.is_some());
+        let transform = app.world().entity(entity).get_ref::<Transform3d>().unwrap();
+        assert_eq!(
+            transform.translation,
+            physics(&app).body_pose(entity).unwrap().translation
+        );
+        let final_tick = transform.last_changed();
+        let world = app.world_mut().unwrap();
+        let reused_tick = Tick::new(world.read_change_tick().get().wrapping_add(128));
+        use bevy_ecs::change_detection::DetectChangesMut;
+        world
+            .get_mut::<Velocity3d>(entity)
+            .unwrap()
+            .set_last_changed(reused_tick);
+        world
+            .resource_mut::<PhysicsWorld3d>()
+            .bodies
+            .get_mut(&entity)
+            .unwrap()
+            .velocity_written = Some(reused_tick);
+        for _ in 0..4 {
+            tick(&mut app);
+            assert_eq!(physics(&app).bodies_synced_last_tick, 0);
+            assert_eq!(physics(&app).bodies_written_back_last_tick, 0);
+            assert!(physics(&app).bodies[&entity].velocity_written.is_none());
+            assert!(physics(&app).bodies[&entity].transform_written.is_none());
+            assert_eq!(
+                app.world()
+                    .entity(entity)
+                    .get_ref::<Transform3d>()
+                    .unwrap()
+                    .last_changed(),
+                final_tick
+            );
+        }
+        let world = app.world_mut().unwrap();
+        let advance = reused_tick
+            .get()
+            .wrapping_sub(world.read_change_tick().get());
+        assert!(advance < 128);
+        for _ in 0..advance {
+            world.increment_change_tick();
+        }
+        let mut velocity = world.get_mut::<Velocity3d>(entity).unwrap();
+        velocity.linear = Vec3::X;
+        assert_eq!(velocity.last_changed(), reused_tick);
+        tick(&mut app);
+        assert!(!physics(&app).native.bodies[handle].is_sleeping());
+        assert_eq!(physics(&app).bodies_synced_last_tick, 1);
+        assert_eq!(physics(&app).bodies_written_back_last_tick, 1);
+    }
+
+    #[test]
+    fn continuous_force_persists_until_removal_without_resync() {
+        let mut app = app();
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                RigidBody3d::Dynamic,
+                BALL,
+                Velocity3d::default(),
+                ExternalForce3d {
+                    force: Vec3::X,
+                    torque: Vec3::ZERO,
+                },
+            ))
+            .id();
+        tick(&mut app);
+        let first = app.world().get::<Velocity3d>(entity).unwrap().linear.x;
+        assert!(first > 0.0);
+        tick(&mut app);
+        let second = app.world().get::<Velocity3d>(entity).unwrap().linear.x;
+        assert!(second > first);
+        assert_eq!(physics(&app).bodies_synced_last_tick, 0);
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .remove::<ExternalForce3d>();
+        tick(&mut app);
+        assert_eq!(physics(&app).bodies_synced_last_tick, 1);
+        assert_eq!(
+            app.world().get::<Velocity3d>(entity).unwrap().linear.x,
+            second
+        );
+    }
+
+    #[test]
+    fn dirty_body_creation_is_sorted_across_archetypes_and_repeated_runs() {
+        fn simulate() -> Vec<(Entity, RigidBodyHandle, PhysicsPose3d)> {
+            let mut app = app();
+            let world = app.world_mut().unwrap();
+            let entities: Vec<_> = (0..12)
+                .map(|index| {
+                    let mut body = world.spawn((
+                        RigidBody3d::Dynamic,
+                        BALL,
+                        Transform3d::from_translation(Vec3::X * (index * 2) as f32),
+                    ));
+                    if index % 2 == 0 {
+                        body.insert(Velocity3d {
+                            linear: Vec3::Y,
+                            angular: Vec3::ZERO,
+                        });
+                    }
+                    body.id()
+                })
+                .collect();
+            tick(&mut app);
+            let result: Vec<_> = entities
+                .into_iter()
+                .map(|entity| {
+                    (
+                        entity,
+                        physics(&app).body_handle(entity).unwrap(),
+                        physics(&app).body_pose(entity).unwrap(),
+                    )
+                })
+                .collect();
+            assert!(
+                result
+                    .windows(2)
+                    .all(|pair| pair[0].1.into_raw_parts().0 < pair[1].1.into_raw_parts().0)
+            );
+            result
+        }
+        assert_eq!(simulate(), simulate());
+    }
+
+    #[test]
+    fn joint_handle_allocation_and_reuse_follow_entity_order() {
+        use crate::JointKind3d;
+
+        fn simulate(reverse: bool) -> Vec<((u32, u32), (u32, u32))> {
+            let mut app = app();
+            let world = app.world_mut().unwrap();
+            let anchor = world.spawn(RigidBody3d::Static).id();
+            let pairs: Vec<_> = (0..8)
+                .map(|_| {
+                    let body = world.spawn(RigidBody3d::Dynamic).id();
+                    let entity = world.spawn_empty().id();
+                    (entity, Joint3d::new(anchor, body, JointKind3d::Fixed))
+                })
+                .collect();
+            let indices: Vec<_> = if reverse {
+                (0..pairs.len()).rev().collect()
+            } else {
+                (0..pairs.len()).collect()
+            };
+            for &index in &indices {
+                let (entity, spec) = pairs[index];
+                world.entity_mut(entity).insert(spec);
+                if index % 2 == 0 {
+                    world.entity_mut(entity).insert(Transform3d::default());
+                }
+            }
+            let handles = |app: &App| {
+                pairs
+                    .iter()
+                    .map(|&(entity, _)| {
+                        physics(app).joints.handle(entity).unwrap().into_raw_parts()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            tick(&mut app);
+            let first = handles(&app);
+            assert!(first.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            for &index in &indices {
+                app.world_mut()
+                    .unwrap()
+                    .entity_mut(pairs[index].0)
+                    .remove::<Joint3d>();
+            }
+            tick(&mut app);
+            assert!(
+                pairs
+                    .iter()
+                    .all(|&(entity, _)| physics(&app).joints.handle(entity).is_none())
+            );
+            for &index in &indices {
+                let (entity, spec) = pairs[index];
+                app.world_mut().unwrap().entity_mut(entity).insert(spec);
+            }
+            tick(&mut app);
+            first.into_iter().zip(handles(&app)).collect()
+        }
+
+        assert_eq!(simulate(false), simulate(true));
+    }
 
     #[test]
     fn ccd_tracks_body_type_with_the_marker_retained() {

@@ -84,6 +84,10 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
         let position = active.world_to_viewport_3d(Vec3::new(x, 0.0, z)).unwrap();
         pixel(position.x as u32, position.y as u32)
     };
+    let (warmup, report) = render(&mut renderer, &world, 0);
+    assert_eq!(report.work.dirty_draw_slots, 2);
+    drop(warmup);
+    wait_for_submission(&gpu, report.submission);
     let neighbors = -3..=3;
     for (frame, msaa) in [(1, MsaaSamples::Off), (3, MsaaSamples::X4)] {
         world
@@ -97,6 +101,8 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
             intensity: 1.0,
         });
         let (lit, lit_report) = render(&mut renderer, &world, frame + 1);
+        assert_eq!(base_report.work.draw_data_uploaded_bytes, 0);
+        assert_eq!(lit_report.work.draw_data_uploaded_bytes, 0);
         assert_eq!(
             lit_report.work.issued_buffer_write_calls,
             base_report.work.issued_buffer_write_calls + 1,

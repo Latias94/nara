@@ -586,6 +586,8 @@ impl Renderer {
         prepare_overlays: bool,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
         self.check_errors()?;
+        self.passes
+            .begin_frame_extraction(world, jobs.iter().map(|(input, _)| input.packet()));
         let ordered_inputs = self.resolve_frame_images(world, jobs)?;
         let reordered_jobs;
         let jobs = if let Some(inputs) = &ordered_inputs {

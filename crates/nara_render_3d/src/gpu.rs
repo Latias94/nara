@@ -29,6 +29,7 @@ mod gtao;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod gtao_render_tests;
 mod ibl;
+mod instances;
 mod local_shadows;
 mod material;
 mod mesh;
@@ -52,7 +53,7 @@ mod vfx;
 use batch::{DrawBatch, ViewBatches, ViewDraws};
 use clusters::ClusterLists;
 use decals::{DecalScene, DecalTargets, GpuDecals};
-use frame::FrameData;
+use frame::{FrameData, GeometryBindings, InstanceBuffer};
 use gtao::GtaoPipelines;
 use ibl::IblCache;
 use material::{Alpha, ImageBindings};
@@ -89,6 +90,7 @@ impl Render3dShared {
 #[derive(Default)]
 pub struct Gpu3dPass {
     frame: u64,
+    extraction_started: bool,
     scene: Scene,
     vfx_scene: VfxScene,
     decal_scene: DecalScene,
@@ -129,6 +131,14 @@ impl Gpu3dPass {
         self.uploaded = None;
         let feature_cameras = self.requires_linear_scene();
         self.scene.capture(world, frame, outlines, feature_cameras);
+        if self.scene.instances.draws.is_empty()
+            && let Some(gpu) = &mut self.gpu
+            && gpu.instances.release_resident()
+        {
+            gpu.clear_instance_bindings();
+            self.draws = ViewDraws::default();
+            self.upload_bytes = Vec::new();
+        }
         self.draws.prepare(&self.scene, frame);
         self.scene.capture_probes(world, &self.draws);
         if let Some(gpu) = &mut self.gpu {
@@ -149,12 +159,38 @@ impl Gpu3dPass {
 }
 
 impl RenderViewPass for Gpu3dPass {
+    fn begin_frame_extraction(&mut self, world: &World, has_views: bool) {
+        self.extraction_started = true;
+        if self
+            .scene
+            .instances
+            .world()
+            .is_some_and(|previous| !has_views || previous != world.id())
+        {
+            self.scene = Scene::default();
+            self.draws = ViewDraws::default();
+            self.vfx_scene = VfxScene::default();
+            self.decal_scene = DecalScene::default();
+            self.upload_bytes = Vec::new();
+            self.uploaded = None;
+            if let Some(gpu) = &mut self.gpu {
+                gpu.instances = InstanceBuffer::default();
+                gpu.clear_instance_bindings();
+            }
+        }
+        self.scene.instances.begin_extraction();
+    }
+
     fn begin_frame(&mut self) {
+        if !std::mem::take(&mut self.extraction_started) {
+            self.scene.instances.begin_extraction();
+        }
         self.frame = self.frame.saturating_add(1);
         self.uploaded = None;
         self.vfx.begin_frame(self.frame);
         if let Some(gpu) = &mut self.gpu {
             gpu.meshes.prune(self.frame, 3);
+            gpu.geometry.prune();
             gpu.images.begin_frame(self.frame);
             gpu.ibl.begin_frame();
             gpu.color_bindings = None;
@@ -407,6 +443,7 @@ impl RenderViewPass for Gpu3dPass {
         }
 
         if self.uploaded.is_none() {
+            let instances = gpu.instances.upload(context, &mut self.scene.instances)?;
             self.uploaded = Some(FrameData::upload(
                 context,
                 &gpu.pipelines,
@@ -414,6 +451,7 @@ impl RenderViewPass for Gpu3dPass {
                 &self.draws,
                 &mut self.light_clusters,
                 &mut self.upload_bytes,
+                (instances, &mut gpu.geometry),
             )?);
         }
         let data = self
@@ -488,6 +526,8 @@ struct DeviceData {
     device: wgpu::Device,
     pipelines: Pipelines,
     meshes: GpuMeshCache<MeshKey>,
+    instances: InstanceBuffer,
+    geometry: GeometryBindings,
     vertex_scratch: Vec<Vertex>,
     images: ImageBindings,
     commands: Vec<DrawCommand>,
@@ -507,6 +547,8 @@ impl DeviceData {
             device: device.clone(),
             pipelines: Pipelines::new(device),
             meshes: GpuMeshCache::new(device, 1024),
+            instances: InstanceBuffer::default(),
+            geometry: GeometryBindings::default(),
             vertex_scratch: Vec::new(),
             images: ImageBindings::new(),
             commands: Vec::new(),
@@ -521,6 +563,15 @@ impl DeviceData {
         }
     }
 
+    fn clear_instance_bindings(&mut self) {
+        self.geometry = GeometryBindings::default();
+        self.meshes.clear();
+        self.vertex_scratch = Vec::new();
+        self.commands = Vec::new();
+        self.shadow_commands = Vec::new();
+        self.color_bindings = None;
+    }
+
     fn command(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -529,8 +580,8 @@ impl DeviceData {
         frame: u64,
         pass: DrawPass,
     ) -> Result<DrawCommand, WgpuRenderError> {
-        let draw = &scene.draws[index];
-        let material = &scene.materials[draw.material];
+        let draw = &scene.instances.draws[index];
+        let material = scene.instances.materials.get(draw.material);
         let key = MeshPipeline {
             alpha: material.alpha,
             double_sided: draw.double_sided,
@@ -550,7 +601,7 @@ impl DeviceData {
                 self.pipelines.depth(key, samples, biased, frame)?
             }
             DrawPass::Outline(samples) => {
-                let occluded = draw.outline.ok_or(WgpuRenderError::InvalidTarget(
+                let occluded = scene.outline(index).ok_or(WgpuRenderError::InvalidTarget(
                     "3D outline draw requires a marker",
                 ))?;
                 self.pipelines.outline(key, samples, occluded, frame)?
@@ -736,7 +787,7 @@ impl DrawCommand {
             return 1;
         }
         let mut draws = 0;
-        for range in index_ranges(&scene.draws[self.index].mesh.0) {
+        for range in index_ranges(&scene.instances.draws[self.index].mesh.0) {
             pass.draw_indexed(range, 0, instances.clone());
             draws += 1;
         }

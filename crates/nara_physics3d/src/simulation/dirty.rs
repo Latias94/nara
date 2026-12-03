@@ -1,0 +1,300 @@
+use bevy_ecs::{
+    change_detection::{ContiguousRef, DetectChanges, Mut, Ref, Tick},
+    entity::EntityHashSet,
+    entity_disabling::DefaultQueryFilters,
+    lifecycle::{AddEvent, Insert, Remove, RemoveEvent, RemovedComponents},
+    observer::{Observer, On},
+    prelude::{Component, Entity, Local, Or, Query, Res, ResMut, Resource, With, World},
+    query::ArchetypeFilter,
+    system::{SystemChangeTick, SystemParam, SystemState},
+};
+use nara_scene::{
+    components::MeshCollider3d,
+    spatial::{ChildOf, Children, GlobalTransform3d, Transform3d},
+};
+
+use crate::{
+    Ccd3d, Collider3d, CollisionGroups3d, Damping3d, ExternalForce3d, ExternalImpulse3d,
+    GravityScale3d, LockedAxes3d, PhysicsMaterial3d, RigidBody3d, Sensor3d, Teleport3d, Velocity3d,
+};
+
+use super::{BodyFilter, PhysicsWorld3d};
+
+#[derive(Default, Resource)]
+pub(super) struct StructuralEdits {
+    membership: EntityHashSet,
+    hierarchy: EntityHashSet,
+}
+
+pub(crate) fn register_structural_edits(world: &mut World) {
+    world.init_resource::<StructuralEdits>();
+    world.init_resource::<DirtyBodies>();
+    world.add_observer(
+        |event: On<Insert<ChildOf>>, mut edits: ResMut<StructuralEdits>| {
+            edits.hierarchy.insert(event.entity);
+        },
+    );
+    world.add_observer(
+        |event: On<Remove<ChildOf>>, mut edits: ResMut<StructuralEdits>| {
+            edits.hierarchy.insert(event.entity);
+        },
+    );
+}
+
+fn observe_body_membership(world: &mut World) {
+    let filters: Vec<_> = world
+        .get_resource::<DefaultQueryFilters>()
+        .into_iter()
+        .flat_map(DefaultQueryFilters::disabling_ids)
+        .collect();
+    if !filters.is_empty() {
+        world.spawn(
+            Observer::new(|event: On<AddEvent>, mut edits: ResMut<StructuralEdits>| {
+                edits.membership.insert(event.entity);
+            })
+            .with_components(filters.iter().copied()),
+        );
+        world.spawn(
+            Observer::new(
+                |event: On<RemoveEvent>, mut edits: ResMut<StructuralEdits>| {
+                    edits.membership.insert(event.entity);
+                },
+            )
+            .with_components(filters),
+        );
+    }
+}
+
+#[derive(Default)]
+struct RowScans {
+    #[cfg(test)]
+    rows: usize,
+}
+
+impl RowScans {
+    fn visit(&mut self, _count: usize) {
+        #[cfg(test)]
+        {
+            self.rows += _count;
+        }
+    }
+}
+
+#[derive(SystemParam)]
+struct Edits<'w, 's, T: Component, Filter: ArchetypeFilter + 'static = BodyFilter> {
+    input: Query<'w, 's, (Entity, Ref<'static, T>), Filter>,
+    removed: RemovedComponents<'w, 's, T>,
+}
+
+impl<T: Component, Filter: ArchetypeFilter + 'static> Edits<'_, '_, T, Filter> {
+    fn changed(
+        &self,
+        ticks: &SystemChangeTick,
+        scans: &mut RowScans,
+        mut record: impl FnMut(Entity, Tick),
+    ) {
+        if let Ok(tables) = self.input.contiguous_iter() {
+            for (entities, values) in tables {
+                let (_, changes) = ContiguousRef::split(values);
+                if changes.summary_tick_is_changed() == Some(false) {
+                    continue;
+                }
+                scans.visit(entities.len());
+                for (&entity, &tick) in entities.iter().zip(changes.changed()) {
+                    if tick.is_newer_than(ticks.last_run(), ticks.this_run()) {
+                        record(entity, tick);
+                    }
+                }
+            }
+        } else {
+            for (entity, value) in &self.input {
+                scans.visit(1);
+                if value.is_changed() {
+                    record(entity, value.last_changed());
+                }
+            }
+        }
+    }
+
+    fn removed(&mut self, mut record: impl FnMut(Entity)) -> bool {
+        let missed = self
+            .removed
+            .messages()
+            .is_some_and(|messages| self.removed.reader().missed_messages(messages) != 0);
+        for entity in self.removed.read() {
+            record(entity);
+        }
+        missed
+    }
+
+    fn collect(
+        &mut self,
+        ticks: &SystemChangeTick,
+        scans: &mut RowScans,
+        dirty: &mut EntityHashSet,
+    ) -> bool {
+        self.changed(ticks, scans, |entity, _| {
+            dirty.insert(entity);
+        });
+        self.removed(|entity| {
+            dirty.insert(entity);
+        })
+    }
+}
+
+type TransformFilter = Or<(
+    With<RigidBody3d>,
+    With<Collider3d>,
+    With<MeshCollider3d>,
+    With<Children>,
+)>;
+
+#[derive(SystemParam)]
+pub(crate) struct BodyEdits<'w, 's> {
+    rigid_body: Edits<'w, 's, RigidBody3d>,
+    collider: Edits<'w, 's, Collider3d>,
+    mesh_collider: Edits<'w, 's, MeshCollider3d>,
+    transform: Edits<'w, 's, Transform3d, TransformFilter>,
+    global: Edits<'w, 's, GlobalTransform3d>,
+    velocity: Edits<'w, 's, Velocity3d>,
+    force: Edits<'w, 's, ExternalForce3d>,
+    impulse: Edits<'w, 's, ExternalImpulse3d>,
+    teleport: Edits<'w, 's, Teleport3d>,
+    material: Edits<'w, 's, PhysicsMaterial3d>,
+    groups: Edits<'w, 's, CollisionGroups3d>,
+    sensor: Edits<'w, 's, Sensor3d>,
+    ccd: Edits<'w, 's, Ccd3d>,
+    damping: Edits<'w, 's, Damping3d>,
+    gravity: Edits<'w, 's, GravityScale3d>,
+    locked_axes: Edits<'w, 's, LockedAxes3d>,
+    structural: ResMut<'w, StructuralEdits>,
+    children: Query<'w, 's, &'static Children>,
+    bodies: Query<'w, 's, Entity, BodyFilter>,
+    ticks: SystemChangeTick,
+}
+
+#[derive(Default, Resource)]
+pub(crate) struct DirtyBodies {
+    dirty: EntityHashSet,
+    pending_branches: Vec<Entity>,
+    visited: EntityHashSet,
+    pub(super) ordered: Vec<Entity>,
+    #[cfg(test)]
+    pub(super) scanned_rows: usize,
+}
+
+type UnfilteredEdits = SystemState<(BodyEdits<'static, 'static>, Res<'static, PhysicsWorld3d>)>;
+
+pub(crate) fn collect_body_edits(world: &mut World, mut state: Local<Option<UnfilteredEdits>>) {
+    let state = state.get_or_insert_with(|| {
+        observe_body_membership(world);
+        world
+            .try_resource_scope(|world, _: Mut<DefaultQueryFilters>| SystemState::new(world))
+            .unwrap_or_else(|| SystemState::new(world))
+    });
+    world.resource_scope(
+        |world, mut work: Mut<DirtyBodies>| match state.get_mut(world) {
+            Ok((mut edits, physics)) => edits.collect(&physics, &mut work),
+            Err(_) => work.ordered.clear(),
+        },
+    );
+}
+
+impl BodyEdits<'_, '_> {
+    fn collect(&mut self, physics: &PhysicsWorld3d, work: &mut DirtyBodies) {
+        let dirty = &mut work.dirty;
+        let branches = &mut work.pending_branches;
+        let ticks = &self.ticks;
+        let bodies = &self.bodies;
+        let mut scans = RowScans::default();
+        dirty.extend(self.structural.membership.drain());
+        for entity in self.structural.hierarchy.drain() {
+            dirty.insert(entity);
+            branches.push(entity);
+        }
+        let mut missed = [
+            self.rigid_body.collect(ticks, &mut scans, dirty),
+            self.collider.collect(ticks, &mut scans, dirty),
+            self.mesh_collider.collect(ticks, &mut scans, dirty),
+            self.force.collect(ticks, &mut scans, dirty),
+            self.impulse.collect(ticks, &mut scans, dirty),
+            self.teleport.collect(ticks, &mut scans, dirty),
+            self.material.collect(ticks, &mut scans, dirty),
+            self.groups.collect(ticks, &mut scans, dirty),
+            self.sensor.collect(ticks, &mut scans, dirty),
+            self.ccd.collect(ticks, &mut scans, dirty),
+            self.damping.collect(ticks, &mut scans, dirty),
+            self.gravity.collect(ticks, &mut scans, dirty),
+            self.locked_axes.collect(ticks, &mut scans, dirty),
+        ]
+        .into_iter()
+        .any(|missed| missed);
+
+        self.transform.changed(ticks, &mut scans, |entity, tick| {
+            if physics.bodies.get(&entity).map_or_else(
+                || bodies.contains(entity),
+                |entry| entry.transform_written != Some(tick),
+            ) {
+                dirty.insert(entity);
+            }
+            if self.children.contains(entity) {
+                branches.push(entity);
+            }
+        });
+        self.velocity.changed(ticks, &mut scans, |entity, tick| {
+            if physics.bodies.get(&entity).map_or_else(
+                || bodies.contains(entity),
+                |entry| entry.velocity_written != Some(tick),
+            ) {
+                dirty.insert(entity);
+            }
+        });
+        self.global.changed(ticks, &mut scans, |entity, _| {
+            if physics.bodies.get(&entity).map_or_else(
+                || bodies.contains(entity),
+                |entry| !physics.native.bodies[entry.handle].is_dynamic(),
+            ) {
+                dirty.insert(entity);
+            }
+        });
+        missed |= self.transform.removed(|entity| {
+            dirty.insert(entity);
+            branches.push(entity);
+        });
+        missed |= self.global.removed(|entity| {
+            dirty.insert(entity);
+        });
+        missed |= self.velocity.removed(|entity| {
+            dirty.insert(entity);
+        });
+
+        while let Some(entity) = branches.pop() {
+            if !work.visited.insert(entity) {
+                continue;
+            }
+            if let Ok(children) = self.children.get(entity) {
+                for child in children.iter().copied() {
+                    if bodies.contains(child) {
+                        dirty.insert(child);
+                    }
+                    branches.push(child);
+                }
+            }
+        }
+        work.visited.clear();
+
+        if !physics.initialized || missed {
+            dirty.extend(bodies.iter());
+            dirty.extend(physics.bodies.keys().copied());
+            dirty.extend(physics.errors.keys().copied());
+        }
+        work.ordered.clear();
+        work.ordered.extend(dirty.drain());
+        work.ordered
+            .sort_unstable_by_key(|entity| (entity.index_u32(), entity.to_bits()));
+        #[cfg(test)]
+        {
+            work.scanned_rows = scans.rows;
+        }
+    }
+}

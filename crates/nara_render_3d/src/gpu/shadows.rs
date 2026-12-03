@@ -4,9 +4,10 @@ use nara_render_core::{Extent2d, gpu::PooledTextureDescriptor};
 use nara_scene::spatial::Frustum;
 
 use super::{
+    instances::Draw,
     material::Alpha,
     pipeline::DEPTH_FORMAT,
-    scene::{Camera, Draw, Scene, ViewData},
+    scene::{Camera, Scene, ViewData},
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -29,7 +30,12 @@ pub(super) struct Cascades {
 impl Cascades {
     pub(super) fn new(scene: &Scene, camera: Camera, resolution: u32) -> Option<Self> {
         let light = scene.shadow_light?;
-        if !scene.draws.iter().any(|draw| casts_shadow(scene, draw)) {
+        if !scene
+            .instances
+            .draws
+            .iter()
+            .any(|draw| casts_shadow(scene, draw))
+        {
             return None;
         }
         let [x, y, z, _] = scene.lights[light].direction_outer;
@@ -42,6 +48,7 @@ impl Cascades {
         let light_from_world = look_to_mat4(Vec3::ZERO, light_direction, up);
         let light_transform = Affine3A::from_mat4(light_from_world);
         let caster_bounds: Vec<_> = scene
+            .instances
             .draws
             .iter()
             .filter_map(|draw| {
@@ -134,7 +141,7 @@ impl Cascades {
 }
 
 pub(super) fn casts_shadow(scene: &Scene, draw: &Draw) -> bool {
-    scene.materials[draw.material].alpha != Alpha::Blend
+    scene.instances.materials.get(draw.material).alpha != Alpha::Blend
         && draw.mesh.0.topology() == MeshTopology::TriangleList
 }
 

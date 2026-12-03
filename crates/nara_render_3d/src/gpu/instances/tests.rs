@@ -1,0 +1,321 @@
+use nara_asset::{
+    allocate_anonymous_handle,
+    model::{
+        Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes, MeshMorphTarget,
+        MorphDelta3d, SkeletonAsset, SkeletonJoint, VertexSkin,
+    },
+};
+use nara_ecs::Schedule;
+use nara_ecs::bevy_ecs::change_detection::{DetectChangesMut, MAX_CHANGE_AGE};
+use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+
+use crate::{material::MaterialParameters, model_scene::share};
+
+use super::*;
+
+fn triangle(attributes: MeshAttributes) -> MeshAsset {
+    MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+        vec![0, 1, 2],
+        attributes,
+    )
+    .unwrap()
+}
+
+fn propagate(world: &mut World) {
+    register_spatial_3d(world);
+    let mut schedule = Schedule::default();
+    schedule.add_systems(propagate_spatial_3d);
+    schedule.run(world);
+}
+
+fn refresh(table: &mut InstanceTable, world: &World) -> Vec<usize> {
+    table.begin_extraction();
+    assert!(table.sync(world));
+    std::mem::take(&mut table.dirty).into_iter().collect()
+}
+
+#[test]
+fn removing_draws_repairs_dense_slots_and_preserves_extraction_order() {
+    let mut world = World::new();
+    let mesh = Mesh3d(Arc::new(triangle(MeshAttributes::default())));
+    let [first, middle, last] = std::array::from_fn(|index| {
+        world
+            .spawn((
+                mesh.clone(),
+                Transform3d::from_translation(Vec3::X * index as f32),
+            ))
+            .id()
+    });
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    assert_eq!(refresh(&mut table, &world), [0, 1, 2]);
+    assert!(!table.sync(&world));
+    assert!(refresh(&mut table, &world).is_empty());
+
+    world.despawn(first);
+    assert_eq!(refresh(&mut table, &world), [0]);
+    assert_eq!(table.slots[&last], 0);
+    assert_eq!(table.slots[&middle], 1);
+    let mut query = world.query::<(Entity, &Mesh3d)>();
+    let query_order: Vec<_> = query.iter(&world).map(|(entity, _)| entity).collect();
+    assert_eq!(
+        table
+            .order
+            .iter()
+            .map(|&slot| table.draws[slot].entity)
+            .collect::<Vec<_>>(),
+        query_order
+    );
+
+    world.entity_mut(last).insert(InheritedVisibility::HIDDEN);
+    assert_eq!(refresh(&mut table, &world), [0]);
+    assert_eq!(table.slots[&middle], 0);
+    world.entity_mut(last).insert(InheritedVisibility::VISIBLE);
+    assert_eq!(refresh(&mut table, &world), [1]);
+    world.get_mut::<Transform3d>(last).unwrap().scale = Vec3::ZERO;
+    propagate(&mut world);
+    assert!(refresh(&mut table, &world).is_empty());
+    assert!(!table.contains(last));
+
+    let world_id = table.world();
+    let mut other = World::new();
+    other.spawn(mesh);
+    assert_eq!(refresh(&mut table, &other), [0]);
+    assert_ne!(table.world(), world_id);
+    assert_eq!(table.data.len(), 1);
+    assert!(refresh(&mut table, &other).is_empty());
+}
+
+#[test]
+fn bulk_material_replacement_reuses_slots_and_compacts_remaining_holes() {
+    let mut world = World::new();
+    let mesh = Mesh3d(Arc::new(triangle(MeshAttributes::default())));
+    let mut spawn = |color: u32| {
+        let material = Material3dAsset::new(Material3dDescriptor {
+            base_color: nara_core::Color::rgb(color as f32 / 512.0, 0.0, 0.0),
+            ..Default::default()
+        })
+        .unwrap();
+        (mesh.clone(), StandardMaterial(Arc::new(material)))
+    };
+    let first: Vec<_> = world.spawn_batch((0..256).map(&mut spawn)).collect();
+    let survivor = world.spawn(spawn(256)).id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    assert_eq!(table.materials.surfaces.len(), 257);
+    let survivor_surface = table.materials.surfaces[256];
+    for entity in first {
+        assert!(world.despawn(entity));
+    }
+    world.spawn_batch((257..321).map(spawn));
+    refresh(&mut table, &world);
+    assert_eq!(table.materials.surfaces.len(), 65);
+    assert_eq!(table.materials.entries.len(), 65);
+    assert_eq!(table.materials.keys.len(), 65);
+    assert!(table.materials.free.is_empty());
+    assert!(table.materials.entries.iter().all(Option::is_some));
+    let moved = table.draws[table.slots[&survivor]].material;
+    assert_eq!(moved, 64);
+    assert_eq!(
+        bytemuck::bytes_of(&table.materials.surfaces[moved]),
+        bytemuck::bytes_of(&survivor_surface)
+    );
+    for (slot, draw) in table.draws.iter().enumerate() {
+        let material = table.materials.get(draw.material);
+        assert_eq!(draw.material, table.materials.keys[&material.key]);
+        assert_eq!(draw.material, table.data[slot].surface_index as usize);
+        assert!(Arc::ptr_eq(
+            material.source.as_ref().unwrap(),
+            &world.get::<StandardMaterial>(draw.entity).unwrap().0
+        ));
+    }
+    assert!(refresh(&mut table, &world).is_empty());
+}
+
+#[test]
+fn mesh_and_transform_edits_survive_the_change_detection_age_limit() {
+    let mut world = World::new();
+    let entity = world
+        .spawn(Mesh3d(Arc::new(triangle(MeshAttributes::default()))))
+        .id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+
+    world.get_mut::<Transform3d>(entity).unwrap().translation = Vec3::X;
+    propagate(&mut world);
+    let now = world.read_change_tick();
+    let edit_tick = Tick::new(now.get().wrapping_sub(MAX_CHANGE_AGE));
+    let since = Tick::new(edit_tick.get().wrapping_sub(1));
+    assert!(!edit_tick.is_newer_than(since, now));
+    table.stamp = Some((world.id(), since));
+    let replacement = Arc::new(triangle(MeshAttributes::default()));
+    let mut mesh = world.get_mut::<Mesh3d>(entity).unwrap();
+    mesh.0 = replacement.clone();
+    mesh.set_last_changed(edit_tick);
+    world
+        .get_mut::<GlobalTransform3d>(entity)
+        .unwrap()
+        .set_last_changed(edit_tick);
+
+    assert_eq!(refresh(&mut table, &world), [0]);
+    assert!(Arc::ptr_eq(&table.draws[0].mesh.0, &replacement));
+    assert_eq!(Vec3::from(table.draws[0].transform.translation), Vec3::X);
+    assert!(refresh(&mut table, &world).is_empty());
+}
+
+#[derive(MaterialParameters)]
+struct Tint {
+    #[material(id = "surface.tint")]
+    value: f32,
+}
+
+#[test]
+fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
+    let mut world = World::new();
+    let material = allocate_anonymous_handle().unwrap();
+    world.init_resource::<Assets<Material3dAsset>>();
+    world
+        .resource_mut::<Assets<Material3dAsset>>()
+        .insert(material, Material3dAsset::default());
+    let standard = StandardMaterial(share(&mut world, material).unwrap());
+    let mesh = Mesh3d(Arc::new(triangle(MeshAttributes::default())));
+    let first = world.spawn((mesh.clone(), standard.clone())).id();
+    let second = world.spawn((mesh, standard)).id();
+    let mut table = InstanceTable::default();
+    assert_eq!(refresh(&mut table, &world), [0, 1]);
+    assert_eq!(table.draws[0].material, table.draws[1].material);
+
+    *world
+        .resource_mut::<Assets<Material3dAsset>>()
+        .get_mut(material)
+        .unwrap() = Material3dAsset::new(Material3dDescriptor {
+        alpha_mode: MaterialAlphaMode::Blend,
+        ..Default::default()
+    })
+    .unwrap();
+    let standard = StandardMaterial(share(&mut world, material).unwrap());
+    world.entity_mut(second).insert(standard);
+    assert_eq!(refresh(&mut table, &world), [1]);
+    assert!(table.materials.get(table.draws[0].material).alpha == Alpha::Opaque);
+    assert!(table.materials.get(table.draws[1].material).alpha == Alpha::Blend);
+
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let shader = Material3d::from_parameters(
+        "fn material_color(input: MaterialInput) -> vec3f { return vec3f(material_parameters.value); }",
+        &Tint { value: 0.5 },
+    ).unwrap();
+    world
+        .entity_mut(second)
+        .insert((BaseColorRenderImage(image), shader));
+    assert!(refresh(&mut table, &world).is_empty());
+    let initial_uniform = table
+        .materials
+        .get(table.draws[1].material)
+        .custom
+        .as_ref()
+        .unwrap()
+        .uniform_data()
+        .cloned();
+    world
+        .get_mut::<Material3d>(second)
+        .unwrap()
+        .set_parameters(&Tint { value: 0.75 })
+        .unwrap();
+    assert!(refresh(&mut table, &world).is_empty());
+    let retained = table.materials.get(table.draws[1].material);
+    assert_ne!(
+        retained.custom.as_ref().unwrap().uniform_data(),
+        initial_uniform.as_ref()
+    );
+    assert_eq!(retained.images.render_image, Some(image));
+    world
+        .entity_mut(second)
+        .remove::<(BaseColorRenderImage, Material3d)>();
+    assert!(refresh(&mut table, &world).is_empty());
+    let retained = table.materials.get(table.draws[1].material);
+    assert!(retained.custom.is_none() && retained.images.render_image.is_none());
+
+    let replacement = Arc::new(triangle(MeshAttributes::default()));
+    world.get_mut::<Mesh3d>(first).unwrap().0 = replacement.clone();
+    assert!(refresh(&mut table, &world).is_empty());
+    assert!(Arc::ptr_eq(&table.draws[0].mesh.0, &replacement));
+    assert!(refresh(&mut table, &world).is_empty());
+}
+
+#[test]
+fn joint_and_morph_value_edits_update_payloads_without_dirtying_draw_data() {
+    let mut world = World::new();
+    world.spawn(Mesh3d(Arc::new(triangle(MeshAttributes::default()))));
+    let joint = world.spawn(Transform3d::default()).id();
+    let source = world
+        .spawn(MorphWeights3d {
+            weights: vec![0.25],
+        })
+        .id();
+    let skeleton = SkeletonAsset::new(vec![SkeletonJoint {
+        name: "Joint".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        inverse_bind: Affine3A::IDENTITY,
+    }])
+    .unwrap();
+    let mesh = triangle(MeshAttributes {
+        skin: Some(vec![
+            VertexSkin {
+                joints: [0; 4],
+                weights: [1.0, 0.0, 0.0, 0.0]
+            };
+            3
+        ]),
+        ..Default::default()
+    })
+    .with_morph_targets(
+        vec![MeshMorphTarget {
+            positions: Some(MorphDelta3d::Dense(vec![Vec3::Y; 3])),
+            ..Default::default()
+        }],
+        vec![0.0],
+    )
+    .unwrap();
+    let mesh = Arc::new(mesh);
+    let released = Arc::downgrade(&mesh);
+    let entity = world
+        .spawn((
+            Mesh3d(mesh),
+            MeshSkin3d::new(Arc::new(skeleton), vec![joint]).unwrap(),
+            ModelMorphWeights(source),
+        ))
+        .id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    let slot = table.slots[&entity];
+    let initial_bounds = table.draws[slot].bounds.unwrap();
+    assert!(refresh(&mut table, &world).is_empty());
+
+    world.get_mut::<Transform3d>(joint).unwrap().translation.x = 2.0;
+    propagate(&mut world);
+    assert!(refresh(&mut table, &world).is_empty());
+    assert_eq!(
+        table.joints[0],
+        Mat4::from_translation(Vec3::X * 2.0).to_cols_array_2d()
+    );
+    assert!(table.draws[slot].bounds.unwrap().max().x > initial_bounds.max().x + 1.0);
+
+    world.get_mut::<MorphWeights3d>(source).unwrap().weights[0] = 0.75;
+    assert!(refresh(&mut table, &world).is_empty());
+    assert_eq!(
+        table.morph.words[table.data[slot].morph[1] as usize],
+        0.75f32.to_bits()
+    );
+    assert!(table.draws[slot].bounds.unwrap().max().y > initial_bounds.max().y + 0.4);
+    assert!(refresh(&mut table, &world).is_empty());
+    world.despawn(joint);
+    assert_eq!(refresh(&mut table, &world), [slot]);
+    assert_eq!(table.data[slot].skin_count, 0);
+    assert!(released.upgrade().is_some());
+    world.despawn(entity);
+    assert!(refresh(&mut table, &world).is_empty());
+    assert!(table.skin_joint_ranges.is_empty());
+    assert!(released.upgrade().is_none());
+}

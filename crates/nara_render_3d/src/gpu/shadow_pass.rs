@@ -94,7 +94,8 @@ impl DeviceData {
         cameras: &[ShadowCamera],
     ) -> Result<(), WgpuRenderError> {
         self.shadow_commands.clear();
-        for (index, draw) in record.scene.draws.iter().enumerate() {
+        for &index in &record.scene.instances.order {
+            let draw = &record.scene.instances.draws[index];
             if !shadows::casts_shadow(record.scene, draw) {
                 continue;
             }

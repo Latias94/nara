@@ -1,0 +1,567 @@
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+};
+
+use bytemuck::{Pod, Zeroable};
+use nara_asset::{
+    AssetServer, Assets, Handle,
+    image::ImageAsset,
+    model::{Material3dAsset, MeshTopology},
+};
+use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
+use nara_ecs::{
+    Entity, World,
+    bevy_ecs::{
+        change_detection::{DetectChanges, Tick},
+        entity::EntityHashMap,
+        world::{EntityRef, WorldId},
+    },
+};
+use nara_render_core::RenderImage2d;
+use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d};
+
+use crate::{
+    BaseColorRenderImage, Material3d, Mesh3d, MeshSkin3d, SkinnedMesh, StandardMaterial,
+    model_scene::ModelMorphWeights,
+};
+
+use super::{
+    material::{Alpha, MaterialImages, SurfaceData},
+    mesh::MeshKey,
+    morph::MorphFrame,
+    scene::{Matrix, SkinWinding, skin_joint_range, skinned_bounds},
+};
+
+#[cfg(test)]
+mod tests;
+
+const REFLECTED_TRANSFORM: u32 = 1 << 1;
+const REFLECTED_SKIN: u32 = 1 << 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct DrawData {
+    world_from_local: Matrix,
+    normal_from_local: Matrix,
+    skin_offset: u32,
+    pub(super) skin_count: u32,
+    surface_index: u32,
+    flags: u32,
+    morph: [u32; 4],
+}
+
+impl DrawData {
+    fn from_transform(transform: &GlobalTransform3d) -> Option<Self> {
+        let model = transform.matrix();
+        let determinant = model.determinant();
+        if !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let normal = model.inverse().transpose();
+        normal.is_finite().then(|| Self {
+            world_from_local: model.to_cols_array_2d(),
+            normal_from_local: normal.to_cols_array_2d(),
+            flags: u32::from(determinant < 0.0) * REFLECTED_TRANSFORM,
+            ..Self::zeroed()
+        })
+    }
+}
+
+pub(super) struct Draw {
+    pub(super) entity: Entity,
+    pub(super) order: usize,
+    pub(super) mesh: MeshKey,
+    pub(super) material: usize,
+    pub(super) bounds: Option<Aabb3d>,
+    pub(super) center: Vec3,
+    pub(super) reflected: bool,
+    pub(super) double_sided: bool,
+    transform: Affine3A,
+    uncertain_winding: bool,
+}
+
+#[derive(Default)]
+pub(super) struct InstanceTable {
+    stamp: Option<(WorldId, Tick)>,
+    synced: bool,
+    slots: EntityHashMap<usize>,
+    pub(super) draws: Vec<Draw>,
+    pub(super) data: Vec<DrawData>,
+    pub(super) order: Vec<usize>,
+    pub(super) dirty: BTreeSet<usize>,
+    pub(super) materials: MaterialTable,
+    pub(super) joints: Vec<Matrix>,
+    pub(super) morph: MorphFrame,
+    material_edits: Vec<usize>,
+    deformed_meshes: HashSet<MeshKey>,
+    skin_palette: Vec<Mat4>,
+    skin_joint_ranges: HashMap<MeshKey, Range<usize>>,
+    pub(super) capacity_error: Option<&'static str>,
+}
+
+impl InstanceTable {
+    pub(super) fn begin_extraction(&mut self) {
+        self.synced = false;
+    }
+
+    pub(super) fn world(&self) -> Option<WorldId> {
+        self.stamp.map(|(world, _)| world)
+    }
+
+    pub(super) fn contains(&self, entity: Entity) -> bool {
+        self.slots.contains_key(&entity)
+    }
+
+    pub(super) fn sync(&mut self, world: &World) -> bool {
+        let now = world.read_change_tick();
+        let stamp = (world.id(), now);
+        if self.synced && self.stamp == Some(stamp) {
+            return false;
+        }
+        if self.world() != Some(stamp.0) {
+            *self = Self::default();
+        }
+        let since = self.stamp.replace(stamp).map(|(_, tick)| tick);
+        let result = self.extract(world, since);
+        if result.is_err() || self.draws.is_empty() {
+            *self = Self {
+                stamp: Some(stamp),
+                capacity_error: result.err(),
+                ..Self::default()
+            };
+        } else {
+            self.capacity_error = None;
+        }
+        self.synced = true;
+        true
+    }
+
+    fn extract(&mut self, world: &World, since: Option<Tick>) -> Result<(), &'static str> {
+        const CAPACITY: &str = "3D draw buffer";
+        self.order.clear();
+        self.material_edits.clear();
+        self.joints.clear();
+        self.morph.clear();
+        self.deformed_meshes.clear();
+        self.materials.refresh_images(world, since);
+
+        if let Some(mut query) =
+            world.try_query::<(EntityRef, &Mesh3d, &GlobalTransform3d, &InheritedVisibility)>()
+        {
+            for (entity, mesh, transform, visibility) in query.iter(world) {
+                if !visibility.get() {
+                    continue;
+                }
+                let slot = self.slots.get(&entity.id()).copied();
+                let previous = slot.map(|slot| &self.draws[slot]);
+                let transform_changed =
+                    previous.is_none_or(|draw| draw.transform != transform.affine());
+                let mesh_changed = previous.is_none_or(|draw| !Arc::ptr_eq(&draw.mesh.0, &mesh.0));
+                let geometry_changed = transform_changed || mesh_changed;
+                let deformed = mesh.0.attributes().skin.is_some()
+                    || !mesh.0.default_morph_weights().is_empty();
+                let material = MaterialInputs::get(entity);
+                let material_changed = previous
+                    .is_none_or(|draw| !material.matches(&self.materials.get(draw.material).key));
+                self.order.try_reserve(1).map_err(|_| CAPACITY)?;
+                let order = self.order.len();
+                if let Some(slot) = slot
+                    && !geometry_changed
+                    && !deformed
+                    && !material_changed
+                {
+                    self.draws[slot].order = order;
+                    self.order.push(slot);
+                    continue;
+                }
+
+                let previous_data = slot.map(|slot| self.data[slot]);
+                let data = if transform_changed {
+                    DrawData::from_transform(transform)
+                } else {
+                    previous_data
+                };
+                let Some(mut data) = data else { continue };
+                data.surface_index = previous_data.map_or(0, |data| data.surface_index);
+                let mesh = MeshKey(Arc::clone(&mesh.0));
+                let (bounds, uncertain_winding) = if deformed {
+                    self.deform(world, entity, &mesh, transform.affine(), &mut data)?
+                } else if geometry_changed {
+                    data.skin_offset = 0;
+                    data.skin_count = 0;
+                    data.morph = [0; 4];
+                    data.flags &= REFLECTED_TRANSFORM;
+                    (mesh.0.bounds().transformed(transform.affine()), false)
+                } else {
+                    let draw = &self.draws[slot.expect("retained geometry")];
+                    (draw.bounds, draw.uncertain_winding)
+                };
+                let (material, double_sided) = if material_changed {
+                    if let Some(slot) = slot {
+                        self.materials.release(self.draws[slot].material);
+                    }
+                    self.material_edits.try_reserve(1).map_err(|_| CAPACITY)?;
+                    self.material_edits.push(order);
+                    (0, false)
+                } else {
+                    let material = self.draws[slot.expect("retained material")].material;
+                    (material, self.materials.get(material).double_sided)
+                };
+                let reflected =
+                    (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
+                let draw = Draw {
+                    entity: entity.id(),
+                    order,
+                    mesh,
+                    material,
+                    bounds,
+                    center: bounds.map_or_else(|| transform.translation(), Aabb3d::center),
+                    reflected,
+                    double_sided: double_sided || uncertain_winding,
+                    transform: transform.affine(),
+                    uncertain_winding,
+                };
+                let slot = if let Some(slot) = slot {
+                    self.draws[slot] = draw;
+                    if bytemuck::bytes_of(&self.data[slot]) != bytemuck::bytes_of(&data) {
+                        self.data[slot] = data;
+                        self.dirty.insert(slot);
+                    }
+                    slot
+                } else {
+                    self.draws.try_reserve(1).map_err(|_| CAPACITY)?;
+                    self.data.try_reserve(1).map_err(|_| CAPACITY)?;
+                    self.slots.try_reserve(1).map_err(|_| CAPACITY)?;
+                    let slot = self.draws.len();
+                    self.slots.insert(draw.entity, slot);
+                    self.draws.push(draw);
+                    self.data.push(data);
+                    self.dirty.insert(slot);
+                    slot
+                };
+                self.order.push(slot);
+            }
+        }
+
+        for slot in (0..self.draws.len()).rev() {
+            if self.order.get(self.draws[slot].order) != Some(&slot) {
+                self.remove(slot);
+            }
+        }
+        self.finish_materials(world)?;
+        self.skin_joint_ranges
+            .retain(|mesh, _| self.deformed_meshes.contains(mesh));
+        self.morph
+            .retain_meshes(|mesh| self.deformed_meshes.contains(mesh));
+        Ok(())
+    }
+
+    fn finish_materials(&mut self, world: &World) -> Result<(), &'static str> {
+        for &order in &self.material_edits {
+            let draw = &mut self.draws[self.order[order]];
+            let inputs = MaterialInputs::get(world.entity(draw.entity));
+            draw.material = self.materials.acquire(world, inputs)?;
+            draw.double_sided =
+                self.materials.get(draw.material).double_sided || draw.uncertain_winding;
+        }
+        let remapped = self.materials.compact();
+        if remapped.is_empty() {
+            for index in 0..self.material_edits.len() {
+                self.update_surface_index(self.order[self.material_edits[index]])?;
+            }
+        } else {
+            for slot in 0..self.draws.len() {
+                let material = &mut self.draws[slot].material;
+                if let Some(&replacement) = remapped.get(material) {
+                    *material = replacement;
+                }
+                self.update_surface_index(slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn update_surface_index(&mut self, slot: usize) -> Result<(), &'static str> {
+        let index = u32::try_from(self.draws[slot].material).map_err(|_| "3D surface buffer")?;
+        if self.data[slot].surface_index != index {
+            self.data[slot].surface_index = index;
+            self.dirty.insert(slot);
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, slot: usize) {
+        let removed = self.draws.swap_remove(slot);
+        let removed_data = self.data.swap_remove(slot);
+        self.slots.remove(&removed.entity);
+        self.materials.release(removed.material);
+        self.dirty.remove(&self.draws.len());
+        if let Some(swapped) = self.draws.get(slot) {
+            self.slots.insert(swapped.entity, slot);
+            self.order[swapped.order] = slot;
+            if bytemuck::bytes_of(&removed_data) != bytemuck::bytes_of(&self.data[slot]) {
+                self.dirty.insert(slot);
+            }
+        }
+    }
+
+    fn deform(
+        &mut self,
+        world: &World,
+        entity: EntityRef<'_>,
+        mesh: &MeshKey,
+        transform: Affine3A,
+        data: &mut DrawData,
+    ) -> Result<(Option<Aabb3d>, bool), &'static str> {
+        const CAPACITY: &str = "3D skin palette";
+        if !self.deformed_meshes.contains(mesh) {
+            self.deformed_meshes.insert(mesh.clone());
+        }
+        let skin = mesh.0.attributes().skin.as_deref();
+        let palette = if skin.is_none() {
+            &[][..]
+        } else if let Some(binding) = entity.get::<MeshSkin3d>() {
+            let mesh_from_world = Mat4::from_cols_array_2d(&data.normal_from_local).transpose();
+            binding.write_palette(world, mesh_from_world, &mut self.skin_palette);
+            self.skin_palette.as_slice()
+        } else {
+            entity
+                .get::<SkinnedMesh>()
+                .map(SkinnedMesh::joint_matrices)
+                .unwrap_or_default()
+        };
+        let weights = entity.get::<MorphWeights3d>().or_else(|| {
+            let source = entity.get::<ModelMorphWeights>()?;
+            world.get::<MorphWeights3d>(source.0)
+        });
+        let (morph, local_bounds) = self.morph.append(
+            mesh,
+            weights.map_or(&[], |weights| weights.weights.as_slice()),
+        );
+        let winding = match skin {
+            Some(skin) if mesh.0.topology() == MeshTopology::TriangleList => {
+                SkinWinding::from_palette(palette, || {
+                    self.skin_joint_ranges
+                        .entry(mesh.clone())
+                        .or_insert_with(|| skin_joint_range(skin))
+                        .clone()
+                })
+            }
+            _ => SkinWinding::Positive,
+        };
+        let palette = match winding {
+            SkinWinding::UniformReflection(joint) => std::slice::from_ref(&palette[joint]),
+            _ => palette,
+        };
+        data.skin_offset = if palette.is_empty() {
+            0
+        } else {
+            u32::try_from(self.joints.len()).map_err(|_| CAPACITY)?
+        };
+        data.skin_count = u32::try_from(palette.len()).map_err(|_| CAPACITY)?;
+        data.skin_offset
+            .checked_add(data.skin_count)
+            .ok_or(CAPACITY)?;
+        self.joints
+            .try_reserve(palette.len())
+            .map_err(|_| CAPACITY)?;
+        self.joints
+            .extend(palette.iter().map(Mat4::to_cols_array_2d));
+        data.flags = (data.flags & REFLECTED_TRANSFORM)
+            | (u32::from(matches!(winding, SkinWinding::UniformReflection(_))) * REFLECTED_SKIN);
+        data.morph = morph;
+        let bounds = local_bounds.and_then(|bounds| {
+            if palette.is_empty() {
+                bounds.transformed(transform)
+            } else {
+                skinned_bounds(bounds, transform, palette)
+            }
+        });
+        Ok((bounds, winding == SkinWinding::Uncertain))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MaterialKey {
+    base: Option<usize>,
+    image: Option<Handle<RenderImage2d>>,
+    shader: Option<ShaderKey>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShaderKey {
+    digest: [u8; 32],
+    uniforms: Option<Arc<[u8]>>,
+}
+
+struct MaterialInputs<'a> {
+    base: Option<&'a Arc<Material3dAsset>>,
+    image: Option<Handle<RenderImage2d>>,
+    shader: Option<&'a Material3d>,
+}
+
+impl<'a> MaterialInputs<'a> {
+    fn get(entity: EntityRef<'a>) -> Self {
+        Self {
+            base: entity.get::<StandardMaterial>().map(|material| &material.0),
+            image: entity.get::<BaseColorRenderImage>().map(|image| image.0),
+            shader: entity.get::<Material3d>(),
+        }
+    }
+
+    fn base_key(&self) -> Option<usize> {
+        self.base.map(|base| Arc::as_ptr(base) as usize)
+    }
+
+    fn key(&self) -> MaterialKey {
+        MaterialKey {
+            base: self.base_key(),
+            image: self.image,
+            shader: self.shader.map(|shader| ShaderKey {
+                digest: shader.digest(),
+                uniforms: shader.uniform_data().cloned(),
+            }),
+        }
+    }
+
+    fn matches(&self, key: &MaterialKey) -> bool {
+        self.base_key() == key.base
+            && self.image == key.image
+            && match (self.shader, &key.shader) {
+                (None, None) => true,
+                (Some(shader), Some(key)) => {
+                    shader.digest() == key.digest && shader.uniform_data() == key.uniforms.as_ref()
+                }
+                _ => false,
+            }
+    }
+}
+
+pub(super) struct Material {
+    pub(super) images: MaterialImages,
+    pub(super) alpha: Alpha,
+    pub(super) custom: Option<Material3d>,
+    double_sided: bool,
+    source: Option<Arc<Material3dAsset>>,
+    key: MaterialKey,
+    references: usize,
+}
+
+#[derive(Default)]
+pub(super) struct MaterialTable {
+    pub(super) entries: Vec<Option<Material>>,
+    pub(super) surfaces: Vec<SurfaceData>,
+    keys: HashMap<MaterialKey, usize>,
+    free: BTreeSet<usize>,
+    default: Material3dAsset,
+    image_ticks: [Option<Tick>; 2],
+}
+
+impl MaterialTable {
+    pub(super) fn get(&self, slot: usize) -> &Material {
+        self.entries[slot].as_ref().expect("referenced material")
+    }
+
+    fn acquire(
+        &mut self,
+        world: &World,
+        inputs: MaterialInputs<'_>,
+    ) -> Result<usize, &'static str> {
+        const CAPACITY: &str = "3D surface buffer";
+        let key = inputs.key();
+        if let Some(&slot) = self.keys.get(&key) {
+            self.entries[slot]
+                .as_mut()
+                .expect("resident material")
+                .references += 1;
+            return Ok(slot);
+        }
+        let source = inputs.base.cloned();
+        let descriptor = source.as_deref().unwrap_or(&self.default).descriptor();
+        let images = MaterialImages::capture(world, descriptor, inputs.image);
+        let surface = images.surface_data(descriptor);
+        let material = Some(Material {
+            alpha: descriptor.alpha_mode.into(),
+            double_sided: descriptor.double_sided,
+            images,
+            custom: inputs.shader.cloned(),
+            source,
+            key: key.clone(),
+            references: 1,
+        });
+        self.keys.try_reserve(1).map_err(|_| CAPACITY)?;
+        let slot = if let Some(slot) = self.free.pop_first() {
+            self.entries[slot] = material;
+            self.surfaces[slot] = surface;
+            slot
+        } else {
+            let slot = self.entries.len();
+            self.entries.try_reserve(1).map_err(|_| CAPACITY)?;
+            self.surfaces.try_reserve(1).map_err(|_| CAPACITY)?;
+            self.entries.push(material);
+            self.surfaces.push(surface);
+            slot
+        };
+        self.keys.insert(key, slot);
+        Ok(slot)
+    }
+
+    fn release(&mut self, slot: usize) {
+        let material = self.entries[slot].as_mut().expect("referenced material");
+        material.references -= 1;
+        if material.references == 0 {
+            self.keys.remove(&material.key);
+            self.entries[slot] = None;
+            self.free.insert(slot);
+        }
+    }
+
+    fn trim(&mut self) {
+        while self.entries.last().is_some_and(Option::is_none) {
+            self.entries.pop();
+            self.surfaces.pop();
+            self.free.remove(&self.entries.len());
+        }
+    }
+
+    fn compact(&mut self) -> HashMap<usize, usize> {
+        let mut remapped = HashMap::new();
+        self.trim();
+        while let Some(hole) = self.free.pop_first() {
+            let last = self.entries.len() - 1;
+            self.entries.swap_remove(hole);
+            self.surfaces.swap_remove(hole);
+            let material = self.entries[hole].as_ref().expect("last live material");
+            *self.keys.get_mut(&material.key).expect("resident material") = hole;
+            remapped.insert(last, hole);
+            self.trim();
+        }
+        remapped
+    }
+
+    fn refresh_images(&mut self, world: &World, since: Option<Tick>) {
+        let ticks = [
+            world
+                .get_resource_ref::<AssetServer>()
+                .map(|assets| assets.last_changed()),
+            world
+                .get_resource_ref::<Assets<ImageAsset>>()
+                .map(|assets| assets.last_changed()),
+        ];
+        if self.image_ticks == ticks && !ticks.iter().flatten().any(|&tick| since == Some(tick)) {
+            return;
+        }
+        self.image_ticks = ticks;
+        for (entry, surface) in self.entries.iter_mut().zip(&mut self.surfaces) {
+            let Some(material) = entry else { continue };
+            let asset = material.source.as_deref().unwrap_or(&self.default);
+            if asset.dependencies().next().is_some() {
+                material.images =
+                    MaterialImages::capture(world, asset.descriptor(), material.key.image);
+                *surface = material.images.surface_data(asset.descriptor());
+            }
+        }
+    }
+}
