@@ -975,11 +975,15 @@ fn vignette_dims_hdr_highlights_in_the_sdr_chain() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn raw_image_keeps_independent_channels_when_a_view_requests_hdr() {
-    struct HdrView;
+    struct HdrView(bool);
 
     impl RenderViewPass for HdrView {
         fn needs_hdr(&self) -> bool {
             true
+        }
+
+        fn requires_linear_scene(&self) -> bool {
+            self.0
         }
 
         fn plan(
@@ -987,6 +991,9 @@ fn raw_image_keeps_independent_channels_when_a_view_requests_hdr() {
             graph: &mut ViewGraph<'_>,
             _: &ExtractedView,
         ) -> Result<(), WgpuRenderError> {
+            if self.0 {
+                assert_eq!(graph.format(), wgpu::TextureFormat::Rgba16Float);
+            }
             let color = graph.next_version(graph.scene_color());
             graph.add_pass(PassId("test.raw_channels"), 0, &[], &[color]);
             graph.set_scene_color(color);
@@ -1021,7 +1028,7 @@ fn raw_image_keeps_independent_channels_when_a_view_requests_hdr() {
     let mut renderer = gpu();
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::TwoD, HdrView)
+        .register_view_pass(ViewDimension::TwoD, HdrView(false))
         .unwrap();
     let render = |renderer: &mut Renderer, mode| {
         let packet = window
@@ -1045,6 +1052,15 @@ fn raw_image_keeps_independent_channels_when_a_view_requests_hdr() {
     let inherited = render(&mut renderer, PostProcessMode::Inherit);
     assert!(inherited[0].abs_diff(137) <= 1);
     assert_eq!(inherited[1..], [0, 0, 64]);
+    renderer
+        .passes_mut()
+        .view_pass_mut::<HdrView>(ViewDimension::TwoD)
+        .unwrap()
+        .0 = true;
+    assert_eq!(
+        render(&mut renderer, PostProcessMode::Disabled),
+        [255, 0, 0, 64]
+    );
     renderer.check_errors().unwrap();
 }
 

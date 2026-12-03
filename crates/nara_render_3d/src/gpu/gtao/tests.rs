@@ -111,6 +111,7 @@ fn shader_uniform_layout_matches_the_ring_upload() {
         std::mem::offset_of!(GtaoView, viewport),
         std::mem::offset_of!(GtaoView, orthographic_view_intensity),
         std::mem::offset_of!(GtaoView, radius),
+        std::mem::offset_of!(GtaoView, world_to_view_normal),
     ]));
 
     let extent = Extent2d::new(168, 112).unwrap();

@@ -23,4 +23,3 @@ pub mod tilemap;
 
 #[cfg(feature = "runtime")]
 pub use camera::{CAMERA_2D_PLUGIN_ID, Camera2d, Camera2dPlugin};
-pub use nara_render_core::*;

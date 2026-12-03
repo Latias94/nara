@@ -1,5 +1,10 @@
+use std::marker::PhantomData;
+
 use nara_core::{Color, Mat3, Mat4, Ray3d, Vec2, Vec3};
-use nara_ecs::{Entity, Resource, SystemSet};
+use nara_ecs::{
+    Component, Entity, Mut, Resource, SystemSet,
+    bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
+};
 use nara_window::{Window, WindowId};
 
 use crate::{
@@ -61,6 +66,36 @@ impl AdditionalViews {
             ViewDimension::ThreeD => &self.three_d,
         };
         (!contribution.failed).then_some(contribution.views.as_slice())
+    }
+}
+
+/// A camera's stable view ID, scoped to the camera component type on its entity.
+#[derive(Component)]
+#[component(clone_behavior = Ignore)]
+pub struct CameraViewIdentity<C: Component>(Option<RenderViewId>, PhantomData<C>);
+
+impl<C: Component> Default for CameraViewIdentity<C> {
+    fn default() -> Self {
+        Self(None, PhantomData)
+    }
+}
+
+impl<C: Component> CameraViewIdentity<C> {
+    /// Reuses the camera's ID or acquires one for its first eligible extraction.
+    pub fn acquire(mut identity: Mut<'_, Self>) -> Option<RenderViewId> {
+        if let Some(id) = identity.0 {
+            return Some(id);
+        }
+        let id = RenderViewId::try_acquire()?;
+        identity.0 = Some(id);
+        Some(id)
+    }
+
+    /// Camera removal hook. The required identity component can outlive its owner.
+    pub fn retire(mut world: DeferredWorld<'_>, context: HookContext) {
+        if let Some(mut identity) = world.get_mut::<Self>(context.entity) {
+            identity.0 = None;
+        }
     }
 }
 
@@ -196,6 +231,7 @@ pub fn orthographic_half_extents(viewport_height: f32, viewport: ViewportRect) -
 pub struct ViewMapping3d {
     world_to_clip: Mat4,
     clip_to_world: Mat4,
+    world_to_view_normal: Option<Mat3>,
 }
 
 impl ViewMapping3d {
@@ -209,7 +245,27 @@ impl ViewMapping3d {
         clip_to_world.is_finite().then_some(Self {
             world_to_clip,
             clip_to_world,
+            world_to_view_normal: None,
         })
+    }
+
+    /// Combines the camera's world transform and projection, retaining its normal transform.
+    #[must_use]
+    pub fn from_camera(world_from_camera: Mat4, projection: Mat4) -> Option<Self> {
+        let determinant = world_from_camera.determinant();
+        if !world_from_camera.is_finite() || !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let mut mapping = Self::new(projection * world_from_camera.inverse())?;
+        mapping.world_to_view_normal = Some(Mat3::from_mat4(world_from_camera).transpose());
+        Some(mapping)
+    }
+
+    /// The inverse transpose of the world-to-view linear transform, when the mapping
+    /// was built from its separate camera and projection matrices.
+    #[must_use]
+    pub const fn world_to_view_normal_matrix(self) -> Option<Mat3> {
+        self.world_to_view_normal
     }
 
     #[must_use]
@@ -304,6 +360,27 @@ pub struct ExtractedView {
 }
 
 impl ExtractedView {
+    /// Assembles a view once its camera identity, viewport, and projection are resolved.
+    pub fn from_camera(
+        id: RenderViewId,
+        camera_entity: Entity,
+        target: RenderTarget,
+        viewport: ViewportRect,
+        mapping: impl Into<ViewMapping>,
+        order: i32,
+        clear_color: Option<Color>,
+    ) -> Self {
+        Self {
+            id,
+            camera_entity,
+            target,
+            viewport,
+            mapping: mapping.into(),
+            order,
+            load: clear_color.map_or(ViewLoadOp::Load, ViewLoadOp::Clear),
+        }
+    }
+
     #[must_use]
     pub const fn dimension(&self) -> ViewDimension {
         match self.mapping {

@@ -4,15 +4,15 @@ use nara_app::{App, RuntimeInstance};
 use nara_asset::AssetPlugin;
 use nara_core::Vec2;
 use nara_render_core::{
-    Color, Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket,
+    Color, Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderImageTargets,
+    RenderPlugin, RenderTarget, build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats},
+    image::ImagePreparePlugin,
 };
 use nara_scene::spatial::{SpatialPlugin, Transform2d};
 
 use crate::{
-    Camera2d, Camera2dPlugin, RenderImageTargets, RenderPlugin, RenderTarget,
-    build_image_render_frame_packet,
-    image::ImagePreparePlugin,
+    Camera2d, Camera2dPlugin,
     lighting::{LightOccluder2d, Lighting2d, PointLight2d},
     sprite::Sprite,
     sprite_render::SpriteRenderPlugin,

@@ -1,6 +1,5 @@
 use std::{cmp::Reverse, sync::Arc};
 
-use crate::image::{ImageAsset, ImageExtent, PreparedImageSnapshot};
 use crate::material::{Material2dBinding, SamplerDescriptor};
 use crate::particles::ParticleEmitter2d;
 use crate::sprite::{NineSlice, Sprite, SpriteScaleMode};
@@ -11,6 +10,7 @@ use nara_ecs::{
     Entity, Or, Query, Res, ResMut, Resource, SystemParam, With,
     bevy_ecs::{entity::EntityHashSet, entity_disabling::Disabled, error::BevyError, query::Allow},
 };
+use nara_render_core::image::{ImageAsset, ImageExtent, PreparedImageSnapshot};
 use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
 
 use crate::sprite_render::{

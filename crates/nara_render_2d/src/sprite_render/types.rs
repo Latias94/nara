@@ -1,13 +1,13 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use crate::image::{ImageAsset, PreparedImageSnapshot};
 use crate::material::{AlphaMode2d, Material2dBinding, SamplerDescriptor};
 use crate::sprite::TextureRegion;
 use crate::tilemap::{DirtyTileChunk, TileChunkCoord, TileCoord, TileIndex};
-use crate::{RenderTarget, RenderViewId};
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, Resource};
+use nara_render_core::image::{ImageAsset, PreparedImageSnapshot};
+use nara_render_core::{RenderTarget, RenderViewId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractedSpriteKind {

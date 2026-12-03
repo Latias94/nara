@@ -10,6 +10,7 @@ struct GtaoView {
     viewport: vec4u,
     orthographic_view_intensity: vec4f,
     radius: f32,
+    world_to_view_normal: mat3x3f,
 }
 
 @group(0) @binding(0) var<uniform> gtao_view: GtaoView;
@@ -86,6 +87,34 @@ fn surface_normal(pixel: vec2i, center: vec3f, depth: f32, right: vec3f, down: v
     return unit(cross(slope_y, slope_x), vec3f(0.0));
 }
 
+fn view_direction(center: vec3f) -> vec3f {
+    let orthographic = gtao_view.orthographic_view_intensity.xyz;
+    if all(orthographic == vec3f(0.0)) {
+        return normalize(-center);
+    }
+    return orthographic;
+}
+
+@fragment
+fn fs_view_normal(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(fragment.xy);
+    let depth = depth_at(pixel);
+    if depth == 0.0 {
+        return vec4f(0.0);
+    }
+    let homogeneous = homogeneous_position(pixel, depth);
+    let center = homogeneous.xyz / homogeneous.w;
+    let right = pixel_tangent(homogeneous, 0u, 2.0 / f32(gtao_view.viewport.z));
+    let down = pixel_tangent(homogeneous, 1u, -2.0 / f32(gtao_view.viewport.w));
+    var normal = surface_normal(pixel, center, depth, right, down);
+    if dot(normal, view_direction(center)) < 0.0 {
+        normal = -normal;
+    }
+
+    let view_normal = unit(gtao_view.world_to_view_normal * normal, vec3f(0.0));
+    return vec4f(view_normal, select(1.0, 0.0, all(view_normal == vec3f(0.0))));
+}
+
 fn horizon_sample(
     pixel: vec2i,
     center: vec3f,
@@ -127,10 +156,7 @@ fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) f32 {
 
     let homogeneous = homogeneous_position(pixel, depth);
     let center = homogeneous.xyz / homogeneous.w;
-    var toward_camera = gtao_view.orthographic_view_intensity.xyz;
-    if all(toward_camera == vec3f(0.0)) {
-        toward_camera = normalize(-center);
-    }
+    let toward_camera = view_direction(center);
     let right = pixel_tangent(homogeneous, 0u, 2.0 / f32(gtao_view.viewport.z));
     let down = pixel_tangent(homogeneous, 1u, -2.0 / f32(gtao_view.viewport.w));
     var normal = surface_normal(pixel, center, depth, right, down);

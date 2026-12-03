@@ -15,6 +15,8 @@ use crate::{
 };
 
 mod batch;
+#[cfg(feature = "wgpu")]
+pub(crate) use batch::order_target_dependencies;
 pub use batch::{RenderFrame, RenderFrameBuilder, RenderImageTargets, RenderTargetDependency};
 
 /// Maximum number of world views in one frame for a target.
@@ -91,6 +93,7 @@ pub struct RenderFramePacket {
     // Multi-target capture keeps the original extraction indices for queued geometry.
     extraction_indices: Option<Arc<[usize]>>,
     image_inputs: Arc<[Handle<RenderImage2d>]>,
+    explicit_image_inputs: Arc<[Handle<RenderImage2d>]>,
     image_input_packets: Arc<[RenderImagePacket]>,
     world_canvas: Option<WorldCanvasFrame>,
     captured_time: Option<CapturedRenderTime>,
@@ -147,13 +150,34 @@ impl RenderFramePacket {
         &self.image_inputs
     }
 
-    /// The descriptor of a declared producer image, available before any GPU work.
+    /// The descriptor of an explicit or inferred producer, available before recording.
     #[must_use]
     pub fn image_input(&self, image: Handle<RenderImage2d>) -> Option<RenderImagePacket> {
         self.image_input_packets
             .iter()
             .copied()
             .find(|packet| packet.image() == image)
+    }
+
+    /// The descriptor of a producer requested by an explicit target dependency.
+    #[must_use]
+    pub fn explicit_image_input(&self, image: Handle<RenderImage2d>) -> Option<RenderImagePacket> {
+        if !self.explicit_image_inputs.contains(&image) {
+            return None;
+        }
+        self.image_input(image)
+    }
+
+    pub(crate) fn with_explicit_image_inputs(self, inputs: Vec<RenderImagePacket>) -> Self {
+        let mut packet = self.with_image_inputs(inputs);
+        packet.explicit_image_inputs = Arc::clone(&packet.image_inputs);
+        packet
+    }
+
+    pub(crate) fn with_image_inputs(mut self, inputs: Vec<RenderImagePacket>) -> Self {
+        self.image_inputs = inputs.iter().map(|input| input.image()).collect();
+        self.image_input_packets = inputs.into();
+        self
     }
 
     #[must_use]
@@ -228,6 +252,7 @@ pub fn build_window_overlay_frame_packet(
         views: Arc::default(),
         extraction_indices: None,
         image_inputs: Arc::default(),
+        explicit_image_inputs: Arc::default(),
         image_input_packets: Arc::default(),
         world_canvas: None,
         captured_time,
@@ -342,6 +367,7 @@ pub fn build_render_frame_packet_for_source<'a>(
         views: Arc::from(views),
         extraction_indices: None,
         image_inputs: Arc::default(),
+        explicit_image_inputs: Arc::default(),
         image_input_packets: Arc::default(),
         world_canvas,
         captured_time,

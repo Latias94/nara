@@ -14,17 +14,26 @@ impl CanvasPipelines {
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: &wgpu::TextureView,
-        canvas: WorldCanvasFrame,
+        canvas: Option<WorldCanvasFrame>,
     ) -> Result<(), WgpuRenderError> {
         let pipeline = self
             .0
             .entry(context.target.format)
             .or_insert_with(|| create_pipeline(context.device, context.target.format));
-        let viewport = CanvasViewport::new(canvas);
+        let viewport = canvas.map(CanvasViewport::new);
+        let rect = viewport.map_or(
+            [
+                0.0,
+                0.0,
+                context.target.extent.width as f32,
+                context.target.extent.height as f32,
+            ],
+            CanvasViewport::edges,
+        );
         let uniform = context.upload_buffer(
             "nara_canvas_rect",
             wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&viewport.edges()),
+            bytemuck::bytes_of(&rect),
         )?;
         let binding = context
             .device
@@ -47,11 +56,12 @@ impl CanvasPipelines {
                 ],
             });
 
-        let mut pass = context.begin_color_pass(
-            "nara_canvas_composite",
-            wgpu::LoadOp::Clear(premultiplied_clear_color(canvas.bar_color())),
-        );
-        if viewport.apply(&mut pass) {
+        let clear = canvas.map_or(wgpu::Color::TRANSPARENT, |canvas| {
+            premultiplied_clear_color(canvas.bar_color())
+        });
+        let mut pass =
+            context.begin_color_pass("nara_canvas_composite", wgpu::LoadOp::Clear(clear));
+        if viewport.is_none_or(|viewport| viewport.apply(&mut pass)) {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &binding, &[]);
             pass.draw(0..3, 0..1);

@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -255,6 +255,7 @@ fn estimated_allocation_bytes(descriptor: &wgpu::TextureDescriptor<'_>) -> u64 {
 struct CachedTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    residency: OnceLock<Arc<()>>,
     descriptor: PooledTextureDescriptor,
     estimated_bytes: u64,
 }
@@ -414,6 +415,7 @@ impl TextureCache {
             CachedTexture {
                 texture,
                 view,
+                residency: OnceLock::new(),
                 descriptor,
                 estimated_bytes: estimated_allocation_bytes(&allocation),
             }
@@ -460,6 +462,11 @@ impl TextureLease {
     pub fn texture(&self) -> Option<&wgpu::Texture> {
         (!self.lost.load(Ordering::Acquire))
             .then(|| &self.cached.as_ref().expect("texture lease is live").texture)
+    }
+
+    pub(super) fn weak_residency(&self) -> Weak<()> {
+        let entry = self.cached.as_ref().expect("texture lease is live");
+        Arc::downgrade(entry.residency.get_or_init(|| Arc::new(())))
     }
 
     pub fn discard(&self) {

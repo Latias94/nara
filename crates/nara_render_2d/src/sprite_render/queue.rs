@@ -1,12 +1,14 @@
 use std::{cmp::Ordering, sync::Arc};
 
-#[cfg(test)]
-use crate::ExtractedView;
-use crate::image::{PreparedImageSnapshot, PreparedImages, image_resource_key};
 use crate::material::AlphaMode2d;
-use crate::{ExtractedViews, ViewMapping2d};
 use nara_core::{Color, Vec2};
 use nara_ecs::{Res, ResMut};
+#[cfg(test)]
+use nara_render_core::ExtractedView;
+use nara_render_core::image::{
+    ImageAsset, PreparedImageSnapshot, PreparedImages, image_resource_key,
+};
+use nara_render_core::{ExtractedViews, ViewMapping2d};
 
 use crate::sprite_render::{
     ExtractedSprite, PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch,
@@ -266,7 +268,7 @@ fn resolve_sprite_material(
 }
 
 fn resolve_image(
-    texture: nara_asset::Handle<crate::image::ImageAsset>,
+    texture: nara_asset::Handle<ImageAsset>,
     prepared_images: Option<&PreparedImages>,
     stats: &mut SpriteRenderStats,
 ) -> Option<PreparedImageSnapshot> {

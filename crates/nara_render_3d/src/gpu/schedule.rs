@@ -4,7 +4,7 @@ use nara_render_core::{
     graph::{PassId, ResourceId},
 };
 
-use crate::{MsaaSamples, Outline3d};
+use crate::{MsaaSamples, Outline3d, Render3dShared};
 
 use super::{
     Gpu3dPass, gtao, ibl,
@@ -30,6 +30,11 @@ pub(super) const DECALS: u8 = 11;
 pub(super) const OUTLINE_FIRST: u8 = 12;
 pub(super) const OUTLINE_NEXT: u8 = 13;
 pub(super) const OUTLINE_CLEAR: u8 = 14;
+pub(super) const DEPTH_LOAD: u8 = 15;
+pub(super) const DEPTH_RESOLVE_LOAD: u8 = 16;
+pub(super) const NORMAL: u8 = 17;
+pub(super) const NORMAL_LOAD: u8 = 18;
+pub(super) const AFTER_TRANSPARENT: u8 = 19;
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -46,7 +51,13 @@ pub(super) fn plan(
     let needs_decals = has_decals(renderer, batches);
     let needs_vfx = !renderer.vfx_scene.is_empty();
     let transparent = !batches.transparent().is_empty() || needs_vfx;
+    let after_opaque = !renderer.after_opaque.is_empty();
+    let after_transparent = !renderer.after_transparent.is_empty();
+    let continues_color = transparent || after_transparent;
     let keep_depth = graph.has_view_overlays();
+    let publish_depth = graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
+    let publish_normal = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
+    let needs_final_depth = keep_depth || publish_depth || publish_normal;
     let prior_scene = graph.scene_color();
     let baked = renderer
         .gpu
@@ -66,19 +77,31 @@ pub(super) fn plan(
         let scratch = graph.transient("3d.ibl_radiance", ibl::radiance_descriptor());
         graph.add_pass(PassId("3d.ibl_bake"), IBL_BAKE, &[], &[scratch]);
     }
-    if batches.is_empty() && background.is_none() && !needs_vfx {
+    if batches.is_empty()
+        && background.is_none()
+        && !needs_vfx
+        && !after_opaque
+        && !after_transparent
+    {
         if matches!(view.load, ViewLoadOp::Clear(_)) {
             let scene = graph.next_version(prior_scene);
             graph.add_pass(PassId("3d.clear"), CLEAR, &[], &[scene]);
             graph.set_scene_color(scene);
         }
-        if keep_depth {
-            let depth = graph.transient(
-                "3d.depth",
-                depth_descriptor(extent, MsaaSamples::Off, false),
-            );
-            graph.add_pass(PassId("3d.depth_prepass"), DEPTH, &[], &[depth]);
-            graph.set_view_depth(depth);
+        if needs_final_depth {
+            let depth = plan_depth(
+                graph,
+                MsaaSamples::Off,
+                publish_depth || publish_normal,
+                publish_depth,
+                load,
+            )?;
+            if publish_normal {
+                plan_normals(graph, depth, load)?;
+            }
+            if keep_depth {
+                graph.set_view_depth(depth);
+            }
         }
         return Ok(());
     }
@@ -104,37 +127,29 @@ pub(super) fn plan(
 
     let samples = settings.map_or(MsaaSamples::Off, |settings| settings.samples);
     let multisampled = samples == MsaaSamples::X4;
-    let needs_depth_resolve = multisampled && (keep_depth || needs_gtao);
-    let depth = graph.transient(
-        "3d.depth",
-        depth_descriptor(
-            extent,
-            samples,
-            needs_depth_resolve || needs_gtao || needs_decals || needs_vfx,
-        ),
-    );
-    graph.add_pass(PassId("3d.depth_prepass"), DEPTH, &[], &[depth]);
-    if graph.has_shared_transient_consumer(Outline3d::MASK_LABEL) {
-        let has_draws = !batches.outlines.is_empty();
-        let replace = load
-            && background.is_some_and(super::Background::is_opaque)
-            && graph.has_shared_transient_producer(Outline3d::MASK_LABEL);
-        if has_draws || replace {
-            plan_outline(graph, depth, multisampled, has_draws, replace)?;
-        }
-    }
-    let resolved_depth = if needs_depth_resolve {
-        let resolved = graph.transient(
-            "3d.view_depth",
-            depth_descriptor(extent, MsaaSamples::Off, needs_gtao),
-        );
-        graph.add_pass(
-            PassId("3d.depth_resolve"),
-            DEPTH_RESOLVE,
-            &[depth],
-            &[resolved],
-        );
-        resolved
+    let resolve_final = multisampled && needs_final_depth && (after_opaque || after_transparent);
+    let resolve_early = multisampled && (needs_gtao || needs_final_depth && !resolve_final);
+    let depth = plan_depth(
+        graph,
+        samples,
+        resolve_early
+            || resolve_final
+            || needs_gtao
+            || needs_decals
+            || needs_vfx
+            || publish_depth
+            || publish_normal,
+        !multisampled && publish_depth,
+        load,
+    )?;
+    let resolved_depth = if resolve_early {
+        plan_depth_resolve(
+            graph,
+            depth,
+            needs_gtao || !resolve_final && (publish_depth || publish_normal),
+            publish_depth && !resolve_final,
+            load,
+        )?
     } else {
         depth
     };
@@ -177,22 +192,44 @@ pub(super) fn plan(
         reads[color_index] = input;
         read_count += 1;
     }
-    let opaque_resolves = multisampled && !transparent && !needs_decals;
+    let opaque_resolves = multisampled && !continues_color && !needs_decals;
     let mut scene_color = if opaque_resolves {
         graph.next_version(prior_scene)
     } else {
         opaque_color
     };
+    let mut raster_depth = depth;
+    if after_opaque {
+        raster_depth = graph.next_version(depth);
+    }
+    let opaque_writes = [
+        opaque_color,
+        if opaque_resolves {
+            scene_color
+        } else {
+            raster_depth
+        },
+        raster_depth,
+    ];
     graph.add_pass(
         PassId("3d.opaque_sky"),
         OPAQUE,
         &reads[..read_count],
-        &[opaque_color, scene_color][..1 + usize::from(opaque_resolves)],
+        &opaque_writes[..1 + usize::from(opaque_resolves) + usize::from(after_opaque)],
     );
+    if graph.has_shared_transient_consumer(Outline3d::MASK_LABEL) {
+        let has_draws = !batches.outlines.is_empty();
+        let replace = load
+            && background.is_some_and(super::Background::is_opaque)
+            && graph.has_shared_transient_producer(Outline3d::MASK_LABEL);
+        if has_draws || replace {
+            plan_outline(graph, raster_depth, multisampled, has_draws, replace)?;
+        }
+    }
     let mut mesh_color = opaque_color;
     if needs_decals {
         mesh_color = graph.next_version(opaque_color);
-        let decal_resolves = multisampled && !transparent;
+        let decal_resolves = multisampled && !continues_color;
         scene_color = if decal_resolves {
             graph.next_version(prior_scene)
         } else {
@@ -201,31 +238,172 @@ pub(super) fn plan(
         graph.add_pass(
             PassId("3d.decals"),
             DECALS,
-            &[depth, opaque_color],
+            &[raster_depth, opaque_color],
             &[mesh_color, scene_color][..1 + usize::from(decal_resolves)],
         );
     }
     if transparent {
+        let color = graph.next_version(mesh_color);
+        let resolves = multisampled && !after_transparent;
+        scene_color = if resolves {
+            graph.next_version(prior_scene)
+        } else {
+            color
+        };
+        reads[0] = raster_depth;
+        reads[color_index] = mesh_color;
+        graph.add_pass(
+            PassId("3d.transparent"),
+            TRANSPARENT,
+            &reads[..color_index + 1],
+            &[color, scene_color][..1 + usize::from(resolves)],
+        );
+        mesh_color = color;
+    }
+    if after_transparent {
+        // VFX reads the attached depth as a texture. Close that read-only pass before
+        // granting writable depth to features.
         let color = graph.next_version(mesh_color);
         scene_color = if multisampled {
             graph.next_version(prior_scene)
         } else {
             color
         };
-        reads[color_index] = mesh_color;
+        let next_depth = graph.next_version(raster_depth);
+        let writes = [
+            color,
+            if multisampled {
+                scene_color
+            } else {
+                next_depth
+            },
+            next_depth,
+        ];
         graph.add_pass(
-            PassId("3d.transparent"),
-            TRANSPARENT,
-            &reads[..color_index + 1],
-            &[color, scene_color][..1 + usize::from(multisampled)],
+            PassId("3d.after_transparent"),
+            AFTER_TRANSPARENT,
+            &[raster_depth, mesh_color],
+            &writes[..2 + usize::from(multisampled)],
         );
+        raster_depth = next_depth;
     }
     graph.set_scene_color(scene_color);
 
+    let final_depth = if resolve_final {
+        plan_depth_resolve(
+            graph,
+            raster_depth,
+            publish_depth || publish_normal,
+            publish_depth,
+            load,
+        )?
+    } else if multisampled {
+        resolved_depth
+    } else {
+        raster_depth
+    };
+    if publish_normal {
+        plan_normals(graph, final_depth, load)?;
+    }
     if keep_depth {
-        graph.set_view_depth(resolved_depth);
+        graph.set_view_depth(final_depth);
     }
     Ok(())
+}
+
+fn plan_depth(
+    graph: &mut ViewGraph<'_>,
+    samples: MsaaSamples,
+    sampled: bool,
+    shared: bool,
+    load: bool,
+) -> Result<ResourceId, WgpuRenderError> {
+    let (depth, prior) = plan_attachment(
+        graph,
+        Render3dShared::DEPTH_LABEL,
+        depth_descriptor(graph.extent(), samples, sampled),
+        shared,
+        load,
+    )?;
+    graph.add_pass(
+        PassId("3d.depth_prepass"),
+        if prior.is_some() { DEPTH_LOAD } else { DEPTH },
+        prior.as_slice(),
+        &[depth],
+    );
+    Ok(depth)
+}
+
+fn plan_depth_resolve(
+    graph: &mut ViewGraph<'_>,
+    depth: ResourceId,
+    sampled: bool,
+    shared: bool,
+    load: bool,
+) -> Result<ResourceId, WgpuRenderError> {
+    let (resolved, prior) = plan_attachment(
+        graph,
+        if shared {
+            Render3dShared::DEPTH_LABEL
+        } else {
+            "3d.view_depth"
+        },
+        depth_descriptor(graph.extent(), MsaaSamples::Off, sampled),
+        shared,
+        load,
+    )?;
+    let reads = [depth, prior.unwrap_or(depth)];
+    graph.add_pass(
+        PassId("3d.depth_resolve"),
+        if prior.is_some() {
+            DEPTH_RESOLVE_LOAD
+        } else {
+            DEPTH_RESOLVE
+        },
+        &reads[..1 + usize::from(prior.is_some())],
+        &[resolved],
+    );
+    Ok(resolved)
+}
+
+fn plan_normals(
+    graph: &mut ViewGraph<'_>,
+    depth: ResourceId,
+    load: bool,
+) -> Result<(), WgpuRenderError> {
+    let (normals, prior) = plan_attachment(
+        graph,
+        Render3dShared::NORMAL_LABEL,
+        gtao::normal_descriptor(graph.extent()),
+        true,
+        load,
+    )?;
+    let reads = [depth, prior.unwrap_or(depth)];
+    graph.add_pass(
+        PassId(Render3dShared::NORMAL_LABEL),
+        if prior.is_some() { NORMAL_LOAD } else { NORMAL },
+        &reads[..1 + usize::from(prior.is_some())],
+        &[normals],
+    );
+    Ok(())
+}
+
+fn plan_attachment(
+    graph: &mut ViewGraph<'_>,
+    label: &'static str,
+    descriptor: PooledTextureDescriptor,
+    shared: bool,
+    load: bool,
+) -> Result<(ResourceId, Option<ResourceId>), WgpuRenderError> {
+    if !shared {
+        return Ok((graph.transient(label, descriptor), None));
+    }
+    let (prior, first) = graph.shared_transient(label, descriptor)?;
+    if first {
+        Ok((prior, None))
+    } else {
+        Ok((graph.next_version(prior), load.then_some(prior)))
+    }
 }
 
 fn plan_outline(
@@ -289,7 +467,8 @@ fn plan_outline(
 }
 
 pub(super) fn has_decals(renderer: &Gpu3dPass, batches: &super::ViewBatches) -> bool {
-    batches.needs_lighting() && !renderer.decal_scene.is_empty() && !batches.opaque().is_empty()
+    !renderer.decal_scene.is_empty()
+        && batches.has_decal_receivers(!renderer.after_opaque.is_empty())
 }
 
 pub(super) fn needs_gtao(batches: &super::ViewBatches, settings: Option<&ViewSettings>) -> bool {

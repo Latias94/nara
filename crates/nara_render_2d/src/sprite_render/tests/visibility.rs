@@ -74,7 +74,7 @@ fn clip_culling_retains_f32_vertex_cancellation_inside_an_exactly_offscreen_boun
 #[test]
 fn affine_camera_and_offset_viewport_cull_the_projected_quad() {
     let viewport = ViewportRect::new(17, 29, 320, 180).unwrap();
-    let mapping = crate::ViewMapping2d::orthographic(
+    let mapping = ViewMapping2d::orthographic(
         Mat3::from_translation(Vec2::new(10.0, -5.0))
             * Mat3::from_scale(Vec2::new(-2.0, 0.5))
             * Mat3::from_angle(0.7),
@@ -245,7 +245,7 @@ fn each_view_keeps_its_order_while_offscreen_material_diagnostics_run_once() {
     runtime.drive(Duration::ZERO).unwrap();
 
     let world = runtime.world();
-    assert!(world.resource::<crate::ExtractedViews>().is_empty());
+    assert!(world.resource::<ExtractedViews>().is_empty());
     assert!(world.resource::<QueuedSpriteItems>().is_empty());
     let stats = world.resource::<SpriteRenderStats>();
     assert_eq!(stats.unprepared_textures, 2);
@@ -380,7 +380,7 @@ fn clip_view() -> ExtractedView {
     let viewport = ViewportRect::new(0, 0, 100, 100).unwrap();
     ExtractedView {
         viewport,
-        mapping: crate::ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
+        mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
             .unwrap()
             .into(),
         ..test_view()
@@ -407,7 +407,7 @@ fn run_queue(
     for sprite in sprites {
         extracted.push(sprite.clone());
     }
-    let mut extracted_views = crate::ExtractedViews::default();
+    let mut extracted_views = ExtractedViews::default();
     for view in views {
         extracted_views.push(*view);
     }

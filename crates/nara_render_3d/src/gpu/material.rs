@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Weak};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
+    Handle,
     image::{ImageAsset, ImageContentHash, ImageFormat, SamplerDescriptor},
     model::{
         Material3dDescriptor, MaterialAlphaMode, MaterialTexture, ShadingModel3d, TextureUvSet,
@@ -9,11 +10,17 @@ use nara_asset::{
     },
 };
 use nara_ecs::World;
-use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
+use nara_render_core::{
+    RenderImage2d,
+    gpu::{RenderPassContext, WgpuRenderError},
+};
 
 use crate::resolve_image_product;
 
 pub(super) const TEXTURE_SLOTS: usize = 10;
+const MATERIAL_UNLIT: u32 = 1 << 0;
+const BASE_COLOR_PREMULTIPLIED: u32 = 1 << 1;
+const MAX_MATERIAL_BINDINGS: usize = 1024;
 
 /// Shared by every draw of the material. Texture slot order matches the WESL bind group.
 #[repr(C)]
@@ -46,7 +53,10 @@ impl From<MaterialAlphaMode> for Alpha {
 }
 
 #[derive(Default)]
-pub(super) struct MaterialImages([SampledSlot; TEXTURE_SLOTS]);
+pub(super) struct MaterialImages {
+    slots: [SampledSlot; TEXTURE_SLOTS],
+    pub(super) render_image: Option<Handle<RenderImage2d>>,
+}
 
 #[derive(Default)]
 struct SampledSlot {
@@ -57,7 +67,11 @@ struct SampledSlot {
 }
 
 impl MaterialImages {
-    pub(super) fn capture(world: &World, material: &Material3dDescriptor) -> Self {
+    pub(super) fn capture(
+        world: &World,
+        material: &Material3dDescriptor,
+        render_image: Option<Handle<RenderImage2d>>,
+    ) -> Self {
         let slots = [
             material.base_color_texture,
             material.metallic_roughness_texture,
@@ -70,25 +84,33 @@ impl MaterialImages {
             material.sheen_color_texture,
             material.sheen_roughness_texture,
         ];
-        Self(slots.map(|slot| match slot {
+        let slots = std::array::from_fn(|index| match slots[index] {
             Some(MaterialTexture {
                 image,
                 sampler,
                 uv_set,
                 uv_transform,
             }) => SampledSlot {
-                image: resolve_image_product(world, image).cloned(),
+                image: if index == 0 && render_image.is_some() {
+                    None
+                } else {
+                    resolve_image_product(world, image).cloned()
+                },
                 sampler,
                 uv1: uv_set == TextureUvSet::Uv1,
                 transform: uv_transform,
             },
             None => SampledSlot::default(),
-        }))
+        });
+        Self {
+            slots,
+            render_image,
+        }
     }
 
     pub(super) fn surface_data(&self, material: &Material3dDescriptor) -> SurfaceData {
         let mut flags = [0; 4];
-        for (index, slot) in self.0.iter().enumerate() {
+        for (index, slot) in self.slots.iter().enumerate() {
             let bit = 1 << index;
             if slot.uv1 {
                 flags[0] |= bit;
@@ -108,7 +130,12 @@ impl MaterialImages {
                 }
             }
         }
-        flags[3] = u32::from(material.shading_model == ShadingModel3d::Unlit);
+        if material.shading_model == ShadingModel3d::Unlit {
+            flags[3] |= MATERIAL_UNLIT;
+        }
+        if self.render_image.is_some() {
+            flags[3] |= BASE_COLOR_PREMULTIPLIED;
+        }
         let cutoff = match material.alpha_mode {
             MaterialAlphaMode::Mask { cutoff } => cutoff,
             _ => 0.0,
@@ -135,7 +162,7 @@ impl MaterialImages {
                 .to_array(),
             flags,
             uv_transform: std::array::from_fn(|index| {
-                let transform = self.0[index].transform;
+                let transform = self.slots[index].transform;
                 let (sin, cos) = transform.rotation.sin_cos();
                 [
                     [
@@ -158,10 +185,20 @@ impl MaterialImages {
 
 pub(super) struct ImageBindings {
     views: HashMap<Option<ImageContentHash>, wgpu::TextureView>,
-    materials: HashMap<MaterialKey, (wgpu::BindGroup, u64)>,
+    materials: HashMap<MaterialKey, MaterialBinding>,
 }
 
-type MaterialKey = [(Option<ImageContentHash>, SamplerDescriptor); TEXTURE_SLOTS];
+#[derive(PartialEq, Eq, Hash)]
+struct MaterialKey {
+    slots: [(Option<ImageContentHash>, SamplerDescriptor); TEXTURE_SLOTS],
+    frame_view: Option<wgpu::TextureView>,
+}
+
+struct MaterialBinding {
+    group: wgpu::BindGroup,
+    used: u64,
+    residency: Option<Weak<()>>,
+}
 
 impl ImageBindings {
     pub(super) fn new() -> Self {
@@ -173,8 +210,20 @@ impl ImageBindings {
 
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.views.clear();
-        self.materials
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
+        self.materials.retain(|_, binding| {
+            frame.saturating_sub(binding.used) <= 3
+                && binding
+                    .residency
+                    .as_ref()
+                    .is_none_or(|residency| residency.strong_count() != 0)
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn frame_image_group(&self, view: &wgpu::TextureView) -> Option<&wgpu::BindGroup> {
+        self.materials.iter().find_map(|(key, binding)| {
+            (key.frame_view.as_ref() == Some(view)).then_some(&binding.group)
+        })
     }
 
     pub(super) fn view(
@@ -201,21 +250,42 @@ impl ImageBindings {
         images: &MaterialImages,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let (frame_output, frame_view) = if let Some(image) = images.render_image {
+            let output = context.frame_image_output(image);
+            let (output, view) = output
+                .and_then(|output| output.native_view().map(|view| (output, view)))
+                .ok_or(WgpuRenderError::InvalidTarget(
+                    "3D material base-color image was not produced in the frame",
+                ))?;
+            (Some(output), Some(view))
+        } else {
+            (None, None)
+        };
         // Touch shared residency even when the persistent bind group is reused.
         let mut resources = Vec::with_capacity(TEXTURE_SLOTS);
-        for slot in &images.0 {
-            resources.push((self.view(context, slot.image.as_ref())?, slot.sampler));
+        for (index, slot) in images.slots.iter().enumerate() {
+            let view = if index == 0
+                && let Some(view) = frame_view
+            {
+                view.clone()
+            } else {
+                self.view(context, slot.image.as_ref())?
+            };
+            resources.push((view, slot.sampler));
         }
-        let key = std::array::from_fn(|index| {
-            let slot = &images.0[index];
-            (
-                slot.image.as_ref().map(ImageAsset::content_hash),
-                slot.sampler,
-            )
-        });
-        if let Some((group, used)) = self.materials.get_mut(&key) {
-            *used = frame;
-            return Ok(group.clone());
+        let key = MaterialKey {
+            slots: std::array::from_fn(|index| {
+                let slot = &images.slots[index];
+                (
+                    slot.image.as_ref().map(ImageAsset::content_hash),
+                    slot.sampler,
+                )
+            }),
+            frame_view: frame_view.cloned(),
+        };
+        if let Some(binding) = self.materials.get_mut(&key) {
+            binding.used = frame;
+            return Ok(binding.group.clone());
         }
         let samplers: [wgpu::Sampler; TEXTURE_SLOTS] =
             std::array::from_fn(|index| context.image_sampler(resources[index].1));
@@ -238,8 +308,15 @@ impl ImageBindings {
                 entries: &entries,
             });
         // A pathological stream of different materials cannot grow device residency indefinitely.
-        if self.materials.len() < 1024 {
-            self.materials.insert(key, (group.clone(), frame));
+        if self.materials.len() < MAX_MATERIAL_BINDINGS {
+            self.materials.insert(
+                key,
+                MaterialBinding {
+                    group: group.clone(),
+                    used: frame,
+                    residency: frame_output.map(|output| output.weak_residency()),
+                },
+            );
         }
         Ok(group)
     }

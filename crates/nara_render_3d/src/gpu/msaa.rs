@@ -29,6 +29,7 @@ pub(super) struct MsaaPipelines {
     shader: wgpu::ShaderModule,
     seeds: RenderPipelineCache<wgpu::TextureFormat>,
     resolve_depth: Option<wgpu::RenderPipeline>,
+    clear_depth: Option<wgpu::RenderPipeline>,
     clear_outline: Option<wgpu::RenderPipeline>,
 }
 
@@ -41,6 +42,7 @@ impl MsaaPipelines {
             }),
             seeds: RenderPipelineCache::new(device, 4),
             resolve_depth: None,
+            clear_depth: None,
             clear_outline: None,
         }
     }
@@ -95,6 +97,7 @@ impl MsaaPipelines {
         context: &mut RenderPassContext<'_>,
         depth: RenderTargetView<'_>,
         target: RenderTargetView<'_>,
+        preserve: bool,
     ) {
         let viewport = context.active_view().map(|view| view.viewport);
         let pipeline = self.resolve_depth.get_or_insert_with(|| {
@@ -114,7 +117,11 @@ impl MsaaPipelines {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: target.view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
+                        load: if preserve {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(0.0)
+                        },
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -129,6 +136,18 @@ impl MsaaPipelines {
         pass.draw(0..3, 0..1);
         drop(pass);
         context.record_draw_calls(1);
+    }
+
+    pub(super) fn depth_clear(&mut self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.clear_depth.get_or_insert_with(|| {
+            create_pipeline(
+                device,
+                &self.shader,
+                "fs_clear_depth",
+                None,
+                MsaaSamples::Off,
+            )
+        })
     }
 
     /// Removes the previous view's coverage only where the current opaque backdrop replaces it.

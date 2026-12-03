@@ -6,11 +6,11 @@ mod hydration;
 // Bevy derives resolve this path; Nara's ECS facade remains the actual dependency.
 use std::collections::BTreeMap;
 
-use crate::image::ImageAsset;
 use crate::material::{AlphaMode2d, SamplerDescriptor};
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
+use nara_render_core::image::ImageAsset;
 
 #[cfg(feature = "tilemap-source-hydration")]
 pub use hydration::{TilemapSourceHydrationPlugin, TilemapSourceHydrationSet};

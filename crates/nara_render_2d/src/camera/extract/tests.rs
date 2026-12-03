@@ -16,10 +16,11 @@ use nara_scene::spatial::{ChildOf, SpatialPlugin, SpatialSet, Transform2d, Visib
 use nara_window::{WindowId, WindowPlugin, WindowResolution};
 
 use super::*;
-use crate::{
+use nara_render_core::{
     ClearColor, Color, Extent2d, ExtractedViews, RenderFramePacket, RenderFrameTarget,
-    RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget, ViewMapping3d, ViewportRect,
-    build_image_render_frame_packet, build_render_frame_packet_with_world_canvas,
+    RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget, RenderViewId, ViewLoadOp,
+    ViewMapping3d, ViewportRect, build_image_render_frame_packet,
+    build_render_frame_packet_with_world_canvas,
 };
 
 fn app(window: bool) -> App {

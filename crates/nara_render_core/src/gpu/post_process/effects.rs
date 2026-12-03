@@ -451,7 +451,7 @@ impl PostProcessPass for SelectionOutline {
                 validate_mask(&view, extent, device)?;
             }
             MaskSource::FrameImage(image) => {
-                let Some(producer) = frame.image_input(*image) else {
+                let Some(producer) = frame.explicit_image_input(*image) else {
                     return Ok(None);
                 };
                 if producer.extent() != extent {

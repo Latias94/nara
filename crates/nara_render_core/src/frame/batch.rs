@@ -155,7 +155,6 @@ impl<'a> RenderFrameBuilder<'a> {
         }
 
         let mut packets = Vec::with_capacity(self.targets.len());
-        let mut packet_indices = HashMap::with_capacity(self.targets.len());
         for (destination, (views, extraction_indices)) in
             self.targets.into_iter().zip(grouped_views)
         {
@@ -171,7 +170,6 @@ impl<'a> RenderFrameBuilder<'a> {
             };
             let world_canvas = validate_geometry(target, canvas, &views)?;
             let logical_target = target.logical_id();
-            packet_indices.insert(logical_target, packets.len());
             packets.push(Some(RenderFramePacket {
                 source_generation: self.source,
                 frame_index: self.index,
@@ -181,59 +179,87 @@ impl<'a> RenderFrameBuilder<'a> {
                 views: views.into(),
                 extraction_indices: Some(extraction_indices.into()),
                 image_inputs: Arc::default(),
+                explicit_image_inputs: Arc::default(),
                 image_input_packets: Arc::default(),
                 world_canvas,
                 captured_time: self.views.captured_time(),
             }));
         }
-        let mut successors = vec![Vec::new(); packets.len()];
-        let mut inputs = vec![Vec::new(); packets.len()];
-        let index_for = |target| {
-            packet_indices
-                .get(&target)
-                .copied()
-                .ok_or(RenderFramePacketError::MissingTarget { target })
-        };
-        for dependency in self.dependencies {
-            let target = dependency.consumer.canonical(self.primary);
-            if !target_indices.contains_key(&target) {
-                return Err(RenderFramePacketError::MissingTarget { target });
+        let dependencies = self.dependencies.into_iter().map(|mut dependency| {
+            dependency.consumer = dependency.consumer.canonical(self.primary);
+            if !target_indices.contains_key(&dependency.consumer) {
+                return Err(RenderFramePacketError::MissingTarget {
+                    target: dependency.consumer,
+                });
             }
-            let producer = index_for(RenderTarget::Image(dependency.producer))?;
-            let Some(&consumer) = packet_indices.get(&target) else {
-                continue;
-            };
-            let RenderFrameTarget::Image(image) = packets[producer].as_ref().unwrap().target else {
-                unreachable!("producer is an image target");
-            };
-            if !inputs[consumer].contains(&image) {
-                inputs[consumer].push(image);
-                successors[producer].push(consumer);
-            }
-        }
-        let order = topological_order(&successors, inputs.iter().map(Vec::len).collect()).map_err(
-            |cycle| RenderFramePacketError::TargetCycle {
-                targets: cycle
-                    .into_iter()
-                    .map(|index| packets[index].as_ref().unwrap().logical_target)
-                    .collect(),
-            },
-        )?;
+            Ok(dependency)
+        });
+        let order = order_target_dependencies(packets.iter().flatten(), dependencies)?;
         Ok(RenderFrame(
             order
                 .into_iter()
-                .map(|index| {
-                    let mut packet = packets[index]
+                .map(|(index, inputs)| {
+                    packets[index]
                         .take()
-                        .expect("each target occurs once in the order");
-                    let inputs = std::mem::take(&mut inputs[index]);
-                    packet.image_inputs = inputs.iter().map(|input| input.image()).collect();
-                    packet.image_input_packets = inputs.into();
-                    packet
+                        .expect("each target occurs once in the order")
+                        .with_explicit_image_inputs(inputs)
                 })
                 .collect(),
         ))
     }
+}
+
+/// Resolves both packet-declared and renderer-discovered reads using the same target graph.
+pub(crate) fn order_target_dependencies<'a>(
+    packets: impl Iterator<Item = &'a RenderFramePacket>,
+    dependencies: impl IntoIterator<Item = Result<RenderTargetDependency, RenderFramePacketError>>,
+) -> Result<Vec<(usize, Vec<RenderImagePacket>)>, RenderFramePacketError> {
+    let packets: Vec<_> = packets.collect();
+    let indices: HashMap<_, _> = packets
+        .iter()
+        .enumerate()
+        .map(|(index, packet)| (packet.target.logical_id(), index))
+        .collect();
+    let mut successors = vec![Vec::new(); packets.len()];
+    let mut inputs = vec![Vec::new(); packets.len()];
+    let declared = packets.iter().flat_map(|packet| {
+        let consumer = packet.target.logical_id();
+        packet
+            .image_inputs()
+            .iter()
+            .map(move |&producer| Ok(RenderTargetDependency { producer, consumer }))
+    });
+    for dependency in declared.chain(dependencies) {
+        let dependency = dependency?;
+        let target = RenderTarget::Image(dependency.producer);
+        let &producer = indices
+            .get(&target)
+            .ok_or(RenderFramePacketError::MissingTarget { target })?;
+        let Some(&consumer) = indices.get(&dependency.consumer) else {
+            // A declared window may be suspended or have no active views.
+            continue;
+        };
+        let RenderFrameTarget::Image(image) = packets[producer].target else {
+            unreachable!("a producer always names an image target");
+        };
+        if !inputs[consumer].contains(&image) {
+            inputs[consumer].push(image);
+            successors[producer].push(consumer);
+        }
+    }
+    let order =
+        topological_order(&successors, inputs.iter().map(Vec::len).collect()).map_err(|cycle| {
+            RenderFramePacketError::TargetCycle {
+                targets: cycle
+                    .into_iter()
+                    .map(|index| packets[index].target.logical_id())
+                    .collect(),
+            }
+        })?;
+    Ok(order
+        .into_iter()
+        .map(|index| (index, std::mem::take(&mut inputs[index])))
+        .collect())
 }
 
 #[cfg(test)]

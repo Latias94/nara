@@ -9,12 +9,12 @@ use nara::{
         image::SamplerDescriptor,
     },
     prelude::*,
-    render_wgpu::{GpuContext, RenderInput, Renderer},
-    render2d::{
+    render_core::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImagePacket, ViewportRect,
-        build_image_render_frame_packet, gpu::SpriteTilePass, image::ImagePreparePlugin,
-        sprite_render::SpriteRenderPlugin,
+        build_image_render_frame_packet, image::ImagePreparePlugin,
     },
+    render_wgpu::{GpuContext, RenderInput, Renderer},
+    render2d::{gpu::SpriteTilePass, sprite_render::SpriteRenderPlugin},
     scene::{
         authoring::{SceneDocument, SceneEntity, SpriteSource},
         cook::cook_flattened_scene,

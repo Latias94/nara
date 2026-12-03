@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::Extent2d;
 
@@ -51,6 +51,13 @@ impl WgpuImageOutput {
 
     pub fn native_view(&self) -> Option<&wgpu::TextureView> {
         self.target().map(|target| target.view)
+    }
+
+    /// Tracks the physical view across pool checkouts without retaining a texture lease.
+    /// The token expires when the texture is discarded or evicted from the pool.
+    #[must_use]
+    pub fn weak_residency(&self) -> Weak<()> {
+        self.0.weak_residency()
     }
 }
 

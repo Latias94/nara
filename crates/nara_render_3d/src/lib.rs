@@ -13,6 +13,7 @@ pub mod material;
 mod model_scene;
 pub mod picking;
 mod reflection_probe;
+mod render_feature;
 mod skin;
 pub mod vfx;
 
@@ -23,7 +24,7 @@ pub use camera_rig::{CameraRig3dPlugin, FlyCamera3d, OrbitCamera3d, SpringArmCam
 pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError};
 pub use fog::{Fog3d, FogMode3d};
-pub use gpu::Gpu3dPass;
+pub use gpu::{Gpu3dPass, Render3dShared};
 pub use gtao::GtaoSettings;
 pub use material::{Material3d, Material3dShaderError};
 pub use model_scene::{
@@ -33,6 +34,9 @@ pub use model_scene::{
 pub use nara_scene::components::MeshColliderMode;
 pub use picking::{Pickable3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin};
 pub use reflection_probe::ReflectionProbe3d;
+pub use render_feature::{
+    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
+};
 pub use skin::{MeshSkin3d, MeshSkinError};
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};

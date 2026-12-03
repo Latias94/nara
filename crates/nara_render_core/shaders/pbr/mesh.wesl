@@ -1,6 +1,6 @@
 import package::core::math::unit;
 import package::pbr::bindings::{
-    SHADING_AMBIENT_OCCLUSION, SHADING_LIT, SHADING_NORMALS, SHADING_UNLIT, SurfaceData, base_image,
+    MATERIAL_UNLIT, SHADING_AMBIENT_OCCLUSION, SHADING_LIT, SHADING_NORMALS, SHADING_UNLIT, SurfaceData, base_image,
     base_sampler, draws, emissive_image, emissive_sampler, lights, metal_rough_image,
     metal_rough_sampler, normal_image, normal_sampler, occlusion_image, occlusion_sampler,
     surfaces, view,
@@ -84,7 +84,7 @@ fn shade(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, opaque
 fn shade_lit(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, visibility: f32, g: MaterialGradients) -> vec3f {
     let geometric = geometric_normal(g);
     let base_normal = facing_normal(input, front, geometric);
-    if surface.flags.w != 0u {
+    if (surface.flags.w & MATERIAL_UNLIT) != 0u {
         let unlit = MaterialInput(input.world, base_normal, input.uv0, input.uv1, base, base, 1.0, 0.0);
         return apply_fog(material_color(unlit), input.world);
     }

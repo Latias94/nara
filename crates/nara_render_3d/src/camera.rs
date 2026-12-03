@@ -4,13 +4,13 @@ use nara_app::{App, CoreStage, PluginError};
 use nara_core::{Color, Mat4, Ray3d, Vec2, camera::rh::proj::directx};
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, SystemParam,
-    bevy_ecs::{error::BevyError, lifecycle::HookContext, world::DeferredWorld},
+    bevy_ecs::error::BevyError,
 };
 use nara_render_core::{
-    ExtractedView, RenderImageTargets, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-    ViewMapping3d, ViewportRect, WorldCanvas,
+    ExtractedView, RenderImageTargets, RenderTarget, ViewDimension, ViewMapping3d, ViewportRect,
+    WorldCanvas,
     runtime_integration::RenderExtractSet,
-    view::{AdditionalViews, orthographic_half_extents, resolve_viewport},
+    view::{AdditionalViews, CameraViewIdentity, orthographic_half_extents, resolve_viewport},
     viewport_physical_to_clip,
 };
 use nara_scene::spatial::{
@@ -141,13 +141,9 @@ impl Projection3d {
         viewport: ViewportRect,
         fixed_aspect: Option<f32>,
     ) -> Option<ViewMapping3d> {
-        let determinant = world_from_camera.determinant();
-        if !world_from_camera.is_finite() || !determinant.is_finite() || determinant == 0.0 {
-            return None;
-        }
-        ViewMapping3d::new(
-            self.projection_matrix_for_aspect(viewport, fixed_aspect)?
-                * world_from_camera.inverse(),
+        ViewMapping3d::from_camera(
+            world_from_camera,
+            self.projection_matrix_for_aspect(viewport, fixed_aspect)?,
         )
     }
 }
@@ -195,8 +191,8 @@ impl CameraShading3d {
 
 /// A 3D scene camera using the entity's completed [`GlobalTransform3d`].
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
-#[require(Transform3d, CameraViewIdentity)]
-#[component(on_remove = retire_view_identity)]
+#[require(Transform3d, CameraIdentity)]
+#[component(on_remove = CameraIdentity::retire)]
 pub struct Camera3d {
     /// Disabled cameras remain queryable and do not submit views.
     pub enabled: bool,
@@ -256,16 +252,7 @@ impl Camera3d {
     }
 }
 
-#[derive(Default, Component)]
-#[component(clone_behavior = Ignore)]
-struct CameraViewIdentity(Option<RenderViewId>);
-
-fn retire_view_identity(mut world: DeferredWorld<'_>, context: HookContext) {
-    // Removing a camera can leave its required components on the same entity.
-    if let Some(mut identity) = world.get_mut::<CameraViewIdentity>(context.entity) {
-        identity.0 = None;
-    }
-}
+type CameraIdentity = CameraViewIdentity<Camera3d>;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<AdditionalViews>()?.add_systems(
@@ -297,7 +284,7 @@ struct CameraExtraction<'w, 's> {
             &'static Camera3d,
             &'static GlobalTransform3d,
             &'static InheritedVisibility,
-            &'static mut CameraViewIdentity,
+            &'static mut CameraIdentity,
         ),
     >,
 }
@@ -314,7 +301,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     let primary_window = scene.primary_window.as_deref().map(|resource| resource.0);
     let canvas = scene.canvas.as_deref().copied();
     let captured = scene.views.capture(ViewDimension::ThreeD, |views| {
-        for (entity, camera, global, visibility, mut identity) in &mut scene.cameras {
+        for (entity, camera, global, visibility, identity) in &mut scene.cameras {
             if !camera.enabled || !visibility.get() {
                 continue;
             }
@@ -331,25 +318,17 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
             let mapping = camera
                 .view_mapping(global.matrix(), viewport)
                 .ok_or(CameraExtractionError::InvalidMapping { entity })?;
-            let id = if let Some(id) = identity.0 {
-                id
-            } else {
-                let id = RenderViewId::try_acquire()
-                    .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
-                identity.0 = Some(id);
-                id
-            };
-            views.push(ExtractedView {
+            let id = CameraIdentity::acquire(identity)
+                .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
+            views.push(ExtractedView::from_camera(
                 id,
-                camera_entity: entity,
-                target: camera.target,
+                entity,
+                camera.target,
                 viewport,
-                mapping: mapping.into(),
-                order: camera.order,
-                load: camera
-                    .clear_color
-                    .map_or(ViewLoadOp::Load, ViewLoadOp::Clear),
-            });
+                mapping,
+                camera.order,
+                camera.clear_color,
+            ));
         }
         Ok::<_, CameraExtractionError>(())
     });

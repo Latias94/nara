@@ -1,11 +1,11 @@
 //! Code-first sprites and texture regions.
 
 // Bevy derives resolve this path; Nara's ECS facade remains the actual dependency.
-use crate::image::ImageAsset;
 use crate::material::{AlphaMode2d, SamplerDescriptor};
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
+use nara_render_core::image::ImageAsset;
 
 #[cfg(feature = "sprite-source-hydration")]
 mod hydration;

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{any::Any, collections::HashMap, sync::Arc};
 
 use nara_asset::{
     Handle,
@@ -60,7 +60,7 @@ pub trait RenderPass {
 }
 
 /// Draws one world view into the scene raster before post-processing and overlays.
-pub trait RenderViewPass {
+pub trait RenderViewPass: Any {
     /// Advances frame-local state after the renderer accepts the batch for recording.
     fn begin_frame(&mut self) {}
 
@@ -81,8 +81,28 @@ pub trait RenderViewPass {
         self.prepare(world, frame);
     }
 
+    /// Declares same-submission image reads inferred from this destination's draw data.
+    /// Runs before graph planning. The resolved inputs are available during planning and
+    /// through [`RenderPassContext::frame_image`] when recording.
+    fn frame_image_reads(
+        &mut self,
+        _world: &World,
+        _frame: &RenderFramePacket,
+        _device: &wgpu::Device,
+        _has_consumer: &dyn Fn(&'static str) -> bool,
+        _read: &mut dyn FnMut(Handle<RenderImage2d>),
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
     /// Requests a linear HDR scene attachment after preparation for destinations that inherit post-processing.
     fn needs_hdr(&self) -> bool {
+        false
+    }
+
+    /// Requires a linear HDR scene attachment even on targets with effects disabled.
+    /// Those targets preserve their channels through a direct output blit.
+    fn requires_linear_scene(&self) -> bool {
         false
     }
 
@@ -150,6 +170,12 @@ impl RenderPassRegistry {
 
     pub(super) fn view_renderer(&self, dimension: ViewDimension) -> Option<&dyn RenderViewPass> {
         self.views.get(&dimension).map(Box::as_ref)
+    }
+
+    /// Accesses a registered view renderer to configure its extensions in place.
+    pub fn view_pass_mut<P: RenderViewPass>(&mut self, dimension: ViewDimension) -> Option<&mut P> {
+        let pass: &mut dyn Any = self.views.get_mut(&dimension)?.as_mut();
+        pass.downcast_mut()
     }
 
     pub(super) fn view_overlays(
@@ -228,14 +254,6 @@ impl RenderPassRegistry {
             .iter()
             .enumerate()
             .map(|(index, (id, stage, pass))| (index, *id, *stage, pass.as_ref()))
-    }
-
-    pub(super) fn has_shared_transient_consumer(
-        &self,
-        frame: &RenderFramePacket,
-        label: &'static str,
-    ) -> bool {
-        has_shared_transient_consumer(&self.post_process, frame, label)
     }
 
     pub(super) fn record_post_process(
@@ -323,9 +341,15 @@ impl RenderPassRegistry {
         }
     }
 
-    pub(super) fn prepare_views(&mut self, world: &World, frame: &RenderFramePacket) -> bool {
+    pub(super) fn prepare_views(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        shared_consumers: &[&'static str],
+    ) -> bool {
         let mut needs_hdr = false;
-        let has_consumer = |label| has_shared_transient_consumer(&self.post_process, frame, label);
+        let has_consumer = |label| shared_consumers.contains(&label);
+        let inherits_effects = frame.post_process_mode() == crate::PostProcessMode::Inherit;
         for (dimension, pass) in &mut self.views {
             if frame
                 .views()
@@ -333,10 +357,39 @@ impl RenderPassRegistry {
                 .any(|view| view.dimension() == *dimension)
             {
                 pass.prepare_with_shared_transients(world, frame, &has_consumer);
-                needs_hdr |= pass.needs_hdr();
+                needs_hdr |= pass.requires_linear_scene() || inherits_effects && pass.needs_hdr();
             }
         }
         needs_hdr
+    }
+
+    pub(super) fn frame_image_reads(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        device: &wgpu::Device,
+        mut read: impl FnMut(Handle<RenderImage2d>),
+    ) -> Result<(), WgpuRenderError> {
+        let extent = frame
+            .world_canvas()
+            .map_or(frame.target().extent(), |canvas| canvas.extent());
+        let has_consumer = |label| {
+            frame.post_process_mode() == crate::PostProcessMode::Inherit
+                && self.post_process.iter().any(|(_, _, pass)| {
+                    pass.required_view_transients().contains(&label)
+                        && !matches!(pass.plan(world, frame, extent, device), Ok(None))
+                })
+        };
+        for (dimension, pass) in &mut self.views {
+            if frame
+                .views()
+                .iter()
+                .any(|view| view.dimension() == *dimension)
+            {
+                pass.frame_image_reads(world, frame, device, &has_consumer, &mut read)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn begin_frame(&mut self) {
@@ -474,17 +527,6 @@ impl RenderPassRegistry {
             .chain(self.view_overlays.iter_mut().map(|(_, _, pass)| pass))
             .filter_map(|pass| pass.presentation_hook())
     }
-}
-
-fn has_shared_transient_consumer(
-    passes: &[(PassId, PostProcessStage, Box<dyn PostProcessPass>)],
-    frame: &RenderFramePacket,
-    label: &'static str,
-) -> bool {
-    frame.post_process_mode() == crate::PostProcessMode::Inherit
-        && passes
-            .iter()
-            .any(|(_, _, pass)| pass.required_view_transients().contains(&label))
 }
 
 /// GPU resources reused by all passes on a renderer.
@@ -650,14 +692,17 @@ impl<'a> RenderPassContext<'a> {
     }
 
     pub fn frame_image(&self, image: Handle<RenderImage2d>) -> Option<&'a wgpu::TextureView> {
+        self.frame_image_output(image)?.native_view()
+    }
+
+    /// Borrows a declared image output, including its physical pool residency for binding caches.
+    pub fn frame_image_output(&self, image: Handle<RenderImage2d>) -> Option<&'a WgpuImageOutput> {
         if !self.frame.image_inputs().contains(&image) {
             return None;
         }
         self.frame_images
             .iter()
-            .find(|(packet, _)| packet.image() == image)?
-            .1
-            .native_view()
+            .find_map(|(packet, output)| (packet.image() == image).then_some(output))
     }
 
     pub fn sampled_image(

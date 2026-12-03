@@ -97,6 +97,10 @@ impl ViewBatches {
         self.shading == CameraShading3d::Lit && !self.is_empty()
     }
 
+    pub(super) fn has_decal_receivers(&self, after_opaque: bool) -> bool {
+        self.shading == CameraShading3d::Lit && (!self.opaque().is_empty() || after_opaque)
+    }
+
     pub(super) fn opaque(&self) -> &[DrawBatch] {
         &self.batches[..self.transparent]
     }

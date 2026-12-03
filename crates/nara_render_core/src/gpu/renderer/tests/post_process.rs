@@ -348,7 +348,7 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
                     // the next render polls WGPU.
                     let mut work = WgpuNativeWorkStats::default();
                     let plan = renderer
-                        .compile_frame_plan(&world, &input, WgpuImageOutput::FORMAT, input.hdr)
+                        .compile_frame_plan(&world, &input, WgpuImageOutput::FORMAT)
                         .unwrap();
                     intermediate_leases.extend(plan.frame.graph.slot_descriptors().iter().map(
                         |&descriptor| {

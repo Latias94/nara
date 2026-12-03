@@ -1,6 +1,6 @@
 use nara_core::Vec3;
 use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
-use nara_render_core::{Extent2d, RenderImage2d, RenderImagePacket};
+use nara_render_core::{Extent2d, RenderImage2d, RenderImagePacket, ViewLoadOp};
 use nara_scene::spatial::{ChildOf, Spatial3dPlugin, SpatialSet, Visibility};
 use nara_window::{WindowId, WindowResolution};
 

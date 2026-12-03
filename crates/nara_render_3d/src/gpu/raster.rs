@@ -1,9 +1,11 @@
 use nara_render_core::gpu::{GraphPass, RenderPassContext, RenderTargetView, WgpuRenderError};
 
-use crate::{CameraShading3d, MsaaSamples};
+use crate::{
+    CameraShading3d, MsaaSamples, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
+};
 
 use super::{
-    DeviceData, DrawPass, ViewRecord, begin_depth_pass, color_load, ibl::IblBindings,
+    DeviceData, DrawPass, ViewRecord, begin_depth_pass_with_load, color_load, ibl::IblBindings,
     pipeline::DEPTH_FORMAT, scene::Background, schedule, set_viewport, vfx::VfxDraws,
 };
 
@@ -17,6 +19,7 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
+        clear: Option<&wgpu::RenderPipeline>,
     ) -> Result<(), WgpuRenderError> {
         let batches = record.batches.opaque();
         let depth = graph.write(0)?.target;
@@ -32,11 +35,22 @@ impl DeviceData {
                 record.batches.shading == CameraShading3d::Wireframe,
             ),
         )?;
-        let mut pass = begin_depth_pass(context.encoder, "nara_3d_depth_prepass", depth.view);
+        let load = if clear.is_some() {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(0.0)
+        };
+        let mut pass =
+            begin_depth_pass_with_load(context.encoder, "nara_3d_depth_prepass", depth.view, load);
         set_viewport(&mut pass, record.view.viewport);
+        let mut draws = 0;
+        if let Some(pipeline) = clear {
+            pass.set_pipeline(pipeline);
+            pass.draw(0..3, 0..1);
+            draws += 1;
+        }
         pass.set_bind_group(0, &view, &[]);
         pass.set_bind_group(1, &record.data.geometry, &[]);
-        let mut draws = 0;
         for (command, batch) in self.commands.iter().zip(batches) {
             draws += command.draw(&mut pass, record.scene, batch.instances.clone(), None);
         }
@@ -62,7 +76,8 @@ impl DeviceData {
         } else {
             wgpu::LoadOp::Load
         };
-        let attachments = ColorAttachments::new(graph, record.samples == MsaaSamples::X4, load)?;
+        let attachments =
+            ColorAttachments::new(graph, record.samples == MsaaSamples::X4, load, false)?;
         self.prepare_commands(context, record, batches, DrawPass::Outline(record.samples))?;
         let mut pass = attachments.begin(context.encoder, "nara_3d_outline_mask");
         set_viewport(&mut pass, record.view.viewport);
@@ -78,16 +93,22 @@ impl DeviceData {
         Ok(())
     }
 
-    pub(super) fn record_opaque(
+    pub(super) fn record_opaque<'a>(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        record: ViewRecord<'_>,
+        record: ViewRecord<'a>,
         graph: GraphPass<'_>,
+        feature_view: impl FnOnce(wgpu::TextureFormat) -> RenderFeature3dView<'a>,
+        features: &mut [Box<dyn RenderFeature3d>],
     ) -> Result<(), WgpuRenderError> {
         let attachments = ColorAttachments::new(
             graph,
-            record.samples == MsaaSamples::X4 && !record.transparent && !record.decals,
+            record.samples == MsaaSamples::X4
+                && !record.transparent
+                && !record.after_transparent
+                && !record.decals,
             color_load(record.view.load),
+            !features.is_empty(),
         )?;
         let wireframe = record.batches.shading == CameraShading3d::Wireframe;
         let mut sky = None;
@@ -123,6 +144,7 @@ impl DeviceData {
                 .data
                 .depth_view(context.device, &self.pipelines, record.view.id)?,
         };
+        let feature_view = (!features.is_empty()).then(|| feature_view(attachments.color.format));
         self.record_color(
             context,
             record,
@@ -132,6 +154,7 @@ impl DeviceData {
                 sky.as_ref()
                     .map(|(pipeline, bindings)| (pipeline, bindings)),
             ),
+            feature_view.map(|view| (features, view)),
         )?;
         self.color_bindings = record.transparent.then_some(bindings);
         Ok(())
@@ -197,14 +220,19 @@ impl DeviceData {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "3D transparent pass requires its opaque pass bindings",
             ))?;
-        let attachments =
-            ColorAttachments::new(graph, record.samples == MsaaSamples::X4, wgpu::LoadOp::Load)?;
+        let attachments = ColorAttachments::new(
+            graph,
+            record.samples == MsaaSamples::X4 && !record.after_transparent,
+            wgpu::LoadOp::Load,
+            false,
+        )?;
         self.record_color(
             context,
             record,
             attachments,
             &bindings,
             ColorLayer::Transparent(vfx),
+            None,
         )
     }
 
@@ -215,6 +243,7 @@ impl DeviceData {
         attachments: ColorAttachments<'_>,
         bindings: &wgpu::BindGroup,
         mut layer: ColorLayer<'_>,
+        mut features: Option<(&mut [Box<dyn RenderFeature3d>], RenderFeature3dView<'_>)>,
     ) -> Result<(), WgpuRenderError> {
         let (batches, label) = match &layer {
             ColorLayer::Opaque(_) => (record.batches.opaque(), "nara_3d_opaque_sky"),
@@ -227,6 +256,9 @@ impl DeviceData {
             DrawPass::Scene(attachments.color.format, record.samples)
         };
         self.prepare_commands(context, record, batches, draw_pass)?;
+        if let Some((features, view)) = &mut features {
+            prepare_features(context, view, features)?;
+        }
         let mut pass = attachments.begin(context.encoder, label);
         set_viewport(&mut pass, record.view.viewport);
         let mut draws = 0;
@@ -266,6 +298,9 @@ impl DeviceData {
         } else {
             0
         };
+        if let Some((features, view)) = features {
+            record_features(&mut pass, &view, features)?;
+        }
         drop(pass);
         context.record_draw_calls(draws);
         self.commands.clear();
@@ -280,6 +315,45 @@ impl DeviceData {
     }
 }
 
+pub(super) fn record_after_transparent<'a>(
+    context: &mut RenderPassContext<'_>,
+    graph: GraphPass<'_>,
+    samples: MsaaSamples,
+    feature_view: impl FnOnce(wgpu::TextureFormat) -> RenderFeature3dView<'a>,
+    features: &mut [Box<dyn RenderFeature3d>],
+) -> Result<(), WgpuRenderError> {
+    let attachments =
+        ColorAttachments::new(graph, samples == MsaaSamples::X4, wgpu::LoadOp::Load, true)?;
+    let view = feature_view(attachments.color.format);
+    prepare_features(context, &view, features)?;
+    let mut pass = attachments.begin(context.encoder, "nara_3d_after_transparent");
+    record_features(&mut pass, &view, features)
+}
+
+fn prepare_features(
+    context: &mut RenderPassContext<'_>,
+    view: &RenderFeature3dView<'_>,
+    features: &mut [Box<dyn RenderFeature3d>],
+) -> Result<(), WgpuRenderError> {
+    let mut gpu = RenderFeature3dPrepare { context };
+    for feature in features {
+        feature.prepare(view, &mut gpu)?;
+    }
+    Ok(())
+}
+
+fn record_features(
+    pass: &mut wgpu::RenderPass<'_>,
+    view: &RenderFeature3dView<'_>,
+    features: &mut [Box<dyn RenderFeature3d>],
+) -> Result<(), WgpuRenderError> {
+    for feature in features {
+        set_viewport(pass, view.viewport);
+        feature.record(view, pass)?;
+    }
+    Ok(())
+}
+
 enum ColorLayer<'a> {
     Opaque(Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>),
     Transparent(Option<VfxDraws<'a>>),
@@ -289,6 +363,7 @@ struct ColorAttachments<'a> {
     color: RenderTargetView<'a>,
     resolve: Option<&'a wgpu::TextureView>,
     depth: &'a wgpu::TextureView,
+    depth_write: bool,
     load: wgpu::LoadOp<wgpu::Color>,
 }
 
@@ -297,6 +372,7 @@ impl<'a> ColorAttachments<'a> {
         graph: GraphPass<'a>,
         resolve: bool,
         load: wgpu::LoadOp<wgpu::Color>,
+        depth_write: bool,
     ) -> Result<Self, WgpuRenderError> {
         Ok(Self {
             color: graph.write(0)?.target,
@@ -304,7 +380,14 @@ impl<'a> ColorAttachments<'a> {
                 .then(|| graph.write(1))
                 .transpose()?
                 .map(|texture| texture.target.view),
-            depth: graph.read(0)?.target.view,
+            depth: if depth_write {
+                graph.write(1 + usize::from(resolve))?
+            } else {
+                graph.read(0)?
+            }
+            .target
+            .view,
+            depth_write,
             load,
         })
     }
@@ -331,7 +414,10 @@ impl<'a> ColorAttachments<'a> {
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: self.depth,
-                depth_ops: None,
+                depth_ops: self.depth_write.then_some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
                 stencil_ops: None,
             }),
             ..Default::default()

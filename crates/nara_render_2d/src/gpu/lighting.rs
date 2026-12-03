@@ -2,10 +2,11 @@ use std::{collections::VecDeque, mem::size_of};
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::{
+use nara_render_core::{
     ExtractedView, MAX_VIEWS_PER_TARGET, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
-    lighting::{LightingSnapshot2d, MAX_LIGHT_OCCLUDERS, MAX_POINT_LIGHTS},
 };
+
+use crate::lighting::{LightingSnapshot2d, MAX_LIGHT_OCCLUDERS, MAX_POINT_LIGHTS};
 
 use super::{RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError};
 use nara_render_core::gpu::premultiplied_clear_color;

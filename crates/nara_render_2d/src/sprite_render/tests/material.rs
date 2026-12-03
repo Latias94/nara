@@ -269,7 +269,7 @@ fn offscreen_multitexture_extraction_preserves_diagnostics_with_two_or_zero_view
     runtime.drive(Duration::ZERO).unwrap();
 
     let world = runtime.world();
-    assert!(world.resource::<crate::ExtractedViews>().is_empty());
+    assert!(world.resource::<ExtractedViews>().is_empty());
     assert!(world.resource::<QueuedSpriteItems>().is_empty());
     let stats = world.resource::<SpriteRenderStats>();
     assert_eq!(stats.queued_items, 0);
@@ -298,9 +298,9 @@ fn two_visible_views_retain_exact_multitexture_captures_after_successor_and_owne
         ("accent".to_owned(), accent),
         ("palette".to_owned(), palette),
     ]);
-    let mut views = crate::ExtractedViews::default();
+    let mut views = ExtractedViews::default();
     let mut excluded = test_view();
-    excluded.mapping = crate::ViewMapping2d::orthographic(
+    excluded.mapping = ViewMapping2d::orthographic(
         nara_core::Mat3::from_translation(Vec2::splat(1_000.0)),
         100.0,
         excluded.viewport,
@@ -310,7 +310,7 @@ fn two_visible_views_retain_exact_multitexture_captures_after_successor_and_owne
     views.push(excluded);
     views.push(test_view());
     let mut shifted = test_view();
-    shifted.mapping = crate::ViewMapping2d::orthographic(
+    shifted.mapping = ViewMapping2d::orthographic(
         nara_core::Mat3::from_translation(Vec2::new(5.0, -5.0)),
         100.0,
         shifted.viewport,
@@ -513,7 +513,7 @@ fn retained_generations_values_and_image_versions_remain_distinct_batch_inputs()
         .unwrap();
     let mut extracted = ExtractedSprites::default();
     let mut sprite = placeholder_extracted_sprite();
-    let mut views = crate::ExtractedViews::default();
+    let mut views = ExtractedViews::default();
     views.push(test_view());
     let mut images = Assets::<ImageAsset>::default();
     let mut states = AssetStates::default();

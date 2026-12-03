@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use crate::image::{ImageContentHash, PreparedImageSnapshot};
 use crate::material::SamplerDescriptor;
 use nara_render_core::gpu::{
     RenderPassContext, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
+use nara_render_core::image::{ImageContentHash, PreparedImageSnapshot};
 
 const MAX_CACHED_IMAGES: usize = 1024;
 

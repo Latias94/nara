@@ -2,9 +2,9 @@
 
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
-use crate::image::ImageAsset;
 use nara_asset::{AssetPath, Handle};
 use nara_ecs::{Component, Resource};
+use nara_render_core::image::ImageAsset;
 #[cfg(feature = "shader-wesl")]
 use nara_render_core::shader::{LoweredWesl, WeslSource, lower_wesl};
 

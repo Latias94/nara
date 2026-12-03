@@ -44,10 +44,10 @@ mod native {
         GpuContext, GpuFrameResources, WgpuNativeWorkStats, begin_color_pass,
     };
 
-    use crate::{
+    use crate::lighting::Lighting2d;
+    use nara_render_core::{
         Color, Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
         RenderImagePacket, RenderTarget, ViewLoadOp, build_image_render_frame_packet,
-        lighting::Lighting2d,
     };
 
     use super::*;

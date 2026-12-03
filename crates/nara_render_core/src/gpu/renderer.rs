@@ -5,7 +5,8 @@ use nara_window::WindowId;
 
 use crate::{
     ClearColor, Color, Extent2d, PostProcessMode, RenderFrame, RenderFramePacket,
-    RenderFrameTarget, RenderImagePacket, ViewDimension, ViewLoadOp,
+    RenderFrameTarget, RenderImagePacket, RenderTargetDependency, ViewDimension, ViewLoadOp,
+    frame::order_target_dependencies,
 };
 
 use super::{
@@ -86,6 +87,10 @@ impl RenderInput {
     #[must_use]
     pub const fn post_process(&self) -> PostProcess2d {
         self.post_process
+    }
+
+    pub(super) const fn hdr(&self) -> Option<HdrSettings> {
+        self.hdr
     }
 }
 
@@ -384,15 +389,13 @@ impl Renderer {
         world: &World,
         frame: &RenderInput,
         format: wgpu::TextureFormat,
-        hdr: Option<HdrSettings>,
     ) -> Result<TargetPlan, WgpuRenderError> {
         let (declaration, hdr) = FrameDeclaration::new(
             world,
             frame,
             self.context.device(),
             format,
-            hdr,
-            &self.passes,
+            &mut self.passes,
         )?;
         if let Some(plan) = self
             .plans
@@ -428,14 +431,8 @@ impl Renderer {
         };
         let mut plans = Vec::with_capacity(jobs.len());
         for &(frame, target) in jobs {
-            let packet = frame.packet();
-            let needs_hdr = self.passes.prepare_views(world, packet);
-            let hdr = frame.hdr.or_else(|| {
-                (needs_hdr && packet.post_process_mode() == PostProcessMode::Inherit)
-                    .then(HdrSettings::default)
-            });
             let format = target.map_or(WgpuImageOutput::FORMAT, |target| target.format);
-            let plan = self.compile_frame_plan(world, frame, format, hdr)?;
+            let plan = self.compile_frame_plan(world, frame, format)?;
             leases.include_target(plan.frame.graph.slot_descriptors());
             if leases.count > TextureCache::MAX_ACTIVE {
                 return Err(WgpuRenderError::Capacity("render frame texture leases"));
@@ -558,15 +555,13 @@ impl Renderer {
                         self.passes
                             .record_post_process(index, world, &mut context, pass)?;
                     }
-                    FrameNode::Canvas => {
+                    FrameNode::BlitScene => {
                         context.set_node(pass.write(0)?.target, None, None, None);
-                        if let Some(canvas) = frame.packet.world_canvas() {
-                            self.canvas.composite(
-                                &mut context,
-                                pass.read(0)?.target.view,
-                                canvas,
-                            )?;
-                        }
+                        self.canvas.composite(
+                            &mut context,
+                            pass.read(0)?.target.view,
+                            frame.packet.world_canvas(),
+                        )?;
                     }
                     FrameNode::Overlay(overlay) => {
                         context.set_node(pass.write(0)?.target, None, None, Some(pass));
@@ -591,6 +586,17 @@ impl Renderer {
         prepare_overlays: bool,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
         self.check_errors()?;
+        let ordered_inputs = self.resolve_frame_images(world, jobs)?;
+        let reordered_jobs;
+        let jobs = if let Some(inputs) = &ordered_inputs {
+            reordered_jobs = inputs
+                .iter()
+                .map(|(index, input)| (input, jobs[*index].1))
+                .collect::<Vec<_>>();
+            &reordered_jobs[..]
+        } else {
+            jobs
+        };
         let outputs = jobs.iter().filter(|(_, target)| target.is_none()).count();
         if outputs > TextureCache::MAX_ACTIVE {
             return Err(WgpuRenderError::Capacity("render frame texture leases"));
@@ -663,7 +669,11 @@ impl Renderer {
                     self.passes.prepare(world, frame.packet());
                 }
                 // Rebuild the recording snapshot after the pass frame hooks. Use the frozen graph.
-                self.passes.prepare_views(world, frame.packet());
+                self.passes.prepare_views(
+                    world,
+                    frame.packet(),
+                    plan.frame.declaration.shared_consumers(),
+                );
                 let (world_instances, draw_calls) =
                     self.record_target(world, frame, target, plan, &mut images, &mut recording)?;
                 targets.push(TargetReport {
@@ -737,5 +747,41 @@ impl Renderer {
             report: rendered?,
             images,
         })
+    }
+
+    fn resolve_frame_images(
+        &mut self,
+        world: &World,
+        jobs: &[(&RenderInput, Option<RenderTargetView<'_>>)],
+    ) -> Result<Option<Vec<(usize, RenderInput)>>, WgpuRenderError> {
+        let mut reads = Vec::new();
+        for (input, _) in jobs {
+            let frame = input.packet();
+            let consumer = frame.target().logical_id();
+            self.passes
+                .frame_image_reads(world, frame, self.context.device(), |producer| {
+                    let dependency = RenderTargetDependency { producer, consumer };
+                    if !reads.contains(&dependency) {
+                        reads.push(dependency);
+                    }
+                })?;
+        }
+        if reads.is_empty() {
+            return Ok(None);
+        }
+        let order = order_target_dependencies(
+            jobs.iter().map(|(input, _)| input.packet()),
+            reads.into_iter().map(Ok),
+        )?;
+        Ok(Some(
+            order
+                .into_iter()
+                .map(|(index, images)| {
+                    let mut input = jobs[index].0.clone();
+                    input.packet = input.packet.with_image_inputs(images);
+                    (index, input)
+                })
+                .collect(),
+        ))
     }
 }

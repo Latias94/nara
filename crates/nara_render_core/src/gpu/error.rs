@@ -14,4 +14,6 @@ pub enum WgpuRenderError {
     Validation(String),
     #[error(transparent)]
     Graph(#[from] crate::graph::GraphError),
+    #[error(transparent)]
+    Frame(#[from] crate::RenderFramePacketError),
 }

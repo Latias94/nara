@@ -22,13 +22,13 @@ use nara::{
     audio::AudioClipLoader,
     ecs::{Mut, NonSend, bevy_ecs::error::Result as SystemResult, schedule::IntoScheduleConfigs},
     prelude::*,
+    render_core::image::ImageAssetLoader,
     render_wgpu::desktop::DesktopPresentation,
     render2d::{
         animation::{
             SpriteAnimationHydrationSet, SpriteAnimationLoader, validate_sprite_animation_clip,
         },
         camera::CameraSourceHydrationSet,
-        image::ImageAssetLoader,
         material::{SpriteMaterialBindingAsset, SpriteMaterialLoader},
         sprite::SpriteSourceHydrationSet,
         tilemap::{TileSetLoader, TilemapSourceHydrationSet},

@@ -1,21 +1,25 @@
 use super::*;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use crate::image::{
-    ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, PreparedImageSnapshot, PreparedImages,
-    image_resource_key,
-};
+use crate::Camera2d;
 use crate::material::{
     AlphaMode2d, Material2dDeclaration, Material2dLibrary, MaterialParameters,
     MaterialTextureDeclaration, SamplerDescriptor,
 };
 use crate::sprite::{Sprite, TextureRegion};
 use crate::tilemap::{TileAtlasLayout, TileCell, TileCoord, TileIndex, TileSet, Tilemap};
-use crate::{Camera2d, ExtractedView, RenderImage2d, RenderTarget, ViewportRect};
 use nara_app::{App, CoreStage, RuntimeCandidateRetirementState, RuntimeInstance};
 use nara_asset::{AssetEvents, AssetPath, AssetStates, Assets, Handle};
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, World, schedule::IntoScheduleConfigs};
+use nara_render_core::image::{
+    ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin,
+    PreparedImageSnapshot, PreparedImages, image_resource_key,
+};
+use nara_render_core::{
+    ExtractedView, ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, RenderViewId,
+    ViewLoadOp, ViewMapping2d, ViewportRect,
+};
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d, Visibility};
 
 mod material;
@@ -66,11 +70,11 @@ fn palette_materials(id: &str, alpha_mode: AlphaMode2d) -> Material2dLibrary {
 
 fn test_view() -> ExtractedView {
     ExtractedView {
-        id: crate::RenderViewId::try_acquire().unwrap(),
+        id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::PrimaryWindow,
         viewport: ViewportRect::new(0, 0, 200, 100).unwrap(),
-        mapping: crate::ViewMapping2d::orthographic(
+        mapping: ViewMapping2d::orthographic(
             nara_core::Mat3::IDENTITY,
             100.0,
             ViewportRect::new(0, 0, 200, 100).unwrap(),
@@ -78,7 +82,7 @@ fn test_view() -> ExtractedView {
         .unwrap()
         .into(),
         order: 0,
-        load: crate::ViewLoadOp::Clear(Color::BLACK),
+        load: ViewLoadOp::Clear(Color::BLACK),
     }
 }
 
@@ -94,9 +98,9 @@ fn sprite_app() -> App {
     let mut app = App::new();
     app.add_plugins((
         nara_scene::spatial::SpatialPlugin,
-        crate::RenderPlugin::default(),
+        RenderPlugin::default(),
         crate::Camera2dPlugin,
-        crate::image::ImagePreparePlugin,
+        ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
     .unwrap();
@@ -757,7 +761,7 @@ fn queued_image_snapshots_survive_successor_publication_and_cache_removal() {
     let mut sprite = placeholder_extracted_sprite();
     sprite.material.image = Some(handle);
     extracted.push(sprite);
-    let mut views = crate::ExtractedViews::default();
+    let mut views = ExtractedViews::default();
     views.push(test_view());
     world.insert_resource(extracted);
     world.insert_resource(views);
@@ -1360,7 +1364,7 @@ fn target_or_domain_kind_changes_split_batches() {
 #[test]
 fn generated_instances_fit_camera_viewport_aspect_and_position() {
     let view = ExtractedView {
-        mapping: crate::ViewMapping2d::orthographic(
+        mapping: ViewMapping2d::orthographic(
             nara_core::Mat3::from_translation(Vec2::new(10.0, 5.0)),
             100.0,
             test_view().viewport,

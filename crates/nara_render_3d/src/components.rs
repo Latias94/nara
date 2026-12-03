@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use nara_asset::{
-    AssetProductRef, AssetServer, Assets,
+    AssetProductRef, AssetServer, Assets, Handle,
     image::ImageAsset,
     model::{MAX_SKELETON_JOINTS, Material3dAsset, MeshAsset},
 };
 use nara_core::{Color, Mat4, Vec4};
 use nara_ecs::{Component, World};
+use nara_render_core::RenderImage2d;
 pub use nara_scene::components::{AmbientLight, DirectionalLight, PointLight, SpotLight};
 use nara_scene::spatial::Transform3d;
 
@@ -35,6 +36,26 @@ impl Outline3d {
 /// A shared metallic-roughness material for a mesh instance.
 #[derive(Debug, Default, Clone, Component)]
 pub struct StandardMaterial(pub Arc<Material3dAsset>);
+
+impl StandardMaterial {
+    /// Bundles this material with a live base-color image override for a mesh entity.
+    pub fn with_base_color_render_image(
+        self,
+        image: Handle<RenderImage2d>,
+    ) -> (Self, BaseColorRenderImage) {
+        (self, BaseColorRenderImage(image))
+    }
+}
+
+/// Runtime base-color texture override on a mesh's [`StandardMaterial`].
+///
+/// Register the producer as an image target in the same render frame. Visible draws declare
+/// the image read automatically, and the target scheduler rejects feedback cycles. The image
+/// uses the base-color slot's sampler and UV mapping, or their defaults for an untextured asset.
+/// The handle belongs to the mesh instance. Scene and cooked material formats store asset textures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Component)]
+#[require(StandardMaterial)]
+pub struct BaseColorRenderImage(pub Handle<RenderImage2d>);
 
 /// Looks up a resident image by its complete product reference.
 ///

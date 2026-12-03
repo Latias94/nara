@@ -47,9 +47,9 @@ pub enum PostProcessStage {
 /// Write premultiplied linear RGBA across the entire output. A pass can encode multiple GPU
 /// commands using its declared scratch textures, available from write index 1 onward.
 pub trait PostProcessPass: Any {
-    /// Names required view-produced attachments. If a target did not produce every attachment,
-    /// the effect is omitted before `plan` runs. The latest versions are available from read
-    /// index 1 onward in this order.
+    /// Names required view-produced attachments for a target with an active plan. If a target
+    /// does not produce every attachment, the effect is omitted. The latest versions are
+    /// available from read index 1 onward in this order.
     fn required_view_transients(&self) -> &[&'static str] {
         &[]
     }

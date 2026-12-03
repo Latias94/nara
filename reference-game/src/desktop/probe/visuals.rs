@@ -3,9 +3,9 @@ use nara::{
     ecs::NonSend,
     physics2d::TilemapColliders2d,
     prelude::*,
+    render_core::ExtractedViews,
     render_wgpu::{PostProcess2d, ScreenFade2d, WgpuNativeWorkStats, desktop::DesktopPresentation},
     render2d::{
-        ExtractedViews,
         camera::CameraShake2d,
         material::AlphaMode2d,
         sprite_render::batching::{QueuedSpriteItems, SpriteBatchKind},

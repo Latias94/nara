@@ -12,7 +12,8 @@ use nara_ecs::schedule::{IntoScheduleConfigs, SystemSet};
 use nara_ecs::{Component, Query, Res};
 use nara_scene::spatial::{GlobalTransform2d, SPATIAL_PLUGIN_ID, SpatialSet, Transform2d};
 
-use crate::{image::ImageAsset, material::AlphaMode2d};
+use crate::material::AlphaMode2d;
+use nara_render_core::image::ImageAsset;
 
 /// Settings for [`ParticleEmitter2d`]. Ranges are sampled independently at birth.
 #[derive(Debug, Clone)]

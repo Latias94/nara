@@ -18,6 +18,11 @@ fn fs_clear_outline() -> @location(0) f32 {
 }
 
 @fragment
+fn fs_clear_depth() -> @builtin(frag_depth) f32 {
+    return 0.0;
+}
+
+@fragment
 fn fs_depth(@builtin(position) position: vec4f) -> @builtin(frag_depth) f32 {
     let texel = vec2i(position.xy);
     // Reverse Z: closest covered sample wins when testing a single-sampled overlay.

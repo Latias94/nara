@@ -17,14 +17,14 @@ use nara_ecs::{
 };
 use nara_scene::spatial::GlobalTransform2d;
 
-use crate::{RenderTarget, RenderViewId, ViewportRect};
+use nara_render_core::{RenderTarget, RenderViewId, ViewportRect, view::CameraViewIdentity};
 
-use self::extract::{CameraViewIdentity, retire_view_identity};
+type CameraIdentity = CameraViewIdentity<Camera2d>;
 
 /// An orthographic scene camera.
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
-#[require(CameraViewIdentity)]
-#[component(on_remove = retire_view_identity)]
+#[require(CameraIdentity)]
+#[component(on_remove = CameraIdentity::retire)]
 pub struct Camera2d {
     pub target: RenderTarget,
     /// Authored raster rectangle, in canvas pixels with a fixed canvas or target pixels otherwise.
@@ -100,7 +100,7 @@ impl CameraBounds2d {
 
 /// Tracks a target in the completed spatial state. The camera's transform anchors the rig.
 /// Changes to the anchor position restart tracking from that position. The resulting view
-/// pose is available through [`ExtractedViews`](crate::ExtractedViews).
+/// pose is available through [`ExtractedViews`](nara_render_core::ExtractedViews).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Component)]
 #[require(CameraTracking2d)]
 pub struct CameraRig2d {

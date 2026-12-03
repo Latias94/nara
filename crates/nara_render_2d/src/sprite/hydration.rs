@@ -12,8 +12,9 @@ use nara_scene::{
     components::{SpriteSource, Transform2d},
 };
 
+use nara_render_core::image::{IMAGE_PLUGIN_ID, ImageAsset};
+
 use crate::{
-    image::{IMAGE_PLUGIN_ID, ImageAsset},
     material::{
         AlphaMode2d, Material2dBinding, SpriteMaterialBindingAsset, register_sprite_material_loader,
     },
@@ -365,7 +366,7 @@ mod tests {
     use nara_ecs::bevy_ecs::entity_disabling::Disabled;
 
     use super::*;
-    use crate::image::{ImageColorSpace, ImageExtent, ImageFormat, ImagePlugin};
+    use nara_render_core::image::{ImageColorSpace, ImageExtent, ImageFormat, ImagePlugin};
 
     struct UnknownImageKind(Arc<AtomicUsize>);
 

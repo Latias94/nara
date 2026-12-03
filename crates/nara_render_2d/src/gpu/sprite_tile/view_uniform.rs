@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use crate::{CapturedRenderTime, ExtractedView, ViewMapping2d};
 use bytemuck::{Pod, Zeroable};
 use nara_app::{RealTime, RenderTime, RuntimeTimeSettings, VirtualTime};
+use nara_render_core::{CapturedRenderTime, ExtractedView, ViewMapping2d};
 
 pub(crate) const VIEW_UNIFORM_BYTES: u64 = crate::material::__STOCK_VIEW_UNIFORM_BYTES as u64;
 const TIME_PERIOD_SECONDS: u64 = 3_600;

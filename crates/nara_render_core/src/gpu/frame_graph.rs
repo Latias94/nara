@@ -27,7 +27,7 @@ pub(super) enum FrameNode {
     },
     PostProcess(PostProcessStep),
     Effect(usize),
-    Canvas,
+    BlitScene,
     Overlay(usize),
 }
 
@@ -37,6 +37,7 @@ pub(super) struct FrameDeclaration {
     scene: ResourceId,
     output: ResourceId,
     shared_transients: Vec<SharedTransient>,
+    shared_consumers: Vec<&'static str>,
 }
 
 pub(super) struct FramePlan {
@@ -52,47 +53,57 @@ impl FrameDeclaration {
         frame: &RenderInput,
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
-        mut hdr: Option<HdrSettings>,
-        passes: &RenderPassRegistry,
+        passes: &mut RenderPassRegistry,
     ) -> Result<(Self, Option<HdrSettings>), WgpuRenderError> {
         let packet = frame.packet();
         let target_extent = packet.target().extent();
         let canvas = packet.world_canvas();
         let extent = canvas.map_or(target_extent, |canvas| canvas.extent());
-        let mut effects = plan_effects(world, packet, extent, device, passes, None)?;
-        if !effects.is_empty() {
+        let candidates = plan_effects(world, packet, extent, device, passes);
+        let mut shared_consumers: Vec<_> = candidates
+            .iter()
+            .flat_map(|effect| effect.labels.iter().copied())
+            .collect();
+        shared_consumers.sort_unstable();
+        shared_consumers.dedup();
+        let needs_hdr = passes.prepare_views(world, packet, &shared_consumers);
+        let mut hdr = frame.hdr().or_else(|| {
+            (needs_hdr && packet.post_process_mode() == PostProcessMode::Inherit)
+                .then(HdrSettings::default)
+        });
+        if candidates.iter().any(|effect| effect.labels.is_empty()) {
             hdr.get_or_insert_with(HdrSettings::default);
         }
-        let declare_views =
-            |linear| declare_views(world, packet, device, target_format, linear, passes);
-        let mut views = declare_views(hdr.is_some())?;
-        let mut dependent = plan_effects(
-            world,
-            packet,
-            extent,
-            device,
-            passes,
-            Some(&views.shared_transients),
-        )?;
-        if hdr.is_none() && !dependent.is_empty() {
-            // Only a target with an active effect needs the linear scene raster. Re-declare
-            // views when an effect with view dependencies is what promotes this target to HDR.
-            let linear = declare_views(true)?;
-            dependent = plan_effects(
+        let linear_blit = needs_hdr
+            && hdr.is_none()
+            && (canvas.is_some() || target_format != SceneComposite::FORMAT);
+        let declare_views = |linear| {
+            declare_views(
                 world,
                 packet,
-                extent,
                 device,
+                target_format,
+                linear,
                 passes,
-                Some(&linear.shared_transients),
-            )?;
-            if !dependent.is_empty() {
+                &shared_consumers,
+            )
+        };
+        let mut views = declare_views(hdr.is_some() || linear_blit)?;
+        let has_effect = |views: &DeclaredViews| {
+            candidates.iter().any(|effect| {
+                effect
+                    .labels
+                    .iter()
+                    .all(|label| shared_resource(&views.shared_transients, label).is_some())
+            })
+        };
+        if hdr.is_none() && has_effect(&views) {
+            let linear = declare_views(true)?;
+            if has_effect(&linear) {
                 hdr = Some(HdrSettings::default());
                 views = linear;
             }
         }
-        effects.extend(dependent);
-        effects.sort_unstable_by_key(|effect| effect.index);
         let DeclaredViews {
             mut graph,
             shared_transients,
@@ -101,6 +112,10 @@ impl FrameDeclaration {
             mut color,
             mut last,
         } = views;
+        let effects = candidates
+            .into_iter()
+            .filter_map(|effect| effect.resolve(&shared_transients))
+            .collect::<Result<Vec<_>, _>>()?;
 
         if let Some(hdr) = hdr {
             let effects_2d = frame.post_process();
@@ -118,10 +133,14 @@ impl FrameDeclaration {
             );
             color = output;
             last = None;
-        } else if canvas.is_some() {
+        } else if canvas.is_some() || linear_blit {
             graph.add_pass(
-                PassId("nara.canvas"),
-                FrameNode::Canvas,
+                if canvas.is_some() {
+                    PassId("nara.canvas")
+                } else {
+                    PassId("nara.scene_output")
+                },
+                FrameNode::BlitScene,
                 &[color],
                 &[output],
                 last.as_slice(),
@@ -153,9 +172,14 @@ impl FrameDeclaration {
                 scene,
                 output,
                 shared_transients,
+                shared_consumers,
             },
             hdr,
         ))
+    }
+
+    pub fn shared_consumers(&self) -> &[&'static str] {
+        &self.shared_consumers
     }
 
     pub fn compile(self) -> Result<FramePlan, WgpuRenderError> {
@@ -187,6 +211,7 @@ fn declare_views(
     target_format: wgpu::TextureFormat,
     linear: bool,
     passes: &RenderPassRegistry,
+    shared_consumers: &[&'static str],
 ) -> Result<DeclaredViews, WgpuRenderError> {
     let canvas = packet.world_canvas();
     let extent = canvas.map_or(packet.target().extent(), |canvas| canvas.extent());
@@ -224,8 +249,7 @@ fn declare_views(
         let mut view_graph = ViewGraph {
             graph: &mut graph,
             shared_transients: &mut shared_transients,
-            frame: packet,
-            passes,
+            shared_consumers,
             device,
             extent,
             format: scene_format,
@@ -272,44 +296,60 @@ struct PlannedEffect {
     scratch: Vec<PooledTextureDescriptor>,
 }
 
+struct EffectCandidate {
+    index: usize,
+    id: PassId,
+    stage: PostProcessStage,
+    labels: Vec<&'static str>,
+    scratch: Result<Vec<PooledTextureDescriptor>, WgpuRenderError>,
+}
+
+impl EffectCandidate {
+    fn resolve(self, shared: &[SharedTransient]) -> Option<Result<PlannedEffect, WgpuRenderError>> {
+        let view_reads = self
+            .labels
+            .iter()
+            .map(|label| shared_resource(shared, label))
+            .collect::<Option<Vec<_>>>()?;
+        Some(self.scratch.map(|scratch| PlannedEffect {
+            index: self.index,
+            id: self.id,
+            stage: self.stage,
+            view_reads,
+            scratch,
+        }))
+    }
+}
+
+fn shared_resource(shared: &[SharedTransient], label: &str) -> Option<ResourceId> {
+    shared.iter().find_map(|entry| {
+        (entry.label == label && !entry.writers.is_empty()).then_some(entry.resource)
+    })
+}
+
 fn plan_effects(
     world: &World,
     packet: &RenderFramePacket,
     extent: Extent2d,
     device: &wgpu::Device,
     passes: &RenderPassRegistry,
-    shared: Option<&[SharedTransient]>,
-) -> Result<Vec<PlannedEffect>, WgpuRenderError> {
-    let mut effects = Vec::new();
+) -> Vec<EffectCandidate> {
     if packet.post_process_mode() != PostProcessMode::Inherit {
-        return Ok(effects);
+        return Vec::new();
     }
-    for (index, id, stage, pass) in passes.post_processes() {
-        let labels = pass.required_view_transients();
-        if labels.is_empty() != shared.is_none() {
-            continue;
-        }
-        let reads: Option<Vec<_>> = labels
-            .iter()
-            .map(|label| {
-                shared?.iter().find_map(|entry| {
-                    (entry.label == *label && !entry.writers.is_empty()).then_some(entry.resource)
-                })
-            })
-            .collect();
-        if let Some(view_reads) = reads
-            && let Some(scratch) = pass.plan(world, packet, extent, device)?
-        {
-            effects.push(PlannedEffect {
+    passes
+        .post_processes()
+        .filter_map(|(index, id, stage, pass)| {
+            let scratch = pass.plan(world, packet, extent, device).transpose()?;
+            Some(EffectCandidate {
                 index,
                 id,
                 stage,
-                view_reads,
+                labels: pass.required_view_transients().to_vec(),
                 scratch,
-            });
-        }
-    }
-    Ok(effects)
+            })
+        })
+        .collect()
 }
 
 fn append_post_process(
@@ -410,8 +450,7 @@ struct SharedTransient {
 pub struct ViewGraph<'a> {
     graph: &'a mut RenderGraph<PooledTextureDescriptor, FrameNode>,
     shared_transients: &'a mut Vec<SharedTransient>,
-    frame: &'a RenderFramePacket,
-    passes: &'a RenderPassRegistry,
+    shared_consumers: &'a [&'static str],
     device: &'a wgpu::Device,
     extent: Extent2d,
     format: wgpu::TextureFormat,
@@ -468,9 +507,9 @@ impl ViewGraph<'_> {
         self.graph.transient(label, descriptor.normalized())
     }
 
-    /// Whether an enabled post-process chain declares a read of this named view attachment.
+    /// Whether an active post-process plan requests this named view attachment.
     pub fn has_shared_transient_consumer(&self, label: &'static str) -> bool {
-        self.passes.has_shared_transient_consumer(self.frame, label)
+        self.shared_consumers.contains(&label)
     }
 
     /// Whether a preceding declaration scheduled a writer for the named attachment.

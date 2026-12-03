@@ -1,9 +1,13 @@
 use std::ops::Range;
 
-use crate::{MsaaSamples, material::MATERIAL_BIND_GROUP, vfx::VfxScene};
+use crate::{
+    BaseColorRenderImage, Mesh3d, MsaaSamples, RenderFeature3d, RenderFeature3dStage,
+    RenderFeature3dView, material::MATERIAL_BIND_GROUP, vfx::VfxScene,
+};
+use nara_asset::Handle;
 use nara_ecs::World;
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket, ViewLoadOp, ViewportRect,
+    Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, ViewLoadOp, ViewportRect,
     gpu::{
         GpuMesh, GpuMeshCache, GraphPass, RenderPassContext, RenderViewPass, ViewGraph,
         WgpuRenderError, begin_color_pass, premultiplied_clear_color,
@@ -16,8 +20,11 @@ mod clusters;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod decal_render_tests;
 mod decals;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod extension_render_tests;
 mod fog;
 mod frame;
+mod frame_images;
 mod gtao;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod gtao_render_tests;
@@ -51,12 +58,32 @@ use ibl::IblCache;
 use material::{Alpha, ImageBindings};
 use mesh::{MeshKey, Vertex, index_ranges, mesh_upload, pack_vertices, upload_wireframe_indices};
 use msaa::MsaaPipelines;
-use pipeline::{MeshPipeline, Pipelines};
+use pipeline::{DEPTH_FORMAT, MeshPipeline, Pipelines};
 use raster::ShadowFallback;
 use reflections::ReflectionBuffer;
 use scene::{Background, Scene};
 use shadow_pass::ShadowCommand;
 use vfx::GpuVfx;
+
+/// Screen-aligned 3D attachments for `PostProcessPass::required_view_transients`.
+///
+/// Texels use physical scene raster coordinates. On a target with several 3D views,
+/// each view replaces the data inside its viewport. A 3D view that clears color also
+/// clears data outside its viewport.
+pub struct Render3dShared;
+
+impl Render3dShared {
+    /// 1× `Depth32Float`, readable as `texture_depth_2d`. Reverse-Z maps near to one
+    /// and far/background to zero. A 4× view resolves to its closest covered sample.
+    /// Includes opaque and alpha-masked coverage and depth written by stage hooks.
+    pub const DEPTH_LABEL: &'static str = "3d.depth";
+
+    /// 1× `Rgba16Float`, readable as `texture_2d<f32>`.
+    /// RGB is a signed, camera-facing view-space unit normal (+X right, +Y up, +Z back).
+    /// Alpha is one for a reconstructed surface and zero for background (RGBA all zero).
+    /// Geometric normals come from the same reverse-Z depth reconstruction as GTAO.
+    pub const NORMAL_LABEL: &'static str = "3d.normal";
+}
 
 /// Native metallic-roughness rendering for the host's ordered 3D views.
 #[derive(Default)]
@@ -72,12 +99,36 @@ pub struct Gpu3dPass {
     upload_bytes: Vec<u8>,
     uploaded: Option<FrameData>,
     gpu: Option<DeviceData>,
+    after_opaque: Vec<Box<dyn RenderFeature3d>>,
+    after_transparent: Vec<Box<dyn RenderFeature3d>>,
 }
 
 impl Gpu3dPass {
+    /// Adds a feature in registration order within its stage, for every 3D view.
+    /// In an app plugin, access the 3D pass through `RenderPassRegistry::view_pass_mut`
+    /// after `Render3dPlugin` registers it. A custom host can configure its pass before registration.
+    pub fn register_feature(&mut self, stage: RenderFeature3dStage, feature: impl RenderFeature3d) {
+        match stage {
+            RenderFeature3dStage::AfterOpaque => &mut self.after_opaque,
+            RenderFeature3dStage::AfterTransparent => &mut self.after_transparent,
+        }
+        .push(Box::new(feature));
+    }
+
+    fn clear_feature_caches(&mut self) {
+        for feature in self
+            .after_opaque
+            .iter_mut()
+            .chain(&mut self.after_transparent)
+        {
+            feature.clear_caches();
+        }
+    }
+
     fn prepare_target(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
         self.uploaded = None;
-        self.scene.capture(world, frame, outlines);
+        let feature_cameras = self.requires_linear_scene();
+        self.scene.capture(world, frame, outlines, feature_cameras);
         self.draws.prepare(&self.scene, frame);
         self.scene.capture_probes(world, &self.draws);
         if let Some(gpu) = &mut self.gpu {
@@ -88,7 +139,7 @@ impl Gpu3dPass {
         }
         let decal_frusta = self.scene.view_order.iter().filter_map(|&id| {
             let batches = self.draws.view(id).ok()?;
-            if !batches.needs_lighting() || batches.opaque().is_empty() {
+            if !batches.has_decal_receivers(!self.after_opaque.is_empty()) {
                 return None;
             }
             Frustum::from_clip_matrix(batches.camera.mapping.world_to_clip_matrix())
@@ -142,6 +193,34 @@ impl RenderViewPass for Gpu3dPass {
         self.prepare_target(world, frame, has_consumer(crate::Outline3d::MASK_LABEL));
     }
 
+    fn frame_image_reads(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        device: &wgpu::Device,
+        has_consumer: &dyn Fn(&'static str) -> bool,
+        read: &mut dyn FnMut(Handle<RenderImage2d>),
+    ) -> Result<(), WgpuRenderError> {
+        let Some(mut images) = world.try_query::<(&Mesh3d, &BaseColorRenderImage)>() else {
+            return Ok(());
+        };
+        if images.iter(world).next().is_none() {
+            return Ok(());
+        }
+        self.scene.capture(
+            world,
+            frame,
+            has_consumer(crate::Outline3d::MASK_LABEL),
+            false,
+        );
+        self.draws.prepare(&self.scene, frame);
+        frame_images::declare(&self.scene, &self.draws, device, read)
+    }
+
+    fn requires_linear_scene(&self) -> bool {
+        !self.after_opaque.is_empty() || !self.after_transparent.is_empty()
+    }
+
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
         schedule::plan(self, graph, view)
     }
@@ -162,12 +241,23 @@ impl RenderViewPass for Gpu3dPass {
             );
             return Ok(());
         }
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.device != *context.device)
+        {
+            self.gpu = None;
+            self.uploaded = None;
+            self.clear_feature_caches();
+        }
         let batches = self.draws.view(view.id)?;
         let settings = self.scene.views.get(&view.id);
         let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
         let transparent = !batches.transparent().is_empty() || !self.vfx_scene.is_empty();
+        let after_transparent = !self.after_transparent.is_empty();
+        let continues_color = transparent || after_transparent;
         if step == schedule::DECALS {
-            let resolve = (samples == MsaaSamples::X4 && !transparent)
+            let resolve = (samples == MsaaSamples::X4 && !continues_color)
                 .then(|| pass.write(1))
                 .transpose()?
                 .map(|output| output.target);
@@ -184,14 +274,6 @@ impl RenderViewPass for Gpu3dPass {
                 self.frame,
             );
         }
-        if self
-            .gpu
-            .as_ref()
-            .is_some_and(|gpu| gpu.device != *context.device)
-        {
-            self.gpu = None;
-            self.uploaded = None;
-        }
         if step == schedule::DEPTH && batches.opaque().is_empty() {
             begin_depth_pass(
                 context.encoder,
@@ -202,6 +284,31 @@ impl RenderViewPass for Gpu3dPass {
         }
 
         let background = settings.and_then(|view| view.background.as_ref());
+        let feature_view = |format| RenderFeature3dView {
+            view,
+            view_proj: batches.camera.mapping.world_to_clip_matrix(),
+            inv_view_proj: batches.camera.mapping.clip_to_world_matrix(),
+            camera_position: if batches.camera.eye.w == 0.0 {
+                settings
+                    .and_then(|settings| settings.camera_position)
+                    .unwrap_or(batches.camera.near_center)
+            } else {
+                batches.camera.eye.truncate()
+            },
+            viewport: view.viewport,
+            color_format: format,
+            depth_format: DEPTH_FORMAT,
+            sample_count: samples.count(),
+        };
+        if step == schedule::AFTER_TRANSPARENT {
+            return raster::record_after_transparent(
+                context,
+                pass,
+                samples,
+                feature_view,
+                &mut self.after_transparent,
+            );
+        }
         let decals = schedule::has_decals(self, batches);
         let gpu = self
             .gpu
@@ -246,11 +353,26 @@ impl RenderViewPass for Gpu3dPass {
                         self.frame,
                     );
             }
-            schedule::DEPTH_RESOLVE => {
+            schedule::DEPTH_RESOLVE | schedule::DEPTH_RESOLVE_LOAD => {
                 gpu.msaa
                     .get_or_insert_with(|| MsaaPipelines::new(context.device))
-                    .resolve_depth(context, pass.read(0)?.target, pass.write(0)?.target);
+                    .resolve_depth(
+                        context,
+                        pass.read(0)?.target,
+                        pass.write(0)?.target,
+                        step == schedule::DEPTH_RESOLVE_LOAD,
+                    );
                 return Ok(());
+            }
+            schedule::NORMAL | schedule::NORMAL_LOAD => {
+                return gtao::record_normals(
+                    context,
+                    &mut gpu.normal,
+                    view,
+                    pass.read(0)?.target,
+                    pass.write(0)?.target,
+                    step == schedule::NORMAL_LOAD,
+                );
             }
             schedule::OUTLINE_CLEAR => {
                 gpu.msaa
@@ -259,6 +381,29 @@ impl RenderViewPass for Gpu3dPass {
                 return Ok(());
             }
             _ => {}
+        }
+
+        let depth_clear = (step == schedule::DEPTH_LOAD).then(|| {
+            gpu.msaa
+                .get_or_insert_with(|| MsaaPipelines::new(context.device))
+                .depth_clear(context.device)
+                .clone()
+        });
+        if batches.opaque().is_empty()
+            && let Some(clear) = &depth_clear
+        {
+            let mut raster = begin_depth_pass_with_load(
+                context.encoder,
+                "nara_3d_depth_prepass",
+                pass.write(0)?.target.view,
+                wgpu::LoadOp::Load,
+            );
+            set_viewport(&mut raster, view.viewport);
+            raster.set_pipeline(clear);
+            raster.draw(0..3, 0..1);
+            drop(raster);
+            context.record_draw_calls(1);
+            return Ok(());
         }
 
         if self.uploaded.is_none() {
@@ -286,16 +431,21 @@ impl RenderViewPass for Gpu3dPass {
             samples,
             decals,
             transparent,
+            after_transparent,
             frame: self.frame,
         };
         match step {
             schedule::CSM => gpu.record_cascades(context, record, pass),
             schedule::ATLAS => gpu.record_atlas(context, record, pass),
-            schedule::DEPTH => gpu.record_depth(context, record, pass),
+            schedule::DEPTH | schedule::DEPTH_LOAD => {
+                gpu.record_depth(context, record, pass, depth_clear.as_ref())
+            }
             schedule::OUTLINE_FIRST | schedule::OUTLINE_NEXT => {
                 gpu.record_outline(context, record, pass, step == schedule::OUTLINE_FIRST)
             }
-            schedule::OPAQUE => gpu.record_opaque(context, record, pass),
+            schedule::OPAQUE => {
+                gpu.record_opaque(context, record, pass, feature_view, &mut self.after_opaque)
+            }
             schedule::TRANSPARENT => {
                 let vfx = self.vfx.prepare(
                     context,
@@ -316,6 +466,7 @@ impl RenderViewPass for Gpu3dPass {
         self.uploaded = None;
         self.vfx.clear_caches();
         self.decals.clear_caches();
+        self.clear_feature_caches();
     }
 }
 
@@ -346,6 +497,7 @@ struct DeviceData {
     ibl: IblCache,
     reflection_buffer: ReflectionBuffer,
     gtao: Option<GtaoPipelines>,
+    normal: Option<wgpu::RenderPipeline>,
     msaa: Option<MsaaPipelines>,
 }
 
@@ -364,6 +516,7 @@ impl DeviceData {
             ibl: IblCache::default(),
             reflection_buffer: ReflectionBuffer::default(),
             gtao: None,
+            normal: None,
             msaa: None,
         }
     }
@@ -475,6 +628,7 @@ struct ViewRecord<'a> {
     samples: MsaaSamples,
     decals: bool,
     transparent: bool,
+    after_transparent: bool,
     frame: u64,
 }
 
@@ -507,12 +661,21 @@ fn begin_depth_pass<'a>(
     label: &str,
     depth: &wgpu::TextureView,
 ) -> wgpu::RenderPass<'a> {
+    begin_depth_pass_with_load(encoder, label, depth, wgpu::LoadOp::Clear(0.0))
+}
+
+fn begin_depth_pass_with_load<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    label: &str,
+    depth: &wgpu::TextureView,
+    load: wgpu::LoadOp<f32>,
+) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: depth,
             depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(0.0),
+                load,
                 store: wgpu::StoreOp::Store,
             }),
             stencil_ops: None,

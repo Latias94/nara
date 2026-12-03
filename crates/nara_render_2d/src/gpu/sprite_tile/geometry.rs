@@ -11,8 +11,8 @@ use nara_ecs::Entity;
 use crate::sprite_render::SpriteTileChunk;
 use crate::sprite_render::batching::{SpriteBatch, SpriteInstance};
 use crate::tilemap::TileChunkCoord;
-use crate::{ExtractedView, RenderFrameSourceGeneration};
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
+use nara_render_core::{ExtractedView, RenderFrameSourceGeneration};
 
 const MAX_CACHED_CHUNKS: usize = 1024;
 const CHUNK_GRACE_FRAMES: u64 = 2;

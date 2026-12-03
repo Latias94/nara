@@ -1,7 +1,7 @@
 use super::*;
-use crate::{RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect};
 use nara_app::{App, FixedTime, RuntimeInstance};
 use nara_core::{Color, Mat3, Vec2};
+use nara_render_core::{RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect};
 use std::mem::{align_of, offset_of, size_of};
 
 fn view() -> ExtractedView {

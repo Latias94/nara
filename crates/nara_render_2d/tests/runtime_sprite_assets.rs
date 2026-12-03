@@ -8,10 +8,10 @@ use nara_asset::{
     cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak},
 };
 use nara_core::{AssetId, Vec4};
-use nara_render_2d::{
-    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
-    material::{Material2dBinding, SpriteMaterialAsset, SpriteMaterialBindingAsset},
+use nara_render_2d::material::{
+    Material2dBinding, SpriteMaterialAsset, SpriteMaterialBindingAsset,
 };
+use nara_render_core::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
 
 const SHADER: &str = r#"
 fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
@@ -64,10 +64,8 @@ fn archive(shader_kind: NpakEntryKind) -> RuntimeAssetSource {
 #[cfg(feature = "sprite-render")]
 mod loader {
     use nara_asset::{AssetLoadError, AssetStates, cooked::NpakError, load_asset_sync};
-    use nara_render_2d::{
-        RenderPlugin, image::ImagePreparePlugin, material::SpriteMaterialLoaderError,
-        sprite_render::SpriteRenderPlugin,
-    };
+    use nara_render_2d::{material::SpriteMaterialLoaderError, sprite_render::SpriteRenderPlugin};
+    use nara_render_core::{RenderPlugin, image::ImagePreparePlugin};
     use nara_scene::SpatialPlugin;
 
     use super::*;
@@ -163,10 +161,10 @@ mod hydration {
     use nara_core::{Color, Vec2};
     use nara_ecs::{Entity, World};
     use nara_render_2d::{
-        image::ImagePlugin,
         material::{MaterialParameterValue, SamplerDescriptor},
         sprite::{Sprite, SpriteSourceHydrationPlugin, TextureRegion},
     };
+    use nara_render_core::image::ImagePlugin;
     use nara_scene::components::{SpriteSource, Transform2d};
 
     use super::*;

@@ -3,12 +3,10 @@ use nara_app::{
 };
 use nara_core::Mat3;
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, SystemParam,
-    bevy_ecs::{error::BevyError, lifecycle::HookContext, world::DeferredWorld},
+    Entity, IntoScheduleConfigs, Query, Res, ResMut, SystemParam, bevy_ecs::error::BevyError,
 };
 use nara_render_core::{
-    ExtractedView, RenderImageTargets, RenderViewId, ViewDimension, ViewLoadOp, ViewMapping2d,
-    WorldCanvas,
+    ExtractedView, RenderImageTargets, ViewDimension, ViewMapping2d, WorldCanvas,
     runtime_integration::RenderExtractSet,
     view::{AdditionalViews, orthographic_half_extents, resolve_viewport},
 };
@@ -17,7 +15,7 @@ use nara_scene::spatial::{
 };
 use nara_window::{PrimaryWindowId, Window};
 
-use super::{Camera2d, CameraRigExtraction};
+use super::{Camera2d, CameraIdentity, CameraRigExtraction};
 
 pub const CAMERA_2D_PLUGIN_ID: PluginId = PluginId::new("nara.camera-2d");
 
@@ -47,17 +45,6 @@ impl Plugin for Camera2dPlugin {
     }
 }
 
-#[derive(Default, Component)]
-#[component(clone_behavior = Ignore)]
-pub(super) struct CameraViewIdentity(Option<RenderViewId>);
-
-pub(super) fn retire_view_identity(mut world: DeferredWorld<'_>, context: HookContext) {
-    // The required component can outlive the camera that owns its identity.
-    if let Some(mut identity) = world.get_mut::<CameraViewIdentity>(context.entity) {
-        identity.0 = None;
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 enum CameraExtractionError {
     #[error("camera entity {entity:?} has no available view identity")]
@@ -77,7 +64,7 @@ type CameraQuery = (
     &'static Camera2d,
     Option<&'static GlobalTransform2d>,
     Option<&'static InheritedVisibility>,
-    &'static mut CameraViewIdentity,
+    &'static mut CameraIdentity,
 );
 
 #[derive(SystemParam)]
@@ -96,7 +83,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     let canvas = scene.canvas.as_deref().copied();
     let primary_window = scene.primary_window.as_deref().map(|resource| resource.0);
     let captured = scene.views.capture(ViewDimension::TwoD, |views| {
-        for (entity, camera, global, visibility, mut identity) in &mut scene.cameras {
+        for (entity, camera, global, visibility, identity) in &mut scene.cameras {
             let shake = scene.rigs.advance_shake(entity, &scene.virtual_time);
             if !scene.rigs.is_active(entity)
                 || visibility.is_some_and(|visibility| !visibility.get())
@@ -119,14 +106,8 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
             let invalid_projection = || CameraExtractionError::InvalidProjection { entity };
             let half_view = orthographic_half_extents(camera.viewport_height, viewport)
                 .ok_or_else(invalid_projection)?;
-            let id = if let Some(id) = identity.0 {
-                id
-            } else {
-                let id = RenderViewId::try_acquire()
-                    .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
-                identity.0 = Some(id);
-                id
-            };
+            let id = CameraIdentity::acquire(identity)
+                .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
             let pose = scene.rigs.pose(
                 entity,
                 id,
@@ -138,17 +119,15 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
             let mapping = ViewMapping2d::from_orthographic_half_extents(pose.into(), half_view)
                 .or_else(|| ViewMapping2d::from_orthographic_half_extents(base, half_view))
                 .ok_or_else(invalid_projection)?;
-            views.push(ExtractedView {
+            views.push(ExtractedView::from_camera(
                 id,
-                camera_entity: entity,
-                target: camera.target,
+                entity,
+                camera.target,
                 viewport,
-                mapping: mapping.into(),
-                order: camera.order,
-                load: camera
-                    .clear_color
-                    .map_or(ViewLoadOp::Load, ViewLoadOp::Clear),
-            });
+                mapping,
+                camera.order,
+                camera.clear_color,
+            ));
         }
         Ok::<_, CameraExtractionError>(())
     });

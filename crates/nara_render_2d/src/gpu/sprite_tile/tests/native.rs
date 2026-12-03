@@ -2,17 +2,19 @@ use std::time::Duration;
 
 use nara_asset::{AssetEvents, AssetPath, AssetStates, Assets, Handle};
 
-use crate::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, PreparedImageSnapshot};
 use crate::material::{Material2dLibrary, MaterialTextureDeclaration};
 use crate::sprite_render::batching::SpriteBatches;
-use crate::{
-    ClearColor, Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
-    RenderImagePacket, RenderWindowPacket, build_image_render_frame_packet,
-    runtime_integration::build_window_overlay_frame_packet,
-};
 use nara_ecs::World;
 use nara_render_core::gpu::{
     GpuContext, RenderInput, RenderTargetView, Renderer, WgpuNativeWorkStats,
+};
+use nara_render_core::image::{
+    ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, PreparedImageSnapshot,
+};
+use nara_render_core::{
+    ClearColor, Extent2d, ExtractedViews, RenderFramePacket, RenderFrameSourceGeneration,
+    RenderImage2d, RenderImagePacket, RenderWindowPacket, build_image_render_frame_packet,
+    runtime_integration::build_window_overlay_frame_packet,
 };
 
 use super::*;
@@ -306,7 +308,7 @@ struct TestFrame {
 }
 
 impl TestFrame {
-    fn capture(world: &World, packet: crate::RenderFramePacket) -> Self {
+    fn capture(world: &World, packet: RenderFramePacket) -> Self {
         let input = RenderInput::capture(world, packet);
         let mut snapshot = World::new();
         if let Some(batches) = world.get_resource::<SpriteBatches>() {

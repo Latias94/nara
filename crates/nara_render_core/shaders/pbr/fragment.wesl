@@ -1,5 +1,5 @@
 import package::core::math::{unit};
-import package::pbr::bindings::{DIRECTIONAL, Light, SPOT, SurfaceData, UvRows, base_image, base_sampler};
+import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SPOT, SurfaceData, UvRows, base_image, base_sampler};
 import package::pbr::vertex::{Varyings};
 
 struct MaterialInput {
@@ -24,7 +24,15 @@ fn material_uv(uv0: vec2f, uv1: vec2f, surface: SurfaceData, slot: u32) -> vec2f
 
 fn base_color(input: Varyings, surface: SurfaceData) -> vec4f {
     let uv = material_uv(input.uv0, input.uv1, surface, 0u);
-    return textureSample(base_image, base_sampler, uv) * surface.base_color * input.color;
+    var sampled = textureSample(base_image, base_sampler, uv);
+    if (surface.flags.w & BASE_COLOR_PREMULTIPLIED) != 0u {
+        var straight = vec3f(0.0);
+        if sampled.a > 0.0 {
+            straight = sampled.rgb / sampled.a;
+        }
+        sampled = vec4f(straight, sampled.a);
+    }
+    return sampled * surface.base_color * input.color;
 }
 
 struct MaterialGradients {

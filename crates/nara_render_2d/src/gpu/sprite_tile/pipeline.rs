@@ -333,7 +333,8 @@ pub(super) fn validate_capture(material: &PreparedMaterial2d) -> Result<(), Wgpu
                 .is_some_and(|handle| {
                     material.textures.iter().any(|(binding, image)| {
                         *binding == texture.binding()
-                            && image.identity().key() == crate::image::image_resource_key(*handle)
+                            && image.identity().key()
+                                == nara_render_core::image::image_resource_key(*handle)
                     })
                 })
         });

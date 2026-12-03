@@ -20,10 +20,10 @@ use nara_scene::{
 };
 
 use crate::{
-    AmbientLight, Camera3d, CameraShading3d, DirectionalLight, EnvironmentMap, Fog3d, GtaoSettings,
-    Mesh3d, MeshSkin3d, ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, PointLight,
-    ProceduralSky, SkinnedMesh, Skybox, SpotLight, StandardMaterial,
-    model_scene::ModelMorphWeights, resolve_image_product,
+    AmbientLight, BaseColorRenderImage, Camera3d, CameraShading3d, DirectionalLight,
+    EnvironmentMap, Fog3d, GtaoSettings, Mesh3d, MeshSkin3d, ModelNode3d, ModelScene3d,
+    MsaaSamples, Outline3d, PointLight, ProceduralSky, SkinnedMesh, Skybox, SpotLight,
+    StandardMaterial, model_scene::ModelMorphWeights, resolve_image_product,
 };
 
 use super::{
@@ -183,6 +183,7 @@ pub(super) struct ViewSettings {
     pub(super) samples: MsaaSamples,
     pub(super) shading: CameraShading3d,
     pub(super) background: Option<Background>,
+    pub(super) camera_position: Option<Vec3>,
     pub(super) gtao: Option<GtaoSettings>,
     fog: Option<Fog3d>,
 }
@@ -240,7 +241,13 @@ impl Scene {
         self.local_shadow_tile_count = 0;
     }
 
-    pub(super) fn capture(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
+    pub(super) fn capture(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        outlines: bool,
+        feature_cameras: bool,
+    ) {
         self.clear();
         for view in frame
             .views()
@@ -280,6 +287,13 @@ impl Scene {
                     samples,
                     shading,
                     background,
+                    camera_position: feature_cameras
+                        .then(|| {
+                            world
+                                .get::<GlobalTransform3d>(view.camera_entity)
+                                .map(GlobalTransform3d::translation)
+                        })
+                        .flatten(),
                     gtao: world
                         .get::<GtaoSettings>(view.camera_entity)
                         .copied()
@@ -362,13 +376,17 @@ impl Scene {
                 .map_or(&default, |material| &*material.0);
             let custom = world.get::<crate::Material3d>(entity);
             let descriptor = material.descriptor();
+            let render_image = world
+                .get::<BaseColorRenderImage>(entity)
+                .map(|image| image.0);
             let material_key = (
                 std::ptr::from_ref(material),
+                render_image,
                 custom.map(|shader| (shader.digest(), shader.uniform_data())),
             );
             let material = *material_indices.entry(material_key).or_insert_with(|| {
                 let index = self.materials.len();
-                let images = MaterialImages::capture(world, descriptor);
+                let images = MaterialImages::capture(world, descriptor, render_image);
                 self.surface_data.push(images.surface_data(descriptor));
                 self.materials.push(Material {
                     images,

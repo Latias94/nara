@@ -2,12 +2,12 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use glam::{Vec2, Vec3, Vec4};
 use nara_asset::{AssetPath, Handle, allocate_anonymous_handle};
-use nara_render_2d::image::ImageAsset;
 use nara_render_2d::material::{
     AlphaMode2d, Material2dDeclaration, Material2dLibrary, MaterialDeclarationError,
     MaterialParameterKind, MaterialParameterValue, MaterialParameterValues, MaterialParameters,
     MaterialShaderError, MaterialTextureDeclaration, MaterialUpdateError,
 };
+use nara_render_core::image::ImageAsset;
 
 #[derive(Clone, Debug, PartialEq, MaterialParameters)]
 #[material(crate = "nara_render_2d::material")]

@@ -13,6 +13,7 @@ mod tests;
 
 use nara_app::{App, CoreStage, Plugin, PluginError};
 use nara_ecs::schedule::IntoScheduleConfigs;
+use nara_render_core::runtime_integration::RenderExtractSet;
 
 use crate::material::register_sprite_material_loader;
 use crate::sprite_render::extract::extract_sprites;
@@ -46,8 +47,8 @@ pub struct SpriteRenderPlugin;
 pub const SPRITE_RENDER_PLUGIN_ID: nara_app::PluginId =
     nara_app::PluginId::new("nara.sprite-render");
 const SPRITE_RENDER_PLUGIN_REQUIREMENTS: &[nara_app::PluginId] = &[
-    crate::RENDER_PLUGIN_ID,
-    crate::image::IMAGE_PREPARE_PLUGIN_ID,
+    nara_render_core::RENDER_PLUGIN_ID,
+    nara_render_core::image::IMAGE_PREPARE_PLUGIN_ID,
 ];
 pub const SPRITE_RENDER_PLUGIN_DECLARATION: nara_app::PluginDeclaration =
     nara_app::PluginDeclaration::new(SPRITE_RENDER_PLUGIN_ID, nara_app::PluginCategory::Render)
@@ -67,7 +68,7 @@ impl Plugin for SpriteRenderPlugin {
         app.init_resource::<SpriteRenderStats>()?;
         app.add_systems(
             CoreStage::Extract,
-            extract_sprites.after(crate::runtime_integration::RenderExtractSet::Views),
+            extract_sprites.after(RenderExtractSet::Views),
         )?;
         app.add_systems(CoreStage::Queue, queue_sprites)?;
         app.add_systems(CoreStage::Sort, sort_and_batch_sprites)?;

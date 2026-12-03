@@ -66,10 +66,13 @@ struct SurfaceData {
     surface: vec4<f32>,
     coat: vec4f,
     sheen: vec4f,
-    // UV1 selection, derivative tangents, normal-map encoding, shading model.
+    // UV1 selection, derivative tangents, normal-map encoding, material flags.
     flags: vec4u,
     uv_transform: array<UvRows, 10>,
 };
+
+const MATERIAL_UNLIT: u32 = 1u;
+const BASE_COLOR_PREMULTIPLIED: u32 = 2u;
 
 @group(0) @binding(0) var<uniform> view: ViewData;
 @group(0) @binding(1) var<storage, read> lights: array<Light>;

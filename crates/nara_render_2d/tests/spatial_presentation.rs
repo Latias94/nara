@@ -5,9 +5,13 @@ use nara_app::{
 };
 use nara_core::{Color, Mat3, Vec2};
 use nara_ecs::{Component, Entity, Query, Resource, With, World, schedule::IntoScheduleConfigs};
+use nara_render_2d::Camera2d;
 use nara_render_2d::sprite::Sprite;
 use nara_render_2d::sprite_render::{SpriteRenderPlugin, batching::ExtractedSprites};
-use nara_render_2d::{Camera2d, RenderImage2d, RenderTarget, ViewportRect};
+use nara_render_core::{
+    ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewportRect,
+    image::ImagePreparePlugin,
+};
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, SpatialPlugin, Transform2d};
 use std::time::Duration;
 
@@ -55,9 +59,9 @@ fn presentation_app() -> App {
     let mut app = App::new();
     app.add_plugins((
         SpatialPlugin,
-        nara_render_2d::RenderPlugin::default(),
+        RenderPlugin::default(),
         nara_render_2d::Camera2dPlugin,
-        nara_render_2d::image::ImagePreparePlugin,
+        ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
     .unwrap();
@@ -153,10 +157,7 @@ fn latest_parent_global_aligns_the_camera_sprite_and_tile_geometry() {
         .unwrap();
     let sprite_center = rendered_center(&runtime, sprite);
     let tile_center = rendered_center(&runtime, tile);
-    let view = runtime
-        .world()
-        .resource::<nara_render_2d::ExtractedViews>()
-        .as_slice()[0];
+    let view = runtime.world().resource::<ExtractedViews>().as_slice()[0];
     let camera_origin = view.mapping_2d().unwrap().clip_to_world(Vec2::ZERO);
     let camera_point = view
         .mapping_2d()

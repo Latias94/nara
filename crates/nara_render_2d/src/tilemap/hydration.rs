@@ -8,7 +8,7 @@ use nara_ecs::{
 };
 use nara_scene::{ResolveTilemapAssets, SCENE_PLUGIN_ID, TilemapAsset, components::TilemapSource};
 
-use crate::image::{IMAGE_PLUGIN_ID, ImageAsset};
+use nara_render_core::image::{IMAGE_PLUGIN_ID, ImageAsset};
 
 use super::{TileCell, TileCoord, TileIndex, TileLayer, TileSet, TileSetAsset, Tilemap};
 

@@ -1,12 +1,12 @@
 use nara_app::{App, FixedTime, RuntimeInstance};
 use nara_scene::spatial::{SpatialPlugin, Transform2d};
 
-use crate::image::ImagePreparePlugin;
+use crate::Camera2d;
 use crate::particles::{ParticleEmitter2d, ParticleEmitterConfig, ParticlePlugin};
 use crate::sprite::{NineSlice, Sprite, SpriteScaleMode};
 use crate::sprite_render::SpriteRenderPlugin;
 use crate::tilemap::{TileCell, TileIndex, Tilemap};
-use crate::{Camera2d, RenderPlugin};
+use nara_render_core::{RenderPlugin, image::ImagePreparePlugin};
 
 use super::*;
 

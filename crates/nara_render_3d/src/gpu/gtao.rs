@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Mat4, Vec3};
+use nara_core::{Mat3, Mat4, Vec3};
 use nara_render_core::{
     Extent2d, ExtractedView, RenderViewId, ViewportRect,
     gpu::{
@@ -14,12 +14,18 @@ use crate::GtaoSettings;
 use super::{pipeline::DEPTH_FORMAT, scene::Camera, set_viewport, validate_viewport};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const EVALUATE: &str = "nara_3d_gtao";
 const BLUR: &str = "nara_3d_gtao_blur";
+const NORMAL: &str = "nara_3d_view_normal";
 
 /// Both attachments use target pixels, so the material can load by fragment position.
 pub(super) const fn descriptor(extent: Extent2d) -> PooledTextureDescriptor {
     PooledTextureDescriptor::target(extent, FORMAT)
+}
+
+pub(super) const fn normal_descriptor(extent: Extent2d) -> PooledTextureDescriptor {
+    PooledTextureDescriptor::target(extent, NORMAL_FORMAT)
 }
 
 pub(super) struct GtaoPipelines {
@@ -35,8 +41,8 @@ impl GtaoPipelines {
             source: wgpu::ShaderSource::Wgsl(GTAO.into()),
         });
         Self {
-            evaluate: create_pipeline(device, &shader, EVALUATE, "fs_gtao"),
-            blur: create_pipeline(device, &shader, BLUR, "fs_gtao_blur"),
+            evaluate: create_pipeline(device, &shader, EVALUATE, "fs_gtao", FORMAT),
+            blur: create_pipeline(device, &shader, BLUR, "fs_gtao_blur", FORMAT),
             pending: None,
         }
     }
@@ -66,7 +72,11 @@ impl GtaoPipelines {
         )?;
         record(
             context,
-            &self.evaluate,
+            (
+                &self.evaluate,
+                EVALUATE,
+                wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+            ),
             view.viewport,
             &uniform,
             depth,
@@ -93,7 +103,7 @@ impl GtaoPipelines {
         validate_attachments(view.viewport, depth, Some(raw), filtered)?;
         record(
             context,
-            &self.blur,
+            (&self.blur, BLUR, wgpu::LoadOp::Clear(wgpu::Color::WHITE)),
             view.viewport,
             &uniform,
             depth,
@@ -104,6 +114,54 @@ impl GtaoPipelines {
     }
 }
 
+pub(super) fn record_normals(
+    context: &mut RenderPassContext<'_>,
+    pipeline: &mut Option<wgpu::RenderPipeline>,
+    view: &ExtractedView,
+    depth: RenderTargetView<'_>,
+    output: RenderTargetView<'_>,
+    preserve: bool,
+) -> Result<(), WgpuRenderError> {
+    let uniform = GtaoView::for_reconstruction(view, 0.0, 0.0).ok_or(
+        WgpuRenderError::InvalidTarget("3D normal reconstruction requires a valid camera"),
+    )?;
+    let uniform = context.upload_buffer(
+        NORMAL,
+        wgpu::BufferUsages::UNIFORM,
+        bytemuck::bytes_of(&uniform),
+    )?;
+    let pipeline = pipeline.get_or_insert_with(|| {
+        let shader = context
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(NORMAL),
+                source: wgpu::ShaderSource::Wgsl(GTAO.into()),
+            });
+        create_pipeline(
+            context.device,
+            &shader,
+            NORMAL,
+            "fs_view_normal",
+            NORMAL_FORMAT,
+        )
+    });
+    let load = if preserve {
+        wgpu::LoadOp::Load
+    } else {
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+    };
+    record(
+        context,
+        (pipeline, NORMAL, load),
+        view.viewport,
+        &uniform,
+        depth,
+        None,
+        output,
+    );
+    Ok(())
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GtaoView {
@@ -112,6 +170,7 @@ struct GtaoView {
     orthographic_view_intensity: [f32; 4],
     radius: f32,
     padding: [f32; 3],
+    world_to_view_normal: [[f32; 4]; 3],
 }
 
 impl GtaoView {
@@ -119,6 +178,10 @@ impl GtaoView {
         if !settings.is_active() {
             return None;
         }
+        Self::for_reconstruction(view, settings.radius, settings.intensity)
+    }
+
+    fn for_reconstruction(view: &ExtractedView, radius: f32, intensity: f32) -> Option<Self> {
         let camera = Camera::new(view.mapping_3d()?)?;
         let (origin, orthographic_view) = if camera.eye.w == 0.0 {
             (camera.near_center, -camera.forward)
@@ -130,6 +193,18 @@ impl GtaoView {
         if !clip_to_relative.is_finite() {
             return None;
         }
+        let world_to_view_normal =
+            camera
+                .mapping
+                .world_to_view_normal_matrix()
+                .unwrap_or_else(|| {
+                    Mat3::from_cols(
+                        clip_to_relative.x_axis.truncate().normalize_or_zero(),
+                        clip_to_relative.y_axis.truncate().normalize_or_zero(),
+                        -camera.forward,
+                    )
+                    .transpose()
+                });
         let viewport = view.viewport;
         Some(Self {
             clip_to_relative: clip_to_relative.to_cols_array_2d(),
@@ -139,9 +214,14 @@ impl GtaoView {
                 viewport.physical_width,
                 viewport.physical_height,
             ],
-            orthographic_view_intensity: orthographic_view.extend(settings.intensity).to_array(),
-            radius: settings.radius,
+            orthographic_view_intensity: orthographic_view.extend(intensity).to_array(),
+            radius,
             padding: [0.0; 3],
+            world_to_view_normal: [
+                world_to_view_normal.x_axis.extend(0.0).to_array(),
+                world_to_view_normal.y_axis.extend(0.0).to_array(),
+                world_to_view_normal.z_axis.extend(0.0).to_array(),
+            ],
         })
     }
 }
@@ -167,7 +247,7 @@ fn validate_attachments(
 
 fn record(
     context: &mut RenderPassContext<'_>,
-    pipeline: &wgpu::RenderPipeline,
+    (pipeline, label, load): (&wgpu::RenderPipeline, &str, wgpu::LoadOp<wgpu::Color>),
     viewport: ViewportRect,
     uniform: &wgpu::Buffer,
     depth: RenderTargetView<'_>,
@@ -189,7 +269,7 @@ fn record(
         },
     ];
     let blur;
-    let (entries, label) = if let Some(raw) = raw {
+    let entries = if let Some(raw) = raw {
         blur = [
             shared[0].clone(),
             shared[1].clone(),
@@ -198,9 +278,9 @@ fn record(
                 resource: wgpu::BindingResource::TextureView(raw.view),
             },
         ];
-        (blur.as_slice(), BLUR)
+        blur.as_slice()
     } else {
-        (shared.as_slice(), EVALUATE)
+        shared.as_slice()
     };
     let binding = context
         .device
@@ -210,12 +290,7 @@ fn record(
             entries,
         });
     {
-        let mut pass = begin_color_pass(
-            context.encoder,
-            output.view,
-            label,
-            wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-        );
+        let mut pass = begin_color_pass(context.encoder, output.view, label, load);
         set_viewport(&mut pass, viewport);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &binding, &[]);
@@ -229,6 +304,7 @@ fn create_pipeline(
     shader: &wgpu::ShaderModule,
     label: &str,
     fragment: &str,
+    format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -244,9 +320,9 @@ fn create_pipeline(
             entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: FORMAT,
+                format,
                 blend: None,
-                write_mask: wgpu::ColorWrites::RED,
+                write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
         primitive: Default::default(),

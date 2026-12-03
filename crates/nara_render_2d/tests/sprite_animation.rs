@@ -582,7 +582,9 @@ fn paused_authoring_applies_frames_without_advancing_fixed_playback() {
     use nara_app::{FixedTime, RuntimeInstance};
     use nara_asset::PreparedAsset;
     #[cfg(feature = "sprite-source-hydration")]
-    use nara_render_2d::{image::ImagePlugin, sprite::SpriteSourceHydrationPlugin};
+    use nara_render_2d::sprite::SpriteSourceHydrationPlugin;
+    #[cfg(feature = "sprite-source-hydration")]
+    use nara_render_core::image::ImagePlugin;
     use nara_scene::components::SpriteAnimatorSource;
     #[cfg(feature = "sprite-source-hydration")]
     use nara_scene::components::SpriteSource;

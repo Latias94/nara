@@ -11,7 +11,7 @@ use crate::sprite_render::batching::{
     PreparedMaterial2d, SpriteBatchKind, SpriteInstance, SpriteMaterialKey,
 };
 use crate::tilemap::{DirtyTileChunk, TileCoord};
-use crate::{RenderTarget, RenderViewId, ViewMapping2d};
+use nara_render_core::{RenderTarget, RenderViewId, ViewMapping2d};
 
 use super::*;
 
