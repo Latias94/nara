@@ -10,9 +10,10 @@ use nara_ecs::Component;
 
 use crate::{
     AssetReferenceDemand, Bytes, ComponentCodecError, ComponentFieldEditorHint, ComponentFieldPath,
-    ComponentFieldPathError, ComponentFieldSchema, ComponentNumericDomain, ComponentValue,
-    ComponentValueError, ComponentValueKind, ComponentValueRef, ComponentValueShape, PackedF32,
-    PackedI32, PackedU16, PackedU32, TypeSchema, validate_component_value,
+    ComponentFieldPathError, ComponentFieldPathSegment, ComponentFieldSchema,
+    ComponentNumericDomain, ComponentValue, ComponentValueError, ComponentValueKind,
+    ComponentValueRef, ComponentValueShape, PackedF32, PackedI32, PackedU16, PackedU32, TypeSchema,
+    schema::validate_dynamic_map, validate_component_value,
 };
 
 pub trait Schema: Component + Sized + 'static {
@@ -173,6 +174,20 @@ pub trait PersistentFieldCodec: private::Sealed + Sized + 'static {
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError>;
 
     fn encode(&self) -> Result<ComponentValue, ComponentCodecError>;
+
+    fn read_path(
+        &self,
+        path: &ComponentFieldPath,
+        depth: usize,
+    ) -> Result<ComponentValue, ComponentCodecError> {
+        let value = self.encode()?;
+        if depth == path.segments().len() {
+            Ok(value)
+        } else {
+            let relative = ComponentFieldPath::new(path.segments()[depth..].iter().cloned());
+            Ok(value.read_path(&relative)?)
+        }
+    }
 }
 
 /// Numeric primitives supported by the derive's scalar range literals.
@@ -249,6 +264,15 @@ where
 {
     check_optional_nesting::<T>()?;
     value.encode()
+}
+
+#[doc(hidden)]
+pub fn read_persistent_field<T: PersistentFieldCodec>(
+    value: &T,
+    path: &ComponentFieldPath,
+) -> Result<ComponentValue, ComponentCodecError> {
+    check_optional_nesting::<T>()?;
+    value.read_path(path, 0)
 }
 
 fn check_optional_nesting<T: PersistentFieldCodec>() -> Result<(), ComponentCodecError> {
@@ -607,6 +631,28 @@ impl<T: PersistentFieldCodec> PersistentFieldCodec for Vec<T> {
             .collect::<Result<Vec<_>, _>>()
             .map(ComponentValue::List)
     }
+
+    fn read_path(
+        &self,
+        path: &ComponentFieldPath,
+        depth: usize,
+    ) -> Result<ComponentValue, ComponentCodecError> {
+        match path.segments().get(depth) {
+            None => self.encode(),
+            Some(ComponentFieldPathSegment::Index(index)) => self
+                .get(*index as usize)
+                .ok_or_else(|| ComponentFieldPathError::IndexOutOfBounds {
+                    path: ComponentFieldPath::new(path.segments()[..=depth].iter().cloned()),
+                    index: *index,
+                    len: self.len(),
+                })?
+                .read_path(path, depth + 1),
+            Some(_) => Err(ComponentFieldPathError::ExpectedMap {
+                path: ComponentFieldPath::new(path.segments()[..depth].iter().cloned()),
+            }
+            .into()),
+        }
+    }
 }
 
 impl<T: PersistentFieldCodec> PersistentFieldCodec for BTreeMap<String, T> {
@@ -636,6 +682,78 @@ impl<T: PersistentFieldCodec> PersistentFieldCodec for BTreeMap<String, T> {
             .collect::<Result<BTreeMap<_, _>, _>>()
             .map(ComponentValue::Map)
     }
+
+    fn read_path(
+        &self,
+        path: &ComponentFieldPath,
+        depth: usize,
+    ) -> Result<ComponentValue, ComponentCodecError> {
+        if depth == path.segments().len() {
+            return self.encode();
+        }
+        read_map_entry(self, path, depth)?.read_path(path, depth + 1)
+    }
+}
+
+impl PersistentFieldCodec for BTreeMap<String, ComponentValue> {
+    const HAS_ASSET_REFERENCES: bool = true;
+
+    fn value_shape() -> ComponentValueShape {
+        ComponentValueShape::dynamic_map()
+    }
+
+    fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
+        let ComponentValue::Map(values) = value.as_value() else {
+            return Err(ComponentCodecError::invalid_field(field, "dynamic map"));
+        };
+        validate_dynamic_map(values, 0)
+            .map_err(|error| ComponentCodecError::invalid_field(field, error.to_string()))?;
+        Ok(values.clone())
+    }
+
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+        validate_dynamic_map(self, 0)
+            .map_err(|error| ComponentCodecError::Message(error.to_string()))?;
+        Ok(ComponentValue::Map(self.clone()))
+    }
+
+    fn read_path(
+        &self,
+        path: &ComponentFieldPath,
+        depth: usize,
+    ) -> Result<ComponentValue, ComponentCodecError> {
+        let segments = path.segments();
+        let shape_error =
+            |error: crate::ComponentShapeError| ComponentCodecError::Message(error.to_string());
+        if depth == segments.len() {
+            validate_dynamic_map(self, depth).map_err(shape_error)?;
+            return Ok(ComponentValue::Map(self.clone()));
+        }
+        let entry = read_map_entry(self, path, depth)?;
+        let relative = ComponentFieldPath::new(segments[depth + 1..].iter().cloned());
+        let value = entry.path_value(&relative)?;
+        let value_depth = segments.len() - usize::from(matches!(value, std::borrow::Cow::Owned(_)));
+        value.validate_at_depth(value_depth).map_err(shape_error)?;
+        Ok(value.into_owned())
+    }
+}
+
+fn read_map_entry<'a, T>(
+    map: &'a BTreeMap<String, T>,
+    path: &ComponentFieldPath,
+    depth: usize,
+) -> Result<&'a T, ComponentFieldPathError> {
+    let segments = path.segments();
+    let ComponentFieldPathSegment::Field(key) = &segments[depth] else {
+        return Err(ComponentFieldPathError::ExpectedList {
+            path: ComponentFieldPath::new(segments[..depth].iter().cloned()),
+        });
+    };
+    map.get(key)
+        .ok_or_else(|| ComponentFieldPathError::MissingField {
+            path: ComponentFieldPath::new(segments[..=depth].iter().cloned()),
+            field: key.clone(),
+        })
 }
 
 impl<T: PersistentFieldCodec> PersistentFieldCodec for Option<T> {
@@ -664,6 +782,20 @@ impl<T: PersistentFieldCodec> PersistentFieldCodec for Option<T> {
         match self {
             None => Ok(ComponentValue::Null),
             Some(value) => value.encode(),
+        }
+    }
+
+    fn read_path(
+        &self,
+        path: &ComponentFieldPath,
+        depth: usize,
+    ) -> Result<ComponentValue, ComponentCodecError> {
+        match self {
+            Some(value) => value.read_path(path, depth),
+            None => {
+                let relative = ComponentFieldPath::new(path.segments()[depth..].iter().cloned());
+                Ok(ComponentValue::Null.read_path(&relative)?)
+            }
         }
     }
 }
@@ -722,7 +854,7 @@ mod private {
     use nara_asset::AssetRef;
     use nara_core::{AssetId, Color, EntityUuid};
 
-    use crate::{Bytes, PackedF32, PackedI32, PackedU16, PackedU32};
+    use crate::{Bytes, ComponentValue, PackedF32, PackedI32, PackedU16, PackedU32};
 
     pub trait Sealed {}
 
@@ -750,5 +882,6 @@ mod private {
     impl Sealed for Bytes {}
     impl<T: super::PersistentFieldCodec> Sealed for Vec<T> {}
     impl<T: super::PersistentFieldCodec> Sealed for BTreeMap<String, T> {}
+    impl Sealed for BTreeMap<String, ComponentValue> {}
     impl<T: super::PersistentFieldCodec> Sealed for Option<T> {}
 }

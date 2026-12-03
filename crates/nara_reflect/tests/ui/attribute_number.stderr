@@ -1,0 +1,23 @@
+error: schema attribute integer is outside its type's range
+ --> tests/ui/attribute_number.rs:7:62
+  |
+7 | #[schema(id = "game.BadInteger", version = 1, attr("value" = 256u8))]
+  |                                                              ^^^^^
+
+error: schema attribute integer is outside its type's range
+  --> tests/ui/attribute_number.rs:11:69
+   |
+11 | #[schema(id = "game.BadSignedInteger", version = 1, attr("value" = -129i8))]
+   |                                                                     ^^^^^
+
+error: schema attribute float must be finite
+  --> tests/ui/attribute_number.rs:17:29
+   |
+17 |     #[schema(attr("value" = 1e400f64))]
+   |                             ^^^^^^^^
+
+error: schema attribute float must be finite
+  --> tests/ui/attribute_number.rs:22:66
+   |
+22 | #[schema(id = "game.BadNarrowFloat", version = 1, attr("value" = 1e40f32))]
+   |                                                                  ^^^^^^^

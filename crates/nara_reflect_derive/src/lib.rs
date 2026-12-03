@@ -11,13 +11,14 @@ use syn::{
 
 mod metadata;
 
-use metadata::FieldMetadata;
+use metadata::{Attributes, FieldMetadata};
 
 /// Derives a native component schema and its codecs.
 ///
 /// A component declares `#[schema(id = "game.Health", version = 1)]`. Fields use their
 /// Rust names unless given a stable `id`. `#[schema(default)]` on the type uses its Rust
 /// `Default` for omitted fields. Field defaults can override it individually.
+/// Add extension metadata to the type or a field with `#[schema(attr("editor.group" = "Combat"))]`.
 #[proc_macro_derive(Schema, attributes(schema))]
 pub fn derive_schema(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -78,6 +79,7 @@ struct ComponentArgs {
     authoring_initial: Option<Span>,
     group: Option<LitStr>,
     use_default: Option<Span>,
+    attributes: Attributes,
 }
 
 #[derive(Default)]
@@ -252,6 +254,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
     );
     let additional_aliases = alias_extension(aliases);
     let group = args.group.map(|group| quote!(.with_group(#group)));
+    let attributes = args.attributes.tokens(&support);
     let component_capability_tokens = component_capabilities
         .iter()
         .map(|capability| capability.tokens(&support));
@@ -347,6 +350,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
                 )
                 #additional_aliases
                 #group
+                #attributes
                 .with_postcard_codec()
                 .with_capabilities([#(#component_capability_tokens),*])
                 .with_fields([#(#field_schemas),*])
@@ -385,7 +389,7 @@ fn field_accessors(fields: &[PersistentField], support: &TokenStream2) -> TokenS
     let readers = fields.iter().map(|field| {
         let ident = &field.ident;
         let id = &field.id;
-        quote!(#id => #support::encode_persistent_field(&self.#ident)?)
+        quote!(#id => #support::read_persistent_field(&self.#ident, &relative))
     });
     let writers = fields.iter().enumerate().map(|(index, field)| {
         let ident = &field.ident;
@@ -414,14 +418,9 @@ fn field_accessors(fields: &[PersistentField], support: &TokenStream2) -> TokenS
                 return <Self as #support::Schema>::encode_component(self);
             }
             let (field, relative) = #support::split_field_path(path)?;
-            let value = match field {
+            match field {
                 #(#readers,)*
-                _ => return ::core::result::Result::Err(#support::ComponentCodecError::missing_field(field)),
-            };
-            if relative.is_empty() {
-                ::core::result::Result::Ok(value)
-            } else {
-                ::core::result::Result::Ok(value.read_path(&relative)?)
+                _ => ::core::result::Result::Err(#support::ComponentCodecError::missing_field(field)),
             }
         }
 
@@ -574,6 +573,8 @@ fn parse_component_args(attributes: &[Attribute]) -> Result<ComponentArgs> {
                     meta.path.span(),
                     "group",
                 )
+            } else if meta.path.is_ident("attr") {
+                args.attributes.parse(&meta)
             } else if meta.path.is_ident("default") {
                 let span = meta.path.span();
                 set_once(&mut args.use_default, span, span, "default")

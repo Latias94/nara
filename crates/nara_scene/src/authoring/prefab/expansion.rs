@@ -16,7 +16,7 @@ use crate::{animation::AnimationTargetBindings, components::AnimationSource};
 use super::{
     super::{
         PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneDocumentError,
-        SceneEntity,
+        SceneEntity, compact::ValueShape,
     },
     DeferredPrefabOverride, EntityIds, ExpandedScene, InstanceEntityIds, MAX_EXPANDED_ENTITIES,
     MAX_PREFAB_DEPTH, PrefabError, PrefabOverrideError, PrefabOverridePath, PrefabProvenance,
@@ -48,6 +48,7 @@ pub(super) fn expand(
     expansion.collect_hints(source);
     let outer = Scope {
         document: source.id,
+        schemas,
         ids: source
             .entities
             .iter()
@@ -86,6 +87,7 @@ pub(super) enum Mode {
 
 struct Scope<'a> {
     document: DocumentId,
+    schemas: &'a ComponentSchemaCatalog,
     ids: EntityIds,
     parent: Option<&'a Scope<'a>>,
     assets: &'a BTreeMap<String, SceneAsset>,
@@ -123,12 +125,33 @@ impl Scope<'_> {
         }
     }
 
-    fn component(&self, source: &SceneComponent, fallback: Option<&Scope<'_>>) -> SceneComponent {
-        let mut component = source.clone();
-        if let SceneComponent::Known { value, .. } = &mut component {
-            self.remap(value, fallback);
+    fn component(
+        &self,
+        entity: EntityUuid,
+        id: &ComponentTypeId,
+        source: &SceneComponent,
+        fallback: Option<&Scope<'_>>,
+    ) -> Result<SceneComponent, PrefabError> {
+        let SceneComponent::Known { version, value } = source else {
+            return Ok(source.clone());
+        };
+        let mut value = value.clone();
+        if let Some(schema) =
+            find_schema(self.schemas, id).filter(|schema| schema.version() == *version)
+        {
+            value = schema.with_defaults(value).map_err(|source| {
+                PrefabError::invalid_document(
+                    self.document,
+                    SceneDocumentError::InvalidComponentValue {
+                        entity,
+                        component: id.clone(),
+                        source: source.into(),
+                    },
+                )
+            })?;
         }
-        component
+        self.remap(&mut value, fallback);
+        Ok(SceneComponent::known(*version, value))
     }
 
     fn bind_animation(
@@ -270,8 +293,12 @@ where
         let components = entity
             .components
             .iter()
-            .map(|(component, record)| (component.clone(), scope.component(record, None)))
-            .collect();
+            .map(|(component, record)| {
+                scope
+                    .component(entity.id, component, record, None)
+                    .map(|record| (component.clone(), record))
+            })
+            .collect::<Result<_, _>>()?;
         if entity
             .components
             .keys()
@@ -314,6 +341,7 @@ where
         }
         let scope = Scope {
             document: source.document.id,
+            schemas: self.schemas,
             ids,
             parent: Some(enclosing),
             assets: &source.document.assets,
@@ -362,7 +390,7 @@ where
                     component: component.clone(),
                 });
             };
-            entry.insert(enclosing.component(record, Some(&scope)));
+            entry.insert(enclosing.component(entity.id, component, record, Some(&scope))?);
             if component.as_str() == AnimationSource::COMPONENT_ID {
                 enclosing.bind_animation(&mut self.animation_targets, mount.id, Some(&scope));
             }
@@ -541,7 +569,9 @@ fn conflicting_list_keys(
     else {
         return None;
     };
-    let shape = nested_shape(field.shape(), relative)?;
+    let ValueShape::Declared(shape) = nested_shape(field.shape(), relative)? else {
+        return None;
+    };
     let mut list_shape = shape.as_ref();
     while let ComponentValueShape::Optional { value } = list_shape {
         list_shape = value;

@@ -1,5 +1,6 @@
 //! String discriminants remain intact when a containing format buffers a value before its tag.
 
+mod packed;
 #[cfg(test)]
 mod tests;
 
@@ -14,10 +15,12 @@ use serde::{
     ser::SerializeStruct,
 };
 
-use super::{ComponentFloat, ComponentValue};
+use super::{
+    ComponentFloat, ComponentValue,
+    decode::{ComponentValueDecodeBudget, TextSeed},
+};
+use packed::{Number, PackedBuffer, PackedKind};
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 enum Payload {
     Bool(bool),
     Signed(i64),
@@ -25,16 +28,10 @@ enum Payload {
     Float(ComponentFloat),
     Text(String),
     List(Vec<ComponentValue>),
-    Numbers(Vec<PackedNumber>),
-    Map(#[serde(deserialize_with = "deserialize_value_map")] BTreeMap<String, ComponentValue>),
-    Unit(()),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PackedNumber {
-    Integer(i64),
-    Float(ComponentFloat),
+    Numbers(PackedBuffer),
+    EmptySeq,
+    Map(BTreeMap<String, ComponentValue>),
+    Unit,
 }
 
 enum Field {
@@ -84,19 +81,60 @@ impl<'de> Visitor<'de> for FieldVisitor {
 pub(super) fn deserialize<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ComponentValue, D::Error> {
-    deserializer.deserialize_struct("ValueWire", &["type", "value"], ValueVisitor)
+    deserialize_bounded(
+        deserializer,
+        0,
+        &mut ComponentValueDecodeBudget::unbounded(),
+    )
 }
 
-struct ValueVisitor;
+pub(super) fn deserialize_bounded<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    depth: usize,
+    budget: &mut ComponentValueDecodeBudget,
+) -> Result<ComponentValue, D::Error> {
+    budget.begin_node(depth, 0)?;
+    deserializer.deserialize_struct("ValueWire", &["type", "value"], ValueSeed { depth, budget })
+}
 
-impl<'de> Visitor<'de> for ValueVisitor {
+struct ValueSeed<'a> {
+    depth: usize,
+    budget: &'a mut ComponentValueDecodeBudget,
+}
+
+impl ValueSeed<'_> {
+    fn reborrow(&mut self) -> ValueSeed<'_> {
+        ValueSeed {
+            depth: self.depth,
+            budget: self.budget,
+        }
+    }
+
+    fn child(&mut self) -> ValueSeed<'_> {
+        ValueSeed {
+            depth: self.depth + 1,
+            budget: self.budget,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ValueSeed<'_> {
+    type Value = ComponentValue;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        self.budget.begin_node(self.depth, 0)?;
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ValueSeed<'_> {
     type Value = ComponentValue;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("struct ValueWire")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut kind = None;
         let mut value = None;
         while let Some(field) = map.next_key::<Field>()? {
@@ -105,13 +143,16 @@ impl<'de> Visitor<'de> for ValueVisitor {
                     if kind.is_some() {
                         return Err(de::Error::duplicate_field("type"));
                     }
-                    kind = Some(map.next_value::<String>()?);
+                    kind = Some(map.next_value_seed(TextSeed::Tag)?);
                 }
                 Field::Value => {
                     if value.is_some() {
                         return Err(de::Error::duplicate_field("value"));
                     }
-                    value = Some(map.next_value_seed(PayloadSeed(kind.as_deref()))?);
+                    value = Some(map.next_value_seed(PayloadSeed {
+                        kind: kind.as_deref(),
+                        node: self.reborrow(),
+                    })?);
                 }
             }
         }
@@ -119,27 +160,35 @@ impl<'de> Visitor<'de> for ValueVisitor {
             kind.as_deref()
                 .ok_or_else(|| de::Error::missing_field("type"))?,
             value,
+            self.budget,
         )
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut sequence: A) -> Result<Self::Value, A::Error> {
         let kind = sequence
-            .next_element::<String>()?
+            .next_element_seed(TextSeed::Tag)?
             .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-        let value = sequence.next_element_seed(PayloadSeed(Some(&kind)))?;
+        let value = sequence.next_element_seed(PayloadSeed {
+            kind: Some(&kind),
+            node: self.reborrow(),
+        })?;
         if value.is_some() && sequence.next_element::<de::IgnoredAny>()?.is_some() {
             return Err(de::Error::invalid_length(
                 3,
                 &"at most two component value elements",
             ));
         }
-        decode_value(&kind, value)
+        decode_value(&kind, value, self.budget)
     }
 }
 
-fn decode_value<E: de::Error>(kind: &str, value: Option<Payload>) -> Result<ComponentValue, E> {
-    match (kind, value) {
-        ("null", None | Some(Payload::Unit(()))) => Ok(ComponentValue::Null),
+fn decode_value<E: de::Error>(
+    kind: &str,
+    value: Option<Payload>,
+    budget: &mut ComponentValueDecodeBudget,
+) -> Result<ComponentValue, E> {
+    let decoded = match (kind, value) {
+        ("null", None | Some(Payload::Unit)) => Ok(ComponentValue::Null),
         ("bool", Some(Payload::Bool(value))) => Ok(ComponentValue::Bool(value)),
         ("i64", Some(Payload::Signed(value))) => Ok(ComponentValue::I64(value)),
         ("i64", Some(Payload::Unsigned(value))) => i64::try_from(value)
@@ -157,8 +206,12 @@ fn decode_value<E: de::Error>(kind: &str, value: Option<Payload>) -> Result<Comp
             .map(ComponentValue::F64)
             .map_err(serde::de::Error::custom),
         ("string", Some(Payload::Text(value))) => Ok(ComponentValue::String(value)),
-        ("list", Some(Payload::List(value))) => Ok(ComponentValue::List(value)),
-        ("map", Some(Payload::Map(value))) => Ok(ComponentValue::Map(value)),
+        ("list", Some(Payload::List(value))) => return Ok(ComponentValue::List(value)),
+        ("list", Some(Payload::EmptySeq)) => {
+            budget.add_bytes(8)?;
+            return Ok(ComponentValue::List(Vec::new()));
+        }
+        ("map", Some(Payload::Map(value))) => return Ok(ComponentValue::Map(value)),
         ("asset_ref", Some(Payload::Text(value))) => value
             .parse()
             .map(ComponentValue::AssetReference)
@@ -167,81 +220,47 @@ fn decode_value<E: de::Error>(kind: &str, value: Option<Payload>) -> Result<Comp
             .parse()
             .map(ComponentValue::EntityReference)
             .map_err(de::Error::custom),
-        (kind @ ("packed_u16" | "packed_u32" | "packed_i32" | "packed_f32" | "bytes"), value) => {
-            match value {
-                Some(Payload::Numbers(values)) => decode_packed(kind, values),
-                Some(Payload::List(values)) if values.is_empty() => decode_packed(kind, Vec::new()),
-                _ => Err(E::custom("packed field requires a numeric sequence")),
-            }
+        (tag, Some(Payload::Numbers(values))) if let Some(kind) = PackedKind::from_tag(tag) => {
+            return values.finish(kind, budget);
+        }
+        (tag, Some(Payload::EmptySeq)) if let Some(kind) = PackedKind::from_tag(tag) => {
+            return Ok(kind.empty_value());
         }
         _ => Err(serde::de::Error::custom(
             "component value payload does not match its type",
         )),
-    }
+    }?;
+    budget.add_bytes(match &decoded {
+        ComponentValue::String(value) => value.len(),
+        ComponentValue::AssetReference(_) | ComponentValue::EntityReference(_) => 16,
+        _ => 8,
+    })?;
+    Ok(decoded)
 }
 
-fn decode_packed<E: de::Error>(kind: &str, values: Vec<PackedNumber>) -> Result<ComponentValue, E> {
-    fn integers<T: TryFrom<i64>, E: de::Error>(values: Vec<PackedNumber>) -> Result<Vec<T>, E> {
-        values
-            .into_iter()
-            .map(|value| match value {
-                PackedNumber::Integer(value) => T::try_from(value)
-                    .map_err(|_| E::custom("packed integer is outside its type's range")),
-                PackedNumber::Float(_) => Err(E::custom("packed integer field requires integers")),
-            })
-            .collect()
-    }
-    match kind {
-        "packed_u16" => integers(values).map(ComponentValue::PackedU16),
-        "packed_u32" => integers(values).map(ComponentValue::PackedU32),
-        "packed_i32" => integers(values).map(ComponentValue::PackedI32),
-        "bytes" => integers(values).map(ComponentValue::Bytes),
-        "packed_f32" => values
-            .into_iter()
-            .map(|value| {
-                let value = match value {
-                    PackedNumber::Integer(value) => value as f32,
-                    PackedNumber::Float(value) => value.get() as f32,
-                };
-                if value.is_finite() {
-                    Ok(value)
-                } else {
-                    Err(E::custom("packed float requires finite f32 values"))
-                }
-            })
-            .collect::<Result<_, _>>()
-            .map(ComponentValue::PackedF32),
-        _ => Err(E::custom("unknown packed field type")),
-    }
+struct PayloadSeed<'a> {
+    kind: Option<&'a str>,
+    node: ValueSeed<'a>,
 }
-
-struct PayloadSeed<'a>(Option<&'a str>);
 
 impl<'de> DeserializeSeed<'de> for PayloadSeed<'_> {
     type Value = Payload;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        match self.0 {
-            Some("list") => deserializer.deserialize_any(ListVisitor).map(Payload::List),
-            Some("map") => deserialize_value_map(deserializer).map(Payload::Map),
-            Some("bool" | "i64" | "u64" | "f64" | "string" | "asset_ref" | "entity_ref") => {
-                deserializer.deserialize_any(ScalarPayloadVisitor)
-            }
+        match self.kind {
             Some("packed_u16" | "packed_u32" | "packed_i32" | "packed_f32" | "bytes") => {
-                Vec::deserialize(deserializer).map(Payload::Numbers)
+                deserializer.deserialize_seq(self)
             }
-            _ => Payload::deserialize(deserializer),
+            _ => deserializer.deserialize_any(self),
         }
     }
 }
 
-struct ScalarPayloadVisitor;
-
-impl<'de> Visitor<'de> for ScalarPayloadVisitor {
+impl<'de> Visitor<'de> for PayloadSeed<'_> {
     type Value = Payload;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a scalar component value payload")
+        formatter.write_str("a component value payload")
     }
 
     fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
@@ -267,75 +286,65 @@ impl<'de> Visitor<'de> for ScalarPayloadVisitor {
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        self.check_text(value.len())?;
         Ok(Payload::Text(value.to_owned()))
     }
 
     fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        self.check_text(value.len())?;
         Ok(Payload::Text(value))
     }
 
     fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
-        std::str::from_utf8(value)
-            .map(|value| Payload::Text(value.to_owned()))
-            .map_err(|_| E::invalid_value(de::Unexpected::Bytes(value), &self))
+        self.visit_str(std::str::from_utf8(value).map_err(E::custom)?)
     }
 
     fn visit_byte_buf<E: de::Error>(self, value: Vec<u8>) -> Result<Self::Value, E> {
-        String::from_utf8(value)
-            .map(Payload::Text)
-            .map_err(|error| E::invalid_value(de::Unexpected::Bytes(error.as_bytes()), &self))
-    }
-}
-
-struct ListVisitor;
-
-impl<'de> Visitor<'de> for ListVisitor {
-    type Value = Vec<ComponentValue>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a sequence of component values")
+        self.visit_string(String::from_utf8(value).map_err(E::custom)?)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
-        let mut values = Vec::new();
-        while let Some(value) = sequence.next_element_seed(NestedValueSeed)? {
-            values.push(value);
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Payload::Unit)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        if let Some(kind) = self.kind.and_then(PackedKind::from_tag) {
+            return PackedBuffer::read(sequence, Some(kind), None, self.node.budget)
+                .map(Payload::Numbers);
         }
-        Ok(values)
-    }
-}
-
-struct NestedValueSeed;
-
-impl<'de> DeserializeSeed<'de> for NestedValueSeed {
-    type Value = ComponentValue;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(ValueVisitor)
-    }
-}
-
-fn deserialize_value_map<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<String, ComponentValue>, D::Error> {
-    deserializer.deserialize_any(MapVisitor)
-}
-
-struct MapVisitor;
-
-impl<'de> Visitor<'de> for MapVisitor {
-    type Value = BTreeMap<String, ComponentValue>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a map of component values")
+        if self.kind == Some("list") {
+            self.node.budget.add_bytes(8)?;
+            self.node.budget.check_children(sequence.size_hint())?;
+            return read_list(sequence, &mut self.node, Vec::new());
+        }
+        if self.kind.is_some() {
+            return Err(de::Error::invalid_type(de::Unexpected::Seq, &self));
+        }
+        let length = sequence.size_hint();
+        match sequence.next_element_seed(FirstItemSeed {
+            node: self.node.reborrow(),
+            length,
+        })? {
+            Some(FirstItem::Value(value)) => read_list(sequence, &mut self.node, vec![value]),
+            Some(FirstItem::Number(number)) => {
+                PackedBuffer::read(sequence, None, Some(number), self.node.budget)
+                    .map(Payload::Numbers)
+            }
+            None => Ok(Payload::EmptySeq),
+        }
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
+        if self.kind.is_some_and(|kind| kind != "map") {
+            return Err(de::Error::invalid_type(de::Unexpected::Map, &self));
+        }
+        self.node.budget.add_bytes(8)?;
+        self.node.budget.check_children(map.size_hint())?;
         let mut values = BTreeMap::new();
-        while let Some(key) = map.next_key_seed(StringKeySeed)? {
+        while let Some(key) = map.next_key_seed(self.node.budget.key_seed())? {
             match values.entry(key) {
                 Entry::Vacant(entry) => {
-                    entry.insert(map.next_value_seed(NestedValueSeed)?);
+                    entry.insert(map.next_value_seed(self.node.child())?);
                 }
                 Entry::Occupied(entry) => {
                     return Err(de::Error::custom(format_args!(
@@ -345,46 +354,90 @@ impl<'de> Visitor<'de> for MapVisitor {
                 }
             }
         }
-        Ok(values)
+        Ok(Payload::Map(values))
     }
 }
 
-struct StringKeySeed;
+impl PayloadSeed<'_> {
+    fn check_text<E: de::Error>(&self, len: usize) -> Result<(), E> {
+        if matches!(self.kind, Some("asset_ref" | "entity_ref")) {
+            if len > 45 {
+                return Err(E::custom("expected a UUID"));
+            }
+        } else if self.kind.is_some() || len > 45 {
+            self.node.budget.check_bytes(len)?;
+        }
+        Ok(())
+    }
+}
 
-impl<'de> DeserializeSeed<'de> for StringKeySeed {
-    type Value = String;
+fn read_list<'de, A: SeqAccess<'de>>(
+    mut sequence: A,
+    node: &mut ValueSeed<'_>,
+    mut values: Vec<ComponentValue>,
+) -> Result<Payload, A::Error> {
+    while let Some(value) = sequence.next_element_seed(node.child())? {
+        values.push(value);
+    }
+    Ok(Payload::List(values))
+}
+
+enum FirstItem {
+    Number(Number),
+    Value(ComponentValue),
+}
+
+struct FirstItemSeed<'a> {
+    node: ValueSeed<'a>,
+    length: Option<usize>,
+}
+
+impl<'a> FirstItemSeed<'a> {
+    fn begin_list<E: de::Error>(self) -> Result<ValueSeed<'a>, E> {
+        self.node.budget.add_bytes(8)?;
+        self.node.budget.check_children(self.length)?;
+        let ValueSeed { depth, budget } = self.node;
+        budget.begin_node(depth + 1, 0)?;
+        Ok(ValueSeed {
+            depth: depth + 1,
+            budget,
+        })
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for FirstItemSeed<'_> {
+    type Value = FirstItem;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(StringKeyVisitor)
+        deserializer.deserialize_any(self)
     }
 }
 
-struct StringKeyVisitor;
-
-impl<'de> Visitor<'de> for StringKeyVisitor {
-    type Value = String;
+impl<'de> Visitor<'de> for FirstItemSeed<'_> {
+    type Value = FirstItem;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a string map key")
+        formatter.write_str("a component value or a packed number")
     }
 
-    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(value.to_owned())
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(FirstItem::Number(Number::Integer(value)))
     }
 
-    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-        Ok(value)
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(FirstItem::Number(Number::from_unsigned(value)))
     }
 
-    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
-        std::str::from_utf8(value)
-            .map(str::to_owned)
-            .map_err(|_| E::invalid_value(de::Unexpected::Bytes(value), &self))
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(FirstItem::Number(Number::Float(value)))
     }
 
-    fn visit_byte_buf<E: de::Error>(self, value: Vec<u8>) -> Result<Self::Value, E> {
-        String::from_utf8(value)
-            .map_err(|error| E::invalid_value(de::Unexpected::Bytes(error.as_bytes()), &self))
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        self.begin_list()?.visit_map(map).map(FirstItem::Value)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Self::Value, A::Error> {
+        self.begin_list()?.visit_seq(sequence).map(FirstItem::Value)
     }
 }
 

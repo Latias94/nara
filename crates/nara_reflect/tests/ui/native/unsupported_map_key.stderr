@@ -4,11 +4,14 @@ error[E0277]: the trait bound `BTreeMap<u32, i64>: nara_reflect::__macro_support
 16 |     values: BTreeMap<u32, i64>,
    |             ^^^^^^^^^^^^^^^^^^ the trait `nara_reflect::__macro_support::PersistentFieldCodec` is not implemented for `BTreeMap<u32, i64>`
    |
-help: the trait `nara_reflect::__macro_support::PersistentFieldCodec` is implemented for `BTreeMap<std::string::String, T>`
+help: the following other types implement trait `nara_reflect::__macro_support::PersistentFieldCodec`
   --> src/authoring.rs
    |
    | impl<T: PersistentFieldCodec> PersistentFieldCodec for BTreeMap<String, T> {
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, T>`
+...
+   | impl PersistentFieldCodec for BTreeMap<String, ComponentValue> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, ComponentValue>`
 
 error[E0277]: the trait bound `BTreeMap<u32, i64>: nara_reflect::__macro_support::PersistentFieldCodec` is not satisfied
   --> tests/ui/native/unsupported_map_key.rs:16:13
@@ -16,11 +19,14 @@ error[E0277]: the trait bound `BTreeMap<u32, i64>: nara_reflect::__macro_support
 16 |     values: BTreeMap<u32, i64>,
    |             ^^^^^^^^^^^^^^^^^^ the trait `nara_reflect::__macro_support::PersistentFieldCodec` is not implemented for `BTreeMap<u32, i64>`
    |
-help: the trait `nara_reflect::__macro_support::PersistentFieldCodec` is implemented for `BTreeMap<std::string::String, T>`
+help: the following other types implement trait `nara_reflect::__macro_support::PersistentFieldCodec`
   --> src/authoring.rs
    |
    | impl<T: PersistentFieldCodec> PersistentFieldCodec for BTreeMap<String, T> {
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, T>`
+...
+   | impl PersistentFieldCodec for BTreeMap<String, ComponentValue> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, ComponentValue>`
 note: required by a bound in `nara_reflect::__macro_support::decode_persistent_field`
   --> src/authoring.rs
    |
@@ -36,11 +42,14 @@ error[E0277]: the trait bound `BTreeMap<u32, i64>: nara_reflect::__macro_support
 6 | #[derive(Component, Schema)]
   |                     ^^^^^^ the trait `nara_reflect::__macro_support::PersistentFieldCodec` is not implemented for `BTreeMap<u32, i64>`
   |
-help: the trait `nara_reflect::__macro_support::PersistentFieldCodec` is implemented for `BTreeMap<std::string::String, T>`
+help: the following other types implement trait `nara_reflect::__macro_support::PersistentFieldCodec`
  --> src/authoring.rs
   |
   | impl<T: PersistentFieldCodec> PersistentFieldCodec for BTreeMap<String, T> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, T>`
+...
+  | impl PersistentFieldCodec for BTreeMap<String, ComponentValue> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, ComponentValue>`
 note: required by a bound in `nara_reflect::__macro_support::encode_persistent_field`
  --> src/authoring.rs
   |
@@ -57,11 +66,35 @@ error[E0277]: the trait bound `BTreeMap<u32, i64>: nara_reflect::__macro_support
 6 | #[derive(Component, Schema)]
   |                     ^^^^^^ the trait `nara_reflect::__macro_support::PersistentFieldCodec` is not implemented for `BTreeMap<u32, i64>`
   |
-help: the trait `nara_reflect::__macro_support::PersistentFieldCodec` is implemented for `BTreeMap<std::string::String, T>`
+help: the following other types implement trait `nara_reflect::__macro_support::PersistentFieldCodec`
  --> src/authoring.rs
   |
   | impl<T: PersistentFieldCodec> PersistentFieldCodec for BTreeMap<String, T> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, T>`
+...
+  | impl PersistentFieldCodec for BTreeMap<String, ComponentValue> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, ComponentValue>`
+note: required by a bound in `nara_reflect::__macro_support::read_persistent_field`
+ --> src/authoring.rs
+  |
+  | pub fn read_persistent_field<T: PersistentFieldCodec>(
+  |                                 ^^^^^^^^^^^^^^^^^^^^ required by this bound in `read_persistent_field`
+  = note: this error originates in the derive macro `Schema` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `BTreeMap<u32, i64>: nara_reflect::__macro_support::PersistentFieldCodec` is not satisfied
+ --> tests/ui/native/unsupported_map_key.rs:6:21
+  |
+6 | #[derive(Component, Schema)]
+  |                     ^^^^^^ the trait `nara_reflect::__macro_support::PersistentFieldCodec` is not implemented for `BTreeMap<u32, i64>`
+  |
+help: the following other types implement trait `nara_reflect::__macro_support::PersistentFieldCodec`
+ --> src/authoring.rs
+  |
+  | impl<T: PersistentFieldCodec> PersistentFieldCodec for BTreeMap<String, T> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, T>`
+...
+  | impl PersistentFieldCodec for BTreeMap<String, ComponentValue> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, ComponentValue>`
 note: required by a bound in `nara_reflect::__macro_support::update_schema_field`
  --> src/authoring.rs
   |
@@ -75,11 +108,14 @@ error[E0277]: the trait bound `BTreeMap<u32, i64>: nara_reflect::__macro_support
 6 | #[derive(Component, Schema)]
   |                     ^^^^^^ the trait `nara_reflect::__macro_support::PersistentFieldCodec` is not implemented for `BTreeMap<u32, i64>`
   |
-help: the trait `nara_reflect::__macro_support::PersistentFieldCodec` is implemented for `BTreeMap<std::string::String, T>`
+help: the following other types implement trait `nara_reflect::__macro_support::PersistentFieldCodec`
  --> src/authoring.rs
   |
   | impl<T: PersistentFieldCodec> PersistentFieldCodec for BTreeMap<String, T> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, T>`
+...
+  | impl PersistentFieldCodec for BTreeMap<String, ComponentValue> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, ComponentValue>`
 note: required by a bound in `nara_reflect::Schema::prepare_native_field`
  --> src/authoring.rs
   |

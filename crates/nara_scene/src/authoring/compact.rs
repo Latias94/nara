@@ -2,7 +2,7 @@ mod decode;
 mod encode;
 mod layout;
 
-use std::{collections::BTreeMap, error::Error, fmt};
+use std::{borrow::Cow, collections::BTreeMap, error::Error, fmt};
 
 use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
 use nara_core::AssetId;
@@ -59,7 +59,7 @@ pub(super) fn decode_component(
     assets: &Assets,
 ) -> Result<ComponentValue, CompactValueError> {
     let layout = Layout::new(schema)?;
-    let value = decode::decode(raw, Node::Layout(&layout), assets)?;
+    let value = decode::decode(raw, Node::Layout(&layout), None, assets)?;
     Ok(schema.with_defaults(value)?)
 }
 
@@ -73,23 +73,46 @@ pub(super) fn encode_component(
     encode::encode(value, Node::Layout(&layout), assets)
 }
 
-pub(crate) fn decode_value(
+pub(super) enum ValueShape<'a> {
+    Declared(Cow<'a, ComponentValueShape>),
+    Dynamic,
+}
+
+impl ValueShape<'_> {
+    fn node(&self) -> Node<'_> {
+        match self {
+            Self::Declared(shape) => Node::Shape(shape),
+            Self::Dynamic => Node::Dynamic,
+        }
+    }
+
+    fn validate(&self, value: &ComponentValue, depth: usize) -> Result<(), ComponentShapeError> {
+        match self {
+            Self::Declared(shape) => shape.validate_value_at(value.into(), depth),
+            Self::Dynamic => value.validate_at_depth(depth),
+        }
+    }
+}
+
+pub(super) fn decode_value(
     raw: &RawRon,
-    shape: &ComponentValueShape,
+    shape: &ValueShape<'_>,
+    depth: usize,
     assets: &Assets,
 ) -> Result<ComponentValue, CompactValueError> {
-    let value = decode::decode(raw, Node::Shape(shape), assets)?;
-    shape.validate_value(&value)?;
+    let value = decode::decode(raw, shape.node(), Some(depth), assets)?;
+    shape.validate(&value, depth)?;
     Ok(value)
 }
 
-pub(crate) fn encode_value(
+pub(super) fn encode_value(
     value: &ComponentValue,
-    shape: &ComponentValueShape,
+    shape: &ValueShape<'_>,
+    depth: usize,
     assets: &Assets,
 ) -> Result<RawRon, CompactValueError> {
-    shape.validate_value(value)?;
-    encode::encode(value, Node::Shape(shape), assets)
+    shape.validate(value, depth)?;
+    encode::encode(value, shape.node(), assets)
 }
 
 pub(super) fn decode_asset(reference: &str, assets: &Assets) -> Result<AssetId, CompactValueError> {

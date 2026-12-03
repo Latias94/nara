@@ -496,7 +496,7 @@ fn editable_field(
 
 fn shape_has_path(shape: &ComponentValueShape, path: &[ComponentFieldPathSegment]) -> bool {
     use ComponentFieldPathSegment::{Field, Index};
-    use ComponentValueShape::{KeyedList, List, Map, Optional, Record};
+    use ComponentValueShape::{DynamicMap, KeyedList, List, Map, Optional, Record};
     match (shape, path) {
         (_, []) => true,
         (Optional { value }, _) => shape_has_path(value, path),
@@ -507,6 +507,7 @@ fn shape_has_path(shape: &ComponentValueShape, path: &[ComponentFieldPathSegment
             shape_has_path(item, rest)
         }
         (Map { value }, [Field(_), rest @ ..]) => shape_has_path(value, rest),
+        (DynamicMap { .. }, [Field(_), ..]) => true,
         (shape, [Index(_)]) => matches!(
             shape.value_kind(),
             ComponentValueKind::PackedU16

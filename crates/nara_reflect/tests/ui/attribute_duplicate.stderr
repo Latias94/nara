@@ -1,0 +1,23 @@
+error: duplicate schema attribute key "script.export"
+ --> tests/ui/attribute_duplicate.rs:6:39
+  |
+6 | #[schema(attr("script.export" = true, "script.export" = false))]
+  |                                       ^^^^^^^^^^^^^^^
+
+error: first declared here
+ --> tests/ui/attribute_duplicate.rs:6:15
+  |
+6 | #[schema(attr("script.export" = true, "script.export" = false))]
+  |               ^^^^^^^^^^^^^^^
+
+error: duplicate schema attribute key "editor.widget"
+  --> tests/ui/attribute_duplicate.rs:13:19
+   |
+13 |     #[schema(attr("editor.widget" = "slider"))]
+   |                   ^^^^^^^^^^^^^^^
+
+error: first declared here
+  --> tests/ui/attribute_duplicate.rs:12:19
+   |
+12 |     #[schema(attr("editor.widget" = "curve"))]
+   |                   ^^^^^^^^^^^^^^^

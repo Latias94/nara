@@ -5,6 +5,7 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: nara_reflect::
    |             ^^^^^^^^^^^^^^^^^^^^ the trait `nara_reflect::__macro_support::PersistentFieldCodec` is not implemented for `HashMap<std::string::String, i64>`
    |
    = help: the following other types implement trait `nara_reflect::__macro_support::PersistentFieldCodec`:
+             BTreeMap<std::string::String, ComponentValue>
              BTreeMap<std::string::String, T>
              Option<T>
              Vec<T>
@@ -12,7 +13,6 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: nara_reflect::
              f32
              f64
              glam::f32::affine3a::Affine3A
-             glam::f32::mat3::Mat3
            and $N others
 
 error[E0277]: the trait bound `HashMap<std::string::String, i64>: nara_reflect::__macro_support::PersistentFieldCodec` is not satisfied
@@ -22,6 +22,7 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: nara_reflect::
    |             ^^^^^^^^^^^^^^^^^^^^ the trait `nara_reflect::__macro_support::PersistentFieldCodec` is not implemented for `HashMap<std::string::String, i64>`
    |
    = help: the following other types implement trait `nara_reflect::__macro_support::PersistentFieldCodec`:
+             BTreeMap<std::string::String, ComponentValue>
              BTreeMap<std::string::String, T>
              Option<T>
              Vec<T>
@@ -29,7 +30,6 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: nara_reflect::
              f32
              f64
              glam::f32::affine3a::Affine3A
-             glam::f32::mat3::Mat3
            and $N others
 note: required by a bound in `nara_reflect::__macro_support::decode_persistent_field`
   --> src/authoring.rs
@@ -47,6 +47,7 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: nara_reflect::
   |                     ^^^^^^ the trait `nara_reflect::__macro_support::PersistentFieldCodec` is not implemented for `HashMap<std::string::String, i64>`
   |
   = help: the following other types implement trait `nara_reflect::__macro_support::PersistentFieldCodec`:
+            BTreeMap<std::string::String, ComponentValue>
             BTreeMap<std::string::String, T>
             Option<T>
             Vec<T>
@@ -54,7 +55,6 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: nara_reflect::
             f32
             f64
             glam::f32::affine3a::Affine3A
-            glam::f32::mat3::Mat3
           and $N others
 note: required by a bound in `nara_reflect::__macro_support::encode_persistent_field`
  --> src/authoring.rs
@@ -73,6 +73,7 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: nara_reflect::
   |                     ^^^^^^ the trait `nara_reflect::__macro_support::PersistentFieldCodec` is not implemented for `HashMap<std::string::String, i64>`
   |
   = help: the following other types implement trait `nara_reflect::__macro_support::PersistentFieldCodec`:
+            BTreeMap<std::string::String, ComponentValue>
             BTreeMap<std::string::String, T>
             Option<T>
             Vec<T>
@@ -80,7 +81,29 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: nara_reflect::
             f32
             f64
             glam::f32::affine3a::Affine3A
-            glam::f32::mat3::Mat3
+          and $N others
+note: required by a bound in `nara_reflect::__macro_support::read_persistent_field`
+ --> src/authoring.rs
+  |
+  | pub fn read_persistent_field<T: PersistentFieldCodec>(
+  |                                 ^^^^^^^^^^^^^^^^^^^^ required by this bound in `read_persistent_field`
+  = note: this error originates in the derive macro `Schema` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `HashMap<std::string::String, i64>: nara_reflect::__macro_support::PersistentFieldCodec` is not satisfied
+ --> tests/ui/native/unsupported_field_type.rs:6:21
+  |
+6 | #[derive(Component, Schema)]
+  |                     ^^^^^^ the trait `nara_reflect::__macro_support::PersistentFieldCodec` is not implemented for `HashMap<std::string::String, i64>`
+  |
+  = help: the following other types implement trait `nara_reflect::__macro_support::PersistentFieldCodec`:
+            BTreeMap<std::string::String, ComponentValue>
+            BTreeMap<std::string::String, T>
+            Option<T>
+            Vec<T>
+            bool
+            f32
+            f64
+            glam::f32::affine3a::Affine3A
           and $N others
 note: required by a bound in `nara_reflect::__macro_support::update_schema_field`
  --> src/authoring.rs
@@ -96,6 +119,7 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: nara_reflect::
   |                     ^^^^^^ the trait `nara_reflect::__macro_support::PersistentFieldCodec` is not implemented for `HashMap<std::string::String, i64>`
   |
   = help: the following other types implement trait `nara_reflect::__macro_support::PersistentFieldCodec`:
+            BTreeMap<std::string::String, ComponentValue>
             BTreeMap<std::string::String, T>
             Option<T>
             Vec<T>
@@ -103,7 +127,6 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: nara_reflect::
             f32
             f64
             glam::f32::affine3a::Affine3A
-            glam::f32::mat3::Mat3
           and $N others
 note: required by a bound in `nara_reflect::Schema::prepare_native_field`
  --> src/authoring.rs

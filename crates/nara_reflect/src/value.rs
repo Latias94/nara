@@ -1,6 +1,7 @@
 //! Backend-free values for component fields.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     error::Error,
     fmt::{self, Display, Formatter},
@@ -13,13 +14,18 @@ use crate::{
     path::{
         ComponentFieldPath, ComponentFieldPathError, ComponentFieldPathSegment, component_path_with,
     },
-    schema::ComponentValueKind,
+    schema::{ComponentShapeError, ComponentValueKind, validate_component_value_tree},
 };
 
 #[cfg(feature = "postcard")]
 mod binary_wire;
+#[cfg(any(feature = "serde", feature = "postcard"))]
+mod decode;
 #[cfg(feature = "serde")]
 mod wire;
+
+#[cfg(feature = "serde")]
+pub use decode::ComponentValueDecodeBudget;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ComponentFloat(f64);
@@ -124,6 +130,16 @@ impl ComponentValue {
         Ok(Self::F64(ComponentFloat::new(value)?))
     }
 
+    /// Checks the depth, size, and finite floating-point values in a dynamic value tree.
+    pub fn validate(&self) -> Result<(), ComponentShapeError> {
+        self.validate_at_depth(0)
+    }
+
+    /// Checks a dynamic value at its existing depth within a field, whose root has depth zero.
+    pub fn validate_at_depth(&self, depth: usize) -> Result<(), ComponentShapeError> {
+        validate_component_value_tree(self, depth)
+    }
+
     #[must_use]
     pub fn map(entries: impl IntoIterator<Item = (impl Into<String>, ComponentValue)>) -> Self {
         Self::Map(
@@ -225,6 +241,13 @@ impl ComponentValue {
 
     /// Reads an owned field value, including a scalar addressed inside a packed block.
     pub fn read_path(&self, path: &ComponentFieldPath) -> Result<Self, ComponentFieldPathError> {
+        self.path_value(path).map(Cow::into_owned)
+    }
+
+    pub(crate) fn path_value(
+        &self,
+        path: &ComponentFieldPath,
+    ) -> Result<Cow<'_, Self>, ComponentFieldPathError> {
         if let Some((ComponentFieldPathSegment::Index(index), parent)) =
             path.segments().split_last()
         {
@@ -233,20 +256,20 @@ impl ComponentValue {
             if let Some(len) = value.packed_len() {
                 let item = packed_index(path, *index, len)?;
                 match value {
-                    Self::PackedU16(items) => return Ok(Self::U64(items[item].into())),
-                    Self::PackedU32(items) => return Ok(Self::U64(items[item].into())),
-                    Self::PackedI32(items) => return Ok(Self::I64(items[item].into())),
+                    Self::PackedU16(items) => return Ok(Cow::Owned(Self::U64(items[item].into()))),
+                    Self::PackedU32(items) => return Ok(Cow::Owned(Self::U64(items[item].into()))),
+                    Self::PackedI32(items) => return Ok(Cow::Owned(Self::I64(items[item].into()))),
                     Self::PackedF32(items) => {
-                        return Self::f64(items[item].into()).map_err(|_| {
+                        return Self::f64(items[item].into()).map(Cow::Owned).map_err(|_| {
                             ComponentFieldPathError::InvalidPackedElement { path: path.clone() }
                         });
                     }
-                    Self::Bytes(items) => return Ok(Self::U64(items[item].into())),
+                    Self::Bytes(items) => return Ok(Cow::Owned(Self::U64(items[item].into()))),
                     _ => {}
                 }
             }
         }
-        self.get_path(path).cloned()
+        self.get_path(path).map(Cow::Borrowed)
     }
 
     pub fn set_path(

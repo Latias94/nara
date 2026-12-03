@@ -103,6 +103,7 @@ fn validate_asset_defaults(
         (Shape::StableAssetRef { .. }, _) => {
             return Err(CompactValueError::InvalidValue(default.kind()));
         }
+        (Shape::DynamicMap { .. }, _) => shape.validate_value(default)?,
         (Shape::Optional { value }, default) if *default != ComponentValue::Null => {
             validate_asset_defaults(value, default)?;
         }
@@ -132,6 +133,7 @@ fn validate_asset_defaults(
 pub(super) enum Node<'a> {
     Layout(&'a Layout<'a>),
     Shape(&'a ComponentValueShape),
+    Dynamic,
 }
 
 impl<'a> Node<'a> {
@@ -158,6 +160,9 @@ impl<'a> Node<'a> {
                 .find(|member| member.name == name)
                 .map(|member| Self::Shape(&member.shape)),
             Self::Shape(ComponentValueShape::Map { value }) => Some(Self::Shape(value)),
+            Self::Dynamic | Self::Shape(ComponentValueShape::DynamicMap { .. }) => {
+                Some(Self::Dynamic)
+            }
             _ => None,
         }
     }
@@ -170,6 +175,7 @@ impl<'a> Node<'a> {
             Self::Shape(
                 ComponentValueShape::List { item } | ComponentValueShape::KeyedList { item, .. },
             ) => Some(Self::Shape(item)),
+            Self::Dynamic => Some(Self::Dynamic),
             _ => None,
         }
     }

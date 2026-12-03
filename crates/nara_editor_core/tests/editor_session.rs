@@ -718,6 +718,106 @@ fn applying_an_override_validates_every_instance_before_publishing() {
 }
 
 #[test]
+fn dynamic_locator_maps_do_not_create_or_copy_asset_hints_when_applying_overrides() {
+    use nara_asset::{AssetProductRef, AssetRef};
+    use nara_reflect::encode_asset_reference_value;
+
+    let component = ComponentTypeId::new("example.Parameters");
+    let path = ComponentFieldPath::from_fields(["params", "data"]);
+    let capabilities = [
+        ComponentCapability::Scene,
+        ComponentCapability::Inspect,
+        ComponentCapability::Edit,
+        ComponentCapability::AssetRef,
+        ComponentCapability::EntityRef,
+    ];
+    let schema = ComponentSchema::new(component.clone(), "Parameters", ComponentSchemaVersion::ONE)
+        .with_capabilities(ComponentCapability::SCENE_AUTHORING)
+        .with_fields([ComponentFieldSchema::required(
+            ComponentFieldId::new("params"),
+            "Parameters",
+            ComponentFieldPath::from_fields(["params"]),
+            ComponentValueShape::dynamic_map(),
+        )
+        .with_capabilities(capabilities)]);
+
+    let prefab = prefab_asset(103, "script.prefab.ron");
+    let false_hint = prefab_asset(104, "unreferenced.glb");
+    let real_hint = prefab_asset(105, "explicit.glb");
+    let locator =
+        encode_asset_reference_value(&AssetRef::product(AssetProductRef::primary(false_hint.id)))
+            .unwrap();
+    let mut root = SceneEntity::new(id(11), "Script");
+    root.components.insert(
+        component.clone(),
+        SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            ComponentValue::map([(
+                "params",
+                ComponentValue::map([("data", ComponentValue::Null)]),
+            )]),
+        ),
+    );
+    let mut source = SceneDocument::new(DocumentId::try_from_uuid(id(203).as_uuid()).unwrap());
+    source.entities.push(root);
+    let mut scene = document();
+    scene.entities.push(prefab_mount(1, prefab.id));
+    let mut session =
+        EditorSession::new(EditorDocument::new(scene).unwrap(), registry_with(schema));
+    session
+        .set_prefabs([(prefab.id, source.clone())].into())
+        .unwrap();
+    let replacement =
+        ComponentValue::List(vec![locator, ComponentValue::AssetReference(real_hint.id)]);
+    assert!(
+        session
+            .apply(EditorCommand::SetField {
+                entities: vec![id(1)],
+                component: component.clone(),
+                path: path.clone(),
+                value: replacement.clone(),
+            })
+            .unwrap()
+    );
+    session.refresh_asset_hints(|asset| {
+        [&false_hint, &real_hint]
+            .into_iter()
+            .find(|hint| hint.id == asset)
+            .map(|hint| hint.hint.clone())
+    });
+    let assets = &session.document().scene().assets;
+    assert!(assets.values().any(|hint| hint.id == real_hint.id));
+    assert!(!assets.values().any(|hint| hint.id == false_hint.id));
+
+    let mut scene = session.document().scene().clone();
+    scene
+        .assets
+        .insert("already_declared".into(), false_hint.clone());
+    let registry = session.registry().clone();
+    let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry);
+    session
+        .set_prefabs([(prefab.id, source.clone())].into())
+        .unwrap();
+    let edit = session.prefab_overrides(id(1)).pop().unwrap();
+    assert!(
+        session
+            .apply_to_prefab(&edit, |_, _, updated| {
+                assert_eq!(updated.assets.values().collect::<Vec<_>>(), [&real_hint]);
+                assert_eq!(
+                    scene_row(updated, id(11)).components[&component]
+                        .value()
+                        .unwrap()
+                        .get_path(&path)
+                        .unwrap(),
+                    &replacement
+                );
+                Ok::<(), &str>(())
+            })
+            .unwrap()
+    );
+}
+
+#[test]
 fn an_incompatible_cached_schema_does_not_block_opening_or_saving() {
     let work = tempfile::tempdir().unwrap();
     let path = work.path().join("mismatch.scene.ron");

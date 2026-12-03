@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, fmt};
 
 use nara_reflect::{
-    ComponentNumericDomain, ComponentValue, ComponentValueKind, ComponentValueShape,
+    ComponentNumericDomain, ComponentValue, ComponentValueDecodeBudget, ComponentValueKind,
+    ComponentValueShape,
 };
 use ron::{Deserializer, Options, extensions::Extensions};
 use serde::{
@@ -17,13 +18,18 @@ use super::{
 pub(super) fn decode(
     raw: &RawRon,
     node: Node<'_>,
+    depth: Option<usize>,
     assets: &Assets,
 ) -> Result<ComponentValue, CompactValueError> {
     let options = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
     let mut deserializer = Deserializer::from_str_with_options(raw.as_ron(), &options)?;
-    let value = Decode { node, assets }
-        .deserialize(&mut deserializer)
-        .map_err(|error| deserializer.span_error(error))?;
+    let value = Decode {
+        node,
+        assets,
+        depth,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|error| deserializer.span_error(error))?;
     deserializer
         .end()
         .map_err(|error| deserializer.span_error(error))?;
@@ -34,11 +40,20 @@ pub(super) fn decode(
 struct Decode<'a> {
     node: Node<'a>,
     assets: &'a Assets,
+    depth: Option<usize>,
 }
 
 impl<'a> Decode<'a> {
     fn at(self, node: Node<'a>) -> Self {
         Self { node, ..self }
+    }
+
+    fn child(self, node: Node<'a>) -> Self {
+        Self {
+            node,
+            depth: Some(self.depth.map_or(0, |depth| depth + 1)),
+            ..self
+        }
     }
 }
 
@@ -69,6 +84,20 @@ impl<'de> DeserializeSeed<'de> for Decode<'_> {
                 deserializer.deserialize_seq(self)
             }
             Node::Shape(Shape::Map { .. }) => deserializer.deserialize_map(self),
+            Node::Shape(Shape::DynamicMap { .. }) | Node::Dynamic => {
+                let mut budget = ComponentValueDecodeBudget::default();
+                let dynamic = DynamicValue {
+                    budget: &mut budget,
+                    depth: self.depth.unwrap_or_default(),
+                };
+                match self.node {
+                    Node::Dynamic => dynamic.deserialize(deserializer),
+                    _ => {
+                        dynamic.budget.check_depth(dynamic.depth)?;
+                        deserializer.deserialize_map(dynamic)
+                    }
+                }
+            }
             Node::Shape(Shape::Optional { .. }) => deserializer.deserialize_option(self),
             Node::Shape(Shape::EntityRef) => String::deserialize(deserializer)?
                 .parse()
@@ -112,12 +141,13 @@ impl<'de> Visitor<'de> for Decode<'_> {
         self,
         deserializer: D,
     ) -> Result<Self::Value, D::Error> {
-        if let Node::Shape(ComponentValueShape::Optional { value }) = self.node {
-            self.at(Node::Shape(value)).deserialize(deserializer)
-        } else {
-            Err(D::Error::custom(
+        match self.node {
+            Node::Shape(ComponentValueShape::Optional { value }) => {
+                self.at(Node::Shape(value)).deserialize(deserializer)
+            }
+            _ => Err(D::Error::custom(
                 "unexpected Some value for non-optional field",
-            ))
+            )),
         }
     }
 
@@ -129,7 +159,7 @@ impl<'de> Visitor<'de> for Decode<'_> {
             };
             match fields.entry(name) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(map.next_value_seed(self.at(node))?);
+                    entry.insert(map.next_value_seed(self.child(node))?);
                 }
                 std::collections::btree_map::Entry::Occupied(entry) => {
                     return Err(A::Error::custom(format_args!(
@@ -152,7 +182,7 @@ impl<'de> Visitor<'de> for Decode<'_> {
                     .node
                     .field(name)
                     .ok_or_else(|| A::Error::custom("missing math member"))?;
-                let value = seq.next_element_seed(self.at(node))?.ok_or_else(|| {
+                let value = seq.next_element_seed(self.child(node))?.ok_or_else(|| {
                     A::Error::custom(format_args!("missing math coordinate {name}"))
                 })?;
                 fields.insert((*name).to_owned(), value);
@@ -165,7 +195,7 @@ impl<'de> Visitor<'de> for Decode<'_> {
 
         let mut items = Vec::new();
         while let Some(node) = self.node.item(items.len()) {
-            let Some(value) = seq.next_element_seed(self.at(node))? else {
+            let Some(value) = seq.next_element_seed(self.child(node))? else {
                 return Ok(ComponentValue::List(items));
             };
             items.push(value);
@@ -177,6 +207,83 @@ impl<'de> Visitor<'de> for Decode<'_> {
             )));
         }
         Ok(ComponentValue::List(items))
+    }
+}
+
+struct DynamicValue<'a> {
+    budget: &'a mut ComponentValueDecodeBudget,
+    depth: usize,
+}
+
+impl DynamicValue<'_> {
+    fn child(&mut self) -> DynamicValue<'_> {
+        DynamicValue {
+            budget: self.budget,
+            depth: self.depth + 1,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for DynamicValue<'_> {
+    type Value = ComponentValue;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        self.budget.check_depth(self.depth)?;
+        self.budget.check_children(Some(1))?;
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DynamicValue<'_> {
+    type Value = ComponentValue;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a compact map, list, or tagged component value")
+    }
+
+    fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+        self.budget.begin_node(self.depth, 8)?;
+        Ok(ComponentValue::Null)
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        self.budget.deserialize_tagged(deserializer, self.depth)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
+        self.budget.begin_node(self.depth, 8)?;
+        self.budget.check_children(map.size_hint())?;
+        let mut fields = BTreeMap::new();
+        while let Some(key) = map.next_key_seed(self.budget.key_seed())? {
+            match fields.entry(key) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(map.next_value_seed(self.child())?);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    return Err(A::Error::custom(format_args!(
+                        "duplicate field {:?}",
+                        entry.key()
+                    )));
+                }
+            }
+        }
+        Ok(ComponentValue::Map(fields))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        self.budget.begin_node(self.depth, 8)?;
+        self.budget.check_children(sequence.size_hint())?;
+        let mut values = Vec::new();
+        while let Some(value) = sequence.next_element_seed(self.child())? {
+            values.push(value);
+        }
+        Ok(ComponentValue::List(values))
     }
 }
 

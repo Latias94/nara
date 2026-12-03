@@ -38,6 +38,90 @@ fn catalog_is_plain_canonical_json() {
 }
 
 #[test]
+fn unannotated_schema_retains_its_json_bytes() {
+    let schema = schema("game.A");
+    assert_eq!(
+        serde_json::to_string(&schema).unwrap(),
+        concat!(
+            r#"{"id":"game.A","aliases":["Example"],"version":1,"capabilities":[],"fields":["#,
+            r#"{"id":"value","aliases":["Value"],"path":[{"kind":"field","value":"value"}],"#,
+            r#""shape":{"shape":"scalar","kind":"u64"},"required":true,"capabilities":[]}],"#,
+            r#""field_tombstones":[]}"#,
+        )
+    );
+}
+
+#[test]
+fn catalog_accepts_attributes_at_component_and_field_scope() {
+    let mut component = serde_json::to_value(schema("game.A")).unwrap();
+    component["attributes"]["editor.group"] =
+        serde_json::json!({"type": "string", "value": "Combat"});
+    component["fields"][0]["attributes"]["script.export"] =
+        serde_json::json!({"type": "bool", "value": true});
+    let catalog = serde_json::json!({"components": [component.clone()]});
+    let decoded =
+        ComponentSchemaCatalog::from_json_bytes(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&decoded.components()[0]).unwrap(),
+        component
+    );
+}
+
+#[test]
+fn catalog_admits_a_dynamic_map_shape() {
+    let mut component = serde_json::to_value(schema("game.A")).unwrap();
+    component["fields"][0]["shape"] = serde_json::json!({"shape": "dynamic_map"});
+    component["fields"][0]["capabilities"] = serde_json::json!(["asset_ref", "entity_ref"]);
+    let catalog = serde_json::json!({"components": [component]});
+    let decoded =
+        ComponentSchemaCatalog::from_json_bytes(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+    let shape = decoded.components()[0].fields()[0].shape();
+    assert_eq!(shape, &ComponentValueShape::dynamic_map());
+    let deferred = shape
+        .clone()
+        .with_asset_reference_demand(nara_reflect::AssetReferenceDemand::Deferred)
+        .unwrap();
+    let json = serde_json::to_value(&deferred).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"shape": "dynamic_map", "demand": "deferred"})
+    );
+    assert_eq!(
+        serde_json::from_value::<ComponentValueShape>(json).unwrap(),
+        deferred
+    );
+}
+
+#[test]
+fn json_rejects_invalid_or_duplicate_attribute_keys_and_unknown_core_fields() {
+    let component = serde_json::to_string(&schema("game.A")).unwrap();
+    for prefix in ["{", r#""fields":[{"#] {
+        for (field, error) in [
+            (
+                r#""attributes":{"":{"type":"bool","value":true}},"#,
+                "attribute key",
+            ),
+            (
+                r#""attributes":{"bad key":{"type":"bool","value":true}},"#,
+                "attribute key",
+            ),
+            (
+                r#""attributes":{"vendor.tag":{"type":"bool","value":true},"vendor.tag":{"type":"bool","value":false}},"#,
+                "duplicate schema attribute key",
+            ),
+            (r#""vendor.tag":true,"#, "unknown field"),
+        ] {
+            let component = component.replacen(prefix, &format!("{prefix}{field}"), 1);
+            let json = format!(r#"{{"components":[{component}]}}"#);
+            assert!(
+                matches!(ComponentSchemaCatalog::from_json_bytes(json.as_bytes()),
+                Err(ComponentCatalogFileError::Json(source)) if source.to_string().contains(error))
+            );
+        }
+    }
+}
+
+#[test]
 fn encoded_byte_limit_is_inclusive_and_checked_before_json_parsing() {
     let json = ComponentSchemaCatalog::default().to_json_string().unwrap();
     let limits = |max| {

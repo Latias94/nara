@@ -6,7 +6,7 @@ use crate::{
     ComponentFieldSchema, ComponentMemberPath, ComponentSchema, ComponentSchemaCatalog,
     ComponentShapeError, ComponentTypeId, ComponentValueKind, ComponentValueRef,
     ComponentValueShape,
-    schema::{validate_alias, validate_component_shape_budget, validate_component_value_budget},
+    schema::{validate_alias, validate_attributes, validate_component_shape_budget},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -32,6 +32,14 @@ pub enum ComponentRegistryError {
     InvalidGroup {
         component_id: ComponentTypeId,
         source: AliasError,
+    },
+    #[error(
+        "invalid schema attributes in component '{component_id}', field {field_id:?}: {reason}"
+    )]
+    InvalidAttributes {
+        component_id: ComponentTypeId,
+        field_id: Option<ComponentFieldId>,
+        reason: String,
     },
     #[error("duplicate alias '{alias}' in component '{component_id}', field {field_id:?}")]
     DuplicateAlias {
@@ -148,7 +156,7 @@ impl ComponentSchemaCatalog {
                     schema.id.clone(),
                 ));
             }
-            validate_schema(schema)?;
+            schema.validate()?;
         }
         Ok(())
     }
@@ -164,7 +172,7 @@ impl ComponentSchemaCatalog {
             Ok(_) => return Err(ComponentRegistryError::DuplicateComponentId(schema.id)),
             Err(index) => index,
         };
-        validate_schema(&schema)?;
+        schema.validate()?;
         schema.canonicalize();
         self.components.insert(index, schema);
         Ok(())
@@ -182,6 +190,13 @@ pub(crate) fn validate_schema(schema: &ComponentSchema) -> Result<(), ComponentR
         });
     }
     validate_aliases(&schema.id, None, &schema.aliases)?;
+    validate_attributes(schema.attributes()).map_err(|reason| {
+        ComponentRegistryError::InvalidAttributes {
+            component_id: schema.id.clone(),
+            field_id: None,
+            reason,
+        }
+    })?;
     if let Some(group) = schema.group() {
         validate_alias(group).map_err(|source| ComponentRegistryError::InvalidGroup {
             component_id: schema.id.clone(),
@@ -256,7 +271,8 @@ pub(crate) fn validate_schema(schema: &ComponentSchema) -> Result<(), ComponentR
             component_id: schema.id.clone(),
             source,
         };
-        validate_component_value_budget(value)
+        value
+            .validate()
             .map_err(|error| invalid(ComponentCodecError::Message(error.to_string())))?;
         validate_value(schema, &paths, value.into(), true).map_err(invalid)?;
     }
@@ -307,6 +323,13 @@ fn validate_field(
     field: &ComponentFieldSchema,
 ) -> Result<(), ComponentRegistryError> {
     validate_aliases(&schema.id, Some(&field.id), &field.aliases)?;
+    validate_attributes(field.attributes()).map_err(|reason| {
+        ComponentRegistryError::InvalidAttributes {
+            component_id: schema.id.clone(),
+            field_id: Some(field.id.clone()),
+            reason,
+        }
+    })?;
     if !field.choices().is_empty() {
         let mut seen = BTreeSet::new();
         let mut shape = field.shape();
@@ -381,7 +404,8 @@ fn validate_field(
         }
     }
     if let Some(default) = &field.default_value {
-        validate_component_value_budget(default)
+        default
+            .validate()
             .and_then(|()| field.validate_value(default))
             .map_err(
                 |source| ComponentRegistryError::InvalidComponentFieldDefault {

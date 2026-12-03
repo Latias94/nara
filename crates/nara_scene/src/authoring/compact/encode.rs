@@ -74,7 +74,17 @@ impl Writer<'_> {
                     .map(|(name, value)| (name.as_str(), Node::Shape(inner), value)),
             ),
             (
-                Node::Layout(Layout::Indices(_))
+                Node::Dynamic | Node::Shape(Shape::DynamicMap { .. }),
+                ComponentValue::Map(values),
+            ) => self.fields(
+                false,
+                values
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), Node::Dynamic, value)),
+            ),
+            (
+                Node::Dynamic
+                | Node::Layout(Layout::Indices(_))
                 | Node::Shape(Shape::List { .. } | Shape::KeyedList { .. }),
                 ComponentValue::List(values),
             ) => {
@@ -89,6 +99,8 @@ impl Writer<'_> {
                 self.output.push(']');
                 Ok(())
             }
+            // A leaf retains its type tag. Plain collections avoid a second RON layer per node.
+            (Node::Dynamic, _) => self.token(&Some(value)),
             (Node::Shape(Shape::EntityRef), ComponentValue::EntityReference(id)) => {
                 self.token(&id.to_string())
             }

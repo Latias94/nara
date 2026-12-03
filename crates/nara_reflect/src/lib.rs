@@ -108,6 +108,8 @@ pub use schema::{
     ComponentTypeId, ComponentTypeIdError, ComponentValueKind, ComponentValueShape, SchemaHash,
     TypeSchema,
 };
+#[cfg(feature = "serde")]
+pub use value::ComponentValueDecodeBudget;
 pub use value::{ComponentFloat, ComponentValue, ComponentValueError};
 pub use value_ref::{
     ComponentListIter, ComponentListRef, ComponentMapIter, ComponentMapRef, ComponentValueRef,
@@ -128,7 +130,7 @@ pub mod __macro_support {
         ComponentValueRef, ComponentValueShape, Schema, TypeSchema,
         authoring::{
             PersistentFieldCodec, PersistentNumericField, decode_persistent_field,
-            encode_persistent_field, split_field_path, update_schema_field,
+            encode_persistent_field, read_persistent_field, split_field_path, update_schema_field,
         },
         validate_component_value,
     };

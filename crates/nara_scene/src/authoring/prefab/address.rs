@@ -14,7 +14,10 @@ use nara_reflect::{
 use thiserror::Error;
 
 use super::{
-    super::{CompactValueError, RawRon, SceneAsset, SceneEntity, compact},
+    super::{
+        CompactValueError, RawRon, SceneAsset, SceneEntity,
+        compact::{self, ValueShape},
+    },
     MAX_PREFAB_DEPTH,
 };
 
@@ -147,13 +150,26 @@ impl PrefabOverridePath {
         let shape = nested_shape(field.shape(), tail).ok_or(PrefabOverrideError::UnknownField)?;
         Ok(OverrideValueSchema {
             shape,
+            depth: self.field.segments().len().saturating_sub(1),
             choice_field: (tail.is_empty() && !field.choices().is_empty()).then_some(field),
+        })
+    }
+
+    /// Returns the declared shape of the addressed value, or `None` for a dynamic entry.
+    pub fn value_shape<'a>(
+        &self,
+        schemas: &'a ComponentSchemaCatalog,
+    ) -> Result<Option<Cow<'a, ComponentValueShape>>, PrefabOverrideError> {
+        Ok(match self.value_schema(schemas)?.shape {
+            ValueShape::Declared(shape) => Some(shape),
+            ValueShape::Dynamic => None,
         })
     }
 }
 
 struct OverrideValueSchema<'a> {
-    shape: Cow<'a, ComponentValueShape>,
+    shape: ValueShape<'a>,
+    depth: usize,
     choice_field: Option<&'a ComponentFieldSchema>,
 }
 
@@ -181,7 +197,12 @@ pub fn encode_override_value(
 ) -> Result<RawRon, PrefabOverrideError> {
     let schema = path.value_schema(schemas)?;
     schema.validate_choices(value)?;
-    Ok(compact::encode_value(value, &schema.shape, assets)?)
+    Ok(compact::encode_value(
+        value,
+        &schema.shape,
+        schema.depth,
+        assets,
+    )?)
 }
 
 /// Decode one override using the addressed field schema and the declaring document's aliases.
@@ -192,7 +213,7 @@ pub fn decode_override_value(
     assets: &BTreeMap<String, SceneAsset>,
 ) -> Result<ComponentValue, PrefabOverrideError> {
     let schema = path.value_schema(schemas)?;
-    let value = compact::decode_value(value, &schema.shape, assets)?;
+    let value = compact::decode_value(value, &schema.shape, schema.depth, assets)?;
     schema.validate_choices(&value)?;
     Ok(value)
 }
@@ -296,7 +317,7 @@ fn split_component<'a, 'ids>(
 pub(super) fn nested_shape<'a>(
     mut shape: &'a ComponentValueShape,
     tail: &[ComponentFieldPathSegment],
-) -> Option<Cow<'a, ComponentValueShape>> {
+) -> Option<ValueShape<'a>> {
     for (index, segment) in tail.iter().enumerate() {
         while let ComponentValueShape::Optional { value } = shape {
             shape = value;
@@ -306,6 +327,9 @@ pub(super) fn nested_shape<'a>(
                 &members.iter().find(|member| &member.name == name)?.shape
             }
             (ComponentValueShape::Map { value }, ComponentFieldPathSegment::Field(_)) => value,
+            (ComponentValueShape::DynamicMap { .. }, ComponentFieldPathSegment::Field(_)) => {
+                return Some(ValueShape::Dynamic);
+            }
             (
                 ComponentValueShape::List { item } | ComponentValueShape::KeyedList { item, .. },
                 ComponentFieldPathSegment::Index(_),
@@ -321,12 +345,12 @@ pub(super) fn nested_shape<'a>(
                     ComponentValueKind::Bytes => ComponentNumericDomain::U8,
                     _ => return None,
                 };
-                return Some(Cow::Owned(
+                return Some(ValueShape::Declared(Cow::Owned(
                     ComponentValueShape::scalar(domain.value_kind()).with_numeric_domain(domain),
-                ));
+                )));
             }
             _ => return None,
         };
     }
-    Some(Cow::Borrowed(shape))
+    Some(ValueShape::Declared(Cow::Borrowed(shape)))
 }

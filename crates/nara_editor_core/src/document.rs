@@ -725,7 +725,7 @@ impl EditorSession {
         }
     }
 
-    /// Refreshes informational paths using the asset index that admitted their IDs.
+    /// Refreshes informational paths for declared aliases and schema-typed references.
     pub fn refresh_asset_hints(&mut self, hint: impl Fn(AssetId) -> Option<AssetPath>) {
         let scene = &mut self.document.scene;
         let mut assets = scene.assets.clone();

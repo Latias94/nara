@@ -1,7 +1,7 @@
 //! Runtime-independent component schema identities and catalog data.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt::{self, Display, Formatter},
 };
@@ -13,6 +13,12 @@ use crate::{
 };
 
 const MAX_ALIAS_BYTES: usize = 128;
+
+mod attributes;
+
+#[cfg(feature = "serde")]
+use attributes::deserialize_attributes;
+pub(crate) use attributes::validate_attributes;
 
 macro_rules! stable_schema_id {
     ($name:ident, $error_name:ident, $label:literal) => {
@@ -227,6 +233,7 @@ impl<'de> serde::Deserialize<'de> for ComponentSchemaVersion {
     }
 }
 
+/// Component metadata for human-readable schema catalogs.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
@@ -257,6 +264,16 @@ pub struct ComponentSchema {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub authoring_initial_value: Option<ComponentValue>,
+    /// Extension metadata keyed by portable identifiers such as `editor.group`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "BTreeMap::is_empty",
+            deserialize_with = "deserialize_attributes"
+        )
+    )]
+    pub attributes: BTreeMap<String, ComponentValue>,
 }
 
 /// Metadata exported by a native [`crate::Schema`] implementation.
@@ -279,6 +296,7 @@ impl ComponentSchema {
             field_tombstones: Vec::new(),
             supports_postcard: false,
             authoring_initial_value: None,
+            attributes: BTreeMap::new(),
         }
     }
 
@@ -297,6 +315,34 @@ impl ComponentSchema {
     #[must_use]
     pub fn group(&self) -> Option<&str> {
         self.group.as_deref()
+    }
+
+    #[must_use]
+    pub fn attributes(&self) -> &BTreeMap<String, ComponentValue> {
+        &self.attributes
+    }
+
+    #[must_use]
+    pub fn attribute(&self, key: &str) -> Option<&ComponentValue> {
+        self.attributes.get(key)
+    }
+
+    #[must_use]
+    pub fn with_attribute(self, key: impl Into<String>, value: ComponentValue) -> Self {
+        self.with_attributes([(key, value)])
+    }
+
+    #[must_use]
+    pub fn with_attributes(
+        mut self,
+        attributes: impl IntoIterator<Item = (impl Into<String>, ComponentValue)>,
+    ) -> Self {
+        self.attributes.extend(
+            attributes
+                .into_iter()
+                .map(|(key, value)| (key.into(), value)),
+        );
+        self
     }
 
     #[must_use]
@@ -379,6 +425,11 @@ impl ComponentSchema {
     #[must_use]
     pub fn has_capability(&self, capability: ComponentCapability) -> bool {
         self.capabilities.contains(&capability)
+    }
+
+    /// Validates this component and its field declarations for catalog admission.
+    pub fn validate(&self) -> Result<(), crate::ComponentRegistryError> {
+        crate::registry::validate_schema(self)
     }
 
     /// Fills omitted fields from the exported schema, then validates the component.
@@ -632,12 +683,28 @@ pub enum ComponentValueShape {
     Map {
         value: Box<Self>,
     },
+    /// A string-keyed map of tagged values. Asset references identify primary products.
+    DynamicMap {
+        #[cfg_attr(
+            feature = "serde",
+            serde(
+                default = "default_immediate_demand",
+                serialize_with = "serialize_asset_reference_demand"
+            )
+        )]
+        demand: AssetReferenceDemand,
+    },
     Optional {
         value: Box<Self>,
     },
     Opaque {
         kind: ComponentValueKind,
     },
+}
+
+#[cfg(feature = "serde")]
+const fn default_immediate_demand() -> AssetReferenceDemand {
+    AssetReferenceDemand::Immediate
 }
 
 // A string preserves the demand name when Serde buffers an internally tagged shape.
@@ -779,40 +846,62 @@ impl Display for ComponentShapeError {
 impl Error for ComponentShapeError {}
 
 #[derive(Default)]
-struct ShapeBudget {
+pub(crate) struct ShapeBudget {
     nodes: usize,
     bytes: usize,
 }
 
 impl ShapeBudget {
+    pub(crate) fn check_depth(depth: usize) -> Result<(), ComponentShapeErrorKind> {
+        if depth > MAX_SHAPE_DEPTH {
+            Err(ComponentShapeErrorKind::DepthLimit)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn check_nodes(&self, count: usize) -> Result<(), ComponentShapeErrorKind> {
+        if count > MAX_SHAPE_NODES - self.nodes {
+            Err(ComponentShapeErrorKind::NodeLimit)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn check_bytes(&self, bytes: usize) -> Result<(), ComponentShapeErrorKind> {
+        if self.bytes.saturating_add(bytes) > MAX_SHAPE_BYTES {
+            Err(ComponentShapeErrorKind::ByteLimit)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn add_bytes(&mut self, bytes: usize) -> Result<(), ComponentShapeErrorKind> {
+        self.check_bytes(bytes)?;
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    pub(crate) fn add_node(
+        &mut self,
+        depth: usize,
+        bytes: usize,
+    ) -> Result<(), ComponentShapeErrorKind> {
+        Self::check_depth(depth)?;
+        self.check_nodes(1)?;
+        self.add_bytes(bytes)?;
+        self.nodes += 1;
+        Ok(())
+    }
+
     fn observe(
         &mut self,
         depth: usize,
         bytes: usize,
         path: &[ComponentFieldPathSegment],
     ) -> Result<(), ComponentShapeError> {
-        self.observe_cost(depth, 1, bytes, path)
-    }
-
-    fn observe_cost(
-        &mut self,
-        depth: usize,
-        nodes: usize,
-        bytes: usize,
-        path: &[ComponentFieldPathSegment],
-    ) -> Result<(), ComponentShapeError> {
-        if depth > MAX_SHAPE_DEPTH {
-            return Err(shape_error(path, ComponentShapeErrorKind::DepthLimit));
-        }
-        self.nodes = self.nodes.saturating_add(nodes);
-        if self.nodes > MAX_SHAPE_NODES {
-            return Err(shape_error(path, ComponentShapeErrorKind::NodeLimit));
-        }
-        self.bytes = self.bytes.saturating_add(bytes);
-        if self.bytes > MAX_SHAPE_BYTES {
-            return Err(shape_error(path, ComponentShapeErrorKind::ByteLimit));
-        }
-        Ok(())
+        self.add_node(depth, bytes)
+            .map_err(|kind| shape_error(path, kind))
     }
 }
 
@@ -880,6 +969,14 @@ impl ComponentValueShape {
         }
     }
 
+    /// Declares a heterogeneous parameter map with immediate asset demand.
+    #[must_use]
+    pub const fn dynamic_map() -> Self {
+        Self::DynamicMap {
+            demand: AssetReferenceDemand::Immediate,
+        }
+    }
+
     #[must_use]
     pub fn optional(value: Self) -> Self {
         match value {
@@ -936,7 +1033,9 @@ impl ComponentValueShape {
 
     fn replace_asset_reference_demand(&mut self, replacement: AssetReferenceDemand) -> bool {
         match self {
-            Self::AssetRef { demand } | Self::StableAssetRef { demand } => {
+            Self::AssetRef { demand }
+            | Self::StableAssetRef { demand }
+            | Self::DynamicMap { demand } => {
                 *demand = replacement;
                 true
             }
@@ -1031,7 +1130,9 @@ impl ComponentValueShape {
                 Self::AssetRef { .. } | Self::StableAssetRef { .. } => {
                     return ComponentValueKind::AssetRef;
                 }
-                Self::Record { .. } | Self::Map { .. } => return ComponentValueKind::Map,
+                Self::Record { .. } | Self::Map { .. } | Self::DynamicMap { .. } => {
+                    return ComponentValueKind::Map;
+                }
                 Self::List { .. } | Self::KeyedList { .. } => return ComponentValueKind::List,
                 Self::Optional { value } => current = value,
             }
@@ -1079,6 +1180,7 @@ impl ComponentValueShape {
                 .any(|member| member.shape.declares_kind(kind)),
             Self::List { item } | Self::KeyedList { item, .. } => item.declares_kind(kind),
             Self::Map { value } | Self::Optional { value } => value.declares_kind(kind),
+            Self::DynamicMap { .. } => true,
             Self::Opaque { .. } => false,
             _ => self.value_kind() == kind,
         }
@@ -1221,19 +1323,31 @@ impl ComponentValueShape {
         &self,
         value: impl Into<ComponentValueRef<'a>>,
     ) -> Result<(), ComponentShapeError> {
+        self.validate_value_at(value.into(), 0)
+    }
+
+    /// Checks a value at its existing depth within a field, whose root has depth zero.
+    pub fn validate_value_at(
+        &self,
+        value: ComponentValueRef<'_>,
+        outer_depth: usize,
+    ) -> Result<(), ComponentShapeError> {
         self.validate()?;
-        self.validate_value_node(value.into(), &mut Vec::new())
+        self.validate_value_node(value, outer_depth, &mut Vec::new())
     }
 
     fn validate_value_node(
         &self,
         value: ComponentValueRef<'_>,
+        outer_depth: usize,
         path: &mut Vec<ComponentFieldPathSegment>,
     ) -> Result<(), ComponentShapeError> {
         let expected = self.value_kind();
         match (self, value.kind()) {
             (Self::Optional { .. }, ComponentValueKind::Null) => Ok(()),
-            (Self::Optional { value: shape }, _) => shape.validate_value_node(value, path),
+            (Self::Optional { value: shape }, _) => {
+                shape.validate_value_node(value, outer_depth, path)
+            }
             (
                 Self::Scalar {
                     kind,
@@ -1271,6 +1385,12 @@ impl ComponentValueShape {
                 Ok(())
             }
             (Self::Opaque { kind }, actual) if actual == *kind => Ok(()),
+            (Self::DynamicMap { .. }, ComponentValueKind::Map) => validate_value_tree(
+                value.as_value(),
+                outer_depth.saturating_add(path.len()),
+                &mut ShapeBudget::default(),
+                path,
+            ),
             (Self::Record { members }, ComponentValueKind::Map) => {
                 let values = value.as_map().expect("Map kind checked");
                 let declared = members
@@ -1285,7 +1405,7 @@ impl ComponentValueShape {
                         )
                     })?;
                     path.push(ComponentFieldPathSegment::field(&member.name));
-                    member.shape.validate_value_node(value, path)?;
+                    member.shape.validate_value_node(value, outer_depth, path)?;
                     path.pop();
                 }
                 for name in values.keys() {
@@ -1307,7 +1427,7 @@ impl ComponentValueShape {
                 let values = value.as_list().expect("List kind checked");
                 for (index, value) in values.iter().enumerate() {
                     path.push(ComponentFieldPathSegment::index(index as u32));
-                    item.validate_value_node(value, path)?;
+                    item.validate_value_node(value, outer_depth, path)?;
                     path.pop();
                 }
                 Ok(())
@@ -1319,7 +1439,7 @@ impl ComponentValueShape {
                 let mut keys = BTreeSet::new();
                 for (index, value) in values.iter().enumerate() {
                     path.push(ComponentFieldPathSegment::index(index as u32));
-                    item.validate_value_node(value, path)?;
+                    item.validate_value_node(value, outer_depth, path)?;
                     let key = value
                         .get(&member.name)
                         .and_then(ComponentPropertyKey::from_value)
@@ -1342,7 +1462,7 @@ impl ComponentValueShape {
             (Self::Map { value: shape }, ComponentValueKind::Map) => {
                 for (name, value) in value.as_map().expect("Map kind checked").iter() {
                     path.push(ComponentFieldPathSegment::field(name));
-                    shape.validate_value_node(value, path)?;
+                    shape.validate_value_node(value, outer_depth, path)?;
                     path.pop();
                 }
                 Ok(())
@@ -1420,13 +1540,14 @@ fn collect_member_paths(
     }
 }
 
-fn validate_value_budget(
-    value: ComponentValueRef<'_>,
+fn validate_value_tree(
+    value: &ComponentValue,
     depth: usize,
     budget: &mut ShapeBudget,
     path: &mut Vec<ComponentFieldPathSegment>,
 ) -> Result<(), ComponentShapeError> {
-    let bytes = match value.as_value() {
+    let bytes = match value {
+        ComponentValue::Map(values) => return validate_map_node(values, depth, budget, path),
         ComponentValue::String(value) => value.len(),
         ComponentValue::AssetReference(_) | ComponentValue::EntityReference(_) => 16,
         ComponentValue::PackedU16(values) => std::mem::size_of_val(values.as_slice()),
@@ -1436,30 +1557,49 @@ fn validate_value_budget(
         ComponentValue::Bytes(values) => values.len(),
         _ => 8,
     };
-    budget.observe_cost(depth, 1, bytes, path)?;
-    match value.kind() {
-        ComponentValueKind::Map => {
-            for (name, value) in value.as_map().expect("Map kind checked").iter() {
-                budget.bytes = budget.bytes.saturating_add(name.len());
-                if budget.bytes > MAX_SHAPE_BYTES {
-                    return Err(shape_error(path, ComponentShapeErrorKind::ByteLimit));
-                }
-                path.push(ComponentFieldPathSegment::field(name));
-                validate_value_budget(value, depth + 1, budget, path)?;
+    budget.observe(depth, bytes, path)?;
+    match value {
+        ComponentValue::List(values) => {
+            for (index, value) in values.iter().enumerate() {
+                path.push(ComponentFieldPathSegment::index(index as u32));
+                validate_value_tree(value, depth + 1, budget, path)?;
                 path.pop();
             }
         }
-        ComponentValueKind::List => {
-            let values = value.as_list().expect("List kind checked");
-            for (index, value) in values.iter().enumerate() {
-                path.push(ComponentFieldPathSegment::index(index as u32));
-                validate_value_budget(value, depth + 1, budget, path)?;
-                path.pop();
-            }
+        ComponentValue::PackedF32(values) if values.iter().any(|value| !value.is_finite()) => {
+            return Err(shape_error(
+                path,
+                ComponentShapeErrorKind::NonFinitePackedFloat,
+            ));
         }
         _ => {}
     }
     Ok(())
+}
+
+fn validate_map_node(
+    values: &BTreeMap<String, ComponentValue>,
+    depth: usize,
+    budget: &mut ShapeBudget,
+    path: &mut Vec<ComponentFieldPathSegment>,
+) -> Result<(), ComponentShapeError> {
+    budget.observe(depth, 8, path)?;
+    for (name, value) in values {
+        budget
+            .add_bytes(name.len())
+            .map_err(|kind| shape_error(path, kind))?;
+        path.push(ComponentFieldPathSegment::field(name));
+        validate_value_tree(value, depth + 1, budget, path)?;
+        path.pop();
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_dynamic_map(
+    values: &BTreeMap<String, ComponentValue>,
+    depth: usize,
+) -> Result<(), ComponentShapeError> {
+    validate_map_node(values, depth, &mut ShapeBudget::default(), &mut Vec::new())
 }
 
 pub(crate) fn validate_component_shape_budget(
@@ -1512,15 +1652,11 @@ fn validate_field_shape_budget(
         .validate_shape_node(path.len(), budget, &mut path)
 }
 
-pub(crate) fn validate_component_value_budget<'a>(
-    value: impl Into<ComponentValueRef<'a>>,
+pub(crate) fn validate_component_value_tree(
+    value: &ComponentValue,
+    depth: usize,
 ) -> Result<(), ComponentShapeError> {
-    validate_value_budget(
-        value.into(),
-        0,
-        &mut ShapeBudget::default(),
-        &mut Vec::new(),
-    )
+    validate_value_tree(value, depth, &mut ShapeBudget::default(), &mut Vec::new())
 }
 
 /// An optional presentation hint for an authored field.
@@ -1580,6 +1716,16 @@ pub struct ComponentFieldSchema {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub member_tombstones: Vec<ComponentMemberPath>,
+    /// Extension metadata keyed by portable identifiers such as `editor.widget`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "BTreeMap::is_empty",
+            deserialize_with = "deserialize_attributes"
+        )
+    )]
+    pub attributes: BTreeMap<String, ComponentValue>,
 }
 
 impl ComponentFieldSchema {
@@ -1604,6 +1750,7 @@ impl ComponentFieldSchema {
             tooltip: None,
             editor_hint: None,
             member_tombstones: Vec::new(),
+            attributes: BTreeMap::new(),
         }
     }
 
@@ -1634,6 +1781,34 @@ impl ComponentFieldSchema {
     #[must_use]
     pub fn with_aliases(mut self, aliases: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.aliases.extend(aliases.into_iter().map(Into::into));
+        self
+    }
+
+    #[must_use]
+    pub fn attributes(&self) -> &BTreeMap<String, ComponentValue> {
+        &self.attributes
+    }
+
+    #[must_use]
+    pub fn attribute(&self, key: &str) -> Option<&ComponentValue> {
+        self.attributes.get(key)
+    }
+
+    #[must_use]
+    pub fn with_attribute(self, key: impl Into<String>, value: ComponentValue) -> Self {
+        self.with_attributes([(key, value)])
+    }
+
+    #[must_use]
+    pub fn with_attributes(
+        mut self,
+        attributes: impl IntoIterator<Item = (impl Into<String>, ComponentValue)>,
+    ) -> Self {
+        self.attributes.extend(
+            attributes
+                .into_iter()
+                .map(|(key, value)| (key.into(), value)),
+        );
         self
     }
 
@@ -1813,7 +1988,9 @@ impl ComponentFieldSchema {
         value: impl Into<ComponentValueRef<'a>>,
     ) -> Result<(), ComponentShapeError> {
         let value = value.into();
-        self.shape.validate_value(value)?;
+        // The first path segment selects the root field. Deeper segments consume its budget.
+        let outer_depth = self.path.segments().len().saturating_sub(1);
+        self.shape.validate_value_at(value, outer_depth)?;
         if !self.choices.is_empty()
             && let Some(text) = value.as_str()
             && !self.choices.iter().any(|choice| choice == text)
@@ -2200,6 +2377,9 @@ fn feed_schema(hasher: &mut blake3::Hasher, schema: &ComponentSchema, include_me
             Some(ComponentFieldEditorHint::LinearRgba) => feed_bytes(hasher, b"editor-linear-rgba"),
             None => {}
         }
+        if include_metadata {
+            feed_attributes(hasher, &field.attributes);
+        }
     }
     feed_len(hasher, schema.field_tombstones.len());
     let mut tombstones = schema.field_tombstones.iter().collect::<Vec<_>>();
@@ -2215,6 +2395,20 @@ fn feed_schema(hasher: &mut blake3::Hasher, schema: &ComponentSchema, include_me
     if include_metadata && let Some(value) = &schema.authoring_initial_value {
         feed_bytes(hasher, b"authoring-initial-value");
         feed_value(hasher, value);
+    }
+    if include_metadata {
+        feed_attributes(hasher, &schema.attributes);
+    }
+}
+
+fn feed_attributes(hasher: &mut blake3::Hasher, attributes: &BTreeMap<String, ComponentValue>) {
+    if !attributes.is_empty() {
+        feed_bytes(hasher, b"attributes");
+        feed_len(hasher, attributes.len());
+        for (key, value) in attributes {
+            feed_str(hasher, key);
+            feed_value(hasher, value);
+        }
     }
 }
 
@@ -2238,15 +2432,16 @@ fn feed_shape(hasher: &mut blake3::Hasher, shape: &ComponentValueShape, include_
         }
         ComponentValueShape::EntityRef => feed_bytes(hasher, &[1]),
         ComponentValueShape::AssetRef { demand }
-        | ComponentValueShape::StableAssetRef { demand } => {
+        | ComponentValueShape::StableAssetRef { demand }
+        | ComponentValueShape::DynamicMap { demand } => {
             let demand = match demand {
                 AssetReferenceDemand::Immediate => 0,
                 AssetReferenceDemand::Deferred => 1,
             };
-            let tag = if matches!(shape, ComponentValueShape::StableAssetRef { .. }) {
-                9
-            } else {
-                2
+            let tag = match shape {
+                ComponentValueShape::StableAssetRef { .. } => 9,
+                ComponentValueShape::DynamicMap { .. } => 10,
+                _ => 2,
             };
             feed_bytes(hasher, &[tag, demand]);
         }

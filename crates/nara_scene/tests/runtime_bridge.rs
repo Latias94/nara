@@ -47,6 +47,12 @@ struct Tuning {
     accumulated: u32,
 }
 
+#[derive(Component, Schema)]
+#[schema(id = "game.ScriptParameters", version = 1)]
+struct ScriptParameters {
+    params: BTreeMap<String, ComponentValue>,
+}
+
 #[derive(Resource, Default)]
 struct ActionCalls(Vec<u64>);
 
@@ -580,17 +586,209 @@ fn pure_data_batch_enforces_permissions_and_validates_actions() {
     exercise_foreign_host(execute_runtime_batch);
 }
 
+fn exercise_dynamic_map(execute: ExecuteBatch) {
+    use ComponentValue as Value;
+
+    let mut fixture = Fixture::new();
+    let allowed = [
+        "params",
+        "params.speed",
+        "params.target",
+        "params.nested[0].asset",
+    ];
+    fixture
+        .app
+        .register_runtime_access::<ScriptParameters>(RuntimeComponentPermissions {
+            read: RuntimeComponentPermissions::read_fields(allowed.map(path)).read,
+            ..RuntimeComponentPermissions::write_fields(allowed.map(path))
+        })
+        .unwrap();
+
+    let first = fixture.first;
+    let second = fixture.second;
+    let first_entity = fixture.first_entity;
+    let session = fixture.session;
+    let revision = fixture.revision;
+    let world = fixture.world();
+    let original = Value::f64(1.25).unwrap();
+    let speed = Value::f64(2.5).unwrap();
+    let asset = "00000000-0000-0000-0000-000000000501".parse().unwrap();
+    let updated_asset = "00000000-0000-0000-0000-000000000502".parse().unwrap();
+    let nested = |asset| Value::List(vec![Value::map([("asset", Value::AssetReference(asset))])]);
+    world.entity_mut(first_entity).insert(ScriptParameters {
+        params: BTreeMap::from([
+            ("speed".into(), original.clone()),
+            ("target".into(), Value::EntityReference(first.entity)),
+            ("nested".into(), nested(asset)),
+            ("private".into(), Value::Bool(true)),
+        ]),
+    });
+
+    let script = component::<ScriptParameters>();
+    let read = |name| RuntimeOp::ReadField {
+        target: first,
+        component: script.clone(),
+        path: path(name),
+    };
+    let write = |name, value| RuntimeOp::WriteField {
+        target: first,
+        component: script.clone(),
+        path: path(name),
+        value,
+    };
+    let target = Value::EntityReference(second.entity);
+    let replacement = Value::map([
+        ("speed", Value::f64(8.0).unwrap()),
+        ("target", target.clone()),
+        ("nested", nested(updated_asset)),
+    ]);
+    let response = execute(
+        world,
+        request(
+            session,
+            Some(revision),
+            vec![
+                read("params.speed"),
+                write("params.speed", speed.clone()),
+                write("params.target", target.clone()),
+                write(
+                    "params.nested[0].asset",
+                    Value::AssetReference(updated_asset),
+                ),
+                read("params"),
+                read("params.private"),
+                write("params", replacement.clone()),
+                read("params"),
+                write("params", Value::Bool(false)),
+            ],
+        ),
+    );
+    let (invalid, results) = response.results.split_last().unwrap();
+    assert_eq!(
+        results,
+        [
+            RuntimeOpResult::Value(original),
+            RuntimeOpResult::Written,
+            RuntimeOpResult::Written,
+            RuntimeOpResult::Written,
+            RuntimeOpResult::Value(Value::map([
+                ("speed", speed),
+                ("target", target),
+                ("nested", nested(updated_asset)),
+                ("private", Value::Bool(true)),
+            ])),
+            RuntimeOpResult::Error(RuntimeBridgeError::Access(
+                RuntimeAccessError::Unauthorized {
+                    component: script,
+                    operation: RuntimeAccessOperation::Read,
+                }
+            )),
+            RuntimeOpResult::Written,
+            RuntimeOpResult::Value(replacement.clone()),
+        ]
+    );
+    assert!(matches!(
+        invalid,
+        RuntimeOpResult::Error(RuntimeBridgeError::Access(
+            RuntimeAccessError::Validation { .. }
+        ))
+    ));
+    assert_eq!(
+        world
+            .get::<ScriptParameters>(first_entity)
+            .unwrap()
+            .get_field(&path("params"))
+            .unwrap(),
+        replacement
+    );
+}
+
+#[test]
+fn pure_data_batch_reads_and_writes_dynamic_map_entries() {
+    exercise_dynamic_map(execute_runtime_batch);
+}
+
+fn exercise_isolated_dynamic_read(execute: ExecuteBatch) {
+    let mut fixture = Fixture::new();
+    fixture
+        .app
+        .register_runtime_access::<ScriptParameters>(RuntimeComponentPermissions::read_fields([
+            path("params.speed"),
+        ]))
+        .unwrap();
+    let first = fixture.first;
+    let owner = fixture.first_entity;
+    let session = fixture.session;
+    let revision = fixture.revision;
+    let world = fixture.world();
+    let speed = ComponentValue::f64(1.25).unwrap();
+    world.entity_mut(owner).insert(ScriptParameters {
+        params: BTreeMap::from([
+            ("speed".into(), speed.clone()),
+            (
+                "private_samples".into(),
+                ComponentValue::PackedF32(vec![f32::NAN]),
+            ),
+        ]),
+    });
+    let component = component::<ScriptParameters>();
+    let response = execute(
+        world,
+        request(
+            session,
+            Some(revision),
+            vec![
+                RuntimeOp::ReadField {
+                    target: first,
+                    component: component.clone(),
+                    path: path("params.speed"),
+                },
+                RuntimeOp::ReadComponent {
+                    target: first,
+                    component: component.clone(),
+                },
+                RuntimeOp::ReadField {
+                    target: first,
+                    component: component.clone(),
+                    path: path("params.private_samples"),
+                },
+            ],
+        ),
+    );
+    assert_eq!(
+        response.results,
+        [
+            RuntimeOpResult::Value(speed.clone()),
+            RuntimeOpResult::Value(ComponentValue::map([("params.speed", speed)])),
+            RuntimeOpResult::Error(RuntimeBridgeError::Access(
+                RuntimeAccessError::Unauthorized {
+                    component,
+                    operation: RuntimeAccessOperation::Read,
+                }
+            )),
+        ]
+    );
+}
+
+#[test]
+fn authorized_dynamic_reads_ignore_invalid_private_siblings() {
+    exercise_isolated_dynamic_read(execute_runtime_batch);
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn foreign_host_json_round_trip() {
     use nara_reflect::runtime_wire::{decode_json, encode_json};
     use nara_scene::bridge::execute_runtime_batch_json;
 
-    exercise_foreign_host(|world, request| {
+    let execute = |world: &mut World, request| {
         let bytes = encode_json(&request).unwrap();
         let response = execute_runtime_batch_json(world, &bytes).unwrap();
         decode_json(&response).unwrap()
-    });
+    };
+    exercise_foreign_host(execute);
+    exercise_dynamic_map(execute);
+    exercise_isolated_dynamic_read(execute);
 }
 
 #[cfg(feature = "postcard")]
@@ -599,7 +797,7 @@ fn foreign_host_postcard_round_trip() {
     use nara_reflect::runtime_wire::{decode_postcard_prefix, encode_postcard};
     use nara_scene::bridge::{RuntimeBridgeCodecError, execute_runtime_batch_postcard};
 
-    exercise_foreign_host(|world, request| {
+    let execute = |world: &mut World, request| {
         let mut bytes = encode_postcard(&request).unwrap();
         bytes.push(0);
         assert!(matches!(
@@ -611,7 +809,10 @@ fn foreign_host_postcard_round_trip() {
         let (response, tail) = decode_postcard_prefix(&response).unwrap();
         assert!(tail.is_empty());
         response
-    });
+    };
+    exercise_foreign_host(execute);
+    exercise_dynamic_map(execute);
+    exercise_isolated_dynamic_read(execute);
 }
 
 #[test]

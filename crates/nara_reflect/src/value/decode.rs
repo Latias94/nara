@@ -1,0 +1,170 @@
+use std::fmt;
+
+use serde::{
+    Deserializer,
+    de::{self, DeserializeSeed, Visitor},
+};
+
+#[cfg(feature = "serde")]
+use super::ComponentValue;
+use crate::{ComponentShapeError, ComponentShapeErrorKind, schema::ShapeBudget};
+
+/// A shared decoding budget for the nodes, payload bytes, and depth of one dynamic value tree.
+/// Use a fresh budget for each dynamic field and pass it through every recursively decoded node.
+pub struct ComponentValueDecodeBudget(Option<ShapeBudget>);
+
+impl Default for ComponentValueDecodeBudget {
+    fn default() -> Self {
+        Self(Some(ShapeBudget::default()))
+    }
+}
+
+impl ComponentValueDecodeBudget {
+    pub(super) const fn unbounded() -> Self {
+        Self(None)
+    }
+
+    /// Accounts for a node at its field-relative depth before decoding its contents.
+    pub fn begin_node<E: de::Error>(&mut self, depth: usize, bytes: usize) -> Result<(), E> {
+        if let Some(budget) = &mut self.0 {
+            budget.add_node(depth, bytes).map_err(budget_error)?;
+        }
+        Ok(())
+    }
+
+    /// Checks a container's depth even when its representation uses a tagged payload.
+    #[cfg(feature = "serde")]
+    pub fn check_depth<E: de::Error>(&self, depth: usize) -> Result<(), E> {
+        if self.0.is_some() {
+            ShapeBudget::check_depth(depth).map_err(budget_error)?;
+        }
+        Ok(())
+    }
+
+    /// Checks the advertised minimum number of children before allocating a collection.
+    pub fn check_children<E: de::Error>(&self, count: Option<usize>) -> Result<(), E> {
+        if let (Some(budget), Some(count)) = (&self.0, count) {
+            budget.check_nodes(count).map_err(budget_error)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_bytes<E: de::Error>(&self, bytes: usize) -> Result<(), E> {
+        if let Some(budget) = &self.0 {
+            budget.check_bytes(bytes).map_err(budget_error)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn add_bytes<E: de::Error>(&mut self, bytes: usize) -> Result<(), E> {
+        if let Some(budget) = &mut self.0 {
+            budget.add_bytes(bytes).map_err(budget_error)?;
+        }
+        Ok(())
+    }
+
+    /// Decodes a string map key and charges its length before copying it into the tree.
+    pub fn key_seed<'a, 'de>(
+        &'a mut self,
+    ) -> impl DeserializeSeed<'de, Value = String> + use<'a, 'de> {
+        self.limited_key_seed(usize::MAX)
+    }
+
+    pub(crate) fn limited_key_seed<'a, 'de>(
+        &'a mut self,
+        max_len: usize,
+    ) -> impl DeserializeSeed<'de, Value = String> + use<'a, 'de> {
+        TextSeed::Key(self, max_len)
+    }
+
+    /// Decodes one tagged [`ComponentValue`] using the remaining budget.
+    #[cfg(feature = "serde")]
+    pub fn deserialize_tagged<'de, D: Deserializer<'de>>(
+        &mut self,
+        deserializer: D,
+        depth: usize,
+    ) -> Result<ComponentValue, D::Error> {
+        if deserializer.is_human_readable() {
+            return super::wire::deserialize_bounded(deserializer, depth, self);
+        }
+        #[cfg(feature = "postcard")]
+        return super::binary_wire::deserialize_bounded(deserializer, depth, self);
+        #[cfg(not(feature = "postcard"))]
+        Err(de::Error::custom(
+            "enable the postcard feature for binary component values",
+        ))
+    }
+}
+
+pub(super) fn budget_error<E: de::Error>(kind: ComponentShapeErrorKind) -> E {
+    E::custom(ComponentShapeError {
+        path: Default::default(),
+        kind,
+    })
+}
+
+pub(super) enum TextSeed<'a> {
+    Key(&'a mut ComponentValueDecodeBudget, usize),
+    #[cfg(feature = "postcard")]
+    String(&'a mut ComponentValueDecodeBudget),
+    #[cfg(feature = "serde")]
+    Tag,
+}
+
+impl<'de> DeserializeSeed<'de> for TextSeed<'_> {
+    type Value = String;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_any(self)
+        } else {
+            deserializer.deserialize_str(self)
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for TextSeed<'_> {
+    type Value = String;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a string")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<String, E> {
+        self.check(value.len())?;
+        Ok(value.to_owned())
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<String, E> {
+        self.check(value.len())?;
+        Ok(value)
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<String, E> {
+        self.visit_str(std::str::from_utf8(value).map_err(E::custom)?)
+    }
+
+    fn visit_byte_buf<E: de::Error>(self, value: Vec<u8>) -> Result<String, E> {
+        self.visit_string(String::from_utf8(value).map_err(E::custom)?)
+    }
+}
+
+impl TextSeed<'_> {
+    fn check<E: de::Error>(self, len: usize) -> Result<(), E> {
+        match self {
+            Self::Key(budget, max_len) => {
+                budget.check_children(Some(1))?;
+                if len > max_len {
+                    return Err(E::custom("schema attribute key exceeds maximum length"));
+                }
+                budget.add_bytes(len)
+            }
+            #[cfg(feature = "postcard")]
+            Self::String(budget) => budget.add_bytes(len),
+            #[cfg(feature = "serde")]
+            Self::Tag if len > 16 => Err(E::custom("unknown component value type")),
+            #[cfg(feature = "serde")]
+            Self::Tag => Ok(()),
+        }
+    }
+}

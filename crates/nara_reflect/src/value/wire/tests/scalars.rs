@@ -3,7 +3,7 @@ use serde::de::{
     value::{BorrowedBytesDeserializer, BytesDeserializer, CharDeserializer, Error},
 };
 
-use super::super::{PayloadSeed, decode_value};
+use super::super::{ComponentValueDecodeBudget, PayloadSeed, ValueSeed, decode_value};
 use super::{AdjacentlyTagged, ComponentValue, InternallyTagged};
 
 fn assert_same_outcome<E: std::fmt::Debug>(
@@ -119,8 +119,16 @@ fn string_payload<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
     known_tag: bool,
 ) -> Result<ComponentValue, D::Error> {
-    let payload = PayloadSeed(known_tag.then_some("string")).deserialize(deserializer)?;
-    decode_value("string", Some(payload))
+    let mut budget = ComponentValueDecodeBudget::default();
+    let payload = PayloadSeed {
+        kind: known_tag.then_some("string"),
+        node: ValueSeed {
+            depth: 0,
+            budget: &mut budget,
+        },
+    }
+    .deserialize(deserializer)?;
+    decode_value("string", Some(payload), &mut budget)
 }
 
 #[test]

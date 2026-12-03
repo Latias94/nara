@@ -6,7 +6,7 @@ use std::{
 use nara_core::{AssetId, DocumentId, EntityUuid};
 use nara_reflect::{
     ComponentCapability, ComponentFieldPath, ComponentSchema, ComponentTypeId, ComponentValue,
-    decode_asset_reference_value, validate_component_value,
+    ComponentValueShape, decode_asset_reference_value, validate_component_value,
 };
 use nara_scene::authoring::{
     PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneEntity,
@@ -172,7 +172,13 @@ impl EditorSession {
             }
             Ok(reference)
         })?;
-        copy_asset_aliases(&mut upstream, &self.document.scene, &value);
+        let shape = path.value_shape(self.registry.catalog())?;
+        copy_asset_aliases(
+            &mut upstream,
+            &self.document.scene,
+            &value,
+            shape.as_deref(),
+        );
         if use_nested_override {
             let projected = expand(&upstream, &self.prefabs, &self.registry)?
                 .ok_or(EditorError::NotPrefabInstance(upstream_entity))?;
@@ -659,8 +665,13 @@ fn remap_references(
     Ok(())
 }
 
-fn copy_asset_aliases(upstream: &mut SceneDocument, scene: &SceneDocument, value: &ComponentValue) {
-    visit_assets(value, &mut |id| {
+fn copy_asset_aliases(
+    upstream: &mut SceneDocument,
+    scene: &SceneDocument,
+    value: &ComponentValue,
+    shape: Option<&ComponentValueShape>,
+) {
+    visit_assets(value, shape, &mut |id| {
         if let Some(asset) = scene.assets.values().find(|asset| asset.id == id) {
             declare_asset(&mut upstream.assets, asset.clone());
         }
@@ -680,44 +691,87 @@ pub(super) fn collect_authored_assets(
         let added = row
             .prefab
             .iter()
-            .flat_map(|prefab| prefab.added_components.values());
-        for record in row.components.values().chain(added) {
+            .flat_map(|prefab| &prefab.added_components);
+        for (id, record) in row.components.iter().chain(added) {
+            let Some(schema) = registry
+                .schema(id)
+                .filter(|schema| schema.version() == record.version())
+            else {
+                continue;
+            };
             if let Some(value) = record.value() {
-                visit_assets(value, &mut collect);
+                for field in schema.fields() {
+                    if let Some(item) = value.get_path(field.path()).ok().or(field.default_value())
+                    {
+                        visit_assets(item, Some(field.shape()), &mut collect);
+                    }
+                }
             }
         }
         if let Some(prefab) = &row.prefab {
             collect(prefab.asset);
             for (address, raw) in &prefab.overrides {
                 if let Ok(path) = PrefabOverridePath::parse(address, catalog)
+                    && let Ok(shape) = path.value_shape(catalog)
                     && let Ok(value) = decode_override_value(&path, raw, catalog, &scene.assets)
                 {
-                    visit_assets(&value, &mut collect);
+                    visit_assets(&value, shape.as_deref(), &mut collect);
                 }
             }
         }
     }
 }
 
-fn visit_assets(value: &ComponentValue, visit: &mut impl FnMut(AssetId)) {
-    match value {
-        ComponentValue::AssetReference(id) => visit(*id),
-        ComponentValue::Map(items) => {
-            if let Ok(reference) = decode_asset_reference_value(value)
-                && let Some(product) = reference.as_product()
-            {
-                visit(product.source_id());
-                return;
+fn visit_assets(
+    value: &ComponentValue,
+    shape: Option<&ComponentValueShape>,
+    visit: &mut impl FnMut(AssetId),
+) {
+    use ComponentValue as Value;
+    use ComponentValueShape as Shape;
+
+    match (shape, value) {
+        (Some(Shape::Optional { value: inner }), _) => visit_assets(value, Some(inner), visit),
+        (Some(Shape::AssetRef { .. }), _) => {
+            if let Ok(reference) = decode_asset_reference_value(value) {
+                if let Some(id) = reference
+                    .as_stable_id()
+                    .and_then(|id| AssetId::try_from(id).ok())
+                {
+                    visit(id);
+                } else if let Some(product) = reference.as_product() {
+                    visit(product.source_id());
+                }
             }
+        }
+        (Some(Shape::Record { members }), Value::Map(items)) => {
+            for member in members {
+                if let Some(item) = items.get(&member.name) {
+                    visit_assets(item, Some(&member.shape), visit);
+                }
+            }
+        }
+        (Some(Shape::Map { value: inner }), Value::Map(items)) => {
             for item in items.values() {
-                visit_assets(item, visit);
+                visit_assets(item, Some(inner), visit);
             }
         }
-        ComponentValue::List(items) => {
+        (Some(Shape::List { item } | Shape::KeyedList { item, .. }), Value::List(items)) => {
+            for value in items {
+                visit_assets(value, Some(item), visit);
+            }
+        }
+        (None | Some(Shape::DynamicMap { .. }), Value::Map(items)) => {
+            for item in items.values() {
+                visit_assets(item, None, visit);
+            }
+        }
+        (None, Value::List(items)) => {
             for item in items {
-                visit_assets(item, visit);
+                visit_assets(item, None, visit);
             }
         }
+        (None | Some(Shape::StableAssetRef { .. }), Value::AssetReference(id)) => visit(*id),
         _ => {}
     }
 }
@@ -725,7 +779,7 @@ fn visit_assets(value: &ComponentValue, visit: &mut impl FnMut(AssetId)) {
 #[cfg(test)]
 mod tests {
     use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
-    use nara_reflect::encode_asset_reference_value;
+    use nara_reflect::{AssetReferenceDemand, encode_asset_reference_value};
 
     use super::*;
 
@@ -745,7 +799,10 @@ mod tests {
         scene.assets.insert("r".into(), alias.clone());
         let mut prefab =
             SceneDocument::new("bae91b8d-27b2-4291-962f-7f452ad9b5e4".parse().unwrap());
-        copy_asset_aliases(&mut prefab, &scene, &selection);
+        let shape = ComponentValueShape::list(ComponentValueShape::asset_ref(
+            AssetReferenceDemand::Immediate,
+        ));
+        copy_asset_aliases(&mut prefab, &scene, &selection, Some(&shape));
         assert_eq!(prefab.assets.values().collect::<Vec<_>>(), [&alias]);
     }
 }

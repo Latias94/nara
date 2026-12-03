@@ -183,6 +183,10 @@ impl ValueDraft {
                 pending: None,
                 confirmed: source.is_some(),
             },
+            ComponentValueShape::DynamicMap { .. } => Self::Text {
+                text: String::new(),
+                entered: false,
+            },
             ComponentValueShape::Opaque { .. } | ComponentValueShape::KeyedList { .. } => {
                 unreachable!("unsupported shapes never open a draft")
             }
@@ -313,7 +317,9 @@ pub fn supported(shape: &ComponentValueShape) -> bool {
         ComponentValueShape::List { item } => scalar_item(item),
         ComponentValueShape::Map { value } => scalar_item(value),
         // Collection controls currently support scalar items, not keyed Record rows.
-        ComponentValueShape::Opaque { .. } | ComponentValueShape::KeyedList { .. } => false,
+        ComponentValueShape::DynamicMap { .. }
+        | ComponentValueShape::Opaque { .. }
+        | ComponentValueShape::KeyedList { .. } => false,
     }
 }
 

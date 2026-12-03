@@ -975,6 +975,34 @@ mod tests {
         root
     }
 
+    #[test]
+    fn dynamic_maps_stay_read_only_in_the_generic_inspector() {
+        let shape = ComponentValueShape::dynamic_map();
+        let source = ComponentValue::map([
+            ("enabled", ComponentValue::Bool(true)),
+            ("mode", ComponentValue::String("combat".into())),
+        ]);
+        let mut root = RootDraft::default();
+        assert!(matches!(
+            rows(&root, &shape).as_slice(),
+            [StructuredRow::Label(_)]
+        ));
+        let open = DraftAction {
+            path: DraftPath::default(),
+            operation: StructureOperation::Open,
+        };
+        assert!(apply(&mut root, &shape, Some(&source), &open).is_err());
+        assert_eq!(root, RootDraft::default());
+        assert!(
+            ValueDraft::from_value(&shape, Some(&source))
+                .value(&shape)
+                .is_err()
+        );
+        assert!(!value_draft::supported(&ComponentValueShape::optional(
+            shape
+        )));
+    }
+
     fn last_child_id(input: &DraftInput) -> u64 {
         match input {
             DraftInput::Value(DraftPath(segments)) => match segments.last() {
