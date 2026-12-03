@@ -2212,6 +2212,7 @@ dependencies = [
  "nara_scene",
  "nara_ui",
  "nara_window",
+ "web-sys",
 ]
 
 [[package]]

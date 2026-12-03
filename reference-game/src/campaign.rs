@@ -1,9 +1,7 @@
 use std::time::Duration;
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-use nara::save::SaveError;
-#[cfg(not(target_arch = "wasm32"))]
-use nara::save::SaveStore;
+#[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+use nara::save::{SaveError, SaveStore};
 use nara::{
     asset::{AssetEvents, AssetProductRef, AssetStates, ImportedProductId, RuntimeAssetMode},
     core::UuidIdError,
@@ -15,8 +13,13 @@ use crate::simulation::{bind_arena, validate_arena};
 
 #[cfg(any(all(feature = "desktop", not(target_arch = "wasm32")), test))]
 pub(crate) const ARRIVAL_AUDIO: &str = "0193f100-2222-7000-8000-000000000003";
-#[cfg(all(feature = "desktop", not(target_arch = "wasm32")))]
+#[cfg(feature = "desktop")]
 pub(crate) const PROGRESS_SLOT: &str = "progress";
+
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
+pub(crate) type GameSaveStore = SaveStore<nara::save::FileSaveBackend>;
+#[cfg(all(target_arch = "wasm32", feature = "desktop"))]
+pub(crate) type GameSaveStore = SaveStore<nara::save::WebStorageSaveBackend>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Sector {
@@ -61,20 +64,13 @@ pub(crate) struct Campaign {
     pub pending: Option<PendingSector>,
     pub switch_failure: Option<String>,
     pub progress: SaveSnapshot,
-    #[cfg(not(target_arch = "wasm32"))]
-    save: Option<(SaveStore, &'static str)>,
+    #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+    save: Option<(GameSaveStore, &'static str)>,
 }
 
 impl Campaign {
-    #[cfg(all(feature = "desktop", not(target_arch = "wasm32")))]
-    pub fn persistent() -> Self {
-        let store = match SaveStore::for_app("night-relay") {
-            Ok(store) => store,
-            Err(error) => {
-                eprintln!("Night Relay could not open its progress save: {error}");
-                return Self::default();
-            }
-        };
+    #[cfg(feature = "desktop")]
+    pub fn persistent(store: GameSaveStore) -> Self {
         let progress = load_snapshot(&store, PROGRESS_SLOT).unwrap_or_else(|error| {
             eprintln!("Night Relay could not open its progress save: {error}");
             SaveSnapshot::default()
@@ -83,21 +79,21 @@ impl Campaign {
     }
 
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-    pub fn load(store: SaveStore, slot: &'static str) -> Result<Self, SaveError> {
+    pub fn load(store: GameSaveStore, slot: &'static str) -> Result<Self, SaveError> {
         let progress = load_snapshot(&store, slot)?;
         Ok(Self::from_snapshot(store, slot, progress))
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-    fn from_snapshot(store: SaveStore, slot: &'static str, progress: SaveSnapshot) -> Self {
+    #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+    fn from_snapshot(store: GameSaveStore, slot: &'static str, progress: SaveSnapshot) -> Self {
         let mut campaign = Self::with_save(store, slot);
         campaign.progress = progress;
         campaign.sector = campaign.latest_unlocked();
         campaign
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-    pub fn with_save(store: SaveStore, slot: &'static str) -> Self {
+    #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+    pub fn with_save(store: GameSaveStore, slot: &'static str) -> Self {
         Self {
             save: Some((store, slot)),
             ..Self::default()
@@ -137,7 +133,7 @@ impl Campaign {
         if best.is_none_or(|previous| millis < previous) {
             *best = Some(millis);
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
         if let Some((store, slot)) = &self.save
             && let Err(error) = store.save(slot, &self.progress)
         {
@@ -146,8 +142,8 @@ impl Campaign {
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-fn load_snapshot(store: &SaveStore, slot: &str) -> Result<SaveSnapshot, SaveError> {
+#[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+fn load_snapshot(store: &GameSaveStore, slot: &str) -> Result<SaveSnapshot, SaveError> {
     match store.load_with_backup::<SaveSnapshot>(slot) {
         Ok(loaded) => {
             if loaded.recovered {

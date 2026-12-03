@@ -33,6 +33,7 @@ desktop = [
     "nara/gamepad",
     "nara/render-wgpu",
     "nara/scene-cooked",
+    "nara/web-save",
     "nara_asset/cooked",
 ]
 

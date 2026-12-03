@@ -43,15 +43,64 @@ fn counted_time_app(paused: bool) -> App {
 }
 
 fn cpu_session(app: App, control_flow: WinitControlFlow) -> WinitSession {
+    let mut state = platform_app(start_runtime(app));
+    state.control_flow = control_flow;
     WinitSession {
-        app: Some(WinitApp::new(
-            start_runtime(app),
-            Box::new(NoPresentationDriver),
-            control_flow,
-            DEFAULT_NATIVE_RETIREMENT_BUDGET,
-        )),
+        app: Some(state),
         event_loop: None,
         executed: false,
+    }
+}
+
+#[test]
+fn suspend_blocks_redraw_and_presentation_until_resume() {
+    for flow in [WinitControlFlow::Poll, WinitControlFlow::Wait] {
+        let app = counted_app(false);
+        let handles = app.world().resource::<BackendWindowHandles>().clone();
+        let driver = TestPresentation::new(handles);
+        let observations = driver.observations.clone();
+        let mut session = cpu_session(app, flow);
+        let state = session.app.as_mut().unwrap();
+        state.presentation = Box::new(driver);
+        assert!(state.frame_requested);
+
+        state.set_native_resumed(false);
+        assert!(!state.frame_requested);
+        state.request_frame();
+        state
+            .handle_mapped_window_event(WindowId::PRIMARY, WinitWindowEvent::RedrawRequested)
+            .unwrap();
+        assert!(!state.frame_requested);
+        assert!(
+            state
+                .runtime
+                .world()
+                .resource::<WindowEvents>()
+                .as_slice()
+                .is_empty()
+        );
+        let now = Instant::now();
+        assert_eq!(state.pump_timeout(now), None);
+        assert_eq!(
+            state.service_boundary_transition(now),
+            EventLoopDirective::Wait
+        );
+        assert_eq!(state.maintain_transition(now), EventLoopDirective::Wait);
+        assert!(observations.borrow().maintained_states.is_empty());
+        assert_eq!(counts(&session), FrameCounts::default());
+
+        let state = session.app.as_mut().unwrap();
+        state.set_native_resumed(true);
+        assert!(state.frame_requested);
+        assert_eq!(state.pump_timeout(now), Some(Duration::ZERO));
+        assert_eq!(poll_cpu_at(&mut session, now), WinitRunProgress::Running);
+        assert_eq!(counts(&session).last, 1);
+        assert_eq!(
+            observations.borrow().maintained_states,
+            [RuntimeState::Running]
+        );
+        session.request_close();
+        assert_eq!(session.execute(), WinitRunProgress::Retired);
     }
 }
 
@@ -196,6 +245,65 @@ fn unexecuted_start_retains_admission_failure_until_the_first_poll() {
         retired.result,
         Err(AppRunError::runner("backend window authority is missing"))
     );
+}
+
+#[test]
+fn reused_resumed_pump_services_a_prepoll_pause_in_wait_mode() {
+    let app = WinitApp::new(
+        start_runtime(counted_app(false)),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    let mut session = WinitSession {
+        app: Some(app),
+        event_loop: None,
+        executed: false,
+    };
+    let pause = accepted(session.request_control(RuntimeControl::Pause));
+    assert_eq!(
+        session.poll_with(|app, _, first_native_pump| {
+            // The reused physical loop spends this poll draining stale events by itself.
+            assert!(first_native_pump);
+            assert!(!app.native_resumed);
+            assert!(!app.frame_requested);
+            false
+        }),
+        WinitRunProgress::Running
+    );
+    assert_eq!(
+        session.control_status(pause),
+        Some(RuntimeControlStatus::Pending)
+    );
+
+    assert_eq!(
+        session.poll_with(|app, _, first_native_pump| {
+            assert!(!first_native_pump);
+            assert_eq!(
+                app.prepare_native_pump(true, first_native_pump, None),
+                Some(Duration::ZERO)
+            );
+            app.service_boundary_transition(Instant::now());
+            false
+        }),
+        WinitRunProgress::Running
+    );
+    assert_eq!(
+        session.control_status(pause),
+        Some(RuntimeControlStatus::Applied)
+    );
+    assert!(session.paused_frame_complete());
+    assert_eq!(counts(&session).last, 1);
+    assert_eq!(
+        session
+            .app
+            .as_mut()
+            .unwrap()
+            .prepare_native_pump(true, false, None),
+        None
+    );
+    session.request_close();
+    assert_eq!(session.execute(), WinitRunProgress::Retired);
 }
 
 #[test]

@@ -22,6 +22,24 @@ impl PluginGroup for MinimalPlugins {
     }
 }
 
+#[cfg(all(test, feature = "audio"))]
+#[test]
+fn default_audio_can_be_disabled_by_type_or_id() {
+    use nara_audio::AudioPlugin;
+
+    for defaults in [DefaultPlugins::headless(), DefaultPlugins::new("Audio")] {
+        let by_type = defaults.clone().build().disable::<AudioPlugin>();
+        let by_id = defaults.build().disable_id(AudioPlugin::id());
+        for group in [by_type, by_id] {
+            let mut app = nara_app::App::new();
+            app.add_plugins(group).unwrap();
+            assert!(!app.has_plugin(AudioPlugin::id()));
+            app.add_plugin(AudioPlugin::mock()).unwrap();
+            assert!(app.has_plugin(AudioPlugin::id()));
+        }
+    }
+}
+
 /// Installs the game plugins selected by the enabled Cargo features.
 #[derive(Clone, Debug)]
 pub struct DefaultPlugins {
@@ -204,13 +222,18 @@ impl PluginGroup for DefaultPlugins {
             } else {
                 plugins
             };
-            #[cfg(feature = "audio")]
-            let plugins = plugins
-                .add_default::<nara_audio::AudioPlugin<{ cfg!(feature = "audio-device") }>>();
+            #[cfg(all(feature = "audio", not(feature = "audio-device")))]
+            let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
+            #[cfg(feature = "audio-device")]
+            let plugins = plugins.add_definition(nara_app::PluginDefinition::infallible(
+                nara_app::PluginDefinitionId::new("nara.audio.default-device", 1),
+                [],
+                nara_audio::AudioPlugin::device,
+            ));
             return desktop::plugins(plugins, window);
         }
         #[cfg(feature = "audio")]
-        let plugins = plugins.add_default::<nara_audio::AudioPlugin<false>>();
+        let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
         plugins
     }
 }

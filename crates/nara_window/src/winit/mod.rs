@@ -283,7 +283,6 @@ impl WinitEventLoop {
         target_os = "openbsd"
     ))]
     fn pump(&mut self, timeout: Option<Duration>, app: &mut WinitApp) -> PumpStatus {
-        app.native_resumed = self.resumed;
         let status = self.event_loop.pump_app_events(timeout, app);
         self.resumed = !matches!(&status, PumpStatus::Exit(_)) && app.native_resumed;
         status
@@ -825,12 +824,8 @@ impl WinitSession {
                     }
                     return false;
                 }
-                app.boundary_serviced = false;
-                let timeout = if first_native_pump {
-                    Some(Duration::ZERO)
-                } else {
-                    bounded_pump_timeout(app.pump_timeout(Instant::now()), max_wait)
-                };
+                let timeout =
+                    app.prepare_native_pump(event_loop.resumed, first_native_pump, max_wait);
                 let status = event_loop.pump(timeout, app);
                 if !app.boundary_serviced {
                     let now = Instant::now();
@@ -1090,7 +1085,7 @@ impl WinitApp {
         operation: impl FnOnce(&mut RuntimeDriverScope<'_>) -> Result<R, E>,
     ) -> Result<R, AppRunError> {
         self.paused_frame_complete = false;
-        self.frame_requested = true;
+        self.frame_requested = self.accepts_frame_requests();
         with_runtime_driver_scope(&mut self.runtime, operation)
     }
 
@@ -1122,12 +1117,25 @@ impl WinitApp {
             )
     }
 
+    fn accepts_frame_requests(&self) -> bool {
+        cfg!(target_arch = "wasm32") || self.native_resumed
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_native_resumed(&mut self, resumed: bool) {
+        self.native_resumed = resumed;
+        self.paused_frame_complete = false;
+        self.frame_requested = resumed && !self.shutdown.is_started();
+    }
+
     fn request_frame(&mut self) {
         self.paused_frame_complete = false;
-        self.frame_requested = true;
+        self.frame_requested = self.accepts_frame_requests();
         #[cfg(not(target_arch = "wasm32"))]
-        for window in self.platform_windows.values() {
-            window.request_redraw();
+        if self.frame_requested {
+            for window in self.platform_windows.values() {
+                window.request_redraw();
+            }
         }
     }
 
@@ -1220,6 +1228,9 @@ impl WinitApp {
         if self.shutdown.is_started() {
             return self.poll_native_shutdown_once(now);
         }
+        if !self.native_resumed {
+            return EventLoopDirective::Wait;
+        }
         if self.control_flow == WinitControlFlow::Wait && !self.frame_requested {
             return self.maintain_transition(now);
         }
@@ -1291,6 +1302,9 @@ impl WinitApp {
     }
 
     fn maintain_transition(&mut self, now: Instant) -> EventLoopDirective {
+        if !self.accepts_frame_requests() {
+            return EventLoopDirective::Wait;
+        }
         let shutdown_requested = self.maintain_presentation(now);
         if self.runtime.state() == RuntimeState::Faulted
             && let Some(fault) = self.runtime.fault()
@@ -1336,6 +1350,14 @@ impl WinitApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.boundary_serviced = true;
+            if !self.native_resumed
+                && matches!(
+                    self.runtime.state(),
+                    RuntimeState::Running | RuntimeState::Paused
+                )
+            {
+                return false;
+            }
         }
         match self
             .presentation
@@ -1432,8 +1454,13 @@ impl WinitApp {
         if !should_process_window_event_during_shutdown(self.shutdown, &event) {
             return Ok(());
         }
-        self.frame_requested |=
-            window_event_requests_frame(&event) || self.runtime.state() == RuntimeState::Paused;
+        let accepts_frames = self.accepts_frame_requests();
+        if !accepts_frames && matches!(&event, WinitWindowEvent::RedrawRequested) {
+            return Ok(());
+        }
+        self.frame_requested |= accepts_frames
+            && (window_event_requests_frame(&event)
+                || self.runtime.state() == RuntimeState::Paused);
         let ime_geometry_changed = matches!(
             &event,
             WinitWindowEvent::Moved(_)
@@ -1915,9 +1942,31 @@ impl WinitApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_native_pump(
+        &mut self,
+        resumed: bool,
+        first_native_pump: bool,
+        max_wait: Option<Duration>,
+    ) -> Option<Duration> {
+        // Draining a reused loop can consume the first poll. Request a frame when the
+        // new session attaches to the resumed loop so its first native pump can run.
+        if self.native_resumed != resumed {
+            self.set_native_resumed(resumed);
+        }
+        self.boundary_serviced = false;
+        if first_native_pump {
+            Some(Duration::ZERO)
+        } else {
+            bounded_pump_timeout(self.pump_timeout(Instant::now()), max_wait)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn pump_timeout(&self, now: Instant) -> Option<Duration> {
         if self.shutdown.is_started() {
             Some(self.retirement_wake(now).saturating_duration_since(now))
+        } else if !self.native_resumed {
+            None
         } else if self.frame_requested {
             Some(Duration::ZERO)
         } else {
@@ -2061,11 +2110,7 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.native_resumed = true;
-        if !self.shutdown.is_started() {
-            self.paused_frame_complete = false;
-            self.frame_requested = true;
-        }
+        self.set_native_resumed(true);
         if let Err(error) = self
             .create_primary_window(event_loop)
             .and_then(|()| self.sync_window_ime())
@@ -2075,9 +2120,7 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-        self.native_resumed = false;
-        self.paused_frame_complete = false;
-        self.frame_requested = true;
+        self.set_native_resumed(false);
         if let Err(error) = self.sync_window_ime() {
             self.fail(event_loop, error);
         }

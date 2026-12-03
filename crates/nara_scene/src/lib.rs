@@ -12,7 +12,7 @@ pub mod cook;
 pub mod cooked;
 #[cfg(feature = "runtime")]
 mod runtime;
-#[cfg(all(feature = "save", any(unix, windows)))]
+#[cfg(feature = "save")]
 pub mod save;
 pub mod spatial;
 

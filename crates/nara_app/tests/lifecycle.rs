@@ -9,8 +9,8 @@ use std::{
 use nara_app::{
     AddPluginsError, App, AppExit, AppExitRequests, CoreStage, FixedCatchUpPolicy, FixedTime,
     FixedUpdateSet, FrameCleanup, FrameIntent, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginGroup, PluginGroupBuilder, PluginId, PluginPlanError,
-    PluginPreflightContext, PluginSchemaProviderId, RealTime, RenderTime,
+    PluginDefinition, PluginDefinitionId, PluginError, PluginGroup, PluginGroupBuilder, PluginId,
+    PluginPlanError, PluginPreflightContext, PluginSchemaProviderId, RealTime, RenderTime,
     RuntimeCandidateRetirementState, RuntimeCloseContext, RuntimeCloseParticipant,
     RuntimeCloseParticipantError, RuntimeCloseParticipantId, RuntimeClosePolicy,
     RuntimeCloseProgress, RuntimeControl, RuntimeControlRequestResult, RuntimeFault,
@@ -349,6 +349,42 @@ fn group_edits_are_scoped_to_their_builder() {
     ))
     .unwrap();
     assert_eq!(app.world().resource::<Trace>().0, ["source", "dependent"]);
+}
+
+#[test]
+fn disabling_by_id_removes_nested_and_direct_members_in_builder_order() {
+    let mut app = App::new();
+    app.init_resource::<Trace>().unwrap();
+    let group = PluginGroupBuilder::new()
+        .add(SettingsNeighbor::<false>)
+        .add_group(SourceGroup)
+        .add_definition(PluginDefinition::infallible(
+            PluginDefinitionId::new("test.source.unused", 1),
+            [],
+            || -> Source { panic!("disabled factory was called") },
+        ))
+        .add(SettingsNeighbor::<true>)
+        .disable_id(SOURCE)
+        .disable_id(PluginId::new("test.missing"));
+    app.add_plugins(group).unwrap();
+
+    assert!(!app.has_plugin(SOURCE));
+    assert_eq!(app.world().resource::<Trace>().0, ["before", "after"]);
+}
+
+#[test]
+fn disabling_an_unknown_id_does_not_declare_a_member_later_disabled_by_type() {
+    let mut app = App::new();
+    app.init_resource::<Trace>().unwrap();
+    let group = PluginGroupBuilder::new()
+        .add_default::<DisabledMember>()
+        .add(Source)
+        .disable_id(PluginId::new("nonexistent"))
+        .disable_id(SOURCE)
+        .disable::<DisabledMember>()
+        .add(Source);
+    app.add_plugins(group).unwrap();
+    assert_eq!(app.world().resource::<Trace>().0, ["source"]);
 }
 
 struct RecursiveGroup;

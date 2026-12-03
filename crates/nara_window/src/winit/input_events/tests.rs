@@ -36,6 +36,7 @@ fn mapped_callbacks_request_frames_and_deliver_typed_input_through_the_runtime()
         WinitControlFlow::Wait,
         DEFAULT_NATIVE_RETIREMENT_BUDGET,
     );
+    app.set_native_resumed(true);
     let window = WindowId::PRIMARY;
     let input_window = InputWindowId::new(window.get());
     let device_id = DeviceId::dummy();

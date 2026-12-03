@@ -1,5 +1,3 @@
-#[cfg(not(target_arch = "wasm32"))]
-use nara::save::{SaveError, SaveStore};
 use nara::{
     audio::AudioBusId,
     ecs::bevy_ecs::{error::Result as SystemResult, message::Messages},
@@ -7,23 +5,24 @@ use nara::{
     prelude::{ActionMaps, AudioMixer, GamepadRumble, Resource, World},
     render_wgpu::PostProcess2d,
     render2d::camera::CameraShake2d,
+    save::SaveError,
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
 };
 
-use crate::audio::{ARRIVAL_BUS, MENU_BUS};
+use crate::{
+    audio::{ARRIVAL_BUS, MENU_BUS},
+    campaign::GameSaveStore,
+};
 
 mod controls;
-#[cfg(not(target_arch = "wasm32"))]
 mod snapshot;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
 use controls::Bindings;
 pub use controls::{BindDevice, BindingSlot, ControlAction};
-#[cfg(not(target_arch = "wasm32"))]
 use snapshot::SettingsSnapshot;
 
-#[cfg(not(target_arch = "wasm32"))]
 const SAVE_SLOT: &str = "settings";
 pub(super) const CALLSIGN_MAX_CHARS: usize = 24;
 
@@ -86,21 +85,13 @@ fn unit_gain(value: f32, previous: f32) -> f32 {
 
 #[derive(Resource)]
 struct SettingsStorage {
-    #[cfg(not(target_arch = "wasm32"))]
-    store: Option<SaveStore>,
+    store: Option<GameSaveStore>,
     saved: Settings,
     applied: Option<Settings>,
 }
 
-pub(super) fn install(
-    world: &mut World,
-    #[cfg(not(target_arch = "wasm32"))] store: Option<SaveStore>,
-) -> SystemResult {
-    #[cfg(target_arch = "wasm32")]
-    let settings = Settings::default();
-    #[cfg(not(target_arch = "wasm32"))]
+pub(super) fn install(world: &mut World, store: Option<GameSaveStore>) -> SystemResult {
     let mut settings = Settings::default();
-    #[cfg(not(target_arch = "wasm32"))]
     if let Some(store) = &store {
         match store.load_with_backup::<SettingsSnapshot>(SAVE_SLOT) {
             Ok(loaded) => {
@@ -114,7 +105,6 @@ pub(super) fn install(
         }
     }
     world.insert_resource(SettingsStorage {
-        #[cfg(not(target_arch = "wasm32"))]
         store,
         saved: settings.clone(),
         applied: None,
@@ -219,14 +209,12 @@ pub(super) fn save(world: &mut World) -> SystemResult {
     let Some(storage) = world.get_resource::<SettingsStorage>() else {
         return Ok(());
     };
-    #[cfg(not(target_arch = "wasm32"))]
     let Some(store) = &storage.store else {
         return Ok(());
     };
     let mut settings = world.resource::<Settings>().clone();
     settings.normalize(storage.applied.as_ref().unwrap_or(&storage.saved));
     if settings != storage.saved {
-        #[cfg(not(target_arch = "wasm32"))]
         if let Err(error) = store.save(SAVE_SLOT, &SettingsSnapshot::from(&settings)) {
             eprintln!("Night Relay could not save settings: {error}");
             return Ok(());

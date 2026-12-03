@@ -1,66 +1,191 @@
-//! Native player saves for game-defined Schema snapshots.
+//! Player saves for game-defined Schema snapshots.
+//!
+//! The store owns the NSAV envelope, schema validation, migration, and backup recovery.
+//! Implement [`SaveBackend`] with platform storage to reuse those rules. A browser backend
+//! can use a namespaced `localStorage` key for each copy and an encoding for the NSAV bytes.
 
 use std::{
-    env,
-    fs::{self, File, Metadata},
-    io,
-    path::{Path, PathBuf},
+    collections::BTreeMap,
+    fmt,
     sync::{Mutex, PoisonError},
 };
+#[cfg(any(unix, windows))]
+use std::{io, path::PathBuf};
 
-use nara_core::vfs::{AssetPath, write_atomic};
+use nara_core::vfs::AssetPath;
 use nara_reflect::{ComponentCodecError, Schema};
 
+#[cfg(any(unix, windows))]
+mod file;
 mod wire;
 
+#[cfg(any(unix, windows))]
+pub use file::FileSaveBackend;
+pub use wire::MAX_SAVE_BYTES;
 use wire::{SaveFile, SaveSchema};
 
-/// Stores player snapshots in named `.nsav` files.
+const BACKUP_SUFFIX: &str = ".nsav.bak";
+const MAX_SLOT_BYTES: usize = 255 - BACKUP_SUFFIX.len();
+
+/// A validated portable name for a player save slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SaveSlotName<'a>(&'a str);
+
+impl<'a> SaveSlotName<'a> {
+    /// Accepts up to 246 bytes of ASCII letters, digits, underscores, and hyphens.
+    /// Windows device names are reserved on every platform.
+    pub fn new(slot: &'a str) -> Result<Self, SaveError> {
+        if slot.len() > MAX_SLOT_BYTES || !is_portable_id(slot, b"_-") {
+            return Err(SaveError::InvalidSlot(slot.to_owned()));
+        }
+        Ok(Self(slot))
+    }
+
+    pub const fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+/// Selects one of the two independent copies of a save slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SaveCopy {
+    Primary,
+    Backup,
+}
+
+impl SaveCopy {
+    /// Returns the conventional NSAV name for the given copy.
+    pub fn file_name(self, slot: SaveSlotName<'_>) -> String {
+        let suffix = match self {
+            Self::Primary => ".nsav",
+            Self::Backup => BACKUP_SUFFIX,
+        };
+        format!("{}{suffix}", slot.as_str())
+    }
+}
+
+/// A logical storage key or a filesystem path used in save diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SaveLocation {
+    Slot(String),
+    #[cfg(any(unix, windows))]
+    File(PathBuf),
+}
+
+impl fmt::Display for SaveLocation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Slot(key) => formatter.write_str(key),
+            #[cfg(any(unix, windows))]
+            Self::File(path) => path.display().fmt(formatter),
+        }
+    }
+}
+
+/// Byte storage for the primary and backup copies of named save slots.
+pub trait SaveBackend {
+    /// Reads a complete copy. Report a missing copy as [`SaveError::NotFound`].
+    /// Bound allocation for untrusted data to [`MAX_SAVE_BYTES`].
+    fn read(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<Vec<u8>, SaveError>;
+
+    /// Replaces one copy atomically, keeping the old bytes if the write fails.
+    fn write_atomic(
+        &self,
+        slot: SaveSlotName<'_>,
+        copy: SaveCopy,
+        bytes: &[u8],
+    ) -> Result<(), SaveError>;
+
+    /// Removes one copy. A missing copy is accepted.
+    fn remove(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<(), SaveError>;
+
+    /// Checks that a copy is safe to replace, including when backup rotation skips writing it.
+    fn check_replace(&self, _slot: SaveSlotName<'_>, _copy: SaveCopy) -> Result<(), SaveError> {
+        Ok(())
+    }
+
+    /// Describes a copy in errors raised by the store.
+    fn location(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> SaveLocation {
+        SaveLocation::Slot(copy.file_name(slot))
+    }
+}
+
+/// Keeps save copies in memory for the lifetime of the backend.
+#[derive(Debug, Default)]
+pub struct MemorySaveBackend {
+    copies: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl SaveBackend for MemorySaveBackend {
+    fn read(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<Vec<u8>, SaveError> {
+        let key = copy.file_name(slot);
+        self.copies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            .ok_or(SaveError::NotFound(SaveLocation::Slot(key)))
+    }
+
+    fn write_atomic(
+        &self,
+        slot: SaveSlotName<'_>,
+        copy: SaveCopy,
+        bytes: &[u8],
+    ) -> Result<(), SaveError> {
+        if bytes.len() > MAX_SAVE_BYTES {
+            return Err(SaveError::PayloadTooLarge(bytes.len() - wire::HEADER_BYTES));
+        }
+        self.copies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(copy.file_name(slot), bytes.to_vec());
+        Ok(())
+    }
+
+    fn remove(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<(), SaveError> {
+        self.copies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&copy.file_name(slot));
+        Ok(())
+    }
+}
+
+/// Stores player snapshots as NSAV bytes in a [`SaveBackend`].
 ///
-/// Each file is replaced atomically. Writes through one store are serialized so the backup
-/// records the previous usable snapshot. Coordinate writers that use separate stores for the
-/// same directory. The caller controls the directory during access, including its ancestors.
+/// Each copy is replaced atomically. Mutations through one store are serialized so the backup
+/// records the previous usable snapshot. Coordinate separate stores that share storage.
 #[derive(Debug)]
-pub struct SaveStore {
-    directory: PathBuf,
-    app_directory: Option<PathBuf>,
+pub struct SaveStore<B> {
+    backend: B,
     keep_backup: bool,
     writes: Mutex<()>,
 }
 
-/// The value loaded from a save slot and whether it came from the backup file.
+/// The value loaded from a save slot and whether it came from the backup copy.
 #[derive(Debug)]
 pub struct LoadedSave<T> {
     pub value: T,
     pub recovered: bool,
 }
 
-impl SaveStore {
-    /// Uses the platform's per-user data directory for the given application ID.
-    ///
-    /// IDs may contain ASCII letters, digits, underscores, hyphens, and interior dots.
-    /// Windows device names are rejected on every platform.
-    pub fn for_app(app_id: &str) -> Result<Self, SaveError> {
-        if !is_portable_id(app_id, b"_-.") {
-            return Err(SaveError::InvalidAppId(app_id.to_owned()));
-        }
-        let app_directory = user_data_directory()
-            .ok_or(SaveError::UserDataDirectoryUnavailable)?
-            .join(app_id);
-        let mut store = Self::in_dir(app_directory.join("saves"));
-        store.app_directory = Some(app_directory);
-        Ok(store)
-    }
-
-    /// Uses a caller-supplied directory, creating it when the first save is written.
+impl<B: SaveBackend> SaveStore<B> {
+    /// Uses the supplied backend with backup rotation enabled.
     #[must_use]
-    pub fn in_dir(path: impl Into<PathBuf>) -> Self {
+    pub const fn with_backend(backend: B) -> Self {
         Self {
-            directory: path.into().components().collect(),
-            app_directory: None,
+            backend,
             keep_backup: true,
             writes: Mutex::new(()),
         }
+    }
+
+    /// Returns the underlying backend for direct access to the encoded copies.
+    /// Coordinate raw mutations with other users of the store.
+    pub const fn backend(&self) -> &B {
+        &self.backend
     }
 
     /// Enables or disables saving a copy of the previous snapshot before each replacement.
@@ -71,50 +196,50 @@ impl SaveStore {
         self
     }
 
-    /// Writes a snapshot. Slot names may contain ASCII letters, digits, underscores, and hyphens.
-    /// Windows device names are rejected on every platform.
+    /// Writes a snapshot after validating the slot name with [`SaveSlotName::new`].
     pub fn save<T: Schema>(&self, slot: &str, value: &T) -> Result<(), SaveError> {
-        let path = self.slot_path(slot)?;
+        let slot = SaveSlotName::new(slot)?;
         let schema = SaveSchema::of::<T>()?;
         let bytes = wire::encode(schema, &value.encode_postcard()?)?;
 
         let _write = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
-        self.prepare_directory(true)?;
         if self.keep_backup {
-            let backup = path.with_added_extension("bak");
-            check_file_entry(&backup)?;
-            match read_save(&path) {
+            self.backend.check_replace(slot, SaveCopy::Backup)?;
+            match self.read_save(slot, SaveCopy::Primary) {
                 Ok(previous)
                     if previous.schema != schema
                         || T::decode_postcard(previous.payload()).is_ok() =>
                 {
-                    publish(&backup, &previous.bytes)?;
+                    self.backend
+                        .write_atomic(slot, SaveCopy::Backup, &previous.bytes)?;
                 }
                 Ok(_) | Err(SaveError::NotFound(_) | SaveError::Corrupt { .. }) => {}
                 Err(error) => return Err(error),
             }
-        } else {
-            check_file_entry(&path)?;
         }
-        publish(&path, &bytes)
+        self.backend.write_atomic(slot, SaveCopy::Primary, &bytes)
     }
 
-    /// Reads the primary file and requires an exact Postcard schema match.
+    /// Reads the primary copy and requires an exact Postcard schema match.
     pub fn load<T: Schema>(&self, slot: &str) -> Result<T, SaveError> {
-        let path = self.slot_path(slot)?;
-        self.prepare_directory(false)?;
-        read_save(&path)?.decode(&path, SaveSchema::of::<T>()?)
+        let slot = SaveSlotName::new(slot)?;
+        self.read_save(slot, SaveCopy::Primary)?
+            .decode(SaveSchema::of::<T>()?, || {
+                self.backend.location(slot, SaveCopy::Primary)
+            })
     }
 
-    /// Tries the backup when the primary file is missing or corrupt.
+    /// Tries the backup when the primary copy is missing or corrupt.
     ///
-    /// Recovery returns the backup value in memory. Both files stay available for inspection
+    /// Recovery returns the backup value in memory. Both copies stay available for inspection
     /// or for a subsequent explicit save. A missing backup returns the primary error.
     pub fn load_with_backup<T: Schema>(&self, slot: &str) -> Result<LoadedSave<T>, SaveError> {
-        let path = self.slot_path(slot)?;
-        self.prepare_directory(false)?;
+        let slot = SaveSlotName::new(slot)?;
         let schema = SaveSchema::of::<T>()?;
-        let primary_error = match read_save(&path).and_then(|file| file.decode(&path, schema)) {
+        let primary_error = match self
+            .read_save(slot, SaveCopy::Primary)
+            .and_then(|file| file.decode(schema, || self.backend.location(slot, SaveCopy::Primary)))
+        {
             Ok(value) => {
                 return Ok(LoadedSave {
                     value,
@@ -129,53 +254,47 @@ impl SaveStore {
             Err(error) => return Err(error),
         };
 
-        let backup = path.with_added_extension("bak");
-        let file = match read_save(&backup) {
+        let file = match self.read_save(slot, SaveCopy::Backup) {
             Err(SaveError::NotFound(_)) => return Err(primary_error),
             result => result?,
         };
-        let value = file.decode(&backup, schema)?;
+        let value = file.decode(schema, || self.backend.location(slot, SaveCopy::Backup))?;
         Ok(LoadedSave {
             value,
             recovered: true,
         })
     }
 
-    /// Reads the primary file and invokes `migrate` for a different schema version after
-    /// validating the envelope. A same-version file must match the current schema hash.
+    /// Reads the primary copy and invokes `migrate` for a different schema version after
+    /// validating the envelope. A same-version copy must match the current schema hash.
     /// Save the returned value explicitly to publish the migrated snapshot.
     pub fn load_with_migration<T: Schema>(
         &self,
         slot: &str,
         migrate: impl FnOnce(u16, &[u8]) -> Result<T, SaveError>,
     ) -> Result<T, SaveError> {
-        let path = self.slot_path(slot)?;
-        self.prepare_directory(false)?;
-        let file = read_save(&path)?;
+        let slot = SaveSlotName::new(slot)?;
+        let file = self.read_save(slot, SaveCopy::Primary)?;
         let schema = SaveSchema::of::<T>()?;
         if file.schema.version != schema.version {
             migrate(file.schema.version, file.payload())
         } else {
-            file.decode(&path, schema)
+            file.decode(schema, || self.backend.location(slot, SaveCopy::Primary))
         }
     }
 
-    fn slot_path(&self, slot: &str) -> Result<PathBuf, SaveError> {
-        if !is_portable_id(slot, b"_-") {
-            return Err(SaveError::InvalidSlot(slot.to_owned()));
-        }
-        Ok(self.directory.join(format!("{slot}.nsav")))
+    /// Removes both copies of a slot. A missing slot is accepted.
+    /// The backup is removed first so a partial deletion keeps the primary loadable.
+    pub fn delete(&self, slot: &str) -> Result<(), SaveError> {
+        let slot = SaveSlotName::new(slot)?;
+        let _write = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        self.backend.remove(slot, SaveCopy::Backup)?;
+        self.backend.remove(slot, SaveCopy::Primary)
     }
 
-    fn prepare_directory(&self, create: bool) -> Result<(), SaveError> {
-        let first = self.app_directory.as_deref().unwrap_or(&self.directory);
-        if create && let Some(parent) = first.parent().filter(|path| !path.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|error| path_error(parent, error))?;
-        }
-        if let Some(app_directory) = &self.app_directory {
-            check_directory(app_directory, create)?;
-        }
-        check_directory(&self.directory, create)
+    fn read_save(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<SaveFile, SaveError> {
+        let bytes = self.backend.read(slot, copy)?;
+        SaveFile::parse(bytes, || self.backend.location(slot, copy))
     }
 }
 
@@ -188,18 +307,28 @@ pub enum SaveError {
     InvalidAppId(String),
     #[error("the platform user data directory could not be determined")]
     UserDataDirectoryUnavailable,
-    #[error("save path {} does not exist", .0.display())]
-    NotFound(PathBuf),
+    #[error("save path {0} does not exist")]
+    NotFound(SaveLocation),
+    #[cfg(any(unix, windows))]
     #[error("save path {} has an unexpected filesystem entry", .0.display())]
     UnsafePath(PathBuf),
+    #[cfg(any(unix, windows))]
     #[error("could not access save path {}: {source}", path.display())]
     Io {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("corrupt save at {}: {reason}", path.display())]
-    Corrupt { path: PathBuf, reason: &'static str },
+    #[error("could not access save storage at {location}: {message}")]
+    Backend {
+        location: SaveLocation,
+        message: String,
+    },
+    #[error("corrupt save at {path}: {reason}")]
+    Corrupt {
+        path: SaveLocation,
+        reason: &'static str,
+    },
     #[error("unsupported NSAV format version {0}")]
     UnsupportedFormatVersion(u16),
     #[error("save payload has {0} bytes and exceeds 16 MiB")]
@@ -212,9 +341,9 @@ pub enum SaveError {
     SchemaHashMismatch,
     #[error("save schema or Postcard encoder failed: {0}")]
     Codec(#[from] ComponentCodecError),
-    #[error("invalid Postcard payload at {}: {source}", path.display())]
+    #[error("invalid Postcard payload at {path}: {source}")]
     Decode {
-        path: PathBuf,
+        path: SaveLocation,
         #[source]
         source: ComponentCodecError,
     },
@@ -230,96 +359,7 @@ fn is_portable_id(value: &str, punctuation: &[u8]) -> bool {
         && AssetPath::new(value).is_ok()
 }
 
-fn user_data_directory() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        absolute_env_path("LOCALAPPDATA")
-    }
-    #[cfg(target_os = "macos")]
-    {
-        absolute_env_path("HOME").map(|home| home.join("Library/Application Support"))
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        absolute_env_path("XDG_DATA_HOME")
-            .or_else(|| absolute_env_path("HOME").map(|home| home.join(".local/share")))
-    }
-}
-
-fn absolute_env_path(name: &str) -> Option<PathBuf> {
-    env::var_os(name)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-}
-
-fn check_directory(path: &Path, create: bool) -> Result<(), SaveError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-            match fs::create_dir(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(path_error(path, error)),
-            }
-            fs::symlink_metadata(path)
-        }
-        result => result,
-    }
-    .map_err(|error| path_error(path, error))?;
-    if !metadata.is_dir() || is_link(&metadata) {
-        return Err(SaveError::UnsafePath(path.to_owned()));
-    }
-    Ok(())
-}
-
-fn check_file_entry(path: &Path) -> Result<(), SaveError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => check_regular_file(path, &metadata),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(path_error(path, error)),
-    }
-}
-
-fn check_regular_file(path: &Path, metadata: &Metadata) -> Result<(), SaveError> {
-    if !metadata.is_file() || is_link(metadata) {
-        return Err(SaveError::UnsafePath(path.to_owned()));
-    }
-    Ok(())
-}
-
-fn is_link(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    metadata.file_type().is_symlink()
-}
-
-fn read_save(path: &Path) -> Result<SaveFile, SaveError> {
-    check_file_entry(path)?;
-    let file = File::open(path).map_err(|error| path_error(path, error))?;
-    let metadata = file.metadata().map_err(|error| path_error(path, error))?;
-    check_regular_file(path, &metadata)?;
-    SaveFile::read(path, file, metadata.len())
-}
-
-fn publish(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
-    write_atomic(path, bytes).map_err(|error| path_error(path, error))
-}
-
-fn path_error(path: &Path, source: io::Error) -> SaveError {
-    if source.kind() == io::ErrorKind::NotFound {
-        SaveError::NotFound(path.to_owned())
-    } else {
-        SaveError::Io {
-            path: path.to_owned(),
-            source,
-        }
-    }
-}
-
 #[cfg(test)]
+mod memory_tests;
+#[cfg(all(test, any(unix, windows)))]
 mod tests;

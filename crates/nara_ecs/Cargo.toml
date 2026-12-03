@@ -9,6 +9,9 @@ license.workspace = true
 bevy_ecs.workspace = true
 nara_ecs_derive.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bevy_ecs = { workspace = true, features = ["async_executor", "backtrace"] }
+
 [features]
 default = []
 parallel-executor = ["bevy_ecs/multi_threaded"]

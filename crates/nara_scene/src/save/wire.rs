@@ -1,18 +1,15 @@
-use std::{
-    fs::File,
-    io::{self, Read as _},
-    path::Path,
-};
-
 use nara_reflect::{ComponentCodecError, Schema};
 
-use super::{SaveError, path_error};
+use super::{SaveError, SaveLocation};
 
 const MAGIC: &[u8; 4] = b"NSAV";
 const FORMAT_VERSION: u16 = 1;
 const PREFIX_BYTES: usize = 32;
-const HEADER_BYTES: usize = 64;
+pub(super) const HEADER_BYTES: usize = 64;
 const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum encoded size of a single NSAV copy, including its header.
+pub const MAX_SAVE_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct SaveSchema {
@@ -43,29 +40,16 @@ pub(super) struct SaveFile {
 }
 
 impl SaveFile {
-    pub(super) fn read(path: &Path, mut file: File, size: u64) -> Result<Self, SaveError> {
+    pub(super) fn parse(
+        bytes: Vec<u8>,
+        location: impl FnOnce() -> SaveLocation,
+    ) -> Result<Self, SaveError> {
         let corrupt = |reason| SaveError::Corrupt {
-            path: path.to_owned(),
+            path: location(),
             reason,
         };
-        let size = usize::try_from(size)
-            .ok()
-            .filter(|size| (HEADER_BYTES..=HEADER_BYTES + MAX_PAYLOAD_BYTES).contains(size))
-            .ok_or_else(|| corrupt("file size is outside the NSAV limits"))?;
-        let mut bytes = vec![0; size];
-        match file.read_exact(&mut bytes) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err(corrupt("file ended during the read"));
-            }
-            Err(error) => return Err(path_error(path, error)),
-        }
-        if file
-            .read(&mut [0])
-            .map_err(|error| path_error(path, error))?
-            != 0
-        {
-            return Err(corrupt("unexpected bytes after the payload"));
+        if !valid_size(bytes.len()) {
+            return Err(corrupt("file size is outside the NSAV limits"));
         }
 
         let (header, payload) = bytes.split_at(HEADER_BYTES);
@@ -104,8 +88,8 @@ impl SaveFile {
 
     pub(super) fn decode<T: Schema>(
         &self,
-        path: &Path,
         expected: SaveSchema,
+        location: impl FnOnce() -> SaveLocation,
     ) -> Result<T, SaveError> {
         if self.schema.version != expected.version {
             return Err(SaveError::SchemaVersionMismatch {
@@ -117,10 +101,14 @@ impl SaveFile {
             return Err(SaveError::SchemaHashMismatch);
         }
         T::decode_postcard(self.payload()).map_err(|source| SaveError::Decode {
-            path: path.to_owned(),
+            path: location(),
             source,
         })
     }
+}
+
+pub(super) const fn valid_size(size: usize) -> bool {
+    size >= HEADER_BYTES && size <= MAX_SAVE_BYTES
 }
 
 pub(super) fn encode(schema: SaveSchema, payload: &[u8]) -> Result<Vec<u8>, SaveError> {

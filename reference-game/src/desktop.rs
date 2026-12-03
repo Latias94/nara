@@ -14,22 +14,22 @@ use nara::{
     input::{ActionPhase, InputBinding},
     prelude::*,
     render2d::{animation::SpriteAnimationUpdateSet, sprite::SpriteSourceHydrationSet},
+    save::{SaveError, SaveStore},
     scene::spatial::propagate_spatial,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use nara::{
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
-    save::{SaveError, SaveStore},
     ui::{Ui, UiPresentation},
     window::WindowId,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::campaign::{PROGRESS_SLOT, SaveSnapshot};
+use crate::campaign::SaveSnapshot;
 use crate::{
     GamePlugin, PilotInput, TITLE, WINDOW_SIZE,
     audio::MENU_BUS,
-    campaign::{Campaign, Sector, resolve_switch},
+    campaign::{Campaign, GameSaveStore, Sector, resolve_switch},
     scene_roles::register_scene_roles,
     simulation::{ArenaInstance, GameplayActive, gameplay_active},
 };
@@ -48,7 +48,7 @@ mod world;
 
 #[cfg(target_arch = "wasm32")]
 pub fn web_app() -> Result<App, Box<dyn Error>> {
-    title_app(Campaign::default())
+    persistent_title_app()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -56,14 +56,7 @@ pub fn run(verify_first_present: bool) -> Result<(), Box<dyn Error>> {
     if verify_first_present {
         return run_smoke(probe::Smoke::FirstPresent);
     }
-    let settings = match SaveStore::for_app("night-relay") {
-        Ok(store) => Some(store),
-        Err(error) => {
-            eprintln!("Night Relay could not open its settings save: {error}");
-            None
-        }
-    };
-    let mut app = title_app(Campaign::persistent(), settings)?;
+    let mut app = persistent_title_app()?;
     app.run()?;
     Ok(())
 }
@@ -94,7 +87,7 @@ pub fn verify_r3(save_dir: &Path) -> Result<(), Box<dyn Error>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let campaign = Campaign::load(SaveStore::in_dir(save_dir), PROGRESS_SLOT)?;
+    let campaign = Campaign::load(SaveStore::in_dir(save_dir), crate::campaign::PROGRESS_SLOT)?;
     let mut app = title_app(campaign, Some(SaveStore::in_dir(save_dir)))?;
     probe::verify_r3(&mut app, save_dir)
 }
@@ -125,14 +118,39 @@ fn run_smoke(probe: probe::Smoke) -> Result<(), Box<dyn Error>> {
     probe::verify_present(&mut app, probe)
 }
 
+fn persistent_title_app() -> Result<App, Box<dyn Error>> {
+    let open = |purpose| {
+        open_save_store()
+            .map_err(|error| {
+                eprintln!("Night Relay could not open its {purpose} save: {error}");
+            })
+            .ok()
+    };
+    let settings = open("settings");
+    let campaign = open("progress").map_or_else(Campaign::default, Campaign::persistent);
+    title_app(campaign, settings)
+}
+
+fn open_save_store() -> Result<GameSaveStore, SaveError> {
+    const APP_ID: &str = "night-relay";
+    #[cfg(target_arch = "wasm32")]
+    {
+        let backend = nara::save::WebStorageSaveBackend::new(APP_ID)?;
+        Ok(SaveStore::with_backend(backend))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    SaveStore::for_app(APP_ID)
+}
+
 fn title_app(
     mut campaign: Campaign,
-    #[cfg(not(target_arch = "wasm32"))] settings_store: Option<SaveStore>,
+    settings_store: Option<GameSaveStore>,
 ) -> Result<App, Box<dyn Error>> {
-    #[cfg(not(target_arch = "wasm32"))]
-    let mut app = desktop_app(true, settings_store)?;
-    #[cfg(target_arch = "wasm32")]
-    let mut app = desktop_app()?;
+    let mut app = desktop_app(
+        #[cfg(not(target_arch = "wasm32"))]
+        true,
+        settings_store,
+    )?;
     campaign.sector = Sector::One;
     app.insert_resource(campaign)?;
     install_current_runtime(&mut app, Sector::One)?;
@@ -249,7 +267,7 @@ fn open_development_assets(root: &Path) -> Result<RuntimeAssetSource, Box<dyn Er
 
 fn desktop_app(
     #[cfg(not(target_arch = "wasm32"))] process_owned_gamepad: bool,
-    #[cfg(not(target_arch = "wasm32"))] settings_store: Option<SaveStore>,
+    settings_store: Option<GameSaveStore>,
 ) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     let plugins = DefaultPlugins::new(TITLE).with_window_size(WINDOW_SIZE.0, WINDOW_SIZE.1);
@@ -269,12 +287,7 @@ fn desktop_app(
         .add_bus(AudioBusId::new(MENU_BUS))?;
     register_scene_roles(&mut app)?;
     app.insert_resource(world::post_process())?;
-    settings::install(
-        app.world_mut()?,
-        #[cfg(not(target_arch = "wasm32"))]
-        settings_store,
-    )
-    .map_err(|error| error.to_string())?;
+    settings::install(app.world_mut()?, settings_store).map_err(|error| error.to_string())?;
     app.add_systems(
         Startup,
         (hud::setup, fonts::register_hud, hud::update).chain(),

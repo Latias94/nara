@@ -29,27 +29,39 @@ const DECLARATION: PluginDeclaration =
 /// With the `scene-runtime` feature, install `ScenePlugin` first to load scenes containing
 /// authored clip sources during app setup.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct AudioPlugin<const DEVICE: bool = false>;
+pub struct AudioPlugin {
+    device: bool,
+}
 
-impl AudioPlugin<false> {
+impl AudioPlugin {
+    pub const fn new() -> Self {
+        Self::mock()
+    }
+
+    pub const fn id() -> PluginId {
+        AUDIO_PLUGIN_ID
+    }
+
     pub const fn mock() -> Self {
-        Self
+        Self::with_device(false)
     }
-}
 
-impl AudioPlugin<true> {
     pub const fn device() -> Self {
-        Self
+        Self::with_device(true)
+    }
+
+    pub const fn with_device(device: bool) -> Self {
+        Self { device }
     }
 }
 
-impl<const DEVICE: bool> Plugin for AudioPlugin<DEVICE> {
+impl Plugin for AudioPlugin {
     fn declaration() -> &'static PluginDeclaration {
         &DECLARATION
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        let mixer = if DEVICE {
+        let mixer = if self.device {
             AudioMixer::new()
         } else {
             AudioMixer::mock()

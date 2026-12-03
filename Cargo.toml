@@ -79,7 +79,7 @@ nara_scene = { path = "crates/nara_scene" }
 nara_ui = { path = "crates/nara_ui", default-features = false }
 nara_window = { path = "crates/nara_window" }
 
-bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std", "async_executor", "backtrace"] }
+bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std"] }
 bevy_platform = { version = "=0.20.1", default-features = false }
 bevy_tasks = { version = "=0.20.1", default-features = false }
 bevy_ecs_macro_logic = "=0.20.1"
@@ -143,6 +143,9 @@ nara_scene = { workspace = true, optional = true }
 nara_ui = { workspace = true, optional = true, features = ["runtime"] }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
 
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+web-sys = { version = "0.3", optional = true, features = ["Storage", "Window"] }
+
 [dev-dependencies]
 raw-window-handle.workspace = true
 
@@ -176,6 +179,7 @@ scene-cooked = ["save", "nara_scene/runtime", "nara_render_2d?/animation-scene",
 scene-3d = ["runtime-core"]
 scene-cook = ["scene-authoring", "scene-cooked", "nara_scene/cook", "nara_render_2d?/animation-authoring", "asset-authoring"]
 save = ["runtime-core", "nara_scene/save"]
+web-save = ["save", "dep:web-sys"]
 runtime-2d = [
     "runtime-input",
     "runtime-window",

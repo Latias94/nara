@@ -7,6 +7,7 @@ use nara::{
         GamepadButton, InputBinding, InputDeviceKind, KeyCode, MouseButton,
     },
     render_wgpu::ScreenFade2d,
+    save::SaveStore,
 };
 
 use super::*;

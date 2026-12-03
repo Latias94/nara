@@ -360,40 +360,46 @@ impl PluginDefinition {
     }
 }
 
-enum PluginMember {
-    Value {
-        plugin_type: TypeId,
-        declaration: fn() -> &'static PluginDeclaration,
-        plugin: Arc<dyn Plugin>,
-    },
+enum PluginSource {
+    Value(Arc<dyn Plugin>),
     Definition(PluginDefinition),
+}
+
+struct PluginMember {
+    plugin_type: TypeId,
+    declaration: fn() -> &'static PluginDeclaration,
+    disabled_ids: Vec<PluginId>,
+    source: PluginSource,
 }
 
 impl PluginMember {
     fn from_value<P: Plugin>(plugin: P) -> Self {
-        Self::Value {
+        Self {
             plugin_type: TypeId::of::<P>(),
             declaration: P::declaration,
-            plugin: Arc::new(plugin),
+            disabled_ids: Vec::new(),
+            source: PluginSource::Value(Arc::new(plugin)),
         }
     }
 
-    fn plugin_type(&self) -> TypeId {
-        match self {
-            Self::Value { plugin_type, .. } => *plugin_type,
-            Self::Definition(definition) => definition.key.plugin_type,
+    fn from_definition(definition: PluginDefinition) -> Self {
+        Self {
+            plugin_type: definition.key.plugin_type,
+            declaration: definition.declaration,
+            disabled_ids: Vec::new(),
+            source: PluginSource::Definition(definition),
         }
     }
 
-    fn declare(self) -> PendingPlugin {
-        let declaration = match &self {
-            Self::Value { declaration, .. } => declaration(),
-            Self::Definition(definition) => (definition.declaration)(),
-        };
-        PendingPlugin {
-            entry: PluginPlanEntry(declaration),
-            member: self,
+    fn declare(self) -> Option<PendingPlugin> {
+        let entry = PluginPlanEntry((self.declaration)());
+        if self.disabled_ids.contains(&entry.plugin_id()) {
+            return None;
         }
+        Some(PendingPlugin {
+            entry,
+            source: self.source,
+        })
     }
 }
 
@@ -405,6 +411,7 @@ enum PluginInput {
         Box<dyn FnOnce() -> PluginGroupBuilder>,
     ),
     Builder(PluginGroupBuilder),
+    DisableId(PluginId),
     Edit {
         target: TypeId,
         target_name: &'static str,
@@ -425,7 +432,7 @@ impl GroupEdit {
         target: TypeId,
         target_name: &'static str,
     ) -> Result<(), PluginPlanError> {
-        let matches_target = |member: &PluginMember| member.plugin_type() == target;
+        let matches_target = |member: &PluginMember| member.plugin_type == target;
         let missing_target = PluginPlanError::MissingGroupTarget {
             target: target_name,
         };
@@ -490,7 +497,9 @@ impl PluginGroupBuilder {
 
     pub fn add_definition(mut self, definition: PluginDefinition) -> Self {
         self.0
-            .push(PluginInput::Member(PluginMember::Definition(definition)));
+            .push(PluginInput::Member(PluginMember::from_definition(
+                definition,
+            )));
         self
     }
 
@@ -513,6 +522,15 @@ impl PluginGroupBuilder {
     /// Removes every member of type `P`. A missing member is accepted.
     pub fn disable<P: Plugin>(self) -> Self {
         self.edit::<P>(GroupEdit::Disable)
+    }
+
+    /// Excludes earlier members with this declared ID, including those in nested groups.
+    ///
+    /// IDs are checked after type-based edits. Later additions and replacements can supply
+    /// the same ID. Missing IDs are accepted.
+    pub fn disable_id(mut self, id: PluginId) -> Self {
+        self.0.push(PluginInput::DisableId(id));
+        self
     }
 
     /// Inserts `plugin` before the first member of type `Target`.
@@ -618,21 +636,21 @@ pub(crate) struct InstalledPlugin {
 
 struct PendingPlugin {
     entry: PluginPlanEntry,
-    member: PluginMember,
+    source: PluginSource,
 }
 
 impl PendingPlugin {
     fn key(&self) -> Option<&DefinitionKey> {
-        match &self.member {
-            PluginMember::Definition(definition) => Some(&definition.key),
-            PluginMember::Value { .. } => None,
+        match &self.source {
+            PluginSource::Definition(definition) => Some(&definition.key),
+            PluginSource::Value(_) => None,
         }
     }
 
     fn prepare(self) -> Result<InstalledPlugin, AddPluginsError> {
-        let (plugin, key) = match self.member {
-            PluginMember::Value { plugin, .. } => (plugin, None),
-            PluginMember::Definition(definition) => {
+        let (plugin, key) = match self.source {
+            PluginSource::Value(plugin) => (plugin, None),
+            PluginSource::Definition(definition) => {
                 let plugin = catch_unwind(AssertUnwindSafe(|| (definition.factory)()))
                     .map_err(|_| PluginPlanError::FactoryPanicked {
                         plugin: self.entry.plugin_id(),
@@ -667,6 +685,11 @@ fn expand(
                 members.extend(expanded?);
             }
             PluginInput::Builder(builder) => members.extend(expand(builder, groups)?),
+            PluginInput::DisableId(id) => {
+                for member in &mut members {
+                    member.disabled_ids.push(id);
+                }
+            }
             PluginInput::Edit {
                 target,
                 target_name,
@@ -683,7 +706,10 @@ pub(crate) fn prepare<M>(
 ) -> Result<Vec<InstalledPlugin>, AddPluginsError> {
     let pending = catch_unwind(AssertUnwindSafe(|| {
         let members = expand(inputs.collect(PluginGroupBuilder::new()), &mut Vec::new())?;
-        let pending: Vec<_> = members.into_iter().map(PluginMember::declare).collect();
+        let pending: Vec<_> = members
+            .into_iter()
+            .filter_map(PluginMember::declare)
+            .collect();
         Ok::<_, PluginPlanError>(pending)
     }))
     .map_err(|_| PluginPlanError::DeclarationPanicked)??;

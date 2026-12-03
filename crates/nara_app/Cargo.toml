@@ -22,8 +22,9 @@ bevy_platform = { workspace = true, features = ["web"] }
 [features]
 default = []
 diagnostics = ["dep:nara_core", "dep:tracing"]
-parallel-executor = ["dep:bevy_tasks", "bevy_tasks/multi_threaded", "nara_ecs/parallel-executor"]
+parallel-executor = ["dep:bevy_tasks", "nara_ecs/parallel-executor"]
 profiling = ["dep:tracing", "nara_ecs/profiling"]
+# The single-threaded fallback executor panics above 64 tasks in one scope.
 tasks = ["dep:bevy_tasks", "bevy_tasks/async_executor"]
 
 [dev-dependencies]

@@ -317,6 +317,7 @@ fn post_host_exit_begins_shutdown_without_another_simulation_frame() {
         WinitControlFlow::Wait,
         Duration::from_secs(1),
     );
+    state.set_native_resumed(true);
     state.run_frame_transition(Duration::ZERO);
     assert_eq!(state.exit, AppExit::Requested);
     assert!(state.shutdown.is_started());
@@ -346,6 +347,7 @@ fn maintenance_without_capture_arranges_wait_until_without_simulation() {
         WinitControlFlow::Wait,
         Duration::from_secs(1),
     );
+    state.set_native_resumed(true);
     state.frame_requested = false;
     let frame = state.runtime.world().resource::<RealTime>().frame;
     assert!(!state.maintain_presentation(now));

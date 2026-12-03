@@ -3,7 +3,9 @@ use std::fs;
 use bevy_ecs::component::Component;
 use nara_reflect::{Bytes, Schema};
 
-use super::{SaveError, SaveSchema, SaveStore, wire};
+use super::{
+    FileSaveBackend, SaveBackend, SaveCopy, SaveError, SaveSchema, SaveSlotName, SaveStore, wire,
+};
 
 #[derive(Component, Schema, Debug, PartialEq)]
 #[schema(crate = "nara_reflect", id = "game.Progress", version = 1)]
@@ -132,6 +134,21 @@ fn an_undecodable_snapshot_does_not_replace_the_backup() {
 }
 
 #[test]
+fn deletes_both_files_and_accepts_a_missing_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("saves");
+    let store = SaveStore::in_dir(&directory);
+    store.delete("slot").unwrap();
+    assert!(!directory.exists());
+
+    store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    store.save("slot", &Progress { checkpoint: 2 }).unwrap();
+    store.delete("slot").unwrap();
+    assert!(!directory.join("slot.nsav").exists());
+    assert!(!directory.join("slot.nsav.bak").exists());
+}
+
+#[test]
 fn migration_receives_the_intact_old_payload() {
     let temp = tempfile::tempdir().unwrap();
     let store = SaveStore::in_dir(temp.path());
@@ -243,6 +260,33 @@ fn enforces_payload_size_on_write_and_read() {
 }
 
 #[test]
+fn oversized_backend_write_keeps_the_primary_and_does_not_create_a_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = SaveStore::in_dir(temp.path());
+    let value = Progress { checkpoint: 1 };
+    let slot = SaveSlotName::new("slot").unwrap();
+    let primary = temp.path().join(SaveCopy::Primary.file_name(slot));
+    store.save(slot.as_str(), &value).unwrap();
+    let original = fs::read(&primary).unwrap();
+
+    let oversized = vec![0; wire::MAX_SAVE_BYTES + 1];
+    assert!(matches!(
+        store.backend().write_atomic(slot, SaveCopy::Primary, &oversized),
+        Err(SaveError::PayloadTooLarge(size)) if size == oversized.len() - wire::HEADER_BYTES
+    ));
+    assert_eq!(fs::read(primary).unwrap(), original);
+    assert_eq!(store.load::<Progress>(slot.as_str()).unwrap(), value);
+
+    let absent = temp.path().join("absent");
+    let backend = FileSaveBackend::in_dir(&absent);
+    assert!(matches!(
+        backend.write_atomic(slot, SaveCopy::Primary, &oversized),
+        Err(SaveError::PayloadTooLarge(_))
+    ));
+    assert!(!absent.exists());
+}
+
+#[test]
 fn rejects_nonportable_slot_and_app_ids_before_accessing_paths() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("saves");
@@ -330,7 +374,7 @@ fn rejects_links_at_slot_backup_and_managed_directories() {
     );
 
     let mut app_store = SaveStore::in_dir(link.join("saves"));
-    app_store.app_directory = Some(link.clone());
+    app_store.backend.app_directory = Some(link.clone());
     assert!(
         matches!(app_store.save("slot", &value), Err(SaveError::UnsafePath(path)) if path == link)
     );

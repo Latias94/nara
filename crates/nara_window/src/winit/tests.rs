@@ -15,12 +15,14 @@ fn start_runtime(app: App) -> RuntimeInstance {
 }
 
 fn platform_app(runtime: RuntimeInstance) -> WinitApp {
-    WinitApp::new(
+    let mut app = WinitApp::new(
         runtime,
         Box::new(NoPresentationDriver),
         WinitControlFlow::Poll,
         DEFAULT_NATIVE_RETIREMENT_BUDGET,
-    )
+    );
+    app.set_native_resumed(true);
+    app
 }
 
 fn finish_unit_app(mut app: WinitApp) {

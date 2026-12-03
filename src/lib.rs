@@ -29,8 +29,15 @@ pub use nara_render_3d as render3d;
 pub use nara_render_core as render_core;
 #[cfg(feature = "render-wgpu")]
 pub use nara_render_core::gpu as render_wgpu;
-#[cfg(all(feature = "save", any(unix, windows)))]
-pub use nara_scene::save;
+#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+mod web_storage;
+/// Portable NSAV persistence. The `web-save` feature adds browser local storage.
+#[cfg(feature = "save")]
+pub mod save {
+    #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+    pub use crate::web_storage::WebStorageSaveBackend;
+    pub use nara_scene::save::*;
+}
 #[cfg(feature = "runtime-ui")]
 pub use nara_ui as ui;
 #[cfg(feature = "runtime-window")]
