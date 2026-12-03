@@ -27,7 +27,7 @@ use nara_project::{
     },
     workflow::{
         CargoPackage, ProjectCheckError, SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError,
-        check_project, create_project_with_template,
+        check_project_with_diagnostics, create_project_with_template,
         diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity},
         inspect::{InspectError, inspect_asset, inspect_project, inspect_scene},
         read_schema_cache, refresh_schema_interruptible,
@@ -49,7 +49,8 @@ Usage:
   nara play <project> --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
 
 New creates a 2D starter by default.
-Check validates the project manifests and creates missing asset sidecars.
+Check validates project manifests, discovers missing sidecars, and reports model remap diagnostics.
+Validating custom Baozi sidecar settings requires the baozi-importer feature.
 Inspect reads manifests, assets, and cached schemas without changing the project.
 Schema reads the last cache by default. With --trusted it builds and runs the exporter.
 Play builds and runs Cargo's default-run target or game, with the target's
@@ -64,7 +65,7 @@ Delivery:
 
 Cook uses the last compatible Schema cache unless --trusted refreshes it.
 Export builds the release game with Cargo defaults disabled. The default host
-target packages an executable with game.npak. The web target packages a static
+target packages an executable with game.npak and any delivery.extra_files. The web target packages a static
 WebGPU site with the same cooked archive.
 ";
 #[cfg(not(feature = "delivery"))]
@@ -123,14 +124,23 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             writeln!(io::stdout().lock(), "Created {}.", destination.display())?;
         }
         Command::Check { project, json } => {
-            check_project(&project)?;
+            let diagnostics = check_project_with_diagnostics(&project)?;
+            let ok = !diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error);
             if json {
-                write_json(&OperationStatus::new(true, &[]))?;
+                write_json(&OperationStatus::new(ok, &diagnostics))?;
             } else {
-                writeln!(
-                    io::stdout().lock(),
-                    "Checked the project manifests and asset sidecars."
-                )?;
+                print_diagnostics(&diagnostics)?;
+                if ok {
+                    writeln!(
+                        io::stdout().lock(),
+                        "Checked the project manifests and asset sidecars."
+                    )?;
+                }
+            }
+            if !ok {
+                return Ok(ExitCode::FAILURE);
             }
         }
         Command::Inspect {
@@ -291,6 +301,17 @@ fn show_inspection(
                     report.products.len(),
                 )
             })?;
+            if !json && let Some(model) = &report.model {
+                let mut stdout = io::stdout().lock();
+                for (label, slots) in [
+                    ("Material", &model.material_slots),
+                    ("Texture", &model.texture_slots),
+                ] {
+                    for (slot, product) in slots {
+                        writeln!(stdout, "{label} slot {slot:?} -> {product}")?;
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -306,6 +327,10 @@ fn print_inspection(
         return write_json(report);
     }
     writeln!(io::stdout().lock(), "{}", summary())?;
+    print_diagnostics(diagnostics)
+}
+
+fn print_diagnostics(diagnostics: &[Diagnostic]) -> io::Result<()> {
     let mut stderr = io::stderr().lock();
     for diagnostic in diagnostics {
         let level = match diagnostic.severity {

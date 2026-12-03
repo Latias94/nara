@@ -17,10 +17,12 @@ mod geometry;
 mod gltf_diagnostics;
 mod io;
 mod report;
+mod settings;
 
 /// Importer ID written in model source sidecars.
 pub use nara_asset::MODEL_IMPORTER as IMPORTER_ID;
 pub use report::{GeometryRepairKind, ModelImportAnimation, ModelImportReport, ModelImportWarning};
+pub use settings::BaoziImportSettings;
 
 /// Registers STL, OBJ, PLY, glTF, and GLB source discovery and conversion.
 pub fn register(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
@@ -35,7 +37,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.baozi.v1"
+        "nara.baozi.v3"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -53,6 +55,7 @@ pub fn import_with_report(
     bytes: &[u8],
     ctx: &ImportContext<'_>,
 ) -> Result<ModelImportReport, ImportError> {
+    let settings = BaoziImportSettings::read(ctx)?;
     let report = io::read(bytes, ctx)?;
     let format = report.format.id;
     let mut warnings = report
@@ -66,7 +69,11 @@ pub fn import_with_report(
     }
     let scene = geometry::prepare(report.scene, format, &mut warnings)?;
     let mut products = Vec::new();
-    let materials = appearance::encode(&scene, format, ctx, &mut products, &mut warnings)?;
+    let appearance::EncodedAppearance {
+        materials,
+        material_slots,
+        texture_slots,
+    } = appearance::encode(&scene, format, ctx, &settings, &mut products, &mut warnings)?;
     let geometry::EncodedGeometry {
         nodes,
         instance_nodes,
@@ -94,6 +101,8 @@ pub fn import_with_report(
         bundle: ImportedBundle::new(primary, products)?,
         warnings,
         animations,
+        material_slots,
+        texture_slots,
     })
 }
 

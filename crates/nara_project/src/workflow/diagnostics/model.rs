@@ -13,16 +13,25 @@ impl From<&ModelImportWarning> for Diagnostic {
         };
         let mut diagnostic = Self::new(code, DiagnosticSeverity::Warning, "import", "");
         diagnostic.message = match warning {
+            Warning::UnusedMaterialOverride { slot } => {
+                diagnostic.slot = Some(slot.clone());
+                format!("material override {slot:?} has no matching primitive")
+            }
+            Warning::UnusedTextureOverride { slot } => {
+                diagnostic.slot = Some(slot.clone());
+                format!("texture override {slot:?} has no matching binding in a retained material")
+            }
             Warning::DuplicateMaterialName {
                 name,
                 count,
                 ordinal,
                 product,
             } => {
-                diagnostic.product_ref = Some(*product);
-                diagnostic.asset_id = Some(product.source_id());
+                diagnostic.product_ref = *product;
+                diagnostic.asset_id = product.map(|reference| reference.source_id());
+                diagnostic.slot = Some(format!("material:gltf:{ordinal}"));
                 format!(
-                    "material {ordinal} uses an ordinal product ID because {count} materials share the name {name:?}"
+                    "material {ordinal} uses an ordinal slot because {count} materials share the name {name:?}"
                 )
             }
             Warning::DuplicateNodeName {

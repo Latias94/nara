@@ -226,7 +226,17 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
     let mut products = Vec::new();
     let format = report.format.id;
     let scene = super::super::geometry::prepare(report.scene, format, &mut Vec::new()).unwrap();
-    let refs = encode(&scene, format, &ctx, &mut products, &mut Vec::new()).unwrap();
+    let EncodedAppearance {
+        materials: refs, ..
+    } = encode(
+        &scene,
+        format,
+        &ctx,
+        &BaoziImportSettings::default(),
+        &mut products,
+        &mut Vec::new(),
+    )
+    .unwrap();
     let selected = ctx.named_subproduct("material:name:Surface").unwrap();
     let implicit = ctx.named_subproduct("material:gltf:default").unwrap();
     let product = |reference| {
@@ -336,7 +346,14 @@ fn gltf_image_keys_keep_name_uri_and_index_namespaces_disjoint() {
     for (id, (_, _, key)) in ids.into_iter().zip(names_and_uris) {
         assert_eq!(
             images
-                .request(&scene, "gltf", &ctx, id, ImageProfile::Srgb)
+                .request(
+                    &scene,
+                    "gltf",
+                    &ctx,
+                    id,
+                    ImageProfile::Srgb,
+                    &BTreeMap::new()
+                )
                 .unwrap(),
             ctx.named_subproduct(&format!("image:srgb:{key}")).unwrap(),
         );
@@ -397,7 +414,15 @@ fn gltf_unnamed_external_uri_image_survives_decoy_prepend_and_rejects_duplicate_
         let mut products = Vec::new();
         let format = report.format.id;
         let scene = super::super::geometry::prepare(report.scene, format, &mut Vec::new()).unwrap();
-        encode(&scene, format, &ctx, &mut products, &mut Vec::new()).unwrap();
+        encode(
+            &scene,
+            format,
+            &ctx,
+            &BaoziImportSettings::default(),
+            &mut products,
+            &mut Vec::new(),
+        )
+        .unwrap();
         let material_ref = ctx.named_subproduct("material:name:Panel").unwrap();
         let material_bytes = &products
             .iter()
@@ -528,6 +553,7 @@ fn obj_uses_rough_diffuse_and_the_mtl_qualified_image() {
         &report.scene,
         report.format.id,
         &ctx,
+        &BaoziImportSettings::default(),
         &mut products,
         &mut Vec::new(),
     )
@@ -570,6 +596,7 @@ fn unsupported_mtl_sampling_reports_the_binding_and_leaves_products_untouched() 
         &report.scene,
         report.format.id,
         &ctx,
+        &BaoziImportSettings::default(),
         &mut products,
         &mut Vec::new(),
     )
@@ -596,6 +623,7 @@ fn a_declared_but_unavailable_mtl_image_fails_conversion() {
         &report.scene,
         report.format.id,
         &ImportContext::new(&meta, "pc"),
+        &BaoziImportSettings::default(),
         &mut Vec::new(),
         &mut Vec::new(),
     )

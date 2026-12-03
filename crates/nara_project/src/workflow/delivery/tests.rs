@@ -1238,7 +1238,7 @@ fn web_export_stages_nested_static_files_and_boot_metadata() {
         fs::write(file, bytes).unwrap();
     }
     let manifest = crate::ProjectManifest::parse_toml(
-        "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\nweb_static_dir = 'web/static'\nweb_boot_module = 'scripts/boot&guest.js'\n",
+        "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\nweb_static_dir = 'web/static'\nweb_boot_module = 'scripts/boot&guest.js'\nextra_files = ['missing-desktop-library.dll']\n",
     ).unwrap();
     let profile = manifest.delivery.unwrap();
     assert_eq!(

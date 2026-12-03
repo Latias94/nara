@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::BTreeSet,
     env,
     ffi::{OsStr, OsString},
     fs, io,
@@ -11,14 +11,13 @@ use nara_asset::source::SourceDirectory;
 
 use crate::{
     ProjectDelivery,
-    manifest::is_web_static_path,
     play::{
         BuildEvent, BuildRequest, ProjectTrust, build_interruptible, capture_stdout,
         cargo_executable, program_path, run_tool,
     },
 };
 
-use super::{DeliveryError, GAME_ARCHIVE, check_stop};
+use super::{DeliveryError, GAME_ARCHIVE, check_export_stop, static_files::StaticFiles};
 
 pub(super) const TARGET: &str = "wasm32-unknown-unknown";
 pub(super) const GAME_WASM: &str = "game_bg.wasm";
@@ -73,7 +72,7 @@ pub(super) fn stage(
         })?;
         Ok((status, ()))
     })?;
-    check_stop(stop)?;
+    check_export_stop(stop)?;
     for name in [GAME_JS, GAME_WASM] {
         let file = staging.join(name);
         if !file
@@ -99,6 +98,7 @@ pub(super) fn stage_page(
     } else if boot_module.is_some() {
         return Err(DeliveryError::WebBootRequiresStaticDir);
     }
+    check_export_stop(stop)?;
     fs::write(staging.join("index.html"), game_page(title, boot_module))?;
     fs::write(staging.join("boot.js"), include_str!("web/boot.js"))?;
     fs::write(staging.join("style.css"), include_str!("web/style.css"))?;
@@ -112,124 +112,30 @@ fn stage_static_files(
     boot_module: Option<&str>,
     stop: &mut impl FnMut() -> bool,
 ) -> Result<(), DeliveryError> {
+    let kind = StaticFiles::Web;
     let mut source = project.to_owned();
-    let mut root =
-        SourceDirectory::open_root(project).map_err(|error| static_io(project, error))?;
+    let mut root = SourceDirectory::open_root(project).map_err(|error| kind.io(project, error))?;
     for part in directory.split('/') {
         source.push(part);
         root = root
             .open_dir(part)
-            .map_err(|error| static_io(&source, error))?;
+            .map_err(|error| kind.io(&source, error))?;
     }
-    if root
-        .contains_directory(staging)
-        .map_err(|error| static_io(&source, error))?
-    {
-        return Err(invalid_static_path(
-            source,
-            "choose an export destination outside web_static_dir",
-        ));
-    }
+    kind.ensure_outside(&root, &source, staging)?;
 
     let mut missing_module = boot_module.map(|module| {
         let path = module.strip_prefix("./").unwrap_or(module);
         (module, Path::new(path))
     });
-    let children = static_children(&mut root, &source, true, stop)?;
-    let mut pending = vec![(root, PathBuf::new(), children.into_iter())];
-    while let Some((parent, relative, children)) = pending.last_mut() {
-        let Some((name, is_dir)) = children.next() else {
-            pending.pop();
-            continue;
-        };
-        check_stop(stop)?;
-        let path = relative.join(&name);
-        let input = source.join(&path);
-        let destination = staging.join(&path);
-        if is_dir {
-            let mut child = parent
-                .open_dir(&name)
-                .map_err(|error| static_io(&input, error))?;
-            let children = static_children(&mut child, &input, false, stop)?;
-            fs::create_dir(destination).map_err(|error| static_io(&input, error))?;
-            pending.push((child, path, children.into_iter()));
-        } else {
-            let file = parent
-                .open_file(&name)
-                .map_err(|error| static_io(&input, error))?;
-            copy_static_file(file, &destination).map_err(|error| static_io(&input, error))?;
-            if missing_module.is_some_and(|(_, module)| module == path) {
-                missing_module = None;
-            }
+    kind.copy_directory(root, &source, staging, RESERVED, stop, |path| {
+        if missing_module.is_some_and(|(_, module)| module == path) {
+            missing_module = None;
         }
-    }
+    })?;
     if let Some((module, _)) = missing_module {
         return Err(DeliveryError::MissingWebBootModule(module.to_owned()));
     }
     Ok(())
-}
-
-fn copy_static_file(mut source: fs::File, destination: &Path) -> io::Result<()> {
-    let mut destination = fs::File::create_new(destination)?;
-    io::copy(&mut source, &mut destination)?;
-    Ok(())
-}
-
-fn static_children(
-    directory: &mut SourceDirectory,
-    path: &Path,
-    at_root: bool,
-    stop: &mut impl FnMut() -> bool,
-) -> Result<Vec<(String, bool)>, DeliveryError> {
-    check_stop(stop)?;
-    let mut children = BTreeMap::new();
-    for entry in directory
-        .read_dir()
-        .map_err(|error| static_io(path, error))?
-    {
-        check_stop(stop)?;
-        let name = entry.name.into_string().map_err(|name| {
-            invalid_static_path(path.join(name), "use a portable name without a leading dot")
-        })?;
-        if !is_web_static_path(&name) {
-            return Err(invalid_static_path(
-                path.join(&name),
-                "use a portable name without a leading dot",
-            ));
-        }
-        let folded = name.to_lowercase();
-        if at_root && RESERVED.contains(&folded.as_str()) {
-            return Err(invalid_static_path(
-                path.join(&name),
-                "the name is reserved for the engine bundle",
-            ));
-        }
-        match children.entry(folded) {
-            Entry::Vacant(child) => child.insert((name, entry.is_dir)),
-            Entry::Occupied(child) => {
-                let (first, _) = child.get();
-                return Err(invalid_static_path(
-                    path.join(&name),
-                    format!("sibling entries '{first}' and '{name}' collide when ignoring case"),
-                ));
-            }
-        };
-    }
-    Ok(children.into_values().collect())
-}
-
-fn static_io(path: &Path, source: io::Error) -> DeliveryError {
-    DeliveryError::WebStatic {
-        path: path.to_owned(),
-        source,
-    }
-}
-
-fn invalid_static_path(path: PathBuf, message: impl Into<String>) -> DeliveryError {
-    DeliveryError::WebStatic {
-        path,
-        source: io::Error::new(io::ErrorKind::InvalidInput, message.into()),
-    }
 }
 
 fn game_page(title: &str, boot_module: Option<&str>) -> String {
@@ -438,14 +344,14 @@ fn wait_for_tool<T>(
     stop: &mut impl FnMut() -> bool,
     wait: impl FnOnce(&mut dyn FnMut() -> bool) -> io::Result<(ExitStatus, T)>,
 ) -> Result<T, DeliveryError> {
-    check_stop(stop)?;
+    check_export_stop(stop)?;
     let mut interrupted = false;
     let result = wait(&mut || {
         interrupted = interrupted || stop();
         interrupted
     });
     if interrupted || stop() {
-        return Err(DeliveryError::Interrupted);
+        return Err(DeliveryError::ExportInterrupted);
     }
     let (status, output) = result.map_err(|source| DeliveryError::WebToolIo { tool, source })?;
     if !status.success() {
@@ -566,7 +472,9 @@ mod tests {
         fs::write(&path, b"replacement").unwrap();
 
         let destination = root.path().join("copy.bin");
-        copy_static_file(file, &destination).unwrap();
+        StaticFiles::Web
+            .copy_file(file, &path, &destination, &mut || false)
+            .unwrap();
         assert_eq!(fs::read(destination).unwrap(), b"opened file");
     }
 
@@ -597,6 +505,33 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn web_static_file_staging_keeps_its_name_rules_and_reports_export_cancellation() {
+        use crate::workflow::diagnostics::Diagnostic;
+
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path();
+        fs::create_dir(project.join("static")).unwrap();
+        let name = "runtime data.bin";
+        fs::File::create(project.join("static").join(name))
+            .unwrap()
+            .set_len(256 * 1024)
+            .unwrap();
+        let staging = tempfile::tempdir_in(project).unwrap();
+        let partial = staging.path().join(name);
+        let profile = ProjectDelivery {
+            web_static_dir: Some("static".into()),
+            ..Default::default()
+        };
+        let error = stage_page(project, staging.path(), &profile, "Fixture", &mut || {
+            partial.metadata().is_ok_and(|metadata| metadata.len() > 0)
+        })
+        .unwrap_err();
+        assert!(partial.is_file());
+        assert!(error.is_interrupted());
+        assert_eq!(Diagnostic::from(&error).stage, "export");
     }
 
     #[test]
@@ -671,6 +606,6 @@ wasm-bindgen v0.2.129 (local path) (*)
                 Ok((ExitStatus::default(), ()))
             },
         );
-        assert!(matches!(result, Err(DeliveryError::Interrupted)));
+        assert!(matches!(result, Err(DeliveryError::ExportInterrupted)));
     }
 }

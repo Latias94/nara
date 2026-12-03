@@ -1,10 +1,11 @@
 //! Read-only project, scene, and asset reports. Inspection never starts a build or writes state.
 
 #[cfg(feature = "baozi-importer")]
-mod model;
+pub(super) mod model;
 mod scene;
 
 use std::{
+    collections::BTreeMap,
     io::{self, Read as _},
     path::Path,
 };
@@ -90,6 +91,8 @@ fn serialize_delivery<S: Serializer>(
         web_static_dir: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         web_boot_module: Option<&'a str>,
+        #[serde(skip_serializing_if = "<[String]>::is_empty")]
+        extra_files: &'a [String],
     }
 
     delivery
@@ -101,6 +104,7 @@ fn serialize_delivery<S: Serializer>(
             web_features: profile.web_features.as_deref(),
             web_static_dir: profile.web_static_dir.as_deref(),
             web_boot_module: profile.web_boot_module.as_deref(),
+            extra_files: &profile.extra_files,
         })
         .serialize(serializer)
 }
@@ -148,6 +152,12 @@ pub struct ProductInspection {
 pub struct ModelInspection {
     pub nodes: Vec<ModelNodeInspection>,
     pub animations: Vec<ModelAnimationInspection>,
+    /// Exact `material_overrides` keys and their effective product references.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub material_slots: BTreeMap<String, AssetProductRef>,
+    /// Exact `texture_overrides` keys and their effective product references.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub texture_slots: BTreeMap<String, AssetProductRef>,
 }
 
 #[derive(Debug, Serialize)]
@@ -208,13 +218,13 @@ pub fn inspect_project(project_dir: &Path) -> Result<ProjectInspection, InspectE
             .database
             .records()
             .filter_map(|record| {
-                let asset = index.indexed_asset(record)?;
+                let asset = IndexedAsset::new(record)?;
                 Some(AssetSummary {
                     path: asset.path().into(),
                     asset_id: asset.id,
                     importer: asset.meta.importer().into(),
                     source_kind: asset.record.source_kind().to_string(),
-                    byte_size: asset.byte_size,
+                    byte_size: index.scan.byte_size(record.path())?,
                 })
             })
             .collect(),
@@ -234,7 +244,10 @@ pub fn inspect_asset(project_dir: &Path, target: &str) -> Result<AssetInspection
         sidecar_path: asset.record.path().meta_path(),
         importer: asset.meta.importer().into(),
         source_kind: asset.record.source_kind().to_string(),
-        byte_size: asset.byte_size,
+        byte_size: index
+            .scan
+            .byte_size(asset.record.path())
+            .unwrap_or_default(),
         settings_ron: asset.meta.settings_ron().into(),
         products: Vec::new(),
         model: None,
@@ -297,19 +310,15 @@ impl Inspection {
         })
     }
 
-    fn indexed_asset<'a>(&self, record: &'a AssetRecord) -> Option<IndexedAsset<'a>> {
-        Some(IndexedAsset {
-            record,
-            meta: record.meta()?,
-            id: AssetId::try_from(record.stable_id()).ok()?,
-            byte_size: self.scan.byte_size(record.path())?,
-        })
-    }
-
     fn record_for_id(&self, id: AssetId) -> Option<&AssetRecord> {
         self.scan
             .database
             .record_for_stable_id(StableAssetId::from_uuid(id.as_uuid()))
+    }
+
+    fn indexed_asset<'a>(&self, record: &'a AssetRecord) -> Option<IndexedAsset<'a>> {
+        self.scan.byte_size(record.path())?;
+        IndexedAsset::new(record)
     }
 
     fn resolve(&self, target: &str) -> Result<IndexedAsset<'_>, InspectError> {
@@ -361,10 +370,17 @@ struct IndexedAsset<'a> {
     record: &'a AssetRecord,
     meta: &'a AssetMeta,
     id: AssetId,
-    byte_size: u64,
 }
 
-impl IndexedAsset<'_> {
+impl<'a> IndexedAsset<'a> {
+    fn new(record: &'a AssetRecord) -> Option<Self> {
+        Some(Self {
+            record,
+            meta: record.meta()?,
+            id: AssetId::try_from(record.stable_id()).ok()?,
+        })
+    }
+
     fn path(&self) -> &str {
         self.record.path().as_str()
     }

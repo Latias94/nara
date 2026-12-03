@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use nara_asset::{AssetProductRef, ImportedBundle};
 use nara_core::EntityUuid;
 
@@ -7,6 +9,10 @@ pub struct ModelImportReport {
     pub bundle: ImportedBundle,
     pub warnings: Vec<ModelImportWarning>,
     pub animations: Vec<ModelImportAnimation>,
+    /// Canonical material slot keys and the effective references used by model primitives.
+    pub material_slots: BTreeMap<String, AssetProductRef>,
+    /// Canonical texture slot keys and the effective references used by retained materials.
+    pub texture_slots: BTreeMap<String, AssetProductRef>,
 }
 
 /// An authored animation name and the exact cooked clip it produced.
@@ -21,12 +27,17 @@ pub struct ModelImportAnimation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ModelImportWarning {
-    /// A non-unique material name produced an ordinal-scoped product key.
+    /// A configured material slot has no matching primitive in this import.
+    UnusedMaterialOverride { slot: String },
+    /// A configured texture slot has no matching binding in a retained material.
+    UnusedTextureOverride { slot: String },
+    /// A non-unique material name uses an ordinal-scoped slot key.
     DuplicateMaterialName {
         name: String,
         count: usize,
         ordinal: u32,
-        product: AssetProductRef,
+        /// The embedded material product, when emitted.
+        product: Option<AssetProductRef>,
     },
     /// A non-unique name among siblings produced an ordinal-scoped node ID.
     DuplicateNodeName {
@@ -57,6 +68,8 @@ impl ModelImportWarning {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
+            Self::UnusedMaterialOverride { .. } => "nara.model.unused_material_override",
+            Self::UnusedTextureOverride { .. } => "nara.model.unused_texture_override",
             Self::DuplicateMaterialName { .. } => "nara.model.duplicate_material_name",
             Self::DuplicateNodeName { .. } => "nara.model.duplicate_node_name",
             Self::NodePathFallback { .. } => "nara.model.node_path_fallback",

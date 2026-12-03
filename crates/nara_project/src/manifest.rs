@@ -114,6 +114,11 @@ pub struct ProjectDelivery {
     /// An optional ES module from `web_static_dir` with `beforeInit` and `afterInit` hooks.
     #[serde(deserialize_with = "web_module")]
     pub web_boot_module: Option<String>,
+    /// Portable project-relative files and directories copied at the same paths in host exports.
+    /// Use exact-case, whitespace-free paths with forward slashes and list each subtree once.
+    /// Web exports use `web_static_dir` for static content.
+    #[serde(default, deserialize_with = "desktop_extra_files")]
+    pub extra_files: Vec<String>,
 }
 
 /// Plugin settings keys are nonempty and contain no whitespace or control characters.
@@ -143,20 +148,66 @@ fn plugin_tables<'de, D: Deserializer<'de>>(
         .collect()
 }
 
-pub(crate) fn is_web_static_path(path: &str) -> bool {
+pub(crate) fn is_static_path(path: &str) -> bool {
     AssetPath::new(path).is_ok()
         && !path.split('/').any(|part| part.starts_with('.'))
         && !path.chars().any(char::is_control)
+}
+
+pub(crate) fn is_desktop_static_path(path: &str) -> bool {
+    is_static_path(path) && !path.chars().any(char::is_whitespace)
+}
+
+pub(crate) fn extra_file_key(path: &str) -> String {
+    path.to_lowercase().to_uppercase()
+}
+
+fn desktop_extra_files<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let paths = Vec::<String>::deserialize(deserializer)?;
+    let mut selected = BTreeMap::new();
+    for path in &paths {
+        if !is_desktop_static_path(path) {
+            return Err(D::Error::custom(format!(
+                "extra_files entry {path:?} must be a portable project-relative path without whitespace or dot-prefixed components"
+            )));
+        }
+        if let Some(first) = selected.insert(extra_file_key(path), path) {
+            return Err(D::Error::custom(format!(
+                "extra_files entries {first:?} and {path:?} are duplicates when ignoring case"
+            )));
+        }
+    }
+    let mut directories = BTreeMap::new();
+    for (key, path) in &selected {
+        for ((separator, _), (original_separator, _)) in
+            key.match_indices('/').zip(path.match_indices('/'))
+        {
+            let prefix = &key[..separator];
+            if let Some(ancestor) = selected.get(prefix) {
+                return Err(D::Error::custom(format!(
+                    "extra_files entries {ancestor:?} and {path:?} overlap when ignoring case"
+                )));
+            }
+            let directory = &path[..original_separator];
+            if let Some(first) = directories.insert(prefix, directory)
+                && first != directory
+            {
+                return Err(D::Error::custom(format!(
+                    "extra_files directories {first:?} and {directory:?} collide when ignoring case"
+                )));
+            }
+        }
+    }
+    Ok(paths)
 }
 
 fn web_static_directory<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     let path = Option::<String>::deserialize(deserializer)?;
-    if path
-        .as_deref()
-        .is_some_and(|path| !is_web_static_path(path))
-    {
+    if path.as_deref().is_some_and(|path| !is_static_path(path)) {
         return Err(D::Error::custom(
             "web_static_dir must be a nonempty portable project-relative directory without dot-prefixed components",
         ));
@@ -169,10 +220,7 @@ fn web_module<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Strin
         return Ok(None);
     };
     let path = value.strip_prefix("./").unwrap_or(&value);
-    if !is_web_static_path(path)
-        || path.chars().any(char::is_whitespace)
-        || path.contains(['%', '#'])
-    {
+    if !is_static_path(path) || path.chars().any(char::is_whitespace) || path.contains(['%', '#']) {
         return Err(D::Error::custom(
             "web_boot_module must be a portable relative module path such as './scripts/boot.js'",
         ));
@@ -268,6 +316,45 @@ mod tests {
         assert!(manifest.plugins["vendor.tool"]["released_at"].is_datetime());
     }
 
+    #[test]
+    fn extra_files_require_non_overlapping_portable_paths() {
+        for paths in [
+            vec![""],
+            vec!["../file"],
+            vec!["deploy/../file"],
+            vec!["deploy//file"],
+            vec!["./file"],
+            vec!["deploy/.private/file"],
+            vec!["/deploy"],
+            vec!["deploy/"],
+            vec![r"deploy\file"],
+            vec!["C:/file"],
+            vec!["deploy/bad name"],
+            vec!["deploy/bad\u{a0}name"],
+            vec!["deploy/bad\u{7f}name"],
+            vec!["deploy/NUL.bin"],
+            vec!["asset.bin", "asset.bin"],
+            vec!["asset.bin", "ASSET.bin"],
+            vec!["deploy/lib/file", "DEPLOY", "deploy-extra"],
+            vec!["Deploy/a.bin", "deploy/b.bin"],
+        ] {
+            let mut table = toml::Table::new();
+            table.insert("extra_files".into(), toml::Value::try_from(&paths).unwrap());
+            let error = toml::from_str::<ProjectDelivery>(&table.to_string()).unwrap_err();
+            assert!(
+                error.message().starts_with("extra_files "),
+                "{paths:?}: {error}"
+            );
+        }
+        let delivery: ProjectDelivery =
+            toml::from_str("extra_files = ['deploy/lib', 'deploy/data.bin', 'deploy-extra']")
+                .unwrap();
+        assert_eq!(
+            delivery.extra_files,
+            ["deploy/lib", "deploy/data.bin", "deploy-extra"]
+        );
+    }
+
     #[cfg(all(
         feature = "workflow",
         any(target_os = "linux", target_os = "macos", windows)
@@ -298,7 +385,8 @@ mod tests {
                 "scenes = ['f2ccaa32-1010-7000-8000-000000000001']\n\
                  web_features = ['web']\n\
                  web_static_dir = 'public'\n\
-                 web_boot_module = 'scripts/start.js'\n",
+                 web_boot_module = 'scripts/start.js'\n\
+                 extra_files = ['deploy/guest.dll', 'deploy/runtime']\n",
             )
             .unwrap(),
         ]

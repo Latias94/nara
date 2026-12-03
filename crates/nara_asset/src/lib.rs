@@ -76,6 +76,9 @@ pub use runtime::{
 };
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use scan::{AssetScanError, AssetScanMode, AssetScanReport};
+/// Serde derives and visitors for types read by [`ImportContext::settings`].
+#[cfg(feature = "authoring")]
+pub use serde as import_settings_serde;
 pub use server::{AssetError, AssetServer};
 #[cfg(feature = "runtime")]
 pub use source::{RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource};

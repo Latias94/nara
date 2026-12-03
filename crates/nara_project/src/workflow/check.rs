@@ -8,7 +8,7 @@ use nara_asset::{AssetScanError, AssetScanMode, AssetSourcePath, ProjectAssetDat
 use serde::Deserialize;
 use thiserror::Error;
 
-use super::GAME_BINARY;
+use super::{GAME_BINARY, diagnostics::Diagnostic};
 use crate::{
     ProjectManifest,
     manifest::{nonempty, optional_nonempty},
@@ -38,24 +38,71 @@ pub enum ProjectCheckError {
     #[cfg(feature = "baozi-importer")]
     #[error(transparent)]
     Import(#[from] nara_asset::ImportError),
+    #[cfg(not(feature = "baozi-importer"))]
+    #[error(
+        "validating custom Baozi sidecar settings for {path} requires the baozi-importer feature"
+    )]
+    BaoziSettingsUnavailable {
+        path: AssetSourcePath,
+        id: nara_asset::StableAssetId,
+    },
 }
 
 /// Validates the project manifests and discovers asset sidecars without running project code.
 pub fn check_project(project_dir: &Path) -> Result<ProjectManifest, ProjectCheckError> {
+    scan_project(project_dir).map(|(manifest, _, _)| manifest)
+}
+
+/// Checks manifests and sidecars, then reports diagnostics for models with authored import settings.
+pub fn check_project_with_diagnostics(
+    project_dir: &Path,
+) -> Result<Vec<Diagnostic>, ProjectCheckError> {
+    let (_, _root, _database) = scan_project(project_dir)?;
+    #[cfg(feature = "baozi-importer")]
+    {
+        Ok(super::inspect::model::check_settings(
+            project_dir,
+            &_root,
+            &_database,
+        )?)
+    }
+    #[cfg(not(feature = "baozi-importer"))]
+    Ok(Vec::new())
+}
+
+fn scan_project(
+    project_dir: &Path,
+) -> Result<(ProjectManifest, AssetSourcePath, ProjectAssetDatabase), ProjectCheckError> {
     let manifest = read_project_manifest(project_dir)?;
     CargoPackage::read(project_dir)?;
     let root = AssetSourcePath::new(manifest.paths.assets.as_str())
         .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
     #[cfg(feature = "baozi-importer")]
-    ProjectAssetDatabase::scan_with_importers(
+    let database = ProjectAssetDatabase::scan_with_importers(
         project_dir,
-        &[root],
+        std::slice::from_ref(&root),
         AssetScanMode::Discover,
         &super::delivery::default_importers()?,
     )?;
     #[cfg(not(feature = "baozi-importer"))]
-    ProjectAssetDatabase::scan(project_dir, &[root], AssetScanMode::Discover)?;
-    Ok(manifest)
+    let database = ProjectAssetDatabase::scan(
+        project_dir,
+        std::slice::from_ref(&root),
+        AssetScanMode::Discover,
+    )?;
+    #[cfg(not(feature = "baozi-importer"))]
+    if let Some(record) = database.records().find(|record| {
+        record.meta().is_some_and(|meta| {
+            // An empty tuple accepts whitespace and comments inside the parentheses.
+            meta.importer() == nara_asset::MODEL_IMPORTER && meta.settings::<[(); 0]>().is_err()
+        })
+    }) {
+        return Err(ProjectCheckError::BaoziSettingsUnavailable {
+            path: record.path().clone(),
+            id: record.stable_id(),
+        });
+    }
+    Ok((manifest, root, database))
 }
 
 /// Reads the tooling metadata in `nara.toml` without running project code.

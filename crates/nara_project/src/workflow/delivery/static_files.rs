@@ -1,0 +1,347 @@
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    ffi::OsStr,
+    fs,
+    io::{self, BufRead as _, Write as _},
+    path::{Path, PathBuf},
+};
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+use nara_asset::source::SourceDirectory;
+
+use crate::manifest::{extra_file_key, is_desktop_static_path, is_static_path};
+
+use super::{DeliveryError, GAME_ARCHIVE, check_export_stop};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy)]
+pub(super) enum StaticFiles {
+    Web,
+    Desktop,
+}
+
+pub(super) fn desktop_staging_directory(parent: &Path) -> io::Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
+    }
+    #[cfg(not(unix))]
+    tempfile::tempdir_in(parent)
+}
+
+pub(super) fn stage_extra_files(
+    project: &Path,
+    staging: &Path,
+    entries: &[String],
+    executable: &OsStr,
+    stop: &mut impl FnMut() -> bool,
+) -> Result<(), DeliveryError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    check_export_stop(stop)?;
+    let kind = StaticFiles::Desktop;
+    let mut reserved = vec![extra_file_key(GAME_ARCHIVE)];
+    reserved.extend(executable.to_str().map(extra_file_key));
+    let mut root = SourceDirectory::open_root(project).map_err(|error| kind.io(project, error))?;
+    let children = selected_children(
+        &mut root,
+        project,
+        entries.iter().map(String::as_str),
+        &reserved,
+        stop,
+    )?;
+    let mut pending = vec![(root, PathBuf::new(), children.into_iter())];
+    while let Some((parent, relative, children)) = pending.last_mut() {
+        let Some(SelectedChild {
+            name,
+            is_dir,
+            descendants,
+        }) = children.next()
+        else {
+            pending.pop();
+            continue;
+        };
+        check_export_stop(stop)?;
+        let path = relative.join(name);
+        let input = project.join(&path);
+        let destination = staging.join(&path);
+        if is_dir || !descendants.is_empty() {
+            let mut source = parent
+                .open_dir(name)
+                .map_err(|error| kind.io(&input, error))?;
+            if descendants.is_empty() {
+                kind.ensure_outside(&source, &input, staging)?;
+                kind.create_dir(&input, &destination)?;
+                kind.copy_directory(source, &input, &destination, &[], stop, |_| {})?;
+            } else {
+                let children = selected_children(&mut source, &input, descendants, &[], stop)?;
+                kind.create_dir(&input, &destination)?;
+                pending.push((source, path, children.into_iter()));
+            }
+        } else {
+            let file = parent
+                .open_file(name)
+                .map_err(|error| kind.io(&input, error))?;
+            kind.copy_file(file, &input, &destination, stop)?;
+        }
+    }
+    Ok(())
+}
+
+type ExtraFileGroups<'a> = BTreeMap<String, (&'a str, Vec<&'a str>)>;
+
+struct SelectedChild<'a> {
+    name: &'a str,
+    is_dir: bool,
+    descendants: Vec<&'a str>,
+}
+
+fn selected_children<'a>(
+    directory: &mut SourceDirectory,
+    path: &Path,
+    entries: impl IntoIterator<Item = &'a str>,
+    reserved: &[String],
+    stop: &mut impl FnMut() -> bool,
+) -> Result<Vec<SelectedChild<'a>>, DeliveryError> {
+    let kind = StaticFiles::Desktop;
+    let mut groups = ExtraFileGroups::new();
+    // The manifest guarantees disjoint entries with consistent casing for shared ancestors.
+    for entry in entries {
+        check_export_stop(stop)?;
+        let (name, descendant) = entry
+            .split_once('/')
+            .map_or((entry, None), |(name, rest)| (name, Some(rest)));
+        let key = extra_file_key(name);
+        if reserved.contains(&key) {
+            return Err(kind.invalid(
+                &path.join(entry),
+                "the name is reserved for the engine bundle",
+            ));
+        }
+        let (_, descendants) = groups.entry(key).or_insert_with(|| (name, Vec::new()));
+        descendants.extend(descendant);
+    }
+    let mut observed = kind.children(directory, path, &[], Some(&groups), stop)?;
+    let mut selected = Vec::with_capacity(groups.len());
+    for (key, (name, descendants)) in groups {
+        check_export_stop(stop)?;
+        let Some((_, is_dir)) = observed.remove(&key).filter(|(actual, _)| actual == name) else {
+            return Err(kind.io(
+                &path.join(name),
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "entry not found with the specified letter casing",
+                ),
+            ));
+        };
+        selected.push(SelectedChild {
+            name,
+            is_dir,
+            descendants,
+        });
+    }
+    Ok(selected)
+}
+
+impl StaticFiles {
+    pub(super) fn ensure_outside(
+        self,
+        directory: &SourceDirectory,
+        input: &Path,
+        staging: &Path,
+    ) -> Result<(), DeliveryError> {
+        if directory
+            .contains_directory(staging)
+            .map_err(|error| self.io(input, error))?
+        {
+            let message = match self {
+                Self::Web => "choose an export destination outside web_static_dir",
+                Self::Desktop => "choose an export destination outside every extra_files directory",
+            };
+            return Err(self.invalid(input, message));
+        }
+        Ok(())
+    }
+
+    pub(super) fn copy_directory(
+        self,
+        mut directory: SourceDirectory,
+        input: &Path,
+        output: &Path,
+        reserved: &[&str],
+        stop: &mut impl FnMut() -> bool,
+        mut copied_file: impl FnMut(&Path),
+    ) -> Result<(), DeliveryError> {
+        let children = self.children(&mut directory, input, reserved, None, stop)?;
+        let mut pending = vec![(directory, PathBuf::new(), children.into_values())];
+        while let Some((parent, relative, children)) = pending.last_mut() {
+            let Some((name, is_dir)) = children.next() else {
+                pending.pop();
+                continue;
+            };
+            check_export_stop(stop)?;
+            let path = relative.join(&name);
+            let source = input.join(&path);
+            let destination = output.join(&path);
+            if is_dir {
+                let mut child = parent
+                    .open_dir(&name)
+                    .map_err(|error| self.io(&source, error))?;
+                if matches!(self, Self::Desktop) {
+                    self.ensure_outside(&child, &source, output)?;
+                }
+                let children = self.children(&mut child, &source, &[], None, stop)?;
+                self.create_dir(&source, &destination)?;
+                pending.push((child, path, children.into_values()));
+            } else {
+                let file = parent
+                    .open_file(&name)
+                    .map_err(|error| self.io(&source, error))?;
+                self.copy_file(file, &source, &destination, stop)?;
+                copied_file(&path);
+            }
+        }
+        Ok(())
+    }
+
+    fn children(
+        self,
+        directory: &mut SourceDirectory,
+        path: &Path,
+        reserved: &[&str],
+        selected: Option<&ExtraFileGroups<'_>>,
+        stop: &mut impl FnMut() -> bool,
+    ) -> Result<BTreeMap<String, (String, bool)>, DeliveryError> {
+        check_export_stop(stop)?;
+        let mut children = BTreeMap::new();
+        for entry in directory.read_dir().map_err(|error| self.io(path, error))? {
+            check_export_stop(stop)?;
+            let invalid_name = |path: &Path| {
+                let message = match self {
+                    Self::Web => "use a portable name without a leading dot",
+                    Self::Desktop => "use a portable name without whitespace or a leading dot",
+                };
+                self.invalid(path, message)
+            };
+            let name = match entry.name.into_string() {
+                Ok(name) => name,
+                Err(_) if selected.is_some() => continue,
+                Err(name) => return Err(invalid_name(&path.join(name))),
+            };
+            let key = match self {
+                Self::Web => name.to_lowercase(),
+                Self::Desktop => extra_file_key(&name),
+            };
+            if selected.is_some_and(|groups| !groups.contains_key(&key)) {
+                continue;
+            }
+            let valid_name = match self {
+                Self::Web => is_static_path(&name),
+                Self::Desktop => is_desktop_static_path(&name),
+            };
+            if !valid_name {
+                return Err(invalid_name(&path.join(&name)));
+            }
+            if reserved.contains(&key.as_str()) {
+                return Err(self.invalid(
+                    &path.join(&name),
+                    "the name is reserved for the engine bundle",
+                ));
+            }
+            match children.entry(key) {
+                Entry::Vacant(child) => child.insert((name, entry.is_dir)),
+                Entry::Occupied(child) => {
+                    let (first, _) = child.get();
+                    return Err(self.case_collision(&path.join(&name), first, &name));
+                }
+            };
+        }
+        Ok(children)
+    }
+
+    fn create_dir(self, input: &Path, destination: &Path) -> Result<(), DeliveryError> {
+        #[cfg(unix)]
+        if matches!(self, Self::Desktop) {
+            return fs::DirBuilder::new()
+                .mode(0o700)
+                .create(destination)
+                .map_err(|error| self.io(input, error));
+        }
+        fs::create_dir(destination).map_err(|error| self.io(input, error))
+    }
+
+    pub(super) fn copy_file(
+        self,
+        source: fs::File,
+        input: &Path,
+        destination: &Path,
+        stop: &mut impl FnMut() -> bool,
+    ) -> Result<(), DeliveryError> {
+        check_export_stop(stop)?;
+        let mut reader = io::BufReader::with_capacity(64 * 1024, source);
+        let mut output =
+            fs::File::create_new(destination).map_err(|error| self.io(input, error))?;
+        loop {
+            check_export_stop(stop)?;
+            let chunk = reader.fill_buf().map_err(|error| self.io(input, error))?;
+            if chunk.is_empty() {
+                break;
+            }
+            output
+                .write_all(chunk)
+                .map_err(|error| self.io(input, error))?;
+            let count = chunk.len();
+            reader.consume(count);
+        }
+        #[cfg(unix)]
+        if matches!(self, Self::Desktop) {
+            let mode = reader
+                .get_ref()
+                .metadata()
+                .map_err(|error| self.io(input, error))?
+                .permissions()
+                .mode();
+            let execute = mode & 0o111;
+            if execute != 0 {
+                let mut permissions = output
+                    .metadata()
+                    .map_err(|error| self.io(input, error))?
+                    .permissions();
+                permissions.set_mode(permissions.mode() | execute);
+                output
+                    .set_permissions(permissions)
+                    .map_err(|error| self.io(input, error))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn io(self, path: &Path, source: io::Error) -> DeliveryError {
+        let path = path.to_owned();
+        match self {
+            Self::Web => DeliveryError::WebStatic { path, source },
+            Self::Desktop => DeliveryError::ExtraFile { path, source },
+        }
+    }
+
+    fn invalid(self, path: &Path, message: impl Into<String>) -> DeliveryError {
+        self.io(
+            path,
+            io::Error::new(io::ErrorKind::InvalidInput, message.into()),
+        )
+    }
+
+    fn case_collision(self, path: &Path, first: &str, second: &str) -> DeliveryError {
+        self.invalid(
+            path,
+            format!("sibling entries '{first}' and '{second}' collide when ignoring case"),
+        )
+    }
+}

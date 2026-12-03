@@ -14,7 +14,7 @@ use nara_asset::{
     },
     fret::{FretAtlasAsset, FretAtlasPage},
     image::{ImageAsset, ImageExtent},
-    model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset},
+    model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset, TextureUvSet},
     source::ProjectAssetSource,
     tilemap::TileSetAsset,
 };
@@ -92,6 +92,9 @@ struct ProductLinks {
     skins: BTreeMap<(AssetProductRef, AssetProductRef, usize), AssetProductRef>,
     morphs: BTreeMap<(AssetProductRef, usize), (AssetProductRef, EntityUuid)>,
     mesh_morph_counts: BTreeMap<AssetProductRef, usize>,
+    primitive_materials: BTreeMap<(AssetProductRef, AssetProductRef), AssetProductRef>,
+    mesh_uv_sets: BTreeMap<AssetProductRef, [bool; 2]>,
+    material_uv_sets: BTreeMap<AssetProductRef, [bool; 2]>,
 }
 
 impl ProductLinks {
@@ -202,6 +205,24 @@ impl Cooker {
                     expected,
                     actual,
                 });
+            }
+        }
+        for ((mesh, material), owner) in links.primitive_materials {
+            check_stop(stop)?;
+            let provided = links
+                .mesh_uv_sets
+                .get(&mesh)
+                .ok_or_else(|| self.missing_product(mesh, Some(owner)))?;
+            let required = links
+                .material_uv_sets
+                .get(&material)
+                .ok_or_else(|| self.missing_product(material, Some(owner)))?;
+            for (set, (&provided, &required)) in provided.iter().zip(required).enumerate() {
+                if required && !provided {
+                    return Err(self.asset(owner.source_id())?.error(format!(
+                        "model {owner} mesh {mesh} lacks UV set {set} required by material {material}"
+                    )));
+                }
             }
         }
         for (owner, index, page) in links.fret_atlas_pages {
@@ -455,6 +476,14 @@ impl Cooker {
             }
             NpakEntryKind::Mesh => {
                 let mesh = MeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                let attributes = mesh.attributes();
+                links.mesh_uv_sets.insert(
+                    reference,
+                    [
+                        attributes.tex_coords_0.is_some(),
+                        attributes.tex_coords_1.is_some(),
+                    ],
+                );
                 if !mesh.morph_targets().is_empty() {
                     links
                         .mesh_morph_counts
@@ -468,6 +497,12 @@ impl Cooker {
                 let model = ModelAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 for node in model.nodes() {
                     for primitive in &node.primitives {
+                        if let Some(material) = primitive.material {
+                            links
+                                .primitive_materials
+                                .entry((primitive.mesh, material))
+                                .or_insert(reference);
+                        }
                         if let Some(skin) = &node.skin {
                             links
                                 .skins
@@ -485,11 +520,12 @@ impl Cooker {
                 linked.extend(model.dependencies());
             }
             NpakEntryKind::Material3d => {
-                linked.extend(
-                    Material3dAsset::from_cooked(&bytes)
-                        .map_err(|error| asset.error(error))?
-                        .dependencies(),
-                );
+                let material =
+                    Material3dAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                links
+                    .material_uv_sets
+                    .insert(reference, material_uv_sets(&material));
+                linked.extend(material.dependencies());
             }
         }
         for (target, expected) in linked {
@@ -734,6 +770,32 @@ impl Cooker {
             .ok_or_else(|| asset.error("cached bundle is missing its primary product"))?;
         Ok((primary.bytes, !miss))
     }
+}
+
+fn material_uv_sets(material: &Material3dAsset) -> [bool; 2] {
+    let descriptor = material.descriptor();
+    let mut sets = [false; 2];
+    for texture in [
+        descriptor.base_color_texture,
+        descriptor.metallic_roughness_texture,
+        descriptor.normal_texture,
+        descriptor.occlusion_texture,
+        descriptor.emissive_texture,
+        descriptor.clearcoat_texture,
+        descriptor.clearcoat_roughness_texture,
+        descriptor.clearcoat_normal_texture,
+        descriptor.sheen_color_texture,
+        descriptor.sheen_roughness_texture,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match texture.uv_set {
+            TextureUvSet::Uv0 => sets[0] = true,
+            TextureUvSet::Uv1 => sets[1] = true,
+        }
+    }
+    sets
 }
 
 #[derive(Clone, Copy)]

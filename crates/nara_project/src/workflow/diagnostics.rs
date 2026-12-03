@@ -44,6 +44,8 @@ pub struct Diagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub component_id: Option<ComponentTypeId>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column: Option<usize>,
@@ -69,6 +71,7 @@ impl Diagnostic {
             document_id: None,
             entity_id: None,
             component_id: None,
+            slot: None,
             line: None,
             column: None,
         }
@@ -112,6 +115,14 @@ impl From<&ProjectCheckError> for Diagnostic {
             ProjectCheckError::Assets(error) => Self::from(error),
             #[cfg(feature = "baozi-importer")]
             ProjectCheckError::Import(error) => Self::from(error),
+            #[cfg(not(feature = "baozi-importer"))]
+            ProjectCheckError::BaoziSettingsUnavailable { path, id } => {
+                let mut diagnostic =
+                    Self::error("nara.import.baozi_unavailable", "import", message)
+                        .at_path(path.to_string());
+                diagnostic.asset_id = (*id).try_into().ok();
+                diagnostic
+            }
         }
     }
 }

@@ -46,6 +46,8 @@ mod extended;
 mod fixture;
 #[path = "baozi_delivery/reimport.rs"]
 mod reimport;
+#[path = "baozi_delivery/remap.rs"]
+mod remap;
 
 const ALBEDO: [u8; 4] = [219, 94, 43, 255];
 const EDITED_ALBEDO: [u8; 4] = [35, 148, 222, 255];

@@ -17,6 +17,7 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::MissingDeliveryProfile => ("missing_profile", "manifest"),
             Delivery::UntrustedProject => ("untrusted_project", "export"),
             Delivery::Interrupted => ("interrupted", "cook"),
+            Delivery::ExportInterrupted => ("interrupted", "export"),
             Delivery::DestinationExists(_) => ("destination_exists", "export"),
             Delivery::InvalidExecutableName => ("invalid_executable_name", "export"),
             Delivery::MissingWebTarget => ("missing_web_target", "export"),
@@ -28,6 +29,7 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::InvalidWasmArtifact(_) => ("invalid_wasm_artifact", "export"),
             Delivery::IncompleteWebBundle(_) => ("incomplete_web_bundle", "export"),
             Delivery::WebStatic { .. } => ("web_static", "export"),
+            Delivery::ExtraFile { .. } => ("extra_file", "export"),
             Delivery::WebBootRequiresStaticDir => ("web_boot_requires_static_dir", "export"),
             Delivery::MissingWebBootModule(_) => ("missing_web_boot_module", "export"),
             Delivery::Schema(_) => ("schema", "schema"),
@@ -89,6 +91,7 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::DestinationExists(path)
             | Delivery::InvalidWasmArtifact(path)
             | Delivery::IncompleteWebBundle(path)
+            | Delivery::ExtraFile { path, .. }
             | Delivery::WebStatic { path, .. } => diagnostic.path = Some(path_text(path)),
             _ => {}
         }

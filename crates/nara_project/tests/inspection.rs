@@ -83,12 +83,13 @@ fn project_inspection_lists_plugin_ids_in_order() {
 }
 
 #[test]
-fn project_inspection_omits_only_unset_web_extension_paths() {
+fn project_inspection_omits_unset_delivery_extension_paths() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     project(root);
     let report = serde_json::to_value(inspect_project(root).unwrap()).unwrap();
     assert!(report["delivery"].get("web_static_dir").is_none());
+    assert!(report["delivery"].get("extra_files").is_none());
     assert!(report["delivery"].get("web_boot_module").is_none());
     assert_eq!(report["delivery"]["web_features"][0], "browser");
 
@@ -96,11 +97,15 @@ fn project_inspection_omits_only_unset_web_extension_paths() {
     let manifest = fs::read_to_string(&path).unwrap();
     fs::write(
         &path,
-        format!("{manifest}web_static_dir = 'public'\nweb_boot_module = 'scripts/start.js'\n"),
+        format!("{manifest}web_static_dir = 'public'\nweb_boot_module = 'scripts/start.js'\nextra_files = ['deploy/plugin.dll', 'deploy/data']\n"),
     )
     .unwrap();
     let report = serde_json::to_value(inspect_project(root).unwrap()).unwrap();
     assert_eq!(report["delivery"]["web_static_dir"], "public");
+    assert_eq!(
+        report["delivery"]["extra_files"],
+        serde_json::json!(["deploy/plugin.dll", "deploy/data"])
+    );
     assert_eq!(report["delivery"]["web_boot_module"], "./scripts/start.js");
 }
 

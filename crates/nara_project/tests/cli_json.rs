@@ -74,6 +74,82 @@ fn inspect_and_check_keep_stdout_machine_readable() {
     assert_eq!(failed["diagnostics"][0]["line"], 1);
 }
 
+fn write_model_sidecar(root: &Path, settings: &str) {
+    fs::write(
+        root.join("assets/triangle.gltf.meta"),
+        format!(r#"AssetMeta(id: "0193f300-657f-7000-8000-000000000105", importer: "nara.baozi", settings: {settings})"#),
+    ).unwrap();
+}
+
+#[cfg(not(feature = "baozi-importer"))]
+#[test]
+fn check_requires_baozi_importer_to_validate_custom_model_settings() {
+    use nara_project::workflow::{ProjectCheckError, check_project};
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    project(root, "");
+    fs::write(root.join("assets/triangle.gltf"), b"fixture").unwrap();
+    for defaults in ["()", "( /* default settings */ )"] {
+        write_model_sidecar(root, defaults);
+        check_project(root).unwrap();
+    }
+
+    write_model_sidecar(
+        root,
+        r#"(material_overrides: {"material:gltf:0": (source: "0193f300-657f-7000-8000-000000000106", product: (kind: "primary"))})"#,
+    );
+    assert!(matches!(
+        check_project(root),
+        Err(ProjectCheckError::BaoziSettingsUnavailable { .. })
+    ));
+    let output = cli(root).args(["check", ".", "--json"]).output().unwrap();
+    let report = payload(&output, false);
+    assert_eq!(report["ok"], false);
+    let diagnostic = &report["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "nara.import.baozi_unavailable");
+    assert_eq!(diagnostic["severity"], "error");
+    assert_eq!(diagnostic["stage"], "import");
+    assert_eq!(diagnostic["path"], "assets/triangle.gltf");
+    assert_eq!(
+        diagnostic["asset_id"],
+        "0193f300-657f-7000-8000-000000000105"
+    );
+    assert!(
+        diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains("requires the baozi-importer feature")
+    );
+}
+
+#[cfg(feature = "baozi-importer")]
+#[test]
+fn check_validates_empty_model_settings_without_decoding_the_model() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    project(root, "");
+    fs::write(root.join("assets/triangle.gltf"), b"invalid glTF").unwrap();
+    let check = || cli(root).args(["check", ".", "--json"]).output().unwrap();
+    write_model_sidecar(root, "()");
+    let defaults = payload(&check(), true);
+    assert_eq!(defaults["ok"], true);
+    assert_eq!(defaults["diagnostics"], serde_json::json!([]));
+    write_model_sidecar(root, "(material_overrides: {}, texture_overrides: {})");
+    assert_eq!(payload(&check(), true), defaults);
+
+    write_model_sidecar(root, "(material_overrides: {}, texture_override: {})");
+    let failed = payload(&check(), false);
+    let diagnostic = &failed["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "nara.import.failed");
+    assert!(
+        diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains("texture_override")
+    );
+}
+
 #[test]
 fn schema_prints_the_catalog_without_a_status_envelope() {
     use nara_project::workflow::SCHEMA_CACHE_PATH;
@@ -91,6 +167,75 @@ fn schema_prints_the_catalog_without_a_status_envelope() {
         expected
     );
     assert!(output.stderr.is_empty());
+}
+
+#[cfg(feature = "baozi-importer")]
+#[test]
+fn inspect_and_check_report_unmatched_model_override_slots() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    project(root, "");
+    fs::write(
+        root.join("assets/triangle.obj"),
+        b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("assets/triangle.obj.meta"),
+        r#"AssetMeta(id: "0193f300-657f-7000-8000-000000000105", importer: "nara.baozi", settings: (
+            material_overrides: {"material:obj:Renamed": (source: "0193f300-657f-7000-8000-000000000106", product: (kind: "primary"))},
+            texture_overrides: {"image:srgb:obj:renamed.png": (source: "0193f300-657f-7000-8000-000000000107", product: (kind: "primary"))},
+        ))"#,
+    )
+    .unwrap();
+
+    for args in [
+        &["inspect", ".", "--asset", "triangle.obj", "--json"][..],
+        &["check", ".", "--json"][..],
+    ] {
+        let output = cli(root).args(args).output().unwrap();
+        let report = payload(&output, true);
+        for (code, slot) in [
+            (
+                "nara.import.unused_material_override",
+                "material:obj:Renamed",
+            ),
+            (
+                "nara.import.unused_texture_override",
+                "image:srgb:obj:renamed.png",
+            ),
+        ] {
+            assert!(
+                report["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|diagnostic| {
+                        diagnostic["code"] == code
+                            && diagnostic["severity"] == "warning"
+                            && diagnostic["path"] == "assets/triangle.obj"
+                            && diagnostic["slot"] == slot
+                    }),
+                "{report}"
+            );
+        }
+    }
+    let sidecar = root.join("assets/triangle.obj.meta");
+    let invalid = fs::read_to_string(&sidecar)
+        .unwrap()
+        .replace("material_overrides", "material_override");
+    fs::write(sidecar, invalid).unwrap();
+    let output = cli(root).args(["check", ".", "--json"]).output().unwrap();
+    let report = payload(&output, false);
+    assert_eq!(report["diagnostics"][0]["code"], "nara.import.failed");
+    assert_eq!(report["diagnostics"][0]["path"], "assets/triangle.obj");
+    assert!(
+        report["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("material_override")
+    );
+    assert!(!root.join(".nara").exists());
 }
 
 #[test]
@@ -176,7 +321,18 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
     const RAW: &str = "0193f300-657f-7000-8000-000000000104";
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
-    project(root, &format!("[delivery]\nassets = ['{RAW}']\n"));
+    project(
+        root,
+        &format!("[delivery]\nassets = ['{RAW}']\nextra_files = ['deploy/runtime', 'guest.dll']\n"),
+    );
+    fs::create_dir_all(root.join("deploy/runtime/data")).unwrap();
+    fs::write(
+        root.join("deploy/runtime/data/settings.bin"),
+        b"runtime data",
+    )
+    .unwrap();
+    fs::write(root.join("deploy/private.bin"), b"not part of the bundle").unwrap();
+    fs::write(root.join("guest.dll"), b"guest library").unwrap();
     fs::write(root.join("assets/data.bin"), b"abcd").unwrap();
     fs::write(
         root.join("assets/data.bin.meta"),
@@ -213,6 +369,15 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
     assert_eq!(report["ok"], true);
     assert!(report["executable"].is_string());
     assert!(root.join("dist/game.npak").is_file());
+    assert_eq!(
+        fs::read(root.join("dist/guest.dll")).unwrap(),
+        b"guest library"
+    );
+    assert_eq!(
+        fs::read(root.join("dist/deploy/runtime/data/settings.bin")).unwrap(),
+        b"runtime data"
+    );
+    assert!(!root.join("dist/deploy/private.bin").exists());
     assert!(String::from_utf8_lossy(&exported.stderr).contains("inspection_warning"));
     assert!(
         report["diagnostics"]

@@ -2,6 +2,7 @@
 
 mod assets;
 mod publish;
+mod static_files;
 #[cfg(test)]
 mod tests;
 mod web;
@@ -92,6 +93,8 @@ pub enum DeliveryError {
     UntrustedProject,
     #[error("delivery was interrupted")]
     Interrupted,
+    #[error("export was interrupted")]
+    ExportInterrupted,
     #[error("the export directory already exists: {}", .0.display())]
     DestinationExists(PathBuf),
     #[error("the exported game must have a filename distinct from {GAME_ARCHIVE}")]
@@ -130,6 +133,12 @@ pub enum DeliveryError {
     IncompleteWebBundle(PathBuf),
     #[error("could not stage web_static_dir entry '{}': {source}", path.display())]
     WebStatic {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("could not stage extra_files entry '{}': {source}", path.display())]
+    ExtraFile {
         path: PathBuf,
         #[source]
         source: io::Error,
@@ -220,6 +229,7 @@ impl DeliveryError {
         matches!(
             self,
             Self::Interrupted
+                | Self::ExportInterrupted
                 | Self::Build(BuildError::Interrupted)
                 | Self::SchemaCache(
                     SchemaCacheError::Interrupted
@@ -353,7 +363,7 @@ pub fn export_project_for_target_with_importers(
     let parent = parent.canonicalize()?;
     let output = parent.join(name);
     let project = project.canonicalize()?;
-    check_stop(&mut stop)?;
+    check_export_stop(&mut stop)?;
     let manifest = read_project_manifest(&project)?;
     let profile = manifest
         .delivery
@@ -369,7 +379,10 @@ pub fn export_project_for_target_with_importers(
         target: (target == ExportTarget::Web).then_some(web::TARGET),
         ..BuildRequest::new(&project, package.name(), binary)
     };
-    let temporary = tempfile::tempdir_in(&parent)?;
+    let temporary = match target {
+        ExportTarget::Host => static_files::desktop_staging_directory(&parent)?,
+        ExportTarget::Web => tempfile::tempdir_in(&parent)?,
+    };
     let bindgen = if target == ExportTarget::Web {
         let title = manifest
             .window
@@ -402,6 +415,13 @@ pub fn export_project_for_target_with_importers(
                 })
                 .ok_or(DeliveryError::InvalidExecutableName)?;
             fs::copy(&executable, temporary.path().join(name))?;
+            static_files::stage_extra_files(
+                &project,
+                temporary.path(),
+                &profile.extra_files,
+                name,
+                &mut stop,
+            )?;
             name.to_owned()
         }
         Some(bindgen) => {
@@ -419,7 +439,7 @@ pub fn export_project_for_target_with_importers(
     let archive = fs::File::create_new(temporary.path().join(GAME_ARCHIVE))?;
     let bytes = write_archive(&pack, &archive)?;
     drop(archive);
-    check_stop(&mut stop)?;
+    check_export_stop(&mut stop)?;
     publish::directory(temporary.path(), &output).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists || fs::symlink_metadata(&output).is_ok() {
             DeliveryError::DestinationExists(output.clone())
@@ -568,6 +588,14 @@ fn ensure_new_destination(output: &Path) -> Result<(), DeliveryError> {
 fn check_stop(stop: &mut impl FnMut() -> bool) -> Result<(), DeliveryError> {
     if stop() {
         Err(DeliveryError::Interrupted)
+    } else {
+        Ok(())
+    }
+}
+
+fn check_export_stop(stop: &mut impl FnMut() -> bool) -> Result<(), DeliveryError> {
+    if stop() {
+        Err(DeliveryError::ExportInterrupted)
     } else {
         Ok(())
     }

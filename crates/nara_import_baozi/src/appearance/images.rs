@@ -21,6 +21,7 @@ use nara_asset::{
 };
 
 use super::ConversionError;
+use crate::settings::is_slot_label;
 
 // Match the Nara source PNG and cooked RGBA8 limits for both source codecs.
 const MAX_ENCODED_BYTES: usize = 16 * 1024 * 1024;
@@ -29,6 +30,7 @@ const MAX_PIXELS: u64 = 16_777_216;
 
 pub(super) struct Images<'scene> {
     variants: BTreeMap<String, ImageVariants<'scene>>,
+    slots: BTreeMap<String, AssetProductRef>,
     names: HashMap<&'scene str, usize>,
     uris: HashMap<&'scene str, usize>,
 }
@@ -121,6 +123,7 @@ impl<'scene> Images<'scene> {
         };
         Self {
             variants: BTreeMap::new(),
+            slots: BTreeMap::new(),
             names,
             uris,
         }
@@ -133,10 +136,12 @@ impl<'scene> Images<'scene> {
         ctx: &ImportContext<'_>,
         id: ImageId,
         profile: ImageProfile,
+        overrides: &BTreeMap<String, AssetProductRef>,
     ) -> Result<AssetProductRef, ImportError> {
         let source = &scene[id];
+        let source_index = image_source_index(scene, id);
         let identity = match format {
-            "gltf" => self.gltf_identity(source, image_source_index(scene, id)),
+            "gltf" => self.gltf_identity(source, source_index),
             // Baozi keeps the resolved path as the OBJ image name, including the MTL directory.
             "obj" => source.name.as_deref().map(|path| format!("obj:{path}")),
             _ => None,
@@ -144,18 +149,32 @@ impl<'scene> Images<'scene> {
         .ok_or_else(|| {
             ImportError::adapter(ConversionError("image has no source identity".into()))
         })?;
-        let variants = self
-            .variants
-            .entry(identity.clone())
-            .or_insert(ImageVariants {
-                source,
-                products: BTreeMap::new(),
-            });
-        if let Some(reference) = variants.products.get(&profile) {
+        let key = format!("image:{}:{identity}", profile.tag());
+        let fallback = match (format, source_index, identity.split_once(':')) {
+            ("gltf", Some(ordinal), Some(("name" | "uri", label))) if !is_slot_label(label) => {
+                Some(format!("image:{}:gltf:{ordinal}", profile.tag()))
+            }
+            _ => None,
+        };
+        let slot = fallback.as_deref().unwrap_or(&key);
+        if let Some(reference) = self.slots.get(slot) {
             return Ok(*reference);
         }
-        let reference = ctx.named_subproduct(&format!("image:{}:{identity}", profile.tag()))?;
-        variants.products.insert(profile, reference);
+        let reference = if let Some(&target) = overrides.get(slot) {
+            target
+        } else {
+            let embedded = ctx.named_subproduct(&key)?;
+            self.variants
+                .entry(identity)
+                .or_insert(ImageVariants {
+                    source,
+                    products: BTreeMap::new(),
+                })
+                .products
+                .insert(profile, embedded);
+            embedded
+        };
+        self.slots.insert(fallback.unwrap_or(key), reference);
         Ok(reference)
     }
 
@@ -178,13 +197,13 @@ impl<'scene> Images<'scene> {
         self,
         format: &str,
         products: &mut Vec<ImportedProduct>,
-    ) -> Result<(), ImportError> {
+    ) -> Result<BTreeMap<String, AssetProductRef>, ImportError> {
         for (identity, variants) in self.variants {
             variants.encode(format, products).map_err(|source| {
                 ImportError::adapter(ImageConversionError { identity, source })
             })?;
         }
-        Ok(())
+        Ok(self.slots)
     }
 }
 

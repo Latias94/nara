@@ -1,4 +1,7 @@
-use nara_asset::model::{Material3dAsset, named_animation_product, named_material_product};
+use nara_asset::{
+    AssetMeta,
+    model::{Material3dAsset, named_animation_product, named_material_product},
+};
 use nara_scene::animation::PropertyAnimationClip;
 
 use super::*;
@@ -103,6 +106,106 @@ fn blender_gltf(reexport: bool) -> String {
 
 fn import_blender(gltf: &str) -> ImportedBundle {
     import_model("assets/blender.gltf", gltf.as_bytes()).unwrap()
+}
+
+#[test]
+fn sidecar_remaps_material_and_texture_without_baking_the_replaced_image() {
+    const MATERIAL: &str = "0193a100-1111-7000-8000-000000000021";
+    const IMAGE: &str = "0193a100-1111-7000-8000-000000000022";
+    let meta = AssetMeta::from_ron(format!(
+        r#"AssetMeta(id: "0193a100-1111-7000-8000-000000000001", importer: "nara.baozi", settings: (
+            material_overrides: {{
+                "material:name:Armor": (source: "{MATERIAL}", product: (kind: "primary")),
+                "material:name:Renamed": (source: "{MATERIAL}", product: (kind: "primary")),
+            }},
+            texture_overrides: {{
+                "image:srgb:name:albedo.png": (source: "{IMAGE}", product: (kind: "primary")),
+                "image:srgb:name:renamed.png": (source: "{IMAGE}", product: (kind: "primary")),
+            }},
+        ))"#,
+    ))
+    .unwrap();
+    let path = nara_asset::AssetSourcePath::new("assets/blender.gltf").unwrap();
+    let ctx = ImportContext::new(&meta, "test").with_source_path(&path);
+    let gltf = blender_gltf(false).replace(ALBEDO, "QUJDRA==");
+    let report = crate::import_with_report(gltf.as_bytes(), &ctx).unwrap();
+    let material_ref = AssetProductRef::primary(MATERIAL.parse().unwrap());
+    let image_ref = AssetProductRef::primary(IMAGE.parse().unwrap());
+    assert_eq!(report.material_slots["material:name:Armor"], material_ref);
+    assert_eq!(
+        report.texture_slots["image:srgb:name:albedo.png"],
+        image_ref
+    );
+    assert!(
+        report
+            .warnings
+            .contains(&ModelImportWarning::UnusedMaterialOverride {
+                slot: "material:name:Renamed".into(),
+            })
+    );
+    assert!(
+        report
+            .warnings
+            .contains(&ModelImportWarning::UnusedTextureOverride {
+                slot: "image:srgb:name:renamed.png".into(),
+            })
+    );
+    let source = ctx.source_id();
+    let visor = named_material_product(source, "Visor").unwrap();
+    let model = ModelAsset::from_cooked(&report.bundle.primary().bytes).unwrap();
+    for (node, material) in [("BodyNode", material_ref), ("HelmetNode", visor)] {
+        let node = model.nodes().iter().find(|row| row.name == node).unwrap();
+        assert_eq!(node.primitives[0].material, Some(material));
+    }
+    let visor = report.bundle.get(visor).unwrap();
+    assert_eq!(visor.dependencies, [image_ref]);
+    assert_eq!(
+        Material3dAsset::from_cooked(&visor.bytes)
+            .unwrap()
+            .descriptor()
+            .base_color_texture
+            .unwrap()
+            .image,
+        image_ref
+    );
+    assert!(report.bundle.primary().dependencies.contains(&material_ref));
+    assert!(
+        report
+            .bundle
+            .get(named_material_product(source, "Armor").unwrap())
+            .is_none()
+    );
+    assert!(
+        report
+            .bundle
+            .subproducts()
+            .iter()
+            .all(|product| product.kind != NpakEntryKind::Image)
+    );
+}
+
+#[test]
+fn sidecar_rejects_invalid_override_settings_before_decoding_the_source() {
+    const TARGET: &str =
+        r#"(source: "0193a100-1111-7000-8000-000000000021", product: (kind: "primary"))"#;
+    for (settings, message) in [
+        ("(unknown_field: 1)".into(), "unknown_field"),
+        (format!(r#"(material_overrides: {{"material:name:Paint": {TARGET}, "material:name:Paint": {TARGET}}})"#), "duplicate material override slot"),
+        (format!(r#"(texture_overrides: {{"image:srgb:gltf:0": {TARGET}, "image:srgb:gltf:0": {TARGET}}})"#), "duplicate texture override slot"),
+        (format!(r#"(material_overrides: {{"": {TARGET}}})"#), "invalid material override slot"),
+        (format!(r#"(material_overrides: {{"material:gltf:01": {TARGET}}})"#), "invalid material override slot"),
+        (format!(r#"(texture_overrides: {{"image:srgb:name:\n": {TARGET}}})"#), "invalid texture override slot"),
+        (format!(r#"(texture_overrides: {{"image:typo:name:albedo.png": {TARGET}}})"#), "invalid texture override slot"),
+        (r#"(texture_overrides: {"image:srgb:gltf:0": (source: "not-a-uuid", product: (kind: "primary"))})"#.into(), "canonical UUID"),
+        (r#"(material_overrides: {"material:gltf:0": (source: "00000000-0000-0000-0000-000000000000", product: (kind: "primary"))})"#.into(), "non-nil source identity"),
+    ] {
+        let meta = AssetMeta::from_ron(format!(
+            r#"AssetMeta(id: "0193a100-1111-7000-8000-000000000001", importer: "nara.baozi", settings: {settings})"#,
+        )).unwrap();
+        let error = crate::import_with_report(b"", &ImportContext::new(&meta, "test")).unwrap_err();
+        assert!(matches!(error, ImportError::Adapter(_)));
+        assert!(error.to_string().contains(message), "{settings}: {error}");
+    }
 }
 
 #[test]
@@ -273,9 +376,10 @@ fn gltf_duplicate_names_never_claim_named_identities() {
         name: "Metal".to_owned(),
         count: 2,
         ordinal,
-        product: ctx
-            .named_subproduct(&format!("material:gltf:{ordinal}"))
-            .unwrap(),
+        product: Some(
+            ctx.named_subproduct(&format!("material:gltf:{ordinal}"))
+                .unwrap(),
+        ),
     });
     let nodes = [6, 7].map(|ordinal| ModelImportWarning::DuplicateNodeName {
         name: "Bone".to_owned(),

@@ -137,6 +137,11 @@ impl<'a> ImportContext<'a> {
         self.meta
     }
 
+    /// Deserializes the sidecar's RON settings into the importer's settings type.
+    pub fn settings<T: serde::Deserialize<'a>>(&self) -> Result<T, ImportError> {
+        self.meta.settings().map_err(ImportError::adapter)
+    }
+
     #[must_use]
     pub const fn target(&self) -> &'a str {
         self.target

@@ -1,4 +1,7 @@
-use std::{collections::HashMap, error::Error};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    error::Error,
+};
 
 use baozi::{
     Scene,
@@ -14,12 +17,12 @@ use nara_asset::{
     image::{AddressMode, FilterMode, ImageColorSpace, MipmapFilterMode, SamplerDescriptor},
     model::{
         Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, ShadingModel3d,
-        TextureUvSet, UvTransform2d, named_material_product,
+        TextureUvSet, UvTransform2d,
     },
 };
 use nara_core::{Color, Vec2, Vec3};
 
-use super::ModelImportWarning;
+use super::{BaoziImportSettings, ModelImportWarning, settings::is_slot_label};
 
 mod images;
 #[cfg(test)]
@@ -27,17 +30,32 @@ mod tests;
 
 use images::ImageProfile;
 
+#[derive(Debug)]
+pub(super) struct EncodedAppearance {
+    pub materials: HashMap<MaterialId, AssetProductRef>,
+    pub material_slots: BTreeMap<String, AssetProductRef>,
+    pub texture_slots: BTreeMap<String, AssetProductRef>,
+}
+
 pub(super) fn encode(
     scene: &Scene,
     format: &str,
     ctx: &ImportContext<'_>,
+    settings: &BaoziImportSettings,
     products: &mut Vec<ImportedProduct>,
     warnings: &mut Vec<ModelImportWarning>,
-) -> Result<HashMap<MaterialId, AssetProductRef>, ImportError> {
-    validate_uv_sets(scene)?;
+) -> Result<EncodedAppearance, ImportError> {
     let mut materials = HashMap::with_capacity(scene.materials.len());
     let mut staged = Vec::with_capacity(scene.materials.len());
     let mut images = images::Images::new(scene, format);
+    let used_materials: HashSet<_> = scene
+        .mesh_instances
+        .iter()
+        .flat_map(|instance| &scene[instance.mesh].primitives)
+        .filter_map(|primitive| primitive.material)
+        .collect();
+    let mut material_slots = BTreeMap::new();
+    let mut replaced = HashSet::new();
     let name_counts = if format == "gltf" {
         super::name_counts(scene.materials_iter().filter_map(|(id, material)| {
             material_source_index(scene, id).and(material.name.as_deref())
@@ -48,26 +66,23 @@ pub(super) fn encode(
     for (id, material) in scene.materials_iter() {
         let source_index = material_source_index(scene, id);
         let index = source_index.map_or(id.index(), |source| source as usize);
-        let mut descriptor = material_descriptor(material, format)
-            .map_err(|reason| material_error(material, index, reason))?;
-        let reference = match (format, source_index) {
+        let key = match (format, source_index) {
             ("gltf", Some(index)) => material
                 .name
                 .as_deref()
                 .filter(|name| name_counts.get(name) == Some(&1))
-                .and_then(|name| named_material_product(ctx.source_id(), name))
                 .map_or_else(
-                    || ctx.named_subproduct(&format!("material:gltf:{index}")),
-                    Ok,
-                )?,
-            ("gltf", None) => ctx.named_subproduct("material:gltf:default")?,
-            ("stl", _) => ctx.named_subproduct("material:stl:default")?,
+                    || format!("material:gltf:{index}"),
+                    |name| format!("material:name:{name}"),
+                ),
+            ("gltf", None) => "material:gltf:default".into(),
+            ("stl", _) => "material:stl:default".into(),
             ("obj", _) => {
                 let name = material
                     .name
                     .as_deref()
                     .ok_or_else(|| material_error(material, index, "OBJ material has no name"))?;
-                ctx.named_subproduct(&format!("material:obj:{name}"))?
+                format!("material:obj:{name}")
             }
             _ => {
                 return Err(material_error(
@@ -77,6 +92,20 @@ pub(super) fn encode(
                 ));
             }
         };
+        let embedded = ctx.named_subproduct(&key)?;
+        let slot = match (source_index, key.strip_prefix("material:name:")) {
+            (Some(ordinal), Some(name)) if !is_slot_label(name) => {
+                format!("material:gltf:{ordinal}")
+            }
+            _ => key,
+        };
+        let is_slot = used_materials.contains(&id);
+        let target = if is_slot {
+            settings.material_overrides.get(&slot).copied()
+        } else {
+            None
+        };
+        let reference = target.unwrap_or(embedded);
         if let ("gltf", Some(ordinal), Some(name)) = (format, source_index, material.name.as_ref())
             && let Some(&count @ 2..) = name_counts.get(name.as_str())
         {
@@ -84,9 +113,19 @@ pub(super) fn encode(
                 name: name.clone(),
                 count,
                 ordinal,
-                product: reference,
+                product: target.is_none().then_some(embedded),
             });
         }
+        if is_slot {
+            material_slots.insert(slot, reference);
+        }
+        materials.insert(id, reference);
+        if target.is_some() {
+            replaced.insert(id);
+            continue;
+        }
+        let mut descriptor = material_descriptor(material, format)
+            .map_err(|reason| material_error(material, index, reason))?;
         let mut emission_strength = 1.0;
         for binding in &material.bindings {
             use TextureRole::*;
@@ -127,7 +166,18 @@ pub(super) fn encode(
             }
             let texture = &scene[binding.texture];
             let source = &scene[texture.image];
-            if matches!(source.data, baozi::scene::ImageData::External { .. }) && role == Diffuse {
+            let image = images.request(
+                scene,
+                format,
+                ctx,
+                texture.image,
+                ImageProfile::for_binding(role, color_space),
+                &settings.texture_overrides,
+            )?;
+            if image.source_id() == ctx.source_id()
+                && matches!(source.data, baozi::scene::ImageData::External { .. })
+                && role == Diffuse
+            {
                 return Err(material_error(
                     material,
                     index,
@@ -136,13 +186,7 @@ pub(super) fn encode(
             }
             let sampler = texture.sampler.map(|id| &scene[id]);
             *slot = Some(MaterialTexture {
-                image: images.request(
-                    scene,
-                    format,
-                    ctx,
-                    texture.image,
-                    ImageProfile::for_binding(role, color_space),
-                )?,
+                image,
                 sampler: sampler_descriptor(sampler).map_err(texture_error)?,
                 uv_set,
                 uv_transform,
@@ -164,11 +208,29 @@ pub(super) fn encode(
             asset.encode_cooked().map_err(ImportError::adapter)?,
             dependencies,
         ));
-        materials.insert(id, reference);
     }
-    images.encode(format, &mut staged)?;
+    validate_uv_sets(scene, &replaced)?;
+    let texture_slots = images.encode(format, &mut staged)?;
+    warnings.extend(
+        settings
+            .material_overrides
+            .keys()
+            .filter(|slot| !material_slots.contains_key(*slot))
+            .map(|slot| ModelImportWarning::UnusedMaterialOverride { slot: slot.clone() }),
+    );
+    warnings.extend(
+        settings
+            .texture_overrides
+            .keys()
+            .filter(|slot| !texture_slots.contains_key(*slot))
+            .map(|slot| ModelImportWarning::UnusedTextureOverride { slot: slot.clone() }),
+    );
     products.extend(staged);
-    Ok(materials)
+    Ok(EncodedAppearance {
+        materials,
+        material_slots,
+        texture_slots,
+    })
 }
 
 fn material_descriptor(
@@ -347,7 +409,7 @@ fn sampler_descriptor(sampler: Option<&Sampler>) -> Result<SamplerDescriptor, &'
     })
 }
 
-fn validate_uv_sets(scene: &Scene) -> Result<(), ImportError> {
+fn validate_uv_sets(scene: &Scene, replaced: &HashSet<MaterialId>) -> Result<(), ImportError> {
     for (mesh_index, mesh) in scene.meshes_iter() {
         for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
             if !primitive.material_variants.is_empty() {
@@ -358,6 +420,9 @@ fn validate_uv_sets(scene: &Scene) -> Result<(), ImportError> {
             let Some(material) = primitive.material else {
                 continue;
             };
+            if replaced.contains(&material) {
+                continue;
+            }
             for binding in &scene[material].bindings {
                 let set = binding.uv_set;
                 if primitive
