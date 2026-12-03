@@ -7,7 +7,7 @@ use std::{
 use nara_asset::{
     AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetScanMode, AssetSourcePath,
     ImportContext, ImportedBundle, ImportedProduct, ImporterRegistry, ProductCompression,
-    ProjectAssetDatabase,
+    ProjectAssetDatabase, RAW_IMPORTER,
     cook::{ImportCache, ImportCacheError, ImportCacheKey},
     cooked::{
         MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError, NpakInput, write_npak,
@@ -43,15 +43,12 @@ pub(super) mod importers;
 
 const SCENE: &str = "nara.scene";
 const PREFAB: &str = "nara.prefab";
-const IMAGE: &str = "nara.image";
 const MATERIAL: &str = "nara.material";
 const SHADER: &str = "nara.shader";
-const AUDIO: &str = "nara.audio";
 const FONT: &str = "nara.font";
 const TILESET: &str = "nara.tileset";
 const SPRITE_ANIMATION: &str = "nara.sprite-animation";
 const PROPERTY_ANIMATION: &str = "nara.property-animation";
-const RAW: &str = "nara.raw";
 
 const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -345,7 +342,7 @@ impl Cooker {
         if importer == PREFAB {
             return Err(asset.error("prefabs are expanded into scenes during Cook"));
         }
-        if importer == RAW {
+        if importer == RAW_IMPORTER {
             let path = asset.record.path().as_str().to_ascii_lowercase();
             if [
                 ".ron",

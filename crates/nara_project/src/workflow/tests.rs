@@ -81,7 +81,8 @@ fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
     assert!(main.contains("RuntimeAssetSource::from_web_preload()?"));
 
-    let manifest = super::check_project(&project).unwrap();
+    assert!(super::check_project(&project).unwrap().is_empty());
+    let manifest = super::read_project_manifest(&project).unwrap();
     assert_eq!(manifest.project.name, "my-game");
     assert_eq!(manifest.project.version, "0.1.0");
     assert_eq!(manifest.paths.assets, "assets");
@@ -254,7 +255,8 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
         [super::DESKTOP_FEATURE]
     );
     assert_eq!(package.required_features(SCHEMA_BINARY), ["schema"]);
-    let manifest = super::check_project(&project).unwrap();
+    assert!(super::check_project(&project).unwrap().is_empty());
+    let manifest = super::read_project_manifest(&project).unwrap();
     assert_eq!(manifest.project.name, "my-game");
     assert_eq!(manifest.project.version, "0.1.0");
     assert_eq!(manifest.paths.assets, "assets");

@@ -284,18 +284,6 @@ pub fn cook_project_with_importers(
     Ok(cooker.report(archive, None, bytes, pack.len()))
 }
 
-/// Builds the current host's release executable and publishes it beside a cooked archive.
-/// The destination's parent must exist. An existing destination is left intact.
-pub fn export_project(
-    project: &Path,
-    output: &Path,
-    trust: ProjectTrust,
-    stop: impl FnMut() -> bool,
-    emit: impl FnMut(BuildEvent),
-) -> Result<DeliveryReport, DeliveryError> {
-    export_project_for_target(project, output, ExportTarget::Host, trust, stop, emit)
-}
-
 /// Builds and publishes a release for the host or for a static WebGPU site.
 /// Both targets use the same Cook pipeline. The destination must not exist.
 pub fn export_project_for_target(
@@ -312,26 +300,6 @@ pub fn export_project_for_target(
         target,
         trust,
         default_importers()?,
-        stop,
-        emit,
-    )
-}
-
-/// Exports an executable and cooked products using the supplied source importers.
-pub fn export_project_with_importers(
-    project: &Path,
-    output: &Path,
-    trust: ProjectTrust,
-    importers: ImporterRegistry,
-    stop: impl FnMut() -> bool,
-    emit: impl FnMut(BuildEvent),
-) -> Result<DeliveryReport, DeliveryError> {
-    export_project_for_target_with_importers(
-        project,
-        output,
-        ExportTarget::Host,
-        trust,
-        importers,
         stop,
         emit,
     )

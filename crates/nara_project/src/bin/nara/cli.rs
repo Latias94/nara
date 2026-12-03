@@ -27,7 +27,7 @@ use nara_project::{
     },
     workflow::{
         CargoPackage, ProjectCheckError, SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError,
-        check_project_with_diagnostics, create_project_with_template,
+        check_project, create_project_with_template,
         diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity},
         inspect::{InspectError, inspect_asset, inspect_project, inspect_scene},
         read_schema_cache, refresh_schema_interruptible,
@@ -124,7 +124,7 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             writeln!(io::stdout().lock(), "Created {}.", destination.display())?;
         }
         Command::Check { project, json } => {
-            let diagnostics = check_project_with_diagnostics(&project)?;
+            let diagnostics = check_project(&project)?;
             let ok = !diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error);

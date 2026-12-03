@@ -51,7 +51,7 @@ pub(super) fn apply_blend<'a>(
             path,
             value: field.finish(),
         });
-    apply_properties(world, samples, false, |_, target| Ok(Some(target)))
+    apply_properties(world, samples, |_, target| Ok(Some(target)))
 }
 
 pub(in crate::animation) struct BlendValue<'a> {

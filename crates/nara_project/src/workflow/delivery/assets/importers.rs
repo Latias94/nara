@@ -2,11 +2,11 @@ use std::str;
 
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedBundle, ImporterRegistry,
-    cook::{IMAGE_IMPORTER_VERSION, cook_png},
-    cooked::MAX_NPAK_ENTRY_BYTES,
+    cook::register_png_importer,
+    register_raw_importer,
     tilemap::{MAX_TILESET_SOURCE_BYTES, TileSetAsset},
 };
-use nara_audio::{NAUD_HEADER_BYTES, cook_audio};
+use nara_audio::register_audio_importer;
 use nara_core::Vec4;
 use nara_render_2d::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
 use nara_scene::animation::{MAX_PROPERTY_ANIMATION_SOURCE_BYTES, PropertyAnimationClip};
@@ -15,19 +15,7 @@ use super::*;
 
 pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     let mut importers = ImporterRegistry::new();
-    register(
-        &mut importers,
-        IMAGE,
-        IMAGE_IMPORTER_VERSION,
-        16 * 1024 * 1024,
-        NpakEntryKind::Image,
-        |bytes, ctx| {
-            Ok((
-                cook_png(bytes, ctx.meta()).map_err(ImportError::adapter)?,
-                Vec::new(),
-            ))
-        },
-    )?;
+    register_png_importer(&mut importers)?;
     register(
         &mut importers,
         MATERIAL,
@@ -60,14 +48,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     nara_render_2d::material::register_wesl_importers(&mut importers)?;
     nara_ui::authoring::register_fret_importers(&mut importers)?;
     nara_nav::bake::register_nav_importers(&mut importers)?;
-    register(
-        &mut importers,
-        AUDIO,
-        "nara.audio.naud.v1",
-        MAX_NPAK_ENTRY_BYTES - NAUD_HEADER_BYTES,
-        NpakEntryKind::Audio,
-        |bytes, _| Ok((cook_audio(bytes).map_err(ImportError::adapter)?, Vec::new())),
-    )?;
+    register_audio_importer(&mut importers)?;
     register(
         &mut importers,
         FONT,
@@ -119,14 +100,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
             Ok((bytes, Vec::new()))
         },
     )?;
-    register(
-        &mut importers,
-        RAW,
-        "nara.raw.v1",
-        MAX_NPAK_ENTRY_BYTES,
-        NpakEntryKind::Raw,
-        |bytes, _| Ok((bytes.to_vec(), Vec::new())),
-    )?;
+    register_raw_importer(&mut importers)?;
     #[cfg(feature = "baozi-importer")]
     nara_import_baozi::register(&mut importers)?;
     Ok(importers)

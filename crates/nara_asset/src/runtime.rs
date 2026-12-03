@@ -916,12 +916,6 @@ impl AssetServer {
         self.load_id(id)
     }
 
-    /// Requests a persistent dependency using the unique registered loader for its kind.
-    /// The returned runtime ID can be queried in [`AssetStates`].
-    pub fn load_dependency(&mut self, id: AssetId) -> Result<RuntimeId, AssetError> {
-        self.load_product_dependency(AssetProductRef::primary(id))
-    }
-
     /// Requests a product using the unique registered loader for its exact kind.
     pub fn load_product_dependency(
         &mut self,

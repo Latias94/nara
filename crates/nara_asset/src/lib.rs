@@ -43,6 +43,8 @@ pub use database::{
 pub use identity::{AssetId, AssetPath, AssetPathScope, AssetRef};
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use importer::ImportDependencyIo;
+#[cfg(all(feature = "authoring", feature = "cooked", any(unix, windows)))]
+pub use importer::register_raw_importer;
 #[cfg(feature = "authoring")]
 pub use importer::{
     AssetImporter, ImportContext, ImportError, ImportedBundle, ImportedProduct, ImporterRegistry,
@@ -55,7 +57,9 @@ pub use load_state::{
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use meta::RAW_IMPORTER;
 #[cfg(feature = "authoring")]
-pub use meta::{AssetMeta, AssetMetaError, MODEL_IMPORTER, PREFAB_IMPORTER, SCENE_IMPORTER};
+pub use meta::{
+    AUDIO_IMPORTER, AssetMeta, AssetMetaError, MODEL_IMPORTER, PREFAB_IMPORTER, SCENE_IMPORTER,
+};
 pub use model::MODEL_EXTENSIONS;
 pub use nara_core::source::{
     AssetPathError, AssetSourcePath, StableAssetId, StableAssetIdError,

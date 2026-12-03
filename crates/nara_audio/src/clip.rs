@@ -1,6 +1,10 @@
 use std::{collections::TryReserveError, fmt, io, path::Path, sync::Arc, time::Duration};
 
 use kira::{Frame, sound::static_sound::StaticSoundData};
+#[cfg(feature = "authoring")]
+use nara_asset::{
+    AUDIO_IMPORTER, ImportError, ImportedBundle, ImporterRegistry, cooked::MAX_NPAK_ENTRY_BYTES,
+};
 use nara_asset::{AssetLoadContext, AssetLoader, NpakEntryKind, RuntimeAssetMode};
 
 mod decode;
@@ -93,6 +97,25 @@ pub enum AudioClipError {
     Empty,
     #[error("audio clip contains non-finite samples")]
     NonFiniteSamples,
+}
+
+/// Registers the built-in source clip importer for NAUD products.
+#[cfg(feature = "authoring")]
+pub fn register_audio_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
+    importers.register_limited_path_independent_adapter(
+        AUDIO_IMPORTER,
+        "nara.audio.naud.v1",
+        MAX_NPAK_ENTRY_BYTES - NAUD_HEADER_BYTES,
+        |bytes, context| {
+            let cooked = cook_audio(bytes).map_err(ImportError::adapter)?;
+            Ok(ImportedBundle::primary_only(
+                context.source_id(),
+                NpakEntryKind::Audio,
+                cooked,
+                Vec::new(),
+            ))
+        },
+    )
 }
 
 /// Fully decodes and validates a source clip, then prefixes its original bytes with a NAUD v1

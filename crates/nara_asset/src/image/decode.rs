@@ -4,10 +4,9 @@ use ::image::{ColorType, DynamicImage, ImageDecoder, Limits, codecs::png::PngDec
 
 use super::{
     ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFormat,
-    MAX_IMPORT_DIMENSION, MAX_IMPORT_PIXELS,
+    MAX_IMPORT_DIMENSION, MAX_IMPORT_PIXELS, MAX_PNG_BYTES,
 };
 
-pub(super) const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
 const PNG_DECODER_SCRATCH_BYTES: u64 = 16 * 1024 * 1024;
 const RGBA16_BYTES_PER_PIXEL: u64 = 8;
 const RGBA8_BYTES_PER_PIXEL: u64 = 4;

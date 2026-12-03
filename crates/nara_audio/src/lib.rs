@@ -20,6 +20,8 @@ mod source;
 #[cfg(not(target_family = "wasm"))]
 mod stream;
 
+#[cfg(feature = "authoring")]
+pub use clip::register_audio_importer;
 pub use clip::{
     AudioClip, AudioClipError, AudioClipLoader, AudioCodec, NAUD_HEADER_BYTES, cook_audio,
     cooked_audio_codec, validate_cooked_audio,

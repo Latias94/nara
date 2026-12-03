@@ -75,7 +75,7 @@ mod project;
 #[cfg(any(unix, windows))]
 pub use project::ProjectAssetSource;
 #[cfg(all(feature = "authoring", any(unix, windows)))]
-pub(crate) use project::{open_indexed_source, read_bounded};
+pub(crate) use project::{ReadMetaError, open_indexed_source, read_bounded, read_meta};
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 mod directory;

@@ -61,8 +61,6 @@ pub enum AnimationGraphError {
         component: nara_reflect::ComponentTypeId,
         path: nara_reflect::ComponentFieldPath,
     },
-    #[error("animation graph cannot apply custom property writer for '{0}' transactionally")]
-    CustomPropertyWriter(nara_reflect::ComponentTypeId),
     #[error("root motion requires whole translation and rotation tracks")]
     PartialRootTrack,
     #[error("the root motion hierarchy has an invalid local transform or parent link")]

@@ -115,11 +115,6 @@ impl TileAtlasLayout {
     }
 
     #[must_use]
-    pub fn contains_tile(self, tile: TileIndex) -> bool {
-        self.is_valid() && tile.raw() / self.columns < self.rows
-    }
-
-    #[must_use]
     pub fn is_valid(self) -> bool {
         let atlas_size = self.atlas_size();
         self.columns > 0

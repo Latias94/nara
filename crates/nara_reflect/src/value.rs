@@ -519,42 +519,6 @@ impl ComponentValue {
         }
     }
 
-    pub fn field_bool(&self, field: &str) -> Result<bool, ComponentCodecError> {
-        self.field(field)?
-            .as_bool()
-            .ok_or_else(|| ComponentCodecError::invalid_field(field, "bool"))
-    }
-
-    pub fn field_i64(&self, field: &str) -> Result<i64, ComponentCodecError> {
-        self.field(field)?
-            .as_i64()
-            .ok_or_else(|| ComponentCodecError::invalid_field(field, "i64"))
-    }
-
-    pub fn field_u64(&self, field: &str) -> Result<u64, ComponentCodecError> {
-        self.field(field)?
-            .as_u64()
-            .ok_or_else(|| ComponentCodecError::invalid_field(field, "u64"))
-    }
-
-    pub fn field_f64(&self, field: &str) -> Result<f64, ComponentCodecError> {
-        self.field(field)?
-            .as_f64()
-            .ok_or_else(|| ComponentCodecError::invalid_field(field, "finite float"))
-    }
-
-    pub fn field_str(&self, field: &str) -> Result<&str, ComponentCodecError> {
-        self.field(field)?
-            .as_str()
-            .ok_or_else(|| ComponentCodecError::invalid_field(field, "string"))
-    }
-
-    pub fn field_entity_reference(&self, field: &str) -> Result<&EntityUuid, ComponentCodecError> {
-        self.field(field)?
-            .as_entity_reference()
-            .ok_or_else(|| ComponentCodecError::invalid_field(field, "entity reference"))
-    }
-
     #[must_use]
     pub fn as_i64(&self) -> Option<i64> {
         match self {

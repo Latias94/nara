@@ -26,6 +26,24 @@ use project_dependencies::{DependencyManifest, DependencyRecorder};
 
 pub(crate) const DEFAULT_SOURCE_LIMIT: usize = 256 * 1024 * 1024;
 
+/// Registers the built-in importer for source bytes stored directly as raw products.
+#[cfg(all(feature = "cooked", any(unix, windows)))]
+pub fn register_raw_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
+    importers.register_limited_path_independent_adapter(
+        crate::RAW_IMPORTER,
+        "nara.raw.v1",
+        crate::cooked::MAX_NPAK_ENTRY_BYTES,
+        |bytes, context| {
+            Ok(ImportedBundle::primary_only(
+                context.source_id(),
+                NpakEntryKind::Raw,
+                bytes.to_vec(),
+                Vec::new(),
+            ))
+        },
+    )
+}
+
 /// Converts a source asset into the products it publishes for one target.
 pub trait AssetImporter: Send + Sync + 'static {
     /// The case-sensitive importer ID written in the source's `.meta` file.

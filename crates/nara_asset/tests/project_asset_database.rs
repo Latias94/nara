@@ -1,6 +1,6 @@
 #![cfg(all(feature = "authoring", any(unix, windows)))]
 
-use std::{error::Error as _, fs, path::Path};
+use std::{error::Error as _, fs, io::ErrorKind, path::Path};
 
 use nara_asset::{
     AssetDatabaseError, AssetImporter, AssetMeta, AssetMetaError, AssetPath, AssetPathScope,
@@ -443,17 +443,36 @@ fn duplicate_ids_fail_before_creating_any_missing_sidecars() {
 fn invalid_sidecars_are_never_replaced_or_skipped() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
-    write(root, "assets/first.png", []);
     write(root, "assets/second.png", []);
-    for (bytes, expected_error) in [
-        (b"\xff".to_vec(), "not UTF-8"),
-        (vec![b' '; 65_537], "exceeds 64 KiB"),
-        (b"AssetMeta(settings: ())".to_vec(), "invalid RON"),
+    let limit = 64 * 1024;
+    let mut sidecar = fixture_meta("nara.image").into_bytes();
+    sidecar.resize(limit, b' ');
+    write(root, "assets/second.png.meta", sidecar);
+    let database = scan(root, AssetScanMode::ReadOnly).unwrap();
+    let directory = DirAssetSource::new(root).unwrap();
+    let source = ProjectAssetSource::new(&directory, &database);
+    let id = FIXTURE_ID.parse().unwrap();
+    source.open_verified_asset(id).unwrap();
+
+    write(root, "assets/first.png", []);
+    for (bytes, expected_error, indexed_error) in [
+        (b"\xff".to_vec(), "not UTF-8", ErrorKind::Other),
+        (
+            vec![0xff; limit + 1],
+            "exceeds 64 KiB",
+            ErrorKind::FileTooLarge,
+        ),
+        (
+            b"AssetMeta(settings: ())".to_vec(),
+            "invalid RON",
+            ErrorKind::Other,
+        ),
         (
             fixture_meta("nara.image")
                 .replace(FIXTURE_ID, "00000000-0000-0000-0000-000000000000")
                 .into_bytes(),
             "must not be nil",
+            ErrorKind::Other,
         ),
     ] {
         write(root, "assets/second.png.meta", &bytes);
@@ -463,6 +482,11 @@ fn invalid_sidecars_are_never_replaced_or_skipped() {
                 if path.as_str() == "assets/second.png.meta")
         );
         assert!(error.to_string().contains(expected_error), "{error}");
+        let indexed = source.open_verified_asset(id).unwrap_err();
+        assert_eq!(indexed.kind(), indexed_error, "{indexed}");
+        if expected_error == "not UTF-8" {
+            assert!(indexed.to_string().contains("invalid utf-8"), "{indexed}");
+        }
         if expected_error == "invalid RON" {
             let diagnostic = error
                 .source()
@@ -477,6 +501,17 @@ fn invalid_sidecars_are_never_replaced_or_skipped() {
         );
         assert!(!root.join("assets/first.png.meta").exists());
     }
+    write(
+        root,
+        "assets/second.png.meta",
+        fixture_meta("nara.image").replace(FIXTURE_ID, "0193a100-1111-7000-8000-000000000002"),
+    );
+    let error = source.open_verified_asset(id).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "sidecar identity changed since discovery"
+    );
     assert!(matches!(
         AssetMeta::from_ron(fixture_meta("not an importer")),
         Err(AssetMetaError::InvalidImporter)

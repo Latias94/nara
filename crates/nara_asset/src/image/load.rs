@@ -11,8 +11,7 @@ use crate::{
     AddAssetError, AssetPathError, AssetServer, AssetSourcePath, AssetStates, Assets, Handle,
 };
 
-use super::decode::MAX_PNG_BYTES;
-use super::{ImageAsset, ImageColorSpace, ImageDecodeError};
+use super::{ImageAsset, ImageColorSpace, ImageDecodeError, MAX_PNG_BYTES};
 
 /// The directory for native `load_image` calls. The default is `assets` in the current directory.
 #[derive(Debug, Resource)]

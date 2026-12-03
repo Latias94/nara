@@ -18,6 +18,7 @@ editor-play = [
     "dep:nara_asset",
     "dep:nara_import_baozi",
     "nara/asset-image-import",
+    "nara/audio-authoring",
     "nara/nav-bake",
     "nara/scene-cook",
 ]

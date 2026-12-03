@@ -201,6 +201,7 @@ shader-wesl = ["dep:nara_render_core", "nara_render_core/shader-wesl", "nara_ren
 shader-authoring = ["shader-wesl", "nara_render_core/authoring", "nara_render_core/material"]
 desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_core?/winit"]
 audio = ["runtime-core", "dep:nara_audio"]
+audio-authoring = ["audio", "nara_audio/authoring"]
 audio-device = ["audio", "nara_audio/device"]
 audio-pipewire = ["audio-device", "nara_audio/pipewire"]
 physics-2d = ["runtime-2d", "dep:nara_physics2d"]

@@ -53,7 +53,6 @@ serde = [
 ]
 image = ["nara_render_core/image"]
 image-runtime = ["image", "runtime", "nara_render_core/image-runtime"]
-image-import = ["image-runtime", "nara_render_core/image-import"]
 render-prepare = ["image", "nara_render_core/render-prepare"]
 material = ["image", "dep:naga", "dep:nara_ecs", "dep:uuid", "nara_render_core/material"]
 material-authoring = ["material", "dep:ron", "dep:serde", "nara_asset/authoring", "nara_render_core/authoring"]

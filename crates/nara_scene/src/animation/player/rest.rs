@@ -70,7 +70,7 @@ pub(in crate::animation) fn read_registered_rest(
     path: &ComponentFieldPath,
     authored: &KeyframeValue,
 ) -> Result<Option<KeyframeValue>, PropertyAnimationError> {
-    let Some(PropertyApplier::Prepared {
+    let Some(PropertyApplier {
         read_rest: Some(read),
         ..
     }) = world

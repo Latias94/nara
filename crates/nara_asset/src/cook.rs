@@ -7,10 +7,32 @@ pub use crate::image::{ImageImportError, ImageImportFilter, ImageImportSettings}
 #[cfg(any(unix, windows))]
 pub use cache::{ImportCache, ImportCacheError, ImportCacheKey};
 
-use crate::{AssetMeta, image::decode_png_source};
+use crate::{
+    AssetMeta, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
+    image::{MAX_PNG_BYTES, decode_png_source},
+    meta::IMAGE_IMPORTER,
+};
 
 /// Version of the PNG-to-NIMG importer, for cache keys.
 pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.png-rgba8.v1";
+
+/// Registers the built-in PNG-to-NIMG importer.
+pub fn register_png_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
+    importers.register_limited_path_independent_adapter(
+        IMAGE_IMPORTER,
+        IMAGE_IMPORTER_VERSION,
+        MAX_PNG_BYTES,
+        |bytes, context| {
+            let cooked = cook_png(bytes, context.meta()).map_err(ImportError::adapter)?;
+            Ok(ImportedBundle::primary_only(
+                context.source_id(),
+                NpakEntryKind::Image,
+                cooked,
+                Vec::new(),
+            ))
+        },
+    )
+}
 
 /// Decodes source PNG bytes and encodes base pixels and any generated mips as NIMG.
 pub fn cook_png(source: &[u8], meta: &AssetMeta) -> Result<Vec<u8>, ImageImportError> {

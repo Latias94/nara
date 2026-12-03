@@ -4,13 +4,11 @@ use nara::{
     app::App,
     asset::{
         AssetLoadError, AssetMeta, AssetPath, AssetPathScope, AssetProductRef, AssetScanMode,
-        AssetSourcePath, ImportContext, ImportError, ImportedBundle, ImporterRegistry,
-        NpakEntryKind, ProjectAssetDatabase, RuntimeAssetBackend, RuntimeAssetMode,
-        RuntimeAssetPayload, RuntimeAssetSource,
-        cooked::MAX_NPAK_ENTRY_BYTES,
+        AssetSourcePath, ImportContext, ImporterRegistry, NpakEntryKind, ProjectAssetDatabase,
+        RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
         source::{MemoryAssetSource, ProjectAssetSource, asset_id_path},
     },
-    audio::{NAUD_HEADER_BYTES, cook_audio},
+    audio::register_audio_importer,
     core::{AssetId, vfs::DirAssetSource},
     ecs::World,
     nav::bake::{MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides},
@@ -22,7 +20,7 @@ use nara::{
     },
     winit::supervised::{SupervisedPlayHooks, run_supervised_play},
 };
-use nara_asset::cook::{IMAGE_IMPORTER_VERSION, cook_png};
+use nara_asset::{cook::register_png_importer, register_raw_importer};
 
 use crate::{GameResult, drone::VAULT_NAV, simulation::VAULT_SCENE};
 
@@ -153,47 +151,9 @@ pub(super) fn mount_snapshot(
 fn open_project_assets(project: &Path) -> GameResult<RuntimeAssetSource> {
     let mut importers = ImporterRegistry::new();
     nara_import_baozi::register(&mut importers)?;
-    importers.register_limited_path_independent_adapter(
-        "nara.image",
-        IMAGE_IMPORTER_VERSION,
-        16 * 1024 * 1024,
-        |bytes, context| {
-            let cooked = cook_png(bytes, context.meta()).map_err(ImportError::adapter)?;
-            Ok(ImportedBundle::primary_only(
-                context.source_id(),
-                NpakEntryKind::Image,
-                cooked,
-                Vec::new(),
-            ))
-        },
-    )?;
-    importers.register_limited_path_independent_adapter(
-        "nara.audio",
-        "nara.audio.naud.v1",
-        MAX_NPAK_ENTRY_BYTES - NAUD_HEADER_BYTES,
-        |bytes, context| {
-            let cooked = cook_audio(bytes).map_err(ImportError::adapter)?;
-            Ok(ImportedBundle::primary_only(
-                context.source_id(),
-                NpakEntryKind::Audio,
-                cooked,
-                Vec::new(),
-            ))
-        },
-    )?;
-    importers.register_limited_path_independent_adapter(
-        "nara.raw",
-        "nara.raw.v1",
-        MAX_NPAK_ENTRY_BYTES,
-        |bytes, context| {
-            Ok(ImportedBundle::primary_only(
-                context.source_id(),
-                NpakEntryKind::Raw,
-                bytes.to_vec(),
-                Vec::new(),
-            ))
-        },
-    )?;
+    register_png_importer(&mut importers)?;
+    register_audio_importer(&mut importers)?;
+    register_raw_importer(&mut importers)?;
     Ok(RuntimeAssetSource::from_project_dir_with_importers(
         project,
         "assets",

@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -16,12 +16,12 @@ use crate::{
     ProjectAssetDatabase, StableAssetId,
     meta::{
         FRET_ATLAS_IMPORTER, FRET_DOCUMENT_IMPORTER, FRET_SHADER_IMPORTER, IMAGE_IMPORTER,
-        MATERIAL_IMPORTER, MAX_META_BYTES, MODEL_IMPORTER, NAV_MESH_IMPORTER,
-        POST_PROCESS_SHADER_IMPORTER, PREFAB_IMPORTER, PROPERTY_ANIMATION_IMPORTER, RAW_IMPORTER,
-        SCENE_IMPORTER, SHADER_IMPORTER, SPRITE_ANIMATION_IMPORTER, TILESET_IMPORTER,
-        WESL_SHADER_IMPORTER,
+        MATERIAL_IMPORTER, MODEL_IMPORTER, NAV_MESH_IMPORTER, POST_PROCESS_SHADER_IMPORTER,
+        PREFAB_IMPORTER, PROPERTY_ANIMATION_IMPORTER, RAW_IMPORTER, SCENE_IMPORTER,
+        SHADER_IMPORTER, SPRITE_ANIMATION_IMPORTER, TILESET_IMPORTER, WESL_SHADER_IMPORTER,
     },
     model::is_model_extension,
+    source::{ReadMetaError, read_meta},
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -431,24 +431,18 @@ fn read_sidecar(source: &DirAssetSource, path: &VfsPath) -> Result<AssetMeta, As
     if !is_regular_file(&metadata) {
         return Err(invalid_entry(native, "expected a regular asset sidecar"));
     }
-    let mut bytes = Vec::new();
-    source
-        .open(path)
-        .map_err(io)?
-        .take(MAX_META_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io)?;
-    let parse = || {
-        if bytes.len() > MAX_META_BYTES {
-            return Err(AssetMetaError::TooLarge);
+    let error = match read_meta(source.open(path).map_err(io)?) {
+        Ok(meta) => return Ok(meta),
+        Err(ReadMetaError::Read(error)) if error.kind() == io::ErrorKind::FileTooLarge => {
+            AssetMetaError::TooLarge
         }
-        let text =
-            String::from_utf8(bytes).map_err(|error| AssetMetaError::Utf8(error.utf8_error()))?;
-        AssetMeta::from_ron(text)
+        Err(ReadMetaError::Read(error)) => return Err(io(error)),
+        Err(ReadMetaError::Utf8(error)) => AssetMetaError::Utf8(error.utf8_error()),
+        Err(ReadMetaError::Parse(error)) => error,
     };
-    parse().map_err(|source| AssetScanError::InvalidSidecar {
+    Err(AssetScanError::InvalidSidecar {
         path: path.clone(),
-        source,
+        source: error,
     })
 }
 

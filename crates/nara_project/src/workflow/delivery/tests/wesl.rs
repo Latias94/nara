@@ -9,8 +9,8 @@ use nara_render_2d::material::SpriteMaterialAsset;
 use nara_render_core::shader::{PostProcessShaderLoader, wesl_library_fingerprint};
 
 use super::{
-    DeliveryError, MATERIAL, ProjectTrust, SHADER, cook_project, cook_project_with_importers,
-    default_importers, export_project, fixture,
+    DeliveryError, ExportTarget, MATERIAL, ProjectTrust, SHADER, cook_project,
+    cook_project_with_importers, default_importers, export_project_for_target, fixture,
 };
 
 const POST_SHADER: &str = "0193a100-1111-7000-8000-000000000007";
@@ -276,9 +276,10 @@ fn wesl_type_errors_keep_the_last_archive_and_abort_export_before_building() {
     )
     .unwrap();
     let output = project.join("export");
-    let error = export_project(
+    let error = export_project_for_target(
         project,
         &output,
+        ExportTarget::Host,
         ProjectTrust::Trusted,
         || false,
         |_| {

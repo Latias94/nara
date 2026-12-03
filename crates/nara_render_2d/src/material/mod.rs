@@ -51,6 +51,12 @@ pub use shader_import::register_wesl_importers;
 #[cfg(feature = "material")]
 pub use sprite_asset::{SpriteMaterialAsset, SpriteMaterialAssetError};
 
+#[cfg(feature = "material")]
+fn hash_string(hasher: &mut blake3::Hasher, value: &str) {
+    hasher.update(&(value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
 #[doc(hidden)]
 #[cfg(feature = "material")]
 pub mod __macro_support {

@@ -590,14 +590,7 @@ fn prepare(
         },
     );
     scratch.poses.recycle(pose);
-    let writes = writes
-        .map_err(|error| match error {
-            PropertyAnimationError::UnpreparedBlendApplier(component) => {
-                AnimationGraphError::CustomPropertyWriter(component)
-            }
-            error => error.into(),
-        })?
-        .ok_or(EvalError::Pending)?;
+    let writes = writes?.ok_or(EvalError::Pending)?;
     Ok(PreparedTick {
         graph: graph.clone(),
         motion,

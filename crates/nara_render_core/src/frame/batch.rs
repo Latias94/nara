@@ -53,10 +53,6 @@ impl RenderImageTargets {
             self.dependencies.push(dependency);
         }
     }
-
-    pub fn remove_dependency(&mut self, dependency: RenderTargetDependency) {
-        self.dependencies.retain(|entry| *entry != dependency);
-    }
 }
 
 /// Immutable destinations and their execution order for one render submission.

@@ -92,9 +92,9 @@ A `StateMachineNode` uses typed parameter conditions, optional exit times, and t
 between its named states. An interrupted fade starts from the current blend. Each state machine
 can use an armed trigger once during the update. The player clears it when the update commits.
 
-Graph playback stages Schema-backed fields and registered prepared writers as one transaction.
-An immediate custom property writer causes a `CustomPropertyWriter` error. Convert such a field
-to a Schema component or register a prepared writer to drive it from a graph.
+Both animation players stage Schema-backed fields and registered prepared writers as one
+transaction. Playback commits the writes, advances its clock and emits markers when the sample
+is ready.
 Use `register_prepared_with_rest` for a custom property that needs partial override, additive
 blending, or restoration when its layer stops writing.
 

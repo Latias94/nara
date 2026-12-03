@@ -1,13 +1,13 @@
-#[cfg(feature = "authoring")]
-use std::io::Read;
 use std::{fs::File, io};
+#[cfg(feature = "authoring")]
+use std::{io::Read, string::FromUtf8Error};
 
 use nara_core::vfs::DirAssetSource;
 
 use crate::{AssetRecord, ProjectAssetDatabase, StableAssetId};
 
 #[cfg(feature = "authoring")]
-use crate::{AssetMeta, meta::MAX_META_BYTES};
+use crate::{AssetMeta, AssetMetaError, meta::MAX_META_BYTES};
 
 #[cfg(feature = "authoring")]
 use super::SourceDirectory;
@@ -98,9 +98,11 @@ impl ProjectAssetSource<'_> {
     }
 
     pub(crate) fn read_indexed_meta(sidecar: File, id: StableAssetId) -> io::Result<AssetMeta> {
-        let bytes = read_bounded(sidecar, MAX_META_BYTES as u64)?;
-        let text = String::from_utf8(bytes).map_err(io::Error::other)?;
-        let meta = AssetMeta::from_ron(text).map_err(io::Error::other)?;
+        let meta = read_meta(sidecar).map_err(|error| match error {
+            ReadMetaError::Read(error) => error,
+            ReadMetaError::Utf8(error) => io::Error::other(error),
+            ReadMetaError::Parse(error) => io::Error::other(error),
+        })?;
         if meta.id() != id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -136,6 +138,20 @@ impl AssetSource for ProjectAssetSource<'_> {
         paths.sort_unstable();
         Ok(paths)
     }
+}
+
+#[cfg(feature = "authoring")]
+pub(crate) enum ReadMetaError {
+    Read(io::Error),
+    Utf8(FromUtf8Error),
+    Parse(AssetMetaError),
+}
+
+#[cfg(feature = "authoring")]
+pub(crate) fn read_meta(sidecar: File) -> Result<AssetMeta, ReadMetaError> {
+    let bytes = read_bounded(sidecar, MAX_META_BYTES as u64).map_err(ReadMetaError::Read)?;
+    let text = String::from_utf8(bytes).map_err(ReadMetaError::Utf8)?;
+    AssetMeta::from_ron(text).map_err(ReadMetaError::Parse)
 }
 
 #[cfg(feature = "authoring")]

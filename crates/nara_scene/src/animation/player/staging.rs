@@ -65,8 +65,8 @@ impl<'a> PropertyBatch<'a> {
         applier: Option<PropertyApplier>,
     ) -> Result<bool, PropertyAnimationError> {
         let (component, path, value) = (sample.component, sample.path, sample.value.as_ref());
-        if let Some(PropertyApplier::Prepared { prepare, .. }) = applier {
-            let result = prepare(world, entity, path, value)?;
+        if let Some(applier) = applier {
+            let result = (applier.prepare)(world, entity, path, value)?;
             if !matches!(result, PreparedPropertyWrite::Unhandled) {
                 return Ok(self.push_prepared(result));
             }
@@ -128,13 +128,5 @@ impl<'a> PropertyBatch<'a> {
 
     pub(super) fn into_writes(self) -> Vec<CommitProperty> {
         self.writes
-    }
-
-    pub(super) fn commit_and_clear(&mut self, world: &mut World) {
-        for write in self.writes.drain(..) {
-            write.commit(world);
-        }
-        self.schema.clear();
-        self.morph_slots.clear();
     }
 }

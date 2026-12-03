@@ -266,8 +266,6 @@ pub enum PropertyAnimationError {
     EmptyBlend,
     #[error("positive animation blend entries must use distinct clips")]
     DuplicateBlendClip,
-    #[error("animation blending requires a prepared property applier for '{0}'")]
-    UnpreparedBlendApplier(ComponentTypeId),
     #[error("the animation target {0} is absent from this scene instance")]
     MissingTarget(EntityUuid),
     #[error("the animation target does not have component '{0}'")]
@@ -481,33 +479,13 @@ fn resident_clip(
         .filter(|&handle| assets.get(handle).is_some())
 }
 
-/// The result of a custom writer, which can leave an unhandled field to the scene Schema.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PropertyWrite {
-    Applied,
-    /// The target is valid but has not been hydrated yet. Playback will retry.
-    Waiting,
-    Unhandled,
-}
-
-/// Typed animation field writer, registered under a stable component ID.
-/// A sample that uses custom writers applies tracks in order, so callbacks can observe earlier
-/// writes. Returning `Waiting` stops the sample at that track. Earlier writes remain visible and
-/// must be safe to retry. Time and events commit after every track succeeds.
-pub type ApplyProperty = fn(
-    &mut World,
-    Entity,
-    &ComponentFieldPath,
-    &KeyframeValue,
-) -> Result<PropertyWrite, PropertyAnimationError>;
-
 /// The result of preparing a typed property write against an immutable world.
 pub enum PreparedPropertyWrite {
     /// A validated write that only updates the addressed property.
     Ready(CommitCallback),
     /// The addressed property already has the requested value.
     Unchanged,
-    /// The target component has yet to hydrate.
+    /// The target component has yet to hydrate. Playback can retry the sample before committing it.
     Waiting,
     /// The field is left to the scene Schema.
     Unhandled,
@@ -537,14 +515,11 @@ pub type ReadPropertyRest = fn(
 ) -> Result<Option<KeyframeValue>, PropertyAnimationError>;
 
 #[derive(Clone, Copy)]
-enum PropertyApplier {
-    Custom(ApplyProperty),
-    Prepared {
-        prepare: PrepareProperty,
-        validate: ValidateProperty,
-        read_rest: Option<ReadPropertyRest>,
-        native_transform: bool,
-    },
+struct PropertyApplier {
+    prepare: PrepareProperty,
+    validate: ValidateProperty,
+    read_rest: Option<ReadPropertyRest>,
+    native_transform: bool,
 }
 
 /// Typed field writers registered by runtime plugins. Writers borrow existing track values.
@@ -564,7 +539,7 @@ impl Default for PropertyAppliers {
         let mut writers = Self(HashMap::new());
         writers.0.insert(
             Transform2d::COMPONENT_ID,
-            PropertyApplier::Prepared {
+            PropertyApplier {
                 prepare: transform_property,
                 validate: |row, path, value| {
                     validate_typed_property::<Transform2d>(
@@ -596,10 +571,6 @@ impl Default for PropertyAppliers {
 }
 
 impl PropertyAppliers {
-    pub fn register(&mut self, component: &'static str, write: ApplyProperty) {
-        self.0.insert(component, PropertyApplier::Custom(write));
-    }
-
     /// Registers a side-effect-free preparer and a validator for a decoded scene row.
     /// The validator returns `false` for paths handled by the scene Schema.
     pub fn register_prepared(
@@ -610,7 +581,7 @@ impl PropertyAppliers {
     ) {
         self.0.insert(
             component,
-            PropertyApplier::Prepared {
+            PropertyApplier {
                 prepare,
                 validate,
                 read_rest: None,
@@ -630,7 +601,7 @@ impl PropertyAppliers {
     ) {
         self.0.insert(
             component,
-            PropertyApplier::Prepared {
+            PropertyApplier {
                 prepare,
                 validate,
                 read_rest: Some(read_rest),
@@ -644,15 +615,8 @@ impl PropertyAppliers {
     }
 
     pub(super) fn has_transform_override(&self, component: &ComponentTypeId) -> bool {
-        self.get(component).is_some_and(|applier| {
-            !matches!(
-                applier,
-                PropertyApplier::Prepared {
-                    native_transform: true,
-                    ..
-                }
-            )
-        })
+        self.get(component)
+            .is_some_and(|applier| !applier.native_transform)
     }
 }
 
@@ -660,8 +624,6 @@ impl PropertyAppliers {
 pub const SPRITE_COMPONENT_ID: &str = "nara.Sprite";
 
 /// Validates every track target and keyframe against decoded scene rows before publishing a clip.
-/// Custom `ApplyProperty` writers check their fields at runtime. Their target rows are still
-/// resolved and checked here.
 pub fn validate_prepared_animation(
     scene: &PreparedScene<'_>,
     owner: EntityUuid,
@@ -681,14 +643,10 @@ pub fn validate_prepared_animation(
             })
             .transpose()?;
         let target = target.as_ref().unwrap_or(&owner);
-        let validate = match appliers.get(&track.component) {
-            Some(PropertyApplier::Custom(_)) => continue,
-            Some(PropertyApplier::Prepared { validate, .. }) => Some(validate),
-            None => None,
-        };
+        let applier = appliers.get(&track.component);
         for keyframe in track.keyframes() {
-            if let Some(validate) = validate
-                && validate(target, &track.path, &keyframe.value)?
+            if let Some(applier) = applier
+                && (applier.validate)(target, &track.path, &keyframe.value)?
             {
                 continue;
             }
@@ -741,63 +699,22 @@ pub(super) fn apply_sample<'a>(
     owner: Entity,
     samples: impl Iterator<Item = PropertySample<'a>>,
 ) -> Result<bool, PropertyAnimationError> {
-    let samples: Vec<_> = samples.collect();
-    let has_custom = world
-        .get_resource::<PropertyAppliers>()
-        .is_some_and(|appliers| {
-            samples.iter().any(|sample| {
-                matches!(
-                    appliers.get(sample.component),
-                    Some(PropertyApplier::Custom(_))
-                )
-            })
-        });
-    apply_properties(
-        world,
-        samples.into_iter(),
-        has_custom,
-        |world, target| match target {
-            Some(id) => scene_target(world, owner, id).map(|(_, entity)| Some(entity)),
-            None => Ok(world.get_entity(owner).ok().map(|_| owner)),
-        },
-    )
+    apply_properties(world, samples, |world, target| match target {
+        Some(id) => scene_target(world, owner, id).map(|(_, entity)| Some(entity)),
+        None => Ok(world.get_entity(owner).ok().map(|_| owner)),
+    })
 }
 
 fn apply_properties<'a, T: Copy>(
     world: &mut World,
     samples: impl Iterator<Item = PropertySample<'a, T>>,
-    immediate: bool,
     resolve_target: impl Fn(&World, T) -> Result<Option<Entity>, PropertyAnimationError>,
 ) -> Result<bool, PropertyAnimationError> {
-    if !immediate {
-        let Some(writes) = stage_properties(world, samples, resolve_target, |_| false)? else {
-            return Ok(false);
-        };
-        for write in writes {
-            write.commit(world);
-        }
-        return Ok(true);
-    }
-    let mut staged = PropertyBatch::default();
-    for sample in samples {
-        let Some(target) = resolve_target(world, sample.target)? else {
-            return Ok(false);
-        };
-        // Custom callbacks can change components and registered writers between tracks.
-        let applier = world
-            .get_resource::<PropertyAppliers>()
-            .and_then(|appliers| appliers.get(sample.component));
-        if let Some(PropertyApplier::Custom(write)) = applier {
-            match write(world, target, sample.path, sample.value.as_ref())? {
-                PropertyWrite::Applied => continue,
-                PropertyWrite::Waiting => return Ok(false),
-                PropertyWrite::Unhandled => {}
-            }
-        }
-        if !staged.stage(world, target, &sample, applier)? {
-            return Ok(false);
-        }
-        staged.commit_and_clear(world);
+    let Some(writes) = stage_properties(world, samples, resolve_target, |_| false)? else {
+        return Ok(false);
+    };
+    for write in writes {
+        write.commit(world);
     }
     Ok(true)
 }
@@ -815,11 +732,6 @@ pub(super) fn stage_properties<'a, T: Copy>(
             return Ok(None);
         };
         let applier = appliers.and_then(|appliers| appliers.get(sample.component));
-        if matches!(applier, Some(PropertyApplier::Custom(_))) {
-            return Err(PropertyAnimationError::UnpreparedBlendApplier(
-                sample.component.clone(),
-            ));
-        }
         if !staged.stage(world, target, &sample, applier)? && !skip_waiting(sample.target) {
             return Ok(None);
         }

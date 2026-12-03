@@ -50,13 +50,6 @@ pub struct ExtractedSprite {
     pub world_sort_y: f32,
 }
 
-impl ExtractedSprite {
-    #[must_use]
-    pub fn is_textured(&self) -> bool {
-        self.material.image.is_some()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExtractedSpriteMaterial {
     pub image: Option<Handle<ImageAsset>>,

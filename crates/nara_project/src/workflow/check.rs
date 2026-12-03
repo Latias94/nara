@@ -48,31 +48,9 @@ pub enum ProjectCheckError {
     },
 }
 
-/// Validates the project manifests and discovers asset sidecars without running project code.
-pub fn check_project(project_dir: &Path) -> Result<ProjectManifest, ProjectCheckError> {
-    scan_project(project_dir).map(|(manifest, _, _)| manifest)
-}
-
-/// Checks manifests and sidecars, then reports diagnostics for models with authored import settings.
-pub fn check_project_with_diagnostics(
-    project_dir: &Path,
-) -> Result<Vec<Diagnostic>, ProjectCheckError> {
-    let (_, _root, _database) = scan_project(project_dir)?;
-    #[cfg(feature = "baozi-importer")]
-    {
-        Ok(super::inspect::model::check_settings(
-            project_dir,
-            &_root,
-            &_database,
-        )?)
-    }
-    #[cfg(not(feature = "baozi-importer"))]
-    Ok(Vec::new())
-}
-
-fn scan_project(
-    project_dir: &Path,
-) -> Result<(ProjectManifest, AssetSourcePath, ProjectAssetDatabase), ProjectCheckError> {
+/// Checks project manifests, discovers asset sidecars, and reports authored import diagnostics.
+/// The check does not run project code.
+pub fn check_project(project_dir: &Path) -> Result<Vec<Diagnostic>, ProjectCheckError> {
     let manifest = read_project_manifest(project_dir)?;
     CargoPackage::read(project_dir)?;
     let root = AssetSourcePath::new(manifest.paths.assets.as_str())
@@ -102,7 +80,16 @@ fn scan_project(
             id: record.stable_id(),
         });
     }
-    Ok((manifest, root, database))
+    #[cfg(feature = "baozi-importer")]
+    {
+        Ok(super::inspect::model::check_settings(
+            project_dir,
+            &root,
+            &database,
+        )?)
+    }
+    #[cfg(not(feature = "baozi-importer"))]
+    Ok(Vec::new())
 }
 
 /// Reads the tooling metadata in `nara.toml` without running project code.

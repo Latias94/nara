@@ -10,8 +10,8 @@ use nara_reflect::{
 
 use super::{
     AnimationPlayer, AnimationPlugin, KeyframeValue, MarkerBudget, MorphWeights3d,
-    PropertyAnimationClip, PropertyAnimationError, PropertyAppliers, PropertyMarker,
-    PropertyPlaybackMode, PropertySample, PropertyWrite, Transform2d, Transform3d,
+    PreparedPropertyWrite, PropertyAnimationClip, PropertyAnimationError, PropertyAppliers,
+    PropertyMarker, PropertyPlaybackMode, PropertySample, Transform2d, Transform3d,
     read_rest_property, read_transform3d_rest, scan_markers, stage_properties, visit_markers,
 };
 use crate::{
@@ -140,15 +140,17 @@ fn cancelled_rotation_sum_keeps_the_first_sample() {
 fn redirect_before_the_destination_contributes_resumes_the_sole_clip() {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    world.resource_mut::<PropertyAppliers>().register(
+    world.resource_mut::<PropertyAppliers>().register_prepared(
         Transform2d::COMPONENT_ID,
-        |world, entity, path, value| {
-            let KeyframeValue::F32(x) = value else {
+        |_, entity, path, value| {
+            let KeyframeValue::F32(x) = *value else {
                 return Err(PropertyAnimationError::WrongValue(path.clone()));
             };
-            world.get_mut::<Transform2d>(entity).unwrap().translation.x = *x;
-            Ok(PropertyWrite::Applied)
+            Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
+                world.get_mut::<Transform2d>(entity).unwrap().translation.x = x;
+            })))
         },
+        |_, _, _| Ok(true),
     );
     let movement = |start| {
         clip(vec![track(

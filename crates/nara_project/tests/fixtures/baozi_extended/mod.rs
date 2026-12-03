@@ -4,7 +4,7 @@ use nara_asset::model::{
     ModelCameraProjection, ModelLightKind, MorphDelta3d, ShadingModel3d, TextureUvSet,
 };
 use nara_core::Vec2;
-use nara_project::workflow::delivery::export_project;
+use nara_project::workflow::delivery::{ExportTarget, export_project_for_target};
 use nara_reflect::ComponentFieldPathSegment;
 
 use super::*;
@@ -165,9 +165,10 @@ path = "src/main.rs"
     fs::create_dir(root.join("src")).unwrap();
     fs::write(root.join("src/main.rs"), include_str!("export_game.txt")).unwrap();
     fs::copy(checkout.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
-    let report = export_project(
+    let report = export_project_for_target(
         &root,
         &output,
+        ExportTarget::Host,
         ProjectTrust::Trusted,
         || false,
         |event| eprintln!("{event:?}"),

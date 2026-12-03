@@ -5,21 +5,18 @@ use std::sync::Arc;
 
 use naga::valid::ModuleInfo;
 use naga::{AddressSpace, ImageClass, ImageDimension, ScalarKind, ShaderStage, TypeInner};
+use nara_render_core::material::MaterialParameterKind;
 use nara_render_core::material::shader::{
     SourceByteCount, has_exact_entry_points, parameter_kind, parse_wgsl,
     validate_parameter_uniform, validate_wgsl, wgsl_type, write_parameter_uniform,
 };
-use nara_render_core::material::{
-    MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_UNIFORM_BYTES, MaterialParameterKind,
-};
 #[cfg(feature = "shader-wesl")]
 use nara_render_core::shader::LoweredWesl;
 
-use crate::material::{
+use super::{
     AlphaMode2d,
-    declaration::{
-        MATERIAL_BIND_GROUP, MATERIAL_UNIFORM_BINDING, MAX_MATERIAL_TEXTURES, Material2dDeclaration,
-    },
+    declaration::{MATERIAL_BIND_GROUP, MATERIAL_UNIFORM_BINDING, Material2dDeclaration},
+    hash_string,
 };
 
 #[doc(hidden)]
@@ -169,12 +166,6 @@ impl MaterialShaderArtifact {
         if source.trim().is_empty() {
             return Err(MaterialShaderError::EmptySource);
         }
-        if declaration.version() == 0 {
-            return Err(MaterialShaderError::Interface(
-                "material declaration version must be greater than zero".to_owned(),
-            ));
-        }
-        validate_declaration_bounds(declaration)?;
         let mut counter = SourceByteCount::new(MAX_SOURCE_BYTES);
         write_shader(&mut counter, declaration, source).map_err(|_| {
             MaterialShaderError::SourceLimit(format!(
@@ -265,43 +256,6 @@ pub enum MaterialShaderError {
     /// The actual module did not match the declared stock material contract.
     #[error("material WGSL interface mismatch: {0}")]
     Interface(String),
-}
-
-fn validate_declaration_bounds(
-    declaration: &Material2dDeclaration,
-) -> Result<(), MaterialShaderError> {
-    let layout = declaration.parameters();
-    if layout.fields().is_empty() || layout.fields().len() > MAX_MATERIAL_PARAMETERS {
-        return Err(MaterialShaderError::Interface(
-            "material uniform requires 1 through 32 fields".to_owned(),
-        ));
-    }
-    if layout.byte_size() == 0 || layout.byte_size() > MAX_MATERIAL_UNIFORM_BYTES {
-        return Err(MaterialShaderError::Interface(
-            "material uniform requires 1 through 65536 bytes".to_owned(),
-        ));
-    }
-    if declaration.textures().len() > MAX_MATERIAL_TEXTURES {
-        return Err(MaterialShaderError::Interface(
-            "material permits at most eight additional textures".to_owned(),
-        ));
-    }
-    let mut bindings = 0_u16;
-    for texture in declaration.textures() {
-        if !(1..=MAX_MATERIAL_TEXTURES as u32).contains(&texture.binding()) {
-            return Err(MaterialShaderError::Interface(
-                "material texture bindings must be 1 through 8".to_owned(),
-            ));
-        }
-        let bit = 1_u16 << texture.binding();
-        if bindings & bit != 0 {
-            return Err(MaterialShaderError::Interface(
-                "material texture bindings must be unique".to_owned(),
-            ));
-        }
-        bindings |= bit;
-    }
-    Ok(())
 }
 
 fn write_shader(
@@ -798,11 +752,6 @@ fn hash_binding(
         }
     }
     Ok(())
-}
-
-fn hash_string(hasher: &mut blake3::Hasher, value: &str) {
-    hasher.update(&(value.len() as u64).to_le_bytes());
-    hasher.update(value.as_bytes());
 }
 
 #[cfg(test)]

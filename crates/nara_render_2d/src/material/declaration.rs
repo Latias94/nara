@@ -7,7 +7,7 @@ use nara_render_core::material::{
     validate_id, validate_name,
 };
 
-use crate::material::AlphaMode2d;
+use super::{AlphaMode2d, hash_string};
 
 /// The bind group reserved for a material's uniform and additional textures.
 pub const MATERIAL_BIND_GROUP: u32 = 1;
@@ -247,11 +247,6 @@ impl Material2dDeclaration {
         }
         *hasher.finalize().as_bytes()
     }
-}
-
-fn hash_string(hasher: &mut blake3::Hasher, value: &str) {
-    hasher.update(&(value.len() as u64).to_le_bytes());
-    hasher.update(value.as_bytes());
 }
 
 fn hash_kind(hasher: &mut blake3::Hasher, kind: MaterialParameterKind) {

@@ -36,6 +36,8 @@ pub use source_import::{
 const MAX_IMPORT_DIMENSION: u32 = 16_384;
 #[cfg(any(feature = "cooked", feature = "image-import", feature = "mip-bake"))]
 const MAX_IMPORT_PIXELS: u64 = 16_777_216;
+#[cfg(any(feature = "image-import", feature = "cook"))]
+pub(crate) const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

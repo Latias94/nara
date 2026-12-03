@@ -1131,39 +1131,6 @@ fn additive_scale_blends_magnitudes_without_flipping_the_base() {
 }
 
 #[test]
-fn graph_refuses_an_immediate_writer_before_invoking_it() {
-    let mut app = app();
-    let world = app.world_mut().unwrap();
-    world
-        .resource_mut::<PropertyAppliers>()
-        .register("test.Immediate", |_, _, _, _| {
-            panic!("graph called a nontransactional writer")
-        });
-    let immediate = PropertyTrack::new(
-        None,
-        ComponentTypeId::new("test.Immediate"),
-        "value".parse().unwrap(),
-        vec![PropertyKeyframe::new(
-            Duration::ZERO,
-            Value::F32(1.0),
-            Easing::Linear,
-        )],
-    )
-    .unwrap();
-    let clip = once(world, 100, [translation(None, [(0, Vec3::X)]), immediate]);
-    let graph = graph(world, clip, []);
-    let owner = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
-        .id();
-
-    app.step_fixed(ms(10)).unwrap();
-    assert!(
-        matches!(player(&app, owner).error(), Some(AnimationGraphError::CustomPropertyWriter(id)) if id.as_str() == "test.Immediate")
-    );
-    assert_eq!(pose(&app, owner), Transform3d::IDENTITY);
-}
-
-#[test]
 fn state_machine_uses_earliest_exit_then_declaration_order_and_advances_the_fade_remainder() {
     let mut app = app();
     let world = app.world_mut().unwrap();

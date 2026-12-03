@@ -18,7 +18,10 @@ use nara_core::{Affine3A, Vec2, Vec3};
 use nara_project::play::BuildEvent;
 use nara_project::workflow::{
     ProjectTrust,
-    delivery::{cook_project_with_importers, default_importers, export_project_with_importers},
+    delivery::{
+        ExportTarget, cook_project_with_importers, default_importers,
+        export_project_for_target_with_importers,
+    },
 };
 use nara_reflect::{ComponentFieldPath, ComponentTypeId};
 use nara_scene::animation::{
@@ -64,9 +67,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     importers.register_limited_path_independent_adapter(IMPORTER, "3", 4096, import_quad)?;
     if export {
         pbr_fixture_manifest::write(project.path(), &["render-2d", "scene-cooked"])?;
-        let report = export_project_with_importers(
+        let report = export_project_for_target_with_importers(
             project.path(),
             &destination,
+            ExportTarget::Host,
             ProjectTrust::Trusted,
             importers,
             || false,

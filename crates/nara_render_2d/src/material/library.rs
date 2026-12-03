@@ -181,32 +181,6 @@ impl Material2dGeneration {
         }
     }
 
-    /// Compiles an ordered set of actual caller-read inputs without publishing a current value.
-    pub fn from_shader_inputs(
-        declaration: Material2dDeclaration,
-        inputs: Vec<(AssetPath, Arc<str>)>,
-    ) -> Result<Self, MaterialUpdateError> {
-        if inputs.is_empty() || inputs.len() > MAX_INPUTS {
-            return Err(MaterialUpdateError::SourceLimit);
-        }
-        inputs
-            .iter()
-            .try_fold(inputs.len(), |bytes, (_, source)| {
-                bytes
-                    .checked_add(source.len())
-                    .filter(|bytes| *bytes <= MAX_SOURCE_BYTES)
-            })
-            .ok_or(MaterialUpdateError::SourceLimit)?;
-        let paths: Vec<_> = inputs.iter().map(|(path, _)| path.clone()).collect();
-        validate_paths(&paths)?;
-        let inputs = inputs
-            .into_iter()
-            .map(|(path, source)| MaterialShaderInput::new(path.clone(), source))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        compile_inputs(0, Arc::new(declaration.clone()), inputs)
-    }
-
     #[must_use]
     pub fn sequence(&self) -> u64 {
         self.inner.sequence

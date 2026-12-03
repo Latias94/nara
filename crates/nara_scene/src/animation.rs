@@ -13,9 +13,8 @@ pub use clip::*;
 #[cfg(feature = "runtime")]
 pub use player::{
     AnimationClock, AnimationHydrationSet, AnimationPlayer, AnimationPlugin, AnimationSet,
-    ApplyProperty, PreparedPropertyWrite, PropertyAnimationError, PropertyAnimationEvent,
-    PropertyAppliers, PropertyWrite, ReadPropertyRest, SPRITE_COMPONENT_ID,
-    validate_prepared_animation, validate_schema_keyframe,
+    PreparedPropertyWrite, PropertyAnimationError, PropertyAnimationEvent, PropertyAppliers,
+    ReadPropertyRest, SPRITE_COMPONENT_ID, validate_prepared_animation, validate_schema_keyframe,
 };
 pub use targets::AnimationTargetBindings;
 #[cfg(feature = "runtime")]
