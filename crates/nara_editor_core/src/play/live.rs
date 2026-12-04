@@ -250,8 +250,9 @@ impl PlayBaselineSnapshot {
                 stamp: sample.stamp,
             })));
         }
+        let command = capture_command(authoring, sample)?;
         let mut staged = authoring.snapshot_for_background()?;
-        if !staged.apply(capture_command(authoring, sample)?)? {
+        if !staged.apply(command.clone())? {
             return Ok(false);
         }
         let schemas = staged.registry().catalog();
@@ -261,8 +262,7 @@ impl PlayBaselineSnapshot {
             .to_ron_with(schemas.components())?;
         compact_field(staged.preview_scene(), schemas, &sample.field)?
             .ok_or(CaptureError::MissingAuthoringField)?;
-        *authoring = staged;
-        Ok(true)
+        Ok(authoring.apply(command)?)
     }
 }
 

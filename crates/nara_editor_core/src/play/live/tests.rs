@@ -332,7 +332,12 @@ fn capture_rejects_an_unsaveable_path_reference_before_changing_authoring_or_und
     live.value = encode_asset_reference_value(&AssetRef::path("untracked.png").unwrap()).unwrap();
     let result = baseline.capture_live_value(&mut authoring, &live, CaptureResolution::default());
     assert!(
-        matches!(result, Err(CaptureError::Unsavable(_))),
+        matches!(
+            result,
+            Err(CaptureError::Editor(EditorError::NonCompactAssetReference(
+                _
+            )))
+        ),
         "{result:?}"
     );
     assert_eq!(authoring.document().scene(), &before);
