@@ -1,6 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
-use nara_input::{ImeEventKind, InputEdgeKind};
+use nara_input::ImeEventKind;
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{
     CompositionEvent, Document, Event, EventTarget, FocusEvent, FocusOptions, HtmlCanvasElement,
@@ -15,7 +15,7 @@ use super::{
     AppRunError, EventLoopProxy, WindowId, WindowImeRect, WinitApp, WinitUserEvent,
     is_active_element,
 };
-use crate::winit::convert_physical_key;
+use crate::{ImeCompositionToken, ImeFocusToken, PointerCaptureToken, winit::convert_physical_key};
 
 #[derive(Debug)]
 pub(in crate::winit) enum WebInput {
@@ -30,7 +30,8 @@ pub(in crate::winit) enum WebInput {
         text: String,
         paired_key: Option<PhysicalKey>,
     },
-    Ime(ImeEventKind),
+    Ime(ImeCompositionToken, ImeEventKind),
+    CaptureLost(PointerCaptureToken),
 }
 
 impl WinitApp {
@@ -40,7 +41,7 @@ impl WinitApp {
         input: WebInput,
     ) -> Result<(), AppRunError> {
         match input {
-            WebInput::Focus(focused) if self.input_focused != focused => {
+            WebInput::Focus(focused) if self.is_window_focused(id) != focused => {
                 self.apply_focus_driver_event(id, focused)?;
             }
             WebInput::Key {
@@ -67,10 +68,11 @@ impl WinitApp {
                 false,
                 paired_key.and_then(convert_physical_key),
             )?,
-            WebInput::Ime(kind)
-                if self.accepts_focused_input(id) && self.accepts_native_ime(id) =>
+            WebInput::Ime(token, kind) => self.apply_tagged_ime(id, token, kind)?,
+            WebInput::CaptureLost(token)
+                if self.window_input_state(id).lifecycle.capture() == Some(token) =>
             {
-                self.submit_input(id, InputEdgeKind::Ime(kind))?;
+                self.cancel_pointer_capture(id)?;
             }
             _ => (),
         }
@@ -132,8 +134,8 @@ impl Drop for Listener {
 
 #[derive(Default)]
 struct Composition {
-    enabled: Cell<bool>,
-    active: Cell<bool>,
+    focus: Cell<Option<ImeFocusToken>>,
+    active: Cell<Option<ImeCompositionToken>>,
     paired_key: Cell<Option<PhysicalKey>>,
 }
 
@@ -152,6 +154,7 @@ impl WebInputBridge {
         canvas: &HtmlCanvasElement,
         id: WindowId,
         proxy: EventLoopProxy<WinitUserEvent>,
+        capture: Rc<Cell<Option<PointerCaptureToken>>>,
     ) -> Result<Self, AppRunError> {
         // Winit 0.30's browser IME methods are no-ops. A real, focused text control lets
         // the browser manage composition and candidate UI while Fret draws the visible field.
@@ -184,6 +187,22 @@ impl WebInputBridge {
         let sender = InputSender { id, proxy };
         bridge.listen_for_focus(window, &sender)?;
         bridge.listen_for_text(&sender)?;
+        for name in ["pointercancel", "lostpointercapture"] {
+            let capture = Rc::clone(&capture);
+            let sender = sender.clone();
+            bridge
+                .listeners
+                .push(Listener::new(canvas, name, move |event: Event| {
+                    let pointer_type = js_sys::Reflect::get(event.as_ref(), &"pointerType".into())
+                        .ok()
+                        .and_then(|value| value.as_string());
+                    if pointer_type.as_deref() == Some("mouse")
+                        && let Some(token) = capture.get()
+                    {
+                        sender.send(WebInput::CaptureLost(token));
+                    }
+                })?);
+        }
         document
             .body()
             .ok_or_else(|| AppRunError::runner("browser document body is unavailable"))?
@@ -209,17 +228,25 @@ impl WebInputBridge {
             for (name, focused) in [("focus", true), ("blur", false)] {
                 let peer = peer.clone();
                 let sender = sender.clone();
+                let state = Rc::clone(&self.composition);
                 self.listeners
                     .push(Listener::new(target, name, move |event: FocusEvent| {
                         if event.related_target().as_ref() != Some(&peer) {
+                            if !focused {
+                                state.focus.set(None);
+                                state.active.set(None);
+                            }
                             sender.send(WebInput::Focus(focused));
                         }
                     })?);
             }
         }
         let blur_sender = sender.clone();
+        let state = Rc::clone(&self.composition);
         self.listeners
             .push(Listener::new(window, "blur", move |_: Event| {
+                state.focus.set(None);
+                state.active.set(None);
                 blur_sender.send(WebInput::Focus(false));
             })?);
         let (document, canvas, editor, sender) = (
@@ -249,7 +276,7 @@ impl WebInputBridge {
                 .push(Listener::new(editor, name, move |event: KeyboardEvent| {
                     let logical_key = event.key();
                     let composing = event.is_composing()
-                        || composition.active.get()
+                        || composition.active.get().is_some()
                         || logical_key == "Process";
                     if composing && state == ElementState::Pressed {
                         composition.paired_key.set(None);
@@ -277,10 +304,10 @@ impl WebInputBridge {
             editor,
             "compositionstart",
             move |_: CompositionEvent| {
-                if state.enabled.get() {
-                    state.active.set(true);
+                if let Some(token) = state.focus.get().and_then(ImeFocusToken::next_composition) {
+                    state.active.set(Some(token));
                     state.paired_key.set(None);
-                    events.send(WebInput::Ime(ImeEventKind::Enabled));
+                    events.send(WebInput::Ime(token, ImeEventKind::Enabled));
                 }
             },
         )?);
@@ -289,11 +316,14 @@ impl WebInputBridge {
             editor,
             "compositionupdate",
             move |event: CompositionEvent| {
-                if state.active.get() {
-                    events.send(WebInput::Ime(ImeEventKind::Preedit {
-                        text: event.data().unwrap_or_default(),
-                        cursor: None,
-                    }));
+                if let Some(token) = state.active.get() {
+                    events.send(WebInput::Ime(
+                        token,
+                        ImeEventKind::Preedit {
+                            text: event.data().unwrap_or_default(),
+                            cursor: None,
+                        },
+                    ));
                 }
             },
         )?);
@@ -302,17 +332,20 @@ impl WebInputBridge {
             editor,
             "compositionend",
             move |event: CompositionEvent| {
-                if state.active.replace(false) {
+                if let Some(token) = state.active.take() {
                     let text = event.data().unwrap_or_default();
                     control.set_value("");
-                    events.send(WebInput::Ime(ImeEventKind::Commit(text)));
+                    events.send(WebInput::Ime(token, ImeEventKind::Commit(text)));
                 }
             },
         )?);
         let (state, events, control) = (Rc::clone(composition), sender.clone(), editor.clone());
         self.listeners
             .push(Listener::new(editor, "input", move |event: InputEvent| {
-                if !state.enabled.get() || state.active.get() || event.is_composing() {
+                if state.focus.get().is_none()
+                    || state.active.get().is_some()
+                    || event.is_composing()
+                {
                     return;
                 }
                 let paired_key = state.paired_key.take();
@@ -332,13 +365,14 @@ impl WebInputBridge {
 
     pub(super) fn sync_ime(
         &self,
-        allowed: bool,
+        focus: Option<ImeFocusToken>,
         area: Option<WindowImeRect>,
         geometry_changed: bool,
     ) -> Result<(), AppRunError> {
-        let changed = self.composition.enabled.replace(allowed) != allowed;
-        if !allowed && changed {
-            self.composition.active.set(false);
+        let allowed = focus.is_some();
+        let changed = self.composition.focus.replace(focus) != focus;
+        if changed {
+            self.composition.active.set(None);
             self.composition.paired_key.set(None);
             self.editor.set_value("");
         }

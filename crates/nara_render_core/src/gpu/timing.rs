@@ -1,11 +1,8 @@
-use std::{
-    sync::{Arc, mpsc},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use crate::{RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, graph::PassId};
 
-use super::GpuContext;
+use super::{GpuContext, GpuEpoch, GpuMap, GpuSubmission, GpuWorkStatus, work::GpuBoundary};
 
 pub(super) const FEATURES: wgpu::Features =
     wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
@@ -41,8 +38,6 @@ pub struct GpuPassTimings {
 /// A bounded ring of timestamp readbacks. A busy device can skip a sample without blocking.
 pub struct GpuTimestampProfiler {
     slots: [Slot; SLOT_COUNT],
-    returned: mpsc::Receiver<(usize, bool)>,
-    sender: mpsc::Sender<(usize, bool)>,
     sample_period_ns: f64,
     latest: Option<GpuFrameTiming>,
     latest_passes: Option<GpuPassTimings>,
@@ -51,8 +46,8 @@ pub struct GpuTimestampProfiler {
 struct Slot {
     queries: wgpu::QuerySet,
     resolved: wgpu::Buffer,
-    readback: wgpu::Buffer,
-    frame: Option<(RenderFrameSourceGeneration, u64)>,
+    readback: super::GpuMapBuffer,
+    frame: Option<(RenderFrameSourceGeneration, u64, GpuMap)>,
     passes: Vec<(RenderTarget, PassId)>,
 }
 
@@ -97,7 +92,6 @@ impl GpuTimestampProfiler {
         {
             return None;
         }
-        let (sender, returned) = mpsc::channel();
         let slots = std::array::from_fn(|_| {
             let buffer = |label, usage| {
                 device.create_buffer(&wgpu::BufferDescriptor {
@@ -117,18 +111,18 @@ impl GpuTimestampProfiler {
                     "nara_gpu_time_resolved",
                     wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 ),
-                readback: buffer(
-                    "nara_gpu_time_readback",
-                    wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                ),
+                readback: context.create_map_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nara_gpu_time_readback"),
+                    size: QUERY_SIZE * u64::from(QUERY_COUNT),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
                 frame: None,
                 passes: Vec::new(),
             }
         });
         Some(Self {
             slots,
-            returned,
-            sender,
             sample_period_ns,
             latest: None,
             latest_passes: None,
@@ -154,21 +148,10 @@ impl GpuTimestampProfiler {
         encoder.copy_buffer_to_buffer(
             &slot.resolved,
             0,
-            &slot.readback,
+            slot.readback.buffer(),
             0,
             u64::from(count) * QUERY_SIZE,
         );
-    }
-
-    pub fn submitted(&mut self, index: usize, packet: &RenderFramePacket) {
-        let slot = &mut self.slots[index];
-        slot.frame = Some((packet.source_generation(), packet.frame_index()));
-        let sender = self.sender.clone();
-        slot.readback
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = sender.send((index, result.is_ok()));
-            });
     }
 
     pub(super) fn begin_recording(
@@ -197,22 +180,43 @@ impl GpuTimestampProfiler {
         &mut self,
         recording: TimestampRecording,
         packet: &RenderFramePacket,
+        context: &GpuContext,
+        owner: &GpuBoundary<'_>,
+        ticket: &GpuSubmission,
     ) {
-        self.slots[recording.index].passes = recording.passes.unwrap_or_default();
-        self.submitted(recording.index, packet);
+        let slot = &mut self.slots[recording.index];
+        if let Ok(map) =
+            context.map_buffer_owned(owner, ticket, &slot.readback, wgpu::MapMode::Read)
+        {
+            slot.passes = recording.passes.unwrap_or_default();
+            slot.frame = Some((packet.source_generation(), packet.frame_index(), map));
+        }
     }
 
-    pub fn collect(&mut self) {
-        for (index, mapped) in self.returned.try_iter() {
-            let slot = &mut self.slots[index];
-            let frame = slot.frame.take();
-            if !mapped {
+    pub fn collect(&mut self, epoch: GpuEpoch) {
+        for slot in &mut self.slots {
+            let Some((_, _, map)) = &slot.frame else {
+                continue;
+            };
+            match map.status(epoch) {
+                GpuWorkStatus::Pending => continue,
+                GpuWorkStatus::Complete => {}
+                GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => {
+                    slot.frame = None;
+                    slot.passes.clear();
+                    continue;
+                }
+            }
+            let Some((source, frame_index, map)) = slot.frame.take() else {
+                continue;
+            };
+            if map.status(epoch) != GpuWorkStatus::Complete {
                 slot.passes.clear();
                 continue;
             }
-            if let Some((source, frame_index)) = frame
-                && let Ok(data) = slot.readback.slice(..).get_mapped_range()
+            if let Ok(data) = slot.readback.buffer().slice(..).get_mapped_range()
                 && let Some(duration) = elapsed(&data, 0, self.sample_period_ns)
+                && map.status(epoch) == GpuWorkStatus::Complete
             {
                 let frame = GpuFrameTiming {
                     source,
@@ -235,7 +239,7 @@ impl GpuTimestampProfiler {
                     });
                 }
             }
-            slot.readback.unmap();
+            slot.readback.buffer().unmap();
             slot.passes.clear();
         }
     }

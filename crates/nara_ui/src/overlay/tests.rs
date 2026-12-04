@@ -7,6 +7,7 @@ use nara_render_core::{
 use nara_window::{CursorIcon, WindowResolution};
 
 use super::*;
+use crate::UiDocument;
 
 #[test]
 fn single_sided_panel_faces_the_camera_even_when_its_center_is_behind_the_eye() {

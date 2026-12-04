@@ -1,16 +1,15 @@
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::Extent2d;
 
-use super::{RenderTargetView, WgpuRenderError, texture_cache::TextureLease};
+use super::{GpuSubmission, RenderTargetView, WgpuRenderError, texture_cache::TextureLease};
 
 /// A pooled offscreen image in sRGB with premultiplied alpha.
 ///
-/// Sample its texture on the renderer's queue. When passing it to another renderer, retain a
-/// clone as long as that renderer can sample it, including until its last submitted use completes.
-/// The producer already holds its own reference until the render submission completes.
+/// The producer retains its lease through verified completion. Pass the output to
+/// [`super::GpuContext::submit`] when submitting a consumer on the same device.
 #[derive(Clone, Debug)]
-pub struct WgpuImageOutput(pub(super) Arc<TextureLease>);
+pub struct WgpuImageOutput(pub(super) Arc<TextureLease>, Arc<OnceLock<GpuSubmission>>);
 
 impl WgpuImageOutput {
     pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -32,7 +31,17 @@ impl WgpuImageOutput {
                 "an image output requires a single-mip, single-sample sRGB 2D attachment",
             ));
         }
-        Ok(Self(lease))
+        Ok(Self(lease, Arc::default()))
+    }
+
+    pub fn producer(&self) -> Option<&GpuSubmission> {
+        self.1.get()
+    }
+
+    pub(super) fn mark_produced(&self, submission: &GpuSubmission) {
+        self.1
+            .set(submission.clone())
+            .expect("image submitted twice");
     }
 
     pub fn extent(&self) -> Extent2d {

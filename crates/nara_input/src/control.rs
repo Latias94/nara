@@ -88,7 +88,8 @@ impl ControlLoss {
             InputEdgeKind::Window(
                 InputWindowEvent::Resized { .. } | InputWindowEvent::ScaleFactorChanged { .. },
             ) => Self::WindowPointers(edge.window),
-            InputEdgeKind::PointerLeft { pointer } => {
+            InputEdgeKind::PointerLeft { pointer }
+            | InputEdgeKind::PointerCaptureLost { pointer } => {
                 Self::Device(edge.window, edge.seat, Device::Pointer(pointer))
             }
             InputEdgeKind::Gamepad {

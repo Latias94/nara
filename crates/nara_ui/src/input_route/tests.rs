@@ -53,6 +53,34 @@ fn route_events(route: &mut RouteState, edge: &InputEdge) -> Vec<InputEvent> {
 }
 
 #[test]
+fn loss_of_screen_geometry_retains_the_focused_keyboard_and_ime_route() {
+    let mut route = route_state();
+    let mut cancelled = Vec::new();
+    route.invalidate_geometry(WINDOW, |event| cancelled.push(event));
+    route.invalidate_geometry(WINDOW, |event| cancelled.push(event));
+    assert!(matches!(
+        cancelled.as_slice(),
+        [InputEvent::PointerCancel {
+            id: PointerId::Mouse
+        }]
+    ));
+    assert!(route_events(&mut route, &edge(motion())).is_empty());
+    assert!(matches!(
+        route_events(
+            &mut route,
+            &edge(InputEdgeKind::Ime(ImeEventKind::Commit("text".into())))
+        )
+        .as_slice(),
+        [InputEvent::TextCommit(_)]
+    ));
+    route.begin_batch((WINDOW, 2));
+    assert!(matches!(
+        route_events(&mut route, &edge(motion())).as_slice(),
+        [InputEvent::PointerMove { .. }]
+    ));
+}
+
+#[test]
 fn filters_device_edges_and_delivers_window_focus_in_order() {
     let mut route = route_state();
     let another_seat = InputSeatId::PRIMARY;

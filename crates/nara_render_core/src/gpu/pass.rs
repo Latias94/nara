@@ -571,11 +571,11 @@ impl GpuFrameResources {
         }
     }
 
-    pub fn begin_frame(&mut self) {
+    pub fn begin_frame(&mut self, epoch: super::GpuEpoch) {
         self.frame = self.frame.saturating_add(1);
         self.images
             .retain(|_, used_at| self.frame.saturating_sub(used_at) <= 3);
-        self.uploads.begin_frame();
+        self.uploads.begin_frame(epoch);
     }
 
     pub(super) fn discard_caches(&mut self) {
@@ -585,20 +585,28 @@ impl GpuFrameResources {
         self.textures.reset();
     }
 
-    /// Releases scratch attachments after the submission completes or the encoder is discarded.
-    pub(super) fn end_frame(&mut self, queue: &wgpu::Queue, submitted: bool, success: bool) {
-        self.uploads.end_frame();
-        if !success {
+    pub(super) fn retain_transients(&self, retained: &mut Vec<Box<dyn Send + Sync>>) {
+        retained.extend(
+            self.transients
+                .iter()
+                .cloned()
+                .map(|lease| Box::new(lease) as Box<dyn Send + Sync>),
+        );
+    }
+
+    pub(super) fn end_frame(
+        &mut self,
+        context: &GpuContext,
+        owner: &super::work::GpuBoundary<'_>,
+        submission: Option<&super::GpuSubmission>,
+    ) {
+        self.uploads.end_frame(context, owner, submission);
+        if submission.is_none() {
             for lease in &self.transients {
                 lease.discard();
             }
         }
-        if submitted && !self.transients.is_empty() {
-            let transients = std::mem::take(&mut self.transients);
-            queue.on_submitted_work_done(move || drop(transients));
-        } else {
-            self.transients.clear();
-        }
+        self.transients.clear();
     }
 
     pub(super) fn graph_textures(
@@ -831,7 +839,7 @@ impl<'a> RenderPassContext<'a> {
     ) -> Result<wgpu::Buffer, WgpuRenderError> {
         self.resources
             .uploads
-            .upload(self.device, self.encoder, self.work, label, usage, bytes)
+            .upload(self.gpu, self.encoder, self.work, label, usage, bytes)
     }
 
     /// The weak token expires when the frame ring stops retaining this buffer for reuse.
@@ -842,7 +850,7 @@ impl<'a> RenderPassContext<'a> {
         bytes: &[u8],
     ) -> Result<(wgpu::Buffer, std::sync::Weak<()>), WgpuRenderError> {
         self.resources.uploads.upload_with_residency(
-            self.device,
+            self.gpu,
             self.encoder,
             self.work,
             label,

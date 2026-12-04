@@ -10,6 +10,214 @@ use crate::{
 
 use super::*;
 
+#[test]
+fn a1_fake_windows_skip_non_ready_surfaces_and_reject_stale_geometry() {
+    use crate::{
+        WorldPointer,
+        gpu::{
+            GpuCallbackHub, GpuEpoch,
+            surface::{acquisition_boundary, configuration_boundary},
+        },
+    };
+    use nara_ecs::bevy_ecs::system::SystemState;
+    use nara_window::{WindowImeRect, WindowImeState, backend::WindowHandleProvider};
+    use std::sync::atomic::AtomicBool;
+
+    struct FakeNative;
+
+    impl wgpu::rwh::HasWindowHandle for FakeNative {
+        fn window_handle(&self) -> Result<wgpu::rwh::WindowHandle<'_>, wgpu::rwh::HandleError> {
+            Err(wgpu::rwh::HandleError::NotSupported)
+        }
+    }
+
+    impl wgpu::rwh::HasDisplayHandle for FakeNative {
+        fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
+            Err(wgpu::rwh::HandleError::NotSupported)
+        }
+    }
+
+    let handles = BackendWindowHandles::default();
+    let extent = WindowResolution::new(1152, 768);
+    let first = WindowId::PRIMARY;
+    let sibling = WindowId::new(2);
+    for id in [first, sibling] {
+        handles
+            .insert_with_resolution(id, WindowHandleProvider::new(Arc::new(FakeNative)), extent)
+            .unwrap();
+    }
+    let (first_owner, first_lease) = handles.acquire_surface(first).unwrap().into_parts();
+    let (_sibling_owner, sibling_lease) = handles.acquire_surface(sibling).unwrap().into_parts();
+    let epoch = GpuEpoch::next().unwrap();
+    let hub = GpuCallbackHub::new(epoch);
+    let signal = Arc::new(AtomicBool::new(false));
+    let mut calls = BTreeMap::<WindowId, (usize, usize)>::new();
+    let mut configured = BTreeMap::new();
+    let mut submit = |leases: [&nara_window::backend::WindowSurfaceLease; 2], frame_index| {
+        let mut stamps = Vec::new();
+        for lease in leases {
+            let Some((current, boundary)) = configuration_boundary(&hub, lease).unwrap() else {
+                continue;
+            };
+            assert!(matches!(hub.owner(), Err(WgpuRenderError::GpuBoundaryBusy)));
+            if configured.insert(current.stamp.window, current.stamp) != Some(current.stamp) {
+                calls.entry(current.stamp.window).or_default().0 += 1;
+            }
+            drop(boundary);
+        }
+        let mut images = Vec::new();
+        for lease in leases {
+            let Some((current, boundary)) = acquisition_boundary(&hub, lease).unwrap() else {
+                continue;
+            };
+            calls.entry(current.stamp.window).or_default().1 += 1;
+            images.push(boundary.track_surface_image());
+            stamps.push(WindowPresentationStamp {
+                surface: current.stamp,
+                gpu_epoch: epoch.nonzero(),
+                frame_index,
+                external_texture_revision: Some(frame_index),
+            });
+        }
+        if !images.is_empty() {
+            let owner = hub.owner().unwrap();
+            assert!(matches!(
+                owner.require_no_surface_images(),
+                Err(WgpuRenderError::GpuBoundaryBusy)
+            ));
+            let ticket = owner.reserve_submission(Vec::new()).unwrap();
+            hub.ingress
+                .enqueue(super::super::work::GpuEvent::Verified(ticket.ticket()));
+            owner.collect().unwrap();
+        }
+        drop(images);
+        stamps
+    };
+    let before = submit([&first_lease, &sibling_lease], 1)[0];
+    assert!(first_lease.publish_presented(before, &signal));
+    let original_gen = before.surface.geometry;
+
+    handles
+        .update_geometry(first, WindowResolution::new(0, 0))
+        .unwrap();
+    assert_eq!(
+        handles.surface_lifecycle(first).unwrap().state,
+        WindowSurfaceState::ZeroExtent
+    );
+    assert_eq!(
+        submit([&first_lease, &sibling_lease], 2)[0].surface.window,
+        sibling
+    );
+    handles.update_geometry(first, extent).unwrap();
+    handles.set_occluded(first, true);
+    assert_eq!(
+        handles.surface_lifecycle(first).unwrap().state,
+        WindowSurfaceState::Occluded
+    );
+    assert_eq!(
+        submit([&first_lease, &sibling_lease], 3)[0].surface.window,
+        sibling
+    );
+    handles.set_occluded(first, false);
+    handles.set_surface_available(first, false);
+    assert_eq!(
+        handles.surface_lifecycle(first).unwrap().state,
+        WindowSurfaceState::SurfaceDetached
+    );
+    assert_eq!(
+        submit([&first_lease, &sibling_lease], 4)[0].surface.window,
+        sibling
+    );
+    handles.set_surface_available(first, true);
+    assert!(!handles.can_attach_surface(first));
+    drop(first_owner);
+    first_lease.confirm_owner_dropped().unwrap();
+    let (_first_owner, first_lease) = handles.acquire_surface(first).unwrap().into_parts();
+
+    let before_resize = handles
+        .surface_lifecycle(first)
+        .unwrap()
+        .stamp
+        .geometry
+        .get();
+    for resolution in [
+        WindowResolution::new(960, 640),
+        extent,
+        extent.with_scale_factor(1.5),
+    ] {
+        handles.update_geometry(first, resolution).unwrap();
+    }
+    let after = submit([&first_lease, &sibling_lease], 5)[0];
+    assert!(after.surface.geometry > original_gen);
+    assert_eq!(after.surface.geometry.get(), before_resize + 3);
+    assert!(after.surface.binding > before.surface.binding);
+    assert!(first_lease.publish_presented(after, &signal));
+    assert!(!first_lease.publish_presented(before, &signal));
+
+    let mut runtime = desktop_runtime(None, true);
+    runtime.drive(Duration::ZERO).unwrap();
+    let runtime_generation = runtime.generation();
+    let mut picking = None;
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                let mut query = world.query::<(nara_ecs::Entity, &mut Window)>();
+                let (entity, mut window) = query.single_mut(world).unwrap();
+                window.resolution = extent.with_scale_factor(1.5);
+                let frame = capture_desktop_frame(
+                    world,
+                    runtime_generation,
+                    5,
+                    [world.get::<Window>(entity).unwrap()],
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                let packet = &frame.packets()[0];
+                publish_managed_world_frame(
+                    world,
+                    packet,
+                    Some(WorldInputMapping2d::identity()),
+                    &handles,
+                    after,
+                );
+                publish_managed_world_frame(world, packet, None, &handles, before);
+                let rect = WindowImeRect::new([12.0, 24.0], [1.0, 16.0]);
+                world.entity_mut(entity).insert(WindowImeState {
+                    enabled: true,
+                    candidate_rect: Some(rect),
+                });
+                publish_ime(world, &handles, after);
+                world.entity_mut(entity).insert(WindowImeState::default());
+                publish_ime(world, &handles, before);
+                assert_eq!(
+                    world
+                        .get::<PresentedWindowIme>(entity)
+                        .unwrap()
+                        .intent
+                        .candidate_rect,
+                    Some(rect)
+                );
+                let mut query = SystemState::<WorldPointer>::new(world);
+                picking = query.get(world).unwrap().frame_index(first);
+            })
+        })
+        .unwrap();
+    assert_eq!(picking, Some(5));
+
+    handles.request_retirement(first).unwrap();
+    assert_eq!(
+        handles.surface_lifecycle(first).unwrap().state,
+        WindowSurfaceState::Closing
+    );
+    assert_eq!(
+        submit([&first_lease, &sibling_lease], 6)[0].surface.window,
+        sibling
+    );
+    assert_eq!(calls[&first], (2, 2));
+    assert_eq!(calls[&sibling], (1, 6));
+}
+
 fn desktop_runtime(world_canvas: Option<WorldCanvas>, camera: bool) -> RuntimeInstance {
     let mut app = App::new();
     app.add_plugins((
@@ -67,7 +275,7 @@ fn capture_keeps_world_canvas_and_surface_at_distinct_extents() {
         .iter_entities()
         .find_map(|entity| entity.get::<Window>())
         .unwrap();
-    let frame = capture_desktop_frame(world, runtime.generation(), 1, window, None)
+    let frame = capture_desktop_frame(world, runtime.generation(), 1, [window], None)
         .unwrap()
         .unwrap();
     let [packet] = frame.packets() else {
@@ -99,7 +307,7 @@ fn camera_free_capture_uses_window_space_for_any_overlay() {
         .find_map(|entity| entity.get::<Window>())
         .unwrap();
     assert!(
-        capture_desktop_frame(world, runtime.generation(), 1, window, None)
+        capture_desktop_frame(world, runtime.generation(), 1, [window], None)
             .unwrap()
             .is_none()
     );
@@ -107,7 +315,7 @@ fn camera_free_capture_uses_window_space_for_any_overlay() {
     passes
         .register_overlay(crate::graph::PassId("test.overlay"), Overlay)
         .unwrap();
-    let frame = capture_desktop_frame(world, runtime.generation(), 1, window, Some(&passes))
+    let frame = capture_desktop_frame(world, runtime.generation(), 1, [window], Some(&passes))
         .unwrap()
         .unwrap();
     let [packet] = frame.packets() else {
@@ -151,7 +359,7 @@ fn desktop_capture_orders_registered_image_before_its_window_consumer() {
         .iter_entities()
         .find_map(|entity| entity.get::<Window>())
         .unwrap();
-    let frame = capture_desktop_frame(world, runtime.generation(), 1, window, None)
+    let frame = capture_desktop_frame(world, runtime.generation(), 1, [window], None)
         .unwrap()
         .unwrap();
     let [producer, consumer] = frame.packets() else {
@@ -187,33 +395,21 @@ fn maintenance_without_a_native_surface_cannot_publish_a_frame() {
 
 #[test]
 fn surface_retry_waits_through_earlier_callbacks_and_new_frames() {
-    let mut runtime = desktop_runtime(None, true);
     let now = Instant::now();
     let retry_at = now + SURFACE_RETRY_INTERVAL;
-    let mut driver = DesktopPresentationDriver {
+    let slot = SurfaceSlot {
         retry_at: Some(retry_at),
-        pending_registration_error: Some("registration error from the retrying frame".into()),
         ..Default::default()
     };
-    let handles = BackendWindowHandles::default();
-
-    for check_at in [now, retry_at - Duration::from_millis(1)] {
-        runtime.drive(Duration::from_millis(16)).unwrap();
-        let progress = driver.maintain(&mut runtime, &handles, check_at).unwrap();
-        assert_eq!(progress.next_wake, Some(retry_at));
-        assert_eq!(driver.last_frame, None);
-        assert!(driver.pending_registration_error.is_some());
-    }
-    let progress = driver.maintain(&mut runtime, &handles, retry_at).unwrap();
-    assert_eq!(progress, Default::default());
-    assert!(driver.last_frame.is_some());
-    assert!(driver.retry_at.is_none());
-    assert!(driver.pending_registration_error.is_none());
+    assert!(!slot.is_due(true, now));
+    assert!(!slot.is_due(false, retry_at - Duration::from_millis(1)));
+    assert!(slot.is_due(false, retry_at));
+    assert!(SurfaceSlot::default().is_due(true, now));
 }
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn a_lost_device_reports_once_and_releases_the_renderer_on_close() {
+fn a_lost_device_retires_its_epoch_without_closing_the_runtime() {
     let mut runtime = desktop_runtime(None, true);
     let context = GpuContext::request(wgpu::Instance::default(), None).unwrap();
     context.device().destroy();
@@ -224,8 +420,16 @@ fn a_lost_device_reports_once_and_releases_the_renderer_on_close() {
     let handles = BackendWindowHandles::default();
     let now = Instant::now();
 
-    let error = driver.maintain(&mut runtime, &handles, now).unwrap_err();
-    assert!(error.to_string().contains("device was lost"));
+    assert_eq!(
+        driver
+            .maintain(&mut runtime, &handles, now)
+            .unwrap()
+            .next_wake,
+        Some(now)
+    );
+    assert_eq!(runtime.state(), RuntimeState::Running);
+    assert!(driver.renderer.is_none());
+    assert_eq!(driver.device.state(), DeviceLifecycleState::Starting);
     assert!(
         driver
             .retire(&mut runtime, &handles, &[WindowId::PRIMARY], now)

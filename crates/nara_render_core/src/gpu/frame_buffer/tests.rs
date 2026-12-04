@@ -21,8 +21,11 @@ fn submit(
     gpu: &GpuContext,
     encoder: wgpu::CommandEncoder,
 ) -> wgpu::SubmissionIndex {
-    let submission = gpu.queue().submit([encoder.finish()]);
-    ring.end_frame();
+    let owner = gpu.owner().unwrap();
+    let (ticket, submission) = gpu
+        .submit_owned(&owner, [encoder.finish()], Vec::new())
+        .unwrap();
+    ring.end_frame(gpu, &owner, Some(&ticket));
     submission
 }
 
@@ -33,6 +36,7 @@ fn wait(gpu: &GpuContext, submission: wgpu::SubmissionIndex) {
             timeout: Some(std::time::Duration::from_secs(20)),
         })
         .unwrap();
+    gpu.poll().unwrap();
 }
 
 #[test]
@@ -42,12 +46,12 @@ fn nine_eight_mib_uploads_reuse_all_pairs() {
     let bytes = vec![42; 8 * MIB];
     let mut ring = FrameRingBuffer::default();
     for allocations in [18, 0, 0] {
-        ring.begin_frame();
+        ring.begin_frame(gpu.epoch());
         let mut encoder = encoder(&gpu);
         let mut work = WgpuNativeWorkStats::default();
         for _ in 0..9 {
             ring.upload(
-                gpu.device(),
+                &gpu,
                 &mut encoder,
                 &mut work,
                 "8 MiB upload",
@@ -74,7 +78,7 @@ fn byte_budget_counts_in_flight_pairs_and_evicts_the_least_recently_used() {
     for _ in 0..3 {
         buffers.push(
             ring.upload(
-                gpu.device(),
+                &gpu,
                 &mut first,
                 &mut work,
                 "32 MiB upload",
@@ -88,7 +92,7 @@ fn byte_budget_counts_in_flight_pairs_and_evicts_the_least_recently_used() {
     let mut second = encoder(&gpu);
     for _ in 0..4 {
         ring.upload(
-            gpu.device(),
+            &gpu,
             &mut second,
             &mut work,
             "32 MiB upload",
@@ -98,15 +102,15 @@ fn byte_budget_counts_in_flight_pairs_and_evicts_the_least_recently_used() {
         .unwrap();
     }
     assert_eq!(ring.recording.len(), 3);
-    assert_eq!(ring.mapping, 3);
+    assert_eq!(ring.mapping.len(), 3);
     assert_eq!(ring.cached_bytes, MAX_CACHED_BYTES);
     wait(&gpu, submit(&mut ring, &gpu, second));
-    ring.begin_frame();
+    ring.begin_frame(gpu.epoch());
     assert_eq!(ring.idle.len(), 6);
 
     let mut third = encoder(&gpu);
     ring.upload(
-        gpu.device(),
+        &gpu,
         &mut third,
         &mut work,
         "8 MiB upload with different usage",

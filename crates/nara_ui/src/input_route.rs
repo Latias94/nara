@@ -27,6 +27,7 @@ pub(crate) struct RouteState {
     seat: InputSeatId,
     focused: bool,
     stale_presentation: Option<(WindowId, u64)>,
+    geometry_valid: bool,
     mouse: Option<Vec2>,
     touches: BTreeMap<u64, Vec2>,
     modifiers: ModifierState,
@@ -47,10 +48,30 @@ impl RouteState {
     }
 
     pub(crate) fn begin_batch(&mut self, presented: (WindowId, u64)) {
+        self.geometry_valid = true;
         self.presentation = Some(presented);
         self.stale_presentation = self.stale_presentation.filter(|stale| *stale == presented);
         // Winit submits a key press and its optional text in the same input batch.
         self.last_key_accepts_text = None;
+    }
+
+    pub(crate) fn invalidate_geometry(
+        &mut self,
+        window: WindowId,
+        mut dispatch: impl FnMut(InputEvent),
+    ) {
+        self.presentation.get_or_insert((window, 0));
+        if std::mem::take(&mut self.geometry_valid) {
+            self.clear_mouse();
+            dispatch(InputEvent::PointerCancel {
+                id: PointerId::Mouse,
+            });
+            for id in std::mem::take(&mut self.touches).into_keys() {
+                dispatch(InputEvent::PointerCancel {
+                    id: PointerId::Touch(id),
+                });
+            }
+        }
     }
 
     /// Pass the button that owns the current Fret mouse capture or drag when routing buttons.
@@ -126,6 +147,17 @@ impl RouteState {
             _ => None,
         };
         let current = self.stale_presentation != Some(presented);
+        if !self.geometry_valid
+            && matches!(
+                edge.kind,
+                InputEdgeKind::PointerMoved { .. }
+                    | InputEdgeKind::PointerButton { .. }
+                    | InputEdgeKind::Touch { .. }
+                    | InputEdgeKind::Wheel { .. }
+            )
+        {
+            return false;
+        }
         let Some(event) = self.translate(edge, consumed, current, pressed_button) else {
             if consumed {
                 self.last_key_accepts_text = pressed_key.map(|key| (key, false));
@@ -191,6 +223,10 @@ impl RouteState {
         let primary = InputPointerId::PRIMARY;
         let mouse = PointerId::Mouse;
         match &edge.kind {
+            PointerCaptureLost { pointer } if *pointer == primary => {
+                self.clear_mouse();
+                Some(InputEvent::PointerCancel { id: mouse })
+            }
             Key { key, phase } => self.key_event(
                 *key,
                 *phase,

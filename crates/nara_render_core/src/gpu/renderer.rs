@@ -10,9 +10,9 @@ use crate::{
 };
 
 use super::{
-    GpuContext, GpuFrameResources, PooledTextureDescriptor, PostProcess2d, RenderPassContext,
-    RenderPassRegistry, RenderTargetView, TextureCache, TextureCacheStats, WgpuImageOutput,
-    WgpuNativeWorkStats, WgpuRenderError,
+    GpuContext, GpuFrameResources, GpuSubmission, PooledTextureDescriptor, PostProcess2d,
+    RenderPassContext, RenderPassRegistry, RenderTargetView, TextureCache, TextureCacheStats,
+    WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
     canvas::CanvasPipelines,
     frame_graph::{FrameDeclaration, FrameNode, FramePlan, GraphBindings},
     post_process::{BloomMode, HdrSettings, SceneComposite, ToneMapping},
@@ -147,6 +147,8 @@ struct TargetReport {
 
 /// Facts returned after successfully submitting the frame.
 pub struct RenderReport {
+    pub ticket: GpuSubmission,
+    /// Raw index for callers performing explicit native diagnostics. The engine tracks `ticket`.
     pub submission: wgpu::SubmissionIndex,
     pub work: WgpuNativeWorkStats,
     targets: Vec<TargetReport>,
@@ -253,17 +255,21 @@ impl Renderer {
 
     /// Services completion callbacks and returns any recorded device error without waiting.
     pub fn poll_gpu(&mut self) -> Result<wgpu::PollStatus, WgpuRenderError> {
-        let polled = self.context.device().poll(wgpu::PollType::Poll);
-        #[cfg(feature = "gpu-timestamps")]
-        if let Some(timing) = &mut self.timing {
-            timing.collect();
-        }
-        let result = self
-            .context
-            .check_signal(&mut self.error_cursor)
-            .and_then(|()| polled.map_err(|error| WgpuRenderError::Device(error.to_string())));
-        if result.is_err() {
-            self.discard_caches();
+        let result = self.context.poll().and_then(|status| {
+            self.context.check_signal(&mut self.error_cursor)?;
+            Ok(status)
+        });
+        match &result {
+            Err(WgpuRenderError::Device(_) | WgpuRenderError::DeviceUnavailable) => {
+                self.discard_caches()
+            }
+            #[cfg(feature = "gpu-timestamps")]
+            Ok(_) => {
+                if let Some(timing) = &mut self.timing {
+                    timing.collect(self.context.epoch());
+                }
+            }
+            _ => {}
         }
         result
     }
@@ -286,12 +292,19 @@ impl Renderer {
         self.passes.clear_caches();
         #[cfg(feature = "gpu-timestamps")]
         {
-            self.timing = if self.context.is_lost() {
-                None
-            } else {
-                super::GpuTimestampProfiler::new(&self.context)
-            };
+            self.timing = None;
         }
+    }
+
+    #[cfg(feature = "winit")]
+    pub(super) fn retire_lost(mut self) -> RenderPassRegistry {
+        self.passes.clear_caches();
+        let passes = std::mem::take(&mut self.passes);
+        let resources = (self.resources, self.canvas, self.post_process);
+        #[cfg(feature = "gpu-timestamps")]
+        let resources = (resources, self.timing);
+        self.context.retire_on_worker(resources);
+        passes
     }
 
     /// Draws into an acquired attachment with views prepared from `world`. The caller presents it
@@ -334,6 +347,26 @@ impl Renderer {
         frame: &RenderFrame,
         windows: &[(WindowId, RenderTargetView<'_>)],
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
+        self.render_window_batch(world, frame, windows, true)
+    }
+
+    #[cfg(feature = "winit")]
+    pub(super) fn render_available_frame(
+        &mut self,
+        world: &World,
+        frame: &RenderFrame,
+        windows: &[(WindowId, RenderTargetView<'_>)],
+    ) -> Result<RenderFrameOutput, WgpuRenderError> {
+        self.render_window_batch(world, frame, windows, false)
+    }
+
+    fn render_window_batch(
+        &mut self,
+        world: &World,
+        frame: &RenderFrame,
+        windows: &[(WindowId, RenderTargetView<'_>)],
+        require_all: bool,
+    ) -> Result<RenderFrameOutput, WgpuRenderError> {
         let inputs: Vec<_> = frame
             .packets()
             .iter()
@@ -344,13 +377,18 @@ impl Renderer {
         for input in &inputs {
             let (target, extent) = match input.packet.target() {
                 RenderFrameTarget::Window(window) => {
-                    let target = windows
+                    let Some(target) = windows
                         .iter()
                         .find(|(id, _)| *id == window.id)
                         .map(|(_, target)| *target)
-                        .ok_or(WgpuRenderError::InvalidTarget(
-                            "missing window attachment for frame",
-                        ))?;
+                    else {
+                        if require_all {
+                            return Err(WgpuRenderError::InvalidTarget(
+                                "missing window attachment for frame",
+                            ));
+                        }
+                        continue;
+                    };
                     (Some(target), target.extent)
                 }
                 RenderFrameTarget::Image(image) => (None, image.extent()),
@@ -586,6 +624,9 @@ impl Renderer {
         prepare_overlays: bool,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
         self.check_errors()?;
+        let context = self.context.clone();
+        let owner = context.owner()?;
+        context.collect(&owner)?;
         self.passes
             .begin_frame_extraction(world, jobs.iter().map(|(input, _)| input.packet()));
         let ordered_inputs = self.resolve_frame_images(world, jobs)?;
@@ -612,10 +653,7 @@ impl Renderer {
                     .check_signal(&mut self.error_cursor)
                     .err()
                     .unwrap_or(error);
-                if matches!(
-                    error,
-                    WgpuRenderError::Device(_) | WgpuRenderError::DeviceLost
-                ) {
+                if matches!(error, WgpuRenderError::Device(_)) {
                     self.discard_caches();
                 }
                 return Err(error);
@@ -647,7 +685,7 @@ impl Renderer {
                 .begin_recording(&mut encoder, profile_passes)
                 .map(|recording| (recording, frame.packet()))
         });
-        self.resources.begin_frame();
+        self.resources.begin_frame(context.epoch());
         self.passes.begin_frame();
         self.post_process.begin_frame();
         let mut work = WgpuNativeWorkStats::default();
@@ -687,14 +725,10 @@ impl Renderer {
                 });
                 Ok(())
             });
-        let mut submitted = false;
         let rendered = (|| {
-            let queue = self.context.queue();
             let retire_writes = || {
-                if !self.context.is_lost()
-                    && (work.issued_buffer_write_calls != 0 || work.issued_texture_write_calls != 0)
-                {
-                    queue.submit([]);
+                if work.issued_buffer_write_calls != 0 || work.issued_texture_write_calls != 0 {
+                    let _ = context.submit_owned(&owner, [], Vec::new());
                 }
             };
             if let Err(error) = encoded {
@@ -714,35 +748,39 @@ impl Renderer {
                 retire_writes();
                 return Err(error);
             }
-            let submission = queue.submit([commands]);
-            submitted = true;
+            let mut retained = Vec::new();
+            if !images.is_empty() {
+                retained.push(Box::new(images.clone()) as Box<dyn Send + Sync>);
+            }
+            self.resources.retain_transients(&mut retained);
+            let (ticket, submission) = context.submit_owned(&owner, [commands], retained)?;
+            for (_, image) in &images {
+                image.mark_produced(&ticket);
+            }
             #[cfg(feature = "gpu-timestamps")]
             if let (Some((recording, packet)), Some(profiler)) = (timing, &mut self.timing) {
-                profiler.submit_recording(recording, packet);
-            }
-            if !images.is_empty() {
-                let outputs = images.clone();
-                queue.on_submitted_work_done(move || drop(outputs));
+                profiler.submit_recording(recording, packet, &context, &owner, &ticket);
             }
             self.context.check_signal(&mut self.error_cursor)?;
             Ok(RenderReport {
+                ticket,
                 submission,
                 work,
                 targets,
             })
         })();
-        self.resources
-            .end_frame(self.context.queue(), submitted, rendered.is_ok());
+        self.resources.end_frame(
+            &context,
+            &owner,
+            rendered.as_ref().ok().map(|report| &report.ticket),
+        );
         if rendered.is_err() {
             self.passes.abort_frame();
             for (_, output) in &images {
                 output.0.discard();
             }
         }
-        if matches!(
-            rendered,
-            Err(WgpuRenderError::Device(_) | WgpuRenderError::DeviceLost)
-        ) {
+        if matches!(rendered, Err(WgpuRenderError::Device(_))) {
             self.discard_caches();
         }
         Ok(RenderFrameOutput {

@@ -542,7 +542,9 @@ fn pointer_intent(
         InputEdgeKind::PointerMoved { pointer, position } if pointer == mouse => {
             (Pointer::Mouse, Intent::Move, Some(position))
         }
-        InputEdgeKind::PointerLeft { pointer } if pointer == mouse => {
+        InputEdgeKind::PointerLeft { pointer } | InputEdgeKind::PointerCaptureLost { pointer }
+            if pointer == mouse =>
+        {
             (Pointer::Mouse, Intent::Cancel, None)
         }
         InputEdgeKind::PointerButton {

@@ -10,3 +10,727 @@ pub struct WgpuNativeWorkStats {
     pub draw_data_uploaded_bytes: u64,
     pub dirty_draw_slots: usize,
 }
+use std::{
+    collections::BTreeMap,
+    num::NonZeroU64,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    },
+};
+
+#[cfg(feature = "winit")]
+use std::sync::atomic::AtomicUsize;
+
+use super::WgpuRenderError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GpuEpoch(NonZeroU64);
+
+impl GpuEpoch {
+    pub(super) fn next() -> Result<Self, WgpuRenderError> {
+        static LATEST: AtomicU64 = AtomicU64::new(0);
+        LATEST
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .ok()
+            .and_then(|previous| NonZeroU64::new(previous + 1))
+            .map(Self)
+            .ok_or(WgpuRenderError::Capacity("GPU epochs"))
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    pub const fn nonzero(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceLifecycleState {
+    #[default]
+    Starting,
+    Live(GpuEpoch),
+    Lost(GpuEpoch),
+    Retiring(GpuEpoch),
+    Closed,
+}
+
+/// Owner-side device request and recovery state. Request identities are also the resulting epochs.
+#[derive(Default)]
+pub struct DeviceLifecycle {
+    state: DeviceLifecycleState,
+    request: Option<GpuEpoch>,
+}
+
+impl DeviceLifecycle {
+    pub const fn state(&self) -> DeviceLifecycleState {
+        self.state
+    }
+
+    pub fn begin_request(&mut self) -> Result<GpuEpoch, WgpuRenderError> {
+        if self.state != DeviceLifecycleState::Starting {
+            return Err(WgpuRenderError::DeviceUnavailable);
+        }
+        let epoch = GpuEpoch::next()?;
+        self.request = Some(epoch);
+        Ok(epoch)
+    }
+
+    pub fn install(&mut self, epoch: GpuEpoch) -> bool {
+        if self.state != DeviceLifecycleState::Starting || self.request != Some(epoch) {
+            return false;
+        }
+        self.request = None;
+        self.state = DeviceLifecycleState::Live(epoch);
+        true
+    }
+
+    pub fn lose(&mut self, epoch: GpuEpoch) -> bool {
+        if self.state != DeviceLifecycleState::Live(epoch) {
+            return false;
+        }
+        self.state = DeviceLifecycleState::Lost(epoch);
+        true
+    }
+
+    pub fn retire(&mut self, epoch: GpuEpoch) -> bool {
+        if !matches!(self.state, DeviceLifecycleState::Live(current) | DeviceLifecycleState::Lost(current) if current == epoch)
+        {
+            return false;
+        }
+        self.state = DeviceLifecycleState::Retiring(epoch);
+        true
+    }
+
+    pub fn restart(&mut self, epoch: GpuEpoch) -> bool {
+        if self.state != DeviceLifecycleState::Retiring(epoch) {
+            return false;
+        }
+        self.state = DeviceLifecycleState::Starting;
+        true
+    }
+
+    pub fn close(&mut self) {
+        self.request = None;
+        self.state = DeviceLifecycleState::Closed;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubmissionTicket {
+    pub epoch: GpuEpoch,
+    pub serial: u64,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuWorkStatus {
+    Pending,
+    Complete,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Settlement(Arc<AtomicU8>);
+
+impl Settlement {
+    fn status(&self) -> GpuWorkStatus {
+        match self.0.load(Ordering::Acquire) {
+            0 => GpuWorkStatus::Pending,
+            1 => GpuWorkStatus::Complete,
+            2 => GpuWorkStatus::Failed,
+            _ => GpuWorkStatus::Cancelled,
+        }
+    }
+
+    fn settle(&self, status: GpuWorkStatus) {
+        let _ = self
+            .0
+            .compare_exchange(0, status as u8, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuSubmission {
+    ticket: SubmissionTicket,
+    result: Settlement,
+}
+
+impl GpuSubmission {
+    pub const fn ticket(&self) -> SubmissionTicket {
+        self.ticket
+    }
+
+    pub fn status(&self) -> GpuWorkStatus {
+        self.result.status()
+    }
+}
+
+/// Map result of an operation associated with a logical submission. Read the buffer on the owner.
+#[derive(Debug)]
+pub struct GpuMap {
+    ticket: SubmissionTicket,
+    result: Settlement,
+    unavailable: Arc<AtomicBool>,
+}
+
+impl GpuMap {
+    pub const fn ticket(&self) -> SubmissionTicket {
+        self.ticket
+    }
+
+    pub fn status(&self, current: GpuEpoch) -> GpuWorkStatus {
+        if self.ticket().epoch != current || self.unavailable.load(Ordering::Acquire) {
+            return GpuWorkStatus::Cancelled;
+        }
+        self.result.status()
+    }
+}
+
+pub(super) enum GpuEvent {
+    #[cfg(any(test, target_arch = "wasm32"))]
+    Wake,
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    Verified(SubmissionTicket),
+    Mapped {
+        epoch: GpuEpoch,
+        map: u64,
+        ok: bool,
+    },
+    #[cfg(target_arch = "wasm32")]
+    VerifyWeb {
+        ticket: SubmissionTicket,
+        ok: bool,
+    },
+}
+
+type WakeHook = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct Inbox {
+    events: Vec<GpuEvent>,
+    error: Option<(u64, String)>,
+    wake: Option<WakeHook>,
+}
+
+#[derive(Default)]
+pub(super) struct CallbackIngress {
+    pub(super) unavailable: Arc<AtomicBool>,
+    lost: AtomicBool,
+    inbox: Mutex<Inbox>,
+    retired: Mutex<DeferredRetirement>,
+}
+
+type RetiredResource = Box<dyn Send + Sync>;
+
+#[derive(Default)]
+struct DeferredRetirement {
+    closed: bool,
+    resources: Vec<RetiredResource>,
+}
+
+impl CallbackIngress {
+    pub(super) fn device_lost(&self) {
+        let wake = {
+            let mut inbox = lock(&self.inbox);
+            if self.unavailable.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            self.lost.store(true, Ordering::Release);
+            inbox.events.clear();
+            inbox.wake.clone()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    pub(super) fn uncaptured_error(&self, error: wgpu::Error) {
+        self.record_error(error.to_string());
+    }
+
+    pub(super) fn record_error(&self, error: String) {
+        let wake = {
+            let mut inbox = lock(&self.inbox);
+            if self.unavailable.load(Ordering::Acquire) {
+                return;
+            }
+            let serial = inbox
+                .error
+                .as_ref()
+                .map_or(1, |(serial, _)| serial.wrapping_add(1));
+            inbox.error = Some((serial, error));
+            inbox.wake.clone()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    pub(super) fn enqueue(&self, event: GpuEvent) {
+        let wake = {
+            let mut inbox = lock(&self.inbox);
+            if self.unavailable.load(Ordering::Acquire) {
+                return;
+            }
+            inbox.events.push(event);
+            inbox.wake.clone()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    pub(super) fn retire_resource(&self, resource: RetiredResource) {
+        let mut retired = lock(&self.retired);
+        if retired.closed {
+            drop(retired);
+            retire_on_worker(resource);
+        } else {
+            retired.resources.push(resource);
+        }
+    }
+
+    fn take_retired(&self, close: bool) -> Vec<RetiredResource> {
+        let mut retired = lock(&self.retired);
+        retired.closed |= close;
+        std::mem::take(&mut retired.resources)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn retire_on_worker(resource: impl Send + 'static) {
+    std::thread::spawn(move || drop(resource));
+}
+
+#[cfg(all(feature = "winit", any(target_os = "windows", target_os = "linux")))]
+pub(super) fn retire_on_worker_with(retire: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(retire);
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "winit"))]
+pub(super) fn retire_on_worker<T: 'static>(resource: T) {
+    wasm_bindgen_futures::spawn_local(async move { drop(resource) });
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+pub(super) fn retire_on_worker<T: 'static>(resource: T) {
+    BROWSER_RETIRED.with_borrow_mut(|retired| retired.push(Box::new(resource)));
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+thread_local! {
+    static BROWSER_RETIRED: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> = Default::default();
+}
+
+struct PendingSubmission {
+    result: Settlement,
+    verified: bool,
+    failed: bool,
+    retained: Vec<Box<dyn Send + Sync>>,
+    #[cfg(target_arch = "wasm32")]
+    proof: Option<wgpu::Buffer>,
+}
+
+struct PendingMap {
+    submission: GpuSubmission,
+    result: Settlement,
+    mapped: Option<bool>,
+}
+
+#[derive(Default)]
+struct PendingWork {
+    serial: u64,
+    map_serial: u64,
+    last_verified: u64,
+    submissions: BTreeMap<u64, PendingSubmission>,
+    maps: BTreeMap<u64, PendingMap>,
+}
+
+impl PendingWork {
+    fn cancel(&mut self) {
+        for (_, submission) in std::mem::take(&mut self.submissions) {
+            submission.result.settle(GpuWorkStatus::Cancelled);
+        }
+        for (_, map) in std::mem::take(&mut self.maps) {
+            map.result.settle(GpuWorkStatus::Cancelled);
+        }
+    }
+}
+
+/// One callback ingress and logical work ledger for an owned or borrowed WGPU device epoch.
+pub struct GpuCallbackHub {
+    epoch: GpuEpoch,
+    owner_active: AtomicBool,
+    pub(super) ingress: Arc<CallbackIngress>,
+    work: Mutex<PendingWork>,
+    #[cfg(feature = "winit")]
+    surface_images: Arc<AtomicUsize>,
+}
+
+impl GpuCallbackHub {
+    pub(super) fn new(epoch: GpuEpoch) -> Self {
+        Self {
+            epoch,
+            owner_active: AtomicBool::new(false),
+            ingress: Arc::default(),
+            work: Mutex::default(),
+            #[cfg(feature = "winit")]
+            surface_images: Arc::default(),
+        }
+    }
+
+    pub const fn epoch(&self) -> GpuEpoch {
+        self.epoch
+    }
+
+    /// Installs a non-reentrant wake signal. It can run on a WGPU callback stack.
+    /// Only enqueue an event or signal a notifier here. Schedule all GPU and application work
+    /// after the callback returns. The hook and its captures must also be safe to drop there.
+    pub fn set_wake_hook(&self, wake: Option<WakeHook>) {
+        let previous = std::mem::replace(&mut lock(&self.ingress.inbox).wake, wake);
+        drop(previous);
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.ingress.lost.load(Ordering::Acquire)
+    }
+
+    pub(super) fn check_live(&self) -> Result<(), WgpuRenderError> {
+        if self.is_lost() {
+            Err(WgpuRenderError::DeviceLost)
+        } else if self.ingress.unavailable.load(Ordering::Acquire) {
+            Err(WgpuRenderError::DeviceUnavailable)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn observe_error(&self, cursor: &mut u64) -> Option<String> {
+        let inbox = lock(&self.ingress.inbox);
+        let (serial, error) = inbox.error.as_ref()?;
+        (*serial != *cursor).then(|| {
+            *cursor = *serial;
+            error.clone()
+        })
+    }
+
+    pub(super) fn owner(&self) -> Result<GpuBoundary<'_>, WgpuRenderError> {
+        if self.owner_active.swap(true, Ordering::AcqRel) {
+            return Err(WgpuRenderError::GpuBoundaryBusy);
+        }
+        Ok(GpuBoundary(self))
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        let work = lock(&self.work);
+        !work.submissions.is_empty() || !work.maps.is_empty()
+    }
+}
+
+impl Drop for GpuCallbackHub {
+    fn drop(&mut self) {
+        self.ingress.unavailable.store(true, Ordering::Release);
+        self.work
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel();
+        let retired = self.ingress.take_retired(true);
+        if !retired.is_empty() {
+            retire_on_worker(retired);
+        }
+    }
+}
+
+/// Exclusive GPU owner boundary. Callbacks can deliver events while a boundary is active.
+pub(super) struct GpuBoundary<'hub>(&'hub GpuCallbackHub);
+
+impl GpuBoundary<'_> {
+    pub(super) fn check_live(&self) -> Result<(), WgpuRenderError> {
+        self.0.check_live()
+    }
+
+    pub(super) fn reserve_submission(
+        &self,
+        retained: Vec<Box<dyn Send + Sync>>,
+    ) -> Result<GpuSubmission, WgpuRenderError> {
+        self.check_live()?;
+        let mut work = lock(&self.0.work);
+        if work.submissions.len() >= 256 {
+            return Err(WgpuRenderError::TargetsBusy);
+        }
+        work.serial = next_serial(work.serial)?;
+        let serial = work.serial;
+        let result = Settlement::default();
+        work.submissions.insert(
+            serial,
+            PendingSubmission {
+                result: result.clone(),
+                verified: false,
+                failed: false,
+                retained,
+                #[cfg(target_arch = "wasm32")]
+                proof: None,
+            },
+        );
+        Ok(GpuSubmission {
+            ticket: SubmissionTicket {
+                epoch: self.0.epoch,
+                serial,
+            },
+            result,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn reject_submission(&self, ticket: SubmissionTicket) {
+        let rejected = lock(&self.0.work).submissions.remove(&ticket.serial);
+        if let Some(rejected) = rejected {
+            rejected.result.settle(GpuWorkStatus::Failed);
+        }
+    }
+
+    #[cfg(feature = "winit")]
+    pub(super) fn track_surface_image(&self) -> SurfaceImageLease {
+        self.0.surface_images.fetch_add(1, Ordering::Relaxed);
+        SurfaceImageLease(Arc::clone(&self.0.surface_images))
+    }
+
+    #[cfg(feature = "winit")]
+    pub(super) fn require_no_surface_images(&self) -> Result<(), WgpuRenderError> {
+        self.check_live()?;
+        if self.0.surface_images.load(Ordering::Acquire) == 0 {
+            Ok(())
+        } else {
+            Err(WgpuRenderError::GpuBoundaryBusy)
+        }
+    }
+
+    pub(super) fn reserve_map(
+        &self,
+        submission: &GpuSubmission,
+    ) -> Result<(GpuMap, u64), WgpuRenderError> {
+        self.check_live()?;
+        let ticket = submission.ticket();
+        if ticket.epoch != self.0.epoch
+            || matches!(
+                submission.status(),
+                GpuWorkStatus::Cancelled | GpuWorkStatus::Failed
+            )
+        {
+            return Err(WgpuRenderError::StaleSubmission);
+        }
+        let mut work = lock(&self.0.work);
+        work.map_serial = next_serial(work.map_serial)?;
+        let serial = work.map_serial;
+        let result = Settlement::default();
+        work.maps.insert(
+            serial,
+            PendingMap {
+                submission: submission.clone(),
+                result: result.clone(),
+                mapped: None,
+            },
+        );
+        Ok((
+            GpuMap {
+                ticket,
+                result,
+                unavailable: Arc::clone(&self.0.ingress.unavailable),
+            },
+            serial,
+        ))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn set_web_proof(&self, ticket: SubmissionTicket, proof: wgpu::Buffer) {
+        if let Some(pending) = lock(&self.0.work).submissions.get_mut(&ticket.serial) {
+            pending.proof = Some(proof);
+        }
+    }
+
+    pub(super) fn poll_once(
+        &self,
+        loss_probe: impl Fn() -> bool,
+        poll: impl FnOnce(wgpu::PollType) -> Result<wgpu::PollStatus, wgpu::PollError>,
+    ) -> Result<wgpu::PollStatus, WgpuRenderError> {
+        self.collect_checking(&loss_probe)?;
+        let polled = poll(wgpu::PollType::Poll);
+        self.collect_checking(loss_probe)?;
+        polled.map_err(|error| WgpuRenderError::Device(error.to_string()))
+    }
+
+    pub(super) fn collect_checking(
+        &self,
+        loss_probe: impl FnOnce() -> bool,
+    ) -> Result<(), WgpuRenderError> {
+        if self.check_live().is_ok() && loss_probe() {
+            self.0.ingress.device_lost();
+        }
+        self.collect()
+    }
+
+    pub(super) fn collect(&self) -> Result<(), WgpuRenderError> {
+        let events = std::mem::take(&mut lock(&self.0.ingress.inbox).events);
+        self.check_live().inspect_err(|_| self.cancel())?;
+        for event in events {
+            self.check_live().inspect_err(|_| self.cancel())?;
+            match event {
+                #[cfg(any(test, not(target_arch = "wasm32")))]
+                GpuEvent::Verified(ticket) if ticket.epoch == self.0.epoch => {
+                    self.verify(ticket, true)
+                }
+                GpuEvent::Mapped { epoch, map, ok } if epoch == self.0.epoch => {
+                    if let Some(pending) = lock(&self.0.work).maps.get_mut(&map) {
+                        pending.mapped.get_or_insert(ok);
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                GpuEvent::VerifyWeb { ticket, ok } if ticket.epoch == self.0.epoch => {
+                    let proof = lock(&self.0.work)
+                        .submissions
+                        .get_mut(&ticket.serial)
+                        .and_then(|pending| pending.proof.take());
+                    if let Some(proof) = proof {
+                        let verified = ok
+                            && proof
+                                .get_mapped_range(..)
+                                .is_ok_and(|bytes| bytes.iter().all(|byte| *byte == 0));
+                        self.check_live().inspect_err(|_| self.cancel())?;
+                        self.verify(ticket, verified);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.settle_maps().inspect_err(|_| self.cancel())?;
+        drop(self.0.ingress.take_retired(false));
+        #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+        drop(BROWSER_RETIRED.with_borrow_mut(std::mem::take));
+        Ok(())
+    }
+
+    fn verify(&self, ticket: SubmissionTicket, succeeded: bool) {
+        let mut work = lock(&self.0.work);
+        if self.check_live().is_err() {
+            return;
+        }
+        if succeeded {
+            work.last_verified = work.last_verified.max(ticket.serial);
+            if let Some(pending) = work.submissions.get_mut(&ticket.serial) {
+                pending.verified = true;
+            }
+        } else if let Some(pending) = work.submissions.get_mut(&ticket.serial)
+            && !pending.verified
+        {
+            pending.failed = true;
+            let _inbox = lock(&self.0.ingress.inbox);
+            if self.check_live().is_ok() {
+                pending.result.settle(GpuWorkStatus::Failed);
+            }
+        }
+        while work
+            .submissions
+            .first_key_value()
+            .is_some_and(|(&serial, pending)| {
+                pending.verified || pending.failed && serial < work.last_verified
+            })
+        {
+            let inbox = lock(&self.0.ingress.inbox);
+            if self.check_live().is_err() {
+                break;
+            }
+            let Some((_, done)) = work.submissions.pop_first() else {
+                break;
+            };
+            done.result.settle(if done.failed {
+                GpuWorkStatus::Failed
+            } else {
+                GpuWorkStatus::Complete
+            });
+            drop(inbox);
+            drop(work);
+            drop(done.retained);
+            work = lock(&self.0.work);
+        }
+    }
+
+    fn settle_maps(&self) -> Result<(), WgpuRenderError> {
+        let mut work = lock(&self.0.work);
+        let _inbox = lock(&self.0.ingress.inbox);
+        self.check_live()?;
+        work.maps.retain(|_, pending| {
+            let status = match (pending.submission.status(), pending.mapped) {
+                (GpuWorkStatus::Complete, Some(true)) => GpuWorkStatus::Complete,
+                (GpuWorkStatus::Complete, Some(false)) => GpuWorkStatus::Failed,
+                (status @ (GpuWorkStatus::Failed | GpuWorkStatus::Cancelled), _) => status,
+                _ => return true,
+            };
+            pending.result.settle(status);
+            false
+        });
+        Ok(())
+    }
+
+    fn cancel(&self) {
+        let mut work = lock(&self.0.work);
+        let mut pending = PendingWork {
+            submissions: std::mem::take(&mut work.submissions),
+            maps: std::mem::take(&mut work.maps),
+            ..Default::default()
+        };
+        drop(work);
+        for submission in pending.submissions.values() {
+            submission.result.settle(GpuWorkStatus::Cancelled);
+        }
+        for map in pending.maps.values() {
+            map.result.settle(GpuWorkStatus::Cancelled);
+        }
+        let retired = self.0.ingress.take_retired(true);
+        if !pending.submissions.is_empty() || !retired.is_empty() {
+            retire_on_worker((std::mem::take(&mut pending.submissions), retired));
+        }
+    }
+
+    pub(super) fn close(&self) {
+        self.0.ingress.unavailable.store(true, Ordering::Release);
+        lock(&self.0.ingress.inbox).events.clear();
+        self.cancel();
+    }
+}
+
+#[cfg(feature = "winit")]
+pub(super) struct SurfaceImageLease(Arc<AtomicUsize>);
+
+#[cfg(feature = "winit")]
+impl Drop for SurfaceImageLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl Drop for GpuBoundary<'_> {
+    fn drop(&mut self) {
+        self.0.owner_active.store(false, Ordering::Release);
+    }
+}
+
+fn next_serial(serial: u64) -> Result<u64, WgpuRenderError> {
+    serial
+        .checked_add(1)
+        .ok_or(WgpuRenderError::Capacity("GPU work serials"))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests;

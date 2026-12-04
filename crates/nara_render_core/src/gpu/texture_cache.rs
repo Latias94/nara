@@ -8,7 +8,7 @@ use std::{
 
 use crate::Extent2d;
 
-use super::{GpuContext, RenderTargetView, WgpuNativeWorkStats, WgpuRenderError};
+use super::{GpuContext, GpuEpoch, RenderTargetView, WgpuNativeWorkStats, WgpuRenderError};
 
 const MAX_IDLE_TEXTURES: usize = 24;
 const MAX_ACTIVE_TEXTURES: usize = 24;
@@ -262,7 +262,7 @@ struct CachedTexture {
 
 #[derive(Debug, Default)]
 struct TexturePool {
-    device: Option<wgpu::Device>,
+    epoch: Option<GpuEpoch>,
     textures: VecDeque<CachedTexture>,
     idle_budget_bytes: u64,
     active: usize,
@@ -279,13 +279,14 @@ impl TexturePool {
             .sum()
     }
 
-    fn trim_idle(&mut self, budget_bytes: u64) {
+    fn trim_idle(&mut self, budget_bytes: u64, retired: &mut Vec<CachedTexture>) {
         let mut idle_bytes = self.estimated_idle_bytes();
         while idle_bytes > budget_bytes {
             let Some(oldest) = self.textures.pop_front() else {
                 break;
             };
             idle_bytes -= oldest.estimated_bytes;
+            retired.push(oldest);
         }
     }
 }
@@ -313,9 +314,10 @@ impl TextureCache {
 
     /// Changes the idle byte budget and immediately evicts the oldest entries as needed.
     pub fn set_idle_budget_bytes(&self, budget_bytes: u64) {
+        let mut retired = Vec::new();
         let mut pool = self.0.lock().unwrap_or_else(|error| error.into_inner());
         pool.idle_budget_bytes = budget_bytes;
-        pool.trim_idle(budget_bytes);
+        pool.trim_idle(budget_bytes, &mut retired);
     }
 
     pub(super) fn reset(&mut self) {
@@ -345,7 +347,7 @@ impl TextureCache {
     }
 
     /// Check room for a frame's leases before acquiring any of them. Only the renderer acquires
-    /// leases, so concurrent completion callbacks can only increase the available capacity.
+    /// leases. The epoch owner returns completed leases before recording the next frame.
     pub fn check_available(&self, count: usize) -> Result<(), WgpuRenderError> {
         if count > MAX_ACTIVE_TEXTURES {
             return Err(WgpuRenderError::Capacity("render frame texture leases"));
@@ -364,21 +366,13 @@ impl TextureCache {
         descriptor: PooledTextureDescriptor,
         work: &mut WgpuNativeWorkStats,
     ) -> Result<Arc<TextureLease>, WgpuRenderError> {
-        if context.is_lost() {
-            return Err(WgpuRenderError::DeviceLost);
-        }
+        context.callbacks().check_live()?;
         let device = context.device();
+        let epoch = context.epoch();
         let descriptor = descriptor.normalized();
         let cached = {
             let mut idle = self.0.lock().unwrap_or_else(|error| error.into_inner());
-            if idle.device.as_ref().is_some_and(|owner| owner != device) {
-                return Err(WgpuRenderError::InvalidTarget(
-                    "texture pool belongs to another device",
-                ));
-            }
-            if idle.active == MAX_ACTIVE_TEXTURES {
-                return Err(WgpuRenderError::TargetsBusy);
-            }
+            check_pool(&idle, epoch)?;
             let cached = idle
                 .textures
                 .iter()
@@ -386,15 +380,21 @@ impl TextureCache {
                 .and_then(|index| idle.textures.remove(index));
             if cached.is_some() {
                 idle.reused += 1;
-            } else {
-                descriptor.validate_on(context)?;
-                idle.device.get_or_insert_with(|| device.clone());
-                idle.created += 1;
+                idle.active += 1;
             }
-            idle.active += 1;
             cached
         };
-        let cached = cached.unwrap_or_else(|| {
+        let cached = if let Some(cached) = cached {
+            cached
+        } else {
+            descriptor.validate_on(context)?;
+            {
+                let mut idle = self.0.lock().unwrap_or_else(|error| error.into_inner());
+                check_pool(&idle, epoch)?;
+                idle.epoch = Some(epoch);
+                idle.active += 1;
+                idle.created += 1;
+            }
             let allocation = wgpu::TextureDescriptor {
                 label: Some("nara_render_target"),
                 size: descriptor.size,
@@ -419,23 +419,45 @@ impl TextureCache {
                 descriptor,
                 estimated_bytes: estimated_allocation_bytes(&allocation),
             }
-        });
+        };
         Ok(Arc::new(TextureLease {
             cache: Arc::downgrade(&self.0),
-            lost: Arc::clone(context.loss_signal()),
+            unavailable: Arc::clone(context.unavailable_signal()),
+            retirement: Arc::downgrade(&context.callbacks().ingress),
             discarded: AtomicBool::new(false),
             cached: Some(cached),
         }))
     }
 }
 
-/// The producer's queue callback and any sampling consumers hold the same lease.
-#[derive(Debug)]
+fn check_pool(pool: &TexturePool, epoch: GpuEpoch) -> Result<(), WgpuRenderError> {
+    if pool.epoch.is_some_and(|owner| owner != epoch) {
+        return Err(WgpuRenderError::InvalidTarget(
+            "texture pool belongs to another device",
+        ));
+    }
+    if pool.active == MAX_ACTIVE_TEXTURES {
+        return Err(WgpuRenderError::TargetsBusy);
+    }
+    Ok(())
+}
+
+/// The producer and any sampling consumers hold the same lease through their submissions.
 pub struct TextureLease {
     cache: Weak<Mutex<TexturePool>>,
-    lost: Arc<AtomicBool>,
+    unavailable: Arc<AtomicBool>,
+    retirement: Weak<super::work::CallbackIngress>,
     discarded: AtomicBool,
     cached: Option<CachedTexture>,
+}
+
+impl std::fmt::Debug for TextureLease {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TextureLease")
+            .field("cached", &self.cached)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TextureLease {
@@ -460,7 +482,7 @@ impl TextureLease {
     }
 
     pub fn texture(&self) -> Option<&wgpu::Texture> {
-        (!self.lost.load(Ordering::Acquire))
+        (!self.unavailable.load(Ordering::Acquire) && !self.discarded.load(Ordering::Acquire))
             .then(|| &self.cached.as_ref().expect("texture lease is live").texture)
     }
 
@@ -476,23 +498,39 @@ impl TextureLease {
 
 impl Drop for TextureLease {
     fn drop(&mut self) {
-        let (Some(cache), Some(texture)) = (self.cache.upgrade(), self.cached.take()) else {
+        let Some(texture) = self.cached.take() else {
             return;
         };
-        let mut idle = cache.lock().unwrap_or_else(|error| error.into_inner());
-        idle.active -= 1;
-        if self.lost.load(Ordering::Acquire) || self.discarded.load(Ordering::Acquire) {
+        let mut retired = Vec::new();
+        let mut texture = Some(texture);
+        if let Some(cache) = self.cache.upgrade() {
+            let mut idle = cache.lock().unwrap_or_else(|error| error.into_inner());
+            idle.active -= 1;
+            if !self.unavailable.load(Ordering::Acquire)
+                && !self.discarded.load(Ordering::Acquire)
+                && let Some(remaining) = idle
+                    .idle_budget_bytes
+                    .checked_sub(texture.as_ref().unwrap().estimated_bytes)
+            {
+                if idle.textures.len() == MAX_IDLE_TEXTURES {
+                    retired.extend(idle.textures.pop_front());
+                }
+                idle.trim_idle(remaining, &mut retired);
+                idle.textures.extend(texture.take());
+            }
+        }
+        retired.extend(texture);
+        if retired.is_empty() {
             return;
         }
-        let Some(remaining_bytes) = idle.idle_budget_bytes.checked_sub(texture.estimated_bytes)
-        else {
-            return;
-        };
-        if idle.textures.len() == MAX_IDLE_TEXTURES {
-            idle.textures.pop_front();
+        for texture in &mut retired {
+            texture.residency.take();
         }
-        idle.trim_idle(remaining_bytes);
-        idle.textures.push_back(texture);
+        if let Some(owner) = self.retirement.upgrade() {
+            owner.retire_resource(Box::new(retired));
+        } else {
+            super::work::retire_on_worker(retired);
+        }
     }
 }
 

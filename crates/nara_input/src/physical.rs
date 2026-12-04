@@ -211,6 +211,7 @@ pub(crate) fn project_input(
                 InputEdgeKind::Window(_)
                     | InputEdgeKind::PointerMoved { .. }
                     | InputEdgeKind::PointerLeft { .. }
+                    | InputEdgeKind::PointerCaptureLost { .. }
                     | InputEdgeKind::Gamepad {
                         kind: GamepadInputKind::Connected | GamepadInputKind::Disconnected,
                         ..
@@ -264,6 +265,7 @@ pub(crate) fn project_input(
                 None
             }
             InputEdgeKind::PointerLeft { pointer } => Some(PhysicalLoss::Pointer(*pointer)),
+            InputEdgeKind::PointerCaptureLost { pointer } => Some(PhysicalLoss::Capture(*pointer)),
             InputEdgeKind::Window(event) => match event {
                 InputWindowEvent::Focused(true) => {
                     physical.blurred.remove(&edge.window);
@@ -313,7 +315,9 @@ pub(crate) fn project_input(
         let affected = |(owner, pointer): ButtonOwner| {
             owner.0 == endpoint.0
                 && match loss {
-                    PhysicalLoss::Pointer(only) => owner == endpoint && pointer == Some(only),
+                    PhysicalLoss::Pointer(only) | PhysicalLoss::Capture(only) => {
+                        owner == endpoint && pointer == Some(only)
+                    }
                     _ => true,
                 }
         };
@@ -329,19 +333,23 @@ pub(crate) fn project_input(
             });
             physical.samples.cancel(endpoint.0, &mut emit);
         }
-        mouse.release(affected, |((_, seat), id), button| {
-            if let Some(pointer) = id {
-                emit(
-                    seat,
-                    InputEdgeKind::PointerButton {
-                        pointer,
-                        button,
-                        phase: ButtonTransitionPhase::Released,
-                        position: None,
-                    },
-                );
-            }
-        });
+        if matches!(loss, PhysicalLoss::Capture(_)) {
+            mouse.held.retain(|(owner, _)| !affected(*owner));
+        } else {
+            mouse.release(affected, |((_, seat), id), button| {
+                if let Some(pointer) = id {
+                    emit(
+                        seat,
+                        InputEdgeKind::PointerButton {
+                            pointer,
+                            button,
+                            phase: ButtonTransitionPhase::Released,
+                            position: None,
+                        },
+                    );
+                }
+            });
+        }
         pointers.clear(|(owner, pointer)| affected((owner, Some(pointer))));
     }
     let edge_count = frame.edges.len();
@@ -353,4 +361,5 @@ enum PhysicalLoss {
     Window,
     WindowPointers,
     Pointer(InputPointerId),
+    Capture(InputPointerId),
 }

@@ -10,6 +10,11 @@ use nara_ecs::{Component, Resource};
 
 #[cfg(feature = "runtime")]
 pub mod backend;
+mod input_lifecycle;
+pub use input_lifecycle::{
+    ImeCompositionToken, ImeFocusToken, PointerCaptureToken, TouchCaptureToken, WindowImeClient,
+    WindowInputLifecycle,
+};
 #[cfg(feature = "runtime")]
 mod runtime;
 
@@ -273,7 +278,7 @@ pub enum PresentMode {
 #[cfg_attr(feature = "runtime", derive(Component))]
 #[cfg_attr(
     feature = "runtime",
-    require(CursorOptions, WindowCursorHint, WindowImeState)
+    require(CursorOptions, WindowCursorHint, WindowImeState, WindowImeClient)
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Window {
@@ -334,6 +339,10 @@ impl Default for PrimaryWindowId {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum WindowEvent {
+    Occluded {
+        window_id: WindowId,
+        occluded: bool,
+    },
     Created {
         window_id: WindowId,
     },
@@ -364,7 +373,8 @@ impl WindowEvent {
     #[must_use]
     pub const fn window_id(&self) -> WindowId {
         match self {
-            Self::Created { window_id }
+            Self::Occluded { window_id, .. }
+            | Self::Created { window_id }
             | Self::CloseRequested { window_id }
             | Self::Closed { window_id }
             | Self::Resized { window_id, .. }

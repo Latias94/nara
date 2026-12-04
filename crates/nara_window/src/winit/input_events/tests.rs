@@ -1,9 +1,13 @@
 use std::time::{Duration, Instant};
 
 use crate::{Window, WindowPlugin, WindowSafeAreaInsets};
-use nara_app::{App, RuntimeInstance, RuntimeState};
+use nara_app::{App, CoreStage, RuntimeInstance, RuntimeState};
 use nara_ecs::bevy_ecs::message::{Message, Messages};
-use nara_input::{ImeEvent, InputEdge, InputPlugin, InputWindowId, TextInput, TouchInput};
+use nara_ecs::{Res, ResMut, Resource};
+use nara_input::{
+    ButtonInput, ButtonTransitionPhase, ImeEvent, InputEdge, InputFrame, InputPlugin,
+    InputWindowId, TextInput, TouchInput,
+};
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
     event::{DeviceId, Force, RawKeyEvent, Touch},
@@ -23,6 +27,281 @@ fn messages<T: Message + Clone>(app: &WinitApp) -> Vec<T> {
         .read(app.runtime.world().resource::<Messages<T>>())
         .cloned()
         .collect()
+}
+
+#[derive(Default, Resource)]
+struct PointerObservations {
+    edges: Vec<InputEdge>,
+    just_released: bool,
+}
+
+#[test]
+fn a1_cancelled_capture_and_late_releases_never_project_pointer_up() {
+    let mut config = App::new();
+    config
+        .add_plugins((WindowPlugin::default(), InputPlugin))
+        .unwrap();
+    config.init_resource::<PointerObservations>().unwrap();
+    config
+        .add_systems(
+            CoreStage::Update,
+            |frame: Res<InputFrame>,
+             buttons: Res<ButtonInput<MouseButton>>,
+             mut seen: ResMut<PointerObservations>| {
+                seen.edges = frame.edges().to_vec();
+                seen.just_released = buttons.just_released(MouseButton::Left);
+            },
+        )
+        .unwrap();
+    let mut app = WinitApp::new(
+        RuntimeInstance::start(config).unwrap(),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    app.set_native_resumed(true);
+    let window = WindowId::PRIMARY;
+    let device = DeviceId::dummy();
+    app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Pressed)
+        .unwrap();
+    let old = app.window_input_state(window).lifecycle.capture().unwrap();
+    app.handle_mapped_window_event(window, WinitWindowEvent::CursorLeft { device_id: device })
+        .unwrap();
+    assert_eq!(
+        app.window_input_state(window).lifecycle.capture(),
+        Some(old)
+    );
+    assert!(app.cancel_pointer_capture(window).unwrap());
+    assert!(!app.cancel_pointer_capture(window).unwrap());
+    app.apply_mouse_release(window, old, MouseButton::Left)
+        .unwrap();
+    app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Pressed)
+        .unwrap();
+    let active = app.window_input_state(window).lifecycle.capture().unwrap();
+    assert_ne!(old, active);
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::MouseInput {
+            device_id: device,
+            state: ElementState::Released,
+            button: winit::event::MouseButton::Left,
+        },
+    )
+    .unwrap();
+    app.apply_mouse_release(window, old, MouseButton::Left)
+        .unwrap();
+    app.apply_mouse_release(WindowId::new(2), active, MouseButton::Left)
+        .unwrap();
+    assert_eq!(
+        app.window_input_state(window).lifecycle.capture(),
+        Some(active)
+    );
+    app.run_frame_transition(Duration::ZERO);
+    let seen = app.runtime.world().resource::<PointerObservations>();
+    assert_eq!(
+        seen.edges
+            .iter()
+            .filter(|edge| matches!(edge.kind, InputEdgeKind::PointerCaptureLost { .. }))
+            .count(),
+        1
+    );
+    assert!(!seen.edges.iter().any(|edge| matches!(
+        edge.kind,
+        InputEdgeKind::PointerButton {
+            phase: ButtonTransitionPhase::Released,
+            ..
+        }
+    )));
+    assert!(!seen.just_released);
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::MouseInput {
+            device_id: device,
+            state: ElementState::Released,
+            button: winit::event::MouseButton::Left,
+        },
+    )
+    .unwrap();
+    app.apply_mouse_release(window, active, MouseButton::Left)
+        .unwrap();
+    app.run_frame_transition(Duration::ZERO);
+    let seen = app.runtime.world().resource::<PointerObservations>();
+    assert_eq!(
+        seen.edges
+            .iter()
+            .filter(|edge| matches!(
+                edge.kind,
+                InputEdgeKind::PointerButton {
+                    phase: ButtonTransitionPhase::Released,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    assert!(seen.just_released);
+}
+
+#[test]
+fn winit_keeps_ime_session_on_resize_and_cancels_reused_touch_contacts() {
+    let mut config = App::new();
+    config
+        .add_plugins((WindowPlugin::default(), InputPlugin))
+        .unwrap();
+    let mut app = WinitApp::new(
+        RuntimeInstance::start(config).unwrap(),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    app.set_native_resumed(true);
+    let window = WindowId::PRIMARY;
+    let first = WindowImeClient::allocate();
+    let second = WindowImeClient::allocate();
+    app.sync_ime_client(window, first).unwrap();
+    let event = |phase| {
+        WinitWindowEvent::Touch(Touch {
+            device_id: DeviceId::dummy(),
+            id: 3,
+            phase,
+            location: PhysicalPosition::new(8.0, 9.0),
+            force: None,
+        })
+    };
+    for sample in [
+        WinitWindowEvent::Ime(Ime::Enabled),
+        WinitWindowEvent::Ime(Ime::Preedit("a".into(), None)),
+        event(WinitTouchPhase::Started),
+    ] {
+        app.handle_mapped_window_event(window, sample).unwrap();
+    }
+    app.cancel_pointer_capture(window).unwrap();
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::Resized(PhysicalSize::new(640, 480)),
+    )
+    .unwrap();
+    app.handle_mapped_window_event(window, WinitWindowEvent::Ime(Ime::Commit("kept".into())))
+        .unwrap();
+    app.handle_mapped_window_event(window, event(WinitTouchPhase::Started))
+        .unwrap();
+    app.handle_mapped_window_event(window, event(WinitTouchPhase::Ended))
+        .unwrap();
+    assert!(app.window_input_state(window).touches.contains_key(&3));
+    app.handle_mapped_window_event(window, event(WinitTouchPhase::Ended))
+        .unwrap();
+    let old = app
+        .window_input_state(window)
+        .lifecycle
+        .ime_focus()
+        .unwrap()
+        .next_composition()
+        .unwrap();
+    app.apply_tagged_ime(window, old, ImeEventKind::Enabled)
+        .unwrap();
+    app.sync_ime_client(window, second).unwrap();
+    app.apply_tagged_ime(window, old, ImeEventKind::Commit("stale".into()))
+        .unwrap();
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::Ime(Ime::Commit("stale native".into())),
+    )
+    .unwrap();
+    app.run_frame_transition(Duration::ZERO);
+    assert_eq!(
+        messages::<TextInput>(&app)
+            .into_iter()
+            .map(|event| event.text)
+            .collect::<Vec<_>>(),
+        ["kept"]
+    );
+    assert_eq!(
+        messages::<TouchInput>(&app)
+            .into_iter()
+            .map(|event| event.phase)
+            .collect::<Vec<_>>(),
+        [
+            TouchPhase::Started,
+            TouchPhase::Cancelled,
+            TouchPhase::Started,
+            TouchPhase::Ended
+        ]
+    );
+}
+
+#[test]
+fn a1_deferred_ime_samples_cannot_cross_a_composition_or_focus_transition() {
+    let first = WindowId::PRIMARY;
+    let second = WindowId::new(2);
+    let mut config = App::new();
+    config
+        .add_plugins((WindowPlugin::default(), InputPlugin))
+        .unwrap();
+    config
+        .world_mut()
+        .unwrap()
+        .spawn(Window::default().with_id(second));
+    let mut app = WinitApp::new(
+        RuntimeInstance::start(config).unwrap(),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    app.set_native_resumed(true);
+    app.apply_focus_driver_event(first, true).unwrap();
+    let focus = app.window_input_state(first).lifecycle.ime_focus().unwrap();
+    let superseded = focus.next_composition().unwrap();
+    let unfocused = focus.next_composition().unwrap();
+    for token in [superseded, unfocused] {
+        app.apply_tagged_ime(first, token, ImeEventKind::Enabled)
+            .unwrap();
+    }
+    let preedit = |text: &str| ImeEventKind::Preedit {
+        text: text.into(),
+        cursor: None,
+    };
+    let commit = |text: &str| ImeEventKind::Commit(text.into());
+    app.apply_tagged_ime(first, superseded, preedit("stale"))
+        .unwrap();
+    app.apply_tagged_ime(first, superseded, commit("stale"))
+        .unwrap();
+    app.apply_focus_driver_event(second, true).unwrap();
+    app.apply_tagged_ime(first, unfocused, commit("blurred"))
+        .unwrap();
+    app.apply_tagged_ime(second, unfocused, commit("wrong window"))
+        .unwrap();
+    app.apply_focus_driver_event(first, true).unwrap();
+    app.apply_tagged_ime(first, unfocused, ImeEventKind::Enabled)
+        .unwrap();
+    app.apply_tagged_ime(first, unfocused, preedit("old focus"))
+        .unwrap();
+    for event in [
+        Ime::Enabled,
+        Ime::Preedit(String::new(), None),
+        Ime::Commit("文".into()),
+        Ime::Commit("duplicate".into()),
+    ] {
+        app.handle_mapped_window_event(first, WinitWindowEvent::Ime(event))
+            .unwrap();
+    }
+    app.run_frame_transition(Duration::ZERO);
+    let text = messages::<TextInput>(&app);
+    assert_eq!(
+        text.iter()
+            .map(|text| text.text.as_str())
+            .collect::<Vec<_>>(),
+        ["文"]
+    );
+    let ime = messages::<ImeEvent>(&app);
+    assert!(ime.iter().all(
+        |event| !matches!(&event.kind, ImeEventKind::Preedit { text, .. } if !text.is_empty())
+    ));
+    assert_eq!(
+        ime.iter()
+            .filter(|event| matches!(event.kind, ImeEventKind::Commit(_)))
+            .count(),
+        1
+    );
 }
 
 #[test]

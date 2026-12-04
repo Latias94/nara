@@ -42,8 +42,7 @@ pub use maintenance_wake::WinitMaintenanceWake;
 /// The driver retains outstanding render work through shutdown and retires the original native
 /// surfaces even if the runtime has already stopped.
 pub trait WinitPresentationDriver {
-    /// Installs the browser event loop wake used by asynchronous presentation initialization.
-    #[cfg(target_arch = "wasm32")]
+    /// Installs the session wake used to service presentation callbacks at the owner boundary.
     fn set_maintenance_wake(&mut self, _wake: WinitMaintenanceWake) {}
 
     fn maintain(
@@ -1016,7 +1015,7 @@ struct WinitApp {
     boundary_serviced: bool,
     runtime_close_incomplete_observed: bool,
     native_resumed: bool,
-    input_focused: bool,
+    input_windows: HashMap<WindowId, input_events::WindowInput>,
     event_proxy: Option<EventLoopProxy<WinitUserEvent>>,
     session_wake_id: Option<SessionWakeId>,
     maintenance_wake: Option<Arc<MaintenanceWakeState>>,
@@ -1073,7 +1072,7 @@ impl WinitApp {
             boundary_serviced: false,
             runtime_close_incomplete_observed: false,
             native_resumed: false,
-            input_focused: true,
+            input_windows: HashMap::new(),
             event_proxy: None,
             session_wake_id: None,
             maintenance_wake: None,
@@ -1124,6 +1123,9 @@ impl WinitApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn set_native_resumed(&mut self, resumed: bool) {
         self.native_resumed = resumed;
+        for &id in &self.owned_window_ids {
+            self.backend_windows.set_surface_available(id, resumed);
+        }
         self.paused_frame_complete = false;
         self.frame_requested = resumed && !self.shutdown.is_started();
     }
@@ -1192,9 +1194,10 @@ impl WinitApp {
         self.platform_windows
             .insert(window_id, platform_window.clone());
         self.backend_windows
-            .insert(
+            .insert_with_resolution(
                 window_id,
                 WindowHandleProvider::new(platform_window.clone()),
+                window.resolution,
             )
             .map_err(|_| AppRunError::runner("native window target is already registered"))?;
         self.owned_window_ids.insert(window_id);
@@ -1206,11 +1209,14 @@ impl WinitApp {
         ));
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.input_focused = platform_window.has_focus();
+            let focused = platform_window.has_focus();
+            self.window_input_state(window_id)
+                .lifecycle
+                .set_focused(focused);
             if self.input_installed() {
                 self.submit_input(
                     window_id,
-                    InputEdgeKind::Window(InputWindowEvent::Focused(self.input_focused)),
+                    InputEdgeKind::Window(InputWindowEvent::Focused(focused)),
                 )?;
             }
         }
@@ -1219,6 +1225,11 @@ impl WinitApp {
         })?;
         #[cfg(target_arch = "wasm32")]
         self.attach_web_input(window_id, &platform_window)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.handle_mapped_window_event(
+            window_id,
+            WinitWindowEvent::Resized(platform_window.inner_size()),
+        )?;
 
         self.sync_window_controls()
     }
@@ -1230,6 +1241,11 @@ impl WinitApp {
         }
         if !self.native_resumed {
             return EventLoopDirective::Wait;
+        }
+        #[cfg(target_os = "windows")]
+        if let Err(error) = self.check_win32_capture() {
+            self.record_primary_failure(error);
+            return self.begin_shutdown_transition(now);
         }
         if self.control_flow == WinitControlFlow::Wait && !self.frame_requested {
             return self.maintain_transition(now);
@@ -1326,7 +1342,10 @@ impl WinitApp {
     fn finish_running_transition(&mut self, now: Instant) -> EventLoopDirective {
         // Apply controls after presentation. Native resize events carry the resulting geometry
         // into the next App frame, and presentation may have published a new IME area.
-        if let Err(error) = self.sync_window_controls() {
+        if let Err(error) = self
+            .sync_surface_input()
+            .and_then(|()| self.sync_window_controls())
+        {
             self.record_primary_failure(error);
             return self.begin_shutdown_transition(now);
         }
@@ -1336,12 +1355,13 @@ impl WinitApp {
     fn finish_canceled_close(&mut self) -> Result<(), AppRunError> {
         if let Some(controls) = self.window_controls.as_mut()
             && std::mem::take(&mut controls.close_pending)
-            && self.input_focused
         {
             // CloseRequested fences projected input. A full frame that stays live has canceled
             // the request, so reopening that input endpoint does not require an OS focus change.
             let id = controls.id;
-            self.submit_input(id, InputEdgeKind::Window(InputWindowEvent::Focused(true)))?;
+            if self.is_window_focused(id) {
+                self.submit_input(id, InputEdgeKind::Window(InputWindowEvent::Focused(true)))?;
+            }
         }
         Ok(())
     }
@@ -1393,6 +1413,9 @@ impl WinitApp {
         self.event_proxy = Some(proxy);
         self.session_wake_id = Some(wake_id);
         self.maintenance_wake = Some(Arc::new(MaintenanceWakeState::default()));
+        if let Some(wake) = self.maintenance_wake() {
+            self.presentation.set_maintenance_wake(wake);
+        }
     }
 
     fn maintenance_wake(&self) -> Option<WinitMaintenanceWake> {
@@ -1470,6 +1493,8 @@ impl WinitApp {
         );
         match event {
             WinitWindowEvent::CloseRequested => {
+                self.cancel_pointer_capture(window_id)?;
+                self.invalidate_ime_composition(window_id)?;
                 if let Some(controls) = self.window_controls.as_mut()
                     && controls.id == window_id
                 {
@@ -1504,10 +1529,7 @@ impl WinitApp {
                     size.width as f32 / scale_factor as f32,
                     size.height as f32 / scale_factor as f32,
                 );
-                self.submit_input(
-                    window_id,
-                    InputEdgeKind::Window(InputWindowEvent::Resized { logical_size }),
-                )?;
+                let previous = self.backend_windows.surface_lifecycle(window_id);
                 self.with_driver_scope(|scope| {
                     push_window_driver_event(
                         scope,
@@ -1517,15 +1539,25 @@ impl WinitApp {
                         },
                     )
                 })?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if !resolution.is_zero_sized()
+                    && previous.is_some_and(|state| state.resolution.is_zero_sized())
+                {
+                    self.backend_windows.set_occluded(window_id, false);
+                }
+                self.sync_surface_input()?;
+                if previous.is_none_or(|state| state.resolution != resolution) {
+                    self.submit_input(
+                        window_id,
+                        InputEdgeKind::Window(InputWindowEvent::Resized { logical_size }),
+                    )?;
+                }
             }
             WinitWindowEvent::Focused(focused) => {
                 self.apply_focus_driver_event(window_id, focused)?;
             }
             WinitWindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.submit_input(
-                    window_id,
-                    InputEdgeKind::Window(InputWindowEvent::ScaleFactorChanged { scale_factor }),
-                )?;
+                let previous = self.backend_windows.surface_lifecycle(window_id);
                 self.with_driver_scope(|scope| {
                     push_window_driver_event(
                         scope,
@@ -1535,6 +1567,28 @@ impl WinitApp {
                         },
                     )
                 })?;
+                self.sync_surface_input()?;
+                if previous.is_none_or(|state| state.resolution.scale_factor != scale_factor) {
+                    self.submit_input(
+                        window_id,
+                        InputEdgeKind::Window(InputWindowEvent::ScaleFactorChanged {
+                            scale_factor,
+                        }),
+                    )?;
+                }
+            }
+            WinitWindowEvent::Occluded(occluded) => {
+                self.with_driver_scope(|scope| {
+                    push_window_driver_event(
+                        scope,
+                        WindowEvent::Occluded {
+                            window_id,
+                            occluded,
+                        },
+                    )
+                })?;
+                self.sync_surface_input()?;
+                self.sync_window_ime()?;
             }
             WinitWindowEvent::RedrawRequested => {
                 self.with_driver_scope(|scope| {
@@ -1546,6 +1600,13 @@ impl WinitApp {
                 is_synthetic,
                 ..
             } => {
+                if event.physical_key
+                    == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape)
+                    && event.state == ElementState::Pressed
+                    && !is_synthetic
+                {
+                    self.cancel_pointer_capture(window_id)?;
+                }
                 let paired_key = self.apply_keyboard_event_with_origin(
                     window_id,
                     RawKeyEvent {
@@ -1569,18 +1630,12 @@ impl WinitApp {
             | WinitWindowEvent::Touch(_)) => {
                 self.apply_native_device_event(window_id, event)?;
             }
-            WinitWindowEvent::MouseInput { state, button, .. }
-                if self.accepts_focused_input(window_id) =>
-            {
-                self.submit_input(
-                    window_id,
-                    InputEdgeKind::PointerButton {
-                        pointer: InputPointerId::PRIMARY,
-                        button: convert_mouse_button(button),
-                        phase: button_phase(state),
-                        position: None,
-                    },
-                )?;
+            WinitWindowEvent::MouseInput {
+                state,
+                button,
+                device_id,
+            } => {
+                self.apply_mouse_button(window_id, device_id, convert_mouse_button(button), state)?;
             }
             WinitWindowEvent::CursorMoved { position, .. } => {
                 let scale_factor = self
@@ -1595,7 +1650,13 @@ impl WinitApp {
                     },
                 )?;
             }
-            WinitWindowEvent::CursorLeft { .. } => {
+            WinitWindowEvent::CursorLeft { .. }
+                if self
+                    .window_input_state(window_id)
+                    .lifecycle
+                    .capture()
+                    .is_none() =>
+            {
                 self.submit_input(
                     window_id,
                     InputEdgeKind::PointerLeft {
@@ -1662,7 +1723,34 @@ impl WinitApp {
         window_id: WindowId,
         focused: bool,
     ) -> Result<(), AppRunError> {
-        self.input_focused = focused;
+        if focused {
+            let previous: Vec<_> = self
+                .input_windows
+                .iter()
+                .filter_map(|(&id, input)| {
+                    (id != window_id && input.lifecycle.is_focused()).then_some(id)
+                })
+                .collect();
+            for id in previous {
+                self.update_window_focus(id, false)?;
+            }
+        }
+        self.update_window_focus(window_id, focused)?;
+        self.sync_window_ime()
+    }
+
+    fn update_window_focus(
+        &mut self,
+        window_id: WindowId,
+        focused: bool,
+    ) -> Result<(), AppRunError> {
+        if !focused {
+            self.cancel_pointer_capture(window_id)?;
+            self.invalidate_ime_composition(window_id)?;
+        }
+        self.window_input_state(window_id)
+            .lifecycle
+            .set_focused(focused);
         if !focused || !self.window_close_pending(window_id) {
             self.submit_input(
                 window_id,
@@ -1671,8 +1759,7 @@ impl WinitApp {
         }
         self.with_driver_scope(|scope| {
             push_window_driver_event(scope, WindowEvent::Focused { window_id, focused })
-        })?;
-        self.sync_window_ime()
+        })
     }
 
     fn input_installed(&self) -> bool {
@@ -1804,6 +1891,7 @@ impl WinitApp {
                         .unwrap_or(now),
                 );
                 let window_ids = self.owned_window_ids.iter().copied().collect::<Vec<_>>();
+                self.input_windows.clear();
                 if self
                     .backend_windows
                     .request_retirements(&window_ids)
@@ -2120,8 +2208,17 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        for &id in &self.owned_window_ids {
+            self.backend_windows.set_surface_available(id, false);
+        }
+        let presentation_failed = self.maintain_presentation(Instant::now());
         self.set_native_resumed(false);
-        if let Err(error) = self.sync_window_ime() {
+        if presentation_failed {
+            self.begin_shutdown(event_loop);
+        } else if let Err(error) = self
+            .sync_surface_input()
+            .and_then(|()| self.sync_window_ime())
+        {
             self.fail(event_loop, error);
         }
     }
@@ -2160,6 +2257,7 @@ fn window_event_requests_frame(event: &WinitWindowEvent) -> bool {
         event,
         WinitWindowEvent::CloseRequested
             | WinitWindowEvent::Resized(_)
+            | WinitWindowEvent::Occluded(_)
             | WinitWindowEvent::Focused(_)
             | WinitWindowEvent::ScaleFactorChanged { .. }
             | WinitWindowEvent::RedrawRequested

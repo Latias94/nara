@@ -105,7 +105,11 @@ fn native_posted_keys_and_focus_loss_publish_balanced_edges() {
         post(WM_NCACTIVATE, 1, -1);
         post(WM_SETFOCUS, 0, 0);
         poll_until(&mut session, |session| {
-            session.app.as_ref().unwrap().input_focused
+            session
+                .app
+                .as_ref()
+                .unwrap()
+                .is_window_focused(WindowId::PRIMARY)
         });
         let mut expected = Vec::new();
         for (virtual_key, scan, key, action) in keys {

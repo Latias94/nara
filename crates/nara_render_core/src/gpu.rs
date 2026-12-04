@@ -49,7 +49,10 @@ pub use cache::{
 };
 #[cfg(feature = "debug-draw")]
 pub use debug::{DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry};
-pub use device::{GpuContext, GpuDeviceErrors, GpuDeviceRequirements, validate_custom_pipeline};
+pub use device::{
+    GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuMapBuffer, SharedGpuErrorObserver,
+    validate_custom_pipeline,
+};
 #[cfg(feature = "render-diagnostics")]
 pub use diagnostics::{RenderDiagnostics, RenderFrameDiagnostics};
 pub use error::WgpuRenderError;
@@ -72,11 +75,16 @@ pub use renderer::{RenderFrameOutput, RenderInput, RenderReport, Renderer};
         all(target_arch = "wasm32", target_os = "unknown")
     )
 ))]
-pub use surface::{DesktopSurface, SurfaceAcquisition, SurfaceError, SurfaceFrame};
+pub use surface::{
+    DesktopSurface, SurfaceAcquisition, SurfaceError, SurfaceFrame, SurfaceFrameView,
+};
 pub use texture_cache::{PooledTextureDescriptor, TextureCache, TextureCacheStats, TextureLease};
 #[cfg(feature = "gpu-timestamps")]
 pub use timing::{GpuFrameTiming, GpuPassTiming, GpuPassTimings, GpuTimestampProfiler};
-pub use work::WgpuNativeWorkStats;
+pub use work::{
+    DeviceLifecycle, DeviceLifecycleState, GpuCallbackHub, GpuEpoch, GpuMap, GpuSubmission,
+    GpuWorkStatus, SubmissionTicket, WgpuNativeWorkStats,
+};
 
 use crate::{Color, Extent2d};
 

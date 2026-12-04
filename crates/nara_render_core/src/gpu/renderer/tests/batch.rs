@@ -1,4 +1,7 @@
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use nara_asset::Handle;
 
@@ -441,6 +444,7 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
             extent,
         },
     )];
+    let recorded_output = Rc::new(RefCell::new(None));
     renderer
         .passes_mut()
         .register_overlay(
@@ -448,11 +452,17 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
             Blit {
                 image,
                 pipeline: blit_pipeline(device, format),
+                recorded_output: recorded_output.clone(),
             },
         )
         .unwrap();
 
     let cold = renderer.render_frame(&world, &batch, &attachment).unwrap();
+    let recorded = recorded_output.borrow_mut().take().unwrap();
+    assert_eq!(
+        recorded.producer().unwrap().ticket(),
+        cold.report.ticket.ticket()
+    );
     assert_eq!(
         cold.report.work.created_texture_calls, 4,
         "one output and three shared bloom targets"
@@ -461,7 +471,31 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
     let expected = read(device, queue, source, extent);
     assert_eq!(expected[0], [255, 0, 0, 255]);
     assert_eq!(read(device, queue, &target, extent), expected);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let destination = target.create_view(&Default::default());
+    let pipeline = blit_pipeline(device, format);
+    let binding = blit_binding(device, &pipeline, recorded.native_view().unwrap());
+    {
+        let mut pass = begin_color_pass(
+            &mut encoder,
+            &destination,
+            "external consumer",
+            wgpu::LoadOp::Load,
+        );
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &binding, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    let consumer = context
+        .submit([encoder.finish()], std::slice::from_ref(&recorded))
+        .unwrap();
+    assert!(consumer.ticket().serial > recorded.producer().unwrap().ticket().serial);
+    drop(recorded);
     drop(cold);
+    wait(device, None);
+    context.poll().unwrap();
+    assert_eq!(consumer.status(), crate::gpu::GpuWorkStatus::Complete);
+    assert_eq!(read(device, queue, &target, extent), expected);
     let warm = renderer.render_frame(&world, &batch, &attachment).unwrap();
     assert_eq!(warm.report.work.created_buffer_calls, 0);
     assert_eq!(warm.report.work.created_texture_calls, 0);
@@ -471,6 +505,7 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
 struct Blit {
     image: Handle<RenderImage2d>,
     pipeline: wgpu::RenderPipeline,
+    recorded_output: Rc<RefCell<Option<WgpuImageOutput>>>,
 }
 
 impl RenderPass for Blit {
@@ -480,18 +515,15 @@ impl RenderPass for Blit {
             return Ok(());
         }
         let source = context
-            .frame_image(self.image)
+            .frame_image_output(self.image)
             .ok_or(WgpuRenderError::InvalidTarget("missing declared image"))?;
-        let binding = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.pipeline.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(source),
-                }],
-            });
+        assert!(source.producer().is_none());
+        self.recorded_output.replace(Some(source.clone()));
+        let binding = blit_binding(
+            context.device,
+            &self.pipeline,
+            source.native_view().unwrap(),
+        );
         let mut pass =
             context.begin_color_pass("sample previous frame destination", wgpu::LoadOp::Load);
         pass.set_pipeline(&self.pipeline);
@@ -499,6 +531,21 @@ impl RenderPass for Blit {
         pass.draw(0..3, 0..1);
         Ok(())
     }
+}
+
+fn blit_binding(
+    device: &wgpu::Device,
+    pipeline: &wgpu::RenderPipeline,
+    source: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(source),
+        }],
+    })
 }
 
 fn blit_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {

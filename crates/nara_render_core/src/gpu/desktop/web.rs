@@ -1,10 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 
 use js_sys::{Function, Reflect};
@@ -13,27 +10,25 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
 
 use super::{GpuContext, GpuDeviceRequirements, WgpuRenderError};
+use crate::gpu::GpuEpoch;
 
 type DeviceReply = Rc<RefCell<Option<Result<GpuContext, WgpuRenderError>>>>;
 
 #[derive(Default)]
 pub(super) struct WebPresentation {
-    wake: Option<WinitMaintenanceWake>,
     device_reply: Option<DeviceReply>,
     pending_instance: Option<wgpu::Instance>,
-    queue_retired: Option<Arc<AtomicBool>>,
     ready: Cell<bool>,
 }
 
 impl WebPresentation {
-    pub(super) fn set_maintenance_wake(&mut self, wake: WinitMaintenanceWake) {
-        self.wake = Some(wake);
-    }
-
     pub(super) fn request_device(
         &mut self,
+        epoch: GpuEpoch,
         instance: wgpu::Instance,
         requirements: GpuDeviceRequirements,
+        device_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        wake: Option<WinitMaintenanceWake>,
     ) {
         if self.device_reply.is_some() {
             return;
@@ -42,17 +37,11 @@ impl WebPresentation {
         self.device_reply = Some(reply.clone());
         self.pending_instance = Some(instance.clone());
         let reply = Rc::downgrade(&reply);
-        let wake = self.wake.clone();
-        let device_wake = wake.clone().map(|wake| -> Arc<dyn Fn() + Send + Sync> {
-            Arc::new(move || {
-                let _ = wake.notify();
-            })
-        });
         spawn_local(async move {
             // Browser adapter selection is independent of the canvas. The driver keeps the
             // surface so it can retire it while the browser is still resolving this request.
             let result =
-                GpuContext::request_with_device_wake(instance, None, requirements, device_wake)
+                GpuContext::request_for_epoch(epoch, instance, None, requirements, device_wake)
                     .await;
             if let Some(reply) = reply.upgrade() {
                 *reply.borrow_mut() = Some(result);
@@ -82,16 +71,6 @@ impl WebPresentation {
     pub(super) fn cancel_device_request(&mut self) {
         self.device_reply = None;
         self.pending_instance = None;
-    }
-
-    pub(super) fn is_queue_retired(&mut self, queue: &wgpu::Queue) -> bool {
-        if let Some(retired) = &self.queue_retired {
-            return retired.load(Ordering::Acquire);
-        }
-        let retired = Arc::new(AtomicBool::new(false));
-        self.queue_retired = Some(retired.clone());
-        queue.on_submitted_work_done(move || retired.store(true, Ordering::Release));
-        false
     }
 
     pub(super) fn notify_ready(&self) {

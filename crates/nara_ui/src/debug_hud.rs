@@ -171,7 +171,9 @@ fn shortcuts(
         }
         match edge.kind {
             InputEdgeKind::PointerMoved { position, .. } => hud.pointer = Some((window, position)),
-            InputEdgeKind::PointerLeft { .. } => hud.pointer = None,
+            InputEdgeKind::PointerLeft { .. } | InputEdgeKind::PointerCaptureLost { .. } => {
+                hud.pointer = None
+            }
             InputEdgeKind::Key {
                 key: key @ (KeyCode::F3 | KeyCode::F12),
                 phase,
@@ -334,7 +336,7 @@ impl DebugHud {
                     };
                     let name = match duration {
                         Some(span) => {
-                            format!("{}  ·  {:.3} ms", pass.0, span.as_secs_f64() * 1000.0)
+                            format!("{}  |  {:.3} ms", pass.0, span.as_secs_f64() * 1000.0)
                         }
                         None => pass.0.to_owned(),
                     };
@@ -413,7 +415,7 @@ impl DebugHud {
                 })
                 .unwrap_or("Node");
             return Some(Inspection {
-                name: format!("{name}  ·  {id:?}"),
+                name: format!("{name}  |  {id:?}"),
                 bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
             });
         }

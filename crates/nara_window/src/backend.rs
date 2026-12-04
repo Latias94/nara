@@ -3,7 +3,11 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt,
-    sync::{Arc, Mutex, MutexGuard},
+    num::NonZeroU64,
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nara_ecs::Resource;
@@ -12,7 +16,75 @@ use raw_window_handle::{
 };
 use thiserror::Error;
 
-use crate::WindowId;
+use crate::{WindowId, WindowImeClient, WindowImeState, WindowResolution};
+
+fn lock_operations(operations: &Mutex<()>) -> MutexGuard<'_, ()> {
+    operations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SurfaceBindingGen(u64);
+
+impl SurfaceBindingGen {
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WindowGeometryGen(u64);
+
+impl WindowGeometryGen {
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSurfaceState {
+    SurfaceDetached,
+    ZeroExtent,
+    Occluded,
+    Ready,
+    Closing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowSurfaceStamp {
+    pub window: WindowId,
+    pub binding: SurfaceBindingGen,
+    pub geometry: WindowGeometryGen,
+}
+
+/// Identity of the presented geometry used by picking and the platform IME.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPresentationStamp {
+    pub surface: WindowSurfaceStamp,
+    pub gpu_epoch: NonZeroU64,
+    pub frame_index: u64,
+    pub external_texture_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, nara_ecs::Component)]
+pub struct PresentedWindowIme {
+    pub stamp: WindowPresentationStamp,
+    pub intent: WindowImeState,
+    pub client: WindowImeClient,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowSurfaceLifecycle {
+    pub state: WindowSurfaceState,
+    pub stamp: WindowSurfaceStamp,
+    pub resolution: WindowResolution,
+}
+
+struct PresentedGeometry {
+    stamp: WindowPresentationStamp,
+    unavailable: Weak<AtomicBool>,
+}
 
 trait WindowHandleSource: HasWindowHandle + HasDisplayHandle + Send + Sync {}
 
@@ -53,7 +125,7 @@ pub struct WindowSurfaceHandleSource {
     source: Arc<dyn WindowHandleSource>,
     authority: BackendWindowHandles,
     window_id: WindowId,
-    generation: u64,
+    generation: SurfaceBindingGen,
 }
 
 impl fmt::Debug for WindowSurfaceHandleSource {
@@ -94,7 +166,8 @@ impl Drop for WindowSurfaceHandleSource {
 pub struct WindowSurfaceLease {
     authority: BackendWindowHandles,
     window_id: WindowId,
-    generation: u64,
+    generation: SurfaceBindingGen,
+    operations: Arc<Mutex<()>>,
 }
 
 impl WindowSurfaceLease {
@@ -106,13 +179,63 @@ impl WindowSurfaceLease {
     #[doc(hidden)]
     #[must_use]
     pub const fn surface_generation(&self) -> u64 {
-        self.generation
+        self.generation.get()
     }
 
     #[must_use]
     pub fn can_acquire_frame(&self) -> bool {
-        self.authority
-            .is_surface_binding_active(self.window_id, self.generation)
+        self.ready().is_some()
+    }
+
+    pub fn ready(&self) -> Option<WindowSurfaceLifecycle> {
+        let current = self.authority.surface_lifecycle(self.window_id)?;
+        (current.state == WindowSurfaceState::Ready && current.stamp.binding == self.generation)
+            .then_some(current)
+    }
+
+    /// Serializes platform lifecycle transitions with surface operations. The registry lock
+    /// remains free. Surface callbacks must signal the owner asynchronously.
+    pub fn lock_operations(&self) -> MutexGuard<'_, ()> {
+        lock_operations(&self.operations)
+    }
+
+    pub fn invalidate_presentation(&self) {
+        if let Some(entry) = self.authority.lock().entries.get_mut(&self.window_id)
+            && entry.binding == self.generation
+        {
+            entry.presented = None;
+        }
+    }
+
+    pub fn publish_presented(
+        &self,
+        stamp: WindowPresentationStamp,
+        unavailable: &Arc<AtomicBool>,
+    ) -> bool {
+        if stamp.surface.window != self.window_id || stamp.surface.binding != self.generation {
+            return false;
+        }
+        self.authority.publish_presented(stamp, unavailable)
+    }
+
+    pub fn admits_presentation(&self, stamp: WindowPresentationStamp) -> bool {
+        stamp.surface.window == self.window_id
+            && stamp.surface.binding == self.generation
+            && self
+                .authority
+                .lock()
+                .entries
+                .get(&self.window_id)
+                .is_some_and(|entry| entry.admits_presentation(stamp))
+    }
+
+    pub fn report_occluded(&self) {
+        let mut registry = self.authority.lock();
+        if let Some(entry) = registry.entries.get_mut(&self.window_id)
+            && entry.binding == self.generation
+        {
+            entry.set_occluded(true);
+        }
     }
 
     pub fn retirement_requested(&self) -> Result<bool, WindowTargetError> {
@@ -191,6 +314,10 @@ pub enum WindowTargetError {
     StaleSurfaceBinding { window_id: WindowId },
     #[error("window target {window_id:?} exhausted its surface binding generations")]
     SurfaceGenerationExhausted { window_id: WindowId },
+    #[error("window target {window_id:?} has no attachable native surface")]
+    SurfaceUnavailable { window_id: WindowId },
+    #[error("window target {window_id:?} exhausted its geometry generations")]
+    GeometryGenerationExhausted { window_id: WindowId },
     #[error("window target {window_id:?} cannot release its provider before surface retirement")]
     ProviderReleaseBeforeSurfaceRetirement { window_id: WindowId },
 }
@@ -216,23 +343,36 @@ impl WindowPresentationRequirement {
     }
 }
 
-#[derive(Debug)]
 struct BackendWindowEntry {
+    operations: Arc<Mutex<()>>,
     provider: Option<WindowHandleProvider>,
     phase: WindowTargetPhase,
     fault: Option<WindowTargetFault>,
-    last_surface_generation: u64,
-    active_surface_generation: Option<u64>,
+    binding: SurfaceBindingGen,
+    last_owner: Option<SurfaceBindingGen>,
+    surface_owned: bool,
+    native_available: bool,
+    occluded: bool,
+    geometry: WindowGeometryGen,
+    resolution: WindowResolution,
+    presented: Option<PresentedGeometry>,
 }
 
 impl BackendWindowEntry {
-    fn new(provider: WindowHandleProvider) -> Self {
+    fn new(provider: WindowHandleProvider, resolution: WindowResolution) -> Self {
         Self {
+            operations: Arc::default(),
             provider: Some(provider),
             phase: WindowTargetPhase::Active,
             fault: None,
-            last_surface_generation: 0,
-            active_surface_generation: None,
+            binding: SurfaceBindingGen::default(),
+            last_owner: None,
+            surface_owned: false,
+            native_available: true,
+            occluded: false,
+            geometry: WindowGeometryGen::default(),
+            resolution,
+            presented: None,
         }
     }
 
@@ -245,18 +385,72 @@ impl BackendWindowEntry {
         WindowTargetSnapshot {
             phase: self.phase,
             fault: self.fault,
-            surface_active: self.active_surface_generation.is_some(),
-            surface_generation: self.active_surface_generation,
+            surface_active: self.surface_owned,
+            surface_generation: self
+                .last_owner
+                .filter(|_| self.surface_owned)
+                .map(SurfaceBindingGen::get),
             provider_present: self.provider.is_some(),
             native_destroyed: self.native_destroyed(),
         }
+    }
+
+    fn lifecycle(&self, window: WindowId) -> WindowSurfaceLifecycle {
+        let state = if self.phase != WindowTargetPhase::Active {
+            WindowSurfaceState::Closing
+        } else if !self.native_available
+            || !self.surface_owned
+            || self.last_owner != Some(self.binding)
+        {
+            WindowSurfaceState::SurfaceDetached
+        } else if self.resolution.is_zero_sized() {
+            WindowSurfaceState::ZeroExtent
+        } else if self.occluded {
+            WindowSurfaceState::Occluded
+        } else {
+            WindowSurfaceState::Ready
+        };
+        WindowSurfaceLifecycle {
+            state,
+            stamp: WindowSurfaceStamp {
+                window,
+                binding: self.binding,
+                geometry: self.geometry,
+            },
+            resolution: self.resolution,
+        }
+    }
+
+    fn detach_binding(&mut self) {
+        if self.surface_owned && self.last_owner == Some(self.binding) {
+            self.binding.0 += 1;
+            self.presented = None;
+        }
+    }
+
+    fn set_occluded(&mut self, occluded: bool) {
+        if self.occluded != occluded {
+            self.occluded = occluded;
+            self.presented = None;
+            self.geometry.0 = self.geometry.0.saturating_add(1);
+        }
+    }
+
+    fn admits_presentation(&self, stamp: WindowPresentationStamp) -> bool {
+        let current = self.lifecycle(stamp.surface.window);
+        let ordered = self.presented.as_ref().is_none_or(|previous| {
+            (stamp.gpu_epoch, stamp.frame_index)
+                > (previous.stamp.gpu_epoch, previous.stamp.frame_index)
+        });
+        current.state == WindowSurfaceState::Ready && current.stamp == stamp.surface && ordered
     }
 
     fn request_retirement(&mut self) -> WindowTargetTransition {
         if self.phase != WindowTargetPhase::Active {
             return WindowTargetTransition::Unchanged;
         }
-        self.phase = if self.active_surface_generation.is_some() {
+        self.presented = None;
+        self.phase = if self.surface_owned {
             WindowTargetPhase::RetireRequested
         } else {
             WindowTargetPhase::SurfaceRetired
@@ -265,7 +459,7 @@ impl BackendWindowEntry {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct BackendWindowRegistry {
     entries: BTreeMap<WindowId, BackendWindowEntry>,
 }
@@ -292,6 +486,9 @@ impl fmt::Debug for BackendWindowHandles {
 }
 
 impl BackendWindowHandles {
+    fn operations(&self, window_id: WindowId) -> Option<Arc<Mutex<()>>> {
+        Some(self.lock().entries.get(&window_id)?.operations.clone())
+    }
     fn lock(&self) -> MutexGuard<'_, BackendWindowRegistry> {
         self.registry
             .lock()
@@ -309,10 +506,19 @@ impl BackendWindowHandles {
         window_id: WindowId,
         provider: WindowHandleProvider,
     ) -> Result<(), WindowTargetError> {
+        self.insert_with_resolution(window_id, provider, WindowResolution::default())
+    }
+
+    pub fn insert_with_resolution(
+        &self,
+        window_id: WindowId,
+        provider: WindowHandleProvider,
+        resolution: WindowResolution,
+    ) -> Result<(), WindowTargetError> {
         let mut registry = self.lock();
         match registry.entries.entry(window_id) {
             Entry::Vacant(entry) => {
-                entry.insert(BackendWindowEntry::new(provider));
+                entry.insert(BackendWindowEntry::new(provider, resolution));
                 Ok(())
             }
             Entry::Occupied(_) => Err(WindowTargetError::DuplicateWindow { window_id }),
@@ -330,16 +536,113 @@ impl BackendWindowHandles {
             entry.phase == WindowTargetPhase::Active
                 && entry.fault.is_none()
                 && entry.provider.is_some()
+                && entry.native_available
         })
     }
 
-    fn is_surface_binding_active(&self, window_id: WindowId, generation: u64) -> bool {
+    pub fn surface_lifecycle(&self, window_id: WindowId) -> Option<WindowSurfaceLifecycle> {
+        Some(self.lock().entries.get(&window_id)?.lifecycle(window_id))
+    }
+
+    pub fn can_attach_surface(&self, window_id: WindowId) -> bool {
         self.lock().entries.get(&window_id).is_some_and(|entry| {
             entry.phase == WindowTargetPhase::Active
-                && entry.fault.is_none()
-                && entry.provider.is_some()
-                && entry.active_surface_generation == Some(generation)
+                && entry.native_available
+                && !entry.surface_owned
+                && !entry.occluded
+                && !entry.resolution.is_zero_sized()
         })
+    }
+
+    pub fn update_geometry(
+        &self,
+        window_id: WindowId,
+        resolution: WindowResolution,
+    ) -> Result<bool, WindowTargetError> {
+        let operations = self
+            .operations(window_id)
+            .ok_or(WindowTargetError::UnknownWindow { window_id })?;
+        let _operation = lock_operations(&operations);
+        let mut registry = self.lock();
+        let entry = registry
+            .entries
+            .get_mut(&window_id)
+            .ok_or(WindowTargetError::UnknownWindow { window_id })?;
+        if entry.resolution == resolution {
+            return Ok(false);
+        }
+        entry.geometry.0 = entry
+            .geometry
+            .0
+            .checked_add(1)
+            .ok_or(WindowTargetError::GeometryGenerationExhausted { window_id })?;
+        entry.resolution = resolution;
+        entry.presented = None;
+        Ok(true)
+    }
+
+    pub fn set_occluded(&self, window_id: WindowId, occluded: bool) {
+        let Some(operations) = self.operations(window_id) else {
+            return;
+        };
+        let _operation = lock_operations(&operations);
+        if let Some(entry) = self.lock().entries.get_mut(&window_id) {
+            entry.set_occluded(occluded);
+        }
+    }
+
+    /// Revokes admission before the backend drops its surface. Availability can be restored
+    /// before the old owner drops, but a replacement may only attach after that drop.
+    pub fn set_surface_available(&self, window_id: WindowId, available: bool) {
+        let Some(operations) = self.operations(window_id) else {
+            return;
+        };
+        let _operation = lock_operations(&operations);
+        if let Some(entry) = self.lock().entries.get_mut(&window_id) {
+            entry.native_available = available;
+            if !available {
+                entry.detach_binding();
+            }
+        }
+    }
+
+    pub fn clear_presentation(&self, window_id: WindowId) {
+        if let Some(entry) = self.lock().entries.get_mut(&window_id) {
+            entry.presented = None;
+        }
+    }
+
+    pub fn current_presentation(&self, window_id: WindowId) -> Option<WindowPresentationStamp> {
+        let registry = self.lock();
+        let entry = registry.entries.get(&window_id)?;
+        let presented = entry.presented.as_ref()?;
+        let current = entry.lifecycle(window_id);
+        (current.state == WindowSurfaceState::Ready
+            && current.stamp == presented.stamp.surface
+            && presented
+                .unavailable
+                .upgrade()
+                .is_some_and(|signal| !signal.load(Ordering::Acquire)))
+        .then_some(presented.stamp)
+    }
+
+    fn publish_presented(
+        &self,
+        stamp: WindowPresentationStamp,
+        unavailable: &Arc<AtomicBool>,
+    ) -> bool {
+        let mut registry = self.lock();
+        let Some(entry) = registry.entries.get_mut(&stamp.surface.window) else {
+            return false;
+        };
+        if !entry.admits_presentation(stamp) || unavailable.load(Ordering::Acquire) {
+            return false;
+        }
+        entry.presented = Some(PresentedGeometry {
+            stamp,
+            unavailable: Arc::downgrade(unavailable),
+        });
+        true
     }
 
     pub fn snapshot(&self, window_id: WindowId) -> Result<WindowTargetSnapshot, WindowTargetError> {
@@ -362,13 +665,16 @@ impl BackendWindowHandles {
         if entry.phase != WindowTargetPhase::Active || entry.fault.is_some() {
             return Err(WindowTargetError::SurfaceActivationAfterRetirement { window_id });
         }
-        if entry.active_surface_generation.is_some() {
+        if !entry.native_available {
+            return Err(WindowTargetError::SurfaceUnavailable { window_id });
+        }
+        if entry.surface_owned {
             return Err(WindowTargetError::SurfaceAlreadyActive { window_id });
         }
-        let generation = entry
-            .last_surface_generation
-            .checked_add(1)
-            .ok_or(WindowTargetError::SurfaceGenerationExhausted { window_id })?;
+        if entry.binding.0 >= u64::MAX - 1 {
+            return Err(WindowTargetError::SurfaceGenerationExhausted { window_id });
+        }
+        let generation = SurfaceBindingGen(entry.binding.0 + 1);
         let source = Arc::clone(
             &entry
                 .provider
@@ -376,8 +682,9 @@ impl BackendWindowHandles {
                 .ok_or(WindowTargetError::SurfaceActivationAfterRetirement { window_id })?
                 .source,
         );
-        entry.last_surface_generation = generation;
-        entry.active_surface_generation = Some(generation);
+        entry.binding = generation;
+        entry.last_owner = Some(generation);
+        entry.surface_owned = true;
         Ok(WindowSurfaceBinding {
             handle_source: WindowSurfaceHandleSource {
                 source,
@@ -389,6 +696,7 @@ impl BackendWindowHandles {
                 authority: self.clone(),
                 window_id,
                 generation,
+                operations: entry.operations.clone(),
             },
         })
     }
@@ -397,6 +705,10 @@ impl BackendWindowHandles {
         &self,
         window_id: WindowId,
     ) -> Result<WindowTargetTransition, WindowTargetError> {
+        let operations = self
+            .operations(window_id)
+            .ok_or(WindowTargetError::UnknownWindow { window_id })?;
+        let _operation = lock_operations(&operations);
         let mut registry = self.lock();
         let entry = registry
             .entries
@@ -408,8 +720,12 @@ impl BackendWindowHandles {
     fn request_surface_retirement(
         &self,
         window_id: WindowId,
-        generation: u64,
+        generation: SurfaceBindingGen,
     ) -> Result<WindowTargetTransition, WindowTargetError> {
+        let operations = self
+            .operations(window_id)
+            .ok_or(WindowTargetError::UnknownWindow { window_id })?;
+        let _operation = lock_operations(&operations);
         let mut registry = self.lock();
         let entry = registry
             .entries
@@ -422,7 +738,7 @@ impl BackendWindowHandles {
     fn surface_retirement_requested(
         &self,
         window_id: WindowId,
-        generation: u64,
+        generation: SurfaceBindingGen,
     ) -> Result<bool, WindowTargetError> {
         let registry = self.lock();
         let entry = registry
@@ -430,11 +746,24 @@ impl BackendWindowHandles {
             .get(&window_id)
             .ok_or(WindowTargetError::UnknownWindow { window_id })?;
         Self::validate_surface_generation(entry, window_id, generation)?;
-        Ok(entry.phase == WindowTargetPhase::RetireRequested
-            && entry.active_surface_generation == Some(generation))
+        Ok(entry.phase == WindowTargetPhase::RetireRequested && entry.surface_owned)
     }
 
     pub fn request_retirements(&self, window_ids: &[WindowId]) -> Result<(), WindowTargetError> {
+        let operations = window_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|window_id| {
+                self.operations(window_id)
+                    .ok_or(WindowTargetError::UnknownWindow { window_id })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let _operations: Vec<_> = operations
+            .iter()
+            .map(|operations| lock_operations(operations))
+            .collect();
         let mut registry = self.lock();
         if let Some(window_id) = window_ids
             .iter()
@@ -459,7 +788,7 @@ impl BackendWindowHandles {
     fn acknowledge_surface_dropped(
         &self,
         window_id: WindowId,
-        generation: u64,
+        generation: SurfaceBindingGen,
     ) -> Result<WindowTargetTransition, WindowTargetError> {
         let mut registry = self.lock();
         let entry = registry
@@ -467,10 +796,11 @@ impl BackendWindowHandles {
             .get_mut(&window_id)
             .ok_or(WindowTargetError::UnknownWindow { window_id })?;
         Self::validate_surface_generation(entry, window_id, generation)?;
-        if entry.active_surface_generation.is_none() {
+        if !entry.surface_owned {
             return Ok(WindowTargetTransition::Unchanged);
         }
-        entry.active_surface_generation = None;
+        entry.detach_binding();
+        entry.surface_owned = false;
         if entry.phase == WindowTargetPhase::RetireRequested {
             entry.phase = WindowTargetPhase::SurfaceRetired;
         }
@@ -480,7 +810,7 @@ impl BackendWindowHandles {
     fn confirm_surface_owner_dropped(
         &self,
         window_id: WindowId,
-        generation: u64,
+        generation: SurfaceBindingGen,
     ) -> Result<(), WindowTargetError> {
         let registry = self.lock();
         let entry = registry
@@ -488,7 +818,7 @@ impl BackendWindowHandles {
             .get(&window_id)
             .ok_or(WindowTargetError::UnknownWindow { window_id })?;
         Self::validate_surface_generation(entry, window_id, generation)?;
-        if entry.active_surface_generation == Some(generation) {
+        if entry.surface_owned {
             Err(WindowTargetError::SurfaceOwnerStillActive { window_id })
         } else {
             Ok(())
@@ -498,9 +828,9 @@ impl BackendWindowHandles {
     fn validate_surface_generation(
         entry: &BackendWindowEntry,
         window_id: WindowId,
-        generation: u64,
+        generation: SurfaceBindingGen,
     ) -> Result<(), WindowTargetError> {
-        if entry.last_surface_generation == generation {
+        if entry.last_owner == Some(generation) {
             Ok(())
         } else {
             Err(WindowTargetError::StaleSurfaceBinding { window_id })
@@ -575,6 +905,10 @@ impl BackendWindowHandles {
         &self,
         window_id: WindowId,
     ) -> Result<WindowTargetTransition, WindowTargetError> {
+        let operations = self
+            .operations(window_id)
+            .ok_or(WindowTargetError::UnknownWindow { window_id })?;
+        let _operation = lock_operations(&operations);
         let mut registry = self.lock();
         let entry = registry
             .entries
@@ -589,11 +923,7 @@ impl BackendWindowHandles {
         } else {
             entry.fault = Some(WindowTargetFault::ExternallyDestroyed);
             if entry.phase == WindowTargetPhase::Active {
-                entry.phase = if entry.active_surface_generation.is_some() {
-                    WindowTargetPhase::RetireRequested
-                } else {
-                    WindowTargetPhase::SurfaceRetired
-                };
+                entry.request_retirement();
             }
         }
         Ok(WindowTargetTransition::Applied)

@@ -33,9 +33,12 @@ pub enum WindowDriverEventError {
     Unavailable(RuntimeState),
     #[error("the bounded window driver event queue is full")]
     CapacityExceeded,
+    #[error(transparent)]
+    Target(#[from] backend::WindowTargetError),
 }
 
 pub fn apply_window_event(world: &mut World, event: &WindowEvent) {
+    let _ = update_surface_lifecycle(world, event);
     let window_id = event.window_id();
     if matches!(event, WindowEvent::CloseRequested { .. }) {
         if !world.contains_resource::<WindowCloseRequests>() {
@@ -67,6 +70,7 @@ fn window_event_changes_window(window: &Window, event: &WindowEvent) -> bool {
             window.resolution.scale_factor != *scale_factor
         }
         WindowEvent::Created { .. }
+        | WindowEvent::Occluded { .. }
         | WindowEvent::CloseRequested { .. }
         | WindowEvent::Closed { .. }
         | WindowEvent::RedrawRequested { .. } => false,
@@ -85,10 +89,35 @@ fn apply_window_event_to_window(window: &mut Window, event: &WindowEvent) {
             window.resolution.scale_factor = *scale_factor;
         }
         WindowEvent::Created { .. }
+        | WindowEvent::Occluded { .. }
         | WindowEvent::CloseRequested { .. }
         | WindowEvent::Closed { .. }
         | WindowEvent::RedrawRequested { .. } => {}
     }
+}
+
+fn update_surface_lifecycle(
+    world: &World,
+    event: &WindowEvent,
+) -> Result<(), backend::WindowTargetError> {
+    let Some(handles) = world.get_resource::<backend::BackendWindowHandles>() else {
+        return Ok(());
+    };
+    let id = event.window_id();
+    let Some(current) = handles.surface_lifecycle(id) else {
+        return Ok(());
+    };
+    match *event {
+        WindowEvent::Resized { resolution, .. } => {
+            handles.update_geometry(id, resolution)?;
+        }
+        WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+            handles.update_geometry(id, current.resolution.with_scale_factor(scale_factor))?;
+        }
+        WindowEvent::Occluded { occluded, .. } => handles.set_occluded(id, occluded),
+        _ => {}
+    }
+    Ok(())
 }
 
 pub fn push_window_event(world: &mut World, event: WindowEvent) {
@@ -123,6 +152,7 @@ pub fn push_window_driver_event(
         if pending.0.len() >= MAX_PENDING_WINDOW_EVENTS {
             return Err(WindowDriverEventError::CapacityExceeded);
         }
+        update_surface_lifecycle(world, &event)?;
         world
             .resource_mut::<PendingWindowEvents>()
             .0

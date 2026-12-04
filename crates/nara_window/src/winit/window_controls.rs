@@ -1,13 +1,14 @@
 use nara_ecs::{Entity, World};
-use nara_input::{ImeEventKind, InputCapture, InputEdgeKind, InputWindowId};
+use nara_input::{InputCapture, InputWindowId};
 use winit::{
     dpi::{LogicalPosition, LogicalSize, PhysicalSize},
     window::{CursorIcon as WinitCursorIcon, Fullscreen},
 };
 
 use crate::{
-    CursorIcon, CursorOptions, Window, WindowCursorHint, WindowId, WindowImeRect, WindowImeState,
-    WindowMode,
+    CursorIcon, CursorOptions, Window, WindowCursorHint, WindowId, WindowImeClient, WindowImeRect,
+    WindowImeState, WindowMode,
+    backend::{PresentedWindowIme, WindowPresentationRequirement},
 };
 
 use super::{AppRunError, WinitApp, WinitWindow, window_mode};
@@ -159,42 +160,72 @@ impl WinitApp {
         if !self.is_healthy_live() {
             return Ok(());
         }
-        let Some(controls) = self.window_controls.as_mut() else {
+        let Some(controls) = self.window_controls.as_ref() else {
             return Ok(());
         };
         let id = controls.id;
-        let Some(native) = self.platform_windows.get(&id) else {
+        let Some(native) = self.platform_windows.get(&id).cloned() else {
             return Ok(());
         };
         let world = self.runtime.world();
-        let intent = controls
-            .window(world)
-            .and_then(|(entity, _)| world.get::<WindowImeState>(entity))
-            .copied()
-            .unwrap_or_default();
+        let (intent, client, area) =
+            controls
+                .window(world)
+                .map_or_else(Default::default, |(entity, _)| {
+                    let intent = world
+                        .get::<WindowImeState>(entity)
+                        .copied()
+                        .unwrap_or_default();
+                    let client = world
+                        .get::<WindowImeClient>(entity)
+                        .copied()
+                        .unwrap_or_default();
+                    let area = if world.contains_resource::<WindowPresentationRequirement>() {
+                        world
+                            .get::<PresentedWindowIme>(entity)
+                            .filter(|ime| {
+                                ime.client == client
+                                    && self.backend_windows.current_presentation(id)
+                                        == Some(ime.stamp)
+                            })
+                            .and_then(|ime| ime.intent.candidate_rect)
+                    } else {
+                        intent.candidate_rect
+                    };
+                    (intent, client, area)
+                });
         let allowed = intent.enabled
             && self.native_resumed
-            && self.input_focused
+            && self.is_window_focused(id)
             && !controls.close_pending
             && !world
                 .get_resource::<InputCapture>()
                 .is_some_and(|capture| capture.blocks_ime(InputWindowId::new(id.get())))
             && self.backend_windows.is_surface_target_active(id);
+        let client_changed = self.sync_ime_client(id, client)?;
+        let controls = self
+            .window_controls
+            .as_mut()
+            .expect("window controls were present");
         #[cfg(target_arch = "wasm32")]
         let previous_area = controls.ime_area;
-        let disabled = controls.apply_ime(native, allowed, intent.candidate_rect);
-        #[cfg(target_arch = "wasm32")]
-        if let Some(canvas) = self.web_canvas.as_ref() {
-            canvas.sync_ime(
-                allowed,
-                controls.ime_area,
-                previous_area != controls.ime_area,
-            )?;
+        if client_changed && allowed && controls.ime_allowed == Some(true) {
+            controls.apply_ime(&native, false, None);
         }
-        if disabled && self.input_focused && !controls.close_pending {
-            // Some backends drop the native context without sending a Disabled event. Input
-            // projection deduplicates this notification if the backend also sends one.
-            self.submit_input(id, InputEdgeKind::Ime(ImeEventKind::Disabled))?;
+        let disabled = controls.apply_ime(&native, allowed, area.filter(|_| allowed));
+        #[cfg(target_arch = "wasm32")]
+        let area = controls.ime_area;
+        if disabled {
+            self.invalidate_ime_composition(id)?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let focus = allowed
+                .then(|| self.window_input_state(id).lifecycle.ime_focus())
+                .flatten();
+            if let Some(canvas) = self.web_canvas.as_ref() {
+                canvas.sync_ime(focus, area, previous_area != area)?;
+            }
         }
         Ok(())
     }
@@ -218,7 +249,7 @@ impl WinitApp {
     }
 
     pub(super) fn accepts_focused_input(&self, id: WindowId) -> bool {
-        self.input_focused && !self.window_close_pending(id)
+        self.is_window_focused(id) && !self.window_close_pending(id)
     }
 
     pub(super) fn window_close_pending(&self, id: WindowId) -> bool {

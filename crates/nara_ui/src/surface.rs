@@ -150,6 +150,10 @@ impl Ui {
                     routing: Default::default(),
                     #[cfg(feature = "wgpu")]
                     route_owner: None,
+                    #[cfg(feature = "wgpu")]
+                    screen_owner: None,
+                    #[cfg(feature = "wgpu")]
+                    ime_client: None,
                 });
                 return id;
             }
@@ -212,6 +216,10 @@ impl Ui {
             surface.invalidate_world_input();
             surface.mode = mode;
             surface.presented = None;
+            #[cfg(feature = "wgpu")]
+            {
+                surface.screen_owner = None;
+            }
         }
         true
     }
@@ -232,6 +240,14 @@ pub(crate) struct Surface {
     pub(crate) routing: crate::input_route::RouteState,
     #[cfg(feature = "wgpu")]
     pub(crate) route_owner: Option<(WindowId, nara_input::InputSeatId)>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) screen_owner: Option<WindowId>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) ime_client: Option<(
+        fret_core::tree::TreeId,
+        fret_core::NodeId,
+        nara_window::WindowImeClient,
+    )>,
 }
 
 #[cfg(feature = "wgpu")]

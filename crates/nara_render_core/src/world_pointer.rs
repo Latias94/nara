@@ -4,7 +4,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use nara_core::{Mat3, Ray3d, Vec2, Vec3};
 use nara_ecs::{Entity, Query, Res, ResMut, Resource, SystemParam, World};
-use nara_window::{Window, WindowEvent, WindowEvents, WindowId};
+use nara_window::{
+    Window, WindowEvent, WindowEvents, WindowId,
+    backend::{BackendWindowHandles, WindowPresentationStamp},
+};
 
 use crate::{
     ExtractedView, RenderFramePacket, RenderFrameTarget, RenderViewId, RenderWindowPacket,
@@ -277,6 +280,7 @@ struct PresentedWorldFrame {
     canvas: Option<WorldCanvasFrame>,
     input_mapping: WorldInputMapping2d,
     views: Arc<[ExtractedView]>,
+    authority: Option<(BackendWindowHandles, WindowPresentationStamp)>,
 }
 
 impl PresentedWorldFrame {
@@ -292,6 +296,9 @@ impl PresentedWorldFrame {
 
     fn matches_geometry(&self, windows: &Query<&Window>, canvas: Option<WorldCanvas>) -> bool {
         self.canvas.map(WorldCanvasFrame::canvas) == canvas
+            && self.authority.as_ref().is_none_or(|(handles, stamp)| {
+                handles.current_presentation(self.window.id) == Some(*stamp)
+            })
             && windows.iter().any(|window| {
                 window.id == self.window.id
                     && window.resolution == self.window.resolution
@@ -396,6 +403,30 @@ pub fn publish_presented_world_frame(
     packet: &RenderFramePacket,
     mapping: Option<WorldInputMapping2d>,
 ) {
+    publish_world_frame(world, packet, mapping, None);
+}
+
+#[cfg(feature = "winit")]
+pub(crate) fn publish_managed_world_frame(
+    world: &mut World,
+    packet: &RenderFramePacket,
+    mapping: Option<WorldInputMapping2d>,
+    handles: &BackendWindowHandles,
+    stamp: WindowPresentationStamp,
+) {
+    if handles.current_presentation(stamp.surface.window) == Some(stamp)
+        && matches!(packet.target(), RenderFrameTarget::Window(window) if window.id == stamp.surface.window)
+    {
+        publish_world_frame(world, packet, mapping, Some((handles.clone(), stamp)));
+    }
+}
+
+fn publish_world_frame(
+    world: &mut World,
+    packet: &RenderFramePacket,
+    mapping: Option<WorldInputMapping2d>,
+    authority: Option<(BackendWindowHandles, WindowPresentationStamp)>,
+) {
     let RenderFrameTarget::Window(window) = packet.target() else {
         return;
     };
@@ -410,6 +441,7 @@ pub fn publish_presented_world_frame(
                 canvas: packet.world_canvas(),
                 input_mapping,
                 views: packet.shared_views(),
+                authority,
             },
         );
     } else {
@@ -449,6 +481,7 @@ pub(crate) fn invalidate_window_presentation(
                                 event,
                                 WindowEvent::Resized { .. }
                                     | WindowEvent::ScaleFactorChanged { .. }
+                                    | WindowEvent::Occluded { occluded: true, .. }
                                     | WindowEvent::Closed { .. }
                             )
                     })

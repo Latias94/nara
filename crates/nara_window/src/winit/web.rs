@@ -2,7 +2,7 @@
 
 mod input;
 
-use std::mem;
+use std::{cell::Cell, mem, rc::Rc};
 
 use js_sys::{Function, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
@@ -20,7 +20,7 @@ use super::{
     WinitRunner, WinitShutdownState, WinitUserEvent, WinitWindow, WinitWindowEvent, WinitWindowId,
     build_event_loop, configured_window_target,
 };
-use crate::WindowImeRect;
+use crate::{ImeFocusToken, PointerCaptureToken, WindowImeRect};
 use input::WebInputBridge;
 
 pub(super) use input::WebInput;
@@ -62,9 +62,6 @@ impl WinitRunner {
         app.web_canvas = Some(WebCanvas::mount(self.initial_visibility)?);
         let event_loop = build_event_loop()?;
         app.bind_event_proxy(event_loop.create_proxy(), SessionWakeId(1));
-        if let Some(wake) = app.maintenance_wake() {
-            app.presentation.set_maintenance_wake(wake);
-        }
         event_loop.set_control_flow(ControlFlow::Wait);
         event_loop.spawn_app(app);
         Ok(())
@@ -162,13 +159,21 @@ impl WebCanvas {
         native: &WinitWindow,
         window_id: WindowId,
         proxy: EventLoopProxy<WinitUserEvent>,
+        capture: Rc<Cell<Option<PointerCaptureToken>>>,
     ) -> Result<bool, AppRunError> {
         let canvas = native
             .canvas()
             .ok_or_else(|| AppRunError::runner("Winit did not expose its browser canvas"))?;
         // Winit owns this canvas through its main-thread dispatcher. Its raw WebCanvas handle
         // stays valid with the original Winit window held by the surface provider.
-        let input = WebInputBridge::new(&self.window, &self.document, &canvas, window_id, proxy)?;
+        let input = WebInputBridge::new(
+            &self.window,
+            &self.document,
+            &canvas,
+            window_id,
+            proxy,
+            capture,
+        )?;
         let focused = input.is_focused();
         self.input = Some(input);
         Ok(focused)
@@ -176,12 +181,12 @@ impl WebCanvas {
 
     pub(super) fn sync_ime(
         &self,
-        allowed: bool,
+        focus: Option<ImeFocusToken>,
         area: Option<WindowImeRect>,
         geometry_changed: bool,
     ) -> Result<(), AppRunError> {
         if let Some(input) = &self.input {
-            input.sync_ime(allowed, area, geometry_changed)?;
+            input.sync_ime(focus, area, geometry_changed)?;
         }
         Ok(())
     }
@@ -230,11 +235,12 @@ impl WinitApp {
             .event_proxy
             .clone()
             .ok_or_else(|| AppRunError::runner("browser event proxy is unavailable"))?;
+        let capture = Rc::clone(&self.window_input_state(id).browser_capture);
         let focused = self
             .web_canvas
             .as_mut()
             .ok_or_else(|| AppRunError::runner("browser canvas is unavailable"))?
-            .attach_input(native, id, proxy)?;
+            .attach_input(native, id, proxy, capture)?;
         self.apply_focus_driver_event(id, focused)?;
         // Before the first ResizeObserver callback Winit reports a zero-sized canvas. Keep the
         // game's configured desktop dimensions from configuring WebGPU during that interval.
@@ -269,7 +275,7 @@ impl WinitApp {
             .and_then(|canvas| canvas.input.as_ref())
         {
             let focused = input.is_focused();
-            if self.input_focused != focused {
+            if self.is_window_focused(id) != focused {
                 self.apply_focus_driver_event(id, focused)?;
             }
         }
@@ -281,7 +287,7 @@ impl WinitApp {
         id: WindowId,
         event: WinitWindowEvent,
     ) -> Result<(), AppRunError> {
-        if !self.input_focused
+        if !self.is_window_focused(id)
             && matches!(
                 &event,
                 WinitWindowEvent::MouseInput { .. }
@@ -329,6 +335,9 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
             return;
         }
         self.native_resumed = true;
+        for &id in &self.owned_window_ids {
+            self.backend_windows.set_surface_available(id, true);
+        }
         self.last_frame = Instant::now();
         self.request_frame();
         if let Err(error) = self.create_primary_window(event_loop) {
@@ -343,14 +352,20 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        for &id in &self.owned_window_ids {
+            self.backend_windows.set_surface_available(id, false);
+        }
+        if self.is_healthy_live() {
+            self.maintain_transition(Instant::now());
+        }
         self.native_resumed = false;
         if let Some(canvas) = self.web_canvas.as_mut() {
             canvas.redraw_pending = false;
             canvas.redraw_due = false;
         }
         if self.is_healthy_live()
-            && self.input_focused
             && let Some(id) = self.platform_windows.keys().next().copied()
+            && self.is_window_focused(id)
             && let Err(error) = self.apply_focus_driver_event(id, false)
         {
             self.record_primary_failure(error);

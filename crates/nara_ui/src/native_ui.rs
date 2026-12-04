@@ -15,7 +15,10 @@ use nara_input::{
     InputSet, TouchPhase,
 };
 use nara_render_core::{ViewDimension, gpu::RenderPassRegistry, graph::PassId};
-use nara_window::{Window, WindowCursorHint};
+use nara_window::{
+    Window, WindowCursorHint, WindowImeClient, WindowImeState,
+    backend::{BackendWindowHandles, WindowPresentationRequirement},
+};
 
 use crate::{
     Ui, UiDocument, UiId, UiSurfaceMode,
@@ -177,9 +180,18 @@ fn route_ui(
     ui: NonSend<Ui>,
     seat: Res<UiInputSeat>,
     mut input: ResMut<InputFrame>,
-    mut windows: Query<(&Window, &mut WindowCursorHint)>,
+    mut windows: Query<(
+        &Window,
+        &mut WindowCursorHint,
+        &mut WindowImeState,
+        &mut WindowImeClient,
+    )>,
     mut output: Output,
     mut uncaptured: ResMut<UncapturedScreenEdges>,
+    authority: (
+        Option<Res<BackendWindowHandles>>,
+        Option<Res<WindowPresentationRequirement>>,
+    ),
 ) {
     if input.is_resolved() {
         return;
@@ -195,7 +207,14 @@ fn route_ui(
         let presentation = surface
             .presented
             .filter(|_| matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. }));
-        let owner = presentation.map(|frame| (frame.window, seat.0));
+        let handles = authority.0.as_deref().filter(|_| authority.1.is_some());
+        let owner = presentation
+            .map(|frame| frame.window)
+            .or(surface.screen_owner)
+            .filter(|window| {
+                handles.is_none_or(|handles| handles.is_surface_target_active(*window))
+            })
+            .map(|window| (window, seat.0));
         if owner != surface.route_owner {
             if let Some((window, _)) = surface.route_owner {
                 detached.insert(window);
@@ -210,7 +229,7 @@ fn route_ui(
             let focused = owner.is_some_and(|(window, _)| {
                 windows
                     .iter()
-                    .any(|(candidate, _)| candidate.id == window && candidate.focused)
+                    .any(|(candidate, ..)| candidate.id == window && candidate.focused)
             });
             surface.routing.reset(seat.0, focused);
             if focused {
@@ -222,10 +241,20 @@ fn route_ui(
                 );
             }
         }
-        if let Some(frame) = presentation {
+        if let Some(frame) = presentation.filter(|frame| {
+            handles.is_none_or(|handles| {
+                handles
+                    .current_presentation(frame.window)
+                    .is_some_and(|stamp| stamp.frame_index == frame.frame_index)
+            })
+        }) {
             surface
                 .routing
                 .begin_batch((frame.window, frame.frame_index));
+        } else if let Some((window, _)) = owner {
+            surface.routing.invalidate_geometry(window, |event| {
+                output.dispatch(id, &mut surface.document, event, None);
+            });
         }
     }
     for index in 0..input.edges().len() {
@@ -239,7 +268,9 @@ fn route_ui(
             let incidental =
                 continuation.filter(|(pointer, _)| !surface.document.captures_pointer(*pointer));
             let capture = match edge.kind {
-                InputEdgeKind::PointerButton { .. } | InputEdgeKind::PointerLeft { .. } => {
+                InputEdgeKind::PointerButton { .. }
+                | InputEdgeKind::PointerLeft { .. }
+                | InputEdgeKind::PointerCaptureLost { .. } => {
                     surface.document.mouse_capture_button()
                 }
                 _ => None,
@@ -269,16 +300,22 @@ fn route_ui(
             }
         }
     }
-    for (window, mut hint) in &mut windows {
+    for (window, mut hint, mut ime, mut client) in &mut windows {
         let mut cursor = WindowCursorHint::Inherit;
         let mut previous = WindowCursorHint::Inherit;
         let mut changed = false;
+        let mut owns_ime = false;
+        let mut text_client = None;
         for surface in surfaces.values_mut().rev() {
             if surface
                 .route_owner
                 .is_none_or(|(window_id, _)| window_id != window.id)
             {
                 continue;
+            }
+            owns_ime = true;
+            if text_client.is_none() {
+                text_client = crate::overlay::ime_state(surface);
             }
             if let Some(value) = surface.routing.take_cursor() {
                 changed = true;
@@ -289,6 +326,11 @@ fn route_ui(
             if previous == WindowCursorHint::Inherit {
                 previous = surface.routing.cursor();
             }
+        }
+        if owns_ime || detached.contains(&window.id) {
+            let (intent, owner) = text_client.unwrap_or_default();
+            ime.set_if_neq(intent);
+            client.set_if_neq(owner);
         }
         if detached.contains(&window.id) {
             hint.set_if_neq(previous);

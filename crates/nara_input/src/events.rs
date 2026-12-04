@@ -119,6 +119,9 @@ pub enum InputEdgeKind {
     PointerLeft {
         pointer: InputPointerId,
     },
+    PointerCaptureLost {
+        pointer: InputPointerId,
+    },
     PointerButton {
         pointer: InputPointerId,
         button: MouseButton,

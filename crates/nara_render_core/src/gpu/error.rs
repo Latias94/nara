@@ -2,6 +2,12 @@
 pub enum WgpuRenderError {
     #[error("WGPU device was lost")]
     DeviceLost,
+    #[error("the GPU epoch is not admitting work")]
+    DeviceUnavailable,
+    #[error("another operation owns the GPU boundary")]
+    GpuBoundaryBusy,
+    #[error("the submission does not belong to the live GPU epoch")]
+    StaleSubmission,
     #[error("WGPU device error: {0}")]
     Device(String),
     #[error("invalid render target: {0}")]

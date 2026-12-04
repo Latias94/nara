@@ -17,11 +17,12 @@ use nara_render_core::{
     runtime_integration::PresentedDepthPanels,
 };
 use nara_window::{
-    Window, WindowCursorHint, WindowId, WindowImeRect, WindowImeState, WindowSafeAreaInsets,
+    Window, WindowCursorHint, WindowId, WindowImeClient, WindowImeRect, WindowImeState,
+    WindowSafeAreaInsets,
 };
 
 use crate::{
-    Ui, UiDocument, UiFrameWork, UiId, UiPresentation, UiSurfaceMode,
+    Ui, UiFrameWork, UiId, UiPresentation, UiSurfaceMode,
     surface::{Surface, WorldUiPresentation},
 };
 
@@ -367,6 +368,9 @@ impl RenderPresentationHook for FretOverlay {
             {
                 surface.presented = None;
             }
+            if matches!(self.kind, OverlayKind::Screen) && surface.screen_owner == Some(window.id) {
+                surface.screen_owner = None;
+            }
             if let Some(previous) = surface.world_presented.get_mut(&window.id) {
                 previous.views.clear();
             }
@@ -383,6 +387,9 @@ impl RenderPresentationHook for FretOverlay {
                 })
             {
                 surface.presented = Some(presented);
+                if matches!(self.kind, OverlayKind::Screen) {
+                    surface.screen_owner = Some(window.id);
+                }
                 if let Some((view, mode, layout_revision)) = record.world {
                     let current = surface.world_presented.entry(window.id).or_insert_with(|| {
                         WorldUiPresentation {
@@ -436,9 +443,7 @@ impl RenderPresentationHook for FretOverlay {
                         .presented
                         .is_some_and(|current| current.window == window.id)
             });
-            let ime = screen_surfaces
-                .find_map(|surface| ime_state(&mut surface.document))
-                .unwrap_or_default();
+            let ime = screen_surfaces.find_map(ime_state).unwrap_or_default();
             set_ime(world, window.id, ime);
         }
         // Screen hooks run first. Let the world hook settle the cursor after it publishes its views.
@@ -482,7 +487,6 @@ impl RenderPresentationHook for FretOverlay {
         match self.kind {
             OverlayKind::World => PresentedDepthPanels::clear(world, window),
             OverlayKind::Screen => {
-                set_ime(world, window, WindowImeState::default());
                 clear_cursor(world, window);
             }
         }
@@ -491,6 +495,14 @@ impl RenderPresentationHook for FretOverlay {
     fn on_surface_detached(&mut self, world: &mut World) {
         for window in std::mem::take(&mut self.windows) {
             self.on_surface_invalidated(world, window);
+            if matches!(self.kind, OverlayKind::Screen) {
+                for surface in self.surfaces.borrow_mut().values_mut() {
+                    if surface.screen_owner == Some(window) {
+                        surface.screen_owner = None;
+                    }
+                }
+                set_ime(world, window, Default::default());
+            }
         }
     }
 }
@@ -659,25 +671,37 @@ fn logical_safe_area(insets: WindowSafeAreaInsets, scale: f32) -> Edges<f32> {
     }
 }
 
-fn ime_state(document: &mut UiDocument) -> Option<WindowImeState> {
-    let area = document.ime_query()?.cursor_area;
+pub(crate) fn ime_state(surface: &mut Surface) -> Option<(WindowImeState, WindowImeClient)> {
+    let query = surface.document.ime_query()?;
+    let tree = surface.document.tree().id();
+    if !surface
+        .ime_client
+        .is_some_and(|(previous_tree, node, _)| previous_tree == tree && node == query.node)
+    {
+        surface.ime_client = Some((tree, query.node, WindowImeClient::allocate()));
+    }
+    let area = query.cursor_area;
     let candidate_rect = [area.x, area.y, area.width, area.height]
         .into_iter()
         .all(f32::is_finite)
         .then(|| WindowImeRect::new([area.x, area.y], [area.width, area.height]));
-    Some(WindowImeState {
-        enabled: true,
-        candidate_rect,
-    })
+    Some((
+        WindowImeState {
+            enabled: true,
+            candidate_rect,
+        },
+        surface.ime_client?.2,
+    ))
 }
 
-fn set_ime(world: &mut World, id: WindowId, ime: WindowImeState) {
-    if let Some((_, mut current)) = world
-        .query::<(&Window, &mut WindowImeState)>()
+fn set_ime(world: &mut World, id: WindowId, (ime, client): (WindowImeState, WindowImeClient)) {
+    if let Some((_, mut current, mut current_client)) = world
+        .query::<(&Window, &mut WindowImeState, &mut WindowImeClient)>()
         .iter_mut(world)
-        .find(|(window, _)| window.id == id)
+        .find(|(window, ..)| window.id == id)
     {
         current.set_if_neq(ime);
+        current_client.set_if_neq(client);
     }
 }
 
