@@ -266,9 +266,11 @@ impl Renderer {
             Ok(status)
         });
         match &result {
-            Err(WgpuRenderError::Device(_) | WgpuRenderError::DeviceUnavailable) => {
-                self.discard_caches()
-            }
+            Err(
+                WgpuRenderError::Device(_)
+                | WgpuRenderError::DeviceLost
+                | WgpuRenderError::DeviceUnavailable,
+            ) => self.discard_caches(),
             #[cfg(feature = "gpu-timestamps")]
             Ok(_) => {
                 if let Some(timing) = &mut self.timing {
@@ -664,7 +666,12 @@ impl Renderer {
                     .check_signal(&mut self.error_cursor)
                     .err()
                     .unwrap_or(error);
-                if matches!(error, WgpuRenderError::Device(_)) {
+                if matches!(
+                    error,
+                    WgpuRenderError::Device(_)
+                        | WgpuRenderError::DeviceLost
+                        | WgpuRenderError::DeviceUnavailable
+                ) {
                     self.discard_caches();
                 }
                 return Err(error);
@@ -841,7 +848,12 @@ impl Renderer {
                 output.0.discard();
             }
         }
-        if matches!(rendered, Err(WgpuRenderError::Device(_))) {
+        if matches!(
+            rendered,
+            Err(WgpuRenderError::Device(_)
+                | WgpuRenderError::DeviceLost
+                | WgpuRenderError::DeviceUnavailable)
+        ) {
             self.discard_caches();
         }
         Ok(RenderFrameOutput {
