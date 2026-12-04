@@ -32,12 +32,18 @@ the games need to stay usable independently of the editor shell.
 ### Editor core and interactions
 
 - `nara_editor_core` owns synchronous typed editing through `EditorSession`, multi-selection,
-  shared and mixed Inspector values, precise `value_draft` parsing, `EditorRegistry`, and
-  gesture-merged Undo. I/O, imports, builds, and Play run as jobs. The core preserves the BLAKE3
-  byte baseline and reports external edit conflicts. See [ADR-005](ADR-005-asset-identity-and-hot-reload.md).
-- `nara_editor_gizmo` provides world-space 2D and 3D overlays. `EditorOverlayPass` draws grid,
-  colliders, selection outlines, and gizmos. Nara owns CPU picking and interaction state. The shell
-  owns screen-space controls, focus, keyboard contexts, and OS pointer capture.
+  orthogonal property state (`PersistentSource`, `EffectiveValue`, `Aggregate`, `Access`),
+  precise `value_draft` parsing, `EditorRegistry`, Multi-Lens Outliner queries (spatial tree,
+  prefab source, live query), spatial AI annotations/typed proposals, and gesture-merged Undo.
+  Multi-tab Prefab Apply registers only the source prefab `P` and initiating document `A` as a
+  paired reversible `TransactionId` (pre-checking open documents and reachable Undo/Redo history)
+  while sibling scenes re-expand projections without losing their overrides or local history. I/O,
+  imports, builds, and Play run as jobs. The core preserves the BLAKE3 byte baseline and reports
+  external edit conflicts. See [ADR-005](ADR-005-asset-identity-and-hot-reload.md).
+- `nara_editor_gizmo` provides world-space 2D and 3D overlays (including per-`RenderViewId`
+  Reverse-Z spatial diff primitives). `EditorOverlayPass` draws grid, colliders, selection
+  outlines, and gizmos. Nara owns CPU picking and interaction state. The shell owns screen-space
+  controls, focus, keyboard contexts, and OS pointer capture.
 - Give text editing priority within its context and scope viewport shortcuts to viewport focus.
   Commit one Undo action per drag and cancel it on Escape or focus loss. Drag asset and entity
   IDs across panels and preview placement before committing. Keep `jellyflow-core`, Design Kit
@@ -49,10 +55,13 @@ the games need to stay usable independently of the editor shell.
 - Use `fret-host` for native windows and `fret-ui-studio` for editor controls. `fret-host`
   integrates `dockspace` `0.1.0` directly for splits, tabs, drag previews, drop targets, tear-off
   floating windows, close confirmation, and JSON layout persistence at `.nara/editor-layout.json`.
-- Use `HostSession::with_gpu` to negotiate one adapter, `wgpu::Device`, `wgpu::Queue`, and device
-  error state for Nara and Fret. Register zero-copy viewport textures with
-  `ExternalTextureDesc::with_owner` backed by `Arc<WgpuImageOutput>`. Submit the producer before
-  sampling on the shared queue. Both endpoints hold leases through `on_submitted_work_done`.
+- Nara owns cross-platform GPU epoch creation, callback arbitration, and device recovery;
+  `fret-host` exposes its required features/limits, delivers window/DPI/occlusion/focus/capture
+  events, atomically reconfigures surviving window surfaces on recovery, and reports the sampled
+  `ExternalTexture` revision on presentation so picking never pairs new geometry with stale frames.
+  Register zero-copy viewport textures with `ExternalTextureDesc::with_owner` backed by
+  `Arc<WgpuImageOutput>`. Submit the producer before sampling on the shared queue; hold leases
+  through verified consumer retirement.
 - Reuse the last usable image when the pool is busy. Tick live viewports independently of idle
   chrome. Reuse retained UI geometry when only its image changes. Tie picking and camera state to
   the image registration, window geometry, and successful presentation that made the view visible.

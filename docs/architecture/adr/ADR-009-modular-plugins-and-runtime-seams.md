@@ -88,10 +88,15 @@ contracts must be usable on hosts with different execution and transport capabil
   hosts. It requires no pointers, JIT, threads, or filesystem. Hosts supply transport, guest
   bindings, and platform qualification. Browser hosts can use `delivery.web_static_dir` and
   `delivery.web_boot_module`. Native Play reserves `TOPIC_BRIDGE` (`nara.bridge`) on
-  [the framed dev channel](ADR-006-project-workflow-and-supervised-play.md#native-development-channel-v1);
-  games opt in by implementing `SupervisedPlayHooks::on_channel_frame` to invoke the batch codec
-  and return acknowledgments (planned for M15B Live Remote Inspector). The transport identifies a
-  session, while registered capabilities govern access to its running world.
+  [the framed dev channel](ADR-006-project-workflow-and-supervised-play.md#native-development-channel-v1)
+  and provides an opt-in, dev-only `LiveBridgePlugin` wired through `SupervisedPlayHooks` at the
+  runner's exclusive world boundary (excluded from shipping profiles). Reliable live writes
+  pre-reserve bounded receipt/dedup capacity, execute a sequential commit prefix checked against
+  expected values and `(session_epoch, control_gen, fixed_tick, sample_phase)` fences, and expose
+  idempotent status lookup for `UnknownOutcome` within the session dedup window (never blind
+  replay). Supervisors retain Play-start baselines and provenance for 3-way diffing and explicit
+  one-click `Capture Live Value` into Authoring Undo. The transport identifies a session, while
+  registered capabilities govern access to its running world.
 - The core stays VM-free. Optional scripting crates or external hosts own guest state, candidate
   compilation, sandbox budgets, and last-good hot reload. They use declared capabilities,
   actions, message queues, and asset watch hooks. Author script references and parameters through

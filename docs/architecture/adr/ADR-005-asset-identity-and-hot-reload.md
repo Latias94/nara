@@ -19,9 +19,16 @@ the last usable scene when an edit is incomplete or invalid.
   suffixes for discovery.
 - `AssetProductRef` pairs a persistent source UUID and product UUID (the primary aliases the source
   UUID; derive auxiliary UUIDv5 keys from stable intrinsic names or source ordinals). `nara_asset`
-  maps persistent `AssetProductRef` keys onto runtime `u64` `nara_asset::AssetId` slots backing
-  asynchronous typed `Handle<T>` values. Importers emit a primary, auxiliary products, and exact
-  product dependencies. Cook traverses dependencies across sources.
+  maps persistent `AssetProductRef` keys onto runtime `u64` handle slots (distinct from persistent
+  `nara_core::AssetId`) backing asynchronous typed `Handle<T>` values. Importers emit a primary,
+  auxiliary products, and exact product dependencies. Cook traverses dependencies across sources.
+- Delivery supports async segmented loading over `NPAK v1` without changing the archive wire
+  format: Cook emits a versioned build manifest, a small boot `NPAK v1` (fonts, boot UI, initial
+  scene closure), and on-demand segment `NPAK v1` packs. `RuntimeAssetBackend` provides
+  deterministic `read_resident` (returning `NotResident` on uncached remote reads) and cancellable
+  async `request` with plain HTTP `GET` streaming as the mandatory baseline (optional `206` Range
+  under the same contract) bounded by explicit JS, WASM decode, output, and GPU staging budgets.
+  Desktop and headless builds retain synchronous deterministic parity.
 - Admit `.glb`, `.gltf`, `.obj`, `.ply`, and `.stl` through `nara.baozi`. Repair a misregistered
   sidecar while preserving its UUID. Baozi's typed glTF ordinals preserve source-scoped keys across
   selected-scene remaps of nodes, meshes, skins, animations, materials, and images. A shared image

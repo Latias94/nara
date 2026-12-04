@@ -13,21 +13,27 @@ the stock passes on desktop and WebGPU.
 
 ### Device, frame, and resource ownership
 
-- `nara_render_core` owns devices, caches, frame extraction, native presentation, and graphs.
-  `nara_render_2d` and `nara_render_3d` own their cameras, materials, and passes. Both use `encase`
-  for parameter encoding and Naga for shader contracts. `nara_ui/wgpu` owns game HUD encoding.
-- Use the same `wgpu::Device` and `wgpu::Queue` for cooperating passes. A host requests their
-  combined features and limits and installs device-loss and uncaptured-error callbacks once.
-  All users observe one `Arc<DeviceErrorState>` through a WGPU-only seam. Standalone games own
-  their device lifecycle. See [the editor integration contract](ADR-007-unified-ui-and-editor-architecture.md).
-- Present or discard the borrowed `SurfaceFrame` before reconfiguring or releasing its surface.
-  Return device and validation failures through the surface lifecycle. Validate pipelines outside
-  frame submission.
-- Use one `TextureCache` per renderer for image outputs, scene attachments, and scratch. Its
-  configurable idle budget counts format blocks, mip levels, and samples. Hold texture leases
-  through GPU completion and external sampling. `FrameRingBuffer` pools up to 24 upload pairs,
-  with a 32 MiB per-buffer eligibility limit and a unified 384 MiB cache cap for staging and
-  destination buffers, including pairs waiting on GPU work.
+- `nara_render_core` owns the canonical `GpuEpoch`, a single WGPU callback hub (device loss,
+  uncaptured errors, queue completion, and buffer map results), logical submission tickets
+  `(GpuEpoch, serial)`, caches, frame extraction, native presentation, and graphs. `nara_render_2d`
+  and `nara_render_3d` own their cameras, materials, and passes using `encase` and Naga.
+  `nara_ui/wgpu` owns game HUD encoding.
+- Nara owns cross-platform GPU and surface lifecycle (`Starting -> Live -> Lost -> Retiring ->
+  Starting / Closed` for devices; `SurfaceDetached`, `ZeroExtent`, `Occluded`, `Ready`, `Closing`
+  per window) across desktop, WebGPU, future mobile/console hosts, and the editor. Callbacks only
+  enqueue small events and wake the owner; GPU submission and destruction serialize at the owner
+  boundary without holding application locks. On device loss, close the old epoch immediately,
+  settle pending tickets as failed without fence/index waits, retire resources via RAII, and
+  rebuild GPU caches from CPU/re-fetchable products. Cooperating hosts share one `wgpu::Device`,
+  `wgpu::Queue`, and the engine callback hub. See [the editor contract](ADR-007-unified-ui-and-editor-architecture.md).
+- Present or discard any borrowed `SurfaceFrame` before reconfiguring or releasing its surface, and
+  never acquire or configure `Detached`, `ZeroExtent`, `Occluded`, or `Closing` windows so stalled
+  surfaces never block healthy sibling windows. Validate pipelines outside frame submission.
+- Use one `TextureCache` per renderer for image outputs, scene attachments, and scratch, counting
+  format blocks, mip levels, and samples. Non-BC fallback decodes BC4/BC5/BC7 into R8/RG8/RGBA8
+  using reusable row strips within per-frame staging budgets rather than allocating full expanded
+  mip buffers. Hold texture leases through verified completion and external sampling.
+  `FrameRingBuffer` pools up to 24 upload pairs (32 MiB per buffer, 384 MiB unified cap).
 - Retain a world-scoped dense instance table and a persistent GPU `DrawData` buffer. Compact
   material slots and upload coalesced dirty ranges once per submission. Destinations share the
   draw buffer and prepare their own visibility lists, outline masks, and frame-image bindings.

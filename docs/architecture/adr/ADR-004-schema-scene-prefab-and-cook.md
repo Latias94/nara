@@ -56,7 +56,7 @@ and Cook. Archive rows store the codec actually used.
 | v1 payload | Contract |
 | --- | --- |
 | `NSCN` | Flat `.nscn` scene with 32-byte product keys, entity UUID and parent-index rows, component-type columns, packed arrays, and shared animation target scopes. |
-| `NMDL` | Node UUIDs, exact product links, skin palette bindings, node morph weights, cameras, and punctual lights with node-local axes. |
+| `NMDL` | Node UUIDs, exact product links, skin palette bindings, node morph weights, cameras, and punctual lights with node-local axes; node transforms enforce the same finite shear-free TRS validity at Cook/decode and runtime instantiation. |
 | `NMSH`, `NSKL` | Mesh and skeleton. Meshes store dense or sparse position, normal, and tangent deltas with default morph weights. |
 | `NMAT3` | PBR and unlit shading, clearcoat, sheen, and each texture slot's effective UV set and affine transform. |
 | `NIMG`, `NTLS` | Image and tileset. Images carry explicit mip counts and tightly packed levels. Tilesets and 3D materials preserve mip selection and the 1× to 16× sampler anisotropy limit. |
@@ -87,25 +87,32 @@ and Cook. Archive rows store the codec actually used.
 
 `nara_scene::save` owns `NSAV` v1 independently of scene and asset codecs. `SaveStore` validates
 a 64-byte header with the schema version and hash, zero format flags, payload length, and BLAKE3
-digest. Postcard payloads are capped at 16 MiB. The game defines its save Schema and can provide
-a `migrate` hook for an older schema version, then explicitly save the result.
+digest (Postcard payloads capped at 16 MiB). The game defines its save Schema, optional `migrate`
+hook for older versions, and commits explicitly at gameplay checkpoints rather than browser exit
+events (`unload` / `pagehide`).
 
-`SaveBackend` stores whole save copies. `FileSaveBackend` provides native storage,
-`MemorySaveBackend` supports headless use, and `WebStorageSaveBackend` uses browser `localStorage`
-behind `web-save`. The store owns validation, migration, and backup recovery across backends.
+`SaveBackend` exposes explicit-commit async `load_slot` and `commit(key, expected_revision,
+operation_id, mutation)` returning typed receipts (`Conflict`, `Aborted`, quota, permission,
+`Indeterminate`). Native storage uses a single-slot primary/backup container with cross-process
+locking and atomic rename; headless tests use `MemorySaveBackend`; browsers use IndexedDB
+(`Uint8Array`, stable project-UUID keyspace preventing shared-origin collisions, single short
+`readwrite` transaction with CAS `(incarnation, revision)` and `durability: "strict"` confirmed
+strictly on `oncomplete`, plus explicit capability reporting and NSAV export/import for ephemeral
+WebKit iframes). Legacy file pairs and `localStorage` hex remain one-time explicit import sources.
 
 ## Consequences & Trade-offs
 
 - Deterministic authoring supplies readable diffs and one reference model. Cook performs expansion,
   dependency traversal, and encoding before runtime loading.
-- Versioned formats and independent save storage make compatibility decisions explicit. Native
-  component codecs and game save migrations need their own validation.
+- Versioned formats and explicit-commit save receipts make compatibility, quota, and multi-tab
+  conflicts observable instead of silent.
 
 ## Considered Options
 
-- **Purpose-built Schema, cooked products, and portable saves**. Accepted for typed runtime loading
-  and one authoring representation.
+- **Purpose-built Schema, cooked products, and async explicit-commit saves**. Accepted for typed
+  runtime loading, one authoring model, and reliable 16 MiB saves across desktop and browsers.
 - **`bevy_reflect` in the runtime**. Rejected because Nara needs a narrower stable metadata and codec
   contract and can avoid a second reflection dependency.
-- **Scene blobs or a POSIX filesystem as the save API**. Rejected because player data evolves
-  independently of authored scenes and must also persist in browser or host-provided storage.
+- **Synchronous `localStorage` or OPFS as the browser save API**. Rejected because 16 MiB hex
+  overflows `localStorage` quotas, sync traits cannot honestly wrap IndexedDB, and OPFS introduces
+  exclusive-lock and iframe compatibility hazards without solving transactional primary/backup CAS.
