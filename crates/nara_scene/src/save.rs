@@ -1,67 +1,162 @@
-//! Player saves for game-defined Schema snapshots.
+//! Explicit checkpoint commits for game-defined NSAV v1 snapshots.
 //!
-//! The store owns the NSAV envelope, schema validation, migration, and backup recovery.
-//! Implement [`SaveBackend`] with platform storage to reuse those rules. A browser backend
-//! can use a namespaced `localStorage` key for each copy and an encoding for the NSAV bytes.
+//! A load establishes a baseline. Pass that revision and a fresh operation ID on commit.
+//! After an indeterminate commit, inspect that ID before deciding how to proceed.
 
-use std::{
-    collections::BTreeMap,
-    fmt,
-    sync::{Mutex, PoisonError},
-};
+use std::{fmt, future::Future, pin::Pin};
 #[cfg(any(unix, windows))]
 use std::{io, path::PathBuf};
 
 use nara_core::vfs::AssetPath;
-use nara_reflect::{ComponentCodecError, Schema};
+use nara_reflect::ComponentCodecError;
 
 #[cfg(any(unix, windows))]
 mod file;
+mod memory;
+mod record;
+mod store;
 mod wire;
 
 #[cfg(any(unix, windows))]
 pub use file::FileSaveBackend;
+pub use memory::{MemorySaveBackend, MemorySaveFault};
+pub use record::{PreparedSaveCommit, SaveSlotRecord, VerifiedSavePrimary};
+pub use store::{LoadedSave, LoadedSaveSlot, SaveStore};
 pub use wire::MAX_SAVE_BYTES;
-use wire::{SaveFile, SaveSchema};
 
-const BACKUP_SUFFIX: &str = ".nsav.bak";
-const MAX_SLOT_BYTES: usize = 255 - BACKUP_SUFFIX.len();
+#[cfg(not(target_arch = "wasm32"))]
+pub type SaveFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+pub type SaveFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
-/// A validated portable name for a player save slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SaveSlotName<'a>(&'a str);
+/// A portable slot name within the backend's application namespace.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SaveSlotKey(String);
 
-impl<'a> SaveSlotName<'a> {
-    /// Accepts up to 246 bytes of ASCII letters, digits, underscores, and hyphens.
+impl SaveSlotKey {
+    /// Accepts up to 246 ASCII letters, digits, underscores, and hyphens.
     /// Windows device names are reserved on every platform.
-    pub fn new(slot: &'a str) -> Result<Self, SaveError> {
-        if slot.len() > MAX_SLOT_BYTES || !is_portable_id(slot, b"_-") {
+    pub fn new(slot: &str) -> Result<Self, SaveError> {
+        if slot.len() > 246 || !is_portable_id(slot, b"_-") {
             return Err(SaveError::InvalidSlot(slot.to_owned()));
         }
-        Ok(Self(slot))
+        Ok(Self(slot.to_owned()))
     }
 
-    pub const fn as_str(self) -> &'a str {
-        self.0
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn location(&self) -> SaveLocation {
+        SaveLocation::Slot(self.0.clone())
     }
 }
 
-/// Selects one of the two independent copies of a save slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SaveCopy {
+pub struct SaveRevision {
+    pub incarnation: u64,
+    pub revision: u64,
+}
+
+/// Caller-chosen identity of a single attempted commit. Use a fresh ID for each new mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SaveOperationId(pub u128);
+
+impl SaveOperationId {
+    #[cfg(any(unix, windows))]
+    pub fn generate() -> Result<Self, SaveError> {
+        nara_core::identity::try_uuid_v7()
+            .map(|uuid| Self(uuid.as_u128()))
+            .map_err(|error| SaveError::Backend {
+                location: SaveLocation::Slot("operation ID".into()),
+                message: error.to_string(),
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveRecoverySource {
     Primary,
     Backup,
 }
 
-impl SaveCopy {
-    /// Returns the conventional NSAV name for the given copy.
-    pub fn file_name(self, slot: SaveSlotName<'_>) -> String {
-        let suffix = match self {
-            Self::Primary => ".nsav",
-            Self::Backup => BACKUP_SUFFIX,
-        };
-        format!("{}{suffix}", slot.as_str())
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveDurability {
+    /// The platform confirmed a strict flush policy for the commit.
+    Strict,
+    Relaxed,
+    Unknown,
+    Volatile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavePersistence {
+    Persistent,
+    Ephemeral,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveCapabilities {
+    /// The backend supports writes. Individual writes can still be denied by the platform.
+    pub writable: bool,
+    /// The backend's advertised policy. A receipt reports the policy for that commit.
+    pub durability: SaveDurability,
+    pub cross_session_persistence: SavePersistence,
+}
+
+#[derive(Debug, Clone)]
+pub enum SaveMutation {
+    Put(Vec<u8>),
+    Delete,
+}
+
+#[derive(Debug, Clone)]
+pub struct SaveCommitRequest {
+    pub key: SaveSlotKey,
+    /// `None` explicitly creates a never-written slot without an incarnation check.
+    /// Revision zero binds a never-written slot to an observed storage incarnation.
+    /// A tombstone always has a positive revision.
+    pub expected_revision: Option<SaveRevision>,
+    pub operation_id: SaveOperationId,
+    pub mutation: SaveMutation,
+    initial_backup: Option<Vec<u8>>,
+    validate_previous: Option<fn(&wire::SaveFile<'_>) -> bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveCommitReceipt {
+    pub operation_id: SaveOperationId,
+    pub revision: SaveRevision,
+    pub durability: SaveDurability,
+}
+
+/// Transactional storage for NSAV copies and slot metadata.
+///
+/// A commit publishes the copies, revision, and receipt together. A successful receipt
+/// acknowledges publication. Dropping an in-flight future need not cancel publication.
+pub trait SaveBackend {
+    fn capabilities(&self) -> SaveCapabilities;
+
+    /// An empty slot can carry revision zero when its storage incarnation is known.
+    /// `None` means no slot and no observed incarnation. A tombstone has a positive revision.
+    fn load_slot<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+    ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>>;
+
+    fn commit(
+        &self,
+        request: SaveCommitRequest,
+    ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>>;
+
+    /// Looks up a recent receipt by ID. Absence is inconclusive after eviction, a storage wipe,
+    /// or while the original operation is still in flight.
+    fn inspect_operation<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>>;
 }
 
 /// A logical storage key or a filesystem path used in save diagnostics.
@@ -83,222 +178,8 @@ impl fmt::Display for SaveLocation {
     }
 }
 
-/// Byte storage for the primary and backup copies of named save slots.
-pub trait SaveBackend {
-    /// Reads a complete copy. Report a missing copy as [`SaveError::NotFound`].
-    /// Bound allocation for untrusted data to [`MAX_SAVE_BYTES`].
-    fn read(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<Vec<u8>, SaveError>;
-
-    /// Replaces one copy atomically, keeping the old bytes if the write fails.
-    fn write_atomic(
-        &self,
-        slot: SaveSlotName<'_>,
-        copy: SaveCopy,
-        bytes: &[u8],
-    ) -> Result<(), SaveError>;
-
-    /// Removes one copy. A missing copy is accepted.
-    fn remove(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<(), SaveError>;
-
-    /// Checks that a copy is safe to replace, including when backup rotation skips writing it.
-    fn check_replace(&self, _slot: SaveSlotName<'_>, _copy: SaveCopy) -> Result<(), SaveError> {
-        Ok(())
-    }
-
-    /// Describes a copy in errors raised by the store.
-    fn location(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> SaveLocation {
-        SaveLocation::Slot(copy.file_name(slot))
-    }
-}
-
-/// Keeps save copies in memory for the lifetime of the backend.
-#[derive(Debug, Default)]
-pub struct MemorySaveBackend {
-    copies: Mutex<BTreeMap<String, Vec<u8>>>,
-}
-
-impl SaveBackend for MemorySaveBackend {
-    fn read(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<Vec<u8>, SaveError> {
-        let key = copy.file_name(slot);
-        self.copies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
-            .cloned()
-            .ok_or(SaveError::NotFound(SaveLocation::Slot(key)))
-    }
-
-    fn write_atomic(
-        &self,
-        slot: SaveSlotName<'_>,
-        copy: SaveCopy,
-        bytes: &[u8],
-    ) -> Result<(), SaveError> {
-        if bytes.len() > MAX_SAVE_BYTES {
-            return Err(SaveError::PayloadTooLarge(bytes.len() - wire::HEADER_BYTES));
-        }
-        self.copies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(copy.file_name(slot), bytes.to_vec());
-        Ok(())
-    }
-
-    fn remove(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<(), SaveError> {
-        self.copies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&copy.file_name(slot));
-        Ok(())
-    }
-}
-
-/// Stores player snapshots as NSAV bytes in a [`SaveBackend`].
-///
-/// Each copy is replaced atomically. Mutations through one store are serialized so the backup
-/// records the previous usable snapshot. Coordinate separate stores that share storage.
-#[derive(Debug)]
-pub struct SaveStore<B> {
-    backend: B,
-    keep_backup: bool,
-    writes: Mutex<()>,
-}
-
-/// The value loaded from a save slot and whether it came from the backup copy.
-#[derive(Debug)]
-pub struct LoadedSave<T> {
-    pub value: T,
-    pub recovered: bool,
-}
-
-impl<B: SaveBackend> SaveStore<B> {
-    /// Uses the supplied backend with backup rotation enabled.
-    #[must_use]
-    pub const fn with_backend(backend: B) -> Self {
-        Self {
-            backend,
-            keep_backup: true,
-            writes: Mutex::new(()),
-        }
-    }
-
-    /// Returns the underlying backend for direct access to the encoded copies.
-    /// Coordinate raw mutations with other users of the store.
-    pub const fn backend(&self) -> &B {
-        &self.backend
-    }
-
-    /// Enables or disables saving a copy of the previous snapshot before each replacement.
-    /// Existing backups remain available to [`Self::load_with_backup`].
-    #[must_use]
-    pub fn with_backup(mut self, enabled: bool) -> Self {
-        self.keep_backup = enabled;
-        self
-    }
-
-    /// Writes a snapshot after validating the slot name with [`SaveSlotName::new`].
-    pub fn save<T: Schema>(&self, slot: &str, value: &T) -> Result<(), SaveError> {
-        let slot = SaveSlotName::new(slot)?;
-        let schema = SaveSchema::of::<T>()?;
-        let bytes = wire::encode(schema, &value.encode_postcard()?)?;
-
-        let _write = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.keep_backup {
-            self.backend.check_replace(slot, SaveCopy::Backup)?;
-            match self.read_save(slot, SaveCopy::Primary) {
-                Ok(previous)
-                    if previous.schema != schema
-                        || T::decode_postcard(previous.payload()).is_ok() =>
-                {
-                    self.backend
-                        .write_atomic(slot, SaveCopy::Backup, &previous.bytes)?;
-                }
-                Ok(_) | Err(SaveError::NotFound(_) | SaveError::Corrupt { .. }) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        self.backend.write_atomic(slot, SaveCopy::Primary, &bytes)
-    }
-
-    /// Reads the primary copy and requires an exact Postcard schema match.
-    pub fn load<T: Schema>(&self, slot: &str) -> Result<T, SaveError> {
-        let slot = SaveSlotName::new(slot)?;
-        self.read_save(slot, SaveCopy::Primary)?
-            .decode(SaveSchema::of::<T>()?, || {
-                self.backend.location(slot, SaveCopy::Primary)
-            })
-    }
-
-    /// Tries the backup when the primary copy is missing or corrupt.
-    ///
-    /// Recovery returns the backup value in memory. Both copies stay available for inspection
-    /// or for a subsequent explicit save. A missing backup returns the primary error.
-    pub fn load_with_backup<T: Schema>(&self, slot: &str) -> Result<LoadedSave<T>, SaveError> {
-        let slot = SaveSlotName::new(slot)?;
-        let schema = SaveSchema::of::<T>()?;
-        let primary_error = match self
-            .read_save(slot, SaveCopy::Primary)
-            .and_then(|file| file.decode(schema, || self.backend.location(slot, SaveCopy::Primary)))
-        {
-            Ok(value) => {
-                return Ok(LoadedSave {
-                    value,
-                    recovered: false,
-                });
-            }
-            Err(
-                error @ (SaveError::NotFound(_)
-                | SaveError::Corrupt { .. }
-                | SaveError::Decode { .. }),
-            ) => error,
-            Err(error) => return Err(error),
-        };
-
-        let file = match self.read_save(slot, SaveCopy::Backup) {
-            Err(SaveError::NotFound(_)) => return Err(primary_error),
-            result => result?,
-        };
-        let value = file.decode(schema, || self.backend.location(slot, SaveCopy::Backup))?;
-        Ok(LoadedSave {
-            value,
-            recovered: true,
-        })
-    }
-
-    /// Reads the primary copy and invokes `migrate` for a different schema version after
-    /// validating the envelope. A same-version copy must match the current schema hash.
-    /// Save the returned value explicitly to publish the migrated snapshot.
-    pub fn load_with_migration<T: Schema>(
-        &self,
-        slot: &str,
-        migrate: impl FnOnce(u16, &[u8]) -> Result<T, SaveError>,
-    ) -> Result<T, SaveError> {
-        let slot = SaveSlotName::new(slot)?;
-        let file = self.read_save(slot, SaveCopy::Primary)?;
-        let schema = SaveSchema::of::<T>()?;
-        if file.schema.version != schema.version {
-            migrate(file.schema.version, file.payload())
-        } else {
-            file.decode(schema, || self.backend.location(slot, SaveCopy::Primary))
-        }
-    }
-
-    /// Removes both copies of a slot. A missing slot is accepted.
-    /// The backup is removed first so a partial deletion keeps the primary loadable.
-    pub fn delete(&self, slot: &str) -> Result<(), SaveError> {
-        let slot = SaveSlotName::new(slot)?;
-        let _write = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
-        self.backend.remove(slot, SaveCopy::Backup)?;
-        self.backend.remove(slot, SaveCopy::Primary)
-    }
-
-    fn read_save(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<SaveFile, SaveError> {
-        let bytes = self.backend.read(slot, copy)?;
-        SaveFile::parse(bytes, || self.backend.location(slot, copy))
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
+#[cfg_attr(target_arch = "wasm32", derive(Clone))]
 #[non_exhaustive]
 pub enum SaveError {
     #[error("invalid save slot {0:?}")]
@@ -307,8 +188,30 @@ pub enum SaveError {
     InvalidAppId(String),
     #[error("the platform user data directory could not be determined")]
     UserDataDirectoryUnavailable,
-    #[error("save path {0} does not exist")]
+    #[error("save at {0} does not exist")]
     NotFound(SaveLocation),
+    #[error("legacy save at {0} requires explicit import")]
+    LegacyImportRequired(SaveLocation),
+    #[error("save revision conflict (current: {current_revision:?})")]
+    Conflict {
+        current_revision: Option<SaveRevision>,
+    },
+    #[error("save revision counter exhausted")]
+    RevisionExhausted,
+    #[error("operation {0:?} already committed; inspect its receipt")]
+    OperationAlreadyCommitted(SaveOperationId),
+    #[error("save transaction aborted")]
+    Aborted,
+    #[error("save storage quota exceeded")]
+    QuotaExceeded,
+    #[error("save storage permission denied")]
+    PermissionDenied,
+    #[error("save database open blocked by another connection")]
+    Blocked,
+    #[error("save database version changed")]
+    VersionChange,
+    #[error("outcome of save operation {operation_id:?} is indeterminate")]
+    Indeterminate { operation_id: SaveOperationId },
     #[cfg(any(unix, windows))]
     #[error("save path {} has an unexpected filesystem entry", .0.display())]
     UnsafePath(PathBuf),
@@ -331,6 +234,8 @@ pub enum SaveError {
     },
     #[error("unsupported NSAV format version {0}")]
     UnsupportedFormatVersion(u16),
+    #[error("unsupported save container version {0}")]
+    UnsupportedContainerVersion(u16),
     #[error("save payload has {0} bytes and exceeds 16 MiB")]
     PayloadTooLarge(usize),
     #[error("schema version {0} is outside the NSAV range of 1..=65535")]
@@ -359,7 +264,7 @@ fn is_portable_id(value: &str, punctuation: &[u8]) -> bool {
         && AssetPath::new(value).is_ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod memory_tests;
 #[cfg(all(test, any(unix, windows)))]
 mod tests;

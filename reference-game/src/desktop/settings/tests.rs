@@ -7,7 +7,10 @@ use nara::{
         GamepadButton, InputBinding, InputDeviceKind, KeyCode, MouseButton,
     },
     render_wgpu::ScreenFade2d,
-    save::SaveStore,
+    save::{
+        SaveCommitReceipt, SaveDurability, SaveOperationId, SaveRevision, SaveSlotKey, SaveStore,
+    },
+    tasks::block_on,
 };
 
 use super::*;
@@ -42,15 +45,20 @@ fn settings_round_trip_writes_only_dirty_settings() {
         sector_one_best_ms: Some(3_175),
         sector_two_best_ms: None,
     };
-    store.save("progress", &progress).unwrap();
-    let progress_path = directory.path().join("progress.nsav");
-    let progress_bytes = fs::read(&progress_path).unwrap();
-    let settings_path = directory.path().join("settings.nsav");
+    let progress_receipt = store.save("progress", &progress).unwrap();
+    let progress_key = SaveSlotKey::new("progress").unwrap();
+    let settings_key = SaveSlotKey::new(SAVE_SLOT).unwrap();
+    let observer = SaveStore::in_dir(directory.path());
 
     let mut world = World::new();
     install(&mut world, Some(store)).unwrap();
     save(&mut world).unwrap();
-    assert!(!settings_path.exists());
+    assert!(
+        block_on(observer.load_async::<SettingsSnapshot>(&settings_key))
+            .unwrap()
+            .revision
+            .is_none()
+    );
     {
         let mut settings = world.resource_mut::<Settings>();
         settings.master = 0.38;
@@ -77,10 +85,20 @@ fn settings_round_trip_writes_only_dirty_settings() {
     apply(&mut world).unwrap();
     let expected = world.resource::<Settings>().clone();
     save(&mut world).unwrap();
-    assert!(settings_path.is_file());
+    let revision = block_on(observer.load_async::<SettingsSnapshot>(&settings_key))
+        .unwrap()
+        .revision
+        .unwrap();
     save(&mut world).unwrap();
-    assert!(!directory.path().join("settings.nsav.bak").exists());
-    assert_eq!(fs::read(progress_path).unwrap(), progress_bytes);
+    assert_eq!(
+        block_on(observer.load_async::<SettingsSnapshot>(&settings_key))
+            .unwrap()
+            .revision,
+        Some(revision)
+    );
+    let loaded_progress = block_on(observer.load_async::<SaveSnapshot>(&progress_key)).unwrap();
+    assert_eq!(loaded_progress.revision, Some(progress_receipt.revision));
+    assert_eq!(loaded_progress.value, Some(progress));
 
     let mut reopened = World::new();
     install(&mut reopened, Some(SaveStore::in_dir(directory.path()))).unwrap();
@@ -105,20 +123,54 @@ fn settings_round_trip_writes_only_dirty_settings() {
 #[test]
 fn failed_save_keeps_the_edit_pending_for_retry() {
     let directory = tempfile::tempdir().unwrap();
-    let settings_path = directory.path().join("settings.nsav");
+    let save_dir = directory.path().join("saves");
     let mut world = World::new();
-    install(&mut world, Some(SaveStore::in_dir(directory.path()))).unwrap();
+    install(&mut world, Some(SaveStore::in_dir(&save_dir))).unwrap();
     world.resource_mut::<Settings>().master = 0.25;
 
-    fs::create_dir(&settings_path).unwrap();
+    fs::write(&save_dir, []).unwrap();
     save(&mut world).unwrap();
     assert_eq!(world.resource::<Settings>().master, 0.25);
-    fs::remove_dir(&settings_path).unwrap();
+    fs::remove_file(&save_dir).unwrap();
 
     save(&mut world).unwrap();
     let mut reopened = World::new();
-    install(&mut reopened, Some(SaveStore::in_dir(directory.path()))).unwrap();
+    install(&mut reopened, Some(SaveStore::in_dir(&save_dir))).unwrap();
     assert_eq!(reopened.resource::<Settings>().master, 0.25);
+}
+
+#[test]
+fn settings_remain_unsaved_until_the_matching_operation_receipt() {
+    let mut saved = Settings::default();
+    let snapshot = Settings {
+        master: 0.25,
+        ..Settings::default()
+    };
+    let mut pending = Some(PendingSettings {
+        operation_id: SaveOperationId(2),
+        snapshot: snapshot.clone(),
+    });
+    let receipt = SaveCommitReceipt {
+        operation_id: SaveOperationId(1),
+        revision: SaveRevision {
+            incarnation: 4,
+            revision: 1,
+        },
+        durability: SaveDurability::Strict,
+    };
+    acknowledge(&mut saved, &mut pending, receipt);
+    assert_eq!(saved, Settings::default());
+    assert!(pending.is_some());
+    acknowledge(
+        &mut saved,
+        &mut pending,
+        SaveCommitReceipt {
+            operation_id: SaveOperationId(2),
+            ..receipt
+        },
+    );
+    assert_eq!(saved, snapshot);
+    assert!(pending.is_none());
 }
 
 #[test]

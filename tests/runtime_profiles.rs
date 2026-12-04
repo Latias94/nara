@@ -18,14 +18,45 @@ mod native {
     #[cfg(any(feature = "full-2d", feature = "full-3d"))]
     #[test]
     fn full_profile_exposes_portable_save_storage() {
-        use nara::save::{MemorySaveBackend, SaveBackend, SaveCopy, SaveSlotName};
+        use nara::{
+            prelude::{Component, Schema},
+            save::{MemorySaveBackend, SaveOperationId, SavePersistence, SaveSlotKey, SaveStore},
+        };
 
-        let backend = MemorySaveBackend::default();
-        let slot = SaveSlotName::new("runtime-profile").unwrap();
-        let copy = SaveCopy::Primary;
-        let bytes = b"portable save";
-        backend.write_atomic(slot, copy, bytes).unwrap();
-        assert_eq!(backend.read(slot, copy).unwrap(), bytes);
+        #[derive(Component, Schema)]
+        #[schema(id = "runtime-profile.Checkpoint", version = 1)]
+        struct Checkpoint {
+            count: u16,
+        }
+
+        let store = SaveStore::with_backend(MemorySaveBackend::default());
+        let key = SaveSlotKey::new("runtime-profile").unwrap();
+        nara::tasks::block_on(async {
+            let baseline = store.load_async::<Checkpoint>(&key).await.unwrap();
+            assert_eq!(
+                baseline.capabilities.cross_session_persistence,
+                SavePersistence::Ephemeral
+            );
+            let receipt = store
+                .commit_async(
+                    &key,
+                    baseline.revision,
+                    SaveOperationId(1),
+                    &Checkpoint { count: 5 },
+                )
+                .await
+                .unwrap();
+            let loaded = store.load_async::<Checkpoint>(&key).await.unwrap();
+            assert_eq!(loaded.revision, Some(receipt.revision));
+            assert_eq!(loaded.value.unwrap().count, 5);
+            assert_eq!(
+                store
+                    .inspect_operation_async(&key, receipt.operation_id)
+                    .await
+                    .unwrap(),
+                Some(receipt)
+            );
+        });
     }
 
     #[cfg(feature = "3d")]
@@ -76,5 +107,8 @@ mod native {
     target_os = "unknown",
     any(feature = "full-2d", feature = "full-3d")
 ))]
-const _: fn(&str) -> Result<nara::save::WebStorageSaveBackend, nara::save::SaveError> =
-    nara::save::WebStorageSaveBackend::new;
+const _: fn(
+    nara::core::DocumentId,
+    &str,
+) -> Result<nara::save::IndexedDbSaveBackend, nara::save::SaveError> =
+    nara::save::IndexedDbSaveBackend::new;

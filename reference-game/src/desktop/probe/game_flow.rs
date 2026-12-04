@@ -25,7 +25,7 @@ use nara::{
         PostProcess2d,
         desktop::{DesktopPresentation, DesktopPresentedFrame},
     },
-    save::SaveStore,
+    save::{SaveSlotKey, SaveStore},
     ui::{
         FretAction, Ui, UiActionEvent, UiDocument, UiId, UiValue,
         core::{EditMode, EditPhase, NodeId, UiTree, semantics::SemanticsFlags, text::TextContent},
@@ -175,7 +175,9 @@ pub(in crate::desktop) fn verify_r3(app: &mut App, save_dir: &Path) -> Result<()
         return Err("the game flow did not request successful exit".into());
     }
     let store = SaveStore::in_dir(save_dir);
-    if store.load::<SaveSnapshot>(PROGRESS_SLOT)? != receipt.progress {
+    let key = SaveSlotKey::new(PROGRESS_SLOT)?;
+    let saved = nara::tasks::block_on(store.load_async::<SaveSnapshot>(&key))?;
+    if saved.value != Some(receipt.progress) {
         return Err("the progress slot did not preserve the verified sector scores".into());
     }
     let mut reopened = desktop_app(false, Some(store))?;

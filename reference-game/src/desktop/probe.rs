@@ -11,7 +11,7 @@ use nara::{
     ecs::{Local, NonSend, Single, schedule::IntoScheduleConfigs},
     prelude::*,
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
-    save::SaveStore,
+    save::{SaveSlotKey, SaveStore},
     ui::Ui,
 };
 
@@ -358,7 +358,11 @@ pub(super) fn verify_campaign(
     if exit != AppExit::Success {
         return Err("the native campaign verification did not exit successfully".into());
     }
-    let saved = SaveStore::in_dir(save_dir).load::<SaveSnapshot>(run.save_slot())?;
+    let key = SaveSlotKey::new(run.save_slot())?;
+    let store = SaveStore::in_dir(save_dir);
+    let saved = nara::tasks::block_on(store.load_async::<SaveSnapshot>(&key))?
+        .require_value(&key)?
+        .value;
     let best = saved
         .sector_one_best_ms
         .ok_or("the save has no Sector 1 clear time")?;

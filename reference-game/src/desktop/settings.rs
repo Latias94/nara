@@ -88,6 +88,33 @@ struct SettingsStorage {
     store: Option<GameSaveStore>,
     saved: Settings,
     applied: Option<Settings>,
+    #[cfg(target_arch = "wasm32")]
+    pending: Option<PendingSettings>,
+    #[cfg(target_arch = "wasm32")]
+    error: Option<String>,
+    #[cfg(target_arch = "wasm32")]
+    merge_base: Option<Settings>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+struct PendingSettings {
+    operation_id: nara::save::SaveOperationId,
+    snapshot: Settings,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn acknowledge(
+    saved: &mut Settings,
+    pending: &mut Option<PendingSettings>,
+    receipt: nara::save::SaveCommitReceipt,
+) {
+    if pending
+        .as_ref()
+        .is_some_and(|pending| pending.operation_id == receipt.operation_id)
+        && let Some(confirmed) = pending.take()
+    {
+        *saved = confirmed.snapshot;
+    }
 }
 
 pub(super) fn install(world: &mut World, store: Option<GameSaveStore>) -> SystemResult {
@@ -108,6 +135,12 @@ pub(super) fn install(world: &mut World, store: Option<GameSaveStore>) -> System
         store,
         saved: settings.clone(),
         applied: None,
+        #[cfg(target_arch = "wasm32")]
+        pending: None,
+        #[cfg(target_arch = "wasm32")]
+        error: None,
+        #[cfg(target_arch = "wasm32")]
+        merge_base: None,
     });
     world.insert_resource(settings);
     apply(world)
@@ -205,6 +238,7 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn save(world: &mut World) -> SystemResult {
     let Some(storage) = world.get_resource::<SettingsStorage>() else {
         return Ok(());
@@ -222,4 +256,78 @@ pub(super) fn save(world: &mut World) -> SystemResult {
         world.resource_mut::<SettingsStorage>().saved = settings;
     }
     Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn save(world: &mut World) -> SystemResult {
+    poll_save(world);
+    let mut edited = world.resource::<Settings>().clone();
+    let mut storage = world.resource_mut::<SettingsStorage>();
+    let Some(store) = storage.store.clone() else {
+        return Ok(());
+    };
+    let conflict = match store.take_conflict::<SettingsSnapshot>() {
+        Ok(conflict) => conflict,
+        Err(error) => {
+            storage.error = Some(error.to_string());
+            return Ok(());
+        }
+    };
+    let rebased = conflict.is_some();
+    if let Some(latest) = conflict {
+        let latest = latest
+            .value
+            .map_or_else(Settings::default, SettingsSnapshot::into_settings);
+        let baseline = storage.merge_base.as_ref().unwrap_or(&storage.saved);
+        macro_rules! merge {
+            ($($field:ident),+ $(,)?) => {
+                $(if edited.$field == baseline.$field { edited.$field.clone_from(&latest.$field); })+
+            };
+        }
+        merge!(
+            master, sfx, muted, borderless, bloom, shake, rumble, callsign, bindings
+        );
+        storage.merge_base = Some(latest);
+        storage.pending = None;
+    }
+    edited.normalize(storage.applied.as_ref().unwrap_or(&storage.saved));
+    let result = if storage.pending.is_some() {
+        store.retry()
+    } else if rebased || storage.merge_base.is_some() || edited != storage.saved {
+        store
+            .save(SAVE_SLOT, &SettingsSnapshot::from(&edited))
+            .map(|operation_id| {
+                storage.pending = Some(PendingSettings {
+                    operation_id,
+                    snapshot: edited.clone(),
+                });
+            })
+    } else {
+        Ok(())
+    };
+    storage.error = result.err().map(|error| error.to_string());
+    world.insert_resource(edited);
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn poll_save(world: &mut World) -> Option<String> {
+    let mut storage = world.get_resource_mut::<SettingsStorage>()?;
+    let store = storage.store.clone()?;
+    if let Some(receipt) = storage
+        .pending
+        .as_ref()
+        .and_then(|pending| store.receipt(pending.operation_id))
+    {
+        let storage = &mut *storage;
+        acknowledge(&mut storage.saved, &mut storage.pending, receipt);
+        storage.merge_base = None;
+    }
+    match storage.error.clone().or_else(|| store.error()) {
+        Some(error) => Some(format!(
+            "Settings unsaved ({error}). Select Back in Settings to retry."
+        )),
+        None if storage.pending.is_some() => Some("Saving settings...".into()),
+        None => None,
+    }
 }

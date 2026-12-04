@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-#[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
-use nara::save::{SaveError, SaveStore};
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
+use nara::save::{SaveError, SaveOperationId, SaveRevision, SaveSlotKey, SaveStore};
 use nara::{
     asset::{AssetEvents, AssetProductRef, AssetStates, ImportedProductId, RuntimeAssetMode},
     core::UuidIdError,
@@ -19,7 +19,7 @@ pub(crate) const PROGRESS_SLOT: &str = "progress";
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
 pub(crate) type GameSaveStore = SaveStore<nara::save::FileSaveBackend>;
 #[cfg(all(target_arch = "wasm32", feature = "desktop"))]
-pub(crate) type GameSaveStore = SaveStore<nara::save::WebStorageSaveBackend>;
+pub(crate) type GameSaveStore = crate::desktop::web::WebSaveStore;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Sector {
@@ -64,40 +64,96 @@ pub(crate) struct Campaign {
     pub pending: Option<PendingSector>,
     pub switch_failure: Option<String>,
     pub progress: SaveSnapshot,
-    #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
-    save: Option<(GameSaveStore, &'static str)>,
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
+    save: Option<CampaignSave>,
+    #[cfg(all(target_arch = "wasm32", feature = "desktop"))]
+    save: Option<GameSaveStore>,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
+struct CampaignSave {
+    store: GameSaveStore,
+    key: SaveSlotKey,
+    revision: Option<SaveRevision>,
+    unresolved: Option<SaveOperationId>,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
+impl CampaignSave {
+    fn checkpoint(&mut self, progress: &SaveSnapshot) -> Result<(), SaveError> {
+        self.reconcile()?;
+        let operation_id = SaveOperationId::generate()?;
+        match self
+            .store
+            .commit(&self.key, self.revision, operation_id, progress)
+        {
+            Ok(receipt) => self.revision = Some(receipt.revision),
+            Err(SaveError::Indeterminate { .. }) => {
+                self.unresolved = Some(operation_id);
+                self.reconcile()?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn reconcile(&mut self) -> Result<(), SaveError> {
+        if let Some(operation_id) = self.unresolved {
+            let receipt =
+                nara::tasks::block_on(self.store.inspect_operation_async(&self.key, operation_id))?
+                    .ok_or(SaveError::Indeterminate { operation_id })?;
+            self.revision = Some(receipt.revision);
+            self.unresolved = None;
+        }
+        Ok(())
+    }
 }
 
 impl Campaign {
-    #[cfg(feature = "desktop")]
-    pub fn persistent(store: GameSaveStore) -> Self {
-        let progress = load_snapshot(&store, PROGRESS_SLOT).unwrap_or_else(|error| {
-            eprintln!("Night Relay could not open its progress save: {error}");
-            SaveSnapshot::default()
-        });
-        Self::from_snapshot(store, PROGRESS_SLOT, progress)
-    }
-
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-    pub fn load(store: GameSaveStore, slot: &'static str) -> Result<Self, SaveError> {
-        let progress = load_snapshot(&store, slot)?;
-        Ok(Self::from_snapshot(store, slot, progress))
-    }
-
-    #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
-    fn from_snapshot(store: GameSaveStore, slot: &'static str, progress: SaveSnapshot) -> Self {
-        let mut campaign = Self::with_save(store, slot);
-        campaign.progress = progress;
-        campaign.sector = campaign.latest_unlocked();
-        campaign
-    }
-
-    #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
-    pub fn with_save(store: GameSaveStore, slot: &'static str) -> Self {
-        Self {
-            save: Some((store, slot)),
-            ..Self::default()
+    pub fn load(store: GameSaveStore, slot: &str) -> Result<Self, SaveError> {
+        let key = SaveSlotKey::new(slot)?;
+        let snapshot = nara::tasks::block_on(store.load_async::<SaveSnapshot>(&key))?;
+        if snapshot.recovered {
+            eprintln!("Night Relay recovered progress from its backup save");
         }
+        let mut campaign = Self {
+            progress: snapshot.value.unwrap_or_default(),
+            save: Some(CampaignSave {
+                store,
+                key,
+                revision: snapshot.revision,
+                unresolved: None,
+            }),
+            ..Self::default()
+        };
+        campaign.sector = campaign.latest_unlocked();
+        Ok(campaign)
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "desktop"))]
+    pub(crate) fn restore_web(&mut self, store: GameSaveStore, snapshot: SaveSnapshot) {
+        self.progress = snapshot;
+        self.save = Some(store);
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "desktop"))]
+    fn save_web_checkpoint(&mut self) -> Result<(), nara::save::SaveError> {
+        let Some(store) = &self.save else {
+            return Ok(());
+        };
+        if let Some(latest) = store.take_conflict::<SaveSnapshot>()?
+            && let Some(latest) = latest.value
+        {
+            let best =
+                |local: Option<u64>, remote: Option<u64>| local.into_iter().chain(remote).min();
+            self.progress.sector_one_best_ms =
+                best(self.progress.sector_one_best_ms, latest.sector_one_best_ms);
+            self.progress.sector_two_best_ms =
+                best(self.progress.sector_two_best_ms, latest.sector_two_best_ms);
+        }
+        store.save(PROGRESS_SLOT, &self.progress)?;
+        Ok(())
     }
 
     #[cfg(any(feature = "desktop", test))]
@@ -133,26 +189,16 @@ impl Campaign {
         if best.is_none_or(|previous| millis < previous) {
             *best = Some(millis);
         }
-        #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
-        if let Some((store, slot)) = &self.save
-            && let Err(error) = store.save(slot, &self.progress)
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
+        if let Some(save) = &mut self.save
+            && let Err(error) = save.checkpoint(&self.progress)
         {
             eprintln!("Night Relay could not save progress: {error}");
         }
-    }
-}
-
-#[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
-fn load_snapshot(store: &GameSaveStore, slot: &str) -> Result<SaveSnapshot, SaveError> {
-    match store.load_with_backup::<SaveSnapshot>(slot) {
-        Ok(loaded) => {
-            if loaded.recovered {
-                eprintln!("Night Relay recovered progress from its backup save");
-            }
-            Ok(loaded.value)
+        #[cfg(all(target_arch = "wasm32", feature = "desktop"))]
+        if let Err(error) = self.save_web_checkpoint() {
+            eprintln!("Night Relay could not save progress: {error}");
         }
-        Err(SaveError::NotFound(_)) => Ok(SaveSnapshot::default()),
-        Err(error) => Err(error),
     }
 }
 

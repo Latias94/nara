@@ -14,12 +14,12 @@ use nara::{
     input::{ActionPhase, InputBinding},
     prelude::*,
     render2d::{animation::SpriteAnimationUpdateSet, sprite::SpriteSourceHydrationSet},
-    save::{SaveError, SaveStore},
     scene::spatial::propagate_spatial,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use nara::{
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
+    save::{SaveBackend, SaveError, SaveOperationId, SaveSlotKey, SaveStore},
     ui::{Ui, UiPresentation},
     window::WindowId,
 };
@@ -44,11 +44,16 @@ mod probe;
 #[cfg(all(feature = "hot-reload", not(target_arch = "wasm32")))]
 mod reload;
 mod settings;
+#[cfg(target_arch = "wasm32")]
+#[path = "web.rs"]
+pub(crate) mod web;
 mod world;
 
 #[cfg(target_arch = "wasm32")]
 pub fn web_app() -> Result<App, Box<dyn Error>> {
-    persistent_title_app()
+    let mut app = title_app(Campaign::default(), None)?;
+    web::restore_saves(&mut app)?;
+    Ok(app)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -101,7 +106,7 @@ fn verify_campaign(save_dir: &Path, run: probe::CampaignRun) -> Result<(), Box<d
         Err(error) => return Err(error.into()),
     }
     let mut app = desktop_app(true, None)?;
-    app.insert_resource(Campaign::with_save(store, run.save_slot()))?;
+    app.insert_resource(Campaign::load(store, run.save_slot())?)?;
     install_archive(
         &mut app,
         &std::env::current_exe()?.with_file_name("game.npak"),
@@ -118,28 +123,42 @@ fn run_smoke(probe: probe::Smoke) -> Result<(), Box<dyn Error>> {
     probe::verify_present(&mut app, probe)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn persistent_title_app() -> Result<App, Box<dyn Error>> {
-    let open = |purpose| {
-        open_save_store()
+    let open = |slot| {
+        open_save_store(slot)
             .map_err(|error| {
-                eprintln!("Night Relay could not open its {purpose} save: {error}");
+                eprintln!("Night Relay could not open its {slot} save: {error}");
             })
             .ok()
     };
     let settings = open("settings");
-    let campaign = open("progress").map_or_else(Campaign::default, Campaign::persistent);
+    let slot = crate::campaign::PROGRESS_SLOT;
+    let campaign = open(slot).map_or_else(Campaign::default, |store| {
+        Campaign::load(store, slot).unwrap_or_else(|error| {
+            eprintln!("Night Relay could not load progress: {error}");
+            Campaign::default()
+        })
+    });
     title_app(campaign, settings)
 }
 
-fn open_save_store() -> Result<GameSaveStore, SaveError> {
-    const APP_ID: &str = "night-relay";
-    #[cfg(target_arch = "wasm32")]
-    {
-        let backend = nara::save::WebStorageSaveBackend::new(APP_ID)?;
-        Ok(SaveStore::with_backend(backend))
+#[cfg(not(target_arch = "wasm32"))]
+fn open_save_store(slot: &str) -> Result<GameSaveStore, SaveError> {
+    let store = SaveStore::for_app("night-relay")?;
+    let backend = store.backend();
+    let key = SaveSlotKey::new(slot)?;
+    match nara::tasks::block_on(backend.load_slot(&key)) {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(SaveError::LegacyImportRequired(_)) => {
+            match backend.import_legacy(&key, SaveOperationId::generate()?) {
+                Ok(_) | Err(SaveError::Conflict { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    SaveStore::for_app(APP_ID)
+    Ok(store)
 }
 
 fn title_app(
@@ -288,17 +307,19 @@ fn desktop_app(
     register_scene_roles(&mut app)?;
     app.insert_resource(world::post_process())?;
     settings::install(app.world_mut()?, settings_store).map_err(|error| error.to_string())?;
+    let controls = (menu::route, settings::apply, read_controls)
+        .chain()
+        .in_set(FrameIntentSet::Collect);
+    #[cfg(target_arch = "wasm32")]
+    let controls = controls.run_if(not(resource_exists::<web::PendingSaves>));
+    if cfg!(not(target_arch = "wasm32")) {
+        app.add_systems(FrameCleanup, menu::save_on_exit)?;
+    }
     app.add_systems(
         Startup,
         (hud::setup, fonts::register_hud, hud::update).chain(),
     )?
-    .add_systems(
-        FrameIntent,
-        (menu::route, settings::apply, read_controls)
-            .chain()
-            .in_set(FrameIntentSet::Collect),
-    )?
-    .add_systems(FrameCleanup, menu::save_on_exit)?
+    .add_systems(FrameIntent, controls)?
     .add_systems(Update, world::update_fade)?
     .add_systems(
         CoreStage::PostUpdate,

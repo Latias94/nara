@@ -159,7 +159,7 @@ mod tests {
     use nara::{
         audio::{AudioOutput, PlaybackState},
         reflect::{ComponentTypeId, component_registry},
-        save::SaveStore,
+        save::{SaveSlotKey, SaveStore},
         scene::authoring::{SceneDocument, SpriteSource},
     };
 
@@ -201,10 +201,10 @@ mod tests {
     fn escape_switches_sectors_plays_arrival_and_saves_progress() -> GameResult<()> {
         let temporary = tempfile::tempdir()?;
         let mut app = headless_app()?;
-        app.insert_resource(Campaign::with_save(
+        app.insert_resource(Campaign::load(
             SaveStore::in_dir(temporary.path()),
             "progress",
-        ))?;
+        )?)?;
         install_project(&mut app, source::test_root(), Sector::One)?;
         let first = app
             .world()
@@ -273,7 +273,11 @@ mod tests {
         );
 
         let store = SaveStore::in_dir(temporary.path());
-        assert_eq!(store.load::<SaveSnapshot>("progress")?, expected);
+        let key = SaveSlotKey::new("progress")?;
+        let first = nara::tasks::block_on(store.load_async::<SaveSnapshot>(&key))?;
+        assert_eq!(first.value, Some(expected));
+        assert_eq!(first.revision.unwrap().revision, 1);
+        let mut stale = Campaign::load(SaveStore::in_dir(temporary.path()), "progress")?;
         let campaign = Campaign::load(store, "progress")?;
         assert_eq!(campaign.progress, expected);
         let sector = campaign.sector;
@@ -288,12 +292,16 @@ mod tests {
         let round = resumed.world().resource::<Round>();
         assert_eq!(round.status(), RoundStatus::Escaped);
         assert_eq!(round.collected(), CELL_COUNT);
+        stale.clear(Duration::from_millis(1));
+        let reopened = SaveStore::in_dir(temporary.path());
+        let second = nara::tasks::block_on(reopened.load_async::<SaveSnapshot>(&key))?;
+        assert_eq!(second.revision.unwrap().revision, 2);
         assert_eq!(
-            SaveStore::in_dir(temporary.path()).load::<SaveSnapshot>("progress")?,
-            SaveSnapshot {
+            second.value,
+            Some(SaveSnapshot {
                 sector_two_best_ms: Some(round.elapsed.as_millis() as u64),
                 ..expected
-            }
+            }),
         );
         Ok(())
     }

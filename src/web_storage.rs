@@ -1,88 +1,626 @@
-use nara_scene::save::{
-    MAX_SAVE_BYTES, SaveBackend, SaveCopy, SaveError, SaveLocation, SaveSlotName,
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    future::poll_fn,
+    rc::{Rc, Weak},
+    task::{Poll, Waker},
 };
-use web_sys::Storage;
 
-/// Stores NSAV bytes in browser `localStorage` under an origin-scoped namespace.
-/// Use a stable, application-specific namespace. Access this backend from the browser window.
-#[derive(Debug)]
-pub struct WebStorageSaveBackend {
-    prefix: String,
+use nara_core::DocumentId;
+use nara_scene::save::{
+    LoadedSaveSlot, MAX_SAVE_BYTES, SaveBackend, SaveCapabilities, SaveCommitReceipt,
+    SaveCommitRequest, SaveDurability, SaveError, SaveFuture, SaveLocation, SaveOperationId,
+    SavePersistence, SaveSlotKey, SaveSlotRecord,
+};
+use web_sys::{
+    DomException, Event, EventTarget, IdbDatabase, IdbObjectStore, IdbOpenDbRequest, IdbRequest,
+    IdbTransaction, IdbTransactionMode,
+    js_sys::{Function, Object, Reflect, Uint8Array},
+    wasm_bindgen::{JsCast, JsValue, closure::Closure},
+};
+
+const STORE: &str = "slots";
+const INCARNATION_KEY: &str = "@incarnation";
+const DB_VERSION: u32 = 1;
+
+/// Transactional browser storage scoped to a stable project UUID and role.
+///
+/// A completed transaction does not prove cross-session persistence. Browsers can give an
+/// embedded game transient or partitioned storage, so the default capability is `Unknown`.
+#[derive(Debug, Clone)]
+pub struct IndexedDbSaveBackend {
+    database: String,
+    role: SaveSlotKey,
+    persistence: SavePersistence,
 }
 
-impl WebStorageSaveBackend {
-    /// Opens the namespace and checks availability of `localStorage`.
-    pub fn new(namespace: &str) -> Result<Self, SaveError> {
-        let backend = Self {
-            prefix: format!("nara:{namespace}:"),
-        };
-        backend.storage()?;
-        Ok(backend)
-    }
-
-    fn storage(&self) -> Result<Storage, SaveError> {
-        let unavailable = || storage_error(&self.prefix, "browser localStorage is unavailable");
-        web_sys::window()
-            .ok_or_else(unavailable)?
-            .local_storage()
-            .map_err(|error| storage_error(&self.prefix, format!("{error:?}")))?
-            .ok_or_else(unavailable)
-    }
-
-    fn key(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> String {
-        format!("{}{}", self.prefix, copy.file_name(slot))
-    }
-}
-
-impl SaveBackend for WebStorageSaveBackend {
-    fn read(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<Vec<u8>, SaveError> {
-        let key = self.key(slot, copy);
-        let Some(value) = self
-            .storage()?
-            .get_item(&key)
-            .map_err(|error| storage_error(&key, format!("{error:?}")))?
-        else {
-            return Err(SaveError::NotFound(SaveLocation::Slot(key)));
-        };
-        decode_hex(&value).ok_or(SaveError::Corrupt {
-            path: SaveLocation::Slot(key),
-            reason: "invalid or oversized NSAV hex data",
+impl IndexedDbSaveBackend {
+    pub fn new(project: DocumentId, role: &str) -> Result<Self, SaveError> {
+        Ok(Self {
+            database: format!("nara.save.{project}"),
+            role: SaveSlotKey::new(role)?,
+            persistence: SavePersistence::Unknown,
         })
     }
 
-    fn write_atomic(
+    /// Marks storage as ephemeral when the host knows the browsing context is transient.
+    #[must_use]
+    pub fn with_ephemeral_storage(mut self) -> Self {
+        self.persistence = SavePersistence::Ephemeral;
+        self
+    }
+
+    pub fn new_operation_id(&self) -> Result<SaveOperationId, SaveError> {
+        let location = self.location();
+        random_bytes(&location).map(|bytes| SaveOperationId(u128::from_le_bytes(bytes)))
+    }
+
+    /// Explicitly imports the legacy `nara:<namespace>:<slot>.nsav` hex copies. The legacy
+    /// entries remain available. An existing IndexedDB revision, including a tombstone, conflicts.
+    pub async fn import_legacy_local_storage(
         &self,
-        slot: SaveSlotName<'_>,
-        copy: SaveCopy,
-        bytes: &[u8],
-    ) -> Result<(), SaveError> {
-        let key = self.key(slot, copy);
-        if bytes.len() > MAX_SAVE_BYTES {
-            return Err(storage_error(
+        namespace: &str,
+        key: &SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> Result<Option<SaveCommitReceipt>, SaveError> {
+        let location = self.location();
+        let storage = web_sys::window()
+            .ok_or(SaveError::PermissionDenied)?
+            .local_storage()
+            .map_err(|error| js_error(&location, error))?
+            .ok_or(SaveError::PermissionDenied)?;
+        let read = |suffix| {
+            let key = format!("nara:{namespace}:{}{suffix}", key.as_str());
+            let location = SaveLocation::Slot(key.clone());
+            storage
+                .get_item(&key)
+                .map_err(|error| js_error(&location, error))?
+                .map(|value| {
+                    decode_hex(&value)
+                        .ok_or_else(|| corrupt(&location, "invalid or oversized legacy NSAV hex"))
+                })
+                .transpose()
+        };
+        let request = SaveCommitRequest::from_legacy(
+            key.clone(),
+            operation_id,
+            read(".nsav"),
+            read(".nsav.bak"),
+        )?;
+        match request {
+            Some(request) => self.commit(request).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn location(&self) -> SaveLocation {
+        SaveLocation::Slot(self.database.clone())
+    }
+
+    fn slot_name(&self, key: &SaveSlotKey) -> String {
+        format!("{}:{}", self.role.as_str(), key.as_str())
+    }
+
+    async fn transact<T: 'static>(
+        &self,
+        key: &SaveSlotKey,
+        operation_id: Option<SaveOperationId>,
+        visit: impl FnOnce(
+            &IdbObjectStore,
+            Option<SaveSlotRecord>,
+            u64,
+            SaveDurability,
+        ) -> Result<T, SaveError>
+        + 'static,
+    ) -> Result<T, SaveError> {
+        let location = self.location();
+        let database = open_database(&self.database, &location).await?;
+        let transaction = open_transaction(&database.0, operation_id.is_some())
+            .map_err(|error| js_error(&location, error))?;
+        let durability = transaction_durability(&transaction);
+        let store = transaction
+            .object_store(STORE)
+            .map_err(|error| js_error(&location, error))?;
+        let incarnation = store
+            .get(&JsValue::from_str(INCARNATION_KEY))
+            .map_err(|error| js_error(&location, error))?;
+        let slot = store
+            .get(&JsValue::from_str(&self.slot_name(key)))
+            .map_err(|error| js_error(&location, error))?;
+
+        let completion = Rc::new(Completion::default());
+        let outcome = Rc::new(RefCell::new(None));
+        let version_changed = Rc::new(Cell::new(false));
+        let slot_location =
+            SaveLocation::Slot(format!("{}/{}", self.database, self.slot_name(key)));
+
+        let _handlers = [
+            Listener::new(&slot, "success", {
+                let transaction = transaction.clone();
+                let slot = slot.clone();
+                let outcome = outcome.clone();
+                let mut visit = Some(visit);
+                move |_| {
+                    let Some(visit) = visit.take() else {
+                        return;
+                    };
+                    let result = read_record(&incarnation, &slot, &slot_location).and_then(
+                        |(incarnation, record)| visit(&store, record, incarnation, durability),
+                    );
+                    let failed = result.is_err();
+                    *outcome.borrow_mut() = Some(result);
+                    if failed {
+                        let _ = transaction.abort();
+                    }
+                }
+            })?,
+            Listener::new(&transaction, "complete", {
+                let completion = completion.clone();
+                let outcome = outcome.clone();
+                move |_| {
+                    completion.finish(
+                        outcome
+                            .borrow_mut()
+                            .take()
+                            .unwrap_or_else(|| Err(unknown_outcome(operation_id))),
+                    )
+                }
+            })?,
+            Listener::new(&transaction, "abort", {
+                let completion = completion.clone();
+                let transaction = transaction.clone();
+                let version_changed = version_changed.clone();
+                move |_| {
+                    let error = outcome
+                        .borrow_mut()
+                        .take()
+                        .and_then(Result::err)
+                        .or_else(|| version_changed.get().then_some(SaveError::VersionChange))
+                        .or_else(|| {
+                            transaction
+                                .error()
+                                .map(|error| js_error(&location, error.into()))
+                        })
+                        .unwrap_or(SaveError::Aborted);
+                    completion.finish(Err(error));
+                }
+            })?,
+            Listener::new(&database.0, "versionchange", {
+                let transaction = transaction.clone();
+                let database = database.0.clone();
+                move |_| {
+                    version_changed.set(true);
+                    database.close();
+                    let _ = transaction.abort();
+                }
+            })?,
+            Listener::new(&database.0, "close", {
+                let completion = completion.clone();
+                move |_| completion.finish(Err(unknown_outcome(operation_id)))
+            })?,
+        ];
+        completion.wait().await
+    }
+}
+
+impl SaveBackend for IndexedDbSaveBackend {
+    fn capabilities(&self) -> SaveCapabilities {
+        SaveCapabilities {
+            writable: true,
+            durability: SaveDurability::Unknown,
+            cross_session_persistence: self.persistence,
+        }
+    }
+
+    fn load_slot<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+    ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+        Box::pin(async move {
+            let location = key.location();
+            let capabilities = self.capabilities();
+            self.transact(key, None, move |_, record, incarnation, _| {
+                Ok(Some(match record {
+                    Some(record) => record.into_loaded(capabilities, location),
+                    None => LoadedSaveSlot::empty(incarnation, capabilities, location),
+                }))
+            })
+            .await
+        })
+    }
+
+    fn commit(
+        &self,
+        request: SaveCommitRequest,
+    ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+        Box::pin(async move {
+            let operation = request.operation_id;
+            let prepared = request.prepare()?;
+            let key = prepared.key().clone();
+            let slot = JsValue::from_str(&self.slot_name(&key));
+            let location = key.location();
+            let verified = if prepared.may_rotate_primary() {
+                self.transact(&key, None, |_, record, _, _| Ok(record))
+                    .await?
+                    .as_ref()
+                    .and_then(|record| prepared.verify_previous(record))
+            } else {
+                None
+            };
+            self.transact(
                 &key,
-                "NSAV data exceeds the encoded size limit",
-            ));
-        }
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut value = String::with_capacity(bytes.len() * 2);
-        for &byte in bytes {
-            value.push(char::from(HEX[usize::from(byte >> 4)]));
-            value.push(char::from(HEX[usize::from(byte & 0xf)]));
-        }
-        self.storage()?
-            .set_item(&key, &value)
-            .map_err(|error| storage_error(&key, format!("{error:?}")))
+                Some(operation),
+                move |store, mut record, incarnation, durability| {
+                    let receipt = SaveSlotRecord::apply_verified(
+                        &mut record,
+                        incarnation,
+                        prepared,
+                        durability,
+                        verified,
+                    )?;
+                    let encoded = record.ok_or(SaveError::Aborted)?.encode();
+                    let bytes = Uint8Array::from(encoded.as_slice());
+                    store
+                        .put_with_key(&bytes, &slot)
+                        .map_err(|error| js_error(&location, error))?;
+                    Ok(receipt)
+                },
+            )
+            .await
+        })
     }
 
-    fn remove(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<(), SaveError> {
-        let key = self.key(slot, copy);
-        self.storage()?
-            .remove_item(&key)
-            .map_err(|error| storage_error(&key, format!("{error:?}")))
+    fn inspect_operation<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+        Box::pin(async move {
+            self.transact(key, None, move |_, record, _, _| {
+                Ok(record.and_then(|record| record.inspect_operation(operation_id)))
+            })
+            .await
+        })
+    }
+}
+
+fn read_record(
+    incarnation: &IdbRequest,
+    slot: &IdbRequest,
+    location: &SaveLocation,
+) -> Result<(u64, Option<SaveSlotRecord>), SaveError> {
+    let incarnation = incarnation
+        .result()
+        .map_err(|error| js_error(location, error))?;
+    let bytes = incarnation
+        .dyn_into::<Uint8Array>()
+        .ok()
+        .filter(|bytes| bytes.length() == 8)
+        .ok_or_else(|| corrupt(location, "invalid database incarnation"))?;
+    let mut incarnation = [0; 8];
+    bytes.copy_to(&mut incarnation);
+    let incarnation = u64::from_le_bytes(incarnation);
+
+    let value = slot.result().map_err(|error| js_error(location, error))?;
+    if value.is_undefined() {
+        return Ok((incarnation, None));
+    }
+    let bytes = value
+        .dyn_into::<Uint8Array>()
+        .ok()
+        .filter(|bytes| bytes.length() as usize <= SaveSlotRecord::MAX_ENCODED_BYTES)
+        .ok_or_else(|| corrupt(location, "invalid or oversized IndexedDB slot record"))?;
+    let record = SaveSlotRecord::decode(&bytes.to_vec(), location.clone())?;
+    if record.revision().incarnation != incarnation {
+        return Err(corrupt(
+            location,
+            "slot belongs to a different database incarnation",
+        ));
+    }
+    Ok((incarnation, Some(record)))
+}
+
+fn open_transaction(database: &IdbDatabase, write: bool) -> Result<IdbTransaction, JsValue> {
+    if !write {
+        return database.transaction_with_str_and_mode(STORE, IdbTransactionMode::Readonly);
+    }
+    let transaction: Function =
+        Reflect::get(database, &JsValue::from_str("transaction"))?.dyn_into()?;
+    let options = Object::new();
+    Reflect::set(
+        &options,
+        &JsValue::from_str("durability"),
+        &JsValue::from_str("strict"),
+    )?;
+    transaction
+        .call3(
+            database,
+            &JsValue::from_str(STORE),
+            &JsValue::from_str("readwrite"),
+            &options,
+        )?
+        .dyn_into()
+}
+
+fn transaction_durability(transaction: &IdbTransaction) -> SaveDurability {
+    match Reflect::get(transaction, &JsValue::from_str("durability"))
+        .ok()
+        .and_then(|value| value.as_string())
+        .as_deref()
+    {
+        Some("strict") => SaveDurability::Strict,
+        Some("relaxed") => SaveDurability::Relaxed,
+        _ => SaveDurability::Unknown,
+    }
+}
+
+fn unknown_outcome(operation_id: Option<SaveOperationId>) -> SaveError {
+    operation_id.map_or(SaveError::Aborted, |operation_id| {
+        SaveError::Indeterminate { operation_id }
+    })
+}
+
+struct Database(IdbDatabase);
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+type OpenResult = Result<Rc<Database>, SaveError>;
+
+thread_local! {
+    static OPENING: RefCell<HashMap<String, Rc<PendingOpen>>> = RefCell::default();
+}
+
+async fn open_database(name: &str, location: &SaveLocation) -> OpenResult {
+    let pending = OPENING.with_borrow(|opening| opening.get(name).cloned());
+    let pending = match pending {
+        Some(pending) => pending,
+        None => {
+            let pending = Rc::new(start_open(name, location)?);
+            OPENING.with_borrow_mut(|opening| opening.insert(name.to_owned(), pending.clone()));
+            pending
+        }
+    };
+    if pending.blocked.get() {
+        return Err(SaveError::Blocked);
+    }
+    let completion = Rc::new(Completion::default());
+    pending
+        .waiters
+        .borrow_mut()
+        .retain(|waiter| waiter.strong_count() != 0);
+    pending
+        .waiters
+        .borrow_mut()
+        .push(Rc::downgrade(&completion));
+    drop(pending);
+    completion.wait().await
+}
+
+fn start_open(name: &str, location: &SaveLocation) -> Result<PendingOpen, SaveError> {
+    let factory = web_sys::window()
+        .ok_or(SaveError::PermissionDenied)?
+        .indexed_db()
+        .map_err(|error| js_error(location, error))?
+        .ok_or(SaveError::PermissionDenied)?;
+    let request = factory
+        .open_with_u32(name, DB_VERSION)
+        .map_err(|error| js_error(location, error))?;
+    let upgrade_error = Rc::new(RefCell::new(None));
+    let listeners = [
+        Listener::new(&request, "error", {
+            let name = name.to_owned();
+            let upgrade_error = upgrade_error.clone();
+            let request = request.clone();
+            let location = location.clone();
+            move |_| {
+                let error = upgrade_error
+                    .borrow_mut()
+                    .take()
+                    .or_else(|| match request.error() {
+                        Ok(Some(error)) => Some(js_error(&location, error.into())),
+                        Err(error) => Some(js_error(&location, error)),
+                        Ok(None) => None,
+                    });
+                finish_open(&name, Err(error.unwrap_or(SaveError::Aborted)));
+            }
+        })?,
+        Listener::new(&request, "blocked", {
+            let name = name.to_owned();
+            move |_| {
+                if let Some(pending) = OPENING.with_borrow(|opening| opening.get(&name).cloned()) {
+                    pending.blocked.set(true);
+                    pending.notify(Err(SaveError::Blocked));
+                }
+            }
+        })?,
+        Listener::new(&request, "upgradeneeded", {
+            let location = location.clone();
+            move |event| {
+                if let Some(request) = event_open_request(&event)
+                    && let Err(error) = initialize_database(&request, &location)
+                {
+                    *upgrade_error.borrow_mut() = Some(error);
+                    if let Some(transaction) = request.transaction() {
+                        let _ = transaction.abort();
+                    }
+                }
+            }
+        })?,
+        Listener::new(&request, "success", {
+            let name = name.to_owned();
+            let location = location.clone();
+            move |event| {
+                let database = event_open_request(&event)
+                    .ok_or(SaveError::Aborted)
+                    .and_then(|request| database_result(&request, &location))
+                    .map(|database| Rc::new(Database(database)));
+                finish_open(&name, database);
+            }
+        })?,
+    ];
+    Ok(PendingOpen {
+        blocked: Cell::new(false),
+        waiters: RefCell::default(),
+        _listeners: listeners,
+    })
+}
+
+fn finish_open(name: &str, result: OpenResult) {
+    if let Some(pending) = OPENING.with_borrow_mut(|opening| opening.remove(name)) {
+        pending.notify(result);
+    }
+}
+
+fn event_open_request(event: &Event) -> Option<IdbOpenDbRequest> {
+    event.target()?.dyn_into().ok()
+}
+
+fn database_result(
+    request: &IdbOpenDbRequest,
+    location: &SaveLocation,
+) -> Result<IdbDatabase, SaveError> {
+    request
+        .result()
+        .and_then(JsCast::dyn_into)
+        .map_err(|error| js_error(location, error))
+}
+
+fn initialize_database(
+    request: &IdbOpenDbRequest,
+    location: &SaveLocation,
+) -> Result<(), SaveError> {
+    let incarnation: [u8; 8] = random_bytes(location)?;
+    let store = database_result(request, location)?
+        .create_object_store(STORE)
+        .map_err(|error| js_error(location, error))?;
+    store
+        .put_with_key(
+            &Uint8Array::from(incarnation.as_slice()),
+            &JsValue::from_str(INCARNATION_KEY),
+        )
+        .map_err(|error| js_error(location, error))?;
+    Ok(())
+}
+
+fn random_bytes<const SIZE: usize>(location: &SaveLocation) -> Result<[u8; SIZE], SaveError> {
+    let mut bytes = [0; SIZE];
+    web_sys::window()
+        .ok_or(SaveError::PermissionDenied)?
+        .crypto()
+        .and_then(|crypto| crypto.get_random_values_with_u8_array(&mut bytes))
+        .map_err(|error| js_error(location, error))?;
+    Ok(bytes)
+}
+
+struct Listener {
+    target: EventTarget,
+    name: &'static str,
+    handler: Closure<dyn FnMut(Event)>,
+}
+
+impl Listener {
+    fn new(
+        target: &EventTarget,
+        name: &'static str,
+        handler: impl FnMut(Event) + 'static,
+    ) -> Result<Self, SaveError> {
+        let handler = Closure::wrap(Box::new(handler) as Box<dyn FnMut(Event)>);
+        target
+            .add_event_listener_with_callback(name, handler.as_ref().unchecked_ref())
+            .map_err(|error| js_error(&SaveLocation::Slot(STORE.into()), error))?;
+        Ok(Self {
+            target: target.clone(),
+            name,
+            handler,
+        })
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self
+            .target
+            .remove_event_listener_with_callback(self.name, self.handler.as_ref().unchecked_ref());
+    }
+}
+
+/// An open request cannot be cancelled. Keep its upgrade and late-close handlers attached
+/// when the future drops early, including when another connection blocks the request.
+struct PendingOpen {
+    blocked: Cell<bool>,
+    waiters: RefCell<Vec<Weak<Completion<OpenResult>>>>,
+    _listeners: [Listener; 4],
+}
+
+impl PendingOpen {
+    fn notify(&self, result: OpenResult) {
+        let waiters = self.waiters.take();
+        for waiter in waiters.into_iter().filter_map(|waiter| waiter.upgrade()) {
+            waiter.finish(result.clone());
+        }
+    }
+}
+
+struct Completion<T> {
+    finished: Cell<bool>,
+    value: RefCell<Option<T>>,
+    waker: RefCell<Option<Waker>>,
+}
+
+impl<T> Default for Completion<T> {
+    fn default() -> Self {
+        Self {
+            finished: Cell::new(false),
+            value: RefCell::new(None),
+            waker: RefCell::new(None),
+        }
+    }
+}
+
+impl<T> Completion<T> {
+    fn finish(&self, value: T) {
+        if !self.finished.replace(true) {
+            self.value.replace(Some(value));
+            if let Some(waker) = self.waker.take() {
+                waker.wake();
+            }
+        }
     }
 
-    fn location(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> SaveLocation {
-        SaveLocation::Slot(self.key(slot, copy))
+    async fn wait(&self) -> T {
+        poll_fn(|context| match self.value.take() {
+            Some(value) => Poll::Ready(value),
+            None => {
+                self.waker.replace(Some(context.waker().clone()));
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+fn corrupt(location: &SaveLocation, reason: &'static str) -> SaveError {
+    SaveError::Corrupt {
+        path: location.clone(),
+        reason,
+    }
+}
+
+fn js_error(location: &SaveLocation, error: JsValue) -> SaveError {
+    let exception = error.dyn_ref::<DomException>();
+    match exception.map(DomException::name).as_deref() {
+        Some("QuotaExceededError") => SaveError::QuotaExceeded,
+        Some("SecurityError" | "NotAllowedError" | "ReadOnlyError") => SaveError::PermissionDenied,
+        Some("AbortError") => SaveError::Aborted,
+        Some("VersionError" | "InvalidStateError") => SaveError::VersionChange,
+        _ => SaveError::Backend {
+            location: location.clone(),
+            message: exception.map_or_else(|| format!("{error:?}"), DomException::message),
+        },
     }
 }
 
@@ -98,11 +636,4 @@ fn decode_hex(value: &str) -> Option<Vec<u8>> {
             Some(((high? << 4) | low?) as u8)
         })
         .collect()
-}
-
-fn storage_error(key: &str, message: impl Into<String>) -> SaveError {
-    SaveError::Backend {
-        location: SaveLocation::Slot(key.to_owned()),
-        message: message.into(),
-    }
 }

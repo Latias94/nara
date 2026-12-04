@@ -1,6 +1,6 @@
 use std::{
     env,
-    fs::{self, File, Metadata},
+    fs::{self, File, Metadata, OpenOptions},
     io::{self, Read as _},
     path::{Path, PathBuf},
 };
@@ -8,15 +8,27 @@ use std::{
 use nara_core::vfs::write_atomic;
 
 use super::{
-    SaveBackend, SaveCopy, SaveError, SaveLocation, SaveSlotName, SaveStore, is_portable_id, wire,
+    LoadedSaveSlot, MAX_SAVE_BYTES, PreparedSaveCommit, SaveBackend, SaveCapabilities,
+    SaveCommitReceipt, SaveCommitRequest, SaveDurability, SaveError, SaveFuture, SaveLocation,
+    SaveOperationId, SavePersistence, SaveSlotKey, SaveSlotRecord, SaveStore, is_portable_id,
 };
 
-/// Stores save copies as `.nsav` and `.nsav.bak` files in a caller-controlled directory.
+/// Stores each slot as one `.nsac` file. A separate stable lock
+/// file coordinates writers across processes and stays in place after deleting a slot.
 /// The directory and its ancestors must stay under the caller's control during access.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FileSaveBackend {
     directory: PathBuf,
     pub(super) app_directory: Option<PathBuf>,
+    #[cfg(all(test, unix))]
+    pub(super) sync_fault: Option<SyncFault>,
+}
+
+#[cfg(all(test, unix))]
+#[derive(Debug, Clone)]
+pub(super) struct SyncFault {
+    pub path: PathBuf,
+    pub remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl SaveStore<FileSaveBackend> {
@@ -35,6 +47,8 @@ impl SaveStore<FileSaveBackend> {
         Ok(Self::with_backend(FileSaveBackend {
             directory: app_directory.join("saves"),
             app_directory: Some(app_directory),
+            #[cfg(all(test, unix))]
+            sync_fault: None,
         }))
     }
 
@@ -51,97 +65,331 @@ impl FileSaveBackend {
         Self {
             directory: path.into().components().collect(),
             app_directory: None,
+            #[cfg(all(test, unix))]
+            sync_fault: None,
         }
     }
 
-    fn path(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> PathBuf {
-        self.directory.join(copy.file_name(slot))
+    fn legacy_path(&self, key: &SaveSlotKey, suffix: &str) -> PathBuf {
+        self.directory.join(format!("{}{suffix}", key.as_str()))
     }
 
-    fn prepare_directory(&self, create: bool) -> Result<(), SaveError> {
-        let first = self.app_directory.as_deref().unwrap_or(&self.directory);
-        if create && let Some(parent) = first.parent().filter(|path| !path.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|error| path_error(parent, error))?;
+    pub(super) fn path(&self, key: &SaveSlotKey, suffix: &str) -> PathBuf {
+        let hash = blake3::hash(key.as_str().as_bytes());
+        self.directory.join(format!("{hash}{suffix}"))
+    }
+
+    fn prepare_directory(&self, create: bool) -> Result<File, SaveError> {
+        let application = self
+            .app_directory
+            .as_ref()
+            .map(|path| self.open_directory(path, create))
+            .transpose()?;
+        let directory = self.open_directory(&self.directory, create)?;
+        if let (Some(path), Some(application)) = (&self.app_directory, application) {
+            verify_opened(path, &application, true)?;
         }
-        if let Some(app_directory) = &self.app_directory {
-            check_directory(app_directory, create)?;
+        Ok(directory)
+    }
+
+    fn open_directory(&self, path: &Path, create: bool) -> Result<File, SaveError> {
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        match open_directory(path) {
+            Err(SaveError::NotFound(_)) if create => {
+                let parent = parent_directory(path);
+                let parent_dir = self.open_directory(parent, true)?;
+                verify_opened(parent, &parent_dir, true)?;
+                let created = match fs::create_dir(path) {
+                    Ok(()) => true,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                    Err(error) => return Err(path_error(path, error)),
+                };
+                let directory = open_directory(path)?;
+                #[cfg(unix)]
+                if let Err(error) = self.sync_directory(parent, &parent_dir) {
+                    if created {
+                        let _ = fs::remove_dir(path);
+                    }
+                    return Err(error);
+                }
+                #[cfg(windows)]
+                let _ = created;
+                Ok(directory)
+            }
+            result => result,
         }
-        check_directory(&self.directory, create)
+    }
+
+    #[cfg(unix)]
+    fn sync_directory(&self, path: &Path, directory: &File) -> Result<(), SaveError> {
+        verify_opened(path, directory, true)?;
+        #[cfg(test)]
+        if let Some(fault) = &self.sync_fault
+            && fault.path == path
+            && fault
+                .remaining
+                .fetch_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |count| count.checked_sub(1),
+                )
+                .is_ok()
+        {
+            return Err(path_error(
+                path,
+                io::Error::other("injected directory sync failure"),
+            ));
+        }
+        directory
+            .sync_all()
+            .map_err(|error| path_error(path, error))
+    }
+
+    fn lock(&self, key: &SaveSlotKey) -> Result<File, SaveError> {
+        let path = self.path(key, ".lock");
+        check_file_entry(&path)?;
+        let file = safe_options(false)
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| path_error(&path, error))?;
+        verify_opened(&path, &file, false)?;
+        file.lock().map_err(|error| path_error(&path, error))?;
+        verify_opened(&path, &file, false)?;
+        Ok(file)
+    }
+
+    fn read_record(&self, path: &Path) -> Result<Option<SaveSlotRecord>, SaveError> {
+        let Some(bytes) = read_bounded(path, SaveSlotRecord::MAX_ENCODED_BYTES)? else {
+            return Ok(None);
+        };
+        SaveSlotRecord::decode(&bytes, SaveLocation::File(path.to_owned())).map(Some)
+    }
+
+    fn require_legacy_import(&self, key: &SaveSlotKey) -> Result<(), SaveError> {
+        for suffix in [".nsav", ".nsav.bak"] {
+            let path = self.legacy_path(key, suffix);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => return Err(SaveError::LegacyImportRequired(SaveLocation::File(path))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(path_error(&path, error)),
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        directory: &File,
+        path: &Path,
+        mut record: Option<SaveSlotRecord>,
+        request: PreparedSaveCommit,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        let incarnation = match &record {
+            Some(record) => record.revision().incarnation,
+            None => {
+                let id = SaveOperationId::generate()?.0;
+                id as u64 ^ (id >> 64) as u64
+            }
+        };
+        let receipt = SaveSlotRecord::apply(
+            &mut record,
+            incarnation,
+            request,
+            self.capabilities().durability,
+        )?;
+        let record = record.ok_or(SaveError::Aborted)?;
+        let parent = parent_directory(path);
+        verify_opened(parent, directory, true)?;
+        check_file_entry(path)?;
+        write_atomic(path, &record.encode()).map_err(|error| path_error(path, error))?;
+        let indeterminate = |_| SaveError::Indeterminate {
+            operation_id: receipt.operation_id,
+        };
+        verify_opened(parent, directory, true).map_err(indeterminate)?;
+        #[cfg(unix)]
+        self.sync_directory(parent, directory)
+            .map_err(indeterminate)?;
+        Ok(receipt)
+    }
+
+    /// Explicitly imports an old `.sav`/`.sav.bak` pair or the former `.nsav`/`.nsav.bak`
+    /// pair. Both source copies remain in place for the caller to archive.
+    pub fn import_legacy(
+        &self,
+        key: &SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> Result<Option<SaveCommitReceipt>, SaveError> {
+        let directory = match self.prepare_directory(false) {
+            Err(SaveError::NotFound(_)) => return Ok(None),
+            result => result?,
+        };
+        let _lock = self.lock(key)?;
+        let path = self.path(key, ".nsac");
+        if let Some(record) = self.read_record(&path)? {
+            return Err(SaveError::Conflict {
+                current_revision: Some(record.revision()),
+            });
+        }
+        let read_legacy = |suffix| read_bounded(&self.legacy_path(key, suffix), MAX_SAVE_BYTES);
+        let nsav_primary = read_legacy(".nsav");
+        let nsav_backup = read_legacy(".nsav.bak");
+        let (primary, backup) =
+            if !matches!(nsav_primary, Ok(None)) || !matches!(nsav_backup, Ok(None)) {
+                (nsav_primary, nsav_backup)
+            } else {
+                (read_legacy(".sav"), read_legacy(".sav.bak"))
+            };
+        SaveCommitRequest::from_legacy(key.clone(), operation_id, primary, backup)?
+            .map(|request| self.publish(&directory, &path, None, request.prepare()?))
+            .transpose()
     }
 }
 
 impl SaveBackend for FileSaveBackend {
-    fn read(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<Vec<u8>, SaveError> {
-        self.prepare_directory(false)?;
-        let path = self.path(slot, copy);
-        check_file_entry(&path)?;
-        let mut file = File::open(&path).map_err(|error| path_error(&path, error))?;
-        let metadata = file.metadata().map_err(|error| path_error(&path, error))?;
-        check_regular_file(&path, &metadata)?;
-
-        let corrupt = |reason| SaveError::Corrupt {
-            path: SaveLocation::File(path.clone()),
-            reason,
-        };
-        let size = usize::try_from(metadata.len())
-            .ok()
-            .filter(|&size| wire::valid_size(size))
-            .ok_or_else(|| corrupt("file size is outside the NSAV limits"))?;
-        let mut bytes = vec![0; size];
-        match file.read_exact(&mut bytes) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err(corrupt("file ended during the read"));
-            }
-            Err(error) => return Err(path_error(&path, error)),
+    fn capabilities(&self) -> SaveCapabilities {
+        SaveCapabilities {
+            writable: true,
+            durability: if cfg!(unix) {
+                SaveDurability::Strict
+            } else {
+                SaveDurability::Unknown
+            },
+            cross_session_persistence: SavePersistence::Persistent,
         }
-        if file
-            .read(&mut [0])
-            .map_err(|error| path_error(&path, error))?
-            != 0
-        {
-            return Err(corrupt("unexpected bytes after the payload"));
-        }
-        Ok(bytes)
     }
 
-    fn write_atomic(
+    fn load_slot<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+    ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+        Box::pin(async move {
+            let backend = self.clone();
+            let key = key.clone();
+            let path = self.path(&key, ".nsac");
+            nara_app::tasks::io_pool()
+                .spawn(async move {
+                    let record = backend.read_existing(&path)?;
+                    if record.is_none() {
+                        backend.require_legacy_import(&key)?;
+                    }
+                    Ok(record.map(|record| {
+                        record.into_loaded(backend.capabilities(), SaveLocation::File(path))
+                    }))
+                })
+                .await
+        })
+    }
+
+    fn commit(
         &self,
-        slot: SaveSlotName<'_>,
-        copy: SaveCopy,
-        bytes: &[u8],
-    ) -> Result<(), SaveError> {
-        if bytes.len() > wire::MAX_SAVE_BYTES {
-            return Err(SaveError::PayloadTooLarge(bytes.len() - wire::HEADER_BYTES));
-        }
-        self.prepare_directory(true)?;
-        let path = self.path(slot, copy);
-        check_file_entry(&path)?;
-        write_atomic(&path, bytes).map_err(|error| path_error(&path, error))
+        request: SaveCommitRequest,
+    ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+        Box::pin(async move {
+            let backend = self.clone();
+            nara_app::tasks::io_pool()
+                .spawn(async move {
+                    let request = request.prepare()?;
+                    let directory = backend.prepare_directory(true)?;
+                    let _lock = backend.lock(request.key())?;
+                    let path = backend.path(request.key(), ".nsac");
+                    let record = backend.read_record(&path)?;
+                    if record.is_none() {
+                        backend.require_legacy_import(request.key())?;
+                    }
+                    backend.publish(&directory, &path, record, request)
+                })
+                .await
+        })
     }
 
-    fn remove(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<(), SaveError> {
+    fn inspect_operation<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+        Box::pin(async move {
+            let backend = self.clone();
+            let key = key.clone();
+            let path = self.path(&key, ".nsac");
+            nara_app::tasks::io_pool()
+                .spawn(async move {
+                    let directory = match backend.prepare_directory(false) {
+                        Err(SaveError::NotFound(_)) => return Ok(None),
+                        result => result?,
+                    };
+                    let _lock = backend.lock(&key)?;
+                    let receipt = backend
+                        .read_record(&path)?
+                        .and_then(|record| record.inspect_operation(operation_id));
+                    if receipt.is_some_and(|receipt| receipt.durability == SaveDurability::Strict) {
+                        #[cfg(unix)]
+                        {
+                            let parent = parent_directory(&path);
+                            backend
+                                .sync_directory(parent, &directory)
+                                .map_err(|_| SaveError::Indeterminate { operation_id })?;
+                        }
+                        #[cfg(windows)]
+                        return Err(SaveError::Indeterminate { operation_id });
+                    }
+                    drop(directory);
+                    Ok(receipt)
+                })
+                .await
+        })
+    }
+}
+
+impl FileSaveBackend {
+    fn read_existing(&self, path: &Path) -> Result<Option<SaveSlotRecord>, SaveError> {
         match self.prepare_directory(false) {
-            Err(SaveError::NotFound(_)) => return Ok(()),
-            result => result?,
-        }
-        let path = self.path(slot, copy);
-        check_file_entry(&path)?;
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(path_error(&path, error)),
+            Err(SaveError::NotFound(_)) => Ok(None),
+            result => {
+                let directory = result?;
+                let record = self.read_record(path)?;
+                verify_opened(parent_directory(path), &directory, true)?;
+                Ok(record)
+            }
         }
     }
+}
 
-    fn check_replace(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> Result<(), SaveError> {
-        self.prepare_directory(true)?;
-        check_file_entry(&self.path(slot, copy))
-    }
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
 
-    fn location(&self, slot: SaveSlotName<'_>, copy: SaveCopy) -> SaveLocation {
-        SaveLocation::File(self.path(slot, copy))
+fn read_bounded(path: &Path, max: usize) -> Result<Option<Vec<u8>>, SaveError> {
+    check_file_entry(path)?;
+    let file = match safe_options(false).read(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(path_error(path, error)),
+    };
+    let metadata = verify_opened(path, &file, false)?;
+    let corrupt = |reason| SaveError::Corrupt {
+        path: SaveLocation::File(path.to_owned()),
+        reason,
+    };
+    if metadata.len() > max as u64 {
+        return Err(corrupt("file size exceeds the save limit"));
     }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| path_error(path, error))?;
+    if bytes.len() as u64 != metadata.len() {
+        return Err(corrupt("file size changed during the read"));
+    }
+    Ok(Some(bytes))
 }
 
 fn user_data_directory() -> Option<PathBuf> {
@@ -169,35 +417,130 @@ fn absolute_env_path(name: &str) -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-fn check_directory(path: &Path, create: bool) -> Result<(), SaveError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-            match fs::create_dir(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(path_error(path, error)),
-            }
-            fs::symlink_metadata(path)
+fn open_directory(path: &Path) -> Result<File, SaveError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| path_error(path, error))?;
+    check_entry(path, &metadata, true)?;
+    let directory = safe_options(true)
+        .read(true)
+        .open(path)
+        .map_err(|error| path_error(path, error))?;
+    verify_opened(path, &directory, true)?;
+    Ok(directory)
+}
+
+fn safe_options(directory: bool) -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const SHARE_READ_WRITE: u32 = 0x03;
+        options.custom_flags(OPEN_REPARSE_POINT);
+        if directory {
+            options
+                .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+                .share_mode(SHARE_READ_WRITE);
         }
-        result => result,
     }
-    .map_err(|error| path_error(path, error))?;
-    if !metadata.is_dir() || is_link(&metadata) {
+    #[cfg(unix)]
+    {
+        let _ = directory;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(0x100 | 0x04);
+        }
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64")
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(0x2_0000 | 0x800);
+        }
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "arm", target_arch = "aarch64")
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(0x8000 | 0x800);
+        }
+    }
+    options
+}
+
+fn verify_opened(path: &Path, file: &File, directory: bool) -> Result<Metadata, SaveError> {
+    let opened = file.metadata().map_err(|error| path_error(path, error))?;
+    check_entry(path, &opened, directory)?;
+    let entry = fs::symlink_metadata(path).map_err(|error| path_error(path, error))?;
+    check_entry(path, &entry, directory)?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt as _;
+        (opened.dev(), opened.ino()) == (entry.dev(), entry.ino())
+    };
+    #[cfg(windows)]
+    let same = {
+        let current = safe_options(directory)
+            .read(true)
+            .open(path)
+            .map_err(|error| path_error(path, error))?;
+        let metadata = current
+            .metadata()
+            .map_err(|error| path_error(path, error))?;
+        check_entry(path, &metadata, directory)?;
+        file_identity(file)
+            .and_then(|identity| Ok(identity == file_identity(&current)?))
+            .map_err(|error| path_error(path, error))?
+    };
+    if !same {
         return Err(SaveError::UnsafePath(path.to_owned()));
     }
-    Ok(())
+    Ok(opened)
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            handle: std::os::windows::io::RawHandle,
+            info: *mut u32,
+        ) -> i32;
+    }
+    let mut information = [0; 13];
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), information.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((information[7], information[11], information[12]))
 }
 
 fn check_file_entry(path: &Path) -> Result<(), SaveError> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) => check_regular_file(path, &metadata),
+        Ok(metadata) => check_entry(path, &metadata, false),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(path_error(path, error)),
     }
 }
 
-fn check_regular_file(path: &Path, metadata: &Metadata) -> Result<(), SaveError> {
-    if !metadata.is_file() || is_link(metadata) {
+fn check_entry(path: &Path, metadata: &Metadata, directory: bool) -> Result<(), SaveError> {
+    if !(if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    }) || is_link(metadata)
+    {
         return Err(SaveError::UnsafePath(path.to_owned()));
     }
     Ok(())
@@ -216,12 +559,15 @@ fn is_link(metadata: &Metadata) -> bool {
 }
 
 fn path_error(path: &Path, source: io::Error) -> SaveError {
-    if source.kind() == io::ErrorKind::NotFound {
-        SaveError::NotFound(SaveLocation::File(path.to_owned()))
-    } else {
-        SaveError::Io {
+    match source.kind() {
+        io::ErrorKind::NotFound => SaveError::NotFound(SaveLocation::File(path.to_owned())),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            SaveError::PermissionDenied
+        }
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => SaveError::QuotaExceeded,
+        _ => SaveError::Io {
             path: path.to_owned(),
             source,
-        }
+        },
     }
 }

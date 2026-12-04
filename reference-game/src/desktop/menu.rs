@@ -69,6 +69,8 @@ pub(super) struct MenuFlow {
     pub(super) pending: Option<PendingSector>,
     pub(super) capture: Option<BindingSlot>,
     note: String,
+    #[cfg(target_arch = "wasm32")]
+    settings_save_note: Option<String>,
     sync_view: bool,
     clock: FlightClock,
 }
@@ -81,6 +83,8 @@ impl MenuFlow {
             pending: None,
             capture: None,
             note: String::new(),
+            #[cfg(target_arch = "wasm32")]
+            settings_save_note: None,
             sync_view: false,
             clock: FlightClock::default(),
         }
@@ -331,11 +335,22 @@ impl MenuFlow {
     }
 
     fn refresh_view(&mut self, world: &mut World) -> SystemResult {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let status = settings::poll_save(world);
+            if status != self.settings_save_note {
+                self.settings_save_note = status;
+                self.sync_view = true;
+            }
+        }
         if std::mem::take(&mut self.sync_view)
             && let Some(view) = &self.view
         {
             let settings = world.resource::<Settings>().clone();
-            view.sync(world, &settings, &self.note, self.capture)?;
+            let note = self.note.as_str();
+            #[cfg(target_arch = "wasm32")]
+            let note = self.settings_save_note.as_deref().unwrap_or(note);
+            view.sync(world, &settings, note, self.capture)?;
         }
         Ok(())
     }

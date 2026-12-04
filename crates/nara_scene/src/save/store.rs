@@ -1,0 +1,400 @@
+#[cfg(any(unix, windows))]
+use std::{collections::BTreeMap, sync::Mutex};
+
+use nara_reflect::Schema;
+
+use super::{
+    SaveBackend, SaveCapabilities, SaveCommitReceipt, SaveCommitRequest, SaveError, SaveLocation,
+    SaveMutation, SaveOperationId, SaveRecoverySource, SaveRevision, SaveSlotKey,
+    wire::{self, SaveFile, SaveSchema},
+};
+
+/// The raw copies and the baseline of a slot, including tombstones.
+#[derive(Debug)]
+pub struct LoadedSaveSlot {
+    pub revision: SaveRevision,
+    pub capabilities: SaveCapabilities,
+    primary: Option<Vec<u8>>,
+    backup: Option<Vec<u8>>,
+    location: SaveLocation,
+}
+
+impl LoadedSaveSlot {
+    pub fn empty(incarnation: u64, capabilities: SaveCapabilities, location: SaveLocation) -> Self {
+        Self::new(
+            SaveRevision {
+                incarnation,
+                revision: 0,
+            },
+            capabilities,
+            None,
+            None,
+            location,
+        )
+    }
+
+    pub fn new(
+        revision: SaveRevision,
+        capabilities: SaveCapabilities,
+        primary: Option<Vec<u8>>,
+        backup: Option<Vec<u8>>,
+        location: SaveLocation,
+    ) -> Self {
+        Self {
+            revision,
+            capabilities,
+            primary,
+            backup,
+            location,
+        }
+    }
+
+    pub fn primary(&self) -> Option<&[u8]> {
+        self.primary.as_deref()
+    }
+
+    pub fn backup(&self) -> Option<&[u8]> {
+        self.backup.as_deref()
+    }
+
+    pub fn is_tombstone(&self) -> bool {
+        self.revision.revision != 0 && self.has_no_copies()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.revision.revision == 0
+    }
+
+    fn has_no_copies(&self) -> bool {
+        self.primary.is_none() && self.backup.is_none()
+    }
+
+    /// Identifies the envelope-valid copy. Typed decoding can still reject its payload.
+    pub fn recovery_source(&self) -> Option<SaveRecoverySource> {
+        let verify = |bytes: &[u8]| SaveFile::parse(bytes, || self.location.clone()).is_ok();
+        if self.primary().is_some_and(verify) {
+            Some(SaveRecoverySource::Primary)
+        } else if self.backup().is_some_and(verify) {
+            Some(SaveRecoverySource::Backup)
+        } else {
+            None
+        }
+    }
+
+    pub fn decode<T: Schema>(&self) -> Result<LoadedSave<Option<T>>, SaveError> {
+        self.decode_snapshot(true)
+    }
+
+    fn decode_snapshot<T: Schema>(
+        &self,
+        recover: bool,
+    ) -> Result<LoadedSave<Option<T>>, SaveError> {
+        let schema = SaveSchema::of::<T>()?;
+        let decode = |bytes: &[u8]| {
+            SaveFile::parse(bytes, || self.location.clone())?
+                .decode(schema, || self.location.clone())
+        };
+        let (value, recovered) = if self.has_no_copies() {
+            (None, false)
+        } else {
+            match self
+                .primary()
+                .ok_or_else(|| SaveError::NotFound(self.location.clone()))
+                .and_then(decode)
+            {
+                Ok(value) => (Some(value), false),
+                Err(
+                    SaveError::NotFound(_) | SaveError::Corrupt { .. } | SaveError::Decode { .. },
+                ) if recover && self.backup.is_some() => {
+                    (self.backup().map(decode).transpose()?, true)
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        Ok(LoadedSave {
+            value,
+            revision: Some(self.revision),
+            recovered,
+            capabilities: self.capabilities,
+        })
+    }
+
+    pub fn into_verified_bytes(self) -> Result<Option<Vec<u8>>, SaveError> {
+        match self.recovery_source() {
+            Some(SaveRecoverySource::Primary) => Ok(self.primary),
+            Some(SaveRecoverySource::Backup) => Ok(self.backup),
+            None if self.has_no_copies() => Ok(None),
+            None => {
+                let copy = self.primary.or(self.backup).unwrap_or_default();
+                SaveFile::parse(&copy, || self.location)?;
+                Ok(Some(copy))
+            }
+        }
+    }
+}
+
+/// A decoded snapshot and the revision to use on the next commit. In an async load the
+/// value is optional. A missing value with a positive revision represents a tombstone.
+#[derive(Debug)]
+pub struct LoadedSave<T> {
+    pub value: T,
+    pub revision: Option<SaveRevision>,
+    pub recovered: bool,
+    pub capabilities: SaveCapabilities,
+}
+
+impl<T> LoadedSave<Option<T>> {
+    pub fn require_value(self, key: &SaveSlotKey) -> Result<LoadedSave<T>, SaveError> {
+        Ok(LoadedSave {
+            value: self
+                .value
+                .ok_or_else(|| SaveError::NotFound(key.location()))?,
+            revision: self.revision,
+            recovered: self.recovered,
+            capabilities: self.capabilities,
+        })
+    }
+}
+
+/// Owns NSAV encoding, schema validation, migration, and typed recovery over byte storage.
+#[derive(Debug)]
+pub struct SaveStore<B> {
+    backend: B,
+    #[cfg(any(unix, windows))]
+    blocking_baselines: Mutex<BTreeMap<SaveSlotKey, SaveRevision>>,
+}
+
+impl<B: SaveBackend> SaveStore<B> {
+    #[must_use]
+    pub const fn with_backend(backend: B) -> Self {
+        Self {
+            backend,
+            #[cfg(any(unix, windows))]
+            blocking_baselines: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub const fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub async fn load_async<T: Schema>(
+        &self,
+        key: &SaveSlotKey,
+    ) -> Result<LoadedSave<Option<T>>, SaveError> {
+        match self.backend.load_slot(key).await? {
+            Some(slot) => slot.decode(),
+            None => Ok(self.missing()),
+        }
+    }
+
+    /// Passes the verified primary's version and intact payload to the game's migration hook.
+    /// Same-version saves must match the current schema hash. Migration does not publish a write.
+    pub async fn load_with_migration_async<T: Schema>(
+        &self,
+        key: &SaveSlotKey,
+        migrate: impl FnOnce(u16, &[u8]) -> Result<T, SaveError>,
+    ) -> Result<LoadedSave<Option<T>>, SaveError> {
+        let Some(slot) = self.backend.load_slot(key).await? else {
+            return Ok(self.missing());
+        };
+        let value = if let Some(bytes) = slot.primary() {
+            let location = || slot.location.clone();
+            let file = SaveFile::parse(bytes, location)?;
+            let schema = SaveSchema::of::<T>()?;
+            Some(if file.schema.version != schema.version {
+                migrate(file.schema.version, file.payload())?
+            } else {
+                file.decode(schema, location)?
+            })
+        } else {
+            None
+        };
+        Ok(LoadedSave {
+            value,
+            revision: Some(slot.revision),
+            recovered: false,
+            capabilities: slot.capabilities,
+        })
+    }
+
+    pub async fn commit_async<T: Schema>(
+        &self,
+        key: &SaveSlotKey,
+        expected_revision: Option<SaveRevision>,
+        operation_id: SaveOperationId,
+        value: &T,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        self.backend
+            .commit(SaveCommitRequest::put(
+                key.clone(),
+                expected_revision,
+                operation_id,
+                value,
+            )?)
+            .await
+    }
+
+    pub async fn delete_async(
+        &self,
+        key: &SaveSlotKey,
+        expected_revision: Option<SaveRevision>,
+        operation_id: SaveOperationId,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        self.backend
+            .commit(SaveCommitRequest::new(
+                key.clone(),
+                expected_revision,
+                operation_id,
+                SaveMutation::Delete,
+            ))
+            .await
+    }
+
+    pub async fn inspect_operation_async(
+        &self,
+        key: &SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> Result<Option<SaveCommitReceipt>, SaveError> {
+        self.backend.inspect_operation(key, operation_id).await
+    }
+
+    /// Exports a standalone NSAV v1 envelope, with no storage-specific metadata.
+    pub async fn export_async(&self, key: &SaveSlotKey) -> Result<Option<Vec<u8>>, SaveError> {
+        match self.backend.load_slot(key).await? {
+            Some(slot) => slot.into_verified_bytes(),
+            None => Ok(None),
+        }
+    }
+
+    /// Imports a portable NSAV v1 envelope with the same CAS rules as a typed commit.
+    pub async fn import_async(
+        &self,
+        key: &SaveSlotKey,
+        expected_revision: Option<SaveRevision>,
+        operation_id: SaveOperationId,
+        bytes: Vec<u8>,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        self.backend
+            .commit(SaveCommitRequest::new(
+                key.clone(),
+                expected_revision,
+                operation_id,
+                SaveMutation::Put(bytes),
+            ))
+            .await
+    }
+
+    /// Imports byte-exact NSAV v1 data after validating its schema and Postcard payload.
+    pub async fn import_typed_async<T: Schema>(
+        &self,
+        key: &SaveSlotKey,
+        expected_revision: Option<SaveRevision>,
+        operation_id: SaveOperationId,
+        bytes: Vec<u8>,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        self.backend
+            .commit(SaveCommitRequest::import_typed::<T>(
+                key.clone(),
+                expected_revision,
+                operation_id,
+                bytes,
+            )?)
+            .await
+    }
+
+    /// Encodes a snapshot for export even when a storage backend is unavailable.
+    pub fn encode_snapshot<T: Schema>(value: &T) -> Result<Vec<u8>, SaveError> {
+        wire::encode(SaveSchema::of::<T>()?, &value.encode_postcard()?)
+    }
+
+    fn missing<T>(&self) -> LoadedSave<Option<T>> {
+        LoadedSave {
+            value: None,
+            revision: None,
+            recovered: false,
+            capabilities: self.backend.capabilities(),
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl<B: SaveBackend> SaveStore<B> {
+    /// The blocking convenience methods remember the baseline of their last successful load
+    /// or commit on this store. Without a baseline, `save` can only create a new slot.
+    pub fn save<T: Schema>(&self, slot: &str, value: &T) -> Result<SaveCommitReceipt, SaveError> {
+        let key = SaveSlotKey::new(slot)?;
+        self.blocking_write(key, |key, revision| {
+            self.commit(key, revision, SaveOperationId::generate()?, value)
+        })
+    }
+
+    /// Blocks on a commit using an explicit baseline and operation ID.
+    pub fn commit<T: Schema>(
+        &self,
+        key: &SaveSlotKey,
+        expected_revision: Option<SaveRevision>,
+        operation_id: SaveOperationId,
+        value: &T,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        nara_app::tasks::block_on(self.commit_async(key, expected_revision, operation_id, value))
+    }
+
+    /// Reads and validates the primary snapshot.
+    pub fn load<T: Schema>(&self, slot: &str) -> Result<T, SaveError> {
+        self.blocking_load(slot, false).map(|loaded| loaded.value)
+    }
+
+    /// Reads a snapshot, falling back to the backup if the primary is missing or corrupt.
+    pub fn load_with_backup<T: Schema>(&self, slot: &str) -> Result<LoadedSave<T>, SaveError> {
+        self.blocking_load(slot, true)
+    }
+
+    /// Publishes a tombstone using the blocking session's baseline.
+    pub fn delete(&self, slot: &str) -> Result<SaveCommitReceipt, SaveError> {
+        let key = SaveSlotKey::new(slot)?;
+        self.blocking_write(key, |key, revision| {
+            nara_app::tasks::block_on(self.delete_async(
+                key,
+                revision,
+                SaveOperationId::generate()?,
+            ))
+        })
+    }
+
+    fn blocking_load<T: Schema>(
+        &self,
+        slot: &str,
+        recover: bool,
+    ) -> Result<LoadedSave<T>, SaveError> {
+        let key = SaveSlotKey::new(slot)?;
+        let mut baselines = self
+            .blocking_baselines
+            .lock()
+            .map_err(|_| SaveError::Aborted)?;
+        let loaded = match nara_app::tasks::block_on(self.backend.load_slot(&key))? {
+            Some(raw) => raw.decode_snapshot(recover)?,
+            None => self.missing(),
+        };
+        if let Some(revision) = loaded.revision {
+            baselines.insert(key.clone(), revision);
+        } else {
+            baselines.remove(&key);
+        }
+        loaded.require_value(&key)
+    }
+
+    fn blocking_write(
+        &self,
+        key: SaveSlotKey,
+        write: impl FnOnce(&SaveSlotKey, Option<SaveRevision>) -> Result<SaveCommitReceipt, SaveError>,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        let mut baselines = self
+            .blocking_baselines
+            .lock()
+            .map_err(|_| SaveError::Aborted)?;
+        let receipt = write(&key, baselines.get(&key).copied())?;
+        baselines.insert(key, receipt.revision);
+        Ok(receipt)
+    }
+}

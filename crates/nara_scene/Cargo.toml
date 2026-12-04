@@ -31,7 +31,7 @@ cook = ["authoring", "cooked", "nara_asset/authoring"]
 runtime = ["cooked", "nara_asset/runtime", "nara_asset/cooked", "dep:spade"]
 serde = ["runtime", "dep:serde", "nara_core/serde", "nara_reflect/serde"]
 postcard = ["runtime", "dep:serde", "nara_core/serde"]
-save = ["dep:blake3", "dep:nara_reflect", "nara_reflect/postcard", "dep:thiserror"]
+save = ["dep:blake3", "dep:nara_reflect", "nara_app/tasks", "nara_reflect/postcard", "dep:thiserror"]
 
 [[example]]
 name = "cooked_scene_benchmark"

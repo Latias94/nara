@@ -1,159 +1,473 @@
+use std::{sync::Barrier, thread};
+
 use bevy_ecs::component::Component;
+use nara_app::tasks::block_on;
 use nara_reflect::Schema;
 
-use super::{MemorySaveBackend, SaveBackend, SaveCopy, SaveError, SaveSlotName, SaveStore};
+use super::*;
 
 #[derive(Component, Schema, Debug, PartialEq)]
 #[schema(crate = "nara_reflect", id = "game.Progress", version = 1)]
-struct Progress {
-    checkpoint: u16,
+pub(super) struct Progress {
+    pub checkpoint: u16,
 }
 
 #[derive(Component, Schema, Debug, PartialEq)]
 #[schema(crate = "nara_reflect", id = "game.Progress", version = 2)]
-struct ProgressV2 {
-    checkpoint: u16,
-    finished: bool,
+pub(super) struct ProgressV2 {
+    pub checkpoint: u16,
+    pub finished: bool,
+}
+
+type Store = SaveStore<MemorySaveBackend>;
+
+#[test]
+fn golden_nsav_v1() {
+    let golden = b"NSAV\x01\0\x01\0\0\0\0\0\x02\0\0\0\xfe\xf8\xf2\x92\xba\xcd\x3d\xfa\xe3\xe8\x18\x1c\x42\x85\x1f\xb5\x7d\x9c\xdb\x72\x67\xde\x83\x13\xff\x0c\x1e\x73\x64\xf0\xb5\xd8\x06\x65\xe7\xf0\x53\x7f\x1f\xa3\x51\x4c\x7e\x04\xe6\x4a\xf8\x70\x87\x02";
+    let store = Store::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("portable").unwrap();
+    let expected = Progress { checkpoint: 263 };
+    assert_eq!(Store::encode_snapshot(&expected).unwrap(), golden);
+    block_on(async {
+        let receipt = store
+            .import_async(&key, None, SaveOperationId(1), golden.to_vec())
+            .await
+            .unwrap();
+        let snapshot = store.load_async::<Progress>(&key).await.unwrap();
+        assert_eq!(snapshot.value, Some(expected));
+        assert_eq!(snapshot.revision, Some(receipt.revision));
+        assert_eq!(
+            snapshot.capabilities.cross_session_persistence,
+            SavePersistence::Ephemeral
+        );
+        assert_eq!(
+            store.export_async(&key).await.unwrap().as_deref(),
+            Some(golden.as_slice())
+        );
+    });
 }
 
 #[test]
-fn memory_store_round_trips_and_recovers_the_previous_copy() {
-    let store = SaveStore::with_backend(MemorySaveBackend::default());
-    let name = "Best-01_A";
-    let slot = SaveSlotName::new(name).unwrap();
-    let first = Progress { checkpoint: 263 };
-    let second = Progress { checkpoint: 264 };
-    assert!(matches!(
-        store.load::<Progress>(name),
-        Err(SaveError::NotFound(_))
-    ));
-    store.save(name, &first).unwrap();
-    let first_bytes = store.backend().read(slot, SaveCopy::Primary).unwrap();
-    assert_eq!(&first_bytes[..4], b"NSAV");
-    assert_eq!(store.load::<Progress>(name).unwrap(), first);
-
-    store.save(name, &second).unwrap();
-    let loaded = store.load_with_backup::<Progress>(name).unwrap();
-    assert_eq!(loaded.value, second);
-    assert!(!loaded.recovered);
-    assert_eq!(
-        store.backend().read(slot, SaveCopy::Backup).unwrap(),
-        first_bytes
-    );
-
-    let mut corrupt = store.backend().read(slot, SaveCopy::Primary).unwrap();
-    *corrupt.last_mut().unwrap() ^= 1;
-    store
-        .backend()
-        .write_atomic(slot, SaveCopy::Primary, &corrupt)
+fn concurrent_sessions_get_one_receipt_and_one_conflict() {
+    let backend = MemorySaveBackend::default();
+    let store = Store::with_backend(backend.clone());
+    let key = SaveSlotKey::new("progress").unwrap();
+    let started = store
+        .commit(&key, None, SaveOperationId(1), &Progress { checkpoint: 1 })
         .unwrap();
-    assert!(matches!(
-        store.load::<Progress>(name),
-        Err(SaveError::Corrupt { .. })
-    ));
-    let recovered = store.load_with_backup::<Progress>(name).unwrap();
-    assert!(recovered.recovered);
-    assert_eq!(recovered.value, first);
+    let barrier = Barrier::new(2);
+    let (first, second) = thread::scope(|scope| {
+        let attempt = |identity| {
+            let session = Store::with_backend(backend.clone());
+            let loaded = block_on(session.load_async::<Progress>(&key)).unwrap();
+            assert_eq!(loaded.revision, Some(started.revision));
+            barrier.wait();
+            session.commit(
+                &key,
+                loaded.revision,
+                SaveOperationId(identity),
+                &Progress {
+                    checkpoint: identity as u16,
+                },
+            )
+        };
+        let left = scope.spawn(move || attempt(2));
+        let right = scope.spawn(move || attempt(3));
+        (left.join().unwrap(), right.join().unwrap())
+    });
+    let (winner, Err(SaveError::Conflict { current_revision })) = (match (first, second) {
+        (Ok(receipt), failure) | (failure, Ok(receipt)) => (receipt, failure),
+        attempts => panic!("expected exactly one successful commit: {attempts:?}"),
+    }) else {
+        panic!("the losing commit must report a conflict");
+    };
+    assert_eq!(current_revision, Some(winner.revision));
+    assert_eq!(winner.revision.revision, 2);
     assert_eq!(
-        store.backend().read(slot, SaveCopy::Primary).unwrap(),
-        corrupt
-    );
-
-    store.save(name, &second).unwrap();
-    assert_eq!(
-        store.backend().read(slot, SaveCopy::Backup).unwrap(),
-        first_bytes
-    );
-}
-
-#[test]
-fn memory_store_migrates_and_requires_an_explicit_save() {
-    let store = SaveStore::with_backend(MemorySaveBackend::default());
-    let value = Progress { checkpoint: 13 };
-    store.save("slot", &value).unwrap();
-    let migrated = store
-        .load_with_migration("slot", |version, payload| {
-            assert_eq!(version, 1);
-            Ok(ProgressV2 {
-                checkpoint: Progress::decode_postcard(payload)?.checkpoint,
-                finished: false,
-            })
-        })
-        .unwrap();
-    assert_eq!(
-        migrated,
-        ProgressV2 {
-            checkpoint: 13,
-            finished: false
-        }
-    );
-    assert_eq!(store.load::<Progress>("slot").unwrap(), value);
-
-    store.save("slot", &migrated).unwrap();
-    assert_eq!(
-        store
-            .load_with_migration::<ProgressV2>("slot", |_, _| panic!("current version"))
-            .unwrap(),
-        migrated
+        store.load::<Progress>(key.as_str()).unwrap().checkpoint,
+        winner.operation_id.0 as u16
     );
 }
 
 #[test]
-fn memory_store_delete_removes_both_copies_and_can_be_retried() {
-    let store = SaveStore::with_backend(MemorySaveBackend::default());
-    let slot = SaveSlotName::new("progress").unwrap();
-    store.save("progress", &Progress { checkpoint: 1 }).unwrap();
-    store.save("progress", &Progress { checkpoint: 2 }).unwrap();
-    store.save("other", &Progress { checkpoint: 3 }).unwrap();
-    store.backend().remove(slot, SaveCopy::Primary).unwrap();
-    assert!(
-        store
-            .load_with_backup::<Progress>("progress")
+fn blocking_session_keeps_its_loaded_baseline_on_conflict() {
+    let backend = MemorySaveBackend::default();
+    let first = Store::with_backend(backend.clone());
+    let second = Store::with_backend(backend);
+    first.save("progress", &Progress { checkpoint: 1 }).unwrap();
+    assert_eq!(second.load::<Progress>("progress").unwrap().checkpoint, 1);
+    let winner = first.save("progress", &Progress { checkpoint: 2 }).unwrap();
+    for _ in 0..2 {
+        assert!(
+            matches!(second.save("progress", &Progress { checkpoint: 3 }),
+            Err(SaveError::Conflict { current_revision: Some(current) }) if current == winner.revision)
+        );
+    }
+    assert_eq!(second.load::<Progress>("progress").unwrap().checkpoint, 2);
+    assert_eq!(
+        second
+            .save("progress", &Progress { checkpoint: 3 })
             .unwrap()
-            .recovered
+            .revision
+            .revision,
+        3
     );
-    store.save("progress", &Progress { checkpoint: 2 }).unwrap();
-
-    store.delete("progress").unwrap();
-    store.delete("progress").unwrap();
-    assert!(matches!(
-        store.load_with_backup::<Progress>("progress"),
-        Err(SaveError::NotFound(_))
-    ));
-    assert_eq!(store.load::<Progress>("other").unwrap().checkpoint, 3);
 }
 
 #[test]
-fn memory_store_rejects_nonportable_slots() {
-    let store = SaveStore::with_backend(MemorySaveBackend::default());
+fn failed_transactions_leave_data_revision_and_receipts_intact() {
+    use MemorySaveFault::*;
+
+    let store = Store::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("progress").unwrap();
+    let first = store
+        .commit(&key, None, SaveOperationId(1), &Progress { checkpoint: 1 })
+        .unwrap();
+    block_on(async {
+        for (index, fault) in [
+            Abort,
+            QuotaExceeded,
+            PermissionDenied,
+            Blocked,
+            VersionChange,
+            Indeterminate,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let operation_id = SaveOperationId(index as u128 + 2);
+            store.backend().fail_next_commit(fault).unwrap();
+            let result = store
+                .commit_async(
+                    &key,
+                    Some(first.revision),
+                    operation_id,
+                    &Progress { checkpoint: 2 },
+                )
+                .await;
+            match fault {
+                Abort => assert!(matches!(result, Err(SaveError::Aborted))),
+                QuotaExceeded => assert!(matches!(result, Err(SaveError::QuotaExceeded))),
+                PermissionDenied => assert!(matches!(result, Err(SaveError::PermissionDenied))),
+                Blocked => assert!(matches!(result, Err(SaveError::Blocked))),
+                VersionChange => assert!(matches!(result, Err(SaveError::VersionChange))),
+                Indeterminate => assert!(
+                    matches!(result, Err(SaveError::Indeterminate { operation_id: id }) if id == operation_id)
+                ),
+                LoseReceiptAfterCommit => unreachable!(),
+            }
+            let loaded = store.load_async::<Progress>(&key).await.unwrap();
+            assert_eq!(loaded.value, Some(Progress { checkpoint: 1 }));
+            assert_eq!(loaded.revision, Some(first.revision));
+            assert_eq!(
+                store
+                    .inspect_operation_async(&key, operation_id)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            store
+                .inspect_operation_async(&key, first.operation_id)
+                .await
+                .unwrap(),
+            Some(first)
+        );
+    });
+}
+
+#[test]
+fn lost_acknowledgement_recovers_exact_receipt_without_replay() {
+    let store = Store::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("progress").unwrap();
+    block_on(async {
+        let first = store
+            .commit_async(&key, None, SaveOperationId(1), &Progress { checkpoint: 1 })
+            .await
+            .unwrap();
+        let operation_id = SaveOperationId(2);
+        store
+            .backend()
+            .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+            .unwrap();
+        let expected = Progress { checkpoint: 2 };
+        assert!(
+            matches!(store.commit_async(&key, Some(first.revision), operation_id, &expected).await,
+            Err(SaveError::Indeterminate { operation_id: id }) if id == operation_id)
+        );
+        let receipt = SaveCommitReceipt {
+            operation_id,
+            revision: SaveRevision {
+                incarnation: first.revision.incarnation,
+                revision: 2,
+            },
+            durability: SaveDurability::Volatile,
+        };
+        assert_eq!(
+            store
+                .inspect_operation_async(&key, operation_id)
+                .await
+                .unwrap(),
+            Some(receipt)
+        );
+        assert!(
+            matches!(store.commit_async(&key, Some(receipt.revision), operation_id, &expected).await,
+            Err(SaveError::OperationAlreadyCommitted(id)) if id == operation_id)
+        );
+        let actual = store.load_async::<Progress>(&key).await.unwrap();
+        assert_eq!(actual.value, Some(expected));
+        assert_eq!(actual.revision, Some(receipt.revision));
+    });
+}
+
+#[test]
+fn tombstone_and_wipe_prevent_aba() {
+    let store = Store::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("progress").unwrap();
+    let value = Progress { checkpoint: 1 };
+    block_on(async {
+        let first = store
+            .commit_async(&key, None, SaveOperationId(1), &value)
+            .await
+            .unwrap();
+        let deleted = store
+            .delete_async(&key, Some(first.revision), SaveOperationId(2))
+            .await
+            .unwrap();
+        let tombstone = store.backend().load_slot(&key).await.unwrap().unwrap();
+        assert!(tombstone.is_tombstone());
+        assert_eq!(tombstone.revision, deleted.revision);
+        for stale in [None, Some(first.revision)] {
+            assert!(
+                matches!(store.commit_async(&key, stale, SaveOperationId(3), &value).await,
+                Err(SaveError::Conflict { current_revision: Some(current) }) if current == deleted.revision)
+            );
+        }
+        let recreated = store
+            .commit_async(&key, Some(deleted.revision), SaveOperationId(4), &value)
+            .await
+            .unwrap();
+        assert_eq!(recreated.revision.revision, 3);
+        assert_eq!(recreated.revision.incarnation, first.revision.incarnation);
+        assert_eq!(
+            store
+                .inspect_operation_async(&key, deleted.operation_id)
+                .await
+                .unwrap(),
+            Some(deleted)
+        );
+        store.backend().wipe().unwrap();
+        assert!(matches!(
+            store
+                .commit_async(&key, Some(first.revision), SaveOperationId(5), &value)
+                .await,
+            Err(SaveError::Conflict {
+                current_revision: Some(SaveRevision { revision: 0, .. })
+            })
+        ));
+        let fresh = store
+            .commit_async(&key, None, SaveOperationId(6), &value)
+            .await
+            .unwrap();
+        assert_eq!(fresh.revision.revision, first.revision.revision);
+        assert_ne!(fresh.revision.incarnation, first.revision.incarnation);
+        assert!(
+            matches!(store.commit_async(&key, Some(first.revision), SaveOperationId(7), &value).await,
+            Err(SaveError::Conflict { current_revision: Some(current) }) if current == fresh.revision)
+        );
+        assert_eq!(
+            store
+                .inspect_operation_async(&key, first.operation_id)
+                .await
+                .unwrap(),
+            None
+        );
+    });
+}
+
+#[test]
+fn observed_empty_baseline_cannot_cross_a_storage_wipe() {
+    let store = Store::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("progress").unwrap();
+    let value = Progress { checkpoint: 1 };
+    block_on(async {
+        let stale = store.load_async::<Progress>(&key).await.unwrap();
+        assert_eq!(stale.revision.unwrap().revision, 0);
+        assert!(stale.value.is_none());
+        store.backend().wipe().unwrap();
+        let current = store.load_async::<Progress>(&key).await.unwrap();
+        assert_ne!(current.revision, stale.revision);
+        assert!(
+            matches!(store.commit_async(&key, stale.revision, SaveOperationId(1), &value).await,
+            Err(SaveError::Conflict { current_revision }) if current_revision == current.revision)
+        );
+        let receipt = store
+            .commit_async(&key, current.revision, SaveOperationId(2), &value)
+            .await
+            .unwrap();
+        assert_eq!(
+            receipt.revision.incarnation,
+            current.revision.unwrap().incarnation
+        );
+        assert_eq!(receipt.revision.revision, 1);
+    });
+}
+
+#[test]
+fn portable_import_keeps_a_valid_backup_and_typed_import_validates_before_rotation() {
+    let store = Store::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("progress").unwrap();
+    let good = Store::encode_snapshot(&Progress { checkpoint: 7 }).unwrap();
+    let malformed = wire::encode(wire::SaveSchema::of::<Progress>().unwrap(), &[0xff]).unwrap();
+    block_on(async {
+        let first = store
+            .import_async(&key, None, SaveOperationId(1), good.clone())
+            .await
+            .unwrap();
+        let second = store
+            .import_async(
+                &key,
+                Some(first.revision),
+                SaveOperationId(2),
+                malformed.clone(),
+            )
+            .await
+            .unwrap();
+        let third = store
+            .import_async(
+                &key,
+                Some(second.revision),
+                SaveOperationId(3),
+                malformed.clone(),
+            )
+            .await
+            .unwrap();
+        let recovered = store.load_async::<Progress>(&key).await.unwrap();
+        assert!(recovered.recovered);
+        assert_eq!(recovered.value.unwrap().checkpoint, 7);
+        assert!(matches!(
+            store
+                .import_typed_async::<Progress>(
+                    &key,
+                    Some(third.revision),
+                    SaveOperationId(4),
+                    malformed
+                )
+                .await,
+            Err(SaveError::Decode { .. })
+        ));
+        let fourth = store
+            .import_typed_async::<Progress>(&key, Some(third.revision), SaveOperationId(5), good)
+            .await
+            .unwrap();
+        let newer = Store::encode_snapshot(&Progress { checkpoint: 8 }).unwrap();
+        store
+            .import_typed_async::<Progress>(&key, Some(fourth.revision), SaveOperationId(6), newer)
+            .await
+            .unwrap();
+        let raw = store.backend().load_slot(&key).await.unwrap().unwrap();
+        assert_eq!(
+            raw.backup(),
+            Some(
+                Store::encode_snapshot(&Progress { checkpoint: 7 })
+                    .unwrap()
+                    .as_slice()
+            )
+        );
+    });
+}
+
+#[test]
+fn preflight_evidence_rejects_changed_primary_even_at_the_same_revision() {
+    let key = SaveSlotKey::new("progress").unwrap();
+    let mut record = None;
+    let first = SaveCommitRequest::put(
+        key.clone(),
+        None,
+        SaveOperationId(1),
+        &Progress { checkpoint: 1 },
+    )
+    .unwrap()
+    .prepare()
+    .unwrap();
+    let receipt = SaveSlotRecord::apply(&mut record, 19, first, SaveDurability::Volatile).unwrap();
+    let request = SaveCommitRequest::put(
+        key.clone(),
+        Some(receipt.revision),
+        SaveOperationId(2),
+        &Progress { checkpoint: 2 },
+    )
+    .unwrap()
+    .prepare()
+    .unwrap();
+    let evidence = request.verify_previous(record.as_ref().unwrap()).unwrap();
+    let mut changed_bytes = record.unwrap().encode();
+    let replacement = Store::encode_snapshot(&Progress { checkpoint: 3 }).unwrap();
+    let primary_offset = changed_bytes.len() - replacement.len();
+    changed_bytes[primary_offset..].copy_from_slice(&replacement);
+    let mut changed = Some(SaveSlotRecord::decode(&changed_bytes, key.location()).unwrap());
+    assert!(
+        matches!(SaveSlotRecord::apply_verified(&mut changed, 19, request, SaveDurability::Volatile, Some(evidence)), Err(SaveError::Conflict { current_revision: Some(current) }) if current == receipt.revision)
+    );
+    assert_eq!(changed.unwrap().encode(), changed_bytes);
+}
+
+#[test]
+fn bounded_receipts_retain_recent_revisions_and_evict_old_ones() {
+    let store = Store::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("progress").unwrap();
+    block_on(async {
+        let mut revision = None;
+        for operation in 1..=40 {
+            let receipt = store
+                .commit_async(
+                    &key,
+                    revision,
+                    SaveOperationId(operation),
+                    &Progress { checkpoint: 1 },
+                )
+                .await
+                .unwrap();
+            revision = Some(receipt.revision);
+            assert_eq!(
+                store
+                    .inspect_operation_async(&key, receipt.operation_id)
+                    .await
+                    .unwrap(),
+                Some(receipt)
+            );
+        }
+        assert_eq!(
+            store
+                .inspect_operation_async(&key, SaveOperationId(1))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .inspect_operation_async(&key, SaveOperationId(39))
+                .await
+                .unwrap()
+                .unwrap()
+                .revision
+                .revision,
+            39
+        );
+    });
+}
+
+#[test]
+fn slot_names_are_portable_and_leave_room_for_legacy_suffix() {
     for slot in [
         "", ".", "../slot", r"..\slot", "C:slot", "slot ", "槽", "aux", "COM9", "slot.bak",
     ] {
         assert!(matches!(
-            SaveSlotName::new(slot),
+            SaveSlotKey::new(slot),
             Err(SaveError::InvalidSlot(_))
         ));
-        assert!(matches!(
-            store.save(slot, &Progress { checkpoint: 1 }),
-            Err(SaveError::InvalidSlot(_))
-        ));
-        assert!(matches!(
-            store.load::<Progress>(slot),
-            Err(SaveError::InvalidSlot(_))
-        ));
-        assert!(matches!(store.delete(slot), Err(SaveError::InvalidSlot(_))));
     }
-}
-
-#[test]
-fn slot_names_leave_room_for_the_backup_suffix() {
-    let longest = "a".repeat(246);
-    let slot = SaveSlotName::new(&longest).unwrap();
-    assert_eq!(SaveCopy::Backup.file_name(slot).len(), 255);
-
-    let too_long = "a".repeat(247);
-    assert!(matches!(
-        SaveSlotName::new(&too_long),
-        Err(SaveError::InvalidSlot(slot)) if slot == too_long
-    ));
+    assert!(SaveSlotKey::new(&"a".repeat(246)).is_ok());
+    assert!(SaveSlotKey::new(&"a".repeat(247)).is_err());
 }

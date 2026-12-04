@@ -34,14 +34,14 @@ impl SaveSchema {
     }
 }
 
-pub(super) struct SaveFile {
+pub(super) struct SaveFile<'a> {
     pub(super) schema: SaveSchema,
-    pub(super) bytes: Vec<u8>,
+    bytes: &'a [u8],
 }
 
-impl SaveFile {
+impl<'a> SaveFile<'a> {
     pub(super) fn parse(
-        bytes: Vec<u8>,
+        bytes: &'a [u8],
         location: impl FnOnce() -> SaveLocation,
     ) -> Result<Self, SaveError> {
         let corrupt = |reason| SaveError::Corrupt {
