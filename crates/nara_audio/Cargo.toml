@@ -30,15 +30,25 @@ cpal = { version = "=0.18.2", default-features = false, features = ["pipewire"],
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 send_wrapper = { version = "0.6", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
-web-sys = { version = "0.3", optional = true, features = [
-    "AudioBuffer",
+web-sys = { version = "0.3.107", optional = true, features = [
     "AudioContext",
-    "AudioContextState",
+    "AudioContextOptions",
     "AudioDestinationNode",
-    "AudioProcessingEvent",
+    "AudioWorklet",
+    "AudioWorkletNode",
+    "AudioWorkletNodeOptions",
+    "Blob",
+    "BlobPropertyBag",
+    "Document",
     "Event",
-    "ScriptProcessorNode",
+    "MessageEvent",
+    "MessagePort",
+    "Performance",
+    "Url",
+    "VisibilityState",
     "Window",
+    "Worklet",
+    "console",
 ] }
 
 [features]

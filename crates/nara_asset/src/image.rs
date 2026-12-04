@@ -505,9 +505,9 @@ impl ImageAsset {
 
 fn mip_byte_len(extent: ImageExtent, format: ImageFormat) -> Result<usize, ImageAssetCreateError> {
     let block = format.block_width();
-    let blocks = u64::from(extent.width.div_ceil(block)) * u64::from(extent.height.div_ceil(block));
-    blocks
-        .checked_mul(u64::from(format.bytes_per_block()))
+    u64::from(extent.width.div_ceil(block))
+        .checked_mul(u64::from(extent.height.div_ceil(block)))
+        .and_then(|blocks| blocks.checked_mul(u64::from(format.bytes_per_block())))
         .and_then(|bytes| usize::try_from(bytes).ok())
         .ok_or(ImageAssetCreateError::ByteLengthOverflow { extent })
 }

@@ -104,7 +104,6 @@ pub enum AudioError {
     InvalidVolume,
     #[error("pitch must be finite and between 0.25 and 4.0")]
     InvalidPitch,
-    #[cfg(not(target_family = "wasm"))]
     #[error(transparent)]
     Stream(#[from] crate::AudioStreamError),
 }
@@ -116,7 +115,6 @@ pub struct AudioMixer {
     master: BusMix,
     buses: BTreeMap<AudioBusId, Bus>,
     paused: Arc<AtomicBool>,
-    #[cfg(not(target_family = "wasm"))]
     pub(super) bgm: Option<crate::StreamPlayback>,
     device_error: Option<String>,
 }
@@ -167,7 +165,6 @@ impl AudioMixer {
             master,
             buses: BTreeMap::new(),
             paused: Arc::default(),
-            #[cfg(not(target_family = "wasm"))]
             bgm: None,
             device_error: None,
         };
@@ -182,15 +179,17 @@ impl AudioMixer {
         self.backend.output()
     }
 
-    /// Returns the startup diagnostic if opening the device fell back to the mock backend.
+    /// Returns the device diagnostic when startup fell back to silent playback.
     #[must_use]
     pub fn device_error(&self) -> Option<&str> {
-        self.device_error.as_deref()
+        self.device_error
+            .as_deref()
+            .or_else(|| self.backend.device_error())
     }
 
-    /// Renders and discards elapsed mock audio using a fixed sample rate. Device output owns
+    /// Renders and discards elapsed mock audio using the mixer's sample rate. Device output owns
     /// its clock and ignores this call. Duration shorter than one sample carries into the next call.
-    /// Streaming voices advance when their background decoders have supplied audio.
+    /// Native streaming voices advance when their background decoders have supplied audio.
     pub fn advance_mock(&mut self, elapsed: Duration) {
         self.backend.advance_mock(elapsed);
     }
@@ -575,11 +574,12 @@ pub(super) fn tween(duration: Duration) -> Tween {
     }
 }
 
-#[cfg(all(test, feature = "device"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "device")]
     fn device_startup_failure_keeps_a_usable_mock_mixer() {
         let mut mixer = AudioMixer::open_device(|_| Err(String::from("no output device"))).unwrap();
 
@@ -588,5 +588,34 @@ mod tests {
         mixer.set_bus_volume(&AudioBusId::SFX, 0.5).unwrap();
         mixer.advance_mock(Duration::from_millis(16));
         assert_eq!(mixer.bus_settings(&AudioBusId::SFX).unwrap().volume, 0.5);
+    }
+
+    #[test]
+    fn asynchronous_worklet_rejection_exposes_fallback_and_keeps_voices() {
+        let (builder, master) = AudioMixer::main_track();
+        let failure = Arc::new(std::sync::OnceLock::new());
+        let backend = OutputBackend::starting_web_audio(builder, Arc::clone(&failure));
+        let mut mixer = AudioMixer::with_backend(backend, master).unwrap();
+        let voice = mixer
+            .sound_bus(&AudioBusId::SFX)
+            .unwrap()
+            .play(kira::sound::static_sound::StaticSoundData {
+                sample_rate: 48_000,
+                frames: vec![Frame::from_mono(0.5); 4_800].into(),
+                settings: Default::default(),
+                slice: None,
+            })
+            .unwrap();
+        assert_eq!(mixer.output(), AudioOutput::Device);
+        assert_eq!(mixer.device_error(), None);
+        mixer.advance_mock(Duration::from_millis(20));
+        assert_eq!(voice.handle.position(), 0.0);
+
+        let diagnostic = "WebAudio loading the worklet module failed (CSP denied Blob URL)";
+        failure.set(diagnostic.to_owned()).unwrap();
+        assert_eq!(mixer.output(), AudioOutput::Mock);
+        assert_eq!(mixer.device_error(), Some(diagnostic));
+        mixer.advance_mock(Duration::from_millis(20));
+        assert!((voice.handle.position() - 0.02).abs() < 0.001);
     }
 }

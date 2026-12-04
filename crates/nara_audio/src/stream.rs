@@ -1,9 +1,7 @@
 use std::{
     fmt,
-    fs::File,
     io::{self, Cursor},
     ops::Range,
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,23 +9,34 @@ use std::{
     time::Duration,
 };
 
+use kira::{Decibels, PlaySoundError, Tween, sound::PlaybackState as KiraPlaybackState};
+#[cfg(not(target_arch = "wasm32"))]
 use kira::{
-    Easing, PlaySoundError, Tween,
+    Easing,
     sound::{
-        PlaybackPosition, PlaybackState as KiraPlaybackState, Region,
+        PlaybackPosition, Region,
         streaming::{StreamingSoundData, StreamingSoundHandle, StreamingSoundSettings},
     },
 };
+#[cfg(not(target_family = "wasm"))]
+use std::{fs::File, path::Path};
 use symphonia::core::io::MediaSource;
 
 use crate::{
-    AudioBusId, AudioError, AudioMixer, PlaybackState,
+    AudioBusId, AudioCodec, AudioError, AudioMixer, PlaybackState,
+    clip::{NAUD_HEADER_BYTES, parse_cooked_header},
     mixer::{RoutedVoice, decibels, tween, validate_volume},
 };
 
 use self::decode::{StreamDecoder, StreamInfo};
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod cooperative;
 mod decode;
+#[cfg(target_arch = "wasm32")]
+use cooperative::{StreamSoundData, StreamSoundHandle};
+#[cfg(not(target_arch = "wasm32"))]
+type StreamSoundHandle = StreamingSoundHandle<AudioStreamError>;
 
 /// The codec of a seekable Ogg audio stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,11 +45,12 @@ pub enum AudioStreamFormat {
     Opus,
 }
 
-/// A reusable source of mono or stereo Ogg Vorbis or Opus audio.
+/// A reusable source of mono or stereo Ogg Vorbis or native Ogg Opus audio.
 ///
 /// Opus uses channel mapping family 0.
-/// Each playback owns its decoder. Only the current decode packet and a bounded playback buffer
-/// hold decoded samples. File sources read encoded data on demand.
+/// Each playback holds a bounded PCM window. Native files read encoded data on demand. Browsers
+/// decode from shared encoded bytes on the mixer thread and retain two adjacent PCM packets for
+/// interpolation and short loops, without requiring a worker or shared memory.
 #[derive(Clone)]
 pub struct AudioStream {
     source: StreamSource,
@@ -49,13 +59,41 @@ pub struct AudioStream {
 
 impl AudioStream {
     /// Opens a seekable Ogg file and reads its metadata. Playback reopens the file.
+    #[cfg(not(target_family = "wasm"))]
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, AudioStreamError> {
         Self::new(StreamSource::File(std::path::absolute(path)?.into()))
     }
 
     /// Reads metadata from encoded bytes shared by all playbacks of this stream.
     pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self, AudioStreamError> {
-        Self::new(StreamSource::Bytes(bytes.into()))
+        Self::new(StreamSource::Bytes(EncodedBytes {
+            bytes: bytes.into(),
+            offset: 0,
+        }))
+    }
+
+    /// Opens a cooked NAUD Vorbis product without materializing PCM or copying its payload.
+    pub fn from_cooked(bytes: impl Into<Arc<[u8]>>) -> Result<Self, AudioStreamError> {
+        let bytes = bytes.into();
+        let (header, _) = parse_cooked_header(&bytes)
+            .map_err(|error| AudioStreamError::Decode(error.to_string()))?;
+        if header.codec != AudioCodec::OggVorbis {
+            return Err(AudioStreamError::Decode("expected cooked Vorbis".into()));
+        }
+        let stream = Self::new(StreamSource::Bytes(EncodedBytes {
+            bytes,
+            offset: NAUD_HEADER_BYTES,
+        }))?;
+        if stream.info.format != AudioStreamFormat::Vorbis
+            || stream.info.sample_rate != header.sample_rate
+            || stream.info.channels != usize::from(header.channels)
+            || stream.info.frames as u64 != header.frame_count
+        {
+            return Err(AudioStreamError::Decode(
+                "NAUD metadata does not match the stream".into(),
+            ));
+        }
+        Ok(stream)
     }
 
     fn new(source: StreamSource) -> Result<Self, AudioStreamError> {
@@ -92,13 +130,27 @@ impl fmt::Debug for AudioStream {
 
 #[derive(Clone)]
 enum StreamSource {
+    #[cfg(not(target_family = "wasm"))]
     File(Arc<Path>),
-    Bytes(Arc<[u8]>),
+    Bytes(EncodedBytes),
+}
+
+#[derive(Clone)]
+struct EncodedBytes {
+    bytes: Arc<[u8]>,
+    offset: usize,
+}
+
+impl AsRef<[u8]> for EncodedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[self.offset..]
+    }
 }
 
 impl StreamSource {
     fn open(&self) -> io::Result<Box<dyn MediaSource>> {
         match self {
+            #[cfg(not(target_family = "wasm"))]
             Self::File(path) => Ok(Box::new(File::open(path)?)),
             Self::Bytes(bytes) => Ok(Box::new(Cursor::new(bytes.clone()))),
         }
@@ -128,7 +180,7 @@ impl Default for AudioStreamSettings {
 }
 
 impl AudioStreamSettings {
-    fn resolve(self, info: StreamInfo) -> Result<StreamingSoundSettings, AudioError> {
+    fn resolve(self, info: StreamInfo) -> Result<StreamSettings, AudioError> {
         validate_volume(self.volume)?;
         let source_frame = |time: Duration| {
             let nanos_per_second = 1_000_000_000;
@@ -147,16 +199,41 @@ impl AudioStreamSettings {
             if from >= to || start >= to || to > info.frames {
                 return Err(AudioStreamError::InvalidLoop.into());
             }
-            Some(Region::from(
-                PlaybackPosition::Samples(from)..PlaybackPosition::Samples(to),
-            ))
+            Some(from..to)
         } else {
             None
         };
-        Ok(StreamingSoundSettings::new()
-            .volume(decibels(self.volume))
-            .start_position(PlaybackPosition::Samples(start))
-            .loop_region(loop_region))
+        Ok(StreamSettings {
+            volume: decibels(self.volume),
+            start,
+            loop_region,
+            fade_in: Duration::ZERO,
+        })
+    }
+}
+
+struct StreamSettings {
+    volume: Decibels,
+    start: usize,
+    loop_region: Option<Range<usize>>,
+    fade_in: Duration,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StreamSettings {
+    fn into_kira(self) -> StreamingSoundSettings {
+        StreamingSoundSettings::new()
+            .volume(self.volume)
+            .start_position(PlaybackPosition::Samples(self.start))
+            .loop_region(self.loop_region.map(|region| {
+                Region::from(
+                    PlaybackPosition::Samples(region.start)..PlaybackPosition::Samples(region.end),
+                )
+            }))
+            .fade_in_tween((!self.fade_in.is_zero()).then(|| Tween {
+                easing: Easing::OutPowi(4),
+                ..tween(self.fade_in)
+            }))
     }
 }
 
@@ -178,7 +255,7 @@ pub enum AudioStreamError {
 
 /// Owns playback of a stream. Dropping the handle stops it unless a stop fade is already pending.
 pub struct StreamPlayback {
-    voice: RoutedVoice<StreamingSoundHandle<AudioStreamError>>,
+    voice: RoutedVoice<StreamSoundHandle>,
     decode_failed: Arc<AtomicBool>,
     stopped: bool,
 }
@@ -208,7 +285,7 @@ impl StreamPlayback {
         self.stop_with(tween(duration));
     }
 
-    /// Takes a decoding error reported by the playback worker.
+    /// Takes a decoding error reported by the stream.
     pub fn take_error(&mut self) -> Option<AudioStreamError> {
         self.voice.handle.pop_error()
     }
@@ -247,17 +324,11 @@ impl AudioMixer {
         duration: Duration,
     ) -> Result<(), AudioError> {
         let mut settings = settings.resolve(stream.info)?;
-        if !duration.is_zero() {
-            // Kira tweens are in decibels. These curves keep both voices audible at the midpoint.
-            settings = settings.fade_in_tween(Tween {
-                easing: Easing::OutPowi(4),
-                ..tween(duration)
-            });
-        }
+        settings.fade_in = duration;
         let incoming = self.start_stream(stream, &AudioBusId::BGM, settings)?;
         if let Some(mut outgoing) = self.bgm.replace(incoming) {
             outgoing.stop_with(Tween {
-                easing: Easing::InPowi(4),
+                easing: kira::Easing::InPowi(4),
                 ..tween(duration)
             });
         }
@@ -278,7 +349,7 @@ impl AudioMixer {
         &mut self,
         stream: &AudioStream,
         id: &AudioBusId,
-        settings: StreamingSoundSettings,
+        settings: StreamSettings,
     ) -> Result<StreamPlayback, AudioError> {
         let bus = self.sound_bus(id)?;
         let decoder = StreamDecoder::open(stream.source.open().map_err(AudioStreamError::from)?)?;
@@ -286,16 +357,57 @@ impl AudioMixer {
             return Err(AudioStreamError::SourceChanged.into());
         }
         let decode_failed = decoder.failure_flag();
-        let voice = bus
-            .play(StreamingSoundData::from_decoder(decoder).with_settings(settings))
-            .map_err(|error| match error {
-                PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
-                PlaySoundError::IntoSoundError(error) => error.into(),
-            })?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let data = StreamingSoundData::from_decoder(decoder).with_settings(settings.into_kira());
+        #[cfg(target_arch = "wasm32")]
+        let data = StreamSoundData { decoder, settings };
+        let voice = bus.play(data).map_err(|error| match error {
+            PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
+            PlaySoundError::IntoSoundError(error) => error.into(),
+        })?;
         Ok(StreamPlayback {
             voice,
             decode_failed,
             stopped: false,
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_ogg {
+    use symphonia::core::{checksum::Crc32, io::Monitor};
+
+    pub(crate) fn fixture() -> Vec<u8> {
+        include_str!("../tests/fixtures/long-tone.ogg.hex")
+            .split_whitespace()
+            .flat_map(|line| {
+                (0..line.len())
+                    .step_by(2)
+                    .map(move |index| u8::from_str_radix(&line[index..index + 2], 16).unwrap())
+            })
+            .collect()
+    }
+
+    pub(crate) fn pages(mut bytes: &[u8]) -> Vec<&[u8]> {
+        let mut pages = Vec::new();
+        while !bytes.is_empty() {
+            let body = 27 + usize::from(bytes[26]);
+            let length = body
+                + bytes[27..body]
+                    .iter()
+                    .map(|&lace| usize::from(lace))
+                    .sum::<usize>();
+            let (page, rest) = bytes.split_at(length);
+            pages.push(page);
+            bytes = rest;
+        }
+        pages
+    }
+
+    pub(crate) fn update_crc(page: &mut [u8]) {
+        page[22..26].fill(0);
+        let mut checksum = Crc32::new(0);
+        checksum.process_buf_bytes(page);
+        page[22..26].copy_from_slice(&checksum.crc().to_le_bytes());
     }
 }

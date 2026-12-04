@@ -30,7 +30,8 @@ impl ImageAsset {
     /// The 20-byte header is `NIMG`, version `u16`, format `u8` (RGBA8 = 1, BC4 = 2,
     /// BC5 = 3, BC7 = 4), color space `u8` (sRGB = 1, linear = 2), width `u32`,
     /// height `u32`, and mip count `u32`. Integers are little-endian. Tightly packed
-    /// mip levels follow from largest to smallest, including complete edge blocks.
+    /// mip levels follow from largest to smallest. BC base extents must be multiples of four
+    /// in both dimensions. Subsequent levels include complete blocks at partial edges.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, CookedImageError> {
         validate_extent(self.extent)?;
         let mut bytes = Vec::new();
@@ -111,4 +112,101 @@ fn validate_extent(extent: ImageExtent) -> Result<(), CookedImageError> {
         return Err(CookedImageError::ExtentLimit { extent });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bc_profile_rejects_unaligned_bases_and_accepts_partial_tail_blocks() {
+        for format in [ImageFormat::Bc4, ImageFormat::Bc5, ImageFormat::Bc7] {
+            let block = format.bytes_per_block() as usize;
+            for (width, height, blocks) in [(8, 8, [4, 1, 1, 1]), (12, 8, [6, 2, 1, 1])] {
+                let extent = ImageExtent::new(width, height);
+                let image = ImageAsset::with_mips(
+                    extent,
+                    format,
+                    ImageColorSpace::Linear,
+                    4,
+                    vec![0; blocks.iter().sum::<usize>() * block],
+                )
+                .unwrap();
+                let mut bytes = image.encode_cooked().unwrap();
+                let decoded = ImageAsset::from_cooked(&bytes).unwrap();
+                assert_eq!(decoded, image);
+                assert_eq!(
+                    decoded
+                        .mips()
+                        .map(|mip| mip.bytes.len())
+                        .collect::<Vec<_>>(),
+                    blocks.map(|count| count * block)
+                );
+                bytes.pop();
+                assert!(matches!(
+                    ImageAsset::from_cooked(&bytes),
+                    Err(CookedImageError::InvalidImage(
+                        ImageAssetCreateError::PixelLengthMismatch { .. }
+                    ))
+                ));
+                for offset in [8, 12] {
+                    let mut bytes = image.encode_cooked().unwrap();
+                    bytes[offset] -= 1;
+                    assert!(matches!(
+                        ImageAsset::from_cooked(&bytes),
+                        Err(CookedImageError::InvalidImage(
+                            ImageAssetCreateError::UnalignedBase { .. }
+                        ))
+                    ));
+                }
+            }
+            let mut bytes = ImageAsset::new(
+                ImageExtent::new(4, 4),
+                format,
+                ImageColorSpace::Linear,
+                vec![0; block],
+            )
+            .unwrap()
+            .encode_cooked()
+            .unwrap();
+            bytes[8..16].copy_from_slice(&[252, 255, 255, 255, 252, 255, 255, 255]);
+            assert!(matches!(
+                ImageAsset::from_cooked(&bytes),
+                Err(CookedImageError::ExtentLimit { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_overflow_in_packed_mip_chain() {
+        assert!(matches!(
+            ImageAsset::with_mips(
+                ImageExtent::new(u32::MAX - 3, u32::MAX - 3),
+                ImageFormat::Bc7,
+                ImageColorSpace::Linear,
+                2,
+                Vec::new(),
+            ),
+            Err(ImageAssetCreateError::ByteLengthOverflow { .. })
+        ));
+    }
+
+    #[cfg(feature = "mip-bake")]
+    #[test]
+    fn bc_baking_rejects_the_same_unaligned_base_as_cooked_decode() {
+        let extent = ImageExtent::new(8, 6);
+        let rgba = ImageAsset::new(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![0; 8 * 6 * 4],
+        )
+        .unwrap();
+        for format in [ImageFormat::Bc4, ImageFormat::Bc5, ImageFormat::Bc7] {
+            assert_eq!(
+                rgba.clone().compress(format),
+                Err(ImageAssetCreateError::UnalignedBase { extent, format })
+            );
+        }
+    }
 }

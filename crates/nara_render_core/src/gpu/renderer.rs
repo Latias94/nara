@@ -155,6 +155,11 @@ pub struct RenderReport {
 }
 
 impl RenderReport {
+    /// Whether this destination was recorded and can be presented.
+    pub fn includes_target(&self, target: RenderFrameTarget) -> bool {
+        self.target(target).is_some()
+    }
+
     /// Returns the world instance count recorded by the passes drawing this destination.
     pub fn world_instances(&self, target: RenderFrameTarget) -> usize {
         self.target(target)
@@ -340,7 +345,8 @@ impl Renderer {
         Ok((output, report))
     }
 
-    /// Encodes every destination into one submission. Windows are presented by the caller.
+    /// Submits ready destinations together. Callers present only reported windows.
+    /// A destination waiting for a sampled image keeps its previous presentation.
     pub fn render_frame(
         &mut self,
         world: &World,
@@ -613,7 +619,11 @@ impl Renderer {
             }
             Ok((context.world_instances, context.draw_calls))
         })();
-        images.extend(output);
+        if recorded.is_ok() {
+            images.extend(output);
+        } else if let Some((_, output)) = output {
+            output.0.discard();
+        }
         recorded
     }
 
@@ -690,21 +700,35 @@ impl Renderer {
         self.post_process.begin_frame();
         let mut work = WgpuNativeWorkStats::default();
         let mut targets = Vec::with_capacity(jobs.len());
-        let mut images = Vec::with_capacity(outputs);
-        let mut recording = SubmissionRecording {
-            encoder: &mut encoder,
-            work: &mut work,
-            #[cfg(feature = "gpu-timestamps")]
-            timing: timing.as_mut().map(|(recording, _)| recording),
-            #[cfg(feature = "debug-draw")]
-            debug_shadows: world
-                .get_resource::<super::DebugDrawLayers>()
-                .is_some_and(|layers| layers.shadow_frustums),
-        };
+        let mut images: Vec<(RenderImagePacket, WgpuImageOutput)> = Vec::with_capacity(outputs);
+        let isolate_targets = prepare_overlays
+            && !context
+                .device()
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let mut commands = Vec::with_capacity(if isolate_targets { jobs.len() + 2 } else { 1 });
+        #[cfg(feature = "gpu-timestamps")]
+        if isolate_targets && timing.is_some() {
+            commands.push(encoder.finish());
+            encoder = self
+                .context
+                .device()
+                .create_command_encoder(&Default::default());
+        }
         let encoded = jobs
             .iter()
             .zip(&plans)
             .try_for_each(|(&(frame, target), plan)| {
+                if isolate_targets
+                    && frame
+                        .packet
+                        .image_inputs()
+                        .iter()
+                        .any(|input| !images.iter().any(|(packet, _)| packet.image() == *input))
+                {
+                    // A producer in this submission is still waiting for its own image upload.
+                    return Ok(());
+                }
                 if prepare_overlays {
                     self.passes.prepare(world, frame.packet());
                 }
@@ -714,8 +738,41 @@ impl Renderer {
                     frame.packet(),
                     plan.frame.declaration.shared_consumers(),
                 );
-                let (world_instances, draw_calls) =
-                    self.record_target(world, frame, target, plan, &mut images, &mut recording)?;
+                // A target can discover an image dependency in a pass. Keep its commands
+                // private until the whole target is ready, so siblings can still present.
+                let mut target_encoder = isolate_targets
+                    .then(|| context.device().create_command_encoder(&Default::default()));
+                let result = self.record_target(
+                    world,
+                    frame,
+                    target,
+                    plan,
+                    &mut images,
+                    &mut SubmissionRecording {
+                        encoder: target_encoder.as_mut().unwrap_or(&mut encoder),
+                        work: &mut work,
+                        #[cfg(feature = "gpu-timestamps")]
+                        timing: timing.as_mut().map(|(recording, _)| recording),
+                        #[cfg(feature = "debug-draw")]
+                        debug_shadows: world
+                            .get_resource::<super::DebugDrawLayers>()
+                            .is_some_and(|layers| layers.shadow_frustums),
+                    },
+                );
+                let (world_instances, draw_calls) = match result {
+                    Ok(recorded) => recorded,
+                    Err(WgpuRenderError::TargetsBusy) if isolate_targets => {
+                        #[cfg(feature = "gpu-timestamps")]
+                        {
+                            timing = None;
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some(encoder) = target_encoder {
+                    commands.push(encoder.finish());
+                }
                 targets.push(TargetReport {
                     target: frame.packet.target(),
                     world_instances,
@@ -733,6 +790,7 @@ impl Renderer {
             };
             if let Err(error) = encoded {
                 drop(encoder);
+                drop(commands);
                 // Retire queued staging writes after dropping the failed encoder.
                 retire_writes();
                 self.context.check_signal(&mut self.error_cursor)?;
@@ -742,7 +800,7 @@ impl Renderer {
             if let (Some((recording, _)), Some(profiler)) = (timing.as_ref(), &self.timing) {
                 profiler.resolve_recording(recording, &mut encoder);
             }
-            let commands = encoder.finish();
+            commands.push(encoder.finish());
             if let Err(error) = self.context.check_signal(&mut self.error_cursor) {
                 drop(commands);
                 retire_writes();
@@ -753,7 +811,7 @@ impl Renderer {
                 retained.push(Box::new(images.clone()) as Box<dyn Send + Sync>);
             }
             self.resources.retain_transients(&mut retained);
-            let (ticket, submission) = context.submit_owned(&owner, [commands], retained)?;
+            let (ticket, submission) = context.submit_owned(&owner, commands, retained)?;
             for (_, image) in &images {
                 image.mark_produced(&ticket);
             }

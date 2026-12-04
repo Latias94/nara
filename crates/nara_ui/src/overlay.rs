@@ -183,18 +183,32 @@ impl RenderPass for FretOverlay {
                 .with_sample_count(context.target.view.texture().sample_count())
                 .map_err(validation)?;
             if let Some(patch) = surface.pending_patch.take() {
-                let result = gpu
+                match gpu
                     .resources
                     .stage(&gpu.renderer, context, key, &patch.resources)
-                    .and_then(|staged| {
-                        patch.apply(&mut surface.document).map_err(validation)?;
-                        if let Some(staged) = staged {
-                            gpu.resources
-                                .apply(&mut gpu.renderer, &mut surface.document, staged);
-                        }
-                        Ok(())
-                    });
-                surface.reload_error = result.err().map(|error| error.to_string());
+                {
+                    Ok(staged) => {
+                        surface.reload_error = match patch.apply(&mut surface.document) {
+                            Ok(()) => {
+                                if let Some(staged) = staged {
+                                    gpu.resources.apply(
+                                        &mut gpu.renderer,
+                                        &mut surface.document,
+                                        staged,
+                                    );
+                                }
+                                None
+                            }
+                            Err(error) => Some(error.to_string()),
+                        };
+                    }
+                    Err(WgpuRenderError::TargetsBusy) => {
+                        surface.pending_patch = Some(patch);
+                    }
+                    Err(error) => {
+                        surface.reload_error = Some(error.to_string());
+                    }
+                }
             }
             if let Some(staged) =
                 gpu.resources

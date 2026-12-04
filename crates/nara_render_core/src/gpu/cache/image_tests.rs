@@ -216,3 +216,434 @@ fn sample_levels(gpu: &GpuContext, bc: bool) -> Vec<f32> {
     }
     output.to_vec()
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn fallback_stages_all_mips_before_publication_and_retires_on_epoch_change() {
+    let native = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let (device, queue) = pollster::block_on(
+        native
+            .adapter()
+            .request_device(&wgpu::DeviceDescriptor::default()),
+    )
+    .unwrap();
+    let shared = || {
+        GpuContext::from_shared(
+            native.instance().clone(),
+            native.adapter().clone(),
+            device.clone(),
+            queue.clone(),
+            Arc::new(ScopedErrors),
+        )
+    };
+    let gpu = shared();
+    let image = |value: u8| {
+        let pixels = (0..7_u8)
+            .flat_map(|block| {
+                [
+                    value + block * 4,
+                    value + block * 4 + 1,
+                    0,
+                    0x90,
+                    0x24,
+                    0,
+                    0x90,
+                    0x24,
+                ]
+            })
+            .collect();
+        ImageAsset::with_mips(
+            ImageExtent::new(8, 8),
+            ImageFormat::Bc4,
+            ImageColorSpace::Linear,
+            4,
+            pixels,
+        )
+        .unwrap()
+    };
+    let first = image(64);
+    let second = image(128);
+    let mut cache = GpuImageCache::new(&gpu, "staged BC test", 2)
+        .with_staging_bytes_per_frame(4 * bc::ROW_ALIGNMENT);
+    let mut work = WgpuNativeWorkStats::default();
+    let hash = Some(first.content_hash());
+    for frame in 1..4 {
+        assert!(matches!(
+            cache.view(&gpu, &mut work, &first, frame),
+            Err(WgpuRenderError::TargetsBusy)
+        ));
+        assert!(cache.resident_view(hash).is_none());
+        let before = work;
+        assert!(matches!(
+            cache.view(&gpu, &mut work, &first, frame),
+            Err(WgpuRenderError::TargetsBusy)
+        ));
+        assert!(matches!(
+            cache.view(&gpu, &mut work, &second, frame),
+            Err(WgpuRenderError::TargetsBusy)
+        ));
+        assert_eq!(work, before);
+        queue.submit([]);
+    }
+    let view = cache.view(&gpu, &mut work, &first, 4).unwrap();
+    assert_eq!(cache.resident_view(hash), Some(&view));
+    assert_eq!(view.texture().mip_level_count(), 4);
+    assert_eq!(work.created_texture_calls, 1);
+    assert_eq!(work.issued_texture_write_calls, 5);
+    verify_strip_pixels(&gpu, &view);
+
+    assert!(matches!(
+        cache.view(&gpu, &mut work, &second, 5),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+    queue.submit([]);
+    assert_eq!(cache.pending.len(), 1);
+    let next = shared();
+    assert_ne!(next.epoch(), gpu.epoch());
+    assert!(cache.view(&next, &mut work, &second, 6).is_err());
+    assert!(cache.pending.is_empty());
+    assert!(cache.resident_view(Some(second.content_hash())).is_none());
+
+    assert!(matches!(
+        cache.view(&gpu, &mut work, &second, 7),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+    queue.submit([]);
+    gpu.owner().unwrap().close();
+    assert!(matches!(
+        cache.view(&gpu, &mut work, &second, 8),
+        Err(WgpuRenderError::DeviceUnavailable)
+    ));
+    assert!(cache.pending.is_empty());
+    assert!(cache.resident_view(hash).is_none());
+    assert!(cache.resident_view(Some(second.content_hash())).is_none());
+}
+
+fn verify_strip_pixels(gpu: &GpuContext, view: &wgpu::TextureView) {
+    let shader = gpu.device().create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(r"
+            @group(0) @binding(0) var image: texture_2d<f32>;
+            @group(0) @binding(1) var<storage, read_write> pixels: array<u32, 85>;
+
+            @compute @workgroup_size(1)
+            fn main() {
+                var index = 0u;
+                for (var level = 0; level < 4; level++) {
+                    let extent = vec2i(textureDimensions(image, level));
+                    for (var y = 0; y < extent.y; y++) {
+                        for (var x = 0; x < extent.x; x++) {
+                            pixels[index] = u32(round(textureLoad(image, vec2i(x, y), level).r * 255.0));
+                            index++;
+                        }
+                    }
+                }
+            }
+        ".into()),
+    });
+    let pipeline = gpu
+        .device()
+        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+    let buffer = |usage| {
+        gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 85 * 4,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let values = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+    let readback = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    let group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: values.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&values, 0, &readback, 0, Some(85 * 4));
+    let submission = gpu.queue().submit([encoder.finish()]);
+    let (sender, receiver) = mpsc::channel();
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            sender.send(result).unwrap()
+        });
+    gpu.device()
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(10)),
+        })
+        .unwrap();
+    receiver
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap()
+        .unwrap();
+    let mapped = readback.slice(..).get_mapped_range().unwrap();
+    let actual = bytemuck::cast_slice::<_, u32>(&mapped);
+    let mut index = 0;
+    for (level, width, first_block) in [(0, 8_u32, 0), (1, 4, 4), (2, 2, 5), (3, 1, 6)] {
+        for y in 0..width {
+            for x in 0..width {
+                let block = first_block + (y / 4) * width.div_ceil(4_u32) + x / 4;
+                assert_eq!(
+                    actual[index],
+                    64 + block * 4 + y % 2,
+                    "mip {level} ({x}, {y})"
+                );
+                index += 1;
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn abandoned_upload_yields_the_only_pending_slot_to_a_new_image() {
+    let gpu = fallback_context();
+    let image = |value| {
+        ImageAsset::new(
+            ImageExtent::new(8, 8),
+            ImageFormat::Bc4,
+            ImageColorSpace::Linear,
+            vec![value; 32],
+        )
+        .unwrap()
+    };
+    let a = image(16);
+    let b = image(32);
+    let mut cache = GpuImageCache::new(&gpu, "capacity-one staging", 1)
+        .with_staging_bytes_per_frame(4 * bc::ROW_ALIGNMENT);
+    let mut work = WgpuNativeWorkStats::default();
+    assert!(matches!(
+        cache.view(&gpu, &mut work, &a, 1),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+    assert!(cache.pending.contains_key(&a.content_hash()));
+    assert!(matches!(
+        cache.view(&gpu, &mut work, &b, 2),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+    assert!(!cache.pending.contains_key(&a.content_hash()));
+    assert!(cache.pending.contains_key(&b.content_hash()));
+    assert!(cache.view(&gpu, &mut work, &b, 3).is_ok());
+    assert!(cache.resident_view(Some(a.content_hash())).is_none());
+    gpu.queue().submit([]);
+}
+
+fn fallback_context() -> GpuContext {
+    let native = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let (device, queue) =
+        pollster::block_on(native.adapter().request_device(&Default::default())).unwrap();
+    GpuContext::from_shared(
+        native.instance().clone(),
+        native.adapter().clone(),
+        device,
+        queue,
+        Arc::new(ScopedErrors),
+    )
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn uploading_window_defers_without_discarding_sibling_frames() {
+    use crate::{
+        ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderFrameTarget,
+        gpu::{RenderPass, RenderTargetView, Renderer},
+        graph::PassId,
+    };
+    use nara_ecs::World;
+    use nara_window::{Window, WindowId, WindowResolution};
+
+    struct WindowImages {
+        large: ImageAsset,
+        small: ImageAsset,
+    }
+
+    impl RenderPass for WindowImages {
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            let RenderFrameTarget::Window(window) = context.frame.target() else {
+                unreachable!()
+            };
+            let index = context.frame.frame_index();
+            let first = window.id == WindowId::PRIMARY;
+            let red = if first {
+                1.0
+            } else {
+                index as f64 * 60.0 / 255.0
+            };
+            let green = if first && index != 1 { 1.0 } else { 0.0 };
+            // The first window must keep its old pixels even when the missing image is
+            // discovered after this pass has already encoded commands into its attachment.
+            drop(context.begin_color_pass(
+                "window marker",
+                wgpu::LoadOp::Clear(wgpu::Color {
+                    r: red,
+                    g: green,
+                    b: 0.0,
+                    a: 1.0,
+                }),
+            ));
+            context.sampled_image(if first && index != 1 {
+                &self.large
+            } else {
+                &self.small
+            })?;
+            context.record_draw_calls(1);
+            Ok(())
+        }
+    }
+
+    let gpu = fallback_context();
+    let mut renderer = Renderer::new(gpu.clone());
+    let world = World::new();
+    let size = WindowResolution::new(4, 4);
+    let windows = [WindowId::PRIMARY, WindowId::new(2)].map(|id| Window {
+        id,
+        resolution: size,
+        ..Default::default()
+    });
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let textures = windows.each_ref().map(|_| {
+        gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    });
+    let views = textures
+        .each_ref()
+        .map(|texture| texture.create_view(&Default::default()));
+    let attachments = [0, 1].map(|i| {
+        (
+            windows[i].id,
+            RenderTargetView {
+                view: &views[i],
+                format,
+                extent: crate::Extent2d::new(4, 4).unwrap(),
+            },
+        )
+    });
+    let large = ImageAsset::new(
+        ImageExtent::new(4096, 3072),
+        ImageFormat::Bc4,
+        ImageColorSpace::Linear,
+        vec![64; 4096 * 3072 / 2],
+    )
+    .unwrap();
+    let small = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255; 4],
+    )
+    .unwrap();
+    renderer
+        .passes_mut()
+        .register_overlay(PassId("upload isolation"), WindowImages { large, small })
+        .unwrap();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let views = ExtractedViews::default();
+    for index in 1..=4 {
+        let mut frame = RenderFrameBuilder::new(source, index, &views);
+        for window in &windows {
+            frame.add_window(window, true);
+        }
+        let frame = frame.build().unwrap();
+        let output = renderer.render_frame(&world, &frame, &attachments).unwrap();
+        assert_eq!(
+            output.report.includes_target(frame.packets()[0].target()),
+            index == 1 || index == 4
+        );
+        assert!(output.report.includes_target(frame.packets()[1].target()));
+        assert_eq!(output.report.draw_calls(frame.packets()[1].target()), 1);
+        assert_eq!(
+            window_pixel(&gpu, &textures[0]),
+            [255, if index == 4 { 255 } else { 0 }, 0, 255]
+        );
+        assert_eq!(
+            window_pixel(&gpu, &textures[1]),
+            [index as u8 * 60, 0, 0, 255]
+        );
+    }
+    renderer.check_errors().unwrap();
+}
+
+fn window_pixel(gpu: &GpuContext, texture: &wgpu::Texture) -> [u8; 4] {
+    let readback = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: Default::default(),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let submission = gpu.queue().submit([encoder.finish()]);
+    let (sender, receiver) = mpsc::channel();
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            sender.send(result).unwrap()
+        });
+    gpu.device()
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(10)),
+        })
+        .unwrap();
+    receiver
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap()
+        .unwrap();
+    let mapped = readback.slice(..).get_mapped_range().unwrap();
+    (*mapped).try_into().unwrap()
+}

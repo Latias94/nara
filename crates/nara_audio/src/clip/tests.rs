@@ -98,12 +98,55 @@ fn rejects_wav_exceeding_the_decoded_frame_budget() {
     let wav = wav(1, 1, 48_000, 8, &vec![128; MAX_DECODED_FRAMES + 1]);
     assert!(matches!(
         AudioClip::from_bytes(&wav),
-        Err(AudioClipError::Decode(message)) if message.contains("decoded PCM exceeds")
+        Err(AudioClipError::StaticPcmLimit)
     ));
     assert!(matches!(
         cook_audio(&wav),
-        Err(AudioClipError::Decode(message)) if message.contains("decoded PCM exceeds")
+        Err(AudioClipError::StaticPcmLimit)
     ));
+}
+
+#[test]
+fn long_vorbis_is_cookable_and_streamable_beyond_the_static_clip_limit() {
+    use crate::stream::test_ogg::{fixture, pages, update_crc};
+
+    let fixture = fixture();
+    let pages = pages(&fixture);
+    let period = 1_792_u64;
+    let repeats = MAX_DECODED_FRAMES as u64 / period;
+    let mut long = pages[..3].concat();
+    let mut append = |source: &[u8], offset: u64, index: u32| {
+        let mut page = source.to_vec();
+        let granule = u64::from_le_bytes(page[6..14].try_into().unwrap());
+        page[6..14].copy_from_slice(&(granule + offset).to_le_bytes());
+        page[18..22].copy_from_slice(&index.to_le_bytes());
+        update_crc(&mut page);
+        long.extend(page);
+    };
+    for repeat in 0..repeats {
+        append(pages[3], repeat * period, 3 + repeat as u32);
+    }
+    for (index, page) in pages[3..].iter().enumerate() {
+        append(page, repeats * period, (3 + index) as u32 + repeats as u32);
+    }
+    let cooked = cook_audio(&long).unwrap();
+    assert!(matches!(
+        AudioClip::validate_cooked(&cooked),
+        Err(AudioClipError::StaticPcmLimit)
+    ));
+    assert!(matches!(
+        AudioClip::from_cooked(&cooked),
+        Err(AudioClipError::StaticPcmLimit)
+    ));
+    assert!(matches!(
+        AudioClip::from_bytes(&long),
+        Err(AudioClipError::StaticPcmLimit)
+    ));
+    let stream = crate::AudioStream::from_cooked(cooked).unwrap();
+    assert!(
+        stream.duration().as_secs_f64() * f64::from(stream.sample_rate())
+            > MAX_DECODED_FRAMES as f64
+    );
 }
 
 #[test]

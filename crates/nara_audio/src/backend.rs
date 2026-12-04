@@ -1,3 +1,8 @@
+#[cfg(any(
+    test,
+    all(feature = "device", target_arch = "wasm32", target_os = "unknown")
+))]
+use std::sync::{Arc, OnceLock};
 use std::{convert::Infallible, sync::Mutex, time::Duration};
 
 #[cfg(all(feature = "device", not(target_family = "wasm")))]
@@ -12,6 +17,11 @@ use crate::AudioOutput;
 
 #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
 mod web;
+#[cfg(any(
+    test,
+    all(feature = "device", target_arch = "wasm32", target_os = "unknown")
+))]
+mod web_state;
 #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
 use web::WebAudioBackend as DeviceBackend;
 
@@ -23,8 +33,14 @@ pub(super) enum OutputBackend {
             all(target_arch = "wasm32", target_os = "unknown")
         )
     ))]
-    Device(Box<AudioManager<DeviceBackend>>),
+    Device {
+        manager: Box<AudioManager<DeviceBackend>>,
+        #[cfg(target_family = "wasm")]
+        startup_error: Arc<OnceLock<String>>,
+    },
     Mock(Box<AudioManager<MockBackend>>),
+    #[cfg(test)]
+    StartingWebAudio(Box<AudioManager<MockBackend>>, Arc<OnceLock<String>>),
 }
 
 impl OutputBackend {
@@ -36,12 +52,18 @@ impl OutputBackend {
         )
     ))]
     pub(super) fn device(main_track_builder: MainTrackBuilder) -> Result<Self, String> {
-        AudioManager::<DeviceBackend>::new(AudioManagerSettings {
+        let manager = AudioManager::<DeviceBackend>::new(AudioManagerSettings {
             main_track_builder,
             ..Default::default()
         })
-        .map(|manager| Self::Device(Box::new(manager)))
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        #[cfg(target_family = "wasm")]
+        let mut manager = manager;
+        Ok(Self::Device {
+            #[cfg(target_family = "wasm")]
+            startup_error: manager.backend_mut().startup_error(),
+            manager: Box::new(manager),
+        })
     }
 
     #[cfg(all(
@@ -64,6 +86,9 @@ impl OutputBackend {
     }
 
     pub(super) fn output(&self) -> AudioOutput {
+        if self.device_error().is_some() {
+            return AudioOutput::Mock;
+        }
         match self {
             #[cfg(all(
                 feature = "device",
@@ -72,8 +97,31 @@ impl OutputBackend {
                     all(target_arch = "wasm32", target_os = "unknown")
                 )
             ))]
-            Self::Device(_) => AudioOutput::Device,
+            Self::Device { .. } => AudioOutput::Device,
             Self::Mock(_) => AudioOutput::Mock,
+            #[cfg(test)]
+            Self::StartingWebAudio(..) => AudioOutput::Device,
+        }
+    }
+
+    pub(super) fn device_error(&self) -> Option<&str> {
+        match self {
+            #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+            Self::Device { startup_error, .. } => startup_error.get().map(String::as_str),
+            #[cfg(test)]
+            Self::StartingWebAudio(_, error) => error.get().map(String::as_str),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn starting_web_audio(
+        builder: MainTrackBuilder,
+        failure: Arc<OnceLock<String>>,
+    ) -> Self {
+        match Self::mock(builder) {
+            Self::Mock(manager) => Self::StartingWebAudio(manager, failure),
+            _ => unreachable!("mock constructor returns a mock mixer"),
         }
     }
 
@@ -89,22 +137,25 @@ impl OutputBackend {
                     all(target_arch = "wasm32", target_os = "unknown")
                 )
             ))]
-            Self::Device(manager) => manager.add_sub_track(builder),
+            Self::Device { manager, .. } => manager.add_sub_track(builder),
             Self::Mock(manager) => manager.add_sub_track(builder),
+            #[cfg(test)]
+            Self::StartingWebAudio(manager, _) => manager.add_sub_track(builder),
         }
     }
 
     pub(super) fn advance_mock(&mut self, elapsed: Duration) {
+        if self.output() == AudioOutput::Device {
+            return;
+        }
         match self {
-            #[cfg(all(
-                feature = "device",
-                any(
-                    not(target_family = "wasm"),
-                    all(target_arch = "wasm32", target_os = "unknown")
-                )
-            ))]
-            Self::Device(_) => (),
+            #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+            Self::Device { manager, .. } => manager.backend_mut().advance_mock(elapsed),
+            #[cfg(all(feature = "device", not(target_family = "wasm")))]
+            Self::Device { .. } => (),
             Self::Mock(manager) => manager.backend_mut().advance(elapsed),
+            #[cfg(test)]
+            Self::StartingWebAudio(manager, _) => manager.backend_mut().advance(elapsed),
         }
     }
 }
@@ -116,6 +167,11 @@ const NANOS_PER_SECOND: u128 = 1_000_000_000;
 #[derive(Default)]
 pub(super) struct MockBackend {
     renderer: Option<Mutex<Renderer>>,
+    clock: SilentClock,
+}
+
+#[derive(Default)]
+struct SilentClock {
     frame_remainder: u128,
 }
 
@@ -127,7 +183,13 @@ impl MockBackend {
         let renderer = renderer
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sample_nanos = elapsed.as_nanos() * u128::from(MOCK_SAMPLE_RATE) + self.frame_remainder;
+        self.clock.advance(renderer, MOCK_SAMPLE_RATE, elapsed);
+    }
+}
+
+impl SilentClock {
+    fn advance(&mut self, renderer: &mut Renderer, rate: u32, elapsed: Duration) {
+        let sample_nanos = elapsed.as_nanos() * u128::from(rate) + self.frame_remainder;
         let mut remaining_frames = sample_nanos / NANOS_PER_SECOND;
         self.frame_remainder = sample_nanos % NANOS_PER_SECOND;
 

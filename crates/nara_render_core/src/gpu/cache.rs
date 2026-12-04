@@ -1,17 +1,26 @@
-use std::{borrow::Cow, collections::HashMap, hash::Hash};
+use std::{
+    collections::HashMap,
+    hash::Hash,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use nara_asset::image::{
     AddressMode, FilterMode, ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent,
     ImageFormat, MipmapFilterMode, SamplerDescriptor,
 };
 
-use super::{GpuContext, RenderPassContext, WgpuNativeWorkStats, WgpuRenderError};
+use super::{GpuContext, GpuEpoch, RenderPassContext, WgpuNativeWorkStats, WgpuRenderError};
 
 mod bc;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod image_tests;
 mod mesh;
 pub use mesh::{GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload};
+
+const DEFAULT_STAGING_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
 
 /// Device-local residency for immutable sampled images.
 ///
@@ -22,9 +31,26 @@ pub use mesh::{GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload};
 pub struct GpuImageCache {
     instance: wgpu::Instance,
     device: wgpu::Device,
+    queue: wgpu::Queue,
+    epoch: GpuEpoch,
+    unavailable: Arc<AtomicBool>,
     label: &'static str,
     images: CacheEntries<ImageContentHash, wgpu::TextureView>,
     white: Option<wgpu::TextureView>,
+    pending: HashMap<ImageContentHash, StagedImage>,
+    strip: bc::StripDecoder,
+    staging_bytes_per_frame: usize,
+    staging_frame: Option<u64>,
+    remaining: usize,
+    unreported_strip_writes: u64,
+}
+
+struct StagedImage {
+    image: ImageAsset,
+    texture: wgpu::Texture,
+    level: u32,
+    row: u32,
+    used_at: u64,
 }
 
 impl GpuImageCache {
@@ -34,14 +60,35 @@ impl GpuImageCache {
         Self {
             instance: context.instance().clone(),
             device: context.device().clone(),
+            queue: context.queue().clone(),
+            epoch: context.epoch(),
+            unavailable: Arc::clone(context.unavailable_signal()),
             label,
             images: CacheEntries::new(capacity),
             white: None,
+            pending: HashMap::new(),
+            strip: bc::StripDecoder::default(),
+            staging_bytes_per_frame: DEFAULT_STAGING_BYTES_PER_FRAME,
+            staging_frame: None,
+            remaining: 0,
+            unreported_strip_writes: 0,
         }
+    }
+
+    /// Limits padded BC fallback uploads across all requests in one frame. The budget must
+    /// accommodate at least one aligned row of each image.
+    pub fn with_staging_bytes_per_frame(mut self, bytes: usize) -> Self {
+        self.staging_bytes_per_frame = bytes;
+        self.remaining = self.remaining.min(bytes);
+        self
     }
 
     /// Checks instance and device identity before returning device-local views.
     pub fn check_device(&self, context: &GpuContext) -> Result<(), WgpuRenderError> {
+        if self.epoch != context.epoch() {
+            return Err(different_device());
+        }
+        context.callbacks().check_live()?;
         if self.instance != *context.instance() {
             return Err(different_device());
         }
@@ -52,9 +99,14 @@ impl GpuImageCache {
     pub fn clear(&mut self) {
         self.images.clear();
         self.white = None;
+        self.pending.clear();
+        self.unreported_strip_writes = 0;
+        self.strip = bc::StripDecoder::default();
     }
 
     /// Returns or uploads a view. Use an increasing frame counter to age entries.
+    /// `TargetsBusy` means a fallback upload needs another frame. Pending textures never
+    /// escape as views, so callers cannot cache a partial mip chain or a substitute under its key.
     pub fn view(
         &mut self,
         context: &GpuContext,
@@ -62,12 +114,175 @@ impl GpuImageCache {
         image: &ImageAsset,
         frame: u64,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        self.check_device(context)?;
-        let label = self.label;
-        self.images
-            .get_or_try_create(image.content_hash(), frame, || {
-                upload_image(context, work, label, image)
-            })
+        self.check_upload_epoch(context)?;
+        self.report_strip_writes(work);
+        let hash = image.content_hash();
+        if let Some(view) = self.images.resident(&hash, frame) {
+            return Ok(view);
+        }
+        let bc = context
+            .device()
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let format = image_format(image.format(), image.color_space(), bc);
+        let view = if bc || image.format() == ImageFormat::Rgba8 {
+            upload_image(context, work, self.label, image, format)?
+        } else {
+            self.upload_fallback(context, work, image, format, frame)?
+        };
+        self.check_upload_epoch(context)?;
+        self.images.get_or_try_create(hash, frame, || Ok(view))
+    }
+
+    fn check_upload_epoch(&mut self, context: &GpuContext) -> Result<(), WgpuRenderError> {
+        self.check_device(context).inspect_err(|_| {
+            self.pending.clear();
+            if self.unavailable.load(Ordering::Acquire) {
+                self.clear();
+            }
+        })
+    }
+
+    fn upload_fallback(
+        &mut self,
+        context: &GpuContext,
+        work: &mut WgpuNativeWorkStats,
+        image: &ImageAsset,
+        format: wgpu::TextureFormat,
+        frame: u64,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        if self.staging_frame.is_none_or(|previous| frame > previous) {
+            self.staging_frame = Some(frame);
+            self.remaining = self.staging_bytes_per_frame;
+        }
+        let channels = format.block_copy_size(None).expect("sampled color format") as usize;
+        let pitch = bc::aligned_pitch(image.extent().width as usize, channels)?;
+        if pitch > self.staging_bytes_per_frame {
+            return Err(WgpuRenderError::Capacity("BC staging frame budget"));
+        }
+        let hash = image.content_hash();
+        let mut staged = if let Some(staged) = self.pending.remove(&hash) {
+            staged
+        } else {
+            if self.remaining < pitch {
+                return Err(WgpuRenderError::TargetsBusy);
+            }
+            if self.pending.len() >= self.images.capacity.max(1) {
+                let oldest = self
+                    .pending
+                    .iter()
+                    .filter(|(_, staged)| staged.used_at < frame)
+                    .min_by_key(|(hash, staged)| (staged.used_at, hash.as_bytes()))
+                    .map(|(&hash, _)| hash)
+                    .ok_or(WgpuRenderError::TargetsBusy)?;
+                self.pending.remove(&oldest);
+            }
+            StagedImage {
+                image: image.clone(),
+                texture: create_image_texture(context, work, self.label, image, format)?,
+                level: 0,
+                row: 0,
+                used_at: frame,
+            }
+        };
+        staged.used_at = frame;
+        let advanced = self.advance_strips(&mut staged);
+        self.report_strip_writes(work);
+        if advanced? {
+            Ok(staged.texture.create_view(&Default::default()))
+        } else {
+            self.pending.insert(hash, staged);
+            Err(WgpuRenderError::TargetsBusy)
+        }
+    }
+
+    fn report_strip_writes(&mut self, work: &mut WgpuNativeWorkStats) {
+        work.issued_texture_write_calls += std::mem::take(&mut self.unreported_strip_writes);
+    }
+
+    fn advance_strips(&mut self, staged: &mut StagedImage) -> Result<bool, WgpuRenderError> {
+        let image = &staged.image;
+        for mip in image.mips().skip(staged.level as usize) {
+            while staged.row < mip.extent.height {
+                if self.unavailable.load(Ordering::Acquire) {
+                    return Err(WgpuRenderError::DeviceUnavailable);
+                }
+                let Some(strip) =
+                    self.strip
+                        .decode(image.format(), mip, staged.row, self.remaining)?
+                else {
+                    return Ok(false);
+                };
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        mip_level: staged.level,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: staged.row,
+                            z: 0,
+                        },
+                        ..staged.texture.as_image_copy()
+                    },
+                    strip.bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(strip.pitch),
+                        rows_per_image: Some(strip.rows),
+                    },
+                    wgpu::Extent3d {
+                        width: mip.extent.width,
+                        height: strip.rows,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.unreported_strip_writes += 1;
+                self.remaining -= strip.bytes.len();
+                staged.row += strip.rows;
+            }
+            staged.level += 1;
+            staged.row = 0;
+        }
+        Ok(true)
+    }
+
+    fn advance_previous_frame(&mut self) {
+        let Some(previous) = self.staging_frame else {
+            return;
+        };
+        self.staging_frame = Some(previous.saturating_add(1));
+        self.remaining = self.staging_bytes_per_frame;
+        if self.images.capacity == 0 || self.pending.is_empty() {
+            return;
+        }
+        let mut requested: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(&hash, staged)| (staged.used_at == previous).then_some(hash))
+            .collect();
+        requested.sort_unstable_by_key(|hash| hash.as_bytes());
+        for hash in requested {
+            if self.remaining < bc::ROW_ALIGNMENT {
+                break;
+            }
+            let mut staged = self.pending.remove(&hash).expect("pending image");
+            // A pending upload already owns its scratch allocation and validated image. The
+            // only possible error here is epoch retirement, which invalidates the whole cache.
+            match self.advance_strips(&mut staged) {
+                Ok(true) if !self.unavailable.load(Ordering::Acquire) => {
+                    let view = staged.texture.create_view(&Default::default());
+                    let _ = self
+                        .images
+                        .get_or_try_create(hash, staged.used_at, || Ok(view));
+                }
+                Ok(_) => {
+                    self.pending.insert(hash, staged);
+                }
+                Err(_) => {
+                    self.clear();
+                    break;
+                }
+            }
+        }
     }
 
     /// Resolves the pixels captured by a render packet independently of current asset storage.
@@ -89,7 +304,8 @@ impl GpuImageCache {
         work: &mut WgpuNativeWorkStats,
         _frame: u64,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        self.check_device(context)?;
+        self.check_upload_epoch(context)?;
+        self.report_strip_writes(work);
         if let Some(white) = &self.white {
             return Ok(white.clone());
         }
@@ -100,13 +316,22 @@ impl GpuImageCache {
             vec![255; 4],
         )
         .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
-        let white = upload_image(context, work, self.label, &image)?;
+        let white = upload_image(
+            context,
+            work,
+            self.label,
+            &image,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )?;
         self.white = Some(white.clone());
         Ok(white)
     }
 
     /// Examines a resident view without marking it as used. `None` selects white.
     pub fn resident_view(&self, hash: Option<ImageContentHash>) -> Option<&wgpu::TextureView> {
+        if self.unavailable.load(Ordering::Acquire) {
+            return None;
+        }
         match hash {
             Some(hash) => self.images.get(&hash),
             None => self.white.as_ref(),
@@ -115,39 +340,35 @@ impl GpuImageCache {
 
     /// Retains asset views by content and last-used frame. The predicate sees `Some(hash)` for
     /// each asset view. The white fallback stays resident independently of this policy.
+    /// A renderer calls this once at the frame boundary, before recording passes. Surviving
+    /// uploads requested in the preceding frame get first use of the new strip budget.
     pub fn retain(&mut self, mut keep: impl FnMut(Option<ImageContentHash>, u64) -> bool) {
         self.images.retain(|hash, frame| keep(Some(*hash), frame));
+        if self.unavailable.load(Ordering::Acquire) {
+            self.clear();
+        } else {
+            self.pending
+                .retain(|hash, staged| keep(Some(*hash), staged.used_at));
+            self.advance_previous_frame();
+        }
     }
 }
 
-fn upload_image(
+fn create_image_texture(
     context: &GpuContext,
     work: &mut WgpuNativeWorkStats,
     label: &'static str,
     image: &ImageAsset,
-) -> Result<wgpu::TextureView, WgpuRenderError> {
+    format: wgpu::TextureFormat,
+) -> Result<wgpu::Texture, WgpuRenderError> {
     let device = context.device();
     let ImageExtent { width, height } = image.extent();
     if width.max(height) > device.limits().max_texture_dimension_2d {
         return Err(WgpuRenderError::Capacity(label));
     }
-    let bc = device
-        .features()
-        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
-    let format = image_format(image.format(), image.color_space(), bc);
-    let block_bytes = format.block_copy_size(None).expect("sampled color format");
-    let (block_width, block_height) = format.block_dimensions();
-    let copy_extent = |extent: ImageExtent| {
-        wgpu::Extent3d {
-            width: extent.width,
-            height: extent.height,
-            depth_or_array_layers: 1,
-        }
-        .physical_size(format)
-    };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
-        size: copy_extent(image.extent()),
+        size: copy_extent(image.extent(), format),
         mip_level_count: image.mip_level_count(),
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -156,19 +377,36 @@ fn upload_image(
         view_formats: &[],
     });
     work.created_texture_calls += 1;
+    Ok(texture)
+}
+
+fn copy_extent(extent: ImageExtent, format: wgpu::TextureFormat) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: extent.width,
+        height: extent.height,
+        depth_or_array_layers: 1,
+    }
+    .physical_size(format)
+}
+
+fn upload_image(
+    context: &GpuContext,
+    work: &mut WgpuNativeWorkStats,
+    label: &'static str,
+    image: &ImageAsset,
+    format: wgpu::TextureFormat,
+) -> Result<wgpu::TextureView, WgpuRenderError> {
+    let texture = create_image_texture(context, work, label, image, format)?;
+    let block_bytes = format.block_copy_size(None).expect("sampled color format");
+    let (block_width, block_height) = format.block_dimensions();
     for (level, mip) in image.mips().enumerate() {
-        let bytes = if !bc && image.format() != ImageFormat::Rgba8 {
-            Cow::Owned(bc::expand(image.format(), mip)?)
-        } else {
-            Cow::Borrowed(mip.bytes)
-        };
-        let size = copy_extent(mip.extent);
+        let size = copy_extent(mip.extent, format);
         context.queue().write_texture(
             wgpu::TexelCopyTextureInfo {
                 mip_level: level as u32,
                 ..texture.as_image_copy()
             },
-            &bytes,
+            mip.bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(size.width / block_width * block_bytes),

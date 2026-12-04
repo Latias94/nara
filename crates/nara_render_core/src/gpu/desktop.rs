@@ -434,6 +434,11 @@ impl DesktopPresentationDriver {
         match (rendered, acquired) {
             (Some(Ok(output)), acquired) => {
                 for (id, extent, acquired) in acquired {
+                    if !output.report.includes_target(packets[&id].1.target()) {
+                        // Dropping the acquired frame keeps the last completed presentation.
+                        busy.push(id);
+                        continue;
+                    }
                     let mode = acquired.present_mode();
                     match acquired.present(&context, index) {
                         Ok(Some(stamp)) => presented.push((id, extent, mode, stamp)),

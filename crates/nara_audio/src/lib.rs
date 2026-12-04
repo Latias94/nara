@@ -1,4 +1,4 @@
-//! Game audio for typed clips, ECS players, a shared mixer, and desktop streams.
+//! Game audio for typed clips, ECS players, a shared mixer, and bounded music streams.
 //!
 //! Install [`AudioPlugin`] to run audio after fixed-step spatial propagation. When scheduling
 //! audio directly, install an [`AudioMixer`] with [`setup_audio`] and call
@@ -17,7 +17,6 @@ mod mixer;
 mod player;
 mod plugin;
 mod source;
-#[cfg(not(target_family = "wasm"))]
 mod stream;
 
 #[cfg(feature = "authoring")]
@@ -34,7 +33,6 @@ pub use player::{
 };
 pub use plugin::{AUDIO_PLUGIN_ID, AudioPlugin};
 pub use source::AudioClipSource;
-#[cfg(not(target_family = "wasm"))]
 pub use stream::{
     AudioStream, AudioStreamError, AudioStreamFormat, AudioStreamSettings, StreamPlayback,
 };

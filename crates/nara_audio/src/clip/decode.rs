@@ -14,7 +14,7 @@ use symphonia::{
     default::{get_codecs, get_probe},
 };
 
-use super::{AudioClipError, AudioCodec, AudioMetadata, MAX_DECODED_BYTES, MAX_DECODED_FRAMES};
+use super::{AudioClipError, AudioCodec, AudioMetadata, MAX_DECODED_FRAMES};
 
 const HEADER_MISMATCH: AudioClipError =
     AudioClipError::InvalidCooked("header does not match decoded audio");
@@ -98,10 +98,24 @@ pub(super) fn source(
     }
 
     let expected_frames = header.map(|header| header.frame_count).or(wav_frames);
-    if expected_frames.is_some_and(|frames| frames > MAX_DECODED_FRAMES as u64) {
-        return Err(decoded_too_large());
+    let static_limit = frames.is_some() || codec == AudioCodec::PcmWav;
+    if static_limit {
+        let declared_frames = expected_frames.or_else(|| {
+            let start = track
+                .start_ts
+                .get()
+                .saturating_add(i64::from(track.delay.unwrap_or(0)));
+            u64::try_from(i128::from(track.num_frames?) - i128::from(start)).ok()
+        });
+        if let Some(frames) = declared_frames {
+            validate_static_frame_count(frames)?;
+        }
     }
-    let frame_limit = expected_frames.map_or(MAX_DECODED_FRAMES, |frames| frames as usize);
+    let frame_limit = expected_frames.unwrap_or(if static_limit {
+        MAX_DECODED_FRAMES as u64
+    } else {
+        u64::MAX
+    });
     let frame_count_mismatch = || {
         if header.is_some() {
             HEADER_MISMATCH
@@ -114,7 +128,7 @@ pub(super) fn source(
         .make_audio_decoder(params, &Default::default())
         .map_err(symphonia_error)?;
     let mut samples = Vec::<f32>::new();
-    let mut frame_count = 0_usize;
+    let mut frame_count = 0_u64;
     while let Some(packet) = format.next_packet().map_err(symphonia_error)? {
         if packet.track_id != track_id {
             return Err(decode_error("unexpected audio track"));
@@ -123,12 +137,12 @@ pub(super) fn source(
         if audio.spec().rate() != sample_rate || audio.num_planes() != usize::from(channels) {
             return Err(decode_error("audio format changed during decoding"));
         }
-        let total_frames = frame_count.saturating_add(audio.frames());
+        let total_frames = frame_count.saturating_add(audio.frames() as u64);
         if total_frames > frame_limit {
             return Err(if expected_frames.is_some() {
                 frame_count_mismatch()
             } else {
-                decoded_too_large()
+                AudioClipError::StaticPcmLimit
             });
         }
         let sample_count = audio.frames() * usize::from(channels);
@@ -138,13 +152,14 @@ pub(super) fn source(
             return Err(AudioClipError::NonFiniteSamples);
         }
         if let Some(frames) = frames.as_deref_mut() {
+            let total_frames = total_frames as usize;
             if total_frames > frames.capacity() {
                 // Grow amortized within the limit as packets are decoded.
                 let capacity = frames
                     .capacity()
                     .saturating_mul(2)
                     .max(total_frames)
-                    .min(frame_limit);
+                    .min(frame_limit as usize);
                 frames.try_reserve_exact(capacity - frames.len())?;
             }
             if channels == 1 {
@@ -159,7 +174,6 @@ pub(super) fn source(
         }
         frame_count = total_frames;
     }
-    let frame_count = frame_count as u64;
     if expected_frames.is_some_and(|expected| expected != frame_count) {
         return Err(frame_count_mismatch());
     }
@@ -263,10 +277,11 @@ fn decode_error(message: &str) -> AudioClipError {
     AudioClipError::Decode(message.to_owned())
 }
 
-fn decoded_too_large() -> AudioClipError {
-    AudioClipError::Decode(format!(
-        "decoded PCM exceeds the {MAX_DECODED_BYTES}-byte limit"
-    ))
+pub(super) fn validate_static_frame_count(frames: u64) -> Result<(), AudioClipError> {
+    if frames > MAX_DECODED_FRAMES as u64 {
+        return Err(AudioClipError::StaticPcmLimit);
+    }
+    Ok(())
 }
 
 fn symphonia_error(error: symphonia::core::errors::Error) -> AudioClipError {

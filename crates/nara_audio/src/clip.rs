@@ -48,6 +48,14 @@ impl AudioClip {
         Self::decode(payload, Some(&header))
     }
 
+    /// Validates a cooked static clip without retaining PCM. Long Vorbis products can be
+    /// opened with [`crate::AudioStream::from_cooked`] instead.
+    pub fn validate_cooked(bytes: &[u8]) -> Result<AudioCodec, AudioClipError> {
+        let (header, payload) = parse_cooked_header(bytes)?;
+        decode::validate_static_frame_count(header.frame_count)?;
+        decode::source(payload, Some(&header), None).map(|metadata| metadata.codec)
+    }
+
     fn decode(bytes: &[u8], header: Option<&AudioMetadata>) -> Result<Self, AudioClipError> {
         let mut frames = Vec::new();
         let metadata = decode::source(bytes, header, Some(&mut frames))?;
@@ -93,6 +101,8 @@ pub enum AudioClipError {
     InvalidCooked(&'static str),
     #[error("could not allocate audio clip data ({0})")]
     Capacity(#[from] TryReserveError),
+    #[error("decoded PCM exceeds the {MAX_DECODED_BYTES}-byte static clip limit")]
+    StaticPcmLimit,
     #[error("audio clip contains no playable samples")]
     Empty,
     #[error("audio clip contains non-finite samples")]
@@ -118,7 +128,7 @@ pub fn register_audio_importer(importers: &mut ImporterRegistry) -> Result<(), I
     )
 }
 
-/// Fully decodes and validates a source clip, then prefixes its original bytes with a NAUD v1
+/// Validates a source clip one packet at a time, then prefixes its original bytes with a NAUD v1
 /// header. The header stores the magic, version (`u16`), codec (`u16`), sample rate (`u32`),
 /// channels (`u16`), zero flags (`u16`), and frame count (`u64`) in little-endian order.
 pub fn cook_audio(bytes: &[u8]) -> Result<Vec<u8>, AudioClipError> {
@@ -147,14 +157,14 @@ pub fn validate_cooked_audio(bytes: &[u8]) -> Result<AudioCodec, AudioClipError>
     decode::source(payload, Some(&header), None).map(|metadata| metadata.codec)
 }
 
-struct AudioMetadata {
-    codec: AudioCodec,
-    sample_rate: u32,
-    channels: u16,
-    frame_count: u64,
+pub(super) struct AudioMetadata {
+    pub(super) codec: AudioCodec,
+    pub(super) sample_rate: u32,
+    pub(super) channels: u16,
+    pub(super) frame_count: u64,
 }
 
-fn parse_cooked_header(bytes: &[u8]) -> Result<(AudioMetadata, &[u8]), AudioClipError> {
+pub(super) fn parse_cooked_header(bytes: &[u8]) -> Result<(AudioMetadata, &[u8]), AudioClipError> {
     let (header, payload) = bytes
         .split_first_chunk::<NAUD_HEADER_BYTES>()
         .ok_or(AudioClipError::InvalidCooked("truncated header"))?;
@@ -177,7 +187,7 @@ fn parse_cooked_header(bytes: &[u8]) -> Result<(AudioMetadata, &[u8]), AudioClip
     if sample_rate == 0 || !matches!(channels, 1 | 2) || frame_count == 0 {
         return Err(AudioClipError::InvalidCooked("invalid sample metadata"));
     }
-    if frame_count > MAX_DECODED_FRAMES as u64 {
+    if codec == AudioCodec::PcmWav && frame_count > MAX_DECODED_FRAMES as u64 {
         return Err(AudioClipError::InvalidCooked(
             "frame count exceeds the decoded PCM limit",
         ));

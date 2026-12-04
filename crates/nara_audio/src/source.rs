@@ -16,6 +16,8 @@ use crate::{
 
 /// Authored clip and playback settings. [`AudioPlugin`](crate::AudioPlugin) resolves the clip
 /// ID and installs the player on this entity. Use [`AudioPlayback`] to trigger a manual start.
+/// Check cooked assets with [`AudioClip::validate_cooked`] before assigning them here. This
+/// component plays static clips. Use [`crate::AudioStream`] for long Vorbis music.
 #[derive(Component, Schema, Clone, Debug, PartialEq)]
 #[require(AudioPlayback)]
 #[component(on_remove = remove_audio_source)]
