@@ -16,6 +16,7 @@ use crate::{
 #[cfg_attr(target_arch = "wasm32", path = "presentation/web_audio.rs")]
 mod audio;
 pub(crate) mod hud;
+mod music;
 mod outline;
 mod vault;
 

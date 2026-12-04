@@ -42,9 +42,31 @@ impl RuntimeAssetPayload {
     }
 }
 
+/// Holds a backend's GPU upload reservation until dropped.
+#[must_use]
+pub struct GpuStagingLease {
+    _guard: Box<dyn Send + Sync>,
+}
+
+impl GpuStagingLease {
+    pub fn new(guard: impl Send + Sync + 'static) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
 /// A shareable byte source indexed by persistent asset product references.
 pub trait RuntimeAssetBackend: Send + Sync + 'static {
     fn mode(&self) -> RuntimeAssetMode;
+
+    /// Reserves upload bytes. `Ok(None)` means this backend does not track staging.
+    fn reserve_gpu_staging(
+        &self,
+        _bytes: usize,
+    ) -> Result<Option<GpuStagingLease>, AssetLoadError> {
+        Ok(None)
+    }
 
     fn read_asset(
         &self,
@@ -173,6 +195,14 @@ impl RuntimeAssetSource {
     #[must_use]
     pub fn backend(&self) -> &dyn RuntimeAssetBackend {
         self.backend.as_ref()
+    }
+
+    /// Reserves upload bytes if the mounted backend tracks staging.
+    pub fn reserve_gpu_staging(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<GpuStagingLease>, AssetLoadError> {
+        self.backend.reserve_gpu_staging(bytes)
     }
 
     #[cfg(feature = "cooked")]

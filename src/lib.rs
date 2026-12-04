@@ -107,10 +107,9 @@ pub mod prelude {
     #[cfg(feature = "audio")]
     pub use nara_audio::{
         AudioClip, AudioClipSource, AudioFinished, AudioListener, AudioListener3d, AudioMixer,
-        AudioPlayback, AudioPlayer, SpatialAudio, SpatialAudio3d,
+        AudioPlayback, AudioPlayer, AudioStream, AudioStreamSettings, SpatialAudio, SpatialAudio3d,
+        StreamPlayback,
     };
-    #[cfg(all(feature = "audio", not(target_family = "wasm")))]
-    pub use nara_audio::{AudioStream, AudioStreamSettings, StreamPlayback};
     #[cfg(feature = "scene-3d")]
     pub use nara_core::{Aabb3d, BoundingSphere, Quat, Ray3d};
     pub use nara_core::{AssetId, Color, Vec2, Vec3};

@@ -18,7 +18,10 @@ use crate::{
     },
 };
 
-use super::{RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetRequest};
+use super::{
+    GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
+    RuntimeAssetRequest,
+};
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(super) mod web;
@@ -794,6 +797,10 @@ impl SegmentedAssetBackend {
 impl RuntimeAssetBackend for SegmentedAssetBackend {
     fn mode(&self) -> RuntimeAssetMode {
         RuntimeAssetMode::Cooked
+    }
+
+    fn reserve_gpu_staging(&self, bytes: usize) -> Result<Option<GpuStagingLease>, AssetLoadError> {
+        Ok(Some(GpuStagingLease::new(self.reserve_gpu_staging(bytes)?)))
     }
 
     fn has_verified_product_kinds(&self) -> bool {

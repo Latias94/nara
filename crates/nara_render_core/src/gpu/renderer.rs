@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use nara_asset::RuntimeAssetSource;
 use nara_ecs::World;
 use nara_window::WindowId;
 
@@ -695,6 +696,8 @@ impl Renderer {
                 .begin_recording(&mut encoder, profile_passes)
                 .map(|recording| (recording, frame.packet()))
         });
+        self.resources
+            .set_asset_source(world.get_resource::<RuntimeAssetSource>());
         self.resources.begin_frame(context.epoch());
         self.passes.begin_frame();
         self.post_process.begin_frame();

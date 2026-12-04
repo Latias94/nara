@@ -3,6 +3,12 @@ use std::{
     time::Duration,
 };
 
+use nara_asset::{
+    SegmentBudgetConfig, SegmentError, SegmentGet, SegmentMemory, SegmentSink, SegmentTransport,
+    SegmentedAssetBackend,
+    cooked::{AssetBuildManifest, AssetSegmentDescriptor, encode_npak},
+};
+
 use super::*;
 use crate::gpu::GpuDeviceErrors;
 
@@ -34,6 +40,110 @@ impl GpuDeviceErrors for ScopedErrors {
     }
 
     fn on_device_lost(&self, _: &Arc<dyn Fn() + Send + Sync>) {}
+}
+
+struct NoTransfers;
+
+impl SegmentTransport for NoTransfers {
+    fn get(&self, _: SegmentGet, _: SegmentSink) -> Result<Box<dyn Send + Sync>, SegmentError> {
+        panic!("image upload staging must not start segment transfers");
+    }
+}
+
+fn staging_backend(gpu_staging_bytes: usize) -> SegmentedAssetBackend {
+    let empty_pack = encode_npak(&[]).unwrap();
+    SegmentedAssetBackend::new(
+        AssetBuildManifest::new(
+            AssetSegmentDescriptor {
+                byte_len: empty_pack.len() as u64,
+                digest: blake3::hash(&empty_pack),
+                product_count: 0,
+                dependencies: Vec::new(),
+            },
+            Vec::new(),
+            Default::default(),
+        )
+        .unwrap(),
+        NoTransfers,
+        SegmentBudgetConfig {
+            gpu_staging_bytes,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn image_uploads_charge_exact_staging_bytes_and_release_the_lease() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let native = GpuContext::request(instance.clone(), None).unwrap();
+    let (device, queue) = pollster::block_on(
+        native
+            .adapter()
+            .request_device(&wgpu::DeviceDescriptor::default()),
+    )
+    .unwrap();
+    assert!(
+        !device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    );
+    let gpu = GpuContext::from_shared(
+        instance,
+        native.adapter().clone(),
+        device,
+        queue,
+        Arc::new(ScopedErrors),
+    );
+    let scope = gpu.device().push_error_scope(wgpu::ErrorFilter::Validation);
+    let no_staging = staging_backend(0);
+    let denied = RuntimeAssetSource::new(no_staging.clone());
+
+    for (format, pixels, bytes) in [
+        (ImageFormat::Rgba8, vec![255; 64], 64),
+        (ImageFormat::Bc4, vec![0; 8], 4 * bc::ROW_ALIGNMENT),
+    ] {
+        let image = ImageAsset::new(
+            ImageExtent::new(4, 4),
+            format,
+            ImageColorSpace::Linear,
+            pixels,
+        )
+        .unwrap();
+        let mut cache = GpuImageCache::new(&gpu, "staging budget test", 1);
+        let mut work = WgpuNativeWorkStats::default();
+        cache.set_asset_source(Some(&denied));
+        assert!(matches!(
+            cache.view(&gpu, &mut work, &image, 1),
+            Err(WgpuRenderError::Capacity("GPU image staging budget"))
+        ));
+        assert_eq!(work.issued_texture_write_calls, 0);
+        assert_eq!(no_staging.budget_used(SegmentMemory::GpuStaging), 0);
+        assert!(cache.resident_view(Some(image.content_hash())).is_none());
+
+        let exact = staging_backend(bytes);
+        let source = RuntimeAssetSource::new(exact.clone());
+        cache.set_asset_source(Some(&source));
+        let occupied = exact.reserve_gpu_staging(1).unwrap();
+        assert!(matches!(
+            cache.view(&gpu, &mut work, &image, 2),
+            Err(WgpuRenderError::Capacity("GPU image staging budget"))
+        ));
+        assert_eq!(work.issued_texture_write_calls, 0);
+        assert_eq!(exact.budget_used(SegmentMemory::GpuStaging), 1);
+        drop(occupied);
+
+        let view = cache.view(&gpu, &mut work, &image, 3).unwrap();
+        assert_eq!(work.issued_texture_write_calls, 1);
+        assert_eq!(cache.resident_view(Some(image.content_hash())), Some(&view));
+        assert_eq!(exact.budget_used(SegmentMemory::GpuStaging), 0);
+    }
+    gpu.queue().submit([]);
+    gpu.device()
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    assert!(pollster::block_on(scope.pop()).is_none());
 }
 
 #[test]

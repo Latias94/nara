@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use nara_core::AssetId;
 
 use super::{
-    RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
-    check_read_kind, validate_kind, validate_product_kind,
+    GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
+    RuntimeAssetSource, check_read_kind, validate_kind, validate_product_kind,
 };
 use crate::{AssetError, AssetLoadError, AssetPath, AssetProductRef, NpakEntryKind};
 
@@ -104,6 +104,13 @@ impl ProductOverlay {
 impl RuntimeAssetBackend for ProductOverlay {
     fn mode(&self) -> RuntimeAssetMode {
         self.primary.backend().mode()
+    }
+
+    fn reserve_gpu_staging(&self, bytes: usize) -> Result<Option<GpuStagingLease>, AssetLoadError> {
+        match (self.primary.reserve_gpu_staging(bytes)?, &self.fallback) {
+            (None, Some(fallback)) => fallback.reserve_gpu_staging(bytes),
+            (lease, _) => Ok(lease),
+        }
     }
 
     fn has_verified_product_kinds(&self) -> bool {

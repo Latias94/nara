@@ -91,7 +91,9 @@ pub use scan::{AssetScanError, AssetScanMode, AssetScanReport};
 pub use serde as import_settings_serde;
 pub use server::{AssetError, AssetServer};
 #[cfg(feature = "runtime")]
-pub use source::{RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource};
+pub use source::{
+    GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
+};
 #[cfg(all(feature = "runtime", feature = "cooked"))]
 pub use source::{
     RuntimeAssetRequest, SegmentBudgetConfig, SegmentBudgetLease, SegmentCancellation,

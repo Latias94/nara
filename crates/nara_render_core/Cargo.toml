@@ -41,7 +41,7 @@ naga.workspace = true
 wesl.workspace = true
 
 [dev-dependencies]
-nara_asset = { workspace = true, features = ["mip-bake"] }
+nara_asset = { workspace = true, features = ["cooked", "mip-bake"] }
 
 [features]
 default = []

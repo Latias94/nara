@@ -87,7 +87,9 @@ pub use directory::{SourceDirectory, SourceDirectoryEntry};
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "runtime")]
-pub use runtime::{RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource};
+pub use runtime::{
+    GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
+};
 #[cfg(all(feature = "runtime", feature = "cooked"))]
 pub use runtime::{
     RuntimeAssetRequest, SegmentBudgetConfig, SegmentBudgetLease, SegmentCancellation,

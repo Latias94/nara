@@ -1,8 +1,11 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use nara::{
-    asset::{AssetProductRef, NpakEntryKind, SegmentCancellation, add_asset},
-    audio::AudioBusId,
+    asset::{AssetProductRef, NpakEntryKind, SegmentCancellation},
+    audio::{AudioBusId, AudioStreamFormat, StreamPlayback},
     prelude::*,
 };
 
@@ -11,7 +14,8 @@ use crate::{
     simulation::{Phase, Run},
 };
 
-const IDLE_TRACK: &str = "0193f300-657f-7000-8000-000000000002";
+use super::music::{IDLE_TRACK, crossfade, decode_track};
+
 pub(crate) const RELAY_CUE: &str = "0193f300-657f-7000-8000-000000000004";
 
 #[derive(Resource)]
@@ -20,9 +24,11 @@ struct RelayAudio {
     charged: bool,
 }
 
+type IdleMusicResult = Result<AudioStream, String>;
+
 #[derive(Resource)]
 struct IdleMusic {
-    ready: Arc<Mutex<Option<Result<AudioClip, String>>>>,
+    ready: Arc<Mutex<Option<IdleMusicResult>>>,
     cancel: SegmentCancellation,
 }
 
@@ -70,7 +76,7 @@ pub(super) fn install(
         }
         .await
         .map_err(|error| error.to_string())
-        .and_then(|bytes| AudioClip::from_bytes(bytes).map_err(|error| error.to_string()));
+        .and_then(|bytes| decode_track(bytes, IDLE_TRACK, AudioStreamFormat::Vorbis));
         *received.lock().unwrap() = Some(result);
     });
     world.insert_resource(IdleMusic { ready, cancel });
@@ -85,16 +91,14 @@ fn publish_idle_music(world: &mut World) {
         .and_then(|music| music.ready.lock().unwrap().take());
     let Some(result) = result else { return };
     world.remove_resource::<IdleMusic>();
-    match result.and_then(|clip| add_asset(world, clip).map_err(|error| error.to_string())) {
-        Ok(music) => {
-            world.spawn(AudioPlayer {
-                bus: AudioBusId::BGM,
-                looping: true,
-                volume: 0.42,
-                ..AudioPlayer::new(music)
-            });
-        }
-        Err(error) => nara::window::report_web_error(&error),
+    let started = result.and_then(|stream| {
+        let mut mixer = world
+            .get_resource_mut::<AudioMixer>()
+            .ok_or("Relay Vault audio requires the audio plugin")?;
+        crossfade(&mut mixer, &stream, Duration::ZERO).map_err(|error| error.to_string())
+    });
+    if let Err(error) = started {
+        nara::window::report_web_error(&error);
     }
 }
 
@@ -110,6 +114,12 @@ fn update(
 ) -> nara::ecs::bevy_ecs::error::Result {
     if mixer.bus_paused(&AudioBusId::MASTER) != Some(run.paused) {
         mixer.set_bus_paused(&AudioBusId::MASTER, run.paused)?;
+    }
+    if let Some(error) = mixer
+        .bgm_playback_mut()
+        .and_then(StreamPlayback::take_error)
+    {
+        return Err(error.into());
     }
     let charged = is_charged(run.phase);
     if charged != audio.charged {

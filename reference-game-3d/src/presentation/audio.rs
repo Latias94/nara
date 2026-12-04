@@ -6,9 +6,7 @@ use std::{
 
 use nara::{
     asset::NpakEntryKind,
-    audio::{
-        AudioBusId, AudioBusMeter, AudioError, AudioStreamFormat, PlaybackState, StreamPlayback,
-    },
+    audio::{AudioBusId, AudioBusMeter, AudioStreamFormat, PlaybackState, StreamPlayback},
     ecs::bevy_ecs::error::Result as SystemResult,
     input::ButtonTransitionPhase,
     prelude::*,
@@ -20,7 +18,8 @@ use crate::{
     simulation::{self, Phase, Run},
 };
 
-const IDLE_TRACK: &str = "0193f300-657f-7000-8000-000000000002";
+use super::music::{IDLE_TRACK, crossfade, decode_track};
+
 const CHARGED_TRACK: &str = "0193f300-657f-7000-8000-000000000003";
 const RELAY_CUE: &str = "0193f300-657f-7000-8000-000000000004";
 const CROSSFADE: Duration = Duration::from_millis(650);
@@ -83,31 +82,11 @@ fn load_stream(
     let bytes = source
         .backend()
         .read_asset(id.parse()?, Some(NpakEntryKind::Raw))?;
-    let stream = AudioStream::from_bytes(bytes)?;
-    if stream.format() != format {
-        return Err(format!("Relay Vault track {id} must contain {format:?} audio").into());
-    }
-    Ok(stream)
+    Ok(decode_track(bytes, id, format)?)
 }
 
 fn is_charged(phase: Phase) -> bool {
     matches!(phase, Phase::Escape | Phase::Won)
-}
-
-fn crossfade(
-    mixer: &mut AudioMixer,
-    stream: &AudioStream,
-    duration: Duration,
-) -> Result<(), AudioError> {
-    mixer.crossfade_bgm(
-        stream,
-        AudioStreamSettings {
-            volume: 0.42,
-            loop_region: Some(Duration::ZERO..stream.duration()),
-            ..Default::default()
-        },
-        duration,
-    )
 }
 
 fn update(

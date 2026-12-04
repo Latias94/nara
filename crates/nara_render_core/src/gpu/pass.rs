@@ -1,7 +1,7 @@
 use std::{any::Any, collections::HashMap, sync::Arc};
 
 use nara_asset::{
-    Handle,
+    Handle, RuntimeAssetSource,
     image::{ImageAsset, ImageContentHash, SamplerDescriptor},
 };
 use nara_ecs::World;
@@ -576,6 +576,10 @@ impl GpuFrameResources {
         self.images
             .retain(|_, used_at| self.frame.saturating_sub(used_at) <= 3);
         self.uploads.begin_frame(epoch);
+    }
+
+    pub(super) fn set_asset_source(&mut self, source: Option<&RuntimeAssetSource>) {
+        self.images.set_asset_source(source);
     }
 
     pub(super) fn discard_caches(&mut self) {

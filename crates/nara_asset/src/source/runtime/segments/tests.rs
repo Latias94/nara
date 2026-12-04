@@ -467,6 +467,46 @@ fn all_four_budgets_are_enforced_and_boot_cannot_be_evicted() {
 }
 
 #[test]
+fn product_overlay_forwards_gpu_staging_and_preserves_budget_errors() {
+    let backend = |limit| {
+        SegmentedAssetBackend::new(
+            manifest(&pack(key(1), BOOT_BYTES), &pack(key(2), LATER_BYTES)),
+            Manual::default(),
+            SegmentBudgetConfig {
+                gpu_staging_bytes: limit,
+                ..Default::default()
+            },
+        )
+    };
+    let primary = backend(12);
+    let fallback = backend(24);
+    let overlay = RuntimeAssetSource::new(primary.clone()).with_product_overrides(
+        [(key(1), NpakEntryKind::Raw, b"override".to_vec())],
+        Some(RuntimeAssetSource::new(fallback.clone())),
+    );
+    let lease = overlay.reserve_gpu_staging(12).unwrap().unwrap();
+    assert_eq!(primary.budget_used(SegmentMemory::GpuStaging), 12);
+    assert!(matches!(
+        overlay.reserve_gpu_staging(1),
+        Err(AssetLoadError::Segment(SegmentError::Budget {
+            memory: SegmentMemory::GpuStaging,
+            requested: 1,
+            limit: 12,
+        }))
+    ));
+    assert_eq!(fallback.budget_used(SegmentMemory::GpuStaging), 0);
+    drop(lease);
+    assert_eq!(primary.budget_used(SegmentMemory::GpuStaging), 0);
+
+    let overlay = RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, Default::default())
+        .with_product_overrides([], Some(RuntimeAssetSource::new(fallback.clone())));
+    let lease = overlay.reserve_gpu_staging(24).unwrap().unwrap();
+    assert_eq!(fallback.budget_used(SegmentMemory::GpuStaging), 24);
+    drop(lease);
+    assert_eq!(fallback.budget_used(SegmentMemory::GpuStaging), 0);
+}
+
+#[test]
 fn canonical_manifest_and_sync_archive_overlay_have_deterministic_parity() {
     let boot = pack(key(1), BOOT_BYTES);
     let later = pack(key(2), LATER_BYTES);

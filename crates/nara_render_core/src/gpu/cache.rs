@@ -7,9 +7,12 @@ use std::{
     },
 };
 
-use nara_asset::image::{
-    AddressMode, FilterMode, ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent,
-    ImageFormat, MipmapFilterMode, SamplerDescriptor,
+use nara_asset::{
+    GpuStagingLease, RuntimeAssetSource,
+    image::{
+        AddressMode, FilterMode, ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent,
+        ImageFormat, MipmapFilterMode, SamplerDescriptor,
+    },
 };
 
 use super::{GpuContext, GpuEpoch, RenderPassContext, WgpuNativeWorkStats, WgpuRenderError};
@@ -39,6 +42,7 @@ pub struct GpuImageCache {
     white: Option<wgpu::TextureView>,
     pending: HashMap<ImageContentHash, StagedImage>,
     strip: bc::StripDecoder,
+    asset_source: Option<RuntimeAssetSource>,
     staging_bytes_per_frame: usize,
     staging_frame: Option<u64>,
     remaining: usize,
@@ -68,6 +72,7 @@ impl GpuImageCache {
             white: None,
             pending: HashMap::new(),
             strip: bc::StripDecoder::default(),
+            asset_source: None,
             staging_bytes_per_frame: DEFAULT_STAGING_BYTES_PER_FRAME,
             staging_frame: None,
             remaining: 0,
@@ -81,6 +86,12 @@ impl GpuImageCache {
         self.staging_bytes_per_frame = bytes;
         self.remaining = self.remaining.min(bytes);
         self
+    }
+
+    /// Charges each queue write's source bytes, including strip padding, to the source's
+    /// staging budget. The reservation is released when the queue write returns.
+    pub fn set_asset_source(&mut self, source: Option<&RuntimeAssetSource>) {
+        self.asset_source = source.cloned();
     }
 
     /// Checks instance and device identity before returning device-local views.
@@ -126,7 +137,14 @@ impl GpuImageCache {
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
         let format = image_format(image.format(), image.color_space(), bc);
         let view = if bc || image.format() == ImageFormat::Rgba8 {
-            upload_image(context, work, self.label, image, format)?
+            upload_image(
+                context,
+                work,
+                self.label,
+                image,
+                format,
+                self.asset_source.as_ref(),
+            )?
         } else {
             self.upload_fallback(context, work, image, format, frame)?
         };
@@ -213,6 +231,7 @@ impl GpuImageCache {
                 else {
                     return Ok(false);
                 };
+                let _staging = reserve_upload(self.asset_source.as_ref(), strip.bytes.len())?;
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         mip_level: staged.level,
@@ -265,8 +284,6 @@ impl GpuImageCache {
                 break;
             }
             let mut staged = self.pending.remove(&hash).expect("pending image");
-            // A pending upload already owns its scratch allocation and validated image. The
-            // only possible error here is epoch retirement, which invalidates the whole cache.
             match self.advance_strips(&mut staged) {
                 Ok(true) if !self.unavailable.load(Ordering::Acquire) => {
                     let view = staged.texture.create_view(&Default::default());
@@ -274,12 +291,12 @@ impl GpuImageCache {
                         .images
                         .get_or_try_create(hash, staged.used_at, || Ok(view));
                 }
-                Ok(_) => {
-                    self.pending.insert(hash, staged);
-                }
-                Err(_) => {
+                Err(WgpuRenderError::DeviceUnavailable) => {
                     self.clear();
                     break;
+                }
+                Ok(_) | Err(_) => {
+                    self.pending.insert(hash, staged);
                 }
             }
         }
@@ -322,6 +339,7 @@ impl GpuImageCache {
             self.label,
             &image,
             wgpu::TextureFormat::Rgba8Unorm,
+            self.asset_source.as_ref(),
         )?;
         self.white = Some(white.clone());
         Ok(white)
@@ -395,12 +413,14 @@ fn upload_image(
     label: &'static str,
     image: &ImageAsset,
     format: wgpu::TextureFormat,
+    source: Option<&RuntimeAssetSource>,
 ) -> Result<wgpu::TextureView, WgpuRenderError> {
     let texture = create_image_texture(context, work, label, image, format)?;
     let block_bytes = format.block_copy_size(None).expect("sampled color format");
     let (block_width, block_height) = format.block_dimensions();
     for (level, mip) in image.mips().enumerate() {
         let size = copy_extent(mip.extent, format);
+        let _staging = reserve_upload(source, mip.bytes.len())?;
         context.queue().write_texture(
             wgpu::TexelCopyTextureInfo {
                 mip_level: level as u32,
@@ -417,6 +437,18 @@ fn upload_image(
         work.issued_texture_write_calls += 1;
     }
     Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+}
+
+fn reserve_upload(
+    source: Option<&RuntimeAssetSource>,
+    bytes: usize,
+) -> Result<Option<GpuStagingLease>, WgpuRenderError> {
+    match source {
+        Some(source) => source
+            .reserve_gpu_staging(bytes)
+            .map_err(|_| WgpuRenderError::Capacity("GPU image staging budget")),
+        None => Ok(None),
+    }
 }
 
 fn image_format(
