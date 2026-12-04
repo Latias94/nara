@@ -2,7 +2,10 @@
 use std::io::Write as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 #[cfg(any(unix, windows))]
 use std::{
@@ -10,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use nara_core::{AssetId, EntityUuid, vfs::AssetPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
 use nara_reflect::{
     ComponentCodecError, ComponentFieldPath, ComponentFieldPathError, ComponentSchema,
     ComponentTypeId, ComponentValue,
@@ -28,12 +31,28 @@ use crate::{EditorRegistry, SelectionState};
 mod edits;
 mod gesture;
 mod history;
+mod paired;
 mod prefabs;
 
 use edits::{RowSlot, row_index, row_mut};
 use gesture::ActiveGesture;
 use history::{CommandHistory, ScenePatch};
+pub use paired::{
+    PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan, PrefabApplyWorkspace,
+};
 pub use prefabs::PrefabFieldOverride;
+
+static NEXT_DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// An incarnation of the authored document and its validated projection, including after Undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DocumentRevision(u64);
+
+impl DocumentRevision {
+    fn fresh() -> Self {
+        Self(NEXT_DOCUMENT_REVISION.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// Typed changes to an authored scene or prefab. A batch is admitted as a single edit.
 #[derive(Debug, Clone)]
@@ -90,6 +109,44 @@ pub enum EditorError {
     PrefabApplyChangedValue,
     #[error("applying the override would invalidate an undo state: {0}")]
     PrefabHistoryWouldBreak(#[source] Box<Self>),
+    #[error("prefab apply would invalidate document {document}: {source}")]
+    PrefabApplyDocument {
+        document: DocumentId,
+        #[source]
+        source: Box<Self>,
+    },
+    #[error("document {0} is not open")]
+    DocumentNotOpen(DocumentId),
+    #[error("document {0} is already open")]
+    DocumentAlreadyOpen(DocumentId),
+    #[error("prefab asset {0} already has an open source document")]
+    PrefabAlreadyOpen(AssetId),
+    #[error("the open documents changed after prefab apply was prepared")]
+    StalePrefabApplyPlan,
+    #[error("paired transaction {transaction:?} is blocked by {blocking_doc}: {reason:?}")]
+    PairedHistoryBlocked {
+        transaction: PairedTransactionId,
+        blocking_doc: DocumentId,
+        reason: PairedHistoryBlockReason,
+    },
+    #[error("saving document {document} requires saving {prerequisites:?} first")]
+    SavePrerequisites {
+        document: DocumentId,
+        prerequisites: Vec<DocumentId>,
+    },
+    #[cfg(any(unix, windows))]
+    #[error("save paired document {0} at its current path to preserve its on-disk dependency")]
+    PairedSavePathChanged(DocumentId),
+    #[error("this document is managed by a prefab apply workspace")]
+    WorkspaceManagedDocument,
+    #[error(
+        "field '{0}' contains an asset locator that requires a stable UUID or explicit product reference"
+    )]
+    NonCompactAssetReference(ComponentFieldPath),
+    #[error("saving these documents would create a dependency cycle: {0:?}")]
+    SaveDependencyCycle(Vec<DocumentId>),
+    #[error("the document changed after the proposal was made")]
+    StaleDocumentRevision,
     #[error("could not publish prefab {asset}: {message}")]
     PublishPrefab { asset: AssetId, message: String },
     #[error(transparent)]
@@ -130,10 +187,13 @@ pub enum EditorError {
 #[derive(Clone)]
 pub struct EditorDocument {
     scene: SceneDocument,
+    workspace_managed: bool,
     #[cfg(any(unix, windows))]
     path: Option<PathBuf>,
     #[cfg(any(unix, windows))]
     baseline_hash: Option<[u8; 32]>,
+    #[cfg(any(unix, windows))]
+    saved_scene: Option<Arc<SceneDocument>>,
 }
 
 impl EditorDocument {
@@ -142,10 +202,13 @@ impl EditorDocument {
         scene.entities.sort_unstable_by_key(|row| row.id);
         Ok(Self {
             scene,
+            workspace_managed: false,
             #[cfg(any(unix, windows))]
             path: None,
             #[cfg(any(unix, windows))]
             baseline_hash: None,
+            #[cfg(any(unix, windows))]
+            saved_scene: None,
         })
     }
 
@@ -181,11 +244,11 @@ impl EditorDocument {
         path: PathBuf,
         digest: [u8; 32],
     ) -> Result<Self, EditorError> {
-        Ok(Self {
-            path: Some(path),
-            baseline_hash: Some(digest),
-            ..Self::new(scene)?
-        })
+        let mut document = Self::new(scene)?;
+        document.path = Some(path);
+        document.baseline_hash = Some(digest);
+        document.saved_scene = Some(Arc::new(document.scene.clone()));
+        Ok(document)
     }
 
     pub fn scene(&self) -> &SceneDocument {
@@ -220,13 +283,14 @@ pub struct EditorSession {
     history: CommandHistory,
     gesture: Option<ActiveGesture>,
     saved_revision: Option<u64>,
+    revision: DocumentRevision,
 }
 
 /// Identifies the owner of one continuous editor gesture.
 #[derive(Clone, Debug)]
 pub struct EditorGesture(Arc<()>);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum SceneProjection {
     Authored,
     AwaitingPrefabs,
@@ -289,6 +353,7 @@ impl EditorSession {
             history: CommandHistory::default(),
             gesture: None,
             saved_revision,
+            revision: DocumentRevision::fresh(),
         }
     }
 
@@ -299,6 +364,18 @@ impl EditorSession {
     /// The current scene projected through its prefab instances for selection and preview.
     pub fn preview_scene(&self) -> &SceneDocument {
         self.projection.scene(&self.document.scene)
+    }
+
+    pub fn revision(&self) -> DocumentRevision {
+        self.revision
+    }
+
+    pub(crate) fn expanded_scene(&self) -> Option<&ExpandedScene> {
+        self.projection.expanded().map(Arc::as_ref)
+    }
+
+    fn advance_revision(&mut self) {
+        self.revision = DocumentRevision::fresh();
     }
 
     pub fn registry(&self) -> &EditorRegistry {
@@ -330,6 +407,7 @@ impl EditorSession {
         self.prefabs = prefabs;
         self.history = history;
         self.registry = registry;
+        self.advance_revision();
         self.prune_selection();
         Ok(diagnostics)
     }
@@ -345,6 +423,7 @@ impl EditorSession {
             &self.registry,
         )?);
         self.prefabs = prefabs;
+        self.advance_revision();
         self.prune_selection();
         Ok(())
     }
@@ -353,16 +432,49 @@ impl EditorSession {
     /// local edit state, keeping the current selection when it is published.
     pub fn snapshot_for_background(&self) -> Result<Self, EditorError> {
         self.require_idle()?;
-        Ok(Self {
+        Ok(self.stage_edit())
+    }
+
+    fn stage_edit(&self) -> Self {
+        Self {
             document: self.document.clone(),
             prefabs: self.prefabs.clone(),
             projection: self.projection.clone(),
             registry: self.registry.clone(),
             selection: self.selection.clone(),
             history: self.history.clone(),
-            gesture: None,
+            gesture: self.gesture.clone(),
             saved_revision: self.saved_revision,
-        })
+            revision: self.revision,
+        }
+    }
+
+    pub(crate) fn preview_batch(
+        &self,
+        command: EditorCommand,
+    ) -> Result<Option<SceneDocument>, EditorError> {
+        self.require_idle()?;
+        if let Some(slots) = edits::local_slots(&self.document.scene, &self.projection, &command) {
+            let rows = edits::prepare_rows(&self.document.scene, &self.registry, slots, command)?;
+            return Ok((!rows.is_empty()).then(|| {
+                let mut scene = self.preview_scene().clone();
+                for (slot, row) in rows {
+                    scene.entities[slot.projected.unwrap_or(slot.authored)] = row;
+                }
+                scene
+            }));
+        }
+        Ok(edits::prepare_document(
+            &self.document.scene,
+            &self.registry,
+            &self.prefabs,
+            self.projection.expanded(),
+            command,
+        )?
+        .map(|(scene, projection)| match projection {
+            SceneProjection::Expanded(expanded) => Arc::unwrap_or_clone(expanded).document,
+            _ => scene,
+        }))
     }
 
     /// Installs externally prepared sources without clearing the local Undo history. A changed
@@ -419,6 +531,7 @@ impl EditorSession {
                 self.document.scene = scene.clone();
                 self.saved_revision = Some(self.history.revision());
             }
+            self.advance_revision();
             self.prune_selection();
         }
         let mut baseline_changed = false;
@@ -427,6 +540,7 @@ impl EditorSession {
                 self.document.path = disk.path;
                 baseline_changed = self.document.baseline_hash != disk.baseline_hash;
                 self.document.baseline_hash = disk.baseline_hash;
+                self.document.saved_scene = disk.saved_scene;
             } else if let Some(path) = disk.path {
                 self.document.path = Some(path);
             }
@@ -449,6 +563,9 @@ impl EditorSession {
         document: EditorDocument,
         prefabs: BTreeMap<AssetId, SceneDocument>,
     ) -> Result<(), EditorError> {
+        if self.document.workspace_managed {
+            return Err(EditorError::WorkspaceManagedDocument);
+        }
         self.require_idle()?;
         let expanded = prefabs::expand(&document.scene, &prefabs, &self.registry)?;
         let registry = std::mem::take(&mut self.registry);
@@ -543,6 +660,7 @@ impl EditorSession {
                 self.history.push(ScenePatch::between(&before, scene));
             }
         }
+        self.advance_revision();
         self.prune_selection();
         Ok(true)
     }
@@ -570,40 +688,53 @@ impl EditorSession {
         let Some(gesture) = self.gesture.take() else {
             return false;
         };
+        let changed = gesture.changed(&self.document.scene);
         gesture.restore(&mut self.document.scene, &mut self.projection);
+        if changed {
+            self.advance_revision();
+        }
         self.prune_selection();
         true
     }
 
     pub fn undo(&mut self) -> Result<bool, EditorError> {
+        self.step_history(false)
+    }
+
+    pub fn redo(&mut self) -> Result<bool, EditorError> {
+        self.step_history(true)
+    }
+
+    fn step_history(&mut self, forward: bool) -> Result<bool, EditorError> {
         self.require_idle()?;
-        if self.history.cursor == 0 {
+        let Some(index) = self.history_index(forward) else {
             return Ok(false);
+        };
+        let entry = &self.history.entries[index];
+        if let Some(pair) = entry.pair {
+            return Err(EditorError::PairedHistoryBlocked {
+                transaction: pair.transaction,
+                blocking_doc: pair.partner,
+                reason: PairedHistoryBlockReason::PartnerNotOpen,
+            });
         }
-        let cursor = self.history.cursor - 1;
         let mut scene = self.document.scene.clone();
-        self.history.entries[cursor].patch.apply(&mut scene, false);
+        entry.patch.apply(&mut scene, forward);
         self.projection =
             SceneProjection::admitted(prefabs::expand(&scene, &self.prefabs, &self.registry)?);
         self.document.scene = scene;
-        self.history.cursor = cursor;
+        self.history.cursor = index + usize::from(forward);
+        self.advance_revision();
         self.prune_selection();
         Ok(true)
     }
 
-    pub fn redo(&mut self) -> Result<bool, EditorError> {
-        self.require_idle()?;
-        let Some(entry) = self.history.entries.get(self.history.cursor) else {
-            return Ok(false);
-        };
-        let mut scene = self.document.scene.clone();
-        entry.patch.apply(&mut scene, true);
-        self.projection =
-            SceneProjection::admitted(prefabs::expand(&scene, &self.prefabs, &self.registry)?);
-        self.document.scene = scene;
-        self.history.cursor += 1;
-        self.prune_selection();
-        Ok(true)
+    fn history_index(&self, forward: bool) -> Option<usize> {
+        if forward {
+            (self.history.cursor < self.history.entries.len()).then_some(self.history.cursor)
+        } else {
+            self.history.cursor.checked_sub(1)
+        }
     }
 
     #[cfg(any(unix, windows))]
@@ -614,8 +745,15 @@ impl EditorSession {
 
     #[cfg(any(unix, windows))]
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), EditorError> {
+        if self.document.workspace_managed {
+            return Err(EditorError::WorkspaceManagedDocument);
+        }
+        self.save_as_admitted(path.as_ref())
+    }
+
+    #[cfg(any(unix, windows))]
+    fn save_as_admitted(&mut self, path: &Path) -> Result<(), EditorError> {
         self.require_idle()?;
-        let path = path.as_ref();
         let conflict = || EditorError::ExternalModification(path.to_owned());
         let io_error = |source| SceneDocumentError::Io {
             path: path.to_owned(),
@@ -650,7 +788,7 @@ impl EditorSession {
                 Err(error) => return Err(io_error(error).into()),
             }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            return self.save_new(path).map_err(|error| match error {
+            return self.save_new_admitted(path).map_err(|error| match error {
                 EditorError::Scene(SceneDocumentError::Io { source, .. })
                     if source.kind() == io::ErrorKind::AlreadyExists =>
                 {
@@ -671,12 +809,28 @@ impl EditorSession {
     /// Saves to a new path, failing when another file already owns that name.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn save_new(&mut self, path: &Path) -> Result<(), EditorError> {
-        let staging = self.stage_new(path)?;
+        if self.document.workspace_managed {
+            return Err(EditorError::WorkspaceManagedDocument);
+        }
+        self.save_new_admitted(path)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn save_new_admitted(&mut self, path: &Path) -> Result<(), EditorError> {
+        let staging = self.stage_new_admitted(path)?;
         self.publish_new(path, staging)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn stage_new(&self, path: &Path) -> Result<StagedDocument, EditorError> {
+        if self.document.workspace_managed {
+            return Err(EditorError::WorkspaceManagedDocument);
+        }
+        self.stage_new_admitted(path)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn stage_new_admitted(&self, path: &Path) -> Result<StagedDocument, EditorError> {
         self.require_idle()?;
         let source = self
             .document
@@ -714,6 +868,7 @@ impl EditorSession {
     fn record_save(&mut self, path: &Path, digest: [u8; 32]) {
         self.document.path = Some(path.to_owned());
         self.document.baseline_hash = Some(digest);
+        self.document.saved_scene = Some(Arc::new(self.document.scene.clone()));
         self.saved_revision = Some(self.history.revision());
     }
 
@@ -756,6 +911,7 @@ impl EditorSession {
             }
         }
         scene.assets = assets;
+        self.advance_revision();
     }
 
     fn prune_selection(&mut self) {

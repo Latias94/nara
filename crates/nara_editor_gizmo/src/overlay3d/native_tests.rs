@@ -135,6 +135,112 @@ fn gizmos_dim_against_off_and_x4_depth_and_reuse_gpu_storage() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn spatial_diff_packets_use_reverse_z_and_stay_in_their_own_views() {
+    let gpu = gpu();
+    let world = World::new();
+    let extent = Extent2d::new(272, 112).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)
+        .unwrap()
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let root = RenderViewId::try_acquire().unwrap();
+    let first = ExtractedView {
+        id: root.subview(0),
+        camera_entity: Entity::PLACEHOLDER,
+        target: RenderTarget::Image(image.image()),
+        viewport: ViewportRect::new(8, 8, 128, 96).unwrap(),
+        mapping: wall_mapping().into(),
+        order: 0,
+        load: ViewLoadOp::Clear(Color::BLACK),
+    };
+    let second = ExtractedView {
+        id: root.subview(1),
+        viewport: ViewportRect::new(136, 8, 128, 96).unwrap(),
+        order: 1,
+        load: ViewLoadOp::Load,
+        ..first
+    };
+    let input = image_input(&world, image, [first, second]);
+    let (mut renderer, state) = renderer(&gpu, 1);
+    let segment = |row, color| {
+        (
+            world_at_pixel(first, 24.5, row, 0.5),
+            world_at_pixel(first, 120.5, row, 0.5),
+            color,
+        )
+    };
+    state.update_spatial_diffs([
+        (first.id, vec![segment(32.5, RED)]),
+        (second.id, vec![segment(32.5, GREEN)]),
+    ]);
+    let (from, to, color) = segment(64.5, BLUE);
+    state.update(OverlayFrame3d {
+        view: Some(second.id),
+        grid: None,
+        primitives: vec![OverlayPrimitive3d::Line {
+            from,
+            to,
+            stroke: OverlayStroke::new(color, 2.0),
+            depth: DepthMode3d::AlwaysOnTop,
+        }],
+    });
+
+    let (output, _) = renderer.render_to_image(&world, &input).unwrap();
+    let pixels = read(&gpu, output.native_texture().unwrap());
+    let at = |x, y| pixels[(y * extent.width + x) as usize];
+    for (front, behind, channel) in [(40, 104, 0), (168, 232, 1)] {
+        let mut expected = BLACK;
+        expected[channel] = 255;
+        assert_eq!(at(front, 32), expected);
+        let dimmed = at(behind, 32);
+        assert!((130..145).contains(&dimmed[channel]), "{dimmed:?}");
+        expected[channel] = dimmed[channel];
+        assert_eq!(dimmed, expected);
+    }
+    assert_eq!(at(40, 64), BLACK);
+    assert_eq!(at(168, 64), [0, 0, 255, 255]);
+    renderer.check_errors().unwrap();
+
+    if let Some(path) = std::env::var_os("NARA_SPATIAL_DIFF_READBACK_PPM") {
+        let mut ppm = format!("P6\n{} {}\n255\n", extent.width, extent.height).into_bytes();
+        for pixel in &pixels {
+            ppm.extend_from_slice(&pixel[..3]);
+        }
+        std::fs::write(path, ppm).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn large_static_spatial_diff_upload_is_retained_after_warmup() {
+    let gpu = gpu();
+    let world = World::new();
+    let (view, _, input) = scene(&world);
+    let (mut renderer, state) = renderer(&gpu, 1);
+    let segment = (Vec3::new(-0.2, 0.0, 0.5), Vec3::new(0.2, 0.0, 0.5), RED);
+    let count = MAX_POOLED_UPLOAD / (size_of::<Vertex>() * 6) + 1;
+    state.update_spatial_diffs([(view.id, vec![segment; count])]);
+    let (output, warm) = renderer.render_to_image(&world, &input).unwrap();
+    drop(output);
+    assert!(warm.work.created_buffer_calls > 0);
+    assert!(warm.work.issued_buffer_write_calls > 0);
+    wait(&gpu, warm.submission);
+    let unrelated = RenderViewId::try_acquire().unwrap();
+    for step in 0..3 {
+        state.update_spatial_diffs([
+            (view.id, vec![segment; count]),
+            (unrelated, vec![(Vec3::ZERO, Vec3::X * step as f32, BLUE)]),
+        ]);
+        let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+        drop(output);
+        assert_eq!(report.work.created_buffer_calls, 0);
+        assert_eq!(report.work.issued_buffer_write_calls, 0);
+        wait(&gpu, report.submission);
+    }
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn scene_debug_overlays_draw_against_off_and_x4_depth_and_reuse_gpu_storage() {
     let gpu = gpu();
     let world = World::new();
@@ -571,18 +677,21 @@ fn renderer_with_wall(gpu: &GpuContext, samples: u32) -> Renderer {
 fn scene(world: &World) -> (ExtractedView, Extent2d, RenderInput) {
     let extent = Extent2d::new(144, 112).unwrap();
     let viewport = ViewportRect::new(8, 8, 128, 96).unwrap();
-    let projection = directx::orthographic(-4.0, 4.0, -3.0, 3.0, 10.0, 0.1);
-    let camera = look_at_mat4(Vec3::new(0.0, 4.0, 4.0), Vec3::ZERO, Vec3::Y);
-    let mapping = ViewMapping3d::new(projection * camera).unwrap();
     let (view, input) = scene_input(
         world,
         extent,
         viewport,
-        mapping,
+        wall_mapping(),
         Color::BLACK,
         PostProcessMode::Disabled,
     );
     (view, extent, input)
+}
+
+fn wall_mapping() -> ViewMapping3d {
+    let projection = directx::orthographic(-4.0, 4.0, -3.0, 3.0, 10.0, 0.1);
+    let camera = look_at_mat4(Vec3::new(0.0, 4.0, 4.0), Vec3::ZERO, Vec3::Y);
+    ViewMapping3d::new(projection * camera).unwrap()
 }
 
 fn scene_input(
@@ -605,8 +714,18 @@ fn scene_input(
         order: 0,
         load: ViewLoadOp::Clear(clear),
     };
+    (view, image_input(world, image, [view]))
+}
+
+fn image_input(
+    world: &World,
+    image: RenderImagePacket,
+    extracted: impl IntoIterator<Item = ExtractedView>,
+) -> RenderInput {
     let mut views = ExtractedViews::default();
-    views.push(view);
+    for view in extracted {
+        views.push(view);
+    }
     let packet = build_image_render_frame_packet(
         RenderFrameSourceGeneration::try_acquire().unwrap(),
         1,
@@ -615,7 +734,7 @@ fn scene_input(
     )
     .unwrap()
     .unwrap();
-    (view, RenderInput::capture(world, packet))
+    RenderInput::capture(world, packet)
 }
 
 fn world_at_pixel(view: ExtractedView, x: f32, y: f32, depth: f32) -> Vec3 {
@@ -784,7 +903,11 @@ impl RenderViewPass for WallPass {
                     depth_slice: None,
                     resolve_target: msaa.then_some(color.view),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: if msaa || matches!(view.load, ViewLoadOp::Clear(_)) {
+                            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
                         store: if msaa {
                             wgpu::StoreOp::Discard
                         } else {

@@ -4,11 +4,13 @@ use nara_scene::authoring::{SceneDocument, SceneEntity};
 
 use super::{EditorGesture, RowSlot, ScenePatch, SceneProjection};
 
+#[derive(Clone)]
 pub(super) struct ActiveGesture {
     pub(super) owner: EditorGesture,
     baseline: GestureBaseline,
 }
 
+#[derive(Clone)]
 enum GestureBaseline {
     Rows(BTreeMap<RowSlot, SceneEntity>),
     Document {

@@ -1,0 +1,608 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use nara_core::{AssetId, DocumentId, EntityUuid};
+#[cfg(any(unix, windows))]
+use nara_reflect::ComponentValue;
+use nara_scene::authoring::{SceneDocument, prefab::PrefabOverridePath};
+
+use super::{
+    DocumentRevision, EditorCommand, EditorError, EditorGesture, EditorSession,
+    PrefabFieldOverride, ScenePatch, SceneProjection, history::HistoryPair,
+};
+use crate::SelectionState;
+
+mod replay;
+#[cfg(any(unix, windows))]
+mod save;
+
+/// Workspace-local identity shared by the two history entries of one prefab apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PairedTransactionId(DocumentRevision);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairedHistoryBlockReason {
+    PartnerNotOpen,
+    GestureActive,
+    CursorNotAtBoundary,
+    WouldDiscardPartnerBoundary,
+}
+
+#[derive(Clone)]
+struct ApplyTarget {
+    scene: DocumentId,
+    source: DocumentId,
+    asset: AssetId,
+    instance: EntityUuid,
+    path: PrefabOverridePath,
+}
+
+/// A read-only confirmation preview. Passing it to `confirm_prefab_apply` revalidates every tab.
+pub struct PrefabApplyPlan {
+    workspace: DocumentRevision,
+    target: ApplyTarget,
+    edit: PrefabFieldOverride,
+    revisions: BTreeMap<DocumentId, DocumentRevision>,
+    source_after: SceneDocument,
+    scene_after: SceneDocument,
+}
+
+impl PrefabApplyPlan {
+    pub fn prefab_id(&self) -> AssetId {
+        self.target.asset
+    }
+
+    pub fn instance(&self) -> EntityUuid {
+        self.target.instance
+    }
+
+    pub fn override_path(&self) -> &PrefabOverridePath {
+        &self.target.path
+    }
+
+    pub fn source_after(&self) -> &SceneDocument {
+        &self.source_after
+    }
+
+    pub fn scene_after(&self) -> &SceneDocument {
+        &self.scene_after
+    }
+}
+
+type Library = BTreeMap<AssetId, SceneDocument>;
+type Projections = BTreeMap<DocumentId, (Library, SceneProjection)>;
+
+/// Owns open sessions so no caller can advance one side of a paired history or bypass save order.
+pub struct PrefabApplyWorkspace {
+    identity: DocumentRevision,
+    sessions: BTreeMap<DocumentId, EditorSession>,
+    sources: BTreeMap<AssetId, DocumentId>,
+    pairs: BTreeMap<PairedTransactionId, ApplyTarget>,
+    #[cfg(any(unix, windows))]
+    obligations: BTreeMap<(DocumentId, EntityUuid, PrefabOverridePath), ApplyTarget>,
+}
+
+impl Default for PrefabApplyWorkspace {
+    fn default() -> Self {
+        Self {
+            identity: DocumentRevision::fresh(),
+            sessions: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            pairs: BTreeMap::new(),
+            #[cfg(any(unix, windows))]
+            obligations: BTreeMap::new(),
+        }
+    }
+}
+
+impl PrefabApplyWorkspace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn open_scene(&mut self, mut session: EditorSession) -> Result<DocumentId, EditorError> {
+        self.require_idle()?;
+        let document = self.check_new(&session)?;
+        session.document.workspace_managed = true;
+        let projections = self.validate(&self.sources, &[(document, &session)], None, true)?;
+        self.publish([(document, session)], projections);
+        Ok(document)
+    }
+
+    pub fn open_prefab(
+        &mut self,
+        asset: AssetId,
+        mut session: EditorSession,
+    ) -> Result<DocumentId, EditorError> {
+        self.require_idle()?;
+        let document = self.check_new(&session)?;
+        if self.sources.contains_key(&asset) {
+            return Err(EditorError::PrefabAlreadyOpen(asset));
+        }
+        session.document.workspace_managed = true;
+        let mut sources = self.sources.clone();
+        sources.insert(asset, document);
+        let projections = self.validate(&sources, &[(document, &session)], None, true)?;
+        self.sources = sources;
+        self.publish([(document, session)], projections);
+        Ok(document)
+    }
+
+    fn check_new(&self, session: &EditorSession) -> Result<DocumentId, EditorError> {
+        session.require_idle()?;
+        let id = session.document.scene.id;
+        if self.sessions.contains_key(&id) {
+            return Err(EditorError::DocumentAlreadyOpen(id));
+        }
+        if let Some(pair) = session.history.entries.iter().find_map(|entry| entry.pair) {
+            return Err(EditorError::PairedHistoryBlocked {
+                transaction: pair.transaction,
+                blocking_doc: pair.partner,
+                reason: PairedHistoryBlockReason::PartnerNotOpen,
+            });
+        }
+        Ok(id)
+    }
+
+    pub fn session(&self, document: DocumentId) -> Result<&EditorSession, EditorError> {
+        self.sessions
+            .get(&document)
+            .ok_or(EditorError::DocumentNotOpen(document))
+    }
+
+    fn session_mut(&mut self, document: DocumentId) -> Result<&mut EditorSession, EditorError> {
+        self.sessions
+            .get_mut(&document)
+            .ok_or(EditorError::DocumentNotOpen(document))
+    }
+
+    pub fn selection_mut(
+        &mut self,
+        document: DocumentId,
+    ) -> Result<&mut SelectionState, EditorError> {
+        Ok(self.session_mut(document)?.selection_mut())
+    }
+
+    pub fn apply(
+        &mut self,
+        document: DocumentId,
+        command: EditorCommand,
+    ) -> Result<bool, EditorError> {
+        self.edit_local(document, |session| session.apply(command))
+    }
+
+    pub fn commit_spatial_proposals(
+        &mut self,
+        batch: &crate::spatial_ai::SpatialProposalBatch,
+    ) -> Result<bool, EditorError> {
+        self.edit_local(batch.document, |session| batch.commit(session))
+    }
+
+    pub fn undo(&mut self, document: DocumentId) -> Result<bool, EditorError> {
+        self.step_history(document, false)
+    }
+
+    pub fn redo(&mut self, document: DocumentId) -> Result<bool, EditorError> {
+        self.step_history(document, true)
+    }
+
+    pub fn begin_gesture(&mut self, document: DocumentId) -> Result<EditorGesture, EditorError> {
+        self.require_idle()?;
+        self.session_mut(document)?.begin_gesture()
+    }
+
+    pub fn apply_gesture(
+        &mut self,
+        document: DocumentId,
+        gesture: &EditorGesture,
+        command: EditorCommand,
+    ) -> Result<bool, EditorError> {
+        let mut staged = self.session(document)?.stage_edit();
+        if !staged.apply_gesture(gesture, command)? {
+            return Ok(false);
+        }
+        let projections = self.validate(&self.sources, &[(document, &staged)], None, false)?;
+        self.publish([(document, staged)], projections);
+        Ok(true)
+    }
+
+    pub fn end_gesture(
+        &mut self,
+        document: DocumentId,
+        gesture: &EditorGesture,
+    ) -> Result<bool, EditorError> {
+        let local = self.session(document)?;
+        let mut staged = local.stage_edit();
+        let changed = staged.end_gesture(gesture);
+        if !changed {
+            if local.owns_gesture(gesture) {
+                self.sessions.insert(document, staged);
+            }
+            return Ok(false);
+        }
+        self.check_pair_insertion(&[local])?;
+        let projections = self.validate(&self.sources, &[(document, &staged)], None, true)?;
+        self.publish([(document, staged)], projections);
+        Ok(true)
+    }
+
+    pub fn cancel_gesture(
+        &mut self,
+        document: DocumentId,
+        gesture: &EditorGesture,
+    ) -> Result<bool, EditorError> {
+        let mut staged = self.session(document)?.stage_edit();
+        if !staged.cancel_gesture(gesture) {
+            return Ok(false);
+        }
+        let projections = self.validate(&self.sources, &[(document, &staged)], None, true)?;
+        self.publish([(document, staged)], projections);
+        Ok(true)
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn reload_document(&mut self, document: DocumentId) -> Result<bool, EditorError> {
+        self.require_idle()?;
+        let local = self.session(document)?;
+        let path = local.document.path().ok_or(EditorError::NoPath)?;
+        let disk = super::EditorDocument::open_for_reload(
+            path.to_owned(),
+            local.registry.catalog().components(),
+        )?;
+        if disk.scene.id != document {
+            return Err(EditorError::ReloadedDocumentId);
+        }
+        let mut staged = local.stage_edit();
+        let changed = disk.baseline_hash != local.document.baseline_hash;
+        if !changed {
+            return Ok(false);
+        }
+        self.validate_saved_reload(document, &disk.scene)?;
+        let authored_changed = !local.is_dirty() && disk.scene != local.document.scene;
+        if authored_changed {
+            self.check_has_no_pair(document)?;
+            staged.history.rebase_redo(&disk.scene);
+            staged
+                .history
+                .insert_before_redo(ScenePatch::between(&local.document.scene, &disk.scene));
+            staged.document.scene = disk.scene;
+            staged.saved_revision = Some(staged.history.revision());
+            staged.advance_revision();
+        }
+        staged.document.baseline_hash = disk.baseline_hash;
+        staged.document.saved_scene = disk.saved_scene;
+        let projections = self.validate(
+            &self.sources,
+            &[(document, &staged)],
+            None,
+            authored_changed,
+        )?;
+        self.publish([(document, staged)], projections);
+        self.prune_records();
+        Ok(true)
+    }
+
+    /// Closes an unpaired tab. A closed prefab reverts to its saved definition in consumers.
+    pub fn close_document(&mut self, document: DocumentId) -> Result<(), EditorError> {
+        self.require_idle()?;
+        self.check_has_no_pair(document)?;
+        #[cfg(any(unix, windows))]
+        if self
+            .obligations
+            .values()
+            .any(|target| target.scene == document || target.source == document)
+        {
+            return Err(EditorError::WorkspaceManagedDocument);
+        }
+        let projections = self.validate(&self.sources, &[], Some(document), true)?;
+        self.sessions.remove(&document);
+        self.sources.retain(|_, id| *id != document);
+        self.publish([], projections);
+        Ok(())
+    }
+
+    fn check_has_no_pair(&self, document: DocumentId) -> Result<(), EditorError> {
+        if let Some(pair) = self
+            .session(document)?
+            .history
+            .entries
+            .iter()
+            .find_map(|entry| entry.pair)
+        {
+            return Err(EditorError::PairedHistoryBlocked {
+                transaction: pair.transaction,
+                blocking_doc: pair.partner,
+                reason: PairedHistoryBlockReason::WouldDiscardPartnerBoundary,
+            });
+        }
+        Ok(())
+    }
+
+    fn require_idle(&self) -> Result<(), EditorError> {
+        self.sessions
+            .values()
+            .try_for_each(EditorSession::require_idle)
+    }
+
+    pub fn prepare_prefab_apply(
+        &self,
+        scene: DocumentId,
+        edit: &PrefabFieldOverride,
+    ) -> Result<PrefabApplyPlan, EditorError> {
+        let asset = edit.prefab_id();
+        let source = *self
+            .sources
+            .get(&asset)
+            .ok_or(EditorError::MissingPrefab(asset))?;
+        let scene_session = self.session(scene)?;
+        if self.sources.values().any(|source| *source == scene) {
+            return Err(EditorError::StalePrefabOverride);
+        }
+        let source_session = self.session(source)?;
+        self.require_idle()?;
+        self.check_pair_insertion(&[source_session, scene_session])?;
+        let prepared = scene_session.prepare_override(edit)?;
+        let component = prepared.path.component();
+        if source_session.registry.editable(component)?
+            != scene_session.registry.editable(component)?
+        {
+            return Err(EditorError::ReadOnlyComponent(component.clone()));
+        }
+        let plan = PrefabApplyPlan {
+            workspace: self.identity,
+            target: ApplyTarget {
+                scene,
+                source,
+                asset,
+                instance: edit.instance,
+                path: prepared.path,
+            },
+            edit: edit.clone(),
+            revisions: self.revisions(),
+            source_after: prepared.upstream,
+            scene_after: prepared.scene,
+        };
+        self.stage_apply(&plan, PairedTransactionId(DocumentRevision::fresh()))?;
+        self.check_baselines()?;
+        Ok(plan)
+    }
+
+    pub fn confirm_prefab_apply(
+        &mut self,
+        plan: PrefabApplyPlan,
+    ) -> Result<PairedTransactionId, EditorError> {
+        if plan.workspace != self.identity
+            || plan.revisions != self.revisions()
+            || self.sources.get(&plan.target.asset) != Some(&plan.target.source)
+            || self.sources.values().any(|id| *id == plan.target.scene)
+        {
+            return Err(EditorError::StalePrefabApplyPlan);
+        }
+        let ApplyTarget { scene, source, .. } = plan.target;
+        self.require_idle()?;
+        self.check_pair_insertion(&[self.session(source)?, self.session(scene)?])?;
+        let prepared = self.session(scene)?.prepare_override(&plan.edit)?;
+        if prepared.upstream != plan.source_after || prepared.scene != plan.scene_after {
+            return Err(EditorError::StalePrefabApplyPlan);
+        }
+        let transaction = PairedTransactionId(DocumentRevision::fresh());
+        let (staged, projections) = self.stage_apply(&plan, transaction)?;
+        self.check_baselines()?;
+        #[cfg(any(unix, windows))]
+        self.record_obligation(&plan.target);
+        self.pairs.insert(transaction, plan.target);
+        self.publish(staged, projections);
+        self.prune_records();
+        Ok(transaction)
+    }
+
+    fn stage_apply(
+        &self,
+        plan: &PrefabApplyPlan,
+        transaction: PairedTransactionId,
+    ) -> Result<([(DocumentId, EditorSession); 2], Projections), EditorError> {
+        let ApplyTarget { source, scene, .. } = plan.target;
+        let stage = |document, partner, after: &SceneDocument| {
+            let mut session = self.sessions[&document].stage_edit();
+            let patch = ScenePatch::between(&session.document.scene, after);
+            session.history.push_paired(
+                patch,
+                HistoryPair {
+                    transaction,
+                    partner,
+                },
+            );
+            session.document.scene.clone_from(after);
+            session.advance_revision();
+            (document, session)
+        };
+        let staged = [
+            stage(source, scene, &plan.source_after),
+            stage(scene, source, &plan.scene_after),
+        ];
+        let replacements = staged.each_ref().map(|(id, session)| (*id, session));
+        let projections = self.validate(&self.sources, &replacements, None, true)?;
+        #[cfg(any(unix, windows))]
+        self.reject_save_cycles(&replacements, &plan.target)?;
+        Ok((staged, projections))
+    }
+
+    fn revisions(&self) -> BTreeMap<DocumentId, DocumentRevision> {
+        self.sessions
+            .iter()
+            .map(|(&id, session)| (id, session.revision()))
+            .collect()
+    }
+
+    fn check_pair_insertion(&self, participants: &[&EditorSession]) -> Result<(), EditorError> {
+        for session in participants {
+            for pair in session.history.pairs_discarded_by_push() {
+                let removed_together = participants.iter().any(|partner| {
+                    partner.document.scene.id == pair.partner
+                        && partner
+                            .history
+                            .pairs_discarded_by_push()
+                            .any(|other| other.transaction == pair.transaction)
+                });
+                if removed_together {
+                    continue;
+                }
+                if self.sessions.get(&pair.partner).is_some_and(|partner| {
+                    partner.history.entries.iter().any(|entry| {
+                        entry
+                            .pair
+                            .is_some_and(|entry| entry.transaction == pair.transaction)
+                    })
+                }) {
+                    return Err(EditorError::PairedHistoryBlocked {
+                        transaction: pair.transaction,
+                        blocking_doc: pair.partner,
+                        reason: PairedHistoryBlockReason::WouldDiscardPartnerBoundary,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn edit_local(
+        &mut self,
+        document: DocumentId,
+        edit: impl FnOnce(&mut EditorSession) -> Result<bool, EditorError>,
+    ) -> Result<bool, EditorError> {
+        self.require_idle()?;
+        let local = self.session(document)?;
+        let is_source = self.sources.values().any(|id| *id == document);
+        if !is_source && local.history.pairs_discarded_by_push().next().is_none() {
+            return edit(self.session_mut(document)?);
+        }
+        let mut staged = local.stage_edit();
+        if !edit(&mut staged)? {
+            return Ok(false);
+        }
+        if local
+            .history
+            .entries
+            .iter()
+            .filter_map(|entry| entry.pair)
+            .any(|pair| {
+                !staged.history.entries.iter().any(|entry| {
+                    entry
+                        .pair
+                        .is_some_and(|retained| retained.transaction == pair.transaction)
+                })
+            })
+        {
+            self.check_pair_insertion(&[local])?;
+        }
+        let projections = if is_source {
+            self.validate(&self.sources, &[(document, &staged)], None, true)?
+        } else {
+            BTreeMap::new()
+        };
+        self.publish([(document, staged)], projections);
+        Ok(true)
+    }
+
+    fn step_history(&mut self, document: DocumentId, forward: bool) -> Result<bool, EditorError> {
+        let local = self.session(document)?;
+        local.require_idle()?;
+        let Some(index) = local.history_index(forward) else {
+            return Ok(false);
+        };
+        let Some(pair) = local.history.entries[index].pair else {
+            return self.edit_local(document, |session| session.step_history(forward));
+        };
+        let blocked = |reason| EditorError::PairedHistoryBlocked {
+            transaction: pair.transaction,
+            blocking_doc: pair.partner,
+            reason,
+        };
+        let partner = self
+            .sessions
+            .get(&pair.partner)
+            .ok_or_else(|| blocked(PairedHistoryBlockReason::PartnerNotOpen))?;
+        if partner.gesture_active() {
+            return Err(blocked(PairedHistoryBlockReason::GestureActive));
+        }
+        let partner_index = partner
+            .history_index(forward)
+            .filter(|&index| {
+                partner.history.entries[index].pair.is_some_and(|entry| {
+                    entry.transaction == pair.transaction && entry.partner == document
+                })
+            })
+            .ok_or_else(|| blocked(PairedHistoryBlockReason::CursorNotAtBoundary))?;
+        self.require_idle()?;
+        let stage = |session: &EditorSession, index: usize| {
+            let mut staged = session.stage_edit();
+            session.history.entries[index]
+                .patch
+                .apply(&mut staged.document.scene, forward);
+            staged.history.cursor = index + usize::from(forward);
+            staged.advance_revision();
+            (staged.document.scene.id, staged)
+        };
+        let staged = [stage(local, index), stage(partner, partner_index)];
+        let replacements = staged.each_ref().map(|(id, session)| (*id, session));
+        let projections = self.validate(&self.sources, &replacements, None, true)?;
+        self.check_baselines()?;
+        #[cfg(any(unix, windows))]
+        {
+            let target = self.pairs[&pair.transaction].clone();
+            self.reject_save_cycles(&replacements, &target)?;
+            self.record_obligation(&target);
+        }
+        self.publish(staged, projections);
+        self.prune_records();
+        Ok(true)
+    }
+
+    fn publish(
+        &mut self,
+        replacements: impl IntoIterator<Item = (DocumentId, EditorSession)>,
+        projections: Projections,
+    ) {
+        self.sessions.extend(replacements);
+        for (id, (library, projection)) in projections {
+            let session = self
+                .sessions
+                .get_mut(&id)
+                .expect("prevalidated open document");
+            session.prefabs = library;
+            if session.projection != projection {
+                session.projection = projection;
+                session.advance_revision();
+                session.prune_selection();
+            }
+        }
+    }
+
+    fn prune_records(&mut self) {
+        let reachable: BTreeSet<_> = self
+            .sessions
+            .values()
+            .flat_map(|session| &session.history.entries)
+            .filter_map(|entry| Some(entry.pair?.transaction))
+            .collect();
+        self.pairs.retain(|id, _| reachable.contains(id));
+        #[cfg(any(unix, windows))]
+        self.prune_obligations();
+    }
+
+    fn check_baselines(&self) -> Result<(), EditorError> {
+        #[cfg(any(unix, windows))]
+        for session in self.sessions.values() {
+            save::check_baseline(session)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn save_prerequisites(&self, document: DocumentId) -> Result<Vec<DocumentId>, EditorError> {
+        self.session(document)?;
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests;

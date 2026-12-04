@@ -606,6 +606,7 @@ fn inherited_root_and_nested_field_edits_revert_and_undo_as_sparse_overrides() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn applying_an_override_validates_every_instance_before_publishing() {
     let component = ComponentTypeId::new("example.Inventory");
     let field = ComponentFieldPath::from_fields(["slots"]);
@@ -718,6 +719,7 @@ fn applying_an_override_validates_every_instance_before_publishing() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn dynamic_locator_maps_do_not_create_or_copy_asset_hints_when_applying_overrides() {
     use nara_asset::{AssetProductRef, AssetRef};
     use nara_reflect::encode_asset_reference_value;

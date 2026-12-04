@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 use nara_core::{Diagnostic, DiagnosticSeverity, EntityUuid};
 use nara_scene::authoring::SceneDocument;
@@ -95,7 +98,7 @@ pub struct HierarchyRow {
 
 #[derive(Debug, Clone, Default)]
 pub struct HierarchyModel {
-    collapsed: BTreeSet<EntityUuid>,
+    collapsed: Arc<BTreeSet<EntityUuid>>,
 }
 
 impl HierarchyModel {
@@ -104,8 +107,9 @@ impl HierarchyModel {
     }
 
     pub fn toggle(&mut self, entity: EntityUuid) {
-        if !self.collapsed.remove(&entity) {
-            self.collapsed.insert(entity);
+        let collapsed = Arc::make_mut(&mut self.collapsed);
+        if !collapsed.remove(&entity) {
+            collapsed.insert(entity);
         }
     }
 

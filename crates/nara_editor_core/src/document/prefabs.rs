@@ -31,6 +31,12 @@ pub struct PrefabFieldOverride {
     pub raw: RawRon,
 }
 
+impl PrefabFieldOverride {
+    pub fn prefab_id(&self) -> AssetId {
+        self.asset
+    }
+}
+
 impl EditorSession {
     pub fn prefab_sources(&self) -> &BTreeMap<AssetId, SceneDocument> {
         &self.prefabs
@@ -98,12 +104,48 @@ impl EditorSession {
     /// Call after explicit user confirmation. The publisher runs only after both edited
     /// documents and the resulting scene expansion have been validated. Local Undo restores
     /// the override in this scene. The upstream file is a separate saved edit.
+    #[deprecated(note = "use PrefabApplyWorkspace for paired reversible Prefab Apply")]
     pub fn apply_to_prefab<E: std::fmt::Display>(
         &mut self,
         edit: &PrefabFieldOverride,
         publish: impl FnOnce(AssetId, &SceneDocument, &SceneDocument) -> Result<(), E>,
     ) -> Result<bool, EditorError> {
+        if self.document.workspace_managed {
+            return Err(EditorError::WorkspaceManagedDocument);
+        }
         self.require_idle()?;
+        let PreparedOverride {
+            upstream,
+            scene: after,
+            library,
+            projection,
+            ..
+        } = self.prepare_override(edit)?;
+        let mut previous = self.document.scene.clone();
+        for entry in self.history.entries[..self.history.cursor].iter().rev() {
+            entry.patch.apply(&mut previous, false);
+            expand(&previous, &library, &self.registry)
+                .map_err(|error| EditorError::PrefabHistoryWouldBreak(Box::new(error)))?;
+        }
+        let original = &self.prefabs[&edit.asset];
+        publish(edit.asset, original, &upstream).map_err(|error| EditorError::PublishPrefab {
+            asset: edit.asset,
+            message: error.to_string(),
+        })?;
+        self.history
+            .push(ScenePatch::between(&self.document.scene, &after));
+        self.document.scene = after;
+        self.prefabs = library;
+        self.projection = SceneProjection::admitted(projection);
+        self.advance_revision();
+        self.prune_selection();
+        Ok(true)
+    }
+
+    pub(super) fn prepare_override(
+        &self,
+        edit: &PrefabFieldOverride,
+    ) -> Result<PreparedOverride, EditorError> {
         let path = self.editable_override(edit)?;
         let schema = self.registry.editable(path.component())?;
         let instance = matching_override(&self.document.scene, edit)?;
@@ -225,24 +267,22 @@ impl EditorSession {
         {
             return Err(EditorError::PrefabApplyChangedValue);
         }
-        let mut previous = self.document.scene.clone();
-        for entry in self.history.entries[..self.history.cursor].iter().rev() {
-            entry.patch.apply(&mut previous, false);
-            expand(&previous, &library, &self.registry)
-                .map_err(|error| EditorError::PrefabHistoryWouldBreak(Box::new(error)))?;
-        }
-        publish(id, original, &upstream).map_err(|error| EditorError::PublishPrefab {
-            asset: id,
-            message: error.to_string(),
-        })?;
-        self.history
-            .push(ScenePatch::between(&self.document.scene, &after));
-        self.document.scene = after;
-        self.prefabs = library;
-        self.projection = SceneProjection::admitted(preview);
-        self.prune_selection();
-        Ok(true)
+        Ok(PreparedOverride {
+            upstream,
+            scene: after,
+            library,
+            projection: preview,
+            path,
+        })
     }
+}
+
+pub(super) struct PreparedOverride {
+    pub(super) upstream: SceneDocument,
+    pub(super) scene: SceneDocument,
+    library: Library,
+    projection: Option<Arc<ExpandedScene>>,
+    pub(super) path: PrefabOverridePath,
 }
 
 pub(super) fn expand(
@@ -347,6 +387,7 @@ pub(super) fn set_field(
             changed.set_path(path, value.clone())?;
             check_read_only_fields(schema, current, &changed)?;
             validate_component_value(schema, &changed)?;
+            super::edits::validate_compact_assets(schema, &changed)?;
             store_inherited_field(scene, registry, expanded, entity, schema, path, value)
         }
     }
@@ -570,6 +611,7 @@ fn set_record_field(
     replacement.set_path(path, value.clone())?;
     check_read_only_fields(schema, current, &replacement)?;
     validate_component_value(schema, &replacement)?;
+    super::edits::validate_compact_assets(schema, &replacement)?;
     *record = SceneComponent::known(record.version(), replacement);
     Ok(())
 }

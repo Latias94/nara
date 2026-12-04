@@ -212,8 +212,8 @@ fn grid_plane(mapping: ViewMapping3d, viewport: ViewportRect, center: Vec2) -> O
     plane.into_iter().all(Vec4::is_finite).then_some(plane)
 }
 
-pub(super) fn collect(
-    primitives: &[OverlayPrimitive3d],
+pub(super) fn collect<'a>(
+    primitives: impl Iterator<Item = &'a OverlayPrimitive3d> + Clone,
     world_to_clip: Mat4,
     viewport: ViewportRect,
     vertices: &mut Vec<Vertex>,
@@ -229,7 +229,7 @@ pub(super) fn collect(
     };
     [0, 1, 2].map(|batch| {
         let start = geometry.vertices.len();
-        for &primitive in primitives {
+        for &primitive in primitives.clone() {
             let (group, dim_alpha) = match primitive.depth() {
                 DepthMode3d::DepthTested => (0, 0.0),
                 DepthMode3d::DepthDimmed {
@@ -614,7 +614,7 @@ mod tests {
         let view = projection * Mat4::from_translation(Vec3::new(0.02, 0.01, 0.0));
         let viewport = ViewportRect::new(0, 0, 128, 96).unwrap();
         let mut vertices = Vec::new();
-        let [tested, _, _] = collect(&[primitive], view, viewport, &mut vertices);
+        let [tested, _, _] = collect([primitive].iter(), view, viewport, &mut vertices);
         assert_eq!(tested.len(), 12 * 6);
         assert!(vertices.iter().any(|vertex| vertex.clip[2].abs() < 1.0e-6));
         assert!(
@@ -622,5 +622,40 @@ mod tests {
                 .iter()
                 .any(|vertex| (vertex.clip[2] - 1.0).abs() < 1.0e-6)
         );
+    }
+
+    #[test]
+    fn spatial_diff_segment_tessellates_in_the_dimmed_batch_at_its_original_depth() {
+        use super::super::{OverlayState3d, RenderViewId};
+
+        let state = OverlayState3d::default();
+        let view = RenderViewId::try_acquire().unwrap();
+        let from = Vec3::new(-0.5, 0.0, 0.75);
+        let to = Vec3::new(0.5, 0.0, 0.25);
+        let color = Color::rgba(0.5, 1.0, 0.25, 0.5);
+        state.update_spatial_diffs([(view, vec![(from, to, color), (from, from, color)])]);
+
+        let snapshot = state.snapshot();
+        let viewport = ViewportRect::new(0, 0, 128, 96).unwrap();
+        let mut vertices = Vec::new();
+        let batches = collect(
+            snapshot.spatial_diffs_for(view).iter(),
+            Mat4::IDENTITY,
+            viewport,
+            &mut vertices,
+        );
+        assert_eq!(batches, [0..0, 0..6, 6..6]);
+        let [first, second, third, ..] = vertices.as_slice() else {
+            panic!("expected a tessellated line");
+        };
+        let half_width = 1.5 / 48.0;
+        assert_eq!(first.clip, [from.x, -half_width, from.z, 1.0]);
+        assert_eq!(second.clip, [to.x, -half_width, to.z, 1.0]);
+        assert_eq!(third.clip, [to.x, half_width, to.z, 1.0]);
+        assert!(vertices.iter().all(|vertex| {
+            vertex.color == [0.25, 0.5, 0.125, 0.5]
+                && vertex.dim_alpha == 0.25
+                && vertex.edge[1] == 2.0
+        }));
     }
 }

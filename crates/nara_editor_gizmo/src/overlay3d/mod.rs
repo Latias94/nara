@@ -8,7 +8,10 @@ mod pipeline;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod native_tests;
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use nara_core::{Color, Mat4, Quat, Vec3};
 use nara_render_core::{
@@ -148,21 +151,110 @@ pub struct OverlayFrame3d {
     pub primitives: Vec<OverlayPrimitive3d>,
 }
 
+#[derive(Clone, Default)]
+struct OverlaySnapshot3d {
+    frame: Arc<OverlayFrame3d>,
+    spatial_diffs: Arc<SpatialDiffs>,
+}
+
+impl OverlaySnapshot3d {
+    fn spatial_diffs_for(&self, view: RenderViewId) -> &[OverlayPrimitive3d] {
+        self.spatial_diffs
+            .views
+            .get(&view)
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+#[derive(Default)]
+struct SpatialDiffs {
+    generation: u64,
+    views: HashMap<RenderViewId, Vec<OverlayPrimitive3d>>,
+}
+
+#[derive(Default)]
+struct OverlayPublisher {
+    current: Mutex<OverlaySnapshot3d>,
+    recyclable: Mutex<Arc<SpatialDiffs>>,
+}
+
 /// Publisher for immutable 3D overlay snapshots. The caller schedules a render after updating.
 #[derive(Clone, Default)]
-pub struct OverlayState3d(Arc<Mutex<Arc<OverlayFrame3d>>>);
+pub struct OverlayState3d(Arc<OverlayPublisher>);
 
 impl OverlayState3d {
+    /// Replaces the regular overlay frame without changing the spatial diff packets.
     pub fn update(&self, frame: OverlayFrame3d) {
         let previous = std::mem::replace(
-            &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut self
+                .0
+                .current
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .frame,
             Arc::new(frame),
         );
         drop(previous);
     }
 
-    fn snapshot(&self) -> Arc<OverlayFrame3d> {
-        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    /// Atomically replaces all spatial diff lines without changing the regular overlay frame.
+    /// Packets for the same exact view append in input order. An empty input clears all diffs.
+    /// Lines use two physical pixels and a quarter of their original alpha when occluded.
+    pub fn update_spatial_diffs(
+        &self,
+        packets: impl IntoIterator<Item = (RenderViewId, Vec<(Vec3, Vec3, Color)>)>,
+    ) {
+        let mut recyclable = self
+            .0
+            .recyclable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut packets = packets
+            .into_iter()
+            .filter(|(_, lines)| !lines.is_empty())
+            .peekable();
+        if packets.peek().is_none() && self.snapshot().spatial_diffs.views.is_empty() {
+            return;
+        }
+        if Arc::get_mut(&mut recyclable).is_none() {
+            *recyclable = Arc::default();
+        }
+        let staged = Arc::get_mut(&mut recyclable).expect("exclusive staging buffer");
+        for primitives in staged.views.values_mut() {
+            primitives.clear();
+        }
+        for (view, lines) in packets {
+            let primitives = staged.views.entry(view).or_default();
+            primitives.extend(lines.into_iter().map(|(from, to, color)| {
+                OverlayPrimitive3d::Line {
+                    from,
+                    to,
+                    stroke: OverlayStroke::new(color, 2.0),
+                    depth: DepthMode3d::DepthDimmed {
+                        occluded_alpha_scale: 0.25,
+                    },
+                }
+            }));
+        }
+        staged.views.retain(|_, primitives| !primitives.is_empty());
+        let current = self.snapshot();
+        if staged.views != current.spatial_diffs.views {
+            staged.generation = current.spatial_diffs.generation.wrapping_add(1);
+            let mut current = self
+                .0
+                .current
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::swap(&mut current.spatial_diffs, &mut recyclable);
+        }
+    }
+
+    fn snapshot(&self) -> OverlaySnapshot3d {
+        self.0
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -170,9 +262,76 @@ impl OverlayState3d {
 /// A custom view without a depth attachment draws all its primitives unoccluded.
 pub struct EditorOverlay3dPass {
     state: OverlayState3d,
-    frame: Arc<OverlayFrame3d>,
+    snapshot: OverlaySnapshot3d,
     vertices: Vec<Vertex>,
     pipelines: Option<PipelineCache>,
+    retained_diffs: HashMap<RenderViewId, RetainedDiff>,
+}
+
+const MAX_POOLED_UPLOAD: usize = 32 * 1024 * 1024;
+
+struct RetainedDiff {
+    world_to_clip: Mat4,
+    viewport: ViewportRect,
+    buffer: wgpu::Buffer,
+    count: u32,
+}
+
+fn spatial_upload(
+    context: &mut RenderPassContext<'_>,
+    retained: &mut HashMap<RenderViewId, RetainedDiff>,
+    view: RenderViewId,
+    diffs: &[OverlayPrimitive3d],
+    world_to_clip: Mat4,
+    viewport: ViewportRect,
+    vertices: &mut Vec<Vertex>,
+) -> Result<Option<(wgpu::Buffer, u32)>, WgpuRenderError> {
+    if diffs.is_empty() {
+        return Ok(None);
+    }
+    if let Some(cached) = retained.get(&view)
+        && cached.world_to_clip == world_to_clip
+        && cached.viewport == viewport
+    {
+        return Ok(Some((cached.buffer.clone(), cached.count)));
+    }
+    geometry::collect(diffs.iter(), world_to_clip, viewport, vertices);
+    let count = u32::try_from(vertices.len())
+        .map_err(|_| WgpuRenderError::Capacity("editor spatial diff vertices"))?;
+    if count == 0 {
+        retained.remove(&view);
+        return Ok(None);
+    }
+    let bytes = bytemuck::cast_slice(vertices);
+    let label = "nara_editor_spatial_diff_vertices";
+    if bytes.len() <= MAX_POOLED_UPLOAD {
+        retained.remove(&view);
+        return Ok(Some((
+            context.upload_buffer(label, wgpu::BufferUsages::VERTEX, bytes)?,
+            count,
+        )));
+    }
+    let size = bytes.len() as u64;
+    if size > context.device.limits().max_buffer_size {
+        return Err(WgpuRenderError::Capacity("editor spatial diff buffer"));
+    }
+    let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    context.write_buffer(&buffer, 0, bytes);
+    retained.insert(
+        view,
+        RetainedDiff {
+            world_to_clip,
+            viewport,
+            buffer: buffer.clone(),
+            count,
+        },
+    );
+    Ok(Some((buffer, count)))
 }
 
 impl EditorOverlay3dPass {
@@ -193,17 +352,24 @@ impl EditorOverlay3dPass {
     #[must_use]
     pub fn with_state(state: OverlayState3d) -> Self {
         Self {
-            frame: state.snapshot(),
+            snapshot: state.snapshot(),
             state,
             vertices: Vec::new(),
             pipelines: None,
+            retained_diffs: HashMap::new(),
         }
     }
 }
 
 impl RenderPass for EditorOverlay3dPass {
     fn begin_frame(&mut self) {
-        self.frame = self.state.snapshot();
+        let snapshot = self.state.snapshot();
+        if snapshot.spatial_diffs.generation != self.snapshot.spatial_diffs.generation {
+            self.retained_diffs.retain(|&view, _| {
+                snapshot.spatial_diffs_for(view) == self.snapshot.spatial_diffs_for(view)
+            });
+        }
+        self.snapshot = snapshot;
     }
 
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
@@ -213,19 +379,18 @@ impl RenderPass for EditorOverlay3dPass {
         let Some(mapping) = view.mapping_3d() else {
             return Ok(());
         };
-        let frame = &self.frame;
-        if frame.grid.is_none() && frame.primitives.is_empty() {
-            return Ok(());
-        }
-        let selected = frame.view.or_else(|| {
-            context
-                .frame
-                .views()
-                .iter()
-                .rfind(|view| view.dimension() == ViewDimension::ThreeD)
-                .map(|view| view.id)
-        });
-        if selected != Some(view.id) {
+        let diffs = self.snapshot.spatial_diffs_for(view.id);
+        let frame = &self.snapshot.frame;
+        let draws_frame = (frame.grid.is_some() || !frame.primitives.is_empty())
+            && frame.view.or_else(|| {
+                context
+                    .frame
+                    .views()
+                    .iter()
+                    .rfind(|view| view.dimension() == ViewDimension::ThreeD)
+                    .map(|view| view.id)
+            }) == Some(view.id);
+        if !draws_frame && diffs.is_empty() {
             return Ok(());
         }
 
@@ -253,18 +418,30 @@ impl RenderPass for EditorOverlay3dPass {
         let depth = depth.map(|depth| depth.format);
         let color = context.target.format;
 
-        let grid = frame
-            .grid
-            .and_then(|grid| geometry::grid_vertices(mapping, viewport, grid));
+        let (grid, primitives) = if draws_frame {
+            (frame.grid, frame.primitives.as_slice())
+        } else {
+            (None, &[][..])
+        };
+        let grid = grid.and_then(|grid| geometry::grid_vertices(mapping, viewport, grid));
+        if self
+            .pipelines
+            .as_ref()
+            .is_some_and(|cache| cache.device != *context.device)
+        {
+            self.pipelines = None;
+            self.retained_diffs.clear();
+        }
+        let world_to_clip = mapping.world_to_clip_matrix();
         let [tested, dimmed, on_top] = geometry::collect(
-            &frame.primitives,
-            mapping.world_to_clip_matrix(),
+            primitives.iter(),
+            world_to_clip,
             viewport,
             &mut self.vertices,
         );
         let count = u32::try_from(self.vertices.len())
             .map_err(|_| WgpuRenderError::Capacity("editor overlay 3D vertices"))?;
-        if grid.is_none() && count == 0 {
+        if grid.is_none() && count == 0 && diffs.is_empty() {
             return Ok(());
         }
         let grid = grid
@@ -285,13 +462,15 @@ impl RenderPass for EditorOverlay3dPass {
                 )
             })
             .transpose()?;
-        if self
-            .pipelines
-            .as_ref()
-            .is_some_and(|cache| cache.device != *context.device)
-        {
-            self.pipelines = None;
-        }
+        let spatial = spatial_upload(
+            context,
+            &mut self.retained_diffs,
+            view.id,
+            diffs,
+            world_to_clip,
+            viewport,
+            &mut self.vertices,
+        )?;
         let pipelines = self
             .pipelines
             .get_or_insert_with(|| PipelineCache::new(context.device));
@@ -312,20 +491,28 @@ impl RenderPass for EditorOverlay3dPass {
             pass.draw(0..6, 0..1);
             draws += 1;
         }
-        if let Some(vertices) = vertices.as_ref() {
-            pass.set_vertex_buffer(0, vertices.slice(..));
-            let batches = [
-                (Stage::Visible, tested),
-                (Stage::Occluded, dimmed.clone()),
-                (Stage::Visible, dimmed),
-                (Stage::OnTop, on_top),
-            ];
-            for (stage, range) in batches {
-                if range.is_empty() || (stage == Stage::Occluded && depth.is_none()) {
-                    continue;
-                }
+        let batches = [
+            (Stage::Visible, tested),
+            (Stage::Occluded, dimmed.clone()),
+            (Stage::Visible, dimmed),
+            (Stage::OnTop, on_top),
+        ];
+        for (index, (stage, range)) in batches.into_iter().enumerate() {
+            if stage == Stage::Occluded && depth.is_none() {
+                continue;
+            }
+            if let Some(vertices) = vertices.as_ref().filter(|_| !range.is_empty()) {
+                pass.set_vertex_buffer(0, vertices.slice(..));
                 pass.set_pipeline(pipelines.get(color, depth, stage));
                 pass.draw(range.start as u32..range.end as u32, 0..1);
+                draws += 1;
+            }
+            if matches!(index, 1 | 2)
+                && let Some((buffer, count)) = &spatial
+            {
+                pass.set_pipeline(pipelines.get(color, depth, stage));
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
                 draws += 1;
             }
         }
@@ -336,6 +523,7 @@ impl RenderPass for EditorOverlay3dPass {
 
     fn clear_caches(&mut self) {
         self.pipelines = None;
+        self.retained_diffs.clear();
     }
 }
 
@@ -348,4 +536,100 @@ fn set_viewport(pass: &mut wgpu::RenderPass<'_>, viewport: ViewportRect) {
     } = viewport;
     pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
     pass.set_scissor_rect(x, y, width, height);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steady_state_publication_recycles_two_line_buffers_and_skips_empty_frames() {
+        let view = RenderViewId::try_acquire().unwrap();
+        let (mut pass, state) = EditorOverlay3dPass::new();
+        let mut buffers = Vec::new();
+        for frame in 0..8 {
+            let from = Vec3::new(frame as f32, 0.0, 0.0);
+            state.update_spatial_diffs([(view, vec![(from, from + Vec3::X, Color::BLACK); 16])]);
+            pass.begin_frame();
+            buffers.push(pass.snapshot.spatial_diffs_for(view).as_ptr());
+        }
+        assert_ne!(buffers[0], buffers[1]);
+        assert!(
+            buffers
+                .iter()
+                .enumerate()
+                .all(|(index, ptr)| *ptr == buffers[index % 2])
+        );
+        state.update_spatial_diffs([]);
+        pass.begin_frame();
+        state.update_spatial_diffs([(view, Vec::new())]);
+        assert!(Arc::ptr_eq(
+            &pass.snapshot.spatial_diffs,
+            &state.snapshot().spatial_diffs
+        ));
+    }
+
+    #[test]
+    fn spatial_diff_updates_replace_all_views_without_changing_the_base_frame() {
+        let root = RenderViewId::try_acquire().unwrap();
+        let first = root.subview(0);
+        let second = root.subview(1);
+        let other_root = RenderViewId::try_acquire().unwrap();
+        let red = (Vec3::ZERO, Vec3::X, Color::rgb(1.0, 0.0, 0.0));
+        let green = (Vec3::ZERO, Vec3::Y, Color::rgb(0.0, 1.0, 0.0));
+        let blue = (Vec3::ZERO, Vec3::Z, Color::rgb(0.0, 0.0, 1.0));
+        let (mut pass, state) = EditorOverlay3dPass::new();
+        state.update_spatial_diffs(
+            [
+                (first, vec![red]),
+                (second, vec![green]),
+                (first, vec![blue]),
+            ]
+            .into_iter()
+            .inspect(|_| {
+                assert!(state.snapshot().spatial_diffs_for(first).is_empty());
+                assert!(state.snapshot().spatial_diffs_for(second).is_empty());
+            }),
+        );
+        let frame = OverlayFrame3d {
+            view: Some(second),
+            grid: Some(OverlayGrid3d::default()),
+            primitives: Vec::new(),
+        };
+        state.update(frame.clone());
+        pass.begin_frame();
+
+        let styled = |(from, to, color)| OverlayPrimitive3d::Line {
+            from,
+            to,
+            stroke: OverlayStroke::new(color, 2.0),
+            depth: DepthMode3d::DepthDimmed {
+                occluded_alpha_scale: 0.25,
+            },
+        };
+        assert_eq!(*pass.snapshot.frame, frame);
+        assert_eq!(
+            pass.snapshot.spatial_diffs_for(first),
+            [styled(red), styled(blue)]
+        );
+        assert_eq!(pass.snapshot.spatial_diffs_for(second), [styled(green)]);
+        assert!(pass.snapshot.spatial_diffs_for(root).is_empty());
+        assert!(
+            pass.snapshot
+                .spatial_diffs_for(other_root.subview(0))
+                .is_empty()
+        );
+
+        state.update_spatial_diffs([(first, vec![blue])]);
+        assert_eq!(pass.snapshot.spatial_diffs_for(second), [styled(green)]);
+        pass.begin_frame();
+        assert_eq!(*pass.snapshot.frame, frame);
+        assert_eq!(pass.snapshot.spatial_diffs_for(first), [styled(blue)]);
+        assert!(pass.snapshot.spatial_diffs_for(second).is_empty());
+
+        state.update_spatial_diffs([]);
+        pass.begin_frame();
+        assert_eq!(*pass.snapshot.frame, frame);
+        assert!(pass.snapshot.spatial_diffs_for(first).is_empty());
+    }
 }

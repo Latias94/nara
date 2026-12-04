@@ -5,19 +5,26 @@ mod document;
 pub mod field_draft;
 mod inspector;
 mod models;
+pub mod outliner;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod play;
 #[cfg(any(unix, windows))]
 mod project;
+pub mod spatial_ai;
 pub mod value_draft;
 pub mod viewport;
 pub mod viewport3d;
 
 pub use document::{
-    EditorCommand, EditorDocument, EditorError, EditorGesture, EditorSession, PrefabFieldOverride,
+    DocumentRevision, EditorCommand, EditorDocument, EditorError, EditorGesture, EditorSession,
+    PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan, PrefabApplyWorkspace,
+    PrefabFieldOverride,
 };
 pub use inspector::{
-    EditorRegistry, InspectorComponent, InspectorField, InspectorModel, InspectorValue,
+    AccessState, AggregateState, BaselineDiff, EditorRegistry, EffectiveValue,
+    InspectorAccessReason, InspectorComponent, InspectorField, InspectorFieldAddress,
+    InspectorFieldSample, InspectorFieldState, InspectorModel, InspectorTargetState,
+    InspectorValue, PersistentSource,
 };
 pub use models::{ConsoleModel, HierarchyModel, HierarchyRow, SelectionMode, SelectionState};
 #[cfg(any(unix, windows))]

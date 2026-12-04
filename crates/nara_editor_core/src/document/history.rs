@@ -5,6 +5,9 @@ use nara_scene::authoring::{
     SceneAsset, SceneDocument, SceneDocumentError, SceneEntity, SceneSchemaRebind,
 };
 
+use super::PairedTransactionId;
+use nara_core::DocumentId;
+
 const HISTORY_LIMIT: usize = 256;
 
 #[derive(Clone, Default)]
@@ -18,7 +21,14 @@ pub(super) struct CommandHistory {
 #[derive(Clone)]
 pub(super) struct HistoryEntry {
     pub(super) patch: ScenePatch,
+    pub(super) pair: Option<HistoryPair>,
     revision: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HistoryPair {
+    pub(super) transaction: PairedTransactionId,
+    pub(super) partner: DocumentId,
 }
 
 impl CommandHistory {
@@ -38,6 +48,26 @@ impl CommandHistory {
     }
 
     pub(super) fn insert_before_redo(&mut self, patch: ScenePatch) {
+        self.insert(patch, None);
+    }
+
+    pub(super) fn push_paired(&mut self, patch: ScenePatch, pair: HistoryPair) {
+        self.entries.truncate(self.cursor);
+        self.insert(patch, Some(pair));
+    }
+
+    pub(super) fn pairs_discarded_by_push(&self) -> impl Iterator<Item = HistoryPair> + '_ {
+        self.entries[self.cursor..]
+            .iter()
+            .chain(
+                self.entries
+                    .first()
+                    .filter(|_| self.cursor == HISTORY_LIMIT),
+            )
+            .filter_map(|entry| entry.pair)
+    }
+
+    fn insert(&mut self, patch: ScenePatch, pair: Option<HistoryPair>) {
         if self.entries.len() == HISTORY_LIMIT {
             if self.cursor == 0 {
                 self.entries.pop();
@@ -51,6 +81,7 @@ impl CommandHistory {
             self.cursor,
             HistoryEntry {
                 patch,
+                pair,
                 revision: self.next_revision,
             },
         );

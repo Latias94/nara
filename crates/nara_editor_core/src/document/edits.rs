@@ -4,7 +4,10 @@ use std::{
 };
 
 use nara_core::{AssetId, EntityUuid};
-use nara_reflect::validate_component_value;
+use nara_reflect::{
+    ComponentSchema, ComponentValue, ComponentValueShape, decode_asset_reference_value,
+    validate_component_value,
+};
 use nara_scene::authoring::{SceneDocument, SceneEntity, prefab::ExpandedScene};
 
 use super::{EditorCommand, EditorError, SceneProjection, prefabs};
@@ -147,6 +150,18 @@ fn apply_command(
                 return Err(EditorError::DuplicateEntity(entity.id));
             }
             check_name(&entity.name)?;
+            for (component, record) in entity.components.iter().chain(
+                entity
+                    .prefab
+                    .iter()
+                    .flat_map(|mount| &mount.added_components),
+            ) {
+                if let (Some(schema), Some(value)) = (registry.schema(component), record.value())
+                    && schema.version() == record.version()
+                {
+                    validate_compact_assets(schema, value)?;
+                }
+            }
             scene.entities.push(entity);
         }
         EditorCommand::Delete(entities) => {
@@ -193,6 +208,7 @@ fn apply_command(
             let schema = registry.editable(&component)?;
             let payload = prefabs::known(&component, &value, schema)?;
             validate_component_value(schema, payload)?;
+            validate_compact_assets(schema, payload)?;
             for entity in entities {
                 let view = projection.before_edit(entity);
                 prefabs::set_component(scene, prefabs, registry, view, entity, &component, &value)?;
@@ -218,6 +234,45 @@ fn apply_command(
         }
     }
     Ok(())
+}
+
+pub(super) fn validate_compact_assets(
+    schema: &ComponentSchema,
+    value: &ComponentValue,
+) -> Result<(), EditorError> {
+    for field in schema.fields() {
+        if let Ok(value) = value.get_path(field.path())
+            && !compact_assets(field.shape(), value)
+        {
+            return Err(EditorError::NonCompactAssetReference(field.path().clone()));
+        }
+    }
+    Ok(())
+}
+
+fn compact_assets(shape: &ComponentValueShape, value: &ComponentValue) -> bool {
+    use ComponentValue as Value;
+    use ComponentValueShape as Shape;
+    match (shape, value) {
+        (Shape::AssetRef { .. }, Value::AssetReference(_)) => true,
+        (Shape::AssetRef { .. }, _) => decode_asset_reference_value(value)
+            .is_ok_and(|reference| reference.as_product().is_some()),
+        (Shape::Optional { value: inner }, value) if *value != Value::Null => {
+            compact_assets(inner, value)
+        }
+        (Shape::List { item } | Shape::KeyedList { item, .. }, Value::List(items)) => {
+            items.iter().all(|value| compact_assets(item, value))
+        }
+        (Shape::Map { value: inner }, Value::Map(items)) => {
+            items.values().all(|value| compact_assets(inner, value))
+        }
+        (Shape::Record { members }, Value::Map(items)) => members.iter().all(|member| {
+            items
+                .get(&member.name)
+                .is_none_or(|value| compact_assets(&member.shape, value))
+        }),
+        _ => true,
+    }
 }
 
 fn check_name(name: &str) -> Result<(), EditorError> {

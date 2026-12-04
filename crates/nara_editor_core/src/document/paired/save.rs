@@ -1,0 +1,494 @@
+use std::path::Path;
+
+use nara_scene::authoring::{SceneDocumentError, prefab::ExpandedScene, read_document_digest};
+
+use super::*;
+use crate::document::{prefabs, row_index, same_target_path};
+
+type Sessions<'a> = BTreeMap<DocumentId, &'a EditorSession>;
+type Obligations = BTreeMap<(DocumentId, EntityUuid, PrefabOverridePath), ApplyTarget>;
+
+impl PrefabApplyWorkspace {
+    fn save_sessions<'a>(
+        &'a self,
+        replacements: &[(DocumentId, &'a EditorSession)],
+    ) -> Sessions<'a> {
+        let mut sessions: Sessions<'_> = self
+            .sessions
+            .iter()
+            .map(|(&id, session)| (id, session))
+            .collect();
+        sessions.extend(replacements.iter().copied());
+        sessions
+    }
+
+    pub(super) fn record_obligation(&mut self, target: &ApplyTarget) {
+        self.obligations
+            .insert(obligation_key(target), target.clone());
+    }
+
+    pub(super) fn prune_obligations(&mut self) {
+        let state = self.save_state();
+        let settled: Vec<_> = self
+            .obligations
+            .iter()
+            .filter_map(|(key, target)| {
+                let scene = state.sessions[&target.scene];
+                let source = state.sessions[&target.source];
+                let (working, saved) = state.libraries(scene);
+                let saved_source = source.document.saved_scene.as_deref()?;
+                let mut restored = working.clone();
+                restored.insert(target.asset, saved_source.clone());
+                let intended = field_value(scene, &scene.document.scene, &working, target).ok()?;
+                if field_value(scene, &scene.document.scene, &restored, target).ok()? != intended {
+                    return None;
+                }
+                if let Some(saved_scene) = &scene.document.saved_scene {
+                    let mut candidate = saved.clone();
+                    substitute(&mut candidate, &working, target.asset);
+                    let before = field_value(scene, saved_scene, &saved, target).ok()?;
+                    let after = field_value(scene, saved_scene, &candidate, target).ok()?;
+                    if before != after && after != intended {
+                        return None;
+                    }
+                }
+                Some(key.clone())
+            })
+            .collect();
+        for key in settled {
+            self.obligations.remove(&key);
+        }
+    }
+
+    pub(super) fn validate_saved_reload(
+        &self,
+        document: DocumentId,
+        scene: &SceneDocument,
+    ) -> Result<(), EditorError> {
+        let session = self.session(document)?;
+        let (_, mut saved) = self.save_state().libraries(session);
+        project(session, scene, &saved).map_err(|error| document_error(document, error))?;
+        if let Some((&asset, _)) = self.sources.iter().find(|&(_, id)| *id == document) {
+            saved.insert(asset, scene.clone());
+            for (&consumer, tab) in &self.sessions {
+                if consumer != document
+                    && let Some(consumer_scene) = &tab.document.saved_scene
+                {
+                    let (_, mut library) = self.save_state().libraries(tab);
+                    substitute(&mut library, &saved, asset);
+                    if dependencies(consumer_scene, [&library, &library]).contains(&asset) {
+                        project(tab, consumer_scene, &library)
+                            .map_err(|error| document_error(consumer, error))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn reject_save_cycles(
+        &self,
+        replacements: &[(DocumentId, &EditorSession)],
+        target: &ApplyTarget,
+    ) -> Result<(), EditorError> {
+        let mut obligations = self.obligations.clone();
+        obligations.insert(obligation_key(target), target.clone());
+        let state = SaveState {
+            sessions: self.save_sessions(replacements),
+            sources: &self.sources,
+            obligations: &obligations,
+        };
+        state.check_cycle(target.source)?;
+        state.check_cycle(target.scene)
+    }
+
+    /// Prerequisites include ordinary consumers, not only participants in paired Undo.
+    pub fn save_prerequisites(&self, document: DocumentId) -> Result<Vec<DocumentId>, EditorError> {
+        self.session(document)?;
+        Ok(self
+            .save_state()
+            .prerequisites(document)?
+            .into_iter()
+            .collect())
+    }
+
+    fn save_state(&self) -> SaveState<'_> {
+        SaveState {
+            sessions: self.save_sessions(&[]),
+            sources: &self.sources,
+            obligations: &self.obligations,
+        }
+    }
+
+    pub fn save(&mut self, document: DocumentId) -> Result<(), EditorError> {
+        let path = self
+            .session(document)?
+            .document
+            .path()
+            .ok_or(EditorError::NoPath)?
+            .to_owned();
+        self.save_as(document, path)
+    }
+
+    /// Establishes a new path or saves an existing document in place.
+    pub fn save_as(
+        &mut self,
+        document: DocumentId,
+        path: impl AsRef<Path>,
+    ) -> Result<(), EditorError> {
+        self.require_idle()?;
+        let path = path.as_ref();
+        let session = self.session(document)?;
+        let state = self.save_state();
+        let (prerequisites, checked) = state.analyze(document)?;
+        if !prerequisites.is_empty() {
+            state.check_cycle(document)?;
+            return Err(EditorError::SavePrerequisites {
+                document,
+                prerequisites: prerequisites.into_iter().collect(),
+            });
+        }
+        let moved = session
+            .document
+            .path()
+            .is_some_and(|current| !same_target_path(current, path));
+        if moved
+            && (self.sources.values().any(|id| *id == document)
+                || self
+                    .pairs
+                    .values()
+                    .chain(self.obligations.values())
+                    .any(|target| target.scene == document))
+        {
+            return Err(EditorError::PairedSavePathChanged(document));
+        }
+        for id in checked {
+            if id != document || moved {
+                check_baseline(self.session(id)?)?;
+            }
+        }
+        self.session_mut(document)?.save_as_admitted(path)?;
+        self.prune_obligations();
+        Ok(())
+    }
+}
+
+fn obligation_key(target: &ApplyTarget) -> (DocumentId, EntityUuid, PrefabOverridePath) {
+    (target.scene, target.instance, target.path.clone())
+}
+
+struct SaveState<'a> {
+    sessions: Sessions<'a>,
+    sources: &'a BTreeMap<AssetId, DocumentId>,
+    obligations: &'a Obligations,
+}
+
+impl SaveState<'_> {
+    fn libraries(&self, session: &EditorSession) -> (Library, Library) {
+        let mut working = session.prefabs.clone();
+        let mut saved = session.prefabs.clone();
+        for (&asset, id) in self.sources {
+            let doc = &self.sessions[id].document;
+            working.insert(asset, doc.scene.clone());
+            if let Some(scene) = &doc.saved_scene {
+                saved.insert(asset, (**scene).clone());
+            } else {
+                saved.remove(&asset);
+            }
+        }
+        (working, saved)
+    }
+
+    fn prerequisites(&self, document: DocumentId) -> Result<BTreeSet<DocumentId>, EditorError> {
+        self.analyze(document)
+            .map(|(prerequisites, _)| prerequisites)
+    }
+
+    fn analyze(
+        &self,
+        document: DocumentId,
+    ) -> Result<(BTreeSet<DocumentId>, BTreeSet<DocumentId>), EditorError> {
+        let session = self.sessions[&document];
+        let (working, saved) = self.libraries(session);
+        let scene = &session.document.scene;
+        let assets = dependencies(scene, [&working, &saved]);
+        let mut checked = BTreeSet::from([document]);
+        let changed: Vec<_> = assets
+            .iter()
+            .filter_map(|asset| {
+                let &id = self.sources.get(asset)?;
+                checked.insert(id);
+                (working.get(asset) != saved.get(asset)).then_some((*asset, id))
+            })
+            .collect();
+        let mut required = BTreeSet::new();
+        if !self.consumer_matches(document, scene, &working, &saved)? {
+            let mut candidate = working.clone();
+            for &(asset, id) in &changed {
+                substitute(&mut candidate, &saved, asset);
+                if !self.consumer_matches(document, scene, &working, &candidate)? {
+                    required.insert(id);
+                    substitute(&mut candidate, &working, asset);
+                }
+            }
+        }
+        if let Some((&asset, _)) = self.sources.iter().find(|&(_, id)| *id == document) {
+            for (&consumer, tab) in &self.sessions {
+                let Some(saved_scene) = tab.document.saved_scene.as_deref() else {
+                    continue;
+                };
+                if consumer == document {
+                    continue;
+                }
+                let (working, saved) = self.libraries(tab);
+                let dependencies = dependencies(saved_scene, [&saved, &working]);
+                if !dependencies.contains(&asset) {
+                    continue;
+                }
+                checked.insert(consumer);
+                checked.extend(
+                    dependencies
+                        .iter()
+                        .filter_map(|asset| self.sources.get(asset)),
+                );
+                let before = project(tab, saved_scene, &saved);
+                let mut candidate = saved.clone();
+                substitute(&mut candidate, &working, asset);
+                let after = project(tab, saved_scene, &candidate);
+                let after = match after {
+                    Ok(after) => after,
+                    Err(error) => {
+                        if project(tab, saved_scene, &working).is_ok() {
+                            required.extend(self.repair_dependencies(
+                                tab,
+                                saved_scene,
+                                &working,
+                                &candidate,
+                                &dependencies,
+                            ));
+                        } else if tab.document.scene != *saved_scene {
+                            required.insert(consumer);
+                        } else {
+                            return Err(document_error(consumer, error));
+                        }
+                        continue;
+                    }
+                };
+                for target in self
+                    .obligations
+                    .values()
+                    .filter(|target| target.scene == consumer && target.source == document)
+                {
+                    let before = before
+                        .as_ref()
+                        .ok()
+                        .and_then(|scene| value(saved_scene, scene, target));
+                    let after = value(saved_scene, &after, target);
+                    if before == after {
+                        continue;
+                    }
+                    let wanted = field_value(tab, &tab.document.scene, &working, target)?;
+                    if wanted.is_some() && after != wanted {
+                        let pending = field_value(tab, &tab.document.scene, &saved, target);
+                        if pending.as_ref().is_ok_and(|value| *value == wanted)
+                            || tab.document.scene != *saved_scene
+                        {
+                            required.insert(consumer);
+                        }
+                    }
+                }
+            }
+        }
+        required.remove(&document);
+        Ok((required, checked))
+    }
+
+    fn repair_dependencies(
+        &self,
+        tab: &EditorSession,
+        scene: &SceneDocument,
+        working: &Library,
+        candidate: &Library,
+        dependencies: &BTreeSet<AssetId>,
+    ) -> BTreeSet<DocumentId> {
+        let mut repair = working.clone();
+        let mut required = BTreeSet::new();
+        for asset in dependencies {
+            let Some(id) = self.sources.get(asset) else {
+                continue;
+            };
+            if working.get(asset) != candidate.get(asset) {
+                substitute(&mut repair, candidate, *asset);
+                if project(tab, scene, &repair).is_err() {
+                    required.insert(*id);
+                    substitute(&mut repair, working, *asset);
+                }
+            }
+        }
+        required
+    }
+
+    fn consumer_matches(
+        &self,
+        document: DocumentId,
+        scene: &SceneDocument,
+        working: &Library,
+        candidate: &Library,
+    ) -> Result<bool, EditorError> {
+        let tab = self.sessions[&document];
+        let expected =
+            project(tab, scene, working).map_err(|error| document_error(document, error))?;
+        let Ok(projected) = project(tab, scene, candidate) else {
+            return Ok(false);
+        };
+        for target in self
+            .obligations
+            .values()
+            .filter(|target| target.scene == document)
+        {
+            if value(scene, &projected, target) != value(scene, &expected, target) {
+                return Ok(false);
+            }
+        }
+        let old = tab.document.saved_scene.as_deref();
+        let Some(expected) = expected else {
+            return Ok(true);
+        };
+        let Some(projected) = projected else {
+            return Ok(false);
+        };
+        for origin in expected
+            .provenance
+            .values()
+            .chain(projected.provenance.values())
+        {
+            let unchanged_mount = old
+                .and_then(|old| row_index(old, origin.instance).map(|index| &old.entities[index]))
+                .and_then(|row| row.prefab.as_ref())
+                .zip(
+                    row_index(scene, origin.instance)
+                        .and_then(|index| scene.entities[index].prefab.as_ref()),
+                )
+                .is_some_and(|(old, new)| old.asset == new.asset);
+            if !unchanged_mount
+                && projected.resolve_target(origin.instance, &origin.child_path)
+                    != expected.resolve_target(origin.instance, &origin.child_path)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn check_cycle(&self, start: DocumentId) -> Result<(), EditorError> {
+        fn visit(
+            state: &SaveState<'_>,
+            document: DocumentId,
+            path: &mut Vec<DocumentId>,
+            checked: &mut BTreeSet<DocumentId>,
+        ) -> Result<(), EditorError> {
+            if let Some(index) = path.iter().position(|id| *id == document) {
+                return Err(EditorError::SaveDependencyCycle(path[index..].to_vec()));
+            }
+            if checked.insert(document) {
+                path.push(document);
+                for dependency in state.prerequisites(document)? {
+                    visit(state, dependency, path, checked)?;
+                }
+                path.pop();
+            }
+            Ok(())
+        }
+        visit(self, start, &mut Vec::new(), &mut BTreeSet::new())
+    }
+}
+
+fn document_error(document: DocumentId, source: EditorError) -> EditorError {
+    EditorError::PrefabApplyDocument {
+        document,
+        source: Box::new(source),
+    }
+}
+
+fn substitute(target: &mut Library, source: &Library, asset: AssetId) {
+    if let Some(scene) = source.get(&asset) {
+        target.insert(asset, scene.clone());
+    } else {
+        target.remove(&asset);
+    }
+}
+
+fn dependencies(scene: &SceneDocument, libraries: [&Library; 2]) -> BTreeSet<AssetId> {
+    fn mounts(scene: &SceneDocument) -> impl Iterator<Item = AssetId> + '_ {
+        scene
+            .entities
+            .iter()
+            .filter_map(|row| Some(row.prefab.as_ref()?.asset))
+    }
+    let mut result = BTreeSet::new();
+    let mut pending: Vec<_> = mounts(scene).collect();
+    while let Some(asset) = pending.pop() {
+        if result.insert(asset) {
+            for library in libraries {
+                if let Some(source) = library.get(&asset) {
+                    pending.extend(mounts(source));
+                }
+            }
+        }
+    }
+    result
+}
+
+fn project(
+    tab: &EditorSession,
+    scene: &SceneDocument,
+    library: &Library,
+) -> Result<Option<std::sync::Arc<ExpandedScene>>, EditorError> {
+    prefabs::expand(scene, library, &tab.registry)
+}
+
+fn value(
+    authored: &SceneDocument,
+    projected: &Option<std::sync::Arc<ExpandedScene>>,
+    target: &ApplyTarget,
+) -> Option<ComponentValue> {
+    let mount = authored.entities[row_index(authored, target.instance)?]
+        .prefab
+        .as_ref()?;
+    if mount.asset != target.asset {
+        return None;
+    }
+    projected
+        .as_ref()?
+        .resolve_override(target.instance, &target.path)
+        .ok()
+}
+
+fn field_value(
+    tab: &EditorSession,
+    scene: &SceneDocument,
+    library: &Library,
+    target: &ApplyTarget,
+) -> Result<Option<ComponentValue>, EditorError> {
+    Ok(value(scene, &project(tab, scene, library)?, target))
+}
+
+pub(super) fn check_baseline(session: &EditorSession) -> Result<(), EditorError> {
+    if let (Some(path), Some(expected)) = (session.document.path(), session.document.baseline_hash)
+    {
+        match read_document_digest(path) {
+            Ok(found) if found == expected => {}
+            Ok(_) => return Err(EditorError::ExternalModification(path.to_owned())),
+            Err(SceneDocumentError::Io { source, .. })
+                if matches!(
+                    source.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::FileTooLarge
+                ) =>
+            {
+                return Err(EditorError::ExternalModification(path.to_owned()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
