@@ -18,6 +18,8 @@ use thiserror::Error;
 
 use super::{LiveEntityAddress, SceneInstanceId, SceneManager};
 
+#[cfg(feature = "serde")]
+pub mod live;
 #[cfg(any(feature = "serde", feature = "postcard"))]
 mod request_decode;
 mod transforms;
@@ -29,6 +31,7 @@ pub const MAX_BULK_TRANSFORMS: u32 = 4_096;
 const MAX_REQUIRED_COMPONENTS: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RuntimeBridgeLimits {
     pub max_batch_ops: u32,
     pub max_page_size: u32,

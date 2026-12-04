@@ -105,7 +105,7 @@ pub(super) fn write<Transform: PackedTransform>(
     limits: RuntimeBridgeLimits,
     targets: &[LiveEntityAddress],
     values: &[f32],
-) -> Result<(), RuntimeBridgeError> {
+) -> Result<bool, RuntimeBridgeError> {
     let component = check_access::<Transform>(
         capabilities,
         limits,
@@ -135,13 +135,14 @@ pub(super) fn write<Transform: PackedTransform>(
         })
         .collect::<Result<Vec<_>, RuntimeBridgeError>>()?;
 
+    let mut changed = false;
     for (entity, next) in writes {
         let mut transform = world
             .get_mut::<Transform>(entity)
             .ok_or_else(|| RuntimeAccessError::MissingComponent(component.clone()))?;
-        transform.set_if_neq(next);
+        changed |= transform.set_if_neq(next);
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn check_access<Transform: PackedTransform>(

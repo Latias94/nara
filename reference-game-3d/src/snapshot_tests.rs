@@ -610,13 +610,10 @@ fn malformed_snapshots_report_room_contract_violations() -> GameResult<()> {
     let mut wrong_id = document.clone();
     wrong_id.id = "0193f300-657f-7000-8000-000000000118".parse()?;
     wrong_id.write(&snapshot)?;
-    let error = editor_play::mount_snapshot(root, &snapshot, None)
-        .expect_err("the wrong scene ID must be rejected")
-        .to_string();
-    assert!(
-        error.contains(&wrong_id.id.to_string()) && error.contains(VAULT_SCENE),
-        "{error}"
-    );
+    let (mounted, identity) = editor_play::mount_snapshot_with_identity(root, &snapshot, None)?;
+    assert_eq!(identity, wrong_id.id);
+    assert_ne!(identity.to_string(), VAULT_SCENE);
+    room_app(&mounted)?;
 
     let reject_room = |invalid: &SceneDocument, expected: &str| -> GameResult<()> {
         invalid.write(&snapshot)?;

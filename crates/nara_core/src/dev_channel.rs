@@ -31,6 +31,18 @@ pub const DEV_CHANNEL_ADDR_ENV: &str = "NARA_DEV_CHANNEL_ADDR";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
+/// Generates a nonzero native Play epoch independent of the authentication token.
+pub fn new_session_epoch() -> io::Result<u64> {
+    loop {
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+        let epoch = u64::from_le_bytes(bytes);
+        if epoch != 0 {
+            return Ok(epoch);
+        }
+    }
+}
+
 /// Owns a fresh loopback listener until exactly one peer authenticates.
 pub struct DevChannelHost {
     address: SocketAddr,
@@ -171,6 +183,23 @@ impl DevChannelClient {
 
     pub fn sender(&self) -> &DevChannelSender {
         &self.sender
+    }
+
+    /// Polls only the control lane when the application cannot take more data frames.
+    pub fn try_recv_control(&self) -> io::Result<Option<DevChannelFrame>> {
+        let receive = || self.incoming.get(Lane::Control).try_recv().ok();
+        if let Some(frame) = receive() {
+            return Ok(Some(frame));
+        }
+        let mut error = self
+            .read_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match (receive(), error.as_mut()) {
+            (Some(frame), _) => Ok(Some(frame)),
+            (None, Some(error)) => Err(std::mem::replace(error, io::ErrorKind::BrokenPipe.into())),
+            (None, None) => Ok(None),
+        }
     }
 
     /// Gives controls priority over telemetry and plugin frames. Reports disconnect after the

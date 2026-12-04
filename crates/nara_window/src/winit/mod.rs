@@ -510,6 +510,44 @@ impl WinitSession {
             .runtime
     }
 
+    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+    fn bridge_phase(&self) -> supervised::LiveSamplePhase {
+        self.app
+            .as_ref()
+            .map_or(supervised::LiveSamplePhase::PreFixed, |app| {
+                app.bridge_phase
+            })
+    }
+
+    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+    fn bridge_control(&mut self) -> (u64, bool) {
+        let app = self.app.as_mut().expect("live session owns its Runtime");
+        app.sync_bridge_control();
+        (app.bridge_control_gen, app.bridge_control_ticket.is_some())
+    }
+
+    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+    fn with_bridge_scope<R>(
+        &mut self,
+        operation: impl FnOnce(&mut RuntimeDriverScope<'_>) -> R,
+    ) -> Result<RuntimeScopeOutcome<R>, RuntimeScopeError> {
+        let app = self.app.as_mut().expect("live session owns its Runtime");
+        if app.shutdown.is_started() {
+            return Err(RuntimeScopeError::Unavailable {
+                state: app.runtime.state(),
+            });
+        }
+        app.runtime.with_driver_scope(operation)
+    }
+
+    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+    fn bridge_world_changed(&mut self) {
+        self.app
+            .as_mut()
+            .expect("live session owns its Runtime")
+            .request_frame();
+    }
+
     #[must_use]
     pub fn is_retired(&self) -> bool {
         self.app
@@ -567,7 +605,7 @@ impl WinitSession {
                 control,
             });
         }
-        let result = app.runtime.request_control(control);
+        let result = app.request_runtime_control(control);
         if matches!(result, RuntimeControlRequestResult::Accepted(_)) {
             app.request_frame();
             if control == RuntimeControl::Stop {
@@ -990,6 +1028,12 @@ struct WinitApp {
     last_frame: Instant,
     frame_requested: bool,
     paused_frame_complete: bool,
+    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+    bridge_phase: supervised::LiveSamplePhase,
+    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+    bridge_control_gen: u64,
+    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+    bridge_control_ticket: Option<RuntimeControlTicket>,
     initial_visibility: bool,
     window_controls: Option<NativeWindowControls>,
     #[cfg(target_arch = "wasm32")]
@@ -1047,6 +1091,12 @@ impl WinitApp {
             last_frame: Instant::now(),
             frame_requested: true,
             paused_frame_complete: false,
+            #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+            bridge_phase: supervised::LiveSamplePhase::PreFixed,
+            #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+            bridge_control_gen: 0,
+            #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+            bridge_control_ticket: None,
             initial_visibility: true,
             window_controls: None,
             #[cfg(target_arch = "wasm32")]
@@ -1258,7 +1308,23 @@ impl WinitApp {
     fn run_frame_transition(&mut self, delta: Duration) -> EventLoopDirective {
         self.frame_requested = false;
         self.paused_frame_complete = false;
+        #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+        let before_tick = self.bridge_fixed_tick();
         let outcome = self.runtime.drive_elapsed(delta);
+        #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+        {
+            self.sync_bridge_control();
+            if outcome
+                .as_ref()
+                .is_ok_and(|outcome| outcome.frame().is_some())
+            {
+                self.bridge_phase = if self.bridge_fixed_tick() != before_tick {
+                    supervised::LiveSamplePhase::PostFixed
+                } else {
+                    supervised::LiveSamplePhase::PreFixed
+                };
+            }
+        }
         if let Ok(outcome) = &outcome
             && self.is_healthy_live()
             && self.runtime.state() == RuntimeState::Paused
@@ -1379,11 +1445,34 @@ impl WinitApp {
                 return false;
             }
         }
+        #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+        let before = self
+            .owned_window_ids
+            .iter()
+            .map(|&id| (id, self.backend_windows.current_presentation(id)))
+            .collect::<Vec<_>>();
         match self
             .presentation
             .maintain(&mut self.runtime, &self.backend_windows, now)
         {
             Ok(progress) => {
+                #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+                {
+                    let mut presented = false;
+                    let mut new_presentation = false;
+                    for (id, previous) in before {
+                        let current = self.backend_windows.current_presentation(id);
+                        presented |= current.is_some();
+                        new_presentation |= current.is_some() && current != previous;
+                    }
+                    if new_presentation {
+                        self.bridge_phase = supervised::LiveSamplePhase::PostPresent;
+                    } else if !presented
+                        && self.bridge_phase == supervised::LiveSamplePhase::PostPresent
+                    {
+                        self.bridge_phase = supervised::LiveSamplePhase::PreFixed;
+                    }
+                }
                 self.presentation_next_wake = progress.next_wake;
                 if let Some(exit) = progress.exit {
                     self.exit = exit;
@@ -2093,7 +2182,7 @@ impl WinitApp {
         if self.runtime.state() == RuntimeState::Stopping {
             return Ok(());
         }
-        match self.runtime.request_control(RuntimeControl::Stop) {
+        match self.request_runtime_control(RuntimeControl::Stop) {
             RuntimeControlRequestResult::Accepted(_) => Ok(()),
             RuntimeControlRequestResult::Rejected(_)
                 if self.runtime.state() == RuntimeState::Stopped =>
@@ -2121,6 +2210,8 @@ impl WinitApp {
                 || !self.runtime_close_incomplete_observed
             {
                 let outcome = self.runtime.drive(Duration::ZERO);
+                #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+                self.sync_bridge_control();
                 self.maintain_presentation(Instant::now());
                 outcome.map_err(runtime_drive_error)?;
             } else {
@@ -2139,6 +2230,41 @@ impl WinitApp {
             _ => Err(AppRunError::runner(
                 "managed runtime did not enter platform shutdown",
             )),
+        }
+    }
+
+    fn request_runtime_control(&mut self, control: RuntimeControl) -> RuntimeControlRequestResult {
+        #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+        self.sync_bridge_control();
+        let result = self.runtime.request_control(control);
+        #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+        if let RuntimeControlRequestResult::Accepted(ticket) = result
+            && control != RuntimeControl::RetryClose
+        {
+            self.bridge_control_ticket = Some(ticket);
+        }
+        result
+    }
+
+    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+    fn bridge_fixed_tick(&self) -> u64 {
+        self.runtime
+            .world()
+            .get_resource::<nara_app::FixedTime>()
+            .map_or(0, nara_app::FixedTime::tick)
+    }
+
+    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+    fn sync_bridge_control(&mut self) {
+        if let Some(ticket) = self.bridge_control_ticket {
+            match self.runtime.control_status(ticket) {
+                Some(RuntimeControlStatus::Pending) => {}
+                Some(RuntimeControlStatus::Applied) => {
+                    self.bridge_control_gen += 1;
+                    self.bridge_control_ticket = None;
+                }
+                _ => self.bridge_control_ticket = None,
+            }
         }
     }
 

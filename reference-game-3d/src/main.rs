@@ -101,8 +101,9 @@ fn main() -> GameResult<()> {
             return Err("--editor-play cannot be combined with a verification mode".into());
         }
         let project = editor_play::project_root(&snapshot, archive.as_deref())?;
-        let source = editor_play::mount_snapshot(&project, &snapshot, archive.as_deref())?;
-        return editor_play::run(window_app(&source)?);
+        let (source, document) =
+            editor_play::mount_snapshot_with_identity(&project, &snapshot, archive.as_deref())?;
+        return editor_play::run(window_app(&source)?, document);
     }
     let archive = archive.map_or_else(default_archive, Ok)?;
     let source = RuntimeAssetSource::from_npak(&archive).map_err(|error| {

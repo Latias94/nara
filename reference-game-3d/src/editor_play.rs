@@ -8,14 +8,16 @@ use nara::{
         source::ProjectAssetSource,
     },
     audio::register_audio_importer,
-    core::{AssetId, vfs::DirAssetSource},
+    core::{AssetId, DocumentId, vfs::DirAssetSource},
     ecs::World,
     nav::bake::{MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides},
-    reflect::ComponentSchemaCatalog,
+    reflect::{ComponentSchemaCatalog, RegisterRuntimeAccess, RuntimeComponentPermissions},
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentationDriver},
     scene::{
         authoring::{SceneDocument, builtin_component_schemas, prefab::expand_prefabs},
+        bridge::live::LiveStartupScene,
         cook::cook_flattened_scene,
+        spatial::Transform3d,
     },
     winit::supervised::{SupervisedPlayHooks, run_supervised_play},
 };
@@ -23,8 +25,14 @@ use nara_asset::{cook::register_png_importer, register_raw_importer};
 
 use crate::{GameResult, drone::VAULT_NAV, simulation::VAULT_SCENE};
 
-pub(super) fn run(mut app: App) -> GameResult<()> {
+pub(super) fn run(mut app: App, document: DocumentId) -> GameResult<()> {
     app.add_plugin(nara_asset::watch::ProjectImportWatchPlugin)?;
+    app.insert_resource(LiveStartupScene {
+        document,
+        asset: VAULT_SCENE.parse()?,
+    })?;
+    app.add_plugin(nara::LiveBridgePlugin)?;
+    app.register_runtime_access::<Transform3d>(RuntimeComponentPermissions::read_write())?;
     run_supervised_play(
         app,
         Box::new(DesktopPresentationDriver::default()),
@@ -80,20 +88,23 @@ fn find_project_root(
         .map(Path::to_path_buf)
 }
 
+#[cfg(test)]
 pub(super) fn mount_snapshot(
     project: &Path,
     snapshot: &Path,
     archive: Option<&Path>,
 ) -> GameResult<RuntimeAssetSource> {
+    mount_snapshot_with_identity(project, snapshot, archive).map(|(source, _)| source)
+}
+
+pub(super) fn mount_snapshot_with_identity(
+    project: &Path,
+    snapshot: &Path,
+    archive: Option<&Path>,
+) -> GameResult<(RuntimeAssetSource, DocumentId)> {
     let scene_id: AssetId = VAULT_SCENE.parse()?;
     let scene = SceneDocument::read(snapshot)?;
-    if scene.id.as_uuid() != scene_id.as_uuid() {
-        return Err(format!(
-            "snapshot scene ID {} does not match the Relay Vault room {scene_id}",
-            scene.id
-        )
-        .into());
-    }
+    let document = scene.id;
     let nav_id: AssetId = VAULT_NAV.parse()?;
     let root = AssetSourcePath::new("assets")?;
     let directory = DirAssetSource::new(project)?;
@@ -146,7 +157,7 @@ pub(super) fn mount_snapshot(
         })
         .transpose()?;
     let project = open_project_assets(project)?;
-    Ok(project.with_product_overrides(overrides, archive))
+    Ok((project.with_product_overrides(overrides, archive), document))
 }
 
 fn open_project_assets(project: &Path) -> GameResult<RuntimeAssetSource> {

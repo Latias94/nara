@@ -39,6 +39,19 @@ pub mod save {
     pub use crate::web_storage::IndexedDbSaveBackend;
     pub use nara_scene::save::*;
 }
+#[cfg(all(
+    feature = "supervised-play",
+    any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )
+))]
+pub use live_bridge_plugin::LiveBridgePlugin;
 #[cfg(feature = "runtime-ui")]
 pub use nara_ui as ui;
 #[cfg(feature = "runtime-window")]
@@ -57,6 +70,64 @@ pub use nara_window as window;
     )
 ))]
 pub use nara_window::winit;
+#[cfg(all(
+    feature = "supervised-play",
+    any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )
+))]
+mod live_bridge_plugin {
+    use nara_core::dev_channel::DevFrameEncoding;
+    use nara_scene::bridge::{
+        RuntimeBridgeLimits, RuntimeBridgeSession,
+        live::{
+            LiveReceiptLimits, LiveSampleStamp, SamplePhase, execute_live_bridge_json_observed,
+            execute_live_bridge_postcard_observed, observe_live_startup,
+        },
+    };
+    use nara_window::winit::supervised::{
+        LiveBridgePlugin as WindowLiveBridgePlugin, LiveSamplePhase,
+    };
+
+    /// Scene-backed Live Play bridge for a native supervised runner. Grants are game-owned.
+    #[allow(non_upper_case_globals)]
+    pub const LiveBridgePlugin: WindowLiveBridgePlugin = WindowLiveBridgePlugin::new(
+        |world, epoch| {
+            Ok(RuntimeBridgeSession::open_live(
+                world,
+                epoch,
+                RuntimeBridgeLimits::default(),
+                LiveReceiptLimits::default(),
+            )?)
+        },
+        |world, boundary, encoding, bytes| {
+            let stamp = LiveSampleStamp {
+                session_epoch: boundary.session_epoch,
+                control_gen: boundary.control_gen,
+                fixed_tick: boundary.fixed_tick,
+                sample_phase: match boundary.sample_phase {
+                    LiveSamplePhase::PreFixed => SamplePhase::PreFixed,
+                    LiveSamplePhase::PostFixed => SamplePhase::PostFixed,
+                    LiveSamplePhase::Paused => SamplePhase::Paused,
+                    LiveSamplePhase::PostPresent => SamplePhase::PostPresent,
+                },
+            };
+            Ok(match encoding {
+                DevFrameEncoding::Json => execute_live_bridge_json_observed(world, stamp, bytes)?,
+                DevFrameEncoding::Binary => {
+                    execute_live_bridge_postcard_observed(world, stamp, bytes)?
+                }
+            })
+        },
+    )
+    .with_observer(observe_live_startup);
+}
 #[cfg(feature = "runtime-core")]
 pub use {nara_app as app, nara_asset as asset, nara_core as core, nara_ecs as ecs};
 #[cfg(feature = "runtime-core")]

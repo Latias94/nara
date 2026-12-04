@@ -6,6 +6,7 @@ use std::{
     io,
     path::Path,
     process::ExitStatus,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -31,6 +32,9 @@ use thiserror::Error;
 
 pub use nara_project::play::PlayControl;
 
+mod live;
+pub use live::*;
+
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(750);
 
@@ -52,6 +56,12 @@ pub enum PlayError {
     Scene(#[from] SceneDocumentError),
     #[error(transparent)]
     Prefab(#[from] PrefabError),
+    #[error(transparent)]
+    PrefabProject(#[from] crate::ProjectError),
+    #[error(transparent)]
+    Schema(#[from] nara_reflect::ComponentRegistryError),
+    #[error("the Play snapshot cannot preserve prefab provenance")]
+    PrefabProvenance,
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("launching a game requires a trusted project")]
@@ -111,20 +121,27 @@ pub fn flatten_snapshot(
     {
         return Ok(None);
     }
-    Ok(Some(expanded.document))
+    let origins =
+        live::prefab_origins(&source, prefabs, &expanded).ok_or(PlayError::PrefabProvenance)?;
+    let mut document = expanded.document;
+    live::attach_prefab_origins(&mut document, &origins)?;
+    Ok(Some(document))
 }
 
 /// Owns a supervised game and any temporary authoring snapshot it opens.
 pub struct PlayModeSession {
+    local_id: u64,
     process: PlayProcess,
     snapshot: Option<Snapshot>,
     state: PlayState,
     completed_steps: u64,
+    live_reply: Option<live::PendingLiveReply>,
 }
 
 struct Snapshot {
     _directory: TempDir,
     reply: SnapshotReply,
+    baseline: PlayBaselineSnapshot,
 }
 
 #[derive(Clone, Copy)]
@@ -154,7 +171,32 @@ impl PlayModeSession {
         if trust != ProjectTrust::Trusted {
             return Err(PlayError::Untrusted);
         }
-        let mode = read_project_manifest(project)?.editor.play;
+        let manifest = read_project_manifest(project)?;
+        let mode = manifest.editor.play;
+        let entry_asset =
+            manifest
+                .delivery
+                .as_ref()
+                .and_then(|delivery| match delivery.scenes.as_slice() {
+                    [entry] => Some(*entry),
+                    _ => None,
+                });
+        let prepared = if mode == EditorPlayMode::Snapshot {
+            let catalog = ComponentSchemaCatalog::from_components(schemas.to_vec())?;
+            let snapshot = if scene.entities.iter().any(|row| row.prefab.is_some()) {
+                let prefabs = crate::EditorProject::open(project)?.load_prefabs(scene, schemas)?;
+                flatten_snapshot(scene, &prefabs, &catalog)?.ok_or(PlayError::PrefabProvenance)?
+            } else {
+                scene.clone()
+            };
+            Some(PlayBaselineSnapshot::for_launch(
+                snapshot,
+                catalog,
+                entry_asset,
+            ))
+        } else {
+            None
+        };
         let package = CargoPackage::read(project)?;
         let binary = package.default_binary();
         let mut features: Vec<_> = package
@@ -179,40 +221,39 @@ impl PlayModeSession {
         if cancel() {
             return Err(PlayError::Cancelled);
         }
-        Self::launch(project, &executable, scene, schemas, trust, mode)
+        Self::launch(project, &executable, trust, prepared)
     }
 
     fn launch(
         project: &Path,
         executable: &Path,
-        scene: &SceneDocument,
-        schemas: &[ComponentSchema],
         trust: ProjectTrust,
-        mode: EditorPlayMode,
+        baseline: Option<PlayBaselineSnapshot>,
     ) -> Result<Self, PlayError> {
-        match mode {
-            EditorPlayMode::External => {
+        match baseline {
+            None => {
                 let process = PlayProcess::launch(project, executable, &[], trust)?;
                 Ok(Self::new(process, None))
             }
-            EditorPlayMode::Snapshot => {
+            Some(baseline) => {
                 let snapshot = tempfile::Builder::new()
                     .prefix("nara-editor-play-")
                     .tempdir()?;
                 let path = snapshot.path().join("play.scene.ron");
-                scene.write_with(&path, schemas)?;
+                baseline.write_scene(&path)?;
                 let arguments = [OsString::from("--editor-play"), path.into_os_string()];
                 let process =
                     PlayProcess::launch_controlled(project, executable, &arguments, trust)?;
-                Ok(Self::new(process, Some(snapshot)))
+                Ok(Self::new(process, Some((snapshot, baseline))))
             }
         }
     }
 
-    fn new(process: PlayProcess, directory: Option<TempDir>) -> Self {
-        let snapshot = directory.map(|directory| Snapshot {
+    fn new(process: PlayProcess, launch: Option<(TempDir, PlayBaselineSnapshot)>) -> Self {
+        let snapshot = launch.map(|(directory, baseline)| Snapshot {
             _directory: directory,
             reply: SnapshotReply::Ready(Instant::now() + RESPONSE_TIMEOUT),
+            baseline,
         });
         let state = if snapshot.is_some() {
             PlayState::Starting
@@ -220,10 +261,15 @@ impl PlayModeSession {
             PlayState::Running
         };
         Self {
+            local_id: {
+                static NEXT_PLAY_ID: AtomicU64 = AtomicU64::new(1);
+                NEXT_PLAY_ID.fetch_add(1, Ordering::Relaxed)
+            },
             process,
             snapshot,
             state,
             completed_steps: 0,
+            live_reply: None,
         }
     }
 
@@ -333,6 +379,9 @@ impl PlayModeSession {
     ) -> Result<PlayState, PlayError> {
         let mut result = Ok(());
         let receive = |frame: DevChannelFrame| {
+            if let Some(pending) = &mut self.live_reply {
+                pending.receive(&frame);
+            }
             if result.is_ok()
                 && frame.topic == TOPIC_CONTROL
                 && let Some(snapshot) = &mut self.snapshot
@@ -350,24 +399,39 @@ impl PlayModeSession {
         match status {
             Ok(Some(status)) => {
                 self.state = PlayState::Exited(status);
-                self.close_controls();
+                self.close_controls(UnknownOutcomeReason::SessionExited);
                 return Ok(self.state);
             }
             Ok(None) => {}
             Err(error) => {
-                self.close_controls();
+                let reason = if self.process.leader_exited().unwrap_or(false) {
+                    UnknownOutcomeReason::SessionExited
+                } else {
+                    UnknownOutcomeReason::Disconnected
+                };
+                self.close_controls(reason);
                 return Err(error.into());
             }
         }
-        if let Some(snapshot) = &mut self.snapshot {
-            if self.process.channel_state() == Some(PlayChannelState::Disconnected)
+        if self.process.channel_state() == Some(PlayChannelState::Disconnected) {
+            let leader_exited = self.process.leader_exited()?;
+            if let Some(pending) = &mut self.live_reply {
+                pending.close(if leader_exited {
+                    UnknownOutcomeReason::SessionExited
+                } else {
+                    UnknownOutcomeReason::Disconnected
+                });
+            }
+            if let Some(snapshot) = &mut self.snapshot
                 && !matches!(snapshot.reply, SnapshotReply::Closed)
                 && !matches!(snapshot.reply, SnapshotReply::Stopping(deadline) if Instant::now() < deadline)
-                && !self.process.leader_exited()?
+                && !leader_exited
             {
                 snapshot.reply = SnapshotReply::Closed;
                 return Err(PlayError::ChannelDisconnected);
             }
+        }
+        if let Some(snapshot) = &mut self.snapshot {
             result = result.and_then(|()| snapshot.check_deadline());
         }
         result?;
@@ -376,15 +440,18 @@ impl PlayModeSession {
 
     /// Terminates and reaps the complete game process tree.
     pub fn stop(&mut self, emit: impl FnMut(OutputLine)) -> Result<ExitStatus, PlayError> {
-        self.close_controls();
+        self.close_controls(UnknownOutcomeReason::SessionExited);
         let status = self.process.stop(emit)?;
         self.state = PlayState::Exited(status);
         Ok(status)
     }
 
-    fn close_controls(&mut self) {
+    fn close_controls(&mut self, reason: UnknownOutcomeReason) {
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.reply = SnapshotReply::Closed;
+        }
+        if let Some(pending) = &mut self.live_reply {
+            pending.close(reason);
         }
     }
 }
@@ -733,7 +800,11 @@ mod tests {
             ProjectTrust::Trusted,
         )
         .unwrap();
-        (PlayModeSession::new(process, Some(snapshot)), path)
+        let baseline = PlayBaselineSnapshot::from_scene(source.clone());
+        (
+            PlayModeSession::new(process, Some((snapshot, baseline))),
+            path,
+        )
     }
 
     fn helper_arguments(test: &str) -> [OsString; 5] {

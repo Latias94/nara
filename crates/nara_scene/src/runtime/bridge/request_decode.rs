@@ -106,7 +106,7 @@ impl<'de> DeserializeSeed<'de> for Operations {
 }
 
 #[derive(Clone, Copy)]
-struct OperationSeed(usize);
+pub(super) struct OperationSeed(pub(super) usize);
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(field_identifier, rename_all = "snake_case")]
@@ -169,9 +169,9 @@ impl<'de> Visitor<'de> for OperationSeed {
     }
 }
 
-struct TaggedVariant<V> {
-    tag: u32,
-    variant: V,
+pub(super) struct TaggedVariant<V> {
+    pub(super) tag: u32,
+    pub(super) variant: V,
 }
 
 impl<'de, V: VariantAccess<'de>> EnumAccess<'de> for TaggedVariant<V> {

@@ -12,13 +12,17 @@ use nara_app::{
 };
 use nara_core::dev_channel::{
     DevChannelClient, DevChannelFrame, DevChannelSender, DevControlCommand, DevControlEvent,
-    DevFrameKind, DevTelemetrySample, TOPIC_CONTROL,
+    DevFrameKind, DevTelemetrySample, TOPIC_BRIDGE, TOPIC_CONTROL,
 };
 use nara_ecs::World;
 
 use super::{
     WinitControlFlow, WinitPresentationDriver, WinitRunProgress, WinitRunner, WinitSession,
 };
+
+mod bridge;
+use bridge::BridgeDispatch;
+pub use bridge::{LiveBoundary, LiveBridgePlugin, LiveSamplePhase};
 
 const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
 const FINAL_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -42,14 +46,14 @@ pub trait SupervisedPlayHooks {
     /// Called once immediately before announcing readiness.
     fn on_ready(&mut self, _world: &World) {}
 
-    /// Handles a non-control frame on the runner thread at the live session boundary.
+    /// Returns whether the hook handled a non-control frame at the live session boundary.
     fn on_channel_frame(
         &mut self,
         _session: &mut WinitSession,
         _frame: DevChannelFrame,
         _responder: &DevChannelSender,
-    ) -> Result<(), Box<dyn Error>> {
-        Ok(())
+    ) -> Result<bool, Box<dyn Error>> {
+        Ok(false)
     }
 }
 
@@ -99,9 +103,11 @@ struct PendingControl {
 struct PlayProtocol<'channel> {
     channel: Option<&'channel DevChannelClient>,
     ready: bool,
+    bridge_opened: bool,
     pending: Option<PendingControl>,
     reply: Option<(u64, DevControlEvent)>,
     next_telemetry: Instant,
+    bridge: BridgeDispatch,
 }
 
 impl<'channel> PlayProtocol<'channel> {
@@ -109,9 +115,11 @@ impl<'channel> PlayProtocol<'channel> {
         Self {
             channel,
             ready: false,
+            bridge_opened: false,
             pending: None,
             reply: None,
             next_telemetry: Instant::now(),
+            bridge: BridgeDispatch::default(),
         }
     }
 
@@ -145,15 +153,30 @@ impl<'channel> PlayProtocol<'channel> {
     ) -> Result<(), Box<dyn Error>> {
         self.complete_control(session, progress)?;
         let stepped = self.send_reply(progress)?;
+        if let Some(channel) = self.channel {
+            self.bridge.flush(channel.sender())?;
+        }
         if self.reply.is_some() || progress != WinitRunProgress::Running {
             return Ok(());
         }
+        if self.channel.is_some() {
+            if !self.bridge_opened {
+                self.bridge.open(session)?;
+                self.bridge_opened = true;
+            }
+            self.bridge.observe(session)?;
+        }
         hooks.on_running(session)?;
+        if self.pending.is_some() {
+            return Ok(());
+        }
         if !self.ready && hooks.is_ready(session.runtime().world()) {
             hooks.on_ready(session.runtime().world());
-            self.ready = true;
             if self.channel.is_some() {
                 self.reply = Some((0, DevControlEvent::Ready));
+            }
+            self.ready = true;
+            if self.reply.is_some() {
                 self.send_reply(progress)?;
                 if self.reply.is_some() {
                     return Ok(());
@@ -169,7 +192,14 @@ impl<'channel> PlayProtocol<'channel> {
             self.next_telemetry = now + TELEMETRY_INTERVAL;
         }
         for _ in 0..8 {
-            let Some(frame) = channel.try_recv().map_err(ChannelError::from)? else {
+            let (_, control_pending) = session.bridge_control();
+            let frame = if control_pending || self.bridge.is_full() {
+                channel.try_recv_control()
+            } else {
+                channel.try_recv()
+            }
+            .map_err(ChannelError::from)?;
+            let Some(frame) = frame else {
                 break;
             };
             if frame.topic == TOPIC_CONTROL {
@@ -179,7 +209,16 @@ impl<'channel> PlayProtocol<'channel> {
                     break;
                 }
             } else if self.ready {
-                hooks.on_channel_frame(session, frame, channel.sender())?;
+                if self.bridge.handles(&frame) {
+                    self.bridge.dispatch(session, frame, channel.sender())?;
+                } else if frame.topic == TOPIC_BRIDGE && frame.kind == DevFrameKind::Request {
+                    let unavailable = bridge::BridgeReplyError::Unavailable.ack(&frame);
+                    if !hooks.on_channel_frame(session, frame, channel.sender())? {
+                        self.bridge.queue(unavailable, channel.sender())?;
+                    }
+                } else {
+                    hooks.on_channel_frame(session, frame, channel.sender())?;
+                }
             }
         }
         Ok(())

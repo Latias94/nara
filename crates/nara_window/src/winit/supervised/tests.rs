@@ -11,6 +11,10 @@ use crate::WindowPlugin;
 fn session() -> WinitSession {
     let mut app = App::new();
     app.add_plugin(WindowPlugin::default()).unwrap();
+    session_with_app(app)
+}
+
+fn session_with_app(app: App) -> WinitSession {
     let mut app = WinitApp::new(
         RuntimeInstance::start(app).unwrap(),
         Box::new(NoPresentationDriver),
@@ -45,9 +49,9 @@ impl SupervisedPlayHooks for TestHooks {
         _session: &mut WinitSession,
         frame: DevChannelFrame,
         responder: &DevChannelSender,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<bool, Box<dyn Error>> {
         if matches!(frame.topic.as_str(), "test.flood" | TOPIC_TELEMETRY) {
-            return Ok(());
+            return Ok(true);
         }
         assert!(matches!(frame.topic.as_str(), TOPIC_BRIDGE | "test.echo"));
         assert_eq!(frame.kind, DevFrameKind::Request);
@@ -57,7 +61,7 @@ impl SupervisedPlayHooks for TestHooks {
             frame.encoding,
             frame.payload,
         ))?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -77,7 +81,7 @@ fn receive(
     host: &mut DevChannelHost,
     session: &mut WinitSession,
     protocol: &mut PlayProtocol<'_>,
-    hooks: &mut TestHooks,
+    hooks: &mut impl SupervisedPlayHooks,
     mut matches: impl FnMut(&DevChannelFrame) -> bool,
 ) -> DevChannelFrame {
     let start = Instant::now();
@@ -95,6 +99,198 @@ fn receive(
         );
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn installed_bridge_receives_authoritative_pause_and_step_boundaries_over_loopback() {
+    #[derive(nara_ecs::Resource)]
+    struct LiveValue {
+        epoch: u64,
+        value: u8,
+    }
+
+    let endpoint = LiveBridgePlugin::new(
+        |world, epoch| {
+            world.insert_resource(LiveValue { epoch, value: 3 });
+            Ok(())
+        },
+        |world, stamp, encoding, bytes| {
+            assert_eq!(encoding, DevFrameEncoding::Binary);
+            assert_eq!(stamp.sample_phase, LiveSamplePhase::Paused);
+            let mut live = world.resource_mut::<LiveValue>();
+            assert_eq!(stamp.session_epoch, live.epoch);
+            if let &[generation, value] = bytes {
+                let accepted = u64::from(generation) == stamp.control_gen;
+                if accepted {
+                    live.value = value;
+                }
+                Ok((vec![u8::from(accepted)], accepted))
+            } else {
+                let mut reply = vec![live.value];
+                reply.extend(stamp.session_epoch.to_le_bytes());
+                reply.extend(stamp.control_gen.to_le_bytes());
+                reply.extend(stamp.fixed_tick.to_le_bytes());
+                Ok((reply, false))
+            }
+        },
+    );
+    let mut app = App::new();
+    app.add_plugins((WindowPlugin::default(), endpoint))
+        .unwrap();
+    let mut session = session_with_app(app);
+    let mut host = DevChannelHost::bind().unwrap();
+    let mut bootstrap = Vec::new();
+    host.write_bootstrap(&mut bootstrap).unwrap();
+    let client = DevChannelClient::connect(host.address(), bootstrap.as_slice()).unwrap();
+    let mut protocol = PlayProtocol::new(Some(&client));
+    let mut hooks = TestHooks {
+        ready: true,
+        ..Default::default()
+    };
+    receive(
+        &mut host,
+        &mut session,
+        &mut protocol,
+        &mut hooks,
+        |frame| frame.topic == TOPIC_CONTROL,
+    );
+    let mut round_trip = |frame: DevChannelFrame| {
+        let topic = frame.topic.clone();
+        let sequence = host.send_frame(frame).unwrap();
+        receive(
+            &mut host,
+            &mut session,
+            &mut protocol,
+            &mut hooks,
+            |frame| frame.topic == topic && frame.sequence == sequence,
+        )
+    };
+    let read = || DevChannelFrame::request(TOPIC_BRIDGE, DevFrameEncoding::Binary, vec![]);
+    let write = |generation, value| {
+        DevChannelFrame::request(
+            TOPIC_BRIDGE,
+            DevFrameEncoding::Binary,
+            vec![generation, value],
+        )
+    };
+    let decode = |bytes: &[u8]| {
+        let number = |offset| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        (bytes[0], number(1), number(9), number(17))
+    };
+    let pause = round_trip(DevControlCommand::Pause.into_frame());
+    assert_eq!(
+        DevControlEvent::from_frame(&pause).unwrap(),
+        DevControlEvent::Paused
+    );
+    let (value, epoch, pause_gen, paused_tick) = decode(&round_trip(read()).payload);
+    assert_eq!(value, 3);
+    assert_ne!(epoch, 0);
+    let step = round_trip(DevControlCommand::Step.into_frame());
+    assert_eq!(
+        DevControlEvent::from_frame(&step).unwrap(),
+        DevControlEvent::Stepped
+    );
+    let (value, same_epoch, step_gen, stepped_tick) = decode(&round_trip(read()).payload);
+    assert_eq!(
+        (value, same_epoch, step_gen, stepped_tick),
+        (3, epoch, pause_gen + 1, paused_tick + 1)
+    );
+    assert_eq!(round_trip(write(pause_gen as u8, 9)).payload, [0]);
+    assert_eq!(decode(&round_trip(read()).payload).0, 3);
+    assert_eq!(round_trip(write(step_gen as u8, 9)).payload, [1]);
+    assert_eq!(decode(&round_trip(read()).payload).0, 9);
+
+    struct StepFromHook(Option<RuntimeControlTicket>);
+    impl SupervisedPlayHooks for StepFromHook {
+        fn on_running(&mut self, session: &mut WinitSession) -> Result<(), Box<dyn Error>> {
+            if self.0.is_none() {
+                let RuntimeControlRequestResult::Accepted(ticket) =
+                    session.request_control(RuntimeControl::StepFixedTick)
+                else {
+                    panic!("hook step was rejected")
+                };
+                self.0 = Some(ticket);
+            }
+            Ok(())
+        }
+    }
+    let mut hook = StepFromHook(None);
+    let sequence = host.send_frame(write(step_gen as u8, 44)).unwrap();
+    protocol
+        .advance(&mut session, WinitRunProgress::Running, &mut hook)
+        .unwrap();
+    assert_eq!(
+        session.control_status(hook.0.unwrap()),
+        Some(RuntimeControlStatus::Pending)
+    );
+    assert_eq!(session.runtime().world().resource::<LiveValue>().value, 9);
+    let reply = receive(&mut host, &mut session, &mut protocol, &mut hook, |frame| {
+        frame.topic == TOPIC_BRIDGE && frame.sequence == sequence
+    });
+    assert_eq!(reply.payload, [0]);
+    let sequence = host.send_frame(read()).unwrap();
+    let reply = receive(&mut host, &mut session, &mut protocol, &mut hook, |frame| {
+        frame.topic == TOPIC_BRIDGE && frame.sequence == sequence
+    });
+    assert_eq!(
+        decode(&reply.payload),
+        (9, epoch, step_gen + 1, stepped_tick + 1)
+    );
+    assert!(session.paused_frame_complete());
+}
+
+#[test]
+fn uninstalled_bridge_echoes_unavailable_on_both_codecs() {
+    let mut host = DevChannelHost::bind().unwrap();
+    let mut bootstrap = Vec::new();
+    host.write_bootstrap(&mut bootstrap).unwrap();
+    let client = DevChannelClient::connect(host.address(), bootstrap.as_slice()).unwrap();
+    let mut session = session();
+    let mut protocol = PlayProtocol::new(Some(&client));
+    struct NoHooks;
+    impl SupervisedPlayHooks for NoHooks {}
+    let mut hooks = NoHooks;
+    receive(
+        &mut host,
+        &mut session,
+        &mut protocol,
+        &mut hooks,
+        |frame| frame.topic == TOPIC_CONTROL,
+    );
+    for (encoding, expected) in [
+        (
+            DevFrameEncoding::Json,
+            br#"{"error":"bridge_unavailable"}"#.as_slice(),
+        ),
+        (DevFrameEncoding::Binary, &[4, 10][..]),
+    ] {
+        let sequence = host
+            .send_frame(DevChannelFrame::request(TOPIC_BRIDGE, encoding, vec![]))
+            .unwrap();
+        let frame = receive(
+            &mut host,
+            &mut session,
+            &mut protocol,
+            &mut hooks,
+            |frame| frame.topic == TOPIC_BRIDGE,
+        );
+        assert_eq!(
+            frame,
+            DevChannelFrame::ack(sequence, TOPIC_BRIDGE, encoding, expected.to_vec())
+        );
+    }
+}
+
+#[test]
+fn sample_phase_requires_an_executed_fixed_tick_or_published_frame() {
+    let mut session = session();
+    let app = session.app.as_mut().unwrap();
+    app.run_frame_transition(Duration::ZERO);
+    assert_eq!(app.bridge_phase, LiveSamplePhase::PreFixed);
+    app.run_frame_transition(Duration::from_millis(100));
+    assert_eq!(app.bridge_phase, LiveSamplePhase::PostFixed);
+    app.run_frame_transition(Duration::ZERO);
+    assert_eq!(app.bridge_phase, LiveSamplePhase::PreFixed);
 }
 
 #[test]
@@ -353,7 +549,7 @@ fn hook_io_errors_propagate_without_becoming_a_disconnect() {
             _session: &mut WinitSession,
             _frame: DevChannelFrame,
             _responder: &DevChannelSender,
-        ) -> Result<(), Box<dyn Error>> {
+        ) -> Result<bool, Box<dyn Error>> {
             Err(io::Error::from(io::ErrorKind::ConnectionReset).into())
         }
     }
