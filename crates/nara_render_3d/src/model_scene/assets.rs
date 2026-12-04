@@ -5,8 +5,9 @@ use std::{
 };
 
 use nara_asset::{
-    Asset, AssetError, AssetId, AssetLoadError, AssetProductRef, AssetServer, AssetSlotRevision,
-    AssetState, AssetStates, AssetVersion, Assets, Handle, LoadState, NpakEntryKind,
+    Asset, AssetError, AssetHandleId, AssetLoadError, AssetProductRef, AssetServer,
+    AssetSlotRevision, AssetState, AssetStates, AssetVersion, Assets, Handle, LoadState,
+    NpakEntryKind,
     image::ImageAsset,
     load_asset_product_sync,
     model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset},
@@ -38,7 +39,7 @@ enum ModelAssetHandle {
 }
 
 impl ModelAssetHandle {
-    fn id(self) -> AssetId {
+    fn id(self) -> AssetHandleId {
         match self {
             Self::Model(handle) => handle.id(),
             Self::Mesh(handle) => handle.id(),
@@ -248,7 +249,7 @@ pub(super) fn mount_generation(world: &World) -> Option<u64> {
         .map(AssetServer::runtime_source_generation)
 }
 
-fn asset_state(world: &World, id: AssetId) -> Option<&AssetState> {
+fn asset_state(world: &World, id: AssetHandleId) -> Option<&AssetState> {
     world.get_resource::<AssetStates>()?.state(id)
 }
 
@@ -295,7 +296,7 @@ pub(super) fn linked_handle<T: Asset>(
 }
 
 #[derive(Resource)]
-struct Snapshots<T: Asset>(HashMap<AssetId, (AssetSlotRevision, Weak<T>)>);
+struct Snapshots<T: Asset>(HashMap<AssetHandleId, (AssetSlotRevision, Weak<T>)>);
 
 impl<T: Asset> Default for Snapshots<T> {
     fn default() -> Self {

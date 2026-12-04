@@ -12,8 +12,8 @@ use bevy_ecs::{
     world::WorldId,
 };
 use nara_asset::{
-    AssetError, AssetId as RuntimeId, AssetLoadError, AssetProductRef, AssetServer,
-    AssetSlotRevision, AssetStates, Assets, Handle, LoadState, NpakEntryKind, RuntimeAssetSource,
+    AssetError, AssetHandleId, AssetLoadError, AssetProductRef, AssetServer, AssetSlotRevision,
+    AssetStates, Assets, Handle, LoadState, NpakEntryKind, RuntimeAssetSource,
     is_runtime_asset_resident, load_asset_sync, load_product_dependency_sync,
     tilemap::TileSetAsset,
 };
@@ -234,7 +234,7 @@ type SceneValidator = Box<dyn FnOnce(&PreparedScene<'_>) -> Result<(), String> +
 #[derive(Default)]
 struct PendingScene {
     scene: Option<Handle<SceneAsset>>,
-    prepared: Option<(SceneAsset, Vec<(AssetProductRef, RuntimeId)>)>,
+    prepared: Option<(SceneAsset, Vec<(AssetProductRef, AssetHandleId)>)>,
     preload_source: Option<RuntimeAssetSource>,
     preload: Option<PreloadStamp>,
     validate: Option<SceneValidator>,
@@ -824,7 +824,7 @@ impl PendingScene {
 fn load_state(
     world: &World,
     reference: AssetProductRef,
-    handle: RuntimeId,
+    handle: AssetHandleId,
 ) -> Result<Option<&LoadState>, SceneError> {
     match world
         .resource::<AssetStates>()

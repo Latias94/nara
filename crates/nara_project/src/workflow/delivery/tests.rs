@@ -454,11 +454,16 @@ fn cook_validates_custom_product_payloads_and_deformation_links_before_publicati
             let mesh = ctx.named_subproduct("mesh")?;
             let skeleton = ctx.named_subproduct("skeleton")?;
             let image = ctx.named_subproduct("image")?;
+            let scale_x = match bytes {
+                b"mirrored" => -1.0,
+                b"zero scale" => 0.0,
+                _ => 1.0,
+            };
             let model = ModelAsset::new(vec![ModelNode {
                 id: "0193a100-1111-7000-8000-000000000072".parse().unwrap(),
                 name: "Root".into(),
                 parent: None,
-                local_transform: Affine3A::IDENTITY,
+                local_transform: Affine3A::from_scale(Vec3::new(scale_x, 1.0, 1.0)),
                 primitives: vec![ModelPrimitive {
                     mesh,
                     material: None,
@@ -508,11 +513,16 @@ fn cook_validates_custom_product_payloads_and_deformation_links_before_publicati
                 .encode_cooked()
                 .unwrap()
             };
+            let mut model_bytes = model.encode_cooked().unwrap();
+            if bytes == b"sheared transform" {
+                const FIRST_TRANSFORM: usize = 10 + 16 + 4;
+                model_bytes[FIRST_TRANSFORM + 3 * 4..][..4].copy_from_slice(&1.0f32.to_le_bytes());
+            }
             ImportedBundle::new(
                 ImportedProduct::new(
                     AssetProductRef::primary(ctx.source_id()),
                     NpakEntryKind::Model,
-                    model.encode_cooked().unwrap(),
+                    model_bytes,
                     Vec::new(),
                 ),
                 vec![
@@ -542,10 +552,20 @@ fn cook_validates_custom_product_payloads_and_deformation_links_before_publicati
             |_| {},
         )
     };
-    fs::write(&source, b"valid").unwrap();
+    for (input, scale_x) in [("mirrored", -1.0), ("zero scale", 0.0)] {
+        fs::write(&source, input).unwrap();
+        let archive = NpakArchive::from_bytes(fs::read(cook().unwrap().archive).unwrap()).unwrap();
+        let model =
+            ModelAsset::from_cooked(&archive.read_kind(id, NpakEntryKind::Model).unwrap()).unwrap();
+        assert_eq!(
+            model.nodes()[0].local_transform,
+            Affine3A::from_scale(Vec3::new(scale_x, 1.0, 1.0)),
+        );
+    }
     let report = cook().unwrap();
     let published = fs::read(&report.archive).unwrap();
     for (input, diagnosis) in [
+        ("sheared transform", "shear-free TRS"),
         ("bad skin", "joint"),
         ("bad image", "cooked image"),
         ("bad morph", "morph weights"),

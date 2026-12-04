@@ -1,6 +1,6 @@
 use std::fmt::{self, Display, Formatter};
 
-use nara_asset::{AssetId, AssetSlotRevision, AssetVersion, Handle};
+use nara_asset::{AssetHandleId, AssetSlotRevision, AssetVersion, Handle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RenderResourceKind(&'static str);
@@ -27,14 +27,17 @@ impl Display for RenderResourceKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RenderResourceKey {
-    asset_id: AssetId,
+    asset_handle_id: AssetHandleId,
     kind: RenderResourceKind,
 }
 
 impl RenderResourceKey {
     #[must_use]
-    pub const fn new(asset_id: AssetId, kind: RenderResourceKind) -> Self {
-        Self { asset_id, kind }
+    pub const fn new(asset_handle_id: AssetHandleId, kind: RenderResourceKind) -> Self {
+        Self {
+            asset_handle_id,
+            kind,
+        }
     }
 
     #[must_use]
@@ -43,8 +46,8 @@ impl RenderResourceKey {
     }
 
     #[must_use]
-    pub const fn asset_id(self) -> AssetId {
-        self.asset_id
+    pub const fn asset_handle_id(self) -> AssetHandleId {
+        self.asset_handle_id
     }
 
     #[must_use]

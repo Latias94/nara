@@ -51,9 +51,9 @@ pub fn prepare_images(
         .keys()
         .filter(|key| key.kind() == RenderResourceKind::IMAGE_2D)
         .filter(|key| {
-            !images.contains_id(key.asset_id())
+            !images.contains_id(key.asset_handle_id())
                 || states
-                    .state(key.asset_id())
+                    .state(key.asset_handle_id())
                     .is_none_or(|state| state.usable_version().is_none())
         })
         .collect::<Vec<_>>();

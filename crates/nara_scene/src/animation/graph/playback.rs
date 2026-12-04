@@ -12,7 +12,7 @@ use bevy_ecs::{
     prelude::{Component, Local, Messages, QueryState, With, World},
 };
 use nara_app::{FixedTime, VirtualTime};
-use nara_asset::{AssetId, AssetSlotRevision, AssetStates, Assets, Handle, LoadState};
+use nara_asset::{AssetHandleId, AssetSlotRevision, AssetStates, Assets, Handle, LoadState};
 use nara_reflect::Schema;
 
 use super::{
@@ -598,7 +598,7 @@ fn prepare(
     })
 }
 
-fn missing(world: &World, id: AssetId, failed: AnimationGraphError) -> EvalError {
+fn missing(world: &World, id: AssetHandleId, failed: AnimationGraphError) -> EvalError {
     if world
         .resource::<AssetStates>()
         .state(id)

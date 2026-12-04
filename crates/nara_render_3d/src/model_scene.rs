@@ -174,15 +174,15 @@ pub enum ModelSceneError {
     #[error("model root {0:?} has no ModelScene3dSource")]
     MissingSource(Entity),
     #[error("model handle {0:?} has no resident value")]
-    MissingModel(nara_asset::AssetId),
+    MissingModel(nara_asset::AssetHandleId),
     #[error("model asset {id:?} failed to load: {message}")]
     FailedModel {
-        id: nara_asset::AssetId,
+        id: nara_asset::AssetHandleId,
         message: String,
     },
     #[error("linked 3D asset {id:?} failed to load: {message}")]
     FailedProduct {
-        id: nara_asset::AssetId,
+        id: nara_asset::AssetHandleId,
         message: String,
     },
     #[error("invalid authored 3D model: {0}")]
@@ -198,7 +198,7 @@ pub enum ModelSceneError {
         actual: usize,
     },
     #[error("3D product {0:?} is not resident")]
-    MissingProduct(nara_asset::AssetId),
+    MissingProduct(nara_asset::AssetHandleId),
     #[error(transparent)]
     Load(#[from] AssetLoadError),
     #[error(transparent)]

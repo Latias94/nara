@@ -15,10 +15,10 @@ use nara_ecs::{
 };
 
 use crate::{
-    ASSET_PLUGIN_ID, Asset, AssetError, AssetEvents, AssetId as RuntimeId, AssetPath,
-    AssetPathError, AssetProductRef, AssetServer, AssetStateError, AssetStates, AssetVersion,
-    Assets, Handle, LoadState, NpakEntryKind, RuntimeAssetMode, RuntimeAssetPayload,
-    RuntimeAssetSource, plugin::publish_asset_version,
+    ASSET_PLUGIN_ID, Asset, AssetError, AssetEvents, AssetHandleId, AssetPath, AssetPathError,
+    AssetProductRef, AssetServer, AssetStateError, AssetStates, AssetVersion, Assets, Handle,
+    LoadState, NpakEntryKind, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
+    plugin::publish_asset_version,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -472,7 +472,7 @@ impl<T: Asset> PreparedAsset<T> {
         previous
     }
 
-    fn into_publication(self, handle: RuntimeId) -> DecodedAsset {
+    fn into_publication(self, handle: AssetHandleId) -> DecodedAsset {
         Box::new(move |world, version| {
             self.publish_version(world, Handle::new(handle), version)
                 .map(|previous| Box::new(previous) as Box<dyn Asset>)
@@ -540,7 +540,7 @@ struct ReloadInput<'a> {
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 #[derive(Default, nara_ecs::Resource)]
 pub(crate) struct PublishedProjectImports {
-    entries: BTreeMap<RuntimeId, (crate::AssetSlotRevision, Arc<ProjectImportObservations>)>,
+    entries: BTreeMap<AssetHandleId, (crate::AssetSlotRevision, Arc<ProjectImportObservations>)>,
     removal_epoch: u64,
     next_prune: Option<std::time::Instant>,
 }
@@ -548,7 +548,7 @@ pub(crate) struct PublishedProjectImports {
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 fn record_project_import_observations(
     world: &mut World,
-    handle: RuntimeId,
+    handle: AssetHandleId,
     inputs: ProjectImportObservations,
 ) {
     let mounted_root = world
@@ -610,7 +610,7 @@ type DecodedAsset =
 enum StagedProjectReload {
     Publish(AssetVersion, DecodedAsset),
     Retain {
-        handle: RuntimeId,
+        handle: AssetHandleId,
         inputs: ProjectImportObservations,
         candidate: Box<dyn Asset>,
     },
@@ -622,7 +622,7 @@ trait ErasedLoader: Send + Sync {
         &self,
         server: &mut AssetServer,
         reference: AssetProductRef,
-    ) -> Result<RuntimeId, AssetError>;
+    ) -> Result<AssetHandleId, AssetError>;
     fn read(
         &self,
         request: Request,
@@ -633,17 +633,17 @@ trait ErasedLoader: Send + Sync {
         &self,
         world: &World,
         reference: AssetProductRef,
-        handle: RuntimeId,
+        handle: AssetHandleId,
         source: &RuntimeAssetSource,
         input: ReloadInput<'_>,
         previous_inputs: &ProjectImportObservations,
     ) -> Result<StagedProjectReload, AssetLoadError>;
-    fn is_resident(&self, world: &World, handle: RuntimeId) -> bool;
+    fn is_resident(&self, world: &World, handle: AssetHandleId) -> bool;
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     fn published_slot_matches(
         &self,
         world: &World,
-        handle: RuntimeId,
+        handle: AssetHandleId,
         slot: &crate::AssetSlotRevision,
     ) -> bool;
 }
@@ -657,7 +657,7 @@ impl<L: AssetLoader> ErasedLoader for L {
         &self,
         server: &mut AssetServer,
         reference: AssetProductRef,
-    ) -> Result<RuntimeId, AssetError> {
+    ) -> Result<AssetHandleId, AssetError> {
         server.load_product::<L::Asset>(reference).map(Handle::id)
     }
 
@@ -675,7 +675,7 @@ impl<L: AssetLoader> ErasedLoader for L {
         &self,
         world: &World,
         reference: AssetProductRef,
-        handle: RuntimeId,
+        handle: AssetHandleId,
         source: &RuntimeAssetSource,
         input: ReloadInput<'_>,
         previous_inputs: &ProjectImportObservations,
@@ -707,7 +707,7 @@ impl<L: AssetLoader> ErasedLoader for L {
         ))
     }
 
-    fn is_resident(&self, world: &World, handle: RuntimeId) -> bool {
+    fn is_resident(&self, world: &World, handle: AssetHandleId) -> bool {
         world
             .get_resource::<Assets<L::Asset>>()
             .is_some_and(|assets| assets.contains_id(handle))
@@ -717,7 +717,7 @@ impl<L: AssetLoader> ErasedLoader for L {
     fn published_slot_matches(
         &self,
         world: &World,
-        handle: RuntimeId,
+        handle: AssetHandleId,
         slot: &crate::AssetSlotRevision,
     ) -> bool {
         world
@@ -729,7 +729,7 @@ impl<L: AssetLoader> ErasedLoader for L {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Request {
     reference: AssetProductRef,
-    handle: RuntimeId,
+    handle: AssetHandleId,
     asset_type: TypeId,
     requested_at: u64,
 }
@@ -739,7 +739,7 @@ pub(crate) struct RuntimeLoading {
     source: Option<RuntimeAssetSource>,
     source_generation: u64,
     registry: AssetLoaderRegistry,
-    requests: BTreeMap<RuntimeId, Request>,
+    requests: BTreeMap<AssetHandleId, Request>,
 }
 
 /// Installs a byte source and registers typed loaders for an App with `AssetPlugin`.
@@ -926,7 +926,7 @@ impl AssetServer {
     pub fn load_product_dependency(
         &mut self,
         reference: AssetProductRef,
-    ) -> Result<RuntimeId, AssetError> {
+    ) -> Result<AssetHandleId, AssetError> {
         let kind = self
             .runtime
             .source
@@ -1033,7 +1033,7 @@ pub(crate) fn prune_project_imports(world: &mut World, now: std::time::Instant) 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 fn published_project_product<'w>(
     world: &'w World,
-    handle: RuntimeId,
+    handle: AssetHandleId,
     slot: &crate::AssetSlotRevision,
 ) -> Option<(AssetProductRef, &'w RegisteredLoader)> {
     let server = world.get_resource::<AssetServer>()?;
@@ -1210,7 +1210,7 @@ fn project_dependencies_match(
 }
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-fn record_project_reload_failure(world: &mut World, handle: RuntimeId, message: &str) {
+fn record_project_reload_failure(world: &mut World, handle: AssetHandleId, message: &str) {
     world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
         states.fail_loading(
             handle,
@@ -1221,14 +1221,17 @@ fn record_project_reload_failure(world: &mut World, handle: RuntimeId, message: 
 }
 
 /// Publishes a dependency immediately using the unique loader for its source kind.
-pub fn load_dependency_sync(world: &mut World, id: AssetId) -> Result<RuntimeId, AssetLoadError> {
+pub fn load_dependency_sync(
+    world: &mut World,
+    id: AssetId,
+) -> Result<AssetHandleId, AssetLoadError> {
     load_product_dependency_sync(world, AssetProductRef::primary(id))
 }
 
 pub fn load_product_dependency_sync(
     world: &mut World,
     reference: AssetProductRef,
-) -> Result<RuntimeId, AssetLoadError> {
+) -> Result<AssetHandleId, AssetLoadError> {
     load_sync(world, false, |server| {
         server.load_product_dependency(reference)
     })
@@ -1236,7 +1239,7 @@ pub fn load_product_dependency_sync(
 
 /// Checks that a runtime load still has a usable state and a value in its typed asset storage.
 #[must_use]
-pub fn is_runtime_asset_resident(world: &World, id: RuntimeId) -> bool {
+pub fn is_runtime_asset_resident(world: &World, id: AssetHandleId) -> bool {
     if world
         .get_resource::<AssetStates>()
         .and_then(|states| states.state(id))
@@ -1248,7 +1251,7 @@ pub fn is_runtime_asset_resident(world: &World, id: RuntimeId) -> bool {
     runtime_storage_contains(world, id)
 }
 
-fn runtime_storage_contains(world: &World, id: RuntimeId) -> bool {
+fn runtime_storage_contains(world: &World, id: AssetHandleId) -> bool {
     let Some(server) = world.get_resource::<AssetServer>() else {
         return false;
     };
@@ -1261,8 +1264,8 @@ fn runtime_storage_contains(world: &World, id: RuntimeId) -> bool {
 fn load_sync(
     world: &mut World,
     refresh: bool,
-    request_load: impl FnOnce(&mut AssetServer) -> Result<RuntimeId, AssetError>,
-) -> Result<RuntimeId, AssetLoadError> {
+    request_load: impl FnOnce(&mut AssetServer) -> Result<AssetHandleId, AssetError>,
+) -> Result<AssetHandleId, AssetLoadError> {
     publication_states(world)?;
     let (handle, request, source, loader) = {
         let mut server = world
@@ -1405,7 +1408,7 @@ fn already_settled(
 
 fn finish(
     world: &mut World,
-    handle: RuntimeId,
+    handle: AssetHandleId,
     result: Result<DecodedAsset, AssetLoadError>,
 ) -> Result<(), AssetLoadError> {
     let result = result.and_then(|publish| {
@@ -1446,7 +1449,7 @@ mod pending {
 
     #[derive(Default, Resource)]
     pub(super) struct PendingLoads {
-        loads: BTreeMap<RuntimeId, PendingLoad>,
+        loads: BTreeMap<AssetHandleId, PendingLoad>,
         watch_epoch: u64,
     }
 
@@ -1476,11 +1479,11 @@ mod pending {
         }
     }
 
-    pub(super) fn contains(world: &World, handle: RuntimeId) -> bool {
+    pub(super) fn contains(world: &World, handle: AssetHandleId) -> bool {
         world.resource::<PendingLoads>().loads.contains_key(&handle)
     }
 
-    pub(super) fn take_current(world: &mut World, handle: RuntimeId) -> Option<Job> {
+    pub(super) fn take_current(world: &mut World, handle: AssetHandleId) -> Option<Job> {
         let mut pending = world.get_resource_mut::<PendingLoads>()?;
         let load = pending.loads.remove(&handle)?;
         (load.watch_epoch == pending.watch_epoch && load.is_current(world)).then_some(load.task)

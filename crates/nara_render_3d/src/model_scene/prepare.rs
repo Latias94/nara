@@ -10,7 +10,7 @@ use nara_asset::{
         ModelLocalAxes, SkeletonAsset,
     },
 };
-use nara_core::{Affine3A, Color, EntityUuid, Mat3, Vec3};
+use nara_core::{Color, EntityUuid};
 use nara_ecs::{Entity, World};
 use nara_scene::{
     Name,
@@ -396,7 +396,12 @@ impl LocalAttachment {
 }
 
 fn attachment_pose(node: EntityUuid, axes: ModelLocalAxes) -> Result<Transform3d, ModelSceneError> {
-    let basis = Mat3::from_cols(axes.right, axes.up, -axes.forward);
-    Transform3d::try_from_affine(Affine3A::from_mat3_translation(basis, Vec3::ZERO))
-        .ok_or(ModelSceneError::LocalTransform(node))
+    let (scale, rotation, translation) = axes
+        .try_decompose_trs()
+        .ok_or(ModelSceneError::LocalTransform(node))?;
+    Ok(Transform3d {
+        scale,
+        rotation,
+        translation,
+    })
 }

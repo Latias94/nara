@@ -15,7 +15,7 @@ use nara_asset::{
         SkeletonJoint, VertexSkin, named_animation_product,
     },
 };
-use nara_core::{Affine3A, AssetId, Color, Mat3, Mat4, Vec3, vfs::MemoryAssetSource};
+use nara_core::{Affine3A, AssetId, Color, Mat4, Vec3, vfs::MemoryAssetSource};
 use nara_ecs::{
     DetectChanges,
     bevy_ecs::hierarchy::{ChildOf, Children},
@@ -331,8 +331,7 @@ fn invalid_replacement_preserves_the_live_hierarchy_and_unmount_reclaims_owned_c
         .unwrap()
         .nodes()
         .to_vec();
-    let shear = Mat3::from_cols(Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Z);
-    bad[1].local_transform = Affine3A::from_mat3(shear);
+    bad[1].skin.as_mut().unwrap().joints.pop();
     world
         .resource_mut::<Assets<ModelAsset>>()
         .insert(model, ModelAsset::new(bad).unwrap());
@@ -345,7 +344,12 @@ fn invalid_replacement_preserves_the_live_hierarchy_and_unmount_reclaims_owned_c
     );
     assert!(matches!(
         world.get::<ModelSceneFailure>(root),
-        Some(ModelSceneFailure(ModelSceneError::LocalTransform(_)))
+        Some(ModelSceneFailure(ModelSceneError::Skin(
+            crate::MeshSkinError::JointCount {
+                expected: 2,
+                actual: 1
+            }
+        )))
     ));
     world.entity_mut(root).remove::<ModelScene3d>();
     app.update_with_delta(Duration::ZERO).unwrap();

@@ -1,5 +1,6 @@
 //! Shared engine primitives that are independent from ECS and rendering.
 
+mod affine;
 #[cfg(all(feature = "dev-channel", any(unix, windows)))]
 pub mod dev_channel;
 pub mod diagnostic;
@@ -11,6 +12,7 @@ pub mod vfs;
 #[cfg(all(feature = "visual-verification", any(unix, windows)))]
 pub mod visual_verification;
 
+pub use affine::try_decompose_affine_trs;
 pub use diagnostic::{Diagnostic, DiagnosticSeverity, SourceLoc};
 pub use geometry::{Aabb3d, BoundingSphere, Ray3d};
 pub use glam::camera;

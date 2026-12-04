@@ -155,15 +155,16 @@ web-sys = { version = "0.3", optional = true, features = ["Storage", "Window"] }
 windows-sys = { workspace = true, optional = true, features = ["Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
+blake3.workspace = true
 raw-window-handle.workspace = true
 
 [features]
 default = ["runtime-core", "runtime-input", "runtime-window"]
 headless = ["runtime-core", "replay"]
 2d = ["physics-2d", "render-2d"]
-3d = ["physics-3d", "render-3d", "runtime-input"]
-full-2d = ["2d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
-full-3d = ["3d", "nav-3d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked"]
+3d = ["physics-3d", "render-3d", "runtime-input", "scene-cooked"]
+full-2d = ["2d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked", "web-save"]
+full-3d = ["3d", "nav-3d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
 tool-shot = ["render-2d", "render-3d", "scene-cooked", "presentation-ui", "nara_core/visual-verification", "dep:blake3", "dep:image", "dep:serde_json", "dep:thiserror", "dep:windows-sys"]
 runtime-core = [
     "dep:nara_app",

@@ -92,12 +92,12 @@ jobs:
         run: python ci/check_boundaries.py
       - name: Resolve a single WGPU package
         run: cargo tree --locked --workspace --all-features --invert wgpu --depth 1
-      - name: Check public feature profiles
+      - name: Run native feature profile smoke tests
         shell: bash
         run: |
           set -e
           for profile in headless 2d 3d full-2d full-3d; do
-            cargo check --locked -p nara --lib --no-default-features --features "$profile"
+            cargo test --locked -p nara --test runtime_profiles --no-default-features --features "$profile"
           done
       - name: Check the standalone platformer example
         run: >-
@@ -365,8 +365,8 @@ jobs:
       - run: cargo check -p nara --locked --no-default-features --features headless --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features 2d --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features 3d --lib --target wasm32-unknown-unknown
-      - run: cargo check -p nara --locked --no-default-features --features full-2d --lib --target wasm32-unknown-unknown
-      - run: cargo check -p nara --locked --no-default-features --features full-3d --lib --target wasm32-unknown-unknown
+      - run: cargo check -p nara --locked --no-default-features --features full-2d --test runtime_profiles --target wasm32-unknown-unknown
+      - run: cargo check -p nara --locked --no-default-features --features full-3d --test runtime_profiles --target wasm32-unknown-unknown
       - run: cargo check -p nara_scene --locked --no-default-features --features runtime --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara_nav --locked --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features nav-3d --lib --target wasm32-unknown-unknown

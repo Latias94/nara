@@ -1,5 +1,5 @@
 use bevy_ecs::component::Component;
-use nara_core::{Affine3A, Mat3, Mat4, Quat, Vec3, Vec4};
+use nara_core::{Affine3A, Mat3, Mat4, Quat, Vec3, Vec4, try_decompose_affine_trs};
 
 use super::InheritedVisibility;
 
@@ -71,55 +71,11 @@ impl Transform3d {
     /// orientation around the corresponding collapsed axes underdetermined.
     #[must_use]
     pub fn try_from_affine(affine: Affine3A) -> Option<Self> {
-        const TOLERANCE: f32 = 1e-4;
-        if !affine.is_finite() {
-            return None;
-        }
-        let matrix = Mat3::from(affine.matrix3);
-        let axes = [matrix.x_axis, matrix.y_axis, matrix.z_axis].map(|axis| axis.as_dvec3());
-        let lengths = axes.map(|axis| axis.length());
-        let mut scale = Vec3::from_array(lengths.map(|length| length as f32));
-        if !scale.is_finite() {
-            return None;
-        }
-        let mut basis = axes.map(|axis| {
-            axis.try_normalize()
-                .map_or(Vec3::ZERO, |axis| axis.as_vec3())
-        });
-        let [x, y, z] = basis;
-        if [x.dot(y), x.dot(z), y.dot(z)]
-            .into_iter()
-            .any(|dot| dot.abs() > TOLERANCE)
-        {
-            return None;
-        }
-        let collapsed = lengths.iter().filter(|&&length| length == 0.0).count();
-        match collapsed {
-            1 => {
-                let axis = basis.iter().position(|&axis| axis == Vec3::ZERO)?;
-                basis[axis] = basis[(axis + 1) % 3]
-                    .cross(basis[(axis + 2) % 3])
-                    .normalize();
-            }
-            2 => {
-                let axis = basis.iter().position(|&axis| axis != Vec3::ZERO)?;
-                let (next, last) = basis[axis].any_orthonormal_pair();
-                basis[(axis + 1) % 3] = next;
-                basis[(axis + 2) % 3] = last;
-            }
-            3 => basis = [Vec3::X, Vec3::Y, Vec3::Z],
-            _ => {}
-        }
-        let [mut x, y, z] = basis;
-        if x.cross(y).dot(z) < 0.0 {
-            scale.x = -scale.x;
-            x = -x;
-        }
-        let rotation = Quat::from_mat3(&Mat3::from_cols(x, y, z)).normalize();
+        let (scale, rotation, translation) = try_decompose_affine_trs(affine)?;
         Some(Self {
             scale,
             rotation,
-            translation: affine.translation.into(),
+            translation,
         })
     }
 

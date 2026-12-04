@@ -6,7 +6,7 @@ use std::{
 #[cfg(feature = "runtime")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{AssetId, AssetSlotRevision};
+use crate::{AssetHandleId, AssetSlotRevision};
 
 // Requests and explicit removals can be made through disjoint ECS resources.
 #[cfg(feature = "runtime")]
@@ -95,7 +95,7 @@ impl AssetState {
 #[derive(Debug, Default)]
 #[cfg_attr(feature = "runtime", derive(nara_ecs::Resource))]
 pub struct AssetStates {
-    states: HashMap<AssetId, AssetState>,
+    states: HashMap<AssetHandleId, AssetState>,
 }
 
 impl AssetStates {
@@ -105,19 +105,19 @@ impl AssetStates {
     }
 
     #[must_use]
-    pub fn state(&self, id: AssetId) -> Option<&AssetState> {
+    pub fn state(&self, id: AssetHandleId) -> Option<&AssetState> {
         self.states.get(&id)
     }
 
     #[must_use]
-    pub fn version(&self, id: AssetId) -> Option<AssetVersion> {
+    pub fn version(&self, id: AssetHandleId) -> Option<AssetVersion> {
         self.state(id).map(AssetState::version)
     }
 
     /// Returns the version eligible for a load when the typed store has no resident value.
     /// A value inserted directly into the store can be evicted before any load record exists.
     #[must_use]
-    pub fn missing_asset_load_version(&self, id: AssetId) -> Option<AssetVersion> {
+    pub fn missing_asset_load_version(&self, id: AssetHandleId) -> Option<AssetVersion> {
         match self.state(id) {
             None => Some(AssetVersion::ZERO),
             Some(state) => match state.load_state() {
@@ -129,11 +129,11 @@ impl AssetStates {
     }
 
     #[must_use]
-    pub fn published_slot_revision(&self, id: AssetId) -> Option<&AssetSlotRevision> {
+    pub fn published_slot_revision(&self, id: AssetHandleId) -> Option<&AssetSlotRevision> {
         self.state(id)?.published_slot.as_ref()
     }
 
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = (AssetId, &AssetState)> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (AssetHandleId, &AssetState)> {
         self.states.iter().map(|(id, state)| (*id, state))
     }
 
@@ -147,7 +147,7 @@ impl AssetStates {
         self.states.is_empty()
     }
 
-    pub(crate) fn next_version(&self, id: AssetId) -> Result<AssetVersion, AssetStateError> {
+    pub(crate) fn next_version(&self, id: AssetHandleId) -> Result<AssetVersion, AssetStateError> {
         let current = self.version(id).unwrap_or(AssetVersion::ZERO);
         current
             .0
@@ -156,7 +156,7 @@ impl AssetStates {
             .ok_or(AssetStateError::VersionExhausted { id, current })
     }
 
-    pub(crate) fn state_mut(&mut self, id: AssetId) -> Option<&mut AssetState> {
+    pub(crate) fn state_mut(&mut self, id: AssetHandleId) -> Option<&mut AssetState> {
         self.states.get_mut(&id)
     }
 
@@ -166,13 +166,13 @@ impl AssetStates {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn request_is_current(&self, id: AssetId, requested_at: u64) -> bool {
+    pub(crate) fn request_is_current(&self, id: AssetHandleId, requested_at: u64) -> bool {
         self.state(id)
             .is_none_or(|state| state.removed_at <= requested_at)
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn set_loading(&mut self, id: AssetId, resident: bool) {
+    pub(crate) fn set_loading(&mut self, id: AssetHandleId, resident: bool) {
         let state = self.states.entry(id).or_insert_with(|| AssetState {
             version: AssetVersion::ZERO,
             load_state: LoadState::Loading,
@@ -189,7 +189,7 @@ impl AssetStates {
     #[cfg(feature = "runtime")]
     pub(crate) fn set_dependencies(
         &mut self,
-        id: AssetId,
+        id: AssetHandleId,
         dependencies: Vec<crate::AssetProductRef>,
     ) {
         if let Some(state) = self.state_mut(id) {
@@ -200,7 +200,7 @@ impl AssetStates {
     #[cfg(feature = "runtime")]
     pub(crate) fn reset_unpublished_failures(
         &mut self,
-        mut is_resident: impl FnMut(AssetId) -> bool,
+        mut is_resident: impl FnMut(AssetHandleId) -> bool,
     ) {
         for (&id, state) in &mut self.states {
             if matches!(state.load_state, LoadState::Failed { .. })
@@ -213,7 +213,12 @@ impl AssetStates {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn fail_loading(&mut self, id: AssetId, message: String, events: &mut AssetEvents) {
+    pub(crate) fn fail_loading(
+        &mut self,
+        id: AssetHandleId,
+        message: String,
+        events: &mut AssetEvents,
+    ) {
         if let Some(state) = self.state_mut(id) {
             state.set_load_state(LoadState::Failed { message });
             let kind = if state.published_slot.is_some() {
@@ -227,7 +232,7 @@ impl AssetStates {
 
     pub(crate) fn set_loaded(
         &mut self,
-        id: AssetId,
+        id: AssetHandleId,
         version: AssetVersion,
         slot: AssetSlotRevision,
     ) {
@@ -248,7 +253,7 @@ impl AssetStates {
 
     pub(crate) fn set_removed(
         &mut self,
-        id: AssetId,
+        id: AssetHandleId,
         version: AssetVersion,
     ) -> Result<(), AssetStateError> {
         #[cfg(feature = "runtime")]
@@ -276,9 +281,12 @@ impl AssetStates {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssetStateError {
     #[error("asset {id:?} has no loaded state")]
-    UnknownAsset { id: AssetId },
+    UnknownAsset { id: AssetHandleId },
     #[error("asset {id:?} version cannot advance past {current}")]
-    VersionExhausted { id: AssetId, current: AssetVersion },
+    VersionExhausted {
+        id: AssetHandleId,
+        current: AssetVersion,
+    },
     #[cfg(feature = "runtime")]
     #[error("runtime asset removal epoch exhausted")]
     RemovalEpochExhausted,
@@ -295,19 +303,19 @@ pub enum AssetEventKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssetEvent {
-    id: AssetId,
+    id: AssetHandleId,
     version: AssetVersion,
     kind: AssetEventKind,
 }
 
 impl AssetEvent {
     #[must_use]
-    pub const fn new(id: AssetId, version: AssetVersion, kind: AssetEventKind) -> Self {
+    pub const fn new(id: AssetHandleId, version: AssetVersion, kind: AssetEventKind) -> Self {
         Self { id, version, kind }
     }
 
     #[must_use]
-    pub const fn id(self) -> AssetId {
+    pub const fn id(self) -> AssetHandleId {
         self.id
     }
 
@@ -339,7 +347,7 @@ impl AssetEvents {
         Self::default()
     }
 
-    pub(crate) fn push(&mut self, id: AssetId, version: AssetVersion, kind: AssetEventKind) {
+    pub(crate) fn push(&mut self, id: AssetHandleId, version: AssetVersion, kind: AssetEventKind) {
         if self.events.len() == MAX_ASSET_EVENTS {
             self.events.pop_front();
         }

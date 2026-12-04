@@ -1,4 +1,4 @@
-use nara_core::{Affine3A, AssetId, Color, Vec2, Vec3, Vec4};
+use nara_core::{Affine3A, AssetId, Color, Mat3, Vec2, Vec3, Vec4};
 use uuid::Uuid;
 
 use crate::{
@@ -198,7 +198,7 @@ fn model() -> ModelAsset {
                 name: "body".into(),
                 parent: Some(1),
                 local_transform: Affine3A::from_cols_array(&[
-                    1.0, 0.0, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0,
+                    -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0,
                 ]),
                 primitives: vec![
                     ModelPrimitive {
@@ -235,12 +235,71 @@ fn model() -> ModelAsset {
     .unwrap()
 }
 
+#[test]
+fn model_node_transforms_reject_shear_and_accept_signed_and_zero_scales() {
+    let mut node = model().nodes()[1].clone();
+    node.local_transform =
+        Affine3A::from_mat3(Mat3::from_cols(Vec3::X, Vec3::X + Vec3::Y, Vec3::Z));
+    assert!(matches!(
+        ModelAsset::new(vec![node.clone()]),
+        Err(ModelAssetError::InvalidLocalTransform { index: 0 })
+    ));
+
+    for scale in [Vec3::new(-1.0, 1.0, 1.0), Vec3::new(0.0, 1.0, 1.0)] {
+        node.local_transform = Affine3A::from_scale(scale);
+        let model = ModelAsset::new(vec![node.clone()]).unwrap();
+        assert_eq!(model.nodes()[0].local_transform, node.local_transform);
+    }
+}
+
+#[test]
+fn model_node_transform_uses_normalized_axis_tolerance() {
+    let mut node = model().nodes()[1].clone();
+    for (projection, valid) in [(1e-4, true), (1.01e-4, false)] {
+        let y = 3.0 * Vec3::new(projection, 1.0, 0.0);
+        node.local_transform = Affine3A::from_mat3(Mat3::from_cols(2.0 * Vec3::X, y, Vec3::Z));
+        assert_eq!(ModelAsset::new(vec![node.clone()]).is_ok(), valid);
+    }
+}
+
 fn local_axes() -> ModelLocalAxes {
     ModelLocalAxes {
         right: -Vec3::Z,
         up: Vec3::Y,
         forward: Vec3::X,
     }
+}
+
+fn attachment_axes_at_raw_dot_limit() -> ModelLocalAxes {
+    ModelLocalAxes {
+        right: Vec3::X,
+        up: Vec3::new(1e-4, 0.99996, 0.0),
+        forward: -Vec3::Z,
+    }
+}
+
+#[test]
+fn model_rejects_camera_and_light_axes_outside_normalized_dot_tolerance() {
+    let axes = attachment_axes_at_raw_dot_limit();
+    let mut node = model().nodes()[1].clone();
+    node.camera = Some(ModelCamera {
+        local_axes: axes,
+        ..perspective_camera()
+    });
+    assert!(matches!(
+        ModelAsset::new(vec![node.clone()]),
+        Err(ModelAssetError::InvalidCameraAxes { index: 0 })
+    ));
+
+    node.camera = None;
+    node.light = Some(ModelLight {
+        local_axes: axes,
+        ..spot_light()
+    });
+    assert!(matches!(
+        ModelAsset::new(vec![node]),
+        Err(ModelAssetError::InvalidLightAxes { index: 0 })
+    ));
 }
 
 fn perspective_camera() -> ModelCamera {

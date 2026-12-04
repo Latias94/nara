@@ -5,8 +5,8 @@ use std::{
 
 use nara_app::{App, RuntimeInstance};
 use nara_asset::{
-    AssetAppExt, AssetEventKind, AssetEvents, AssetId, AssetPlugin, Assets, RuntimeAssetSource,
-    load_asset_sync, watch::ProjectImportWatchPlugin,
+    AssetAppExt, AssetEventKind, AssetEvents, AssetHandleId, AssetPlugin, Assets,
+    RuntimeAssetSource, load_asset_sync, watch::ProjectImportWatchPlugin,
 };
 use nara_core::Color;
 use nara_render_core::{
@@ -283,7 +283,12 @@ fn reload_cursor(runtime: &RuntimeInstance) -> u64 {
     runtime.world().resource::<AssetEvents>().sequence()
 }
 
-fn wait_for_reload(runtime: &mut RuntimeInstance, id: AssetId, after: u64, kind: AssetEventKind) {
+fn wait_for_reload(
+    runtime: &mut RuntimeInstance,
+    id: AssetHandleId,
+    after: u64,
+    kind: AssetEventKind,
+) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         runtime.drive(Duration::from_millis(17)).unwrap();

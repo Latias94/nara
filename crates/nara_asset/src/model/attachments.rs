@@ -1,6 +1,6 @@
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use nara_core::Vec3;
+use nara_core::{Affine3A, Mat3, Quat, Vec3, try_decompose_affine_trs};
 
 use super::ModelAssetError;
 
@@ -14,13 +14,16 @@ pub struct ModelLocalAxes {
 }
 
 impl ModelLocalAxes {
-    fn is_orthonormal(self) -> bool {
-        const TOLERANCE: f32 = 1e-4;
+    /// Decomposes the unit attachment basis into signed scale, rotation, and zero translation.
+    /// Returns `None` if the directions are not unit length or exceed the shared TRS shear tolerance.
+    #[must_use]
+    pub fn try_decompose_trs(self) -> Option<(Vec3, Quat, Vec3)> {
         let Self { right, up, forward } = self;
-        [right, up, forward].into_iter().all(Vec3::is_normalized)
-            && right.dot(up).abs() <= TOLERANCE
-            && right.dot(forward).abs() <= TOLERANCE
-            && up.dot(forward).abs() <= TOLERANCE
+        if ![right, up, forward].into_iter().all(Vec3::is_normalized) {
+            return None;
+        }
+        let basis = Mat3::from_cols(right, up, -forward);
+        try_decompose_affine_trs(Affine3A::from_mat3(basis))
     }
 }
 
@@ -52,7 +55,7 @@ pub enum ModelCameraProjection {
 
 impl ModelCamera {
     pub(super) fn validate(&self, index: usize) -> Result<(), ModelAssetError> {
-        if !self.local_axes.is_orthonormal() {
+        if self.local_axes.try_decompose_trs().is_none() {
             return Err(ModelAssetError::InvalidCameraAxes { index });
         }
         let valid = match self.projection {
@@ -117,7 +120,7 @@ pub enum ModelLightKind {
 
 impl ModelLight {
     pub(super) fn validate(&self, index: usize) -> Result<(), ModelAssetError> {
-        if !self.local_axes.is_orthonormal() {
+        if self.local_axes.try_decompose_trs().is_none() {
             return Err(ModelAssetError::InvalidLightAxes { index });
         }
         if !self.color.is_finite()

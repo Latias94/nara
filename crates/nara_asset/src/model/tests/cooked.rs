@@ -414,6 +414,29 @@ fn nmdl_round_trips_the_model_hierarchy_and_checks_nested_records() {
 }
 
 #[test]
+fn nmdl_rejects_sheared_wire_transforms_and_preserves_signed_and_zero_scales() {
+    const FIRST_TRANSFORM: usize = 10 + 16 + 4;
+    let original = model();
+    let mut nodes = original.nodes().to_vec();
+    for scale in [Vec3::new(-1.0, 1.0, 1.0), Vec3::new(0.0, 1.0, 1.0)] {
+        nodes[0].local_transform = Affine3A::from_scale(scale);
+        let model = ModelAsset::new(nodes.clone()).unwrap();
+        let decoded = ModelAsset::from_cooked(&model.encode_cooked().unwrap()).unwrap();
+        assert_eq!(decoded, model);
+    }
+
+    let mut bytes = original.encode_cooked().unwrap();
+    bytes[FIRST_TRANSFORM..][..4].copy_from_slice(&1.0f32.to_le_bytes());
+    bytes[FIRST_TRANSFORM + 3 * 4..][..4].copy_from_slice(&1.0f32.to_le_bytes());
+    assert!(matches!(
+        ModelAsset::from_cooked(&bytes),
+        Err(CookedModelAssetError::Model(
+            ModelAssetError::InvalidLocalTransform { index: 0 }
+        ))
+    ));
+}
+
+#[test]
 fn nmdl_round_trips_node_attachments_and_weight_overrides() {
     let original = model();
     let mut nodes = original.nodes().to_vec();
@@ -471,7 +494,8 @@ fn nmdl_rejects_corrupt_attachment_tags_and_values() {
     const CAMERA_AXES: usize = CAMERA_PRESENCE + 1 + 1;
     const CAMERA_TAG: usize = CAMERA_AXES + 9 * 4;
     const LIGHT_PRESENCE: usize = CAMERA_TAG + 1 + 2 * 4 + 2;
-    const LIGHT_INTENSITY: usize = LIGHT_PRESENCE + 1 + 1 + 9 * 4 + 3 * 4;
+    const LIGHT_AXES: usize = LIGHT_PRESENCE + 1 + 1;
+    const LIGHT_INTENSITY: usize = LIGHT_AXES + 9 * 4 + 3 * 4;
     const LIGHT_TAG: usize = LIGHT_INTENSITY + 4;
 
     let original = model();
@@ -539,6 +563,28 @@ fn nmdl_rejects_corrupt_attachment_tags_and_values() {
             ModelAssetError::InvalidCameraAxes { index: 0 }
         ))
     ));
+
+    let axes = attachment_axes_at_raw_dot_limit();
+    let axes_bytes: Vec<_> = [axes.right, axes.up, axes.forward]
+        .into_iter()
+        .flat_map(|axis| axis.to_array())
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    for offset in [CAMERA_AXES, LIGHT_AXES] {
+        invalid.clone_from(&bytes);
+        invalid[offset..][..axes_bytes.len()].copy_from_slice(&axes_bytes);
+        let error = ModelAsset::from_cooked(&invalid).unwrap_err();
+        assert!(matches!(
+            (offset, error),
+            (
+                CAMERA_AXES,
+                CookedModelAssetError::Model(ModelAssetError::InvalidCameraAxes { index: 0 })
+            ) | (
+                LIGHT_AXES,
+                CookedModelAssetError::Model(ModelAssetError::InvalidLightAxes { index: 0 })
+            )
+        ));
+    }
 
     invalid.clone_from(&bytes);
     invalid[CAMERA_TAG + 1..][..4].fill(0);

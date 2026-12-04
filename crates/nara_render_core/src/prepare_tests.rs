@@ -26,6 +26,7 @@ fn same_content_replacement_keeps_distinct_slot_identity() {
     let content = b"prepared descriptor and data".to_vec();
     let content_hash = RenderResourceContentHash::from_bytes(&content);
     let key = RenderResourceKey::for_asset(handle, RenderResourceKind::new("test.prepared"));
+    assert_eq!(key.asset_handle_id(), handle.id());
     let version = AssetVersion::from_raw(7);
     assets.insert(handle, content.clone());
     let first =

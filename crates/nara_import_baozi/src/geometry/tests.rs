@@ -86,6 +86,21 @@ fn product(products: &[ImportedProduct], reference: AssetProductRef) -> &[u8] {
 }
 
 #[test]
+fn gltf_rejects_a_sheared_node_matrix() {
+    let source = br#"{
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"matrix": [1,0,0,0, 1,1,0,0, 0,0,1,0, 0,0,0,1]}]
+    }"#;
+    let error = import_model("assets/sheared.gltf", source).unwrap_err();
+    let message = error.to_string();
+    for text in ["assets/sheared.gltf", "node 0 matrix", "contains shear"] {
+        assert!(message.contains(text), "{message}");
+    }
+}
+
+#[test]
 fn obj_uses_nara_space_and_keeps_uv_seams_and_corner_normals() {
     let scene = prepared(
         "seam.obj",

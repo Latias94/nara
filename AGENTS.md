@@ -47,8 +47,8 @@ Check the active milestone's exit gates and record observed results and platform
 ## Hard Invariants
 
 - Build from a `reference-game` or `reference-game-3d` need or a real editor workflow. Ship cooked
-  data and hostless UI through the runtime profiles. Keep editor and authoring crates, model parsers,
-  `fret-host`, and the runtime `wesl` compiler outside those profiles.
+  data and hostless UI through the runtime profiles. `3d` installs `ScenePlugin` for cooked scene
+  loading. `full-2d` and `full-3d` include `save` on all targets and WebStorage on browser Wasm.
 - Resolve exactly one crates.io `wgpu = "=30.0.2"` identity in each active lockfile. Keep
   `nara_editor_core` UI-framework independent and wire native widgets in the editor shell.
 - Remove pre-1.0 APIs, frontends, and fixtures when their replacements land. Keep prior implementations
@@ -56,10 +56,13 @@ Check the active milestone's exit gates and record observed results and platform
 - Fix boundaries in the owning crate through ordinary APIs. Return typed errors and release resources
   with RAII. [The boundary check](ci/check_boundaries.py) rejects `pub mod __private`,
   `__RuntimeDriverPort`, library `process::abort()`, and `mem::forget()`.
-- [CI enforces](ci/check_boundaries.py) root `src/` at or below 1,500 Rust lines,
-  `examples/first_game.rs` at or below 100, at most 25 active release docs, at most 150 lines per
-  ADR, and portable paths in active release docs. Maintain one active roadmap and review crates
-  over 30,000 Rust lines during review.
+- **Enforced** gates cover shipping dependency purity, including the Dockspace ban, host and
+  Wasm Play-feature and runtime WESL checks for profiles and reference games, the native full
+  profiles' `web-sys` ban, and the workspace and release invariants in
+  [ADR-001](docs/architecture/adr/ADR-001-workspace-and-dependency-law.md).
+- **Measured** targets emit warnings above 1,500 Rust lines in root `src/`, 100 lines in
+  `examples/first_game.rs`, 25 active release docs, 150 lines per ADR, or 30,000 Rust lines per
+  crate. Maintain one active roadmap and use the warnings during review.
 
 ## Architecture Map
 

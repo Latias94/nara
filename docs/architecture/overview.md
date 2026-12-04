@@ -36,7 +36,7 @@ preserves earlier results.
 | Data and scenes | `nara_reflect` and `nara_reflect_derive` own Schema and field access. `nara_asset` owns typed assets, loading, import contracts, and reload. `nara_scene` owns transforms, scenes, prefabs, animation, and saves. |
 | Simulation and I/O | `nara_input` owns actions and replay. `nara_physics2d` and `nara_physics3d` integrate Rapier and share contacts through `nara_physics`. `nara_nav` owns 3D pathfinding and steering. `nara_audio` owns playback, spatial audio, streams, and buses. `nara_window` owns Winit. |
 | Rendering and UI | `nara_render_core` owns the device, graphs, caches, captured frames, HDR, and leases. `nara_render_2d` and `nara_render_3d` own their cameras, materials, and draw passes. `nara_material_derive` supplies typed material layouts. `nara_ui` connects retained Fret UI to ECS, assets, input, and render targets. |
-| Game facade | Root `nara` exposes `DefaultPlugins` and `prelude` within 1,500 Rust lines under `src/`. |
+| Game facade | Root `nara` exposes `DefaultPlugins` and `prelude`. The boundary check measures `src/` against a 1,500-line target. |
 | Workflow and verification | `nara_project` owns the headless CLI, Schema discovery, Play, Cook, and Export. `nara_import_baozi` adapts Baozi. `tools/nara_shot` holds the standalone `nara-shot` GPU helper, built with the root `tool-shot` feature. |
 | Editor | `nara_editor_core` owns editing, selection, gestures, Undo, drafts, and registry. `nara_editor_gizmo` draws world-space overlays. The frozen `nara_editor` hosts the shell and `nara_editor_viewport` supplies leased viewport textures. |
 
@@ -74,9 +74,10 @@ and update the previous ADR's status to point to it.
 - `Transform3d` uses the shared scene hierarchy to supply world poses for rendering and simulation.
   `RenderGraph` schedules declared resource dependencies and reuses transient storage. The renderer
   shares frame capture and accepts overlays through `RenderPassRegistry`.
-- UUID product identity, importer registries, and target-aware Cook admit new storage, remediation,
-  and compression profiles. Canonical `FieldPath` access drives Inspector editing, prefab overrides,
-  and property animation.
+- `nara_core::AssetId` identifies persistent source UUIDs. `AssetProductRef` identifies a product
+  from that source. `Handle<T>::id()` returns a `nara_asset::AssetHandleId` for the runtime slot.
+  Importer registries and target-aware Cook admit new storage, remediation, and compression profiles.
+  Canonical `FieldPath` access drives Inspector editing, prefab overrides, and property animation.
 - Headless fixed steps, deterministic replay, and offscreen capture support dedicated servers, CI,
   and agent workflows. See [ADR-008](adr/ADR-008-agent-tooling-and-verification-contract.md).
 - `Schema` metadata and `EditorRegistry` power typed authoring. Explicit runtime capability grants

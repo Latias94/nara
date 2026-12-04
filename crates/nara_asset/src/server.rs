@@ -9,8 +9,8 @@ use std::{
 use nara_ecs::Resource;
 
 use crate::{
-    AssetId, AssetPath, AssetPathError, AssetProductIdentityError, AssetProductRef, AssetRecord,
-    AssetSourcePath, Handle, ImportedProductId, StableAssetId,
+    AssetHandleId, AssetPath, AssetPathError, AssetProductIdentityError, AssetProductRef,
+    AssetRecord, AssetSourcePath, Handle, ImportedProductId, StableAssetId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,25 +24,25 @@ pub enum AssetError {
     },
     PathAlreadyBound {
         path: AssetSourcePath,
-        existing_id: AssetId,
-        requested_id: AssetId,
+        existing_id: AssetHandleId,
+        requested_id: AssetHandleId,
     },
     StableIdAlreadyBound {
         stable_id: StableAssetId,
-        existing_id: AssetId,
-        requested_id: AssetId,
+        existing_id: AssetHandleId,
+        requested_id: AssetHandleId,
     },
-    AssetIdAlreadyBoundToPath {
-        id: AssetId,
+    AssetHandleIdAlreadyBoundToPath {
+        id: AssetHandleId,
         existing_path: AssetSourcePath,
         requested_path: AssetSourcePath,
     },
-    AssetIdAlreadyBoundToStableId {
-        id: AssetId,
+    AssetHandleIdAlreadyBoundToStableId {
+        id: AssetHandleId,
         existing_stable_id: StableAssetId,
         requested_stable_id: StableAssetId,
     },
-    UnknownAssetId(AssetId),
+    UnknownAssetHandleId(AssetHandleId),
     UnknownProduct(AssetProductRef),
     MissingRuntimeSource,
     MissingLoader(&'static str),
@@ -66,7 +66,7 @@ pub enum AssetError {
     MissingKindLoader(crate::NpakEntryKind),
     AmbiguousKindLoader(crate::NpakEntryKind),
     AssetTypeMismatch {
-        id: AssetId,
+        id: AssetHandleId,
         existing: &'static str,
         requested: &'static str,
     },
@@ -75,7 +75,7 @@ pub enum AssetError {
 impl Display for AssetError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::IdSpaceExhausted => formatter.write_str("asset id space exhausted"),
+            Self::IdSpaceExhausted => formatter.write_str("asset handle id space exhausted"),
             Self::InvalidPath(error) => write!(formatter, "invalid asset path: {error}"),
             Self::InvalidProductIdentity(error) => {
                 write!(formatter, "invalid asset product identity: {error}")
@@ -102,7 +102,7 @@ impl Display for AssetError {
                 "stable asset id '{stable_id}' is already bound to runtime handle {:?}, not {:?}",
                 existing_id, requested_id
             ),
-            Self::AssetIdAlreadyBoundToPath {
+            Self::AssetHandleIdAlreadyBoundToPath {
                 id,
                 existing_path,
                 requested_path,
@@ -111,7 +111,7 @@ impl Display for AssetError {
                 "runtime handle {:?} is already bound to asset path '{existing_path}', not '{requested_path}'",
                 id
             ),
-            Self::AssetIdAlreadyBoundToStableId {
+            Self::AssetHandleIdAlreadyBoundToStableId {
                 id,
                 existing_stable_id,
                 requested_stable_id,
@@ -120,7 +120,9 @@ impl Display for AssetError {
                 "runtime handle {:?} is already bound to stable asset id '{existing_stable_id}', not '{requested_stable_id}'",
                 id
             ),
-            Self::UnknownAssetId(id) => write!(formatter, "runtime asset id {:?} is unknown", id),
+            Self::UnknownAssetHandleId(id) => {
+                write!(formatter, "asset handle id {id:?} is unknown")
+            }
             Self::MissingRuntimeSource => {
                 formatter.write_str("configure a runtime asset source first")
             }
@@ -178,7 +180,7 @@ impl Display for AssetError {
                 requested,
             } => write!(
                 formatter,
-                "runtime asset id {:?} is claimed as {existing}, not {requested}",
+                "asset handle id {:?} is claimed as {existing}, not {requested}",
                 id
             ),
         }
@@ -195,11 +197,11 @@ impl Error for AssetError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "runtime", derive(Resource))]
 pub struct AssetServer {
-    paths: HashMap<AssetSourcePath, AssetId>,
-    reverse_paths: HashMap<AssetId, AssetSourcePath>,
-    products: HashMap<AssetProductRef, AssetId>,
-    reverse_products: HashMap<AssetId, AssetProductRef>,
-    type_claims: HashMap<AssetId, (TypeId, &'static str)>,
+    paths: HashMap<AssetSourcePath, AssetHandleId>,
+    reverse_paths: HashMap<AssetHandleId, AssetSourcePath>,
+    products: HashMap<AssetProductRef, AssetHandleId>,
+    reverse_products: HashMap<AssetHandleId, AssetProductRef>,
+    type_claims: HashMap<AssetHandleId, (TypeId, &'static str)>,
     #[cfg(feature = "runtime")]
     pub(crate) runtime: crate::runtime::RuntimeLoading,
 }
@@ -241,12 +243,12 @@ impl AssetServer {
         self.claim(id)
     }
 
-    pub fn reserve_path_id(&mut self, path: AssetSourcePath) -> Result<AssetId, AssetError> {
+    pub fn reserve_path_id(&mut self, path: AssetSourcePath) -> Result<AssetHandleId, AssetError> {
         if let Some(id) = self.paths.get(&path).copied() {
             return Ok(id);
         }
 
-        let id = AssetId::allocate()?;
+        let id = AssetHandleId::allocate()?;
         self.bind_path(id, path)?;
         Ok(id)
     }
@@ -264,7 +266,7 @@ impl AssetServer {
             return self.claim(id);
         }
 
-        let id = AssetId::allocate()?;
+        let id = AssetHandleId::allocate()?;
         self.products.insert(reference, id);
         self.reverse_products.insert(id, reference);
         self.claim(id)
@@ -318,7 +320,7 @@ impl AssetServer {
     }
 
     /// Binds the actual source path and primary product transactionally, rejecting nil sources.
-    pub fn reserve_record_id(&mut self, record: &AssetRecord) -> Result<AssetId, AssetError> {
+    pub fn reserve_record_id(&mut self, record: &AssetRecord) -> Result<AssetHandleId, AssetError> {
         let primary = AssetProductRef::new(record.stable_id(), ImportedProductId::PRIMARY)
             .map_err(AssetError::InvalidProductIdentity)?;
         self.reserve_primary(record, primary)
@@ -328,7 +330,7 @@ impl AssetServer {
         &mut self,
         record: &AssetRecord,
         primary: AssetProductRef,
-    ) -> Result<AssetId, AssetError> {
+    ) -> Result<AssetHandleId, AssetError> {
         let path_id = self.paths.get(record.path()).copied();
         let product_id = self.products.get(&primary).copied();
 
@@ -340,7 +342,7 @@ impl AssetServer {
                 });
             }
             (Some(id), _) | (_, Some(id)) => id,
-            (None, None) => AssetId::allocate()?,
+            (None, None) => AssetHandleId::allocate()?,
         };
 
         self.validate_path_binding(id, record.path())?;
@@ -392,13 +394,13 @@ impl AssetServer {
     }
 
     pub fn reserve_anonymous<T: 'static>(&mut self) -> Result<Handle<T>, AssetError> {
-        let id = AssetId::allocate()?;
+        let id = AssetHandleId::allocate()?;
         self.type_claims
             .insert(id, (TypeId::of::<T>(), std::any::type_name::<T>()));
         Ok(Handle::new(id))
     }
 
-    pub fn claim<T: 'static>(&mut self, id: AssetId) -> Result<Handle<T>, AssetError> {
+    pub fn claim<T: 'static>(&mut self, id: AssetHandleId) -> Result<Handle<T>, AssetError> {
         self.validate_type_claim::<T>(id)?;
         self.type_claims
             .entry(id)
@@ -407,7 +409,7 @@ impl AssetServer {
     }
 
     #[must_use]
-    pub fn get_handle<T: 'static>(&self, id: AssetId) -> Option<Handle<T>> {
+    pub fn get_handle<T: 'static>(&self, id: AssetHandleId) -> Option<Handle<T>> {
         self.type_claims
             .get(&id)
             .filter(|(asset_type, _)| *asset_type == TypeId::of::<T>())
@@ -415,7 +417,7 @@ impl AssetServer {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn claimed_type(&self, id: AssetId) -> Option<TypeId> {
+    pub(crate) fn claimed_type(&self, id: AssetHandleId) -> Option<TypeId> {
         self.type_claims.get(&id).map(|(asset_type, _)| *asset_type)
     }
 
@@ -432,25 +434,25 @@ impl AssetServer {
 
     #[must_use]
     #[cfg(any(all(feature = "image-import", any(unix, windows)), test))]
-    pub(crate) fn id_for_path(&self, path: &AssetSourcePath) -> Option<AssetId> {
+    pub(crate) fn id_for_path(&self, path: &AssetSourcePath) -> Option<AssetHandleId> {
         self.paths.get(path).copied()
     }
 
     #[must_use]
     #[cfg(test)]
-    pub(crate) fn id_for_stable_id(&self, stable_id: StableAssetId) -> Option<AssetId> {
+    pub(crate) fn id_for_stable_id(&self, stable_id: StableAssetId) -> Option<AssetHandleId> {
         let primary = AssetProductRef::new(stable_id, ImportedProductId::PRIMARY).ok()?;
         self.products.get(&primary).copied()
     }
 
     #[must_use]
-    pub fn path(&self, id: AssetId) -> Option<&AssetSourcePath> {
+    pub fn path(&self, id: AssetHandleId) -> Option<&AssetSourcePath> {
         self.reverse_paths.get(&id)
     }
 
     /// Returns the complete product identity, including any auxiliary selection.
     #[must_use]
-    pub fn product(&self, id: AssetId) -> Option<AssetProductRef> {
+    pub fn product(&self, id: AssetHandleId) -> Option<AssetProductRef> {
         self.reverse_products.get(&id).copied()
     }
 
@@ -458,18 +460,21 @@ impl AssetServer {
     ///
     /// Use [`Self::product`] to preserve an auxiliary selection.
     #[must_use]
-    pub fn stable_id(&self, id: AssetId) -> Option<StableAssetId> {
+    pub fn stable_id(&self, id: AssetHandleId) -> Option<StableAssetId> {
         self.product(id)
             .filter(|reference| reference.product() == ImportedProductId::PRIMARY)
             .map(AssetProductRef::source)
     }
 
-    pub(crate) fn validate_type_claim<T: 'static>(&self, id: AssetId) -> Result<(), AssetError> {
+    pub(crate) fn validate_type_claim<T: 'static>(
+        &self,
+        id: AssetHandleId,
+    ) -> Result<(), AssetError> {
         let known = self.reverse_paths.contains_key(&id)
             || self.reverse_products.contains_key(&id)
             || self.type_claims.contains_key(&id);
         if !known {
-            return Err(AssetError::UnknownAssetId(id));
+            return Err(AssetError::UnknownAssetHandleId(id));
         }
         let requested = TypeId::of::<T>();
         if let Some((existing, existing_name)) = self.type_claims.get(&id)
@@ -484,14 +489,18 @@ impl AssetServer {
         Ok(())
     }
 
-    fn bind_path(&mut self, id: AssetId, path: AssetSourcePath) -> Result<(), AssetError> {
+    fn bind_path(&mut self, id: AssetHandleId, path: AssetSourcePath) -> Result<(), AssetError> {
         self.validate_path_binding(id, &path)?;
         self.paths.insert(path.clone(), id);
         self.reverse_paths.insert(id, path);
         Ok(())
     }
 
-    fn validate_path_binding(&self, id: AssetId, path: &AssetSourcePath) -> Result<(), AssetError> {
+    fn validate_path_binding(
+        &self,
+        id: AssetHandleId,
+        path: &AssetSourcePath,
+    ) -> Result<(), AssetError> {
         if let Some(existing_id) = self.paths.get(path).copied()
             && existing_id != id
         {
@@ -504,7 +513,7 @@ impl AssetServer {
         if let Some(existing_path) = self.reverse_paths.get(&id).cloned()
             && &existing_path != path
         {
-            return Err(AssetError::AssetIdAlreadyBoundToPath {
+            return Err(AssetError::AssetHandleIdAlreadyBoundToPath {
                 id,
                 existing_path,
                 requested_path: path.clone(),
@@ -516,7 +525,7 @@ impl AssetServer {
 
     fn validate_primary_binding(
         &self,
-        id: AssetId,
+        id: AssetHandleId,
         primary: AssetProductRef,
     ) -> Result<(), AssetError> {
         if let Some(existing_id) = self.products.get(&primary).copied()
@@ -532,7 +541,7 @@ impl AssetServer {
         if let Some(existing_product) = self.product(id)
             && existing_product != primary
         {
-            return Err(AssetError::AssetIdAlreadyBoundToStableId {
+            return Err(AssetError::AssetHandleIdAlreadyBoundToStableId {
                 id,
                 existing_stable_id: existing_product.source(),
                 requested_stable_id: primary.source(),

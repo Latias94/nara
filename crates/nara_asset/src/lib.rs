@@ -40,7 +40,7 @@ pub use assets::{Asset, AssetSlotRevision, Assets, Handle, allocate_anonymous_ha
 pub use database::{
     AssetDatabaseError, AssetRecord, AssetReferenceResolver, AssetSourceKind, ProjectAssetDatabase,
 };
-pub use identity::{AssetId, AssetPath, AssetPathScope, AssetRef};
+pub use identity::{AssetHandleId, AssetPath, AssetPathScope, AssetRef};
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use importer::ImportDependencyIo;
 #[cfg(all(feature = "authoring", feature = "cooked", any(unix, windows)))]
@@ -109,7 +109,7 @@ pub enum AssetRefError {
         expected: AssetSourceKind,
         actual: AssetSourceKind,
     },
-    UnknownHandle(AssetId),
+    UnknownHandle(AssetHandleId),
     SourceOutsideScope(AssetSourcePath),
     Database(AssetDatabaseError),
     Asset(AssetError),
@@ -267,7 +267,9 @@ impl AssetRef {
     ) -> Result<Self, AssetRefError> {
         if let Err(error) = asset_server.validate_type_claim::<T>(handle.id()) {
             return match error {
-                AssetError::UnknownAssetId(_) => Err(AssetRefError::UnknownHandle(handle.id())),
+                AssetError::UnknownAssetHandleId(_) => {
+                    Err(AssetRefError::UnknownHandle(handle.id()))
+                }
                 error => Err(AssetRefError::Asset(error)),
             };
         }
@@ -348,8 +350,10 @@ mod tests {
         let mut server = AssetServer::new();
 
         assert_eq!(
-            server.claim::<String>(AssetId::from_raw(u64::MAX)),
-            Err(AssetError::UnknownAssetId(AssetId::from_raw(u64::MAX)))
+            server.claim::<String>(AssetHandleId::from_raw(u64::MAX)),
+            Err(AssetError::UnknownAssetHandleId(AssetHandleId::from_raw(
+                u64::MAX
+            )))
         );
     }
 
@@ -394,7 +398,7 @@ mod tests {
         assert_eq!(server.claim::<String>(owned.id()).unwrap(), owned);
         assert_eq!(
             server.claim::<String>(detached.id()),
-            Err(AssetError::UnknownAssetId(detached.id()))
+            Err(AssetError::UnknownAssetHandleId(detached.id()))
         );
         assert!(matches!(
             server.claim::<u32>(owned.id()),
@@ -734,7 +738,7 @@ mod tests {
                 database.resolver(&AssetPathScope::ROOT),
             ),
             Err(AssetRefError::Asset(
-                AssetError::AssetIdAlreadyBoundToStableId { .. }
+                AssetError::AssetHandleIdAlreadyBoundToStableId { .. }
             ))
         ));
         assert_eq!(conflict_server, baseline);
@@ -760,7 +764,7 @@ mod tests {
 
         assert!(matches!(
             error,
-            AssetError::AssetIdAlreadyBoundToStableId { .. }
+            AssetError::AssetHandleIdAlreadyBoundToStableId { .. }
         ));
         assert_eq!(server, baseline);
         assert_eq!(server.stable_id(handle.id()), Some(stable_id()));
@@ -782,7 +786,7 @@ mod tests {
 
         assert!(matches!(
             error,
-            AssetError::AssetIdAlreadyBoundToPath { .. }
+            AssetError::AssetHandleIdAlreadyBoundToPath { .. }
         ));
         assert_eq!(server, baseline);
         assert_eq!(

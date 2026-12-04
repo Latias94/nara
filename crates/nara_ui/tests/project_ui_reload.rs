@@ -10,8 +10,8 @@ use std::{
 
 use nara_app::App;
 use nara_asset::{
-    AssetAppExt, AssetId, AssetPlugin, AssetProductRef, AssetServer, AssetSlotRevision, AssetState,
-    AssetStates, AssetVersion, ImporterRegistry, LoadState, RuntimeAssetSource,
+    AssetAppExt, AssetHandleId, AssetPlugin, AssetProductRef, AssetServer, AssetSlotRevision,
+    AssetState, AssetStates, AssetVersion, ImporterRegistry, LoadState, RuntimeAssetSource,
     watch::ProjectImportWatchPlugin,
 };
 use nara_input::InputPlugin;
@@ -108,7 +108,7 @@ fn labels(document: &UiDocument) -> [&str; 2] {
     })
 }
 
-fn bundle_id(app: &App, reference: AssetProductRef) -> AssetId {
+fn bundle_id(app: &App, reference: AssetProductRef) -> AssetHandleId {
     let world = app.world();
     let server = world.resource::<AssetServer>();
     world
@@ -118,7 +118,7 @@ fn bundle_id(app: &App, reference: AssetProductRef) -> AssetId {
         .expect("mount should publish the HUD bundle")
 }
 
-fn publication(app: &App, asset: AssetId) -> (AssetVersion, AssetSlotRevision) {
+fn publication(app: &App, asset: AssetHandleId) -> (AssetVersion, AssetSlotRevision) {
     let states = app.world().resource::<AssetStates>();
     (
         states.state(asset).unwrap().usable_version().unwrap(),
@@ -128,7 +128,7 @@ fn publication(app: &App, asset: AssetId) -> (AssetVersion, AssetSlotRevision) {
 
 fn wait_for(
     app: &mut App,
-    asset: AssetId,
+    asset: AssetHandleId,
     description: &str,
     ready: impl Fn(&App, &AssetState) -> bool,
 ) -> Result<(), Box<dyn Error>> {
@@ -160,7 +160,7 @@ fn assert_composition(document: &mut UiDocument, ime: &ImeQuery) {
 
 fn wait_for_reload(
     app: &mut App,
-    asset: AssetId,
+    asset: AssetHandleId,
     surface: UiId,
     before: &(AssetVersion, AssetSlotRevision),
     expected: [&str; 2],

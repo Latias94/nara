@@ -35,16 +35,18 @@ The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` exec
 | --- | --- |
 | `headless` | Core simulation and replay with zero GPU, windowing, Fret, or native device dependencies. |
 | `2d` | 2D rendering and Rapier 2D with no desktop shell, UI, audio devices, or 3D renderer and physics. |
-| `3d` | 3D rendering, Rapier 3D, and input with no desktop shell, UI, audio devices, or 2D renderer and physics. |
-| `full-2d` | 2D plus Winit, hostless UI, replay, audio, gamepads, and cooked loading. |
-| `full-3d` | 3D plus the same presentation and delivery services and cooked 3D navigation. |
+| `3d` | 3D rendering, Rapier 3D, input, and `ScenePlugin` for cooked scene loading. The profile stays free of Winit, UI, audio, navigation, and 2D rendering and physics. |
+| `full-2d` | 2D plus Winit, hostless UI, replay, audio, gamepads, cooked loading, and `save`. |
+| `full-3d` | 3D plus the same presentation, delivery, and save services and cooked 3D navigation. |
 
 Keep editor, `nara_project`, Open-GPUI, `dockspace`, `fret-host`, `bevy_reflect`, model parsers,
 authoring codecs and watchers, and the development channel outside all five shipping profiles.
 `3d`, `full-2d`, and `full-3d` include cooked asset and scene loading by default; `headless` and
 `2d` stay leaner and opt into `asset-cooked` or `scene-cooked` when needed. `nav-3d` lets `3d`
 games opt into cooked `nara_nav`. Cook and explicit `nav-bake` users can also link the Recast
-baker. Browser profiles avoid `zstd-sys`.
+baker. The full profiles enable `save` on every target and provide `WebStorageSaveBackend` on
+`wasm32-unknown-unknown`, where `web-save` links `web-sys`. Native full profiles stay free of
+`web-sys`. Browser profiles avoid `zstd-sys`.
 
 Build stock shaders with WESL in `nara_render_core` and ship validated WGSL. Cook and development
 source mounts enable `shader-wesl`. Code-first games can opt in explicitly to runtime compilation.
@@ -62,12 +64,21 @@ routing, thread-local quarantine, library process aborts, and leaked GPU owners.
 
 Remove superseded pre-1.0 APIs, frontends, features, and fixtures when their replacements land.
 Preserve the old baselines at `legacy/v0-imgui-reference` and `legacy/v0-pre-slim` in Git.
-Keep root `src/` within 1,500 Rust lines and `examples/first_game.rs` within 100. Review crates over
-30,000 Rust lines. Maintain one active roadmap, at most 25 active documents, and at most 150 lines
-per ADR. Target cold CI under 15 minutes and warm CI under 3 minutes.
+Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3 minutes.
 
-[The boundary check](../../../ci/check_boundaries.py) inspects profile dependencies, the resolved
-lockfile versions, source patterns, size budgets, and portable paths in active release documents.
+[The boundary check](../../../ci/check_boundaries.py) applies these gates.
+
+- **Enforced** checks keep Dockspace and other authoring dependencies out of shipping graphs on
+  host and `wasm32-unknown-unknown`, including both reference games' `desktop` configurations.
+  These graphs also exclude development Play features and, where rendering is enabled, runtime
+  WESL. Native full profiles exclude `web-sys`. The script enforces one registry WGPU identity per
+  lockfile and aligned package versions. Project workflow and Baozi import stay GPU- and window-free.
+  Editor core and gizmo stay free of native UI frameworks and Dockspace. The script also rejects
+  retired Rust patterns, machine-local paths in release docs, missing MIT or Apache licenses,
+  starter WGPU patches, and Linux audio graphs that lose ALSA or the full profiles' PipeWire support.
+- **Measured** thresholds emit warnings above 1,500 Rust lines in root `src/`, 100 lines in
+  `examples/first_game.rs`, 25 active release documents, 150 lines per ADR, and 30,000 Rust lines
+  per crate. Review these measurements when checking scope and maintenance cost.
 
 ## Consequences & Trade-offs
 

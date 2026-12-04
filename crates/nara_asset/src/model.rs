@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, TryReserveError};
 
-use nara_core::{Affine3A, EntityUuid};
+use nara_core::{Affine3A, EntityUuid, try_decompose_affine_trs};
 use uuid::Uuid;
 
 use crate::{AssetProductRef, NpakEntryKind};
@@ -148,6 +148,7 @@ pub struct ModelNode {
     pub name: String,
     /// Index in [`ModelAsset::nodes`]. `None` denotes a root.
     pub parent: Option<u32>,
+    /// A finite local TRS. Mirrored and zero scales are supported.
     pub local_transform: Affine3A,
     pub primitives: Vec<ModelPrimitive>,
     /// The joint palette used by this node's skinned mesh primitives.
@@ -192,8 +193,12 @@ impl ModelAsset {
             if !ids.insert(node.id) {
                 return Err(ModelAssetError::DuplicateNode(node.id));
             }
-            if !node.local_transform.is_finite() {
-                return Err(ModelAssetError::NonFiniteTransform { index });
+            if try_decompose_affine_trs(node.local_transform).is_none() {
+                return Err(if node.local_transform.is_finite() {
+                    ModelAssetError::InvalidLocalTransform { index }
+                } else {
+                    ModelAssetError::NonFiniteTransform { index }
+                });
             }
             if let Some(weights) = &node.morph_weights {
                 if node.primitives.is_empty() {
@@ -303,6 +308,8 @@ pub enum ModelAssetError {
     TooManyAnimationClips(usize),
     #[error("model node {index} has a nonfinite local transform")]
     NonFiniteTransform { index: usize },
+    #[error("model node {index} local transform must be a shear-free TRS with finite f32 scales")]
+    InvalidLocalTransform { index: usize },
     #[error("model node UUID {0} occurs more than once")]
     DuplicateNode(EntityUuid),
     #[error("model node {index} assigns a skeleton without a mesh")]

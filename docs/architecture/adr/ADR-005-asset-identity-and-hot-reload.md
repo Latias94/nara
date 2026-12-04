@@ -18,10 +18,10 @@ the last usable scene when an edit is incomplete or invalid.
   sidecar. Move the source and sidecar together. Register byte importers by ID and use registered
   suffixes for discovery.
 - `AssetProductRef` pairs a persistent source UUID and product UUID (the primary aliases the source
-  UUID; derive auxiliary UUIDv5 keys from stable intrinsic names or source ordinals). `nara_asset`
-  maps persistent `AssetProductRef` keys onto runtime `u64` handle slots (distinct from persistent
-  `nara_core::AssetId`) backing asynchronous typed `Handle<T>` values. Importers emit a primary,
-  auxiliary products, and exact product dependencies. Cook traverses dependencies across sources.
+  UUID). Derive auxiliary UUIDv5 keys from stable intrinsic names or source ordinals. `nara_asset`
+  maps persistent `AssetProductRef` keys onto runtime slots identified by `AssetHandleId(u64)`.
+  `Handle<T>::id()` returns that runtime ID. Importers emit a primary, auxiliary products, and
+  exact product dependencies. Cook traverses dependencies across sources.
 - Delivery supports async segmented loading over `NPAK v1` without changing the archive wire
   format: Cook emits a versioned build manifest, a small boot `NPAK v1` (fonts, boot UI, initial
   scene closure), and on-demand segment `NPAK v1` packs. `RuntimeAssetBackend` provides

@@ -8,15 +8,16 @@ use nara_core::source::{AssetPathError, AssetSourcePath, StableAssetId, StableAs
 
 static NEXT_RUNTIME_ASSET_ID: AtomicU64 = AtomicU64::new(1);
 
-/// An opaque process-local identity; persist an `AssetRef` instead.
+/// An opaque process-local ID for a runtime asset slot. Persist an [`AssetRef`] to refer to
+/// the asset across runs.
 ///
 /// ```compile_fail,E0599
-/// let _ = nara_asset::AssetId::from_raw(1);
+/// let _ = nara_asset::AssetHandleId::from_raw(1);
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AssetId(u64);
+pub struct AssetHandleId(u64);
 
-impl AssetId {
+impl AssetHandleId {
     #[must_use]
     #[cfg(test)]
     pub(crate) const fn from_raw(raw: u64) -> Self {
@@ -57,24 +58,27 @@ mod allocation_tests {
         let allocator = AtomicU64::new(u64::MAX - 1);
 
         assert_eq!(
-            AssetId::allocate_from(&allocator).unwrap().raw(),
+            AssetHandleId::allocate_from(&allocator).unwrap().raw(),
             u64::MAX - 1
         );
         assert_eq!(
-            AssetId::allocate_from(&allocator),
+            AssetHandleId::allocate_from(&allocator),
             Err(crate::AssetError::IdSpaceExhausted)
         );
         assert_eq!(
-            AssetId::allocate_from(&allocator),
+            AssetHandleId::allocate_from(&allocator),
             Err(crate::AssetError::IdSpaceExhausted)
         );
         assert_eq!(allocator.load(Ordering::Relaxed), u64::MAX);
     }
 }
 
-impl Debug for AssetId {
+impl Debug for AssetHandleId {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.debug_tuple("AssetId").field(&self.0).finish()
+        formatter
+            .debug_tuple("AssetHandleId")
+            .field(&self.0)
+            .finish()
     }
 }
 

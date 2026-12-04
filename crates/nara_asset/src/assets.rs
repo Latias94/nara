@@ -8,8 +8,8 @@ use std::{
 
 use crate::revision::{RevisionCounter, RevisionIdentity};
 use crate::{
-    AssetError, AssetEventKind, AssetEvents, AssetId, AssetServer, AssetStateError, AssetStates,
-    AssetVersion, LoadState,
+    AssetError, AssetEventKind, AssetEvents, AssetHandleId, AssetServer, AssetStateError,
+    AssetStates, AssetVersion, LoadState,
 };
 
 pub trait Asset: Send + Sync + 'static {}
@@ -18,17 +18,17 @@ impl<T: Send + Sync + 'static> Asset for T {}
 
 /// A typed runtime identity. The asset store owns the value.
 pub struct Handle<T> {
-    id: AssetId,
+    id: AssetHandleId,
     marker: PhantomData<fn() -> T>,
 }
 
 /// Allocates a typed identity without registering it with an asset server.
 pub fn allocate_anonymous_handle<T>() -> Result<Handle<T>, AssetError> {
-    AssetId::allocate().map(Handle::new)
+    AssetHandleId::allocate().map(Handle::new)
 }
 
 impl<T> Handle<T> {
-    pub(crate) const fn new(id: AssetId) -> Self {
+    pub(crate) const fn new(id: AssetHandleId) -> Self {
         Self {
             id,
             marker: PhantomData,
@@ -36,7 +36,7 @@ impl<T> Handle<T> {
     }
 
     #[must_use]
-    pub const fn id(self) -> AssetId {
+    pub const fn id(self) -> AssetHandleId {
         self.id
     }
 }
@@ -102,7 +102,7 @@ struct Slot<T> {
 #[derive(Debug)]
 #[cfg_attr(feature = "runtime", derive(nara_ecs::Resource))]
 pub struct Assets<T: Asset> {
-    values: HashMap<AssetId, Slot<T>>,
+    values: HashMap<AssetHandleId, Slot<T>>,
     identity: Arc<()>,
 }
 
@@ -217,7 +217,7 @@ impl<T: Asset> Assets<T> {
     }
 
     #[must_use]
-    pub fn contains_id(&self, id: AssetId) -> bool {
+    pub fn contains_id(&self, id: AssetHandleId) -> bool {
         self.values.contains_key(&id)
     }
 
@@ -264,8 +264,8 @@ mod tests {
     #[test]
     fn same_generation_identifies_only_the_resident_slot() {
         let mut assets = Assets::default();
-        let handle = Handle::new(AssetId::from_raw(1));
-        let other = Handle::new(AssetId::from_raw(2));
+        let handle = Handle::new(AssetHandleId::from_raw(1));
+        let other = Handle::new(AssetHandleId::from_raw(2));
         let missing = assets.slot_revision(handle);
         assert!(!missing.same_generation(&assets.slot_revision(handle)));
 
