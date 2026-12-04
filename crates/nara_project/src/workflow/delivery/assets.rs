@@ -8,7 +8,7 @@ use nara_asset::{
     AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetScanMode, AssetSourcePath,
     ImportContext, ImportedBundle, ImportedProduct, ImporterRegistry, ProductCompression,
     ProjectAssetDatabase, RAW_IMPORTER,
-    cook::{ImportCache, ImportCacheError, ImportCacheKey},
+    cook::{ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheKey},
     cooked::{
         MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError, NpakInput, write_npak,
     },
@@ -39,6 +39,8 @@ use nara_scene::{
 
 use super::{DeliveryError, DeliveryReport, ExportTarget, check_stop};
 
+pub(super) use nara_asset::cook::host_import_target as host_platform;
+
 pub(super) mod importers;
 
 const SCENE: &str = "nara.scene";
@@ -58,7 +60,7 @@ pub(super) struct Cooker {
     scope: AssetPathScope,
     project_schemas: ComponentSchemaCatalog,
     catalog: ComponentSchemaCatalog,
-    cache: ImportCache,
+    cache: Option<ImportCache>,
     importers: ImporterRegistry,
     platform: String,
     cache_hits: usize,
@@ -129,7 +131,9 @@ impl Cooker {
             .filter(|schema| builtin.iter().all(|internal| internal.id() != schema.id()));
         let catalog =
             ComponentSchemaCatalog::from_components(builtin.iter().chain(custom).cloned())?;
-        let cache = ImportCache::new(source.root())?;
+        let cache = ImportCache::new(source.root())
+            .ok()
+            .map(ImportCache::best_effort);
         Ok(Self {
             source,
             database,
@@ -305,6 +309,11 @@ impl Cooker {
                 }
             }
         }
+        if self.cache_misses > 0
+            && let Some(cache) = &self.cache
+        {
+            let _ = cache.prune(ImportCacheGcPolicy::default());
+        }
         Ok(Pack(pack))
     }
 
@@ -371,9 +380,16 @@ impl Cooker {
         } else {
             context.with_source(&source)
         };
-        self.cache
-            .get_or_import_bundle(&self.importers, &bytes, &context)
-            .map_err(|error| asset.error(error))
+        match &self.cache {
+            Some(cache) => cache
+                .get_or_import_bundle(&self.importers, &bytes, &context)
+                .map_err(|error| asset.error(error)),
+            None => self
+                .importers
+                .import(&bytes, &context)
+                .map(|bundle| (bundle, false))
+                .map_err(|error| asset.error(error)),
+        }
     }
 
     fn pack_product(
@@ -734,26 +750,24 @@ impl Cooker {
             &self.platform,
         );
         let mut miss = false;
-        let bundle = self
-            .cache
-            .get_or_insert_bundle_with(key, || {
-                miss = true;
-                let bytes = produce(source)?;
-                ImportedBundle::new(
-                    ImportedProduct::new(
-                        AssetProductRef::primary(asset.id),
-                        kind,
-                        bytes,
-                        Vec::new(),
-                    ),
-                    Vec::new(),
-                )
-                .map_err(|error| asset.error(error))
-            })
-            .map_err(|error| match error {
-                ImportCacheError::Io(error) => asset.error(error),
-                ImportCacheError::Produce(error) => error,
-            })?;
+        let produce = || {
+            miss = true;
+            let bytes = produce(source)?;
+            ImportedBundle::new(
+                ImportedProduct::new(AssetProductRef::primary(asset.id), kind, bytes, Vec::new()),
+                Vec::new(),
+            )
+            .map_err(|error| asset.error(error))
+        };
+        let bundle = match &self.cache {
+            Some(cache) => cache
+                .get_or_insert_bundle_with(key, produce)
+                .map_err(|error| match error {
+                    ImportCacheError::Io(error) => asset.error(error),
+                    ImportCacheError::Produce(error) => error,
+                })?,
+            None => produce()?,
+        };
         if bundle.source_id() != asset.id
             || bundle.primary().kind != kind
             || !bundle.primary().dependencies.is_empty()
@@ -839,21 +853,4 @@ impl Pack {
             .collect::<Vec<_>>();
         write_npak(output, &entries)
     }
-}
-
-pub(super) fn host_platform() -> String {
-    let environment = if cfg!(target_env = "msvc") {
-        "msvc"
-    } else if cfg!(target_env = "musl") {
-        "musl"
-    } else if cfg!(target_env = "gnu") {
-        "gnu"
-    } else {
-        "native"
-    };
-    format!(
-        "{}-{}-{environment}",
-        std::env::consts::ARCH,
-        std::env::consts::OS
-    )
 }

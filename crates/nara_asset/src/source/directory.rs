@@ -6,6 +6,11 @@ use nara_core::vfs::AssetPath;
 #[cfg_attr(windows, path = "directory/windows.rs")]
 mod native;
 
+#[cfg(feature = "cook")]
+mod writable;
+#[cfg(feature = "cook")]
+pub(crate) use writable::{CacheEntry, CacheFileAccess, same_file, single_link};
+
 /// A native source directory held open for confined authoring reads.
 #[derive(Debug)]
 pub struct SourceDirectory {

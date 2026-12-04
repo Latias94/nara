@@ -20,19 +20,22 @@ use super::DEFAULT_SOURCE_LIMIT;
 pub(crate) const MAX_DEPENDENCIES: usize = 4_096;
 pub(crate) const MAX_DEPENDENCY_PATH_BYTES: usize = 4_096;
 
-pub(crate) type DependencyManifest = BTreeMap<AssetSourcePath, DependencyFingerprint>;
+/// The exact observations for the registered companion paths used by an import.
+pub type DependencyManifest = BTreeMap<AssetSourcePath, DependencyFingerprint>;
 
+/// The identity, sidecar, and optional contents observed for a companion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DependencyFingerprint {
-    pub(crate) id: AssetId,
-    pub(crate) meta: blake3::Hash,
-    pub(crate) content: Option<ContentFingerprint>,
+pub struct DependencyFingerprint {
+    pub id: AssetId,
+    pub meta: blake3::Hash,
+    pub content: Option<ContentFingerprint>,
 }
 
+/// The length and hash of a companion whose contents were read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ContentFingerprint {
-    pub(crate) len: u64,
-    pub(crate) hash: blake3::Hash,
+pub struct ContentFingerprint {
+    pub len: u64,
+    pub hash: blake3::Hash,
 }
 
 /// An owned, shareable reader for the entry's asset root and catalogue snapshot.

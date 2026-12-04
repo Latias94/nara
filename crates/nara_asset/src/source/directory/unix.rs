@@ -13,6 +13,12 @@ use rustix::{
 
 use super::{SourceDirectoryEntry, link_error};
 
+#[cfg(feature = "cook")]
+#[path = "writable/unix.rs"]
+mod writable;
+#[cfg(feature = "cook")]
+pub(super) use writable::*;
+
 const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW)
@@ -63,9 +69,11 @@ pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SourceDirectoryEntry>
             continue;
         }
         let kind = match entry.file_type() {
-            FileType::Unknown => {
-                FileType::from_raw_mode(statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode)
-            }
+            FileType::Unknown => match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(error.into()),
+            },
             kind => kind,
         };
         entries.push(SourceDirectoryEntry {

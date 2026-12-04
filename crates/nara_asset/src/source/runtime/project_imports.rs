@@ -3,11 +3,24 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+#[cfg(feature = "cook")]
+use std::{path::Path, sync::OnceLock};
+
 use crate::{
-    ImportContext, ImporterRegistry,
+    ImportContext, ImportedBundle, ImporterRegistry,
+    importer::project_dependencies::DependencyManifest,
     runtime::{ProjectImport, ProjectImportInputs, catch_asset_load},
     source::{ProjectAssetSource, open_indexed_source, read_bounded},
 };
+
+#[cfg(feature = "cook")]
+use crate::cook::{ImportCache, ImportCacheError};
+
+#[cfg(feature = "cook")]
+mod idle_gc;
+
+#[cfg(feature = "cook")]
+use idle_gc::IdleCacheGc;
 
 use super::{AssetId, AssetLoadError, AssetProductRef, ProjectBackend};
 
@@ -17,9 +30,27 @@ pub(super) struct ProjectImports {
     #[cfg(feature = "hot-reload")]
     mount: crate::revision::RevisionIdentity,
     bundles: Mutex<VecDeque<(AssetId, BundleSlot)>>,
+    #[cfg(feature = "cook")]
+    disk: Option<ProjectImportCache>,
 }
 
 type BundleSlot = Arc<Mutex<Option<Arc<ProjectImport>>>>;
+
+#[cfg(feature = "cook")]
+#[derive(Default)]
+struct ProjectImportCache {
+    cache: OnceLock<Option<ImportCache>>,
+    gc: IdleCacheGc,
+}
+
+#[cfg(feature = "cook")]
+impl ProjectImportCache {
+    fn open(&self, root: &Path) -> Option<&ImportCache> {
+        self.cache
+            .get_or_init(|| ImportCache::new(root).ok().map(ImportCache::best_effort))
+            .as_ref()
+    }
+}
 
 impl ProjectImports {
     pub(super) fn new(registry: ImporterRegistry, target: String) -> Self {
@@ -29,7 +60,45 @@ impl ProjectImports {
             #[cfg(feature = "hot-reload")]
             mount: crate::revision::RevisionIdentity::capture(&Arc::new(()), None),
             bundles: Mutex::default(),
+            #[cfg(feature = "cook")]
+            disk: None,
         }
+    }
+
+    #[cfg(feature = "cook")]
+    pub(super) fn with_disk_cache(mut self) -> Self {
+        self.disk = Some(ProjectImportCache::default());
+        self
+    }
+
+    fn import(
+        &self,
+        reference: AssetProductRef,
+        bytes: &[u8],
+        context: &ImportContext<'_>,
+        #[cfg(feature = "cook")] cache_root: Option<&Path>,
+    ) -> Result<(ImportedBundle, Option<DependencyManifest>), AssetLoadError> {
+        #[cfg(feature = "cook")]
+        if let Some((root, disk)) = cache_root.zip(self.disk.as_ref())
+            && let Some(cache) = disk.open(root)
+        {
+            let (bundle, dependencies, _) = cache
+                .get_or_import_bundle_observed(&self.registry, bytes, context, || {
+                    disk.gc.request(cache)
+                })
+                .map_err(|error| match error {
+                    ImportCacheError::Produce(source) => {
+                        AssetLoadError::ImportProduct { reference, source }
+                    }
+                    ImportCacheError::Io(source) => {
+                        AssetLoadError::ReadProduct { reference, source }
+                    }
+                })?;
+            return Ok((bundle, dependencies));
+        }
+        self.registry
+            .import_with_dependencies(bytes, context)
+            .map_err(|source| AssetLoadError::ImportProduct { reference, source })
     }
 
     fn slot(&self, id: AssetId) -> BundleSlot {
@@ -116,10 +185,13 @@ impl ProjectBackend {
                 return Ok(Some(Arc::clone(cached)));
             }
             *cached = None;
-            let (bundle, dependencies) = imports
-                .registry
-                .import_with_dependencies(&bytes, &context)
-                .map_err(|source| AssetLoadError::ImportProduct { reference, source })?;
+            let (bundle, dependencies) = imports.import(
+                reference,
+                &bytes,
+                &context,
+                #[cfg(feature = "cook")]
+                cache_outputs.then_some(self.directory.root()),
+            )?;
             let import = Arc::new(ProjectImport {
                 bundle,
                 inputs: Arc::new(ProjectImportInputs {

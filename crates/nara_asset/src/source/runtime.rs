@@ -232,7 +232,8 @@ impl RuntimeAssetSource {
         Self::open_project(project_root.as_ref(), asset_root, None)
     }
 
-    /// Opens a project with adapters for source formats that publish cooked products.
+    /// Opens a project with adapters and an in-memory bundle cache. This mount does not write
+    /// to the project's import cache.
     #[cfg(all(feature = "authoring", any(unix, windows)))]
     pub fn from_project_dir_with_importers(
         project_root: impl AsRef<std::path::Path>,
@@ -241,6 +242,20 @@ impl RuntimeAssetSource {
         target: impl Into<String>,
     ) -> Result<Self, AssetLoadError> {
         let imports = project_imports::ProjectImports::new(importers, target.into());
+        Self::open_project(project_root.as_ref(), asset_root, Some(imports))
+    }
+
+    /// Opens a development mount with the host Cook target and the project's shared disk cache.
+    /// Cache I/O is best-effort and starts only when a cacheable import needs it.
+    #[cfg(all(feature = "cook", any(unix, windows)))]
+    pub fn from_project_dir_with_importers_and_cache(
+        project_root: impl AsRef<std::path::Path>,
+        asset_root: &str,
+        importers: crate::ImporterRegistry,
+    ) -> Result<Self, AssetLoadError> {
+        let imports =
+            project_imports::ProjectImports::new(importers, crate::cook::host_import_target())
+                .with_disk_cache();
         Self::open_project(project_root.as_ref(), asset_root, Some(imports))
     }
 

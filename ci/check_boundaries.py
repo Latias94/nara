@@ -52,6 +52,9 @@ def check_play_features(*arguments, development=False):
         package, features = line.removesuffix(" (*)").rsplit("|", 1)
         name = package.split(maxsplit=1)[0]
         found.update(f"{name}/{feature}" for feature in features.split(","))
+    authoring = found & {"nara_asset/authoring", "nara_asset/cook"}
+    if authoring and not development:
+        raise SystemExit(f"Unexpected asset features for {' '.join(arguments)}: {sorted(authoring)}")
     found &= play
     if found != (play if development else set()):
         raise SystemExit(f"Unexpected Play feature graph for {' '.join(arguments)}: {sorted(found)}")

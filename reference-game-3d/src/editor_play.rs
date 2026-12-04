@@ -154,12 +154,11 @@ fn open_project_assets(project: &Path) -> GameResult<RuntimeAssetSource> {
     register_png_importer(&mut importers)?;
     register_audio_importer(&mut importers)?;
     register_raw_importer(&mut importers)?;
-    Ok(RuntimeAssetSource::from_project_dir_with_importers(
-        project,
-        "assets",
-        importers,
-        "development",
-    )?)
+    Ok(
+        RuntimeAssetSource::from_project_dir_with_importers_and_cache(
+            project, "assets", importers,
+        )?,
+    )
 }
 
 #[cfg(test)]

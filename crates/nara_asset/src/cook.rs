@@ -5,7 +5,13 @@ mod cache;
 
 pub use crate::image::{ImageImportError, ImageImportFilter, ImageImportSettings};
 #[cfg(any(unix, windows))]
-pub use cache::{ImportCache, ImportCacheError, ImportCacheKey};
+pub use crate::importer::project_dependencies::{
+    ContentFingerprint, DependencyFingerprint, DependencyManifest,
+};
+#[cfg(any(unix, windows))]
+pub use cache::{
+    ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheGcReport, ImportCacheKey,
+};
 
 use crate::{
     AssetMeta, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
@@ -15,6 +21,25 @@ use crate::{
 
 /// Version of the PNG-to-NIMG importer, for cache keys.
 pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.png-rgba8.v1";
+
+/// Returns the native import target shared by host Cook and development mounts.
+#[must_use]
+pub fn host_import_target() -> String {
+    let environment = if cfg!(target_env = "msvc") {
+        "msvc"
+    } else if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "gnu") {
+        "gnu"
+    } else {
+        "native"
+    };
+    format!(
+        "{}-{}-{environment}",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    )
+}
 
 /// Registers the built-in PNG-to-NIMG importer.
 pub fn register_png_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {

@@ -219,7 +219,12 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     assert_eq!(features("source"), ["nara/scene-cook"]);
     assert_eq!(
         features("editor-play"),
-        ["desktop", "source", "nara/supervised-play"]
+        [
+            "desktop",
+            "source",
+            "nara/asset-cook",
+            "nara/supervised-play"
+        ]
     );
     assert_eq!(features("schema"), ["nara/serde"]);
     assert_eq!(

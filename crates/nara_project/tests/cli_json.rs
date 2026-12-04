@@ -195,6 +195,9 @@ fn inspect_and_check_report_unmatched_model_override_slots() {
     ] {
         let output = cli(root).args(args).output().unwrap();
         let report = payload(&output, true);
+        if args[0] == "inspect" {
+            assert!(!root.join(".nara/cache").exists());
+        }
         for (code, slot) in [
             (
                 "nara.import.unused_material_override",

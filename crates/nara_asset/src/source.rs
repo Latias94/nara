@@ -78,7 +78,7 @@ pub use project::ProjectAssetSource;
 pub(crate) use project::{ReadMetaError, open_indexed_source, read_bounded, read_meta};
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
-mod directory;
+pub(crate) mod directory;
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use directory::{SourceDirectory, SourceDirectoryEntry};
 

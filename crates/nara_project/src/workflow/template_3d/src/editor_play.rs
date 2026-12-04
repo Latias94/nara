@@ -6,7 +6,10 @@ use std::{
 
 use game_components::Turntable;
 use nara::{
-    asset::{AssetProductRef, NpakEntryKind, PREFAB_IMPORTER, RuntimeAssetSource, SCENE_IMPORTER},
+    asset::{
+        AssetProductRef, ImporterRegistry, NpakEntryKind, PREFAB_IMPORTER, RuntimeAssetSource,
+        SCENE_IMPORTER, cook::register_png_importer, register_raw_importer,
+    },
     core::AssetId,
     ecs::World,
     reflect::{ComponentSchemaCatalog, Schema},
@@ -77,7 +80,12 @@ fn project_root(snapshot: &Path) -> Result<PathBuf, Box<dyn Error>> {
 
 fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
     let entry: AssetId = ENTRY_SCENE.parse()?;
-    let source = RuntimeAssetSource::from_project_dir(project, "assets")?;
+    let mut importers = ImporterRegistry::new();
+    register_png_importer(&mut importers)?;
+    register_raw_importer(&mut importers)?;
+    let source = RuntimeAssetSource::from_project_dir_with_importers_and_cache(
+        project, "assets", importers,
+    )?;
     if source
         .backend()
         .meta(entry)

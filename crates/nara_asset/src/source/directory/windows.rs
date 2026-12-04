@@ -38,6 +38,12 @@ use windows_sys::{
 
 use super::{SourceDirectoryEntry, link_error};
 
+#[cfg(feature = "cook")]
+#[path = "writable/windows.rs"]
+mod writable;
+#[cfg(feature = "cook")]
+pub(super) use writable::*;
+
 const SHARING: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 fn directory_access(list: bool) -> u32 {
@@ -68,6 +74,17 @@ pub(super) fn open_file(parent: &File, name: &str) -> io::Result<File> {
 }
 
 fn open_child(parent: &File, name: &str, access: u32, directory: bool) -> io::Result<File> {
+    open_child_with(parent, name, access, directory, FILE_OPEN, SHARING)
+}
+
+fn open_child_with(
+    parent: &File,
+    name: &str,
+    access: u32,
+    directory: bool,
+    disposition: u32,
+    sharing: u32,
+) -> io::Result<File> {
     let mut wide: Vec<_> = name.encode_utf16().collect();
     let byte_len =
         u16::try_from(wide.len() * size_of::<u16>()).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -100,8 +117,8 @@ fn open_child(parent: &File, name: &str, access: u32, directory: bool) -> io::Re
             &mut status_block,
             ptr::null(),
             0,
-            SHARING,
-            FILE_OPEN,
+            sharing,
+            disposition,
             kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             ptr::null(),
             0,

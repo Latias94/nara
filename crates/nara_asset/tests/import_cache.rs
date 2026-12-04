@@ -15,7 +15,9 @@ use nara_asset::{
     CUSTOM_TAG_BIT, ImportContext, ImportDependencyIo, ImportError, ImportedBundle,
     ImportedProduct, ImportedProductId, ImporterRegistry, NpakEntryKind, ProductCompression,
     ProjectAssetDatabase,
-    cook::{ImportCache, ImportCacheError, ImportCacheKey},
+    cook::{
+        ContentFingerprint, DependencyFingerprint, ImportCache, ImportCacheError, ImportCacheKey,
+    },
     source::{MemoryAssetSource, ProjectAssetSource, asset_id_path},
 };
 use nara_core::{AssetId, vfs::DirAssetSource};
@@ -28,10 +30,17 @@ const CACHE_HEADER_BYTES: usize = 4 + blake3::OUT_LEN;
 const BUNDLE_CHECKSUM_DOMAIN: &[u8] = b"nara.import-cache.bundle.v1\0";
 
 fn cache_entry(root: &Path) -> PathBuf {
-    let mut entries = fs::read_dir(root.join(".nara/cache")).unwrap();
-    let path = entries.next().unwrap().unwrap().path();
+    let mut entries = cache_entries(root);
+    let path = entries.next().unwrap();
     assert!(entries.next().is_none());
     path
+}
+
+fn cache_entries(root: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(root.join(".nara/cache"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap() != ".gc.lock")
 }
 
 fn frame_cache_entry(path: &Path, magic: &[u8; 4], domain: &[u8], payload: &[u8]) -> Vec<u8> {
@@ -142,6 +151,51 @@ fn cache_frames_each_input_and_does_not_reinvoke_a_hit() {
 }
 
 #[test]
+fn unstamped_nic1_keys_miss_even_with_a_valid_old_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(root.path()).unwrap();
+    let key = ImportCacheKey::new(b"source", b"meta", "v1", "target");
+    let bundle = ImportedBundle::primary_only(
+        SOURCE_ID.parse().unwrap(),
+        NpakEntryKind::Raw,
+        b"bytes".to_vec(),
+        vec![],
+    );
+    cache
+        .get_or_insert_bundle_with(key, || Ok::<_, Infallible>(bundle.clone()))
+        .unwrap();
+    let stamped_path = cache_entry(root.path());
+    let mut unstamped = blake3::Hasher::new();
+    unstamped.update(b"nara.import-cache.key.v1\0");
+    for field in [b"source".as_slice(), b"meta", b"v1", b"target"] {
+        unstamped.update(&(field.len() as u64).to_le_bytes());
+        unstamped.update(field);
+    }
+    let old_path = stamped_path.with_file_name(format!("bundle-{}.bin", unstamped.finalize()));
+    assert_ne!(old_path, stamped_path);
+    let bytes = fs::read(&stamped_path).unwrap();
+    fs::remove_file(stamped_path).unwrap();
+    fs::write(
+        &old_path,
+        frame_cache_entry(
+            &old_path,
+            b"NIC1",
+            BUNDLE_CHECKSUM_DOMAIN,
+            &bytes[CACHE_HEADER_BYTES..],
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(cache.read_bundle(key).unwrap(), None);
+    assert_eq!(
+        cache
+            .get_or_insert_bundle_with(key, || Ok::<_, Infallible>(bundle.clone()))
+            .unwrap(),
+        bundle
+    );
+}
+
+#[test]
 fn cache_rejects_non_directory_scope() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join(".nara");
@@ -208,6 +262,36 @@ fn cache_rejects_corrupt_and_transitional_entries() {
     assert_eq!(cache.read_bundle(key).unwrap(), None);
     fs::write(&path, primary).unwrap();
     assert_invalid();
+}
+
+#[test]
+fn explicit_import_replaces_truncated_and_checksum_invalid_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(root.path()).unwrap();
+    let key = ImportCacheKey::new(b"source", b"meta", "v1", "target");
+    let bundle = ImportedBundle::primary_only(
+        SOURCE_ID.parse().unwrap(),
+        NpakEntryKind::Raw,
+        b"product".to_vec(),
+        vec![],
+    );
+    let produce = || Ok::<_, Infallible>(bundle.clone());
+    cache.get_or_insert_bundle_with(key, produce).unwrap();
+    let path = cache_entry(root.path());
+    let mut corrupted = fs::read(&path).unwrap();
+    corrupted[CACHE_HEADER_BYTES] ^= 1;
+    for invalid in [b"NIC1".as_slice(), &corrupted] {
+        fs::write(&path, invalid).unwrap();
+        assert_eq!(
+            cache.read_bundle(key).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            cache.get_or_insert_bundle_with(key, produce).unwrap(),
+            bundle
+        );
+        assert_eq!(cache.read_bundle(key).unwrap(), Some(bundle.clone()));
+    }
 }
 
 #[test]
@@ -352,12 +436,7 @@ fn nic1_writer_rejects_invalid_custom_tags_without_publishing() {
     );
     assert!(error.to_string().contains("Custom(1)"));
     assert_eq!(cache.read_bundle(key).unwrap(), None);
-    assert!(
-        fs::read_dir(root.path().join(".nara/cache"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
+    assert!(cache_entries(root.path()).next().is_none());
 }
 
 #[test]
@@ -386,12 +465,7 @@ fn competing_bundle_producers_publish_one_complete_result() {
     let stored = cache.read_bundle(key).unwrap().unwrap();
     assert_eq!(winner, [stored.clone(), stored]);
     assert_eq!(winner[0].products().count(), 3);
-    assert_eq!(
-        fs::read_dir(root.path().join(".nara/cache"))
-            .unwrap()
-            .count(),
-        1
-    );
+    assert_eq!(cache_entries(root.path()).count(), 1);
 }
 
 #[test]
@@ -453,16 +527,13 @@ fn registry_allows_external_reads_for_uncached_importers() {
     let cache = ImportCache::new(root.path()).unwrap();
     for _ in 0..2 {
         assert_eq!(
-            cache.get_or_import_bundle(&registry, b"", &ctx).unwrap(),
-            (bundle.clone(), false)
+            cache
+                .get_or_import_bundle_with_dependencies(&registry, b"", &ctx)
+                .unwrap(),
+            (bundle.clone(), None, false)
         );
     }
-    assert_eq!(
-        fs::read_dir(root.path().join(".nara/cache"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert_eq!(cache_entries(root.path()).count(), 0);
 }
 
 #[test]
@@ -492,11 +563,24 @@ fn contextual_cache_validates_companion_content_metadata_and_identity() {
         .unwrap();
 
     let cache = ImportCache::new(root).unwrap();
-    let (initial, hit) = cache
-        .get_or_import_bundle(&registry, b"gltf", &ctx)
+    let (initial, dependencies, hit) = cache
+        .get_or_import_bundle_with_dependencies(&registry, b"gltf", &ctx)
         .unwrap();
     assert!(!hit);
     assert_eq!(initial.primary().bytes, b"ab");
+    let manifest = dependencies.as_ref().unwrap();
+    assert_eq!(manifest.len(), 1);
+    assert_eq!(
+        manifest[&AssetSourcePath::new(companion).unwrap()],
+        DependencyFingerprint {
+            id: DEPENDENCY_ID.parse().unwrap(),
+            meta: blake3::hash(&fs::read(root.join(format!("{companion}.meta"))).unwrap()),
+            content: Some(ContentFingerprint {
+                len: 2,
+                hash: blake3::hash(b"ab")
+            }),
+        }
+    );
     let path = cache_entry(root);
     let bytes = fs::read(&path).unwrap();
     let payload = &bytes[CACHE_HEADER_BYTES..];
@@ -525,19 +609,21 @@ fn contextual_cache_validates_companion_content_metadata_and_identity() {
 
     let mut corrupt_checksum = bytes.clone();
     corrupt_checksum[4] ^= 1;
-    fs::write(&path, corrupt_checksum).unwrap();
-    assert!(matches!(
-        cache.get_or_import_bundle(&registry, b"gltf", &ctx),
-        Err(ImportCacheError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
-    ));
-    fs::write(path, bytes).unwrap();
-
     let reopened = ImportCache::new(root).unwrap();
+    for malformed in [b"truncated".as_slice(), &corrupt_checksum] {
+        fs::write(&path, malformed).unwrap();
+        assert_eq!(
+            reopened
+                .get_or_import_bundle_with_dependencies(&registry, b"gltf", &ctx)
+                .unwrap(),
+            (initial.clone(), dependencies.clone(), false)
+        );
+    }
     assert_eq!(
         reopened
-            .get_or_import_bundle(&registry, b"gltf", &ctx)
+            .get_or_import_bundle_with_dependencies(&registry, b"gltf", &ctx)
             .unwrap(),
-        (initial, true)
+        (initial, dependencies, true)
     );
 
     fs::write(root.join(companion), b"cd").unwrap();
@@ -580,7 +666,7 @@ fn contextual_cache_validates_companion_content_metadata_and_identity() {
 }
 
 #[test]
-fn contextual_cache_rejects_a_valid_bundle_for_another_source() {
+fn contextual_cache_replaces_a_valid_bundle_for_another_source() {
     let root = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(root.path()).unwrap();
     let meta = sidecar(COMPOUND);
@@ -607,12 +693,13 @@ fn contextual_cache_rejects_a_valid_bundle_for_another_source() {
         frame_cache_entry(&path, b"NIC1", BUNDLE_CHECKSUM_DOMAIN, &payload),
     )
     .unwrap();
-    assert!(matches!(
-        cache.get_or_import_bundle(&registry, b"src", &ctx),
-        Err(ImportCacheError::Io(error))
-            if error.kind() == io::ErrorKind::InvalidData
-                && error.to_string().contains("different source")
-    ));
+    let (bundle, hit) = cache.get_or_import_bundle(&registry, b"src", &ctx).unwrap();
+    assert!(!hit);
+    assert_eq!(bundle.source_id(), ctx.source_id());
+    assert_eq!(
+        cache.get_or_import_bundle(&registry, b"src", &ctx).unwrap(),
+        (bundle, true)
+    );
 }
 
 #[test]
@@ -793,7 +880,7 @@ fn owned_reader_enforces_scope_and_limits_and_missing_companions_skip_publicatio
         assert!(!hit);
         assert_eq!(bundle.primary().bytes, b"fallback");
     }
-    assert_eq!(fs::read_dir(root.join(".nara/cache")).unwrap().count(), 0);
+    assert_eq!(cache_entries(root).count(), 0);
 
     add_source(
         root,

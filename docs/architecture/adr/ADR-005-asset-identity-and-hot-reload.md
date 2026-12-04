@@ -19,12 +19,23 @@
   A temporarily unavailable optional companion keeps its bundle out of the cache until its inputs
   can be verified. Cook traverses product dependencies across sources and publishes one archive.
 - Each `NIC1` cache entry stores a BLAKE3 checksum, a dependency manifest, and the complete
-  import bundle. Explicit keys must account for every input and store an empty manifest.
+  import bundle. Verify the checksum before decoding or consulting companion files. Explicit
+  keys must account for every input and store an empty manifest. The codec version participates in
+  every key. Bump it when the bundle, manifest, or product wire formats change incompatibly.
 - WESL imports resolve through the asset-root-scoped companion reader. Edits to a shader entry
   or a resolved WESL module trigger a fresh material preparation in the development game. The
   import cache observes companion contents and sidecars as well as the embedded module library.
 - A development source can mount the same adapters and load the resulting products through the
-  cooked runtime loaders. The optional `ProjectImportWatchPlugin` revalidates imported manifests
+  cooked runtime loaders. Its in-memory bundle cache can opt into disk sharing with host Cook.
+  Verified disk hits return the original companion observations. A single-link bundle's mtime
+  refreshes at most once per hour. Cache I/O stays relative to verified directory handles.
+  Cook sweeps after misses. Preview coalesces successful publications and sweeps after one second
+  of inactivity or when the mount closes. A busy cache defers the sweep. The default sweep reclaims
+  unlocked staging files at least an hour old, drops bundles older than 30 days,
+  and evicts oldest bundles to fit in 512 MiB. `ImportCache::prune` exposes the policy for tooling.
+  Cook and preview keep the imported bundle when cache publication still fails after a sweep and
+  retry. Archive writes report their own errors.
+- The optional `ProjectImportWatchPlugin` revalidates imported manifests
   and raw product bytes read by resident loaders, including during nested dependency decodes.
   Products of one source are prepared before they replace their published values as a batch.
   Each keeps its handle, and a failed reload keeps the last usable values. The watcher releases

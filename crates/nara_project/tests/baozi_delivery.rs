@@ -311,13 +311,13 @@ fn development_watch_refreshes_resident_products_and_preserves_handles() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     fixture::write_project(root).unwrap();
+    assert_eq!(cook(root).cache_misses, fixture::MODELS.len());
     let mut importers = ImporterRegistry::new();
     nara_import_baozi::register(&mut importers).unwrap();
-    let source = RuntimeAssetSource::from_project_dir_with_importers(
+    let source = RuntimeAssetSource::from_project_dir_with_importers_and_cache(
         root,
         fixture::ASSET_ROOT,
         importers,
-        "development",
     )
     .unwrap();
     let (gltf, obj) = check_models(&source);

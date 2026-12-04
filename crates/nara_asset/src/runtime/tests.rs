@@ -160,6 +160,43 @@ fn product_overlay_keeps_import_watching_for_siblings_and_pins_its_override() {
     assert_eq!(assets.get(sibling).unwrap(), b"second");
 }
 
+#[cfg(feature = "cook")]
+#[test]
+fn preview_imports_survive_an_unavailable_cache_and_reject_non_regular_entries() {
+    let (directory, _, source) = project(compound_registry(), b"first|auxiliary");
+    let root = directory.path();
+    let id = ENTRY.parse().unwrap();
+    let read = |source: &RuntimeAssetSource| source.backend().read_asset(id, None).unwrap();
+    assert_eq!(read(&source), b"first");
+    assert!(!root.join(".nara").exists());
+
+    let mount = || {
+        RuntimeAssetSource::from_project_dir_with_importers_and_cache(
+            root,
+            "assets",
+            compound_registry(),
+        )
+        .unwrap()
+    };
+    let state = root.join(".nara");
+    fs::write(&state, b"unavailable").unwrap();
+    assert_eq!(read(&mount()), b"first");
+    assert_eq!(fs::read(&state).unwrap(), b"unavailable");
+    fs::remove_file(&state).unwrap();
+
+    assert_eq!(read(&mount()), b"first");
+    let entry = fs::read_dir(state.join("cache"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::remove_file(&entry).unwrap();
+    fs::create_dir(&entry).unwrap();
+    assert_eq!(read(&mount()), b"first");
+    assert!(entry.is_dir());
+}
+
 #[test]
 fn publishing_bytes_prepared_for_another_mount_drops_their_watch_inputs() {
     let (old_project, _, old) = project(compound_registry(), b"old");

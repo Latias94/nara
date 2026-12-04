@@ -56,6 +56,7 @@ fn snapshot_mount_imports_project_products_without_an_archive() -> GameResult<()
     assert!(scene.starts_with(b"NSCN"));
     let nav = product(&source, drone::VAULT_NAV, NpakEntryKind::NavMesh)?;
     assert!(!NavMeshAsset::from_cooked(&nav)?.triangles().is_empty());
+    assert!(!root.join(".nara").exists());
     let app = room_app(&source)?;
     assert_eq!(patrol_leg(&app).len(), 2);
     assert_imported_model(&source, AssetProductRef::primary(id("relay-robot.glb")?))?;
@@ -76,7 +77,7 @@ fn snapshot_mount_imports_project_products_without_an_archive() -> GameResult<()
         assert_eq!(AudioStream::from_bytes(track)?.format(), format);
     }
     assert!(!root.join("game.npak").exists());
-    assert!(!root.join(".nara").exists());
+    assert_only_import_cache(root)?;
     Ok(())
 }
 
@@ -123,7 +124,7 @@ fn snapshot_resolves_a_new_glb_and_its_auxiliary_products_without_cook() -> Game
     assert!(scene.asset_dependencies().contains(&reference));
     assert_imported_model(&source, reference)?;
     let _app = room_app(&source)?;
-    assert!(!root.join(".nara").exists());
+    assert_only_import_cache(root)?;
     Ok(())
 }
 
@@ -154,7 +155,22 @@ fn snapshot_resolves_a_new_png_image_without_cook() -> GameResult<()> {
     assert_eq!(payload.mode, RuntimeAssetMode::Cooked);
     let image = ImageAsset::from_cooked(&payload.bytes)?;
     assert_eq!((image.extent().width, image.extent().height), (1, 1));
-    assert!(!root.join(".nara").exists());
+    assert_only_import_cache(root)?;
+    Ok(())
+}
+
+fn assert_only_import_cache(root: &Path) -> GameResult<()> {
+    let mut state = fs::read_dir(root.join(".nara"))?;
+    assert_eq!(state.next().transpose()?.unwrap().file_name(), "cache");
+    assert!(state.next().is_none());
+    let names: Vec<_> = fs::read_dir(root.join(".nara/cache"))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<_, _>>()?;
+    assert!(
+        names
+            .iter()
+            .any(|name| name.to_string_lossy().starts_with("bundle-"))
+    );
     Ok(())
 }
 
@@ -262,7 +278,10 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
         assert!(segment_hit(&baseline, straight[0], straight[1])?.is_none());
         walk_to_original_cell(&mut baseline, old_cell)?;
         assert_eq!(phase(&baseline), Phase::ChargeGate);
-        (straight, product(&base, drone::VAULT_NAV, NpakEntryKind::NavMesh)?)
+        (
+            straight,
+            product(&base, drone::VAULT_NAV, NpakEntryKind::NavMesh)?,
+        )
     };
 
     let snapshot_path = root.join("preview.scene.ron");

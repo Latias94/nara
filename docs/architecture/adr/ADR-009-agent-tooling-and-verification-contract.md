@@ -24,8 +24,8 @@ project trust boundaries.
 ## Trust boundaries and read-only inspection
 
 - Read-only project inspection (`inspect`, read-only asset and scene queries, and cached
-  schema reads) never creates sidecars, modifies authored files, or compiles or executes
-  project code; missing sidecars are reported rather than generated.
+  schema reads) reports missing sidecars and leaves authored files and `.nara/cache/` untouched.
+  Inspection uses data reads without compiling or executing project code.
 - Operations that build project code, refresh exported `ComponentSchemaCatalog` snapshots,
   launch supervised Play, or execute game-owned verification probes require explicit trust
   authorization (`--trusted` on the CLI or trusting the project in the editor).
