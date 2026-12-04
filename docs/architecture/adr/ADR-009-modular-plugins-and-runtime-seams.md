@@ -1,0 +1,118 @@
+# ADR-009: Modular Plugins, Runtime Schema Capabilities, and Scripting Seams
+
+- **Status**: Accepted
+- **Date**: 2026-12-04
+
+## Context & Decision Drivers
+
+Rust games need extensions for runtime services, authoring, and tooling. Live Play inspection and
+optional guest languages need explicit permissions and stable data addresses. The same game
+contracts must be usable on hosts with different execution and transport capabilities.
+
+## Decision Outcome
+
+### Compile-time plugins and editor descriptors
+
+- Tier 1 extensions are compile-time Rust crates. Register runtime services with `Plugin` and
+  `PluginGroup`, data with `Schema`, and graphics through `PostProcessPass` and `RenderPassRegistry`.
+  Link only the selected runtime plugins in desktop and WebGPU games. Authoring importers, editor
+  adapters, and the development transport have their own feature boundaries.
+- Keep lossless `[plugins]` namespaces in `nara.toml` (`ProjectManifest.plugins`) and the
+  `plugins` map in `.nara.ron` (`Settings.plugins`). Core tables retain `deny_unknown_fields`.
+  Plugins use namespaced `NpakEntryKind::Custom(u64)`, `ComponentSchema::attributes`, field
+  attributes, and heterogeneous `DynamicMap` through [the data contract](ADR-004-schema-scene-prefab-and-cook.md).
+- Register `AssetImporter` adapters for UUID sidecars, hot reload, Cook, and verified `NIC1`
+  reuse. Importers with untracked inputs skip persistent caching. Extensions expose versioned
+  `.meta` remediation or remap policies, structured warnings, and source-slot overrides when
+  supported. See [the import contract](ADR-005-asset-identity-and-hot-reload.md).
+- `nara_editor_core` owns UI-agnostic `EditorRegistry` descriptors and Schema field hints for
+  inspectors, gizmos, asset-drop handlers, and actions. Shells bind widgets to those descriptors
+  and route authored mutations through `EditorSession` for validation, Undo, and confirmed
+  prefab Apply.
+
+### Runtime grants and actions
+
+- Export Schema for authoring metadata. Grant live access independently through
+  `RegisterRuntimeAccess` and `RuntimeCapabilities`, using stable `ComponentTypeId`, canonical
+  `FieldPath`, and `FieldScope::AllowList`. Rust `TypeId` is process-local and Bevy `ComponentId`
+  is world-scoped. An allowlisted component read returns a map of exactly the granted paths
+  and their values. The game grants reads, writes, insert, and removal explicitly.
+- Insert grants permit initial construction of absent components, including `read_only` fields
+  populated from defaults or the caller. `write_field` requires a write grant and rejects writes
+  to `read_only` fields. Writes validate declared types and constraints and preserve change
+  detection.
+- `RegisterRuntimeAction` installs named typed handlers in `RuntimeActionRegistry`. The
+  `RuntimeActionQueue` admits up to 256 deferred calls, drains them in FIFO order at the
+  host's schedule boundary, and returns acknowledgments after execution.
+- `LiveEntityAddress { instance, entity }` pairs a `SceneInstanceId` with an `EntityUuid`.
+  Scope the address to its world or session. Recheck the session, scene revision, and live
+  target before mutation. Persist stable UUIDs in saves and source documents.
+
+### Live Batch Protocol v1
+
+- Open a world-scoped `nara_scene::bridge::RuntimeBridgeSession` and call `execute_runtime_batch`
+  at an exclusive world boundary. Results acknowledge operations in request order, with independent
+  commits. Check the expected `SceneManager::revision()` at entry and again for each operation.
+  Omit it to select the current revision and resolve each live target at use time. Scene revision
+  guards track scene topology and do not freeze direct component edits or despawns.
+- `list_entities` orders results by `(instance_id, entity_uuid)`. Pass `next_cursor` as `after`
+  to seek strictly beyond that address, even if it despawned. Unfiltered keyset pages seek in
+  `O(log N + limit)` for live entries. Read-granted component filters can scan additional
+  candidates, and `has_more` looks for at most one more match. Dedupe component IDs before
+  scanning. Pages without a revision guard can see scenes activated after a prior page.
+- `read_transforms2d`, `write_transforms2d`, `read_transforms3d`, and `write_transforms3d` take
+  ordered live addresses (default cap 4,096 targets) and packed local `f32` rows (bulk writes
+  carry one `values` array). The 2D stride is `[tx, ty, rotation, sx, sy]` and preserves `z`
+  depth. The 3D stride is `[tx, ty, tz, qx, qy, qz, qw, sx, sy, sz]`. Separate read and write
+  grants cover translation, rotation, and scale of the built-in components. Reads return identity
+  for a near-zero quaternion. Writes validate stride, finite values, and every target before
+  mutation, then normalize 3D quaternions with finite length greater than `1e-6`. Repeated targets
+  apply in request order and unchanged values preserve ECS change detection.
+- `nara_scene/serde` enables `execute_runtime_batch_json`. `nara_scene/postcard` enables
+  `execute_runtime_batch_postcard`. Both cap requests at 1 MiB and responses at 4 MiB. Decoders
+  accept up to 4,096 operations per batch, 64 required component IDs per query, 256 unique
+  argument keys per action, and 4,096 targets per transform operation. The session can lower the
+  bulk limit at decode time. Default execution limits are 256 operations and 256 results per page.
+- Charge results to a cumulative response memory budget and stop execution when it runs out.
+  Earlier commits remain applied if execution or response encoding hits its cap.
+- JSON uses externally tagged snake_case operations, snake_case kinds, and `type` and `value`
+  for tagged component values. Guest codecs preserve 64-bit integer precision. Postcard uses
+  declaration order for fields and enum discriminants, including `ComponentValueKind`. Dynamic
+  values use `ComponentValue` variant order and 16-byte UUID payloads for references. Live addresses
+  use a numeric instance ID and UUID text. Page limits are `u32`. Packed values are flat arrays
+  in JSON and length-prefixed sequences of little-endian `f32` in Postcard.
+
+### Hosts and optional languages
+
+- The value-only bridge has the same semantics for desktop, browser C#-WASM, mobile, and console
+  hosts. It requires no pointers, JIT, threads, or filesystem. Hosts supply transport, guest
+  bindings, and platform qualification. Browser hosts can use `delivery.web_static_dir` and
+  `delivery.web_boot_module`. Native Play reserves `TOPIC_BRIDGE` (`nara.bridge`) on
+  [the framed dev channel](ADR-006-project-workflow-and-supervised-play.md#native-development-channel-v1);
+  games opt in by implementing `SupervisedPlayHooks::on_channel_frame` to invoke the batch codec
+  and return acknowledgments (planned for M15B Live Remote Inspector). The transport identifies a
+  session, while registered capabilities govern access to its running world.
+- The core stays VM-free. Optional scripting crates or external hosts own guest state, candidate
+  compilation, sandbox budgets, and last-good hot reload. They use declared capabilities,
+  actions, message queues, and asset watch hooks. Author script references and parameters through
+  Schema in `.scene.ron` and `.nscn`. Cross-platform plugins qualify the same grants on native
+  and `wasm32-unknown-unknown`. Native-only guests declare their supported platforms.
+
+## Consequences & Trade-offs
+
+- Games choose their host and authority over live state. Guest adapters must implement versioned
+  codecs and handle partial batch results, stale addresses, and explicit errors.
+- Compile-time plugins rebuild with the game. Optional hosts carry their own language and
+  platform costs while editor extensions reuse the normal authoring path.
+
+## Considered Options
+
+- **Compile-time plugins with explicit runtime grants and data-only batches**. Accepted for
+  typed ownership, bounded live operations, and transport portability.
+- **Native Rust `dylib` unloading or `-C prefer-dynamic`**. Rejected because Rust's native ABI
+  has no stable plugin contract and live ECS values, callbacks, and GPU work can outlive a library.
+  Rebuild Rust extensions and restart supervised Play.
+- **A VM in core**. Rejected because every game would inherit a language runtime, sandbox, and
+  platform constraints. Optional plugin crates and external hosts supply language policy.
+- **Implicit access from authoring Schema**. Rejected because metadata can expose fields the game
+  did not grant and provides no schedule boundary for mutation. Use explicit grants and actions.

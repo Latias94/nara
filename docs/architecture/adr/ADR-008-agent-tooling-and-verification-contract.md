@@ -1,0 +1,80 @@
+# ADR-008: Agent Tooling, Headless Inspection, and Visual and Replay Verification
+
+- **Status**: Accepted
+- **Date**: 2026-12-04
+
+## Context & Decision Drivers
+
+Authors, AI agents, the editor, and CI need to inspect the same project and reproduce the same
+results. Tooling needs a stable machine interface, bounded execution, and evidence appropriate
+to both fixed-step simulation and GPU rendering.
+
+## Decision Outcome
+
+### Read-only inspection and diagnostics
+
+- Use the project's deterministic RON, UUID sidecars, and Schema as the common source of truth.
+  Use the same versioned scene and prefab documents and lossless unknown-component round-trip as
+  the editor. See [the authoring contract](ADR-004-schema-scene-prefab-and-cook.md).
+- `nara inspect <project> [--scene <path|uuid> | --asset <path|uuid>] [--json]` reads manifests,
+  scenes, asset inventory, and cached schemas. It reports missing sidecars and can inspect Baozi
+  models in memory when the importer is enabled. Inspection performs zero writes to source files,
+  sidecars, or `.nara/cache/` and executes no project code.
+- Machine-readable `inspect`, `check`, `cook`, `export`, `shot`, and `replay` share a versioned
+  diagnostic envelope with `schema_version`, `ok`, and `diagnostics`, plus command-specific data.
+  JSON mode reserves `stdout` for the JSON payload, sends progress and subprocess logs to
+  `stderr`, and returns a nonzero exit status on error.
+- Diagnostic codes, severity, and pipeline stage stay stable. CLI `Diagnostic` records serialize
+  available source paths, line/column spans, `slot`, `AssetId`, `AssetProductRef`, `DocumentId`,
+  `ComponentTypeId`, and authored `EntityUuid` (`crates/nara_project/src/workflow/diagnostics.rs`).
+  Canonical `FieldPath` and session-scoped `(SceneInstanceId, EntityUuid)` belong to live runtime
+  and bridge responses under [ADR-009](ADR-009-modular-plugins-and-runtime-seams.md).
+- Use explicit `--trusted` or the editor's trust grant for operations that build or run project
+  code, publish a refreshed Schema catalog, launch Play, or execute a game-owned probe, including
+  a prebuilt probe. External MCP tooling can wrap the CLI and the optional dev channel.
+  See [the project trust boundary](ADR-006-project-workflow-and-supervised-play.md).
+
+### Offscreen capture
+
+- Keep `nara_project` and `nara shot` free of WGPU and Winit. Build `nara-shot` from
+  `tools/nara_shot` using `cargo build --locked --features tool-shot --bin nara-shot`. The
+  headless CLI dispatches it as a separate toolchain binary, using the helper's directory as
+  its working directory and checking `nara-shot <version>` via `--version` before capture.
+  Supply a trusted helper via `--helper` or `NARA_SHOT_BIN`. Otherwise the CLI finds it beside
+  itself or on `PATH`.
+- `nara shot <project> --out <image.png>` renders a cooked scene from the project archive,
+  an explicit `--archive`, or a temporary `--cook` result. The offscreen renderer uses
+  `nara_render_core` and writes `srgb-straight` or `srgb-opaque` PNGs. Record the resolved camera,
+  output dimensions, frame and fixed-step counts, color conversion, adapter, backend, and archive
+  and image BLAKE3 fingerprints in the versioned report.
+- Validate the PNG destination and protect the input archive and `--compare` image from overwrite,
+  including filesystem aliases. Allow replacement of a regular PNG output. Compare RGBA channels
+  with explicit limits from `--max-mean-abs-error`, `--max-outlier-ratio`, or `--max-channel-diff`.
+  `--channel-tolerance` sets the per-channel threshold for counting outlier pixels.
+
+### Deterministic replay
+
+- Use `nara replay compare <expected.json> <actual.json>` for read-only comparison of two logs.
+  `nara replay <project> --trusted --log <expected.json>` executes a game-owned verification probe.
+  The game consumes `NARA_REPLAY_LOG` and returns a report through `NARA_REPLAY_REPORT_OUT`.
+- Reproduce fixed-step input and compare per-tick game digests. Report the first diverging tick
+  and distinguish time, digest, and length mismatches. Include expected and actual provenance,
+  including seeds and scene or Cook fingerprints when supplied by the game.
+
+## Consequences & Trade-offs
+
+- Shared authoring files and read-only inspection let CI and agents validate the same project
+  the editor opens. Trusted verification still depends on game-provided replay hooks and digests.
+- Capture requires a matching helper and GPU backend. Tolerance budgets and adapter metadata let
+  teams evaluate rendering regressions across hardware.
+
+## Considered Options
+
+- **Shared headless tooling, a separate capture helper, and fixed-step replay**. Accepted to keep
+  project workflows portable and make visual and simulation evidence reproducible.
+- **A separate AI-only scene format**. Rejected because a second representation would diverge
+  from authoring, Cook, and the editor's schema validation.
+- **Link `wgpu` and `winit` into `nara_project`**. Rejected because inspection, Cook, and project
+  orchestration work headlessly and capture can use a version-matched process.
+- **Bit-exact cross-GPU pixel hashes**. Rejected as regression assertions because drivers and
+  rasterizers can differ within acceptable visual tolerances. Use exact digests for simulation.

@@ -1,50 +1,92 @@
-# ADR-005 Asset identity and hot reload
+# ADR-005: UUID Asset Identity, Import Caching, Overrides, and Hot Reload
 
-**Accepted on 2026-11-24**
+- **Status**: Accepted
+- **Date**: 2026-12-04
 
-- Identify persistent assets with `AssetId(Uuid)`. Track a small RON `<asset>.meta` sidecar beside
-  each source with the ID, importer, and settings. Generate a UUID v7 at first discovery. Move the
-  asset and its sidecar together so references survive renames and moves.
-- Resolve `AssetProductRef` pairs through `nara_asset` and load typed `Handle<T>` values
-  asynchronously. The primary product aliases the source UUID for code that loads a single
-  product. A source adapter can derive an auxiliary UUIDv5 from stable intrinsic names.
-- Use upstream `notify` under the optional `hot-reload` feature. Retire `vendor/notify`. Reload changed
-  source scenes, prefabs, shaders, materials, and textures in the editor and development Play session.
-- Register byte importers by sidecar importer ID and use registered filename suffixes for discovery.
-  An importer emits a primary product plus auxiliary products with exact product dependencies.
-  Key bundle caching under `.nara/cache/` by source bytes, sidecar bytes, importer version, target,
-  and the logical path for path-dependent importers. An asset-root-scoped reader records each
-  companion's registered path, UUID, sidecar hash, and content hash when read. Revalidate these
-  inputs before reusing the bundle. Importers with untracked inputs opt out of persistent caching.
-  A temporarily unavailable optional companion keeps its bundle out of the cache until its inputs
-  can be verified. Cook traverses product dependencies across sources and publishes one archive.
-- Each `NIC1` cache entry stores a BLAKE3 checksum, a dependency manifest, and the complete
-  import bundle. Verify the checksum before decoding or consulting companion files. Explicit
-  keys must account for every input and store an empty manifest. The codec version participates in
-  every key. Bump it when the bundle, manifest, or product wire formats change incompatibly.
-- WESL imports resolve through the asset-root-scoped companion reader. Edits to a shader entry
-  or a resolved WESL module trigger a fresh material preparation in the development game. The
-  import cache observes companion contents and sidecars as well as the embedded module library.
-- A development source can mount the same adapters and load the resulting products through the
-  cooked runtime loaders. Its in-memory bundle cache can opt into disk sharing with host Cook.
-  Verified disk hits return the original companion observations. A single-link bundle's mtime
-  refreshes at most once per hour. Cache I/O stays relative to verified directory handles.
-  Cook sweeps after misses. Preview coalesces successful publications and sweeps after one second
-  of inactivity or when the mount closes. A busy cache defers the sweep. The default sweep reclaims
-  unlocked staging files at least an hour old, drops bundles older than 30 days,
-  and evicts oldest bundles to fit in 512 MiB. `ImportCache::prune` exposes the policy for tooling.
-  Cook and preview keep the imported bundle when cache publication still fails after a sweep and
-  retry. Archive writes report their own errors.
-- The optional `ProjectImportWatchPlugin` revalidates imported manifests
-  and raw product bytes read by resident loaders, including during nested dependency decodes.
-  Products of one source are prepared before they replace their published values as a batch.
-  Each keeps its handle, and a failed reload keeps the last usable values. The watcher releases
-  observations for removed or replaced slots and when the project mount is withdrawn.
-- Keep CPU image import, reload, Cook, and local artifact caching in `nara_asset`.
-  `nara_render_core` owns prepared image views, upload, and GPU residency.
-- The Baozi adapter preserves source-scoped identities for model nodes, named animations, and
-  texture variants. Typed glTF source ordinals keep auxiliary keys stable when scene selection
-  remaps the node, mesh, skin, animation, material, or image tables. A model image shared by
-  several slots may emit separate role-specific
-  products under the same source. Material references select those exact product keys, so a
-  change in compression support on the device only changes the upload representation.
+## Context & Decision Drivers
+
+Files move, model exporters reorder tables, and external tools can edit assets while the editor
+is open. Cook and preview need stable references, validated dependency reuse, and a way to keep
+the last usable scene when an edit is incomplete or invalid.
+
+## Decision Outcome
+
+### Identity and importer ownership
+
+- Identify persistent assets with `nara_core::AssetId(Uuid)`. First discovery generates a UUIDv7
+  and records it as `StableAssetId` alongside the importer ID and settings in a RON `<asset>.meta`
+  sidecar. Move the source and sidecar together. Register byte importers by ID and use registered
+  suffixes for discovery.
+- `AssetProductRef` pairs a persistent source UUID and product UUID (the primary aliases the source
+  UUID; derive auxiliary UUIDv5 keys from stable intrinsic names or source ordinals). `nara_asset`
+  maps persistent `AssetProductRef` keys onto runtime `u64` `nara_asset::AssetId` slots backing
+  asynchronous typed `Handle<T>` values. Importers emit a primary, auxiliary products, and exact
+  product dependencies. Cook traverses dependencies across sources.
+- Admit `.glb`, `.gltf`, `.obj`, `.ply`, and `.stl` through `nara.baozi`. Repair a misregistered
+  sidecar while preserving its UUID. Baozi's typed glTF ordinals preserve source-scoped keys across
+  selected-scene remaps of nodes, meshes, skins, animations, materials, and images. A shared image
+  can yield separate role-specific products. A device's compression capabilities change the upload
+  representation while material references keep selecting the same product keys.
+- `BaoziImportSettings` in `.meta` remaps source slots through `material_overrides` and
+  `texture_overrides` to exact product references, preserving source bytes and UUID derivation.
+  `nara_import_baozi::import_with_report` returns structured `ModelImportWarning` entries.
+  See the [integration notes](../baozi-and-fret-integration.md) for key selection and format rules.
+
+### Dependency-tracked `NIC1` cache
+
+- Key `.nara/cache/` bundles by source bytes, sidecar bytes, importer version, delivery target,
+  codec version, and logical path when path-dependent. A root-scoped reader records companion
+  paths, UUIDs, sidecar hashes, and content lengths and hashes when read. Revalidate these inputs
+  before reuse. Importers with untracked inputs or unavailable optional companions bypass disk
+  caching. WESL imports use that reader, and the embedded module library also feeds the cache key.
+- A `NIC1` entry stores the `NIC1` magic and a 32-byte BLAKE3 checksum, followed by the
+  path-ordered dependency manifest and complete bundle payload. Compute the checksum over the
+  domain `nara.import-cache.bundle.v1\0` (including the trailing NUL), the 32-byte cache key,
+  and the manifest plus bundle payload bytes (`crates/nara_asset/src/cook/cache.rs`). Verify the
+  checksum before decoding or consulting companions. Include `nara.import-cache.codec.v1` in keys
+  and bump it for incompatible wire changes. Explicit keys account for every input and store an
+  empty manifest.
+- The bundle starts with a little-endian `u32` product count, then the primary and subproducts.
+  Each record holds a 32-byte reference, `u64` kind, `u32` dependency count, and a `u32` length
+  with `ProductCompression` in its top two bits, followed by dependency keys and product bytes.
+- Use verified directory handles and handle-relative I/O to avoid path check/use races. `File`
+  locks coordinate readers, atomic staging publication, and pruning. Reimport and replace corrupt
+  entries. Cook and preview keep the imported bundle if disk publication fails after sweep and
+  retry, including on full disks. Archive writes still report their own errors.
+- A preview mount can opt into disk sharing with host Cook while retaining its in-memory cache.
+  Verified hits return the original companion observations. Only single-link bundle files qualify
+  for mtime refresh, at most once per hour by default. Cook sweeps after misses. Preview coalesces
+  publications and sweeps after one second idle or when the mount closes. Busy caches defer pruning.
+  `ImportCache::prune` reclaims unlocked staging at least one hour old, expires bundles past 30 days,
+  and evicts the oldest bundles to fit in 512 MiB by default.
+
+### Reload and external edits
+
+- Optional `hot-reload` uses upstream `notify` for source scenes, prefabs, shaders, materials, and
+  textures in editor and development Play. Edits to a WESL entry or its resolved modules prepare
+  fresh materials. `ProjectImportWatchPlugin` revalidates manifests and raw bytes observed by
+  resident loaders, including nested decodes. Prepare all products from a changed source before
+  publishing the batch. Keep handles and last usable values on failure. Release observations when
+  slots are removed or replaced or the project mount closes.
+- `nara_asset` owns CPU image import, Cook, cache, and reload. `nara_render_core` owns prepared
+  image views, upload, and GPU residency. Source-backed preview uses the cooked runtime loaders.
+- `EditorDocument` computes `baseline_hash` from the same raw bytes it reads for decoding.
+  `EditorSession` checks the current raw-byte digest before replacing a saved document and advances
+  its baseline after a successful save or accepted reload. Preserve dirty edits and surface a
+  conflict when an external edit changes the saved bytes.
+
+## Consequences & Trade-offs
+
+- Sidecars and deterministic subproduct keys let moves, reimports, and overrides preserve
+  references. Cache correctness depends on tracking every import input.
+- Best-effort cache writes keep Cook usable under storage pressure. Reload batches and document
+  conflict checks preserve the last usable state while invalid or concurrent edits are resolved.
+
+## Considered Options
+
+- **UUID sidecars, verified bundles, and atomic publication**. Accepted for stable references
+  and bounded, recoverable reimports.
+- **Unity-style mutable `.meta` `fileIDToRecycleName` ledgers**. Rejected because stateless UUIDv5
+  derivation and explicit slot overrides avoid history-dependent IDs and ledger merges.
+- **Silent overwrite of external edits**. Rejected because AI and text editors share the same
+  documents. The byte baseline detects changes even when a save changes only formatting.

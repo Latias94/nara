@@ -1,36 +1,73 @@
 # AGENTS.md
 
-## Bootstrap
+## Verified Commands
 
-Before editing:
+Run from the repository root. Run one Cargo command at a time and reuse your configured, isolated
+`CARGO_TARGET_DIR` (or the existing build target directory). Use Rust 1.97.1 and one build job for
+local verification. `python ci/check_boundaries.py` and the `shared-viewport` check require the
+sibling Open-GPUI checkout until M15B retires it; the other Cargo commands run on a standalone Nara
+checkout.
 
-1. Run `git status --short --branch` and preserve concurrent changes.
-2. Read [the strategy](STRATEGY.md) for product scope and [the architecture overview](docs/architecture/overview.md)
-   for the accepted v2 ADRs. Read the ADRs that govern the boundaries you change.
-3. Read the current milestone and its exit gates in the [unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md).
-   Use the [v2 verification record](docs/plans/v2-refactor-master-plan.md) for historical results.
+```powershell
+$env:RUSTUP_TOOLCHAIN = '1.97.1'
+$env:CARGO_BUILD_JOBS = '1'
+python ci/check_boundaries.py
+cargo +1.97.1 fmt --all -- --check
+cargo +1.97.1 nextest run --locked
+cargo +1.97.1 nextest run --locked --workspace
+cargo +1.97.1 nextest run --locked -p nara_project --features baozi-importer
+cargo +1.97.1 clippy --workspace --locked --all-features --all-targets -- -D warnings
+cargo +1.97.1 check --locked --target wasm32-unknown-unknown --lib --no-default-features --features full-2d
+cargo +1.97.1 check --locked --target wasm32-unknown-unknown --lib --no-default-features --features full-3d
+```
 
-## Architecture
+Bare `cargo +1.97.1 nextest run --locked` runs the default root `nara` facade smoke; pass
+`--workspace` or `-p <crate>` (plus optional features such as `baozi-importer` or `--all-features`)
+for owning crates. When workspace dependencies or features change, check the separately locked
+consumers against the same target directory:
 
-- Build from a `reference-game` need or a real editor workflow. Respect the ownership boundaries in
-  the v2 ADRs and keep future capabilities behind the documented extension seams.
-- Retire superseded pre-1.0 code outright. Use Git tags for history and remove obsolete APIs,
-  frontends, and fixtures when their replacements land. Keep `legacy-*` out of the feature graph.
-- Fix crate boundaries in the owning code. Forbid `pub mod __private`, first-party anti-tamper hooks,
-  manual byte-accounting ledgers, fixed-slot fault routing, and thread-local quarantine.
-- Return errors and clean up owned resources. Forbid library `std::process::abort()` and GPU leaks
-  through `mem::forget`.
-- Keep games free of editor and Open-GPUI dependencies. Keep `nara_editor_core` UI-framework independent.
-  Keep one crates.io `wgpu` version across integrations. Keep the Open-GPUI editor frozen until M15.
-- Keep the root facade within 1,500 lines, treat 30,000 lines per crate as a review threshold, and
-  target cold CI below 15 minutes. Keep one active roadmap and at most 25 active documents.
+```powershell
+cargo +1.97.1 check --locked --manifest-path reference-game/Cargo.toml --no-default-features --features desktop
+cargo +1.97.1 check --locked --manifest-path reference-game-3d/Cargo.toml --no-default-features --features desktop
+cargo +1.97.1 check --locked --manifest-path examples/shared-viewport/Cargo.toml --all-targets
+```
 
-## Verification and delivery
+Check the active milestone's exit gates and record observed results and platform limits.
 
-- Preserve work you did not create. Keep `repo-ref/` read-only and out of commits. Use `rg` for
-  discovery and `apply_patch` for manual edits.
-- Run one Cargo command at a time in this checkout. Reuse `target`, set `CARGO_BUILD_JOBS=1` for
-  substantial builds, prefer focused `cargo nextest run`, and format with `cargo fmt --all`.
-- Verify the current phase's exit gates before moving on. Record actual results and platform limits.
-  Review diffs before formatting and staging, and use precise Conventional Commits.
-- Write project artifacts in English and communicate with the user in Chinese.
+## Active Scope & Frozen Zones
+
+- Read the strategy, architecture overview, active milestone, and governing ADRs before changing a
+  boundary.
+- Keep `crates/nara_editor/` and `crates/nara_editor_viewport/` frozen until M15B. Build reusable
+  changes in the owning crates and keep `nara_project/workflow` and `nara_asset/hot-reload`
+  independent of the editor shell. Keep `nara_project` and `nara_import_baozi` free of `wgpu` and `winit`.
+- Consult `repo-ref/` as read-only reference material and keep it out of commits. Retain `vendor/winit`
+  until a compatible upstream release passes the native checks in ADR-007.
+
+## Hard Invariants
+
+- Build from a `reference-game` or `reference-game-3d` need or a real editor workflow. Ship cooked
+  data and hostless UI through the runtime profiles. Keep editor and authoring crates, model parsers,
+  `fret-host`, and the runtime `wesl` compiler outside those profiles.
+- Resolve exactly one crates.io `wgpu = "=30.0.2"` identity in each active lockfile. Keep
+  `nara_editor_core` UI-framework independent and wire native widgets in the editor shell.
+- Remove pre-1.0 APIs, frontends, and fixtures when their replacements land. Keep prior implementations
+  in Git history and keep `legacy-*` features and compatibility shims out of the active graph.
+- Fix boundaries in the owning crate through ordinary APIs. Return typed errors and release resources
+  with RAII. [The boundary check](ci/check_boundaries.py) rejects `pub mod __private`,
+  `__RuntimeDriverPort`, library `process::abort()`, and `mem::forget()`.
+- [CI enforces](ci/check_boundaries.py) root `src/` at or below 1,500 Rust lines,
+  `examples/first_game.rs` at or below 100, at most 25 active release docs, at most 150 lines per
+  ADR, and portable paths in active release docs. Maintain one active roadmap and review crates
+  over 30,000 Rust lines during review.
+
+## Architecture Map
+
+| Read for | Source |
+| --- | --- |
+| Product direction and reference-game priorities | [Strategy](STRATEGY.md) |
+| Crate ownership and extension seams | [Architecture overview](docs/architecture/overview.md) |
+| The contract governing the boundary you change | [ADR-001 through ADR-009](docs/architecture/adr/) |
+| Baozi admission and Fret integration details | [Integration notes](docs/architecture/baozi-and-fret-integration.md) |
+| Active milestone, exit gates, and co-development | [Unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md) |
+| Historical platform and workflow results | [v2 verification record](docs/plans/v2-refactor-master-plan.md) |

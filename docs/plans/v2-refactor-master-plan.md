@@ -49,7 +49,7 @@ Rust sources, Cargo configuration, and Design Kit match the baseline.
   `vendor/dear-imgui-wgpu`. Retain reusable typed `value_draft` and field draft logic for Phase 4.
 - Remove the unused WGPU test renderer and `history*` implementation and Winit accessibility
   integration. Replace the `vendor/notify` patch with upstream `notify`. Retain `vendor/winit` with
-  the native retirement criteria in [ADR-007](../architecture/adr/ADR-007-editor-architecture-and-ui-seam.md).
+  the native retirement criteria in [ADR-007](../architecture/adr/ADR-007-unified-ui-and-editor-architecture.md).
 - Retire synthetic boundary fixtures and reverse trybuild tests that assert removed constraints.
   Keep the Dialogue Graph prototype recoverable from the v0 tag. Preserve useful coverage of
   game behavior in `reference-game`, `samples/two-level-game`, and focused crate tests.
@@ -571,7 +571,7 @@ The review run at `16111ff` took 22 minutes 30 seconds from creation through com
 including runner queue time. Its longest job was Windows core engine tests at 4 minutes
 41 seconds. The previous run at `5041f54` took 11 minutes 16 seconds, and its longest job took
 4 minutes 43 seconds. The workflow has no repository-level Cargo cache.
-[Review CI](https://github.com/Latias94/nara/actions/runs/46039412516) ·
+[Review CI](https://github.com/Latias94/nara/actions/runs/46039412516),
 [Earlier CI](https://github.com/Latias94/nara/actions/runs/45933417713)
 
 Open-GPUI's pre-review Verify run passed all 12 jobs on GitHub-hosted Windows, Linux, and
@@ -579,7 +579,7 @@ macOS, including native Windows and GPU host jobs. Workflow wall time was 67 min
 7 seconds, including queue time. The Linux Verify job took 44 minutes 16 seconds. The Windows
 consumer and workspace jobs restored Cargo caches, while the Windows Rust 1.95 docking and
 tooling job had a cache miss. These workflow and job times include setup and tests.
-[Earlier Verify](https://github.com/Latias94/open-gpui/actions/runs/46026905673) ·
+[Earlier Verify](https://github.com/Latias94/open-gpui/actions/runs/46026905673),
 [Review Verify](https://github.com/Latias94/open-gpui/actions/runs/46044324386)
 
 ## Post-v2 runtime verification
@@ -1112,13 +1112,13 @@ At `c138093`, all 20 jobs passed in both the normal and cache-free hosted runs. 
 cache-free job was the Windows workspace at 10 minutes 12 seconds of execution. The macOS
 workspace took 8 minutes 12 seconds and the Ubuntu workspace took 7 minutes 24 seconds. The
 cache-free workflow took 80 minutes 53 seconds including GitHub runner queues.
-[Normal CI](https://github.com/Latias94/nara/actions/runs/46327012157) · [Cache-free CI](https://github.com/Latias94/nara/actions/runs/46327026208)
+[Normal CI](https://github.com/Latias94/nara/actions/runs/46327012157), [Cache-free CI](https://github.com/Latias94/nara/actions/runs/46327026208)
 
 Both 20-job matrices also passed at `e417b50`, with the Darwin process cleanup fix and Relay
 Vault's fixed replay checkpoints. The longest cache-free job executed in 9 minutes 24 seconds.
 The cache-free matrix took 41 minutes 48 seconds from dispatch to completion, including queues.
 The normal matrix took 30 minutes 57 seconds, with a longest job of 2 minutes 45 seconds.
-[Normal CI](https://github.com/Latias94/nara/actions/runs/46336426054) · [Cache-free CI](https://github.com/Latias94/nara/actions/runs/46336426576)
+[Normal CI](https://github.com/Latias94/nara/actions/runs/46336426054), [Cache-free CI](https://github.com/Latias94/nara/actions/runs/46336426576)
 
 On Apple M4 with macOS 27.0 and Rust 1.95.0, native Metal passed the PBR material contrast, mixed
 2D and 3D, mirrored skins, MSAA, local shadows, HDR IBL, cooked-model, and first-presentation

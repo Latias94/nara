@@ -1,34 +1,77 @@
-# ADR-002 ECS, application, spatial state, and audio
+# ADR-002: ECS, App Lifecycle, Subsystem Replaceability, and Determinism
 
-**Accepted on 2026-11-24**
+- **Status**: Accepted
+- **Date**: 2026-12-04
 
-- Expose full `bevy_ecs 0.20` through `nara_ecs`, including `#[require]`, component hooks,
-  observers, and `ChildOf`/`Children`. Use thin `bevy_tasks 0.20` pools for `Future`-based work.
-- Provide `App`, plugins, schedules, `Time`, and graceful `AppExit`. Support both `App::run` and a
-  deterministic headless fixed step. Keep a configurable fixed-step catch-up policy.
-- Configure nested plugin groups before planning dependencies. Group order settles the order of
-  independent plugins. The app ages registered messages at frame cleanup and applies state
-  transitions before fixed simulation in frame updates and exact steps.
-- Keep 2D and 3D local and global transforms in `nara_scene`. A local transform requires its
-  corresponding global component. Both dimensions use the same changed-branch algorithm over
-  `ChildOf` and inherited visibility. The root `scene-3d` feature installs the 3D spatial pass.
-- Put W3C physical key codes, text, mouse, wheel, touch, and lightweight `ActionMap` in `nara_input`.
-  Offer optional native gamepads through a shared `GamepadPlugin`. Gilrs supplies Windows
-  Gaming Input and Linux evdev. The macOS main thread owns the GameController provider and its
-  ordered callbacks. Controllers exposing `GCDeviceHaptics` can use CoreHaptics for opt-in rumble.
-  Remove `nara_gameplay` and its untyped command queues.
-  Code-first games install bindings directly and read actions in their systems. A future authored
-  binding format can use the same runtime API.
-- Put ECS playback, mixer, bus, spatial, and meter types under `nara_audio`. Use `kira` internally
-  with a headless mock backend and keep `kira` types out of public APIs and scene data. Desktop
-  audio uses CPAL. On Linux, `audio-device` enables ALSA. `audio-pipewire` enables native PipeWire
-  with ALSA fallback and is included in the full profiles.
-- Run 2D and 3D physics in the fixed simulation stage and publish contacts into one shared queue.
-  The `replay` feature provides a fixed-step input resource and compares a game-supplied digest
-  after each completed step. The `profiling` feature enables app stage and Bevy system spans.
-- Grow `nara_physics2d` from `nara_rapier2d`. Synchronize transforms and collision events in
-  `FixedUpdate`. Keep the shared core free of a physics dimension.
+## Context & Decision Drivers
 
-Retire `nara_tasks`, the ECS restrictions, `fault_route`, thread-local quarantine, and private
-runtime driver tunnels as this phase takes ownership. Qualify the API with the reference game and
-a complete 2D example of at most 100 lines.
+Games need one ECS model for code, authoring, and simulation. The same fixed-step systems must run
+under a window host, on a headless runner, and during replay. Platform services need to be
+replaceable without changing game systems.
+
+## Decision Outcome
+
+### ECS and app lifecycle
+
+- Expose `bevy_ecs = "=0.20.1"` through `nara_ecs`, including `#[require]`, hooks, observers, and
+  `ChildOf`/`Children`. Enable its `async_executor` and `backtrace` features on non-`wasm32` targets.
+  Use thin optional `bevy_tasks` 0.20 pools for `Future`-based work, with multithreaded pools on native.
+- `nara_app` owns `App`, plugins, schedules, game states, `Time`, fixed simulation, and graceful
+  `AppExit`. `App::run` uses the selected runner. `App::step_fixed` drives an exact headless step.
+  Frame updates use a configurable fixed-step catch-up policy. Both paths apply state transitions
+  before fixed simulation and age registered messages during frame cleanup.
+- Configure nested plugin groups before dependency planning. Group order breaks ties among
+  independent plugins. `PluginGroupBuilder::disable_id(PluginId)` removes a default subsystem so a
+  project can install its replacement. The non-generic `AudioPlugin { device: bool }` uses one ID
+  for device and headless modes. App diagnostics report lifecycle failures through typed errors.
+- `WinitApp::suspended()` clears `native_resumed` and stops native frame requests and presentation
+  until resume. Winit owns surface and event-loop lifecycle through its public runtime adapter.
+
+### Spatial state, input, and replay
+
+- `nara_scene` owns 2D and 3D local and global transforms. A local transform requires its global
+  component. Both dimensions propagate only changed branches over `ChildOf` and inherited
+  visibility. The root `scene-3d` feature installs the 3D spatial pass.
+- `nara_input` owns W3C physical key codes, text, mouse, wheel, touch, and `ActionMap`. Games
+  install bindings in Rust and consume typed actions in systems. Future authored bindings can
+  use the same API. This is the path for features previously handled by `nara_gameplay` queues.
+- Optional `GamepadPlugin` uses Gilrs for Windows Gaming Input and Linux evdev. The macOS main
+  thread owns GameController and ordered callbacks. Controllers exposing `GCDeviceHaptics` can
+  opt into CoreHaptics rumble.
+- `replay` supplies fixed-step input and compares a game-supplied digest after each completed step.
+  `profiling` adds app-stage and Bevy system spans. Use both reference games and the 100-line
+  first-game example to qualify the public API. See [the replay contract](ADR-008-agent-tooling-and-verification-contract.md).
+
+### Physics, navigation, and audio
+
+- `nara_physics2d` (successor to `nara_rapier2d`) and `nara_physics3d` use `rapier2d` and `rapier3d`
+  at `=0.36.1` in `FixedUpdate`. They synchronize transforms and publish contacts through the
+  shared `nara_physics` queue, keeping the shared core dimension-independent. The 3D integration
+  gathers structural and changed-component edits into an ordered dirty set. Write-back visits
+  awake dynamic bodies and those awake on the previous tick to capture sleep transitions.
+- `nara_nav` loads cooked 3D `NavMeshAsset` products. `NavMeshQuery` projects endpoints in 3D,
+  runs A* across indexed triangle portals, and pulls a height-aware funnel path. `NavAgent3d`
+  follows the resulting waypoints. The `nav-bake` feature serves Cook and explicit baker users.
+- `nara_audio` owns ECS playback, streams, mixer buses, spatial audio, and meters. Kira remains
+  behind that API and supplies a headless mock backend. Native output uses CPAL, with ALSA via
+  `audio-device` on Linux. The full profiles select `audio-pipewire` for PipeWire with ALSA fallback.
+  Browser devices use WebAudio.
+
+## Consequences & Trade-offs
+
+- Fixed-step, headless, and hosted execution share game systems and input semantics. The app must
+  preserve schedule order and stable simulation inputs to make digest comparisons meaningful.
+- Bevy retains responsibility for archetypes, queries, change detection, and scheduling. Nara
+  profiles extraction, GPU uploads, and physics synchronization before changing the ECS itself.
+- Thin Bevy task pools and typed app lifecycle errors cover the roles once served by `nara_tasks`,
+  ECS restrictions, `fault_route`, thread-local quarantine, and private runtime driver tunnels.
+
+## Considered Options
+
+- **Bevy ECS with replaceable plugins**. Accepted for mature queries, scheduling, change detection,
+  and hierarchy semantics that games already use.
+- **Custom general-purpose ECS**. Rejected because rebuilding those semantics has a high maintenance
+  cost. Revisit only if ECS itself costs at least 20% of the CPU critical path across at least two
+  real workloads on at least two platforms and a same-semantics prototype is at least 2× faster.
+- **Fixed singleton subsystems**. Rejected because games, tests, and platform hosts need to replace
+  services through plugin IDs and explicit schedule dependencies.

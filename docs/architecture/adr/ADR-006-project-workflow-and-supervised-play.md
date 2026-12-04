@@ -1,61 +1,95 @@
-# ADR-006 Project workflow and supervised Play
+# ADR-006: Headless Project Workflow, Supervised Play, Delivery, and Dev Channel
 
-**Accepted on 2026-11-24**
+- **Status**: Accepted
+- **Date**: 2026-12-04
 
-Put `nara.toml`, project creation, Cargo build orchestration, Schema discovery, supervised Play,
-Cook, and Export in headless `nara_project`. The `nara` CLI and desktop editor use the same project
-workflow. Leave project orchestration outside the shipping game graph.
+## Context & Decision Drivers
 
-- The project manifest describes a code-first game and its asset directory. The game owns its
-  runtime configuration. The CLI checks the manifest and builds the selected Cargo binary.
-- Run a small project-owned Schema export entry point on demand. Load its `ComponentSchemaCatalog` from
-  `.nara/schema_cache.json` and keep the last successful catalog available after a build failure.
-  Replace the cache only after a successful exporter exits with a bounded UTF-8 JSON catalog.
-  Cancelling a refresh stops the build or exporter and preserves the last cache before publication.
-  Preserve unknown components when the cached catalog cannot describe them.
-- Build the project incrementally before Play. Parse Cargo's structured diagnostics and stream
-  the game's `stdout` and `stderr` into the editor Console. Leave the project's Rust code in the
-  external game process. `nara_project` owns Cargo metadata and compiler-message decoding.
-- Supervise the process tree with a kill-on-close Job Object on Windows and a managed process group
-  on Unix. Stop and restart must terminate and reap the previous game process. Use development
-  asset watching for live data changes. `nara_project` owns the native product process adapter.
-- Ordinary projects launch with their normal arguments and saved data. Projects that set
-  `editor.play = "snapshot"` in `nara.toml` receive a temporary authoring snapshot through
-  `--editor-play PATH`. The game owns its executable world. Editing history and the original scene
-  stay in the editor.
-- List the stable IDs of the entry scenes under `[delivery]` in `nara.toml`. Cook uses that list to
-  write `.nara/game.npak`. Export publishes a native executable or a WebGPU bundle alongside
-  `game.npak` in a new directory. Web export uses `[delivery].web_features` when set. Each build
-  adds the required features and disables Cargo defaults. The host runs `nara_schema` with the
-  selected delivery features and the schema binary's required features. Release Schema cache
-  keys include the host and delivery platforms, and model and other import bundles use the
-  delivery platform in their import cache keys. Verify the packaged game from a clean directory
-  before claiming standalone delivery.
+External Rust projects need one workflow for the CLI and editor. Teams need to inspect authored
+data without granting execution permission, see a draft scene in Play, and ship a reproducible
+build outside the project directory.
 
-## Native development channel v1
+## Decision Outcome
 
-The supervisor binds an ephemeral IPv4 loopback port and gives the game its address via
-`NARA_DEV_CHANNEL_ADDR`. The child's stdin carries a single 64-digit hex token followed by LF or
-CRLF. The supervisor closes the pipe after writing the line. The game accepts only loopback
-addresses and sends `NDC1` plus the first 16 token bytes. The host replies with `NDC1` plus the
-remaining 16 bytes. Both sides verify their received proof before processing frames. Pending peers
-have separate deadlines and share a bounded pool. The host closes the listener after the first
-successful handshake. Without the address, the game runs standalone.
+### Headless workflow and project trust
 
-Each frame has a little-endian `u32` body length, followed by a `u64` sequence, a `u16` topic
-length, `u16` flags, the topic, and up to 4 MiB of payload. Topics have 1–128 ASCII
-bytes in `[a-z0-9._-]` and cannot begin or end with `.`. Flag bit 0 selects binary (0) or JSON (1).
-Bits 1–2 select Event (0), Request (1), or Ack (2). Remaining bits are zero. Each sender assigns
-increasing nonzero sequences to events and requests. An acknowledgment echoes its request's
-sequence on the same topic. Control, telemetry, and data have independent bounded queues in each
-direction. The receive pump prioritizes control. Writes preserve wire sequence order, so a frame
-already queued or in flight can finish first. A saturated telemetry or data receive lane drops
-excess frames. The outbound sender reports backpressure through `WouldBlock`.
+`nara_project` owns `nara.toml`, project creation, Cargo metadata and compiler diagnostics,
+Schema discovery, Play, Cook, and Export. The `nara` CLI and desktop editor call the same
+headless workflow. The crate and CLI stay free of WGPU and Winit. The project manifest describes
+the game and asset directory. Game code owns runtime configuration.
 
-The game announces Ready on `nara.control` and acknowledges Pause, Resume, Step, and Shutdown
-at the runtime boundary. Step advances one fixed tick while paused. `nara.telemetry` reports
-frame timing and fixed ticks periodically and on steps. Both topics use compact binary payloads.
-Games may dispatch `nara.bridge` and plugin topics through `SupervisedPlayHooks`. The game retires
-on disconnect, and process containment enforces Stop even if the game fails to retire. The console
-streams game `stdout` and `stderr` independently. Development builds opt in with `supervised-play`.
-The editor selects a snapshot game's `editor-play` Cargo feature when the package declares it.
+Building or executing project Rust or Cargo code requires `--trusted` on the CLI or explicit
+project trust in the editor. Ordinary reads can use the last compatible `ComponentSchemaCatalog`
+in `.nara/schema_cache.json`. A trusted refresh builds and runs the project-owned `nara_schema`
+exporter and publishes only bounded UTF-8 JSON after successful exit. Failure or cancellation
+keeps the previous catalog, and unknown components stay intact. See [inspection](ADR-008-agent-tooling-and-verification-contract.md).
+
+Release Schema discovery runs `nara_schema` on the host with the selected delivery profile and
+the schema binary's required features. Release cache keys include host and delivery platforms,
+package, binary, and normalized features. Cook passes `ExportTarget::platform()` to the importer
+cache so host and WebGPU products use distinct target keys where required.
+
+### Supervised Play and delivery
+
+- Build incrementally and stream structured Cargo messages and child `stdout` and `stderr` to
+  the Console. Run the game in a kill-on-close Job Object on Windows or a managed process group
+  on Unix. Stop and restart terminate and reap the prior process tree. Dev builds can watch assets.
+- Ordinary projects use normal arguments and saved data. `editor.play = "snapshot"` selects
+  `--editor-play PATH` and the `editor-play` Cargo feature when declared. The child owns the live
+  ECS world. The editor retains the source document and Undo history. Relay Vault and `template_3d`
+  support source-backed Snapshot Play without `game.npak`. `RuntimeAssetSource::with_product_overrides`
+  overlays cooked snapshot products by exact key on the watched project source, with an optional
+  archive fallback for absent products. Live edits affect the running world.
+- List stable entry-scene IDs in `[delivery]`. Cook publishes `.nara/game.npak`. Export stages a
+  native executable or a WebGPU bundle alongside `game.npak` in a new directory. Builds disable
+  Cargo defaults and add selected and required features, using `delivery.web_features` for web
+  when set. Qualify the packaged game from a clean directory.
+- Desktop Export copies only project-relative files and directories whitelisted in
+  `delivery.extra_files`. Web Export stages `delivery.web_static_dir` and imports the configured
+  `delivery.web_boot_module` from it. `boot.js` awaits `beforeInit` before importing and starting
+  the game, then `afterInit` after successful WASM initialization. `index.html` sets
+  `viewport-fit=cover`. The static bundle includes `boot.js`, `game.js`, `game_bg.wasm`, and `game.npak`.
+
+### Native Development Channel v1
+
+- Opt in via `nara_core/dev-channel` and the game's `nara_window/supervised-play` feature.
+  The supervisor binds IPv4 loopback at `127.0.0.1:0` and sets `NARA_DEV_CHANNEL_ADDR`.
+  The game runs standalone when the address is absent. Stdin carries one 256-bit token as
+  64 hex digits followed by LF or CRLF, then the supervisor closes the pipe.
+- Both peers verify `NDC1` and one 128-bit half of the token before exchanging frames. The game
+  sends the first half. The host replies with the second. Both endpoints reject non-loopback
+  addresses (`crates/nara_core/src/dev_channel.rs`). The host keeps up to eight pending peers
+  with 500 ms authentication deadlines and closes the listener on the first successful handshake.
+- Each frame starts with a little-endian `u32` body length, then a `u64` sequence, `u16` topic
+  length, `u16` flags, topic, and up to 4 MiB of payload. Topics use 1 to 128 ASCII bytes in
+  `[a-z0-9._-]`, with a non-dot first and last byte. `MAX_DEV_FRAME_BYTES` caps the v1 body at
+  4 MiB + 140 B (4 MiB + 144 B on the wire including the 4-byte length prefix). Flag bit 0 selects
+  binary (0) or JSON (1). Bits 1 and 2 encode Event (0), Request (1), or Ack (2). Higher bits are
+  zero.
+- Events and requests use increasing nonzero sender sequences. Acks echo the request's topic and
+  sequence. Independent queues hold control (8), telemetry (1), and data (4) frames per direction.
+  The receive pump prioritizes control. Writes preserve wire order. Saturated telemetry and data
+  receive queues drop excess frames. A full outbound queue returns `WouldBlock`.
+- `TOPIC_CONTROL` (`nara.control`) announces Ready and acknowledges Pause, Resume, Step, and
+  Shutdown at the runtime boundary. Step advances one fixed tick while paused. `TOPIC_TELEMETRY`
+  (`nara.telemetry`) reports frame timing and ticks periodically and on steps. Both use compact
+  binary payloads. `SupervisedPlayHooks` can dispatch `TOPIC_BRIDGE` (`nara.bridge`) and
+  `<plugin.topic>` frames. Runtime grants govern the [bridge](ADR-009-modular-plugins-and-runtime-seams.md#live-batch-protocol-v1).
+- The game exits on disconnect. Process containment enforces Stop if graceful retirement fails.
+  Child `stdout` and `stderr` remain independent console streams.
+
+## Consequences & Trade-offs
+
+- The CLI and editor share build, Cook, and trust semantics. External Play separates the running
+  world from authoring state and adds a supervised process and local transport to development.
+- Release-profile caches distinguish schema and product inputs. Matching output requires checking
+  the packaged game on its delivery target.
+
+## Considered Options
+
+- **Headless workflow with supervised Play and a framed local channel**. Accepted for predictable
+  process lifetime, independent console output, and bounded control and inspection traffic.
+- **Execute project code inside the editor**. Rejected because project trust governs a separate
+  process and its lifecycle. The editor can inspect data before the user grants trust.
+- **Multiplex control over game `stdout`**. Rejected because logs and acknowledgments can collide.
+  The retired 7-byte stdin and four-string stdout protocol yielded to dedicated framed topics.

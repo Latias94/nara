@@ -1,76 +1,111 @@
-# ADR-004 Schema, scene, prefab, and cooked formats
+# ADR-004: Schema Reflection, Deterministic Authoring, Cooked Formats, and Saves
 
-**Accepted on 2026-11-24**
+- **Status**: Accepted
+- **Date**: 2026-12-04
 
-Replace `bevy_reflect` with `#[derive(Schema)]` for type and field metadata, schema hashes, dynamic
-field access, and RON and binary codecs. A canonical `FieldPath` addresses the same field in the
-inspector, prefab overrides, and property animation. Use compact `PackedU16`, `PackedU32`, `PackedI32`,
-`PackedF32`, and byte payloads for bulk data.
+## Context & Decision Drivers
 
-## Authoring
+Rust code, text editors, and the visual editor need one set of field and reference semantics.
+Shipping games need directly loadable data. Player saves need an independent schema and storage
+lifecycle across desktop and browser targets.
 
-- Use compact `.scene.ron` and `.prefab.ron` with a flat entity table, stable UUIDs, asset aliases,
-  deterministic ordering, and default elision. Store sparse overrides by `FieldPath`.
-- Derive nested prefab entity UUIDs from the instance UUID and the child UUID using UUID v5. Remap
-  internal entity references and preserve external ones. Detect cycles during expansion and report
-  them as diagnostics. Revert removes an override. Apply changes the prefab and clears the override
-  as one editor operation.
-- Resolve animation targets from the scope that authored the animation reference. A prefab reference
-  searches its definition and the enclosing scopes. An added or overridden reference searches the
-  mount's enclosing scopes before the mounted prefab. Direct scene references use final scene UUIDs.
-  Flattened Play snapshots keep these bindings so instances can share a clip and reload its tracks.
-- Preserve unknown component payloads losslessly when a project Schema is unavailable. Show them
-  read-only, allow an explicit undoable removal, and round-trip them when unrelated fields change.
-  This is the v2 successor to the unknown-component contract in v0 ADR 0090.
-- Store portable 3D camera, light, geometry, physics, and spatial audio components with the same
-  Schema and prefab overrides. Geometry and material fields may select exact auxiliary products.
-  Runtime plugins resolve these references into renderer assets and collision shapes.
+## Decision Outcome
 
-## Delivery
+### Schema and authored documents
 
-- Cook prefabs and overrides into flat `.nscn` data with an `NSCN` header, asset product keys,
-  entity UUID and parent-index rows, and columns keyed by component type. Use compact binary
-  payloads and contiguous packed arrays. Instantiate ECS components without an intermediate value tree.
-  Derived Schema declares the native Postcard codec in the catalog. A handwritten Schema must
-  declare a matching codec before it can be cooked or registered for native loading.
-- NSCN v1 stores exact 32-byte asset product keys and shared animation target scopes.
-  Schema references preserve explicit product selection through RON and Postcard.
-- NPAN v1 supports 3D vectors, four-channel vectors, quaternion rotations, and cubic Hermite
-  tracks. Unit quaternions use shortest-arc interpolation on eased tracks. Cubic derivatives use
-  value units per second, and cubic rotation samples are normalized.
-- Runtime animation graphs compose NPAN clips using the same target scopes and Schema writers.
-  Games construct the shared graph asset in Rust and keep parameters, clocks, and root-motion
-  deltas on each instance. Marker messages and clocks advance after the pose writes succeed.
-- Place cooked products in a deterministic `.npak` archive. The NPAK v1 directory uses
-  a source UUID followed by a product UUID. A nil product UUID selects the primary product.
-  Entries use raw, LZ4, or Zstd blocks and support independent reads. Use `UUID` and `UUID.UUID`
-  as the flat virtual names for primary and auxiliary products in archives and memory sources.
-- Mesh, skeleton, 3D material, and model products use `NMSH`, `NSKL`, `NMAT3`, and `NMDL`.
-  Product links refer to the archive's exact keys. NMDL v1 stores node UUIDs, skin palette
-  bindings, morph weight overrides, cameras, and punctual lights. Camera and light attachments
-  retain their node-local axes. NMSH v1 stores dense or sparse position, normal, and tangent
-  deltas together with the default weights. NPAN v1 stores morph-weight animation in indexed
-  scalar tracks. Export packages these products for loading through Nara's runtime codecs.
-- NMAT3 v1 stores PBR and unlit shading models, clearcoat and sheen parameters, and each
-  texture slot's effective UV set and affine transform.
-- Recast bakes `.nav.ron` recipes to NNAV v1. It stores little-endian XYZ vertices and triangle
-  indices. Shared indexed XYZ edges connect walkable regions, and endpoint projection uses
-  3D proximity to select a floor. Games load the same NNAV product through `NavMeshAsset`.
-- Cook image products to NIMG v1 with an explicit mip count and tightly packed levels. PNGs
-  default to RGBA8 and can opt into mip generation. Model textures use a role-appropriate
-  filter and may use BC7, BC5, or BC4 when the base extent is block-aligned. A device without
-  BC support expands those formats during upload. NMAT3 v1 and NTLS v1 preserve the sampler's
-  mip selection and 1×–16× anisotropy limit.
-- Cook sprite material descriptors to stable shader UUIDs and linear RGBA uniforms. Lower `.wesl`
-  hooks and validate them against the same 2D material interface as `.wgsl` hooks. The `Shader`
-  NPAK entry holds UTF-8 WGSL. A `.post.wesl` entry lowers to a complete WGSL module and uses the
-  `PostProcessShader` entry kind. Source modules used by imports stay in the project.
-- Let the game own its save snapshots separately from its cooked asset and scene formats.
-- The runtime preloads scenes and their product dependencies through the asset server. A ready
-  preload can activate an additive instance or replace the main scene at the scene update boundary.
-  Activation rechecks the source and resident assets before committing entities.
+- `nara_reflect::Schema` and `#[derive(Schema)]` supply type and field metadata, defaults, schema
+  hashes, dynamic access, and typed RON and binary codecs. `ComponentSchema` and
+  `ComponentFieldSchema` carry optional `attributes: BTreeMap<String, ComponentValue>` through
+  `#[schema(attr(...))]`. Empty attributes are elided. Use `PackedU16`, `PackedU32`, `PackedI32`,
+  `PackedF32`, and byte payloads for bulk values.
+- Canonical `FieldPath` addresses the same data in the Inspector, prefab overrides, and property
+  animation. Heterogeneous `ComponentValueShape::DynamicMap` recursively visits `AssetRef` leaves
+  for Cook dependencies and `EntityRef` leaves for prefab remapping.
+- `nara_scene::authoring` validates and atomically saves compact `.scene.ron` and `.prefab.ron` v1.
+  Store a flat entity table, stable document and entity UUIDs, asset aliases, deterministic order,
+  elided defaults, and sparse overrides by `FieldPath`. Component schemas default to version 1 and
+  record other versions explicitly. Unknown payloads round-trip losslessly, appear read-only,
+  and support explicit undoable removal. Projects can also construct worlds directly in Rust.
+- Derive each nested prefab entity UUIDv5 from the instance and child UUIDs. Remap internal
+  references, preserve external references, and diagnose expansion cycles. Revert removes an
+  override. Apply edits the prefab and clears the override in one editor operation.
+- Animation references resolve from their authoring scope. Prefab references search the definition
+  and enclosing scopes. Added or overridden references search the mount's enclosing scopes first.
+  Direct scene references use final UUIDs. Flattened Play snapshots preserve the bindings so
+  instances can share clips and reload tracks.
+- Author camera, light, geometry, physics, and spatial audio with the same Schema and override
+  rules. Geometry and material fields can select exact auxiliary products. Runtime plugins hydrate
+  the references into renderer assets and collision shapes.
 
-`nara_scene::authoring` owns compact authoring validation, prefab expansion, and atomic saves.
-Documents carry stable document and entity UUIDs. Component payloads use schema version one by
-default, with explicit version overrides for other revisions. `nara_reflect::Schema` supplies
-field metadata, typed codecs, and defaults. Projects can also construct worlds in Rust.
+### Cooked formats
+
+Cook writes deterministic NPAK v1 archives. The little-endian 26-byte header holds `NPAK`, version
+`u16`, entry count `u32`, TOC offset `u64`, and TOC length `u64`. The data region is followed by
+68-byte TOC rows in key order. Each row stores a 32-byte key, `u64` kind, offset, stored length,
+and decoded length, followed by `u32` compression. UUID bytes use network order, source first.
+A nil product UUID selects the primary. Archives and memory sources use flat `UUID` and `UUID.UUID`
+virtual names. Entries support independent raw (0), LZ4 (1), or Zstd (2) reads, up to 262,144
+entries and 256 MiB per decoded entry. Stored LZ4 blocks are capped at 15 MiB.
+
+`NpakEntryKind::Custom(u64)` reserves bit 63 for extensions. Derive the tag from the first eight
+BLAKE3 bytes of a portable dot-separated name, read little-endian, with bit 63 set. Built-ins keep
+tags `1..=19`, and decoders reject `0` and `20..(1 << 63)`. `ProductCompression` carries the
+feature-independent import hint `Auto` (0), `None` (1), `Lz4` (2), or `Zstd` (3) through `NIC1`
+and Cook. Archive rows store the codec actually used.
+
+| v1 payload | Contract |
+| --- | --- |
+| `NSCN` | Flat `.nscn` scene with 32-byte product keys, entity UUID and parent-index rows, component-type columns, packed arrays, and shared animation target scopes. |
+| `NMDL` | Node UUIDs, exact product links, skin palette bindings, node morph weights, cameras, and punctual lights with node-local axes. |
+| `NMSH`, `NSKL` | Mesh and skeleton. Meshes store dense or sparse position, normal, and tangent deltas with default morph weights. |
+| `NMAT3` | PBR and unlit shading, clearcoat, sheen, and each texture slot's effective UV set and affine transform. |
+| `NIMG`, `NTLS` | Image and tileset. Images carry explicit mip counts and tightly packed levels. Tilesets and 3D materials preserve mip selection and the 1× to 16× sampler anisotropy limit. |
+| `NPAN`, `NSAN`, `NAUD` | Property animation, sprite animation, and cooked audio. |
+| `NNAV` | Recast bakes `.nav.ron` into little-endian XYZ vertices and triangle indices. Shared indexed XYZ edges form walkable portals. Endpoint projection uses 3D proximity to select a floor. `NavMeshAsset` loads the result. |
+| `NFRD`, `NFRA` | Fret document bundles and atlases with typed resource links. |
+
+- NSCN loads typed components directly into ECS. Derived Schema declares the native Postcard
+  codec in the catalog. Handwritten Schema supplies a matching codec before Cook or native
+  loading. RON and Postcard preserve explicit product selection.
+- NPAN stores 3D and four-channel vectors, quaternion rotations, cubic Hermite tracks, and indexed
+  scalar morph weights. Eased unit quaternions use shortest-arc interpolation. Cubic derivatives
+  are in value units per second and cubic rotations are normalized. Runtime animation graphs
+  compose shared clips with the same target scopes and Schema writers. Instances hold parameters,
+  clocks, and root-motion deltas. Clocks and marker messages advance after successful pose writes.
+- PNG imports default to RGBA8 and can opt into mip generation. Model textures use role-specific
+  filters and may use BC7, BC5, or BC4 for block-aligned base extents. Devices without BC support
+  expand the cooked textures during upload.
+- Sprite material descriptors hold stable shader UUIDs and linear RGBA uniforms. Cook validates
+  `.wesl` and `.wgsl` hooks against the same 2D interface. `Shader` entries hold UTF-8 WGSL.
+  `.post.wesl` lowers to complete WGSL in `PostProcessShader` entries. Imported source modules
+  remain in the project.
+- The asset server preloads scene products and their dependencies. At the scene update boundary,
+  activation rechecks the source and resident assets before committing an additive instance or
+  replacing the main scene.
+
+### Player saves
+
+`nara_scene::save` owns `NSAV` v1 independently of scene and asset codecs. `SaveStore` validates
+a 64-byte header with the schema version and hash, zero format flags, payload length, and BLAKE3
+digest. Postcard payloads are capped at 16 MiB. The game defines its save Schema and can provide
+a `migrate` hook for an older schema version, then explicitly save the result.
+
+`SaveBackend` stores whole save copies. `FileSaveBackend` provides native storage,
+`MemorySaveBackend` supports headless use, and `WebStorageSaveBackend` uses browser `localStorage`
+behind `web-save`. The store owns validation, migration, and backup recovery across backends.
+
+## Consequences & Trade-offs
+
+- Deterministic authoring supplies readable diffs and one reference model. Cook performs expansion,
+  dependency traversal, and encoding before runtime loading.
+- Versioned formats and independent save storage make compatibility decisions explicit. Native
+  component codecs and game save migrations need their own validation.
+
+## Considered Options
+
+- **Purpose-built Schema, cooked products, and portable saves**. Accepted for typed runtime loading
+  and one authoring representation.
+- **`bevy_reflect` in the runtime**. Rejected because Nara needs a narrower stable metadata and codec
+  contract and can avoid a second reflection dependency.
+- **Scene blobs or a POSIX filesystem as the save API**. Rejected because player data evolves
+  independently of authored scenes and must also persist in browser or host-provided storage.
