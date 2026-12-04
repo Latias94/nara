@@ -79,6 +79,8 @@ pub(crate) use project::{ReadMetaError, open_indexed_source, read_bounded, read_
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub(crate) mod directory;
+#[cfg(all(feature = "cook", any(unix, windows)))]
+pub use directory::StagedSourceFile;
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use directory::{SourceDirectory, SourceDirectoryEntry};
 
@@ -86,3 +88,9 @@ pub use directory::{SourceDirectory, SourceDirectoryEntry};
 mod runtime;
 #[cfg(feature = "runtime")]
 pub use runtime::{RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource};
+#[cfg(all(feature = "runtime", feature = "cooked"))]
+pub use runtime::{
+    RuntimeAssetRequest, SegmentBudgetConfig, SegmentBudgetLease, SegmentCancellation,
+    SegmentError, SegmentGet, SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport,
+    SegmentedAssetBackend,
+};

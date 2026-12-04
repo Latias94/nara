@@ -36,6 +36,78 @@ pub(super) fn decode(
 #[cfg(target_family = "wasm")]
 pub(super) use portable::decode;
 
+#[cfg(any(feature = "runtime", target_family = "wasm", test))]
+fn frame_window(
+    encoded: &[u8],
+    expected: usize,
+    reference: AssetProductRef,
+) -> Result<usize, NpakError> {
+    // RFC 8878 frame header. Inspect it before constructing a decoder or reserving its history.
+    let invalid = |reason| decompress_error(reference, reason);
+    if !encoded.starts_with(b"\x28\xb5\x2f\xfd") {
+        return Err(invalid("expected one standard Zstd frame"));
+    }
+    let Some((&descriptor, mut fields)) = encoded[4..].split_first() else {
+        return Err(invalid("truncated Zstd frame header"));
+    };
+    if descriptor & 0x08 != 0 {
+        return Err(invalid("reserved Zstd frame header bit is set"));
+    }
+    let single_segment = descriptor & 0x20 != 0;
+    let window = if single_segment {
+        None
+    } else {
+        let (&byte, rest) = fields
+            .split_first()
+            .ok_or_else(|| invalid("missing Zstd window"))?;
+        fields = rest;
+        let base = 1u64 << (10 + (byte >> 3));
+        Some(base + (base / 8) * u64::from(byte & 7))
+    };
+    let dictionary_len = [0, 1, 2, 4][usize::from(descriptor & 3)];
+    let (dictionary, fields) = fields
+        .split_at_checked(dictionary_len)
+        .ok_or_else(|| invalid("truncated Zstd dictionary ID"))?;
+    if dictionary.iter().any(|&byte| byte != 0) {
+        return Err(invalid("Zstd dictionaries are unsupported"));
+    }
+    let size_len = [usize::from(single_segment), 2, 4, 8][usize::from(descriptor >> 6)];
+    if size_len == 0 {
+        return Err(invalid("Zstd frame has no content size"));
+    }
+    let size = fields
+        .get(..size_len)
+        .ok_or_else(|| invalid("truncated Zstd frame content size"))?;
+    let mut field = [0; 8];
+    field[..size_len].copy_from_slice(size);
+    let declared = u64::from_le_bytes(field) + if size_len == 2 { 256 } else { 0 };
+    check_declared_size(declared, expected, reference)?;
+    let limit = expected.max(1024) as u64;
+    let window = window.unwrap_or(declared);
+    if window > limit {
+        return Err(decompress_error(
+            reference,
+            format_args!("Zstd window exceeds the entry limit. Requested: {window}, Max: {limit}"),
+        ));
+    }
+    Ok(window as usize)
+}
+
+#[cfg(feature = "runtime")]
+pub(super) fn staged_workspace(
+    encoded: &[u8],
+    expected: usize,
+    reference: AssetProductRef,
+) -> Result<usize, NpakError> {
+    let window = frame_window(encoded, expected, reference)?;
+    // Cover ruzstd's ring, including both allocations during growth and an oversized block
+    // before its sequence checks. The fixed allowance covers entropy tables, literals (up to
+    // 20-bit sizes in block headers), sequence records and encoded blocks as their Vecs grow.
+    // Reserve the same ceiling on native so the configured segment limits are portable.
+    let workspace = 4 * (window + 2 * 1024 * 1024).next_power_of_two() + 8 * 1024 * 1024;
+    Ok(workspace.max(expected))
+}
+
 #[cfg(any(target_family = "wasm", test))]
 mod portable {
     use std::io::Read;
@@ -49,31 +121,11 @@ mod portable {
         expected: usize,
         reference: AssetProductRef,
     ) -> Result<Vec<u8>, NpakError> {
-        // RFC 8878 reserves bit 3 of the frame header descriptor.
-        if encoded
-            .get(4)
-            .is_some_and(|descriptor| descriptor & 0x08 != 0)
-        {
-            return Err(decompress_error(
-                reference,
-                "reserved Zstd frame header bit is set",
-            ));
-        }
+        let window = frame_window(encoded, expected, reference)?;
         let mut frame = FrameDecoder::new();
-        let max_window = (expected as u64).clamp(1024, super::super::MAX_NPAK_ENTRY_BYTES as u64);
-        frame.set_max_window_size(max_window);
+        frame.set_max_window_size(window as u64);
         let mut decoder = StreamingDecoder::new_with_decoder(encoded, frame)
             .map_err(|error| decompress_error(reference, error))?;
-        let declared = decoder.decoder.content_size();
-        // A compressed NPAK entry must have a positive decoded size, so ruzstd's sentinel
-        // for a missing content size is invalid as well.
-        if declared == 0 {
-            return Err(decompress_error(
-                reference,
-                "Zstd frame has no content size",
-            ));
-        }
-        check_declared_size(declared, expected, reference)?;
 
         let mut decoded = Vec::new();
         resize_bytes(&mut decoded, expected)?;

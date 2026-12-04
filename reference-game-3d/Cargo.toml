@@ -16,12 +16,14 @@ desktop = ["nara/audio-device", "nara/debug-hud"]
 editor-play = [
     "desktop",
     "dep:nara_asset",
+    "nara_asset/hot-reload",
     "dep:nara_import_baozi",
     "nara/asset-image-import",
     "nara/audio-authoring",
     "nara/nav-bake",
     "nara/scene-cook",
     "nara/supervised-play",
+    "nara/ui-authoring",
 ]
 
 [dependencies]
@@ -40,6 +42,10 @@ nara = { path = "..", default-features = false, features = [
 [target.'cfg(any(unix, windows))'.dependencies]
 nara_asset = { path = "../crates/nara_asset", optional = true, features = ["cook"] }
 nara_import_baozi = { path = "../crates/nara_import_baozi", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 nara_editor_core = { path = "../crates/nara_editor_core" }

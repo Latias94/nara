@@ -28,15 +28,27 @@ pub(in crate::source::directory) fn cache_file(
     let flags = match access {
         CacheFileAccess::Read | CacheFileAccess::Touch => OFlags::RDONLY,
         CacheFileAccess::Lock => OFlags::RDWR | OFlags::CREATE,
-        CacheFileAccess::Stage => OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
+        CacheFileAccess::Stage | CacheFileAccess::PublicStage => {
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL
+        }
     };
-    let file = File::from(
-        openat(parent, name, READ_FLAGS | flags, Mode::RUSR | Mode::WUSR).map_err(open_error)?,
-    );
+    let mode = if matches!(access, CacheFileAccess::PublicStage) {
+        Mode::from_bits_truncate(0o666)
+    } else {
+        Mode::RUSR | Mode::WUSR
+    };
+    let file = File::from(openat(parent, name, READ_FLAGS | flags, mode).map_err(open_error)?);
     if !file.metadata()?.is_file() {
         return Err(link_error());
     }
     Ok(file)
+}
+
+pub(in crate::source::directory) fn open_publish_file(
+    parent: &File,
+    name: &str,
+) -> io::Result<File> {
+    cache_file(parent, name, CacheFileAccess::Read)
 }
 
 fn regular_entry(parent: &File, name: &str) -> io::Result<Stat> {

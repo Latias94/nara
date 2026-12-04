@@ -1,16 +1,109 @@
 use std::sync::{Arc, Mutex};
 
 use nara::{
+    asset::{
+        AssetProductRef, SegmentBudgetConfig, SegmentCancellation, load_asset_sync,
+        web::{wasm_bindgen, wasm_bindgen_futures},
+    },
     ecs::bevy_ecs::error::Result as SystemResult,
-    prelude::{App, First, PluginError, Resource, Schema, World},
+    prelude::{App, First, PluginError, Resource, RuntimeAssetSource, Schema, World},
     save::{
         IndexedDbSaveBackend, LoadedSave, LoadedSaveSlot, SaveBackend, SaveCommitReceipt,
         SaveCommitRequest, SaveError, SaveOperationId, SaveRevision, SaveSlotKey,
     },
+    scene::{SceneAsset, SceneManager},
     tasks::io_pool,
 };
 
-use crate::campaign::{Campaign, PROGRESS_SLOT, SaveSnapshot};
+use crate::campaign::{Campaign, PROGRESS_SLOT, PendingSector, SaveSnapshot};
+
+// An explicit bindgen start suppresses the desktop binary's synchronous main on Web.
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn init_web() {}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
+    async {
+        RuntimeAssetSource::preload_web(SegmentBudgetConfig::default()).await?;
+        let mut app = super::web_app()?;
+        app.insert_resource(SceneFetch::default())?;
+        app.add_systems(First, request_pending_scene)?;
+        app.run()?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await
+    .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
+}
+
+type FetchResult = Arc<Mutex<Option<Result<(), String>>>>;
+
+#[derive(Default, Resource)]
+struct SceneFetch {
+    target: Option<PendingSector>,
+    active: Option<(SegmentCancellation, FetchResult)>,
+}
+
+impl Drop for SceneFetch {
+    fn drop(&mut self) {
+        if let Some((cancel, _)) = &self.active {
+            cancel.cancel();
+        }
+    }
+}
+
+fn request_pending_scene(world: &mut World) -> SystemResult {
+    let target = world.resource::<Campaign>().pending;
+    let mut fetch = world.resource_mut::<SceneFetch>();
+    if fetch.target != target {
+        // Dropping the old state cancels an outstanding request if its scene was superseded.
+        *fetch = SceneFetch {
+            target,
+            active: None,
+        };
+        let Some(pending) = target else { return Ok(()) };
+        let reference = AssetProductRef::primary(pending.sector.asset()?);
+        let cancel = SegmentCancellation::default();
+        let result = FetchResult::default();
+        fetch.active = Some((cancel.clone(), result.clone()));
+        let source = world.resource::<RuntimeAssetSource>().clone();
+        io_pool()
+            .spawn_local(async move {
+                let fetched = source.request_product(reference, &cancel).await;
+                *result.lock().unwrap() = Some(fetched.map_err(|error| error.to_string()));
+            })
+            .detach();
+        return Ok(());
+    }
+    let Some(pending) = target else { return Ok(()) };
+    let Some(result) = fetch
+        .active
+        .as_ref()
+        .and_then(|(_, result)| result.lock().unwrap().take())
+    else {
+        return Ok(());
+    };
+    fetch.active = None;
+    // SceneManager may already have tried its resident read. Retry that same slot after GET.
+    if let Err(error) = result.and_then(|()| {
+        let id = pending.sector.asset().map_err(|error| error.to_string())?;
+        load_asset_sync::<SceneAsset>(world, id)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }) {
+        world
+            .resource_mut::<SceneManager>()
+            .despawn_scene(pending.instance);
+        let message = format!(
+            "Could not enter Sector {}: {error}",
+            pending.sector.number()
+        );
+        eprintln!("Night Relay: {message}");
+        let mut campaign = world.resource_mut::<Campaign>();
+        campaign.pending = None;
+        campaign.switch_failure = Some(message);
+    }
+    Ok(())
+}
 
 const PROJECT_ID: &str = "93ed26c5-a753-4c36-a39f-a17f33201102";
 

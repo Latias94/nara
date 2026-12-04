@@ -7,6 +7,7 @@ use std::{
     process::ExitStatus,
 };
 
+use nara_asset::cooked::ASSET_BUILD_MANIFEST;
 use nara_asset::source::SourceDirectory;
 
 use crate::{
@@ -29,9 +30,23 @@ const RESERVED: &[&str] = &[
     GAME_JS,
     GAME_WASM,
     GAME_ARCHIVE,
+    ASSET_BUILD_MANIFEST,
+    "packs",
     "package.json",
     "snippets",
 ];
+
+pub(super) fn staging_directory(parent: &Path) -> io::Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o777))
+            .tempdir_in(parent)
+    }
+    #[cfg(not(unix))]
+    tempfile::tempdir_in(parent)
+}
 
 pub(super) fn preflight(
     request: &BuildRequest<'_>,

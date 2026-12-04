@@ -28,6 +28,12 @@ mod scan;
 mod server;
 pub mod source;
 pub mod tilemap;
+/// Browser binding tools used by segmented game entry points.
+#[cfg(all(feature = "cooked", target_arch = "wasm32", target_os = "unknown"))]
+pub mod web {
+    pub use js_sys::futures as wasm_bindgen_futures;
+    pub use wasm_bindgen;
+}
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
 pub mod watch;
 
@@ -86,6 +92,12 @@ pub use serde as import_settings_serde;
 pub use server::{AssetError, AssetServer};
 #[cfg(feature = "runtime")]
 pub use source::{RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource};
+#[cfg(all(feature = "runtime", feature = "cooked"))]
+pub use source::{
+    RuntimeAssetRequest, SegmentBudgetConfig, SegmentBudgetLease, SegmentCancellation,
+    SegmentError, SegmentGet, SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport,
+    SegmentedAssetBackend,
+};
 
 /// Selects the export form for source-bound primary products.
 ///

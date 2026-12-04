@@ -3,6 +3,7 @@ use std::error::Error;
 #[cfg(not(target_arch = "wasm32"))]
 use nara::ui::core::{NodeId, UiTree};
 use nara::{
+    asset::AssetProductRef,
     core::Mat4,
     ecs::{
         Local, NonSendMut, With,
@@ -10,15 +11,14 @@ use nara::{
     },
     input::{ButtonTransitionPhase, InputEdge, InputEdgeKind},
     prelude::*,
-    ui::{
-        FretAction, Ui, UiActionEvent, UiDocument, UiId, UiSurfaceMode, UiValue, parse_blueprint,
-    },
+    ui::{FretAction, Ui, UiActionEvent, UiId, UiSurfaceMode, UiValue, mount_ui_asset},
 };
 
 use crate::simulation::{Phase, Pulse, Run};
 
 use super::{TERMINAL_POSITION, TERMINAL_SIZE};
 
+pub(crate) const VAULT_UI: &str = "0193f300-657f-7000-8000-000000000007";
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const TERMINAL_BUTTON: &str = "activate-terminal";
 pub(crate) const TERMINAL_ACTION: &str = "vault.activate-terminal";
@@ -53,19 +53,20 @@ pub(crate) fn authored_node(tree: &UiTree, root: NodeId, key: &str) -> Option<No
 }
 
 pub(super) fn install(app: &mut App, target: RenderTarget) -> Result<(), Box<dyn Error>> {
-    let blueprint = parse_blueprint(include_str!("vault.fret"))?;
+    let world = app.world_mut()?;
+    let reference = AssetProductRef::primary(VAULT_UI.parse()?);
     let hud = target
         .window_id(None)
-        .map(|_| UiDocument::new(blueprint.clone(), "VaultHud"))
+        .map(|_| {
+            mount_ui_asset(
+                world,
+                reference,
+                "VaultHud",
+                UiSurfaceMode::ScreenOverlay { target },
+            )
+        })
         .transpose()?;
-    let terminal = UiDocument::new(blueprint, "GateTerminal")?;
-
-    let world = app.world_mut()?;
-    let mut ui = world
-        .get_non_send_mut::<Ui>()
-        .ok_or("install the UI plugin before the Relay Vault presentation")?;
-    let hud = hud.map(|document| ui.mount(document, UiSurfaceMode::ScreenOverlay { target }));
-    let terminal = ui.mount(terminal, terminal_surface());
+    let terminal = mount_ui_asset(world, reference, "GateTerminal", terminal_surface())?;
     world.insert_resource(VaultUi { hud, terminal });
     app.add_systems(Update, (update_status, route_menu_actions))?;
     Ok(())

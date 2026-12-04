@@ -17,6 +17,7 @@ assets = [
     "0193f300-657f-7000-8000-000000000004", # Relay cue
     "0193f300-657f-7000-8000-000000000005", # Spatial footsteps
     "0193f300-657f-7000-8000-000000000006", # Baked maintenance routes
+    "0193f300-657f-7000-8000-000000000007", # Cooked HUD and terminal UI
 ]
 
 [window]

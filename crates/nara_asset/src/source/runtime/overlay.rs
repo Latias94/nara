@@ -61,7 +61,7 @@ impl ProductOverlay {
                 Err(error) => return Err(error),
                 Ok(None) => {}
             }
-            match primary.read_product(reference, None) {
+            match primary.read_resident(reference, None) {
                 Err(AssetLoadError::NotFound { reference: missing }) if missing == reference => {
                     return Ok(fallback.backend());
                 }
@@ -71,11 +71,47 @@ impl ProductOverlay {
         }
         Ok(primary)
     }
+
+    fn read(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+        read: impl Fn(&dyn RuntimeAssetBackend) -> Result<RuntimeAssetPayload, AssetLoadError>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        if let Some((_, bytes)) = self.overrides.get(&reference) {
+            if reference.is_primary() {
+                check_read_kind(self, reference.source_id(), expected)?;
+            } else if let Some(expected) = expected {
+                self.validate_product_kind(reference, expected)?;
+            }
+            return Ok(RuntimeAssetPayload::new(
+                bytes.clone(),
+                RuntimeAssetMode::Cooked,
+            ));
+        }
+        match read(self.primary.backend()) {
+            Err(AssetLoadError::NotFound { reference: missing }) if missing == reference => self
+                .fallback
+                .as_ref()
+                .map_or(Err(AssetLoadError::NotFound { reference }), |fallback| {
+                    read(fallback.backend())
+                }),
+            result => result,
+        }
+    }
 }
 
 impl RuntimeAssetBackend for ProductOverlay {
     fn mode(&self) -> RuntimeAssetMode {
         self.primary.backend().mode()
+    }
+
+    fn has_verified_product_kinds(&self) -> bool {
+        self.primary.backend().has_verified_product_kinds()
+            || self
+                .fallback
+                .as_ref()
+                .is_some_and(|fallback| fallback.backend().has_verified_product_kinds())
     }
 
     fn read_asset(
@@ -92,26 +128,45 @@ impl RuntimeAssetBackend for ProductOverlay {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-        if let Some((_, bytes)) = self.overrides.get(&reference) {
-            if reference.is_primary() {
-                check_read_kind(self, reference.source_id(), expected)?;
-            } else if let Some(expected) = expected {
-                self.validate_product_kind(reference, expected)?;
+        self.read(reference, expected, |backend| {
+            backend.read_product(reference, expected)
+        })
+    }
+
+    fn read_resident(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        self.read(reference, expected, |backend| {
+            backend.read_resident(reference, expected)
+        })
+    }
+
+    #[cfg(feature = "cooked")]
+    fn request<'a>(
+        &'a self,
+        reference: AssetProductRef,
+        cancel: &'a super::SegmentCancellation,
+    ) -> super::RuntimeAssetRequest<'a> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(super::SegmentError::Cancelled.into());
             }
-            return Ok(RuntimeAssetPayload::new(
-                bytes.clone(),
-                RuntimeAssetMode::Cooked,
-            ));
-        }
-        match self.primary.backend().read_product(reference, expected) {
-            Err(AssetLoadError::NotFound { reference: missing }) if missing == reference => self
-                .fallback
-                .as_ref()
-                .map_or(Err(AssetLoadError::NotFound { reference }), |fallback| {
-                    fallback.backend().read_product(reference, expected)
-                }),
-            result => result,
-        }
+            if self.overrides.contains_key(&reference) {
+                return Ok(());
+            }
+            match self.primary.request_product(reference, cancel).await {
+                Err(AssetLoadError::NotFound { reference: missing }) if missing == reference => {
+                    let fallback = self
+                        .fallback
+                        .as_ref()
+                        .ok_or(AssetLoadError::NotFound { reference })?;
+                    fallback.request_product(reference, cancel).await
+                }
+                result => result,
+            }
+        })
     }
 
     fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
@@ -167,5 +222,106 @@ impl RuntimeAssetBackend for ProductOverlay {
     #[cfg(feature = "authoring")]
     fn meta(&self, id: AssetId) -> Option<crate::AssetMeta> {
         self.primary.backend().meta(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct Backend {
+        calls: Arc<Mutex<Vec<(&'static str, bool)>>>,
+        name: &'static str,
+        uncached: AssetProductRef,
+    }
+
+    impl RuntimeAssetBackend for Backend {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Cooked
+        }
+
+        fn read_asset(
+            &self,
+            id: AssetId,
+            kind: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            self.read_product(AssetProductRef::primary(id), kind)
+                .map(|payload| payload.bytes)
+        }
+
+        fn read_product(
+            &self,
+            _: AssetProductRef,
+            _: Option<NpakEntryKind>,
+        ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+            self.calls.lock().unwrap().push((self.name, false));
+            Ok(RuntimeAssetPayload::new(b"ordinary".to_vec(), self.mode()))
+        }
+
+        fn read_resident(
+            &self,
+            reference: AssetProductRef,
+            _: Option<NpakEntryKind>,
+        ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+            self.calls.lock().unwrap().push((self.name, true));
+            if self.name == "fallback" {
+                Ok(RuntimeAssetPayload::new(b"resident".to_vec(), self.mode()))
+            } else if reference == self.uncached {
+                Err(AssetLoadError::NotResident { reference })
+            } else {
+                Err(AssetLoadError::NotFound { reference })
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_forwards_resident_reads_and_falls_back_only_for_missing_keys() {
+        let [overridden, absent, uncached] = [
+            "0193a100-1111-7000-8000-000000000001",
+            "0193a100-1111-7000-8000-000000000002",
+            "0193a100-1111-7000-8000-000000000003",
+        ]
+        .map(|id| AssetProductRef::primary(id.parse().unwrap()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let source = |name| {
+            RuntimeAssetSource::new(Backend {
+                calls: calls.clone(),
+                name,
+                uncached,
+            })
+        };
+        let overlay = source("primary").with_product_overrides(
+            [(overridden, NpakEntryKind::Raw, b"override".to_vec())],
+            Some(source("fallback")),
+        );
+        let backend = overlay.backend();
+        assert_eq!(
+            backend
+                .read_resident(overridden, Some(NpakEntryKind::Raw))
+                .unwrap()
+                .bytes,
+            b"override"
+        );
+        assert_eq!(
+            backend.read_resident(absent, None).unwrap().bytes,
+            b"resident"
+        );
+        assert!(
+            matches!(backend.read_resident(uncached, None), Err(AssetLoadError::NotResident { reference }) if reference == uncached)
+        );
+        assert_eq!(
+            backend.read_product(absent, None).unwrap().bytes,
+            b"ordinary"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                ("primary", true),
+                ("fallback", true),
+                ("primary", true),
+                ("primary", false)
+            ]
+        );
     }
 }

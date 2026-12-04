@@ -9,6 +9,8 @@ mod native;
 #[cfg(feature = "cook")]
 mod writable;
 #[cfg(feature = "cook")]
+pub use writable::StagedSourceFile;
+#[cfg(feature = "cook")]
 pub(crate) use writable::{CacheEntry, CacheFileAccess, same_file, single_link};
 
 /// A native source directory held open for confined authoring reads.

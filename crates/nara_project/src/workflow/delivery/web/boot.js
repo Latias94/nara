@@ -28,31 +28,211 @@ async function fetchFile(url) {
   return response;
 }
 
+const WINDOW = 64 * 1024;
+const MANIFEST_LIMIT = 16 * 1024 * 1024;
+
+function openStream(url, windowBytes, expectedLength = 0, preferRange = false) {
+  if (!Number.isSafeInteger(windowBytes) || windowBytes <= 0) {
+    throw new Error(`Invalid transfer window for ${url}.`);
+  }
+  const controller = new AbortController();
+  let reader;
+  let byob = true;
+  let pending;
+  let offset = 0;
+  let delivered = 0;
+  let ended = false;
+  function close() {
+    pending = undefined;
+    ended = true;
+    if (reader) {
+      void reader.cancel().catch(() => {});
+      reader.releaseLock();
+      reader = undefined;
+    }
+  }
+  const ready = (async () => {
+    const plain = () => fetch(url, { method: "GET", signal: controller.signal });
+    let response;
+    if (preferRange && expectedLength) {
+      try {
+        response = await fetch(url, {
+          method: "GET",
+          headers: { Range: `bytes=0-${expectedLength - 1}` },
+          signal: controller.signal,
+        });
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+      }
+      if (response && ![200, 206].includes(response.status)) {
+        await response.body?.cancel();
+        response = undefined;
+      }
+    }
+    response ??= await plain();
+    try {
+      controller.signal.throwIfAborted();
+      let range = null;
+      if (response.status === 206 && preferRange && expectedLength) {
+        const header = response.headers.get("Content-Range");
+        const match = /^bytes 0-(\d+)\/(\d+)$/.exec(header);
+        if (!match || Number(match[1]) !== expectedLength - 1 || Number(match[2]) !== expectedLength) {
+          throw new Error(`Invalid Content-Range for ${url}.`);
+        }
+        range = expectedLength;
+      } else if (response.status !== 200) {
+        throw new Error(`Could not load ${url} (HTTP ${response.status}).`);
+      }
+      if (!response.body) throw new Error(`Missing response stream for ${url}.`);
+      try {
+        reader = response.body.getReader({ mode: "byob" });
+      } catch {
+        reader = response.body.getReader();
+        byob = false;
+      }
+      return range;
+    } catch (error) {
+      await response.body?.cancel().catch(() => {});
+      throw error;
+    }
+  })();
+  return {
+    ready,
+    async next() {
+      await ready;
+      controller.signal.throwIfAborted();
+      if (ended) return null;
+      try {
+        while (!pending) {
+          const { done, value } = byob
+            ? await reader.read(new Uint8Array(windowBytes))
+            : await reader.read();
+          controller.signal.throwIfAborted();
+          if (done) {
+            reader.releaseLock();
+            reader = undefined;
+            ended = true;
+            if (expectedLength && delivered !== expectedLength) throw new Error(`Truncated stream for ${url}.`);
+            return null;
+          }
+          if (!value.byteLength) continue;
+          if (expectedLength && delivered + value.byteLength > expectedLength) {
+            throw new Error(`Byte limit exceeded for ${url}.`);
+          }
+          pending = value;
+          offset = 0;
+        }
+        const end = Math.min(offset + windowBytes, pending.byteLength);
+        // A default reader owns the source chunk until its last slice is handed off. A bounded
+        // copy also avoids sending a small view that retains a much larger backing buffer.
+        const chunk = pending.buffer.byteLength <= windowBytes
+          ? pending
+          : pending.slice(offset, end);
+        offset = end;
+        if (end === pending.byteLength) pending = undefined;
+        delivered += chunk.byteLength;
+        return chunk;
+      } catch (error) {
+        close();
+        throw error;
+      }
+    },
+    cancel() {
+      controller.abort();
+      close();
+    },
+  };
+}
+
+async function collectStream(url, limit) {
+  const stream = openStream(url, WINDOW);
+  const chunks = [];
+  let length = 0;
+  let block;
+  let filled = 0;
+  try {
+    for (let chunk; (chunk = await stream.next()) !== null;) {
+      if (length + chunk.byteLength > limit) throw new Error(`Byte limit exceeded for ${url}.`);
+      for (let offset = 0; offset < chunk.byteLength;) {
+        block ??= new Uint8Array(Math.min(WINDOW, limit - length));
+        const copied = Math.min(block.byteLength - filled, chunk.byteLength - offset);
+        block.set(chunk.subarray(offset, offset + copied), filled);
+        offset += copied;
+        filled += copied;
+        length += copied;
+        if (filled === block.byteLength) {
+          chunks.push(block);
+          block = undefined;
+          filled = 0;
+        }
+      }
+    }
+    if (filled) chunks.push(block.subarray(0, filled));
+    return { chunks, length };
+  } finally {
+    stream.cancel();
+  }
+}
+
+async function readManifest(url) {
+  const { chunks, length } = await collectStream(url, MANIFEST_LIMIT);
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+let boot;
+let started = false;
+const activeStreams = new Set();
 try {
   if (!navigator.gpu) {
     throw new Error("WebGPU is unavailable. Use a browser with WebGPU and open the game over HTTPS or localhost.");
   }
   const bootModule = document.querySelector('meta[name="nara-boot-module"]')?.content;
-  const [gameModule, npak, wasm] = await Promise.all([
+  const manifestUrl = document.querySelector('meta[name="nara-asset-manifest"]')?.content ?? "./assets.namf";
+  const [gameModule, bootstrap, wasm] = await Promise.all([
     bootModule ? undefined : import("./game.js"),
-    fetchFile("./game.npak").then(async (file) => new Uint8Array(await file.arrayBuffer())),
+    readManifest(manifestUrl).then((manifest) => ({
+      manifest,
+      canvasId: "nara-canvas",
+      plugins: Object.create(null),
+      openSegment(path, windowBytes, expectedLength) {
+        const stream = openStream(`./${path}`, windowBytes, expectedLength, this.preferRange);
+        const cancel = stream.cancel;
+        stream.cancel = () => {
+          activeStreams.delete(stream);
+          cancel();
+        };
+        activeStreams.add(stream);
+        return stream;
+      },
+    })),
     fetchFile("./game_bg.wasm"),
   ]);
-  const boot = { npak, canvasId: "nara-canvas", plugins: Object.create(null) };
+  boot = bootstrap;
   globalThis.__nara_boot = boot;
-  if (gameModule) {
-    await gameModule.default({ module_or_path: wasm });
-  } else {
-    const hook = await import(bootModule);
-    if (typeof hook?.beforeInit === "function") {
-      await hook.beforeInit(boot);
-    }
-    const game = await import("./game.js");
-    const wasmInstance = await game.default({ module_or_path: wasm });
-    if (!startupFailed && typeof hook?.afterInit === "function") {
-      await hook.afterInit({ ...boot, game, wasm: wasmInstance });
-    }
+  const hook = bootModule ? await import(bootModule) : undefined;
+  if (typeof hook?.beforeInit === "function") await hook.beforeInit(boot);
+  const game = gameModule ?? await import("./game.js");
+  if (typeof game.nara_segmented_start !== "function") {
+    throw new Error("The game must export nara_segmented_start for Web delivery.");
   }
+  const wasmInstance = await game.default({ module_or_path: wasm });
+  if (!startupFailed) await game.nara_segmented_start();
+  if (!startupFailed && typeof hook?.afterInit === "function") {
+    await hook.afterInit({ ...boot, game, wasm: wasmInstance });
+  }
+  started = !startupFailed;
 } catch (error) {
   globalThis.__nara_on_error(error);
+} finally {
+  if (boot) delete boot.manifest;
+  if (!started) {
+    for (const stream of activeStreams) stream.cancel();
+    delete globalThis.__nara_boot;
+  }
 }

@@ -19,6 +19,8 @@ pub(crate) mod hud;
 mod outline;
 mod vault;
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) use audio::RELAY_CUE;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use audio::verify as verify_audio;
 #[cfg(not(target_arch = "wasm32"))]

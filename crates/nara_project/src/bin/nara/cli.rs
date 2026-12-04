@@ -73,9 +73,10 @@ Delivery:
   nara export <project> [--target <host|web>] --out <new directory> --trusted [--json]
 
 Cook uses the last compatible Schema cache unless --trusted refreshes it.
-Export builds the release game with Cargo defaults disabled. The default host
-target packages an executable with game.npak and any delivery.extra_files. The web target packages a static
-WebGPU site with the same cooked archive.
+Cook writes .nara/game.npak, .nara/assets.namf, and .nara/packs/.
+Export builds with Cargo defaults disabled. Host export packages the executable,
+game.npak, and delivery.extra_files. Web export packages a static WebGPU site with
+assets.namf and packs/ and starts the game through nara_segmented_start.
 ";
 #[cfg(not(feature = "delivery"))]
 const DELIVERY_HELP: &str = "";
@@ -488,16 +489,26 @@ fn deliver(
         struct DeliveryOutput<'a> {
             #[serde(flatten)]
             status: OperationStatus<'a>,
-            archive: std::borrow::Cow<'a, str>,
+            archive: Option<std::borrow::Cow<'a, str>>,
+            asset_manifest: Option<std::borrow::Cow<'a, str>>,
+            packs: Option<std::borrow::Cow<'a, str>>,
+            segmented_bytes: Option<u64>,
             executable: Option<std::borrow::Cow<'a, str>>,
             bytes: u64,
             assets: usize,
             cache_hits: usize,
             cache_misses: usize,
         }
+        let segmented = report.segmented.as_ref();
         write_json(&DeliveryOutput {
             status: OperationStatus::new(true, &diagnostics),
-            archive: report.archive.to_string_lossy(),
+            archive: report
+                .archive
+                .ends_with("game.npak")
+                .then(|| report.archive.to_string_lossy()),
+            asset_manifest: segmented.map(|assets| assets.manifest.to_string_lossy()),
+            packs: segmented.map(|assets| assets.packs.to_string_lossy()),
+            segmented_bytes: segmented.map(|assets| assets.bytes),
             executable: report.executable.as_deref().map(Path::to_string_lossy),
             bytes: report.bytes,
             assets: report.assets,
@@ -516,6 +527,15 @@ fn deliver(
         report.cache_hits,
         report.cache_misses,
     )?;
+    if let Some(assets) = &report.segmented {
+        writeln!(
+            stdout,
+            "Segmented assets at {} and {} ({} bytes).",
+            assets.manifest.display(),
+            assets.packs.display(),
+            assets.bytes
+        )?;
+    }
     if let Some(executable) = report.executable {
         writeln!(stdout, "Exported {}.", executable.display())?;
     }

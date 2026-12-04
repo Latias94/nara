@@ -33,11 +33,13 @@ use nara_core::{
 
 use crate::{AssetProductRef, ImportedProductId, source::asset_product_path};
 
+mod manifest;
 #[cfg(not(target_family = "wasm"))]
 mod write;
 mod zstd_decode;
 
 pub use crate::NpakEntryKind;
+pub use manifest::*;
 #[cfg(not(target_family = "wasm"))]
 pub use write::{NpakInput, encode_npak, write_npak};
 
@@ -310,36 +312,76 @@ impl NpakArchive {
                 Cow::Owned(bytes)
             }
         };
-        let expected = entry.uncompressed_len as usize;
-        let reference = entry.reference();
-        let mut decoded = Vec::new();
-        let actual = match entry.compression {
-            NpakCompression::None => {
-                return match encoded {
-                    Cow::Owned(bytes) => Ok(bytes),
-                    Cow::Borrowed(bytes) => {
-                        decoded.try_reserve_exact(bytes.len())?;
-                        decoded.extend_from_slice(bytes);
-                        Ok(decoded)
-                    }
-                };
-            }
-            NpakCompression::Lz4 => {
-                resize_bytes(&mut decoded, expected)?;
-                lz4_flex::block::decompress_into(&encoded, &mut decoded)
-                    .map_err(|source| NpakError::Decompress { reference, source })?
-            }
-            NpakCompression::Zstd => return zstd_decode::decode(&encoded, expected, reference),
-        };
-        if actual != expected {
-            return Err(NpakError::DecodedLength {
-                reference,
-                actual,
-                expected,
-            });
-        }
-        Ok(decoded)
+        decode_entry(encoded, entry)
     }
+}
+
+fn decode_entry(encoded: Cow<'_, [u8]>, entry: &NpakEntry) -> Result<Vec<u8>, NpakError> {
+    let expected = entry.uncompressed_len as usize;
+    let reference = entry.reference();
+    let mut decoded = Vec::new();
+    let actual = match entry.compression {
+        NpakCompression::None => {
+            return match encoded {
+                Cow::Owned(bytes) => Ok(bytes),
+                Cow::Borrowed(bytes) => {
+                    decoded.try_reserve_exact(bytes.len())?;
+                    decoded.extend_from_slice(bytes);
+                    Ok(decoded)
+                }
+            };
+        }
+        NpakCompression::Lz4 => {
+            resize_bytes(&mut decoded, expected)?;
+            lz4_flex::block::decompress_into(&encoded, &mut decoded)
+                .map_err(|source| NpakError::Decompress { reference, source })?
+        }
+        NpakCompression::Zstd => return zstd_decode::decode(&encoded, expected, reference),
+    };
+    if actual != expected {
+        return Err(NpakError::DecodedLength {
+            reference,
+            actual,
+            expected,
+        });
+    }
+    Ok(decoded)
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn staged_entries(bytes: &[u8], count: usize) -> Result<Vec<NpakEntry>, NpakError> {
+    let header = bytes
+        .get(..HEADER_BYTES)
+        .ok_or(NpakError::InvalidHeader("truncated header"))?;
+    if u32::from_le_bytes(field(header, 6)) as usize != count {
+        return Err(NpakError::InvalidHeader(
+            "entry count differs from the build manifest",
+        ));
+    }
+    read_toc(&mut Cursor::new(bytes), bytes.len() as u64)
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn decode_staged(bytes: &[u8], entry: &NpakEntry) -> Result<Vec<u8>, NpakError> {
+    decode_entry(Cow::Borrowed(staged_payload(bytes, entry)), entry)
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn staged_decode_workspace(bytes: &[u8], entry: &NpakEntry) -> Result<usize, NpakError> {
+    match entry.compression {
+        NpakCompression::Zstd => zstd_decode::staged_workspace(
+            staged_payload(bytes, entry),
+            entry.uncompressed_len as usize,
+            entry.reference(),
+        ),
+        _ => Ok(0),
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn staged_payload<'a>(bytes: &'a [u8], entry: &NpakEntry) -> &'a [u8] {
+    let start = entry.offset as usize;
+    &bytes[start..start + entry.stored_len as usize]
 }
 
 impl AssetSource for NpakArchive {

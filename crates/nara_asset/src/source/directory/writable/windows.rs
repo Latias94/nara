@@ -53,13 +53,27 @@ pub(in crate::source::directory) fn cache_file(
             FILE_OPEN_IF,
             SHARING & !FILE_SHARE_DELETE,
         ),
-        CacheFileAccess::Stage => (
+        CacheFileAccess::Stage | CacheFileAccess::PublicStage => (
             FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
             FILE_CREATE,
             SHARING,
         ),
     };
     open_child_with(parent, name, access, false, disposition, sharing)
+}
+
+pub(in crate::source::directory) fn open_publish_file(
+    parent: &File,
+    name: &str,
+) -> io::Result<File> {
+    open_child_with(
+        parent,
+        name,
+        FILE_GENERIC_READ | DELETE,
+        false,
+        FILE_OPEN,
+        SHARING,
+    )
 }
 
 pub(in crate::source::directory) fn cache_entry(

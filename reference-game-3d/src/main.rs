@@ -26,20 +26,37 @@ const TITLE: &str = "Relay Vault";
 const USAGE: &str = "relay-vault [--archive <game.npak>] [--verify-3d | --verify-audio | --verify-replay | --verify-window]";
 
 #[cfg(target_arch = "wasm32")]
-fn main() {
-    match web_app() {
-        Ok(mut app) => {
-            // The Winit runner reports failures once it owns the app.
-            let _ = app.run();
-        }
-        Err(error) => nara::window::report_web_error(&error.to_string()),
-    }
+fn main() {}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
+    start_segmented()
+        .await
+        .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn web_app() -> GameResult<App> {
-    let source = RuntimeAssetSource::from_web_preload()?.ok_or("game.npak was not preloaded")?;
-    window_app(&source)
+async fn start_segmented() -> GameResult<()> {
+    use nara::asset::{
+        AssetProductRef, SegmentBudgetConfig, SegmentCancellation, SegmentedAssetBackend,
+    };
+
+    let backend = SegmentedAssetBackend::from_web_boot(SegmentBudgetConfig::default()).await?;
+    let cancel = SegmentCancellation::default();
+    for id in [
+        drone::VAULT_NAV,
+        pilot::ROBOT,
+        presentation::RELAY_CUE,
+        pilot::FOOTSTEP_CLIP,
+    ] {
+        backend
+            .request_product(AssetProductRef::primary(id.parse()?), &cancel)
+            .await?;
+    }
+    let source = RuntimeAssetSource::new(backend);
+    window_app(&source)?.run()?;
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

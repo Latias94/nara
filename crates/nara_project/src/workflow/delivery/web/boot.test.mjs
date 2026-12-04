@@ -1,65 +1,255 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { createContext, SourceTextModule } from "node:vm";
+import { runInNewContext } from "node:vm";
 
-const source = await readFile(new URL("./boot.js", import.meta.url), "utf8");
+const source = (await readFile(new URL("./boot.js", import.meta.url), "utf8"))
+  .replaceAll("import(", "loadModule(");
+const fixture = JSON.parse(await readFile(new URL("./two-scenes.json", import.meta.url), "utf8"));
+const manifest = Uint8Array.from(Buffer.from(fixture.manifest, "hex"));
+const archive = fixture.packs.map((pack) => Buffer.from(pack, "hex"));
 
-for (const fatal of [false, true]) {
-  test(fatal ? "fatal startup skips afterInit" : "successful startup runs afterInit", async () => {
-    const calls = [];
-    const status = { dataset: {}, hidden: true, setAttribute() {} };
-    const context = createContext({
-      calls,
-      fatal,
-      document: {
-        getElementById: () => status,
-        querySelector: () => ({ content: "./hook.js" }),
+function decodeManifest(bytes) {
+  assert.equal(Buffer.from(bytes.subarray(0, 4)).toString(), "NAMF");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  assert.equal(view.getUint32(4, true), 1);
+  assert.ok(bytes.subarray(8, 40).some(Boolean));
+  const packs = [];
+  let offset = 48;
+  for (let id = 0; id < view.getUint32(40, true); id++) {
+    const length = Number(view.getBigUint64(offset, true));
+    const digest = Buffer.from(bytes.subarray(offset + 8, offset + 40)).toString("hex");
+    packs.push({ length, path: `packs/${digest}.npak` });
+    offset += 48 + 4 * view.getUint32(offset + 44, true);
+  }
+  const scenes = new Map();
+  for (let id = 0; id < view.getUint32(44, true); id++) {
+    const key = bytes[offset + 15];
+    const pack = view.getUint32(offset + 32, true);
+    assert.equal(view.getBigUint64(offset + 36, true), 1n);
+    scenes.set(key, packs[pack]);
+    offset += 44;
+  }
+  assert.equal(offset, bytes.length);
+  return { packs, scenes };
+}
+
+const { packs } = decodeManifest(manifest);
+const packUrl = (index) => `./${packs[index].path}`;
+
+function response(bytes, { status = 200, range = null, reads = [], name, type, cancels = [] } = {}) {
+  let offset = 0;
+  const body = type === "byob" ? {
+    getReader({ mode }) {
+      assert.equal(mode, "byob");
+      return {
+        async read(target) {
+          if (offset === bytes.length) return { done: true };
+          const size = Math.min(11, bytes.length - offset, target.byteLength);
+          target.set(bytes.subarray(offset, offset + size));
+          offset += size;
+          reads.push([name, size, target.byteLength]);
+          return { done: false, value: target.subarray(0, size) };
+        },
+        releaseLock() {},
+        async cancel() { cancels.push(name); },
+      };
+    },
+    async cancel() { cancels.push(name); },
+  } : new ReadableStream({
+    pull(controller) {
+      if (offset === bytes.length) return controller.close();
+      const size = type === "subarray" ? Math.min(7, bytes.length - offset) : bytes.length;
+      const backing = new Uint8Array(bytes.length + 128);
+      backing.set(bytes.subarray(offset, offset + size), 4);
+      offset += size;
+      reads.push([name, size, backing.byteLength]);
+      controller.enqueue(backing.subarray(4, 4 + size));
+    },
+    cancel() { cancels.push(name); },
+  }, { highWaterMark: 0 });
+  return { ok: status === 200, status, headers: { get: () => range }, body };
+}
+
+async function harness({ fatal = false, mode = "plain", defaultReader, failSecond = false, missingStart = false } = {}) {
+  const calls = [];
+  const gets = [];
+  const reads = [];
+  const cancels = [];
+  const signals = [];
+  const received = [];
+  const status = { dataset: {}, hidden: true, setAttribute() {} };
+  let bootRef;
+  let requestProduct;
+  const context = {
+    AbortController, Error,
+    document: {
+      getElementById: () => status,
+      querySelector(key) {
+        return { content: key.includes("asset-manifest") ? "./assets.namf" : "./hook.js" };
       },
-      window: { addEventListener() {} },
-      navigator: { gpu: {} },
-      fetch: async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(0) }),
-    });
-    const modules = {
-      "./hook.js": `
-        export async function beforeInit(boot) {
-          await Promise.resolve();
-          boot.plugins.ready = true;
-          calls.push("beforeInit");
-        }
-        export async function afterInit({ wasm }) { calls.push(wasm.result); }
-      `,
-      "./game.js": `
-        calls.push("import game");
-        export default async function init() {
-          if (!globalThis.__nara_boot.plugins.ready) throw new Error("beforeInit is pending");
+    },
+    window: { addEventListener() {} },
+    navigator: { gpu: {} },
+    async fetch(url, options) {
+      gets.push([url, options?.headers?.Range ?? null]);
+      if (url === "./assets.namf") return response(manifest, { type: "byob" });
+      if (url === "./game_bg.wasm") return { ok: true };
+      assert.equal(options.method, "GET");
+      const index = packs.findIndex((pack) => `./${pack.path}` === url);
+      assert.notEqual(index, -1, `unexpected request for ${url}`);
+      signals.push(options.signal);
+      const length = packs[index].length;
+      if (options.headers && mode === "unsupported") {
+        return response(new Uint8Array(), { status: 416, name: url, cancels });
+      }
+      const partial = options.headers && ["partial", "invalid-range"].includes(mode);
+      let bytes = archive[index];
+      if (mode === "truncated" || (failSecond && index === 1)) bytes = bytes.subarray(0, bytes.length - 1);
+      return response(bytes, {
+        status: partial ? 206 : 200,
+        range: partial ? `bytes 0-${length - 1}/${length + Number(mode === "invalid-range")}` : null,
+        reads, name: url, type: defaultReader ?? "byob", cancels,
+      });
+    },
+    async loadModule(specifier) {
+      if (specifier === "./hook.js") {
+        return {
+          async beforeInit(boot) {
+            await Promise.resolve();
+            bootRef = boot;
+            boot.plugins.ready = true;
+            boot.preferRange = ["partial", "invalid-range", "ignored", "unsupported"].includes(mode);
+            calls.push("beforeInit");
+          },
+          async afterInit({ wasm }) { calls.push(wasm.result); },
+        };
+      }
+      assert.equal(specifier, "./game.js");
+      calls.push("import game");
+      const game = {
+        async default() {
+          assert.equal(context.__nara_boot.plugins.ready, true);
           calls.push("init game");
-          if (fatal) globalThis.__nara_on_error(new Error("fatal startup"));
+          if (fatal) context.__nara_on_error(new Error("fatal startup"));
           return { result: "afterInit" };
-        }
-      `,
-    };
-    const rejectStaticImport = (specifier) => { throw new Error(`Unexpected import ${specifier}`); };
-    const boot = new SourceTextModule(source, {
-      context,
-      async importModuleDynamically(specifier) {
-        const dependency = new SourceTextModule(modules[specifier], { context });
-        await dependency.link(rejectStaticImport);
-        await dependency.evaluate();
-        return dependency;
-      },
-    });
-    await boot.link(rejectStaticImport);
-    await boot.evaluate();
+        },
+        async nara_segmented_start() {
+          calls.push("async start");
+          assert.equal(gets.filter(([url]) => url.endsWith(".npak")).length, 0);
+          const boot = context.__nara_boot;
+          assert.deepEqual(Buffer.from(boot.manifest), Buffer.from(manifest));
+          const { scenes } = decodeManifest(boot.manifest);
+          // This stub mirrors the WASM adapter: copy each returned view into its final slice.
+          requestProduct = async (scene) => {
+            const { path, length } = scenes.get(scene);
+            const stream = boot.openSegment(path, 16, length);
+            const input = new Uint8Array(length);
+            let offset = 0;
+            try {
+              assert.equal(await stream.ready, mode === "partial" ? length : null);
+              for (let chunk; (chunk = await stream.next()) !== null;) {
+                assert.ok(chunk.byteLength <= 16 && chunk.buffer.byteLength <= 16);
+                input.set(chunk, offset);
+                offset += chunk.length;
+              }
+              assert.equal(offset, length);
+              assert.deepEqual(Buffer.from(input), archive[scene - 1]);
+              assert.equal(Buffer.from(input.subarray(0, 4)).toString(), "NPAK");
+              received.push(scene);
+            } finally {
+              stream.cancel();
+            }
+          };
+          await requestProduct(1);
+          if (failSecond) await requestProduct(2);
+        },
+      };
+      if (missingStart) delete game.nara_segmented_start;
+      return game;
+    },
+  };
+  await runInNewContext(`(async () => { ${source}\n})()`, context);
+  return { calls, gets, reads, cancels, signals, received, status, requestProduct, boot: context.__nara_boot, bootRef };
+}
 
-    const expected = ["beforeInit", "import game", "init game"];
-    if (fatal) {
-      assert.equal(status.dataset.state, "error");
-      assert.equal(status.textContent, "fatal startup");
-    } else {
-      expected.push("afterInit");
-      assert.equal(status.dataset.state, undefined);
-    }
-    assert.deepEqual(calls, expected);
+test("initializes hooks in order and only fetches the second scene on its first request", async () => {
+  const result = await harness();
+  assert.equal(result.status.dataset.state, undefined);
+  assert.deepEqual(result.calls, ["beforeInit", "import game", "init game", "async start", "afterInit"]);
+  assert.deepEqual(result.gets, [["./assets.namf", null], ["./game_bg.wasm", null], [packUrl(0), null]]);
+  assert.deepEqual(result.received, [1]);
+  assert.equal(result.boot.manifest, undefined);
+  await result.requestProduct(2);
+  assert.deepEqual(result.gets.at(-1), [packUrl(1), null]);
+  assert.deepEqual(result.received, [1, 2]);
+});
+
+for (const mode of ["partial", "ignored", "unsupported"]) {
+  test(`optional Range uses the full GET contract when ${mode}`, async () => {
+    const { gets, status } = await harness({ mode });
+    assert.equal(status.dataset.state, undefined);
+    assert.deepEqual(gets.filter(([url]) => url.endsWith(".npak")), [
+      [packUrl(0), `bytes=0-${packs[0].length - 1}`],
+      ...(mode === "unsupported" ? [[packUrl(0), null]] : []),
+    ]);
   });
 }
+
+for (const [mode, error] of [["invalid-range", /Invalid Content-Range/], ["truncated", /Truncated stream/]]) {
+  test(`rejects ${mode} HTTP responses and cleans up startup`, async () => {
+    const result = await harness({ mode });
+    assert.equal(result.status.dataset.state, "error");
+    assert.match(result.status.textContent, error);
+    assert.equal(result.boot, undefined);
+    assert.equal(result.bootRef.manifest, undefined);
+    assert.ok(result.signals.every((signal) => signal.aborted));
+    assert.deepEqual(result.received, []);
+  });
+}
+
+for (const defaultReader of ["oversized", "subarray"]) {
+  test(`bounds the transfer when a non-BYOB reader provides ${defaultReader} chunks`, async () => {
+    const result = await harness({ defaultReader });
+    assert.equal(result.status.dataset.state, undefined);
+    assert.deepEqual(result.received, [1]);
+    assert.ok(result.reads.every(([, , backing]) => backing > 16));
+    assert.equal(result.reads.some(([, size]) => size > 16), defaultReader === "oversized");
+  });
+}
+
+test("cancels midway through an oversized default-reader chunk and drops pending slices", async () => {
+  const { boot, reads, cancels, signals } = await harness({ defaultReader: "oversized" });
+  const second = boot.openSegment(packs[1].path, 16, packs[1].length);
+  const chunk = await second.next();
+  assert.equal(chunk.length, 16);
+  assert.equal(chunk.buffer.byteLength, 16);
+  second.cancel();
+  await assert.rejects(second.next(), { name: "AbortError" });
+  assert.equal(signals.at(-1).aborted, true);
+  assert.deepEqual(cancels, [packUrl(1)]);
+  assert.equal(reads.filter(([url]) => url === packUrl(1)).length, 1);
+});
+
+test("failure on a second startup pack leaves no pack or manifest references on the global", async () => {
+  const { boot, bootRef, received, status } = await harness({ failSecond: true });
+  assert.equal(status.dataset.state, "error");
+  assert.match(status.textContent, /Truncated stream/);
+  assert.deepEqual(received, [1]);
+  assert.equal(boot, undefined);
+  assert.deepEqual(Object.keys(bootRef).sort(), ["canvasId", "openSegment", "plugins", "preferRange"]);
+});
+
+test("fatal WASM initialization skips startup and afterInit", async () => {
+  const { calls, status, boot } = await harness({ fatal: true });
+  assert.equal(status.textContent, "fatal startup");
+  assert.equal(boot, undefined);
+  assert.deepEqual(calls, ["beforeInit", "import game", "init game"]);
+});
+
+test("Web delivery rejects a game missing the asynchronous entry point", async () => {
+  const { calls, gets, status } = await harness({ missingStart: true });
+  assert.deepEqual(calls, ["beforeInit", "import game"]);
+  assert.equal(gets.some(([url]) => url.endsWith(".npak")), false);
+  assert.match(status.textContent, /must export nara_segmented_start/);
+});

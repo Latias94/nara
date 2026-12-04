@@ -1,0 +1,866 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::poll_fn,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::{Poll, Waker},
+};
+
+use nara_core::AssetId;
+
+use crate::{
+    AssetLoadError, AssetProductRef, NpakEntryKind,
+    cooked::{
+        AssetBuildManifest, AssetSegmentDescriptor, NpakEntry, SegmentId, decode_staged,
+        staged_decode_workspace, staged_entries,
+    },
+};
+
+use super::{RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetRequest};
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) mod web;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum SegmentMemory {
+    Transfer,
+    InputDecode,
+    ResidentOutput,
+    GpuStaging,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentBudgetConfig {
+    /// Total reserved transfer views across concurrent GETs.
+    pub transfer_bytes: usize,
+    /// Encoded packs, TOC parsing, and temporary decompression storage.
+    pub input_decode_bytes: usize,
+    /// Decoded cooked products and their resident directory. Caller-owned copies are separate.
+    pub resident_output_bytes: usize,
+    /// Upload memory reserved by a renderer via `reserve_gpu_staging`.
+    pub gpu_staging_bytes: usize,
+}
+
+impl Default for SegmentBudgetConfig {
+    fn default() -> Self {
+        Self {
+            transfer_bytes: 1024 * 1024,
+            input_decode_bytes: 512 * 1024 * 1024,
+            resident_output_bytes: 256 * 1024 * 1024,
+            gpu_staging_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+impl SegmentBudgetConfig {
+    fn limit(self, memory: SegmentMemory) -> usize {
+        match memory {
+            SegmentMemory::Transfer => self.transfer_bytes,
+            SegmentMemory::InputDecode => self.input_decode_bytes,
+            SegmentMemory::ResidentOutput => self.resident_output_bytes,
+            SegmentMemory::GpuStaging => self.gpu_staging_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SegmentError {
+    #[error("unknown asset segment {0:?}")]
+    UnknownSegment(SegmentId),
+    #[error("asset segment is for a different build")]
+    BuildMismatch,
+    #[error("asset segment request cancelled")]
+    Cancelled,
+    #[error("segment transfer failed: {0}")]
+    Transport(String),
+    #[error("unexpected HTTP response for the asset segment")]
+    HttpResponse,
+    #[error("segment byte length was {actual}, expected {expected}")]
+    Length { expected: u64, actual: u64 },
+    #[error("segment BLAKE3 digest does not match its manifest")]
+    Digest,
+    #[error("segment products do not match their manifest index")]
+    ProductIndex,
+    #[error("invalid segment archive: {0}")]
+    Archive(String),
+    #[error("{memory:?} budget exceeded (requested {requested} bytes, limit {limit})")]
+    Budget {
+        memory: SegmentMemory,
+        requested: usize,
+        limit: usize,
+    },
+    #[error("could not allocate segment input")]
+    Allocation,
+}
+
+struct Budgets {
+    config: SegmentBudgetConfig,
+    used: [AtomicUsize; 4],
+}
+
+impl Budgets {
+    fn reserve(
+        self: &Arc<Self>,
+        memory: SegmentMemory,
+        bytes: usize,
+    ) -> Result<SegmentBudgetLease, SegmentError> {
+        let limit = self.config.limit(memory);
+        self.used[memory as usize]
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes).filter(|&next| next <= limit)
+            })
+            .map_err(|_| SegmentError::Budget {
+                memory,
+                requested: bytes,
+                limit,
+            })?;
+        Ok(SegmentBudgetLease {
+            budgets: self.clone(),
+            memory,
+            bytes,
+        })
+    }
+}
+
+/// A reservation held until the transfer, resident storage, or GPU upload releases it.
+#[must_use]
+pub struct SegmentBudgetLease {
+    budgets: Arc<Budgets>,
+    memory: SegmentMemory,
+    bytes: usize,
+}
+
+impl Drop for SegmentBudgetLease {
+    fn drop(&mut self) {
+        self.budgets.used[self.memory as usize].fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SegmentCancellation(Arc<Mutex<CancellationState>>);
+
+#[derive(Default)]
+struct CancellationState {
+    cancelled: bool,
+    waiters: Vec<Weak<Waiter>>,
+}
+
+impl SegmentCancellation {
+    pub fn cancel(&self) {
+        let waiters = {
+            let mut state = self.0.lock().unwrap();
+            state.cancelled = true;
+            std::mem::take(&mut state.waiters)
+        };
+        for waiter in waiters.into_iter().filter_map(|waiter| waiter.upgrade()) {
+            waiter.cancel();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.lock().unwrap().cancelled
+    }
+
+    fn register(&self, waiter: &Arc<Waiter>) {
+        let mut state = self.0.lock().unwrap();
+        if state.cancelled {
+            drop(state);
+            waiter.cancel();
+        } else {
+            state.waiters.retain(|waiter| waiter.strong_count() != 0);
+            state.waiters.push(Arc::downgrade(waiter));
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SegmentGet {
+    pub build_id: blake3::Hash,
+    pub segment: SegmentId,
+    pub relative_url: String,
+    pub byte_len: u64,
+    pub max_chunk_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SegmentHttpResponse {
+    Full,
+    Partial {
+        start: u64,
+        end_inclusive: u64,
+        total: u64,
+    },
+}
+
+/// A streaming HTTP GET adapter. A transport may request a range covering the entire pack
+/// and accept a full 200 response or retry without Range. It must not deliver partial coverage.
+/// `get` starts the request without waiting for I/O. Deliver sink calls sequentially, then call
+/// `complete` at EOF or error. Dropping the returned handle must abort/release the transfer.
+/// Compared to a fetch-all API, this interface allows each chunk to be copied directly into its
+/// final location in the bounded input buffer.
+pub trait SegmentTransport: Send + Sync + 'static {
+    fn get(
+        &self,
+        request: SegmentGet,
+        sink: SegmentSink,
+    ) -> Result<Box<dyn Send + Sync>, SegmentError>;
+}
+
+#[derive(Clone)]
+pub struct SegmentSink {
+    inner: Weak<Inner>,
+    segment: SegmentId,
+    generation: Arc<AtomicBool>,
+}
+
+impl SegmentSink {
+    pub fn response(&self, response: SegmentHttpResponse) -> Result<(), SegmentError> {
+        self.with_flight(|flight| {
+            let valid = match response {
+                SegmentHttpResponse::Full => true,
+                SegmentHttpResponse::Partial {
+                    start,
+                    end_inclusive,
+                    total,
+                } => {
+                    start == 0
+                        && total == flight.expected
+                        && end_inclusive.checked_add(1) == Some(total)
+                }
+            };
+            if !valid || flight.response {
+                return Err(SegmentError::HttpResponse);
+            }
+            flight.response = true;
+            Ok(())
+        })
+    }
+
+    pub fn push(&self, chunk: &[u8]) -> Result<(), SegmentError> {
+        self.copy_chunk(chunk.len(), |output| output.copy_from_slice(chunk))
+    }
+
+    /// Copies a live transfer chunk synchronously. The adapter can release it immediately.
+    pub fn copy_chunk(&self, len: usize, copy: impl FnOnce(&mut [u8])) -> Result<(), SegmentError> {
+        let inner = self.inner.upgrade().ok_or(SegmentError::Cancelled)?;
+        let checked = {
+            let mut storage = inner.storage.lock().unwrap();
+            let flight = storage
+                .inflight
+                .get_mut(&self.segment)
+                .filter(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
+                .ok_or(SegmentError::Cancelled)?;
+            let staging = flight.staging.as_ref().ok_or(SegmentError::Cancelled)?;
+            Self::chunk_end(staging, len).map(|end| (flight.staging.take().unwrap(), end))
+        };
+        let (mut staging, end) = match checked {
+            Ok(checked) => checked,
+            Err(error) => {
+                self.complete(Err(error.clone()));
+                return Err(error);
+            }
+        };
+        let start = staging.bytes.len();
+        staging.bytes.resize(end, 0);
+        let copied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            copy(&mut staging.bytes[start..end]);
+        }));
+        if copied.is_ok() {
+            staging.digest.update(&staging.bytes[start..end]);
+        }
+        let restored = {
+            let mut storage = inner.storage.lock().unwrap();
+            storage
+                .inflight
+                .get_mut(&self.segment)
+                .filter(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
+                .map(|flight| flight.staging = Some(staging))
+                .is_some()
+        };
+        if let Err(panic) = copied {
+            self.complete(Err(SegmentError::Transport("chunk copy panicked".into())));
+            std::panic::resume_unwind(panic);
+        }
+        if !restored {
+            return Err(SegmentError::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn chunk_end(flight: &Staging, len: usize) -> Result<usize, SegmentError> {
+        if !flight.response {
+            return Err(SegmentError::HttpResponse);
+        }
+        if len > flight.transfer.bytes {
+            return Err(SegmentError::Budget {
+                memory: SegmentMemory::Transfer,
+                requested: len,
+                limit: flight.transfer.bytes,
+            });
+        }
+        let end = flight.bytes.len().saturating_add(len);
+        if end as u64 > flight.expected {
+            return Err(SegmentError::Length {
+                expected: flight.expected,
+                actual: end as u64,
+            });
+        }
+        Ok(end)
+    }
+
+    pub fn complete(&self, result: Result<(), SegmentError>) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let (staging, transport) = {
+            let mut storage = inner.storage.lock().unwrap();
+            let Some(flight) = storage
+                .inflight
+                .get_mut(&self.segment)
+                .filter(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
+            else {
+                return;
+            };
+            let Some(staging) = flight.staging.take() else {
+                return;
+            };
+            (staging, flight.transport.take())
+        };
+        drop(transport);
+        let verified = result.and_then(|()| inner.verify(self.segment, &staging, &self.generation));
+        drop(staging);
+        let (flight, result) = {
+            let mut storage = inner.storage.lock().unwrap();
+            if !storage
+                .inflight
+                .get(&self.segment)
+                .is_some_and(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
+            {
+                return;
+            }
+            let flight = storage.inflight.remove(&self.segment).unwrap();
+            let result = verified.map(|resident| {
+                storage.resident.insert(self.segment, resident);
+            });
+            (flight, result)
+        };
+        for waiter in flight.waiters {
+            waiter.finish(result.clone());
+        }
+    }
+
+    fn with_flight(
+        &self,
+        work: impl FnOnce(&mut Staging) -> Result<(), SegmentError>,
+    ) -> Result<(), SegmentError> {
+        let inner = self.inner.upgrade().ok_or(SegmentError::Cancelled)?;
+        let result = {
+            let mut storage = inner.storage.lock().unwrap();
+            let flight = storage
+                .inflight
+                .get_mut(&self.segment)
+                .filter(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
+                .and_then(|flight| flight.staging.as_mut())
+                .ok_or(SegmentError::Cancelled)?;
+            work(flight)
+        };
+        if let Err(error) = &result {
+            self.complete(Err(error.clone()));
+        }
+        result
+    }
+}
+
+struct Flight {
+    generation: Arc<AtomicBool>,
+    waiters: Vec<Arc<Waiter>>,
+    transport: Option<Box<dyn Send + Sync>>,
+    staging: Option<Staging>,
+}
+
+struct Staging {
+    bytes: Vec<u8>,
+    digest: blake3::Hasher,
+    expected: u64,
+    response: bool,
+    transfer: SegmentBudgetLease,
+    _input: SegmentBudgetLease,
+}
+
+struct Waiter {
+    inner: Weak<Inner>,
+    segment: SegmentId,
+    state: Mutex<WaiterState>,
+}
+
+#[derive(Default)]
+struct WaiterState {
+    result: Option<Result<(), SegmentError>>,
+    waker: Option<Waker>,
+}
+
+impl Waiter {
+    fn finish(&self, result: Result<(), SegmentError>) {
+        let waker = {
+            let mut state = self.state.lock().unwrap();
+            if state.result.is_some() {
+                return;
+            }
+            state.result = Some(result);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn cancel(self: &Arc<Self>) {
+        if let Some(inner) = self.inner.upgrade() {
+            let abandoned = {
+                let mut storage = inner.storage.lock().unwrap();
+                if let Some(flight) = storage.inflight.get_mut(&self.segment) {
+                    flight.waiters.retain(|waiter| !Arc::ptr_eq(waiter, self));
+                    if flight.waiters.is_empty() {
+                        flight.generation.store(true, Ordering::Release);
+                        storage.inflight.remove(&self.segment)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            drop(abandoned);
+        }
+        self.finish(Err(SegmentError::Cancelled));
+    }
+}
+
+struct Subscription(Arc<Waiter>);
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct ResidentProduct {
+    entry: NpakEntry,
+    bytes: Vec<u8>,
+}
+
+struct ResidentSegment {
+    products: Box<[ResidentProduct]>,
+    _output: SegmentBudgetLease,
+}
+
+#[derive(Default)]
+struct Storage {
+    inflight: BTreeMap<SegmentId, Flight>,
+    resident: BTreeMap<SegmentId, ResidentSegment>,
+}
+
+struct Inner {
+    manifest: AssetBuildManifest,
+    members: BTreeMap<SegmentId, Vec<AssetProductRef>>,
+    storage: Mutex<Storage>,
+    budgets: Arc<Budgets>,
+    transport: Arc<dyn SegmentTransport>,
+}
+
+impl Inner {
+    fn verify(
+        &self,
+        id: SegmentId,
+        flight: &Staging,
+        cancelled: &AtomicBool,
+    ) -> Result<ResidentSegment, SegmentError> {
+        let descriptor = self
+            .manifest
+            .descriptor(id)
+            .ok_or(SegmentError::UnknownSegment(id))?;
+        if !flight.response {
+            return Err(SegmentError::HttpResponse);
+        }
+        if flight.bytes.len() as u64 != descriptor.byte_len {
+            return Err(SegmentError::Length {
+                expected: descriptor.byte_len,
+                actual: flight.bytes.len() as u64,
+            });
+        }
+        if flight.digest.finalize() != descriptor.digest {
+            return Err(SegmentError::Digest);
+        }
+        let archive_error =
+            |error: crate::cooked::NpakError| SegmentError::Archive(error.to_string());
+        let entries = staged_entries(&flight.bytes, descriptor.product_count as usize)
+            .map_err(archive_error)?;
+        if !entries.iter().map(NpakEntry::reference).eq(self
+            .members
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .copied())
+            || entries
+                .iter()
+                .any(|entry| self.manifest.index()[&entry.reference()].kind != entry.kind)
+        {
+            return Err(SegmentError::ProductIndex);
+        }
+        let output_bytes = entries.iter().try_fold(0usize, |total, entry| {
+            total
+                .checked_add(
+                    entry.uncompressed_len as usize + std::mem::size_of::<ResidentProduct>(),
+                )
+                .ok_or(SegmentError::Allocation)
+        })?;
+        let output = self
+            .budgets
+            .reserve(SegmentMemory::ResidentOutput, output_bytes)?;
+        let mut products = Vec::new();
+        products
+            .try_reserve_exact(entries.len())
+            .map_err(|_| SegmentError::Allocation)?;
+        for entry in entries {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(SegmentError::Cancelled);
+            }
+            let scratch = staged_decode_workspace(&flight.bytes, &entry).map_err(archive_error)?;
+            let _scratch = self.budgets.reserve(SegmentMemory::InputDecode, scratch)?;
+            let bytes = decode_staged(&flight.bytes, &entry).map_err(archive_error)?;
+            products.push(ResidentProduct { entry, bytes });
+        }
+        Ok(ResidentSegment {
+            products: products.into_boxed_slice(),
+            _output: output,
+        })
+    }
+}
+
+/// An immutable build mounted with explicit async requests and synchronous resident-only reads.
+#[derive(Clone)]
+pub struct SegmentedAssetBackend(Arc<Inner>);
+
+impl SegmentedAssetBackend {
+    /// Consumes the manifest staged by the web bootstrap. Packs are fetched only on request.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub fn from_web_manifest(config: SegmentBudgetConfig) -> Result<Self, AssetLoadError> {
+        web::browser_backend(config)
+    }
+
+    /// Opens the browser build and verifies only its boot pack.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub async fn from_web_boot(config: SegmentBudgetConfig) -> Result<Self, AssetLoadError> {
+        let backend = Self::from_web_manifest(config)?;
+        backend
+            .request_segment(SegmentId::BOOT, &SegmentCancellation::default())
+            .await?;
+        Ok(backend)
+    }
+
+    pub fn new(
+        manifest: AssetBuildManifest,
+        transport: impl SegmentTransport,
+        budgets: SegmentBudgetConfig,
+    ) -> Self {
+        let mut members = BTreeMap::<_, Vec<_>>::new();
+        for (&reference, product) in manifest.index() {
+            members.entry(product.segment).or_default().push(reference);
+        }
+        Self(Arc::new(Inner {
+            manifest,
+            members,
+            storage: Mutex::default(),
+            budgets: Arc::new(Budgets {
+                config: budgets,
+                used: Default::default(),
+            }),
+            transport: Arc::new(transport),
+        }))
+    }
+
+    pub fn manifest(&self) -> &AssetBuildManifest {
+        &self.0.manifest
+    }
+
+    pub fn budget_used(&self, memory: SegmentMemory) -> usize {
+        self.0.budgets.used[memory as usize].load(Ordering::Acquire)
+    }
+
+    pub fn reserve_gpu_staging(&self, bytes: usize) -> Result<SegmentBudgetLease, SegmentError> {
+        self.0.budgets.reserve(SegmentMemory::GpuStaging, bytes)
+    }
+
+    /// Explicit eviction never removes boot. Bytes already returned to callers are caller-owned.
+    pub fn evict_segment(&self, id: SegmentId) -> bool {
+        id != SegmentId::BOOT
+            && self
+                .0
+                .storage
+                .lock()
+                .unwrap()
+                .resident
+                .remove(&id)
+                .is_some()
+    }
+
+    pub async fn request_segment(
+        &self,
+        id: SegmentId,
+        cancel: &SegmentCancellation,
+    ) -> Result<(), SegmentError> {
+        self.request_build_segment(self.manifest().build_id(), id, cancel)
+            .await
+    }
+
+    pub async fn request_build_segment(
+        &self,
+        build: blake3::Hash,
+        id: SegmentId,
+        cancel: &SegmentCancellation,
+    ) -> Result<(), SegmentError> {
+        if build != self.manifest().build_id() {
+            return Err(SegmentError::BuildMismatch);
+        }
+        if cancel.is_cancelled() {
+            return Err(SegmentError::Cancelled);
+        }
+        let descriptor = self
+            .manifest()
+            .descriptor(id)
+            .ok_or(SegmentError::UnknownSegment(id))?;
+        let waiter = Arc::new(Waiter {
+            inner: Arc::downgrade(&self.0),
+            segment: id,
+            state: Mutex::default(),
+        });
+        let subscription = Subscription(waiter.clone());
+        let start = {
+            let mut storage = self.0.storage.lock().unwrap();
+            if storage.resident.contains_key(&id) {
+                return Ok(());
+            }
+            if let Some(flight) = storage.inflight.get_mut(&id) {
+                flight.waiters.push(waiter.clone());
+                None
+            } else {
+                let staging = self.make_staging(descriptor)?;
+                let request = SegmentGet {
+                    build_id: build,
+                    segment: id,
+                    relative_url: descriptor.relative_url(),
+                    byte_len: descriptor.byte_len,
+                    max_chunk_bytes: staging.transfer.bytes,
+                };
+                let flight = Flight {
+                    generation: Arc::new(AtomicBool::new(false)),
+                    waiters: vec![waiter.clone()],
+                    transport: None,
+                    staging: Some(staging),
+                };
+                let sink = SegmentSink {
+                    inner: Arc::downgrade(&self.0),
+                    segment: id,
+                    generation: flight.generation.clone(),
+                };
+                storage.inflight.insert(id, flight);
+                Some((request, sink))
+            }
+        };
+        cancel.register(&waiter);
+        if let Some((request, sink)) = start {
+            self.start(request, sink);
+        }
+        let result = poll_fn(|context| {
+            let mut state = waiter.state.lock().unwrap();
+            match &state.result {
+                Some(result) => Poll::Ready(result.clone()),
+                None => {
+                    state.waker = Some(context.waker().clone());
+                    Poll::Pending
+                }
+            }
+        })
+        .await;
+        drop(subscription);
+        result
+    }
+
+    fn make_staging(&self, descriptor: &AssetSegmentDescriptor) -> Result<Staging, SegmentError> {
+        let len = usize::try_from(descriptor.byte_len).map_err(|_| SegmentError::Allocation)?;
+        let config = self.0.budgets.config;
+        let window = len.min(64 * 1024).min(config.transfer_bytes.max(1));
+        let transfer = self.0.budgets.reserve(SegmentMemory::Transfer, window)?;
+        let metadata = descriptor.product_count as usize * std::mem::size_of::<NpakEntry>() + 8192;
+        let input = self
+            .0
+            .budgets
+            .reserve(SegmentMemory::InputDecode, len.saturating_add(metadata))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| SegmentError::Allocation)?;
+        Ok(Staging {
+            bytes,
+            digest: blake3::Hasher::new(),
+            expected: descriptor.byte_len,
+            response: false,
+            transfer,
+            _input: input,
+        })
+    }
+
+    fn start(&self, request: SegmentGet, sink: SegmentSink) {
+        if !self
+            .0
+            .storage
+            .lock()
+            .unwrap()
+            .inflight
+            .get(&sink.segment)
+            .is_some_and(|flight| Arc::ptr_eq(&flight.generation, &sink.generation))
+        {
+            return;
+        }
+        match self.0.transport.get(request, sink.clone()) {
+            Ok(handle) => {
+                let mut storage = self.0.storage.lock().unwrap();
+                if let Some(flight) = storage.inflight.get_mut(&sink.segment).filter(|flight| {
+                    Arc::ptr_eq(&flight.generation, &sink.generation) && flight.staging.is_some()
+                }) {
+                    flight.transport = Some(handle);
+                }
+            }
+            Err(error) => sink.complete(Err(error)),
+        }
+    }
+
+    /// Fetches the product's pack and its cross-pack dependencies before a typed load.
+    pub async fn request_product(
+        &self,
+        reference: AssetProductRef,
+        cancel: &SegmentCancellation,
+    ) -> Result<(), AssetLoadError> {
+        let id = self
+            .manifest()
+            .index()
+            .get(&reference)
+            .ok_or(AssetLoadError::NotFound { reference })?
+            .segment;
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![id];
+        while let Some(id) = pending.pop() {
+            if seen.insert(id) {
+                let descriptor = self
+                    .manifest()
+                    .descriptor(id)
+                    .ok_or(SegmentError::UnknownSegment(id))?;
+                pending.extend(descriptor.dependencies.iter().copied());
+            }
+        }
+        for id in seen {
+            self.request_segment(id, cancel).await?;
+        }
+        Ok(())
+    }
+
+    fn with_product<T>(
+        &self,
+        reference: AssetProductRef,
+        read: impl FnOnce(&ResidentProduct) -> Result<T, AssetLoadError>,
+    ) -> Result<T, AssetLoadError> {
+        let Some(product) = self.manifest().index().get(&reference) else {
+            return Err(AssetLoadError::NotFound { reference });
+        };
+        let storage = self.0.storage.lock().unwrap();
+        let resident = storage
+            .resident
+            .get(&product.segment)
+            .ok_or(AssetLoadError::NotResident { reference })?;
+        let position = resident
+            .products
+            .binary_search_by_key(&reference.to_bytes(), |product| {
+                product.entry.reference().to_bytes()
+            })
+            .map_err(|_| SegmentError::ProductIndex)?;
+        read(&resident.products[position])
+    }
+}
+
+impl RuntimeAssetBackend for SegmentedAssetBackend {
+    fn mode(&self) -> RuntimeAssetMode {
+        RuntimeAssetMode::Cooked
+    }
+
+    fn has_verified_product_kinds(&self) -> bool {
+        true
+    }
+
+    fn read_asset(
+        &self,
+        id: AssetId,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<Vec<u8>, AssetLoadError> {
+        self.read_resident(AssetProductRef::primary(id), expected)
+            .map(|payload| payload.bytes)
+    }
+
+    fn read_product(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        self.read_resident(reference, expected)
+    }
+
+    fn read_resident(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        self.with_product(reference, |product| {
+            if let Some(expected) = expected.filter(|&kind| kind != product.entry.kind) {
+                return Err(crate::cooked::NpakError::WrongKind {
+                    reference,
+                    expected,
+                    actual: product.entry.kind,
+                }
+                .into());
+            }
+            Ok(RuntimeAssetPayload::new(
+                product.bytes.clone(),
+                RuntimeAssetMode::Cooked,
+            ))
+        })
+    }
+
+    fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+        self.product_kind(AssetProductRef::primary(id))
+    }
+
+    fn product_kind(
+        &self,
+        reference: AssetProductRef,
+    ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+        Ok(self
+            .manifest()
+            .index()
+            .get(&reference)
+            .map(|product| product.kind))
+    }
+
+    fn request<'a>(
+        &'a self,
+        reference: AssetProductRef,
+        cancel: &'a SegmentCancellation,
+    ) -> RuntimeAssetRequest<'a> {
+        Box::pin(self.request_product(reference, cancel))
+    }
+}
+
+#[cfg(test)]
+mod tests;

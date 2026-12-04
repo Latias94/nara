@@ -179,13 +179,13 @@ impl Cooker {
                 let (bundle, hit) = self.cook_asset(source, &mut links)?;
                 for product in bundle.into_products() {
                     let product_ref = product.reference;
-                    let (payload, dependencies) = self.pack_product(source, product, &mut links)?;
-                    pack.insert(product_ref, payload);
-                    for dependency in dependencies {
+                    let payload = self.pack_product(source, product, &mut links)?;
+                    for &dependency in &payload.dependencies {
                         if !pack.contains_key(&dependency) {
                             pending.entry(dependency).or_insert(Some(product_ref));
                         }
                     }
+                    pack.insert(product_ref, payload);
                 }
                 self.cache_hits += usize::from(hit);
                 self.cache_misses += usize::from(!hit);
@@ -206,6 +206,11 @@ impl Cooker {
                     expected,
                     actual,
                 });
+            }
+            if owner != reference
+                && let Some(payload) = pack.get_mut(&owner)
+            {
+                payload.dependencies.push(reference);
             }
         }
         for ((mesh, material), owner) in links.primitive_materials {
@@ -326,6 +331,7 @@ impl Cooker {
     ) -> DeliveryReport {
         DeliveryReport {
             archive,
+            segmented: None,
             executable,
             assets,
             bytes,
@@ -397,7 +403,7 @@ impl Cooker {
         asset: Source<'_>,
         product: ImportedProduct,
         links: &mut ProductLinks,
-    ) -> Result<(Payload, Vec<AssetProductRef>), DeliveryError> {
+    ) -> Result<Payload, DeliveryError> {
         let ImportedProduct {
             reference,
             kind,
@@ -556,14 +562,12 @@ impl Cooker {
             ProductCompression::Auto if bytes.len() <= MAX_NPAK_LZ4_BYTES => NpakCompression::Lz4,
             ProductCompression::Auto => NpakCompression::Zstd,
         };
-        Ok((
-            Payload {
-                kind,
-                bytes,
-                compression,
-            },
+        Ok(Payload {
+            kind,
+            bytes,
+            compression,
             dependencies,
-        ))
+        })
     }
 
     fn cook_scene(
@@ -830,13 +834,14 @@ impl Source<'_> {
     }
 }
 
-struct Payload {
-    kind: NpakEntryKind,
-    bytes: Vec<u8>,
-    compression: NpakCompression,
+pub(super) struct Payload {
+    pub(super) kind: NpakEntryKind,
+    pub(super) bytes: Vec<u8>,
+    pub(super) compression: NpakCompression,
+    pub(super) dependencies: Vec<AssetProductRef>,
 }
 
-pub(super) struct Pack(BTreeMap<AssetProductRef, Payload>);
+pub(super) struct Pack(pub(super) BTreeMap<AssetProductRef, Payload>);
 
 impl Pack {
     pub(super) fn len(&self) -> usize {

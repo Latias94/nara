@@ -40,15 +40,22 @@ cache so host and WebGPU products use distinct target keys where required.
   support source-backed Snapshot Play without `game.npak`. `RuntimeAssetSource::with_product_overrides`
   overlays cooked snapshot products by exact key on the watched project source, with an optional
   archive fallback for absent products. Live edits affect the running world.
-- List stable entry-scene IDs in `[delivery]`. Cook publishes `.nara/game.npak`. Export stages a
-  native executable or a WebGPU bundle alongside `game.npak` in a new directory. Builds disable
+- List stable entry-scene IDs in `[delivery]`. Cook publishes `.nara/game.npak` and the segmented
+  build at `.nara/assets.namf` plus `.nara/packs/`. A project lock serializes publication and a
+  recovery record lets the next Cook repair a process abort between the two replacements. Unix
+  syncs pack files and their directory before manifest replacement and syncs its parent afterward
+  for crash durability. The two filenames have independent atomic replacements.
+- Host Export stages a native executable and `game.npak` in a new directory. Web Export stages a
+  static WebGPU site with `assets.namf` (NAMF v1) and content-addressed `packs/*.npak`. Both disable
   Cargo defaults and add selected and required features, using `delivery.web_features` for web
   when set. Qualify the packaged game from a clean directory.
 - Desktop Export copies only project-relative files and directories whitelisted in
   `delivery.extra_files`. Web Export stages `delivery.web_static_dir` and imports the configured
   `delivery.web_boot_module` from it. `boot.js` awaits `beforeInit` before importing and starting
-  the game, then `afterInit` after successful WASM initialization. `index.html` sets
-  `viewport-fit=cover`. The static bundle includes `boot.js`, `game.js`, `game_bg.wasm`, and `game.npak`.
+  the game. `game.js` and `game_bg.wasm` expose `nara_segmented_start`, which requests the boot
+  pack containing the initial scene closure, declared boot fonts and UI, and their exact
+  dependencies. Other packs stream by HTTP GET when requested by the game. `boot.js` calls
+  `afterInit` after successful startup. `index.html` sets `viewport-fit=cover`.
 
 ### Native Development Channel v1
 

@@ -2,6 +2,7 @@
 
 mod assets;
 mod publish;
+mod segments;
 mod static_files;
 #[cfg(test)]
 mod tests;
@@ -17,7 +18,7 @@ use std::{
 
 use nara_asset::{
     AssetProductRef, AssetScanError, AssetScanMode, ImportError, ImporterRegistry,
-    cooked::NpakError,
+    cooked::{ASSET_BUILD_MANIFEST, AssetBuildManifestError, NpakError},
 };
 use nara_core::AssetId;
 use nara_reflect::{ComponentCodecError, ComponentRegistryError, ComponentSchemaCatalog};
@@ -35,7 +36,7 @@ use crate::{
     play::{BuildError, BuildEvent, BuildRequest, ProjectTrust, build_interruptible},
 };
 
-/// Cooked archive placed beside the host executable or web game.
+/// Cooked archive placed beside the host executable.
 pub const GAME_ARCHIVE: &str = "game.npak";
 const PROJECT_STATE: &str = ".nara";
 
@@ -87,17 +88,30 @@ impl ExportTarget {
 
 #[derive(Debug)]
 pub struct DeliveryReport {
+    /// Primary asset entry point. Cook and host export report `game.npak`. Web export reports `assets.namf`.
     pub archive: PathBuf,
+    /// Segmented asset artifacts, present for Cook and Web export.
+    pub segmented: Option<SegmentedDeliveryReport>,
     /// The native executable for a host export or `game_bg.wasm` for a web export.
     pub executable: Option<PathBuf>,
+    /// Size of the desktop archive, or the combined manifest and packs for a Web export.
     pub bytes: u64,
     pub assets: usize,
     pub cache_hits: usize,
     pub cache_misses: usize,
 }
 
+#[derive(Debug)]
+pub struct SegmentedDeliveryReport {
+    pub manifest: PathBuf,
+    pub packs: PathBuf,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Error)]
 pub enum DeliveryError {
+    #[error(transparent)]
+    AssetBuildManifest(#[from] AssetBuildManifestError),
     #[error("declare the stable entry scene IDs in [delivery] in nara.toml")]
     MissingDeliveryProfile,
     #[error(
@@ -259,7 +273,7 @@ impl DeliveryError {
     }
 }
 
-/// Bakes entry scenes, additional assets, and their dependency closure into `.nara/game.npak`.
+/// Bakes entry scenes and dependencies into `.nara/game.npak` and `.nara/assets.namf` plus packs.
 /// Untrusted Cook reads existing sidecars and Schema caches and only writes project state.
 pub fn cook_project(
     project: &Path,
@@ -325,11 +339,11 @@ fn cook_with_policy(
     let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
     let state = project.join(PROJECT_STATE);
     let archive = project_archive(&project);
-    let temporary = tempfile::NamedTempFile::new_in(state)?;
-    let bytes = write_archive(&pack, temporary.as_file())?;
-    check_stop(&mut stop)?;
-    temporary.persist(&archive).map_err(|error| error.error)?;
-    Ok(cooker.report(archive, None, bytes, pack.len()))
+    let (packs, bytes) =
+        segments::cook(&pack, &profile.scenes, &profile.assets, &project, &mut stop)?;
+    let mut report = cooker.report(archive, None, bytes, pack.len());
+    report.segmented = Some(packs.report(&state));
+    Ok(report)
 }
 
 /// Builds and publishes a release for the host or for a static WebGPU site.
@@ -397,7 +411,7 @@ pub fn export_project_for_target_with_importers(
     };
     let temporary = match target {
         ExportTarget::Host => static_files::desktop_staging_directory(&parent)?,
-        ExportTarget::Web => tempfile::tempdir_in(&parent)?,
+        ExportTarget::Web => web::staging_directory(&parent)?,
     };
     let bindgen = if target == ExportTarget::Web {
         let title = manifest
@@ -458,9 +472,23 @@ pub fn export_project_for_target_with_importers(
             web::GAME_WASM.into()
         }
     };
-    let archive = fs::File::create_new(temporary.path().join(GAME_ARCHIVE))?;
-    let bytes = write_archive(&pack, &archive)?;
-    drop(archive);
+    let (asset_file, bytes, segmented) = match target {
+        ExportTarget::Host => {
+            let archive = fs::File::create_new(temporary.path().join(GAME_ARCHIVE))?;
+            (GAME_ARCHIVE, write_archive(&pack, &archive)?, None)
+        }
+        ExportTarget::Web => {
+            let packs = segments::export_web(
+                &pack,
+                &profile.scenes,
+                &profile.assets,
+                temporary.path(),
+                &mut stop,
+            )?;
+            let segmented = packs.report(&output);
+            (ASSET_BUILD_MANIFEST, segmented.bytes, Some(segmented))
+        }
+    };
     check_export_stop(&mut stop)?;
     publish::directory(temporary.path(), &output).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists || fs::symlink_metadata(&output).is_ok() {
@@ -470,12 +498,18 @@ pub fn export_project_for_target_with_importers(
         }
     })?;
     let _ = temporary.keep();
-    Ok(cooker.report(
-        output.join(GAME_ARCHIVE),
+    #[cfg(unix)]
+    if target == ExportTarget::Web {
+        nara_asset::source::SourceDirectory::open_root(&parent)?.sync_entries()?;
+    }
+    let mut report = cooker.report(
+        output.join(asset_file),
         Some(output.join(executable_name)),
         bytes,
         pack.len(),
-    ))
+    );
+    report.segmented = segmented;
+    Ok(report)
 }
 
 fn prepare(

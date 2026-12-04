@@ -6,6 +6,17 @@ use nara_ecs::Resource;
 use crate::{AssetError, AssetLoadError, AssetPath, AssetProductRef, NpakEntryKind};
 
 mod overlay;
+#[cfg(feature = "cooked")]
+pub(crate) mod segments;
+#[cfg(feature = "cooked")]
+pub use segments::{
+    SegmentBudgetConfig, SegmentBudgetLease, SegmentCancellation, SegmentError, SegmentGet,
+    SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport, SegmentedAssetBackend,
+};
+
+#[cfg(feature = "cooked")]
+pub type RuntimeAssetRequest<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AssetLoadError>> + Send + 'a>>;
 
 /// Selects the byte format the runtime loader should decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +65,30 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
             .map(|bytes| RuntimeAssetPayload::new(bytes, self.mode()))
     }
 
+    /// Reads only locally available bytes. Network-backed sources must never fetch here.
+    fn read_resident(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        self.read_product(reference, expected)
+    }
+
+    /// Ensures a product is locally readable before invoking a synchronous loader.
+    #[cfg(feature = "cooked")]
+    fn request<'a>(
+        &'a self,
+        reference: AssetProductRef,
+        cancel: &'a SegmentCancellation,
+    ) -> RuntimeAssetRequest<'a> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(SegmentError::Cancelled.into());
+            }
+            self.read_resident(reference, None).map(|_| ())
+        })
+    }
+
     fn resolve_path(&self, _path: &AssetPath) -> Option<AssetId> {
         None
     }
@@ -61,6 +96,11 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
     /// Reports the primary product's kind when the source has a type index.
     fn kind(&self, _id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
         Ok(None)
+    }
+
+    /// Whether linked typed requests must validate against the build index before claiming a slot.
+    fn has_verified_product_kinds(&self) -> bool {
+        false
     }
 
     /// Reports the exact product's kind. Development sources may import the bundle to resolve it.
@@ -104,6 +144,11 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
     }
 }
 
+#[cfg(all(feature = "cooked", target_arch = "wasm32", target_os = "unknown"))]
+thread_local! {
+    static WEB_PRELOAD: std::cell::RefCell<Option<RuntimeAssetSource>> = const { std::cell::RefCell::new(None) };
+}
+
 /// A byte source shared between the asset server and its loader jobs.
 #[derive(Clone, Resource)]
 pub struct RuntimeAssetSource {
@@ -128,6 +173,15 @@ impl RuntimeAssetSource {
     #[must_use]
     pub fn backend(&self) -> &dyn RuntimeAssetBackend {
         self.backend.as_ref()
+    }
+
+    #[cfg(feature = "cooked")]
+    pub async fn request_product(
+        &self,
+        reference: AssetProductRef,
+        cancel: &SegmentCancellation,
+    ) -> Result<(), AssetLoadError> {
+        self.backend.request(reference, cancel).await
     }
 
     /// Uses the virtual UUID paths returned by [`super::asset_id_path`].
@@ -177,44 +231,18 @@ impl RuntimeAssetSource {
         Ok(Self::from_npak_archive(Arc::new(archive)))
     }
 
-    /// Takes the archive preloaded by the web export bootstrap, if present.
+    /// Fetches only the boot pack and stages the verified backend for synchronous app construction.
+    #[cfg(all(feature = "cooked", target_arch = "wasm32", target_os = "unknown"))]
+    pub async fn preload_web(config: SegmentBudgetConfig) -> Result<(), AssetLoadError> {
+        let backend = SegmentedAssetBackend::from_web_boot(config).await?;
+        WEB_PRELOAD.with(|source| source.replace(Some(Self::new(backend))));
+        Ok(())
+    }
+
+    /// Takes the backend after `preload_web`. Later products still require an async request.
     #[cfg(all(feature = "cooked", target_arch = "wasm32", target_os = "unknown"))]
     pub fn from_web_preload() -> Result<Option<Self>, AssetLoadError> {
-        use js_sys::{Object, Reflect, Uint8Array};
-        use std::io;
-        use wasm_bindgen::{JsCast, JsValue};
-
-        let preload_error = |message| io::Error::new(io::ErrorKind::InvalidData, message);
-        let boot = Reflect::get(&js_sys::global(), &JsValue::from_str("__nara_boot"))
-            .map_err(|_| preload_error("could not read the Nara web bootstrap"))?;
-        if boot.is_null() || boot.is_undefined() {
-            return Ok(None);
-        }
-        let key = JsValue::from_str("npak");
-        let boot = boot.unchecked_ref::<Object>();
-        let own = Reflect::get_own_property_descriptor(boot, &key)
-            .map_err(|_| preload_error("could not inspect the Nara web archive preload"))?;
-        if own.is_undefined() {
-            return Ok(None);
-        }
-        let bytes = Reflect::get(boot, &key)
-            .map_err(|_| preload_error("could not read the Nara web archive preload"))?;
-        if bytes.is_null() || bytes.is_undefined() {
-            return Ok(None);
-        }
-        let bytes = bytes
-            .dyn_into::<Uint8Array>()
-            .map_err(|_| preload_error("the Nara web archive preload must be a Uint8Array"))?;
-        let mut archive = Arc::new_uninit_slice(bytes.length() as usize);
-        bytes.copy_to_uninit(Arc::get_mut(&mut archive).expect("the archive is uniquely owned"));
-        // SAFETY: copy_to_uninit initialized every byte, and the allocation is still unique.
-        let source = Self::from_npak_bytes(unsafe { archive.assume_init() })?;
-        if !Reflect::delete_property(boot, &key)
-            .map_err(|_| preload_error("could not consume the Nara web archive preload"))?
-        {
-            return Err(preload_error("could not consume the Nara web archive preload").into());
-        }
-        Ok(Some(source))
+        Ok(WEB_PRELOAD.with(|source| source.take()))
     }
 
     #[cfg(feature = "cooked")]

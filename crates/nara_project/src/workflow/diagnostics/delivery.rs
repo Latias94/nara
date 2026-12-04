@@ -41,6 +41,7 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::WrongProductKind { .. } => ("wrong_product_kind", "cook"),
             Delivery::Asset { .. } => ("cook_asset", "cook"),
             Delivery::Archive(_) => ("archive", "cook"),
+            Delivery::AssetBuildManifest(_) => ("asset_build_manifest", "cook"),
             Delivery::Io(_) => ("io", "cook"),
         };
         let mut diagnostic = Self::new(

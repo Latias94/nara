@@ -38,8 +38,8 @@ use crate::{
     simulation::{AdvanceRun, PLAYER_HALF_HEIGHT, PLAYER_RADIUS, Run},
 };
 
-const ROBOT: &str = "0193f300-657f-7000-8000-000000000001";
-const FOOTSTEP_CLIP: &str = "0193f300-657f-7000-8000-000000000005";
+pub(crate) const ROBOT: &str = "0193f300-657f-7000-8000-000000000001";
+pub(crate) const FOOTSTEP_CLIP: &str = "0193f300-657f-7000-8000-000000000005";
 const FADE: Duration = Duration::from_millis(140);
 const GROUNDED: &str = "grounded";
 const RUNNING: &str = "running";

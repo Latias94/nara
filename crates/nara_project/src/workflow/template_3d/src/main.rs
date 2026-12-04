@@ -18,21 +18,22 @@ mod editor_play;
 const ENTRY_SCENE: &str = "{entry_scene}";
 
 #[cfg(target_arch = "wasm32")]
-fn main() {
-    match web_app() {
-        Ok(mut app) => {
-            let _ = app.run();
-        }
-        Err(error) => nara::window::report_web_error(&error.to_string()),
-    }
-}
+fn main() {}
 
 #[cfg(target_arch = "wasm32")]
-fn web_app() -> Result<App, Box<dyn Error>> {
-    let source = RuntimeAssetSource::from_web_preload()?.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "game.npak was not preloaded")
-    })?;
-    build_app(source)
+use nara::asset::web::{wasm_bindgen, wasm_bindgen_futures};
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
+    async {
+        RuntimeAssetSource::preload_web(nara::asset::SegmentBudgetConfig::default()).await?;
+        let source = RuntimeAssetSource::from_web_preload()?.ok_or("missing prepared boot pack")?;
+        build_app(source)?.run()?;
+        Ok::<(), Box<dyn Error>>(())
+    }
+    .await
+    .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

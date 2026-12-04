@@ -39,8 +39,14 @@ impl Display for AssetVersion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadState {
     Loading,
+    /// Decoding can resume after this product becomes resident in the mounted build.
+    NotResident {
+        reference: crate::AssetProductRef,
+    },
     Loaded,
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
     Removed,
 }
 
@@ -121,7 +127,9 @@ impl AssetStates {
         match self.state(id) {
             None => Some(AssetVersion::ZERO),
             Some(state) => match state.load_state() {
-                LoadState::Loaded | LoadState::Removed => Some(state.version()),
+                LoadState::Loaded | LoadState::Removed | LoadState::NotResident { .. } => {
+                    Some(state.version())
+                }
                 LoadState::Failed { .. } if state.published_slot.is_some() => Some(state.version()),
                 LoadState::Loading | LoadState::Failed { .. } => None,
             },
@@ -227,6 +235,17 @@ impl AssetStates {
                 AssetEventKind::LoadFailed
             };
             events.push(id, state.version(), kind);
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn defer_loading(&mut self, id: AssetHandleId, reference: crate::AssetProductRef) {
+        if let Some(state) = self.state_mut(id) {
+            state.set_load_state(if state.published_slot.is_some() {
+                LoadState::Loaded
+            } else {
+                LoadState::NotResident { reference }
+            });
         }
     }
 

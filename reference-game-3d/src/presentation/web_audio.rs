@@ -1,5 +1,7 @@
+use std::sync::{Arc, Mutex};
+
 use nara::{
-    asset::{NpakEntryKind, add_asset},
+    asset::{AssetProductRef, NpakEntryKind, SegmentCancellation, add_asset},
     audio::AudioBusId,
     prelude::*,
 };
@@ -10,7 +12,7 @@ use crate::{
 };
 
 const IDLE_TRACK: &str = "0193f300-657f-7000-8000-000000000002";
-const RELAY_CUE: &str = "0193f300-657f-7000-8000-000000000004";
+pub(crate) const RELAY_CUE: &str = "0193f300-657f-7000-8000-000000000004";
 
 #[derive(Resource)]
 struct RelayAudio {
@@ -18,22 +20,24 @@ struct RelayAudio {
     charged: bool,
 }
 
+#[derive(Resource)]
+struct IdleMusic {
+    ready: Arc<Mutex<Option<Result<AudioClip, String>>>>,
+    cancel: SegmentCancellation,
+}
+
+impl Drop for IdleMusic {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 pub(super) fn install(
     app: &mut App,
     source: &RuntimeAssetSource,
     camera: Entity,
 ) -> GameResult<()> {
-    let bytes = source
-        .backend()
-        .read_asset(IDLE_TRACK.parse()?, Some(NpakEntryKind::Raw))?;
     let world = app.world_mut()?;
-    let music = add_asset(world, AudioClip::from_bytes(bytes)?)?;
-    world.spawn(AudioPlayer {
-        bus: AudioBusId::BGM,
-        looping: true,
-        volume: 0.42,
-        ..AudioPlayer::new(music)
-    });
     let run = world.resource::<Run>();
     let (cue, charged) = (run.actors.relay, is_charged(run.phase));
     let clip = load_asset_sync::<AudioClip>(world, RELAY_CUE.parse()?)?;
@@ -50,8 +54,48 @@ pub(super) fn install(
         },
     ));
     world.insert_resource(RelayAudio { cue, charged });
+    let id = IDLE_TRACK.parse()?;
+    let ready = Arc::new(Mutex::new(None));
+    let source = source.clone();
+    let received = ready.clone();
+    let cancel = SegmentCancellation::default();
+    let task_cancel = cancel.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = async {
+            source
+                .request_product(AssetProductRef::primary(id), &task_cancel)
+                .await?;
+            let bytes = source.backend().read_asset(id, Some(NpakEntryKind::Raw))?;
+            Ok::<_, nara::asset::AssetLoadError>(bytes)
+        }
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| AudioClip::from_bytes(bytes).map_err(|error| error.to_string()));
+        *received.lock().unwrap() = Some(result);
+    });
+    world.insert_resource(IdleMusic { ready, cancel });
     app.add_systems(Update, update)?;
+    app.add_systems(Update, publish_idle_music)?;
     Ok(())
+}
+
+fn publish_idle_music(world: &mut World) {
+    let result = world
+        .get_resource::<IdleMusic>()
+        .and_then(|music| music.ready.lock().unwrap().take());
+    let Some(result) = result else { return };
+    world.remove_resource::<IdleMusic>();
+    match result.and_then(|clip| add_asset(world, clip).map_err(|error| error.to_string())) {
+        Ok(music) => {
+            world.spawn(AudioPlayer {
+                bus: AudioBusId::BGM,
+                looping: true,
+                volume: 0.42,
+                ..AudioPlayer::new(music)
+            });
+        }
+        Err(error) => nara::window::report_web_error(&error),
+    }
 }
 
 fn is_charged(phase: Phase) -> bool {

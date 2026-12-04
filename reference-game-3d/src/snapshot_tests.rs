@@ -39,6 +39,138 @@ const MOVED_STATION: Vec3 = Vec3::new(0.435, 0.32, 5.50);
 const MOVED_CELL: Vec3 = Vec3::new(-1.50, 0.85, 4.50);
 
 #[test]
+fn relay_vault_mounts_cooked_ui_from_boot_and_requests_music_separately() -> GameResult<()> {
+    use std::{
+        future::Future,
+        io::Read,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        task::{Context, Poll, Waker},
+    };
+
+    use nara::asset::{
+        AssetLoadError, SegmentBudgetConfig, SegmentCancellation, SegmentError, SegmentGet,
+        SegmentHttpResponse, SegmentSink, SegmentTransport, SegmentedAssetBackend,
+        cooked::{ASSET_BUILD_MANIFEST, AssetBuildManifest, SegmentId},
+        fret::FretDocumentAsset,
+    };
+
+    struct PackFiles {
+        root: PathBuf,
+        requests: Arc<Mutex<Vec<SegmentId>>>,
+    }
+
+    impl SegmentTransport for PackFiles {
+        fn get(
+            &self,
+            request: SegmentGet,
+            sink: SegmentSink,
+        ) -> Result<Box<dyn Send + Sync>, SegmentError> {
+            let transport_error = |error: io::Error| SegmentError::Transport(error.to_string());
+            self.requests.lock().unwrap().push(request.segment);
+            let mut file =
+                fs::File::open(self.root.join(request.relative_url)).map_err(transport_error)?;
+            sink.response(SegmentHttpResponse::Full)?;
+            let mut chunk = vec![0; request.max_chunk_bytes.min(97)];
+            loop {
+                let count = file.read(&mut chunk).map_err(transport_error)?;
+                if count == 0 {
+                    break;
+                }
+                sink.push(&chunk[..count])?;
+            }
+            sink.complete(Ok(()));
+            Ok(Box::new(()))
+        }
+    }
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(result) => result,
+            Poll::Pending => panic!("file fixture did not synchronously deliver its chunks"),
+        }
+    }
+
+    let project = copy_project()?;
+    let report = cook_project(project.path(), ProjectTrust::Untrusted, || false, |_| {})?;
+    let state = report.archive.parent().unwrap();
+    let segmented = report
+        .segmented
+        .as_ref()
+        .expect("Cook publishes both asset entry points");
+    assert_eq!(report.archive, state.join("game.npak"));
+    assert_eq!(report.bytes, fs::metadata(&report.archive)?.len());
+    assert_eq!(segmented.manifest, state.join(ASSET_BUILD_MANIFEST));
+    assert_eq!(segmented.packs, state.join("packs"));
+    let manifest = AssetBuildManifest::decode(&fs::read(&segmented.manifest)?)?;
+    let hud = AssetProductRef::primary(crate::presentation::hud::VAULT_UI.parse()?);
+    let room = AssetProductRef::primary(VAULT_SCENE.parse()?);
+    let music = AssetProductRef::primary("0193f300-657f-7000-8000-000000000002".parse()?);
+    assert_eq!(manifest.index()[&hud].segment, SegmentId::BOOT);
+    assert_eq!(manifest.index()[&room].segment, SegmentId::BOOT);
+    let music_segment = manifest.index()[&music].segment;
+    assert_ne!(music_segment, SegmentId::BOOT);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let backend = SegmentedAssetBackend::new(
+        manifest,
+        PackFiles {
+            root: state.into(),
+            requests: requests.clone(),
+        },
+        SegmentBudgetConfig::default(),
+    );
+    let source = RuntimeAssetSource::new(backend.clone());
+    let cancel = SegmentCancellation::default();
+    ready(backend.request_segment(SegmentId::BOOT, &cancel))?;
+    let bytes = source
+        .backend()
+        .read_resident(hud, Some(NpakEntryKind::FretBundle))?
+        .bytes;
+    assert!(bytes.starts_with(b"NFRD"));
+    nara::ui::load_fret_blueprint(&FretDocumentAsset::from_cooked(&bytes)?)?;
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::headless())?
+        .set_asset_source(source.clone())?;
+    for (template, surface) in [
+        (
+            "VaultHud",
+            nara::ui::UiSurfaceMode::ScreenOverlay {
+                target: RenderTarget::PrimaryWindow,
+            },
+        ),
+        ("GateTerminal", crate::presentation::hud::terminal_surface()),
+    ] {
+        let id = nara::ui::mount_ui_asset(app.world_mut()?, hud, template, surface)?;
+        assert!(
+            app.world()
+                .non_send::<nara::ui::Ui>()
+                .document(id)
+                .is_some()
+        );
+    }
+    assert!(matches!(
+        source.backend().read_resident(music, None),
+        Err(AssetLoadError::NotResident { .. })
+    ));
+    assert_eq!(*requests.lock().unwrap(), [SegmentId::BOOT]);
+    ready(source.request_product(music, &cancel))?;
+    let bytes = source
+        .backend()
+        .read_resident(music, Some(NpakEntryKind::Raw))?
+        .bytes;
+    assert_eq!(
+        AudioStream::from_bytes(bytes)?.format(),
+        AudioStreamFormat::Vorbis
+    );
+    assert_eq!(*requests.lock().unwrap(), [SegmentId::BOOT, music_segment]);
+    Ok(())
+}
+
+#[test]
 fn snapshot_mount_imports_project_products_without_an_archive() -> GameResult<()> {
     let temporary = copy_project()?;
     let root = temporary.path();

@@ -23,7 +23,8 @@ use nara_asset::{cook::register_png_importer, register_raw_importer};
 
 use crate::{GameResult, drone::VAULT_NAV, simulation::VAULT_SCENE};
 
-pub(super) fn run(app: App) -> GameResult<()> {
+pub(super) fn run(mut app: App) -> GameResult<()> {
+    app.add_plugin(nara_asset::watch::ProjectImportWatchPlugin)?;
     run_supervised_play(
         app,
         Box::new(DesktopPresentationDriver::default()),
@@ -153,6 +154,7 @@ fn open_project_assets(project: &Path) -> GameResult<RuntimeAssetSource> {
     nara_import_baozi::register(&mut importers)?;
     register_png_importer(&mut importers)?;
     register_audio_importer(&mut importers)?;
+    nara::ui::authoring::register_fret_importers(&mut importers)?;
     register_raw_importer(&mut importers)?;
     Ok(
         RuntimeAssetSource::from_project_dir_with_importers_and_cache(

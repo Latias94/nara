@@ -17,7 +17,7 @@ the gate to the exit.
 ## Play from the repository
 
 From the repository root, cook the vault lighting scene, its work-light prefab, the authored GLB,
-navigation, and audio before running the game.
+navigation, audio, and the Fret HUD and terminal before running the game.
 
 ```text
 cargo run --locked -p nara_project --features baozi-importer -- cook reference-game-3d --trusted
@@ -33,7 +33,7 @@ the binary in an export directory.
 
 The editor launches the default development build with `--editor-play <snapshot.scene.ron>`.
 Snapshot Play cooks the edited scene, expands project prefabs, and bakes navigation against the
-snapshot. Models, textures, and audio load directly from `assets/`, so new files with sidecars
+snapshot. Models, textures, audio, and Fret UI load through the importers from `assets/`, so new files with sidecars
 are available on the next launch without an archive.
 
 The game searches for a project in `NARA_PROJECT_ROOT`, the snapshot's parent directories,
@@ -51,6 +51,12 @@ cargo run --locked -p nara_project --features baozi-importer -- export reference
 
 Run `relay-vault` (`relay-vault.exe` on Windows) from the export directory. The binary loads
 `game.npak` beside itself. The export uses cooked products and the standalone runtime.
+
+For WebGPU, add `--target web` to the export command and serve the output over HTTPS or localhost.
+The browser fetches `assets.namf`, then streams the content-addressed boot pack containing the
+initial scene and the cooked `NFRD` HUD and terminal. The game requests the remaining startup
+products by ID and fetches the idle music segment separately. Plain HTTP GET works without Range
+support or cross-origin isolation.
 
 - `--verify-replay` records the complete fixed-step route and verifies it in a fresh simulation.
 - `--verify-3d` drives Idle, Run, and Jump, verifies the visor morph and footstep markers, and

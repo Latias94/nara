@@ -9,27 +9,26 @@ use nara::prelude::{
 const ENTRY_SCENE: &str = "{entry_scene}";
 
 #[cfg(target_arch = "wasm32")]
-fn main() {
-    match build_app() {
-        Ok(mut app) => {
-            // The Winit runner reports failures once it owns the app.
-            let _ = app.run();
-        }
-        Err(error) => nara::window::report_web_error(&error.to_string()),
+fn main() {}
+
+#[cfg(target_arch = "wasm32")]
+use nara::asset::web::{wasm_bindgen, wasm_bindgen_futures};
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
+    async {
+        RuntimeAssetSource::preload_web(nara::asset::SegmentBudgetConfig::default()).await?;
+        let source = RuntimeAssetSource::from_web_preload()?.ok_or("missing prepared boot pack")?;
+        build_app(source)?.run()?;
+        Ok::<(), Box<dyn Error>>(())
     }
+    .await
+    .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
-    build_app()?.run()?;
-    Ok(())
-}
-
-fn build_app() -> Result<App, Box<dyn Error>> {
-    #[cfg(target_arch = "wasm32")]
-    let source = RuntimeAssetSource::from_web_preload()?.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "game.npak was not preloaded")
-    })?;
     #[cfg(all(not(target_arch = "wasm32"), feature = "source"))]
     let source = RuntimeAssetSource::from_project_dir(std::env::current_dir()?, "assets")?;
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "source")))]
@@ -39,6 +38,11 @@ fn build_app() -> Result<App, Box<dyn Error>> {
             .map_err(|error| format!("could not open {}: {error}", path.display()))?
     };
 
+    build_app(source)?.run()?;
+    Ok(())
+}
+
+fn build_app(source: RuntimeAssetSource) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")))?;
     app.set_asset_source(source)?;

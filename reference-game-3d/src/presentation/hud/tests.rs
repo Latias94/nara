@@ -130,3 +130,95 @@ fn terminal_button_only_queues_key_f_while_charged_and_unpaused() {
         }
     }
 }
+
+#[cfg(feature = "editor-play")]
+#[test]
+fn republished_bundle_patches_both_surfaces_and_preserves_focus() {
+    use nara::{asset::watch::ProjectImportWatchPlugin, ui::core::NodeKind};
+    use std::{fs, time::Instant};
+
+    let project = tempfile::tempdir().unwrap();
+    let assets = project.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    let file = assets.join("vault.fret");
+    let original = include_str!("../../../assets/vault.fret");
+    fs::write(&file, original).unwrap();
+    fs::write(
+        assets.join("vault.fret.meta"),
+        include_bytes!("../../../assets/vault.fret.meta"),
+    )
+    .unwrap();
+    let mut importers = nara::asset::ImporterRegistry::new();
+    nara::ui::authoring::register_fret_importers(&mut importers).unwrap();
+    let source = RuntimeAssetSource::from_project_dir_with_importers(
+        project.path(),
+        "assets",
+        importers,
+        "development",
+    )
+    .unwrap();
+    let mut app =
+        crate::simulation::headless_app(&crate::test_support::cooked_room().unwrap()).unwrap();
+    app.set_asset_source(source)
+        .unwrap()
+        .add_plugin(ProjectImportWatchPlugin)
+        .unwrap();
+    install(&mut app, RenderTarget::PrimaryWindow).unwrap();
+    app.world_mut().unwrap().resource_mut::<Run>().phase = Phase::ChargeGate;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let mounted = app.world().resource::<VaultUi>();
+    let (hud, terminal) = (mounted.hud.unwrap(), mounted.terminal);
+    let focus = {
+        let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut document = ui.document_mut(terminal).unwrap();
+        document
+            .prepare(ViewportMetrics::new([320.0, 160.0]), 1.0, 0.0)
+            .unwrap();
+        let focus = authored_node(document.tree(), document.root(), TERMINAL_BUTTON).unwrap();
+        document.set_focus(Some(focus));
+        assert_eq!(document.tree().focused(), Some(focus));
+        focus
+    };
+    fs::write(
+        &file,
+        original
+            .replace(
+                "value=\"RELAY VAULT\"",
+                "id=\"hud-republished\" value=\"RELAY VAULT\"",
+            )
+            .replace(
+                "value=\"RELAY GATE\"",
+                "id=\"terminal-republished\" value=\"RELAY GATE\"",
+            ),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let updated = {
+            let ui = app.world().non_send::<Ui>();
+            [(hud, "hud-republished"), (terminal, "terminal-republished")]
+                .into_iter()
+                .all(|(id, key)| {
+                    let document = ui.document(id).unwrap();
+                    authored_node(document.tree(), document.root(), key).is_some_and(|node| {
+                        matches!(document.tree().kind(node), Some(NodeKind::Text(_)))
+                    })
+                })
+        };
+        if updated {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both mounted surfaces must patch in place"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ui = app.world().non_send::<Ui>();
+    let document = ui.document(terminal).unwrap();
+    assert_eq!(document.tree().focused(), Some(focus));
+    assert_eq!(document.tree().key(focus), Some(TERMINAL_BUTTON));
+    let mounted = app.world().resource::<VaultUi>();
+    assert_eq!((mounted.hud, mounted.terminal), (Some(hud), terminal));
+}

@@ -47,6 +47,11 @@ pub enum AssetLoadError {
     },
     #[error("the runtime source does not contain asset product '{reference}'")]
     NotFound { reference: AssetProductRef },
+    #[error("asset product '{reference}' is not resident; request it before loading")]
+    NotResident { reference: AssetProductRef },
+    #[cfg(feature = "cooked")]
+    #[error(transparent)]
+    Segment(#[from] crate::SegmentError),
     #[cfg(feature = "authoring")]
     #[error("could not import asset product '{reference}': {source}")]
     ImportProduct {
@@ -86,6 +91,23 @@ pub enum AssetLoadError {
 }
 
 impl AssetLoadError {
+    fn from_loader(reference: AssetProductRef, source: impl Error + Send + Sync + 'static) -> Self {
+        let mut cause: &(dyn Error + 'static) = &source;
+        loop {
+            if let Some(Self::NotResident { reference }) = cause.downcast_ref::<Self>() {
+                return Self::NotResident {
+                    reference: *reference,
+                };
+            }
+            let Some(next) = cause.source() else { break };
+            cause = next;
+        }
+        Self::Decode {
+            reference,
+            source: Box::new(source),
+        }
+    }
+
     pub(crate) fn into_kind_request(self, reference: AssetProductRef) -> AssetError {
         match self {
             Self::Request(error) => error,
@@ -104,6 +126,7 @@ pub struct AssetLoadContext<'a> {
     source: &'a RuntimeAssetSource,
     dependencies: Vec<AssetProductRef>,
     active_decodes: Vec<AssetProductRef>,
+    not_resident: Option<AssetProductRef>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     staged_imports: Option<&'a mut BTreeMap<AssetId, Arc<ProjectImport>>>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -230,10 +253,7 @@ impl AssetLoadContext<'_> {
         let result = catch_asset_load(reference, || {
             loader
                 .load(&payload.bytes, self)
-                .map_err(|source| AssetLoadError::Decode {
-                    reference,
-                    source: Box::new(source),
-                })
+                .map_err(|source| self.loader_error(reference, source))
         });
         self.active_decodes.pop();
         self.reference = previous;
@@ -273,10 +293,31 @@ impl AssetLoadContext<'_> {
                 return Ok(payload);
             }
         }
-        let payload = self.source.backend().read_product(reference, expected)?;
+        let payload = self
+            .source
+            .backend()
+            .read_resident(reference, expected)
+            .inspect_err(|error| {
+                if let AssetLoadError::NotResident { reference } = error {
+                    self.not_resident = Some(*reference);
+                }
+            })?;
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         self.observe_raw_product(reference, &payload);
         Ok(payload)
+    }
+
+    fn loader_error(
+        &self,
+        reference: AssetProductRef,
+        source: impl Error + Send + Sync + 'static,
+    ) -> AssetLoadError {
+        // Some loader error adapters erase the original cause. The context still knows which
+        // resident read failed, so a retry can keep using the parent's existing handle.
+        match self.not_resident {
+            Some(reference) => AssetLoadError::NotResident { reference },
+            None => AssetLoadError::from_loader(reference, source),
+        }
     }
 
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -355,6 +396,7 @@ fn prepare_asset_product_inner<L: AssetLoader>(
             source,
             dependencies: Vec::new(),
             active_decodes: Vec::new(),
+            not_resident: None,
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             staged_imports,
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -377,10 +419,7 @@ fn prepare_asset_product_inner<L: AssetLoader>(
         context.dependencies = payload.dependencies;
         let value = loader
             .load(&payload.bytes, &mut context)
-            .map_err(|source| AssetLoadError::Decode {
-                reference,
-                source: Box::new(source),
-            })?;
+            .map_err(|source| context.loader_error(reference, source))?;
         context.dependencies.sort_unstable();
         context.dependencies.dedup();
         Ok(PreparedAsset {
@@ -840,6 +879,23 @@ fn missing_plugin() -> PluginError {
 }
 
 impl AssetServer {
+    /// Returns an owned prefetch future without retaining a borrow of the ECS resource.
+    /// After it resolves, a normal typed load can decode and publish the resident product.
+    #[cfg(feature = "cooked")]
+    pub fn prefetch_product(
+        &self,
+        reference: AssetProductRef,
+        cancel: crate::SegmentCancellation,
+    ) -> impl std::future::Future<Output = Result<(), AssetLoadError>> + Send + use<> {
+        let source = self.runtime.source.clone();
+        async move {
+            source
+                .ok_or(AssetError::MissingRuntimeSource)?
+                .request_product(reference, &cancel)
+                .await
+        }
+    }
+
     #[must_use]
     pub fn loader_registry(&self) -> &AssetLoaderRegistry {
         &self.runtime.registry
@@ -890,7 +946,9 @@ impl AssetServer {
             .loaders
             .get(&TypeId::of::<T>())
             .ok_or(AssetError::MissingLoader(type_name::<T>()))?;
-        if check_kind && let Some(expected) = loader.0.cooked_kind() {
+        if (check_kind || source.backend().has_verified_product_kinds())
+            && let Some(expected) = loader.0.cooked_kind()
+        {
             source
                 .backend()
                 .validate_product_kind(reference, expected)?;
@@ -1416,7 +1474,13 @@ fn finish(
         publish(world, version);
         Ok(())
     });
-    if let Err(error) = &result
+    if let Err(AssetLoadError::NotResident { reference }) = &result
+        && publication_states(world).is_ok()
+    {
+        world
+            .resource_mut::<AssetStates>()
+            .defer_loading(handle, *reference);
+    } else if let Err(error) = &result
         && publication_states(world).is_ok()
     {
         world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
