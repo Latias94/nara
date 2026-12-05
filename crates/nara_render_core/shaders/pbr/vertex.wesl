@@ -16,11 +16,6 @@ struct Varyings {
     @location(6) @interpolate(flat) draw_index: u32,
 };
 
-@vertex
-fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance);
-}
-
 fn mesh_varyings(base: Vertex, vertex_index: u32, instance: u32) -> Varyings {
     let draw_index = instance_draws[instance];
     let draw = draws[draw_index];
@@ -53,8 +48,7 @@ struct ShadowVertex {
     @location(3) @interpolate(flat) draw_index: u32,
 };
 
-@vertex
-fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> ShadowVertex {
+fn shadow_vertex(base: Vertex, vertex_index: u32, instance: u32) -> ShadowVertex {
     let draw = draws[instance];
     let vertex = morph_vertex(base, vertex_index, draw.morph, false);
     let local = skin(vertex, draw) * vec4(vertex.position, 1.0);

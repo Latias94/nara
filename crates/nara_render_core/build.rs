@@ -50,8 +50,16 @@ fn build() -> Result<(), Box<dyn Error>> {
         ("DECALS", "pbr::decals"),
         ("DECALS_MSAA", "pbr::decals"),
     ] {
+        let hook = match name {
+            "SPRITE_QUAD_MATERIAL" => Some("material_fragment"),
+            "PBR_MATERIAL" => Some("material_color"),
+            _ => None,
+        };
         let mut options = compiler_options();
         options.mangler = ManglerKind::None;
+        // Strip unreachable declarations from standalone stock shaders while keeping
+        // documented helpers and constants available in custom material bases.
+        options.strip = hook.is_none();
         let capabilities = if entry == "render2d::tile_vertex" {
             let immediate = name == "TILE_VERTEX_IMMEDIATE";
             options.features.set("TILE_IMMEDIATE", immediate);
@@ -76,11 +84,6 @@ fn build() -> Result<(), Box<dyn Error>> {
         let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
         validate_wgsl(name, &wgsl, capabilities)?;
 
-        let hook = match name {
-            "SPRITE_QUAD_MATERIAL" => Some("material_fragment"),
-            "PBR_MATERIAL" => Some("material_color"),
-            _ => None,
-        };
         let wgsl = if let Some(hook) = hook {
             let declarations = &mut compiled.syntax.global_declarations;
             let count = declarations.len();

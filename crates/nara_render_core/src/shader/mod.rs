@@ -46,3 +46,116 @@ pub use self::wesl::{
 };
 #[cfg(feature = "shader-wesl")]
 pub use self::wgsl::{parse_wgsl, validate_wgsl};
+
+#[cfg(test)]
+mod tests {
+    use super::builtin;
+
+    fn assert_wgsl_float_literals_fit_f32(name: &str, wgsl: &str) {
+        let max_f32 = f64::from(f32::MAX);
+        let bytes = wgsl.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            let prev_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_ident && bytes[i].is_ascii_digit() {
+                if bytes[i] == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X') {
+                    i += 2;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_hexdigit()
+                            || matches!(
+                                bytes[i],
+                                b'.' | b'p' | b'P' | b'+' | b'-' | b'f' | b'h' | b'u' | b'i'
+                            ))
+                    {
+                        i += 1;
+                    }
+                    continue;
+                }
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let mut is_float = false;
+                if i < bytes.len() && bytes[i] == b'.' {
+                    is_float = true;
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                    is_float = true;
+                    i += 1;
+                    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                        i += 1;
+                    }
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                let end = i;
+                if i < bytes.len() && matches!(bytes[i], b'f' | b'h' | b'u' | b'i') {
+                    i += 1;
+                }
+                if is_float {
+                    let literal = &wgsl[start..end];
+                    let value: f64 = literal.parse().unwrap_or_else(|error| {
+                        panic!("{name}: failed to parse WGSL float literal {literal:?}: {error}")
+                    });
+                    assert!(
+                        value.is_finite() && value.abs() <= max_f32,
+                        "{name}: WGSL float literal {literal:?} exceeds strict f32::MAX ({max_f32:e})"
+                    );
+                }
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn builtin_shaders_keep_float_literals_within_strict_wgsl_f32_range() {
+        for (name, wgsl) in [
+            ("CANVAS", builtin::CANVAS),
+            ("POST_PROCESS", builtin::POST_PROCESS),
+            ("POST_EFFECTS", builtin::POST_EFFECTS),
+            ("DEBUG_LINES", builtin::DEBUG_LINES),
+            ("EDITOR_GIZMO", builtin::EDITOR_GIZMO),
+            ("LIGHTING_2D", builtin::LIGHTING_2D),
+            ("SPRITE_QUAD", builtin::SPRITE_QUAD),
+            ("SPRITE_QUAD_MATERIAL", builtin::SPRITE_QUAD_MATERIAL),
+            ("TILE_VERTEX_UNIFORM", builtin::TILE_VERTEX_UNIFORM),
+            ("TILE_VERTEX_IMMEDIATE", builtin::TILE_VERTEX_IMMEDIATE),
+            ("PBR", builtin::PBR),
+            ("PBR_MATERIAL", builtin::PBR_MATERIAL),
+            ("IBL_BAKE", builtin::IBL_BAKE),
+            ("MSAA_DEPTH", builtin::MSAA_DEPTH),
+            ("GTAO", builtin::GTAO),
+            ("PBR_VFX", builtin::PBR_VFX),
+            ("PBR_VFX_MSAA", builtin::PBR_VFX_MSAA),
+            ("DECALS", builtin::DECALS),
+            ("DECALS_MSAA", builtin::DECALS_MSAA),
+        ] {
+            assert_wgsl_float_literals_fit_f32(name, wgsl);
+        }
+        assert!(
+            !builtin::IBL_BAKE.contains("fn unit("),
+            "standalone IBL_BAKE shader should strip unused core::math::unit"
+        );
+    }
+}

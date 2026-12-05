@@ -1,7 +1,7 @@
 import package::core::math::unit;
 import package::pbr::bindings::{
-    MATERIAL_UNLIT, SHADING_AMBIENT_OCCLUSION, SHADING_LIT, SHADING_NORMALS, SHADING_UNLIT, SurfaceData, base_image,
-    base_sampler, draws, emissive_image, emissive_sampler, lights, metal_rough_image,
+    MATERIAL_UNLIT, SHADING_AMBIENT_OCCLUSION, SHADING_LIT, SHADING_NORMALS, SHADING_UNLIT, SurfaceData, Vertex,
+    base_image, base_sampler, draws, emissive_image, emissive_sampler, lights, metal_rough_image,
     metal_rough_sampler, normal_image, normal_sampler, occlusion_image, occlusion_sampler,
     surfaces, view,
 };
@@ -17,8 +17,17 @@ import package::pbr::ibl::{brdf_lookup, diffuse_environment, environment, enviro
 import package::pbr::layers::{coat_layer, direct_sheen, sheen_layer};
 import package::pbr::reflections::reflection_data;
 import package::pbr::shadows::{directional_shadow, local_shadow, shadow_rotation};
-// The stock module retains both vertex entry points under their original names.
-import package::pbr::vertex::{ShadowVertex, Varyings, vs_mesh, vs_shadow};
+import package::pbr::vertex::{ShadowVertex, Varyings, mesh_varyings, shadow_vertex};
+
+@vertex
+fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
+    return mesh_varyings(base, vertex_index, instance);
+}
+
+@vertex
+fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> ShadowVertex {
+    return shadow_vertex(base, vertex_index, instance);
+}
 
 @group(0) @binding(14) var ambient_visibility: texture_2d<f32>;
 

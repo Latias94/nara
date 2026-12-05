@@ -344,6 +344,7 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
                 );
                 if frame + 1 < frames {
                     wait(context.device(), Some(report.submission));
+                    renderer.poll_gpu().unwrap();
                     // Keep the first working set leased even if its producer finishes before
                     // the next render polls WGPU.
                     let mut work = WgpuNativeWorkStats::default();
@@ -379,6 +380,7 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
             }
             drop(intermediate_leases);
             wait(context.device(), None);
+            renderer.poll_gpu().unwrap();
             assert_eq!(
                 renderer.texture_cache_stats().idle,
                 frames * 4,
@@ -438,6 +440,7 @@ fn post_process_preserves_canvas_and_leased_image_targets() {
         )
     };
     assert_eq!(read_output(&output), pixels);
+    renderer.poll_gpu().unwrap();
     assert_eq!(renderer.texture_cache_stats().idle, 1);
 
     let plain = frame(false).1;
@@ -446,6 +449,7 @@ fn post_process_preserves_canvas_and_leased_image_targets() {
         held.push(renderer.render_to_image(&World::new(), &plain).unwrap().0);
     }
     wait(context.device(), None);
+    renderer.poll_gpu().unwrap();
     let cache = renderer.texture_cache_stats();
     assert!(matches!(
         renderer.render_to_image(&World::new(), &effects),
@@ -517,6 +521,7 @@ impl ReadbackTarget {
             &self.texture,
             self.extent,
         );
+        renderer.poll_gpu().unwrap();
         if format == wgpu::TextureFormat::Bgra8UnormSrgb {
             for pixel in &mut pixels {
                 pixel.swap(0, 2);

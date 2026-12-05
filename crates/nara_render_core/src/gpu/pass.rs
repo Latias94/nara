@@ -603,8 +603,10 @@ impl GpuFrameResources {
         context: &GpuContext,
         owner: &super::work::GpuBoundary<'_>,
         submission: Option<&super::GpuSubmission>,
+        upload_retirement: Option<&super::GpuSubmission>,
     ) {
-        self.uploads.end_frame(context, owner, submission);
+        self.uploads
+            .end_frame(context, owner, submission.or(upload_retirement));
         if submission.is_none() {
             for lease in &self.transients {
                 lease.discard();

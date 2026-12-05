@@ -235,6 +235,9 @@ impl Renderer {
 
     /// Sets the shared pool's budget for retaining idle attachments.
     pub fn set_idle_texture_budget_bytes(&mut self, budget_bytes: u64) {
+        if let Ok(owner) = self.context.owner() {
+            let _ = self.context.collect(&owner);
+        }
         self.resources.textures.set_idle_budget_bytes(budget_bytes);
     }
 
@@ -792,10 +795,14 @@ impl Renderer {
                 });
                 Ok(())
             });
+        let mut retired_submission = None;
         let rendered = (|| {
-            let retire_writes = || {
+            let mut retire_writes = || {
                 if work.issued_buffer_write_calls != 0 || work.issued_texture_write_calls != 0 {
-                    let _ = context.submit_owned(&owner, [], Vec::new());
+                    retired_submission = context
+                        .submit_owned(&owner, [], Vec::new())
+                        .ok()
+                        .map(|(ticket, _)| ticket);
                 }
             };
             if let Err(error) = encoded {
@@ -841,6 +848,7 @@ impl Renderer {
             &context,
             &owner,
             rendered.as_ref().ok().map(|report| &report.ticket),
+            retired_submission.as_ref(),
         );
         if rendered.is_err() {
             self.passes.abort_frame();

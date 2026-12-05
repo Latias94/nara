@@ -330,11 +330,13 @@ fn output_waits_for_both_queue_and_import_owner_then_reuses_texture() {
     drop(early);
     assert_eq!(renderer.texture_cache_stats().idle, 0);
     wait(context.device(), Some(early_report.submission));
+    renderer.poll_gpu().unwrap();
     assert_eq!(renderer.texture_cache_stats().idle, 1);
     let (output, initial) = renderer.render_to_image(&World::new(), &input).unwrap();
     let texture = output.native_texture().unwrap().clone();
     let imported = Arc::new(output);
     wait(context.device(), Some(initial.submission));
+    renderer.poll_gpu().unwrap();
     assert_eq!(renderer.texture_cache_stats().idle, 0);
     let (next, _) = renderer.render_to_image(&World::new(), &input).unwrap();
     assert_ne!(next.native_texture(), Some(&texture));

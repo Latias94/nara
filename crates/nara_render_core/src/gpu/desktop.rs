@@ -719,17 +719,21 @@ impl DesktopPresentationDriver {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             let surfaces = std::mem::take(&mut self.surfaces);
-            let wake = self.wake.clone();
-            let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            self.surface_retirement = Some(retired.clone());
-            super::work::retire_on_worker_with(move || {
-                drop(surfaces);
-                retired.store(true, std::sync::atomic::Ordering::Release);
-                if let Some(wake) = wake {
-                    let _ = wake.notify();
-                }
-                drop(context);
-            });
+            if surfaces.values().any(|slot| slot.surface.is_some()) {
+                let wake = self.wake.clone();
+                let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.surface_retirement = Some(retired.clone());
+                super::work::retire_on_worker_with(move || {
+                    drop(surfaces);
+                    retired.store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(wake) = wake {
+                        let _ = wake.notify();
+                    }
+                    drop(context);
+                });
+            } else {
+                super::work::retire_on_worker(context);
+            }
         }
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
