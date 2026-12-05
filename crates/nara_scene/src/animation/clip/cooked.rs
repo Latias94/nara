@@ -130,7 +130,7 @@ const MODES: [PropertyPlaybackMode; 3] = [
     PropertyPlaybackMode::PingPong,
 ];
 
-const EASINGS: [Easing; 11] = [
+const EASINGS: [Easing; 23] = [
     Easing::Step,
     Easing::Linear,
     Easing::QuadIn,
@@ -142,6 +142,18 @@ const EASINGS: [Easing; 11] = [
     Easing::SineIn,
     Easing::SineOut,
     Easing::SineInOut,
+    Easing::ExpoIn,
+    Easing::ExpoOut,
+    Easing::ExpoInOut,
+    Easing::BackIn,
+    Easing::BackOut,
+    Easing::BackInOut,
+    Easing::ElasticIn,
+    Easing::ElasticOut,
+    Easing::ElasticInOut,
+    Easing::BounceIn,
+    Easing::BounceOut,
+    Easing::BounceInOut,
 ];
 
 #[derive(Clone, Copy)]

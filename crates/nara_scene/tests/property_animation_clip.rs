@@ -489,7 +489,7 @@ fn npan_rejects_truncation_unknown_tags_and_invalid_extents() {
         (38, 9),
         (39, 2),
         (42, 2),
-        (52, 11),
+        (52, 23),
         (53, 2),
         (54, 10),
     ];

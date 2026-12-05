@@ -170,6 +170,23 @@ impl Playback {
         }
     }
 
+    pub(super) fn seek(&mut self, time: Duration) {
+        match self {
+            Self::Single(state) => {
+                state.elapsed = time;
+                state.sampled = false;
+                state.completed = false;
+            }
+            Self::Blended(blend) => {
+                for clip in &mut blend.clips {
+                    clip.state.elapsed = time;
+                    clip.state.sampled = false;
+                    clip.state.completed = false;
+                }
+            }
+        }
+    }
+
     const fn primary(&self) -> &ClipState {
         match self {
             Self::Single(state) => state,

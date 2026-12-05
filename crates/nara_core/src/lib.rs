@@ -8,6 +8,7 @@ mod geometry;
 pub mod identity;
 pub mod limits;
 pub mod source;
+pub mod time;
 pub mod vfs;
 #[cfg(all(feature = "visual-verification", any(unix, windows)))]
 pub mod visual_verification;
@@ -20,6 +21,7 @@ pub use glam::{Affine2, Affine3A, IVec2, IVec3, Mat3, Mat4, Quat, UVec2, UVec3, 
 pub use identity::{AssetId, DocumentId, EntityUuid, UuidIdError};
 pub use limits::{ByteLimit, DepthLimit, ItemLimit, TimeLimit};
 pub use source::{SourceUniverseId, SourceUniverseIdError};
+pub use time::{Stopwatch, Timer, TimerMode};
 
 /// Linear-sRGB RGB channels with linear, unassociated alpha.
 ///
@@ -49,5 +51,36 @@ impl Color {
     /// Constructs opaque linear RGB without encoding conversion or clamping.
     pub const fn rgb(r: f32, g: f32, b: f32) -> Self {
         Self::rgba(r, g, b, 1.0)
+    }
+
+    /// Decodes 8-bit sRGB channels into linear RGB while keeping alpha linear.
+    #[must_use]
+    pub fn from_srgb_u8(r: u8, g: u8, b: u8, a: u8) -> Self {
+        fn decode(channel: u8) -> f32 {
+            let s = f32::from(channel) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        Self::rgba(decode(r), decode(g), decode(b), f32::from(a) / 255.0)
+    }
+
+    /// Returns a copy with the alpha channel replaced.
+    #[must_use]
+    pub const fn with_alpha(self, a: f32) -> Self {
+        Self { a, ..self }
+    }
+
+    /// Linearly interpolates RGBA channels in linear space.
+    #[must_use]
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            r: self.r + (other.r - self.r) * t,
+            g: self.g + (other.g - self.g) * t,
+            b: self.b + (other.b - self.b) * t,
+            a: self.a + (other.a - self.a) * t,
+        }
     }
 }

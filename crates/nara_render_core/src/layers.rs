@@ -1,0 +1,138 @@
+/// Bitmask controlling which cameras, lights, and render passes see an entity.
+///
+/// Up to 64 independent layers (`0..64`) are supported. Entities without an explicit
+/// `RenderLayers` component are treated as belonging to [`RenderLayers::DEFAULT`] (layer `0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "runtime", derive(nara_ecs::Component))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RenderLayers(u64);
+
+impl Default for RenderLayers {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl RenderLayers {
+    /// Total number of supported render layers (`0..64`).
+    pub const MAX_LAYERS: u8 = 64;
+    /// Layer `0`, used by default when an entity omits [`RenderLayers`].
+    pub const DEFAULT: Self = Self(1);
+    /// Matches every render layer.
+    pub const ALL: Self = Self(u64::MAX);
+    /// Matches no render layer.
+    pub const NONE: Self = Self(0);
+
+    /// Constructs a mask containing only `layer`. Out-of-range layer indices yield [`Self::NONE`].
+    #[must_use]
+    pub const fn layer(layer: u8) -> Self {
+        if layer < Self::MAX_LAYERS {
+            Self(1u64 << layer)
+        } else {
+            Self::NONE
+        }
+    }
+
+    /// Constructs a mask from raw layer bits.
+    #[must_use]
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    /// Constructs a mask containing all valid layer indices in `layers`.
+    #[must_use]
+    pub fn from_layers(layers: &[u8]) -> Self {
+        let mut mask = Self::NONE;
+        for &layer in layers {
+            mask = mask.with(layer);
+        }
+        mask
+    }
+
+    #[must_use]
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Returns a copy with `layer` enabled. Out-of-range indices are ignored.
+    #[must_use]
+    pub const fn with(self, layer: u8) -> Self {
+        if layer < Self::MAX_LAYERS {
+            Self(self.0 | (1u64 << layer))
+        } else {
+            self
+        }
+    }
+
+    /// Returns a copy with `layer` cleared. Out-of-range indices are ignored.
+    #[must_use]
+    pub const fn without(self, layer: u8) -> Self {
+        if layer < Self::MAX_LAYERS {
+            Self(self.0 & !(1u64 << layer))
+        } else {
+            self
+        }
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Returns `true` when both masks share at least one layer.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Returns `true` when `layer` is enabled in this mask.
+    #[must_use]
+    pub const fn contains(self, layer: u8) -> bool {
+        layer < Self::MAX_LAYERS && (self.0 & (1u64 << layer)) != 0
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Iterates enabled layer indices in ascending order.
+    pub fn iter(self) -> impl Iterator<Item = u8> {
+        let mut remaining = self.0;
+        std::iter::from_fn(move || {
+            if remaining == 0 {
+                return None;
+            }
+            let index = remaining.trailing_zeros() as u8;
+            remaining &= remaining - 1;
+            Some(index)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RenderLayers;
+
+    #[test]
+    fn layer_operations_and_iteration() {
+        let mask = RenderLayers::layer(0).with(3).with(63).with(64);
+        assert!(mask.contains(0));
+        assert!(mask.contains(3));
+        assert!(mask.contains(63));
+        assert!(!mask.contains(64));
+        assert_eq!(mask.iter().collect::<Vec<_>>(), vec![0, 3, 63]);
+
+        let other = RenderLayers::from_layers(&[2, 3]);
+        assert!(mask.intersects(other));
+        assert_eq!(mask.intersection(other), RenderLayers::layer(3));
+        assert!(!mask.without(3).intersects(other));
+        assert!(RenderLayers::NONE.is_empty());
+        assert!(RenderLayers::ALL.intersects(RenderLayers::DEFAULT));
+    }
+}

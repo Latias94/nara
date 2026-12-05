@@ -593,11 +593,163 @@ pub struct SceneSpawnOptions {
     pub skip_unregistered_dependencies: bool,
 }
 
+/// Options for additive prefab-style scene instantiation without replacing the main scene.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SceneInstantiateOptions {
+    /// Optional parent entity attached to every top-level root entity in the instantiated scene.
+    pub parent: Option<Entity>,
+    /// Optional 2D root transform composed onto top-level roots.
+    pub transform_2d: Option<crate::spatial::Transform2d>,
+    /// Optional 3D root transform composed onto top-level roots.
+    pub transform_3d: Option<crate::spatial::Transform3d>,
+    pub unknown_components: UnknownComponentPolicy,
+    pub skip_unregistered_dependencies: bool,
+}
+
+impl SceneInstantiateOptions {
+    #[must_use]
+    pub const fn with_parent(mut self, parent: Entity) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_transform_2d(mut self, transform: crate::spatial::Transform2d) -> Self {
+        self.transform_2d = Some(transform);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_transform_3d(mut self, transform: crate::spatial::Transform3d) -> Self {
+        self.transform_3d = Some(transform);
+        self
+    }
+}
+
 #[derive(Debug)]
 pub struct SceneSpawnOutcome {
     pub instance: SceneInstanceId,
     pub skipped_components: Vec<SkippedComponent>,
     pub skipped_dependencies: Vec<(AssetProductRef, NpakEntryKind)>,
+}
+
+/// Immediately loads and instantiates a scene additively (like a prefab) without unloading the
+/// main scene. Top-level scene roots receive `options.parent` and root transform offsets.
+pub fn instantiate_scene_sync(
+    world: &mut World,
+    scene_id: AssetId,
+    options: SceneInstantiateOptions,
+) -> Result<SceneSpawnOutcome, SceneError> {
+    require_plugin(world)?;
+    let handle = load_asset_sync::<SceneAsset>(world, scene_id)?;
+    let asset = resident_scene(world, scene_id, handle)?;
+    instantiate_scene_asset_sync(world, scene_id, &asset, options)
+}
+
+/// Immediately instantiates an already-resident [`SceneAsset`] additively without replacing the
+/// main scene.
+pub fn instantiate_scene_asset_sync(
+    world: &mut World,
+    scene_id: AssetId,
+    asset: &SceneAsset,
+    options: SceneInstantiateOptions,
+) -> Result<SceneSpawnOutcome, SceneError> {
+    require_plugin(world)?;
+    let scene = CookedScene::parse(asset.bytes())?;
+    let prepared = world.resource::<SceneRegistry>().prepare_with_policy(
+        &scene,
+        scene_id,
+        world.get_resource::<RuntimeAssetSource>(),
+        None,
+        options.unknown_components,
+    )?;
+    let mut skipped_dependencies = Vec::new();
+    for &reference in asset.asset_dependencies() {
+        let handle = match load_product_dependency_sync(world, reference) {
+            Err(AssetLoadError::Request(AssetError::MissingKindLoader(kind)))
+                if options.skip_unregistered_dependencies =>
+            {
+                skipped_dependencies.push((reference, kind));
+                continue;
+            }
+            result => result?,
+        };
+        if !is_runtime_asset_resident(world, handle) {
+            return Err(SceneError::DependencyNotResident {
+                scene_id,
+                reference,
+            });
+        }
+    }
+    validate_resident_dependencies(world, scene_id, &prepared)?;
+    let skipped_components = prepared.skipped_components().to_vec();
+    let instance = world
+        .resource_mut::<SceneManager>()
+        .reserve_instance(scene_id);
+    if !commit_scene(world, instance, scene_id, prepared) {
+        return Err(SceneError::ActivationCancelled { scene_id });
+    }
+    apply_instantiate_root_overrides(world, instance, options);
+    Ok(SceneSpawnOutcome {
+        instance,
+        skipped_components,
+        skipped_dependencies,
+    })
+}
+
+fn apply_instantiate_root_overrides(
+    world: &mut World,
+    instance: SceneInstanceId,
+    options: SceneInstantiateOptions,
+) {
+    if options.parent.is_none() && options.transform_2d.is_none() && options.transform_3d.is_none()
+    {
+        return;
+    }
+    let Some(entities) = world
+        .resource::<SceneManager>()
+        .entities(instance)
+        .map(|map| map.values().copied().collect::<Vec<_>>())
+    else {
+        return;
+    };
+    let roots: Vec<Entity> = entities
+        .into_iter()
+        .filter(|&entity| {
+            world
+                .get_entity(entity)
+                .is_ok_and(|entry| !entry.contains::<ChildOf>())
+        })
+        .collect();
+    let valid_parent = options
+        .parent
+        .filter(|&parent| world.get_entity(parent).is_ok());
+    for root in roots {
+        if let Some(parent) = valid_parent
+            && parent != root
+            && let Ok(mut entry) = world.get_entity_mut(root)
+        {
+            entry.insert(ChildOf(parent));
+        }
+        if let Some(offset_2d) = options.transform_2d
+            && let Ok(mut entry) = world.get_entity_mut(root)
+        {
+            let combined = entry
+                .get::<crate::spatial::Transform2d>()
+                .copied()
+                .map_or(offset_2d, |existing| offset_2d.mul_transform(existing));
+            entry.insert(combined);
+        }
+        if let Some(offset_3d) = options.transform_3d
+            && let Ok(mut entry) = world.get_entity_mut(root)
+        {
+            let combined = entry
+                .get::<crate::spatial::Transform3d>()
+                .copied()
+                .map_or(offset_3d, |existing| offset_3d.mul_transform(existing));
+            entry.insert(combined);
+        }
+    }
 }
 
 /// Synchronously activates a scene with explicit preview loading options.

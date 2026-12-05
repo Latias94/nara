@@ -1,4 +1,10 @@
-use std::{borrow::Cow, f64::consts::FRAC_PI_2, mem, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    f64::consts::{FRAC_PI_2, PI},
+    mem,
+    sync::Arc,
+    time::Duration,
+};
 
 use nara_core::{Color, EntityUuid, Quat, UuidIdError, Vec2, Vec3, Vec4};
 use nara_reflect::{
@@ -50,38 +56,115 @@ pub enum Easing {
     SineIn = 8,
     SineOut = 9,
     SineInOut = 10,
+    ExpoIn = 11,
+    ExpoOut = 12,
+    ExpoInOut = 13,
+    BackIn = 14,
+    BackOut = 15,
+    BackInOut = 16,
+    ElasticIn = 17,
+    ElasticOut = 18,
+    ElasticInOut = 19,
+    BounceIn = 20,
+    BounceOut = 21,
+    BounceInOut = 22,
 }
 
 impl Easing {
     /// Samples a curve over `0..=1`. Progress outside the interval is clamped and NaN maps to zero.
+    /// Overshoot curves (`Back*`, `Elastic*`) may return values outside `0..=1` strictly inside
+    /// `(0, 1)` while still matching `0.0` and `1.0` at the endpoints.
     #[must_use]
     pub fn sample(self, progress: f32) -> f32 {
         self.factor(f64::from(progress)) as f32
     }
 
     fn factor(self, progress: f64) -> f64 {
+        const BACK_C1: f64 = 1.70158;
+        const BACK_C2: f64 = BACK_C1 * 1.525;
+        const BACK_C3: f64 = BACK_C1 + 1.0;
+        const ELASTIC_C4: f64 = (2.0 * PI) / 3.0;
+        const ELASTIC_C5: f64 = (2.0 * PI) / 4.5;
+
+        fn bounce_out(mut x: f64) -> f64 {
+            const N1: f64 = 7.5625;
+            const D1: f64 = 2.75;
+            if x < 1.0 / D1 {
+                N1 * x * x
+            } else if x < 2.0 / D1 {
+                x -= 1.5 / D1;
+                N1 * x * x + 0.75
+            } else if x < 2.5 / D1 {
+                x -= 2.25 / D1;
+                N1 * x * x + 0.9375
+            } else {
+                x -= 2.625 / D1;
+                N1 * x * x + 0.984375
+            }
+        }
+
         if progress <= 0.0 || progress.is_nan() {
             return 0.0;
         }
         if progress >= 1.0 {
             return 1.0;
         }
-        let factor = match self {
+        match self {
             Self::Step => 0.0,
             Self::Linear => progress,
-            Self::QuadIn => progress * progress,
-            Self::QuadOut => progress * (2.0 - progress),
-            Self::QuadInOut if progress < 0.5 => 2.0 * progress * progress,
-            Self::QuadInOut => 1.0 - 2.0 * (1.0 - progress).powi(2),
-            Self::CubicIn => progress.powi(3),
-            Self::CubicOut => progress * (progress * (progress - 3.0) + 3.0),
-            Self::CubicInOut if progress < 0.5 => 4.0 * progress.powi(3),
-            Self::CubicInOut => 1.0 - 4.0 * (1.0 - progress).powi(3),
-            Self::SineIn => 2.0 * (0.5 * FRAC_PI_2 * progress).sin().powi(2),
-            Self::SineOut => (FRAC_PI_2 * progress).sin(),
-            Self::SineInOut => (FRAC_PI_2 * progress).sin().powi(2),
-        };
-        factor.min(1.0)
+            Self::QuadIn => (progress * progress).min(1.0),
+            Self::QuadOut => (progress * (2.0 - progress)).min(1.0),
+            Self::QuadInOut if progress < 0.5 => (2.0 * progress * progress).min(1.0),
+            Self::QuadInOut => (1.0 - 2.0 * (1.0 - progress).powi(2)).min(1.0),
+            Self::CubicIn => progress.powi(3).min(1.0),
+            Self::CubicOut => (progress * (progress * (progress - 3.0) + 3.0)).min(1.0),
+            Self::CubicInOut if progress < 0.5 => (4.0 * progress.powi(3)).min(1.0),
+            Self::CubicInOut => (1.0 - 4.0 * (1.0 - progress).powi(3)).min(1.0),
+            Self::SineIn => (2.0 * (0.5 * FRAC_PI_2 * progress).sin().powi(2)).min(1.0),
+            Self::SineOut => (FRAC_PI_2 * progress).sin().min(1.0),
+            Self::SineInOut => (FRAC_PI_2 * progress).sin().powi(2).min(1.0),
+            Self::ExpoIn => 2.0_f64.powf(10.0 * progress - 10.0).min(1.0),
+            Self::ExpoOut => (1.0 - 2.0_f64.powf(-10.0 * progress)).min(1.0),
+            Self::ExpoInOut if progress < 0.5 => {
+                (0.5 * 2.0_f64.powf(20.0 * progress - 10.0)).min(1.0)
+            }
+            Self::ExpoInOut => (1.0 - 0.5 * 2.0_f64.powf(-20.0 * progress + 10.0)).min(1.0),
+            Self::BackIn => BACK_C3 * progress.powi(3) - BACK_C1 * progress.powi(2),
+            Self::BackOut => {
+                let p = progress - 1.0;
+                1.0 + BACK_C3 * p.powi(3) + BACK_C1 * p.powi(2)
+            }
+            Self::BackInOut if progress < 0.5 => {
+                let p = 2.0 * progress;
+                0.5 * (p * p * ((BACK_C2 + 1.0) * p - BACK_C2))
+            }
+            Self::BackInOut => {
+                let p = 2.0 * progress - 2.0;
+                0.5 * (p * p * ((BACK_C2 + 1.0) * p + BACK_C2) + 2.0)
+            }
+            Self::ElasticIn => {
+                -2.0_f64.powf(10.0 * progress - 10.0)
+                    * ((progress * 10.0 - 10.75) * ELASTIC_C4).sin()
+            }
+            Self::ElasticOut => {
+                2.0_f64.powf(-10.0 * progress) * ((progress * 10.0 - 0.75) * ELASTIC_C4).sin() + 1.0
+            }
+            Self::ElasticInOut if progress < 0.5 => {
+                -0.5 * 2.0_f64.powf(20.0 * progress - 10.0)
+                    * ((20.0 * progress - 11.125) * ELASTIC_C5).sin()
+            }
+            Self::ElasticInOut => {
+                0.5 * 2.0_f64.powf(-20.0 * progress + 10.0)
+                    * ((20.0 * progress - 11.125) * ELASTIC_C5).sin()
+                    + 1.0
+            }
+            Self::BounceIn => (1.0 - bounce_out(1.0 - progress)).clamp(0.0, 1.0),
+            Self::BounceOut => bounce_out(progress).clamp(0.0, 1.0),
+            Self::BounceInOut if progress < 0.5 => {
+                (0.5 * (1.0 - bounce_out(1.0 - 2.0 * progress))).clamp(0.0, 1.0)
+            }
+            Self::BounceInOut => (0.5 * (1.0 + bounce_out(2.0 * progress - 1.0))).clamp(0.0, 1.0),
+        }
     }
 }
 
@@ -111,6 +194,19 @@ impl KeyframeValue {
             return Cow::Borrowed(self);
         }
         if progress >= 1.0 {
+            return Cow::Borrowed(end);
+        }
+        self.interpolate_between(end, f64::from(progress))
+    }
+
+    /// Interpolates without clamping `progress` to `0..=1`, preserving overshoot for `Back*` and
+    /// `Elastic*` easings. Non-finite progress selects the start value.
+    #[must_use]
+    pub fn interpolate_unclamped<'a>(&'a self, end: &'a Self, progress: f32) -> Cow<'a, Self> {
+        if !progress.is_finite() || progress == 0.0 {
+            return Cow::Borrowed(self);
+        }
+        if progress == 1.0 {
             return Cow::Borrowed(end);
         }
         self.interpolate_between(end, f64::from(progress))

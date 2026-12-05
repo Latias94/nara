@@ -27,8 +27,9 @@ use crate::{
 
 use crate::cooked::UnknownComponentPolicy;
 pub use manager::{
-    LiveEntityAddress, SceneError, SceneEvent, SceneInstanceId, SceneLoadProgress, SceneLoadState,
-    SceneManager, SceneMember, ScenePreloadId, SceneSpawnOptions, SceneSpawnOutcome,
+    LiveEntityAddress, SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions,
+    SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePreloadId,
+    SceneSpawnOptions, SceneSpawnOutcome, instantiate_scene_asset_sync, instantiate_scene_sync,
     switch_scene_asset_sync, switch_scene_asset_sync_with_options, switch_scene_sync,
 };
 pub use tilemap::{ResolveTilemapAssets, TilemapAsset};

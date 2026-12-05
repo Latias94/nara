@@ -10,18 +10,21 @@ pub mod components;
 pub mod cook;
 #[cfg(feature = "cooked")]
 pub mod cooked;
+mod lifecycle;
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "save")]
 pub mod save;
 pub mod spatial;
 
+pub use lifecycle::{DespawnAfter, Tags};
 #[cfg(feature = "runtime")]
 pub use runtime::{
     LiveEntityAddress, RegisterSceneComponent, ResolveTilemapAssets, SCENE_PLUGIN_ID, SceneAsset,
-    SceneAssetError, SceneAssetLoader, SceneError, SceneEvent, SceneInstanceId, SceneLoadProgress,
-    SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePreloadId, SceneRegistry,
-    SceneSpawnOptions, SceneSpawnOutcome, SceneUpdateSet, TilemapAsset, bridge,
+    SceneAssetError, SceneAssetLoader, SceneError, SceneEvent, SceneInstanceId,
+    SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager, SceneMember,
+    ScenePlugin, ScenePreloadId, SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome,
+    SceneUpdateSet, TilemapAsset, bridge, instantiate_scene_asset_sync, instantiate_scene_sync,
     register_scene_dependency_validator, switch_scene_asset_sync,
     switch_scene_asset_sync_with_options, switch_scene_sync,
 };

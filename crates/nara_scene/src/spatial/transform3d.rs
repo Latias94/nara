@@ -42,15 +42,60 @@ impl Transform3d {
         }
     }
 
+    #[must_use]
+    pub const fn from_xyz(x: f32, y: f32, z: f32) -> Self {
+        Self::from_translation(Vec3::new(x, y, z))
+    }
+
+    #[must_use]
+    pub const fn from_rotation(rotation: Quat) -> Self {
+        Self {
+            rotation,
+            ..Self::IDENTITY
+        }
+    }
+
+    #[must_use]
+    pub const fn from_scale(scale: Vec3) -> Self {
+        Self {
+            scale,
+            ..Self::IDENTITY
+        }
+    }
+
+    #[must_use]
+    pub const fn with_translation(mut self, translation: Vec3) -> Self {
+        self.translation = translation;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_rotation(mut self, rotation: Quat) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_scale(mut self, scale: Vec3) -> Self {
+        self.scale = scale;
+        self
+    }
+
     /// Builds a unit-scale pose with local `-Z` facing `target`, using `up` to set the roll.
     /// Returns `None` for non-finite inputs, a degenerate direction, or an invalid or nearly
     /// parallel up vector.
     #[must_use]
     pub fn looking_at(translation: Vec3, target: Vec3, up: Vec3) -> Option<Self> {
-        if !translation.is_finite() || !target.is_finite() || !up.is_finite() {
+        Self::looking_to(translation, target - translation, up)
+    }
+
+    /// Builds a unit-scale pose with local `-Z` aligned to `direction`, using `up` to set roll.
+    #[must_use]
+    pub fn looking_to(translation: Vec3, direction: Vec3, up: Vec3) -> Option<Self> {
+        if !translation.is_finite() || !direction.is_finite() || !up.is_finite() {
             return None;
         }
-        let direction = (target.as_dvec3() - translation.as_dvec3()).try_normalize()?;
+        let direction = direction.as_dvec3().try_normalize()?;
         let up = up.as_dvec3().try_normalize()?;
         let right = direction.cross(up);
         if right.length_squared() <= f64::from(f32::EPSILON) {
@@ -64,6 +109,128 @@ impl Transform3d {
             rotation: Quat::from_mat3(&basis).normalize(),
             ..Self::IDENTITY
         })
+    }
+
+    /// Rotates this transform in place so local `-Z` faces `target`. Returns `false` if inputs are
+    /// degenerate or nearly parallel to `up`.
+    pub fn look_at(&mut self, target: Vec3, up: Vec3) -> bool {
+        self.look_to(target - self.translation, up)
+    }
+
+    /// Rotates this transform in place so local `-Z` points along `direction`.
+    pub fn look_to(&mut self, direction: Vec3, up: Vec3) -> bool {
+        let Some(oriented) = Self::looking_to(self.translation, direction, up) else {
+            return false;
+        };
+        self.rotation = oriented.rotation;
+        true
+    }
+
+    #[must_use]
+    pub fn local_x(&self) -> Vec3 {
+        self.orientation() * Vec3::X
+    }
+
+    #[must_use]
+    pub fn local_y(&self) -> Vec3 {
+        self.orientation() * Vec3::Y
+    }
+
+    #[must_use]
+    pub fn local_z(&self) -> Vec3 {
+        self.orientation() * Vec3::Z
+    }
+
+    #[must_use]
+    pub fn right(&self) -> Vec3 {
+        self.local_x()
+    }
+
+    #[must_use]
+    pub fn left(&self) -> Vec3 {
+        -self.local_x()
+    }
+
+    #[must_use]
+    pub fn up(&self) -> Vec3 {
+        self.local_y()
+    }
+
+    #[must_use]
+    pub fn down(&self) -> Vec3 {
+        -self.local_y()
+    }
+
+    #[must_use]
+    pub fn back(&self) -> Vec3 {
+        self.local_z()
+    }
+
+    #[must_use]
+    pub fn forward(&self) -> Vec3 {
+        -self.local_z()
+    }
+
+    /// Applies an extrinsic rotation around world axes.
+    pub fn rotate(&mut self, rotation: Quat) {
+        self.rotation = (rotation * self.orientation()).normalize();
+    }
+
+    pub fn rotate_x(&mut self, angle: f32) {
+        self.rotate(Quat::from_rotation_x(angle));
+    }
+
+    pub fn rotate_y(&mut self, angle: f32) {
+        self.rotate(Quat::from_rotation_y(angle));
+    }
+
+    pub fn rotate_z(&mut self, angle: f32) {
+        self.rotate(Quat::from_rotation_z(angle));
+    }
+
+    /// Applies an intrinsic rotation around this transform's local axes.
+    pub fn rotate_local(&mut self, rotation: Quat) {
+        self.rotation = (self.orientation() * rotation).normalize();
+    }
+
+    pub fn rotate_local_x(&mut self, angle: f32) {
+        self.rotate_local(Quat::from_rotation_x(angle));
+    }
+
+    pub fn rotate_local_y(&mut self, angle: f32) {
+        self.rotate_local(Quat::from_rotation_y(angle));
+    }
+
+    pub fn rotate_local_z(&mut self, angle: f32) {
+        self.rotate_local(Quat::from_rotation_z(angle));
+    }
+
+    /// Rotates both position and orientation around an external pivot `point`.
+    pub fn rotate_around(&mut self, point: Vec3, rotation: Quat) {
+        self.translation = point + rotation * (self.translation - point);
+        self.rotate(rotation);
+    }
+
+    /// Orbits position around `point` without changing orientation.
+    pub fn translate_around(&mut self, point: Vec3, rotation: Quat) {
+        self.translation = point + rotation * (self.translation - point);
+    }
+
+    #[must_use]
+    pub fn transform_point(&self, point: Vec3) -> Vec3 {
+        self.translation + self.orientation() * (self.scale * point)
+    }
+
+    #[must_use]
+    pub fn mul_transform(&self, rhs: Self) -> Self {
+        let translation = self.transform_point(rhs.translation);
+        let rotation = (self.orientation() * rhs.orientation()).normalize();
+        let scale = self.scale * rhs.scale;
+        Self {
+            translation,
+            rotation,
+            scale,
+        }
     }
 
     /// Decomposes a finite affine transform into translation, rotation, and signed scale.
@@ -121,6 +288,11 @@ impl GlobalTransform3d {
     pub const IDENTITY: Self = Self(Affine3A::IDENTITY);
 
     #[must_use]
+    pub fn from_transform(transform: Transform3d) -> Self {
+        Self(transform.affine())
+    }
+
+    #[must_use]
     pub const fn affine(&self) -> Affine3A {
         self.0
     }
@@ -133,6 +305,73 @@ impl GlobalTransform3d {
     #[must_use]
     pub fn translation(&self) -> Vec3 {
         self.0.translation.into()
+    }
+
+    #[must_use]
+    pub fn to_scale_rotation_translation(&self) -> Option<(Vec3, Quat, Vec3)> {
+        try_decompose_affine_trs(self.0)
+    }
+
+    #[must_use]
+    pub fn to_transform(&self) -> Option<Transform3d> {
+        Transform3d::try_from_affine(self.0)
+    }
+
+    /// World-space orientation, or [`Quat::IDENTITY`] if the affine matrix is sheared or singular.
+    #[must_use]
+    pub fn rotation(&self) -> Quat {
+        try_decompose_affine_trs(self.0)
+            .map(|(_, rotation, _)| rotation)
+            .unwrap_or(Quat::IDENTITY)
+    }
+
+    /// World-space scale, falling back to axis column lengths if sheared.
+    #[must_use]
+    pub fn scale(&self) -> Vec3 {
+        try_decompose_affine_trs(self.0)
+            .map(|(scale, _, _)| scale)
+            .unwrap_or_else(|| {
+                Vec3::new(
+                    self.0.matrix3.x_axis.length(),
+                    self.0.matrix3.y_axis.length(),
+                    self.0.matrix3.z_axis.length(),
+                )
+            })
+    }
+
+    #[must_use]
+    pub fn right(&self) -> Vec3 {
+        self.rotation() * Vec3::X
+    }
+
+    #[must_use]
+    pub fn left(&self) -> Vec3 {
+        -self.right()
+    }
+
+    #[must_use]
+    pub fn up(&self) -> Vec3 {
+        self.rotation() * Vec3::Y
+    }
+
+    #[must_use]
+    pub fn down(&self) -> Vec3 {
+        -self.up()
+    }
+
+    #[must_use]
+    pub fn back(&self) -> Vec3 {
+        self.rotation() * Vec3::Z
+    }
+
+    #[must_use]
+    pub fn forward(&self) -> Vec3 {
+        -self.back()
+    }
+
+    #[must_use]
+    pub fn transform_point(&self, point: Vec3) -> Vec3 {
+        self.0.transform_point3(point)
     }
 }
 

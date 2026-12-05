@@ -22,7 +22,7 @@ pub use targets::AnimationTargetEntities;
 #[cfg(feature = "runtime")]
 pub(crate) use targets::AnimationTargetScope;
 #[cfg(feature = "runtime")]
-pub use tween::{Tween2d, TweenFinished, TweenPlugin};
+pub use tween::{Tween2d, Tween3d, TweenFinished, TweenPlugin, TweenRepeat, TweenSequence, Tweens};
 
 #[cfg(feature = "runtime")]
 pub(crate) use player::{

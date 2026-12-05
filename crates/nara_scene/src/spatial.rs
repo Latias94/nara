@@ -96,6 +96,91 @@ impl Transform2d {
     }
 
     #[must_use]
+    pub const fn from_rotation(rotation: f32) -> Self {
+        Self {
+            rotation,
+            ..Self::IDENTITY
+        }
+    }
+
+    #[must_use]
+    pub const fn from_scale(scale: Vec2) -> Self {
+        Self {
+            scale,
+            ..Self::IDENTITY
+        }
+    }
+
+    #[must_use]
+    pub const fn from_z(z: f32) -> Self {
+        Self {
+            z,
+            ..Self::IDENTITY
+        }
+    }
+
+    #[must_use]
+    pub const fn with_translation(mut self, translation: Vec2) -> Self {
+        self.translation = translation;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_xy(mut self, x: f32, y: f32) -> Self {
+        self.translation = Vec2::new(x, y);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_rotation(mut self, rotation: f32) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_scale(mut self, scale: Vec2) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_z(mut self, z: f32) -> Self {
+        self.z = z;
+        self
+    }
+
+    #[must_use]
+    pub fn right(&self) -> Vec2 {
+        let (sin, cos) = self.rotation.sin_cos();
+        Vec2::new(cos, sin)
+    }
+
+    #[must_use]
+    pub fn up(&self) -> Vec2 {
+        let (sin, cos) = self.rotation.sin_cos();
+        Vec2::new(-sin, cos)
+    }
+
+    pub fn rotate(&mut self, radians: f32) {
+        self.rotation += radians;
+    }
+
+    #[must_use]
+    pub fn transform_point(&self, point: Vec2) -> Vec2 {
+        self.affine().transform_point2(point)
+    }
+
+    #[must_use]
+    pub fn mul_transform(&self, rhs: Self) -> Self {
+        Self {
+            translation: self.transform_point(rhs.translation),
+            rotation: self.rotation + rhs.rotation,
+            scale: self.scale * rhs.scale,
+            z: self.z + rhs.z,
+        }
+    }
+
+    #[must_use]
     pub fn affine(&self) -> Affine2 {
         Affine2::from_scale_angle_translation(self.scale, self.rotation, self.translation)
     }
@@ -120,6 +205,11 @@ impl GlobalTransform2d {
     pub const IDENTITY: Self = Self(Affine2::IDENTITY, 0.0);
 
     #[must_use]
+    pub fn from_transform(transform: Transform2d) -> Self {
+        Self(transform.affine(), transform.z)
+    }
+
+    #[must_use]
     pub const fn affine(&self) -> Affine2 {
         self.0
     }
@@ -137,6 +227,48 @@ impl GlobalTransform2d {
     #[must_use]
     pub const fn z(&self) -> f32 {
         self.1
+    }
+
+    #[must_use]
+    pub fn rotation(&self) -> f32 {
+        self.0.matrix2.x_axis.y.atan2(self.0.matrix2.x_axis.x)
+    }
+
+    #[must_use]
+    pub fn scale(&self) -> Vec2 {
+        let sx = self.0.matrix2.x_axis.length();
+        let det = self.0.matrix2.determinant();
+        let sy = if det < 0.0 {
+            -self.0.matrix2.y_axis.length()
+        } else {
+            self.0.matrix2.y_axis.length()
+        };
+        Vec2::new(sx, sy)
+    }
+
+    #[must_use]
+    pub fn right(&self) -> Vec2 {
+        self.0.matrix2.x_axis.normalize_or(Vec2::X)
+    }
+
+    #[must_use]
+    pub fn up(&self) -> Vec2 {
+        self.0.matrix2.y_axis.normalize_or(Vec2::Y)
+    }
+
+    #[must_use]
+    pub fn transform_point(&self, point: Vec2) -> Vec2 {
+        self.0.transform_point2(point)
+    }
+
+    #[must_use]
+    pub fn to_transform(&self) -> Transform2d {
+        Transform2d {
+            translation: self.translation(),
+            rotation: self.rotation(),
+            scale: self.scale(),
+            z: self.z(),
+        }
     }
 }
 

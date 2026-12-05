@@ -180,6 +180,13 @@ impl AnimationPlayer {
         self.start_playback();
     }
 
+    /// Seeks the active playback clock to `time`. The new pose is applied on the next update tick.
+    pub fn seek(&mut self, time: Duration) {
+        self.playback.seek(time);
+        self.error = None;
+        self.sampling = false;
+    }
+
     fn start_playback(&mut self) {
         self.playing = true;
         self.error = None;
