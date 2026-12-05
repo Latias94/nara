@@ -1,6 +1,7 @@
 use nara_core::{Mat4, Vec3};
+use nara_ecs::World;
 use nara_render_core::{
-    ExtractedView, ViewportRect,
+    ExtractedView, RenderFramePacket, ViewportRect,
     gpu::{RenderPassContext, WgpuRenderError},
 };
 
@@ -78,6 +79,9 @@ impl RenderFeature3dPrepare<'_, '_> {
 /// color with premultiplied alpha and keep draws within the view's viewport.
 /// An error rejects the frame through the renderer's normal error path.
 pub trait RenderFeature3d: Send + Sync + 'static {
+    /// Captures ECS data for the target being prepared before GPU command recording.
+    fn extract(&mut self, _world: &World, _frame: &RenderFramePacket) {}
+
     fn prepare(
         &mut self,
         _view: &RenderFeature3dView<'_>,

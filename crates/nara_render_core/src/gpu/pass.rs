@@ -172,6 +172,14 @@ impl RenderPassRegistry {
         Ok(())
     }
 
+    /// Removes the view renderer owning `dimension`, allowing a custom pipeline to replace it.
+    pub fn remove_view_pass(
+        &mut self,
+        dimension: ViewDimension,
+    ) -> Option<Box<dyn RenderViewPass>> {
+        self.views.remove(&dimension)
+    }
+
     pub(super) fn view_renderer(&self, dimension: ViewDimension) -> Option<&dyn RenderViewPass> {
         self.views.get(&dimension).map(Box::as_ref)
     }
@@ -981,4 +989,64 @@ fn color_attachment(
             store: wgpu::StoreOp::Store,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyViewPass(&'static str);
+
+    impl RenderViewPass for DummyViewPass {
+        fn plan(
+            &self,
+            _graph: &mut ViewGraph<'_>,
+            _view: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            _context: &mut RenderPassContext<'_>,
+            _view: &ExtractedView,
+            _step: u8,
+            _pass: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn remove_view_pass_replaces_dimension_owner() {
+        let mut registry = RenderPassRegistry::default();
+        assert!(registry.remove_view_pass(ViewDimension::ThreeD).is_none());
+
+        registry
+            .register_view_pass(ViewDimension::ThreeD, DummyViewPass("stock"))
+            .unwrap();
+        assert!(
+            registry
+                .register_view_pass(ViewDimension::ThreeD, DummyViewPass("duplicate"))
+                .is_err()
+        );
+
+        let removed = registry.remove_view_pass(ViewDimension::ThreeD);
+        assert!(removed.is_some());
+        assert!(
+            registry
+                .view_pass_mut::<DummyViewPass>(ViewDimension::ThreeD)
+                .is_none()
+        );
+
+        registry
+            .register_view_pass(ViewDimension::ThreeD, DummyViewPass("custom"))
+            .unwrap();
+        assert_eq!(
+            registry
+                .view_pass_mut::<DummyViewPass>(ViewDimension::ThreeD)
+                .map(|pass| pass.0),
+            Some("custom")
+        );
+    }
 }

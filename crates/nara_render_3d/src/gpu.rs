@@ -155,6 +155,13 @@ impl Gpu3dPass {
             Frustum::from_clip_matrix(batches.camera.mapping.world_to_clip_matrix())
         });
         self.decal_scene.capture(world, decal_frusta);
+        for feature in self
+            .after_opaque
+            .iter_mut()
+            .chain(&mut self.after_transparent)
+        {
+            feature.extract(world, frame);
+        }
     }
 }
 
@@ -826,5 +833,102 @@ mod tests {
                 Err(WgpuRenderError::InvalidTarget(_))
             ));
         }
+    }
+
+    #[test]
+    fn prepare_extracts_ecs_state_for_both_feature_stages() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        };
+
+        use nara_core::{Color, Mat4};
+        use nara_ecs::Resource;
+        use nara_render_core::{
+            ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+            RenderImagePacket, RenderTarget, RenderViewId, build_image_render_frame_packet,
+        };
+
+        use crate::{Camera3d, Projection3d};
+
+        #[derive(Resource)]
+        struct CounterResource(u32);
+
+        struct ExtractingFeature {
+            observed: Arc<AtomicU32>,
+            multiplier: u32,
+        }
+
+        impl RenderFeature3d for ExtractingFeature {
+            fn extract(&mut self, world: &World, _frame: &RenderFramePacket) {
+                if let Some(counter) = world.get_resource::<CounterResource>() {
+                    self.observed
+                        .store(counter.0 * self.multiplier, Ordering::SeqCst);
+                }
+            }
+
+            fn record(
+                &mut self,
+                _view: &RenderFeature3dView<'_>,
+                _pass: &mut wgpu::RenderPass<'_>,
+            ) -> Result<(), WgpuRenderError> {
+                Ok(())
+            }
+        }
+
+        let after_opaque = Arc::new(AtomicU32::new(0));
+        let after_transparent = Arc::new(AtomicU32::new(0));
+
+        let mut pass = Gpu3dPass::default();
+        pass.register_feature(
+            RenderFeature3dStage::AfterOpaque,
+            ExtractingFeature {
+                observed: Arc::clone(&after_opaque),
+                multiplier: 3,
+            },
+        );
+        pass.register_feature(
+            RenderFeature3dStage::AfterTransparent,
+            ExtractingFeature {
+                observed: Arc::clone(&after_transparent),
+                multiplier: 7,
+            },
+        );
+
+        let mut world = World::new();
+        world.insert_resource(CounterResource(6));
+        let camera = world.spawn(Camera3d::default()).id();
+        let extent = Extent2d::new(64, 64).unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let viewport = ViewportRect::new(0, 0, extent.width, extent.height).unwrap();
+        let mut extracted = ExtractedViews::default();
+        extracted.push(ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            camera,
+            RenderTarget::Image(image.image()),
+            viewport,
+            Projection3d::Perspective {
+                fov_y: 1.0,
+                near: 0.1,
+                far: None,
+            }
+            .view_mapping(Mat4::IDENTITY, viewport)
+            .unwrap(),
+            0,
+            Some(Color::BLACK),
+        ));
+        let frame = build_image_render_frame_packet(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &extracted,
+            image,
+        )
+        .unwrap()
+        .unwrap();
+
+        pass.prepare(&world, &frame);
+        assert_eq!(after_opaque.load(Ordering::SeqCst), 18);
+        assert_eq!(after_transparent.load(Ordering::SeqCst), 42);
     }
 }

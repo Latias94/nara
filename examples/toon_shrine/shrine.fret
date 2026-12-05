@@ -1,0 +1,94 @@
+extern "style_line" "string"
+extern "time_line" "string"
+extern "pass_line" "string"
+
+extern "shrine_status" "string"
+extern "shrine_preset" "string"
+extern "shrine_outline" "string"
+
+style ".overlay" {
+    position "absolute"
+    width "100vw"
+    height "100vh"
+    inset-start 0
+    inset-top 0
+    flex-direction "column"
+    justify-content "space-between"
+    align-items "start"
+    padding-start "safe-start+16"
+    padding-end "safe-end+16"
+    padding-top "safe-top+16"
+    padding-bottom "safe-bottom+14"
+    gap 8
+    pointer-events "box-none"
+}
+
+style ".hud-card" {
+    padding 12
+    gap 4
+    flex-direction "column"
+    bg "#12182be0"
+    border-width 2
+    border-color "#f5b858"
+    radius 10
+    pointer-events "none"
+}
+
+style ".hud-title" { font-size 16; font-weight 700; color "#ffd784"; }
+style ".hud-line" { font-size 12; color "#f4f7ff"; }
+style ".hud-sub" { font-size 11; color "#b4c6e8"; }
+
+style ".hint-bar" {
+    padding 8
+    padding-left 12
+    padding-right 12
+    bg "#12182bd9"
+    border-width 1
+    border-color "#5d7bb0"
+    radius 8
+    pointer-events "none"
+}
+
+style ".tablet" {
+    position "absolute"
+    width "100vw"
+    height "100vh"
+    inset-start 0
+    inset-top 0
+    padding 20
+    gap 8
+    flex-direction "column"
+    justify-content "center"
+    bg "#141a2ef0"
+    border-width 3
+    border-color "#ff8a65"
+    radius 12
+}
+
+style ".tab-title" { font-size 24; font-weight 700; color "#ffd480"; }
+style ".tab-accent" { font-size 18; font-weight 700; color "#ff9f7d"; }
+style ".tab-row" { font-size 16; color "#e8f0ff"; }
+
+template ShrineHud {
+    box class="overlay" {
+        box class="hud-card" {
+            text class="hud-title" value="NARA SKY SHRINE // PRODUCTION TOON PIPELINE"
+            text class="hud-line" value="{style_line}"
+            text class="hud-line" value="{time_line}"
+            text class="hud-sub" value="{pass_line}"
+        }
+        box class="hint-bar" {
+            text class="hud-sub" value="WASD/Q/E + RMB Fly   1 Anime Cel   2 Comic Halftone   3 Soft Ghibli   D Noon/Sunset/Night   O Outlines   S Shadows   F3 Pass HUD"
+        }
+    }
+}
+
+template ShrineTablet {
+    box class="tablet" {
+        text class="tab-title" value="CEL-SHADED SKY SHRINE"
+        text class="tab-accent" value="{shrine_status}"
+        text class="tab-row" value="{shrine_preset}"
+        text class="tab-row" value="{shrine_outline}"
+        text class="tab-row" value="L4 MULTI-PASS + L2 SHARED INK"
+    }
+}
