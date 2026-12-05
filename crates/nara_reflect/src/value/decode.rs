@@ -5,7 +5,7 @@ use serde::{
     de::{self, DeserializeSeed, Visitor},
 };
 
-#[cfg(feature = "serde")]
+#[cfg(any(feature = "serde", feature = "postcard"))]
 use super::ComponentValue;
 use crate::{ComponentShapeError, ComponentShapeErrorKind, schema::ShapeBudget};
 
@@ -78,14 +78,19 @@ impl ComponentValueDecodeBudget {
     }
 
     /// Decodes one tagged [`ComponentValue`] using the remaining budget.
-    #[cfg(feature = "serde")]
+    #[cfg(any(feature = "serde", feature = "postcard"))]
     pub fn deserialize_tagged<'de, D: Deserializer<'de>>(
         &mut self,
         deserializer: D,
         depth: usize,
     ) -> Result<ComponentValue, D::Error> {
         if deserializer.is_human_readable() {
+            #[cfg(feature = "serde")]
             return super::wire::deserialize_bounded(deserializer, depth, self);
+            #[cfg(not(feature = "serde"))]
+            return Err(de::Error::custom(
+                "enable the serde feature for human-readable component values",
+            ));
         }
         #[cfg(feature = "postcard")]
         return super::binary_wire::deserialize_bounded(deserializer, depth, self);

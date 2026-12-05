@@ -153,6 +153,7 @@ pub struct OperationKey {
 pub struct FencedWrite {
     pub operation: RuntimeOp,
     /// Requires read access to the field and applies only to `WriteField`.
+    #[serde(default, deserialize_with = "wire::deserialize_option_component_value")]
     pub expected_value: Option<ComponentValue>,
 }
 

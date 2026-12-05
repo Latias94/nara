@@ -24,7 +24,7 @@ mod decode;
 #[cfg(feature = "serde")]
 mod wire;
 
-#[cfg(feature = "serde")]
+#[cfg(any(feature = "serde", feature = "postcard"))]
 pub use decode::ComponentValueDecodeBudget;
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -8,14 +8,69 @@ use std::{
 
 use crate::ComponentTypeId;
 
+/// Maximum number of path segments accepted when decoding a serialized [`ComponentFieldPath`].
+pub const MAX_COMPONENT_FIELD_PATH_SEGMENTS: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[cfg_attr(
-    any(feature = "serde", feature = "postcard"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[cfg_attr(any(feature = "serde", feature = "postcard"), derive(serde::Serialize))]
 #[cfg_attr(any(feature = "serde", feature = "postcard"), serde(transparent))]
 pub struct ComponentFieldPath {
     segments: Vec<ComponentFieldPathSegment>,
+}
+
+#[cfg(any(feature = "serde", feature = "postcard"))]
+impl<'de> serde::Deserialize<'de> for ComponentFieldPath {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
+
+        struct RejectExtraSegment;
+
+        impl<'de> DeserializeSeed<'de> for RejectExtraSegment {
+            type Value = ();
+
+            fn deserialize<D: serde::Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+                Err(de::Error::custom(format_args!(
+                    "component field path exceeds maximum of {MAX_COMPONENT_FIELD_PATH_SEGMENTS} segments"
+                )))
+            }
+        }
+
+        struct FieldPathVisitor;
+
+        impl<'de> Visitor<'de> for FieldPathVisitor {
+            type Value = ComponentFieldPath;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+                write!(
+                    formatter,
+                    "a component field path with at most {MAX_COMPONENT_FIELD_PATH_SEGMENTS} segments"
+                )
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                if let Some(hint) = seq.size_hint()
+                    && hint > MAX_COMPONENT_FIELD_PATH_SEGMENTS
+                {
+                    return Err(de::Error::invalid_length(hint, &self));
+                }
+                let mut segments = Vec::with_capacity(
+                    seq.size_hint()
+                        .unwrap_or(0)
+                        .min(MAX_COMPONENT_FIELD_PATH_SEGMENTS),
+                );
+                while segments.len() < MAX_COMPONENT_FIELD_PATH_SEGMENTS {
+                    let Some(segment) = seq.next_element::<ComponentFieldPathSegment>()? else {
+                        return Ok(ComponentFieldPath { segments });
+                    };
+                    segments.push(segment);
+                }
+                seq.next_element_seed(RejectExtraSegment)?;
+                Ok(ComponentFieldPath { segments })
+            }
+        }
+
+        deserializer.deserialize_seq(FieldPathVisitor)
+    }
 }
 
 impl ComponentFieldPath {

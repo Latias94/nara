@@ -176,14 +176,15 @@ fn finish_refresh_at(
 }
 
 fn open_cache(project_dir: &Path, cache: &str) -> io::Result<File> {
-    let path = cache_path(project_dir, cache, false)?;
-    if !fs::symlink_metadata(&path)?.is_file() {
-        return Err(io::Error::new(
+    let filename = cache.strip_prefix(".nara/").ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
-            "the Schema cache must be a regular file",
-        ));
-    }
-    File::open(path)
+            "the Schema cache path must live under .nara/",
+        )
+    })?;
+    nara_asset::source::SourceDirectory::open_root(project_dir)?
+        .open_dir(".nara")?
+        .open_file(filename)
 }
 
 fn cache_path(project_dir: &Path, cache: &str, create: bool) -> io::Result<PathBuf> {

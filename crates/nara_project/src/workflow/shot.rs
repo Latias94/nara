@@ -94,13 +94,20 @@ pub fn capture_project(
         let archive = match &options.archive {
             ArchiveSelection::Existing => {
                 let archive = project_archive(project);
-                if !archive.is_file() {
-                    return Err(vec![
-                        failure(
+                let verified = nara_asset::source::SourceDirectory::open_root(project)
+                    .and_then(|root| root.open_dir(".nara"))
+                    .and_then(|state| state.open_file("game.npak"));
+                if let Err(error) = verified {
+                    let (code, message) = if error.kind() == io::ErrorKind::NotFound {
+                        (
                             "archive_missing",
-                            "No cooked archive. Pass --cook or --archive <path.npak>",
+                            "No cooked archive. Pass --cook or --archive <path.npak>".to_owned(),
                         )
-                        .at_path(archive.to_string_lossy()),
+                    } else {
+                        ("invalid_archive", error.to_string())
+                    };
+                    return Err(vec![
+                        failure(code, message).at_path(archive.to_string_lossy()),
                     ]);
                 }
                 archive

@@ -9,10 +9,12 @@ use bevy_ecs::{
     prelude::{Entity, Resource, World},
     world::WorldId,
 };
+#[cfg(any(feature = "serde", feature = "postcard"))]
+use nara_reflect::ComponentValueDecodeBudget;
 use nara_reflect::{
-    ActionDescriptor, ActionId, ComponentFieldPath, ComponentTypeId, ComponentValue,
-    RuntimeAccessError, RuntimeActionError, RuntimeActionRegistry, RuntimeCapabilities,
-    RuntimeComponentCapability,
+    ActionDescriptor, ActionId, ActionParamSchema, ComponentFieldPath, ComponentFieldPathSegment,
+    ComponentTypeId, ComponentValue, FieldScope, RuntimeAccessError, RuntimeActionError,
+    RuntimeActionRegistry, RuntimeCapabilities, RuntimeComponentCapability,
 };
 use thiserror::Error;
 
@@ -155,11 +157,19 @@ pub enum RuntimeOp {
         target: LiveEntityAddress,
         component: ComponentTypeId,
         path: ComponentFieldPath,
+        #[cfg_attr(
+            any(feature = "serde", feature = "postcard"),
+            serde(deserialize_with = "wire::deserialize_component_value")
+        )]
         value: ComponentValue,
     },
     InsertComponent {
         target: LiveEntityAddress,
         component: ComponentTypeId,
+        #[cfg_attr(
+            any(feature = "serde", feature = "postcard"),
+            serde(deserialize_with = "wire::deserialize_component_value")
+        )]
         value: ComponentValue,
     },
     RemoveComponent {
@@ -355,10 +365,86 @@ struct ResponseBudget(usize);
 
 impl ResponseBudget {
     fn reserve<T>(&mut self, count: usize) -> Result<(), RuntimeBridgeError> {
+        self.reserve_bytes(count.saturating_mul(std::mem::size_of::<T>()))
+    }
+
+    fn reserve_bytes(&mut self, bytes: usize) -> Result<(), RuntimeBridgeError> {
         self.0 = self
             .0
-            .checked_sub(count.saturating_mul(std::mem::size_of::<T>()))
+            .checked_sub(bytes)
             .ok_or(RuntimeBridgeError::ResponseBudgetExceeded)?;
+        Ok(())
+    }
+
+    fn reserve_value(&mut self, root: &ComponentValue) -> Result<(), RuntimeBridgeError> {
+        let mut stack = vec![root];
+        while let Some(value) = stack.pop() {
+            match value {
+                ComponentValue::Null
+                | ComponentValue::Bool(_)
+                | ComponentValue::I64(_)
+                | ComponentValue::U64(_)
+                | ComponentValue::F64(_)
+                | ComponentValue::AssetReference(_)
+                | ComponentValue::EntityReference(_) => {}
+                ComponentValue::String(text) => self.reserve_bytes(text.len())?,
+                ComponentValue::List(items) => {
+                    self.reserve::<ComponentValue>(items.len())?;
+                    stack.extend(items.iter());
+                }
+                ComponentValue::Map(entries) => {
+                    self.reserve::<(String, ComponentValue)>(entries.len())?;
+                    for (key, child) in entries {
+                        self.reserve_bytes(key.len())?;
+                        stack.push(child);
+                    }
+                }
+                ComponentValue::PackedU16(items) => self.reserve::<u16>(items.len())?,
+                ComponentValue::PackedU32(items) => self.reserve::<u32>(items.len())?,
+                ComponentValue::PackedI32(items) => self.reserve::<i32>(items.len())?,
+                ComponentValue::PackedF32(items) => self.reserve::<f32>(items.len())?,
+                ComponentValue::Bytes(bytes) => self.reserve_bytes(bytes.len())?,
+            }
+        }
+        Ok(())
+    }
+
+    fn reserve_field_scope(&mut self, scope: &FieldScope) -> Result<(), RuntimeBridgeError> {
+        if let FieldScope::AllowList(paths) = scope {
+            self.reserve::<ComponentFieldPath>(paths.len())?;
+            for path in paths {
+                self.reserve::<ComponentFieldPathSegment>(path.segments().len())?;
+                for segment in path.segments() {
+                    if let ComponentFieldPathSegment::Field(name) = segment {
+                        self.reserve_bytes(name.len())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reserve_capabilities(
+        &mut self,
+        components: &[RuntimeComponentCapability],
+        actions: &[ActionDescriptor],
+    ) -> Result<(), RuntimeBridgeError> {
+        self.reserve::<RuntimeComponentCapability>(components.len())?;
+        for capability in components {
+            self.reserve_bytes(capability.component.as_str().len())?;
+            self.reserve_field_scope(&capability.permissions.read)?;
+            self.reserve_field_scope(&capability.permissions.write)?;
+        }
+        self.reserve::<ActionDescriptor>(actions.len())?;
+        for action in actions {
+            self.reserve_bytes(action.id.as_str().len())?;
+            self.reserve_bytes(action.doc.len())?;
+            self.reserve::<ActionParamSchema>(action.params.len())?;
+            for param in &action.params {
+                self.reserve_bytes(param.name.len())?;
+                self.reserve_bytes(param.doc.len())?;
+            }
+        }
         Ok(())
     }
 }
@@ -417,12 +503,17 @@ fn execute_operation(
         .cloned()
         .unwrap_or_default();
     let result = match operation {
-        RuntimeOp::DescribeCapabilities => RuntimeOpResult::Capabilities {
-            components: capabilities.describe_components(),
-            actions: world
+        RuntimeOp::DescribeCapabilities => {
+            let components = capabilities.describe_components();
+            let actions = world
                 .get_resource::<RuntimeActionRegistry>()
-                .map_or_else(Vec::new, RuntimeActionRegistry::describe_actions),
-        },
+                .map_or_else(Vec::new, RuntimeActionRegistry::describe_actions);
+            budget.reserve_capabilities(&components, &actions)?;
+            RuntimeOpResult::Capabilities {
+                components,
+                actions,
+            }
+        }
         RuntimeOp::ListEntities {
             instance,
             required_components,
@@ -440,19 +531,21 @@ fn execute_operation(
             },
             budget,
         )?,
-        RuntimeOp::ReadComponent { target, component } => RuntimeOpResult::Value(
-            capabilities.read_component(world, resolve(world, target)?, &component)?,
-        ),
+        RuntimeOp::ReadComponent { target, component } => {
+            let value = capabilities.read_component(world, resolve(world, target)?, &component)?;
+            budget.reserve_value(&value)?;
+            RuntimeOpResult::Value(value)
+        }
         RuntimeOp::ReadField {
             target,
             component,
             path,
-        } => RuntimeOpResult::Value(capabilities.read_field(
-            world,
-            resolve(world, target)?,
-            &component,
-            &path,
-        )?),
+        } => {
+            let value =
+                capabilities.read_field(world, resolve(world, target)?, &component, &path)?;
+            budget.reserve_value(&value)?;
+            RuntimeOpResult::Value(value)
+        }
         RuntimeOp::WriteField {
             target,
             component,
@@ -474,7 +567,9 @@ fn execute_operation(
             capabilities.remove_component(world, resolve(world, target)?, &component)?,
         ),
         RuntimeOp::InvokeAction { action, args } => {
-            RuntimeOpResult::Value(RuntimeActionRegistry::invoke_action(world, &action, args)?)
+            let value = RuntimeActionRegistry::invoke_action(world, &action, args)?;
+            budget.reserve_value(&value)?;
+            RuntimeOpResult::Value(value)
         }
         RuntimeOp::ReadTransforms2d { targets } => RuntimeOpResult::Transforms2d {
             values: transforms::read::<Transform2d>(
@@ -619,9 +714,12 @@ pub fn execute_runtime_batch_json(
     check_request_size(request_json)?;
     let request = decode_json_seed(request_json, request_decode::RequestSeed::new(world))
         .map_err(|error| RuntimeBridgeCodecError::Decode(error.to_string()))?;
-    let mut budget = wire::EncodedBudget::default();
+    let mut budget = wire::EncodedBudget::new();
     let response = execute_bounded(world, request, |result| {
-        let _ = encode_json_to_writer(&mut budget, result);
+        budget.reserve_separator();
+        if !budget.exhausted {
+            let _ = encode_json_to_writer(&mut budget, result);
+        }
         !budget.exhausted
     });
     if response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded) {
@@ -649,9 +747,12 @@ pub fn execute_runtime_batch_postcard(
             "trailing bytes after the batch".into(),
         ));
     }
-    let mut budget = wire::EncodedBudget::default();
+    let mut budget = wire::EncodedBudget::new();
     let response = execute_bounded(world, request, |result| {
-        let _ = encode_postcard_to_writer(result, &mut budget);
+        budget.reserve_separator();
+        if !budget.exhausted {
+            let _ = encode_postcard_to_writer(result, &mut budget);
+        }
         !budget.exhausted
     });
     if response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded) {
@@ -672,13 +773,82 @@ mod wire {
     };
 
     use super::{
-        BTreeMap, ComponentTypeId, ComponentValue, LiveEntityAddress, MAX_BULK_TRANSFORMS,
-        MAX_REQUIRED_COMPONENTS, MAX_RUNTIME_BRIDGE_RESPONSE_BYTES, RuntimeBridgeCodecError,
-        RuntimeOp,
+        BTreeMap, ComponentTypeId, ComponentValue, ComponentValueDecodeBudget, LiveEntityAddress,
+        MAX_BULK_TRANSFORMS, MAX_REQUIRED_COMPONENTS, MAX_RUNTIME_BRIDGE_RESPONSE_BYTES,
+        RuntimeBridgeCodecError, RuntimeOp,
     };
 
     pub(super) const MAX_WIRE_OPERATIONS: usize = 4_096;
     const MAX_ACTION_ARGS: usize = 256;
+
+    pub(super) fn deserialize_component_value<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ComponentValue, D::Error> {
+        ComponentValueDecodeBudget::default().deserialize_tagged(deserializer, 0)
+    }
+
+    pub(super) struct BoundedComponentValue<'a>(pub(super) &'a mut ComponentValueDecodeBudget);
+
+    impl<'de> DeserializeSeed<'de> for BoundedComponentValue<'_> {
+        type Value = ComponentValue;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            self.0.deserialize_tagged(deserializer, 0)
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[derive(Clone, Copy)]
+    pub(super) struct BoundedOptionComponentValue;
+
+    #[cfg(feature = "serde")]
+    impl<'de> DeserializeSeed<'de> for BoundedOptionComponentValue {
+        type Value = Option<ComponentValue>;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_option(OptionComponentValueVisitor)
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    struct OptionComponentValueVisitor;
+
+    #[cfg(feature = "serde")]
+    impl<'de> Visitor<'de> for OptionComponentValueVisitor {
+        type Value = Option<ComponentValue>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an optional component value")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserialize_component_value(deserializer).map(Some)
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    pub(super) fn deserialize_option_component_value<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<ComponentValue>, D::Error> {
+        BoundedOptionComponentValue.deserialize(deserializer)
+    }
 
     pub(super) fn deserialize_operations<'de, D: Deserializer<'de>>(
         deserializer: D,
@@ -859,24 +1029,44 @@ mod wire {
             {
                 return Err(de::Error::invalid_length(length, &self));
             }
+            let mut budget = ComponentValueDecodeBudget::default();
             let mut args = BTreeMap::new();
-            while let Some(key) = map.next_key()? {
+            while let Some(key) = map.next_key_seed(budget.key_seed())? {
                 if args.len() == MAX_ACTION_ARGS {
                     return Err(de::Error::invalid_length(MAX_ACTION_ARGS + 1, &self));
                 }
                 let Entry::Vacant(entry) = args.entry(key) else {
                     return Err(de::Error::custom("duplicate action argument key"));
                 };
-                entry.insert(map.next_value()?);
+                entry.insert(map.next_value_seed(BoundedComponentValue(&mut budget))?);
             }
             Ok(args)
         }
     }
 
-    #[derive(Default)]
     pub(super) struct EncodedBudget {
         bytes: usize,
         pub(super) exhausted: bool,
+    }
+
+    impl EncodedBudget {
+        const ENVELOPE_OVERHEAD: usize = 512;
+        const ITEM_OVERHEAD: usize = 1;
+
+        pub(super) const fn new() -> Self {
+            Self {
+                bytes: Self::ENVELOPE_OVERHEAD,
+                exhausted: false,
+            }
+        }
+
+        pub(super) fn reserve_separator(&mut self) {
+            if self.bytes.saturating_add(Self::ITEM_OVERHEAD) > MAX_RUNTIME_BRIDGE_RESPONSE_BYTES {
+                self.exhausted = true;
+            } else {
+                self.bytes += Self::ITEM_OVERHEAD;
+            }
+        }
     }
 
     impl io::Write for EncodedBudget {

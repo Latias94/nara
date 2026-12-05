@@ -810,3 +810,74 @@ fn postcard_uses_one_contiguous_little_endian_transform_array() {
     };
     assert_eq!(encode_postcard(&operation).unwrap(), expected);
 }
+
+#[cfg(feature = "postcard")]
+#[test]
+fn postcard_bridge_rejects_oversized_component_value_trees_during_decode() {
+    use nara_reflect::{ComponentValue, runtime_wire::encode_postcard};
+    use nara_scene::bridge::{RuntimeBridgeCodecError, execute_runtime_batch_postcard};
+
+    let mut fixture = Fixture::new();
+    let Fixture { session, first, .. } = fixture;
+    // 20,000 Null elements fit in ~20 KiB of Postcard (< 1 MiB request cap) but exceed
+    // ComponentValueDecodeBudget's 16,384-node shape limit during wire decoding.
+    let oversized = ComponentValue::List(vec![ComponentValue::Null; 20_000]);
+    let batch = request(
+        session,
+        None,
+        vec![RuntimeOp::WriteField {
+            target: first,
+            component: ComponentTypeId::new("test.Sample"),
+            path: path("items"),
+            value: oversized,
+        }],
+    );
+    let encoded = encode_postcard(&batch).unwrap();
+    assert!(encoded.len() < nara_scene::bridge::MAX_RUNTIME_BRIDGE_REQUEST_BYTES);
+    assert!(matches!(
+        execute_runtime_batch_postcard(fixture.world(), &encoded),
+        Err(RuntimeBridgeCodecError::Decode(_))
+    ));
+}
+
+#[test]
+fn in_process_runtime_batch_enforces_response_budget_on_heap_values() {
+    use nara_reflect::{ActionDescriptor, ActionId, ComponentValue, RegisterRuntimeAction};
+    use nara_scene::bridge::MAX_RUNTIME_BRIDGE_RESPONSE_BYTES;
+
+    let mut fixture = Fixture::new();
+    let action_id = ActionId::new("test.huge_payload").unwrap();
+    let descriptor = ActionDescriptor {
+        id: action_id.clone(),
+        doc: "Returns a payload exceeding the bridge response budget.".into(),
+        params: Vec::new(),
+        side_effects: false,
+    };
+    fixture
+        .app
+        .register_runtime_action(descriptor, |_world, _args| {
+            Ok(ComponentValue::Bytes(vec![
+                0u8;
+                MAX_RUNTIME_BRIDGE_RESPONSE_BYTES
+                    + 1
+            ]))
+        })
+        .unwrap();
+    let session = fixture.session;
+    let response = execute_runtime_batch(
+        fixture.world(),
+        request(
+            session,
+            None,
+            vec![RuntimeOp::InvokeAction {
+                action: action_id,
+                args: Default::default(),
+            }],
+        ),
+    );
+    assert_eq!(
+        response.error,
+        Some(RuntimeBridgeError::ResponseBudgetExceeded)
+    );
+    assert!(response.results.is_empty());
+}

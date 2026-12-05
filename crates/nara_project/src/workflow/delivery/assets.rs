@@ -714,8 +714,8 @@ impl Cooker {
 
     fn read(&self, source: Source<'_>, limit: usize) -> Result<Vec<u8>, DeliveryError> {
         let read = || -> io::Result<Vec<u8>> {
-            let file =
-                ProjectAssetSource::new(&self.source, &self.database).open_asset(source.id)?;
+            let file = ProjectAssetSource::new(&self.source, &self.database)
+                .open_verified_asset(source.id)?;
             let mut bytes = Vec::new();
             file.take((limit as u64).saturating_add(1))
                 .read_to_end(&mut bytes)?;

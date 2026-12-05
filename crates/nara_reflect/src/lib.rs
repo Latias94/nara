@@ -80,7 +80,7 @@ pub use packed::{Bytes, PackedF32, PackedI32, PackedU16, PackedU32};
 pub use path::ComponentFieldPath as FieldPath;
 pub use path::{
     ComponentFieldPath, ComponentFieldPathError, ComponentFieldPathParseError,
-    ComponentFieldPathSegment,
+    ComponentFieldPathSegment, MAX_COMPONENT_FIELD_PATH_SEGMENTS,
 };
 pub use plugin::{
     COMPONENT_REGISTRY_PLUGIN_DECLARATION, COMPONENT_REGISTRY_PLUGIN_ID, ComponentRegistryPlugin,
@@ -108,7 +108,7 @@ pub use schema::{
     ComponentTypeId, ComponentTypeIdError, ComponentValueKind, ComponentValueShape, SchemaHash,
     TypeSchema,
 };
-#[cfg(feature = "serde")]
+#[cfg(any(feature = "serde", feature = "postcard"))]
 pub use value::ComponentValueDecodeBudget;
 pub use value::{ComponentFloat, ComponentValue, ComponentValueError};
 pub use value_ref::{

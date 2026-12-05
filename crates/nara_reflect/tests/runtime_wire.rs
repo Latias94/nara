@@ -98,3 +98,41 @@ fn postcard_rejects_non_finite_scalar_and_packed_floats() {
         assert!(postcard::to_stdvec(&ComponentValue::PackedF32(vec![value])).is_err());
     }
 }
+
+#[test]
+fn serialized_component_field_paths_reject_more_than_max_segments() {
+    use nara_reflect::{
+        ComponentFieldPath, ComponentFieldPathSegment, MAX_COMPONENT_FIELD_PATH_SEGMENTS,
+    };
+
+    let at_limit = ComponentFieldPath::new(
+        (0..MAX_COMPONENT_FIELD_PATH_SEGMENTS)
+            .map(|index| ComponentFieldPathSegment::Index(index as u32)),
+    );
+    let over_limit = ComponentFieldPath::new(
+        (0..=MAX_COMPONENT_FIELD_PATH_SEGMENTS)
+            .map(|index| ComponentFieldPathSegment::Index(index as u32)),
+    );
+
+    #[cfg(feature = "serde")]
+    {
+        let ok_json = serde_json::to_vec(&at_limit).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ComponentFieldPath>(&ok_json).unwrap(),
+            at_limit
+        );
+        let bad_json = serde_json::to_vec(&over_limit).unwrap();
+        assert!(serde_json::from_slice::<ComponentFieldPath>(&bad_json).is_err());
+    }
+
+    #[cfg(feature = "postcard")]
+    {
+        let ok_bytes = postcard::to_stdvec(&at_limit).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<ComponentFieldPath>(&ok_bytes).unwrap(),
+            at_limit
+        );
+        let bad_bytes = postcard::to_stdvec(&over_limit).unwrap();
+        assert!(postcard::from_bytes::<ComponentFieldPath>(&bad_bytes).is_err());
+    }
+}

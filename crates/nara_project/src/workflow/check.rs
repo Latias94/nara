@@ -1,10 +1,11 @@
 use std::{
-    fs::File,
     io::{self, Read as _},
     path::{Path, PathBuf},
 };
 
-use nara_asset::{AssetScanError, AssetScanMode, AssetSourcePath, ProjectAssetDatabase};
+use nara_asset::{
+    AssetScanError, AssetScanMode, AssetSourcePath, ProjectAssetDatabase, source::SourceDirectory,
+};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -94,7 +95,7 @@ pub fn check_project(project_dir: &Path) -> Result<Vec<Diagnostic>, ProjectCheck
 
 /// Reads the tooling metadata in `nara.toml` without running project code.
 pub fn read_project_manifest(project_dir: &Path) -> Result<ProjectManifest, ProjectCheckError> {
-    read_manifest(project_dir.join("nara.toml"))
+    read_manifest(project_dir, "nara.toml")
 }
 
 /// Cargo manifest fields used to select a local binary and its required features.
@@ -109,7 +110,7 @@ pub struct CargoPackage {
 
 impl CargoPackage {
     pub fn read(project_dir: &Path) -> Result<Self, ProjectCheckError> {
-        read_manifest(project_dir.join("Cargo.toml"))
+        read_manifest(project_dir, "Cargo.toml")
     }
 
     pub fn name(&self) -> &str {
@@ -169,17 +170,16 @@ struct Binary {
     required_features: Vec<String>,
 }
 
-fn read_manifest<T: serde::de::DeserializeOwned>(path: PathBuf) -> Result<T, ProjectCheckError> {
+fn read_manifest<T: serde::de::DeserializeOwned>(
+    project_dir: &Path,
+    filename: &str,
+) -> Result<T, ProjectCheckError> {
+    let path = project_dir.join(filename);
     let read = || {
-        if !path.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a file",
-            ));
-        }
+        let root = SourceDirectory::open_root(project_dir)?;
+        let file = root.open_file(filename)?;
         let mut contents = String::new();
-        File::open(&path)?
-            .take(MANIFEST_BYTE_LIMIT + 1)
+        file.take(MANIFEST_BYTE_LIMIT + 1)
             .read_to_string(&mut contents)?;
         if contents.len() as u64 > MANIFEST_BYTE_LIMIT {
             return Err(io::Error::new(

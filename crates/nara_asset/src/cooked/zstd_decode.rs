@@ -25,6 +25,7 @@ pub(super) fn decode(
         .map_err(|_| decompress_error(reference, "invalid Zstd frame content size"))?
         .ok_or_else(|| decompress_error(reference, "Zstd frame has no content size"))?;
     check_declared_size(declared, expected, reference)?;
+    frame_window(encoded, expected, reference)?;
     let mut decoded = Vec::new();
     resize_bytes(&mut decoded, expected)?;
     // The native decoder uses the checked output slice as its history buffer.
@@ -36,7 +37,6 @@ pub(super) fn decode(
 #[cfg(target_family = "wasm")]
 pub(super) use portable::decode;
 
-#[cfg(any(feature = "runtime", target_family = "wasm", test))]
 fn frame_window(
     encoded: &[u8],
     expected: usize,
@@ -249,6 +249,23 @@ mod tests {
             portable::decode(frame, expected, reference),
             Err(NpakError::DecompressZstd { source, .. })
                 if source.to_string().contains("Requested: 268435456, Max: 65536")
+        ));
+        assert!(matches!(
+            super::decode(frame, expected, reference),
+            Err(NpakError::DecompressZstd { source, .. })
+                if source.to_string().contains("Requested: 268435456, Max: 65536")
+        ));
+        // Single-segment 0-byte frame with a 1-byte non-zero dictionary ID (descriptor = 0x21).
+        let dict_frame = b"\x28\xb5\x2f\xfd\x21\x01\x00\x01\x00\x00";
+        assert!(matches!(
+            portable::decode(dict_frame, 0, reference),
+            Err(NpakError::DecompressZstd { source, .. })
+                if source.to_string().contains("Zstd dictionaries are unsupported")
+        ));
+        assert!(matches!(
+            super::decode(dict_frame, 0, reference),
+            Err(NpakError::DecompressZstd { source, .. })
+                if source.to_string().contains("Zstd dictionaries are unsupported")
         ));
     }
 }

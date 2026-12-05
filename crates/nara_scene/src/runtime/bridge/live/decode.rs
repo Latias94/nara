@@ -122,7 +122,7 @@ seeded_struct!(PayloadSeed, ReliableWritePayload, PayloadField, limits, {
 
 seeded_struct!(WriteSeed, FencedWrite, WriteField, limits, {
     Operation => operation: OperationSeed(limits.bulk_transform_cap() as usize),
-    ExpectedValue => expected_value: PhantomData::<Option<ComponentValue>> => None,
+    ExpectedValue => expected_value: wire::BoundedOptionComponentValue => None,
 });
 
 struct WritesSeed(RuntimeBridgeLimits);

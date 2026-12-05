@@ -513,3 +513,58 @@ fn gltf_duplicate_names_report_exact_material_and_node_identities() {
     assert_eq!(snapshot(root), before);
     assert!(!root.join(".nara").exists());
 }
+
+#[test]
+fn project_inspection_rejects_symlinked_manifest_and_schema_cache() {
+    fn try_symlink_file(original: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let result = std::os::unix::fs::symlink(original, link);
+        #[cfg(windows)]
+        let result = std::os::windows::fs::symlink_file(original, link);
+        match result {
+            Ok(()) => true,
+            #[cfg(windows)]
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => false,
+            Err(error) => panic!("failed to create test symlink: {error}"),
+        }
+    }
+
+    let outside = tempfile::tempdir().unwrap();
+    let external_manifest = outside.path().join("external.toml");
+    fs::write(
+        &external_manifest,
+        "[project]\nname = 'Outside'\nversion = '1.0.0'\n",
+    )
+    .unwrap();
+    let external_cache = outside.path().join("schema_cache.json");
+    let catalog = ComponentSchemaCatalog::from_components([]).unwrap();
+    fs::write(&external_cache, catalog.to_json_string().unwrap()).unwrap();
+
+    // 1. Symlinked nara.toml must be rejected before reading external content.
+    let dir1 = tempfile::tempdir().unwrap();
+    let root1 = dir1.path();
+    project(root1);
+    fs::remove_file(root1.join("nara.toml")).unwrap();
+    if !try_symlink_file(&external_manifest, &root1.join("nara.toml")) {
+        return;
+    }
+    assert!(inspect_project(root1).is_err());
+
+    // 2. Symlinked .nara/schema_cache.json must be rejected.
+    let dir2 = tempfile::tempdir().unwrap();
+    let root2 = dir2.path();
+    project(root2);
+    let cache = root2.join(SCHEMA_CACHE_PATH);
+    fs::create_dir(cache.parent().unwrap()).unwrap();
+    assert!(try_symlink_file(&external_cache, &cache));
+    let report = inspect_project(root2).unwrap();
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "nara.schema.cache_io"
+                && diagnostic.path.as_deref() == Some(SCHEMA_CACHE_PATH)),
+        "expected symlinked schema_cache.json diagnostic, got: {:?}",
+        report.diagnostics
+    );
+}

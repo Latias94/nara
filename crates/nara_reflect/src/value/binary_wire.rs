@@ -109,7 +109,6 @@ pub(super) fn deserialize<'de, D: Deserializer<'de>>(
     .deserialize(deserializer)
 }
 
-#[cfg(feature = "serde")]
 pub(super) fn deserialize_bounded<'de, D: Deserializer<'de>>(
     deserializer: D,
     depth: usize,
