@@ -19,6 +19,8 @@ use nara_render_core::{
     PresentedRay3d, RenderLayers, RenderViewId, WorldPointer,
     runtime_integration::{PresentedDepthPanels, WorldPointerHits3d},
 };
+#[cfg(feature = "physics")]
+use nara_scene::spatial::InheritedVisibility;
 use nara_window::{Window, WindowId};
 
 mod mesh;
@@ -31,8 +33,8 @@ use mesh::MeshPicker;
 use pointer::{PointerRoutes, dispatch_scene_picks};
 
 /// Opts a camera into scene picking. It acts only while this camera's view is presented.
-/// Depth-tested world panels independently query solid colliders and visible opaque bind-pose
-/// triangles through the presented view's far plane.
+/// Depth-tested world panels independently query visible solid colliders and opaque bind-pose
+/// triangles on the camera's render layers through the presented view's far plane.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
 pub struct RayPick3d {
     /// Maximum distance from the view's near plane, in world units.
@@ -64,6 +66,15 @@ pub struct RayPickQuery3d<'w, 's> {
     meshes: MeshPicker<'w, 's>,
     #[cfg(feature = "physics")]
     physics: Option<Res<'w, PhysicsWorld3d>>,
+    #[cfg(feature = "physics")]
+    colliders: Query<
+        'w,
+        's,
+        (
+            Option<&'static InheritedVisibility>,
+            Option<&'static RenderLayers>,
+        ),
+    >,
 }
 
 impl RayPickQuery3d<'_, '_> {
@@ -109,13 +120,11 @@ impl RayPickQuery3d<'_, '_> {
         }
     }
 
-    fn occluder_distance(&self, ray: PresentedRay3d, layers: Option<RenderLayers>) -> Option<f32> {
+    fn occluder_distance(&self, ray: PresentedRay3d, layers: RenderLayers) -> Option<f32> {
         let far = ray.far_distance.unwrap_or(f32::MAX);
         #[cfg(feature = "physics")]
         {
-            let solid = self
-                .cast_collider(ray.ray, far, PhysicsQueryFilter3d::default())
-                .map(|hit| hit.distance);
+            let solid = self.collider_occluder_distance(ray.ray, far, layers);
             self.meshes
                 .occluder_distance(ray.ray, solid.unwrap_or(far), layers)
                 .or(solid)
@@ -124,6 +133,39 @@ impl RayPickQuery3d<'_, '_> {
         {
             self.meshes.occluder_distance(ray.ray, far, layers)
         }
+    }
+
+    /// A visible solid collider can act as an occlusion proxy independently of mesh alpha.
+    #[cfg(feature = "physics")]
+    fn collider_occluder_distance(
+        &self,
+        ray: Ray3d,
+        far: f32,
+        layers: RenderLayers,
+    ) -> Option<f32> {
+        // Hits are ordered by distance. Keep looking past colliders outside the rendered view.
+        self.physics
+            .as_ref()?
+            .cast_ray_all(
+                ray.origin(),
+                ray.direction(),
+                far,
+                PhysicsQueryFilter3d::default(),
+            )
+            .ok()?
+            .into_iter()
+            .find(|hit| {
+                self.colliders
+                    .get(hit.entity)
+                    .is_ok_and(|(visibility, collider_layers)| {
+                        visibility.is_none_or(|visibility| visibility.get())
+                            && collider_layers
+                                .copied()
+                                .unwrap_or_default()
+                                .intersects(layers)
+                    })
+            })
+            .map(|hit| hit.distance)
     }
 
     #[cfg(feature = "physics")]
@@ -271,7 +313,7 @@ impl PresentedScene<'_, '_> {
             .panels
             .as_ref()
             .filter(|panels| panels.contains(ray.window, ray.frame_index, ray.view))
-            .and_then(|_| self.query.occluder_distance(ray, Some(view_layers)));
+            .and_then(|_| self.query.occluder_distance(ray, view_layers));
         (scene_hit, occluder_distance)
     }
 }

@@ -1,0 +1,312 @@
+use nara_asset::{
+    Handle,
+    image::{ImageAsset, ImageContentHash, SamplerDescriptor},
+};
+
+use crate::{
+    Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderImagePacket,
+    gpu::{
+        GpuContext, GraphPass, GraphTexture, RenderTargetView, WgpuImageOutput,
+        WgpuNativeWorkStats, WgpuRenderError, premultiplied_clear_color,
+    },
+};
+
+use super::{GpuFrameResources, create_sampled_texture};
+
+/// Shared attachments and GPU services for encoding one pass.
+pub struct RenderPassContext<'a> {
+    gpu: &'a GpuContext,
+    pub adapter: &'a wgpu::Adapter,
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+    pub encoder: &'a mut wgpu::CommandEncoder,
+    pub target: RenderTargetView<'a>,
+    pub frame: &'a RenderFramePacket,
+    frame_images: &'a [(RenderImagePacket, WgpuImageOutput)],
+    work: &'a mut WgpuNativeWorkStats,
+    resources: &'a mut GpuFrameResources,
+    pub(in crate::gpu) world_instances: usize,
+    pub(in crate::gpu) draw_calls: usize,
+    #[cfg(feature = "debug-draw")]
+    pub(crate) shadow_debug: Option<crate::DebugDraw3d>,
+    active_view: Option<ExtractedView>,
+    view_depth: Option<RenderTargetView<'a>>,
+    overlay: Option<GraphPass<'a>>,
+}
+
+impl<'a> RenderPassContext<'a> {
+    pub fn new(
+        gpu: &'a GpuContext,
+        encoder: &'a mut wgpu::CommandEncoder,
+        target: RenderTargetView<'a>,
+        frame: &'a RenderFramePacket,
+        work: &'a mut WgpuNativeWorkStats,
+        resources: &'a mut GpuFrameResources,
+    ) -> Self {
+        Self {
+            gpu,
+            adapter: gpu.adapter(),
+            device: gpu.device(),
+            queue: gpu.queue(),
+            encoder,
+            target,
+            frame,
+            frame_images: &[],
+            work,
+            resources,
+            world_instances: 0,
+            draw_calls: 0,
+            #[cfg(feature = "debug-draw")]
+            shadow_debug: None,
+            active_view: None,
+            view_depth: None,
+            overlay: None,
+        }
+    }
+
+    /// Returns an overlay scratch attachment declared by [`RenderPass::scratch_textures`](super::RenderPass::scratch_textures).
+    pub fn scratch_texture(&self, index: usize) -> Result<GraphTexture<'a>, WgpuRenderError> {
+        self.overlay
+            .zip(index.checked_add(1))
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "no overlay scratch at this index",
+            ))
+            .and_then(|(pass, index)| pass.write(index))
+    }
+
+    pub(in crate::gpu) fn set_node(
+        &mut self,
+        target: RenderTargetView<'a>,
+        view: Option<ExtractedView>,
+        depth: Option<RenderTargetView<'a>>,
+        overlay: Option<GraphPass<'a>>,
+    ) {
+        self.target = target;
+        self.active_view = view;
+        self.view_depth = depth;
+        self.overlay = overlay;
+    }
+
+    /// Makes the frame's image outputs available to later targets through declared dependencies.
+    pub fn with_frame_images(mut self, images: &'a [(RenderImagePacket, WgpuImageOutput)]) -> Self {
+        self.frame_images = images;
+        self
+    }
+
+    pub fn frame_image(&self, image: Handle<RenderImage2d>) -> Option<&'a wgpu::TextureView> {
+        self.frame_image_output(image)?.native_view()
+    }
+
+    /// Borrows a declared image output, including its physical pool residency for binding caches.
+    pub fn frame_image_output(&self, image: Handle<RenderImage2d>) -> Option<&'a WgpuImageOutput> {
+        if !self.frame.image_inputs().contains(&image) {
+            return None;
+        }
+        self.frame_images
+            .iter()
+            .find_map(|(packet, output)| (packet.image() == image).then_some(output))
+    }
+
+    pub fn sampled_image(
+        &mut self,
+        image: &ImageAsset,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        self.resources
+            .images
+            .view(self.gpu, self.work, image, self.resources.frame)
+    }
+
+    #[cfg(feature = "render-prepare")]
+    pub fn sampled_prepared_image(
+        &mut self,
+        image: &crate::image::PreparedImageResource,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        self.resources
+            .images
+            .prepared_view(self.gpu, self.work, image, self.resources.frame)
+    }
+
+    pub fn white_image(&mut self) -> Result<wgpu::TextureView, WgpuRenderError> {
+        self.resources
+            .images
+            .white_view(self.gpu, self.work, self.resources.frame)
+    }
+
+    pub fn resident_image(&self, hash: Option<ImageContentHash>) -> Option<&wgpu::TextureView> {
+        self.resources.images.resident_view(hash)
+    }
+
+    /// Counts submitted world instances for this destination's presentation report.
+    pub fn record_world_instances(&mut self, count: usize) {
+        self.world_instances = self.world_instances.saturating_add(count);
+    }
+
+    /// Adds the number of draw commands this pass encoded to the destination's report.
+    pub fn record_draw_calls(&mut self, count: usize) {
+        self.draw_calls = self.draw_calls.saturating_add(count);
+    }
+
+    /// Appends this view's shadow camera volume to the developer overlay when enabled.
+    #[cfg(feature = "debug-draw")]
+    pub fn record_shadow_frustum(&mut self, world_to_clip: nara_core::Mat4, color: Color) {
+        if let Some(draw) = &mut self.shadow_debug
+            && let Some(mapping) = crate::ViewMapping3d::new(world_to_clip)
+        {
+            draw.frustum(mapping, 128.0, color);
+        }
+    }
+
+    /// Returns the current world view while executing a view renderer or its overlays.
+    pub fn active_view(&self) -> Option<&ExtractedView> {
+        self.active_view.as_ref()
+    }
+
+    /// Borrows the current view's depth attachment. The stock 3D pass uses reverse Z.
+    pub fn view_depth(&self) -> Option<RenderTargetView<'_>> {
+        self.view_depth
+    }
+
+    pub fn image_sampler(&mut self, descriptor: SamplerDescriptor) -> wgpu::Sampler {
+        self.resources.samplers.get_or_create(descriptor).clone()
+    }
+
+    pub fn begin_color_pass(
+        &mut self,
+        label: &str,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> wgpu::RenderPass<'_> {
+        begin_color_pass(self.encoder, self.target.view, label, load)
+    }
+
+    /// Begins a color pass with the current view's depth attached read-only.
+    pub fn begin_color_pass_with_view_depth(
+        &mut self,
+        label: &str,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> Option<wgpu::RenderPass<'_>> {
+        let depth = self.view_depth?;
+        Some(self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[color_attachment(self.target.view, load)],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth.view,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        }))
+    }
+
+    pub fn clear(&mut self, color: Color) {
+        self.begin_color_pass(
+            "nara_scene_clear",
+            wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
+        );
+    }
+
+    /// Uploads nonempty 4-byte-aligned bytes through the renderer's pooled frame ring buffer.
+    pub fn upload_buffer(
+        &mut self,
+        label: &'static str,
+        usage: wgpu::BufferUsages,
+        bytes: &[u8],
+    ) -> Result<wgpu::Buffer, WgpuRenderError> {
+        self.resources
+            .uploads
+            .upload(self.gpu, self.encoder, self.work, label, usage, bytes)
+    }
+
+    /// The weak token expires when the frame ring stops retaining this buffer for reuse.
+    pub fn upload_buffer_with_residency(
+        &mut self,
+        label: &'static str,
+        usage: wgpu::BufferUsages,
+        bytes: &[u8],
+    ) -> Result<(wgpu::Buffer, std::sync::Weak<()>), WgpuRenderError> {
+        self.resources.uploads.upload_with_residency(
+            self.gpu,
+            self.encoder,
+            self.work,
+            label,
+            usage,
+            bytes,
+        )
+    }
+
+    pub fn create_buffer(&mut self, desc: &wgpu::BufferDescriptor<'_>) -> wgpu::Buffer {
+        self.work.created_buffer_calls += 1;
+        self.device.create_buffer(desc)
+    }
+
+    /// Creates a persistent texture owned by the pass and records it in the frame statistics.
+    pub fn create_texture(&mut self, desc: &wgpu::TextureDescriptor<'_>) -> wgpu::Texture {
+        self.work.created_texture_calls += 1;
+        self.device.create_texture(desc)
+    }
+
+    pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
+        self.queue.write_buffer(buffer, offset, bytes);
+        self.work.issued_buffer_write_calls += 1;
+    }
+
+    /// Records persistent 3D instance uploads in the submission's work report.
+    pub fn record_draw_data_upload(&mut self, bytes: usize, dirty_slots: usize) {
+        self.work.draw_data_uploaded_bytes += bytes as u64;
+        self.work.dirty_draw_slots += dirty_slots;
+    }
+
+    pub fn record_geometry_bind_group_creation(&mut self) {
+        self.work.created_geometry_bind_group_calls += 1;
+    }
+
+    pub fn create_sampled_texture(
+        &mut self,
+        label: &str,
+        size: wgpu::Extent3d,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::Texture {
+        self.work.created_texture_calls += 1;
+        create_sampled_texture(self.device, label, size, format)
+    }
+
+    /// Schedules a queue upload before the submission's recorded passes. Upload once per
+    /// destination subresource, or use an encoder copy when an update must run between passes.
+    pub fn write_texture(
+        &mut self,
+        target: wgpu::TexelCopyTextureInfo<'_>,
+        pixels: &[u8],
+        layout: wgpu::TexelCopyBufferLayout,
+        extent: wgpu::Extent3d,
+    ) {
+        self.queue.write_texture(target, pixels, layout, extent);
+        self.work.issued_texture_write_calls += 1;
+    }
+}
+
+pub fn begin_color_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    label: &str,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[color_attachment(target, load)],
+        ..Default::default()
+    })
+}
+
+fn color_attachment(
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+    Some(wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load,
+            store: wgpu::StoreOp::Store,
+        },
+    })
+}

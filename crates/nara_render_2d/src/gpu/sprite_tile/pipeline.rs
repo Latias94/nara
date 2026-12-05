@@ -5,7 +5,9 @@ use crate::sprite_render::batching::{PreparedMaterial2d, SpriteBatch, SpriteBatc
 use nara_render_core::gpu::{
     RenderPipelineCache, WgpuRenderError, texture_layout_entry, validate_custom_pipeline,
 };
-use nara_render_core::shader::builtin::{SPRITE_QUAD, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM};
+use nara_render_core::shader::builtin::{
+    SPRITE_QUAD, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM, TRAIL_VERTEX_2D,
+};
 
 use super::{
     TILE_VIEW_BYTES,
@@ -127,7 +129,7 @@ impl Pipelines {
                 Projection::Trail => Some(&*self.trail_vertex.get_or_insert_with(|| {
                     device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("nara_trail_vertex"),
-                        source: wgpu::ShaderSource::Wgsl(include_str!("trail_vertex.wgsl").into()),
+                        source: wgpu::ShaderSource::Wgsl(TRAIL_VERTEX_2D.into()),
                     })
                 })),
                 Projection::TileImmediate | Projection::TileUniform => Some(

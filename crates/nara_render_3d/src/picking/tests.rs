@@ -422,6 +422,57 @@ fn panel_depth_uses_the_nearest_mesh_or_solid_and_gameplay_can_pick_a_sensor() {
     assert_eq!(fixture.hits().occluder_distance(0), Some(0.375));
 }
 
+#[cfg(feature = "physics")]
+#[test]
+fn panel_clicks_use_the_nearest_visible_solid_on_the_camera_layers() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    use nara_physics3d::Collider3d;
+    use nara_scene::spatial::Visibility;
+
+    let mut fixture = Fixture::new();
+    fixture.present_depth_panel();
+    let camera_layers = RenderLayers::layer(3);
+    let shape = Collider3d::Cuboid {
+        half_extents: Vec3::splat(0.03125),
+    };
+    let world = fixture.app.world_mut().unwrap();
+    world.despawn(fixture.mesh);
+    world
+        .entity_mut(fixture.camera)
+        .remove::<RayPick3d>()
+        .insert(camera_layers);
+    world.spawn((
+        shape.clone(),
+        Transform3d::from_translation(Vec3::Z * 0.875),
+    ));
+    world.spawn((
+        shape.clone(),
+        Transform3d::from_translation(Vec3::Z * 0.75),
+        camera_layers,
+        Visibility::Hidden,
+    ));
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+
+    let click = || [button(Pressed, CENTER), button(Released, CENTER)];
+    fixture.send(false, click());
+    for index in 0..2 {
+        assert_eq!(fixture.hits().get(index).unwrap().0.view, fixture.view);
+        assert_eq!(fixture.hits().occluder_distance(index), None);
+    }
+
+    // This solid is in front of the panel at z=0.25, behind both rejected colliders.
+    fixture.app.world_mut().unwrap().spawn((
+        shape,
+        Transform3d::from_translation(Vec3::Z * 0.5),
+        camera_layers,
+    ));
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    fixture.send(true, click());
+    for index in 0..2 {
+        assert_eq!(fixture.hits().occluder_distance(index), Some(0.46875));
+    }
+}
+
 #[test]
 fn picking_and_panel_occlusion_respect_camera_render_layers_and_lod_culling() {
     use crate::lod::LodCulled3d;

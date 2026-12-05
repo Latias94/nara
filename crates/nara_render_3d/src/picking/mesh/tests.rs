@@ -6,6 +6,7 @@ use nara_asset::model::{
 };
 use nara_core::{Quat, Ray3d, Vec3};
 use nara_ecs::{ChildOf, Entity, Schedule, World, bevy_ecs::system::SystemState};
+use nara_render_core::RenderLayers;
 use nara_scene::spatial::{
     GlobalTransform3d, InheritedVisibility, Transform3d, Visibility, propagate_spatial_3d,
     register_spatial_3d,
@@ -301,22 +302,27 @@ fn rejects_nonfinite_limits_and_invalid_models_without_losing_small_finite_model
 }
 
 #[test]
-fn panel_occlusion_skips_blended_hidden_and_uncovered_geometry() {
+fn panel_occlusion_skips_blended_masked_hidden_and_uncovered_geometry() {
     let mut world = World::new();
     let cube = Mesh3d(cuboid(Vec3::splat(2.0)).unwrap());
     world.spawn((cube.clone(), Transform3d::from_translation(Vec3::NEG_Z)));
     let bounds = place(&mut world, &plane(), Pickable3d::Bounds, 1.0);
-    world.spawn((
-        cube.clone(),
-        Transform3d::from_translation(Vec3::Z),
-        StandardMaterial(Arc::new(
-            Material3dAsset::new(Material3dDescriptor {
-                alpha_mode: MaterialAlphaMode::Blend,
-                ..Default::default()
-            })
-            .unwrap(),
-        )),
-    ));
+    for alpha_mode in [
+        MaterialAlphaMode::Blend,
+        MaterialAlphaMode::Mask { cutoff: 0.5 },
+    ] {
+        world.spawn((
+            cube.clone(),
+            Transform3d::from_translation(Vec3::Z),
+            StandardMaterial(Arc::new(
+                Material3dAsset::new(Material3dDescriptor {
+                    alpha_mode,
+                    ..Default::default()
+                })
+                .unwrap(),
+            )),
+        ));
+    }
     let hidden = world
         .spawn((Transform3d::IDENTITY, Visibility::Hidden))
         .id();
@@ -332,7 +338,10 @@ fn panel_occlusion_skips_blended_hidden_and_uncovered_geometry() {
     let mut state = SystemState::<MeshPicker>::new(&mut world);
     let picker = state.get(&world).unwrap();
     assert_eq!(picker.cast(ray, 4.0, None).unwrap().entity, bounds);
-    assert_eq!(picker.occluder_distance(ray, 4.0, None), Some(3.0));
+    assert_eq!(
+        picker.occluder_distance(ray, 4.0, RenderLayers::DEFAULT),
+        Some(3.0)
+    );
 }
 
 #[test]
@@ -354,9 +363,15 @@ fn opaque_triangle_backfaces_follow_the_material_even_on_a_reflected_mesh() {
     let ray = forward(Vec3::ZERO);
     let picker = state.get(&world).unwrap();
     assert_eq!(picker.cast(ray, 1.0, None).unwrap().entity, entity);
-    assert_eq!(picker.occluder_distance(ray, 1.0, None), None);
+    assert_eq!(
+        picker.occluder_distance(ray, 1.0, RenderLayers::DEFAULT),
+        None
+    );
     let front = Ray3d::new(Vec3::Z * 2.0, Vec3::NEG_Z).unwrap();
-    assert_eq!(picker.occluder_distance(front, 1.0, None), Some(1.0));
+    assert_eq!(
+        picker.occluder_distance(front, 1.0, RenderLayers::DEFAULT),
+        Some(1.0)
+    );
 
     world.entity_mut(entity).insert(StandardMaterial(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
@@ -366,7 +381,10 @@ fn opaque_triangle_backfaces_follow_the_material_even_on_a_reflected_mesh() {
         .unwrap(),
     )));
     assert_eq!(
-        state.get(&world).unwrap().occluder_distance(ray, 1.0, None),
+        state
+            .get(&world)
+            .unwrap()
+            .occluder_distance(ray, 1.0, RenderLayers::DEFAULT),
         Some(1.0)
     );
 }

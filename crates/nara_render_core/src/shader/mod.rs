@@ -136,7 +136,9 @@ mod tests {
             ("POST_EFFECTS", builtin::POST_EFFECTS),
             ("DEBUG_LINES", builtin::DEBUG_LINES),
             ("EDITOR_GIZMO", builtin::EDITOR_GIZMO),
+            ("EDITOR_GIZMO_3D", builtin::EDITOR_GIZMO_3D),
             ("LIGHTING_2D", builtin::LIGHTING_2D),
+            ("TRAIL_VERTEX_2D", builtin::TRAIL_VERTEX_2D),
             ("SPRITE_QUAD", builtin::SPRITE_QUAD),
             ("SPRITE_QUAD_MATERIAL", builtin::SPRITE_QUAD_MATERIAL),
             ("TILE_VERTEX_UNIFORM", builtin::TILE_VERTEX_UNIFORM),
@@ -157,5 +159,55 @@ mod tests {
             !builtin::IBL_BAKE.contains("fn unit("),
             "standalone IBL_BAKE shader should strip unused core::math::unit"
         );
+    }
+
+    #[cfg(any(feature = "material", feature = "shader-wesl"))]
+    #[test]
+    fn strip_preserves_all_lighting_trail_and_gizmo_entry_points() {
+        use naga::ShaderStage::{Fragment, Vertex};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        for (name, source, entries) in [
+            (
+                "LIGHTING_2D",
+                builtin::LIGHTING_2D,
+                &[
+                    (Vertex, "vs_main"),
+                    (Fragment, "fs_main"),
+                    (Fragment, "fs_mixed"),
+                ][..],
+            ),
+            (
+                "TRAIL_VERTEX_2D",
+                builtin::TRAIL_VERTEX_2D,
+                &[(Vertex, "vs_main")][..],
+            ),
+            (
+                "EDITOR_GIZMO_3D",
+                builtin::EDITOR_GIZMO_3D,
+                &[
+                    (Vertex, "vs_geometry"),
+                    (Vertex, "vs_grid"),
+                    (Fragment, "fs_visible"),
+                    (Fragment, "fs_occluded"),
+                    (Fragment, "fs_grid"),
+                ][..],
+            ),
+        ] {
+            let module = naga::front::wgsl::parse_str(source).unwrap();
+            Validator::new(ValidationFlags::all(), Capabilities::empty())
+                .validate(&module)
+                .unwrap();
+            assert_eq!(module.entry_points.len(), entries.len(), "{name}");
+            for &(stage, entry) in entries {
+                assert!(
+                    module
+                        .entry_points
+                        .iter()
+                        .any(|point| point.stage == stage && point.name == entry),
+                    "{name} is missing {stage:?} entry point {entry}"
+                );
+            }
+        }
     }
 }

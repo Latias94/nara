@@ -86,23 +86,20 @@ impl MeshPicker<'_, '_> {
 
     /// Tests opaque bind-pose triangles with the material's face culling, including the default
     /// material used by the renderer for a bare mesh. Gameplay bounds may enclose empty space.
+    /// Masked and blended materials are skipped because CPU raycasts cannot evaluate fragment
+    /// coverage. A visible solid collider can still occlude a panel through its own shape.
     pub(super) fn occluder_distance(
         &self,
         ray: Ray3d,
         max_distance: f32,
-        layers: Option<RenderLayers>,
+        layers: RenderLayers,
     ) -> Option<f32> {
         let meshes = self.meshes.iter().filter_map(
             |(entity, mesh, global, visibility, material, mesh_layers, lod_culled)| {
                 let material = material.map(|material| material.0.descriptor());
                 if !visibility.get()
                     || lod_culled
-                    || layers.is_some_and(|view_layers| {
-                        !mesh_layers
-                            .copied()
-                            .unwrap_or_default()
-                            .intersects(view_layers)
-                    })
+                    || !mesh_layers.copied().unwrap_or_default().intersects(layers)
                     || material.is_some_and(|desc| desc.alpha_mode != MaterialAlphaMode::Opaque)
                 {
                     return None;

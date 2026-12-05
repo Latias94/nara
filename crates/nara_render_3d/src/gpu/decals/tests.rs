@@ -100,7 +100,7 @@ fn capture_requires_layers_and_frustum_of_the_same_view() {
 }
 
 #[test]
-fn capture_applies_the_limit_after_frustum_culling_and_ordering() {
+fn view_upload_applies_the_limit_after_frustum_culling_and_ordering() {
     let mut world = World::new();
     register_spatial_3d(&mut world);
     for _ in 0..Decal3d::MAX_PER_FRAME {
@@ -109,53 +109,132 @@ fn capture_applies_the_limit_after_frustum_culling_and_ordering() {
                 order: -2,
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::X * 40.0),
+            Transform3d::from_translation(Vec3::X * 4.0),
         ));
     }
-    let mut expected: Vec<_> = (0..Decal3d::MAX_PER_FRAME)
-        .map(|_| (0, world.spawn(Decal3d::default()).id().to_bits()))
+    let mut expected: Vec<_> = (0..=Decal3d::MAX_PER_FRAME)
+        .map(|index| {
+            let red = index as f32 / Decal3d::MAX_PER_FRAME as f32;
+            let order = if index == Decal3d::MAX_PER_FRAME {
+                -1
+            } else {
+                0
+            };
+            let entity = world
+                .spawn(Decal3d {
+                    color: Color::rgb(red, 0.0, 0.0),
+                    order,
+                    ..Default::default()
+                })
+                .id();
+            ((order, entity.to_bits()), red)
+        })
         .collect();
-    let earlier = world
-        .spawn((
-            Decal3d {
-                order: -1,
-                ..Default::default()
-            },
-            Transform3d::from_translation(Vec3::X * 4.0),
-        ))
-        .id();
-    expected.push((-1, earlier.to_bits()));
-    expected.sort_unstable();
+    expected.sort_unstable_by_key(|&(order, _)| order);
     expected.truncate(Decal3d::MAX_PER_FRAME);
 
     let mut spatial = Schedule::default();
     spatial.add_systems(propagate_spatial_3d);
     spatial.run(&mut world);
     let mut scene = DecalScene::default();
+    let view = orthographic_view_at(0.0);
     scene.capture(
         &world,
         [0.0, 4.0]
             .into_iter()
             .map(|x| (RenderLayers::DEFAULT, frustum_at(x))),
     );
-    assert!(scene.items.iter().map(|decal| decal.order).eq(expected));
+    let mut gpu = GpuDecals::default();
+    let layout = gpu
+        .prepare(
+            &scene,
+            (&view, RenderLayers::DEFAULT),
+            ViewFog::default(),
+            false,
+            &wgpu::Limits::default(),
+        )
+        .unwrap()
+        .unwrap();
+    let uploaded = gpu.bytes[layout.decals]
+        .chunks_exact(size_of::<DecalData>())
+        .map(bytemuck::pod_read_unaligned::<DecalData>);
+    assert!(
+        uploaded
+            .map(|data| data.color[0])
+            .eq(expected.into_iter().map(|(_, red)| red))
+    );
 
     scene.capture(&world, std::iter::empty());
     assert!(!scene.has_for_view(RenderLayers::ALL, &frustum_at(0.0)));
 }
 
-fn frustum_at(x: f32) -> Frustum {
-    let mapping = Projection3d::Orthographic {
-        viewport_height: 2.0,
-        near: 0.1,
-        far: 10.0,
+#[test]
+fn each_view_uploads_its_own_decal_budget() {
+    let mut world = World::new();
+    let layer_a = RenderLayers::DEFAULT;
+    let layer_b = RenderLayers::layer(3);
+    for order in 0..130 {
+        world.spawn((
+            Decal3d {
+                order,
+                ..Default::default()
+            },
+            layer_a,
+        ));
     }
-    .view_mapping(
-        Mat4::from_translation(Vec3::new(x, 0.0, 2.0)),
-        ViewportRect::new(0, 0, 32, 32).unwrap(),
-    )
-    .unwrap();
-    Frustum::from_clip_matrix(mapping.world_to_clip_matrix()).unwrap()
+    let accent = [0.25, 0.5, 0.75, 1.0];
+    world.spawn((
+        Decal3d {
+            color: Color::rgba(accent[0], accent[1], accent[2], accent[3]),
+            order: 130,
+            ..Default::default()
+        },
+        layer_b,
+    ));
+    let mut scene = DecalScene::default();
+    let frustum = frustum_at(0.0);
+    scene.capture(&world, [(layer_a, frustum), (layer_b, frustum)].into_iter());
+    assert!(scene.has_for_view(layer_b, &frustum));
+
+    let mut gpu = GpuDecals::default();
+    let limits = wgpu::Limits::default();
+    for (layers, count) in [(layer_a, Decal3d::MAX_PER_FRAME), (layer_b, 1)] {
+        let view = orthographic_view_at(0.0);
+        let layout = gpu
+            .prepare(&scene, (&view, layers), ViewFog::default(), false, &limits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(layout.decals.len(), count * size_of::<DecalData>());
+        if layers == layer_b {
+            let uploaded: DecalData = bytemuck::pod_read_unaligned(&gpu.bytes[layout.decals]);
+            assert_eq!(uploaded.color, accent);
+        }
+    }
+}
+
+fn orthographic_view_at(x: f32) -> ExtractedView {
+    let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
+    ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: Entity::PLACEHOLDER,
+        target: RenderTarget::PrimaryWindow,
+        viewport,
+        mapping: Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        }
+        .view_mapping(Mat4::from_translation(Vec3::new(x, 0.0, 2.0)), viewport)
+        .unwrap()
+        .into(),
+        order: 0,
+        load: ViewLoadOp::Load,
+    }
+}
+
+fn frustum_at(x: f32) -> Frustum {
+    let view = orthographic_view_at(x);
+    Frustum::from_clip_matrix(view.mapping_3d().unwrap().world_to_clip_matrix()).unwrap()
 }
 
 #[test]

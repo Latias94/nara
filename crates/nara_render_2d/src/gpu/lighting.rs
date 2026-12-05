@@ -4,6 +4,7 @@ use bytemuck::{Pod, Zeroable};
 
 use nara_render_core::{
     ExtractedView, MAX_VIEWS_PER_TARGET, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
+    shader::builtin::LIGHTING_2D,
 };
 
 use crate::lighting::{LightingSnapshot2d, MAX_LIGHT_OCCLUDERS, MAX_LIGHTS};
@@ -346,7 +347,7 @@ impl Pipelines {
             device: device.clone(),
             shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(LABEL),
-                source: wgpu::ShaderSource::Wgsl(include_str!("lighting.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(LIGHTING_2D.into()),
             }),
             cache: RenderPipelineCache::new(device, 8),
             use_index: 0,

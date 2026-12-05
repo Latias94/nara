@@ -72,11 +72,6 @@ impl DecalScene {
                 self.items.push(projector);
             }
         }
-        if self.items.len() > Decal3d::MAX_PER_FRAME {
-            self.items
-                .select_nth_unstable_by_key(Decal3d::MAX_PER_FRAME, |decal| decal.order);
-            self.items.truncate(Decal3d::MAX_PER_FRAME);
-        }
         self.items.sort_unstable_by_key(|decal| decal.order);
     }
 
@@ -323,16 +318,22 @@ impl GpuDecals {
                     "3D decals require a valid 3D camera",
                 ))?;
         let viewport = view.viewport;
+        let frustum = Frustum::from_clip_matrix(camera.mapping.world_to_clip_matrix()).ok_or(
+            WgpuRenderError::InvalidTarget("3D decals require a valid frustum"),
+        )?;
         let grid = ClusterGrid::new(camera, viewport);
+        // Capture sorts by blend order and entity. Each view spends its budget only on
+        // projectors that overlap its layers and frustum and can be assigned to its grid.
         let mut visible = scene
             .items
             .iter()
             .enumerate()
-            .filter(|(_, decal)| layers.intersects(decal.layers))
+            .filter(|(_, decal)| decal.in_view(layers, &frustum))
             .filter_map(|(index, decal)| {
                 let span = grid.sphere(decal.bounds.center(), decal.bounds.radius())?;
                 Some((index, span))
             })
+            .take(Decal3d::MAX_PER_FRAME)
             .peekable();
         if visible.peek().is_none() {
             return Ok(None);
@@ -362,10 +363,9 @@ impl GpuDecals {
             .map_err(|_| CAPACITY)?;
         self.bytes.extend_from_slice(uniform);
         let data = &mut self.data;
-        data.try_reserve(scene.items.len()).map_err(|_| CAPACITY)?;
-        self.runs
-            .try_reserve(scene.items.len())
-            .map_err(|_| CAPACITY)?;
+        let capacity = scene.items.len().min(Decal3d::MAX_PER_FRAME);
+        data.try_reserve(capacity).map_err(|_| CAPACITY)?;
+        self.runs.try_reserve(capacity).map_err(|_| CAPACITY)?;
         // Draw the runs bottom to top. Group only adjacent textures in the visible list so each
         // cluster retains its composition order, including repeated textures in later runs.
         while let Some(&(texture_source, _)) = visible.peek() {

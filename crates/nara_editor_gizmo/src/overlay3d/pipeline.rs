@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use nara_render_core::shader::builtin::EDITOR_GIZMO_3D;
+
 use super::geometry::{GridVertex, Vertex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,7 +29,7 @@ impl PipelineCache {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_editor_overlay_3d"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("overlay.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(EDITOR_GIZMO_3D.into()),
         });
         Self {
             device: device.clone(),

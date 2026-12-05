@@ -1,5 +1,6 @@
 use nara_core::{Mat3, Vec2};
 use nara_ecs::{Schedule, World};
+use nara_render_core::shader::builtin::TRAIL_VERTEX_2D;
 use nara_scene::spatial::{Transform2d, propagate_spatial, register_spatial};
 
 use crate::lighting::{LightOccluder2d, PointLight2d, capture_lighting_2d};
@@ -37,9 +38,7 @@ fn captured_masks_use_the_circle_of_each_light() {
 
 #[test]
 fn lighting_and_trail_wgsl_validate_and_match_the_lighting_uniform_layout() {
-    let lighting = include_str!("../lighting.wgsl");
-    let trail = include_str!("../sprite_tile/trail_vertex.wgsl");
-    for source in [lighting, trail] {
+    for source in [LIGHTING_2D, TRAIL_VERTEX_2D] {
         let module = naga::front::wgsl::parse_str(source).unwrap();
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
@@ -47,7 +46,7 @@ fn lighting_and_trail_wgsl_validate_and_match_the_lighting_uniform_layout() {
         )
         .validate(&module)
         .unwrap();
-        if source == lighting {
+        if source == LIGHTING_2D {
             let uniform = module
                 .types
                 .iter()
