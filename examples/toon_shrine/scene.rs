@@ -954,7 +954,7 @@ fn handle_shrine_keys(
         settings.style = ToonStyle::SoftGhibli;
         dirty = true;
     }
-    if keys.just_pressed(KeyCode::KeyD) {
+    if keys.just_pressed(KeyCode::KeyT) {
         settings.time_of_day = settings.time_of_day.next();
         dirty = true;
     }
@@ -962,7 +962,7 @@ fn handle_shrine_keys(
         settings.outlines_enabled = !settings.outlines_enabled;
         dirty = true;
     }
-    if keys.just_pressed(KeyCode::KeyS) {
+    if keys.just_pressed(KeyCode::KeyC) {
         settings.shadows_enabled = !settings.shadows_enabled;
         dirty = true;
     }

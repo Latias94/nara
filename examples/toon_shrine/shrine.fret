@@ -78,7 +78,7 @@ template ShrineHud {
             text class="hud-sub" value="{pass_line}"
         }
         box class="hint-bar" {
-            text class="hud-sub" value="WASD/Q/E + RMB Fly   1 Anime Cel   2 Comic Halftone   3 Soft Ghibli   D Noon/Sunset/Night   O Outlines   S Shadows   F3 Pass HUD"
+            text class="hud-sub" value="WASD/Q/E + RMB Fly   1 Anime Cel   2 Halftone   3 Soft Ghibli   T Time of Day   O Outlines   C Shadows   B Bloom   F3 Pass HUD"
         }
     }
 }
