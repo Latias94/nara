@@ -12,7 +12,7 @@ resolver = "3"
 
 [features]
 default = ["desktop", "editor-play"]
-desktop = ["nara/audio-device", "nara/debug-hud"]
+desktop = ["nara/audio-device", "nara/debug-hud", "nara/gamepad"]
 editor-play = [
     "desktop",
     "dep:nara_asset",

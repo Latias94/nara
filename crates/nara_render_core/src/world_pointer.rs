@@ -83,6 +83,28 @@ impl WorldPointer<'_, '_> {
             .window_to_world(logical_position, |view| view.id == view_id)
     }
 
+    /// Projects a logical window point through the last drawn 2D view covering that point.
+    #[must_use]
+    pub fn point_2d(&self, window: WindowId, logical_position: Vec2) -> Option<PresentedPoint2d> {
+        let frame = self.presented_in(window)?;
+        let screen_position = frame.raster_point(logical_position)?;
+        let view = frame
+            .pickable_views()
+            .rev()
+            .find(|view| view.mapping_2d().is_some() && contains_raster(view, screen_position))?;
+        let world_position = view
+            .viewport_to_world(screen_position)
+            .filter(|point| point.is_finite())?;
+        Some(PresentedPoint2d {
+            window: frame.window.id,
+            frame_index: frame.frame_index,
+            camera: view.camera_entity,
+            view: view.id,
+            screen_position,
+            world_position,
+        })
+    }
+
     /// Projects a logical window point through the last drawn 3D view covering that point.
     #[must_use]
     pub fn ray_3d(&self, window: WindowId, logical_position: Vec2) -> Option<PresentedRay3d> {
@@ -137,6 +159,18 @@ impl WorldPointer<'_, '_> {
             .matches_geometry(&self.windows, self.canvas.as_deref().copied())
             .then_some(frame)
     }
+}
+
+/// A 2D world point projected through a particular successfully presented view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentedPoint2d {
+    pub window: WindowId,
+    pub frame_index: u64,
+    pub camera: Entity,
+    pub view: RenderViewId,
+    /// Target raster pixels inside the presented view's viewport.
+    pub screen_position: Vec2,
+    pub world_position: Vec2,
 }
 
 /// A ray starting at the near plane of a particular successfully presented view.

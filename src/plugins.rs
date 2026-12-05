@@ -48,6 +48,7 @@ pub struct DefaultPlugins {
     #[cfg(all(
         feature = "desktop-winit",
         feature = "render-wgpu",
+        feature = "gamepad",
         any(
             windows,
             target_os = "macos",
@@ -75,6 +76,7 @@ impl DefaultPlugins {
             #[cfg(all(
                 feature = "desktop-winit",
                 feature = "render-wgpu",
+                feature = "gamepad",
                 any(
                     windows,
                     target_os = "macos",
@@ -82,8 +84,7 @@ impl DefaultPlugins {
                     all(target_arch = "wasm32", target_os = "unknown")
                 )
             ))]
-            gamepad: cfg!(all(feature = "gamepad", not(target_os = "linux")))
-                .then(nara_input::GamepadPlugin::default),
+            gamepad: cfg!(not(target_os = "linux")).then(nara_input::GamepadPlugin::default),
         }
     }
 
@@ -95,6 +96,7 @@ impl DefaultPlugins {
             #[cfg(all(
                 feature = "desktop-winit",
                 feature = "render-wgpu",
+                feature = "gamepad",
                 any(
                     windows,
                     target_os = "macos",
@@ -111,6 +113,7 @@ impl DefaultPlugins {
         #[cfg(all(
             feature = "desktop-winit",
             feature = "render-wgpu",
+            feature = "gamepad",
             any(
                 windows,
                 target_os = "macos",
@@ -126,6 +129,7 @@ impl DefaultPlugins {
         #[cfg(not(all(
             feature = "desktop-winit",
             feature = "render-wgpu",
+            feature = "gamepad",
             any(
                 windows,
                 target_os = "macos",
@@ -136,14 +140,15 @@ impl DefaultPlugins {
         self
     }
 
-    /// Enables gamepads for a standalone Winit/WGPU game on Windows, Linux, or macOS.
-    /// Linux requires this opt-in because the evdev worker shuts down at process exit.
-    /// Set `force_feedback` to request rumble on supported controllers.
+    /// Enables gamepads for a standalone Winit/WGPU game on Windows, Linux, or macOS when the
+    /// `gamepad` feature is enabled. Linux requires this opt-in because the evdev worker shuts
+    /// down at process exit. Set `force_feedback` to request rumble on supported controllers.
     /// On browser Wasm this selects the ordinary browser gamepad provider.
     pub const fn with_process_owned_gamepad(self, force_feedback: bool) -> Self {
         #[cfg(all(
             feature = "desktop-winit",
             feature = "render-wgpu",
+            feature = "gamepad",
             any(
                 windows,
                 target_os = "macos",
@@ -159,6 +164,7 @@ impl DefaultPlugins {
         #[cfg(not(all(
             feature = "desktop-winit",
             feature = "render-wgpu",
+            feature = "gamepad",
             any(
                 windows,
                 target_os = "macos",
@@ -206,7 +212,8 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "runtime-2d")]
         let plugins = plugins
             .add_default::<nara_render_2d::animation::SpriteAnimationPlugin>()
-            .add_default::<nara_render_2d::particles::ParticlePlugin>();
+            .add_default::<nara_render_2d::particles::ParticlePlugin>()
+            .add_default::<nara_render_2d::RayPick2dPlugin>();
         #[cfg(all(feature = "runtime-2d", feature = "scene-cooked"))]
         let plugins = plugins
             .add_default::<nara_render_2d::sprite::SpriteSourceHydrationPlugin>()
@@ -246,11 +253,14 @@ impl PluginGroup for DefaultPlugins {
             )
         ))]
         if let Some(window) = self.window {
-            #[cfg(any(
-                windows,
-                target_os = "macos",
-                target_os = "linux",
-                all(target_arch = "wasm32", target_os = "unknown")
+            #[cfg(all(
+                feature = "gamepad",
+                any(
+                    windows,
+                    target_os = "macos",
+                    target_os = "linux",
+                    all(target_arch = "wasm32", target_os = "unknown")
+                )
             ))]
             let plugins = if let Some(gamepad) = self.gamepad {
                 plugins.add(gamepad)
@@ -341,6 +351,7 @@ fn desktop_plugins_can_disable_the_builtin_ui() {
     test,
     feature = "desktop-winit",
     feature = "render-wgpu",
+    feature = "gamepad",
     any(windows, target_os = "linux", target_os = "macos")
 ))]
 mod gamepad_tests {

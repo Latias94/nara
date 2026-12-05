@@ -179,7 +179,7 @@ gpu-timestamps = ["render-wgpu", "nara_render_core/gpu-timestamps"]
 debug-draw = ["render-wgpu", "nara_render_core/debug-draw", "nara_render_3d?/debug-draw"]
 debug-hud = ["presentation-ui", "debug-draw", "gpu-timestamps", "nara_ui/debug-hud"]
 replay = ["runtime-input", "nara_input/replay"]
-runtime-input = ["runtime-core", "dep:nara_input"]
+runtime-input = ["runtime-core", "dep:nara_input", "nara_render_3d?/interaction"]
 runtime-window = ["runtime-core", "dep:nara_window"]
 scene-authoring = ["runtime-core", "nara_scene/authoring"]
 scene-cooked = ["runtime-core", "nara_scene/runtime", "nara_render_2d?/animation-scene", "nara_render_2d?/camera-scene", "nara_render_2d?/sprite-source-hydration", "nara_render_2d?/tilemap-source-hydration", "nara_audio?/scene-runtime", "nara_physics2d?/scene-runtime"]
@@ -194,6 +194,7 @@ runtime-2d = [
     "dep:nara_render_core",
     "nara_render_2d/animation",
     "nara_render_2d/image-runtime",
+    "nara_render_2d/picking-input",
     "nara_render_2d/sprites",
     "nara_render_2d/tiles",
 ]
@@ -211,8 +212,7 @@ asset-watch = ["asset-image-import", "nara_asset/hot-reload"]
 material-authoring = ["dep:nara_render_2d", "nara_render_2d/material-authoring", "dep:nara_render_core", "nara_render_core/material"]
 shader-wesl = ["dep:nara_render_core", "nara_render_core/shader-wesl", "nara_render_2d?/shader-wesl", "nara_render_3d?/shader-wesl"]
 shader-authoring = ["shader-wesl", "nara_render_core/authoring", "nara_render_core/material"]
-# Desktop runners can opt into process ownership through DefaultPlugins even without default gamepads.
-desktop-winit = ["runtime-input", "runtime-window", "nara_input/gamepad", "nara_window/winit", "nara_render_core?/winit"]
+desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_core?/winit"]
 supervised-play = ["desktop-winit", "nara_window/supervised-play", "nara_scene/serde", "nara_scene/postcard"]
 audio = ["runtime-core", "dep:nara_audio"]
 audio-authoring = ["audio", "nara_audio/authoring"]

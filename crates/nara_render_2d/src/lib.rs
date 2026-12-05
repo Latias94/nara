@@ -29,5 +29,7 @@ pub mod trail;
 pub use camera::{CAMERA_2D_PLUGIN_ID, Camera2d, Camera2dPlugin};
 #[cfg(feature = "sprites")]
 pub use picking::{Pickable2d, PointerPickEvent2d, RayPick2d, pick_2d};
+#[cfg(feature = "picking-input")]
+pub use picking::{RAY_PICK_2D_PLUGIN_ID, RayPick2dPlugin};
 #[cfg(feature = "sprite-render")]
 pub use trail::Trail2d;

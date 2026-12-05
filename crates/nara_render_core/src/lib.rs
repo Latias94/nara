@@ -73,4 +73,6 @@ pub use view::{
 };
 pub use view_id::RenderViewId;
 #[cfg(feature = "runtime")]
-pub use world_pointer::{PresentedRay3d, WorldInputMapping2d, WorldPointer, WorldRayHit3d};
+pub use world_pointer::{
+    PresentedPoint2d, PresentedRay3d, WorldInputMapping2d, WorldPointer, WorldRayHit3d,
+};

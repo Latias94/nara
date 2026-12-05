@@ -13,6 +13,7 @@ nara_app = { workspace = true, optional = true }
 nara_asset.workspace = true
 nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
+nara_input = { workspace = true, optional = true }
 nara_render_core.workspace = true
 nara_scene = { workspace = true, optional = true }
 nara_window.workspace = true
@@ -58,6 +59,7 @@ material = ["image", "dep:naga", "dep:nara_ecs", "dep:uuid", "nara_render_core/m
 material-authoring = ["material", "dep:ron", "dep:serde", "nara_asset/authoring", "nara_render_core/authoring"]
 shader-wesl = ["material", "nara_render_core/shader-wesl"]
 sprites = ["runtime", "image", "material"]
+picking-input = ["sprites", "dep:nara_input"]
 tiles = ["runtime", "image", "material"]
 animation = ["sprites"]
 animation-authoring = ["animation", "dep:ron", "dep:serde"]

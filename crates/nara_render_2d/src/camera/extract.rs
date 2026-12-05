@@ -62,9 +62,18 @@ impl CameraLayers2d {
         view: &ExtractedView,
         read: impl FnOnce(Entity) -> Option<RenderLayers>,
     ) -> RenderLayers {
+        Self::for_view_id(captured, view.id, view.camera_entity, read)
+    }
+
+    pub(crate) fn for_view_id(
+        captured: Option<&Self>,
+        view_id: RenderViewId,
+        camera_entity: Entity,
+        read: impl FnOnce(Entity) -> Option<RenderLayers>,
+    ) -> RenderLayers {
         captured
-            .and_then(|captured| captured.0.get(&view.id).copied())
-            .or_else(|| read(view.camera_entity))
+            .and_then(|captured| captured.0.get(&view_id).copied())
+            .or_else(|| read(camera_entity))
             .unwrap_or_default()
     }
 }

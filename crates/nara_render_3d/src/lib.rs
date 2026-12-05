@@ -2,6 +2,7 @@
 
 mod authored;
 mod camera;
+#[cfg(feature = "interaction")]
 pub mod camera_rig;
 mod components;
 mod environment_map;
@@ -12,6 +13,7 @@ mod gtao;
 mod lod;
 pub mod material;
 mod model_scene;
+#[cfg(feature = "interaction")]
 pub mod picking;
 mod reflection_probe;
 mod render_feature;
@@ -20,8 +22,9 @@ mod skin;
 pub mod vfx;
 
 pub use camera::{Camera3d, CameraShading3d, MsaaSamples, Projection3d};
-#[cfg(feature = "physics")]
+#[cfg(all(feature = "interaction", feature = "physics"))]
 pub use camera_rig::SpringArmCollision3d;
+#[cfg(feature = "interaction")]
 pub use camera_rig::{CameraRig3dPlugin, FlyCamera3d, OrbitCamera3d, SpringArmCamera3d};
 pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
@@ -35,6 +38,7 @@ pub use model_scene::{
     ModelSceneFailure, ModelSceneOverrides,
 };
 pub use nara_scene::components::MeshColliderMode;
+#[cfg(feature = "interaction")]
 pub use picking::{Pickable3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin};
 pub use reflection_probe::ReflectionProbe3d;
 pub use render_feature::{

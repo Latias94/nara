@@ -208,7 +208,7 @@ jobs:
         if: matrix.suite == 'core'
         # The render and overlay suites cover the 3D renderer, editor gizmos, and GPU-only targets.
         run: >-
-          cargo nextest run --locked --workspace --exclude nara_render_3d --exclude nara_editor_gizmo --lib --tests
+          cargo nextest run --locked --workspace --exclude nara_render_3d --exclude nara_editor_gizmo --lib --bins --tests
           --features nara/headless,nara/desktop-winit,nara/gamepad,nara/parallel-executor,nara/physics-2d,nara/physics-3d,nara/profiling,nara/render-wgpu,nara/scene-cook,nara/shader-wesl
           --features nara_asset/hot-reload,nara_audio/scene-runtime,nara_input/serde,nara_nav/nav-bake,nara_project/baozi-importer
           --features nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/save,nara_scene/serde,nara_ui/fret-authoring
@@ -229,7 +229,7 @@ jobs:
         run: >-
           cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d -p nara_ui --lib --tests
           --features nara_render_core/winit,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_ui/wgpu
-          --features nara/debug-draw,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara_render_3d/physics,nara_render_3d/shader-wesl
+          --features nara/debug-draw,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara_render_3d/interaction,nara_render_3d/physics,nara_render_3d/shader-wesl
           -E 'package(nara_render_3d) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail --no-fail-fast
       - name: Test offscreen WGPU passes on software Vulkan
         if: matrix.suite == 'render'

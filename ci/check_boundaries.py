@@ -98,6 +98,10 @@ def check_rust_sources():
         encoding="utf-8",
     ).split("\0")
     for path in sorted(set(files)):
+        if path.startswith("crates/") and path.endswith(".wgsl") and Path(path).is_file():
+            raise SystemExit(
+                f"{path} is a raw WGSL shader; author stock shaders as WESL under crates/nara_render_core/shaders/"
+            )
         if not path.endswith(".rs") or not Path(path).is_file():
             continue
         for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
@@ -306,9 +310,14 @@ if __name__ == "__main__":
     check_dependencies("nara", re.compile(rf"{shipping.pattern}|ctrlc$"), "--all-features", "--target", "all")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):
         check_dependencies(
-            "nara", re.compile(r"^(nara_render_2d|nara_ui)$"),
+            "nara", re.compile(rf"^(?:nara_render_2d|nara_ui|{native_devices})$"),
             "--no-default-features", "--features", features,
         )
+    check_dependencies(
+        "nara", re.compile(r"^nara_input$"),
+        "--no-default-features", "--features", "render-3d",
+    )
+    check_dependencies("nara_render_3d", re.compile(r"^nara_input$"), "--no-default-features")
     check_dependencies(
         "nara", shipping,
         "--no-default-features", "--features",

@@ -262,9 +262,14 @@ pub mod prelude {
     };
     #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::{
-        Camera2d, Camera2dPlugin, Pickable2d, PointerPickEvent2d, RayPick2d, pick_2d,
+        Camera2d, Camera2dPlugin, Pickable2d, PointerPickEvent2d, RayPick2d, RayPick2dPlugin,
+        pick_2d,
     };
-    #[cfg(all(feature = "render-3d", feature = "physics-3d"))]
+    #[cfg(all(
+        feature = "render-3d",
+        feature = "runtime-input",
+        feature = "physics-3d"
+    ))]
     pub use nara_render_3d::SpringArmCollision3d;
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::vfx::{
@@ -274,15 +279,19 @@ pub mod prelude {
     };
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
-        AmbientLight, BaseColorRenderImage, Camera3d, CameraRig3dPlugin, CameraShading3d,
-        DirectionalLight, EnvironmentMap, EnvironmentSettings3d, FlyCamera3d, Fog3d, FogMode3d,
-        GtaoSettings, LodGroup3d, LodLevel3d, Material3d, Mesh3d, MeshColliderMode, MeshSkin3d,
-        ModelAnimations, ModelInstance3d, ModelScene3d, ModelSceneOverrides, MorphTargetNames3d,
-        MsaaSamples, NotShadowCaster, NotShadowReceiver, OrbitCamera3d, Outline3d, Pickable3d,
-        PointLight, PointerPickEvent3d, ProceduralSky, Projection3d, RayPick3d, RayPick3dPlugin,
+        AmbientLight, BaseColorRenderImage, Camera3d, CameraShading3d, DirectionalLight,
+        EnvironmentMap, EnvironmentSettings3d, Fog3d, FogMode3d, GtaoSettings, LodGroup3d,
+        LodLevel3d, Material3d, Mesh3d, MeshColliderMode, MeshSkin3d, ModelAnimations,
+        ModelInstance3d, ModelScene3d, ModelSceneOverrides, MorphTargetNames3d, MsaaSamples,
+        NotShadowCaster, NotShadowReceiver, Outline3d, PointLight, ProceduralSky, Projection3d,
         ReflectionProbe3d, Render3dPlugin, Render3dShared, RenderFeature3d, RenderFeature3dPrepare,
         RenderFeature3dStage, RenderFeature3dView, ShadowBias3d, ShadowConfig3d, SkinnedMesh,
-        Skybox, SpotLight, SpringArmCamera3d, StandardMaterial,
+        Skybox, SpotLight, StandardMaterial,
+    };
+    #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
+    pub use nara_render_3d::{
+        CameraRig3dPlugin, FlyCamera3d, OrbitCamera3d, Pickable3d, PointerPickEvent3d, RayPick3d,
+        RayPick3dPlugin, SpringArmCamera3d,
     };
     #[cfg(any(
         feature = "runtime-2d",

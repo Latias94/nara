@@ -65,8 +65,8 @@ impl RayPick2d {
     }
 }
 
-/// Result of a successful pointer pick. Input handlers can publish it as a message registered by
-/// the sprite render plugin.
+/// Result of a successful pointer pick. [`RayPick2dPlugin`] publishes it automatically for
+/// unconsumed pointer presses and touch starts; callers can also publish it manually.
 #[derive(Debug, Clone, Copy, PartialEq, Message)]
 pub struct PointerPickEvent2d {
     pub entity: Entity,
@@ -74,6 +74,488 @@ pub struct PointerPickEvent2d {
     pub view: RenderViewId,
     pub screen_position: Vec2,
     pub world_position: Vec2,
+}
+
+#[cfg(feature = "picking-input")]
+mod plugin {
+    use std::collections::{BTreeMap, HashMap};
+
+    use nara_app::{
+        App, CoreStage::First, FrameIntent, Plugin, PluginCategory, PluginDeclaration, PluginError,
+        PluginId,
+    };
+    use nara_core::Vec2;
+    use nara_ecs::{
+        Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, With,
+        bevy_ecs::{entity::Entities, message::MessageWriter},
+    };
+    use nara_input::{
+        ButtonTransitionPhase, INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputSet,
+        InputWindowEvent, TouchPhase,
+    };
+    use nara_render_core::{RenderLayers, WorldPointer};
+    use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
+    use nara_window::{Window, WindowId};
+
+    use crate::{
+        camera::CameraLayers2d,
+        sprite::{PainterOrder, Sprite},
+    };
+
+    use super::{Pickable2d, PointerPickEvent2d, contains};
+
+    pub const RAY_PICK_2D_PLUGIN_ID: PluginId = PluginId::new("nara.picking-2d");
+
+    /// Routes unconsumed pointer presses and touch starts through presented 2D views and emits
+    /// [`PointerPickEvent2d`] in [`InputSet::PickWorld`] after UI arbitration.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct RayPick2dPlugin;
+
+    impl Plugin for RayPick2dPlugin {
+        fn declaration() -> &'static PluginDeclaration {
+            const DECLARATION: PluginDeclaration =
+                PluginDeclaration::new(RAY_PICK_2D_PLUGIN_ID, PluginCategory::Input)
+                    .requires_plugins(&[INPUT_PLUGIN_ID]);
+            &DECLARATION
+        }
+
+        fn build(&self, app: &mut App) -> Result<(), PluginError> {
+            app.init_resource::<StaleWindows2d>()?
+                .add_message::<PointerPickEvent2d>()?
+                .add_systems(First, dispatch_2d_picks.in_set(InputSet::PickWorld))?
+                .add_systems(FrameIntent, dispatch_2d_picks.in_set(InputSet::PickWorld))?;
+            Ok(())
+        }
+    }
+
+    #[derive(Default, Resource)]
+    struct StaleWindows2d(BTreeMap<WindowId, u64>);
+
+    type PickableSpriteQuery<'w, 's> = Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Sprite,
+            &'static GlobalTransform2d,
+            Option<&'static InheritedVisibility>,
+            Option<&'static RenderLayers>,
+        ),
+        With<Pickable2d>,
+    >;
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_2d_picks(
+        input: Res<InputFrame>,
+        pointer: WorldPointer<'_, '_>,
+        windows: Query<&Window>,
+        camera_layers: Option<Res<CameraLayers2d>>,
+        render_layers: Query<&RenderLayers>,
+        sprites: PickableSpriteQuery<'_, '_>,
+        parents: Query<&ChildOf>,
+        children: Query<&Children>,
+        entities: &Entities,
+        mut focus: Local<HashMap<WindowId, bool>>,
+        mut stale: ResMut<StaleWindows2d>,
+        mut events: MessageWriter<PointerPickEvent2d>,
+    ) {
+        if input.is_resolved() {
+            return;
+        }
+        stale
+            .0
+            .retain(|window, frame| pointer.frame_index(*window) == Some(*frame));
+        focus.clear();
+        for (index, edge) in input.edges().iter().enumerate() {
+            let window = WindowId::new(edge.window.get());
+            if let InputEdgeKind::Window(event) = edge.kind {
+                if geometry_retired(event)
+                    && let Some(frame) = pointer.frame_index(window)
+                {
+                    stale.0.insert(window, frame);
+                }
+                if let InputWindowEvent::Focused(value) = event {
+                    focus.insert(window, value);
+                }
+                continue;
+            }
+            if input.is_consumed(index) || stale.0.contains_key(&window) {
+                continue;
+            }
+            let logical_position = match edge.kind {
+                InputEdgeKind::PointerButton {
+                    phase: ButtonTransitionPhase::Pressed,
+                    position: Some(position),
+                    ..
+                }
+                | InputEdgeKind::Touch {
+                    phase: TouchPhase::Started,
+                    position,
+                    ..
+                } => position,
+                _ => continue,
+            };
+            if !*focus.entry(window).or_insert_with(|| {
+                windows
+                    .iter()
+                    .any(|candidate| candidate.id == window && candidate.focused)
+            }) {
+                continue;
+            }
+            let Some(projected) = pointer.point_2d(window, logical_position) else {
+                continue;
+            };
+            let layers = CameraLayers2d::for_view_id(
+                camera_layers.as_deref(),
+                projected.view,
+                projected.camera,
+                |entity| render_layers.get(entity).ok().copied(),
+            );
+            if let Some(entity) = pick_2d_queries(
+                &sprites,
+                &parents,
+                &children,
+                entities.len() as usize,
+                projected.world_position,
+                layers,
+            ) {
+                events.write(PointerPickEvent2d {
+                    entity,
+                    camera: projected.camera,
+                    view: projected.view,
+                    screen_position: projected.screen_position,
+                    world_position: projected.world_position,
+                });
+            }
+        }
+    }
+
+    fn pick_2d_queries(
+        sprites: &PickableSpriteQuery<'_, '_>,
+        parents: &Query<&ChildOf>,
+        children: &Query<&Children>,
+        max_depth: usize,
+        world_position: Vec2,
+        layers: RenderLayers,
+    ) -> Option<Entity> {
+        if !world_position.is_finite() || layers.is_empty() {
+            return None;
+        }
+        sprites
+            .iter()
+            .filter_map(|(entity, sprite, global, visibility, sprite_layers)| {
+                if visibility.is_some_and(|visibility| !visibility.get())
+                    || !layers.intersects(sprite_layers.copied().unwrap_or_default())
+                    || !global.z().is_finite()
+                    || !contains(sprite, global, world_position)
+                {
+                    return None;
+                }
+                Some((
+                    entity,
+                    PainterOrder {
+                        layer: sprite.layer,
+                        z: global.z(),
+                        sort_key: sprite.sort_key,
+                        sort_y: sprite.world_sort_y(global),
+                    },
+                ))
+            })
+            .max_by(|(left, left_order), (right, right_order)| {
+                left_order.cmp(right_order).then_with(|| {
+                    hierarchy_order_queries(parents, children, max_depth, *left)
+                        .cmp(&hierarchy_order_queries(
+                            parents, children, max_depth, *right,
+                        ))
+                        .then_with(|| left.index_u32().cmp(&right.index_u32()))
+                })
+            })
+            .map(|(entity, _)| entity)
+    }
+
+    fn hierarchy_order_queries(
+        parents: &Query<&ChildOf>,
+        children: &Query<&Children>,
+        max_depth: usize,
+        mut entity: Entity,
+    ) -> (u32, Vec<usize>) {
+        let initial = entity.index_u32();
+        let mut path = Vec::new();
+        while let Ok(parent) = parents.get(entity).map(ChildOf::parent) {
+            let Some(index) = children
+                .get(parent)
+                .ok()
+                .and_then(|kids| kids.iter().position(|child| *child == entity))
+            else {
+                break;
+            };
+            path.push(index);
+            entity = parent;
+            if path.len() >= max_depth {
+                return (initial, Vec::new());
+            }
+        }
+        path.reverse();
+        (entity.index_u32(), path)
+    }
+
+    fn geometry_retired(event: InputWindowEvent) -> bool {
+        matches!(
+            event,
+            InputWindowEvent::Resized { .. }
+                | InputWindowEvent::ScaleFactorChanged { .. }
+                | InputWindowEvent::CloseRequested
+                | InputWindowEvent::SurfaceRetired
+        )
+    }
+}
+
+#[cfg(feature = "picking-input")]
+pub use plugin::{RAY_PICK_2D_PLUGIN_ID, RayPick2dPlugin};
+
+#[cfg(all(test, feature = "picking-input"))]
+mod tests {
+    use std::time::Duration;
+
+    use nara_app::{App, CoreStage::First, RuntimeInstance};
+    use nara_core::Vec2;
+    use nara_ecs::{IntoScheduleConfigs, ResMut, bevy_ecs::message::Messages};
+    use nara_input::{
+        ButtonTransitionPhase, InputEdge, InputEdgeKind, InputFrame, InputPlugin, InputPointerId,
+        InputSeatId, InputSet, InputWindowEvent, InputWindowId, MouseButton, TouchPhase,
+    };
+    use nara_render_core::{
+        Color, ExtractedView, ExtractedViews, RenderLayers, RenderTarget, RenderViewId, ViewLoadOp,
+        ViewMapping2d, ViewportRect, WorldInputMapping2d,
+        build_render_frame_packet_with_world_canvas,
+        runtime_integration::publish_presented_world_frame,
+    };
+    use nara_scene::spatial::{SpatialPlugin, Transform2d, Visibility};
+    use nara_window::{Window, WindowResolution};
+
+    use crate::sprite::Sprite;
+
+    use super::*;
+
+    fn mapping_2d(origin: Vec2, viewport: ViewportRect) -> ViewMapping2d {
+        // World origin at viewport center, 1 physical pixel == 1 world unit (+Y up).
+        ViewMapping2d::orthographic(
+            nara_core::Mat3::from_translation(origin),
+            viewport.physical_height as f32,
+            viewport,
+        )
+        .unwrap()
+    }
+
+    fn consume_blocked_edge(mut input: ResMut<InputFrame>) {
+        for index in 0..input.edges().len() {
+            if matches!(
+                input.edges()[index].kind,
+                InputEdgeKind::PointerButton {
+                    position: Some(pos),
+                    ..
+                } if pos == Vec2::new(10.0, 10.0)
+            ) {
+                input.consume(index);
+            }
+        }
+    }
+
+    fn press(position: Vec2) -> InputEdgeKind {
+        InputEdgeKind::PointerButton {
+            pointer: InputPointerId::PRIMARY,
+            button: MouseButton::Left,
+            phase: ButtonTransitionPhase::Pressed,
+            position: Some(position),
+        }
+    }
+
+    fn release(position: Vec2) -> InputEdgeKind {
+        InputEdgeKind::PointerButton {
+            pointer: InputPointerId::PRIMARY,
+            button: MouseButton::Left,
+            phase: ButtonTransitionPhase::Released,
+            position: Some(position),
+        }
+    }
+
+    fn send(
+        app: &mut App,
+        exact: bool,
+        kinds: impl IntoIterator<Item = InputEdgeKind>,
+    ) -> Vec<PointerPickEvent2d> {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Messages<InputEdge>>()
+            .write_batch(
+                kinds
+                    .into_iter()
+                    .map(|kind| InputEdge::new(InputWindowId::PRIMARY, InputSeatId::PRIMARY, kind)),
+            );
+        if exact {
+            app.step_fixed(Duration::from_millis(17)).unwrap();
+        } else {
+            app.update_with_delta(Duration::from_millis(17)).unwrap();
+        }
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Messages<PointerPickEvent2d>>()
+            .drain()
+            .collect()
+    }
+
+    #[test]
+    fn ray_pick_2d_plugin_routes_presses_respects_ui_layers_dpi_and_stale_windows() {
+        let runtime = RuntimeInstance::start(App::new()).unwrap();
+        let generation = runtime.generation();
+        runtime.finish().unwrap();
+
+        let mut app = App::new();
+        app.add_plugins((SpatialPlugin, InputPlugin, RayPick2dPlugin))
+            .unwrap();
+        app.add_systems(First, consume_blocked_edge.in_set(InputSet::RouteUi))
+            .unwrap();
+
+        let world = app.world_mut().unwrap();
+        // 200x200 physical window at 2x DPI => 100x100 logical coordinates.
+        let window = Window {
+            resolution: WindowResolution::new(200, 200).with_scale_factor(2.0),
+            focused: true,
+            ..Default::default()
+        };
+        world.spawn(window.clone());
+
+        let base_camera = world.spawn(RenderLayers::layer(0)).id();
+        let overlay_camera = world.spawn(RenderLayers::layer(1)).id();
+        let base_view = RenderViewId::try_acquire().unwrap();
+        let overlay_view = RenderViewId::try_acquire().unwrap();
+
+        let bottom = world
+            .spawn((
+                Sprite::from_color(Vec2::splat(200.0), Color::WHITE).with_layer(0),
+                Transform2d::IDENTITY,
+                Pickable2d,
+            ))
+            .id();
+        let top = world
+            .spawn((
+                Sprite::from_color(Vec2::splat(80.0), Color::WHITE).with_layer(2),
+                Transform2d::IDENTITY,
+                Pickable2d,
+            ))
+            .id();
+        // Hidden sprite above `top` must be ignored.
+        world.spawn((
+            Sprite::from_color(Vec2::splat(200.0), Color::WHITE).with_layer(9),
+            Transform2d::IDENTITY,
+            Visibility::Hidden,
+            Pickable2d,
+        ));
+        // Overlay sprite on layer 1, only visible in `overlay_view` covering the right half.
+        let overlay_sprite = world
+            .spawn((
+                Sprite::from_color(Vec2::splat(100.0), Color::WHITE),
+                Transform2d::IDENTITY,
+                RenderLayers::layer(1),
+                Pickable2d,
+            ))
+            .id();
+
+        let full_vp = ViewportRect::new(0, 0, 200, 200).unwrap();
+        let right_vp = ViewportRect::new(100, 0, 100, 200).unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            id: base_view,
+            camera_entity: base_camera,
+            target: RenderTarget::PrimaryWindow,
+            viewport: full_vp,
+            mapping: mapping_2d(Vec2::ZERO, full_vp).into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+        views.push(ExtractedView {
+            id: overlay_view,
+            camera_entity: overlay_camera,
+            target: RenderTarget::PrimaryWindow,
+            viewport: right_vp,
+            mapping: mapping_2d(Vec2::ZERO, right_vp).into(),
+            order: 1,
+            load: ViewLoadOp::Load,
+        });
+        let packet = build_render_frame_packet_with_world_canvas(
+            generation,
+            1,
+            Some(window.id),
+            [&window],
+            &views,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        publish_presented_world_frame(world, &packet, Some(WorldInputMapping2d::identity()));
+        app.step_fixed(Duration::from_millis(17)).unwrap();
+
+        // 1. Left half center (logical 45, 50 => physical 90, 100 => world (-10, 0)) hits `top`.
+        let hits = send(
+            &mut app,
+            false,
+            [press(Vec2::new(45.0, 50.0)), release(Vec2::new(45.0, 50.0))],
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entity, top);
+        assert_eq!(hits[0].camera, base_camera);
+        assert_eq!(hits[0].view, base_view);
+        assert_eq!(hits[0].screen_position, Vec2::new(90.0, 100.0));
+        assert!((hits[0].world_position - Vec2::new(-10.0, 0.0)).length() < 1e-3);
+
+        // 2. Outer left (logical 15, 50 => physical 30, 100 => world (-70, 0)) hits `bottom`.
+        let hits = send(
+            &mut app,
+            true,
+            [InputEdgeKind::Touch {
+                id: 7,
+                phase: TouchPhase::Started,
+                position: Vec2::new(15.0, 50.0),
+                force: None,
+            }],
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entity, bottom);
+
+        // 3. Right half (logical 75, 50 => physical 150, 100) is covered by `overlay_view` (layer 1).
+        let hits = send(&mut app, false, [press(Vec2::new(75.0, 50.0))]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entity, overlay_sprite);
+        assert_eq!(hits[0].camera, overlay_camera);
+        assert_eq!(hits[0].view, overlay_view);
+
+        // 4. UI-consumed edge at (10, 10) emits nothing.
+        let hits = send(&mut app, false, [press(Vec2::new(10.0, 10.0))]);
+        assert!(hits.is_empty());
+
+        // 5. Window focus loss blocks picking; resize marks frame stale until next present.
+        let hits = send(
+            &mut app,
+            false,
+            [
+                InputEdgeKind::Window(InputWindowEvent::Focused(false)),
+                press(Vec2::new(45.0, 50.0)),
+            ],
+        );
+        assert!(hits.is_empty());
+        let hits = send(
+            &mut app,
+            false,
+            [
+                InputEdgeKind::Window(InputWindowEvent::Focused(true)),
+                InputEdgeKind::Window(InputWindowEvent::Resized {
+                    logical_size: Vec2::new(120.0, 100.0),
+                }),
+                press(Vec2::new(45.0, 50.0)),
+            ],
+        );
+        assert!(hits.is_empty());
+    }
 }
 
 /// Returns the topmost visible [`Pickable2d`] sprite containing a world point in its quad.
