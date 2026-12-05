@@ -26,7 +26,7 @@ use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputWindowId};
 use nara_scene::spatial::{
     GlobalTransform3d, InheritedVisibility, Transform3d, propagate_spatial_3d,
 };
-use nara_window::PrimaryWindowId;
+use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};
 
 use crate::{Camera3d, RENDER_3D_PLUGIN_ID};
 
@@ -98,10 +98,52 @@ struct RigFrame<'w, 's> {
     time: Res<'w, VirtualTime>,
     input: Res<'w, InputFrame>,
     primary: Option<Res<'w, PrimaryWindowId>>,
+    windows: Query<'w, 's, (&'static Window, &'static mut CursorOptions)>,
     #[cfg(feature = "physics")]
     physics: spring_arm::SpringArmPhysics<'w, 's>,
     world_poses: Query<'w, 's, &'static GlobalTransform3d>,
     cameras: Query<'w, 's, RigCamera, HasRig>,
+}
+
+fn sync_rig_cursor_grab(
+    windows: &mut Query<'_, '_, (&'static Window, &'static mut CursorOptions)>,
+    target_window: Option<WindowId>,
+    wants_grab: bool,
+    saved: Option<(WindowId, bool, CursorGrabMode)>,
+) -> Option<(WindowId, bool, CursorGrabMode)> {
+    match (wants_grab.then_some(target_window).flatten(), saved) {
+        (Some(window_id), Some((saved_id, prev_visible, prev_grab))) if saved_id == window_id => {
+            if let Some((_, mut cursor)) = windows.iter_mut().find(|(w, _)| w.id == window_id) {
+                cursor.visible = false;
+                cursor.grab_mode = CursorGrabMode::Locked;
+            }
+            Some((saved_id, prev_visible, prev_grab))
+        }
+        (Some(window_id), previous) => {
+            if let Some((old_id, prev_visible, prev_grab)) = previous
+                && let Some((_, mut cursor)) = windows.iter_mut().find(|(w, _)| w.id == old_id)
+            {
+                cursor.visible = prev_visible;
+                cursor.grab_mode = prev_grab;
+            }
+            if let Some((_, mut cursor)) = windows.iter_mut().find(|(w, _)| w.id == window_id) {
+                let record = (window_id, cursor.visible, cursor.grab_mode);
+                cursor.visible = false;
+                cursor.grab_mode = CursorGrabMode::Locked;
+                Some(record)
+            } else {
+                None
+            }
+        }
+        (None, Some((old_id, prev_visible, prev_grab))) => {
+            if let Some((_, mut cursor)) = windows.iter_mut().find(|(w, _)| w.id == old_id) {
+                cursor.visible = prev_visible;
+                cursor.grab_mode = prev_grab;
+            }
+            None
+        }
+        (None, None) => None,
+    }
 }
 
 fn advance_rigs(mut frame: RigFrame) {
@@ -111,10 +153,10 @@ fn advance_rigs(mut frame: RigFrame) {
         let active = !rig.child
             && rig.camera.is_some_and(|camera| camera.enabled)
             && rig.visibility.is_some_and(|visibility| visibility.get());
-        let window = rig
+        let window_id = rig
             .camera
-            .and_then(|camera| camera.target.window_id(primary))
-            .map(|window| InputWindowId::new(window.get()));
+            .and_then(|camera| camera.target.window_id(primary));
+        let window = window_id.map(|window| InputWindowId::new(window.get()));
         let target_position = |target| {
             (target != rig.entity)
                 .then(|| frame.world_poses.get(target).ok())
@@ -124,13 +166,29 @@ fn advance_rigs(mut frame: RigFrame) {
         let mut next = *rig.pose;
         match (rig.fly, rig.orbit, rig.spring) {
             (Some(mut fly), None, None) if active => {
-                let command = fly.command(window, &frame.input);
-                if seconds > 0.0 && command != FlyCameraCommand3d::default() {
-                    fly.apply(&mut next, command, seconds);
+                let (command, wheel) = fly.sample_controls(window, &frame.input);
+                let wants_grab = seconds > 0.0 && fly.wants_cursor_grab();
+                let next_saved = sync_rig_cursor_grab(
+                    &mut frame.windows,
+                    window_id,
+                    wants_grab,
+                    fly.saved_cursor(),
+                );
+                fly.set_saved_cursor(next_saved);
+                if seconds > 0.0 {
+                    fly.advance(&mut next, command, wheel, seconds);
                 }
             }
             (None, Some(mut orbit), None) if active => {
                 let controls = orbit.controls(window, &frame.input);
+                let wants_grab = seconds > 0.0 && orbit.wants_cursor_grab();
+                let next_saved = sync_rig_cursor_grab(
+                    &mut frame.windows,
+                    window_id,
+                    wants_grab,
+                    orbit.saved_cursor(),
+                );
+                orbit.set_saved_cursor(next_saved);
                 if let Some(origin) = orbit.target.map_or(Some(Vec3::ZERO), target_position) {
                     let controls = if seconds > 0.0 {
                         controls
@@ -153,10 +211,17 @@ fn advance_rigs(mut frame: RigFrame) {
             }
             (fly, orbit, _) => {
                 if let Some(mut fly) = fly {
-                    fly.command(None, &frame.input);
+                    let _ = fly.sample_controls(None, &frame.input);
+                    fly.reset_motion();
+                    let next_saved =
+                        sync_rig_cursor_grab(&mut frame.windows, None, false, fly.saved_cursor());
+                    fly.set_saved_cursor(next_saved);
                 }
                 if let Some(mut orbit) = orbit {
                     orbit.controls(None, &frame.input);
+                    let next_saved =
+                        sync_rig_cursor_grab(&mut frame.windows, None, false, orbit.saved_cursor());
+                    orbit.set_saved_cursor(next_saved);
                 }
             }
         }

@@ -307,9 +307,7 @@ pub fn setup_shrine(
         look_at_transform(Vec3::new(0.3, 4.9, 13.8), Vec3::new(0.0, 2.75, -0.8)),
     ));
     if interactive {
-        let mut fly = FlyCamera3d::default();
-        fly.speed = 8.0;
-        main_cam.insert(fly);
+        main_cam.insert(FlyCamera3d::default().with_speed(8.0));
     }
 
     // ---------------- FLOATING ISLAND BASE & SATELLITE ISLETS ----------------

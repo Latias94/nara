@@ -34,6 +34,14 @@ pub(super) struct RigControls {
 }
 
 impl RoutedInput {
+    pub(super) fn is_looking(&self) -> bool {
+        self.look
+    }
+
+    pub(super) fn is_dragging(&self) -> bool {
+        self.look || self.pan
+    }
+
     pub(super) fn sample(
         &mut self,
         frame: &InputFrame,
@@ -51,6 +59,13 @@ impl RoutedInput {
         let Some((window, seat)) = endpoint else {
             return controls;
         };
+        let mut raw_look = Vec2::ZERO;
+        let mut raw_pan = Vec2::ZERO;
+        let mut cursor_look = Vec2::ZERO;
+        let mut cursor_pan = Vec2::ZERO;
+        let mut saw_raw_look = false;
+        let mut saw_raw_pan = false;
+
         for (index, edge) in frame.edges().iter().enumerate() {
             if edge.window != window {
                 continue;
@@ -64,10 +79,24 @@ impl RoutedInput {
                 ) => {
                     self.held = 0;
                     self.cancel_pointer(&mut controls);
+                    raw_look = Vec2::ZERO;
+                    raw_pan = Vec2::ZERO;
+                    cursor_look = Vec2::ZERO;
+                    cursor_pan = Vec2::ZERO;
+                    saw_raw_look = false;
+                    saw_raw_pan = false;
                 }
                 InputEdgeKind::Window(
                     InputWindowEvent::Resized { .. } | InputWindowEvent::ScaleFactorChanged { .. },
-                ) => self.cancel_pointer(&mut controls),
+                ) => {
+                    self.cancel_pointer(&mut controls);
+                    raw_look = Vec2::ZERO;
+                    raw_pan = Vec2::ZERO;
+                    cursor_look = Vec2::ZERO;
+                    cursor_pan = Vec2::ZERO;
+                    saw_raw_look = false;
+                    saw_raw_pan = false;
+                }
                 _ if edge.seat != seat => {}
                 InputEdgeKind::Key { key, phase } => {
                     let mask = match key {
@@ -107,6 +136,21 @@ impl RoutedInput {
                         _ => {}
                     }
                 }
+                InputEdgeKind::MouseMotion {
+                    pointer: InputPointerId::PRIMARY,
+                    delta,
+                } => {
+                    if !consumed && delta.is_finite() {
+                        if self.look {
+                            raw_look += delta;
+                            saw_raw_look = true;
+                        }
+                        if self.pan {
+                            raw_pan += delta;
+                            saw_raw_pan = true;
+                        }
+                    }
+                }
                 InputEdgeKind::PointerMoved {
                     pointer: InputPointerId::PRIMARY,
                     position,
@@ -116,17 +160,26 @@ impl RoutedInput {
                     {
                         let delta = position - previous;
                         if self.look {
-                            controls.look += delta;
+                            cursor_look += delta;
                         }
                         if self.pan {
-                            controls.pan += delta;
+                            cursor_pan += delta;
                         }
                     }
                 }
                 InputEdgeKind::PointerLeft {
                     pointer: InputPointerId::PRIMARY,
+                }
+                | InputEdgeKind::PointerCaptureLost {
+                    pointer: InputPointerId::PRIMARY,
                 } => {
                     self.cancel_pointer(&mut controls);
+                    raw_look = Vec2::ZERO;
+                    raw_pan = Vec2::ZERO;
+                    cursor_look = Vec2::ZERO;
+                    cursor_pan = Vec2::ZERO;
+                    saw_raw_look = false;
+                    saw_raw_pan = false;
                 }
                 InputEdgeKind::Wheel {
                     pointer: InputPointerId::PRIMARY,
@@ -143,6 +196,8 @@ impl RoutedInput {
                 _ => {}
             }
         }
+        controls.look = if saw_raw_look { raw_look } else { cursor_look };
+        controls.pan = if saw_raw_pan { raw_pan } else { cursor_pan };
         let held = |mask| if self.held & mask != 0 { 1.0 } else { 0.0 };
         controls.movement = Vec3::new(
             held(RIGHT) - held(LEFT),

@@ -146,11 +146,14 @@ fn transition<T>(
     }
 }
 
-/// Latest logical pointer positions, retained until leave, focus loss, or geometry changes.
+/// Latest logical pointer positions and per-frame raw relative mouse deltas.
+/// Positions are retained until leave, focus loss, or geometry changes; deltas clear each frame.
 #[derive(Debug, Default, Resource)]
 pub struct PointerState {
     positions: BTreeMap<Pointer, Vec2>,
     last: Option<Pointer>,
+    raw_deltas: BTreeMap<Pointer, Vec2>,
+    last_delta: Option<Pointer>,
 }
 
 impl PointerState {
@@ -170,10 +173,43 @@ impl PointerState {
         self.positions.get(&((window, seat), pointer)).copied()
     }
 
+    /// Accumulated raw relative mouse motion delta for the latest active pointer this frame.
+    #[must_use]
+    pub fn raw_delta(&self) -> Vec2 {
+        self.last_delta
+            .and_then(|owner| self.raw_deltas.get(&owner).copied())
+            .unwrap_or(Vec2::ZERO)
+    }
+
+    /// Accumulated raw relative mouse motion delta for a specific window, seat, and pointer.
+    #[must_use]
+    pub fn raw_delta_at(
+        &self,
+        window: InputWindowId,
+        seat: InputSeatId,
+        pointer: InputPointerId,
+    ) -> Vec2 {
+        self.raw_deltas
+            .get(&((window, seat), pointer))
+            .copied()
+            .unwrap_or(Vec2::ZERO)
+    }
+
+    pub(crate) fn clear_deltas(&mut self) {
+        if !self.raw_deltas.is_empty() {
+            self.raw_deltas.clear();
+        }
+        self.last_delta = None;
+    }
+
     fn clear(&mut self, matches: impl Fn(Pointer) -> bool) {
         self.positions.retain(|owner, _| !matches(*owner));
-        if self.last.is_some_and(matches) {
+        if self.last.is_some_and(&matches) {
             self.last = None;
+        }
+        self.raw_deltas.retain(|owner, _| !matches(*owner));
+        if self.last_delta.is_some_and(matches) {
+            self.last_delta = None;
         }
     }
 }
@@ -234,6 +270,15 @@ pub(crate) fn project_input(
                 let owner = (endpoint, *pointer);
                 pointers.positions.insert(owner, *position);
                 pointers.last = Some(owner);
+                None
+            }
+            InputEdgeKind::MouseMotion { pointer, delta } => {
+                if !delta.is_finite() || *delta == Vec2::ZERO {
+                    continue;
+                }
+                let owner = (endpoint, *pointer);
+                *pointers.raw_deltas.entry(owner).or_insert(Vec2::ZERO) += *delta;
+                pointers.last_delta = Some(owner);
                 None
             }
             InputEdgeKind::PointerButton {
@@ -305,7 +350,22 @@ pub(crate) fn project_input(
         {
             active.observe(&edge);
         }
-        frame.edges.push(edge);
+        // Coalesce adjacent raw mouse motion deltas for the same pointer so high-polling mice
+        // stay O(1) per frame without reordering across button or key transitions.
+        if let InputEdgeKind::MouseMotion { pointer, delta } = edge.kind
+            && let Some(last) = frame.edges.last_mut()
+            && last.window == edge.window
+            && last.seat == edge.seat
+            && let InputEdgeKind::MouseMotion {
+                pointer: prev_pointer,
+                delta: prev_delta,
+            } = &mut last.kind
+            && *prev_pointer == pointer
+        {
+            *prev_delta += delta;
+        } else {
+            frame.edges.push(edge);
+        }
         let Some(loss) = loss else {
             continue;
         };
@@ -362,4 +422,101 @@ enum PhysicalLoss {
     WindowPointers,
     Pointer(InputPointerId),
     Capture(InputPointerId),
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_app::App;
+
+    use crate::{
+        ButtonTransitionPhase, InputEdge, InputEdgeKind, InputFrame, InputPlugin, InputPointerId,
+        InputSeatId, InputWindowEvent, InputWindowId, MouseButton, PointerState,
+    };
+    use nara_core::Vec2;
+
+    #[test]
+    fn raw_mouse_motion_coalesces_adjacent_deltas_and_clears_next_frame() {
+        let mut app = App::new();
+        app.add_plugin(InputPlugin).unwrap();
+        let window = InputWindowId::PRIMARY;
+        let seat = InputSeatId::PRIMARY;
+        let pointer = InputPointerId::PRIMARY;
+
+        {
+            let world = app.world_mut().unwrap();
+            world.write_message(InputEdge::new(
+                window,
+                seat,
+                InputEdgeKind::MouseMotion {
+                    pointer,
+                    delta: Vec2::new(3.0, -1.5),
+                },
+            ));
+            world.write_message(InputEdge::new(
+                window,
+                seat,
+                InputEdgeKind::MouseMotion {
+                    pointer,
+                    delta: Vec2::new(4.5, 2.5),
+                },
+            ));
+            // Button edge breaks coalescing so chronological order stays exact.
+            world.write_message(InputEdge::new(
+                window,
+                seat,
+                InputEdgeKind::PointerButton {
+                    pointer,
+                    button: MouseButton::Right,
+                    phase: ButtonTransitionPhase::Pressed,
+                    position: None,
+                },
+            ));
+            world.write_message(InputEdge::new(
+                window,
+                seat,
+                InputEdgeKind::MouseMotion {
+                    pointer,
+                    delta: Vec2::new(1.0, 2.0),
+                },
+            ));
+        }
+
+        let observed = std::sync::Arc::new(std::sync::Mutex::new((Vec2::ZERO, 0usize)));
+        let sink = std::sync::Arc::clone(&observed);
+        app.add_systems(
+            nara_app::CoreStage::Update,
+            move |frame: nara_ecs::Res<InputFrame>, pointers: nara_ecs::Res<PointerState>| {
+                let mut guard = sink.lock().unwrap();
+                *guard = (pointers.raw_delta(), frame.edges().len());
+            },
+        )
+        .unwrap();
+
+        app.update().unwrap();
+        assert_eq!(*observed.lock().unwrap(), (Vec2::new(8.5, 3.0), 3));
+
+        // Next frame without new motion clears raw_delta to zero.
+        app.update().unwrap();
+        assert_eq!(*observed.lock().unwrap(), (Vec2::ZERO, 0));
+
+        // Blurred windows drop raw mouse motion.
+        {
+            let world = app.world_mut().unwrap();
+            world.write_message(InputEdge::new(
+                window,
+                seat,
+                InputEdgeKind::Window(InputWindowEvent::Focused(false)),
+            ));
+            world.write_message(InputEdge::new(
+                window,
+                seat,
+                InputEdgeKind::MouseMotion {
+                    pointer,
+                    delta: Vec2::new(9.0, 9.0),
+                },
+            ));
+        }
+        app.update().unwrap();
+        assert_eq!(observed.lock().unwrap().0, Vec2::ZERO);
+    }
 }

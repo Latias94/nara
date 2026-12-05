@@ -48,6 +48,7 @@ mod native {
     const GAME_CURSOR: CursorOptions = CursorOptions {
         icon: CursorIcon::Grab,
         visible: true,
+        grab_mode: nara::window::CursorGrabMode::None,
     };
     const PANEL_CURSOR: WindowCursorHint = WindowCursorHint::Override(CursorIcon::Crosshair);
     const REJECTED_FRAME: &str = "external UI smoke deliberately rejected its first frame";

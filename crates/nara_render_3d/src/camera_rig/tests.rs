@@ -11,7 +11,7 @@ use nara_input::{
 };
 use nara_render_core::RenderTarget;
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility};
-use nara_window::{PrimaryWindowId, WindowId};
+use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};
 
 use crate::{Camera3d, Render3dPlugin};
 
@@ -153,7 +153,7 @@ fn fly_commands_use_scene_forward_and_up_with_bounded_diagonal_boost() {
 fn fly_wraps_large_finite_look_deltas_and_ignores_nonfinite_look() {
     use std::f32::consts::TAU;
 
-    let fly = FlyCamera3d::default();
+    let fly = FlyCamera3d::default().with_move_damping(0.0);
     for delta in [f32::MAX, -f32::MAX] {
         let mut pose = Transform3d {
             rotation: Quat::from_rotation_y(0.75),
@@ -190,10 +190,11 @@ fn fly_routes_one_window_and_seat_and_releases_consumed_controls() {
             }
         )
     });
-    let mut fly = FlyCamera3d::default();
-    fly.input_seat = Some(SEAT);
-    fly.speed = 10.0;
-    fly.boost_multiplier = 2.0;
+    let fly = FlyCamera3d::default()
+        .with_input_seat(Some(SEAT))
+        .with_speed(10.0)
+        .with_boost_multiplier(2.0)
+        .with_move_damping(0.0);
     let entity = app
         .world_mut()
         .unwrap()
@@ -252,7 +253,7 @@ fn fly_wasd_uses_scaled_elapsed_time_but_the_full_exact_step() {
         .resource_mut::<RuntimeTimeSettings>()
         .set_time_scale(0.5)
         .unwrap();
-    let fly = FlyCamera3d::default();
+    let fly = FlyCamera3d::default().with_move_damping(0.0);
     let distance = fly.speed * STEP.as_secs_f32();
     let entity = app
         .world_mut()
@@ -576,4 +577,282 @@ fn spring_follow(partitions: &[Duration]) -> Vec3 {
 #[test]
 fn spring_follow_uses_virtual_delta_and_supports_exact_steps_without_physics() {
     assert_vec(spring_follow(&[STEP * 2]), spring_follow(&[STEP, STEP]));
+}
+
+fn fly_damped_run(partitions: &[Duration]) -> Vec3 {
+    let mut app = app();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Camera3d::default(),
+            FlyCamera3d::default()
+                .with_speed(10.0)
+                .with_move_damping(12.0),
+        ))
+        .id();
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [key(KeyCode::KeyW, Pressed)],
+    );
+    for &step in partitions {
+        app.update_with_delta(step).unwrap();
+    }
+    camera_at(&app, entity).translation
+}
+
+#[test]
+fn fly_move_damping_is_exact_across_frame_partitions_and_decelerates_smoothly() {
+    let once = fly_damped_run(&[STEP * 2]);
+    let twice = fly_damped_run(&[STEP, STEP]);
+    assert_vec(once, twice);
+    // Damped displacement over 80ms must be strictly positive and less than undamped 10 * 0.08 = 0.8.
+    assert!(once.z < -0.1 && once.z > -0.8);
+
+    // Releasing W lets velocity smoothly decay instead of halting instantaneously.
+    let mut app = app();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Camera3d::default(),
+            FlyCamera3d::default()
+                .with_speed(10.0)
+                .with_move_damping(12.0),
+        ))
+        .id();
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [key(KeyCode::KeyW, Pressed)],
+    );
+    app.update_with_delta(STEP).unwrap();
+    let after_accel = camera_at(&app, entity).translation.z;
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [key(KeyCode::KeyW, Released)],
+    );
+    app.update_with_delta(STEP).unwrap();
+    let after_release = camera_at(&app, entity).translation.z;
+    assert!(after_release < after_accel);
+}
+
+#[test]
+fn fly_prefers_raw_mouse_motion_without_double_counting_and_supports_look_damping() {
+    let mut app = app();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Camera3d::default(),
+            FlyCamera3d::default()
+                .with_look_sensitivity(0.05)
+                .with_move_damping(0.0),
+        ))
+        .id();
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [
+            button(MouseButton::Right, Pressed, Vec2::ZERO),
+            cursor(Vec2::new(50.0, 0.0)),
+            InputEdgeKind::MouseMotion {
+                pointer: InputPointerId::PRIMARY,
+                delta: Vec2::new(4.0, 0.0),
+            },
+            InputEdgeKind::MouseMotion {
+                pointer: InputPointerId::PRIMARY,
+                delta: Vec2::new(2.0, 0.0),
+            },
+        ],
+    );
+    app.update_with_delta(STEP).unwrap();
+    // Raw delta is (4 + 2) * -0.05 = -0.3 rad yaw; cursor(50, 0) must not be double-counted.
+    assert_vec(
+        camera_at(&app, entity).orientation() * Vec3::NEG_Z,
+        Vec3::new(0.3_f32.sin(), 0.0, -0.3_f32.cos()),
+    );
+
+    // With look_damping > 0, rotation eases toward the target angle across frames.
+    let mut damped_app = self::app();
+    let damped = damped_app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Camera3d::default(),
+            FlyCamera3d::default()
+                .with_look_sensitivity(0.1)
+                .with_look_damping(15.0),
+        ))
+        .id();
+    send(
+        &mut damped_app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [
+            button(MouseButton::Right, Pressed, Vec2::ZERO),
+            InputEdgeKind::MouseMotion {
+                pointer: InputPointerId::PRIMARY,
+                delta: Vec2::new(5.0, 0.0),
+            },
+            button(MouseButton::Right, Released, Vec2::ZERO),
+        ],
+    );
+    damped_app.update_with_delta(STEP).unwrap();
+    let x1 = (camera_at(&damped_app, damped).orientation() * Vec3::NEG_Z).x;
+    assert!(x1 > 0.0 && x1 < 0.5_f32.sin());
+    for _ in 0..20 {
+        damped_app.update_with_delta(STEP).unwrap();
+    }
+    assert_vec(
+        camera_at(&damped_app, damped).orientation() * Vec3::NEG_Z,
+        Vec3::new(0.5_f32.sin(), 0.0, -0.5_f32.cos()),
+    );
+}
+
+#[test]
+fn fly_grab_cursor_locks_on_rmb_and_restores_on_release_and_capture_loss() {
+    let mut app = app();
+    let win_entity = app
+        .world_mut()
+        .unwrap()
+        .spawn(Window::default().with_id(WindowId::new(WINDOW.get())))
+        .id();
+    let _cam = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Camera3d::default(),
+            FlyCamera3d::default().with_grab_cursor_on_look(true),
+        ))
+        .id();
+
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [button(MouseButton::Right, Pressed, Vec2::ZERO)],
+    );
+    app.update_with_delta(STEP).unwrap();
+    let grabbed = *app.world().get::<CursorOptions>(win_entity).unwrap();
+    assert!(!grabbed.visible);
+    assert_eq!(grabbed.grab_mode, CursorGrabMode::Locked);
+
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [button(MouseButton::Right, Released, Vec2::ZERO)],
+    );
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        *app.world().get::<CursorOptions>(win_entity).unwrap(),
+        CursorOptions::default()
+    );
+
+    // PointerCaptureLost (e.g. Escape) also releases look and restores CursorOptions.
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [button(MouseButton::Right, Pressed, Vec2::ZERO)],
+    );
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<CursorOptions>(win_entity)
+            .unwrap()
+            .grab_mode,
+        CursorGrabMode::Locked
+    );
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [InputEdgeKind::PointerCaptureLost {
+            pointer: InputPointerId::PRIMARY,
+        }],
+    );
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        *app.world().get::<CursorOptions>(win_entity).unwrap(),
+        CursorOptions::default()
+    );
+}
+
+#[test]
+fn fly_wheel_scales_speed_only_while_looking_and_clamps_to_range() {
+    let mut app = app();
+    let cam = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Camera3d::default(),
+            FlyCamera3d::default()
+                .with_speed(10.0)
+                .with_speed_range(2.0, 20.0)
+                .with_speed_scroll_sensitivity(0.25),
+        ))
+        .id();
+
+    // Scrolling while not looking leaves speed unchanged.
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [wheel(MouseWheelUnit::Lines, 2.0, Some(Vec2::ZERO))],
+    );
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(app.world().get::<FlyCamera3d>(cam).unwrap().speed, 10.0);
+
+    // Scrolling while RMB looking scales speed and respects max_speed.
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [
+            button(MouseButton::Right, Pressed, Vec2::ZERO),
+            wheel(MouseWheelUnit::Lines, 10.0, Some(Vec2::ZERO)),
+        ],
+    );
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(app.world().get::<FlyCamera3d>(cam).unwrap().speed, 20.0);
+
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [wheel(MouseWheelUnit::Lines, -30.0, Some(Vec2::ZERO))],
+    );
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(app.world().get::<FlyCamera3d>(cam).unwrap().speed, 2.0);
+}
+
+#[test]
+fn spring_arm_max_lag_distance_bounds_pivot_separation() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let target = world.spawn(Transform3d::default()).id();
+    let arm = SpringArmCamera3d::new(target, Vec3::Z * 5.0)
+        .with_follow_damping(2.0)
+        .with_max_lag_distance(Some(1.5));
+    let camera = world.spawn((Camera3d::default(), arm)).id();
+    app.step_fixed(STEP).unwrap();
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(target)
+        .unwrap()
+        .translation = Vec3::X * 20.0;
+    app.step_fixed(STEP).unwrap();
+
+    let pose = camera_at(&app, camera);
+    // Target jumped to x=20; with max_lag_distance=1.5, pivot must stay within 1.5 units of x=20.
+    assert!(pose.translation.x >= 18.49 && pose.translation.x <= 20.0);
 }

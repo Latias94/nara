@@ -213,6 +213,7 @@ impl WinitApp {
     }
 
     pub(super) fn cancel_pointer_capture(&mut self, id: WindowId) -> Result<bool, AppRunError> {
+        self.release_cursor_grab(id);
         let input = self.window_input_state(id);
         let mouse_cancelled = input.lifecycle.capture_lost().is_some();
         if let Some(mouse) = input.mouse.take() {
@@ -369,7 +370,7 @@ impl WinitApp {
         Ok(())
     }
 
-    fn accepts_device_input(&self, window_id: WindowId) -> bool {
+    pub(super) fn accepts_device_input(&self, window_id: WindowId) -> bool {
         self.input_installed() && self.accepts_focused_input(window_id)
     }
 

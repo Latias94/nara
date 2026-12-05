@@ -2,12 +2,12 @@ use nara_ecs::{Entity, World};
 use nara_input::{InputCapture, InputWindowId};
 use winit::{
     dpi::{LogicalPosition, LogicalSize, PhysicalSize},
-    window::{CursorIcon as WinitCursorIcon, Fullscreen},
+    window::{CursorGrabMode as WinitCursorGrabMode, CursorIcon as WinitCursorIcon, Fullscreen},
 };
 
 use crate::{
-    CursorIcon, CursorOptions, Window, WindowCursorHint, WindowId, WindowImeClient, WindowImeRect,
-    WindowImeState, WindowMode,
+    CursorGrabMode, CursorIcon, CursorOptions, Window, WindowCursorHint, WindowId, WindowImeClient,
+    WindowImeRect, WindowImeState, WindowMode,
     backend::{PresentedWindowIme, WindowPresentationRequirement},
 };
 
@@ -21,6 +21,8 @@ pub(super) struct NativeWindowControls {
     requested_mode: WindowMode,
     pending_mode: Option<ModeRequest>,
     cursor: CursorOptions,
+    requested_grab: CursorGrabMode,
+    applied_grab: CursorGrabMode,
     ime_allowed: Option<bool>,
     ime_area: Option<WindowImeRect>,
 }
@@ -44,6 +46,8 @@ impl NativeWindowControls {
             requested_mode,
             pending_mode: deferred_fullscreen.map(ModeRequest::Startup),
             cursor: CursorOptions::default(),
+            requested_grab: CursorGrabMode::None,
+            applied_grab: CursorGrabMode::None,
             ime_allowed: None,
             ime_area: None,
         }
@@ -104,6 +108,10 @@ impl WinitApp {
         if !self.is_healthy_live() || !self.native_resumed {
             return Ok(());
         }
+        let Some(id) = self.window_controls.as_ref().map(|controls| controls.id) else {
+            return Ok(());
+        };
+        let focused = self.is_window_focused(id);
         let Some(controls) = self.window_controls.as_mut() else {
             return Ok(());
         };
@@ -146,11 +154,21 @@ impl WinitApp {
         let cursor = target.map_or_else(CursorOptions::default, |(entity, _)| {
             cursor_options(world, entity)
         });
+        let allow_grab = focused && !controls.close_pending;
+        let effective_grab = if allow_grab {
+            cursor.grab_mode
+        } else {
+            CursorGrabMode::None
+        };
         if cursor.icon != controls.cursor.icon {
             native.set_cursor(native_cursor(cursor.icon));
         }
         if cursor.visible != controls.cursor.visible {
             native.set_cursor_visible(cursor.visible);
+        }
+        if effective_grab != controls.requested_grab {
+            controls.applied_grab = apply_cursor_grab(native, effective_grab);
+            controls.requested_grab = effective_grab;
         }
         controls.cursor = cursor;
         self.sync_window_ime()
@@ -230,12 +248,31 @@ impl WinitApp {
         Ok(())
     }
 
+    pub(super) fn release_cursor_grab(&mut self, id: WindowId) {
+        if let Some(controls) = self.window_controls.as_mut()
+            && controls.id == id
+            && (controls.applied_grab != CursorGrabMode::None
+                || controls.requested_grab != CursorGrabMode::None)
+        {
+            if let Some(native) = self.platform_windows.get(&id) {
+                let _ = native.set_cursor_grab(WinitCursorGrabMode::None);
+            }
+            controls.applied_grab = CursorGrabMode::None;
+            controls.requested_grab = CursorGrabMode::None;
+        }
+    }
+
     pub(super) fn retire_window_controls(&mut self) {
         if let Some(controls) = self.window_controls.as_mut()
             && let Some(native) = self.platform_windows.get(&controls.id)
         {
             controls.pending_mode = None;
             controls.apply_ime(native, false, None);
+            if controls.applied_grab != CursorGrabMode::None {
+                let _ = native.set_cursor_grab(WinitCursorGrabMode::None);
+                controls.applied_grab = CursorGrabMode::None;
+                controls.requested_grab = CursorGrabMode::None;
+            }
             if !controls.cursor.visible {
                 native.set_cursor_visible(true);
             }
@@ -299,6 +336,39 @@ fn cancel_and_detach_win32_ime(native: &WinitWindow) {
             }
         }
         ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
+    }
+}
+
+fn apply_cursor_grab(native: &WinitWindow, mode: CursorGrabMode) -> CursorGrabMode {
+    match mode {
+        CursorGrabMode::None => {
+            let _ = native.set_cursor_grab(WinitCursorGrabMode::None);
+            CursorGrabMode::None
+        }
+        CursorGrabMode::Confined => {
+            if native
+                .set_cursor_grab(WinitCursorGrabMode::Confined)
+                .is_ok()
+            {
+                CursorGrabMode::Confined
+            } else if native.set_cursor_grab(WinitCursorGrabMode::Locked).is_ok() {
+                CursorGrabMode::Locked
+            } else {
+                CursorGrabMode::None
+            }
+        }
+        CursorGrabMode::Locked => {
+            if native.set_cursor_grab(WinitCursorGrabMode::Locked).is_ok() {
+                CursorGrabMode::Locked
+            } else if native
+                .set_cursor_grab(WinitCursorGrabMode::Confined)
+                .is_ok()
+            {
+                CursorGrabMode::Confined
+            } else {
+                CursorGrabMode::None
+            }
+        }
     }
 }
 
@@ -401,6 +471,7 @@ mod tests {
         let cursor = CursorOptions {
             icon: CursorIcon::Grab,
             visible: false,
+            grab_mode: CursorGrabMode::Locked,
         };
         let entity = world.spawn((Window::default(), cursor)).id();
         assert_eq!(cursor_options(&world, entity), cursor);
@@ -423,6 +494,7 @@ mod tests {
         let next = CursorOptions {
             icon: CursorIcon::Grabbing,
             visible: true,
+            grab_mode: CursorGrabMode::None,
         };
         world.entity_mut(entity).insert(next);
         assert_eq!(

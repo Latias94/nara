@@ -27,6 +27,8 @@ pub struct SpringArmCamera3d {
     pub follow_damping: f32,
     /// Exponential response while extending an arm in inverse seconds. Retraction is immediate.
     pub extension_damping: f32,
+    /// Optional maximum lag distance between the damped pivot and the followed target.
+    pub max_lag_distance: Option<f32>,
     /// Optional sweep against the latest committed 3D physics state. An app without
     /// [`PhysicsWorld3d`] follows without collision.
     #[cfg(feature = "physics")]
@@ -50,10 +52,35 @@ impl SpringArmCamera3d {
             offset,
             follow_damping: 10.0,
             extension_damping: 6.0,
+            max_lag_distance: None,
             #[cfg(feature = "physics")]
             collision: None,
             state: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_pivot_offset(mut self, pivot_offset: Vec3) -> Self {
+        self.pivot_offset = pivot_offset;
+        self
+    }
+
+    #[must_use]
+    pub fn with_follow_damping(mut self, follow_damping: f32) -> Self {
+        self.follow_damping = follow_damping;
+        self
+    }
+
+    #[must_use]
+    pub fn with_extension_damping(mut self, extension_damping: f32) -> Self {
+        self.extension_damping = extension_damping;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_lag_distance(mut self, max_lag_distance: Option<f32>) -> Self {
+        self.max_lag_distance = max_lag_distance;
+        self
     }
 
     /// Snap to the next sampled target and safe distance, for example after a teleport.
@@ -78,11 +105,20 @@ impl SpringArmCamera3d {
             return;
         }
         let state = self.state.filter(|state| state.target == self.target);
-        let pivot = state.map_or(target_pivot, |state| {
+        let mut pivot = state.map_or(target_pivot, |state| {
             state
                 .pivot
                 .lerp(target_pivot, damping_weight(self.follow_damping, seconds))
         });
+        if let Some(max_lag) = self
+            .max_lag_distance
+            .filter(|lag| lag.is_finite() && *lag >= 0.0)
+        {
+            let lag = pivot - target_pivot;
+            if lag.length_squared() > max_lag * max_lag {
+                pivot = target_pivot + lag.clamp_length_max(max_lag);
+            }
+        }
         #[cfg(feature = "physics")]
         let safe_distance = if let Some(collision) = self.collision {
             let previous = state.map_or(rest_distance, |state| state.distance.min(rest_distance));

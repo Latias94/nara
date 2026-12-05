@@ -16,9 +16,9 @@ use winit::{
 
 use super::{
     ActiveEventLoop, AppRunError, DEFAULT_NATIVE_RETIREMENT_BUDGET, EventLoopProxy, Instant,
-    RuntimeInstance, SessionWakeId, WindowId, WinitApp, WinitControlFlow, WinitPresentationDriver,
-    WinitRunner, WinitShutdownState, WinitUserEvent, WinitWindow, WinitWindowEvent, WinitWindowId,
-    build_event_loop, configured_window_target,
+    RuntimeInstance, SessionWakeId, WindowId, WinitApp, WinitControlFlow, WinitDeviceEvent,
+    WinitDeviceId, WinitPresentationDriver, WinitRunner, WinitShutdownState, WinitUserEvent,
+    WinitWindow, WinitWindowEvent, WinitWindowId, build_event_loop, configured_window_target,
 };
 use crate::{ImeFocusToken, PointerCaptureToken, WindowImeRect};
 use input::WebInputBridge;
@@ -393,6 +393,19 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
             _ => Ok(()),
         };
         if let Err(error) = result {
+            self.record_primary_failure(error);
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: WinitDeviceId,
+        event: WinitDeviceEvent,
+    ) {
+        if let WinitDeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && let Err(error) = self.handle_device_mouse_motion(dx, dy)
+        {
             self.record_primary_failure(error);
         }
     }

@@ -111,7 +111,8 @@ use winit::{
 };
 use winit::{
     event::{
-        ElementState, MouseButton as WinitMouseButton, RawKeyEvent, WindowEvent as WinitWindowEvent,
+        DeviceEvent as WinitDeviceEvent, DeviceId as WinitDeviceId, ElementState,
+        MouseButton as WinitMouseButton, RawKeyEvent, WindowEvent as WinitWindowEvent,
     },
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{Key, NamedKey},
@@ -1836,6 +1837,7 @@ impl WinitApp {
         if !focused {
             self.cancel_pointer_capture(window_id)?;
             self.invalidate_ime_composition(window_id)?;
+            self.release_cursor_grab(window_id);
         }
         self.window_input_state(window_id)
             .lifecycle
@@ -1849,6 +1851,37 @@ impl WinitApp {
         self.with_driver_scope(|scope| {
             push_window_driver_event(scope, WindowEvent::Focused { window_id, focused })
         })
+    }
+
+    pub(super) fn handle_device_mouse_motion(
+        &mut self,
+        dx: f64,
+        dy: f64,
+    ) -> Result<(), AppRunError> {
+        if !self.is_healthy_live() || !self.native_resumed {
+            return Ok(());
+        }
+        let delta = nara_core::Vec2::new(dx as f32, dy as f32);
+        if !delta.is_finite() || delta == nara_core::Vec2::ZERO {
+            return Ok(());
+        }
+        let Some(window_id) = self
+            .owned_window_ids
+            .iter()
+            .copied()
+            .find(|&id| self.accepts_device_input(id))
+        else {
+            return Ok(());
+        };
+        self.frame_requested |= self.accepts_frame_requests();
+        self.submit_input(
+            window_id,
+            InputEdgeKind::MouseMotion {
+                pointer: InputPointerId::PRIMARY,
+                delta,
+            },
+        )?;
+        Ok(())
     }
 
     fn input_installed(&self) -> bool {
@@ -2356,6 +2389,19 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
         event: WinitWindowEvent,
     ) {
         if let Err(error) = self.handle_window_event(event_loop, window_id, event) {
+            self.fail(event_loop, error);
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _device_id: WinitDeviceId,
+        event: WinitDeviceEvent,
+    ) {
+        if let WinitDeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && let Err(error) = self.handle_device_mouse_motion(dx, dy)
+        {
             self.fail(event_loop, error);
         }
     }

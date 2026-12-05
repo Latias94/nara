@@ -94,6 +94,12 @@ impl ActiveInputDevice {
                 motion.anchor = position;
                 InputDeviceKind::KeyboardMouse
             }
+            InputEdgeKind::MouseMotion { delta, .. } => {
+                if delta.length_squared() < POINTER_ACTIVITY_DISTANCE.powi(2) {
+                    return;
+                }
+                InputDeviceKind::KeyboardMouse
+            }
             InputEdgeKind::Gamepad {
                 gamepad,
                 kind: GamepadInputKind::Button { phase: Pressed, .. },

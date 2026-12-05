@@ -1,11 +1,12 @@
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
-use nara_core::{Vec2, Vec3};
+use nara_core::{Quat, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_input::{InputFrame, InputSeatId, InputWindowId};
 use nara_scene::spatial::Transform3d;
+use nara_window::{CursorGrabMode, WindowId};
 
-use super::{clamp_pitch, input::RoutedInput, view_rotation};
+use super::{clamp_pitch, damping_weight, input::RoutedInput, view_rotation};
 
 /// An explicit fly-camera sample independent of windowing, ECS schedules, and UI frameworks.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -17,7 +18,8 @@ pub struct FlyCameraCommand3d {
     pub boost: bool,
 }
 
-/// A camera with WASD flight, Q/E descent/ascent, right-button mouse look, and Shift boost.
+/// A camera with WASD flight, Q/E descent/ascent, right-button raw mouse look, scroll speed
+/// control while looking, Shift boost, and frame-rate-independent exponential motion damping.
 #[derive(Component, Debug)]
 #[require(Transform3d)]
 pub struct FlyCamera3d {
@@ -25,11 +27,28 @@ pub struct FlyCamera3d {
     pub input_seat: Option<InputSeatId>,
     /// Unboosted scene units per second.
     pub speed: f32,
+    /// Minimum flight speed allowed when adjusting speed with the mouse wheel.
+    pub min_speed: f32,
+    /// Maximum flight speed allowed when adjusting speed with the mouse wheel.
+    pub max_speed: f32,
+    /// Logarithmic speed change per wheel line while right-mouse looking. Zero disables scroll speed.
+    pub speed_scroll_sensitivity: f32,
     pub boost_multiplier: f32,
-    /// Radians per logical pointer pixel.
+    /// Radians per pointer delta unit (raw mouse counts when available, otherwise logical pixels).
     pub look_sensitivity: f32,
     /// Maximum up/down look angle in radians, kept short of the poles.
     pub pitch_limit: f32,
+    /// Exponential movement velocity response in inverse seconds. Zero snaps immediately.
+    pub move_damping: f32,
+    /// Exponential look smoothing response in inverse seconds. Zero applies mouse look immediately.
+    pub look_damping: f32,
+    /// Locks and hides the OS cursor while right-mouse looking for infinite raw mouse rotation.
+    pub grab_cursor_on_look: bool,
+    velocity: Vec3,
+    target_angles: Option<(f32, f32)>,
+    current_angles: Option<(f32, f32)>,
+    last_rotation: Option<Quat>,
+    saved_cursor: Option<(WindowId, bool, CursorGrabMode)>,
     input: RoutedInput,
 }
 
@@ -38,16 +57,96 @@ impl Default for FlyCamera3d {
         Self {
             input_seat: Some(InputSeatId::PRIMARY),
             speed: 6.0,
+            min_speed: 0.5,
+            max_speed: 120.0,
+            speed_scroll_sensitivity: 0.15,
             boost_multiplier: 3.0,
             look_sensitivity: 0.003,
             pitch_limit: 89.0_f32.to_radians(),
+            move_damping: 16.0,
+            look_damping: 0.0,
+            grab_cursor_on_look: true,
+            velocity: Vec3::ZERO,
+            target_angles: None,
+            current_angles: None,
+            last_rotation: None,
+            saved_cursor: None,
             input: RoutedInput::default(),
         }
     }
 }
 
 impl FlyCamera3d {
-    /// Applies look and then movement to a world-space pose, preserving its scale.
+    #[must_use]
+    pub fn with_speed(mut self, speed: f32) -> Self {
+        self.speed = speed;
+        self
+    }
+
+    #[must_use]
+    pub fn with_speed_range(mut self, min_speed: f32, max_speed: f32) -> Self {
+        self.min_speed = min_speed;
+        self.max_speed = max_speed;
+        self
+    }
+
+    #[must_use]
+    pub fn with_speed_scroll_sensitivity(mut self, sensitivity: f32) -> Self {
+        self.speed_scroll_sensitivity = sensitivity;
+        self
+    }
+
+    #[must_use]
+    pub fn with_boost_multiplier(mut self, boost_multiplier: f32) -> Self {
+        self.boost_multiplier = boost_multiplier;
+        self
+    }
+
+    #[must_use]
+    pub fn with_look_sensitivity(mut self, look_sensitivity: f32) -> Self {
+        self.look_sensitivity = look_sensitivity;
+        self
+    }
+
+    #[must_use]
+    pub fn with_pitch_limit(mut self, pitch_limit: f32) -> Self {
+        self.pitch_limit = pitch_limit;
+        self
+    }
+
+    #[must_use]
+    pub fn with_move_damping(mut self, move_damping: f32) -> Self {
+        self.move_damping = move_damping;
+        self
+    }
+
+    #[must_use]
+    pub fn with_look_damping(mut self, look_damping: f32) -> Self {
+        self.look_damping = look_damping;
+        self
+    }
+
+    #[must_use]
+    pub fn with_grab_cursor_on_look(mut self, grab: bool) -> Self {
+        self.grab_cursor_on_look = grab;
+        self
+    }
+
+    #[must_use]
+    pub fn with_input_seat(mut self, seat: Option<InputSeatId>) -> Self {
+        self.input_seat = seat;
+        self
+    }
+
+    /// Clears smoothed velocity and look targets, for example after teleporting the camera.
+    pub fn reset_motion(&mut self) {
+        self.velocity = Vec3::ZERO;
+        self.target_angles = None;
+        self.current_angles = None;
+        self.last_rotation = None;
+    }
+
+    /// Applies look and then movement statelessly to a world-space pose, preserving its scale.
     /// Look is already a displacement and is not multiplied by `delta_seconds`.
     pub fn apply(&self, pose: &mut Transform3d, command: FlyCameraCommand3d, delta_seconds: f32) {
         if !delta_seconds.is_finite() || delta_seconds < 0.0 {
@@ -58,18 +157,8 @@ impl FlyCamera3d {
             && command.look_delta != Vec2::ZERO
             && self.pitch_limit.is_finite()
         {
-            let forward = rotation * Vec3::NEG_Z;
-            let horizontal = forward.x.hypot(forward.z);
-            let yaw = if horizontal > 1e-5 {
-                (-forward.x).atan2(-forward.z)
-            } else {
-                let right = rotation * Vec3::X;
-                (-right.z).atan2(right.x)
-            };
-            let pitch = clamp_pitch(
-                forward.y.atan2(horizontal) + command.look_delta.y,
-                self.pitch_limit,
-            );
+            let (yaw, pitch) = extract_yaw_pitch(rotation);
+            let pitch = clamp_pitch(pitch + command.look_delta.y, self.pitch_limit);
             let yaw = (yaw + command.look_delta.x % TAU) % TAU;
             let next = view_rotation(yaw, pitch);
             if next.is_finite() {
@@ -78,32 +167,173 @@ impl FlyCamera3d {
             }
         }
         if command.movement.is_finite() {
-            let axes = command.movement.clamp(Vec3::NEG_ONE, Vec3::ONE);
-            let direction = (rotation * Vec3::new(axes.x, 0.0, -axes.z) + Vec3::Y * axes.y)
-                .clamp_length_max(1.0);
-            let boost = if command.boost {
-                self.boost_multiplier.max(1.0)
-            } else {
-                1.0
-            };
-            let distance = self.speed.max(0.0) * delta_seconds * boost;
-            let translation = pose.translation + direction * distance;
+            let velocity = self.desired_velocity(rotation, command);
+            let translation = pose.translation + velocity * delta_seconds;
             if translation.is_finite() {
                 pose.translation = translation;
             }
         }
     }
 
-    pub(super) fn command(
+    /// Advances the stateful rig with authoritative yaw/pitch, wheel speed adjustment, and
+    /// exact closed-form exponential velocity damping (independent of frame rate partitioning).
+    pub(super) fn advance(
+        &mut self,
+        pose: &mut Transform3d,
+        command: FlyCameraCommand3d,
+        wheel: f32,
+        delta_seconds: f32,
+    ) {
+        if !delta_seconds.is_finite() || delta_seconds <= 0.0 {
+            return;
+        }
+        if self.input.is_looking()
+            && wheel.is_finite()
+            && wheel != 0.0
+            && self.speed_scroll_sensitivity.is_finite()
+            && self.speed_scroll_sensitivity > 0.0
+            && self.min_speed.is_finite()
+            && self.max_speed.is_finite()
+            && 0.0 < self.min_speed
+            && self.min_speed <= self.max_speed
+        {
+            let factor = (wheel * self.speed_scroll_sensitivity).exp();
+            if factor.is_finite() {
+                self.speed = (self.speed * factor).clamp(self.min_speed, self.max_speed);
+            }
+        }
+
+        let mut rotation = pose.orientation();
+        let look_damping = if self.look_damping.is_finite() && self.look_damping > 0.0 {
+            self.look_damping
+        } else {
+            0.0
+        };
+        let has_look_delta = command.look_delta.is_finite() && command.look_delta != Vec2::ZERO;
+        let has_pending_look = self.target_angles != self.current_angles && look_damping > 0.0;
+        if (has_look_delta || has_pending_look) && self.pitch_limit.is_finite() {
+            let externally_changed = self
+                .last_rotation
+                .is_none_or(|prev| prev.dot(rotation).abs() < 1.0 - 1e-5);
+            if externally_changed || self.target_angles.is_none() || self.current_angles.is_none() {
+                let angles = extract_yaw_pitch(rotation);
+                self.target_angles = Some(angles);
+                self.current_angles = Some(angles);
+            }
+            let (mut target_yaw, mut target_pitch) = self.target_angles.unwrap();
+            let (mut current_yaw, mut current_pitch) = self.current_angles.unwrap();
+            if has_look_delta {
+                target_yaw = (target_yaw + command.look_delta.x % TAU) % TAU;
+                target_pitch = clamp_pitch(target_pitch + command.look_delta.y, self.pitch_limit);
+                self.target_angles = Some((target_yaw, target_pitch));
+            }
+            if look_damping > 0.0 {
+                let alpha = damping_weight(look_damping, delta_seconds);
+                let yaw_diff = (target_yaw - current_yaw + PI).rem_euclid(TAU) - PI;
+                current_yaw = (current_yaw + yaw_diff * alpha) % TAU;
+                current_pitch = clamp_pitch(
+                    current_pitch + (target_pitch - current_pitch) * alpha,
+                    self.pitch_limit,
+                );
+                if yaw_diff.abs() < 1e-5 && (target_pitch - current_pitch).abs() < 1e-5 {
+                    current_yaw = target_yaw;
+                    current_pitch = target_pitch;
+                }
+            } else {
+                current_yaw = target_yaw;
+                current_pitch = target_pitch;
+            }
+            let next = view_rotation(current_yaw, current_pitch);
+            if next.is_finite() {
+                rotation = next;
+                pose.rotation = rotation;
+                self.current_angles = Some((current_yaw, current_pitch));
+                self.last_rotation = Some(rotation);
+            }
+        }
+
+        let target_velocity = if command.movement.is_finite() {
+            self.desired_velocity(rotation, command)
+        } else {
+            Vec3::ZERO
+        };
+        let damping = if self.move_damping.is_finite() && self.move_damping > 0.0 {
+            self.move_damping
+        } else {
+            0.0
+        };
+        let displacement = if damping > 0.0 {
+            // Exact closed-form integral of v(t) = v_target + (v0 - v_target) * exp(-k * t)
+            // over [0, dt], guaranteeing frame-rate-independent displacement across any partition.
+            let decay = (-damping * delta_seconds).exp();
+            let one_minus_decay = -(-damping * delta_seconds).exp_m1();
+            let delta_v = self.velocity - target_velocity;
+            let disp = target_velocity * delta_seconds + delta_v * (one_minus_decay / damping);
+            self.velocity = target_velocity + delta_v * decay;
+            if target_velocity == Vec3::ZERO && self.velocity.length_squared() < 1e-8 {
+                self.velocity = Vec3::ZERO;
+            }
+            disp
+        } else {
+            self.velocity = target_velocity;
+            target_velocity * delta_seconds
+        };
+        if displacement != Vec3::ZERO {
+            let translation = pose.translation + displacement;
+            if translation.is_finite() {
+                pose.translation = translation;
+            }
+        }
+    }
+
+    fn desired_velocity(&self, rotation: Quat, command: FlyCameraCommand3d) -> Vec3 {
+        let axes = command.movement.clamp(Vec3::NEG_ONE, Vec3::ONE);
+        let direction =
+            (rotation * Vec3::new(axes.x, 0.0, -axes.z) + Vec3::Y * axes.y).clamp_length_max(1.0);
+        let boost = if command.boost {
+            self.boost_multiplier.max(1.0)
+        } else {
+            1.0
+        };
+        direction * (self.speed.max(0.0) * boost)
+    }
+
+    pub(super) fn sample_controls(
         &mut self,
         window: Option<InputWindowId>,
         frame: &InputFrame,
-    ) -> FlyCameraCommand3d {
+    ) -> (FlyCameraCommand3d, f32) {
         let controls = self.input.sample(frame, window, self.input_seat);
-        FlyCameraCommand3d {
+        let command = FlyCameraCommand3d {
             movement: controls.movement,
             look_delta: -controls.look * self.look_sensitivity,
             boost: controls.boost,
-        }
+        };
+        (command, controls.wheel)
     }
+
+    pub(super) fn wants_cursor_grab(&self) -> bool {
+        self.grab_cursor_on_look && self.input.is_looking()
+    }
+
+    pub(super) fn saved_cursor(&self) -> Option<(WindowId, bool, CursorGrabMode)> {
+        self.saved_cursor
+    }
+
+    pub(super) fn set_saved_cursor(&mut self, saved: Option<(WindowId, bool, CursorGrabMode)>) {
+        self.saved_cursor = saved;
+    }
+}
+
+fn extract_yaw_pitch(rotation: Quat) -> (f32, f32) {
+    let forward = rotation * Vec3::NEG_Z;
+    let horizontal = forward.x.hypot(forward.z);
+    let yaw = if horizontal > 1e-5 {
+        (-forward.x).atan2(-forward.z)
+    } else {
+        let right = rotation * Vec3::X;
+        (-right.z).atan2(right.x)
+    };
+    let pitch = forward.y.atan2(horizontal);
+    (yaw, pitch)
 }

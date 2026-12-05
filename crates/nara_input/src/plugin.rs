@@ -130,9 +130,11 @@ pub(crate) fn clear_frame(
     mut actions: ResMut<ActionState>,
     mut keyboard: ResMut<ButtonInput<KeyCode>>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
+    mut pointers: ResMut<PointerState>,
 ) {
     frame.clear();
     actions.clear_edges();
     keyboard.clear_transitions();
     mouse.clear_transitions();
+    pointers.clear_deltas();
 }

@@ -116,6 +116,12 @@ pub enum InputEdgeKind {
         pointer: InputPointerId,
         position: Vec2,
     },
+    /// Unaccelerated relative pointer motion delta (typically from OS raw mouse input).
+    /// Continues delivering deltas while the window cursor is locked at a point.
+    MouseMotion {
+        pointer: InputPointerId,
+        delta: Vec2,
+    },
     PointerLeft {
         pointer: InputPointerId,
     },

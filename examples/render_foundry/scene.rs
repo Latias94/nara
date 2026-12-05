@@ -388,9 +388,7 @@ pub fn setup_foundry(
         },
     ));
     if interactive {
-        let mut fly = FlyCamera3d::default();
-        fly.speed = 7.5;
-        main_cam.insert(fly);
+        main_cam.insert(FlyCamera3d::default().with_speed(7.5));
     }
 
     // Secondary Security Camera targeting the same-frame RTT image (`BaseColorRenderImage`).

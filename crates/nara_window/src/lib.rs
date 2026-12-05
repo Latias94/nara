@@ -207,12 +207,26 @@ pub enum CursorIcon {
     ZoomOut,
 }
 
-/// Game-owned pointer appearance for a window. The default cursor is visible.
+/// Pointer confinement or lock mode requested for a window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CursorGrabMode {
+    /// Cursor moves freely across the desktop.
+    #[default]
+    None,
+    /// Cursor stays confined inside the window client area.
+    Confined,
+    /// Cursor is locked in place so raw relative mouse deltas (`MouseMotion`) can turn infinitely.
+    Locked,
+}
+
+/// Game-owned pointer appearance and grab mode for a window. The default cursor is visible and unlocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "runtime", derive(Component))]
 pub struct CursorOptions {
     pub icon: CursorIcon,
     pub visible: bool,
+    pub grab_mode: CursorGrabMode,
 }
 
 impl Default for CursorOptions {
@@ -220,7 +234,32 @@ impl Default for CursorOptions {
         Self {
             icon: CursorIcon::Default,
             visible: true,
+            grab_mode: CursorGrabMode::None,
         }
+    }
+}
+
+impl CursorOptions {
+    /// Returns cursor options that lock and hide the OS pointer (ideal for 3D mouse look).
+    #[must_use]
+    pub const fn locked_hidden() -> Self {
+        Self {
+            icon: CursorIcon::Default,
+            visible: false,
+            grab_mode: CursorGrabMode::Locked,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_grab_mode(mut self, grab_mode: CursorGrabMode) -> Self {
+        self.grab_mode = grab_mode;
+        self
     }
 }
 
@@ -503,6 +542,7 @@ mod tests {
         let cursor = CursorOptions {
             icon: CursorIcon::Text,
             visible: false,
+            grab_mode: CursorGrabMode::Locked,
         };
         let hint = WindowCursorHint::Fallback(CursorIcon::ColResize);
         let ime = WindowImeState {
