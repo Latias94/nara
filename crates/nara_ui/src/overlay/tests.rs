@@ -145,12 +145,8 @@ fn safe_area_mode_changes_the_root_insets_in_logical_pixels() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[test]
-#[ignore = "requires a native WGPU adapter"]
-fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
-    use nara_render_core::gpu::{
-        GpuContext, GpuDeviceRequirements, RenderInput, RenderTargetView, Renderer,
-    };
+fn ui_gpu() -> nara_render_core::gpu::GpuContext {
+    use nara_render_core::gpu::{GpuContext, GpuDeviceRequirements};
 
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     let expected = match std::env::var("WGPU_BACKEND").as_deref() {
@@ -174,6 +170,45 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
     if let Some((_, backend)) = expected {
         assert_eq!(gpu.adapter().get_info().backend, backend);
     }
+    gpu
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn begin_frame_evicts_unmounted_or_reassigned_world_panel_gpu_state() {
+    let gpu = ui_gpu();
+    let mut ui = Ui::default();
+    let world_panel = panel(Mat4::IDENTITY);
+    let unmounted = ui.mount(document(), world_panel);
+    let reassigned = ui.mount(document(), world_panel);
+    let retained = ui.mount(document(), world_panel);
+    let mut overlay = FretOverlay::new(&ui, OverlayKind::World);
+    for id in [unmounted, reassigned, retained] {
+        overlay
+            .gpu
+            .insert(id, SurfaceGpu::new(gpu.device(), gpu.adapter()).unwrap());
+    }
+    ui.unmount(unmounted).unwrap();
+    assert!(ui.set_surface(
+        reassigned,
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow
+        }
+    ));
+
+    overlay.begin_frame();
+
+    assert_eq!(overlay.gpu.keys().copied().collect::<Vec<_>>(), [retained]);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
+    use nara_render_core::gpu::{RenderInput, RenderTargetView, Renderer};
+
+    let gpu = ui_gpu();
     let window = Window {
         resolution: WindowResolution::new(320, 160).with_safe_area_insets(WindowSafeAreaInsets {
             left: 32.0,

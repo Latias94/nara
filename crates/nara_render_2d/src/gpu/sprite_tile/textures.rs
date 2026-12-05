@@ -7,6 +7,7 @@ use nara_render_core::gpu::{
 use nara_render_core::image::{ImageContentHash, PreparedImageSnapshot};
 
 const MAX_CACHED_IMAGES: usize = 1024;
+const RETAIN_BINDING_FRAMES: u64 = 3;
 
 pub(super) struct SpriteTextureCache {
     pub(super) layout: wgpu::BindGroupLayout,
@@ -16,6 +17,7 @@ pub(super) struct SpriteTextureCache {
 struct ImageBindings {
     view: wgpu::TextureView,
     bindings: HashMap<SamplerDescriptor, wgpu::BindGroup>,
+    last_used: u64,
 }
 
 impl SpriteTextureCache {
@@ -30,9 +32,14 @@ impl SpriteTextureCache {
         }
     }
 
-    pub(super) fn prune(&mut self, context: &RenderPassContext<'_>) {
+    pub(super) fn prune(&mut self, frame: u64) {
         self.bindings
-            .retain(|hash, image| context.resident_image(*hash) == Some(&image.view));
+            .retain(|_, image| frame.saturating_sub(image.last_used) <= RETAIN_BINDING_FRAMES);
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn len(&self) -> usize {
+        self.bindings.len()
     }
 
     pub(super) fn view(
@@ -47,6 +54,7 @@ impl SpriteTextureCache {
         ctx: &mut RenderPassContext<'_>,
         snapshot: Option<&PreparedImageSnapshot>,
         sampler: SamplerDescriptor,
+        frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let hash = snapshot.map(|image| image.resource().content_hash());
         let view = match snapshot {
@@ -60,7 +68,9 @@ impl SpriteTextureCache {
         let image = self.bindings.entry(hash).or_insert_with(|| ImageBindings {
             view: view.clone(),
             bindings: HashMap::new(),
+            last_used: frame,
         });
+        image.last_used = frame;
         if image.view != view {
             image.view = view;
             image.bindings.clear();

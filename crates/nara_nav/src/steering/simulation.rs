@@ -43,26 +43,38 @@ struct Motion {
     travel: Travel,
 }
 
+#[derive(Default)]
+pub(crate) struct SteeringScratch {
+    previous: HashMap<Entity, Vec3>,
+    current: HashMap<Entity, Vec3>,
+    poses: PoseCache,
+}
+
 pub(crate) fn update(
     time: Res<FixedTime>,
     mut nav: ResMut<NavMeshQuery>,
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent3d), With<Transform3d>>,
     obstacles: Query<(Entity, &NavObstacle3d), With<Transform3d>>,
-    mut previous: Local<HashMap<Entity, Vec3>>,
+    mut scratch: Local<SteeringScratch>,
 ) {
     let dt = time.delta().as_secs_f64();
     if dt <= 0.0 {
         return;
     }
-    let mut current = HashMap::new();
+    let SteeringScratch {
+        previous,
+        current,
+        poses: cache,
+    } = &mut *scratch;
+    current.clear();
     let mut crowd = Vec::new();
     let mut moving = Vec::new();
     let mut filter = nav.filter().clone();
     let default_mask = filter.area_mask.0;
     {
         let poses = transforms.p0();
-        let mut cache = PoseCache::default();
+        cache.clear();
         let mut carves = Vec::new();
         for (entity, obstacle) in &obstacles {
             let radius = nonnegative(obstacle.radius);
@@ -75,7 +87,7 @@ pub(crate) fn update(
             };
             let position = Vec3::from(pose.affine.translation);
             current.insert(entity, position);
-            let velocity = measured_velocity(&previous, entity, position, dt);
+            let velocity = measured_velocity(previous, entity, position, dt);
             crowd.push(Body {
                 entity,
                 position: position.as_dvec3(),
@@ -132,7 +144,7 @@ pub(crate) fn update(
                 let velocity = if steering.is_some() && agent.auto_move_transform {
                     agent.velocity.as_dvec3()
                 } else {
-                    measured_velocity(&previous, entity, position, dt)
+                    measured_velocity(previous, entity, position, dt)
                 };
                 Body {
                     entity,
@@ -164,7 +176,7 @@ pub(crate) fn update(
             }
         }
     }
-    *previous = current;
+    std::mem::swap(previous, current);
     if moving.is_empty() {
         return;
     }
@@ -203,7 +215,7 @@ pub(crate) fn update(
     let mut staged = Vec::new();
     {
         let poses = transforms.p0();
-        let mut cache = PoseCache::default();
+        cache.clear();
         for motion in motions {
             let result = cache.parent(motion.entity, &poses).and_then(|parent| {
                 let (local, _) = poses.get(motion.entity).ok()?;

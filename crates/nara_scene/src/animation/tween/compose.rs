@@ -146,18 +146,29 @@ impl TweenSequence {
         self
     }
 
+    /// Appends a step. Indefinite repeats use [`TweenRepeat::Once`] within a sequence.
     #[must_use]
-    pub fn then_2d(mut self, mut tween: Tween2d) -> Self {
-        tween.core.clock = self.clock;
-        self.steps.push(tween.core);
+    pub fn then_2d(mut self, tween: Tween2d) -> Self {
+        self.push_step(tween.core);
         self
     }
 
+    /// Appends a step. Indefinite repeats use [`TweenRepeat::Once`] within a sequence.
     #[must_use]
-    pub fn then_3d(mut self, mut tween: Tween3d) -> Self {
-        tween.core.clock = self.clock;
-        self.steps.push(tween.core);
+    pub fn then_3d(mut self, tween: Tween3d) -> Self {
+        self.push_step(tween.core);
         self
+    }
+
+    fn push_step(&mut self, mut step: TweenCore) {
+        step.clock = self.clock;
+        if matches!(
+            step.repeat,
+            TweenRepeat::Loop(None) | TweenRepeat::PingPong(None)
+        ) {
+            step.repeat = TweenRepeat::Once;
+        }
+        self.steps.push(step);
     }
 
     #[must_use]

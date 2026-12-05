@@ -56,6 +56,52 @@ fn native_immediate_tile_can_be_followed_by_an_ordinary_sprite() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn native_sprite_tile_bindings_expire_on_empty_frames() {
+    let mut harness = NativeSceneTest::new();
+    let first = view(
+        harness.logical_target(),
+        0,
+        0,
+        ViewLoadOp::Clear(Color::BLACK),
+    );
+    let tile = SpriteInstance::axis_aligned(Vec2::ZERO, Vec2::ONE, Color::WHITE);
+    let mut tile_draw = batch(
+        &first,
+        0,
+        tile.color,
+        Some(tile_chunk(&first, 0, 1, [tile])),
+    );
+    tile_draw.image = Some(publish_pixel(
+        &mut Assets::default(),
+        &mut AssetStates::default(),
+        nara_asset::allocate_anonymous_handle().unwrap(),
+        ImageColorSpace::Linear,
+        GREEN,
+    ));
+    let frame = harness.input(&[first], vec![tile_draw]);
+    harness.draw(&frame);
+
+    let binding_counts = |harness: &mut NativeSceneTest| {
+        let native = harness
+            .renderer
+            .passes_mut()
+            .view_pass_mut::<SpriteTilePass>(ViewDimension::TwoD)
+            .unwrap()
+            .native
+            .as_ref()
+            .unwrap();
+        (native.textures.len(), native.uniforms.len())
+    };
+    assert_eq!(binding_counts(&mut harness), (1, 1));
+    for expected in [(1, 1), (1, 1), (1, 0), (0, 0)] {
+        let empty = harness.input(&[first], vec![]);
+        harness.draw(&empty);
+        assert_eq!(binding_counts(&mut harness), expected);
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn native_sprite_tile_pass_draws_ordered_views_and_reuses_static_gpu_resources() {
     let mut harness = NativeSceneTest::new();
     let first = view(

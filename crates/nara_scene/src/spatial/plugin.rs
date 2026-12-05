@@ -38,10 +38,7 @@ impl Plugin for SpatialPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         register_spatial(app.world_mut()?);
-        app.add_systems(
-            CoreStage::PostUpdate,
-            crate::lifecycle::despawn_expired_entities.before(SpatialSet::PostUpdate),
-        )?;
+        crate::lifecycle::install_despawn_systems(app)?;
         install_pass(app, |phase| propagate_spatial.in_set(Spatial2dPass(phase)))
     }
 }
@@ -61,6 +58,7 @@ impl Plugin for Spatial3dPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         register_spatial_3d(app.world_mut()?);
+        crate::lifecycle::install_despawn_systems(app)?;
         install_pass(app, |phase| {
             propagate_spatial_3d.after(Spatial2dPass(phase))
         })

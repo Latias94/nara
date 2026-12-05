@@ -125,6 +125,12 @@ impl RenderPass for FretOverlay {
     fn begin_frame(&mut self) {
         self.recorded.clear();
         self.touched.clear();
+        let surfaces = self.surfaces.borrow();
+        self.gpu.retain(|id, _| {
+            surfaces
+                .get(id)
+                .is_some_and(|surface| self.kind.owns(surface.mode))
+        });
         for gpu in self.gpu.values_mut() {
             gpu.prepared_targets = 0;
         }
@@ -151,11 +157,6 @@ impl RenderPass for FretOverlay {
             context.frame.frame_index(),
         );
         let mut surfaces = self.surfaces.borrow_mut();
-        self.gpu.retain(|id, _| {
-            surfaces
-                .get(id)
-                .is_some_and(|surface| self.kind.owns(surface.mode))
-        });
         let view_layers = context
             .active_view()
             .and_then(|view| self.view_layers.get(&view.id))

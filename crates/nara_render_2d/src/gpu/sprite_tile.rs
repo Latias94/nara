@@ -82,15 +82,10 @@ impl SpriteTilePass {
         {
             self.native = None;
         }
+        let submission = self.frame;
         let native = self
             .native
-            .get_or_insert_with(|| NativeScene::new(ctx.device));
-        let submission = self.frame;
-        if native.frame != submission {
-            native.frame = submission;
-            native.textures.prune(ctx);
-            native.uniforms.prune(submission);
-        }
+            .get_or_insert_with(|| NativeScene::new(ctx.device, submission));
 
         let uniform_bytes = pack_uniforms(
             &mut geometry,
@@ -217,7 +212,10 @@ impl RenderViewPass for SpriteTilePass {
         self.lighting.begin_frame();
         self.clear_capture();
         if let Some(native) = &mut self.native {
+            native.frame = self.frame;
             native.tiles.prune(self.frame);
+            native.textures.prune(self.frame);
+            native.uniforms.prune(self.frame);
         }
     }
 
@@ -420,10 +418,10 @@ struct NativeScene {
 }
 
 impl NativeScene {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, frame: u64) -> Self {
         Self {
             device: device.clone(),
-            frame: 0,
+            frame,
             textures: SpriteTextureCache::new(device),
             pipelines: Pipelines::default(),
             tiles: TileBuffers::default(),
@@ -474,9 +472,12 @@ impl NativeScene {
                     .map(|pipeline| pipeline.native)
             })
             .transpose()?;
-        let texture = self
-            .textures
-            .bind(ctx, batch.image.as_ref(), batch.material.sampler)?;
+        let texture = self.textures.bind(
+            ctx,
+            batch.image.as_ref(),
+            batch.material.sampler,
+            self.frame,
+        )?;
         let material = match (material, material_layout, uniform) {
             (Some(material), Some(layout), Some((buffer, offset))) => {
                 let views = material

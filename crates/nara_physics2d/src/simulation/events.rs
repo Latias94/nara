@@ -206,6 +206,8 @@ pub(crate) struct RapierEvents {
     collision_recv: mpsc::Receiver<Collision>,
     contact_force_recv: mpsc::Receiver<RapierContactForceEvent>,
     active: HashMap<(Entity, Entity, bool), ContactPair2d>,
+    contacts: Vec<ContactEvent2d>,
+    forces: Vec<ContactForceEvent2d>,
 }
 
 impl Default for RapierEvents {
@@ -220,6 +222,8 @@ impl Default for RapierEvents {
             collision_recv,
             contact_force_recv,
             active: HashMap::new(),
+            contacts: Vec::new(),
+            forces: Vec::new(),
         }
     }
 }
@@ -251,18 +255,10 @@ impl RapierEvents {
             let started = event.started();
             if started {
                 self.active.insert(key, pair);
-                messages.collisions.write(CollisionEvent::Started(a, b));
-                if is_sensor {
-                    messages.sensors.write(SensorEvent::Entered(a, b));
-                }
             } else {
                 pair = self.active.remove(&key).unwrap_or(pair);
-                messages.collisions.write(CollisionEvent::Stopped(a, b));
-                if is_sensor {
-                    messages.sensors.write(SensorEvent::Exited(a, b));
-                }
             }
-            messages.contacts.write(ContactEvent2d {
+            self.contacts.push(ContactEvent2d {
                 a,
                 b,
                 point: pair.point,
@@ -272,9 +268,27 @@ impl RapierEvents {
                 started,
             });
         }
-        messages
-            .forces
-            .write_batch(self.contact_force_recv.try_iter().filter_map(|force| {
+        // CCD may emit several transitions for a pair in one tick. Keep their temporal order.
+        self.contacts.sort_by_key(|event| (event.a, event.b));
+        for &event in &self.contacts {
+            let (a, b) = (event.a, event.b);
+            messages.collisions.write(if event.started {
+                CollisionEvent::Started(a, b)
+            } else {
+                CollisionEvent::Stopped(a, b)
+            });
+            if event.is_sensor {
+                messages.sensors.write(if event.started {
+                    SensorEvent::Entered(a, b)
+                } else {
+                    SensorEvent::Exited(a, b)
+                });
+            }
+        }
+        messages.contacts.write_batch(self.contacts.drain(..));
+
+        self.forces
+            .extend(self.contact_force_recv.try_iter().filter_map(|force| {
                 let a = physics.collider_entity(force.collider1)?;
                 let b = physics.collider_entity(force.collider2)?;
                 let sign = if a <= b { 1.0 } else { -1.0 };
@@ -287,6 +301,8 @@ impl RapierEvents {
                     max_force_magnitude: force.max_force_magnitude,
                 })
             }));
+        self.forces.sort_by_key(|event| (event.a, event.b));
+        messages.forces.write_batch(self.forces.drain(..));
     }
 }
 
@@ -298,5 +314,239 @@ pub(crate) fn advance_contact_events(
     if time.steps_this_frame() == 1 {
         contacts.update();
         forces.update();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy_ecs::{prelude::World, system::SystemState};
+    use nara_app::App;
+    use rapier2d::geometry::CollisionEventFlags;
+
+    use super::*;
+    use crate::Physics2dPlugin;
+
+    fn drain<M: Message>(world: &mut World) -> Vec<M> {
+        world.resource_mut::<Messages<M>>().drain().collect()
+    }
+
+    #[test]
+    fn publishes_canonical_pairs_and_preserves_same_pair_transitions() {
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        let mut pairs: [(Entity, Entity); 4] = std::array::from_fn(|_| {
+            let a = world.spawn_empty().id();
+            let b = world.spawn_empty().id();
+            (a.min(b), a.max(b))
+        });
+        pairs.sort_unstable();
+
+        let mut events = RapierEvents::default();
+        {
+            let mut state = SystemState::<(ResMut<PhysicsWorld2d>, ContactMessages)>::new(world);
+            let (mut physics, mut messages) = state.get_mut(world).unwrap();
+            // Queue pairs in reverse order and send their collider handles in the opposite orientation.
+            for (index, &(a, b)) in pairs.iter().enumerate().rev() {
+                let first = ColliderHandle::from_raw_parts(index as u32 * 2, 0);
+                let second = ColliderHandle::from_raw_parts(index as u32 * 2 + 1, 0);
+                physics.collider_entities.insert(first, b);
+                physics.collider_entities.insert(second, a);
+                let flags = if index % 2 == 0 {
+                    CollisionEventFlags::SENSOR
+                } else {
+                    CollisionEventFlags::empty()
+                };
+                let geometry = ContactGeometry {
+                    point: Vec2::Y,
+                    normal: Vec2::X,
+                    penetration: 0.25,
+                };
+                let start = RapierCollisionEvent::Started(first, second, flags);
+                let stop = RapierCollisionEvent::Stopped(first, second, flags);
+                for event in [start, stop, start] {
+                    let geometry = if event.started() {
+                        geometry
+                    } else {
+                        ContactGeometry::default()
+                    };
+                    events
+                        .collector
+                        .collision_send
+                        .send((event, geometry))
+                        .unwrap();
+                }
+                if flags.is_empty() {
+                    events
+                        .collector
+                        .contact_force_send
+                        .send(RapierContactForceEvent {
+                            collider1: first,
+                            collider2: second,
+                            total_force: rapier2d::math::Vector::X,
+                            total_force_magnitude: 1.0,
+                            max_force_direction: rapier2d::math::Vector::X,
+                            max_force_magnitude: 1.0,
+                            started: true,
+                        })
+                        .unwrap();
+                }
+            }
+            events.step(&mut physics, &mut messages);
+        }
+
+        assert_eq!(
+            drain::<CollisionEvent>(world),
+            pairs
+                .map(|(a, b)| [
+                    CollisionEvent::Started(a, b),
+                    CollisionEvent::Stopped(a, b),
+                    CollisionEvent::Started(a, b)
+                ])
+                .concat()
+        );
+        assert_eq!(
+            drain::<SensorEvent>(world),
+            [pairs[0], pairs[2]]
+                .map(|(a, b)| [
+                    SensorEvent::Entered(a, b),
+                    SensorEvent::Exited(a, b),
+                    SensorEvent::Entered(a, b)
+                ])
+                .concat()
+        );
+        let contacts = drain::<ContactEvent2d>(world);
+        assert_eq!(contacts.len(), pairs.len() * 3);
+        for (index, ((a, b), transitions)) in
+            pairs.into_iter().zip(contacts.chunks_exact(3)).enumerate()
+        {
+            let start = ContactEvent2d {
+                a,
+                b,
+                point: Vec2::Y,
+                normal: Vec2::NEG_X,
+                penetration: 0.25,
+                is_sensor: index % 2 == 0,
+                started: true,
+            };
+            assert_eq!(
+                transitions,
+                [
+                    start,
+                    ContactEvent2d {
+                        started: false,
+                        ..start
+                    },
+                    start
+                ]
+            );
+        }
+        assert_eq!(
+            drain::<ContactForceEvent2d>(world)
+                .into_iter()
+                .map(|event| {
+                    assert_eq!(event.total_force, Vec2::NEG_X);
+                    (event.a, event.b)
+                })
+                .collect::<Vec<_>>(),
+            [pairs[1], pairs[3]]
+        );
+    }
+
+    #[test]
+    fn retiring_multiple_bodies_and_joints_reuses_native_slots_in_entity_order() {
+        use std::time::Duration;
+
+        use bevy_ecs::prelude::Component;
+
+        use crate::{Collider2d, Joint2d, JointKind2d, RigidBody2d};
+
+        #[derive(Component)]
+        struct AlternateArchetype;
+
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        let anchor = world.spawn(RigidBody2d::Static).id();
+        let bodies: [Entity; 8] = std::array::from_fn(|index| {
+            let mut body = world.spawn_empty();
+            if index % 2 == 0 {
+                body.insert(AlternateArchetype);
+            }
+            body.id()
+        });
+        let owners = bodies.map(|_| world.spawn_empty().id());
+        let insert_bodies_and_joints = |app: &mut App| {
+            let world = app.world_mut().unwrap();
+            for (body, owner) in bodies.into_iter().zip(owners).rev() {
+                world
+                    .entity_mut(body)
+                    .insert((RigidBody2d::Static, Collider2d::Circle { radius: 0.5 }));
+                world
+                    .entity_mut(owner)
+                    .insert(Joint2d::new(anchor, body, JointKind2d::Fixed));
+            }
+        };
+        let body_slots = |app: &App| {
+            let physics = app.world().resource::<PhysicsWorld2d>();
+            bodies.map(|entity| {
+                let entry = &physics.bodies[&entity];
+                (
+                    entry.handle.into_raw_parts().0,
+                    entry.collider.as_ref().unwrap().handle.into_raw_parts().0,
+                )
+            })
+        };
+        let joint_slots = |app: &App| {
+            let physics = app.world().resource::<PhysicsWorld2d>();
+            owners.map(|owner| physics.joints[&owner].handle.into_raw_parts().0)
+        };
+        let step = Duration::from_millis(10);
+        insert_bodies_and_joints(&mut app);
+        app.step_fixed(step).unwrap();
+        let mut initial_bodies = body_slots(&app);
+        let mut initial_joints = joint_slots(&app);
+        assert!(
+            initial_bodies
+                .windows(2)
+                .all(|pair| pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1)
+        );
+        assert!(initial_joints.is_sorted());
+
+        for owner in owners.into_iter().rev() {
+            app.world_mut()
+                .unwrap()
+                .entity_mut(owner)
+                .remove::<Joint2d>();
+        }
+        app.step_fixed(step).unwrap();
+        assert!(owners.iter().all(|&owner| {
+            !app.world()
+                .resource::<PhysicsWorld2d>()
+                .contains_joint(owner)
+        }));
+        insert_bodies_and_joints(&mut app);
+        app.step_fixed(step).unwrap();
+        initial_joints.reverse();
+        assert_eq!(joint_slots(&app), initial_joints);
+
+        for body in bodies.into_iter().rev() {
+            app.world_mut()
+                .unwrap()
+                .entity_mut(body)
+                .remove::<(RigidBody2d, Collider2d)>();
+        }
+        app.step_fixed(step).unwrap();
+        assert!(bodies.iter().all(|&body| {
+            app.world()
+                .resource::<PhysicsWorld2d>()
+                .body_pose(body)
+                .is_none()
+        }));
+        insert_bodies_and_joints(&mut app);
+        app.step_fixed(step).unwrap();
+        // Rapier's free list returns slots in reverse removal order.
+        initial_bodies.reverse();
+        assert_eq!(body_slots(&app), initial_bodies);
     }
 }

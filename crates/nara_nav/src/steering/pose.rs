@@ -35,6 +35,12 @@ pub(super) struct PoseCache {
 }
 
 impl PoseCache {
+    pub(super) fn clear(&mut self) {
+        self.known.clear();
+        self.chain.clear();
+        self.visiting.clear();
+    }
+
     pub(super) fn resolve(
         &mut self,
         entity: Entity,

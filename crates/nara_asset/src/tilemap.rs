@@ -60,23 +60,51 @@ impl TileAtlasLayout {
         layout.is_valid().then_some(layout)
     }
 
+    /// Creates a grid with zero margin and spacing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tile size, grid dimensions, or resulting atlas size are invalid. Use
+    /// [`Self::new`] to validate untrusted input.
     #[must_use]
     pub fn grid(tile_size: Vec2, columns: u32, rows: u32) -> Self {
         Self::new(tile_size, columns, rows).expect("tile atlas layout must be valid")
     }
 
+    /// Sets the outer margin.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resulting layout is invalid. Use [`Self::try_with_margin`] for fallible input.
     #[must_use]
-    pub fn with_margin(mut self, margin: Vec2) -> Self {
-        self.margin = margin;
-        assert!(self.is_valid(), "tile atlas margin must be valid");
-        self
+    pub fn with_margin(self, margin: Vec2) -> Self {
+        self.try_with_margin(margin)
+            .expect("tile atlas margin must be valid")
     }
 
+    /// Sets the outer margin if the resulting layout is valid.
     #[must_use]
-    pub fn with_spacing(mut self, spacing: Vec2) -> Self {
+    pub fn try_with_margin(mut self, margin: Vec2) -> Option<Self> {
+        self.margin = margin;
+        self.is_valid().then_some(self)
+    }
+
+    /// Sets the spacing between tiles.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resulting layout is invalid. Use [`Self::try_with_spacing`] for fallible input.
+    #[must_use]
+    pub fn with_spacing(self, spacing: Vec2) -> Self {
+        self.try_with_spacing(spacing)
+            .expect("tile atlas spacing must be valid")
+    }
+
+    /// Sets the spacing between tiles if the resulting layout is valid.
+    #[must_use]
+    pub fn try_with_spacing(mut self, spacing: Vec2) -> Option<Self> {
         self.spacing = spacing;
-        assert!(self.is_valid(), "tile atlas spacing must be valid");
-        self
+        self.is_valid().then_some(self)
     }
 
     #[must_use]
@@ -128,6 +156,7 @@ impl TileAtlasLayout {
             && self.margin.y >= 0.0
             && self.spacing.x >= 0.0
             && self.spacing.y >= 0.0
+            && (self.tile_size + self.spacing).is_finite()
             && atlas_size.is_finite()
             && atlas_size.x > 0.0
             && atlas_size.y > 0.0
@@ -194,8 +223,7 @@ fn validate_layout_and_count(
     layout: TileAtlasLayout,
     count: usize,
 ) -> Result<(), TileSetAssetError> {
-    // Region calculation uses the stride even at index zero.
-    if !layout.is_valid() || !(layout.tile_size + layout.spacing).is_finite() {
+    if !layout.is_valid() {
         return Err(TileSetAssetError::InvalidLayout);
     }
     if count > MAX_TILESET_TILES {
@@ -206,4 +234,35 @@ fn validate_layout_and_count(
         return Err(TileSetAssetError::TilesExceedAtlas { count, capacity });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_layout_builders_validate_margin_and_spacing() {
+        let grid = TileAtlasLayout::new(Vec2::new(4.0, 8.0), 3, 2).unwrap();
+        let margin = Vec2::new(1.0, 2.0);
+        let spacing = Vec2::new(2.0, 1.0);
+        let layout = grid
+            .try_with_margin(margin)
+            .unwrap()
+            .try_with_spacing(spacing)
+            .unwrap();
+        assert_eq!(layout, grid.with_margin(margin).with_spacing(spacing));
+        assert_eq!(layout.atlas_size(), Vec2::new(18.0, 21.0));
+
+        for invalid in [-1.0, f32::NAN, f32::INFINITY, f32::MAX] {
+            assert!(grid.try_with_margin(Vec2::new(0.0, invalid)).is_none());
+            // Three columns overflow the atlas extent for MAX spacing.
+            assert!(grid.try_with_spacing(Vec2::new(invalid, 0.0)).is_none());
+        }
+    }
+
+    #[test]
+    fn atlas_layout_rejects_stride_overflow_even_with_one_tile() {
+        let grid = TileAtlasLayout::new(Vec2::splat(f32::MAX), 1, 1).unwrap();
+        assert!(grid.try_with_spacing(Vec2::splat(f32::MAX)).is_none());
+    }
 }

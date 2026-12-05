@@ -317,18 +317,26 @@ impl PhysicsWorld2d {
             .synchronize(&mut self.native, entry.handle, mass_changed)
     }
 
-    fn synchronize_joints(&mut self, joints: &Query<(Entity, &Joint2d)>) {
+    fn synchronize_joints(
+        &mut self,
+        joints: &Query<(Entity, &Joint2d)>,
+        ordered: &mut Vec<Entity>,
+    ) {
         self.joint_errors.clear();
-        self.joints.retain(|owner, entry| {
-            if joints.contains(*owner) {
-                true
-            } else {
+        ordered.extend(self.joints.keys().filter(|&&owner| !joints.contains(owner)));
+        ordered.sort_unstable_by_key(entity_order);
+        for owner in ordered.drain(..) {
+            if let Some(entry) = self.joints.remove(&owner) {
                 entry.retire(&mut self.native);
-                false
             }
-        });
+        }
 
-        for (owner, &joint) in joints {
+        ordered.extend(joints.iter().map(|(owner, _)| owner));
+        ordered.sort_unstable_by_key(entity_order);
+        for owner in ordered.drain(..) {
+            let Ok((_, &joint)) = joints.get(owner) else {
+                continue;
+            };
             if self.joints.get(&owner).is_some_and(|entry| {
                 entry.spec == joint && self.native.impulse_joints.contains(entry.handle)
             }) {
@@ -368,6 +376,12 @@ impl PhysicsWorld2d {
             spec: joint,
             handle,
         })
+    }
+
+    fn retire_body(&mut self, entity: Entity) {
+        if let Some(entry) = self.bodies.remove(&entity) {
+            entry.retire(&mut self.native, &mut self.removed_colliders);
+        }
     }
 
     fn forget_removed_colliders(&mut self) {
@@ -532,6 +546,10 @@ type BodyFilter = Or<(
     With<CompoundCollider2d>,
 )>;
 
+fn entity_order(entity: &Entity) -> (u32, u64) {
+    (entity.index_u32(), entity.to_bits())
+}
+
 pub(super) fn step_physics(
     (time, settings): (Res<FixedTime>, Res<PhysicsInterpolationSettings>),
     mut physics: ResMut<PhysicsWorld2d>,
@@ -539,20 +557,27 @@ pub(super) fn step_physics(
     joints: Query<(Entity, &Joint2d)>,
     mut messages: ContactMessages<'_>,
     mut commands: Commands,
-    mut events: Local<RapierEvents>,
+    (mut events, mut ordered): (Local<RapierEvents>, Local<Vec<Entity>>),
 ) {
     let physics = &mut *physics;
     physics.errors.clear();
-    physics.bodies.retain(|entity, entry| {
-        if bodies.contains(*entity) {
-            true
-        } else {
-            entry.retire(&mut physics.native, &mut physics.removed_colliders);
-            false
-        }
-    });
-    for input in &bodies {
-        let (entity, teleport) = (input.entity, input.teleport);
+    ordered.extend(
+        physics
+            .bodies
+            .keys()
+            .filter(|&&entity| !bodies.contains(entity)),
+    );
+    ordered.sort_unstable_by_key(entity_order);
+    for entity in ordered.drain(..) {
+        physics.retire_body(entity);
+    }
+    ordered.extend(bodies.iter().map(|input| input.entity));
+    ordered.sort_unstable_by_key(entity_order);
+    for entity in ordered.drain(..) {
+        let Ok(input) = bodies.get(entity) else {
+            continue;
+        };
+        let teleport = input.teleport;
         match physics.synchronize(input, settings.default_mode) {
             Ok(consumed) => {
                 if teleport {
@@ -568,15 +593,13 @@ pub(super) fn step_physics(
                 }
             }
             Err(error) => {
-                if let Some(entry) = physics.bodies.remove(&entity) {
-                    entry.retire(&mut physics.native, &mut physics.removed_colliders);
-                }
+                physics.retire_body(entity);
                 physics.errors.insert(entity, error);
             }
         }
     }
 
-    physics.synchronize_joints(&joints);
+    physics.synchronize_joints(&joints, &mut ordered);
     physics.native.integration_parameters.dt = time.delta().as_secs_f32();
     events.step(physics, &mut messages);
     physics.forget_removed_colliders();

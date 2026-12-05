@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Weak};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Weak,
+};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
@@ -231,16 +234,23 @@ impl ImageBindings {
         context: &mut RenderPassContext<'_>,
         image: Option<&ImageAsset>,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        let key = image.map(ImageAsset::content_hash);
-        if let Some(view) = self.views.get(&key) {
-            return Ok(view.clone());
-        }
-        let view = match image {
-            Some(image) => context.sampled_image(image)?,
-            None => context.white_image()?,
-        };
-        self.views.insert(key, view.clone());
-        Ok(view)
+        let hash = image.map(ImageAsset::content_hash);
+        Ok(Self::cache_view(&mut self.views, context, hash, image)?.clone())
+    }
+
+    fn cache_view<'a>(
+        views: &'a mut HashMap<Option<ImageContentHash>, wgpu::TextureView>,
+        context: &mut RenderPassContext<'_>,
+        hash: Option<ImageContentHash>,
+        image: Option<&ImageAsset>,
+    ) -> Result<&'a wgpu::TextureView, WgpuRenderError> {
+        Ok(match views.entry(hash) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(match image {
+                Some(image) => context.sampled_image(image)?,
+                None => context.white_image()?,
+            }),
+        })
     }
 
     pub(super) fn material(
@@ -261,18 +271,6 @@ impl ImageBindings {
         } else {
             (None, None)
         };
-        // Touch shared residency even when the persistent bind group is reused.
-        let mut resources = Vec::with_capacity(TEXTURE_SLOTS);
-        for (index, slot) in images.slots.iter().enumerate() {
-            let view = if index == 0
-                && let Some(view) = frame_view
-            {
-                view.clone()
-            } else {
-                self.view(context, slot.image.as_ref())?
-            };
-            resources.push((view, slot.sampler));
-        }
         let key = MaterialKey {
             slots: std::array::from_fn(|index| {
                 let slot = &images.slots[index];
@@ -283,17 +281,42 @@ impl ImageBindings {
             }),
             frame_view: frame_view.cloned(),
         };
-        if let Some(binding) = self.materials.get_mut(&key) {
+        let cached = self.materials.get_mut(&key);
+        if let Some(binding) = &cached
+            && binding.used == frame
+        {
+            return Ok(binding.group.clone());
+        }
+        // Touch each shared image's residency once per frame, including on a bind group hit.
+        for (index, slot) in images.slots.iter().enumerate() {
+            if index != 0 || frame_view.is_none() {
+                Self::cache_view(
+                    &mut self.views,
+                    context,
+                    key.slots[index].0,
+                    slot.image.as_ref(),
+                )?;
+            }
+        }
+        if let Some(binding) = cached {
             binding.used = frame;
             return Ok(binding.group.clone());
         }
         let samplers: [wgpu::Sampler; TEXTURE_SLOTS] =
-            std::array::from_fn(|index| context.image_sampler(resources[index].1));
+            std::array::from_fn(|index| context.image_sampler(key.slots[index].1));
         let entries: [wgpu::BindGroupEntry<'_>; TEXTURE_SLOTS * 2] = std::array::from_fn(|index| {
+            let slot = index / 2;
             let resource = if index.is_multiple_of(2) {
-                wgpu::BindingResource::TextureView(&resources[index / 2].0)
+                let view = if slot == 0
+                    && let Some(view) = frame_view
+                {
+                    view
+                } else {
+                    &self.views[&key.slots[slot].0]
+                };
+                wgpu::BindingResource::TextureView(view)
             } else {
-                wgpu::BindingResource::Sampler(&samplers[index / 2])
+                wgpu::BindingResource::Sampler(&samplers[slot])
             };
             wgpu::BindGroupEntry {
                 binding: index as u32,

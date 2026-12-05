@@ -311,6 +311,11 @@ impl UniformBindings {
             .retain(|_, (_, used_at)| frame.saturating_sub(*used_at) <= 2);
     }
 
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(super) fn bind(
         &mut self,
         device: &wgpu::Device,

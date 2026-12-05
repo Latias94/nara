@@ -1,18 +1,27 @@
 use std::{collections::BTreeSet, time::Duration};
 
-use bevy_ecs::prelude::{Commands, Component, Entity, Query, Res};
-use nara_app::{RealTime, VirtualTime};
+use bevy_ecs::{
+    prelude::{Commands, Component, Entity, Query, Res, Resource},
+    schedule::IntoScheduleConfigs,
+    system::SystemParam,
+};
+use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, PluginError, RealTime, VirtualTime};
 use nara_core::{Timer, TimerMode};
+
+use crate::spatial::SpatialSet;
 
 /// Despawns the entity automatically once its countdown expires.
 ///
 /// Uses [`VirtualTime`] by default so gameplay lifetimes pause with the simulation clock.
+/// Call [`Self::with_fixed_time`] for lifetimes driven by fixed simulation ticks.
 /// Call [`Self::with_real_time`] for UI or menu lifetimes that should keep ticking while paused.
 #[derive(Component, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DespawnAfter {
     timer: Timer,
     use_real_time: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    use_fixed_time: bool,
 }
 
 impl DespawnAfter {
@@ -21,6 +30,7 @@ impl DespawnAfter {
         Self {
             timer: Timer::new(duration, TimerMode::Once),
             use_real_time: false,
+            use_fixed_time: false,
         }
     }
 
@@ -29,18 +39,38 @@ impl DespawnAfter {
         Self {
             timer: Timer::from_seconds(seconds, TimerMode::Once),
             use_real_time: false,
+            use_fixed_time: false,
         }
     }
 
+    /// Selects real time when enabled. Disabling the selected real clock restores virtual time.
     #[must_use]
     pub const fn with_real_time(mut self, use_real_time: bool) -> Self {
         self.use_real_time = use_real_time;
+        if use_real_time {
+            self.use_fixed_time = false;
+        }
         self
     }
 
     #[must_use]
     pub const fn uses_real_time(&self) -> bool {
         self.use_real_time
+    }
+
+    /// Selects fixed time when enabled. Disabling the selected fixed clock restores virtual time.
+    #[must_use]
+    pub const fn with_fixed_time(mut self, use_fixed_time: bool) -> Self {
+        self.use_fixed_time = use_fixed_time;
+        if use_fixed_time {
+            self.use_real_time = false;
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn uses_fixed_time(&self) -> bool {
+        self.use_fixed_time && !self.use_real_time
     }
 
     #[must_use]
@@ -58,24 +88,56 @@ impl DespawnAfter {
     }
 }
 
-pub(crate) fn despawn_expired_entities(
-    mut commands: Commands,
-    virtual_time: Option<Res<VirtualTime>>,
-    real_time: Option<Res<RealTime>>,
-    mut query: Query<(Entity, &mut DespawnAfter)>,
-) {
-    let virtual_delta = virtual_time.map_or(Duration::ZERO, |t| t.delta);
-    let real_delta = real_time.map_or(Duration::ZERO, |t| t.delta);
-    for (entity, mut lifetime) in &mut query {
-        let delta = if lifetime.use_real_time {
-            real_delta
-        } else {
-            virtual_delta
-        };
-        if lifetime.timer.tick(delta).finished() {
-            commands.entity(entity).despawn();
+#[derive(Resource, Default)]
+struct DespawnSystems;
+
+pub(crate) fn install_despawn_systems(app: &mut App) -> Result<(), PluginError> {
+    if app.world().contains_resource::<DespawnSystems>() {
+        return Ok(());
+    }
+    app.add_systems(CoreStage::First, despawn_real)?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            despawn_fixed
+                .in_set(FixedUpdateSet::Finalize)
+                .before(SpatialSet::AfterFixed),
+        )?
+        .add_systems(
+            CoreStage::PostUpdate,
+            despawn_virtual.before(SpatialSet::PostUpdate),
+        )?
+        .init_resource::<DespawnSystems>()?;
+    Ok(())
+}
+
+#[derive(SystemParam)]
+struct Lifetimes<'w, 's> {
+    commands: Commands<'w, 's>,
+    query: Query<'w, 's, (Entity, &'static mut DespawnAfter)>,
+}
+
+impl Lifetimes<'_, '_> {
+    fn tick(&mut self, delta: Duration, uses_clock: impl Fn(&DespawnAfter) -> bool) {
+        for (entity, mut lifetime) in &mut self.query {
+            if uses_clock(&lifetime) && lifetime.timer.tick(delta).finished() {
+                self.commands.entity(entity).despawn();
+            }
         }
     }
+}
+
+fn despawn_real(time: Res<RealTime>, mut lifetimes: Lifetimes) {
+    lifetimes.tick(time.delta, DespawnAfter::uses_real_time);
+}
+
+fn despawn_fixed(time: Res<FixedTime>, mut lifetimes: Lifetimes) {
+    lifetimes.tick(time.delta(), DespawnAfter::uses_fixed_time);
+}
+
+fn despawn_virtual(time: Res<VirtualTime>, mut lifetimes: Lifetimes) {
+    lifetimes.tick(time.delta, |lifetime| {
+        !lifetime.uses_real_time() && !lifetime.uses_fixed_time()
+    });
 }
 
 /// Lightweight set of string tags attached to an entity for gameplay grouping and queries.
@@ -144,10 +206,13 @@ impl<S: Into<String>> FromIterator<S> for Tags {
 mod tests {
     use std::time::Duration;
 
-    use nara_app::{App, RuntimeTimeSettings};
+    use nara_app::{
+        App, RuntimeControl, RuntimeControlRequestResult, RuntimeInstance, RuntimeState,
+        RuntimeTimeSettings,
+    };
 
     use super::{DespawnAfter, Tags};
-    use crate::SpatialPlugin;
+    use crate::{SpatialPlugin, spatial::Spatial3dPlugin};
 
     #[test]
     fn despawn_after_respects_virtual_and_real_clocks() {
@@ -183,6 +248,133 @@ mod tests {
             app.update_with_delta(Duration::from_millis(200)).unwrap();
         }
         assert!(app.world().get_entity(virtual_entity).is_err());
+    }
+
+    #[test]
+    fn fixed_lifetime_expires_during_exact_headless_steps() {
+        let mut app = App::new();
+        app.add_plugin(SpatialPlugin).unwrap();
+        let step = Duration::from_millis(20);
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn(DespawnAfter::new(step * 2).with_fixed_time(true))
+            .id();
+
+        app.step_fixed(step).unwrap();
+        assert_eq!(
+            app.world().get::<DespawnAfter>(entity).unwrap().remaining(),
+            step
+        );
+        app.step_fixed(step).unwrap();
+        assert!(app.world().get_entity(entity).is_err());
+    }
+
+    #[test]
+    fn real_lifetime_expires_while_the_runtime_is_paused() {
+        let mut app = App::new();
+        app.add_plugin(SpatialPlugin).unwrap();
+        let delta = Duration::from_millis(25);
+        let lifetime = DespawnAfter::new(delta * 2);
+        let world = app.world_mut().unwrap();
+        let virtual_entity = world.spawn(lifetime.clone()).id();
+        let fixed_entity = world.spawn(lifetime.clone().with_fixed_time(true)).id();
+        let real_entity = world.spawn(lifetime.with_real_time(true)).id();
+
+        let mut runtime = RuntimeInstance::start(app).unwrap();
+        assert!(matches!(
+            runtime.request_control(RuntimeControl::Pause),
+            RuntimeControlRequestResult::Accepted(_)
+        ));
+        assert_eq!(runtime.drive(delta).unwrap().state(), RuntimeState::Paused);
+        assert_eq!(
+            runtime
+                .world()
+                .get::<DespawnAfter>(real_entity)
+                .unwrap()
+                .remaining(),
+            delta
+        );
+        assert_eq!(runtime.drive(delta).unwrap().state(), RuntimeState::Paused);
+        assert!(runtime.world().get_entity(real_entity).is_err());
+        for entity in [virtual_entity, fixed_entity] {
+            assert_eq!(
+                runtime
+                    .world()
+                    .get::<DespawnAfter>(entity)
+                    .unwrap()
+                    .remaining(),
+                delta * 2
+            );
+        }
+        runtime.finish().unwrap();
+    }
+
+    #[test]
+    fn spatial_3d_alone_installs_lifetime_systems() {
+        let mut app = App::new();
+        app.add_plugin(Spatial3dPlugin).unwrap();
+        let delta = Duration::from_millis(30);
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn(DespawnAfter::new(delta))
+            .id();
+
+        app.update_with_delta(delta).unwrap();
+        assert!(app.world().get_entity(entity).is_err());
+    }
+
+    #[test]
+    fn both_spatial_plugins_tick_each_lifetime_once() {
+        for spatial_3d_first in [false, true] {
+            let mut app = App::new();
+            if spatial_3d_first {
+                app.add_plugin(Spatial3dPlugin).unwrap();
+                app.add_plugin(SpatialPlugin).unwrap();
+            } else {
+                app.add_plugin(SpatialPlugin).unwrap();
+                app.add_plugin(Spatial3dPlugin).unwrap();
+            }
+            let step = Duration::from_millis(20);
+            app.insert_resource(nara_app::FixedTime::new(step).unwrap())
+                .unwrap();
+            let lifetime = DespawnAfter::new(step * 2);
+            let entities = [
+                lifetime.clone(),
+                lifetime.clone().with_fixed_time(true),
+                lifetime.with_real_time(true),
+            ]
+            .map(|lifetime| app.world_mut().unwrap().spawn(lifetime).id());
+
+            app.update_with_delta(step).unwrap();
+            for entity in entities {
+                assert_eq!(
+                    app.world().get::<DespawnAfter>(entity).unwrap().remaining(),
+                    step
+                );
+            }
+            app.update_with_delta(step).unwrap();
+            assert!(
+                entities
+                    .iter()
+                    .all(|&entity| app.world().get_entity(entity).is_err())
+            );
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn lifetimes_deserialize_without_a_fixed_clock_field() {
+        for real in [false, true] {
+            let original = DespawnAfter::from_seconds(1.0).with_real_time(real);
+            let mut value = serde_json::to_value(&original).unwrap();
+            value.as_object_mut().unwrap().remove("use_fixed_time");
+            assert_eq!(
+                serde_json::from_value::<DespawnAfter>(value).unwrap(),
+                original
+            );
+        }
     }
 
     #[test]
