@@ -40,7 +40,11 @@ Check the active milestone's exit gates and record observed results and platform
   boundary.
 - Keep `crates/nara_editor/` and `crates/nara_editor_viewport/` frozen until M15B. Build reusable
   changes in the owning crates and keep `nara_project/workflow` and `nara_asset/hot-reload`
-  independent of the editor shell. Keep `nara_project` and `nara_import_baozi` free of `wgpu` and `winit`.
+  independent of the editor shell. Keep `nara_render_data`, `nara_project`, and `nara_import_baozi`
+  free of `wgpu` and `winit`.
+- Route all authoring filename suffix rules through `crates/nara_asset/src/classification.rs`
+  (explicit `.2d`/`.3d`/`.post`/`.ui` shader roles, bare `.wesl`/`.wgsl` library modules via
+  `nara.shader-lib`, `.flipbook.ron`, `.mat2d.ron`, and explicit `.meta` required for `.po`/`.csv`).
 - Consult `repo-ref/` as read-only reference material and keep it out of commits. Retain `vendor/winit`
   until a compatible upstream release passes the native checks in ADR-007.
 

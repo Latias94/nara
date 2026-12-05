@@ -77,7 +77,8 @@ contracts must be usable on hosts with different execution and transport capabil
   Earlier commits remain applied if execution or response encoding hits its cap.
 - JSON uses externally tagged snake_case operations, snake_case kinds, and `type` and `value`
   for tagged component values. Guest codecs preserve 64-bit integer precision. Postcard uses
-  declaration order for fields and enum discriminants, including `ComponentValueKind`. Dynamic
+  declaration order for fields and explicit `u16` discriminants for derived `SchemaValue`/`Schema`
+  enums (built-in protocol enums such as `ComponentValueKind` keep declaration order). Dynamic
   values use `ComponentValue` variant order and 16-byte UUID payloads for references. Live addresses
   use a numeric instance ID and UUID text. Page limits are `u32`. Packed values are flat arrays
   in JSON and length-prefixed sequences of little-endian `f32` in Postcard.

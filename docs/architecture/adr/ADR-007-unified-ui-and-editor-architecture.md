@@ -35,7 +35,8 @@ the games need to stay usable independently of the editor shell.
 - `nara_editor_core` owns synchronous typed editing through `EditorSession`, multi-selection,
   orthogonal property state (`PersistentSource`, `EffectiveValue`, `Aggregate`, `Access`),
   precise `value_draft` parsing, `EditorRegistry`, Multi-Lens Outliner queries (spatial tree,
-  prefab source, live query), spatial AI annotations/typed proposals, and gesture-merged Undo.
+  prefab source, live query), spatial AI annotations/typed proposals (sharing wire DTOs with
+  `nara_project` via `nara_core::editor_ipc`), and gesture-merged Undo.
   Multi-tab Prefab Apply registers only the source prefab `P` and initiating document `A` as a
   paired reversible `TransactionId` (pre-checking open documents and reachable Undo/Redo history)
   while sibling scenes re-expand projections without losing their overrides or local history. I/O,

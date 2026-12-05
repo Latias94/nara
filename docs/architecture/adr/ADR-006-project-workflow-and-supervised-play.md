@@ -84,7 +84,10 @@ cache so host and WebGPU products use distinct target keys where required.
   binary payloads. `SupervisedPlayHooks` can dispatch `TOPIC_BRIDGE` (`nara.bridge`) and
   `<plugin.topic>` frames. Runtime grants govern the [bridge](ADR-009-modular-plugins-and-runtime-seams.md#live-batch-protocol-v1).
 - The game exits on disconnect. Process containment enforces Stop if graceful retirement fails.
-  Child `stdout` and `stderr` remain independent console streams.
+  Child `stdout` and `stderr` remain independent console streams. Keep `NDC1` strictly 1:1 between
+  a supervised Play child and its owning supervisor; external tooling (such as future MCP servers)
+  interacts with an active editor through shared `nara_core::editor_ipc` DTOs over a separate
+  user-private Editor Control IPC boundary rather than sharing `NDC1`.
 
 ## Consequences & Trade-offs
 

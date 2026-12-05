@@ -39,8 +39,13 @@ replaceable without changing game systems.
   thread owns GameController and ordered callbacks. Controllers exposing `GCDeviceHaptics` can
   opt into CoreHaptics rumble.
 - `replay` supplies fixed-step input and compares a game-supplied digest after each completed step.
-  `profiling` adds app-stage and Bevy system spans. Use both reference games and the 100-line
-  first-game example to qualify the public API. See [the replay contract](ADR-008-agent-tooling-and-verification-contract.md).
+  `nara_core::DeterministicRng` provides a seeded deterministic stream for gameplay and authored
+  rules. Simulation systems follow one ordered fixed-step spine (`FixedStateCommit ->
+  LogicalWorldEdits -> ImmediateWorldSync -> RapierStep -> CharacterControllers -> PosePostProcess
+  -> SpatialCommit`) and break ties by stable authored keys (`EntityUuid`, priorities, coordinates)
+  rather than transient ECS `Entity` indices. `profiling` adds app-stage and Bevy system spans. Use
+  both reference games and the 100-line first-game example to qualify the public API. See
+  [the replay contract](ADR-008-agent-tooling-and-verification-contract.md).
 
 ### Physics, navigation, and audio
 

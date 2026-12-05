@@ -21,10 +21,13 @@ dependencies. Shared textures require Cargo to resolve the same WGPU package ide
 | `fret` | Pin `fret-core`, `fret-data`, `fret-render`, `fret-wgpu`, and `fret-widgets` together at `5a5e2fbf` until Plan 13 and direct host docking are qualified. |
 
 Dependencies point inward toward a dimension-independent, GPU- and window-free core. Runtime
-crates own game services. The native shell connects the UI-framework-independent `nara_editor_core`
-to those services. Keep `nara_project` and `nara_import_baozi` free of `wgpu` and `winit`.
+crates own game services. `nara_render_data` owns GPU- and window-free rendering authoring
+components and schemas strictly one-way above `nara_scene` so 2D/3D/UI renderers and headless Cook
+share exact component identities without linking `wgpu` or `winit`; `headless` excludes it. The
+native shell connects the UI-framework-independent `nara_editor_core` to those services. Keep
+`nara_render_data`, `nara_project`, and `nara_import_baozi` free of `wgpu` and `winit`.
 
-The root facade exposes `DefaultPlugins` and `prelude` alongside 24 member crates under `crates/`.
+The root facade exposes `DefaultPlugins` and `prelude` alongside 25 member crates under `crates/`.
 The standalone editor workspace holds the two frozen crates `nara_editor` and `nara_editor_viewport`.
 The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` executable only with
 `tool-shot`. The headless CLI dispatches it out of process. See [the workspace map](../overview.md).
@@ -72,11 +75,14 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
 - **Enforced** checks keep Dockspace and other authoring dependencies out of shipping graphs on
   host and `wasm32-unknown-unknown`, including both reference games' `desktop` configurations.
   These graphs also exclude development Play features and, where rendering is enabled, runtime
-  WESL. Native full profiles exclude `web-sys`. The script enforces one registry WGPU identity per
-  lockfile and aligned package versions. Project workflow and Baozi import stay GPU- and window-free.
-  Editor core and gizmo stay free of native UI frameworks and Dockspace. The script also rejects
-  retired Rust patterns, machine-local paths in release docs, missing MIT or Apache licenses,
-  starter WGPU patches, and Linux audio graphs that lose ALSA or the full profiles' PipeWire support.
+  WESL (`edges="normal"`). Native full profiles and native reference-game `desktop` graphs exclude
+  `web-sys`. The script enforces one registry WGPU identity per lockfile and aligned package
+  versions. `nara_render_data`, `nara_project`, and `nara_import_baozi` stay GPU- and window-free,
+  and `nara_render_data` stays free of renderer and native-device crates. Editor core and gizmo
+  stay free of native UI frameworks and Dockspace. The script also rejects retired Rust patterns,
+  raw `.wgsl` files under `crates/`, machine-local paths in release docs, missing MIT or Apache
+  licenses, starter WGPU patches, and Linux audio graphs that lose ALSA or the full profiles'
+  PipeWire support.
 - **Measured** thresholds emit warnings above 1,500 Rust lines in root `src/`, 100 lines in
   `examples/first_game.rs`, 25 active release documents, 150 lines per ADR, and 30,000 Rust lines
   per crate. Rust source warnings include estimated production and test lines in `src/` and

@@ -13,14 +13,20 @@ lifecycle across desktop and browser targets.
 
 ### Schema and authored documents
 
-- `nara_reflect::Schema` and `#[derive(Schema)]` supply type and field metadata, defaults, schema
-  hashes, dynamic access, and typed RON and binary codecs. `ComponentSchema` and
-  `ComponentFieldSchema` carry optional `attributes: BTreeMap<String, ComponentValue>` through
-  `#[schema(attr(...))]`. Empty attributes are elided. Use `PackedU16`, `PackedU32`, `PackedI32`,
-  `PackedF32`, and byte payloads for bulk values.
-- Canonical `FieldPath` addresses the same data in the Inspector, prefab overrides, and property
-  animation. Heterogeneous `ComponentValueShape::DynamicMap` recursively visits `AssetRef` leaves
-  for Cook dependencies and `EntityRef` leaves for prefab remapping.
+- `nara_reflect::Schema` (`#[derive(Schema)]`) and unsealed non-ECS `SchemaValue`
+  (`#[derive(SchemaValue)]`) supply type and field metadata, defaults, dynamic access, and typed
+  RON and binary codecs. `ComponentValueShape` supports first-class `Enum` (explicit `u16` wire
+  discriminants), `Set` (`SetPatch`), and `Bitmask` (`BitmaskPatch`). `postcard_schema_hash()` v2
+  (`nara.postcard-schema.v2`) hashes pure wire layout (excluding read aliases and editor presentation
+  metadata) and typed Postcard decoders enforce shared upfront element-budget reservation.
+  `ComponentSchema` and `ComponentFieldSchema` carry optional
+  `attributes: BTreeMap<String, ComponentValue>` through `#[schema(attr(...))]`. Empty attributes
+  are elided. Use `PackedU16`, `PackedU32`, `PackedI32`, `PackedF32`, and byte payloads for bulk
+  values.
+- Canonical `FieldPath` (including `#Variant` segments and root list indices) addresses the same
+  data in the Inspector, prefab overrides, and property animation. Heterogeneous
+  `ComponentValueShape::DynamicMap` recursively visits `AssetRef` leaves for Cook dependencies and
+  `EntityRef` leaves for prefab remapping.
 - `nara_scene::authoring` validates and atomically saves compact `.scene.ron` and `.prefab.ron` v1.
   Store a flat entity table, stable document and entity UUIDs, asset aliases, deterministic order,
   elided defaults, and sparse overrides by `FieldPath`. Component schemas default to version 1 and
@@ -49,11 +55,11 @@ entries and 256 MiB per decoded entry. Stored LZ4 blocks are capped at 15 MiB.
 
 `NpakEntryKind::Custom(u64)` reserves bit 63 for extensions. Derive the tag from the first eight
 BLAKE3 bytes of a portable dot-separated name, read little-endian, with bit 63 set. Built-ins keep
-tags `1..=27`, and decoders reject `0` and `28..(1 << 63)`. Tags `23..=27` identify `NLOC`,
-`NTBL`, `NTML`, `NMS2`, and `NAMX` respectively. Cook does not yet admit those payloads.
-`ProductCompression` carries the
-feature-independent import hint `Auto` (0), `None` (1), `Lz4` (2), or `Zstd` (3) through `NIC1`
-and Cook. Archive rows store the codec actually used.
+tags `1..=27`, and decoders reject `0` and `28..(1 << 63)`. Tags `20..=27` reserve `NPRF`, `NAGR`,
+`Material3dShader`, `NLOC`, `NTBL`, `NTML`, `NMS2`, and `NAMX` respectively; Cook rejects reserved
+kinds until their delivery validators land. `ProductCompression` carries the feature-independent
+import hint `Auto` (0), `None` (1), `Lz4` (2), or `Zstd` (3) through `NIC1` and Cook. Archive rows
+store the codec actually used.
 
 | v1 payload | Contract |
 | --- | --- |

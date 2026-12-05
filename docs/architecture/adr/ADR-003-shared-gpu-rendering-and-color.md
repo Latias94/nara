@@ -105,17 +105,22 @@ the stock passes on desktop and WebGPU.
   material bases. Cook also emits validated plain WGSL. `shader-wesl` opts into virtual runtime
   compilation for development or code-first shaders.
 - Public modules include `nara::core::math`, `nara::core::color`, `nara::pbr::brdf`, and
-  `nara::post::fullscreen`. Use `package::` for asset-root modules. Imports are module-local and
-  cannot be re-exported. Lower imports and feature flags before material validation and report
-  diagnostics with the source file and declaration line.
+  `nara::post::fullscreen`. Entry shaders declare explicit roles (`.2d.wesl`/`.2d.wgsl`,
+  `.3d.wesl`/`.3d.wgsl`, `.post.wesl`/`.post.wgsl`, `.ui.wesl`/`.ui.wgsl`), while bare `.wesl` and
+  `.wgsl` files serve as `nara.shader-lib` shared library modules imported via `package::` (with
+  ambiguity checks when both extensions share a stem). Imports are module-local and cannot be
+  re-exported. Lower imports and feature flags before material validation and report diagnostics
+  with the resolved source file and declaration line.
 - `Material2dGeneration::from_shader_source` / `from_wesl` and `Material3d` accept plain WGSL and
   lowered WESL through their shader contracts. Module-wide directives belong to the complete
-  shader. 2D opaque hooks preserve fragment coverage. A `Material3d` hook extends stock PBR color
-  with optional typed `MaterialParameters`. Naga checks the Group 3 uniform layout and opaque
-  coverage through the call graph. Stock vertex, depth, and shadow rules still apply.
-- `.post.wesl` lowers to a `PostProcessShaderAsset` with source texture and sampler in group 0
-  and an optional typed uniform at binding 2. `CustomPostProcess` keeps the last validated effect
-  active while validating a replacement shader or parameter layout.
+  shader. 2D opaque hooks preserve fragment coverage. `Material3d` custom hooks (`.3d.wesl`) keep
+  every WebGPU layout tier (`FullPbr`, `LeanPbr`, `UnlitCustom`) within the `16` sampled textures,
+  `16` samplers, `8` fragment storage buffers, and `4` bind groups budget (including late
+  scene-color/depth reads and optional lightmap arrays), with Naga checking Group 3 uniform layout
+  and opaque coverage through the call graph.
+- `.post.wesl` and `.post.wgsl` produce `PostProcessShaderAsset` entries with source texture and
+  sampler in group 0 and an optional typed uniform at binding 2. `CustomPostProcess` keeps the last
+  validated effect active while validating a replacement shader or parameter layout.
 
 ### Color
 

@@ -294,7 +294,11 @@ if __name__ == "__main__":
         desktop = (*manifest, "--features", "desktop")
         check_game_ui(package, *desktop)
         for target in ((), wasm):
-            forbidden = re.compile(rf"{export_assets.pattern}|^zstd-sys$") if target == wasm else export_assets
+            forbidden = (
+                re.compile(rf"{export_assets.pattern}|^zstd-sys$")
+                if target == wasm
+                else re.compile(rf"{export_assets.pattern}|^web-sys$")
+            )
             check_dependencies(package, forbidden, *desktop, *target)
             check_play_features("-p", package, *desktop, *target)
             check_dependencies(package, shader_compiler, *desktop, *target, edges="normal")

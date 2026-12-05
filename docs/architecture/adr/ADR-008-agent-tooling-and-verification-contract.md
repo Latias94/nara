@@ -31,7 +31,9 @@ to both fixed-step simulation and GPU rendering.
   and bridge responses under [ADR-009](ADR-009-modular-plugins-and-runtime-seams.md).
 - Use explicit `--trusted` or the editor's trust grant for operations that build or run project
   code, publish a refreshed Schema catalog, launch Play, or execute a game-owned probe, including
-  a prebuilt probe. External MCP tooling can wrap the CLI and the optional dev channel.
+  a prebuilt probe. External MCP tooling (`nara mcp serve`) wraps the headless CLI and user-private
+  Editor Control IPC (`nara_core::editor_ipc`) under the same `--trusted` gate rather than
+  attaching directly to `NDC1`.
   See [the project trust boundary](ADR-006-project-workflow-and-supervised-play.md).
 
 ### Offscreen capture
@@ -59,7 +61,9 @@ to both fixed-step simulation and GPU rendering.
   The game consumes `NARA_REPLAY_LOG` and returns a report through `NARA_REPLAY_REPORT_OUT`.
 - Reproduce fixed-step input and compare per-tick game digests. Report the first diverging tick
   and distinguish time, digest, and length mismatches. Include expected and actual provenance,
-  including seeds and scene or Cook fingerprints when supplied by the game.
+  including seeds and scene or Cook fingerprints when supplied by the game. Planned Wave 2–4
+  extensions add Tier 2 cross-ISA causal/tolerance replay verification, spatial digests/queries in
+  `nara inspect`, `nara verify` suites, and multi-camera AOV/SoM capture in `nara shot`.
 
 ## Consequences & Trade-offs
 
