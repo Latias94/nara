@@ -1,0 +1,431 @@
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+use nara_core::dev_channel::{DevChannelFrame, DevFrameEncoding, DevFrameKind, TOPIC_BRIDGE};
+use nara_reflect::{
+    ComponentFieldPath, ComponentTypeId, ComponentValue,
+    runtime_wire::{decode_json, encode_json_to_writer},
+};
+use nara_scene::authoring::document_digest;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    LiveBridgeRejection, LiveCapabilities, LiveEntityAddress, LiveFieldAddress, LiveFieldSample,
+    LiveReply, LiveRequestError, LiveRequestTicket, LiveSampleStamp, OperationKey, OperationStatus,
+    PendingLiveReply, ReliableWriteBatch, ReliableWritePayload, ReliableWriteReceipt,
+    UnknownOutcomeReason, writes,
+};
+use crate::play::{PlayModeSession, PlayState, Snapshot, SnapshotReply};
+
+pub(super) const PROTOCOL_VERSION: u32 = 1;
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct RequestBuffer(Vec<u8>);
+
+impl io::Write for RequestBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_REQUEST_BYTES - self.0.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl RequestBuffer {
+    fn write_json(&mut self, value: &impl Serialize) -> Result<(), LiveRequestError> {
+        encode_json_to_writer(self, value).map_err(|_| LiveRequestError::InvalidRequest)
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), LiveRequestError> {
+        io::Write::write_all(self, bytes).map_err(|_| LiveRequestError::InvalidRequest)
+    }
+}
+
+impl ReliableWriteBatch {
+    /// Caller IDs are scoped to a Play session and op IDs must increase per caller.
+    pub fn new(
+        session_epoch: u64,
+        caller_id: u64,
+        op_id: u64,
+        payload: ReliableWritePayload,
+    ) -> Result<Self, LiveRequestError> {
+        let op_count = u32::try_from(payload.operations.len())
+            .map_err(|_| LiveRequestError::InvalidRequest)?;
+        if op_count == 0 || op_count > 4096 || op_id == 0 {
+            return Err(LiveRequestError::InvalidRequest);
+        }
+        let mut encoded = RequestBuffer::default();
+        encoded.append(br#"{"reliable_write":{"payload":"#)?;
+        let start = encoded.0.len();
+        encoded.write_json(&payload)?;
+        let key = OperationKey {
+            session_epoch,
+            caller_id,
+            op_id,
+            request_digest: document_digest(&encoded.0[start..]),
+        };
+        encoded.append(br#","key":"#)?;
+        encoded.write_json(&key)?;
+        encoded.append(b"}}")?;
+        Ok(Self {
+            key,
+            encoded: encoded.0,
+            op_count,
+            effects: payload
+                .operations
+                .iter()
+                .map(|write| writes::WriteEffect::from(&write.operation))
+                .collect(),
+        })
+    }
+
+    pub fn key(&self) -> OperationKey {
+        self.key
+    }
+
+    pub fn operation_count(&self) -> u32 {
+        self.op_count
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Request<'a> {
+    DescribeCapabilities,
+    ReadField {
+        session_epoch: u64,
+        target: LiveEntityAddress,
+        component: &'a ComponentTypeId,
+        path: &'a ComponentFieldPath,
+    },
+    LookupOperationStatus(OperationKey),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Response {
+    Capabilities(LiveCapabilities),
+    Field {
+        stamp: LiveSampleStamp,
+        value: ComponentValue,
+    },
+    Receipt(ReliableWriteReceipt),
+    OperationStatus(OperationStatus),
+    Error(LiveBridgeRejection),
+}
+
+pub(super) enum ReplyKind {
+    Capabilities,
+    Field {
+        session_epoch: u64,
+        field: LiveFieldAddress,
+    },
+    Write(OperationKey, u32),
+    Lookup(OperationKey, u32),
+}
+
+impl PendingLiveReply {
+    pub(in crate::play) fn is_pending(&self) -> bool {
+        self.result.is_none()
+    }
+
+    pub(in crate::play) fn receive(
+        &mut self,
+        frame: &DevChannelFrame,
+        snapshot: Option<&mut Snapshot>,
+    ) {
+        if frame.topic != TOPIC_BRIDGE
+            || frame.kind != DevFrameKind::Ack
+            || frame.sequence != self.ticket.sequence
+            || self.result.is_some()
+        {
+            return;
+        }
+        let expired = Instant::now() >= self.deadline;
+        let result = if frame.encoding != DevFrameEncoding::Json {
+            Err(self.uncertain(UnknownOutcomeReason::InvalidReply))
+        } else {
+            self.decode(&frame.payload)
+        };
+        if let Some(snapshot) = snapshot {
+            snapshot.observe_live_reply(&self.kind, &result);
+        }
+        // A matched frame can inform review even after the caller's ticket deadline.
+        self.result = Some(if expired {
+            Err(self.uncertain(UnknownOutcomeReason::Timeout))
+        } else {
+            result
+        });
+    }
+
+    pub(in crate::play) fn close(&mut self, reason: UnknownOutcomeReason) {
+        if self.result.is_none() {
+            self.result = Some(Err(self.uncertain(reason)));
+        }
+    }
+
+    fn uncertain(&self, reason: UnknownOutcomeReason) -> LiveRequestError {
+        match self.kind {
+            ReplyKind::Write(key, request_op_count) => LiveRequestError::UnknownOutcome {
+                key,
+                request_op_count,
+                reason,
+            },
+            _ => match reason {
+                UnknownOutcomeReason::Timeout => LiveRequestError::TimedOut,
+                UnknownOutcomeReason::InvalidReply => LiveRequestError::InvalidResponse,
+                UnknownOutcomeReason::Disconnected => LiveRequestError::Disconnected,
+                UnknownOutcomeReason::SessionExited => LiveRequestError::SessionExited,
+            },
+        }
+    }
+
+    pub(super) fn decode(&self, bytes: &[u8]) -> Result<LiveReply, LiveRequestError> {
+        match (&self.kind, decode_json(bytes)) {
+            (ReplyKind::Capabilities, Ok(Response::Capabilities(capabilities)))
+                if capabilities.protocol_version == PROTOCOL_VERSION =>
+            {
+                Ok(LiveReply::Capabilities(capabilities))
+            }
+            (
+                ReplyKind::Field {
+                    session_epoch,
+                    field,
+                },
+                Ok(Response::Field { stamp, value }),
+            ) if *session_epoch == stamp.session_epoch => Ok(LiveReply::Field(LiveFieldSample {
+                stamp,
+                field: field.clone(),
+                value,
+            })),
+            (ReplyKind::Write(key, count), Ok(Response::Receipt(receipt)))
+                if valid_receipt(receipt, *key, *count) =>
+            {
+                Ok(LiveReply::Receipt(receipt))
+            }
+            (ReplyKind::Lookup(key, count), Ok(Response::OperationStatus(status))) if !matches!(status, OperationStatus::Recorded { receipt } if !valid_receipt(receipt, *key, *count)) => {
+                Ok(LiveReply::OperationStatus(status))
+            }
+            (
+                ReplyKind::Write(..),
+                Ok(Response::Error(
+                    LiveBridgeRejection::ResponseUnavailable | LiveBridgeRejection::EndpointError,
+                )),
+            ) => Err(self.uncertain(UnknownOutcomeReason::InvalidReply)),
+            (_, Ok(Response::Error(error))) => Err(LiveRequestError::Rejected(error)),
+            _ => Err(self.uncertain(UnknownOutcomeReason::InvalidReply)),
+        }
+    }
+}
+
+pub(super) fn valid_receipt(receipt: ReliableWriteReceipt, key: OperationKey, count: u32) -> bool {
+    let prefix = receipt.committed_prefix;
+    let suffix = receipt.unattempted_suffix;
+    receipt.key == key
+        && receipt.stamp.session_epoch == key.session_epoch
+        && match receipt.failed_op {
+            Some(failed) => {
+                failed.index == prefix
+                    && prefix
+                        .checked_add(1)
+                        .and_then(|total| total.checked_add(suffix))
+                        == Some(count)
+            }
+            None => prefix == count && suffix == 0,
+        }
+}
+
+impl Snapshot {
+    fn observe_live_reply(
+        &mut self,
+        kind: &ReplyKind,
+        result: &Result<LiveReply, LiveRequestError>,
+    ) {
+        match (kind, result) {
+            (_, Ok(LiveReply::Capabilities(capabilities))) => {
+                self.baseline.bind_main_scene(capabilities)
+            }
+            (_, Ok(LiveReply::Field(sample))) => self.samples.record(sample.clone()),
+            (
+                _,
+                Ok(
+                    LiveReply::Receipt(receipt)
+                    | LiveReply::OperationStatus(OperationStatus::Recorded { receipt }),
+                ),
+            ) => {
+                self.writes.reconcile(*receipt, &mut self.samples);
+            }
+            (ReplyKind::Write(key, _), Err(LiveRequestError::Rejected(_)))
+            | (ReplyKind::Lookup(key, _), Ok(LiveReply::OperationStatus(_))) => {
+                self.writes.discard(*key)
+            }
+            _ => {}
+        }
+    }
+}
+
+impl PlayModeSession {
+    pub fn describe_live_capabilities(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<LiveRequestTicket, LiveRequestError> {
+        self.request_live(
+            Request::DescribeCapabilities,
+            ReplyKind::Capabilities,
+            timeout,
+        )
+    }
+
+    pub fn read_live_field(
+        &mut self,
+        session_epoch: u64,
+        field: LiveFieldAddress,
+        timeout: Duration,
+    ) -> Result<LiveRequestTicket, LiveRequestError> {
+        self.require_live_epoch(session_epoch)?;
+        let request = Request::ReadField {
+            session_epoch,
+            target: field.target,
+            component: &field.component,
+            path: &field.path,
+        };
+        self.request_live(
+            request,
+            ReplyKind::Field {
+                session_epoch,
+                field: field.clone(),
+            },
+            timeout,
+        )
+    }
+
+    pub fn write_live_reliably(
+        &mut self,
+        batch: &ReliableWriteBatch,
+        timeout: Duration,
+    ) -> Result<LiveRequestTicket, LiveRequestError> {
+        self.require_live_epoch(batch.key.session_epoch)?;
+        if let Some(snapshot) = self.snapshot.as_ref() {
+            snapshot.writes.check_capacity(batch.key)?;
+        }
+        let ticket = self.send_live(
+            batch.encoded.clone(),
+            ReplyKind::Write(batch.key, batch.op_count),
+            timeout,
+        )?;
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.writes.remember(batch);
+        }
+        Ok(ticket)
+    }
+
+    fn require_live_epoch(&self, session_epoch: u64) -> Result<(), LiveRequestError> {
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .ok_or(LiveRequestError::Unavailable)?;
+        let (epoch, _) = snapshot
+            .baseline
+            .instance
+            .ok_or(LiveRequestError::BaselineUnbound)?;
+        if epoch != session_epoch {
+            return Err(LiveRequestError::BaselineEpochMismatch);
+        }
+        Ok(())
+    }
+
+    /// Use the original operation count from the submitted batch or its `UnknownOutcome`.
+    pub fn lookup_live_operation_status(
+        &mut self,
+        key: OperationKey,
+        request_op_count: u32,
+        timeout: Duration,
+    ) -> Result<LiveRequestTicket, LiveRequestError> {
+        if !(1..=4096).contains(&request_op_count) {
+            return Err(LiveRequestError::InvalidRequest);
+        }
+        self.request_live(
+            Request::LookupOperationStatus(key),
+            ReplyKind::Lookup(key, request_op_count),
+            timeout,
+        )
+    }
+
+    /// Collects a result after `poll` or `poll_channel_frames`. Field replies are recorded on
+    /// arrival so they remain available for review even if the game has already exited.
+    pub fn take_live_reply(
+        &mut self,
+        ticket: LiveRequestTicket,
+    ) -> Option<Result<LiveReply, LiveRequestError>> {
+        let pending = self
+            .live_reply
+            .as_mut()
+            .filter(|pending| pending.ticket == ticket)?;
+        let result = pending.result.take().or_else(|| {
+            (Instant::now() >= pending.deadline)
+                .then(|| Err(pending.uncertain(UnknownOutcomeReason::Timeout)))
+        })?;
+        self.live_reply = None;
+        Some(result)
+    }
+
+    fn request_live(
+        &mut self,
+        request: Request<'_>,
+        kind: ReplyKind,
+        timeout: Duration,
+    ) -> Result<LiveRequestTicket, LiveRequestError> {
+        let mut encoded = RequestBuffer::default();
+        encoded.write_json(&request)?;
+        self.send_live(encoded.0, kind, timeout)
+    }
+
+    fn send_live(
+        &mut self,
+        payload: Vec<u8>,
+        kind: ReplyKind,
+        timeout: Duration,
+    ) -> Result<LiveRequestTicket, LiveRequestError> {
+        if self.live_reply.is_some() {
+            return Err(LiveRequestError::Busy);
+        }
+        if !self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| matches!(snapshot.reply, SnapshotReply::Idle))
+            || !matches!(self.state, PlayState::Running | PlayState::Paused)
+        {
+            return Err(LiveRequestError::Unavailable);
+        }
+        if payload.len() > MAX_REQUEST_BYTES || timeout.is_zero() {
+            return Err(LiveRequestError::InvalidRequest);
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(LiveRequestError::InvalidRequest)?;
+        let sequence = self.send_channel_frame(DevChannelFrame::request(
+            TOPIC_BRIDGE,
+            DevFrameEncoding::Json,
+            payload,
+        ))?;
+        let ticket = LiveRequestTicket {
+            session: self.local_id,
+            sequence,
+        };
+        self.live_reply = Some(PendingLiveReply {
+            ticket,
+            deadline,
+            kind,
+            result: None,
+        });
+        Ok(ticket)
+    }
+}

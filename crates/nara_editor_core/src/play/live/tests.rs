@@ -1,11 +1,18 @@
-use nara_reflect::{ComponentCapability, ComponentSchemaCatalog, Schema};
+use nara_core::dev_channel::{DevChannelFrame, DevFrameEncoding, TOPIC_BRIDGE};
+use nara_reflect::{ComponentCapability, ComponentSchema, ComponentSchemaCatalog, Schema};
 use nara_scene::{
-    authoring::{PrefabInstance, SceneEntity, builtin_component_schemas},
+    authoring::{PrefabInstance, SceneComponent, SceneEntity, builtin_component_schemas},
     spatial::{Transform2d, Transform3d},
 };
 
-use super::*;
-use crate::{EditorDocument, EditorRegistry};
+use super::{
+    protocol::{PROTOCOL_VERSION, valid_receipt},
+    *,
+};
+use crate::{
+    EditorCommand, EditorDocument, EditorRegistry, EditorSession, PrefabApplyWorkspace,
+    play::flatten_snapshot,
+};
 
 mod audit;
 

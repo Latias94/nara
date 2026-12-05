@@ -1,0 +1,266 @@
+use std::{collections::BTreeMap, process::ExitStatus};
+
+use nara_core::EntityUuid;
+use nara_reflect::ComponentTypeId;
+
+use super::{
+    BatchCaptureError, BatchCapturePolicy, BatchCaptureReport, CaptureComparison, CaptureError,
+    DetachedLiveField, DetachedLiveReason, LIVE_SAMPLE_CACHE_CAPACITY, LiveFieldAddress,
+    LiveFieldDiff3Way, LiveFieldSample, LiveSampleCache, LiveSampleStamp, PendingLiveChange,
+    PlayBaselineSnapshot, PostPlayReview, capture::validate_batch_addresses,
+};
+use crate::{
+    EditorSession,
+    play::{PlayModeSession, Snapshot},
+};
+
+impl DetachedLiveReason {
+    pub(super) fn from_error(error: &CaptureError) -> Option<Self> {
+        match error {
+            CaptureError::StaleSchema => Some(Self::StaleSchema),
+            CaptureError::UnresolvedPrefab => Some(Self::UnresolvedPrefab),
+            CaptureError::ProvenanceMismatch => Some(Self::ProvenanceMismatch),
+            CaptureError::MissingBaselineField => Some(Self::MissingBaselineField),
+            CaptureError::MissingAuthoringField => Some(Self::MissingAuthoringField),
+            _ => None,
+        }
+    }
+}
+
+impl LiveSampleCache {
+    pub(super) fn record(&mut self, sample: LiveFieldSample) {
+        if self
+            .invalidations
+            .iter()
+            .any(|(field, stamp)| *stamp > sample.stamp && fields_intersect(field, &sample.field))
+        {
+            return;
+        }
+        if let Some(index) = self
+            .samples
+            .iter()
+            .position(|seen| seen.field == sample.field)
+        {
+            if self.samples[index].stamp > sample.stamp {
+                return;
+            }
+            self.samples.remove(index);
+        } else if self.samples.len() == LIVE_SAMPLE_CACHE_CAPACITY {
+            self.samples.pop_front();
+        }
+        // At the same runtime stamp, the last observation wins.
+        self.samples.push_back(sample);
+    }
+
+    pub(super) fn invalidate(&mut self, field: &LiveFieldAddress, stamp: LiveSampleStamp) {
+        self.samples
+            .retain(|seen| seen.stamp > stamp || !fields_intersect(&seen.field, field));
+        if let Some(index) = self
+            .invalidations
+            .iter()
+            .position(|(seen, _)| seen == field)
+        {
+            if self.invalidations[index].1 > stamp {
+                return;
+            }
+            self.invalidations.remove(index);
+        } else if self.invalidations.len() == LIVE_SAMPLE_CACHE_CAPACITY {
+            self.invalidations.pop_front();
+        }
+        self.invalidations.push_back((field.clone(), stamp));
+    }
+}
+
+fn fields_intersect(left: &LiveFieldAddress, right: &LiveFieldAddress) -> bool {
+    left.target == right.target
+        && left.component == right.component
+        && (left.path.segments().starts_with(right.path.segments())
+            || right.path.segments().starts_with(left.path.segments()))
+}
+
+impl PostPlayReview {
+    /// Constructs a review from data already collected by a caller.
+    pub fn new(
+        baseline: PlayBaselineSnapshot,
+        exit_status: Option<ExitStatus>,
+        ended_unexpectedly: bool,
+        samples: impl IntoIterator<Item = LiveFieldSample>,
+    ) -> Result<Self, CaptureError> {
+        let mut review = Self {
+            baseline,
+            exit_status,
+            ended_unexpectedly,
+            samples: LiveSampleCache::default(),
+        };
+        for sample in samples {
+            review.baseline.check_sample_epoch(&sample)?;
+            review.samples.record(sample);
+        }
+        Ok(review)
+    }
+
+    pub(in crate::play) fn from_snapshot(
+        snapshot: Snapshot,
+        exit_status: ExitStatus,
+        ended_unexpectedly: bool,
+    ) -> Self {
+        Self {
+            baseline: snapshot.baseline,
+            exit_status: Some(exit_status),
+            ended_unexpectedly,
+            samples: snapshot.samples,
+        }
+    }
+
+    /// Samples in observation order. Older stamps are ignored and equal stamps use last arrival.
+    /// At capacity, the least recently updated field is evicted.
+    pub fn latest_samples(&self) -> impl ExactSizeIterator<Item = &LiveFieldSample> {
+        self.samples.samples.iter()
+    }
+
+    /// Recomputes pending changes against current authoring, including detached sample diagnostics.
+    pub fn pending_changes(
+        &self,
+        authoring: &EditorSession,
+    ) -> Result<Vec<PendingLiveChange>, CaptureError> {
+        let mut comparison = CaptureComparison::new(&self.baseline, authoring)?;
+        let mut pending = Vec::new();
+        for sample in self.latest_samples() {
+            match comparison.values(sample) {
+                Ok((baseline, authoring)) => {
+                    let diff = LiveFieldDiff3Way::compare(&baseline, sample, &authoring);
+                    if matches!(
+                        diff,
+                        LiveFieldDiff3Way::LiveOnlyChanged | LiveFieldDiff3Way::ConflictBothChanged
+                    ) {
+                        pending.push(PendingLiveChange::Changed {
+                            sample: sample.clone(),
+                            diff,
+                            baseline,
+                            authoring,
+                        });
+                    }
+                }
+                Err(error) => {
+                    let reason = DetachedLiveReason::from_error(&error).ok_or(error)?;
+                    pending.push(PendingLiveChange::Detached(DetachedLiveField {
+                        field: sample.field.clone(),
+                        reason,
+                    }));
+                }
+            }
+        }
+        Ok(pending)
+    }
+
+    pub fn keep_all(
+        &self,
+        authoring: &mut EditorSession,
+        policy: BatchCapturePolicy,
+    ) -> Result<BatchCaptureReport, BatchCaptureError> {
+        self.baseline
+            .capture_matching(authoring, self.latest_samples(), policy, true)
+    }
+
+    pub fn keep_entity(
+        &self,
+        authoring: &mut EditorSession,
+        entity: EntityUuid,
+        policy: BatchCapturePolicy,
+    ) -> Result<BatchCaptureReport, BatchCaptureError> {
+        let samples = self
+            .latest_samples()
+            .filter(|sample| sample.field.target.entity == entity);
+        self.baseline
+            .capture_matching(authoring, samples, policy, true)
+    }
+
+    pub fn keep_component(
+        &self,
+        authoring: &mut EditorSession,
+        entity: EntityUuid,
+        component: &ComponentTypeId,
+        policy: BatchCapturePolicy,
+    ) -> Result<BatchCaptureReport, BatchCaptureError> {
+        let samples = self.latest_samples().filter(|sample| {
+            sample.field.target.entity == entity && &sample.field.component == component
+        });
+        self.baseline
+            .capture_matching(authoring, samples, policy, true)
+    }
+
+    pub fn keep_fields(
+        &self,
+        authoring: &mut EditorSession,
+        fields: &[LiveFieldAddress],
+        policy: BatchCapturePolicy,
+    ) -> Result<BatchCaptureReport, BatchCaptureError> {
+        validate_batch_addresses(fields)?;
+        let retained: BTreeMap<_, _> = self
+            .latest_samples()
+            .map(|sample| (&sample.field, sample))
+            .collect();
+        let samples = fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                retained
+                    .get(field)
+                    .copied()
+                    .ok_or_else(|| BatchCaptureError::MissingSample {
+                        index,
+                        field: field.clone(),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.baseline
+            .capture_matching(authoring, samples, policy, true)
+    }
+}
+
+impl Snapshot {
+    pub(in crate::play) fn record_sample(
+        &mut self,
+        sample: &LiveFieldSample,
+    ) -> Result<(), CaptureError> {
+        self.baseline.check_sample_epoch(sample)?;
+        self.samples.record(sample.clone());
+        Ok(())
+    }
+}
+
+impl PlayModeSession {
+    pub fn play_baseline(&self) -> Option<&PlayBaselineSnapshot> {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| &snapshot.baseline)
+            .or_else(|| {
+                self.post_play_review
+                    .as_ref()
+                    .map(|review| &review.baseline)
+            })
+    }
+
+    /// Records an observed field from the bound session for later review.
+    pub fn record_live_sample(&mut self, sample: &LiveFieldSample) -> Result<(), CaptureError> {
+        self.snapshot
+            .as_mut()
+            .ok_or(CaptureError::LiveSamplesUnavailable)?
+            .record_sample(sample)
+    }
+
+    /// Records a group of fields after checking every sample belongs to the bound session.
+    pub fn record_live_samples(&mut self, samples: &[LiveFieldSample]) -> Result<(), CaptureError> {
+        let snapshot = self
+            .snapshot
+            .as_mut()
+            .ok_or(CaptureError::LiveSamplesUnavailable)?;
+        for sample in samples {
+            snapshot.baseline.check_sample_epoch(sample)?;
+        }
+        for sample in samples {
+            snapshot.samples.record(sample.clone());
+        }
+        Ok(())
+    }
+}

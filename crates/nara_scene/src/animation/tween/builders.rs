@@ -1,0 +1,316 @@
+use std::time::Duration;
+
+use nara_core::{Color, Quat, Vec2, Vec3};
+use nara_reflect::{ComponentFieldPath, Schema};
+
+use super::{Tween2d, Tween3d, TweenCore, TweenRepeat};
+use crate::{
+    animation::{
+        AnimationClock, Easing, KeyframeValue, PropertyAnimationError, SPRITE_COMPONENT_ID,
+    },
+    spatial::{Transform2d, Transform3d},
+};
+
+impl Tween2d {
+    #[must_use]
+    pub const fn new(duration: Duration, easing: Easing) -> Self {
+        Self {
+            core: TweenCore::new(duration, easing),
+            clock: AnimationClock::Fixed,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_delay(mut self, delay: Duration) -> Self {
+        self.core.delay = delay;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_clock(mut self, clock: AnimationClock) -> Self {
+        self.clock = clock;
+        self.core.clock = clock;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_repeat(mut self, repeat: TweenRepeat) -> Self {
+        self.core.repeat = repeat;
+        self
+    }
+
+    #[must_use]
+    pub fn with_speed(mut self, speed: f32) -> Self {
+        self.core.set_speed(speed);
+        self
+    }
+
+    #[must_use]
+    pub fn with_translation(self, from: Vec2, to: Vec2) -> Self {
+        self.with_property(
+            Transform2d::COMPONENT_ID,
+            "translation",
+            KeyframeValue::Vec2(from),
+            KeyframeValue::Vec2(to),
+        )
+    }
+
+    #[must_use]
+    pub fn with_scale(self, from: Vec2, to: Vec2) -> Self {
+        self.with_property(
+            Transform2d::COMPONENT_ID,
+            "scale",
+            KeyframeValue::Vec2(from),
+            KeyframeValue::Vec2(to),
+        )
+    }
+
+    #[must_use]
+    pub fn with_rotation(self, from: f32, to: f32) -> Self {
+        self.with_property(
+            Transform2d::COMPONENT_ID,
+            "rotation",
+            KeyframeValue::F32(from),
+            KeyframeValue::F32(to),
+        )
+    }
+
+    /// Interpolates the tint of a runtime sprite when its renderer has registered a typed writer.
+    #[must_use]
+    pub fn with_tint(self, from: Color, to: Color) -> Self {
+        self.with_property(
+            SPRITE_COMPONENT_ID,
+            "tint",
+            KeyframeValue::Color(from),
+            KeyframeValue::Color(to),
+        )
+    }
+
+    /// Interpolates any registered component field path supported by [`PropertyAppliers`](crate::animation::PropertyAppliers) or
+    /// `SceneRegistry`.
+    #[must_use]
+    pub fn with_property(
+        mut self,
+        component: &'static str,
+        field: &'static str,
+        from: KeyframeValue,
+        to: KeyframeValue,
+    ) -> Self {
+        self.core.track(
+            component,
+            ComponentFieldPath::from_fields([field]),
+            from,
+            to,
+        );
+        self
+    }
+
+    /// Interpolates a nested component field path (e.g. `"translation.x"` or `"weights[0]"`).
+    #[must_use]
+    pub fn with_field_path(
+        mut self,
+        component: &'static str,
+        path: ComponentFieldPath,
+        from: KeyframeValue,
+        to: KeyframeValue,
+    ) -> Self {
+        self.core.track(component, path, from, to);
+        self
+    }
+
+    #[must_use]
+    pub const fn is_finished(&self) -> bool {
+        self.core.finished
+    }
+
+    #[must_use]
+    pub const fn paused(&self) -> bool {
+        self.core.paused
+    }
+
+    pub fn pause(&mut self) {
+        self.core.paused = true;
+    }
+
+    pub fn resume(&mut self) {
+        self.core.paused = false;
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.core.paused = paused;
+    }
+
+    #[must_use]
+    pub const fn elapsed(&self) -> Duration {
+        self.core.elapsed
+    }
+
+    #[must_use]
+    pub const fn duration(&self) -> Duration {
+        self.core.duration
+    }
+
+    #[must_use]
+    pub fn progress(&self) -> f32 {
+        self.core.normalized_progress()
+    }
+
+    #[must_use]
+    pub const fn error(&self) -> Option<&PropertyAnimationError> {
+        self.core.error.as_ref()
+    }
+
+    pub fn restart(&mut self) {
+        self.core.restart();
+    }
+}
+
+impl Tween3d {
+    #[must_use]
+    pub const fn new(duration: Duration, easing: Easing) -> Self {
+        Self {
+            core: TweenCore::new(duration, easing),
+            clock: AnimationClock::Fixed,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_delay(mut self, delay: Duration) -> Self {
+        self.core.delay = delay;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_clock(mut self, clock: AnimationClock) -> Self {
+        self.clock = clock;
+        self.core.clock = clock;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_repeat(mut self, repeat: TweenRepeat) -> Self {
+        self.core.repeat = repeat;
+        self
+    }
+
+    #[must_use]
+    pub fn with_speed(mut self, speed: f32) -> Self {
+        self.core.set_speed(speed);
+        self
+    }
+
+    #[must_use]
+    pub fn with_translation(self, from: Vec3, to: Vec3) -> Self {
+        self.with_property(
+            Transform3d::COMPONENT_ID,
+            "translation",
+            KeyframeValue::Vec3(from),
+            KeyframeValue::Vec3(to),
+        )
+    }
+
+    /// Interpolates 3D orientation using shortest-arc spherical linear interpolation.
+    #[must_use]
+    pub fn with_rotation(self, from: Quat, to: Quat) -> Self {
+        let norm = |q: Quat| {
+            let channels = nara_core::Vec4::from(q);
+            let max = channels.abs().max_element();
+            if channels.is_finite() && max > 0.0 {
+                Quat::from_array((channels / max).normalize().to_array())
+            } else {
+                Quat::IDENTITY
+            }
+        };
+        self.with_property(
+            Transform3d::COMPONENT_ID,
+            "rotation",
+            KeyframeValue::Quat(norm(from)),
+            KeyframeValue::Quat(norm(to)),
+        )
+    }
+
+    #[must_use]
+    pub fn with_scale(self, from: Vec3, to: Vec3) -> Self {
+        self.with_property(
+            Transform3d::COMPONENT_ID,
+            "scale",
+            KeyframeValue::Vec3(from),
+            KeyframeValue::Vec3(to),
+        )
+    }
+
+    #[must_use]
+    pub fn with_property(
+        mut self,
+        component: &'static str,
+        field: &'static str,
+        from: KeyframeValue,
+        to: KeyframeValue,
+    ) -> Self {
+        self.core.track(
+            component,
+            ComponentFieldPath::from_fields([field]),
+            from,
+            to,
+        );
+        self
+    }
+
+    #[must_use]
+    pub fn with_field_path(
+        mut self,
+        component: &'static str,
+        path: ComponentFieldPath,
+        from: KeyframeValue,
+        to: KeyframeValue,
+    ) -> Self {
+        self.core.track(component, path, from, to);
+        self
+    }
+
+    #[must_use]
+    pub const fn is_finished(&self) -> bool {
+        self.core.finished
+    }
+
+    #[must_use]
+    pub const fn paused(&self) -> bool {
+        self.core.paused
+    }
+
+    pub fn pause(&mut self) {
+        self.core.paused = true;
+    }
+
+    pub fn resume(&mut self) {
+        self.core.paused = false;
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.core.paused = paused;
+    }
+
+    #[must_use]
+    pub const fn elapsed(&self) -> Duration {
+        self.core.elapsed
+    }
+
+    #[must_use]
+    pub const fn duration(&self) -> Duration {
+        self.core.duration
+    }
+
+    #[must_use]
+    pub fn progress(&self) -> f32 {
+        self.core.normalized_progress()
+    }
+
+    #[must_use]
+    pub const fn error(&self) -> Option<&PropertyAnimationError> {
+        self.core.error.as_ref()
+    }
+
+    pub fn restart(&mut self) {
+        self.core.restart();
+    }
+}

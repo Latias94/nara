@@ -1,7 +1,7 @@
 use nara_reflect::Schema;
 use nara_scene::spatial::{Transform2d, Transform3d};
 
-use super::*;
+use super::{protocol::valid_receipt, *};
 
 const MAX_PENDING_WRITES: usize = 256;
 

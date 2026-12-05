@@ -1,0 +1,350 @@
+use bevy_ecs::prelude::World;
+use nara_asset::{
+    AssetError, AssetHandleId, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates,
+    Assets, Handle, LoadState, RuntimeAssetSource, is_runtime_asset_resident,
+    tilemap::TileSetAsset,
+};
+use nara_core::AssetId;
+
+use super::super::SceneDependencyValidators;
+use super::{
+    PendingScene, PreparedScene, SceneAsset, SceneError, SceneInstanceId, SceneLoadProgress,
+    SceneLoadState, SceneManager, ScenePreloadId, SceneValidator,
+};
+
+impl SceneLoadProgress {
+    fn from_load_state(state: SceneLoadState) -> Self {
+        match state {
+            SceneLoadState::LoadingScene => Self::LoadingScene,
+            SceneLoadState::LoadingDependencies { loaded, total } => {
+                Self::LoadingDependencies { loaded, total }
+            }
+            SceneLoadState::Ready => Self::Ready,
+            SceneLoadState::Failed(message) => Self::Failed(message),
+        }
+    }
+}
+
+pub(super) struct PreloadStamp {
+    source_generation: u64,
+    scene_revision: Option<AssetSlotRevision>,
+}
+
+pub(super) struct Preload {
+    scene_id: AssetId,
+    progress: SceneLoadProgress,
+    request: Option<PendingScene>,
+}
+
+impl Preload {
+    pub(super) fn advance(&mut self, world: &mut World, source_generation: u64) {
+        let Some(request) = &mut self.request else {
+            return;
+        };
+        request.preload.get_or_insert(PreloadStamp {
+            source_generation,
+            scene_revision: None,
+        });
+        let result = if self.progress == SceneLoadProgress::Ready {
+            request
+                .ready_preload(world, self.scene_id)
+                .map(|_| SceneLoadState::Ready)
+        } else {
+            request
+                .advance(world, self.scene_id)
+                .map(|progress| match progress {
+                    Progress::Loading(state) => state,
+                    Progress::Ready(_) => SceneLoadState::Ready,
+                })
+        };
+        self.progress = match result {
+            Ok(state) => SceneLoadProgress::from_load_state(state),
+            Err(error) => {
+                self.request = None;
+                match error {
+                    SceneError::PreloadStale { .. } => SceneLoadProgress::Stale,
+                    error => SceneLoadProgress::Failed(error.to_string()),
+                }
+            }
+        };
+    }
+}
+
+impl SceneManager {
+    /// Queues asset preparation against the mount in use when the scene update starts the request.
+    /// An explicit activation is required to create an instance.
+    #[must_use]
+    pub fn preload_scene(&mut self, scene_id: AssetId) -> ScenePreloadId {
+        let preload = ScenePreloadId(self.next_id());
+        self.preloads.insert(
+            preload,
+            Preload {
+                scene_id,
+                progress: SceneLoadProgress::LoadingScene,
+                request: Some(PendingScene::default()),
+            },
+        );
+        preload
+    }
+
+    /// Reports the last observed progress. Failed and stale requests can be removed with
+    /// [`Self::cancel_preload`].
+    #[must_use]
+    pub fn preload_progress(&self, preload: ScenePreloadId) -> Option<&SceneLoadProgress> {
+        self.preloads.get(&preload).map(|entry| &entry.progress)
+    }
+
+    /// Removes the preload request. Asset loads already submitted to `AssetServer` may be shared
+    /// by other callers and can still publish.
+    pub fn cancel_preload(&mut self, preload: ScenePreloadId) -> bool {
+        self.preloads.remove(&preload).is_some()
+    }
+
+    /// Consumes a ready preload and queues an additive instance for the next scene update.
+    /// The scene update rechecks the preload and runs activation validation. Track the instance
+    /// with [`Self::state`] and unload it with [`Self::despawn_scene`].
+    pub fn add_preloaded_scene(
+        &mut self,
+        preload: ScenePreloadId,
+    ) -> Result<SceneInstanceId, SceneError> {
+        self.queue_preloaded(preload, false, None)
+    }
+
+    /// Consumes a ready preload and queues a replacement for the main scene. Like
+    /// [`Self::switch_scene`], this preserves the current main scene until validation succeeds.
+    /// Reports activation failures through the returned instance's [`Self::state`].
+    pub fn switch_to_preloaded_scene(
+        &mut self,
+        preload: ScenePreloadId,
+    ) -> Result<SceneInstanceId, SceneError> {
+        self.queue_preloaded(preload, true, None)
+    }
+
+    /// Runs application validation on a preloaded replacement before committing the switch.
+    pub fn switch_to_preloaded_scene_validated(
+        &mut self,
+        preload: ScenePreloadId,
+        validate: impl FnOnce(&PreparedScene<'_>) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Result<SceneInstanceId, SceneError> {
+        self.queue_preloaded(preload, true, Some(Box::new(validate)))
+    }
+
+    fn queue_preloaded(
+        &mut self,
+        preload: ScenePreloadId,
+        switch: bool,
+        validate: Option<SceneValidator>,
+    ) -> Result<SceneInstanceId, SceneError> {
+        let entry = self
+            .preloads
+            .get_mut(&preload)
+            .ok_or(SceneError::UnknownPreload { preload })?;
+        let scene_id = entry.scene_id;
+        match &entry.progress {
+            SceneLoadProgress::Ready => {}
+            SceneLoadProgress::Stale => return Err(SceneError::PreloadStale { scene_id }),
+            SceneLoadProgress::Failed(message) => {
+                return Err(SceneError::PreloadFailed {
+                    scene_id,
+                    message: message.clone(),
+                });
+            }
+            SceneLoadProgress::LoadingScene | SceneLoadProgress::LoadingDependencies { .. } => {
+                return Err(SceneError::PreloadNotReady { preload });
+            }
+        }
+        let mut request = entry
+            .request
+            .take()
+            .ok_or(SceneError::PreloadNotReady { preload })?;
+        self.preloads.remove(&preload);
+        let instance = self.reserve_instance(scene_id);
+        request.validate = validate;
+        self.pending.insert(instance, request);
+        if switch {
+            self.begin_switch(instance);
+        }
+        Ok(instance)
+    }
+}
+
+pub(super) enum Progress {
+    Loading(SceneLoadState),
+    Ready(SceneAsset),
+}
+
+impl PendingScene {
+    fn check_preload(&self, world: &World, scene_id: AssetId) -> Result<(), SceneError> {
+        let Some(preload) = &self.preload else {
+            return Ok(());
+        };
+        let source_generation = world.resource::<AssetServer>().runtime_source_generation();
+        if source_generation != preload.source_generation
+            || self
+                .scene
+                .zip(preload.scene_revision.as_ref())
+                .is_some_and(|(handle, revision)| {
+                    world.resource::<Assets<SceneAsset>>().slot_revision(handle) != *revision
+                })
+        {
+            return Err(SceneError::PreloadStale { scene_id });
+        }
+        Ok(())
+    }
+
+    pub(super) fn ready_preload(
+        &self,
+        world: &World,
+        scene_id: AssetId,
+    ) -> Result<&SceneAsset, SceneError> {
+        self.check_preload(world, scene_id)?;
+        self.prepared
+            .as_ref()
+            .filter(|(_, dependencies)| {
+                dependencies
+                    .iter()
+                    .all(|&(_, handle)| is_runtime_asset_resident(world, handle))
+            })
+            .map(|(asset, _)| asset)
+            .ok_or(SceneError::PreloadStale { scene_id })
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        world: &mut World,
+        scene_id: AssetId,
+    ) -> Result<Progress, SceneError> {
+        self.check_preload(world, scene_id)?;
+        let just_requested = self.prepared.is_none();
+        let (asset, dependencies) = match &self.prepared {
+            Some(prepared) => prepared,
+            None => {
+                let scene_requested_now = self.scene.is_none();
+                let handle = match self.scene {
+                    Some(handle) => handle,
+                    None => *self
+                        .scene
+                        .insert(world.resource_mut::<AssetServer>().load_id(scene_id)?),
+                };
+                if !is_runtime_asset_resident(world, handle.id()) {
+                    let reference = AssetProductRef::primary(scene_id);
+                    if !scene_requested_now
+                        && matches!(
+                            load_state(world, reference, handle.id())?,
+                            Some(LoadState::Loaded | LoadState::Removed)
+                        )
+                    {
+                        return Err(SceneError::LoadFailed {
+                            reference,
+                            message: "the target scene is no longer resident".into(),
+                        });
+                    }
+                    return Ok(Progress::Loading(SceneLoadState::LoadingScene));
+                }
+                let asset = resident_scene(world, scene_id, handle)?;
+                if let Some(preload) = &mut self.preload {
+                    preload.scene_revision =
+                        Some(world.resource::<Assets<SceneAsset>>().slot_revision(handle));
+                }
+                self.preload_source = world.get_resource::<RuntimeAssetSource>().cloned();
+                let mut server = world.resource_mut::<AssetServer>();
+                let handles = asset
+                    .asset_dependencies()
+                    .iter()
+                    .map(|&reference| Ok((reference, server.load_product_dependency(reference)?)))
+                    .collect::<Result<Vec<_>, AssetError>>()?;
+                self.prepared.insert((asset, handles))
+            }
+        };
+        let total = dependencies.len();
+        let mut loaded = 0;
+        for &(reference, handle) in dependencies {
+            if is_runtime_asset_resident(world, handle) {
+                loaded += 1;
+                continue;
+            }
+            match load_state(world, reference, handle)? {
+                // A new request can republish an asset that was already removed.
+                Some(LoadState::Loaded | LoadState::Removed) if !just_requested => {
+                    return Err(SceneError::DependencyNotResident {
+                        scene_id,
+                        reference,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if loaded == total {
+            Ok(Progress::Ready(asset.clone()))
+        } else {
+            Ok(Progress::Loading(SceneLoadState::LoadingDependencies {
+                loaded,
+                total,
+            }))
+        }
+    }
+}
+
+fn load_state(
+    world: &World,
+    reference: AssetProductRef,
+    handle: AssetHandleId,
+) -> Result<Option<&LoadState>, SceneError> {
+    match world
+        .resource::<AssetStates>()
+        .state(handle)
+        .map(|state| state.load_state())
+    {
+        Some(LoadState::Failed { message }) => Err(SceneError::LoadFailed {
+            reference,
+            message: message.clone(),
+        }),
+        state => Ok(state),
+    }
+}
+
+pub(super) fn resident_scene(
+    world: &World,
+    id: AssetId,
+    handle: Handle<SceneAsset>,
+) -> Result<SceneAsset, SceneError> {
+    world
+        .resource::<Assets<SceneAsset>>()
+        .get(handle)
+        .cloned()
+        .ok_or_else(|| SceneError::LoadFailed {
+            reference: AssetProductRef::primary(id),
+            message: "the published scene is no longer resident".into(),
+        })
+}
+
+pub(super) fn validate_resident_dependencies(
+    world: &World,
+    scene_id: AssetId,
+    prepared: &PreparedScene<'_>,
+) -> Result<(), SceneError> {
+    for (entity, map) in prepared.tilemap_sources() {
+        let reference = AssetProductRef::primary(map.tileset);
+        let tileset = world
+            .resource::<AssetServer>()
+            .get_product_handle(reference)
+            .and_then(|handle| world.resource::<Assets<TileSetAsset>>().get(handle))
+            .ok_or(SceneError::DependencyNotResident {
+                scene_id,
+                reference,
+            })?;
+        map.validate_tile_indices(tileset.tiles.len())
+            .map_err(|source| SceneError::Tilemap {
+                scene_id,
+                entity,
+                source,
+            })?;
+    }
+    if let Some(validators) = world.get_resource::<SceneDependencyValidators>() {
+        for validate in &validators.0 {
+            validate(world, prepared)
+                .map_err(|message| SceneError::DependencyValidationFailed { scene_id, message })?;
+        }
+    }
+    Ok(())
+}
