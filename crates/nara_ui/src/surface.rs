@@ -156,6 +156,7 @@ impl Ui {
                     overlay_z_order: 0,
                     safe_area_mode: UiSafeAreaMode::default(),
                     bound_entity: None,
+                    binding_generation: 0,
                     world_entity: None,
                     world: WorldSurfaceSettings::default(),
                     presented: None,
@@ -265,12 +266,22 @@ impl Ui {
         let Some(surface) = surfaces.get_mut(&id) else {
             return false;
         };
-        surface.bound_entity = Some(entity);
+        if surface.bound_entity != Some(entity) {
+            surface.bound_entity = Some(entity);
+            surface.binding_generation = surface.binding_generation.wrapping_add(1);
+        }
         true
     }
 
     pub(crate) fn bound_entity(&self, id: UiId) -> Option<Option<Entity>> {
         self.surfaces.borrow().get(&id)?.bound_entity
+    }
+
+    pub(crate) fn binding_generation(&self, id: UiId) -> u64 {
+        self.surfaces
+            .borrow()
+            .get(&id)
+            .map_or(0, |surface| surface.binding_generation)
     }
 
     pub fn work(&self, id: UiId) -> Option<UiFrameWork> {
@@ -357,6 +368,7 @@ pub(crate) struct Surface {
     pub(crate) overlay_z_order: i32,
     pub(crate) safe_area_mode: UiSafeAreaMode,
     bound_entity: Option<Option<Entity>>,
+    pub(crate) binding_generation: u64,
     world_entity: Option<Entity>,
     pub(crate) world: WorldSurfaceSettings,
     pub(crate) presented: Option<UiPresentation>,
@@ -395,6 +407,17 @@ pub(crate) struct WorldUiPresentation {
 impl Surface {
     pub(crate) fn overlay_order(&self, id: UiId) -> (i32, UiId) {
         (self.overlay_z_order, id)
+    }
+
+    pub(crate) fn has_interactive_modal(&self) -> bool {
+        let tree = self.document.tree();
+        let root = self.document.root();
+        tree.surface_layers(root).any(|layer| {
+            matches!(
+                layer.kind,
+                fret_core::behaviors::LayerKind::Modal | fret_core::behaviors::LayerKind::Menu
+            ) && tree.eligibility(layer.root).is_focus_eligible()
+        })
     }
 
     pub(crate) fn invalidate_world_input(&mut self) {

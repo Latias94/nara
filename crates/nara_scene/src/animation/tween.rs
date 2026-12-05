@@ -148,7 +148,8 @@ impl TweenCore {
         } else if self.speed <= 0.0 {
             Duration::ZERO
         } else {
-            Duration::from_secs_f64((delta.as_secs_f64() * f64::from(self.speed)).max(0.0))
+            let secs = (delta.as_secs_f64() * f64::from(self.speed)).max(0.0);
+            Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX)
         }
     }
 
@@ -458,8 +459,10 @@ impl Tween3d {
     #[must_use]
     pub fn with_rotation(self, from: Quat, to: Quat) -> Self {
         let norm = |q: Quat| {
-            if q.is_finite() && q.length_squared() > 0.0 {
-                q.normalize()
+            let channels = nara_core::Vec4::from(q);
+            let max = channels.abs().max_element();
+            if channels.is_finite() && max > 0.0 {
+                Quat::from_array((channels / max).normalize().to_array())
             } else {
                 Quat::IDENTITY
             }
@@ -665,11 +668,19 @@ impl Tweens {
 
     #[must_use]
     pub fn all_finished(&self) -> bool {
-        self.slots.iter().all(|slot| slot.core.finished)
+        self.slots
+            .iter()
+            .all(|slot| slot.core.finished || slot.core.error.is_some())
+    }
+
+    #[must_use]
+    pub fn has_error(&self) -> bool {
+        self.slots.iter().any(|slot| slot.core.error.is_some())
     }
 
     pub fn retain_active(&mut self) {
-        self.slots.retain(|slot| !slot.core.finished);
+        self.slots
+            .retain(|slot| !slot.core.finished && slot.core.error.is_none());
     }
 }
 
@@ -678,6 +689,7 @@ impl Tweens {
 pub struct TweenSequence {
     steps: Vec<TweenCore>,
     current: usize,
+    reverse: bool,
     repeat: TweenRepeat,
     completed_cycles: u32,
     paused: bool,
@@ -698,6 +710,7 @@ impl TweenSequence {
         Self {
             steps: Vec::new(),
             current: 0,
+            reverse: false,
             repeat: TweenRepeat::Once,
             completed_cycles: 0,
             paused: false,
@@ -768,6 +781,7 @@ impl TweenSequence {
 
     pub fn restart(&mut self) {
         self.current = 0;
+        self.reverse = false;
         self.completed_cycles = 0;
         self.finished = false;
         self.error = None;
@@ -1089,59 +1103,131 @@ fn advance_tween_sequences(
     scratch.clear();
     scratch.extend(query.iter(world));
     for &entity in scratch.iter() {
-        let Some(mut seq) = world.get_mut::<TweenSequence>(entity) else {
-            continue;
-        };
-        if seq.clock != clock || seq.paused || seq.finished || seq.error.is_some() {
-            continue;
-        }
-        if seq.steps.is_empty() {
-            seq.finished = true;
-            world
-                .resource_mut::<Messages<TweenFinished>>()
-                .write(TweenFinished { entity });
-            continue;
-        }
-        let step_index = seq.current;
-        let Some(step) = seq.steps.get_mut(step_index) else {
-            seq.finished = true;
-            continue;
-        };
-        if let Some(error) = step.error.take() {
-            seq.error = Some(error);
-            continue;
-        }
-        let elapsed = step.elapsed.saturating_add(step.scaled_delta(delta));
-        let Some((progress, step_finished)) = step.evaluate(elapsed) else {
-            step.elapsed = elapsed;
-            continue;
-        };
-        let tracks = step.tracks.clone();
-        step.sampling = true;
-        let applied = TweenCore::apply_tracks(&tracks, world, entity, progress);
-        let Some(mut seq) = world.get_mut::<TweenSequence>(entity) else {
-            continue;
-        };
-        let Some(step) = seq.steps.get_mut(step_index) else {
-            continue;
-        };
-        if !step.sampling {
-            continue;
-        }
-        step.sampling = false;
-        match applied {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(error) => {
-                seq.error = Some(error);
-                continue;
+        let mut remaining = delta;
+        let mut zero_progress_steps = 0usize;
+        loop {
+            let (step_index, reverse, elapsed, consumed, progress, step_finished, tracks) = {
+                let Some(mut seq) = world.get_mut::<TweenSequence>(entity) else {
+                    break;
+                };
+                if seq.clock != clock || seq.paused || seq.finished || seq.error.is_some() {
+                    break;
+                }
+                let zero_limit = matches!(
+                    seq.repeat,
+                    TweenRepeat::Loop(Some(0)) | TweenRepeat::PingPong(Some(0))
+                );
+                if seq.steps.is_empty() || zero_limit {
+                    seq.finished = true;
+                    world
+                        .resource_mut::<Messages<TweenFinished>>()
+                        .write(TweenFinished { entity });
+                    break;
+                }
+                let step_index = seq.current;
+                let reverse = seq.reverse;
+                let Some(step) = seq.steps.get_mut(step_index) else {
+                    seq.finished = true;
+                    break;
+                };
+                if !step.valid {
+                    seq.error = Some(PropertyAnimationError::InvalidTweenEndpoints);
+                    break;
+                }
+                if step.error.is_some() {
+                    seq.error = step.error.take();
+                    break;
+                }
+                let scaled = step.scaled_delta(remaining);
+                let total_step = step.delay.saturating_add(step.duration);
+                let elapsed = step.elapsed.saturating_add(scaled);
+                let (clamped_elapsed, consumed) = if elapsed >= total_step && step.speed > 0.0 {
+                    let needed_scaled = total_step.saturating_sub(step.elapsed);
+                    let consumed_unscaled = if step.speed == 1.0 {
+                        needed_scaled
+                    } else {
+                        Duration::try_from_secs_f64(
+                            needed_scaled.as_secs_f64() / f64::from(step.speed),
+                        )
+                        .unwrap_or(remaining)
+                        .min(remaining)
+                    };
+                    (total_step, consumed_unscaled)
+                } else {
+                    (elapsed, remaining)
+                };
+                let Some((raw_progress, step_finished)) = step.evaluate(clamped_elapsed) else {
+                    step.elapsed = clamped_elapsed;
+                    break;
+                };
+                let progress = if reverse {
+                    if step_finished {
+                        0.0
+                    } else {
+                        let active = clamped_elapsed.saturating_sub(step.delay);
+                        let linear = if step.duration.is_zero() {
+                            0.0
+                        } else {
+                            1.0 - active.div_duration_f32(step.duration)
+                        };
+                        step.easing.sample(linear)
+                    }
+                } else {
+                    raw_progress
+                };
+                let tracks = step.tracks.clone();
+                step.sampling = true;
+                (
+                    step_index,
+                    reverse,
+                    clamped_elapsed,
+                    consumed,
+                    progress,
+                    step_finished,
+                    tracks,
+                )
+            };
+            let _ = reverse;
+            let applied = TweenCore::apply_tracks(&tracks, world, entity, progress);
+            let Some(mut seq) = world.get_mut::<TweenSequence>(entity) else {
+                break;
+            };
+            let Some(step) = seq.steps.get_mut(step_index) else {
+                break;
+            };
+            if !step.sampling {
+                break;
             }
-        }
-        step.elapsed = elapsed;
-        step.finished = step_finished;
-        if step_finished {
-            if seq.current + 1 < seq.steps.len() {
-                seq.current += 1;
+            step.sampling = false;
+            match applied {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    seq.error = Some(error);
+                    break;
+                }
+            }
+            step.elapsed = elapsed;
+            step.finished = step_finished;
+            remaining = remaining.saturating_sub(consumed);
+            if consumed.is_zero() {
+                zero_progress_steps += 1;
+            } else {
+                zero_progress_steps = 0;
+            }
+            if !step_finished {
+                break;
+            }
+            let next_step = if seq.reverse {
+                seq.current.checked_sub(1)
+            } else if seq.current + 1 < seq.steps.len() {
+                Some(seq.current + 1)
+            } else {
+                None
+            };
+            if let Some(next) = next_step {
+                seq.current = next;
+                seq.steps[next].restart();
             } else {
                 seq.completed_cycles = seq.completed_cycles.saturating_add(1);
                 let repeat_again = match seq.repeat {
@@ -1152,7 +1238,10 @@ fn advance_tween_sequences(
                     }
                 };
                 if repeat_again {
-                    seq.current = 0;
+                    if matches!(seq.repeat, TweenRepeat::PingPong(_)) {
+                        seq.reverse = !seq.reverse;
+                    }
+                    seq.current = if seq.reverse { seq.steps.len() - 1 } else { 0 };
                     for s in &mut seq.steps {
                         s.restart();
                     }
@@ -1161,7 +1250,11 @@ fn advance_tween_sequences(
                     world
                         .resource_mut::<Messages<TweenFinished>>()
                         .write(TweenFinished { entity });
+                    break;
                 }
+            }
+            if remaining.is_zero() || zero_progress_steps > seq.steps.len() {
+                break;
             }
         }
     }
@@ -1343,5 +1436,59 @@ mod tests {
                 .length()
                 < 1e-4
         );
+
+        // Sequence PingPong reverses steps back to A and zero-count finishes immediately.
+        let seq_pp = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                Transform3d::IDENTITY,
+                TweenSequence::new()
+                    .with_clock(AnimationClock::Fixed)
+                    .with_repeat(TweenRepeat::ping_pong_times(2))
+                    .then_3d(
+                        Tween3d::new(Duration::from_millis(100), Easing::Linear)
+                            .with_translation(Vec3::ZERO, Vec3::X * 4.0),
+                    )
+                    .then_3d(
+                        Tween3d::new(Duration::from_millis(100), Easing::Linear)
+                            .with_translation(Vec3::X * 4.0, Vec3::X * 10.0),
+                    ),
+            ))
+            .id();
+        app.update_with_delta(Duration::from_millis(200)).unwrap();
+        assert!(
+            (app.world().get::<Transform3d>(seq_pp).unwrap().translation - Vec3::X * 10.0).length()
+                < 1e-3
+        );
+        app.update_with_delta(Duration::from_millis(200)).unwrap();
+        assert!(
+            app.world()
+                .get::<TweenSequence>(seq_pp)
+                .unwrap()
+                .is_finished()
+        );
+        assert!(
+            app.world()
+                .get::<Transform3d>(seq_pp)
+                .unwrap()
+                .translation
+                .length()
+                < 1e-3
+        );
+
+        // Extreme finite speed saturates without panicking.
+        let fast = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                Transform2d::IDENTITY,
+                Tween2d::new(Duration::from_millis(100), Easing::Linear)
+                    .with_speed(f32::MAX)
+                    .with_translation(Vec2::ZERO, Vec2::X),
+            ))
+            .id();
+        app.update_with_delta(Duration::from_millis(100)).unwrap();
+        assert!(app.world().get::<Tween2d>(fast).unwrap().is_finished());
     }
 }

@@ -3,7 +3,12 @@ use nara_asset::{AssetSlotRevision, Assets, Handle};
 use nara_core::{Mat4, Vec2, Vec3};
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, NonSendMut, Query, Res, ResMut, Resource,
-    bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
+    bevy_ecs::{
+        entity_disabling::Disabled,
+        lifecycle::HookContext,
+        query::{Allow, Has},
+        world::DeferredWorld,
+    },
 };
 use nara_render_core::{
     Extent2d, ExtractedViews, RenderLayers, RenderTarget, runtime_integration::RenderExtractSet,
@@ -122,6 +127,7 @@ fn discard_mount(mut world: DeferredWorld<'_>, context: HookContext) {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct WorldSurfaceSettings {
     pub(crate) visible: bool,
     pub(crate) interactive: bool,
@@ -150,9 +156,16 @@ pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
     )
 }
 
+type WorldUiPanelItem<'a> = (
+    Entity,
+    &'a WorldUi3d,
+    Has<Disabled>,
+    Option<(&'a GlobalTransform3d, &'a InheritedVisibility)>,
+);
+
 fn sync_world_ui(
     mut ui: NonSendMut<Ui>,
-    panels: Query<(Entity, &WorldUi3d, &GlobalTransform3d, &InheritedVisibility)>,
+    panels: Query<WorldUiPanelItem<'_>, Allow<Disabled>>,
     assets: Res<Assets<UiDocumentAsset>>,
     views: Option<Res<ExtractedViews>>,
     primary: Option<Res<PrimaryWindowId>>,
@@ -163,12 +176,28 @@ fn sync_world_ui(
     mounts.retain(|entity, mount| {
         let keep = panels
             .get(*entity)
-            .is_ok_and(|(_, panel, ..)| panel.source == mount.source);
+            .is_ok_and(|(_, panel, _, _)| panel.source == mount.source);
         if !keep && let Some(id) = mount.id {
             ui.unmount(id);
         }
         keep
     });
+    for (&entity, mount) in &mounts {
+        if panels.get(entity).is_ok_and(|(_, _, disabled, _)| disabled)
+            && let Some(id) = mount.id
+            && let Some(mode) = ui.surface_mode(id)
+        {
+            ui.sync_world_surface(
+                id,
+                mode,
+                WorldSurfaceSettings {
+                    visible: false,
+                    interactive: false,
+                    layers: None,
+                },
+            );
+        }
+    }
 
     let primary = primary.map_or(WindowId::PRIMARY, |window| window.0);
     let camera = views.as_deref().and_then(|views| {
@@ -194,7 +223,13 @@ fn sync_world_ui(
         })
     });
 
-    for (entity, panel, global, inherited) in &panels {
+    for (entity, panel, disabled, spatial) in &panels {
+        if disabled {
+            continue;
+        }
+        let Some((global, inherited)) = spatial else {
+            continue;
+        };
         let transform = billboard_transform(global, panel.billboard, camera);
         let mode = UiSurfaceMode::WorldSpace3d {
             transform,

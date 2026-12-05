@@ -175,10 +175,17 @@ impl ScreenRoutes {
                 }
                 _ => None,
             };
+            let binding_generation = surface.binding_generation;
             if surface
                 .routing
                 .route_edge(edge, claimed, capture, |event, gamepad| {
-                    let response = output.dispatch(id, &mut surface.document, event, gamepad);
+                    let response = output.dispatch(
+                        id,
+                        &mut surface.document,
+                        binding_generation,
+                        event,
+                        gamepad,
+                    );
                     (
                         response,
                         surface.document.tree().cursor_icon(PointerId::Mouse),
@@ -211,7 +218,7 @@ impl ScreenRoutes {
                 {
                     surface.document.set_focus(None);
                     surface.document.clear_seat_focus(SeatId(seat.get()));
-                    output.drain(id, &mut surface.document, None);
+                    output.drain(id, &mut surface.document, surface.binding_generation, None);
                 }
             }
         }
@@ -294,6 +301,7 @@ impl UiDocument {
 #[derive(SystemParam)]
 struct Output<'w> {
     actions: MessageWriter<'w, UiActionEvent>,
+    commit_origins: Option<ResMut<'w, crate::binding::CommitOrigins>>,
     cues: MessageWriter<'w, UiCueEvent>,
     rumble: MessageWriter<'w, GamepadRumble>,
     sounds: Res<'w, UiSounds>,
@@ -305,16 +313,32 @@ impl Output<'_> {
         &mut self,
         id: UiId,
         document: &mut UiDocument,
+        binding_generation: u64,
         event: InputEvent,
         gamepad: Option<u64>,
     ) -> fret_core::input::InputResponse {
         let response = document.dispatch(event);
-        self.drain(id, document, gamepad);
+        self.drain(id, document, binding_generation, gamepad);
         response
     }
 
-    fn drain(&mut self, id: UiId, document: &mut UiDocument, gamepad: Option<u64>) {
+    fn drain(
+        &mut self,
+        id: UiId,
+        document: &mut UiDocument,
+        binding_generation: u64,
+        gamepad: Option<u64>,
+    ) {
         for action in document.drain_actions() {
+            if let UiAction::SetPath {
+                path,
+                phase: fret_core::EditPhase::Commit,
+                ..
+            } = &action
+                && let Some(origins) = self.commit_origins.as_deref_mut()
+            {
+                origins.record(id, *path, binding_generation);
+            }
             let name = match &action {
                 UiAction::Trigger { action, .. } => {
                     document.data().action_interner().resolve(*action)
@@ -379,7 +403,8 @@ fn route_ui(
         .values()
         .any(|surface| !surface.world_presented.is_empty());
     for (&id, surface) in surfaces.iter_mut() {
-        output.drain(id, &mut surface.document, None);
+        let binding_generation = surface.binding_generation;
+        output.drain(id, &mut surface.document, binding_generation, None);
         let presentation = surface
             .presented
             .filter(|_| matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. }));
@@ -397,6 +422,7 @@ fn route_ui(
                 output.dispatch(
                     id,
                     &mut surface.document,
+                    binding_generation,
                     InputEvent::WindowFocus(false),
                     None,
                 );
@@ -414,6 +440,7 @@ fn route_ui(
                 output.dispatch(
                     id,
                     &mut surface.document,
+                    binding_generation,
                     InputEvent::WindowFocus(true),
                     None,
                 );
@@ -433,7 +460,7 @@ fn route_ui(
                 .begin_batch((frame.window, frame.frame_index));
         } else {
             surface.routing.invalidate_geometry(window, |event| {
-                output.dispatch(id, &mut surface.document, event, None);
+                output.dispatch(id, &mut surface.document, binding_generation, event, None);
             });
         }
     }

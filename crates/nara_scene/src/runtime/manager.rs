@@ -682,6 +682,14 @@ pub fn instantiate_scene_asset_sync(
         }
     }
     validate_resident_dependencies(world, scene_id, &prepared)?;
+    if let Some(parent) = options.parent
+        && world.get_entity(parent).is_err()
+    {
+        return Err(SceneError::ValidationFailed {
+            scene_id,
+            message: format!("instantiate parent entity {parent:?} does not exist"),
+        });
+    }
     let skipped_components = prepared.skipped_components().to_vec();
     let instance = world
         .resource_mut::<SceneManager>()

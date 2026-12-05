@@ -46,6 +46,7 @@ pub use {
     fret_plugin::{UI_PLUGIN_ID, UiPlugin},
     fret_render as render, fret_widgets as widgets,
     mounted_asset::{UiAssetError, UiDocumentAsset, mount_ui_asset},
+    nara_render_core::{Extent2d, RenderLayers},
     surface::{
         Ui, UiActionEvent, UiFrameWork, UiId, UiPresentation, UiSafeAreaMode, UiSurfaceMode,
     },

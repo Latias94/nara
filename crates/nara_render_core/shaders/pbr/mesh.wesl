@@ -283,7 +283,10 @@ fn fs_sky(input: SkyVertex) -> @location(0) vec4<f32> {
         let color = environment(direction);
         return vec4(color.rgb * (color.a * view.fog.near_center.w), color.a);
     }
-    return vec4(view.sky_color.rgb * (view.sky_color.a * view.fog.near_center.w), view.sky_color.a);
+    return vec4(
+        view.sky_color.rgb * (view.environment.x * view.sky_color.a * view.fog.near_center.w),
+        view.sky_color.a,
+    );
 }
 
 fn material_color(input: MaterialInput) -> vec3f {

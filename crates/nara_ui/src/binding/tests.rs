@@ -364,6 +364,57 @@ fn rebinding_projects_unchanged_targets_and_commits_only_to_the_selected_entity(
     );
 }
 
+#[test]
+fn stale_commit_is_rejected_after_rebinding_or_disabling_entity() {
+    use nara_ecs::bevy_ecs::entity_disabling::Disabled;
+
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    let world = app.world_mut().unwrap();
+    let original = world.spawn(Dial(false)).id();
+    let selected = world.spawn(Dial(false)).id();
+    app.bind_ui_component::<Dial>(ui, original, "selected")
+        .unwrap();
+    let field = "selected.enabled";
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    // Simulate a commit recorded against `original` before rebinding to `selected`.
+    let commit = edit_event(&app, ui, field, EditPhase::Commit, UiValue::Bool(true));
+    let UiAction::SetPath { path, .. } = commit.action else {
+        panic!("expected SetPath commit");
+    };
+    let origin_gen = app.world().non_send::<Ui>().binding_generation(ui);
+    {
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<CommitOrigins>()
+            .record(ui, path, origin_gen);
+        assert!(
+            world
+                .non_send_mut::<Ui>()
+                .set_bound_entity(ui, Some(selected))
+        );
+        world.write_message(commit).unwrap();
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(!app.world().get::<Dial>(original).unwrap().0);
+    assert!(!app.world().get::<Dial>(selected).unwrap().0);
+
+    // Disabling the bound entity must also reject commits until re-enabled.
+    let commit = edit_event(&app, ui, field, EditPhase::Commit, UiValue::Bool(true));
+    let current_gen = app.world().non_send::<Ui>().binding_generation(ui);
+    {
+        let world = app.world_mut().unwrap();
+        world.entity_mut(selected).insert(Disabled);
+        world
+            .resource_mut::<CommitOrigins>()
+            .record(ui, path, current_gen);
+        world.write_message(commit).unwrap();
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(!app.world().get::<Dial>(selected).unwrap().0);
+}
+
 #[derive(Resource)]
 struct Rows(Arc<[UiValue]>);
 

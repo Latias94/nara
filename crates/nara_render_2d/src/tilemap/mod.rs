@@ -386,15 +386,29 @@ impl Tilemap {
     /// exclude their upper edges in map-local space, including at negative coordinates.
     #[must_use]
     pub fn world_to_tile(&self, world_pos: Vec2, global: &GlobalTransform2d) -> Option<TileCoord> {
-        let affine = global.affine();
-        let determinant = affine.matrix2.determinant();
-        if !self.valid_tile_size() || !determinant.is_finite() || determinant == 0.0 {
+        if !self.valid_tile_size() || !world_pos.is_finite() {
             return None;
         }
-        let local = affine.inverse().transform_point2(world_pos);
-        let cell = (local.as_dvec2() / self.tile_size.as_dvec2()).floor();
+        let affine = global.affine();
+        let a = f64::from(affine.matrix2.x_axis.x);
+        let b = f64::from(affine.matrix2.y_axis.x);
+        let c = f64::from(affine.matrix2.x_axis.y);
+        let d = f64::from(affine.matrix2.y_axis.y);
+        let det = a * d - b * c;
+        if !det.is_finite() || det == 0.0 {
+            return None;
+        }
+        let dx = f64::from(world_pos.x) - f64::from(affine.translation.x);
+        let dy = f64::from(world_pos.y) - f64::from(affine.translation.y);
+        let lx = (d * dx - b * dy) / det;
+        let ly = (-c * dx + a * dy) / det;
+        if !lx.is_finite() || !ly.is_finite() {
+            return None;
+        }
+        let cx = (lx / f64::from(self.tile_size.x)).floor();
+        let cy = (ly / f64::from(self.tile_size.y)).floor();
         let in_range = |value: f64| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value);
-        (in_range(cell.x) && in_range(cell.y)).then(|| TileCoord::new(cell.x as i32, cell.y as i32))
+        (in_range(cx) && in_range(cy)).then(|| TileCoord::new(cx as i32, cy as i32))
     }
 
     /// Returns the center of a grid cell in world space, including unoccupied cells.

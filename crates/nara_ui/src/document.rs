@@ -248,6 +248,7 @@ impl UiDocument {
         self.resources = resources;
     }
 
+    #[cfg(feature = "wgpu")]
     pub(crate) fn resources(&self) -> &Arc<UiResources> {
         &self.resources
     }

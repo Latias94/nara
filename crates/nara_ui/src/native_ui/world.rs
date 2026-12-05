@@ -366,7 +366,7 @@ pub(super) fn route_world_ui(
                     surface.world_focus = None;
                     surface.document.set_focus(None);
                     surface.document.clear_seat_focus(SeatId(seat.get()));
-                    output.drain(id, &mut surface.document, None);
+                    output.drain(id, &mut surface.document, surface.binding_generation, None);
                 }
             }
         }
@@ -527,7 +527,7 @@ fn blur_presented(surfaces: &mut Surfaces, output: &mut Output, window: Option<W
         {
             surface.world_focus = None;
             surface.document.blur_world_input();
-            output.drain(id, &mut surface.document, None);
+            output.drain(id, &mut surface.document, surface.binding_generation, None);
         }
     }
 }
@@ -647,9 +647,11 @@ impl Batch<'_, '_> {
         keyboard::restore_window_focus(self.output, ui, surface);
         let id = self.pointer.id();
         let from = previous.map_or(point, |route| route.point);
+        let binding_generation = surface.binding_generation;
         let response = self.output.dispatch(
             ui,
             &mut surface.document,
+            binding_generation,
             self.intent.event(id, point, from),
             None,
         );
@@ -659,6 +661,7 @@ impl Batch<'_, '_> {
                 self.output.dispatch(
                     ui,
                     &mut surface.document,
+                    binding_generation,
                     InputEvent::PointerLeave { id },
                     None,
                 );
@@ -720,9 +723,11 @@ impl Candidate {
 
 fn exit(surfaces: &mut Surfaces, output: &mut Output, pointer: Pointer, route: Route) {
     if let Some(surface) = surfaces.get_mut(&route.ui) {
+        let binding_generation = surface.binding_generation;
         output.dispatch(
             route.ui,
             &mut surface.document,
+            binding_generation,
             if route.captured {
                 InputEvent::PointerCancel { id: pointer.id() }
             } else {

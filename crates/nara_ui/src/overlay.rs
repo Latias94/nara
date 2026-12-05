@@ -719,24 +719,44 @@ pub(crate) fn window_ime(
     window: WindowId,
     scale: f32,
 ) -> Option<(WindowImeState, WindowImeClient)> {
-    let world = surfaces.iter().rev().find_map(|(&id, surface)| {
-        (surface.document.tree().focused().is_some() && surface.world_focus_view(window).is_some())
-            .then_some(id)
-    });
-    let id = world.or_else(|| {
+    let screen_modal = surfaces
+        .iter()
+        .filter(|(_, surface)| {
+            matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
+                && (surface.screen_owner == Some(window)
+                    || surface
+                        .route_owner
+                        .is_some_and(|(owner, _)| owner == window))
+                && surface.has_interactive_modal()
+        })
+        .max_by_key(|(id, surface)| surface.overlay_order(**id))
+        .map(|(&id, _)| id);
+    let id = if let Some(modal_id) = screen_modal {
         surfaces
-            .iter()
-            .filter(|(_, surface)| {
-                matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
-                    && (surface.screen_owner == Some(window)
-                        || surface
-                            .route_owner
-                            .is_some_and(|(owner, _)| owner == window))
-                    && surface.document.tree().focused().is_some()
-            })
-            .max_by_key(|(id, surface)| surface.overlay_order(**id))
-            .map(|(&id, _)| id)
-    })?;
+            .get(&modal_id)
+            .is_some_and(|surface| surface.document.tree().focused().is_some())
+            .then_some(modal_id)?
+    } else {
+        let world = surfaces.iter().rev().find_map(|(&id, surface)| {
+            (surface.document.tree().focused().is_some()
+                && surface.world_focus_view(window).is_some())
+            .then_some(id)
+        });
+        world.or_else(|| {
+            surfaces
+                .iter()
+                .filter(|(_, surface)| {
+                    matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
+                        && (surface.screen_owner == Some(window)
+                            || surface
+                                .route_owner
+                                .is_some_and(|(owner, _)| owner == window))
+                        && surface.document.tree().focused().is_some()
+                })
+                .max_by_key(|(id, surface)| surface.overlay_order(**id))
+                .map(|(&id, _)| id)
+        })?
+    };
     ime_state(surfaces.get_mut(&id)?, window, scale)
 }
 

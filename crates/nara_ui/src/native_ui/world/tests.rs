@@ -1243,3 +1243,50 @@ fn focus_loss_retirement_and_seat_changes_blur_every_presented_document() {
         }
     }
 }
+
+#[test]
+fn screen_modal_preempts_focused_world_panel_for_keyboard_and_gamepad() {
+    let mut fixture = Fixture::new();
+    let world = fixture.mount("world-ok", panel(0.5, true), fixture.view);
+    // Focus the world panel button first.
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = ui.document_mut(world).unwrap();
+        let button = doc.tree().children(doc.root())[0];
+        doc.set_focus(Some(button));
+    }
+    fixture.assert_focus(world, true);
+
+    // Mount an open screen-space modal overlay and focus its confirm button.
+    let modal_source = r#"template Hud {
+        modal open=#true width=100 height=100 {
+            box part=popup width=100 height=100 {
+                button id=confirm width=100 height=100 label="Modal" on-click="modal-ok";
+            }
+        }
+    }"#;
+    let modal = fixture.mount_source(
+        modal_source,
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+        fixture.view,
+    );
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = ui.document_mut(modal).unwrap();
+        let modal_node = doc.tree().children(doc.root())[0];
+        let popup = doc.tree().children(modal_node)[0];
+        let button = doc.tree().children(popup)[0];
+        doc.set_focus(Some(button));
+    }
+
+    assert_eq!(
+        fixture.send([key(KeyCode::Enter, Pressed)], false),
+        ["modal-ok"]
+    );
+    assert_eq!(
+        fixture.send([pad(GamepadButton::South, Pressed)], true),
+        ["modal-ok"]
+    );
+}

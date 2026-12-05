@@ -317,7 +317,9 @@ impl CharacterController3d {
         let starting_ground = self.ground(&queries, &pose, None);
         let swept = sweep_segment(&queries, &pose, desired);
         let end = Pose::from_translation(swept.translation) * pose;
-        let taking_off = desired.dot(up) > 0.0 && swept.translation.dot(up) > self.margin * 0.1;
+        let separation_axis = starting_ground.map_or(up, |support| support.normal);
+        let taking_off = desired.dot(separation_axis) > 0.0
+            && swept.translation.dot(separation_axis) > self.margin * 0.1;
         let mut ground = if taking_off {
             None
         } else {

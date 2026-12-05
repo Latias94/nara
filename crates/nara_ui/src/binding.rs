@@ -9,7 +9,7 @@ use nara_app::{
     FrameIntentSet, PluginError, RealTime,
 };
 use nara_ecs::{
-    Commands, Component, DetectChanges, DetectChangesMut, Entity, IntoScheduleConfigs, Local, Mut,
+    Commands, Component, DetectChanges, DetectChangesMut, Entity, IntoScheduleConfigs, Mut,
     NonSend, NonSendMut, Query, Ref, Res, ResMut, Resource, SystemSet, World,
     bevy_ecs::{
         self,
@@ -330,24 +330,25 @@ impl UiBindingAppExt for App {
     ) -> Result<&mut Self, PluginError> {
         let fields = binding_fields(prefix, C::FIELDS)?;
         let projection_fields = Arc::clone(&fields);
-        let project =
-            move |host: Option<NonSendMut<Ui>>,
-                  sources: Query<Ref<C>>,
-                  mut previous: Local<Option<(Option<Entity>, bool)>>| {
-                let Some(mut host) = host else { return };
-                let override_target = host.bound_entity(ui);
-                let target = override_target.unwrap_or(Some(entity));
-                let source = target.and_then(|target| sources.get(target).ok());
-                let current = (target, source.is_some());
-                let changed = previous.replace(current) != Some(current)
-                    || source.as_ref().is_some_and(DetectChanges::is_changed);
-                if changed
-                    && (source.is_some() || override_target.is_some())
-                    && let Some(mut document) = host.document_mut(ui)
-                {
-                    publish_fields(document.data_mut(), &projection_fields, source.as_deref());
-                }
-            };
+        let key = (ui, std::any::TypeId::of::<C>(), Arc::<str>::from(prefix));
+        let project = move |host: Option<NonSendMut<Ui>>,
+                            sources: Query<Ref<C>>,
+                            mut bindings: ResMut<Bindings>| {
+            let Some(mut host) = host else { return };
+            let override_target = host.bound_entity(ui);
+            let target = override_target.unwrap_or(Some(entity));
+            let source = target.and_then(|target| sources.get(target).ok());
+            let current = (target, source.is_some());
+            let previous = bindings.projected.insert(key.clone(), current);
+            let changed =
+                previous != Some(current) || source.as_ref().is_some_and(DetectChanges::is_changed);
+            if changed
+                && (source.is_some() || override_target.is_some())
+                && let Some(mut document) = host.document_mut(ui)
+            {
+                publish_fields(document.data_mut(), &projection_fields, source.as_deref());
+            }
+        };
         install(
             self,
             ui,
@@ -357,6 +358,13 @@ impl UiBindingAppExt for App {
                 let target = target
                     .unwrap_or(Some(entity))
                     .ok_or(UiCommitError::MissingSource)?;
+                if world.get_entity(target).is_err_and(|_| true)
+                    || world
+                        .entity(target)
+                        .contains::<bevy_ecs::entity_disabling::Disabled>()
+                {
+                    return Err(UiCommitError::MissingSource);
+                }
                 apply(
                     world
                         .get_mut::<C>(target)
@@ -384,8 +392,37 @@ struct BoundEdit {
 }
 
 #[derive(Default, Resource)]
+pub(crate) struct CommitOrigins {
+    entries: std::collections::VecDeque<(UiId, PathId, u64)>,
+}
+
+impl CommitOrigins {
+    #[cfg(any(feature = "wgpu", test))]
+    pub(crate) fn record(&mut self, ui: UiId, path: PathId, generation: u64) {
+        if self.entries.len() >= 1024 {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((ui, path, generation));
+    }
+
+    fn take(&mut self, ui: UiId, path: PathId) -> Option<u64> {
+        let position = self
+            .entries
+            .iter()
+            .position(|&(entry_ui, entry_path, _)| entry_ui == ui && entry_path == path)?;
+        self.entries
+            .remove(position)
+            .map(|(_, _, generation)| generation)
+    }
+}
+
+type ProjectedBindingKey = (UiId, std::any::TypeId, Arc<str>);
+type ProjectedBindingState = (Option<Entity>, bool);
+
+#[derive(Default, Resource)]
 struct Bindings {
     documents: HashMap<UiId, HashMap<Arc<str>, BoundEdit>>,
+    projected: HashMap<ProjectedBindingKey, ProjectedBindingState>,
     // First and FrameIntent share a cursor because a full frame runs both schedules.
     cursor: MessageCursor<UiActionEvent>,
 }
@@ -448,6 +485,7 @@ fn install<M>(
         .add_message::<UiBindingResult>()?;
     if !app.world().contains_resource::<Bindings>() {
         app.init_resource::<Bindings>()?
+            .init_resource::<CommitOrigins>()?
             .add_systems(
                 CoreStage::First,
                 apply_commits.after(InputSet::RouteWorldUi),
@@ -511,11 +549,14 @@ fn publish_fields<T: UiBindable>(store: &mut DataStore, fields: &[Field], source
 
 fn apply_commits(
     mut bindings: ResMut<Bindings>,
+    mut origins: Option<ResMut<CommitOrigins>>,
     messages: Res<Messages<UiActionEvent>>,
     host: Option<NonSend<Ui>>,
     mut commands: Commands,
 ) {
-    let Bindings { documents, cursor } = &mut *bindings;
+    let Bindings {
+        documents, cursor, ..
+    } = &mut *bindings;
     for event in cursor.read(&messages) {
         let UiAction::SetPath {
             path,
@@ -525,6 +566,9 @@ fn apply_commits(
         else {
             continue;
         };
+        let origin_gen = origins
+            .as_deref_mut()
+            .and_then(|origins| origins.take(event.ui, *path));
         let Some(fields) = documents.get(&event.ui) else {
             continue;
         };
@@ -539,28 +583,42 @@ fn apply_commits(
         {
             continue;
         }
-        let edit = match UiCommit::resolve(store, &event.action) {
-            Ok(commit) => {
-                let Some(binding) = fields.get(commit.target.path()) else {
-                    continue;
-                };
-                Ok((Arc::clone(&binding.edit), binding.relative, commit))
-            }
-            Err(error) => {
-                if store
-                    .resolve_path(list_or_field)
-                    .is_some_and(|name| !fields.contains_key(name))
-                {
-                    continue;
+        let current_gen = host
+            .as_ref()
+            .map_or(0, |host| host.binding_generation(event.ui));
+        let edit = if origin_gen.is_some_and(|recorded| recorded != current_gen) {
+            Err(UiCommitError::MissingSource)
+        } else {
+            match UiCommit::resolve(store, &event.action) {
+                Ok(commit) => {
+                    let Some(binding) = fields.get(commit.target.path()) else {
+                        continue;
+                    };
+                    Ok((Arc::clone(&binding.edit), binding.relative, commit))
                 }
-                Err(error)
+                Err(error) => {
+                    if store
+                        .resolve_path(list_or_field)
+                        .is_some_and(|name| !fields.contains_key(name))
+                    {
+                        continue;
+                    }
+                    Err(error)
+                }
             }
         };
         let (ui, path) = (event.ui, *path);
         let target = host.as_ref().and_then(|host| host.bound_entity(ui));
+        let expected_gen = origin_gen.unwrap_or(current_gen);
         commands.queue(move |world: &mut World| {
-            let outcome =
-                edit.and_then(|(edit, relative, commit)| edit(world, target, relative, &commit));
+            let stale = world
+                .get_non_send::<Ui>()
+                .is_some_and(|host| host.binding_generation(ui) != expected_gen);
+            let outcome = if stale {
+                Err(UiCommitError::MissingSource)
+            } else {
+                edit.and_then(|(edit, relative, commit)| edit(world, target, relative, &commit))
+            };
             world.write_message(UiBindingResult { ui, path, outcome });
         });
     }

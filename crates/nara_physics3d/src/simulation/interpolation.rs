@@ -1,6 +1,7 @@
 use bevy_ecs::change_detection::DetectChanges;
 use bevy_ecs::prelude::{Has, Mut, Query, Res, ResMut, World};
 use nara_app::{FixedTime, RenderTime};
+use nara_core::Vec3;
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::spatial::Transform3d;
 
@@ -101,11 +102,23 @@ pub(crate) fn restore_physics_transforms(world: &mut World) {
             let local = PhysicsPose3d::from_transform(&transform);
             let current = entry.pose.current;
             let authoritative = PhysicsPose3d::new(
-                if local.translation == visual.translation {
-                    current.translation
-                } else {
-                    local.translation
-                },
+                Vec3::new(
+                    if local.translation.x == visual.translation.x {
+                        current.translation.x
+                    } else {
+                        local.translation.x
+                    },
+                    if local.translation.y == visual.translation.y {
+                        current.translation.y
+                    } else {
+                        local.translation.y
+                    },
+                    if local.translation.z == visual.translation.z {
+                        current.translation.z
+                    } else {
+                        local.translation.z
+                    },
+                ),
                 if local.rotation == visual.rotation {
                     current.rotation
                 } else {

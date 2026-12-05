@@ -54,7 +54,7 @@ pub(super) struct MotorInput {
     motor: &'static CharacterMotor2d,
     result: &'static mut CharacterState2d,
     transform: &'static mut Transform2d,
-    kind: &'static RigidBody2d,
+    kind: Option<&'static RigidBody2d>,
     groups: Option<&'static CollisionGroups2d>,
     parented: Has<ChildOf>,
     platformer: Option<&'static PlatformerCharacter>,
@@ -75,7 +75,7 @@ pub(super) fn drive_characters(
             continue;
         };
         let base = PhysicsPose2d::from_transform(&input.transform);
-        let movement = if input.parented || *input.kind != RigidBody2d::Kinematic {
+        let movement = if input.parented || input.kind != Some(&RigidBody2d::Kinematic) {
             Err(PhysicsError::InvalidCharacterBody)
         } else {
             let displacement = input.motor.velocity * time.delta().as_secs_f32();

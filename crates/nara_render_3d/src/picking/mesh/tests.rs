@@ -49,7 +49,7 @@ fn cast(world: &mut World, ray: Ray3d, max_distance: f32) -> Option<RayPickHit3d
     SystemState::<MeshPicker>::new(world)
         .get(world)
         .unwrap()
-        .cast(ray, max_distance)
+        .cast(ray, max_distance, None)
 }
 
 fn forward(origin: Vec3) -> Ray3d {
@@ -96,11 +96,16 @@ fn closest_then_entity_order_is_independent_of_archetype_order() {
     let mut picker = SystemState::<MeshPicker>::new(&mut world);
 
     assert_eq!(
-        picker.get(&world).unwrap().cast(ray, 10.0).unwrap().entity,
+        picker
+            .get(&world)
+            .unwrap()
+            .cast(ray, 10.0, None)
+            .unwrap()
+            .entity,
         expected
     );
     world.entity_mut(expected).insert(Visibility::Visible);
-    let hit = picker.get(&world).unwrap().cast(ray, 10.0).unwrap();
+    let hit = picker.get(&world).unwrap().cast(ray, 10.0, None).unwrap();
     assert_eq!(hit.entity, expected);
     assert_eq!(hit.distance, 2.0);
 }
@@ -326,8 +331,8 @@ fn panel_occlusion_skips_blended_hidden_and_uncovered_geometry() {
     let ray = Ray3d::new(Vec3::new(0.75, 0.75, 3.0), Vec3::NEG_Z).unwrap();
     let mut state = SystemState::<MeshPicker>::new(&mut world);
     let picker = state.get(&world).unwrap();
-    assert_eq!(picker.cast(ray, 4.0).unwrap().entity, bounds);
-    assert_eq!(picker.occluder_distance(ray, 4.0), Some(3.0));
+    assert_eq!(picker.cast(ray, 4.0, None).unwrap().entity, bounds);
+    assert_eq!(picker.occluder_distance(ray, 4.0, None), Some(3.0));
 }
 
 #[test]
@@ -348,10 +353,10 @@ fn opaque_triangle_backfaces_follow_the_material_even_on_a_reflected_mesh() {
     let mut state = SystemState::<MeshPicker>::new(&mut world);
     let ray = forward(Vec3::ZERO);
     let picker = state.get(&world).unwrap();
-    assert_eq!(picker.cast(ray, 1.0).unwrap().entity, entity);
-    assert_eq!(picker.occluder_distance(ray, 1.0), None);
+    assert_eq!(picker.cast(ray, 1.0, None).unwrap().entity, entity);
+    assert_eq!(picker.occluder_distance(ray, 1.0, None), None);
     let front = Ray3d::new(Vec3::Z * 2.0, Vec3::NEG_Z).unwrap();
-    assert_eq!(picker.occluder_distance(front, 1.0), Some(1.0));
+    assert_eq!(picker.occluder_distance(front, 1.0, None), Some(1.0));
 
     world.entity_mut(entity).insert(StandardMaterial(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
@@ -361,7 +366,7 @@ fn opaque_triangle_backfaces_follow_the_material_even_on_a_reflected_mesh() {
         .unwrap(),
     )));
     assert_eq!(
-        state.get(&world).unwrap().occluder_distance(ray, 1.0),
+        state.get(&world).unwrap().occluder_distance(ray, 1.0, None),
         Some(1.0)
     );
 }

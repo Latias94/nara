@@ -2,6 +2,7 @@ use std::f32::consts::{PI, TAU};
 
 use bevy_ecs::prelude::{Has, Mut, Query, Res, ResMut, World};
 use nara_app::{FixedTime, RenderTime};
+use nara_core::Vec2;
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::spatial::Transform2d;
 
@@ -103,11 +104,18 @@ pub(crate) fn restore_physics_transforms(world: &mut World) {
             let local = PhysicsPose2d::from_transform(&transform);
             let current = entry.pose.current;
             let authoritative = PhysicsPose2d::new(
-                if local.translation == visual.translation {
-                    current.translation
-                } else {
-                    local.translation
-                },
+                Vec2::new(
+                    if local.translation.x == visual.translation.x {
+                        current.translation.x
+                    } else {
+                        local.translation.x
+                    },
+                    if local.translation.y == visual.translation.y {
+                        current.translation.y
+                    } else {
+                        local.translation.y
+                    },
+                ),
                 if local.rotation == visual.rotation {
                     current.rotation
                 } else {

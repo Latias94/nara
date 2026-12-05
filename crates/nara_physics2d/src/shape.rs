@@ -76,7 +76,9 @@ impl ColliderShape2d {
                 SharedShape::polyline(vertices.iter().copied().map(native_vector).collect(), None)
             }
             Self::ConvexPolygon { points }
-                if points.len() >= 3 && points.iter().all(|point| point.is_finite()) =>
+                if points.len() >= 3
+                    && points.iter().all(|point| point.is_finite())
+                    && has_nondegenerate_triangle(points) =>
             {
                 let points: Vec<_> = points.iter().copied().map(native_vector).collect();
                 SharedShape::convex_hull(&points).ok_or(PhysicsError::InvalidCollider)?
@@ -86,4 +88,24 @@ impl ColliderShape2d {
         validate_local_shape(&shape)?;
         Ok(shape)
     }
+}
+
+fn has_nondegenerate_triangle(points: &[Vec2]) -> bool {
+    let Some((&first, rest)) = points.split_first() else {
+        return false;
+    };
+    let origin = first.as_dvec2();
+    let Some(second) = rest
+        .iter()
+        .map(|p| p.as_dvec2() - origin)
+        .find(|edge| edge.length_squared().is_finite() && edge.length_squared() > 0.0)
+    else {
+        return false;
+    };
+    let scale = second.length();
+    rest.iter().any(|p| {
+        let delta = p.as_dvec2() - origin;
+        let area2 = second.perp_dot(delta).abs();
+        area2.is_finite() && area2 > scale * 1e-9
+    })
 }

@@ -16,7 +16,7 @@ use nara_input::{
 #[cfg(feature = "physics")]
 use nara_physics3d::{PhysicsQueryFilter3d, PhysicsWorld3d};
 use nara_render_core::{
-    PresentedRay3d, RenderViewId, WorldPointer,
+    PresentedRay3d, RenderLayers, RenderViewId, WorldPointer,
     runtime_integration::{PresentedDepthPanels, WorldPointerHits3d},
 };
 use nara_window::{Window, WindowId};
@@ -71,6 +71,15 @@ impl RayPickQuery3d<'_, '_> {
     /// in entity order, then the collider when both hits belong to that entity.
     #[must_use]
     pub fn cast(&self, ray: Ray3d, options: RayPick3d) -> Option<RayPickHit3d> {
+        self.cast_with_layers(ray, options, None)
+    }
+
+    fn cast_with_layers(
+        &self,
+        ray: Ray3d,
+        options: RayPick3d,
+        layers: Option<RenderLayers>,
+    ) -> Option<RayPickHit3d> {
         if !options.max_distance.is_finite() || options.max_distance < 0.0 {
             return None;
         }
@@ -82,7 +91,7 @@ impl RayPickQuery3d<'_, '_> {
             .and_then(|filter| self.cast_collider(ray, options.max_distance, filter));
         let mesh = if options.meshes {
             let distance = collider.map_or(options.max_distance, |hit| hit.distance);
-            self.meshes.cast(ray, distance)
+            self.meshes.cast(ray, distance, layers)
         } else {
             None
         };
@@ -100,7 +109,7 @@ impl RayPickQuery3d<'_, '_> {
         }
     }
 
-    fn occluder_distance(&self, ray: PresentedRay3d) -> Option<f32> {
+    fn occluder_distance(&self, ray: PresentedRay3d, layers: Option<RenderLayers>) -> Option<f32> {
         let far = ray.far_distance.unwrap_or(f32::MAX);
         #[cfg(feature = "physics")]
         {
@@ -108,12 +117,12 @@ impl RayPickQuery3d<'_, '_> {
                 .cast_collider(ray.ray, far, PhysicsQueryFilter3d::default())
                 .map(|hit| hit.distance);
             self.meshes
-                .occluder_distance(ray.ray, solid.unwrap_or(far))
+                .occluder_distance(ray.ray, solid.unwrap_or(far), layers)
                 .or(solid)
         }
         #[cfg(not(feature = "physics"))]
         {
-            self.meshes.occluder_distance(ray.ray, far)
+            self.meshes.occluder_distance(ray.ray, far, layers)
         }
     }
 
@@ -237,27 +246,32 @@ struct StaleWindows(BTreeMap<WindowId, u64>);
 
 #[derive(SystemParam)]
 struct PresentedScene<'w, 's> {
-    cameras: Query<'w, 's, &'static RayPick3d>,
+    cameras: Query<'w, 's, (Option<&'static RayPick3d>, Option<&'static RenderLayers>)>,
     panels: Option<Res<'w, PresentedDepthPanels>>,
     query: RayPickQuery3d<'w, 's>,
 }
 
 impl PresentedScene<'_, '_> {
     fn intersections(&self, ray: PresentedRay3d) -> (Option<RayPickHit3d>, Option<f32>) {
-        let scene_hit = self.cameras.get(ray.camera).ok().and_then(|options| {
-            let mut options = *options;
+        let (pick_options, view_layers) = self
+            .cameras
+            .get(ray.camera)
+            .map(|(pick, layers)| (pick.copied(), layers.copied().unwrap_or_default()))
+            .unwrap_or((None, RenderLayers::DEFAULT));
+        let scene_hit = pick_options.and_then(|mut options| {
             if let Some(far) = ray.far_distance
                 && far < options.max_distance
             {
                 options.max_distance = far;
             }
-            self.query.cast(ray.ray, options)
+            self.query
+                .cast_with_layers(ray.ray, options, Some(view_layers))
         });
         let occluder_distance = self
             .panels
             .as_ref()
             .filter(|panels| panels.contains(ray.window, ray.frame_index, ray.view))
-            .and_then(|_| self.query.occluder_distance(ray));
+            .and_then(|_| self.query.occluder_distance(ray, Some(view_layers)));
         (scene_hit, occluder_distance)
     }
 }

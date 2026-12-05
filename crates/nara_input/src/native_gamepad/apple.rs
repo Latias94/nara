@@ -866,7 +866,7 @@ mod tests {
             info: DeviceInfo {
                 id,
                 name: "Controller".into(),
-                layout: super::GamepadLayout::Generic,
+                layout: crate::GamepadLayout::Generic,
                 supports_rumble: false,
             },
             input: InputState::default(),

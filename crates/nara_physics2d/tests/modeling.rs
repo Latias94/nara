@@ -5,7 +5,7 @@ use nara_core::Vec2;
 use nara_physics2d::{
     Collider2d, ExternalForceAtPoint2d, ExternalImpulseAtPoint2d, MassProperties2d,
     Physics2dPlugin, PhysicsError, PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d,
-    RigidBody2d, Velocity2d,
+    RigidBody2d, TopDownCharacter, Velocity2d,
 };
 use nara_scene::spatial::Transform2d;
 
@@ -110,4 +110,38 @@ fn mass_override_and_world_force_points_update_linear_and_angular_velocity() {
     let second = *app.world().get::<Velocity2d>(actor).unwrap();
     assert!((second.linear.x - first.linear.x - 0.02).abs() < 1.0e-4);
     assert!(second.angular < first.angular);
+}
+
+#[test]
+fn degenerate_convex_polygons_return_invalid_collider_without_panicking() {
+    let coincident = Collider2d::convex_polygon([Vec2::ZERO; 3]);
+    assert_eq!(
+        TopDownCharacter::new(coincident, 0.01).unwrap_err(),
+        PhysicsError::InvalidCollider
+    );
+
+    let collinear = Collider2d::convex_polygon([
+        Vec2::new(0.0, 0.0),
+        Vec2::new(1.0, 2.0),
+        Vec2::new(2.0, 4.0),
+    ]);
+    assert_eq!(
+        TopDownCharacter::new(collinear, 0.01).unwrap_err(),
+        PhysicsError::InvalidCollider
+    );
+
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn(Collider2d::convex_polygon([Vec2::ZERO; 3]))
+        .id();
+    app.step_fixed(Duration::from_millis(10)).unwrap();
+    assert!(
+        app.world()
+            .resource::<PhysicsWorld2d>()
+            .body_pose(entity)
+            .is_none()
+    );
 }

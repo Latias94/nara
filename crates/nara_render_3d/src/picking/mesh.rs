@@ -2,11 +2,12 @@ use std::cell::RefCell;
 
 use nara_asset::model::{Indices, MaterialAlphaMode, MeshAsset, MeshTopology};
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
-use nara_ecs::{Component, Entity, Local, Query, SystemParam, With};
+use nara_ecs::{Component, Entity, Local, Query, SystemParam, With, bevy_ecs::query::Has};
+use nara_render_core::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use super::RayPickHit3d;
-use crate::{Mesh3d, StandardMaterial};
+use crate::{Mesh3d, StandardMaterial, lod::LodCulled3d};
 
 /// Opts a visible [`Mesh3d`] into ray picking using its propagated world transform.
 ///
@@ -29,6 +30,8 @@ type MeshInstance = (
     &'static GlobalTransform3d,
     &'static InheritedVisibility,
     Option<&'static StandardMaterial>,
+    Option<&'static RenderLayers>,
+    Has<LodCulled3d>,
 );
 
 #[derive(SystemParam)]
@@ -52,34 +55,62 @@ struct Candidate {
 
 impl MeshPicker<'_, '_> {
     /// Uses an inclusive limit and orders equal reported distances by entity.
-    pub(super) fn cast(&self, ray: Ray3d, max_distance: f32) -> Option<RayPickHit3d> {
+    pub(super) fn cast(
+        &self,
+        ray: Ray3d,
+        max_distance: f32,
+        layers: Option<RenderLayers>,
+    ) -> Option<RayPickHit3d> {
         let meshes = self.pickable.iter().filter_map(|(entity, precision)| {
-            let (_, mesh, global, visibility, _) = self.meshes.get(entity).ok()?;
+            let (_, mesh, global, visibility, _, mesh_layers, lod_culled) =
+                self.meshes.get(entity).ok()?;
+            if !visibility.get()
+                || lod_culled
+                || layers.is_some_and(|view_layers| {
+                    !mesh_layers
+                        .copied()
+                        .unwrap_or_default()
+                        .intersects(view_layers)
+                })
+            {
+                return None;
+            }
             let surface = match precision {
                 Pickable3d::Bounds => Surface::Bounds,
                 Pickable3d::Triangles => Surface::Triangles { double_sided: true },
             };
-            visibility.get().then_some((entity, mesh, global, surface))
+            Some((entity, mesh, global, surface))
         });
         self.closest(ray, max_distance, meshes)
     }
 
     /// Tests opaque bind-pose triangles with the material's face culling, including the default
     /// material used by the renderer for a bare mesh. Gameplay bounds may enclose empty space.
-    pub(super) fn occluder_distance(&self, ray: Ray3d, max_distance: f32) -> Option<f32> {
-        let meshes =
-            self.meshes
-                .iter()
-                .filter_map(|(entity, mesh, global, visibility, material)| {
-                    let material = material.map(|material| material.0.descriptor());
-                    if !visibility.get()
-                        || material.is_some_and(|desc| desc.alpha_mode != MaterialAlphaMode::Opaque)
-                    {
-                        return None;
-                    }
-                    let double_sided = material.is_some_and(|desc| desc.double_sided);
-                    Some((entity, mesh, global, Surface::Triangles { double_sided }))
-                });
+    pub(super) fn occluder_distance(
+        &self,
+        ray: Ray3d,
+        max_distance: f32,
+        layers: Option<RenderLayers>,
+    ) -> Option<f32> {
+        let meshes = self.meshes.iter().filter_map(
+            |(entity, mesh, global, visibility, material, mesh_layers, lod_culled)| {
+                let material = material.map(|material| material.0.descriptor());
+                if !visibility.get()
+                    || lod_culled
+                    || layers.is_some_and(|view_layers| {
+                        !mesh_layers
+                            .copied()
+                            .unwrap_or_default()
+                            .intersects(view_layers)
+                    })
+                    || material.is_some_and(|desc| desc.alpha_mode != MaterialAlphaMode::Opaque)
+                {
+                    return None;
+                }
+                let double_sided = material.is_some_and(|desc| desc.double_sided);
+                Some((entity, mesh, global, Surface::Triangles { double_sided }))
+            },
+        );
         self.closest(ray, max_distance, meshes)
             .map(|hit| hit.distance)
     }
@@ -127,7 +158,7 @@ impl MeshPicker<'_, '_> {
             if candidate.entry > limit {
                 break;
             }
-            let Ok((_, mesh, global, _, _)) = self.meshes.get(candidate.entity) else {
+            let Ok((_, mesh, global, _, _, _, _)) = self.meshes.get(candidate.entity) else {
                 continue;
             };
             let Some(hit) = cast_mesh(

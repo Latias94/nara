@@ -37,7 +37,7 @@ pub(super) struct MotorInput {
     motor: &'static CharacterMotor3d,
     result: &'static mut CharacterState3d,
     transform: &'static mut Transform3d,
-    kind: &'static RigidBody3d,
+    kind: Option<&'static RigidBody3d>,
     groups: Option<&'static CollisionGroups3d>,
     parented: Has<ChildOf>,
     controller: Option<&'static CharacterController3d>,
@@ -57,7 +57,7 @@ pub(super) fn drive_characters(
             continue;
         };
         let base = PhysicsPose3d::from_transform(&input.transform);
-        let movement = if input.parented || *input.kind != RigidBody3d::Kinematic {
+        let movement = if input.parented || input.kind != Some(&RigidBody3d::Kinematic) {
             Err(PhysicsError::InvalidCharacterBody)
         } else {
             let displacement = input.motor.velocity * time.delta().as_secs_f32();

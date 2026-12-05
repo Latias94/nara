@@ -202,3 +202,35 @@ fn billboards_follow_the_current_primary_camera_and_keep_position_and_scale() {
     assert_eq!(matrix(&app, sphere).z_axis.truncate(), Vec3::NEG_Z);
     assert_eq!(matrix(&app, cylinder).z_axis.truncate(), Vec3::NEG_Z);
 }
+
+#[test]
+fn temporarily_disabling_world_ui_entity_preserves_mounted_document() {
+    use nara_ecs::bevy_ecs::entity_disabling::Disabled;
+
+    let mut app = app();
+    let (id, panel) = mount(&mut app);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform3d::IDENTITY, panel))
+        .id();
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().non_send::<Ui>().world_ui_id(entity), Some(id));
+    assert!(app.world().non_send::<Ui>().document(id).is_some());
+
+    app.world_mut().unwrap().entity_mut(entity).insert(Disabled);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        app.world().non_send::<Ui>().document(id).is_some(),
+        "disabling an entity must not unmount its WorldUi3d document"
+    );
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<Disabled>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().non_send::<Ui>().world_ui_id(entity), Some(id));
+    assert!(app.world().non_send::<Ui>().document(id).is_some());
+}

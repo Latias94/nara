@@ -204,3 +204,30 @@ fn a_disabled_body_keeps_its_committed_pose_when_reenabled() {
     app.step_fixed(half_step * 2).unwrap();
     assert_eq!(authoritative(&app, actor), committed);
 }
+
+#[test]
+fn editing_one_axis_preserves_authoritative_other_axes_across_interpolation() {
+    let half_step = Duration::from_millis(5);
+    let mut app = app(half_step);
+    let actor = body(&mut app, Vec3::X * 2.0);
+    app.update_with_delta(half_step * 5).unwrap();
+    let committed = authoritative(&app, actor);
+    assert_ne!(visual(&app, actor).x, committed.x);
+
+    // Modify only Y on the interpolated transform; X/Z must stay authoritative.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(actor)
+        .unwrap()
+        .translation
+        .y = 3.0;
+    app.step_fixed(half_step * 2).unwrap();
+    let next = authoritative(&app, actor);
+    assert!(
+        (next.x - (committed.x + 0.02)).abs() < 1.0e-4,
+        "expected authoritative x to continue from {}, got {}",
+        committed.x,
+        next.x
+    );
+    assert!((next.y - 3.0).abs() < 1.0e-4);
+}

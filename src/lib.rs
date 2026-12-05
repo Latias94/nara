@@ -345,6 +345,25 @@ pub mod prelude {
         },
         components::{AnimationSource, SpriteAnimatorSource, TilemapSource},
     };
+    #[cfg(all(
+        feature = "runtime-ui",
+        not(any(
+            feature = "runtime-2d",
+            feature = "presentation-ui",
+            feature = "render-wgpu"
+        ))
+    ))]
+    pub use nara_ui::Extent2d;
+    #[cfg(all(
+        feature = "runtime-ui",
+        not(any(
+            feature = "runtime-2d",
+            feature = "render-3d",
+            feature = "presentation-ui",
+            feature = "render-wgpu"
+        ))
+    ))]
+    pub use nara_ui::RenderLayers;
     #[cfg(feature = "debug-hud")]
     pub use nara_ui::UiDebugHudPlugin;
     #[cfg(feature = "runtime-ui")]

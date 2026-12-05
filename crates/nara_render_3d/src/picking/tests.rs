@@ -421,3 +421,34 @@ fn panel_depth_uses_the_nearest_mesh_or_solid_and_gameplay_can_pick_a_sensor() {
     assert_eq!(fixture.hits().get(0).unwrap().1, None);
     assert_eq!(fixture.hits().occluder_distance(0), Some(0.375));
 }
+
+#[test]
+fn picking_and_panel_occlusion_respect_camera_render_layers_and_lod_culling() {
+    use crate::lod::LodCulled3d;
+    use nara_render_core::RenderLayers;
+
+    let mut fixture = Fixture::new();
+    fixture.present_depth_panel();
+
+    // Put mesh on layer 1 while camera views default layer 0: must neither pick nor occlude.
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .entity_mut(fixture.mesh)
+        .insert(RenderLayers::layer(1));
+    fixture.send(true, [pointer_move(CENTER)]);
+    assert_eq!(fixture.hits().get(0).unwrap().1, None);
+    assert_eq!(fixture.hits().occluder_distance(0), None);
+
+    // Put mesh back on layer 0 but mark it LodCulled3d: still neither picked nor occluding.
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .entity_mut(fixture.mesh)
+        .insert((RenderLayers::layer(0), LodCulled3d));
+    fixture.send(true, [pointer_move(CENTER)]);
+    assert_eq!(fixture.hits().get(0).unwrap().1, None);
+    assert_eq!(fixture.hits().occluder_distance(0), None);
+}

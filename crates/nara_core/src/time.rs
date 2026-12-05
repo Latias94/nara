@@ -48,7 +48,7 @@ impl Timer {
     #[must_use]
     pub fn from_seconds(seconds: f32, mode: TimerMode) -> Self {
         let duration = if seconds.is_finite() && seconds > 0.0 {
-            Duration::from_secs_f32(seconds)
+            Duration::try_from_secs_f32(seconds).unwrap_or(Duration::MAX)
         } else {
             Duration::ZERO
         };
@@ -175,9 +175,21 @@ impl Timer {
     }
 
     pub fn set_mode(&mut self, mode: TimerMode) {
-        if self.mode != TimerMode::Repeating && mode == TimerMode::Repeating && self.finished {
-            self.elapsed = Duration::ZERO;
-            self.finished = false;
+        if self.mode != mode {
+            match mode {
+                TimerMode::Repeating if self.finished => {
+                    self.elapsed = Duration::ZERO;
+                    self.finished = false;
+                }
+                TimerMode::Once => {
+                    self.finished = self.elapsed >= self.duration;
+                    if self.finished {
+                        self.elapsed = self.duration;
+                    }
+                }
+                TimerMode::Repeating => {}
+            }
+            self.times_finished_this_tick = 0;
         }
         self.mode = mode;
     }
@@ -331,5 +343,23 @@ mod tests {
         assert_eq!(watch.elapsed(), Duration::from_secs(1));
         watch.reset();
         assert_eq!(watch.elapsed(), Duration::ZERO);
+    }
+
+    #[test]
+    fn switching_repeating_timer_to_once_after_rollover_continues_remaining_duration() {
+        let mut timer = Timer::from_seconds(1.0, TimerMode::Repeating);
+        timer.tick(Duration::from_millis(1200));
+        assert!(timer.finished());
+        assert_eq!(timer.elapsed(), Duration::from_millis(200));
+
+        timer.set_mode(TimerMode::Once);
+        assert!(!timer.finished());
+        assert_eq!(timer.remaining(), Duration::from_millis(800));
+        timer.tick(Duration::from_millis(800));
+        assert!(timer.finished());
+        assert!(timer.just_finished());
+
+        let max_timer = Timer::from_seconds(f32::MAX, TimerMode::Once);
+        assert_eq!(max_timer.duration(), Duration::MAX);
     }
 }

@@ -43,6 +43,23 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
             (gamepad && tree.focused_for_seat(SeatId(self.seat.get())).is_some())
                 || (self.seats.pointer_seat(id) == Some(self.seat) && tree.focused().is_some())
         };
+        let screen_eligible = |id: UiId| {
+            eligible(id)
+                && surfaces.get(&id).is_some_and(|surface| {
+                    surface
+                        .route_owner
+                        .is_some_and(|(owner, _)| owner == self.window)
+                })
+        };
+        if let Some(modal_screen) = self.screens.iter().copied().find(|&id| {
+            screen_eligible(id)
+                && surfaces
+                    .get(&id)
+                    .is_some_and(Surface::has_interactive_modal)
+        }) {
+            targets.push(modal_screen);
+            return;
+        }
         if let Some(frame) = self.world_frame
             && let Some(id) = surfaces.iter().rev().find_map(|(&id, surface)| {
                 let view = surface.world_focus_view(self.window)?;
@@ -57,14 +74,12 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
             targets.push(id);
             return;
         }
-        targets.extend(self.screens.iter().copied().filter(|&id| {
-            eligible(id)
-                && surfaces.get(&id).is_some_and(|surface| {
-                    surface
-                        .route_owner
-                        .is_some_and(|(owner, _)| owner == self.window)
-                })
-        }));
+        targets.extend(
+            self.screens
+                .iter()
+                .copied()
+                .filter(|&id| screen_eligible(id)),
+        );
         if let Some(index) = targets.iter().position(|&id| {
             surfaces
                 .get(&id)
@@ -92,6 +107,7 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
                 restore_window_focus(output, id, surface);
             }
             let seat = SeatId(self.seat.get());
+            let binding_generation = surface.binding_generation;
             let result = if gamepad.is_some()
                 && seat != SeatId::PRIMARY
                 && let InputEvent::KeyDown { stroke, .. } = &event
@@ -100,10 +116,16 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
                 let result = surface
                     .document
                     .page_gamepad_focus(seat, stroke.modifiers.shift);
-                output.drain(id, &mut surface.document, gamepad);
+                output.drain(id, &mut surface.document, binding_generation, gamepad);
                 result
             } else {
-                output.dispatch(id, &mut surface.document, event.clone(), gamepad)
+                output.dispatch(
+                    id,
+                    &mut surface.document,
+                    binding_generation,
+                    event.clone(),
+                    gamepad,
+                )
             };
             if let Some(view) = world_view
                 && surface.document.tree().focused().is_some()
@@ -125,9 +147,11 @@ pub(super) fn restore_window_focus(output: &mut Output, id: UiId, surface: &mut 
         .tree()
         .window_has_focus(surface.document.root())
     {
+        let binding_generation = surface.binding_generation;
         output.dispatch(
             id,
             &mut surface.document,
+            binding_generation,
             InputEvent::WindowFocus(true),
             None,
         );
