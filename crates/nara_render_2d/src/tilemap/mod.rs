@@ -11,6 +11,7 @@ use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 use nara_render_core::image::ImageAsset;
+use nara_scene::spatial::{GlobalTransform2d, Transform2d};
 
 #[cfg(feature = "tilemap-source-hydration")]
 pub use hydration::{TilemapSourceHydrationPlugin, TilemapSourceHydrationSet};
@@ -75,6 +76,25 @@ impl TileChunkCoord {
 pub struct TileCell {
     pub tile: TileIndex,
     pub color: Color,
+    /// Mirrors the tile's texture horizontally before rotation.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub flip_x: bool,
+    /// Mirrors the tile's texture vertically before rotation.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub flip_y: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rotation: TileRotation,
+}
+
+/// Counterclockwise orientation in the map plane, within the same cell footprint.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TileRotation {
+    #[default]
+    None,
+    Ccw90,
+    Ccw180,
+    Ccw270,
 }
 
 impl TileCell {
@@ -83,12 +103,28 @@ impl TileCell {
         Self {
             tile,
             color: Color::WHITE,
+            flip_x: false,
+            flip_y: false,
+            rotation: TileRotation::None,
         }
     }
 
     #[must_use]
     pub const fn with_color(mut self, color: Color) -> Self {
         self.color = color;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_flip(mut self, flip_x: bool, flip_y: bool) -> Self {
+        self.flip_x = flip_x;
+        self.flip_y = flip_y;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_rotation(mut self, rotation: TileRotation) -> Self {
+        self.rotation = rotation;
         self
     }
 }
@@ -261,6 +297,7 @@ struct TileChunkState {
 }
 
 #[derive(Debug, Clone, Component)]
+#[require(Transform2d)]
 pub struct Tilemap {
     pub tileset: Option<Handle<TileSet>>,
     #[cfg(feature = "tilemap-source-hydration")]
@@ -343,6 +380,36 @@ impl Tilemap {
     pub fn with_y_sort_anchor(mut self, anchor: Vec2) -> Self {
         self.y_sort_anchor = Some(anchor);
         self
+    }
+
+    /// Finds the grid cell containing a world point. Cells include their lower edges and
+    /// exclude their upper edges in map-local space, including at negative coordinates.
+    #[must_use]
+    pub fn world_to_tile(&self, world_pos: Vec2, global: &GlobalTransform2d) -> Option<TileCoord> {
+        let affine = global.affine();
+        let determinant = affine.matrix2.determinant();
+        if !self.valid_tile_size() || !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let local = affine.inverse().transform_point2(world_pos);
+        let cell = (local.as_dvec2() / self.tile_size.as_dvec2()).floor();
+        let in_range = |value: f64| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value);
+        (in_range(cell.x) && in_range(cell.y)).then(|| TileCoord::new(cell.x as i32, cell.y as i32))
+    }
+
+    /// Returns the center of a grid cell in world space, including unoccupied cells.
+    #[must_use]
+    pub fn tile_to_world(&self, coord: TileCoord, global: &GlobalTransform2d) -> Option<Vec2> {
+        let world = global.transform_point(self.local_tile_center(coord));
+        (self.valid_tile_size() && world.is_finite()).then_some(world)
+    }
+
+    pub(crate) fn local_tile_center(&self, coord: TileCoord) -> Vec2 {
+        Vec2::new(coord.x as f32 + 0.5, coord.y as f32 + 0.5) * self.tile_size
+    }
+
+    fn valid_tile_size(&self) -> bool {
+        self.tile_size.is_finite() && self.tile_size.cmpgt(Vec2::ZERO).all()
     }
 
     pub fn set_cell(&mut self, coord: TileCoord, cell: TileCell) -> Option<TileCell> {

@@ -6,13 +6,12 @@ use nara_render_core::{
     ExtractedView, MAX_VIEWS_PER_TARGET, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
 };
 
-use crate::lighting::{LightingSnapshot2d, MAX_LIGHT_OCCLUDERS, MAX_POINT_LIGHTS};
+use crate::lighting::{LightingSnapshot2d, MAX_LIGHT_OCCLUDERS, MAX_LIGHTS};
 
 use super::{RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError};
 use nara_render_core::gpu::premultiplied_clear_color;
-use nara_render_core::shader::builtin::LIGHTING_2D;
 
-const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(super) const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LABEL: &str = "nara_2d_lighting";
 const UNIFORM_BYTES: u64 = size_of::<LightingUniform>() as u64;
 // Leave room for several full destinations and multiple captures of a view.
@@ -70,14 +69,31 @@ impl LightPass2d {
         source: RenderTargetView<'_>,
         lighting: &LightingSnapshot2d,
     ) -> Result<(), WgpuRenderError> {
+        self.execute_layers(context, view, source, None, lighting)
+    }
+
+    pub(super) fn execute_layers(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+        source: RenderTargetView<'_>,
+        unlit: Option<RenderTargetView<'_>>,
+        lighting: &LightingSnapshot2d,
+    ) -> Result<(), WgpuRenderError> {
         let mapping = view.mapping_2d().ok_or(WgpuRenderError::InvalidTarget(
             "2D lighting requires a 2D view",
         ))?;
         let target = context.target;
-        if source.format != SOURCE_FORMAT
-            || source.extent != target.extent
-            || source.view.texture() == target.view.texture()
-            || source.view.texture().sample_count() != 1
+        let valid_source = |source: RenderTargetView<'_>| {
+            source.format == SOURCE_FORMAT
+                && source.extent == target.extent
+                && source.view.texture() != target.view.texture()
+                && source.view.texture().sample_count() == 1
+        };
+        if !valid_source(source)
+            || unlit.is_some_and(|unlit| {
+                !valid_source(unlit) || unlit.view.texture() == source.view.texture()
+            })
             || target.view.texture().sample_count() != 1
         {
             return Err(WgpuRenderError::InvalidTarget(
@@ -108,11 +124,16 @@ impl LightPass2d {
         let (pipeline, layout) = self
             .pipelines
             .get_or_insert_with(|| Pipelines::new(context.device))
-            .get(target.format)?;
+            .get(target.format, unlit.is_some())?;
         let data = LightingUniform::capture(view.viewport, mapping, lighting);
-        let binding = self
-            .bindings
-            .bind(context, view.id, data, source.view, &layout)?;
+        let binding = self.bindings.bind(
+            context,
+            view.id,
+            data,
+            source.view,
+            unlit.map(|target| target.view),
+            &layout,
+        )?;
         let load = match view.load {
             ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
             ViewLoadOp::Load => wgpu::LoadOp::Load,
@@ -153,6 +174,7 @@ struct CachedUniform {
 struct CachedBinding {
     view: RenderViewId,
     source: wgpu::TextureView,
+    unlit: Option<wgpu::TextureView>,
     layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
     group: wgpu::BindGroup,
@@ -166,6 +188,7 @@ impl Bindings {
         view: RenderViewId,
         data: LightingUniform,
         source: &wgpu::TextureView,
+        unlit: Option<&wgpu::TextureView>,
         layout: &wgpu::BindGroupLayout,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let Some(uniform) = self.uniform(context, view, data)? else {
@@ -174,7 +197,13 @@ impl Bindings {
                 wgpu::BufferUsages::UNIFORM,
                 bytemuck::bytes_of(&data),
             )?;
-            return Ok(create_binding(context.device, source, layout, &uniform));
+            return Ok(create_binding(
+                context.device,
+                source,
+                unlit,
+                layout,
+                &uniform,
+            ));
         };
         let previous = self
             .groups
@@ -182,6 +211,7 @@ impl Bindings {
             .rposition(|entry| {
                 entry.view == view
                     && entry.source == *source
+                    && entry.unlit.as_ref() == unlit
                     && entry.layout == *layout
                     && entry.uniform == uniform
             })
@@ -190,10 +220,11 @@ impl Bindings {
             if self.groups.len() == MAX_CACHE_ENTRIES {
                 self.groups.pop_front();
             }
-            let group = create_binding(context.device, source, layout, &uniform);
+            let group = create_binding(context.device, source, unlit, layout, &uniform);
             CachedBinding {
                 view,
                 source: source.clone(),
+                unlit: unlit.cloned(),
                 layout: layout.clone(),
                 uniform,
                 group,
@@ -274,6 +305,7 @@ impl Bindings {
 fn create_binding(
     device: &wgpu::Device,
     source: &wgpu::TextureView,
+    unlit: Option<&wgpu::TextureView>,
     layout: &wgpu::BindGroupLayout,
     uniform: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
@@ -293,14 +325,18 @@ fn create_binding(
                     size: wgpu::BufferSize::new(UNIFORM_BYTES),
                 }),
             },
-        ],
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(unlit.unwrap_or(source)),
+            },
+        ][..2 + usize::from(unlit.is_some())],
     })
 }
 
 struct Pipelines {
     device: wgpu::Device,
     shader: wgpu::ShaderModule,
-    cache: RenderPipelineCache<wgpu::TextureFormat, wgpu::BindGroupLayout>,
+    cache: RenderPipelineCache<(wgpu::TextureFormat, bool), wgpu::BindGroupLayout>,
     use_index: u64,
 }
 
@@ -310,7 +346,7 @@ impl Pipelines {
             device: device.clone(),
             shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(LABEL),
-                source: wgpu::ShaderSource::Wgsl(LIGHTING_2D.into()),
+                source: wgpu::ShaderSource::Wgsl(include_str!("lighting.wgsl").into()),
             }),
             cache: RenderPipelineCache::new(device, 8),
             use_index: 0,
@@ -320,10 +356,11 @@ impl Pipelines {
     fn get(
         &mut self,
         format: wgpu::TextureFormat,
+        mixed: bool,
     ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroupLayout), WgpuRenderError> {
         self.use_index = self.use_index.saturating_add(1);
         self.cache
-            .get_or_try_create(format, self.use_index, |device| {
+            .get_or_try_create((format, mixed), self.use_index, |device| {
                 let shader = &self.shader;
                 let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(LABEL),
@@ -339,7 +376,7 @@ impl Pipelines {
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: shader,
-                        entry_point: Some("fs_main"),
+                        entry_point: Some(if mixed { "fs_mixed" } else { "fs_main" }),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
@@ -358,12 +395,13 @@ impl Pipelines {
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct PointLightUniform {
+struct LightUniform {
     position: [f32; 2],
     radius: f32,
     occluder_mask: u32,
     radiance: [f32; 3],
     _padding: f32,
+    cone: [f32; 4],
 }
 
 #[repr(C, align(16))]
@@ -373,7 +411,7 @@ struct LightingUniform {
     viewport: [f32; 4],
     ambient: [f32; 3],
     light_count: u32,
-    point_lights: [PointLightUniform; MAX_POINT_LIGHTS],
+    lights: [LightUniform; MAX_LIGHTS],
     occluders: [[f32; 4]; MAX_LIGHT_OCCLUDERS],
 }
 
@@ -395,7 +433,7 @@ impl LightingUniform {
                 viewport.physical_height as f32,
             ],
             ambient: lighting.ambient().to_array(),
-            light_count: lighting.point_lights().len() as u32,
+            light_count: (lighting.point_lights().len() + lighting.spot_lights().len()) as u32,
             ..Self::zeroed()
         };
         for (entry, &occluder) in data.occluders.iter_mut().zip(lighting.occluders()) {
@@ -406,19 +444,33 @@ impl LightingUniform {
                 occluder.max.y,
             ];
         }
-        for (entry, &light) in data.point_lights.iter_mut().zip(lighting.point_lights()) {
+        let point_lights = lighting
+            .point_lights()
+            .iter()
+            .map(|&light| (light, [0.0; 4]));
+        let spot_lights = lighting.spot_lights().iter().map(|spot| {
+            let cone = [
+                spot.direction.x,
+                spot.direction.y,
+                spot.inner_cos,
+                spot.outer_cos,
+            ];
+            (spot.light, cone)
+        });
+        for (entry, (light, cone)) in data.lights.iter_mut().zip(point_lights.chain(spot_lights)) {
             let mut occluder_mask = 0;
             for (index, &occluder) in lighting.occluders().iter().enumerate() {
                 if occluder.overlaps_light(light) {
                     occluder_mask |= 1 << index;
                 }
             }
-            *entry = PointLightUniform {
+            *entry = LightUniform {
                 position: light.position.to_array(),
                 radius: light.radius,
                 occluder_mask,
                 radiance: light.radiance.to_array(),
                 _padding: 0.0,
+                cone,
             };
         }
         data

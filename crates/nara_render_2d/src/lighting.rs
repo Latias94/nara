@@ -4,11 +4,18 @@ use std::sync::Arc;
 
 use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::{Component, Entity, Resource, World};
+use nara_render_core::{ExtractedView, RenderLayers, ViewMapping2d};
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility, Transform2d};
 
-pub(crate) const MAX_POINT_LIGHTS: usize = 16;
+use crate::camera::CameraLayers2d;
+
+pub(crate) const MAX_LIGHTS: usize = 16;
 pub(crate) const MAX_LIGHT_OCCLUDERS: usize = 32;
 const MAX_HDR_CHANNEL: f32 = 65_504.0;
+
+/// Keeps an entity's 2D draw colors independent of ambient light, local lights, and shadows.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Component)]
+pub struct Unlit2d;
 
 /// An omnidirectional light centered on the entity's propagated 2D position.
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
@@ -52,6 +59,68 @@ impl PointLight2d {
     }
 }
 
+/// A cone of light aimed along a local direction, with soft falloff between its half-angles.
+#[derive(Debug, Clone, Copy, PartialEq, Component)]
+#[require(Transform2d)]
+pub struct SpotLight2d {
+    /// Linear RGB tint. The alpha channel is ignored.
+    pub color: Color,
+    pub intensity: f32,
+    /// Positive world-space radius, independent of entity scale.
+    pub radius: f32,
+    /// Inner half-angle in radians, in `0.0..=outer_angle`.
+    pub inner_angle: f32,
+    /// Outer half-angle in radians, greater than zero and at most π.
+    pub outer_angle: f32,
+    /// Local direction, transformed and normalized in world space.
+    pub direction: Vec2,
+    pub enabled: bool,
+}
+
+impl Default for SpotLight2d {
+    fn default() -> Self {
+        Self {
+            color: Color::WHITE,
+            intensity: 1.0,
+            radius: 128.0,
+            inner_angle: std::f32::consts::FRAC_PI_6,
+            outer_angle: std::f32::consts::FRAC_PI_4,
+            direction: Vec2::X,
+            enabled: true,
+        }
+    }
+}
+
+impl SpotLight2d {
+    fn capture(self, transform: &GlobalTransform2d) -> Option<ExtractedSpotLight2d> {
+        if !self.enabled
+            || !(0.0..=std::f32::consts::PI).contains(&self.outer_angle)
+            || self.outer_angle == 0.0
+            || !(0.0..=self.outer_angle).contains(&self.inner_angle)
+        {
+            return None;
+        }
+        let direction = transform
+            .affine()
+            .transform_vector2(self.direction)
+            .as_dvec2()
+            .try_normalize()?
+            .as_vec2();
+        let light = PointLight2d {
+            color: self.color,
+            intensity: self.intensity,
+            radius: self.radius,
+        }
+        .capture(transform.translation())?;
+        Some(ExtractedSpotLight2d {
+            light,
+            direction,
+            inner_cos: self.inner_angle.cos(),
+            outer_cos: self.outer_angle.cos(),
+        })
+    }
+}
+
 /// A hard shadow blocker centered on the entity's propagated 2D position.
 ///
 /// The blocker is the world-space axis-aligned bounding box of the transformed local rectangle.
@@ -89,7 +158,7 @@ impl LightOccluder2d {
 /// Global illumination settings for 2D views.
 #[derive(Debug, Clone, Copy, PartialEq, Resource)]
 pub struct Lighting2d {
-    /// Linear RGB multiplier before point lights are added. White is neutral. Alpha is ignored.
+    /// Linear RGB multiplier before local lights are added. White is neutral. Alpha is ignored.
     pub ambient: Color,
 }
 
@@ -107,6 +176,15 @@ pub struct ExtractedPointLight2d {
     pub position: Vec2,
     pub radius: f32,
     pub radiance: Vec3,
+}
+
+/// A spotlight captured with its world-space direction and angular falloff bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExtractedSpotLight2d {
+    pub light: ExtractedPointLight2d,
+    pub direction: Vec2,
+    pub inner_cos: f32,
+    pub outer_cos: f32,
 }
 
 /// The world-space bounds of a captured shadow blocker.
@@ -134,6 +212,7 @@ pub struct LightingSnapshot2d(Arc<LightingData>);
 struct LightingData {
     ambient: Vec3,
     point_lights: Vec<ExtractedPointLight2d>,
+    spot_lights: Vec<ExtractedSpotLight2d>,
     occluders: Vec<ExtractedLightOccluder2d>,
 }
 
@@ -149,72 +228,221 @@ impl LightingSnapshot2d {
     }
 
     #[must_use]
+    pub fn spot_lights(&self) -> &[ExtractedSpotLight2d] {
+        &self.0.spot_lights
+    }
+
+    #[must_use]
     pub fn occluders(&self) -> &[ExtractedLightOccluder2d] {
         &self.0.occluders
     }
 }
 
-/// Captures visible lights and relevant blockers using the world's propagated 2D spatial state.
+/// Captures illumination for the default render layer using the completed 2D spatial state.
 ///
-/// Keeps up to 16 lights and 32 blockers, each in ascending entity ID order within this world.
-/// Blockers must overlap a captured light's influence circle. Invalid lights and blockers are
-/// skipped, and nonfinite ambient RGB uses white. Neutral ambient with no lights returns `None`.
+/// Keeps up to 16 local lights and 32 relevant blockers in ascending entity ID order. Neutral
+/// ambient with an empty light list returns `None`.
 #[must_use]
 pub fn capture_lighting_2d(world: &World) -> Option<LightingSnapshot2d> {
-    let ambient = world
-        .get_resource::<Lighting2d>()
-        .and_then(|settings| nonnegative_rgb(settings.ambient))
-        .map_or(Vec3::ONE, |rgb| rgb.min(Vec3::splat(MAX_HDR_CHANNEL)));
+    LightingSources::capture(world).select(None, RenderLayers::DEFAULT)
+}
 
-    let mut point_lights = Vec::new();
-    if let Some(mut query) = world.try_query::<(
-        Entity,
-        &PointLight2d,
-        &GlobalTransform2d,
-        &InheritedVisibility,
-    )>() {
-        for (entity, light, transform, visibility) in query.iter(world) {
-            if visibility.get()
-                && let Some(light) = light.capture(transform.translation())
-            {
-                insert_bounded(&mut point_lights, entity, light, MAX_POINT_LIGHTS);
-            }
+/// Captures illumination for a 2D view. Lights sharing its render layers compete for 16 slots,
+/// ordered by viewport overlap and then center distance minus radius. Blockers share the
+/// view's layers and must overlap a selected light's influence circle.
+#[must_use]
+pub fn capture_view_lighting_2d(world: &World, view: &ExtractedView) -> Option<LightingSnapshot2d> {
+    LightingSources::capture(world).for_view(world, view)
+}
+
+pub(crate) struct LightingSources {
+    ambient: Vec3,
+    lights: Vec<LightSource<LocalLight>>,
+    occluders: Vec<LightSource<ExtractedLightOccluder2d>>,
+}
+
+struct LightSource<T> {
+    entity: Entity,
+    layers: RenderLayers,
+    value: T,
+}
+
+#[derive(Clone, Copy)]
+enum LocalLight {
+    Point(ExtractedPointLight2d),
+    Spot(ExtractedSpotLight2d),
+}
+
+impl LocalLight {
+    fn influence(self) -> ExtractedPointLight2d {
+        match self {
+            Self::Point(light) => light,
+            Self::Spot(spot) => spot.light,
         }
     }
-    if point_lights.is_empty() && ambient == Vec3::ONE {
-        return None;
-    }
-    let point_lights: Vec<_> = point_lights.into_iter().map(|(_, light)| light).collect();
+}
 
-    let mut occluders = Vec::new();
-    if !point_lights.is_empty()
-        && let Some(mut query) = world.try_query::<(
-            Entity,
-            &LightOccluder2d,
-            &GlobalTransform2d,
-            &InheritedVisibility,
-        )>()
-    {
-        for (entity, occluder, transform, visibility) in query.iter(world) {
-            if visibility.get()
-                && let Some(occluder) = occluder.capture(transform)
-                && point_lights
+impl LightingSources {
+    pub(crate) fn capture(world: &World) -> Self {
+        let ambient = world
+            .get_resource::<Lighting2d>()
+            .and_then(|settings| nonnegative_rgb(settings.ambient))
+            .map_or(Vec3::ONE, |rgb| rgb.min(Vec3::splat(MAX_HDR_CHANNEL)));
+        let mut lights = Vec::new();
+        lights.extend(capture_sources::<PointLight2d, _>(
+            world,
+            |light, transform| {
+                light
+                    .capture(transform.translation())
+                    .map(LocalLight::Point)
+            },
+        ));
+        lights.extend(capture_sources::<SpotLight2d, _>(
+            world,
+            |light, transform| light.capture(transform).map(LocalLight::Spot),
+        ));
+        let occluders = if lights.is_empty() {
+            Vec::new()
+        } else {
+            capture_sources::<LightOccluder2d, _>(world, |blocker, transform| {
+                blocker.capture(transform)
+            })
+        };
+        Self {
+            ambient,
+            lights,
+            occluders,
+        }
+    }
+
+    pub(crate) fn for_view(
+        &self,
+        world: &World,
+        view: &ExtractedView,
+    ) -> Option<LightingSnapshot2d> {
+        let mapping = view.mapping_2d()?;
+        let layers = CameraLayers2d::for_view(world.get_resource(), view, |entity| {
+            world.get::<RenderLayers>(entity).copied()
+        });
+        self.select(Some(mapping), layers)
+    }
+
+    fn select(
+        &self,
+        mapping: Option<ViewMapping2d>,
+        layers: RenderLayers,
+    ) -> Option<LightingSnapshot2d> {
+        let mut lights = Vec::new();
+        for source in self
+            .lights
+            .iter()
+            .filter(|source| layers.intersects(source.layers))
+        {
+            let rank = mapping.map_or((false, 0.0), |mapping| {
+                light_rank(mapping, source.value.influence())
+            });
+            insert_bounded(
+                &mut lights,
+                (rank, source.entity.to_bits()),
+                source.value,
+                MAX_LIGHTS,
+            );
+        }
+        if lights.is_empty() && self.ambient == Vec3::ONE {
+            return None;
+        }
+
+        let mut blockers = Vec::new();
+        if !lights.is_empty() {
+            for source in self
+                .occluders
+                .iter()
+                .filter(|source| layers.intersects(source.layers))
+            {
+                if lights
                     .iter()
-                    .any(|&light| occluder.overlaps_light(light))
-            {
-                insert_bounded(&mut occluders, entity, occluder, MAX_LIGHT_OCCLUDERS);
+                    .any(|(_, light)| source.value.overlaps_light(light.influence()))
+                {
+                    insert_bounded(
+                        &mut blockers,
+                        source.entity.to_bits(),
+                        source.value,
+                        MAX_LIGHT_OCCLUDERS,
+                    );
+                }
             }
         }
+        let mut point_lights = Vec::new();
+        let mut spot_lights = Vec::new();
+        for (_, light) in lights {
+            match light {
+                LocalLight::Point(light) => point_lights.push(light),
+                LocalLight::Spot(light) => spot_lights.push(light),
+            }
+        }
+        Some(LightingSnapshot2d(Arc::new(LightingData {
+            ambient: self.ambient,
+            point_lights,
+            spot_lights,
+            occluders: blockers.into_iter().map(|(_, blocker)| blocker).collect(),
+        })))
     }
-    let occluders = occluders
-        .into_iter()
-        .map(|(_, occluder)| occluder)
-        .collect();
-    Some(LightingSnapshot2d(Arc::new(LightingData {
-        ambient,
-        point_lights,
-        occluders,
-    })))
+}
+
+fn capture_sources<C: Component, T>(
+    world: &World,
+    capture: impl Fn(&C, &GlobalTransform2d) -> Option<T>,
+) -> Vec<LightSource<T>> {
+    let Some(mut query) =
+        world.try_query::<(Entity, &C, &GlobalTransform2d, &InheritedVisibility)>()
+    else {
+        return Vec::new();
+    };
+    query
+        .iter(world)
+        .filter_map(|(entity, component, transform, visibility)| {
+            if !visibility.get() {
+                return None;
+            }
+            Some(LightSource {
+                entity,
+                layers: world
+                    .get::<RenderLayers>(entity)
+                    .copied()
+                    .unwrap_or_default(),
+                value: capture(component, transform)?,
+            })
+        })
+        .collect()
+}
+
+fn light_rank(mapping: ViewMapping2d, light: ExtractedPointLight2d) -> (bool, f64) {
+    let matrix = mapping.clip_to_world_matrix();
+    let offset = light.position.as_dvec2() - matrix.z_axis.truncate().as_dvec2();
+    let radius = f64::from(light.radius);
+    let overlaps = mapping
+        .world_to_clip(light.position)
+        .abs()
+        .cmple(Vec2::ONE)
+        .all()
+        || {
+            // Test distance to the edges in world units so rotated and non-uniform views work too.
+            let x = matrix.x_axis.truncate().as_dvec2();
+            let y = matrix.y_axis.truncate().as_dvec2();
+            [
+                (-x - y, 2.0 * x),
+                (x - y, 2.0 * y),
+                (x + y, -2.0 * x),
+                (y - x, -2.0 * y),
+            ]
+            .into_iter()
+            .any(|(start, span)| {
+                let relative = offset - start;
+                let t = (relative.dot(span) / span.length_squared()).clamp(0.0, 1.0);
+                (relative - span * t).length_squared() <= radius * radius
+            })
+        };
+    (!overlaps, offset.length() - radius)
 }
 
 fn nonnegative_rgb(color: Color) -> Option<Vec3> {
@@ -222,9 +450,8 @@ fn nonnegative_rgb(color: Color) -> Option<Vec3> {
     rgb.is_finite().then_some(rgb.max(Vec3::ZERO))
 }
 
-fn insert_bounded<T>(entries: &mut Vec<(u64, T)>, entity: Entity, value: T, limit: usize) {
-    let key = entity.to_bits();
-    let index = entries.partition_point(|(other, _)| *other < key);
+fn insert_bounded<K: PartialOrd, T>(entries: &mut Vec<(K, T)>, key: K, value: T, limit: usize) {
+    let index = entries.partition_point(|(other, _)| *other <= key);
     if index < limit {
         if entries.len() == limit {
             entries.pop();
@@ -414,7 +641,7 @@ mod tests {
     fn capture_caps_by_entity_order_across_archetypes() {
         let mut world = World::new();
         let mut lights = Vec::new();
-        for index in 0..MAX_POINT_LIGHTS + 4 {
+        for index in 0..MAX_LIGHTS + 4 {
             let x = index as f32;
             let mut entity = world.spawn((PointLight2d::default(), Transform2d::from_xy(x, 0.0)));
             if index % 2 == 0 {
@@ -437,7 +664,7 @@ mod tests {
         blockers.sort_unstable_by_key(|(id, _)| *id);
 
         let snapshot = capture_lighting_2d(&world).unwrap();
-        assert_eq!(snapshot.point_lights().len(), MAX_POINT_LIGHTS);
+        assert_eq!(snapshot.point_lights().len(), MAX_LIGHTS);
         for (light, (_, x)) in snapshot.point_lights().iter().zip(lights) {
             assert_eq!(light.position.x, x);
         }
@@ -445,5 +672,120 @@ mod tests {
         for (blocker, (_, x)) in snapshot.occluders().iter().zip(blockers) {
             assert_eq!(blocker.min.x, x - 0.5);
         }
+    }
+
+    #[test]
+    fn view_selection_prefers_viewport_overlap_then_center_distance_minus_radius() {
+        use nara_render_core::{RenderTarget, RenderViewId, ViewportRect};
+
+        let mut world = World::new();
+        for index in 0..MAX_LIGHTS + 4 {
+            world.spawn((
+                PointLight2d {
+                    radius: 1.0,
+                    ..Default::default()
+                },
+                Transform2d::from_xy(200.0 + index as f32, 0.0),
+            ));
+        }
+        let edge = Vec2::new(4.5, 0.0);
+        let center = Vec2::new(0.0, 1.0);
+        let large = Vec2::new(6.0, 0.0);
+        for (position, radius) in [
+            (edge, 1.0),
+            (center, 0.5),
+            (large, 8.0),
+            (Vec2::new(0.0, 2.5), 0.1),
+        ] {
+            world.spawn((
+                PointLight2d {
+                    radius,
+                    ..Default::default()
+                },
+                Transform2d::from_translation(position),
+            ));
+        }
+        let camera = world.spawn_empty().id();
+        let viewport = ViewportRect::new(0, 0, 200, 100).unwrap();
+        let view = ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            camera,
+            RenderTarget::PrimaryWindow,
+            viewport,
+            ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 4.0, viewport).unwrap(),
+            0,
+            None,
+        );
+        spatial_schedule(&mut world).run(&mut world);
+        let snapshot = capture_view_lighting_2d(&world, &view).unwrap();
+        assert_eq!(snapshot.point_lights().len(), MAX_LIGHTS);
+        let nearest: Vec<_> = snapshot.point_lights()[..3]
+            .iter()
+            .map(|light| light.position)
+            .collect();
+        assert_eq!(nearest, [large, center, edge]);
+
+        let far_view = ExtractedView {
+            mapping: ViewMapping2d::orthographic(
+                nara_core::Mat3::from_translation(Vec2::new(210.0, 0.0)),
+                4.0,
+                viewport,
+            )
+            .unwrap()
+            .into(),
+            ..view
+        };
+        let far = capture_view_lighting_2d(&world, &far_view).unwrap();
+        assert_eq!(far.point_lights()[0].position, Vec2::new(210.0, 0.0));
+    }
+
+    #[test]
+    fn spotlights_capture_transformed_directions_and_validate_the_cone() {
+        let mut world = World::new();
+        let parent = world
+            .spawn(
+                Transform2d::from_xy(4.0, 3.0)
+                    .with_rotation(std::f32::consts::FRAC_PI_2)
+                    .with_scale(Vec2::new(2.0, 3.0)),
+            )
+            .id();
+        let spot = SpotLight2d {
+            radius: 4.0,
+            inner_angle: 0.2,
+            outer_angle: 0.8,
+            ..Default::default()
+        };
+        world.spawn((spot, ChildOf(parent), Transform2d::from_xy(1.0, 0.0)));
+        world.spawn(SpotLight2d {
+            enabled: false,
+            ..spot
+        });
+        world.spawn(SpotLight2d {
+            direction: Vec2::ZERO,
+            ..spot
+        });
+        world.spawn(SpotLight2d {
+            inner_angle: 0.9,
+            ..spot
+        });
+        world.spawn(SpotLight2d {
+            outer_angle: f32::NAN,
+            ..spot
+        });
+        spatial_schedule(&mut world).run(&mut world);
+        let snapshot = capture_lighting_2d(&world).unwrap();
+        let [captured] = snapshot.spot_lights() else {
+            panic!("one valid spotlight")
+        };
+        assert!(captured.direction.abs_diff_eq(Vec2::Y, 1e-5));
+        assert!(
+            captured
+                .light
+                .position
+                .abs_diff_eq(Vec2::new(4.0, 5.0), 1e-5)
+        );
+        assert_eq!(captured.light.radius, spot.radius);
+        assert_eq!(captured.inner_cos, spot.inner_angle.cos());
+        assert_eq!(captured.outer_cos, spot.outer_angle.cos());
     }
 }

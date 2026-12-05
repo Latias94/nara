@@ -3,9 +3,13 @@
 #[cfg(feature = "camera-scene")]
 mod authored;
 mod extract;
+mod parallax;
 #[cfg(feature = "camera-scene")]
 pub use authored::CameraSourceHydrationSet;
+#[cfg(feature = "sprites")]
+pub(crate) use extract::CameraLayers2d;
 pub use extract::{CAMERA_2D_PLUGIN_ID, Camera2dPlugin};
+pub use parallax::ParallaxLayer2d;
 
 use nara_app::{
     App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, VirtualTime,
@@ -15,15 +19,19 @@ use nara_ecs::{
     Component, DetectChanges, DetectChangesMut, Entity, Query, Ref, Res, Resource, SystemParam,
     bevy_ecs::change_detection::Tick,
 };
-use nara_scene::spatial::GlobalTransform2d;
+use nara_scene::spatial::{GlobalTransform2d, Transform2d};
 
-use nara_render_core::{RenderTarget, RenderViewId, ViewportRect, view::CameraViewIdentity};
+use nara_render_core::{
+    RenderTarget, RenderViewId, ViewMapping2d, ViewportRect,
+    view::{CameraViewIdentity, orthographic_half_extents},
+    viewport_clip_to_physical, viewport_physical_to_clip,
+};
 
 type CameraIdentity = CameraViewIdentity<Camera2d>;
 
 /// An orthographic scene camera.
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
-#[require(CameraIdentity)]
+#[require(CameraIdentity, Transform2d)]
 #[component(on_remove = CameraIdentity::retire)]
 pub struct Camera2d {
     pub target: RenderTarget,
@@ -34,6 +42,10 @@ pub struct Camera2d {
     pub clear_color: Option<Color>,
     pub viewport_height: f32,
     pub order: i32,
+    /// Whether to extract a view for this camera.
+    pub enabled: bool,
+    /// Positive, finite magnification. A value of `2.0` halves the world-space view height.
+    pub zoom: f32,
 }
 
 impl Default for Camera2d {
@@ -44,7 +56,80 @@ impl Default for Camera2d {
             clear_color: None,
             viewport_height: 720.0,
             order: 0,
+            enabled: true,
+            zoom: 1.0,
         }
+    }
+}
+
+impl Camera2d {
+    #[must_use]
+    pub const fn with_viewport_height(mut self, height: f32) -> Self {
+        self.viewport_height = height;
+        self
+    }
+
+    #[must_use]
+    pub fn with_clear_color(mut self, color: impl Into<Option<Color>>) -> Self {
+        self.clear_color = color.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn with_order(mut self, order: i32) -> Self {
+        self.order = order;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_target(mut self, target: RenderTarget) -> Self {
+        self.target = target;
+        self
+    }
+
+    /// Unprojects target raster pixels with the supplied camera pose and resolved viewport.
+    /// Coordinates outside the viewport are extrapolated. For a rigged view, use
+    /// [`ExtractedView::viewport_to_world`](nara_render_core::ExtractedView::viewport_to_world).
+    #[must_use]
+    pub fn screen_to_world(
+        &self,
+        screen_pos: Vec2,
+        transform: &GlobalTransform2d,
+        viewport: ViewportRect,
+    ) -> Option<Vec2> {
+        let clip = viewport_physical_to_clip(viewport, screen_pos)?;
+        let world = self.mapping(transform, viewport)?.clip_to_world(clip);
+        world.is_finite().then_some(world)
+    }
+
+    /// Projects a point to target raster pixels with the supplied pose and resolved viewport.
+    #[must_use]
+    pub fn world_to_screen(
+        &self,
+        world_pos: Vec2,
+        transform: &GlobalTransform2d,
+        viewport: ViewportRect,
+    ) -> Option<Vec2> {
+        let screen = viewport_clip_to_physical(
+            viewport,
+            self.mapping(transform, viewport)?.world_to_clip(world_pos),
+        );
+        screen.is_finite().then_some(screen)
+    }
+
+    fn mapping(
+        &self,
+        transform: &GlobalTransform2d,
+        viewport: ViewportRect,
+    ) -> Option<ViewMapping2d> {
+        ViewMapping2d::from_orthographic_half_extents(transform.matrix(), self.half_view(viewport)?)
+    }
+
+    fn half_view(&self, viewport: ViewportRect) -> Option<Vec2> {
+        if !self.zoom.is_finite() || self.zoom <= 0.0 || self.viewport_height <= 0.0 {
+            return None;
+        }
+        orthographic_half_extents(self.viewport_height / self.zoom, viewport)
     }
 }
 
@@ -115,12 +200,27 @@ pub struct CameraRig2d {
     pub bounds: Option<CameraBounds2d>,
     /// Positive, finite pixels per world unit for snapping the displayed center.
     pub pixel_snap: Option<f32>,
+    /// Seconds of target velocity to predict on each world axis before following the goal.
+    pub look_ahead: Vec2,
 }
 
 impl CameraRig2d {
     #[must_use]
     pub const fn with_target(mut self, target: Entity) -> Self {
         self.target = Some(target);
+        self
+    }
+
+    /// Leads moving targets on each axis. `smooth_time` damps changes to the predicted goal.
+    #[must_use]
+    pub const fn with_look_ahead(mut self, seconds: Vec2) -> Self {
+        self.look_ahead = seconds;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_smooth_time(mut self, seconds: f32) -> Self {
+        self.smooth_time = seconds;
         self
     }
 
@@ -187,17 +287,32 @@ impl CameraShake2d {
             return Affine2::IDENTITY;
         }
         let strength = trauma * trauma;
-        let phase = f64::from(self.seed.wrapping_mul(0x9e37_79b9))
-            * (std::f64::consts::TAU / 4_294_967_296.0);
-        let wave = |speed: f64, offset: f64| (elapsed * speed + phase + offset).sin() as f32;
         let translation = strength
             * Vec2::new(
-                nonnegative(self.max_translation.x) * wave(97.0, 0.0),
-                nonnegative(self.max_translation.y) * wave(113.0, 1.0),
+                nonnegative(self.max_translation.x) * shake_noise(self.seed, elapsed * 9.0),
+                nonnegative(self.max_translation.y)
+                    * shake_noise(self.seed ^ 0xa511_e9b3, elapsed * 11.0),
             );
-        let rotation = strength * nonnegative(self.max_rotation) * wave(127.0, 2.0);
+        let rotation = strength
+            * nonnegative(self.max_rotation)
+            * shake_noise(self.seed ^ 0x63d8_3595, elapsed * 13.0);
         Affine2::from_angle_translation(rotation, translation)
     }
+}
+
+fn shake_noise(seed: u32, time: f64) -> f32 {
+    let time = time.rem_euclid(4_294_967_296.0);
+    let lattice = time.floor() as u32;
+    let t = time.fract();
+    // Quintic interpolation gives matching first and second derivatives at the lattice points.
+    let weight = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let value = |lattice: u32| {
+        let mut bits = lattice ^ seed;
+        bits = (bits ^ (bits >> 16)).wrapping_mul(0x7feb_352d);
+        bits = (bits ^ (bits >> 15)).wrapping_mul(0x846c_a68b);
+        f64::from(bits ^ (bits >> 16)) * (2.0 / f64::from(u32::MAX)) - 1.0
+    };
+    ((1.0 - weight) * value(lattice) + weight * value(lattice.wrapping_add(1))) as f32
 }
 
 fn nonnegative(value: f32) -> f32 {
@@ -224,6 +339,40 @@ struct Tracking {
     rig_added: Tick,
     anchor: Vec2,
     center: Vec2,
+    target: Option<TargetSample>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TargetSample {
+    entity: Entity,
+    position: Vec2,
+    velocity: Vec2,
+}
+
+impl TargetSample {
+    fn capture(entity: Entity, position: Vec2, previous: Option<Self>, delta: f32) -> Self {
+        let velocity = previous
+            .filter(|previous| previous.entity == entity)
+            .map_or(Vec2::ZERO, |previous| {
+                if delta > 0.0 {
+                    (position - previous.position) / delta
+                } else if position == previous.position {
+                    previous.velocity
+                } else {
+                    Vec2::ZERO
+                }
+            });
+        let velocity = if velocity.is_finite() {
+            velocity
+        } else {
+            Vec2::ZERO
+        };
+        Self {
+            entity,
+            position,
+            velocity,
+        }
+    }
 }
 
 #[derive(SystemParam)]
@@ -294,25 +443,38 @@ impl CameraRigExtraction<'_, '_> {
             rig_added: rig.added(),
             anchor: base.translation,
             center: base.translation,
+            target: None,
         };
         if let Some(previous) = tracking.0
             && previous.view == view
             && previous.rig_added == current.rig_added
             && previous.anchor == current.anchor
         {
-            current.center = previous.center;
+            current = previous;
         }
         let bounds = rig.bounds.filter(|bounds| bounds.is_valid());
         let half_footprint = world_half_footprint(base, half_view);
         let limits = bounds.map(|bounds| bounds.center_limits(half_footprint));
         let center = constrain(current.center, limits, None);
-        let target = rig
+        current.target = rig
             .target
             .filter(|&target| target != entity)
-            .and_then(|target| self.globals.get(target).ok())
-            .map(GlobalTransform2d::translation)
-            .filter(|target| target.is_finite());
-        let goal = target.map_or(center, |target| rig.tracking_goal(base, center, target));
+            .and_then(|target| {
+                let position = self.globals.get(target).ok()?.translation();
+                position
+                    .is_finite()
+                    .then(|| TargetSample::capture(target, position, current.target, delta))
+            });
+        let goal = current.target.map_or(center, |target| {
+            let seconds = Vec2::new(nonnegative(rig.look_ahead.x), nonnegative(rig.look_ahead.y));
+            let predicted = target.position + target.velocity * seconds;
+            let goal = if predicted.is_finite() {
+                predicted
+            } else {
+                target.position
+            };
+            rig.tracking_goal(base, center, goal)
+        });
         let goal = constrain(goal, limits, None);
         current.center = center;
         if goal != center {
@@ -367,4 +529,25 @@ fn constrain(center: Vec2, limits: Option<(Vec2, Vec2)>, pixel_snap: Option<f32>
         (pixel / ppu) as f32
     };
     Vec2::new(snap(center.x, min.x, max.x), snap(center.y, min.y, max.y)).clamp(min, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shake_noise;
+
+    #[test]
+    fn shake_noise_is_seeded_bounded_and_smooth_across_lattice_points() {
+        for lattice in 1..32 {
+            let time = f64::from(lattice);
+            let center = shake_noise(42, time);
+            assert!((-1.0..=1.0).contains(&center));
+            assert_ne!(center, shake_noise(43, time));
+            // Each lattice join is flat on both sides, even with a steep change between values.
+            for side in [-1.0, 1.0] {
+                let near = shake_noise(42, time + side * 0.001);
+                assert!((near - center).abs() < 1e-6);
+            }
+        }
+        assert_ne!(shake_noise(42, 1.0), shake_noise(42, 2.0));
+    }
 }

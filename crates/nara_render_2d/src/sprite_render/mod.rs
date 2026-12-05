@@ -30,6 +30,7 @@ pub(crate) use crate::sprite_render::types::{
     PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind,
     SpriteBatches, SpriteInstance, SpriteMaterialKey, TextureUvRect,
 };
+use crate::{picking::PointerPickEvent2d, trail::record_trails};
 
 /// Read-only packet and geometry integration used by the first-party backend and Editor.
 #[doc(hidden)]
@@ -66,9 +67,12 @@ impl Plugin for SpriteRenderPlugin {
         app.init_resource::<QueuedSpriteItems>()?;
         app.insert_resource(SpriteBatches::new())?;
         app.init_resource::<SpriteRenderStats>()?;
+        app.add_message::<PointerPickEvent2d>()?;
         app.add_systems(
             CoreStage::Extract,
-            extract_sprites.after(RenderExtractSet::Views),
+            (record_trails, extract_sprites)
+                .chain()
+                .after(RenderExtractSet::Views),
         )?;
         app.add_systems(CoreStage::Queue, queue_sprites)?;
         app.add_systems(CoreStage::Sort, sort_and_batch_sprites)?;

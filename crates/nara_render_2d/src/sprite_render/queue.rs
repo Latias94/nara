@@ -1,14 +1,14 @@
 use std::{cmp::Ordering, sync::Arc};
 
-use crate::material::AlphaMode2d;
+use crate::{camera::CameraLayers2d, material::AlphaMode2d, sprite::PainterOrder};
 use nara_core::{Color, Vec2};
-use nara_ecs::{Res, ResMut};
+use nara_ecs::{Local, Query, Res, ResMut, SystemParam};
 #[cfg(test)]
 use nara_render_core::ExtractedView;
 use nara_render_core::image::{
     ImageAsset, PreparedImageSnapshot, PreparedImages, image_resource_key,
 };
-use nara_render_core::{ExtractedViews, ViewMapping2d};
+use nara_render_core::{ExtractedViews, RenderLayers, ViewMapping2d};
 
 use crate::sprite_render::{
     ExtractedSprite, PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch,
@@ -16,15 +16,41 @@ use crate::sprite_render::{
     SpriteTileChunk, TextureUvRect,
 };
 
-pub fn queue_sprites(
+#[derive(SystemParam)]
+pub(super) struct SpriteViews<'w, 's> {
+    views: Res<'w, ExtractedViews>,
+    layers: Option<Res<'w, CameraLayers2d>>,
+    authored_layers: Query<'w, 's, &'static RenderLayers>,
+    visible: Local<'s, Vec<(usize, ViewMapping2d, RenderLayers)>>,
+}
+
+pub(super) fn queue_sprites(
     mut queued: ResMut<QueuedSpriteItems>,
     mut stats: ResMut<SpriteRenderStats>,
-    views: Res<ExtractedViews>,
+    mut cameras: SpriteViews,
     extracted: Res<crate::sprite_render::ExtractedSprites>,
     prepared_images: Option<Res<PreparedImages>>,
 ) {
     queued.clear();
     stats.invalid_texture_regions = 0;
+    cameras.visible.clear();
+    cameras
+        .visible
+        .extend(
+            cameras
+                .views
+                .as_slice()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, view)| {
+                    let mapping = view.mapping_2d()?;
+                    let layers =
+                        CameraLayers2d::for_view(cameras.layers.as_deref(), view, |entity| {
+                            cameras.authored_layers.get(entity).copied().ok()
+                        });
+                    Some((index, mapping, layers))
+                }),
+        );
 
     for (index, sprite) in extracted.as_slice().iter().enumerate() {
         let Some((material, image, material_extension)) =
@@ -33,10 +59,11 @@ pub fn queue_sprites(
             continue;
         };
         let chunk = extracted.tile_chunk(index, sprite);
-        for (view_index, view) in views.as_slice().iter().enumerate() {
-            let Some(mapping) = view.mapping_2d() else {
+        for &(view_index, mapping, layers) in &*cameras.visible {
+            if !layers.intersects(sprite.layers) {
                 continue;
-            };
+            }
+            let view = &cameras.views.as_slice()[view_index];
             let instance = project_sprite(mapping, sprite);
             if !clip_quad_may_intersect(&instance, Vec2::ZERO)
                 && (chunk.is_none()
@@ -51,6 +78,7 @@ pub fn queue_sprites(
                 view_order: view.order,
                 target: view.target,
                 kind: SpriteBatchKind::from_extracted(sprite.kind),
+                unlit: sprite.unlit,
                 layer: sprite.layer,
                 world_z: sprite.world_z,
                 sort_key: sprite.sort_key,
@@ -86,14 +114,20 @@ pub fn sort_and_batch_sprites(
 }
 
 pub(super) fn project_sprite(mapping: ViewMapping2d, sprite: &ExtractedSprite) -> SpriteInstance {
-    world_to_clip_instance_with_uv(
+    let mut instance = world_to_clip_instance_with_uv(
         mapping,
         sprite.world_center,
         sprite.world_x_axis,
         sprite.world_y_axis,
         sprite.color,
         sprite.texture_region,
-    )
+    );
+    instance.trail_end = sprite.trail_end.map(|mut end| {
+        end.center = mapping.world_to_clip(end.center);
+        end.offset = mapping.world_vector_to_clip(end.offset);
+        end
+    });
+    instance
 }
 
 #[must_use]
@@ -129,6 +163,7 @@ fn world_to_clip_instance_with_uv(
         y_axis: mapping.world_vector_to_clip(world_y_axis),
         color,
         uv,
+        trail_end: None,
     }
 }
 
@@ -144,6 +179,16 @@ fn tile_projection_margin(mapping: ViewMapping2d, sprite: &ExtractedSprite) -> V
 }
 
 fn clip_quad_may_intersect(instance: &SpriteInstance, projection_margin: Vec2) -> bool {
+    if let Some(end) = instance.trail_end {
+        let start_radius = instance.x_axis.abs();
+        let end_radius = end.offset.abs();
+        let magnitude = (instance.center.abs() + start_radius).max(end.center.abs() + end_radius);
+        let min = (instance.center - start_radius).min(end.center - end_radius);
+        let max = (instance.center + start_radius).max(end.center + end_radius);
+        let margin = (magnitude + Vec2::ONE) * (8.0 * f32::EPSILON);
+        return !magnitude.is_finite()
+            || (min.cmple(Vec2::ONE + margin) & max.cmpge(-Vec2::ONE - margin)).all();
+    }
     let magnitude = instance.center.abs() + instance.x_axis.abs() + instance.y_axis.abs();
     if !magnitude.is_finite() || !projection_margin.is_finite() {
         return true;
@@ -182,6 +227,7 @@ pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
             && batch.view_order == item.view_order
             && batch.target == item.target
             && batch.kind == item.kind
+            && batch.unlit == item.unlit
             && batch.layer == item.layer
             && batch.sort_key == item.sort_key
             && batch.material == item.material
@@ -202,6 +248,7 @@ pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
             view_order: item.view_order,
             target: item.target,
             kind: item.kind,
+            unlit: item.unlit,
             layer: item.layer,
             sort_key: item.sort_key,
             material: item.material,
@@ -216,22 +263,16 @@ pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
 }
 
 pub fn compare_queued_sprite_items(left: &QueuedSpriteItem, right: &QueuedSpriteItem) -> Ordering {
+    let order = |item: &QueuedSpriteItem| PainterOrder {
+        layer: item.layer,
+        z: item.world_z,
+        sort_key: item.sort_key,
+        sort_y: item.world_sort_y,
+    };
     (left.view_order, left.view_index)
         .cmp(&(right.view_order, right.view_index))
-        .then_with(|| {
-            let left_depth = f64::from(left.layer) + f64::from(left.world_z);
-            let right_depth = f64::from(right.layer) + f64::from(right.world_z);
-            left_depth.total_cmp(&right_depth)
-        })
-        .then_with(|| left.sort_key.cmp(&right.sort_key))
-        .then_with(|| compare_world_sort_y(left.world_sort_y, right.world_sort_y))
+        .then_with(|| order(left).cmp(&order(right)))
         .then_with(|| left.source_order.cmp(&right.source_order))
-}
-
-pub(super) fn compare_world_sort_y(left: f32, right: f32) -> Ordering {
-    let left = if left == 0.0 { 0.0 } else { left };
-    let right = if right == 0.0 { 0.0 } else { right };
-    right.total_cmp(&left)
 }
 
 fn saturating_u32(value: usize) -> u32 {

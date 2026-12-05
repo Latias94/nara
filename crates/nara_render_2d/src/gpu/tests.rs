@@ -12,8 +12,9 @@ use nara_render_core::{
 use nara_scene::spatial::{SpatialPlugin, Transform2d};
 
 use crate::{
-    Camera2d, Camera2dPlugin,
-    lighting::{LightOccluder2d, Lighting2d, PointLight2d},
+    Camera2d, Camera2dPlugin, Trail2d,
+    lighting::{LightOccluder2d, Lighting2d, PointLight2d, SpotLight2d, Unlit2d},
+    material::AlphaMode2d,
     sprite::Sprite,
     sprite_render::SpriteRenderPlugin,
 };
@@ -102,6 +103,156 @@ fn scene_lights_cast_shadows_and_reuse_gpu_resources() {
         "occlusion did not change pixel {right}"
     );
     assert_eq!(unshadowed[right][3], 255);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn spotlight_unlit_overlap_and_trail_render_in_painter_order() {
+    let extent = Extent2d::new(256, 160).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut app = App::new();
+    app.add_plugins((
+        SpatialPlugin,
+        RenderPlugin::default(),
+        Camera2dPlugin,
+        ImagePreparePlugin,
+        SpriteRenderPlugin,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<RenderImageTargets>().insert(image);
+    world.insert_resource(Lighting2d {
+        ambient: Color::rgb(0.1, 0.1, 0.1),
+    });
+    world.spawn(
+        Camera2d::default()
+            .with_target(RenderTarget::Image(image.image()))
+            .with_viewport_height(10.0),
+    );
+    world.spawn(Sprite::from_color(
+        Vec2::new(16.0, 10.0),
+        Color::rgb(0.25, 0.26, 0.29),
+    ));
+    world.spawn((
+        SpotLight2d {
+            color: Color::rgb(0.15, 0.8, 0.55),
+            intensity: 3.0,
+            radius: 9.0,
+            inner_angle: 0.2,
+            outer_angle: 0.7,
+            ..Default::default()
+        },
+        Transform2d::from_xy(-3.0, 1.25),
+    ));
+
+    let cyan = Color::rgb(0.0, 0.75, 0.9);
+    world.spawn((
+        Sprite::from_color(Vec2::new(3.5, 2.0), cyan)
+            .with_layer(1)
+            .with_alpha_mode(AlphaMode2d::Opaque),
+        Unlit2d,
+        Transform2d::from_xy(-3.0, -2.5),
+    ));
+    world.spawn((
+        Sprite::from_color(Vec2::new(1.0, 1.5), Color::WHITE.with_alpha(0.5)).with_layer(2),
+        Transform2d::from_xy(-2.5, -2.5),
+    ));
+    world.spawn((
+        Sprite::from_color(Vec2::new(1.5, 0.75), Color::rgba(0.8, 0.1, 0.0, 0.5))
+            .with_layer(3)
+            .with_alpha_mode(AlphaMode2d::Additive),
+        Transform2d::from_xy(-4.0, -2.5),
+    ));
+    let mut trail = Trail2d::default();
+    trail.lifetime = 0.9;
+    trail.width_start = 0.85;
+    trail.width_end = 0.05;
+    trail.color_start = Color::rgb(1.0, 0.55, 0.15);
+    trail.color_end = Color::rgba(0.58, 0.14, 0.97, 0.1);
+    trail.layer = 4;
+    let trail = world
+        .spawn((trail, Unlit2d, Transform2d::from_xy(2.25, -3.65)))
+        .id();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    runtime.drive(Duration::from_millis(200)).unwrap();
+    for position in [
+        Vec2::new(3.5, -2.25),
+        Vec2::new(5.0, -2.1),
+        Vec2::new(6.75, -3.1),
+    ] {
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    world.get_mut::<Transform2d>(trail).unwrap().translation = position;
+                })
+            })
+            .unwrap();
+        runtime.drive(Duration::from_millis(190)).unwrap();
+    }
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    eprintln!("2D visual capture adapter: {:?}", gpu.adapter().get_info());
+    let mut renderer = Renderer::new(gpu);
+    SpriteTilePass::register(renderer.passes_mut()).unwrap();
+    let (pixels, _) = frame_pixels(&mut runtime, &mut renderer, image, 1);
+    let sample = |x: f32, y: f32| {
+        let col = ((x + 8.0) * 16.0) as usize;
+        let row = ((5.0 - y) * 16.0) as usize;
+        pixels[row * extent.width as usize + col]
+    };
+
+    let inside = sample(0.5, 1.25);
+    let penumbra = sample(0.5, 3.25);
+    let outside = sample(-5.0, 1.25);
+    assert!(
+        inside[1] > penumbra[1] + 10,
+        "{inside:?} versus {penumbra:?}"
+    );
+    assert!(
+        penumbra[1] > outside[1] + 10,
+        "{penumbra:?} versus {outside:?}"
+    );
+
+    let cyan_patch = sample(-3.5, -2.0);
+    let under_lit_sprite = sample(-2.5, -2.5);
+    let under_additive_sprite = sample(-4.25, -2.5);
+    assert!(
+        cyan_patch[1] >= 220 && cyan_patch[2] >= 235,
+        "{cyan_patch:?}"
+    );
+    assert!(
+        under_lit_sprite[2] + 30 < cyan_patch[2],
+        "{under_lit_sprite:?}"
+    );
+    assert!(
+        under_lit_sprite[0] > cyan_patch[0] + 30,
+        "{under_lit_sprite:?}"
+    );
+    assert!(
+        under_additive_sprite[0] > cyan_patch[0] + 30,
+        "{under_additive_sprite:?}"
+    );
+    assert!(
+        under_additive_sprite[2].abs_diff(cyan_patch[2]) <= 2,
+        "{under_additive_sprite:?}"
+    );
+    let ribbon_head = sample(6.25, -2.8);
+    let ribbon_tail = sample(2.5, -3.375);
+    assert!(
+        ribbon_head[0] > 160 && ribbon_head[1] > outside[1],
+        "{ribbon_head:?}"
+    );
+    assert!(ribbon_tail[2] > outside[2] + 15, "{ribbon_tail:?}");
+
+    if let Some(path) = std::env::var_os("NARA_2D_VISUAL_CAPTURE_PPM") {
+        let mut ppm = format!("P6\n{} {}\n255\n", extent.width, extent.height).into_bytes();
+        ppm.extend(pixels.iter().flat_map(|&[r, g, b, _]| [r, g, b]));
+        std::fs::write(path, ppm).unwrap();
+    }
+    runtime.finish().unwrap();
 }
 
 fn frame_pixels(

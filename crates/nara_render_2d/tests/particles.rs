@@ -2,16 +2,17 @@
 
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
-use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet};
+use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, RuntimeTimeSettings};
 use nara_asset::allocate_anonymous_handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::schedule::IntoScheduleConfigs;
 use nara_ecs::{Entity, Query, Res};
 use nara_render_2d::material::AlphaMode2d;
 use nara_render_2d::particles::{
-    ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterError, ParticlePlugin,
-    ParticleRenderInstance,
+    EmissionShape2d, ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig,
+    ParticleEmitterError, ParticlePlugin, ParticleRenderInstance,
 };
+use nara_render_2d::sprite::TextureRegion;
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, SpatialPlugin, Transform2d};
 
 fn particle_app() -> App {
@@ -322,4 +323,258 @@ fn construction_rejects_invalid_settings_and_impossible_capacity() {
         }),
         Err(ParticleEmitterError::PoolAllocation { .. })
     ));
+}
+
+#[test]
+fn runtime_controls_freeze_live_particles_and_apply_settings_transactionally() {
+    let mut app = particle_app();
+    let entity = spawn_emitter(
+        &mut app,
+        ParticleEmitterConfig {
+            max_particles: 4,
+            burst: 2,
+            lifetime_range: 4.0..=4.0,
+            ..Default::default()
+        },
+    );
+    let tick = Duration::from_millis(250);
+    app.step_fixed(tick).unwrap();
+    let texture = allocate_anonymous_handle().unwrap();
+    let region = TextureRegion::new(Vec2::splat(0.5), Vec2::splat(0.25));
+    let tint = Color::rgb(0.8, 0.4, 0.2);
+    {
+        let mut emitter = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<ParticleEmitter2d>(entity)
+            .unwrap();
+        assert_eq!(emitter.capacity(), 4);
+        assert_eq!(emitter.particle_count(), 2);
+        emitter.pause();
+        assert!(emitter.is_paused());
+        emitter.burst(usize::MAX);
+        emitter.set_gravity(Vec2::new(0.0, -8.0)).unwrap();
+        emitter.set_color_over_life([tint; 2]).unwrap();
+        emitter.set_size_over_life([2.0; 2]).unwrap();
+        emitter.set_texture(Some(texture));
+        emitter.set_texture_region(Some(region)).unwrap();
+        emitter.set_layer(5);
+        emitter.set_sort_key(-2);
+        emitter.set_alpha_mode(AlphaMode2d::Additive);
+
+        let prior = emitter.config().clone();
+        assert!(matches!(
+            emitter.apply_config(ParticleEmitterConfig {
+                max_particles: usize::MAX,
+                ..prior.clone()
+            }),
+            Err(ParticleEmitterError::PoolAllocation { .. })
+        ));
+        assert!(matches!(
+            emitter.apply_config(ParticleEmitterConfig {
+                size_stops: Some(vec![(0.5, 2.0), (0.5, 4.0)]),
+                ..prior.clone()
+            }),
+            Err(ParticleEmitterError::InvalidCurveStops)
+        ));
+        assert!(emitter.set_gravity(Vec2::splat(f32::NAN)).is_err());
+        assert!(emitter.set_size_over_life([0.0, -1.0]).is_err());
+        assert!(
+            emitter
+                .set_color_over_life([Color::WHITE.with_alpha(1.1); 2])
+                .is_err()
+        );
+        assert!(
+            emitter
+                .set_texture_region(Some(TextureRegion::new(Vec2::ONE, Vec2::ONE)))
+                .is_err()
+        );
+        assert_eq!(*emitter.config(), prior);
+    }
+    app.step_fixed(tick).unwrap();
+    let frozen = instances(&app, entity).collect::<Vec<_>>();
+    assert_eq!(frozen.len(), 2);
+    for instance in frozen {
+        assert_eq!(instance.world_center, Vec2::ZERO);
+        assert_eq!((instance.world_x_axis, instance.color), (Vec2::X, tint));
+        assert_eq!(
+            (instance.texture, instance.texture_region),
+            (Some(texture), Some(region))
+        );
+        assert_eq!(
+            (instance.layer, instance.sort_key, instance.alpha_mode),
+            (5, -2, AlphaMode2d::Additive)
+        );
+    }
+    app.world_mut()
+        .unwrap()
+        .get_mut::<ParticleEmitter2d>(entity)
+        .unwrap()
+        .resume();
+    app.step_fixed(tick).unwrap();
+    let resumed = instances(&app, entity).collect::<Vec<_>>();
+    assert_eq!(resumed.len(), 4);
+    assert_eq!(resumed[0].world_center, Vec2::new(0.0, -0.25));
+    assert_eq!(resumed[3].world_center, Vec2::ZERO);
+
+    {
+        let mut emitter = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<ParticleEmitter2d>(entity)
+            .unwrap();
+        let config = ParticleEmitterConfig {
+            max_particles: 3,
+            burst: 10,
+            ..emitter.config().clone()
+        };
+        emitter.apply_config(config).unwrap();
+        assert_eq!((emitter.particle_count(), emitter.capacity()), (3, 3));
+        emitter.burst(2);
+        emitter.clear();
+        assert_eq!(emitter.particle_count(), 0);
+    }
+    app.step_fixed(tick).unwrap();
+    assert_eq!(instances(&app, entity).len(), 0);
+}
+
+#[test]
+fn emission_shapes_use_local_coordinates_and_seeded_uniform_samples() {
+    let mut app = particle_app();
+    let shapes = [
+        EmissionShape2d::Point,
+        EmissionShape2d::Circle {
+            radius: 4.0,
+            edge_only: true,
+        },
+        EmissionShape2d::Circle {
+            radius: 4.0,
+            edge_only: false,
+        },
+        EmissionShape2d::Box {
+            half_extents: Vec2::new(3.0, 1.0),
+        },
+    ];
+    let transform = Transform2d::from_xy(7.0, -11.0)
+        .with_scale(Vec2::new(-2.0, 0.5))
+        .with_rotation(FRAC_PI_2);
+    let entities = shapes.map(|shape| {
+        let entity = spawn_emitter(
+            &mut app,
+            ParticleEmitterConfig {
+                burst: 128,
+                shape,
+                seed: 141,
+                ..Default::default()
+            },
+        );
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .insert(transform);
+        entity
+    });
+    app.step_fixed(Duration::from_millis(10)).unwrap();
+    let positions = entities.map(|entity| {
+        instances(&app, entity)
+            .map(|particle| {
+                transform
+                    .affine()
+                    .inverse()
+                    .transform_point2(particle.world_center)
+            })
+            .collect::<Vec<_>>()
+    });
+    assert!(positions[0].iter().all(|p| p.length() < 1e-5));
+    assert!(positions[1].iter().all(|p| (p.length() - 4.0).abs() < 1e-5));
+    assert!(positions[2].iter().all(|p| p.length() <= 4.00001));
+    let mean_radius_squared = positions[2].iter().map(|p| p.length_squared()).sum::<f32>() / 128.0;
+    assert!((6.0..10.0).contains(&mean_radius_squared));
+    assert!(
+        positions[3]
+            .iter()
+            .all(|p| p.abs().cmple(Vec2::new(3.00001, 1.00001)).all())
+    );
+    assert!(positions[3].iter().any(|p| p.x > 2.0 && p.y < -0.5));
+}
+
+#[test]
+fn rotation_and_curves_follow_age_and_clamp_to_the_nearest_stop() {
+    let mut app = particle_app();
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let green = Color::rgb(0.0, 1.0, 0.0);
+    let entity = spawn_emitter(
+        &mut app,
+        ParticleEmitterConfig {
+            burst: 1,
+            lifetime_range: 1.0..=1.0,
+            initial_rotation_range: FRAC_PI_2..=FRAC_PI_2,
+            angular_velocity_range: std::f32::consts::PI..=std::f32::consts::PI,
+            size_stops: Some(vec![(0.25, 2.0), (0.5, 6.0), (0.75, 4.0)]),
+            color_stops: Some(vec![(0.25, red), (0.5, green), (0.75, Color::TRANSPARENT)]),
+            ..Default::default()
+        },
+    );
+    app.step_fixed(Duration::from_millis(10)).unwrap();
+    let born = instances(&app, entity).next().unwrap();
+    assert_eq!(born.color, red);
+    assert!(born.world_x_axis.abs_diff_eq(Vec2::Y, 1e-5));
+    app.step_fixed(Duration::from_millis(375)).unwrap();
+    let midway = instances(&app, entity).next().unwrap();
+    assert_eq!(midway.color, red.lerp(green, 0.5));
+    assert!(midway.world_x_axis.abs_diff_eq(
+        Vec2::from_angle(7.0 * std::f32::consts::PI / 8.0) * 2.0,
+        1e-5
+    ));
+    app.step_fixed(Duration::from_millis(500)).unwrap();
+    let tail = instances(&app, entity).next().unwrap();
+    assert_eq!(tail.color, Color::TRANSPARENT);
+    assert!((tail.world_y_axis.length() - 2.0).abs() < 1e-5);
+}
+
+#[test]
+fn virtual_emitters_advance_between_fixed_ticks_and_respect_clock_pause() {
+    let mut app = particle_app();
+    let config = ParticleEmitterConfig {
+        burst: 1,
+        lifetime_range: 1.0..=1.0,
+        speed_range: 10.0..=10.0,
+        angle_range: 0.0..=0.0,
+        ..Default::default()
+    };
+    let virtual_emitter = spawn_emitter(
+        &mut app,
+        ParticleEmitterConfig {
+            clock: ParticleClock2d::Virtual,
+            ..config.clone()
+        },
+    );
+    let fixed_emitter = spawn_emitter(&mut app, config);
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    assert_eq!(instances(&app, fixed_emitter).len(), 1);
+    assert_eq!(instances(&app, virtual_emitter).len(), 0);
+    for _ in 0..2 {
+        app.update_with_delta(Duration::from_millis(5)).unwrap();
+    }
+    let virtual_particle = instances(&app, virtual_emitter).next().unwrap();
+    assert!(
+        virtual_particle
+            .world_center
+            .abs_diff_eq(Vec2::new(0.05, 0.0), 1e-6)
+    );
+    assert_eq!(
+        instances(&app, fixed_emitter).next().unwrap().world_center,
+        Vec2::ZERO
+    );
+    let settings = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .into_inner();
+    settings.set_paused(true);
+    app.update_with_delta(Duration::from_millis(200)).unwrap();
+    assert_eq!(
+        instances(&app, virtual_emitter).next(),
+        Some(virtual_particle)
+    );
 }

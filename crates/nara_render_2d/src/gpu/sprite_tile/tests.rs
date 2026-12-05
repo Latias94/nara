@@ -211,6 +211,7 @@ fn batch(
         } else {
             SpriteBatchKind::Sprite
         },
+        unlit: false,
         layer: 0,
         sort_key: 0,
         material: SpriteMaterialKey {

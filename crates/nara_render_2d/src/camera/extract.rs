@@ -1,21 +1,25 @@
+use std::collections::HashMap;
+
 use nara_app::{
     App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, VirtualTime,
 };
 use nara_core::Mat3;
 use nara_ecs::{
-    Entity, IntoScheduleConfigs, Query, Res, ResMut, SystemParam, bevy_ecs::error::BevyError,
+    Entity, IntoScheduleConfigs, IntoSystem, Local, Query, Res, ResMut, Resource, SystemParam,
+    bevy_ecs::error::BevyError,
 };
 use nara_render_core::{
-    ExtractedView, RenderImageTargets, ViewDimension, ViewMapping2d, WorldCanvas,
+    ExtractedView, RenderImageTargets, RenderLayers, RenderViewId, ViewDimension, ViewMapping2d,
+    WorldCanvas,
     runtime_integration::RenderExtractSet,
-    view::{AdditionalViews, orthographic_half_extents, resolve_viewport},
+    view::{AdditionalViews, resolve_viewport},
 };
 use nara_scene::spatial::{
     GlobalTransform2d, InheritedVisibility, SPATIAL_PLUGIN_ID, propagate_spatial,
 };
 use nara_window::{PrimaryWindowId, Window};
 
-use super::{Camera2d, CameraIdentity, CameraRigExtraction};
+use super::{Camera2d, CameraIdentity, CameraRigExtraction, parallax};
 
 pub const CAMERA_2D_PLUGIN_ID: PluginId = PluginId::new("nara.camera-2d");
 
@@ -32,16 +36,36 @@ impl Plugin for Camera2dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.init_resource::<AdditionalViews>()?.add_systems(
-            CoreStage::Extract,
-            (
-                propagate_spatial.before(RenderExtractSet::AdditionalViews),
-                extract_views
-                    .in_set(RenderExtractSet::AdditionalViews)
-                    .after(RenderExtractSet::Camera3d),
-            ),
-        )?;
+        app.init_resource::<AdditionalViews>()?
+            .init_resource::<CameraLayers2d>()?
+            .add_systems(
+                CoreStage::Extract,
+                (
+                    propagate_spatial.before(RenderExtractSet::AdditionalViews),
+                    (extract_views, parallax::apply.pipe(parallax::publish))
+                        .chain()
+                        .in_set(RenderExtractSet::AdditionalViews)
+                        .after(RenderExtractSet::Camera3d),
+                ),
+            )?;
         Ok(())
+    }
+}
+
+#[derive(Default, Resource)]
+pub(crate) struct CameraLayers2d(HashMap<RenderViewId, RenderLayers>);
+
+#[cfg(feature = "sprites")]
+impl CameraLayers2d {
+    pub(crate) fn for_view(
+        captured: Option<&Self>,
+        view: &ExtractedView,
+        read: impl FnOnce(Entity) -> Option<RenderLayers>,
+    ) -> RenderLayers {
+        captured
+            .and_then(|captured| captured.0.get(&view.id).copied())
+            .or_else(|| read(view.camera_entity))
+            .unwrap_or_default()
     }
 }
 
@@ -64,12 +88,15 @@ type CameraQuery = (
     &'static Camera2d,
     Option<&'static GlobalTransform2d>,
     Option<&'static InheritedVisibility>,
+    Option<&'static RenderLayers>,
     &'static mut CameraIdentity,
 );
 
 #[derive(SystemParam)]
 struct CameraExtraction<'w, 's> {
     views: ResMut<'w, AdditionalViews>,
+    layers: ResMut<'w, CameraLayers2d>,
+    layer_scratch: Local<'s, HashMap<RenderViewId, RenderLayers>>,
     image_targets: Option<Res<'w, RenderImageTargets>>,
     virtual_time: Res<'w, VirtualTime>,
     primary_window: Option<Res<'w, PrimaryWindowId>>,
@@ -82,10 +109,12 @@ struct CameraExtraction<'w, 's> {
 fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     let canvas = scene.canvas.as_deref().copied();
     let primary_window = scene.primary_window.as_deref().map(|resource| resource.0);
+    scene.layer_scratch.clear();
     let captured = scene.views.capture(ViewDimension::TwoD, |views| {
-        for (entity, camera, global, visibility, identity) in &mut scene.cameras {
+        for (entity, camera, global, visibility, layers, identity) in &mut scene.cameras {
             let shake = scene.rigs.advance_shake(entity, &scene.virtual_time);
-            if !scene.rigs.is_active(entity)
+            if !camera.enabled
+                || !scene.rigs.is_active(entity)
                 || visibility.is_some_and(|visibility| !visibility.get())
             {
                 continue;
@@ -104,8 +133,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
             let base = global.matrix();
             validate_camera_transform(entity, base)?;
             let invalid_projection = || CameraExtractionError::InvalidProjection { entity };
-            let half_view = orthographic_half_extents(camera.viewport_height, viewport)
-                .ok_or_else(invalid_projection)?;
+            let half_view = camera.half_view(viewport).ok_or_else(invalid_projection)?;
             let id = CameraIdentity::acquire(identity)
                 .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
             let pose = scene.rigs.pose(
@@ -119,6 +147,9 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
             let mapping = ViewMapping2d::from_orthographic_half_extents(pose.into(), half_view)
                 .or_else(|| ViewMapping2d::from_orthographic_half_extents(base, half_view))
                 .ok_or_else(invalid_projection)?;
+            scene
+                .layer_scratch
+                .insert(id, layers.copied().unwrap_or_default());
             views.push(ExtractedView::from_camera(
                 id,
                 entity,
@@ -131,7 +162,9 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
         }
         Ok::<_, CameraExtractionError>(())
     });
-    captured.map_err(BevyError::error)
+    captured.map_err(BevyError::error)?;
+    std::mem::swap(&mut scene.layers.0, &mut *scene.layer_scratch);
+    Ok(())
 }
 
 fn validate_camera_transform(entity: Entity, matrix: Mat3) -> Result<(), CameraExtractionError> {

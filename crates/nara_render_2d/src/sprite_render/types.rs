@@ -3,22 +3,25 @@ use std::{collections::BTreeMap, sync::Arc};
 use crate::material::{AlphaMode2d, Material2dBinding, SamplerDescriptor};
 use crate::sprite::TextureRegion;
 use crate::tilemap::{DirtyTileChunk, TileChunkCoord, TileCoord, TileIndex};
+use crate::trail::TrailVertex;
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, Resource};
 use nara_render_core::image::{ImageAsset, PreparedImageSnapshot};
-use nara_render_core::{RenderTarget, RenderViewId};
+use nara_render_core::{RenderLayers, RenderTarget, RenderViewId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractedSpriteKind {
     Sprite,
     TilemapCell { coord: TileCoord, tile: TileIndex },
+    Trail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpriteBatchKind {
     Tilemap,
     Sprite,
+    Trail,
 }
 
 impl SpriteBatchKind {
@@ -27,6 +30,7 @@ impl SpriteBatchKind {
         match kind {
             ExtractedSpriteKind::Sprite => Self::Sprite,
             ExtractedSpriteKind::TilemapCell { .. } => Self::Tilemap,
+            ExtractedSpriteKind::Trail => Self::Trail,
         }
     }
 }
@@ -34,6 +38,8 @@ impl SpriteBatchKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtractedSprite {
     pub entity: Entity,
+    pub layers: RenderLayers,
+    pub unlit: bool,
     pub source_order: u64,
     pub kind: ExtractedSpriteKind,
     pub material: ExtractedSpriteMaterial,
@@ -48,6 +54,7 @@ pub struct ExtractedSprite {
     pub world_z: f32,
     pub sort_key: i32,
     pub world_sort_y: f32,
+    pub(crate) trail_end: Option<TrailVertex>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -172,7 +179,7 @@ impl ExtractedSprites {
             // A visible run can use a single instance range whenever its cells stay adjacent
             // in painter order. Each cell in this chunk has the same layer, Z and sort key.
             indices.sort_unstable_by(|&left, &right| {
-                super::queue::compare_world_sort_y(
+                crate::sprite::compare_world_sort_y(
                     self.sprites[left].world_sort_y,
                     self.sprites[right].world_sort_y,
                 )
@@ -237,6 +244,7 @@ pub struct SpriteInstance {
     pub y_axis: Vec2,
     pub color: Color,
     pub uv: TextureUvRect,
+    pub(crate) trail_end: Option<TrailVertex>,
 }
 
 impl SpriteInstance {
@@ -247,6 +255,7 @@ impl SpriteInstance {
             y_axis: sprite.world_y_axis,
             color: sprite.color,
             uv: sprite.texture_region,
+            trail_end: sprite.trail_end,
         }
     }
 
@@ -278,6 +287,7 @@ impl SpriteInstance {
             y_axis: Vec2::new(0.0, half_size.y),
             color,
             uv: TextureUvRect::FULL,
+            trail_end: None,
         }
     }
 
@@ -295,6 +305,7 @@ pub struct QueuedSpriteItem {
     pub view_order: i32,
     pub target: RenderTarget,
     pub kind: SpriteBatchKind,
+    pub unlit: bool,
     pub layer: i32,
     pub world_z: f32,
     pub sort_key: i32,
@@ -395,6 +406,7 @@ pub struct SpriteBatch {
     pub view_order: i32,
     pub target: RenderTarget,
     pub kind: SpriteBatchKind,
+    pub unlit: bool,
     pub layer: i32,
     pub sort_key: i32,
     pub material: SpriteMaterialKey,

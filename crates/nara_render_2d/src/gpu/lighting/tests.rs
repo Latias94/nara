@@ -27,11 +27,46 @@ fn captured_masks_use_the_circle_of_each_light() {
     let mapping = ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport).unwrap();
     let data = LightingUniform::capture(viewport, mapping, &lighting);
     assert_eq!(data.light_count, 2);
-    for light in &data.point_lights[..2] {
+    for light in &data.lights[..2] {
         assert_eq!(
             light.occluder_mask,
             u32::from(light.position != Vec2::ZERO.to_array())
         );
+    }
+}
+
+#[test]
+fn lighting_and_trail_wgsl_validate_and_match_the_lighting_uniform_layout() {
+    let lighting = include_str!("../lighting.wgsl");
+    let trail = include_str!("../sprite_tile/trail_vertex.wgsl");
+    for source in [lighting, trail] {
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+        if source == lighting {
+            let uniform = module
+                .types
+                .iter()
+                .find(|(_, ty)| ty.name.as_deref() == Some("Lighting"))
+                .unwrap()
+                .1;
+            let naga::TypeInner::Struct { span, members } = &uniform.inner else {
+                panic!("lighting uniform struct")
+            };
+            assert_eq!(*span as u64, UNIFORM_BYTES);
+            assert_eq!(
+                members[4].offset as usize,
+                std::mem::offset_of!(LightingUniform, lights)
+            );
+            assert_eq!(
+                members[5].offset as usize,
+                std::mem::offset_of!(LightingUniform, occluders)
+            );
+        }
     }
 }
 

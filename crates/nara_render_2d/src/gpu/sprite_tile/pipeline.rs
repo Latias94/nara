@@ -1,13 +1,17 @@
 use std::collections::HashMap;
 
 use crate::material::{AlphaMode2d, Material2dDeclaration, Material2dGeneration};
-use crate::sprite_render::batching::{PreparedMaterial2d, SpriteBatch};
+use crate::sprite_render::batching::{PreparedMaterial2d, SpriteBatch, SpriteBatchKind};
 use nara_render_core::gpu::{
     RenderPipelineCache, WgpuRenderError, texture_layout_entry, validate_custom_pipeline,
 };
 use nara_render_core::shader::builtin::{SPRITE_QUAD, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM};
 
-use super::{TILE_VIEW_BYTES, geometry::vertex_layout, view_uniform::VIEW_UNIFORM_BYTES};
+use super::{
+    TILE_VIEW_BYTES,
+    geometry::{trail_vertex_layout, vertex_layout},
+    view_uniform::VIEW_UNIFORM_BYTES,
+};
 
 const MAX_CACHED_PIPELINES: usize = 64;
 const MAX_CACHED_UNIFORM_BINDINGS: usize = 512;
@@ -15,6 +19,7 @@ const MAX_CACHED_UNIFORM_BINDINGS: usize = 512;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Projection {
     Clip,
+    Trail,
     TileUniform,
     TileImmediate,
 }
@@ -31,7 +36,9 @@ impl Projection {
     }
 
     pub(super) fn for_batch(self, batch: &SpriteBatch) -> Self {
-        if batch.tile_chunk.is_some() {
+        if batch.kind == SpriteBatchKind::Trail {
+            Self::Trail
+        } else if batch.tile_chunk.is_some() {
             self
         } else {
             Self::Clip
@@ -44,8 +51,14 @@ impl Projection {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct DrawTarget {
+    pub format: wgpu::TextureFormat,
+    pub coverage_only: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PipelineKey {
-    format: wgpu::TextureFormat,
+    target: DrawTarget,
     alpha: AlphaMode2d,
     projection: Projection,
     material: Option<([u8; 32], [u8; 32])>,
@@ -60,6 +73,7 @@ pub(super) struct Pipeline {
 pub(super) struct Pipelines {
     pub(super) view_layout: Option<wgpu::BindGroupLayout>,
     tile_vertex: Option<wgpu::ShaderModule>,
+    trail_vertex: Option<wgpu::ShaderModule>,
     entries: Option<RenderPipelineCache<PipelineKey, Option<wgpu::BindGroupLayout>>>,
 }
 
@@ -68,7 +82,7 @@ impl Pipelines {
         &mut self,
         device: &wgpu::Device,
         texture_layout: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
+        target: DrawTarget,
         batch: &SpriteBatch,
         projection: Projection,
         frame: u64,
@@ -78,7 +92,7 @@ impl Pipelines {
             .as_ref()
             .map(|material| material.binding.generation());
         let key = PipelineKey {
-            format,
+            target,
             alpha: batch.material.alpha_mode,
             projection,
             material: material.map(|generation| {
@@ -108,21 +122,22 @@ impl Pipelines {
                 })
             });
             // Each native scene selects one tile vertex module for its device.
-            let tile_vertex = (projection != Projection::Clip).then(|| {
-                &*self
-                    .tile_vertex
-                    .get_or_insert_with(|| create_tile_vertex(device, projection))
-            });
-            let create = || {
-                create_pipeline(
-                    device,
-                    texture_layout,
-                    key,
-                    material,
-                    view_layout,
-                    tile_vertex,
-                )
+            let vertex = match projection {
+                Projection::Clip => None,
+                Projection::Trail => Some(&*self.trail_vertex.get_or_insert_with(|| {
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("nara_trail_vertex"),
+                        source: wgpu::ShaderSource::Wgsl(include_str!("trail_vertex.wgsl").into()),
+                    })
+                })),
+                Projection::TileImmediate | Projection::TileUniform => Some(
+                    &*self
+                        .tile_vertex
+                        .get_or_insert_with(|| create_tile_vertex(device, projection)),
+                ),
             };
+            let create =
+                || create_pipeline(device, texture_layout, key, material, view_layout, vertex);
             if material.is_some() {
                 validate_custom_pipeline(device, create)
             } else {
@@ -142,7 +157,7 @@ fn create_pipeline(
     key: PipelineKey,
     material: Option<&Material2dGeneration>,
     view_layout: Option<&wgpu::BindGroupLayout>,
-    tile_vertex: Option<&wgpu::ShaderModule>,
+    vertex: Option<&wgpu::ShaderModule>,
 ) -> (wgpu::RenderPipeline, Option<wgpu::BindGroupLayout>) {
     let source = material.map_or(SPRITE_QUAD, |generation| generation.shader().source());
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -165,14 +180,17 @@ fn create_pipeline(
         label: Some("nara_sprite_tile"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
-            module: tile_vertex.unwrap_or(&shader),
-            entry_point: Some(if tile_vertex.is_some() {
-                "vs_tile"
-            } else {
-                "vs_main"
+            module: vertex.unwrap_or(&shader),
+            entry_point: Some(match key.projection {
+                Projection::Clip | Projection::Trail => "vs_main",
+                Projection::TileImmediate | Projection::TileUniform => "vs_tile",
             }),
             compilation_options: Default::default(),
-            buffers: &[Some(vertex_layout())],
+            buffers: &[Some(if key.projection == Projection::Trail {
+                trail_vertex_layout()
+            } else {
+                vertex_layout()
+            })],
         },
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,
@@ -185,19 +203,8 @@ fn create_pipeline(
             }),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: key.format,
-                blend: match key.alpha {
-                    AlphaMode2d::Opaque => None,
-                    AlphaMode2d::Blend => Some(wgpu::BlendState::ALPHA_BLENDING),
-                    AlphaMode2d::Additive => Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent::OVER,
-                    }),
-                },
+                format: key.target.format,
+                blend: blend_state(key.alpha, key.target.coverage_only),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -205,6 +212,36 @@ fn create_pipeline(
         cache: None,
     });
     (native, material_layout)
+}
+
+fn blend_state(alpha: AlphaMode2d, coverage_only: bool) -> Option<wgpu::BlendState> {
+    use wgpu::{BlendComponent, BlendFactor, BlendOperation, BlendState};
+
+    let blend = match alpha {
+        AlphaMode2d::Opaque => BlendState::REPLACE,
+        AlphaMode2d::Blend => BlendState::ALPHA_BLENDING,
+        AlphaMode2d::Additive => BlendState {
+            color: BlendComponent {
+                src_factor: BlendFactor::SrcAlpha,
+                dst_factor: BlendFactor::One,
+                operation: BlendOperation::Add,
+            },
+            alpha: BlendComponent::OVER,
+        },
+    };
+    if coverage_only {
+        // Across layers an ordinary draw still occludes prior RGB and contributes coverage.
+        // Additive draws keep the other layer's RGB while maintaining the same coverage.
+        Some(BlendState {
+            color: BlendComponent {
+                src_factor: BlendFactor::Zero,
+                ..blend.color
+            },
+            ..blend
+        })
+    } else {
+        (alpha != AlphaMode2d::Opaque).then_some(blend)
+    }
 }
 
 fn create_tile_vertex(device: &wgpu::Device, projection: Projection) -> wgpu::ShaderModule {

@@ -445,3 +445,70 @@ fn offscreen_extraction_uses_explicit_viewport_and_target() {
     assert_eq!(frame.captured_time(), views.captured_time());
     runtime.finish().unwrap();
 }
+
+#[test]
+fn zoomed_projection_round_trips_physical_pixels_and_disabled_cameras_keep_their_id() {
+    let mut app = app(false);
+    let target = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    let viewport = ViewportRect::new(10, 20, 200, 100).unwrap();
+    let camera = Camera2d {
+        zoom: 2.0,
+        viewport: Some(viewport),
+        ..Camera2d::default()
+            .with_target(target)
+            .with_viewport_height(40.0)
+            .with_clear_color(Color::WHITE)
+            .with_order(7)
+    };
+    let transform = Transform2d::from_xy(3.0, -5.0)
+        .with_rotation(std::f32::consts::FRAC_PI_2)
+        .with_scale(Vec2::new(-2.0, 0.5));
+    let entity = app.world_mut().unwrap().spawn((camera, transform)).id();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    extract(&mut runtime);
+    let view = views(&runtime).as_slice()[0];
+    let global = runtime.world().get::<GlobalTransform2d>(entity).unwrap();
+    let center = Vec2::new(110.0, 70.0);
+    let top = Vec2::new(110.0, 20.0);
+    assert_eq!(
+        camera.screen_to_world(center, global, viewport),
+        Some(transform.translation)
+    );
+    let world = camera.screen_to_world(top, global, viewport).unwrap();
+    assert!(world.abs_diff_eq(Vec2::new(-2.0, -5.0), 1e-5));
+    assert!(
+        camera
+            .world_to_screen(world, global, viewport)
+            .unwrap()
+            .abs_diff_eq(top, 1e-5)
+    );
+    assert!(
+        view.viewport_to_world(top)
+            .unwrap()
+            .abs_diff_eq(world, 1e-5)
+    );
+    assert_eq!(
+        (view.target, view.order, view.load),
+        (target, 7, ViewLoadOp::Clear(Color::WHITE))
+    );
+
+    for zoom in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let invalid = Camera2d { zoom, ..camera };
+        assert!(invalid.screen_to_world(center, global, viewport).is_none());
+    }
+    edit(&mut runtime, |world| {
+        *world.get_mut::<Camera2d>(entity).unwrap() = Camera2d {
+            enabled: false,
+            zoom: f32::NAN,
+            ..camera
+        };
+    });
+    extract(&mut runtime);
+    assert!(views(&runtime).is_empty());
+    edit(&mut runtime, |world| {
+        *world.get_mut::<Camera2d>(entity).unwrap() = camera
+    });
+    extract(&mut runtime);
+    assert_eq!(views(&runtime).as_slice(), &[view]);
+    runtime.finish().unwrap();
+}

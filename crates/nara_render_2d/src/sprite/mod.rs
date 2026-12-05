@@ -1,11 +1,14 @@
 //! Code-first sprites and texture regions.
 
+use std::cmp::Ordering;
+
 // Bevy derives resolve this path; Nara's ECS facade remains the actual dependency.
 use crate::material::{AlphaMode2d, SamplerDescriptor};
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 use nara_render_core::image::ImageAsset;
+use nara_scene::spatial::{GlobalTransform2d, Transform2d};
 
 #[cfg(feature = "sprite-source-hydration")]
 mod hydration;
@@ -93,6 +96,7 @@ impl Default for SpriteAnchor {
 }
 
 #[derive(Debug, Clone, PartialEq, Component)]
+#[require(Transform2d)]
 pub struct Sprite {
     pub material: SpriteMaterial,
     pub texture_region: Option<TextureRegion>,
@@ -252,4 +256,36 @@ impl Sprite {
         self.y_sort_anchor = Some(anchor);
         self
     }
+
+    pub(crate) fn local_center(&self) -> Vec2 {
+        -self.anchor.normalized * self.size
+    }
+
+    pub(crate) fn world_sort_y(&self, global: &GlobalTransform2d) -> f32 {
+        self.y_sort_anchor
+            .map_or(0.0, |anchor| global.transform_point(anchor).y)
+    }
+}
+
+pub(crate) struct PainterOrder {
+    pub layer: i32,
+    pub z: f32,
+    pub sort_key: i32,
+    pub sort_y: f32,
+}
+
+impl PainterOrder {
+    pub(crate) fn cmp(&self, other: &Self) -> Ordering {
+        let depth = |order: &Self| f64::from(order.layer) + f64::from(order.z);
+        depth(self)
+            .total_cmp(&depth(other))
+            .then_with(|| self.sort_key.cmp(&other.sort_key))
+            .then_with(|| compare_world_sort_y(self.sort_y, other.sort_y))
+    }
+}
+
+pub(crate) fn compare_world_sort_y(left: f32, right: f32) -> Ordering {
+    let left = if left == 0.0 { 0.0 } else { left };
+    let right = if right == 0.0 { 0.0 } else { right };
+    right.total_cmp(&left)
 }

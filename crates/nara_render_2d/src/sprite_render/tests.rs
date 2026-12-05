@@ -17,11 +17,12 @@ use nara_render_core::image::{
     PreparedImageSnapshot, PreparedImages, image_resource_key,
 };
 use nara_render_core::{
-    ExtractedView, ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, RenderViewId,
-    ViewLoadOp, ViewMapping2d, ViewportRect,
+    ExtractedView, ExtractedViews, RenderImage2d, RenderLayers, RenderPlugin, RenderTarget,
+    RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
 };
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d, Visibility};
 
+mod gameplay;
 mod material;
 mod visibility;
 mod visual;
@@ -126,6 +127,8 @@ fn extraction_clears_stale_sprites_and_uses_explicit_identity_transform() {
         .resource_mut::<ExtractedSprites>()
         .push(ExtractedSprite {
             entity: Entity::PLACEHOLDER,
+            layers: RenderLayers::DEFAULT,
+            unlit: false,
             source_order: 99,
             kind: ExtractedSpriteKind::Sprite,
             material: ExtractedSpriteMaterial::from_color(Color::WHITE),
@@ -139,6 +142,7 @@ fn extraction_clears_stale_sprites_and_uses_explicit_identity_transform() {
             world_z: 0.0,
             sort_key: 0,
             world_sort_y: 0.0,
+            trail_end: None,
         });
     app.world_mut()
         .expect("app should allow world mutation")
@@ -620,11 +624,12 @@ fn missing_global_transform_preserves_the_prior_extraction() {
         let prior = placeholder_extracted_sprite();
         let world = app.world_mut().unwrap();
         world.resource_mut::<ExtractedSprites>().push(prior.clone());
-        if tilemap {
-            world.spawn(Tilemap::default());
+        let mut entity = if tilemap {
+            world.spawn(Tilemap::default())
         } else {
-            world.spawn(Sprite::from_color(Vec2::ONE, Color::WHITE));
-        }
+            world.spawn(Sprite::from_color(Vec2::ONE, Color::WHITE))
+        };
+        entity.remove::<GlobalTransform2d>();
 
         let mut runtime = start_runtime(app);
         runtime
@@ -1073,6 +1078,7 @@ fn sorting_preserves_source_order_for_equal_keys_and_batches_adjacent_items() {
             view_order: 0,
             target: RenderTarget::PrimaryWindow,
             kind: SpriteBatchKind::Sprite,
+            unlit: false,
             layer: 0,
             world_z: 0.0,
             sort_key: 0,
@@ -1090,6 +1096,7 @@ fn sorting_preserves_source_order_for_equal_keys_and_batches_adjacent_items() {
             view_order: 0,
             target: RenderTarget::PrimaryWindow,
             kind: SpriteBatchKind::Sprite,
+            unlit: false,
             layer: 0,
             world_z: 0.0,
             sort_key: 0,
@@ -1107,6 +1114,7 @@ fn sorting_preserves_source_order_for_equal_keys_and_batches_adjacent_items() {
             view_order: 0,
             target: RenderTarget::PrimaryWindow,
             kind: SpriteBatchKind::Sprite,
+            unlit: false,
             layer: 1,
             world_z: 0.0,
             sort_key: 0,
@@ -1124,6 +1132,7 @@ fn sorting_preserves_source_order_for_equal_keys_and_batches_adjacent_items() {
             view_order: 0,
             target: RenderTarget::PrimaryWindow,
             kind: SpriteBatchKind::Sprite,
+            unlit: false,
             layer: 1,
             world_z: 0.0,
             sort_key: 1,
@@ -1646,6 +1655,8 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
                 };
                 expected.push(ExtractedSprite {
                     entity: entities[map_index],
+                    layers: RenderLayers::DEFAULT,
+                    unlit: false,
                     source_order: expected.len() as u64,
                     kind: ExtractedSpriteKind::TilemapCell {
                         coord,
@@ -1662,6 +1673,7 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
                     world_z: 0.0,
                     sort_key: map_index as i32 - 2,
                     world_sort_y: affine.transform_point2(center + Vec2::new(1.0, -2.0)).y,
+                    trail_end: None,
                 });
             }
         }
@@ -1758,6 +1770,8 @@ fn dirty_tile_chunks_can_clear_without_losing_authored_cells() {
 fn placeholder_extracted_sprite() -> ExtractedSprite {
     ExtractedSprite {
         entity: Entity::PLACEHOLDER,
+        layers: RenderLayers::DEFAULT,
+        unlit: false,
         source_order: 99,
         kind: ExtractedSpriteKind::Sprite,
         material: ExtractedSpriteMaterial::from_color(Color::WHITE),
@@ -1771,6 +1785,7 @@ fn placeholder_extracted_sprite() -> ExtractedSprite {
         world_z: 0.0,
         sort_key: 0,
         world_sort_y: 0.0,
+        trail_end: None,
     }
 }
 
@@ -1781,6 +1796,7 @@ fn queued_item(entity_index: u32) -> QueuedSpriteItem {
         view_order: 0,
         target: RenderTarget::PrimaryWindow,
         kind: SpriteBatchKind::Sprite,
+        unlit: false,
         layer: 0,
         world_z: 0.0,
         sort_key: 0,

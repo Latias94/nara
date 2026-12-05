@@ -7,13 +7,13 @@ use nara_core::Vec2;
 use nara_ecs::{Commands, Entity, With};
 use nara_render_2d::{
     Camera2d, Camera2dPlugin,
-    camera::{CameraBounds2d, CameraRig2d, CameraRig2dPlugin, CameraShake2d},
+    camera::{CameraBounds2d, CameraRig2d, CameraRig2dPlugin, CameraShake2d, ParallaxLayer2d},
 };
 use nara_render_core::{
     ExtractedView, ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewportRect,
     WorldCanvas,
 };
-use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform2d};
+use nara_scene::spatial::{ChildOf, GlobalTransform2d, SpatialPlugin, Transform2d};
 use nara_window::{Window, WindowPlugin, WindowResolution};
 
 fn app(window: bool) -> App {
@@ -70,6 +70,111 @@ fn resize(app: &mut App, window: Entity, width: u32, height: u32) {
         .unwrap()
         .resolution = WindowResolution::new(width, height);
     advance(app, 0);
+}
+
+#[test]
+fn look_ahead_leads_moving_targets_and_damps_the_predicted_center() {
+    let mut app = app(false);
+    let world = app.world_mut().unwrap();
+    let target = world.spawn(Transform2d::IDENTITY).id();
+    let rig = CameraRig2d::default()
+        .with_target(target)
+        .with_smooth_time(0.2);
+    let ahead = world
+        .spawn((
+            image_camera(100.0),
+            rig.with_look_ahead(Vec2::new(0.2, 0.0)),
+        ))
+        .id();
+    let baseline = world.spawn((image_camera(100.0), rig)).id();
+    advance(&mut app, 0);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(target)
+        .insert(Transform2d::from_xy(10.0, 5.0));
+    advance(&mut app, 100);
+    let weight = 1.0 - (-0.5_f32).exp();
+    assert!(center(&app, ahead).abs_diff_eq(Vec2::new(30.0, 5.0) * weight, 1e-5));
+    assert!(center(&app, baseline).abs_diff_eq(Vec2::new(10.0, 5.0) * weight, 1e-5));
+
+    let world = app.world_mut().unwrap();
+    let replacement = world.spawn(Transform2d::from_xy(-50.0, -2.0)).id();
+    world.get_mut::<CameraRig2d>(ahead).unwrap().target = Some(replacement);
+    advance(&mut app, 100);
+    let expected = (Vec2::new(30.0, 5.0) * weight).lerp(Vec2::new(-50.0, -2.0), weight);
+    assert!(center(&app, ahead).abs_diff_eq(expected, 1e-5));
+}
+
+#[test]
+fn parallax_uses_the_first_active_primary_view_including_rig_motion() {
+    let mut app = app(true);
+    let world = app.world_mut().unwrap();
+    let target = world.spawn(Transform2d::from_xy(10.0, 20.0)).id();
+    let primary = world
+        .spawn((
+            Camera2d::default(),
+            CameraRig2d::default().with_target(target),
+        ))
+        .id();
+    world.spawn((
+        Camera2d::default().with_order(10),
+        Transform2d::from_xy(40.0, 50.0),
+    ));
+    world.spawn((
+        image_camera(100.0).with_order(-1),
+        Transform2d::from_xy(1000.0, 1000.0),
+    ));
+    let root = world
+        .spawn(ParallaxLayer2d {
+            factor: Vec2::new(0.5, 0.0),
+            offset: Vec2::new(2.0, -3.0),
+        })
+        .id();
+    let parent = world
+        .spawn(Transform2d::from_xy(8.0, 1.0).with_scale(Vec2::new(2.0, -2.0)))
+        .id();
+    let child = world
+        .spawn((
+            ChildOf(parent),
+            ParallaxLayer2d {
+                factor: Vec2::ONE,
+                offset: Vec2::new(1.0, 3.0),
+            },
+        ))
+        .id();
+    advance(&mut app, 16);
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform2d>(root)
+            .unwrap()
+            .translation(),
+        Vec2::new(7.0, -3.0)
+    );
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform2d>(child)
+            .unwrap()
+            .translation(),
+        Vec2::new(20.0, 15.0)
+    );
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Camera2d>(primary)
+        .unwrap()
+        .enabled = false;
+    advance(&mut app, 16);
+    assert_eq!(
+        app.world().get::<Transform2d>(root).unwrap().translation,
+        Vec2::new(22.0, -3.0)
+    );
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform2d>(child)
+            .unwrap()
+            .translation(),
+        Vec2::new(50.0, 45.0)
+    );
 }
 
 #[test]
@@ -344,6 +449,7 @@ fn invalid_effects_and_non_finite_targets_keep_the_camera_renderable() {
                 smooth_time: f32::NEG_INFINITY,
                 bounds: Some(CameraBounds2d::new(Vec2::splat(20.0), Vec2::ZERO)),
                 pixel_snap: Some(f32::INFINITY),
+                ..Default::default()
             },
             CameraShake2d {
                 trauma: 1.0,

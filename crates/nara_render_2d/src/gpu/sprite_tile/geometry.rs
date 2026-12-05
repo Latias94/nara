@@ -9,7 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_ecs::Entity;
 
 use crate::sprite_render::SpriteTileChunk;
-use crate::sprite_render::batching::{SpriteBatch, SpriteInstance};
+use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind, SpriteInstance};
 use crate::tilemap::TileChunkCoord;
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 use nara_render_core::{ExtractedView, RenderFrameSourceGeneration};
@@ -54,9 +54,50 @@ pub(super) fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct TrailInstance {
+    start_center: [f32; 2],
+    start_offset: [f32; 2],
+    end_center: [f32; 2],
+    end_offset: [f32; 2],
+    start_color: [f32; 4],
+    end_color: [f32; 4],
+}
+
+impl TrailInstance {
+    fn capture(instance: &SpriteInstance) -> Result<Self, WgpuRenderError> {
+        let end = instance.trail_end.ok_or(WgpuRenderError::InvalidTarget(
+            "a trail segment requires two endpoints",
+        ))?;
+        let color = |color: nara_core::Color| [color.r, color.g, color.b, color.a];
+        Ok(Self {
+            start_center: instance.center.to_array(),
+            start_offset: instance.x_axis.to_array(),
+            end_center: end.center.to_array(),
+            end_offset: end.offset.to_array(),
+            start_color: color(instance.color),
+            end_color: color(end.color),
+        })
+    }
+}
+
+pub(super) fn trail_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+        0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2,
+        4 => Float32x4, 5 => Float32x4
+    ];
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<TrailInstance>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &ATTRIBUTES,
+    }
+}
+
 pub(super) struct FrameGeometry<'a> {
     pub(super) views: Vec<ViewGeometry<'a>>,
     pub(super) dynamic: Vec<QuadInstance>,
+    pub(super) trails: Vec<TrailInstance>,
 }
 
 #[derive(Default)]
@@ -79,8 +120,10 @@ impl<'a> FrameGeometry<'a> {
         let mut frame = Self {
             views: (0..views.len()).map(|_| ViewGeometry::default()).collect(),
             dynamic: Vec::new(),
+            trails: Vec::new(),
         };
         for (view_index, batch) in batches {
+            let trail = batch.kind == SpriteBatchKind::Trail;
             let valid = views.get(view_index).is_some_and(|view| {
                 view.mapping_2d().is_some()
                     && view.target == batch.target
@@ -88,7 +131,7 @@ impl<'a> FrameGeometry<'a> {
                     && batch
                         .tile_chunk
                         .as_ref()
-                        .is_none_or(|chunk| chunk.view == view.id)
+                        .is_none_or(|chunk| !trail && chunk.view == view.id)
             });
             if !valid {
                 return Err(WgpuRenderError::InvalidTarget(
@@ -101,6 +144,7 @@ impl<'a> FrameGeometry<'a> {
             let capacity = || WgpuRenderError::Capacity("scene instances are too large");
             let start = u32::try_from(match &batch.tile_chunk {
                 Some(chunk) => chunk.first_instance,
+                None if trail => frame.trails.len(),
                 None => frame.dynamic.len(),
             })
             .map_err(|_| capacity())?;
@@ -111,6 +155,14 @@ impl<'a> FrameGeometry<'a> {
                     return Err(WgpuRenderError::InvalidTarget(
                         "a tile batch exceeds its captured chunk",
                     ));
+                }
+            } else if trail {
+                frame
+                    .trails
+                    .try_reserve(batch.instances.len())
+                    .map_err(|_| capacity())?;
+                for instance in &batch.instances {
+                    frame.trails.push(TrailInstance::capture(instance)?);
                 }
             } else {
                 frame
