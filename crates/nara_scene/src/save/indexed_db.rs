@@ -7,16 +7,17 @@ use std::{
 };
 
 use nara_core::DocumentId;
-use nara_scene::save::{
-    LoadedSaveSlot, MAX_SAVE_BYTES, SaveBackend, SaveCapabilities, SaveCommitReceipt,
-    SaveCommitRequest, SaveDurability, SaveError, SaveFuture, SaveLocation, SaveOperationId,
-    SavePersistence, SaveSlotKey, SaveSlotRecord,
-};
 use web_sys::{
     DomException, Event, EventTarget, IdbDatabase, IdbObjectStore, IdbOpenDbRequest, IdbRequest,
     IdbTransaction, IdbTransactionMode,
     js_sys::{Function, Object, Reflect, Uint8Array},
     wasm_bindgen::{JsCast, JsValue, closure::Closure},
+};
+
+use super::{
+    LoadedSaveSlot, MAX_SAVE_BYTES, SaveBackend, SaveCapabilities, SaveCommitReceipt,
+    SaveCommitRequest, SaveDurability, SaveError, SaveFuture, SaveLocation, SaveOperationId,
+    SavePersistence, SaveSlotKey, SaveSlotRecord,
 };
 
 const STORE: &str = "slots";

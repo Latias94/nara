@@ -24,6 +24,23 @@ serde_json.workspace = true
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 tempfile = "3.27"
 
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+web-sys = { version = "0.3", optional = true, features = [
+    "Crypto",
+    "DomException",
+    "Event",
+    "EventTarget",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "Storage",
+    "Window",
+] }
+
 [features]
 authoring = ["dep:nara_asset", "dep:nara_reflect", "nara_reflect/serde", "dep:ron", "dep:serde", "dep:thiserror", "dep:uuid", "uuid/v5"]
 cooked = ["dep:blake3", "dep:nara_asset", "dep:nara_reflect", "nara_reflect/postcard", "dep:thiserror", "dep:uuid"]
@@ -32,6 +49,7 @@ runtime = ["cooked", "nara_asset/runtime", "nara_asset/cooked", "dep:spade"]
 serde = ["runtime", "dep:serde", "nara_core/serde", "nara_reflect/serde"]
 postcard = ["runtime", "dep:serde", "nara_core/serde"]
 save = ["dep:blake3", "dep:nara_reflect", "nara_app/tasks", "nara_reflect/postcard", "dep:thiserror"]
+web-save = ["save", "dep:web-sys"]
 
 [[example]]
 name = "cooked_scene_benchmark"

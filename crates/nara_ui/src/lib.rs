@@ -12,6 +12,7 @@ mod bundle;
 pub mod debug_hud;
 #[cfg(feature = "runtime")]
 mod document;
+#[cfg(feature = "font")]
 mod font;
 #[cfg(feature = "runtime")]
 mod fret_plugin;
@@ -32,6 +33,7 @@ mod world_ui;
 
 #[cfg(feature = "debug-hud")]
 pub use debug_hud::UiDebugHudPlugin;
+#[cfg(feature = "font")]
 pub use font::{FontFace, FontFaceError, FontFaceId, MAX_FONT_CONTAINER_BYTES};
 #[cfg(feature = "fret-assets")]
 pub use {

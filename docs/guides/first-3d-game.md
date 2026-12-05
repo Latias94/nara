@@ -11,8 +11,9 @@ In a game manifest, depend on Nara from the engine checkout.
 nara = { path = "../nara", default-features = false, features = ["full-3d"] }
 ```
 
-Use `3d` and `desktop-winit` for a smaller desktop build. Add `scene-cooked` to load packaged
-scenes and model products. `DefaultPlugins::new` installs the runtime configured by your features.
+Use `3d` and `desktop-winit` for a smaller desktop build. The `3d` profile includes `scene-cooked`,
+so `DefaultPlugins::new` installs `ScenePlugin` to load packaged scenes. Enable
+`save` separately if your game needs persistence, or use `full-3d` to include it.
 
 ```rust
 use nara::{

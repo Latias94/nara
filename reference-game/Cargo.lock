@@ -2212,7 +2212,6 @@ dependencies = [
  "nara_scene",
  "nara_ui",
  "nara_window",
- "web-sys",
 ]
 
 [[package]]
@@ -2477,6 +2476,7 @@ dependencies = [
  "spade",
  "thiserror 2.0.21",
  "uuid",
+ "web-sys",
 ]
 
 [[package]]

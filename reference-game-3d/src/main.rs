@@ -152,8 +152,12 @@ fn install_game(
 
 fn window_app(source: &RuntimeAssetSource) -> GameResult<App> {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins::new(TITLE).with_window_size(1120, 720))?
-        .add_plugin(nara::ui::UiDebugHudPlugin)?;
+    app.add_plugins(
+        DefaultPlugins::new(TITLE)
+            .with_window_size(1120, 720)
+            .with_process_owned_gamepad(true),
+    )?
+    .add_plugin(nara::ui::UiDebugHudPlugin)?;
     install_game(&mut app, RenderTarget::PrimaryWindow, source, true)?;
     Ok(app)
 }

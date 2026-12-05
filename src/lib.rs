@@ -29,14 +29,10 @@ pub use nara_render_3d as render3d;
 pub use nara_render_core as render_core;
 #[cfg(feature = "render-wgpu")]
 pub use nara_render_core::gpu as render_wgpu;
-#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
-mod web_storage;
 /// Portable NSAV persistence. On browser Wasm, `web-save` adds IndexedDB and is included
 /// in the `full-2d` and `full-3d` profiles.
 #[cfg(feature = "save")]
 pub mod save {
-    #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
-    pub use crate::web_storage::IndexedDbSaveBackend;
     pub use nara_scene::save::*;
 }
 #[cfg(all(

@@ -105,20 +105,92 @@ def check_rust_sources():
                 raise SystemExit(f"{path}:{number} uses a retired pattern: {line.strip()}")
 
 
-def check_source_size():
-    def rust_lines(directory):
-        return sum(
-            len(path.read_text(encoding="utf-8").splitlines())
-            for path in directory.rglob("*.rs")
-        )
+def rust_test_lines(sources):
+    # Match the test-only attributes used in this workspace. Mixed production and test cfgs
+    # count as production unless the item itself has a test-only attribute.
+    test_item = re.compile(
+        r"^[ \t]*#(?P<inner>!)?\[(?:test|cfg\(\s*(?:test|all\(\s*test\b[^]]*\))\s*\))\]"
+        r"(?:\s*#\[[^]]*\])*\s*",
+        re.MULTILINE,
+    )
+    non_code = re.compile(
+        r'//[^\n]*|/\*.*?\*/|r(?P<hashes>#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"'
+        r"|'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\\n])'",
+        re.DOTALL,
+    )
+    delimiters = re.compile(r"[{}();\[\]]")
+    external_module = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+    test_files = set()
+    test_directories = set()
+    counts = {}
 
-    facade = rust_lines(Path("src"))
-    if facade > 1_500:
-        print(f"Warning: root src has {facade:,} Rust lines, above the 1,500-line target")
-    for manifest in sorted(Path("crates").glob("*/Cargo.toml")):
-        lines = rust_lines(manifest.parent / "src")
-        if lines > 30_000:
-            print(f"Warning: {manifest.parent.name}/src has {lines:,} Rust lines; review its scope")
+    def module_directory(path):
+        return path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.with_suffix("")
+
+    for path, source in sources.items():
+        # Keep line breaks and offsets while excluding delimiters inside comments and literals.
+        syntax = non_code.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
+        lines = set()
+        for item in test_item.finditer(syntax):
+            if item["inner"]:
+                test_files.add(path)
+                test_directories.add(module_directory(path))
+                break
+            module = external_module.match(syntax, item.end())
+            if module:
+                override = re.search(r'#\[path\s*=\s*"([^"]+)"\]', source[item.start():item.end()])
+                stem = module_directory(path) / module[1]
+                candidates = (path.parent / override[1],) if override else (
+                    stem.with_suffix(".rs"), stem / "mod.rs",
+                )
+                for candidate in candidates:
+                    if candidate in sources:
+                        test_files.add(candidate)
+                        test_directories.add(module_directory(candidate))
+                        break
+
+            depth = 0
+            for token in delimiters.finditer(syntax, item.end()):
+                symbol = token[0]
+                if symbol in "{([":
+                    depth += 1
+                elif symbol in "})]":
+                    depth -= 1
+                if depth == 0 and symbol in "};":
+                    first = source.count("\n", 0, item.start())
+                    last = source.count("\n", 0, token.end())
+                    lines.update(range(first, last + 1))
+                    break
+        counts[path] = len(lines)
+
+    return sum(
+        len(source.splitlines())
+        if path in test_files or any(parent in test_directories for parent in path.parents)
+        else counts[path]
+        for path, source in sources.items()
+    )
+
+
+def check_source_size():
+    packages = [(Path("."), 1_500)]
+    packages.extend((manifest.parent, 30_000) for manifest in sorted(Path("crates").glob("*/Cargo.toml")))
+    for package, limit in packages:
+        sources = {
+            path: path.read_text(encoding="utf-8")
+            for path in (package / "src").rglob("*.rs")
+        }
+        total = sum(len(source.splitlines()) for source in sources.values())
+        if total <= limit:
+            continue
+        unit_tests = rust_test_lines(sources)
+        integration_tests = sum(
+            len(path.read_text(encoding="utf-8").splitlines())
+            for path in (package / "tests").rglob("*.rs")
+        )
+        location = f"{package.name}/src" if package.name else "root src"
+        print(f"Warning: {location} has {total:,} Rust lines, above the {limit:,}-line target")
+        print(f"  Estimated {total - unit_tests:,} production and {unit_tests:,} test lines in src/.")
+        print(f"  The tests/ directory has {integration_tests:,} additional Rust lines.")
 
 
 def check_release_files():

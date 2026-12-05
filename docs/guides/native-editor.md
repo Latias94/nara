@@ -1,11 +1,11 @@
 # Edit Night Relay in the native editor
 
 Place the Nara and Open-GPUI v2 checkouts next to each other, with the Open-GPUI directory named
-`open-gpui`. From Nara, build and open the reference project with Rust 1.95.
+`open-gpui`. From Nara, build and open the reference project with Rust 1.97.1.
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '1'
-cargo +1.95.0 run --locked --manifest-path crates/nara_editor/Cargo.toml --target-dir target -- --project reference-game
+cargo +1.97.1 run --locked --manifest-path crates/nara_editor/Cargo.toml --target-dir target -- --project reference-game
 ```
 
 Start without `--project` to open Project Manager. The project folder contains `nara.toml`. The

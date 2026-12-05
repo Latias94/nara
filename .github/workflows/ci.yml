@@ -206,23 +206,13 @@ jobs:
           libasound2-dev libudev-dev libxkbcommon-x11-0 mesa-vulkan-drivers pkg-config xauth xvfb
       - name: Test core engine crates
         if: matrix.suite == 'core'
+        # The render and overlay suites cover the 3D renderer, editor gizmos, and GPU-only targets.
         run: >-
-          cargo nextest run --locked -p nara -p nara_app -p nara_asset -p nara_editor_core -p nara_import_baozi
-          -p nara_input -p nara_scene -p nara_core -p nara_audio -p nara_physics2d -p nara_physics3d -p nara_nav -p nara_project
-          -p nara_reflect -p nara_render_core -p nara_render_2d -p nara_ui -p nara_window --lib --bin nara --test vfs --test mock_audio --test mock_stream
-          --test fixed_physics --test platformer --test queries --test lifecycle --test code_first_images --test direct_input --test action_map_definition
-          --test schema_registration --test clip --test sprite_animation --test generation_workflow
-          --test spatial_presentation --test editor_session --test project_authoring --test compact_asset_reference --test authoring
-          --test prefab --test schema --test project_asset_database --test compact_float_defaults --test derive_ui --test sampler_postcard
-          --test math_schema --test messages --test states --test baozi_delivery --test shader_wesl_profile
-          --test cooked --test cooked_assets --test tileset --test property_animation_clip --test animation_runtime --test animation_transactions --test animation_blending
-          --test camera_rig --test particles --test import_cache --test import_image --test runtime_loading
-          --test runtime_sprite_assets --test runtime_scene --test scene_3d --test scene_physics --test shared_collision_events
-          --test project_material_reload --test project_ui_reload --test cli_json --test replay_cli
-          --features nara/scene-cook,nara/physics-2d,nara_asset/tasks,nara_asset/cook,nara_asset/image-import,nara_asset/hot-reload,nara_input/gamepad,nara_project/delivery,nara_scene/cook,nara_scene/runtime,nara_scene/save,nara_reflect/serde,nara_reflect/postcard,nara_render_2d/animation,nara_render_2d/material-authoring,nara_render_2d/sprite-render,nara_render_2d/sprite-source-hydration,nara_ui/runtime
-          --features nara_audio/scene-runtime,nara_input/serde,nara_window/winit
-          --features nara/physics-3d,nara/replay,nara/profiling,nara/shader-wesl,nara_nav/nav-bake,nara_project/baozi-importer,nara_ui/fret-authoring
-          --no-tests fail --no-fail-fast
+          cargo nextest run --locked --workspace --exclude nara_render_3d --exclude nara_editor_gizmo --lib --tests
+          --features nara/headless,nara/desktop-winit,nara/gamepad,nara/parallel-executor,nara/physics-2d,nara/physics-3d,nara/profiling,nara/render-wgpu,nara/scene-cook,nara/shader-wesl
+          --features nara_asset/hot-reload,nara_audio/scene-runtime,nara_input/serde,nara_nav/nav-bake,nara_project/baozi-importer
+          --features nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/save,nara_scene/serde,nara_ui/fret-authoring
+          -E 'not binary_id(nara::ordered_hierarchy)' --no-tests fail --no-fail-fast
       - name: Test offscreen capture helper without GPU
         if: matrix.suite == 'core'
         run: cargo nextest run --locked -p nara --bin nara-shot --features tool-shot --no-tests fail
@@ -234,10 +224,10 @@ jobs:
       - name: Test the game UI and developer overlays
         if: matrix.suite == 'ui-windows'
         run: cargo nextest run --locked -p nara_ui --features debug-hud,fret-authoring --no-tests fail
-      - name: Test WGPU unit tests
+      - name: Test WGPU code without an adapter
         if: matrix.suite == 'render'
         run: >-
-          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d -p nara_ui --lib
+          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d -p nara_ui --lib --tests
           --features nara_render_core/winit,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_ui/wgpu
           --features nara/debug-draw,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara_render_3d/physics,nara_render_3d/shader-wesl
           -E 'package(nara_render_3d) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail --no-fail-fast
@@ -247,8 +237,9 @@ jobs:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: >-
-          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d --lib --test ordered_hierarchy
+          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d --lib --tests
           --features nara/render-wgpu,nara/presentation-ui,nara/presentation-2d,nara/render-3d,nara/desktop-winit --run-ignored only
+          --features nara/asset-cooked,nara/physics-2d,nara/scene-cook
           --features nara/debug-hud,nara_render_2d/material-authoring,nara_render_2d/shader-wesl
           --no-tests fail --no-fail-fast --test-threads 1
       - name: Cook and verify mixed 2D and 3D rendering on software Vulkan

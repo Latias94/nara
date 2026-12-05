@@ -44,9 +44,10 @@ authoring codecs and watchers, and the development channel outside all five ship
 `3d`, `full-2d`, and `full-3d` include cooked asset and scene loading by default; `headless` and
 `2d` stay leaner and opt into `asset-cooked` or `scene-cooked` when needed. `nav-3d` lets `3d`
 games opt into cooked `nara_nav`. Cook and explicit `nav-bake` users can also link the Recast
-baker. The full profiles enable `save` on every target and provide `WebStorageSaveBackend` on
-`wasm32-unknown-unknown`, where `web-save` links `web-sys`. Native full profiles stay free of
-`web-sys`. Browser profiles avoid `zstd-sys`.
+baker. Save storage is independent of cooked scene loading. The full profiles enable `save` on
+every target and provide `IndexedDbSaveBackend` on `wasm32-unknown-unknown`, where
+`nara_scene/web-save` links `web-sys`. Native full profiles stay free of `web-sys`. Browser profiles
+avoid `zstd-sys`.
 
 Build stock shaders with WESL in `nara_render_core` and ship validated WGSL. Cook and development
 source mounts enable `shader-wesl`. Code-first games can opt in explicitly to runtime compilation.
@@ -78,7 +79,8 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   starter WGPU patches, and Linux audio graphs that lose ALSA or the full profiles' PipeWire support.
 - **Measured** thresholds emit warnings above 1,500 Rust lines in root `src/`, 100 lines in
   `examples/first_game.rs`, 25 active release documents, 150 lines per ADR, and 30,000 Rust lines
-  per crate. Review these measurements when checking scope and maintenance cost.
+  per crate. Rust source warnings include estimated production and test lines in `src/` and
+  additional test lines in `tests/`.
 
 ## Consequences & Trade-offs
 

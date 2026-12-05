@@ -8,9 +8,14 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 
 - The `0.1.0` engine suite and the `headless`, `2d`, `3d`, `full-2d`, and `full-3d` profiles.
 - Fixed-step 2D and 3D runtimes with Rapier, replay, and Night Relay and Relay Vault reference games.
+- Interpolated physics poses, ECS character motors, and detailed contact and sensor events in 2D
+  and 3D. `ActionTrigger` recognizes holds, taps, and chords, and `ActionBuffer` retains presses
+  per seat. ECS window settings synchronize with Winit at runtime.
 - A shared compiled render graph, 2D lights and particles, and 3D metallic-roughness PBR. The 3D
   path includes HDR IBL, directional cascades and local shadow atlases, 4× MSAA, skinning, custom
   `Material3d`, bloom, and ACES tone mapping.
+- `RenderLayers` in 2D and 3D, 2D spotlights and trails, and 3D shadow controls, trails, textured
+  decals, and `LodGroup3d`.
 - Modular WESL shaders with shared math, color, BRDF, and fullscreen helpers. Cook lowers
   authored WESL to validated WGSL for shipping games.
 - NPAK v1 archives with v1 cooked formats and a local `NIC1` cache for import bundles and their
@@ -22,16 +27,18 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 - Attach `Fog3d` to a camera or author `nara.Fog3dSource` in a scene. Fog supports linear, exponential, and exponential-squared distance curves, height falloff, and directional sun scattering.
 - Render cooked glTF Unlit, Clearcoat, and Sheen materials and per-slot UV transforms. The PBR demo loads cooked model hierarchies through `ModelScene3d`.
 - Animate dense and sparse 3D morph targets with `MorphWeights3d`. Shading, depth, and shadows share the deformed pose.
-- Desktop audio, spatial and streamed playback, Windows and Linux Gilrs, and macOS GameController
-  with CoreHaptics for supported devices. Use `audio-device` for portable ALSA builds on Linux or
-  `audio-pipewire` for native PipeWire with ALSA fallback.
+- Desktop audio with spatial attenuation curves and streaming playback controls, Windows and Linux
+  Gilrs, and macOS GameController with CoreHaptics for supported devices. Use `audio-device` for
+  portable ALSA builds on Linux or `audio-pipewire` for native PipeWire with ALSA fallback.
 - Hostless Fret game UI with ECS bindings, typed Cook assets, and window, offscreen, and world-space
-  overlays. The standalone Open-GPUI editor supports scene authoring.
+  overlays, including interactive `WorldUi3d` components. The standalone Open-GPUI editor supports
+  scene authoring.
 - Enable `debug-hud` and add `UiDebugHudPlugin` for F3 frame and GPU pass metrics and F12 inspection of game UI geometry.
 - Orbit, fly, and spring-arm cameras, with sphere-sweep collision for third-person follow. `RayPick3d`
   routes pointer input through the presented Fret overlays before collider and opt-in mesh picks.
 - `nav-3d` loads cooked NNAV surfaces, projects onto overlapping floors in 3D, and finds any-angle
-  paths. Cook bakes `.nav.ron` recipes, and `nav-bake` exposes collider and mesh baking in Rust.
+  paths. Agents support RVO avoidance, dynamic obstacles, and off-mesh links. Cook bakes `.nav.ron`
+  recipes, and `nav-bake` exposes collider and mesh baking in Rust.
 - Relay Vault exercises world-terminal input, visor morphs, spatial footsteps, a navigation patrol,
   and objective outlines, fog, GTAO, decals, and pulse particles.
 
@@ -39,8 +46,12 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 
 - Replace `nara::render` with `nara::render2d` for 2D rendering APIs. Shared frame types live under
   `nara::render_core`.
-- Replace `GilrsInputPlugin` with `GamepadPlugin`. Use `GamepadPlugin::process_owned` when the
-  application owns the native backend for the duration of its run.
+- Replace `GilrsInputPlugin` with `GamepadPlugin`. For standalone Linux games using `DefaultPlugins`,
+  opt into the evdev backend with `with_process_owned_gamepad(true)`. The worker shuts down at
+  process exit. Pass `false` for input without rumble, or select `GamepadPlugin::process_owned`
+  directly when assembling a custom plugin group.
+- Enable `save` explicitly when using cooked scenes in a minimal profile. Both full profiles
+  include `save` and expose `IndexedDbSaveBackend` on browser Wasm.
 - Build synthetic input with `InputEdge::new` or `InputEdge::primary`. Use `with_keyboard_context`
   to record layout information when forwarding native key events or their paired text.
 - Declare custom `RenderPass::scratch_textures` from its world and frame packet before preparation.

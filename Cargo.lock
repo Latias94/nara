@@ -2504,7 +2504,6 @@ dependencies = [
  "raw-window-handle",
  "serde_json",
  "thiserror 2.0.21",
- "web-sys",
  "windows-sys 0.61.2",
 ]
 
@@ -2886,6 +2885,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+ "web-sys",
 ]
 
 [[package]]

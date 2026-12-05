@@ -110,5 +110,5 @@ mod native {
 const _: fn(
     nara::core::DocumentId,
     &str,
-) -> Result<nara::save::IndexedDbSaveBackend, nara::save::SaveError> =
+) -> Result<nara::scene::save::IndexedDbSaveBackend, nara::save::SaveError> =
     nara::save::IndexedDbSaveBackend::new;

@@ -34,17 +34,23 @@ See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), 
 
 - `App` and `DefaultPlugins` provide Bevy ECS 0.20, messages, states, task pools, deterministic
   fixed stepping, replay, profiling, and a Winit runner for desktop and WebGPU browsers.
-- Rapier 2D and 3D provide character controllers, mesh and convex colliders in 3D, CCD, joints,
-  and a shared collision stream. Kira supplies 3D spatial audio, Vorbis and Opus streaming, and crossfade.
-- The shared `CompiledRenderGraph` hosts 2D sprites, tilemaps, lighting, particles, and materials.
-  The 3D renderer adds metallic-roughness PBR, HDR image-based lighting, cascaded and local atlas
-  shadows, 4× MSAA, skinning, custom `Material3d`, multiscale bloom, and ACES tone mapping.
+- Rapier 2D and 3D provide fixed-step pose interpolation, ECS character motors, detailed contacts
+  and sensor events, CCD, joints, and mesh and convex colliders in 3D. `ActionTrigger` recognizes
+  holds, taps, and chords. `ActionBuffer` retains presses per seat, and ECS `Window` settings
+  synchronize with the native window during play.
+- Cooked 3D navigation supports agents with RVO avoidance, dynamic obstacles, and off-mesh links.
+  Kira supplies 3D spatial attenuation, Vorbis and Opus streaming, playback control, and crossfade.
+- Both renderers use `CompiledRenderGraph` and support `RenderLayers`. The 2D renderer includes
+  sprites, tilemaps, point and spot lights, particles, and trails. The 3D renderer includes
+  metallic-roughness PBR, HDR image-based lighting, cascaded and local atlas shadows, 4× MSAA,
+  skinning, custom `Material3d`, multiscale bloom, ACES tone mapping, trails, textured decals,
+  and level-of-detail groups.
 - UUID sidecars identify assets. Baozi imports glTF, GLB, OBJ, PLY, and STL, with atomic hot reload
   and BC4, BC5, and BC7 mip baking. Adapters without BC support use CPU decoding. The `nara` CLI provides
   `new`, `check`, `schema`, `play`, `cook`, and `export`.
-- `nara_ui` mounts hostless Fret documents as screen HUDs, offscreen images, and interactive 3D
-  panels. They share the game's input routing and WGPU device. The native Open-GPUI editor provides
-  a WGPU scene view, dockable panels, schema editing, and supervised Play.
+- `nara_ui` mounts hostless Fret documents as screen HUDs, offscreen images, and interactive ECS
+  `WorldUi3d` panels. They share the game's input routing and WGPU device. The native Open-GPUI
+  editor provides a WGPU scene view, dockable panels, schema editing, and supervised Play.
 
 ## Platform Support Matrix
 
@@ -62,6 +68,7 @@ for the exercised paths and hardware coverage at that source cut.
 - Rust 1.97.1 or newer
 - `cargo-nextest` 0.9.138 for the documented test workflow
 - A WGPU-capable adapter for desktop rendering. The Windows probes cover Direct3D 12 and Vulkan.
+- Linux builds with `desktop-winit` require the libudev development headers (`libudev-dev` on Debian and Ubuntu).
 
 ## Feature profiles
 
@@ -71,9 +78,9 @@ Choose a profile with `--no-default-features --features <profile>` when building
 | --- | --- |
 | `headless` | App, ECS, assets, scenes, fixed input, and replay |
 | `2d` | 2D runtime, input, Rapier 2D, sprites, tiles, and WGPU rendering |
-| `3d` | 3D runtime, input, Rapier 3D, cameras, and WGPU PBR rendering |
-| `full-2d` | 2D profile, Winit, game HUD, cooked scenes, replay, `audio-pipewire`, and gamepads |
-| `full-3d` | 3D profile, Winit, game HUD, cooked scenes and navigation, replay, `audio-pipewire`, and gamepads |
+| `3d` | 3D runtime, input, Rapier 3D, cameras, cooked scenes, and WGPU PBR rendering |
+| `full-2d` | 2D profile, Winit, game HUD, cooked scenes, saves, replay, `audio-pipewire`, and gamepads |
+| `full-3d` | 3D profile, Winit, game HUD, cooked navigation, saves, replay, `audio-pipewire`, and gamepads |
 | `audio-device` | Device audio through CPAL on desktop and Web Audio in browsers |
 | `audio-pipewire` | Device audio with native PipeWire and fallback to ALSA on Linux |
 | `presentation-ui` | Built-in WGPU HUD presentation. Enables `render-wgpu`. |
@@ -84,7 +91,12 @@ Choose a profile with `--no-default-features --features <profile>` when building
 Use `nara::prelude::*` for common game types. The renderer modules are `nara::render2d` and
 `nara::render3d`. Use `nara::render_core` for shared frame types and `nara::render_wgpu` for
 GPU hosting. All five game profiles build for `wasm32-unknown-unknown`. The full profiles open
-a WebGPU canvas and enable Web Audio and browser gamepads.
+a WebGPU canvas and enable Web Audio, browser gamepads, and IndexedDB saves.
+
+For native gamepads in a standalone Linux game, use
+`DefaultPlugins::new("My Game").with_process_owned_gamepad(true)`. The evdev worker shuts down
+when the process exits. Pass `false` for input without rumble. The same builder works on Windows
+and macOS and selects the browser gamepad provider on Wasm.
 
 Cook accepts sprite hooks in `.wgsl` or `.wesl` and complete post-process shaders in `.post.wesl`.
 Use `package::` for asset-root imports and `nara::` for embedded shader helpers. Put conditional

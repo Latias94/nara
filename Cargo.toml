@@ -148,23 +148,6 @@ nara_window = { workspace = true, optional = true, features = ["runtime"] }
 serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-web-sys = { version = "0.3", optional = true, features = [
-    "Crypto",
-    "DomException",
-    "Event",
-    "EventTarget",
-    "IdbDatabase",
-    "IdbFactory",
-    "IdbObjectStore",
-    "IdbOpenDbRequest",
-    "IdbRequest",
-    "IdbTransaction",
-    "IdbTransactionMode",
-    "Storage",
-    "Window",
-] }
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, optional = true, features = ["Win32_System_LibraryLoader"] }
 
@@ -199,11 +182,11 @@ replay = ["runtime-input", "nara_input/replay"]
 runtime-input = ["runtime-core", "dep:nara_input"]
 runtime-window = ["runtime-core", "dep:nara_window"]
 scene-authoring = ["runtime-core", "nara_scene/authoring"]
-scene-cooked = ["save", "nara_scene/runtime", "nara_render_2d?/animation-scene", "nara_render_2d?/camera-scene", "nara_render_2d?/sprite-source-hydration", "nara_render_2d?/tilemap-source-hydration", "nara_audio?/scene-runtime", "nara_physics2d?/scene-runtime"]
+scene-cooked = ["runtime-core", "nara_scene/runtime", "nara_render_2d?/animation-scene", "nara_render_2d?/camera-scene", "nara_render_2d?/sprite-source-hydration", "nara_render_2d?/tilemap-source-hydration", "nara_audio?/scene-runtime", "nara_physics2d?/scene-runtime"]
 scene-3d = ["runtime-core"]
 scene-cook = ["scene-authoring", "scene-cooked", "nara_scene/cook", "nara_render_2d?/animation-authoring", "asset-authoring"]
 save = ["runtime-core", "nara_scene/save"]
-web-save = ["save", "dep:web-sys"]
+web-save = ["save", "nara_scene/web-save"]
 runtime-2d = [
     "runtime-input",
     "runtime-window",
@@ -228,7 +211,8 @@ asset-watch = ["asset-image-import", "nara_asset/hot-reload"]
 material-authoring = ["dep:nara_render_2d", "nara_render_2d/material-authoring", "dep:nara_render_core", "nara_render_core/material"]
 shader-wesl = ["dep:nara_render_core", "nara_render_core/shader-wesl", "nara_render_2d?/shader-wesl", "nara_render_3d?/shader-wesl"]
 shader-authoring = ["shader-wesl", "nara_render_core/authoring", "nara_render_core/material"]
-desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_core?/winit"]
+# Desktop runners can opt into process ownership through DefaultPlugins even without default gamepads.
+desktop-winit = ["runtime-input", "runtime-window", "nara_input/gamepad", "nara_window/winit", "nara_render_core?/winit"]
 supervised-play = ["desktop-winit", "nara_window/supervised-play", "nara_scene/serde", "nara_scene/postcard"]
 audio = ["runtime-core", "dep:nara_audio"]
 audio-authoring = ["audio", "nara_audio/authoring"]

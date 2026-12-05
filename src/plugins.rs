@@ -48,14 +48,14 @@ pub struct DefaultPlugins {
     #[cfg(all(
         feature = "desktop-winit",
         feature = "render-wgpu",
-        feature = "gamepad",
         any(
             windows,
             target_os = "macos",
+            target_os = "linux",
             all(target_arch = "wasm32", target_os = "unknown")
         )
     ))]
-    gamepad: bool,
+    gamepad: Option<nara_input::GamepadPlugin>,
 }
 
 impl Default for DefaultPlugins {
@@ -75,14 +75,15 @@ impl DefaultPlugins {
             #[cfg(all(
                 feature = "desktop-winit",
                 feature = "render-wgpu",
-                feature = "gamepad",
                 any(
                     windows,
                     target_os = "macos",
+                    target_os = "linux",
                     all(target_arch = "wasm32", target_os = "unknown")
                 )
             ))]
-            gamepad: true,
+            gamepad: cfg!(all(feature = "gamepad", not(target_os = "linux")))
+                .then(nara_input::GamepadPlugin::default),
         }
     }
 
@@ -94,45 +95,81 @@ impl DefaultPlugins {
             #[cfg(all(
                 feature = "desktop-winit",
                 feature = "render-wgpu",
-                feature = "gamepad",
                 any(
                     windows,
                     target_os = "macos",
+                    target_os = "linux",
                     all(target_arch = "wasm32", target_os = "unknown")
                 )
             ))]
-            gamepad: false,
+            gamepad: None,
         }
     }
 
-    /// Leaves native gamepad setup to the caller. Synthetic input remains available.
+    /// Leaves gamepad setup to the caller. Synthetic input remains available.
     pub const fn without_gamepad(self) -> Self {
         #[cfg(all(
             feature = "desktop-winit",
             feature = "render-wgpu",
-            feature = "gamepad",
             any(
                 windows,
                 target_os = "macos",
+                target_os = "linux",
                 all(target_arch = "wasm32", target_os = "unknown")
             )
         ))]
         {
             let mut plugins = self;
-            plugins.gamepad = false;
+            plugins.gamepad = None;
             plugins
         }
         #[cfg(not(all(
             feature = "desktop-winit",
             feature = "render-wgpu",
-            feature = "gamepad",
             any(
                 windows,
                 target_os = "macos",
+                target_os = "linux",
                 all(target_arch = "wasm32", target_os = "unknown")
             )
         )))]
         self
+    }
+
+    /// Enables gamepads for a standalone Winit/WGPU game on Windows, Linux, or macOS.
+    /// Linux requires this opt-in because the evdev worker shuts down at process exit.
+    /// Set `force_feedback` to request rumble on supported controllers.
+    /// On browser Wasm this selects the ordinary browser gamepad provider.
+    pub const fn with_process_owned_gamepad(self, force_feedback: bool) -> Self {
+        #[cfg(all(
+            feature = "desktop-winit",
+            feature = "render-wgpu",
+            any(
+                windows,
+                target_os = "macos",
+                target_os = "linux",
+                all(target_arch = "wasm32", target_os = "unknown")
+            )
+        ))]
+        {
+            let mut plugins = self;
+            plugins.gamepad = Some(nara_input::GamepadPlugin::process_owned(force_feedback));
+            plugins
+        }
+        #[cfg(not(all(
+            feature = "desktop-winit",
+            feature = "render-wgpu",
+            any(
+                windows,
+                target_os = "macos",
+                target_os = "linux",
+                all(target_arch = "wasm32", target_os = "unknown")
+            )
+        )))]
+        {
+            let _ = force_feedback;
+            self
+        }
     }
 
     /// Sets the initial width and height for a desktop run.
@@ -209,16 +246,14 @@ impl PluginGroup for DefaultPlugins {
             )
         ))]
         if let Some(window) = self.window {
-            #[cfg(all(
-                feature = "gamepad",
-                any(
-                    windows,
-                    target_os = "macos",
-                    all(target_arch = "wasm32", target_os = "unknown")
-                )
+            #[cfg(any(
+                windows,
+                target_os = "macos",
+                target_os = "linux",
+                all(target_arch = "wasm32", target_os = "unknown")
             ))]
-            let plugins = if self.gamepad {
-                plugins.add_default::<nara_input::GamepadPlugin>()
+            let plugins = if let Some(gamepad) = self.gamepad {
+                plugins.add(gamepad)
             } else {
                 plugins
             };
@@ -300,4 +335,59 @@ fn desktop_plugins_can_disable_the_builtin_ui() {
             .is_none_or(|passes| passes.overlay_ids().all(|id| id != nara_ui::SCREEN_UI_PASS))
     );
     assert!(app.has_plugin(nara_window::WINDOW_PLUGIN_ID));
+}
+
+#[cfg(all(
+    test,
+    feature = "desktop-winit",
+    feature = "render-wgpu",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+mod gamepad_tests {
+    use nara_app::App;
+    use nara_input::{GAMEPAD_PLUGIN_ID, GamepadPlugin};
+
+    use super::*;
+
+    #[test]
+    fn desktop_gamepad_selection_respects_platform_and_opt_in() {
+        let desktop = || DefaultPlugins::new("Gamepad");
+        for (plugins, expected) in [
+            (
+                desktop(),
+                cfg!(all(feature = "gamepad", not(target_os = "linux"))),
+            ),
+            (desktop().with_process_owned_gamepad(false), true),
+            (desktop().with_process_owned_gamepad(true), true),
+            (
+                desktop().with_process_owned_gamepad(true).without_gamepad(),
+                false,
+            ),
+            (
+                DefaultPlugins::headless().with_process_owned_gamepad(true),
+                false,
+            ),
+        ] {
+            let mut app = App::new();
+            app.add_plugins(plugins).unwrap();
+            assert_eq!(app.has_plugin(GAMEPAD_PLUGIN_ID), expected);
+        }
+    }
+
+    #[test]
+    fn process_owned_gamepad_can_be_disabled_by_type_or_id() {
+        let group = || {
+            DefaultPlugins::new("Gamepad")
+                .with_process_owned_gamepad(true)
+                .build()
+        };
+        for plugins in [
+            group().disable::<GamepadPlugin>(),
+            group().disable_id(GAMEPAD_PLUGIN_ID),
+        ] {
+            let mut app = App::new();
+            app.add_plugins(plugins).unwrap();
+            assert!(!app.has_plugin(GAMEPAD_PLUGIN_ID));
+        }
+    }
 }

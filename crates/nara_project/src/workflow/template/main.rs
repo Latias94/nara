@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn build_app(source: RuntimeAssetSource) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")))?;
+    app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")).with_process_owned_gamepad(true))?;
     app.set_asset_source(source)?;
     app.register_scene_component::<Spin>()?;
     app.world_mut()?.spawn((

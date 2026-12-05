@@ -23,9 +23,9 @@ nara_render_core = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
 serde = { workspace = true, optional = true }
-swash.workspace = true
+swash = { workspace = true, optional = true }
 thiserror.workspace = true
-ttf-parser.workspace = true
+ttf-parser = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true, features = ["counters"] }
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
@@ -35,6 +35,7 @@ tempfile = "3.27"
 [features]
 default = ["runtime"]
 debug-hud = ["wgpu", "nara_render_core/debug-draw", "nara_render_core/render-diagnostics"]
+font = ["dep:swash", "dep:ttf-parser"]
 fret-assets = ["dep:fret-data", "dep:nara_asset"]
 fret-authoring = [
     "fret-assets",
@@ -48,6 +49,7 @@ fret-authoring = [
     "nara_render_core/shader-wesl",
 ]
 runtime = [
+    "font",
     "fret-assets",
     "dep:fret-core",
     "dep:fret-render",

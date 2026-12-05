@@ -12,6 +12,8 @@ use nara_reflect::ComponentCodecError;
 
 #[cfg(any(unix, windows))]
 mod file;
+#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+mod indexed_db;
 mod memory;
 mod record;
 mod store;
@@ -19,6 +21,8 @@ mod wire;
 
 #[cfg(any(unix, windows))]
 pub use file::FileSaveBackend;
+#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+pub use indexed_db::IndexedDbSaveBackend;
 pub use memory::{MemorySaveBackend, MemorySaveFault};
 pub use record::{PreparedSaveCommit, SaveSlotRecord, VerifiedSavePrimary};
 pub use store::{LoadedSave, LoadedSaveSlot, SaveStore};
