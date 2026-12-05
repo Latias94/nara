@@ -6,12 +6,11 @@ use nara_ecs::{EntityRef, World};
 use nara_render_core::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
-use crate::resolve_image_product;
+use crate::{gpu::VfxQueries, resolve_image_product};
 
 use super::{
-    Billboard3d, BillboardAlignment3d, FULL_UV_RECT, MAX_VFX_INSTANCES_PER_FRAME,
-    ParticleEmitter3d, ParticleShape3d, Trail3d, VfxBlend3d, VfxBlendMode, nonnegative,
-    particle::emitter_orientation, visible_color,
+    BillboardAlignment3d, FULL_UV_RECT, MAX_VFX_INSTANCES_PER_FRAME, ParticleShape3d, Trail3d,
+    VfxBlend3d, VfxBlendMode, nonnegative, particle::emitter_orientation, visible_color,
 };
 
 #[derive(Default)]
@@ -79,25 +78,36 @@ impl VfxScene {
             .any(|style| layers.intersects(style.layers))
     }
 
+    #[cfg(test)]
+    pub(crate) fn capture(&mut self, world: &World, layers: RenderLayers) {
+        self.capture_with_queries(world, layers, &mut VfxQueries::default());
+    }
+
     /// Builds an immutable snapshot. Planning and recording can capture the same world without
     /// advancing time, consuming bursts, or retaining obsolete texture products.
-    pub(crate) fn capture(&mut self, world: &World, layers: RenderLayers) {
+    pub(crate) fn capture_with_queries(
+        &mut self,
+        world: &World,
+        layers: RenderLayers,
+        queries: &mut VfxQueries,
+    ) {
         self.items.clear();
         self.styles.clear();
         if layers.is_empty() {
             return;
         }
-        self.capture_billboards(world, layers);
-        self.capture_emitters(world, layers);
-        self.capture_trails(world, layers);
+        self.capture_billboards(world, layers, queries);
+        self.capture_emitters(world, layers, queries);
+        self.capture_trails(world, layers, queries);
     }
 
-    fn capture_billboards(&mut self, world: &World, layers: RenderLayers) {
-        let Some(mut query) = world.try_query::<(EntityRef, &Billboard3d, &GlobalTransform3d)>()
-        else {
-            return;
-        };
-        for (entity, billboard, transform) in query.iter(world) {
+    fn capture_billboards(
+        &mut self,
+        world: &World,
+        layers: RenderLayers,
+        queries: &mut VfxQueries,
+    ) {
+        for (entity, billboard, transform) in queries.billboards.iter(world) {
             if self.items.len() == MAX_VFX_INSTANCES_PER_FRAME {
                 break;
             }
@@ -138,11 +148,8 @@ impl VfxScene {
         }
     }
 
-    fn capture_emitters(&mut self, world: &World, layers: RenderLayers) {
-        let Some(mut query) = world.try_query::<(EntityRef, &ParticleEmitter3d)>() else {
-            return;
-        };
-        for (entity, emitter) in query.iter(world) {
+    fn capture_emitters(&mut self, world: &World, layers: RenderLayers, queries: &mut VfxQueries) {
+        for (entity, emitter) in queries.emitters.iter(world) {
             if self.items.len() == MAX_VFX_INSTANCES_PER_FRAME {
                 break;
             }
@@ -224,11 +231,8 @@ impl VfxScene {
         }
     }
 
-    fn capture_trails(&mut self, world: &World, layers: RenderLayers) {
-        let Some(mut query) = world.try_query::<(EntityRef, &Trail3d)>() else {
-            return;
-        };
-        for (entity, trail) in query.iter(world) {
+    fn capture_trails(&mut self, world: &World, layers: RenderLayers, queries: &mut VfxQueries) {
+        for (entity, trail) in queries.trails.iter(world) {
             if self.items.len() == MAX_VFX_INSTANCES_PER_FRAME {
                 break;
             }

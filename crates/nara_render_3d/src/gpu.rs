@@ -1,11 +1,20 @@
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use crate::{
     BaseColorRenderImage, Mesh3d, MsaaSamples, RenderFeature3d, RenderFeature3dStage,
-    RenderFeature3dView, material::MATERIAL_BIND_GROUP, vfx::VfxScene,
+    RenderFeature3dView,
+    material::MATERIAL_BIND_GROUP,
+    vfx::{Billboard3d, ParticleEmitter3d, Trail3d, VfxScene},
 };
 use nara_asset::Handle;
-use nara_ecs::World;
+use nara_ecs::{
+    EntityRef, World,
+    bevy_ecs::{
+        change_detection::Tick,
+        query::{QueryState, ReadOnlyQueryData},
+        world::WorldId,
+    },
+};
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderLayers, ViewLoadOp,
     ViewportRect,
@@ -14,6 +23,7 @@ use nara_render_core::{
         WgpuRenderError, begin_color_pass, premultiplied_clear_color,
     },
 };
+use nara_scene::spatial::GlobalTransform3d;
 
 mod batch;
 mod clusters;
@@ -63,9 +73,44 @@ use msaa::MsaaPipelines;
 use pipeline::{DEPTH_FORMAT, MeshPipeline, Pipelines};
 use raster::ShadowFallback;
 use reflections::ReflectionBuffer;
-use scene::{Background, Scene};
+use scene::{Background, CapturedScene, Scene};
 use shadow_pass::ShadowCommand;
 use vfx::GpuVfx;
+
+pub(crate) struct CachedQuery<D: ReadOnlyQueryData>(Option<(WorldId, QueryState<D>)>);
+
+impl<D: ReadOnlyQueryData> Default for CachedQuery<D> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<D: ReadOnlyQueryData> CachedQuery<D> {
+    pub(crate) fn iter<'w, 's>(
+        &'s mut self,
+        world: &'w World,
+    ) -> impl Iterator<Item = D::Item<'w, 's>> {
+        let id = world.id();
+        match &mut self.0 {
+            Some((cached, state)) if *cached == id => state.update_archetypes(world),
+            slot => *slot = QueryState::try_new(world).map(|state| (id, state)),
+        }
+        self.0
+            .iter()
+            .flat_map(move |(_, state)| state.iter_manual(world))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct VfxQueries {
+    pub(crate) billboards: CachedQuery<(
+        EntityRef<'static>,
+        &'static Billboard3d,
+        &'static GlobalTransform3d,
+    )>,
+    pub(crate) emitters: CachedQuery<(EntityRef<'static>, &'static ParticleEmitter3d)>,
+    pub(crate) trails: CachedQuery<(EntityRef<'static>, &'static Trail3d)>,
+}
 
 /// Screen-aligned 3D attachments for `PostProcessPass::required_view_transients`.
 ///
@@ -92,8 +137,11 @@ impl Render3dShared {
 pub struct Gpu3dPass {
     frame: u64,
     extraction_started: bool,
+    frame_images: CachedQuery<(&'static Mesh3d, &'static BaseColorRenderImage)>,
+    target_captures: TargetCaptures,
     scene: Scene,
     vfx_scene: VfxScene,
+    vfx_queries: VfxQueries,
     decal_scene: DecalScene,
     vfx: GpuVfx,
     decals: GpuDecals,
@@ -104,6 +152,76 @@ pub struct Gpu3dPass {
     gpu: Option<DeviceData>,
     after_opaque: Vec<Box<dyn RenderFeature3d>>,
     after_transparent: Vec<Box<dyn RenderFeature3d>>,
+}
+
+#[derive(Default)]
+struct TargetCaptures {
+    stamp: Option<(WorldId, Tick)>,
+    active: Option<usize>,
+    used: usize,
+    targets: Vec<CapturedTarget>,
+}
+
+#[derive(Default)]
+struct CapturedTarget {
+    views: Option<Arc<[ExtractedView]>>,
+    outlines: bool,
+    scene: CapturedScene,
+    draws: ViewDraws,
+}
+
+impl CapturedTarget {
+    fn swap(&mut self, scene: &mut CapturedScene, draws: &mut ViewDraws) {
+        std::mem::swap(&mut self.scene, scene);
+        std::mem::swap(&mut self.draws, draws);
+    }
+}
+
+impl TargetCaptures {
+    fn clear(&mut self) {
+        for target in &mut self.targets[..self.used] {
+            target.views = None;
+            target.scene.clear();
+        }
+        self.stamp = None;
+        self.active = None;
+        self.used = 0;
+    }
+
+    fn select(
+        &mut self,
+        frame: &RenderFramePacket,
+        outlines: bool,
+        scene: &mut CapturedScene,
+        draws: &mut ViewDraws,
+    ) -> bool {
+        // Resolving target dependencies clones packets and keeps their shared view slices.
+        let found = self.targets[..self.used].iter().position(|target| {
+            target
+                .views
+                .as_deref()
+                .is_some_and(|views| std::ptr::eq(views, frame.views()))
+        });
+        let index = found.unwrap_or_else(|| {
+            let index = self.used;
+            self.used += 1;
+            if index == self.targets.len() {
+                self.targets.push(CapturedTarget::default());
+            }
+            self.targets[index].views = Some(frame.shared_views());
+            index
+        });
+        if let Some(previous) = self.active.replace(index)
+            && previous != index
+        {
+            self.targets[previous].swap(scene, draws);
+            self.targets[index].swap(scene, draws);
+        }
+        let target = &mut self.targets[index];
+        let reused = found.is_some() && target.outlines == outlines;
+        target.outlines = outlines;
+        reused
+    }
 }
 
 impl Gpu3dPass {
@@ -128,8 +246,19 @@ impl Gpu3dPass {
         }
     }
 
-    fn prepare_target(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
-        self.uploaded = None;
+    fn capture_draws(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
+        if let Some(stamp) = self.target_captures.stamp {
+            if stamp != (world.id(), world.read_change_tick()) {
+                self.target_captures.clear();
+            } else if self.target_captures.select(
+                frame,
+                outlines,
+                &mut self.scene.target,
+                &mut self.draws,
+            ) {
+                return;
+            }
+        }
         self.scene.capture(world, frame, outlines);
         if self.scene.instances.draws.is_empty()
             && let Some(gpu) = &mut self.gpu
@@ -140,6 +269,11 @@ impl Gpu3dPass {
             self.upload_bytes = Vec::new();
         }
         self.draws.prepare(&self.scene, frame);
+    }
+
+    fn prepare_target(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
+        self.uploaded = None;
+        self.capture_draws(world, frame, outlines);
         self.scene.capture_probes(world, &self.draws);
         if let Some(gpu) = &mut self.gpu {
             gpu.reflection_buffer.clear_target();
@@ -149,7 +283,8 @@ impl Gpu3dPass {
             .views
             .values()
             .fold(RenderLayers::NONE, |layers, view| layers.union(view.layers));
-        self.vfx_scene.capture(world, layers);
+        self.vfx_scene
+            .capture_with_queries(world, layers, &mut self.vfx_queries);
         let decal_frusta = self.scene.view_order.iter().filter_map(|&id| {
             let batches = self.draws.view(id).ok()?;
             if !batches.has_decal_receivers(!self.after_opaque.is_empty()) {
@@ -171,6 +306,7 @@ impl Gpu3dPass {
 impl RenderViewPass for Gpu3dPass {
     fn begin_frame_extraction(&mut self, world: &World, has_views: bool) {
         self.extraction_started = true;
+        self.target_captures.clear();
         if self
             .scene
             .instances
@@ -179,6 +315,7 @@ impl RenderViewPass for Gpu3dPass {
         {
             self.scene = Scene::default();
             self.draws = ViewDraws::default();
+            self.target_captures = TargetCaptures::default();
             self.vfx_scene = VfxScene::default();
             self.decal_scene = DecalScene::default();
             self.upload_bytes = Vec::new();
@@ -193,6 +330,7 @@ impl RenderViewPass for Gpu3dPass {
 
     fn begin_frame(&mut self) {
         if !std::mem::take(&mut self.extraction_started) {
+            self.target_captures.clear();
             self.scene.instances.begin_extraction();
         }
         self.frame = self.frame.saturating_add(1);
@@ -208,6 +346,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn abort_frame(&mut self) {
+        self.target_captures.clear();
         self.uploaded = None;
         self.vfx.abort_frame();
         if let Some(gpu) = &mut self.gpu {
@@ -247,15 +386,15 @@ impl RenderViewPass for Gpu3dPass {
         has_consumer: &dyn Fn(&'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
-        let Some(mut images) = world.try_query::<(&Mesh3d, &BaseColorRenderImage)>() else {
-            return Ok(());
-        };
-        if images.iter(world).next().is_none() {
+        if self.frame_images.iter(world).next().is_none() {
             return Ok(());
         }
-        self.scene
-            .capture(world, frame, has_consumer(crate::Outline3d::MASK_LABEL));
-        self.draws.prepare(&self.scene, frame);
+        let stamp = (world.id(), world.read_change_tick());
+        if self.extraction_started && self.target_captures.stamp != Some(stamp) {
+            self.target_captures.clear();
+            self.target_captures.stamp = Some(stamp);
+        }
+        self.capture_draws(world, frame, has_consumer(crate::Outline3d::MASK_LABEL));
         frame_images::declare(&self.scene, &self.draws, device, read)
     }
 
@@ -293,7 +432,7 @@ impl RenderViewPass for Gpu3dPass {
             self.clear_feature_caches();
         }
         let batches = self.draws.view(view.id)?;
-        let settings = self.scene.views.get(&view.id);
+        let settings = self.scene.target.views.get(&view.id);
         let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
         let transparent =
             !batches.transparent().is_empty() || self.vfx_scene.has_layers(batches.layers);
@@ -508,6 +647,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn clear_caches(&mut self) {
+        self.target_captures.clear();
         self.gpu = None;
         self.uploaded = None;
         self.vfx.clear_caches();
@@ -807,6 +947,92 @@ impl DrawCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_query_matches_new_archetypes_and_switches_worlds() {
+        #[derive(nara_ecs::Component)]
+        struct Value(u32);
+        #[derive(nara_ecs::Component)]
+        struct Marker;
+
+        let mut query = CachedQuery::<&Value>::default();
+        let mut first = World::new();
+        assert!(query.iter(&first).next().is_none());
+        first.spawn(Value(3));
+        assert_eq!(
+            query.iter(&first).map(|value| value.0).collect::<Vec<_>>(),
+            [3]
+        );
+        first.spawn((Value(5), Marker));
+        let mut values: Vec<_> = query.iter(&first).map(|value| value.0).collect();
+        values.sort_unstable();
+        assert_eq!(values, [3, 5]);
+
+        let mut second = World::new();
+        second.spawn(Marker);
+        assert!(query.iter(&second).next().is_none());
+        second.spawn(Value(8));
+        assert_eq!(
+            query.iter(&second).map(|value| value.0).collect::<Vec<_>>(),
+            [8]
+        );
+        assert_eq!(query.iter(&first).count(), 2);
+    }
+
+    #[test]
+    fn image_capture_cache_restores_targets_in_dependency_order() {
+        use nara_core::{Color, Mat4};
+        use nara_ecs::Entity;
+        use nara_render_core::{
+            ExtractedViews, RenderFrameSourceGeneration, RenderImagePacket, RenderTarget,
+            RenderViewId, build_image_render_frame_packet,
+        };
+
+        let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let extent = Extent2d::new(64, 64).unwrap();
+        let viewport = ViewportRect::new(0, 0, extent.width, extent.height).unwrap();
+        let frame = || {
+            let image =
+                RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+            let id = RenderViewId::try_acquire().unwrap();
+            let mut views = ExtractedViews::default();
+            views.push(ExtractedView::from_camera(
+                id,
+                Entity::PLACEHOLDER,
+                RenderTarget::Image(image.image()),
+                viewport,
+                crate::Projection3d::default()
+                    .view_mapping(Mat4::IDENTITY, viewport)
+                    .unwrap(),
+                0,
+                Some(Color::BLACK),
+            ));
+            let frame = build_image_render_frame_packet(generation, 1, &views, image)
+                .unwrap()
+                .unwrap();
+            (frame, id)
+        };
+
+        let (consumer, consumer_id) = frame();
+        let (producer, producer_id) = frame();
+        let mut cache = TargetCaptures::default();
+        let mut scene = Scene::default();
+        let mut draws = ViewDraws::default();
+        let world = World::new();
+        for frame in [&consumer, &producer] {
+            assert!(!cache.select(frame, false, &mut scene.target, &mut draws));
+            scene.capture(&world, frame, false);
+            draws.prepare(&scene, frame);
+        }
+        for (frame, id) in [(producer, producer_id), (consumer.clone(), consumer_id)] {
+            assert!(cache.select(&frame, false, &mut scene.target, &mut draws));
+            assert_eq!(scene.view_order, [id]);
+            assert!(draws.view(id).is_ok());
+        }
+        assert!(!cache.select(&consumer, true, &mut scene.target, &mut draws));
+        cache.clear();
+        assert!(!cache.select(&consumer, false, &mut scene.target, &mut draws));
+    }
 
     #[test]
     fn viewport_must_be_nonempty_and_fit_its_attachment() {

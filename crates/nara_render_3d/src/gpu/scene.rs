@@ -1,7 +1,7 @@
 use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
-    ops::Range,
+    ops::{Deref, Range},
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -23,13 +23,14 @@ use crate::{
 };
 
 use super::{
+    CachedQuery,
     batch::ViewDraws,
     clusters::ClusterView,
     fog::ViewFog,
     ibl::IblSource,
     instances::InstanceTable,
     lighting::{SceneLights, ViewLights},
-    reflections::{Environments, Probe},
+    reflections::{Environments, Probe, ReflectionExtractor},
     shadows::CASCADE_COUNT,
 };
 
@@ -62,15 +63,40 @@ pub(super) struct ViewData {
 #[derive(Default)]
 pub(super) struct Scene {
     pub(super) instances: InstanceTable,
-    pub(super) has_outlines: bool,
-    pub(super) first_outline_view: usize,
+    pub(super) target: CapturedScene,
+    outline_markers: CachedQuery<(Entity, &'static Outline3d)>,
     outlined: Option<HashMap<Entity, bool>>,
-    pub(super) views: HashMap<RenderViewId, ViewSettings>,
-    pub(super) view_order: Vec<RenderViewId>,
+    light_scene: SceneLights,
+    reflection_extractor: ReflectionExtractor,
     environments: OnceCell<Environments>,
     pub(super) probes: Vec<Probe>,
+}
+
+#[derive(Default)]
+pub(super) struct CapturedScene {
+    pub(super) has_outlines: bool,
+    pub(super) first_outline_view: usize,
+    pub(super) views: HashMap<RenderViewId, ViewSettings>,
+    pub(super) view_order: Vec<RenderViewId>,
     lights: HashMap<RenderLayers, ViewLights>,
     pub(super) shadow_config: ShadowConfig3d,
+}
+
+impl CapturedScene {
+    pub(super) fn clear(&mut self) {
+        self.has_outlines = false;
+        self.views.clear();
+        self.view_order.clear();
+        self.lights.clear();
+    }
+}
+
+impl Deref for Scene {
+    type Target = CapturedScene;
+
+    fn deref(&self) -> &Self::Target {
+        &self.target
+    }
 }
 
 pub(super) struct ViewSettings {
@@ -117,17 +143,10 @@ impl Background {
 }
 
 impl Scene {
-    fn clear_target(&mut self) {
-        self.has_outlines = false;
-        self.views.clear();
-        self.view_order.clear();
+    pub(super) fn capture(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
+        self.target.clear();
         self.environments.take();
         self.probes.clear();
-        self.lights.clear();
-    }
-
-    pub(super) fn capture(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
-        self.clear_target();
         for view in frame
             .views()
             .iter()
@@ -159,8 +178,8 @@ impl Scene {
                     hdr,
                 }
             });
-            self.view_order.push(view.id);
-            self.views.insert(
+            self.target.view_order.push(view.id);
+            self.target.views.insert(
                 view.id,
                 ViewSettings {
                     samples,
@@ -194,26 +213,29 @@ impl Scene {
         }
         if outlines {
             // A later scene clear replaces the entire attachment, including earlier view color.
-            self.first_outline_view = frame
+            self.target.first_outline_view = frame
                 .views()
                 .iter()
                 .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
                 .unwrap_or(0);
-            let outlined = self.outlined.get_or_insert_with(|| capture_outlines(world));
-            self.has_outlines = outlined
+            let outlined = self
+                .outlined
+                .get_or_insert_with(|| capture_outlines(world, self.outline_markers.iter(world)));
+            self.target.has_outlines = outlined
                 .keys()
                 .any(|&entity| self.instances.contains(entity));
         }
-        self.shadow_config = world
+        self.target.shadow_config = world
             .get_resource::<ShadowConfig3d>()
             .copied()
             .unwrap_or_default()
             .resolved();
-        let lights = SceneLights::capture(world, self.shadow_config);
-        for view in self.views.values() {
-            self.lights
+        self.light_scene.capture(world, self.target.shadow_config);
+        for view in self.target.views.values() {
+            self.target
+                .lights
                 .entry(view.layers)
-                .or_insert_with(|| lights.for_layers(view.layers));
+                .or_insert_with(|| self.light_scene.for_layers(view.layers));
         }
     }
 
@@ -231,6 +253,8 @@ impl Scene {
     }
 
     pub(super) fn capture_probes(&mut self, world: &World, draws: &ViewDraws) {
+        self.environments.take();
+        self.probes.clear();
         if self.instances.draws.is_empty() {
             return;
         }
@@ -246,7 +270,8 @@ impl Scene {
             })
             .collect();
         if !frusta.is_empty() {
-            Probe::capture(world, &frusta, &mut self.probes);
+            self.reflection_extractor
+                .capture(world, &frusta, &mut self.probes);
         }
     }
 
@@ -330,13 +355,13 @@ impl Scene {
     }
 }
 
-fn capture_outlines(world: &World) -> HashMap<Entity, bool> {
+fn capture_outlines<'a>(
+    world: &World,
+    markers: impl Iterator<Item = (Entity, &'a Outline3d)>,
+) -> HashMap<Entity, bool> {
     let mut outlined = HashMap::new();
-    let Some(mut markers) = world.try_query::<(Entity, &Outline3d)>() else {
-        return outlined;
-    };
     let mut scopes = HashMap::new();
-    for (entity, marker) in markers.iter(world) {
+    for (entity, marker) in markers {
         outlined.insert(entity, marker.occluded);
         if world.get::<ModelScene3d>(entity).is_some() || world.get::<ModelNode3d>(entity).is_some()
         {

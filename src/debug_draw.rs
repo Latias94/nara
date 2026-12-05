@@ -13,6 +13,8 @@ pub use nara_render_core::{
 
 #[cfg(feature = "debug-hud")]
 mod developer;
+#[cfg(all(feature = "debug-hud", feature = "nav-3d"))]
+pub use developer::DebugNavLinks3d;
 #[cfg(feature = "debug-hud")]
 pub(crate) use developer::DeveloperGeometryPlugin;
 
@@ -20,17 +22,25 @@ pub(crate) use developer::DeveloperGeometryPlugin;
 use nara_core::Affine2;
 #[cfg(feature = "render-3d")]
 use nara_core::Ray3d;
-#[cfg(any(feature = "physics-3d", feature = "render-3d"))]
+#[cfg(any(
+    feature = "physics-3d",
+    feature = "render-3d",
+    all(feature = "debug-hud", feature = "nav-3d")
+))]
 use nara_core::Vec3;
 #[cfg(any(
     feature = "physics-2d",
     feature = "physics-3d",
     feature = "presentation-2d",
-    feature = "render-3d"
+    feature = "render-3d",
+    all(feature = "debug-hud", feature = "nav-3d")
 ))]
 use nara_core::{Color, Vec2};
+#[cfg(feature = "physics-3d")]
+use nara_core::{Quat, Vec4};
 #[cfg(any(
     all(feature = "physics-2d", feature = "scene-cooked"),
+    feature = "physics-3d",
     feature = "presentation-2d",
     feature = "render-3d"
 ))]
@@ -42,9 +52,9 @@ use nara_physics2d::TilemapColliders2d;
 #[cfg(feature = "physics-2d")]
 use nara_physics2d::{Collider2d, CompoundColliderGeometry2d, PhysicsWorld2d};
 #[cfg(feature = "physics-3d")]
-use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsWorld3d};
+use nara_physics3d::{Collider3d, Joint3d, PhysicsPose3d, PhysicsWorld3d};
 #[cfg(feature = "presentation-2d")]
-use nara_render_2d::lighting::PointLight2d;
+use nara_render_2d::lighting::{PointLight2d, SpotLight2d};
 #[cfg(feature = "render-3d")]
 use nara_render_3d::{DirectionalLight, PointLight, SpotLight};
 #[cfg(feature = "presentation-2d")]
@@ -106,86 +116,132 @@ pub fn merged_tiles_2d(draw: &mut DebugDraw2d, world: &World, color: Color) {
     }
 }
 
-/// Appends influence circles for visible 2D point lights with positive, finite radii.
+/// Appends influence circles and cones for visible 2D point lights and enabled spotlights.
 /// The world-space radius is independent of transform scale and light intensity.
 #[cfg(feature = "presentation-2d")]
 pub fn lights_2d(draw: &mut DebugDraw2d, world: &World, color: Color) {
-    let Some(mut lights) =
+    if let Some(mut lights) =
         world.try_query::<(&PointLight2d, &GlobalTransform2d, &InheritedVisibility)>()
-    else {
-        return;
-    };
-    for (light, transform, visibility) in lights.iter(world) {
-        if visibility.get() && light.radius.is_finite() && light.radius > 0.0 {
-            circle_2d(draw, transform.translation(), light.radius, color);
+    {
+        for (light, transform, visibility) in lights.iter(world) {
+            if visibility.get() && light.radius.is_finite() && light.radius > 0.0 {
+                circle_2d(draw, transform.translation(), light.radius, color);
+            }
+        }
+    }
+    if let Some(mut lights) =
+        world.try_query::<(&SpotLight2d, &GlobalTransform2d, &InheritedVisibility)>()
+    {
+        for (light, transform, visibility) in lights.iter(world) {
+            if visibility.get() {
+                light.outline(transform, |from, to| draw.line(from, to, color));
+            }
         }
     }
 }
 
-/// Appends the last completed 3D physics step's collider outlines, including sensors.
+/// Appends outlines for committed 3D colliders, including compound parts and sensors.
 ///
-/// Spheres use three great circles, capsules use two longitudinal outlines, and cylinders use
-/// two rings with four side edges. Hulls, triangle meshes, and heightfields use bounds computed
-/// from their local geometry and drawn at the committed collider pose.
+/// Spheres and cylinders use rings, and capsules use longitudinal outlines. Hulls, triangle
+/// meshes, and heightfields use local bounds drawn at the committed collider pose.
 #[cfg(feature = "physics-3d")]
 pub fn colliders_3d(draw: &mut DebugDraw3d, physics: &PhysicsWorld3d, color: Color) {
     for collider in physics.colliders() {
-        let pose = collider.pose;
-        match collider.shape {
-            Collider3d::Cuboid { half_extents } => {
-                box_3d(draw, pose, -*half_extents, *half_extents, color);
-            }
-            Collider3d::Sphere { radius } => sphere(draw, pose.translation, *radius, color),
-            Collider3d::CapsuleY {
-                half_height,
-                radius,
-            } => {
-                for axis in [Vec3::X, Vec3::Z] {
-                    outline(
-                        capsule_profile(*half_height, *radius).map(|p| {
-                            pose.translation + pose.rotation * (p.x * axis + p.y * Vec3::Y)
-                        }),
-                        |from, to| draw.line(from, to, color),
-                    );
-                }
-            }
-            Collider3d::CylinderY {
-                half_height,
-                radius,
-            } => {
-                let height = pose.rotation * (Vec3::Y * *half_height);
-                let x = pose.rotation * (Vec3::X * *radius);
-                let z = pose.rotation * (Vec3::Z * *radius);
-                let top = pose.translation + height;
-                let bottom = pose.translation - height;
-                circle_3d(draw, top, x, z, color);
-                circle_3d(draw, bottom, x, z, color);
-                for side in [x, z, -x, -z] {
-                    draw.line(top + side, bottom + side, color);
-                }
-            }
-            Collider3d::ConvexHull { points }
-            | Collider3d::TriMesh {
-                vertices: points, ..
-            } => {
-                let (min, max) = points.iter().copied().fold(
-                    (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-                    |(min, max), point| (min.min(point), max.max(point)),
+        collider_3d(draw, collider.shape, collider.pose, color);
+    }
+    for collider in physics.compound_colliders() {
+        for (local, shape) in collider.parts {
+            let pose = compound_part_pose(collider.pose, *local);
+            collider_3d(draw, shape, pose, color);
+        }
+    }
+}
+
+#[cfg(feature = "physics-3d")]
+fn compound_part_pose(parent: PhysicsPose3d, local: PhysicsPose3d) -> PhysicsPose3d {
+    let unit = Vec4::from(local.rotation)
+        .as_dvec4()
+        .normalize_or(Vec4::W.as_dvec4());
+    let rotation = parent.rotation * Quat::from_vec4(unit.as_vec4());
+    let translation = parent.translation + parent.rotation * local.translation;
+    PhysicsPose3d::new(translation, rotation)
+}
+
+/// Connects live ECS joint anchors using the last completed 3D physics body poses.
+#[cfg(feature = "physics-3d")]
+pub fn joints_3d(draw: &mut DebugDraw3d, world: &World, color: Color) {
+    let (Some(physics), Some(mut joints)) = (
+        world.get_resource::<PhysicsWorld3d>(),
+        world.try_query::<(nara_ecs::Entity, &Joint3d)>(),
+    ) else {
+        return;
+    };
+    for (entity, joint) in joints.iter(world) {
+        if physics.contains_joint(entity)
+            && let (Some(first), Some(second)) = (
+                physics.body_pose(joint.first),
+                physics.body_pose(joint.second),
+            )
+        {
+            let from = first.translation + first.rotation * joint.first_frame.translation;
+            let to = second.translation + second.rotation * joint.second_frame.translation;
+            draw.line(first.translation, from, color);
+            draw.line(from, to, color);
+            draw.line(to, second.translation, color);
+        }
+    }
+}
+
+#[cfg(feature = "physics-3d")]
+fn collider_3d(draw: &mut DebugDraw3d, shape: &Collider3d, pose: PhysicsPose3d, color: Color) {
+    match shape {
+        Collider3d::Cuboid { half_extents } => {
+            draw.box_outline(box_corners_3d(pose, -*half_extents, *half_extents), color);
+        }
+        Collider3d::Sphere { radius } => sphere(draw, pose.translation, *radius, color),
+        Collider3d::CapsuleY {
+            half_height,
+            radius,
+        } => {
+            for axis in [Vec3::X, Vec3::Z] {
+                outline(
+                    capsule_profile(*half_height, *radius)
+                        .map(|p| pose.translation + pose.rotation * (p.x * axis + p.y * Vec3::Y)),
+                    |from, to| draw.line(from, to, color),
                 );
-                box_3d(draw, pose, min, max, color);
             }
-            Collider3d::Heightfield { heights, scale, .. } => {
-                let (min_y, max_y) = heights
-                    .iter()
-                    .copied()
-                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), height| {
-                        (min.min(height), max.max(height))
-                    });
-                let half = *scale * 0.5;
-                let min = Vec3::new(-half.x, min_y * scale.y, -half.z);
-                let max = Vec3::new(half.x, max_y * scale.y, half.z);
-                box_3d(draw, pose, min, max, color);
-            }
+        }
+        Collider3d::CylinderY {
+            half_height,
+            radius,
+        } => {
+            let height = pose.rotation * (Vec3::Y * *half_height);
+            let x = pose.rotation * (Vec3::X * *radius);
+            let z = pose.rotation * (Vec3::Z * *radius);
+            let caps = [pose.translation + height, pose.translation - height];
+            cylinder_lines(caps, [x, z], |from, to| draw.line(from, to, color));
+        }
+        Collider3d::ConvexHull { points }
+        | Collider3d::TriMesh {
+            vertices: points, ..
+        } => {
+            let (min, max) = points.iter().copied().fold(
+                (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                |(min, max), point| (min.min(point), max.max(point)),
+            );
+            draw.box_outline(box_corners_3d(pose, min, max), color);
+        }
+        Collider3d::Heightfield { heights, scale, .. } => {
+            let (min_y, max_y) = heights
+                .iter()
+                .copied()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), height| {
+                    (min.min(height), max.max(height))
+                });
+            let half = *scale * 0.5;
+            let min = Vec3::new(-half.x, min_y * scale.y, -half.z);
+            let max = Vec3::new(half.x, max_y * scale.y, half.z);
+            draw.box_outline(box_corners_3d(pose, min, max), color);
         }
     }
 }
@@ -272,8 +328,8 @@ fn circle_2d(draw: &mut DebugDraw2d, center: Vec2, radius: f32, color: Color) {
 }
 
 #[cfg(feature = "physics-3d")]
-fn box_3d(draw: &mut DebugDraw3d, pose: PhysicsPose3d, min: Vec3, max: Vec3, color: Color) {
-    let corners = [
+fn box_corners_3d(pose: PhysicsPose3d, min: Vec3, max: Vec3) -> [Vec3; 8] {
+    [
         min,
         Vec3::new(max.x, min.y, min.z),
         Vec3::new(max.x, max.y, min.z),
@@ -282,8 +338,8 @@ fn box_3d(draw: &mut DebugDraw3d, pose: PhysicsPose3d, min: Vec3, max: Vec3, col
         Vec3::new(max.x, min.y, max.z),
         max,
         Vec3::new(min.x, max.y, max.z),
-    ];
-    draw.box_outline(corners.map(|p| pose.translation + pose.rotation * p), color);
+    ]
+    .map(|p| pose.translation + pose.rotation * p)
 }
 
 #[cfg(any(feature = "physics-3d", feature = "render-3d"))]
@@ -299,6 +355,16 @@ fn circle_3d(draw: &mut DebugDraw3d, center: Vec3, x: Vec3, y: Vec3, color: Colo
     outline(circle().map(|p| center + p.x * x + p.y * y), |from, to| {
         draw.line(from, to, color)
     });
+}
+
+#[cfg(any(feature = "physics-3d", all(feature = "debug-hud", feature = "nav-3d")))]
+fn cylinder_lines([top, bottom]: [Vec3; 2], [x, z]: [Vec3; 2], mut line: impl FnMut(Vec3, Vec3)) {
+    for center in [top, bottom] {
+        outline(circle().map(|p| center + p.x * x + p.y * z), &mut line);
+    }
+    for side in [x, z, -x, -z] {
+        line(top + side, bottom + side);
+    }
 }
 
 #[cfg(feature = "render-3d")]
@@ -340,7 +406,8 @@ fn capsule_profile(half_height: f32, radius: f32) -> impl Iterator<Item = Vec2> 
     feature = "physics-2d",
     feature = "physics-3d",
     feature = "presentation-2d",
-    feature = "render-3d"
+    feature = "render-3d",
+    all(feature = "debug-hud", feature = "nav-3d")
 ))]
 fn circle() -> impl Iterator<Item = Vec2> {
     const SEGMENTS: usize = 24;
@@ -352,7 +419,8 @@ fn circle() -> impl Iterator<Item = Vec2> {
     feature = "physics-2d",
     feature = "physics-3d",
     feature = "presentation-2d",
-    feature = "render-3d"
+    feature = "render-3d",
+    all(feature = "debug-hud", feature = "nav-3d")
 ))]
 fn outline<P: Copy>(mut points: impl Iterator<Item = P>, mut line: impl FnMut(P, P)) {
     let Some(first) = points.next() else {
@@ -380,4 +448,17 @@ fn capsule_profile_joins_cap_ends_with_parallel_sides() {
         assert!(from.abs_diff_eq(Vec2::new(x, y), 1e-5));
         assert!(to.abs_diff_eq(Vec2::new(x, -y), 1e-5));
     }
+}
+
+#[cfg(all(test, feature = "physics-3d"))]
+#[test]
+fn compound_box_edges_follow_the_collider_and_local_poses() {
+    let turn = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    let pose = compound_part_pose(
+        PhysicsPose3d::new(Vec3::Z, turn),
+        PhysicsPose3d::new(Vec3::X, turn),
+    );
+    let [from, to, ..] = box_corners_3d(pose, Vec3::NEG_ONE, Vec3::ONE);
+    assert!(from.abs_diff_eq(Vec3::new(1.0, 2.0, 0.0), 1e-5));
+    assert!(to.abs_diff_eq(Vec3::new(-1.0, 2.0, 0.0), 1e-5));
 }

@@ -43,8 +43,8 @@ pub struct Decal3d {
 }
 
 impl Decal3d {
-    /// Maximum decals captured per frame across 3D views. Among eligible projectors in the view
-    /// frusta, capture keeps those with lower `order` first, using entity identity to break ties.
+    /// Maximum decals rendered per 3D view. Among eligible projectors for that view, lower
+    /// `order` values are kept first, using entity identity to break ties.
     pub const MAX_PER_FRAME: usize = 128;
 }
 

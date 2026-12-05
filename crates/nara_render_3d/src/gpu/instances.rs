@@ -29,6 +29,7 @@ use crate::{
 };
 
 use super::{
+    CachedQuery,
     material::{Alpha, MaterialImages, SurfaceData},
     mesh::MeshKey,
     morph::MorphFrame,
@@ -41,6 +42,13 @@ mod tests;
 const REFLECTED_TRANSFORM: u32 = 1 << 1;
 const REFLECTED_SKIN: u32 = 1 << 3;
 const NO_SHADOW_RECEIVER: u32 = 1 << 4;
+
+type MeshQuery = (
+    EntityRef<'static>,
+    &'static Mesh3d,
+    &'static GlobalTransform3d,
+    &'static InheritedVisibility,
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -91,6 +99,7 @@ pub(super) struct Draw {
 pub(super) struct InstanceTable {
     stamp: Option<(WorldId, Tick)>,
     synced: bool,
+    meshes: CachedQuery<MeshQuery>,
     slots: EntityHashMap<usize>,
     pub(super) draws: Vec<Draw>,
     pub(super) data: Vec<DrawData>,
@@ -129,7 +138,9 @@ impl InstanceTable {
             *self = Self::default();
         }
         let since = self.stamp.replace(stamp).map(|(_, tick)| tick);
-        let result = self.extract(world, since);
+        // Extraction mutates the instance table while iterating the retained query.
+        let mut meshes = std::mem::take(&mut self.meshes);
+        let result = self.extract(world, since, &mut meshes);
         if result.is_err() || self.draws.is_empty() {
             *self = Self {
                 stamp: Some(stamp),
@@ -139,11 +150,17 @@ impl InstanceTable {
         } else {
             self.capacity_error = None;
         }
+        self.meshes = meshes;
         self.synced = true;
         true
     }
 
-    fn extract(&mut self, world: &World, since: Option<Tick>) -> Result<(), &'static str> {
+    fn extract(
+        &mut self,
+        world: &World,
+        since: Option<Tick>,
+        meshes: &mut CachedQuery<MeshQuery>,
+    ) -> Result<(), &'static str> {
         const CAPACITY: &str = "3D draw buffer";
         self.order.clear();
         self.material_edits.clear();
@@ -152,120 +169,116 @@ impl InstanceTable {
         self.deformed_meshes.clear();
         self.materials.refresh_images(world, since);
 
-        if let Some(mut query) =
-            world.try_query::<(EntityRef, &Mesh3d, &GlobalTransform3d, &InheritedVisibility)>()
-        {
-            for (entity, mesh, transform, visibility) in query.iter(world) {
-                if !visibility.get() || entity.contains::<LodCulled3d>() {
-                    continue;
-                }
-                let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
-                let no_shadow_caster = entity.contains::<NotShadowCaster>();
-                let no_shadow_receiver = entity.contains::<NotShadowReceiver>();
-                let no_decal_receiver = entity.contains::<NotDecalReceiver>();
-                let slot = self.slots.get(&entity.id()).copied();
-                let previous = slot.map(|slot| &self.draws[slot]);
-                let transform_changed =
-                    previous.is_none_or(|draw| draw.transform != transform.affine());
-                let mesh_changed = previous.is_none_or(|draw| !Arc::ptr_eq(&draw.mesh.0, &mesh.0));
-                let geometry_changed = transform_changed || mesh_changed;
-                let deformed = mesh.0.attributes().skin.is_some()
-                    || !mesh.0.default_morph_weights().is_empty();
-                let material = MaterialInputs::get(entity);
-                let material_changed = previous
-                    .is_none_or(|draw| !material.matches(&self.materials.get(draw.material).key));
-                self.order.try_reserve(1).map_err(|_| CAPACITY)?;
-                let order = self.order.len();
-                if let Some(slot) = slot
-                    && !geometry_changed
-                    && !deformed
-                    && !material_changed
-                {
-                    let draw = &mut self.draws[slot];
-                    draw.order = order;
-                    draw.layers = layers;
-                    draw.no_shadow_caster = no_shadow_caster;
-                    draw.no_decal_receiver = no_decal_receiver;
-                    let flags = &mut self.data[slot].flags;
-                    if (*flags & NO_SHADOW_RECEIVER != 0) != no_shadow_receiver {
-                        *flags ^= NO_SHADOW_RECEIVER;
-                        self.dirty.insert(slot);
-                    }
-                    self.order.push(slot);
-                    continue;
-                }
-
-                let previous_data = slot.map(|slot| self.data[slot]);
-                let data = if transform_changed {
-                    DrawData::from_transform(transform)
-                } else {
-                    previous_data
-                };
-                let Some(mut data) = data else { continue };
-                data.surface_index = previous_data.map_or(0, |data| data.surface_index);
-                let mesh = MeshKey(Arc::clone(&mesh.0));
-                let (bounds, uncertain_winding) = if deformed {
-                    self.deform(world, entity, &mesh, transform.affine(), &mut data)?
-                } else if geometry_changed {
-                    data.skin_offset = 0;
-                    data.skin_count = 0;
-                    data.morph = [0; 4];
-                    data.flags &= REFLECTED_TRANSFORM;
-                    (mesh.0.bounds().transformed(transform.affine()), false)
-                } else {
-                    let draw = &self.draws[slot.expect("retained geometry")];
-                    (draw.bounds, draw.uncertain_winding)
-                };
-                let (material, double_sided) = if material_changed {
-                    if let Some(slot) = slot {
-                        self.materials.release(self.draws[slot].material);
-                    }
-                    self.material_edits.try_reserve(1).map_err(|_| CAPACITY)?;
-                    self.material_edits.push(order);
-                    (0, false)
-                } else {
-                    let material = self.draws[slot.expect("retained material")].material;
-                    (material, self.materials.get(material).double_sided)
-                };
-                let reflected =
-                    (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
-                data.flags = (data.flags & !NO_SHADOW_RECEIVER)
-                    | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
-                let draw = Draw {
-                    entity: entity.id(),
-                    order,
-                    mesh,
-                    material,
-                    bounds,
-                    center: bounds.map_or_else(|| transform.translation(), Aabb3d::center),
-                    reflected,
-                    double_sided: double_sided || uncertain_winding,
-                    layers,
-                    no_shadow_caster,
-                    no_decal_receiver,
-                    transform: transform.affine(),
-                    uncertain_winding,
-                };
-                let slot = if let Some(slot) = slot {
-                    self.draws[slot] = draw;
-                    if bytemuck::bytes_of(&self.data[slot]) != bytemuck::bytes_of(&data) {
-                        self.data[slot] = data;
-                        self.dirty.insert(slot);
-                    }
-                    slot
-                } else {
-                    self.draws.try_reserve(1).map_err(|_| CAPACITY)?;
-                    self.data.try_reserve(1).map_err(|_| CAPACITY)?;
-                    self.slots.try_reserve(1).map_err(|_| CAPACITY)?;
-                    let slot = self.draws.len();
-                    self.slots.insert(draw.entity, slot);
-                    self.draws.push(draw);
-                    self.data.push(data);
-                    self.dirty.insert(slot);
-                    slot
-                };
-                self.order.push(slot);
+        for (entity, mesh, transform, visibility) in meshes.iter(world) {
+            if !visibility.get() || entity.contains::<LodCulled3d>() {
+                continue;
             }
+            let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
+            let no_shadow_caster = entity.contains::<NotShadowCaster>();
+            let no_shadow_receiver = entity.contains::<NotShadowReceiver>();
+            let no_decal_receiver = entity.contains::<NotDecalReceiver>();
+            let slot = self.slots.get(&entity.id()).copied();
+            let previous = slot.map(|slot| &self.draws[slot]);
+            let transform_changed =
+                previous.is_none_or(|draw| draw.transform != transform.affine());
+            let mesh_changed = previous.is_none_or(|draw| !Arc::ptr_eq(&draw.mesh.0, &mesh.0));
+            let geometry_changed = transform_changed || mesh_changed;
+            let deformed =
+                mesh.0.attributes().skin.is_some() || !mesh.0.default_morph_weights().is_empty();
+            let material = MaterialInputs::get(entity);
+            let material_changed = previous
+                .is_none_or(|draw| !material.matches(&self.materials.get(draw.material).key));
+            self.order.try_reserve(1).map_err(|_| CAPACITY)?;
+            let order = self.order.len();
+            if let Some(slot) = slot
+                && !geometry_changed
+                && !deformed
+                && !material_changed
+            {
+                let draw = &mut self.draws[slot];
+                draw.order = order;
+                draw.layers = layers;
+                draw.no_shadow_caster = no_shadow_caster;
+                draw.no_decal_receiver = no_decal_receiver;
+                let flags = &mut self.data[slot].flags;
+                if (*flags & NO_SHADOW_RECEIVER != 0) != no_shadow_receiver {
+                    *flags ^= NO_SHADOW_RECEIVER;
+                    self.dirty.insert(slot);
+                }
+                self.order.push(slot);
+                continue;
+            }
+
+            let previous_data = slot.map(|slot| self.data[slot]);
+            let data = if transform_changed {
+                DrawData::from_transform(transform)
+            } else {
+                previous_data
+            };
+            let Some(mut data) = data else { continue };
+            data.surface_index = previous_data.map_or(0, |data| data.surface_index);
+            let mesh = MeshKey(Arc::clone(&mesh.0));
+            let (bounds, uncertain_winding) = if deformed {
+                self.deform(world, entity, &mesh, transform.affine(), &mut data)?
+            } else if geometry_changed {
+                data.skin_offset = 0;
+                data.skin_count = 0;
+                data.morph = [0; 4];
+                data.flags &= REFLECTED_TRANSFORM;
+                (mesh.0.bounds().transformed(transform.affine()), false)
+            } else {
+                let draw = &self.draws[slot.expect("retained geometry")];
+                (draw.bounds, draw.uncertain_winding)
+            };
+            let (material, double_sided) = if material_changed {
+                if let Some(slot) = slot {
+                    self.materials.release(self.draws[slot].material);
+                }
+                self.material_edits.try_reserve(1).map_err(|_| CAPACITY)?;
+                self.material_edits.push(order);
+                (0, false)
+            } else {
+                let material = self.draws[slot.expect("retained material")].material;
+                (material, self.materials.get(material).double_sided)
+            };
+            let reflected =
+                (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
+            data.flags = (data.flags & !NO_SHADOW_RECEIVER)
+                | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
+            let draw = Draw {
+                entity: entity.id(),
+                order,
+                mesh,
+                material,
+                bounds,
+                center: bounds.map_or_else(|| transform.translation(), Aabb3d::center),
+                reflected,
+                double_sided: double_sided || uncertain_winding,
+                layers,
+                no_shadow_caster,
+                no_decal_receiver,
+                transform: transform.affine(),
+                uncertain_winding,
+            };
+            let slot = if let Some(slot) = slot {
+                self.draws[slot] = draw;
+                if bytemuck::bytes_of(&self.data[slot]) != bytemuck::bytes_of(&data) {
+                    self.data[slot] = data;
+                    self.dirty.insert(slot);
+                }
+                slot
+            } else {
+                self.draws.try_reserve(1).map_err(|_| CAPACITY)?;
+                self.data.try_reserve(1).map_err(|_| CAPACITY)?;
+                self.slots.try_reserve(1).map_err(|_| CAPACITY)?;
+                let slot = self.draws.len();
+                self.slots.insert(draw.entity, slot);
+                self.draws.push(draw);
+                self.data.push(data);
+                self.dirty.insert(slot);
+                slot
+            };
+            self.order.push(slot);
         }
 
         for slot in (0..self.draws.len()).rev() {

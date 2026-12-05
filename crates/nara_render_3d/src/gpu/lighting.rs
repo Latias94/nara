@@ -8,7 +8,7 @@ use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{AmbientLight, DirectionalLight, PointLight, ShadowBias3d, ShadowConfig3d, SpotLight};
 
-use super::local_shadows::LocalShadowLight;
+use super::{CachedQuery, local_shadows::LocalShadowLight};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -79,6 +79,10 @@ impl LightData {
 
 #[derive(Default)]
 pub(super) struct SceneLights {
+    ambient_query: CachedQuery<(EntityRef<'static>, &'static AmbientLight)>,
+    directional_query: CachedQuery<LightQuery<DirectionalLight>>,
+    point_query: CachedQuery<LightQuery<PointLight>>,
+    spot_query: CachedQuery<LightQuery<SpotLight>>,
     ambient: Vec<(RenderLayers, Vec3)>,
     directional: Vec<CapturedLight>,
     local: Vec<CapturedLight>,
@@ -94,94 +98,86 @@ struct CapturedLight {
 type LightQuery<L> = (EntityRef<'static>, &'static L, &'static GlobalTransform3d);
 
 impl SceneLights {
-    pub(super) fn capture(world: &World, config: ShadowConfig3d) -> Self {
-        let mut scene = Self::default();
-        if let Some(mut query) = world.try_query::<(EntityRef, &AmbientLight)>() {
-            for (entity, light) in query.iter(world) {
-                if visible(&entity)
-                    && let Some(radiance) = radiance(light.color, light.intensity)
-                {
-                    scene.ambient.push((layers(&entity), radiance));
-                }
+    pub(super) fn capture(&mut self, world: &World, config: ShadowConfig3d) {
+        self.ambient.clear();
+        self.directional.clear();
+        self.local.clear();
+        for (entity, light) in self.ambient_query.iter(world) {
+            if visible(&entity)
+                && let Some(radiance) = radiance(light.color, light.intensity)
+            {
+                self.ambient.push((layers(&entity), radiance));
             }
         }
-        if let Some(mut query) = world.try_query::<LightQuery<DirectionalLight>>() {
-            for (entity, light, transform) in query.iter(world) {
-                if visible(&entity)
-                    && let Some(radiance) = radiance(light.color, light.intensity)
-                    && let Some(direction) = direction(transform)
-                {
-                    scene.directional.push(CapturedLight {
-                        entity: entity.id(),
-                        layers: layers(&entity),
-                        shadows: light.shadows_enabled,
-                        data: LightData {
-                            direction_outer: direction.extend(0.0).to_array(),
-                            radiance: radiance.to_array(),
-                            kind: LightData::DIRECTIONAL,
-                            shadow_filter: shadow_filter(&entity, config),
-                            ..LightData::zeroed()
-                        },
-                    });
-                }
-            }
-            scene
-                .directional
-                .sort_unstable_by_key(|light| light.entity.to_bits());
-        }
-        if let Some(mut query) = world.try_query::<LightQuery<PointLight>>() {
-            for (entity, light, transform) in query.iter(world) {
-                let position = transform.translation();
-                if visible(&entity)
-                    && position.is_finite()
-                    && valid_range(light.range)
-                    && let Some(radiance) = radiance(light.color, light.intensity)
-                {
-                    scene.local.push(CapturedLight {
-                        entity: entity.id(),
-                        layers: layers(&entity),
-                        shadows: light.shadows_enabled,
-                        data: LightData {
-                            position_range: position.extend(light.range).to_array(),
-                            radiance: radiance.to_array(),
-                            kind: LightData::POINT,
-                            shadow_filter: shadow_filter(&entity, config),
-                            ..LightData::zeroed()
-                        },
-                    });
-                }
+        for (entity, light, transform) in self.directional_query.iter(world) {
+            if visible(&entity)
+                && let Some(radiance) = radiance(light.color, light.intensity)
+                && let Some(direction) = direction(transform)
+            {
+                self.directional.push(CapturedLight {
+                    entity: entity.id(),
+                    layers: layers(&entity),
+                    shadows: light.shadows_enabled,
+                    data: LightData {
+                        direction_outer: direction.extend(0.0).to_array(),
+                        radiance: radiance.to_array(),
+                        kind: LightData::DIRECTIONAL,
+                        shadow_filter: shadow_filter(&entity, config),
+                        ..LightData::zeroed()
+                    },
+                });
             }
         }
-        if let Some(mut query) = world.try_query::<LightQuery<SpotLight>>() {
-            for (entity, light, transform) in query.iter(world) {
-                let position = transform.translation();
-                if visible(&entity)
-                    && position.is_finite()
-                    && valid_range(light.range)
-                    && (0.0..=light.outer_angle).contains(&light.inner_angle)
-                    && (0.0..=FRAC_PI_2).contains(&light.outer_angle)
-                    && let Some(radiance) = radiance(light.color, light.intensity)
-                    && let Some(direction) = direction(transform)
-                {
-                    scene.local.push(CapturedLight {
-                        entity: entity.id(),
-                        layers: layers(&entity),
-                        shadows: light.shadows_enabled,
-                        data: LightData {
-                            position_range: position.extend(light.range).to_array(),
-                            direction_outer: direction.extend(light.outer_angle.cos()).to_array(),
-                            radiance: radiance.to_array(),
-                            kind: LightData::SPOT,
-                            inner: light.inner_angle.cos(),
-                            shadow_outer_angle: light.outer_angle,
-                            shadow_filter: shadow_filter(&entity, config),
-                            ..LightData::zeroed()
-                        },
-                    });
-                }
+        self.directional
+            .sort_unstable_by_key(|light| light.entity.to_bits());
+        for (entity, light, transform) in self.point_query.iter(world) {
+            let position = transform.translation();
+            if visible(&entity)
+                && position.is_finite()
+                && valid_range(light.range)
+                && let Some(radiance) = radiance(light.color, light.intensity)
+            {
+                self.local.push(CapturedLight {
+                    entity: entity.id(),
+                    layers: layers(&entity),
+                    shadows: light.shadows_enabled,
+                    data: LightData {
+                        position_range: position.extend(light.range).to_array(),
+                        radiance: radiance.to_array(),
+                        kind: LightData::POINT,
+                        shadow_filter: shadow_filter(&entity, config),
+                        ..LightData::zeroed()
+                    },
+                });
             }
         }
-        scene
+        for (entity, light, transform) in self.spot_query.iter(world) {
+            let position = transform.translation();
+            if visible(&entity)
+                && position.is_finite()
+                && valid_range(light.range)
+                && (0.0..=light.outer_angle).contains(&light.inner_angle)
+                && (0.0..=FRAC_PI_2).contains(&light.outer_angle)
+                && let Some(radiance) = radiance(light.color, light.intensity)
+                && let Some(direction) = direction(transform)
+            {
+                self.local.push(CapturedLight {
+                    entity: entity.id(),
+                    layers: layers(&entity),
+                    shadows: light.shadows_enabled,
+                    data: LightData {
+                        position_range: position.extend(light.range).to_array(),
+                        direction_outer: direction.extend(light.outer_angle.cos()).to_array(),
+                        radiance: radiance.to_array(),
+                        kind: LightData::SPOT,
+                        inner: light.inner_angle.cos(),
+                        shadow_outer_angle: light.outer_angle,
+                        shadow_filter: shadow_filter(&entity, config),
+                        ..LightData::zeroed()
+                    },
+                });
+            }
+        }
     }
 
     pub(super) fn for_layers(&self, layers: RenderLayers) -> ViewLights {
@@ -317,7 +313,8 @@ mod tests {
             normal_bias: 1.5,
             ..Default::default()
         };
-        let lights = SceneLights::capture(&world, config);
+        let mut lights = SceneLights::default();
+        lights.capture(&world, config);
         let default = lights.for_layers(RenderLayers::DEFAULT);
         assert_eq!((default.directional_count, default.sun_shadow), (0, None));
         assert_eq!(
@@ -358,7 +355,9 @@ mod tests {
             });
         }
         let config = ShadowConfig3d::default();
-        let lights = SceneLights::capture(&world, config).for_layers(RenderLayers::DEFAULT);
+        let mut lights = SceneLights::default();
+        lights.capture(&world, config);
+        let lights = lights.for_layers(RenderLayers::DEFAULT);
         assert_eq!(lights.data.len(), 4);
         assert!(lights.data.iter().all(|light| light.radiance == [1.0; 3]));
         let shadows = LocalShadows::new(&lights, Vec3::ZERO, config, 4096).unwrap();
@@ -382,7 +381,9 @@ mod tests {
             ));
         }
         let default = ShadowConfig3d::default();
-        let lights = SceneLights::capture(&world, default).for_layers(RenderLayers::DEFAULT);
+        let mut lights = SceneLights::default();
+        lights.capture(&world, default);
+        let lights = lights.for_layers(RenderLayers::DEFAULT);
         let plan = LocalShadows::new(&lights, Vec3::ZERO, default, 4096).unwrap();
         assert_eq!(plan.matrices.len(), MAX_TILES as usize);
         assert!(

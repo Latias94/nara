@@ -16,6 +16,7 @@ use nara_scene::{
 use crate::{EnvironmentMap, ReflectionProbe3d, resolve_image_product};
 
 use super::{
+    CachedQuery,
     ibl::{CacheKey, IblCache, IblSource, max_slots},
     scene::Scene,
 };
@@ -203,58 +204,62 @@ enum ProbeImage {
     Ldr(ImageAsset),
 }
 
-impl Probe {
-    pub(super) fn capture(world: &World, frusta: &[Frustum], probes: &mut Vec<Self>) {
-        probes.clear();
+type RuntimeProbeQuery = (
+    Entity,
+    &'static GlobalTransform3d,
+    &'static ReflectionProbe3d,
+    Option<&'static InheritedVisibility>,
+);
+type CookedProbeQuery = (
+    Entity,
+    &'static GlobalTransform3d,
+    &'static ReflectionProbe3dSource,
+    Option<&'static ReflectionProbe3d>,
+    Option<&'static InheritedVisibility>,
+);
+
+#[derive(Default)]
+pub(super) struct ReflectionExtractor {
+    runtime: CachedQuery<RuntimeProbeQuery>,
+    cooked: CachedQuery<CookedProbeQuery>,
+}
+
+impl ReflectionExtractor {
+    pub(super) fn capture(&mut self, world: &World, frusta: &[Frustum], probes: &mut Vec<Probe>) {
         let mut candidates = Vec::new();
-        if let Some(mut query) = world.try_query::<(
-            Entity,
-            &GlobalTransform3d,
-            &ReflectionProbe3d,
-            Option<&InheritedVisibility>,
-        )>() {
-            for (entity, transform, probe, visibility) in query.iter(world) {
-                if visibility.is_none_or(|visibility| visibility.get())
-                    && let Some(value) = Self::new(
-                        transform.matrix(),
-                        probe.half_extents,
-                        probe.edge_blend,
-                        || Some(ProbeImage::Hdr(probe.environment.clone())),
-                    )
-                    && frusta
-                        .iter()
-                        .any(|frustum| frustum.intersects_sphere(value.bounds))
-                {
-                    candidates.push((probe.priority, entity, value));
-                }
+        for (entity, transform, probe, visibility) in self.runtime.iter(world) {
+            if visibility.is_none_or(|visibility| visibility.get())
+                && let Some(value) = Probe::new(
+                    transform.matrix(),
+                    probe.half_extents,
+                    probe.edge_blend,
+                    || Some(ProbeImage::Hdr(probe.environment.clone())),
+                )
+                && frusta
+                    .iter()
+                    .any(|frustum| frustum.intersects_sphere(value.bounds))
+            {
+                candidates.push((probe.priority, entity, value));
             }
         }
-        if let Some(mut query) = world.try_query::<(
-            Entity,
-            &GlobalTransform3d,
-            &ReflectionProbe3dSource,
-            Option<&ReflectionProbe3d>,
-            Option<&InheritedVisibility>,
-        )>() {
-            for (entity, transform, probe, runtime, visibility) in query.iter(world) {
-                if runtime.is_none()
-                    && visibility.is_none_or(|visibility| visibility.get())
-                    && let Some(value) = Self::new(
-                        transform.matrix(),
-                        probe.half_extents,
-                        probe.edge_blend,
-                        || {
-                            resolve_image_product(world, probe.image)
-                                .cloned()
-                                .map(ProbeImage::Ldr)
-                        },
-                    )
-                    && frusta
-                        .iter()
-                        .any(|frustum| frustum.intersects_sphere(value.bounds))
-                {
-                    candidates.push((probe.priority, entity, value));
-                }
+        for (entity, transform, probe, runtime, visibility) in self.cooked.iter(world) {
+            if runtime.is_none()
+                && visibility.is_none_or(|visibility| visibility.get())
+                && let Some(value) = Probe::new(
+                    transform.matrix(),
+                    probe.half_extents,
+                    probe.edge_blend,
+                    || {
+                        resolve_image_product(world, probe.image)
+                            .cloned()
+                            .map(ProbeImage::Ldr)
+                    },
+                )
+                && frusta
+                    .iter()
+                    .any(|frustum| frustum.intersects_sphere(value.bounds))
+            {
+                candidates.push((probe.priority, entity, value));
             }
         }
         candidates.sort_unstable_by(|(a_priority, a_entity, a), (b_priority, b_entity, b)| {
@@ -264,6 +269,14 @@ impl Probe {
                 .then_with(|| a_entity.index().cmp(&b_entity.index()))
         });
         probes.extend(candidates.into_iter().map(|(_, _, probe)| probe));
+    }
+}
+
+impl Probe {
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn capture(world: &World, frusta: &[Frustum], probes: &mut Vec<Self>) {
+        probes.clear();
+        ReflectionExtractor::default().capture(world, frusta, probes);
     }
 
     fn new(

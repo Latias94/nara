@@ -1,9 +1,12 @@
 //! World-space lighting for the composited 2D scene layer.
 
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 use nara_core::{Color, Vec2, Vec3};
-use nara_ecs::{Component, Entity, Resource, World};
+use nara_ecs::{
+    Component, Entity, Resource, World,
+    bevy_ecs::{query::QueryState, world::WorldId},
+};
 use nara_render_core::{ExtractedView, RenderLayers, ViewMapping2d};
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility, Transform2d};
 
@@ -92,7 +95,7 @@ impl Default for SpotLight2d {
 }
 
 impl SpotLight2d {
-    fn capture(self, transform: &GlobalTransform2d) -> Option<ExtractedSpotLight2d> {
+    fn world_direction(self, transform: &GlobalTransform2d) -> Option<Vec2> {
         if !self.enabled
             || !(0.0..=std::f32::consts::PI).contains(&self.outer_angle)
             || self.outer_angle == 0.0
@@ -103,9 +106,12 @@ impl SpotLight2d {
         let direction = transform
             .affine()
             .transform_vector2(self.direction)
-            .as_dvec2()
-            .try_normalize()?
-            .as_vec2();
+            .as_dvec2();
+        Some(direction.try_normalize()?.as_vec2())
+    }
+
+    fn capture(self, transform: &GlobalTransform2d) -> Option<ExtractedSpotLight2d> {
+        let direction = self.world_direction(transform)?;
         let light = PointLight2d {
             color: self.color,
             intensity: self.intensity,
@@ -118,6 +124,35 @@ impl SpotLight2d {
             inner_cos: self.inner_angle.cos(),
             outer_cos: self.outer_angle.cos(),
         })
+    }
+
+    /// Emits world-space segments for the cone's sides, outer arc, and inner angle.
+    pub fn outline(self, transform: &GlobalTransform2d, mut line: impl FnMut(Vec2, Vec2)) {
+        let Some(direction) = self.world_direction(transform) else {
+            return;
+        };
+        let (origin, radius) = (transform.translation(), self.radius);
+        if !origin.is_finite() || !radius.is_finite() || radius <= 0.0 {
+            return;
+        }
+        let offset = |angle| direction.rotate(Vec2::from_angle(angle)) * radius;
+        let outer = self.outer_angle;
+        let mut previous = origin + offset(-outer);
+        line(origin, previous);
+        const SEGMENTS: usize = 24;
+        for step in 1..=SEGMENTS {
+            let next = origin + offset(outer * (2.0 * step as f32 / SEGMENTS as f32 - 1.0));
+            line(previous, next);
+            previous = next;
+        }
+        line(origin, previous);
+        let inner = self.inner_angle;
+        if inner < outer {
+            line(origin, origin + offset(-inner) * 0.6);
+            if inner > 0.0 {
+                line(origin, origin + offset(inner) * 0.6);
+            }
+        }
     }
 }
 
@@ -284,35 +319,20 @@ impl LocalLight {
 
 impl LightingSources {
     pub(crate) fn capture(world: &World) -> Self {
-        let ambient = world
-            .get_resource::<Lighting2d>()
-            .and_then(|settings| nonnegative_rgb(settings.ambient))
-            .map_or(Vec3::ONE, |rgb| rgb.min(Vec3::splat(MAX_HDR_CHANNEL)));
-        let mut lights = Vec::new();
-        lights.extend(capture_sources::<PointLight2d, _>(
-            world,
-            |light, transform| {
-                light
-                    .capture(transform.translation())
-                    .map(LocalLight::Point)
-            },
-        ));
-        lights.extend(capture_sources::<SpotLight2d, _>(
-            world,
-            |light, transform| light.capture(transform).map(LocalLight::Spot),
-        ));
-        let occluders = if lights.is_empty() {
-            Vec::new()
-        } else {
-            capture_sources::<LightOccluder2d, _>(world, |blocker, transform| {
-                blocker.capture(transform)
-            })
-        };
-        Self {
-            ambient,
-            lights,
-            occluders,
+        // The read-only capture entry points share one world's query states per render thread.
+        thread_local! {
+            static EXTRACTOR: RefCell<Option<(WorldId, LightingExtractor2d)>> = const { RefCell::new(None) };
         }
+        EXTRACTOR.with_borrow_mut(|cache| {
+            let id = world.id();
+            let (cached, extractor) =
+                cache.get_or_insert_with(|| (id, LightingExtractor2d::default()));
+            if *cached != id {
+                *cached = id;
+                *extractor = LightingExtractor2d::default();
+            }
+            extractor.capture(world)
+        })
     }
 
     pub(crate) fn for_view(
@@ -377,7 +397,7 @@ impl LightingSources {
         for (_, light) in lights {
             match light {
                 LocalLight::Point(light) => point_lights.push(light),
-                LocalLight::Spot(light) => spot_lights.push(light),
+                LocalLight::Spot(spot) => spot_lights.push(spot),
             }
         }
         Some(LightingSnapshot2d(Arc::new(LightingData {
@@ -389,17 +409,71 @@ impl LightingSources {
     }
 }
 
+type SourceQuery<C> = (
+    Entity,
+    &'static C,
+    &'static GlobalTransform2d,
+    &'static InheritedVisibility,
+);
+
+#[derive(Default)]
+struct LightingExtractor2d {
+    points: Option<QueryState<SourceQuery<PointLight2d>>>,
+    spots: Option<QueryState<SourceQuery<SpotLight2d>>>,
+    blockers: Option<QueryState<SourceQuery<LightOccluder2d>>>,
+}
+
+impl LightingExtractor2d {
+    fn capture(&mut self, world: &World) -> LightingSources {
+        let ambient = world
+            .get_resource::<Lighting2d>()
+            .and_then(|settings| nonnegative_rgb(settings.ambient))
+            .map_or(Vec3::ONE, |rgb| rgb.min(Vec3::splat(MAX_HDR_CHANNEL)));
+        let mut lights = Vec::new();
+        lights.extend(capture_sources(
+            &mut self.points,
+            world,
+            |light, transform| {
+                light
+                    .capture(transform.translation())
+                    .map(LocalLight::Point)
+            },
+        ));
+        lights.extend(capture_sources(
+            &mut self.spots,
+            world,
+            |light, transform| light.capture(transform).map(LocalLight::Spot),
+        ));
+        let occluders = if lights.is_empty() {
+            Vec::new()
+        } else {
+            capture_sources(&mut self.blockers, world, |blocker, transform| {
+                blocker.capture(transform)
+            })
+        };
+        LightingSources {
+            ambient,
+            lights,
+            occluders,
+        }
+    }
+}
+
 fn capture_sources<C: Component, T>(
+    query: &mut Option<QueryState<SourceQuery<C>>>,
     world: &World,
     capture: impl Fn(&C, &GlobalTransform2d) -> Option<T>,
 ) -> Vec<LightSource<T>> {
-    let Some(mut query) =
-        world.try_query::<(Entity, &C, &GlobalTransform2d, &InheritedVisibility)>()
-    else {
+    let query = if let Some(query) = query {
+        query.update_archetypes(world);
+        query
+    } else if let Some(state) = QueryState::try_new(world) {
+        query.insert(state)
+    } else {
         return Vec::new();
     };
     query
-        .iter(world)
+        .iter_manual(world)
         .filter_map(|(entity, component, transform, visibility)| {
             if !visibility.get() {
                 return None;
@@ -465,6 +539,58 @@ mod tests {
     use super::*;
     use nara_ecs::Schedule;
     use nara_scene::spatial::{ChildOf, Visibility, propagate_spatial, register_spatial};
+
+    #[test]
+    fn spotlight_outline_has_world_space_rays_arc_and_inner_hint() {
+        let origin = Vec2::new(3.0, 4.0);
+        let pose = GlobalTransform2d::from_transform(
+            Transform2d::from_rotation(std::f32::consts::FRAC_PI_2)
+                .with_translation(origin)
+                .with_scale(Vec2::splat(2.0)),
+        );
+        let light = SpotLight2d {
+            radius: 2.0,
+            ..Default::default()
+        };
+        let mut lines = Vec::new();
+        light.outline(&pose, |from, to| lines.push((from, to)));
+        assert_eq!(lines.len(), 28);
+        assert_eq!(lines[0].0, origin);
+        assert_eq!(lines[1].0, lines[0].1);
+        assert!(lines[12].1.abs_diff_eq(origin + Vec2::Y * 2.0, 1e-5));
+        assert_eq!(lines[25], (origin, lines[24].1));
+        assert!((lines[26].1.distance(origin) - 1.2).abs() < 1e-5);
+        SpotLight2d {
+            enabled: false,
+            ..light
+        }
+        .outline(&pose, |_, _| panic!("disabled cone"));
+    }
+
+    #[test]
+    fn lighting_capture_sees_new_archetypes_and_worlds() {
+        let mut first = World::new();
+        first.spawn((PointLight2d::default(), InheritedVisibility::VISIBLE));
+        let before = capture_lighting_2d(&first).unwrap();
+        assert_eq!(before.point_lights().len(), 1);
+        first.spawn((
+            PointLight2d::default(),
+            InheritedVisibility::VISIBLE,
+            LightOccluder2d::default(),
+        ));
+        let after = capture_lighting_2d(&first).unwrap();
+        assert_eq!(after.point_lights().len(), 2);
+        assert_eq!(after.occluders().len(), 1);
+        assert_eq!(before.point_lights().len(), 1);
+
+        let mut second = World::new();
+        assert!(capture_lighting_2d(&second).is_none());
+        second.spawn((SpotLight2d::default(), InheritedVisibility::VISIBLE));
+        let after_switch = capture_lighting_2d(&second).unwrap();
+        assert_eq!(after_switch.spot_lights().len(), 1);
+        assert!(after_switch.point_lights().is_empty());
+        assert_eq!(capture_lighting_2d(&first).unwrap().point_lights().len(), 2);
+    }
 
     fn spatial_schedule(world: &mut World) -> Schedule {
         register_spatial(world);

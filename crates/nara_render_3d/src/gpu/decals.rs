@@ -17,6 +17,7 @@ use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
 use crate::vfx::{Decal3d, DecalCoverage3d, DecalMaterial3d};
 
 use super::{
+    CachedQuery,
     clusters::{ClusterGrid, ClusterLists, ClusterView},
     fog::{FogCamera, ViewFog},
     pipeline::DEPTH_FORMAT,
@@ -27,8 +28,16 @@ use super::{
 const LABEL: &str = "nara_3d_decals";
 const CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D decal upload");
 
+type DecalQuery = (
+    Entity,
+    &'static Decal3d,
+    &'static GlobalTransform3d,
+    &'static InheritedVisibility,
+);
+
 #[derive(Default)]
 pub(super) struct DecalScene {
+    query: CachedQuery<DecalQuery>,
     items: Vec<Decal>,
     frusta: Vec<(RenderLayers, Frustum)>,
 }
@@ -45,13 +54,8 @@ impl DecalScene {
         if self.frusta.is_empty() {
             return;
         }
-        let Some(mut query) =
-            world.try_query::<(Entity, &Decal3d, &GlobalTransform3d, &InheritedVisibility)>()
-        else {
-            return;
-        };
         let images = world.get_resource::<Assets<ImageAsset>>();
-        for (entity, decal, transform, visibility) in query.iter(world) {
+        for (entity, decal, transform, visibility) in self.query.iter(world) {
             if !visibility.get() {
                 continue;
             }
