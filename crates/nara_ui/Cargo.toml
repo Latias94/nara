@@ -20,6 +20,7 @@ nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true }
+nara_scene = { workspace = true, optional = true }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
 serde = { workspace = true, optional = true }
 swash.workspace = true
@@ -59,6 +60,7 @@ runtime = [
     "dep:nara_ecs",
     "dep:nara_input",
     "dep:nara_render_core",
+    "dep:nara_scene",
     "dep:nara_window",
 ]
 wgpu = [

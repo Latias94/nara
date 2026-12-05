@@ -2496,6 +2496,7 @@ dependencies = [
  "nara_ecs",
  "nara_input",
  "nara_render_core",
+ "nara_scene",
  "nara_window",
  "swash",
  "thiserror 2.0.21",
