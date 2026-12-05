@@ -36,7 +36,8 @@ mod live;
 pub use live::*;
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
-const SHUTDOWN_GRACE: Duration = Duration::from_millis(750);
+const FINAL_REPLY_GRACE: Duration = Duration::from_millis(75);
+const STOPPED_EXIT_GRACE: Duration = Duration::from_millis(750);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayState {
@@ -132,16 +133,21 @@ pub fn flatten_snapshot(
 pub struct PlayModeSession {
     local_id: u64,
     process: PlayProcess,
+    mode: EditorPlayMode,
     snapshot: Option<Snapshot>,
     state: PlayState,
     completed_steps: u64,
     live_reply: Option<live::PendingLiveReply>,
+    post_play_review: Option<PostPlayReview>,
 }
 
 struct Snapshot {
     _directory: TempDir,
     reply: SnapshotReply,
     baseline: PlayBaselineSnapshot,
+    samples: live::LiveSampleCache,
+    writes: live::PendingWrites,
+    stop: StopFacts,
 }
 
 #[derive(Clone, Copy)]
@@ -153,8 +159,43 @@ enum SnapshotReply {
         deadline: Instant,
     },
     Idle,
-    Stopping(Instant),
+    Stopping,
     Closed,
+}
+
+#[derive(Default)]
+struct StopFacts {
+    requested_while_running: bool,
+    shutdown_sequence: Option<u64>,
+    stopped_ack: bool,
+    unexpected_disconnect: bool,
+    force_stop_requested: bool,
+}
+
+impl StopFacts {
+    fn ended_unexpectedly(&self, status: ExitStatus) -> bool {
+        if self.unexpected_disconnect {
+            return true;
+        }
+        if status.success() {
+            return !(self.requested_while_running || self.stopped_ack);
+        }
+        self.stopped_ack || !self.force_stop_requested || !status_matches_termination(status)
+    }
+}
+
+#[cfg(windows)]
+fn status_matches_termination(status: ExitStatus) -> bool {
+    // PlayProcess terminates Windows jobs with exit code 1.
+    status.code() == Some(1)
+}
+
+#[cfg(unix)]
+fn status_matches_termination(status: ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+
+    // PlayProcess sends SIGTERM (15), then SIGKILL (9), on the supported Unix targets.
+    matches!(status.signal(), Some(15 | 9))
 }
 
 impl PlayModeSession {
@@ -254,11 +295,14 @@ impl PlayModeSession {
             _directory: directory,
             reply: SnapshotReply::Ready(Instant::now() + RESPONSE_TIMEOUT),
             baseline,
+            samples: live::LiveSampleCache::default(),
+            writes: live::PendingWrites::default(),
+            stop: StopFacts::default(),
         });
-        let state = if snapshot.is_some() {
-            PlayState::Starting
+        let (mode, state) = if snapshot.is_some() {
+            (EditorPlayMode::Snapshot, PlayState::Starting)
         } else {
-            PlayState::Running
+            (EditorPlayMode::External, PlayState::Running)
         };
         Self {
             local_id: {
@@ -266,19 +310,17 @@ impl PlayModeSession {
                 NEXT_PLAY_ID.fetch_add(1, Ordering::Relaxed)
             },
             process,
+            mode,
             snapshot,
             state,
             completed_steps: 0,
             live_reply: None,
+            post_play_review: None,
         }
     }
 
     pub fn mode(&self) -> EditorPlayMode {
-        if self.snapshot.is_some() {
-            EditorPlayMode::Snapshot
-        } else {
-            EditorPlayMode::External
-        }
+        self.mode
     }
 
     pub fn state(&self) -> PlayState {
@@ -303,7 +345,10 @@ impl PlayModeSession {
 
     pub fn control(&mut self, control: PlayControl) -> Result<(), PlayError> {
         let Some(snapshot) = &mut self.snapshot else {
-            return Err(PlayError::SnapshotControlRequired(control));
+            return Err(match self.mode {
+                EditorPlayMode::Snapshot => PlayError::ControlUnavailable(control, self.state),
+                EditorPlayMode::External => PlayError::SnapshotControlRequired(control),
+            });
         };
         if !matches!(snapshot.reply, SnapshotReply::Idle)
             || !matches!(
@@ -333,6 +378,7 @@ impl PlayModeSession {
         }
         let control = DevControlCommand::Shutdown;
         let sequence = self.process.send_channel_frame(control.into_frame())?;
+        snapshot.stop.shutdown_sequence = Some(sequence);
         snapshot.reply = SnapshotReply::Control {
             control,
             sequence,
@@ -380,15 +426,16 @@ impl PlayModeSession {
         let mut result = Ok(());
         let receive = |frame: DevChannelFrame| {
             if let Some(pending) = &mut self.live_reply {
-                pending.receive(&frame);
+                pending.receive(&frame, self.snapshot.as_mut());
             }
-            if result.is_ok()
-                && frame.topic == TOPIC_CONTROL
+            if frame.topic == TOPIC_CONTROL
                 && let Some(snapshot) = &mut self.snapshot
             {
-                result = snapshot.check_deadline().and_then(|()| {
-                    snapshot.apply_control_frame(&frame, &mut self.state, &mut self.completed_steps)
-                });
+                let control =
+                    snapshot.receive_control(&frame, &mut self.state, &mut self.completed_steps);
+                if result.is_ok() {
+                    result = control;
+                }
             }
             emit_frame(frame);
         };
@@ -398,8 +445,7 @@ impl PlayModeSession {
         };
         match status {
             Ok(Some(status)) => {
-                self.state = PlayState::Exited(status);
-                self.close_controls(UnknownOutcomeReason::SessionExited);
+                self.finish(status);
                 return Ok(self.state);
             }
             Ok(None) => {}
@@ -409,6 +455,11 @@ impl PlayModeSession {
                 } else {
                     UnknownOutcomeReason::Disconnected
                 };
+                if matches!(reason, UnknownOutcomeReason::Disconnected)
+                    && let Some(snapshot) = &mut self.snapshot
+                {
+                    snapshot.note_disconnect();
+                }
                 self.close_controls(reason);
                 return Err(error.into());
             }
@@ -422,13 +473,16 @@ impl PlayModeSession {
                     UnknownOutcomeReason::Disconnected
                 });
             }
-            if let Some(snapshot) = &mut self.snapshot
-                && !matches!(snapshot.reply, SnapshotReply::Closed)
-                && !matches!(snapshot.reply, SnapshotReply::Stopping(deadline) if Instant::now() < deadline)
-                && !leader_exited
-            {
-                snapshot.reply = SnapshotReply::Closed;
-                return Err(PlayError::ChannelDisconnected);
+            if !leader_exited && let Some(snapshot) = &mut self.snapshot {
+                snapshot.note_disconnect();
+                if !matches!(
+                    snapshot.reply,
+                    SnapshotReply::Closed | SnapshotReply::Stopping
+                ) && !snapshot.stop.requested_while_running
+                {
+                    snapshot.reply = SnapshotReply::Closed;
+                    return Err(PlayError::ChannelDisconnected);
+                }
             }
         }
         if let Some(snapshot) = &mut self.snapshot {
@@ -438,12 +492,71 @@ impl PlayModeSession {
         Ok(self.state)
     }
 
-    /// Terminates and reaps the complete game process tree.
-    pub fn stop(&mut self, emit: impl FnMut(OutputLine)) -> Result<ExitStatus, PlayError> {
-        self.close_controls(UnknownOutcomeReason::SessionExited);
+    /// Terminates and reaps the complete game process tree, retaining any final replies.
+    pub fn stop(&mut self, mut emit: impl FnMut(OutputLine)) -> Result<ExitStatus, PlayError> {
+        if let Some(snapshot) = &mut self.snapshot {
+            let running = !self.process.leader_exited()?;
+            if running && self.process.channel_state() == Some(PlayChannelState::Disconnected) {
+                snapshot.note_disconnect();
+            }
+            snapshot.stop.requested_while_running |= running;
+
+            let started = Instant::now();
+            loop {
+                // Use the same receiver as poll, including its final-frame drain on exit.
+                if let Ok(PlayState::Exited(status)) = self.poll(&mut emit) {
+                    return Ok(status);
+                }
+                if !self.awaiting_final_reply(started) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if let Some(snapshot) = &mut self.snapshot {
+                snapshot.stop.force_stop_requested = !self.process.leader_exited()?;
+            }
+        }
         let status = self.process.stop(emit)?;
-        self.state = PlayState::Exited(status);
+        self.finish(status);
         Ok(status)
+    }
+
+    fn awaiting_final_reply(&self, started: Instant) -> bool {
+        let Some(snapshot) = &self.snapshot else {
+            return false;
+        };
+        if snapshot.stop.stopped_ack {
+            return started.elapsed() < STOPPED_EXIT_GRACE;
+        }
+        started.elapsed() < FINAL_REPLY_GRACE
+            && self.process.channel_state() != Some(PlayChannelState::Disconnected)
+            && (self
+                .live_reply
+                .as_ref()
+                .is_some_and(live::PendingLiveReply::is_pending)
+                || matches!(snapshot.reply, SnapshotReply::Control { .. })
+                || snapshot.stop.shutdown_sequence.is_some())
+    }
+
+    pub fn post_play_review(&self) -> Option<&PostPlayReview> {
+        self.post_play_review.as_ref()
+    }
+
+    pub fn take_post_play_review(&mut self) -> Option<PostPlayReview> {
+        self.post_play_review.take()
+    }
+
+    fn finish(&mut self, status: ExitStatus) {
+        self.state = PlayState::Exited(status);
+        self.close_controls(UnknownOutcomeReason::SessionExited);
+        if let Some(snapshot) = self.snapshot.take() {
+            let ended_unexpectedly = snapshot.stop.ended_unexpectedly(status);
+            self.post_play_review = Some(PostPlayReview::from_snapshot(
+                snapshot,
+                status,
+                ended_unexpectedly,
+            ));
+        }
     }
 
     fn close_controls(&mut self, reason: UnknownOutcomeReason) {
@@ -457,6 +570,28 @@ impl PlayModeSession {
 }
 
 impl Snapshot {
+    fn note_disconnect(&mut self) {
+        self.stop.unexpected_disconnect |=
+            !self.stop.force_stop_requested && !self.stop.stopped_ack;
+    }
+
+    fn receive_control(
+        &mut self,
+        frame: &DevChannelFrame,
+        state: &mut PlayState,
+        completed_steps: &mut u64,
+    ) -> Result<(), PlayError> {
+        if self.stop.shutdown_sequence == Some(frame.sequence)
+            && DevControlEvent::from_frame(frame)? == DevControlEvent::Stopped
+        {
+            self.stop.stopped_ack = true;
+            self.reply = SnapshotReply::Stopping;
+            return Ok(());
+        }
+        self.check_deadline()?;
+        self.apply_control_frame(frame, state, completed_steps)
+    }
+
     fn check_deadline(&mut self) -> Result<(), PlayError> {
         if let SnapshotReply::Ready(deadline) | SnapshotReply::Control { deadline, .. } = self.reply
             && Instant::now() >= deadline
@@ -475,7 +610,7 @@ impl Snapshot {
     ) -> Result<(), PlayError> {
         if matches!(
             self.reply,
-            SnapshotReply::Closed | SnapshotReply::Idle | SnapshotReply::Stopping(_)
+            SnapshotReply::Closed | SnapshotReply::Idle | SnapshotReply::Stopping
         ) {
             return Ok(());
         }
@@ -493,10 +628,6 @@ impl Snapshot {
                 }
                 (DevControlCommand::Step, DevControlEvent::Stepped) => {
                     *completed_steps = completed_steps.saturating_add(1);
-                }
-                (DevControlCommand::Shutdown, DevControlEvent::Stopped) => {
-                    self.reply = SnapshotReply::Stopping(Instant::now() + SHUTDOWN_GRACE);
-                    return Ok(());
                 }
                 (_, DevControlEvent::Rejected { reason }) => {
                     self.reply = SnapshotReply::Idle;
@@ -527,9 +658,42 @@ mod tests {
 
     use super::*;
 
+    mod audit;
+
     const CONTINUE_READY: &str = "continue-ready";
     const CONTINUE_PAUSE: &str = "continue-pause";
     const ALLOW_EXIT: &str = "allow-exit";
+    const CRASH_ON_READ: &str = "crash-on-read";
+    const BRIDGE_REPLY: &str = "bridge-reply.json";
+    const BRIDGE_FLUSHED: &str = "bridge-flushed";
+    const BRIDGE_SILENT: &str = "bridge-silent";
+    const HOLD_AFTER_STOPPED: &str = "hold-after-stopped";
+    const STOPPED_FLUSHED: &str = "stopped-flushed";
+    const CRASH_AFTER_STOPPED: &str = "crash-after-stopped";
+    const IGNORE_CHANNEL_EOF: &str = "ignore-channel-eof";
+
+    fn observed_sample() -> LiveFieldSample {
+        use nara_reflect::{ComponentTypeId, ComponentValue, Schema};
+        use nara_scene::spatial::Transform2d;
+
+        LiveFieldSample {
+            stamp: LiveSampleStamp {
+                session_epoch: 37,
+                control_gen: 5,
+                fixed_tick: 13,
+                sample_phase: SamplePhase::Paused,
+            },
+            field: LiveFieldAddress {
+                target: LiveEntityAddress {
+                    instance: LiveSceneInstanceId(2),
+                    entity: "e66193e0-2e80-4a44-934a-08330b93cb75".parse().unwrap(),
+                },
+                component: ComponentTypeId::new(Transform2d::COMPONENT_ID),
+                path: "translation.x".parse().unwrap(),
+            },
+            value: ComponentValue::f64(12.0).unwrap(),
+        }
+    }
 
     #[test]
     fn snapshot_resolves_prefabs_from_the_captured_source_cut() {
@@ -626,6 +790,16 @@ mod tests {
         assert_eq!(play.mode(), EditorPlayMode::Snapshot);
         assert_eq!(play.state(), PlayState::Starting);
         allow_authenticated_ready(&mut play, &path);
+        let observed = observed_sample();
+        play.record_live_sample(&observed).unwrap();
+        let mut replacement = observed.clone();
+        replacement.value = nara_reflect::ComponentValue::f64(99.0).unwrap();
+        let mut wrong_epoch = replacement.clone();
+        wrong_epoch.stamp.session_epoch += 1;
+        assert!(matches!(
+            play.record_live_samples(&[replacement, wrong_epoch]),
+            Err(CaptureError::ProvenanceMismatch)
+        ));
         assert!(matches!(
             play.control(PlayControl::Step),
             Err(PlayError::ControlUnavailable(..))
@@ -649,11 +823,57 @@ mod tests {
         );
         play.control(PlayControl::Resume).unwrap();
         wait_for(&mut play, |play, _| play.state == PlayState::Running);
-        assert!(play.stop(|_| {}).unwrap().success());
-        assert!(matches!(play.poll(|_| {}).unwrap(), PlayState::Exited(_)));
-        drop(play);
+        let status = play.stop(|_| {}).unwrap();
+        assert!(status.success());
+        assert_eq!(play.poll(|_| {}).unwrap(), PlayState::Exited(status));
+        let review = play.take_post_play_review().unwrap();
+        assert_eq!(review.exit_status, Some(status));
+        assert!(!review.ended_unexpectedly);
+        assert_eq!(review.baseline.document_id(), source.id);
+        assert_eq!(review.latest_samples().collect::<Vec<_>>(), [&observed]);
+        assert_eq!(play.poll(|_| {}).unwrap(), PlayState::Exited(status));
+        assert!(play.post_play_review().is_none());
+        assert_eq!(play.mode(), EditorPlayMode::Snapshot);
         assert!(!path.exists());
         assert_eq!(source.entities[0].name, "Pilot");
+    }
+
+    #[test]
+    fn unexpected_nonzero_exit_retains_field_reply_even_before_collection() {
+        let source = SceneDocument::new("97270f99-fd97-483f-a605-a1e7acaea745".parse().unwrap());
+        let (mut play, path) = launch_snapshot_helper(&source);
+        allow_authenticated_ready(&mut play, &path);
+        let observed = observed_sample();
+        let mut earlier = observed.clone();
+        earlier.value = nara_reflect::ComponentValue::f64(11.0).unwrap();
+        play.record_live_sample(&earlier).unwrap();
+        fs::write(path.with_file_name(CRASH_ON_READ), []).unwrap();
+        let ticket = play
+            .read_live_field(
+                observed.stamp.session_epoch,
+                observed.field.clone(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match play.poll(|_| {}) {
+                Ok(PlayState::Exited(status)) => break status,
+                Ok(_) | Err(PlayError::ChannelDisconnected) => {}
+                result => panic!("unexpected poll result: {result:?}"),
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status.code(), Some(23));
+        let review = play.post_play_review().unwrap();
+        assert!(review.ended_unexpectedly);
+        assert_eq!(review.exit_status, Some(status));
+        assert_eq!(review.latest_samples().collect::<Vec<_>>(), [&observed]);
+        assert_eq!(
+            play.take_live_reply(ticket).unwrap().unwrap(),
+            LiveReply::Field(observed)
+        );
     }
 
     #[test]
@@ -749,6 +969,7 @@ mod tests {
             DevControlEvent::from_frame(frame).is_ok_and(|event| event == DevControlEvent::Stopped)
         }));
         assert!(frames.iter().any(|frame| frame.topic == TOPIC_TELEMETRY));
+        assert!(!play.post_play_review().unwrap().ended_unexpectedly);
     }
 
     #[test]
@@ -800,7 +1021,12 @@ mod tests {
             ProjectTrust::Trusted,
         )
         .unwrap();
-        let baseline = PlayBaselineSnapshot::from_scene(source.clone());
+        let observed = observed_sample();
+        let baseline = PlayBaselineSnapshot::for_instance(
+            source.clone(),
+            observed.stamp.session_epoch,
+            observed.field.target.instance,
+        );
         (
             PlayModeSession::new(process, Some((snapshot, baseline))),
             path,
@@ -900,7 +1126,12 @@ mod tests {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 }
-                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                    if Path::new(IGNORE_CHANNEL_EOF).is_file() {
+                        thread::sleep(Duration::from_secs(10));
+                    }
+                    break;
+                }
                 Err(error) => panic!("channel read failed: {error}"),
             };
             if frame.topic == "test.echo" {
@@ -929,6 +1160,44 @@ mod tests {
                 drop(channel);
                 await_permission(ALLOW_EXIT);
                 return;
+            }
+            if frame.topic == nara_core::dev_channel::TOPIC_BRIDGE {
+                if Path::new(BRIDGE_SILENT).is_file() {
+                    fs::write(BRIDGE_FLUSHED, []).unwrap();
+                    continue;
+                }
+                #[derive(serde::Serialize)]
+                #[serde(rename_all = "snake_case")]
+                enum Reply {
+                    Field {
+                        stamp: LiveSampleStamp,
+                        value: nara_reflect::ComponentValue,
+                    },
+                }
+                let observed = observed_sample();
+                let payload = if Path::new(BRIDGE_REPLY).is_file() {
+                    fs::read(BRIDGE_REPLY).unwrap()
+                } else {
+                    nara_reflect::runtime_wire::encode_json(&Reply::Field {
+                        stamp: observed.stamp,
+                        value: observed.value,
+                    })
+                    .unwrap()
+                };
+                sender
+                    .send_frame(DevChannelFrame::ack(
+                        frame.sequence,
+                        frame.topic,
+                        DevFrameEncoding::Json,
+                        payload,
+                    ))
+                    .unwrap();
+                channel.flush(Duration::from_secs(1)).unwrap();
+                fs::write(BRIDGE_FLUSHED, []).unwrap();
+                if Path::new(CRASH_ON_READ).is_file() {
+                    std::process::exit(23);
+                }
+                continue;
             }
             let event = match DevControlCommand::from_frame(&frame).unwrap() {
                 DevControlCommand::Pause => {
@@ -962,6 +1231,13 @@ mod tests {
                         )
                         .unwrap();
                     channel.flush(Duration::from_secs(1)).unwrap();
+                    if Path::new(HOLD_AFTER_STOPPED).is_file() {
+                        fs::write(STOPPED_FLUSHED, []).unwrap();
+                        await_permission(ALLOW_EXIT);
+                    }
+                    if Path::new(CRASH_AFTER_STOPPED).is_file() {
+                        std::process::exit(23);
+                    }
                     return;
                 }
             };

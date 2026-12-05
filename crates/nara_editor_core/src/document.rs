@@ -34,6 +34,8 @@ mod history;
 mod paired;
 mod prefabs;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) use edits::compact_assets;
 use edits::{RowSlot, row_index, row_mut};
 use gesture::ActiveGesture;
 use history::{CommandHistory, ScenePatch};
@@ -41,6 +43,8 @@ pub use paired::{
     PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan, PrefabApplyWorkspace,
 };
 pub use prefabs::PrefabFieldOverride;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) use prefabs::check_editable_field;
 
 static NEXT_DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -454,7 +458,9 @@ impl EditorSession {
         command: EditorCommand,
     ) -> Result<Option<SceneDocument>, EditorError> {
         self.require_idle()?;
-        if let Some(slots) = edits::local_slots(&self.document.scene, &self.projection, &command) {
+        if let Some(slots) =
+            edits::local_slots(&self.document.scene, &self.projection, &command, false)
+        {
             let rows = edits::prepare_rows(&self.document.scene, &self.registry, slots, command)?;
             return Ok((!rows.is_empty()).then(|| {
                 let mut scene = self.preview_scene().clone();
@@ -605,7 +611,18 @@ impl EditorSession {
 
     pub fn apply(&mut self, command: EditorCommand) -> Result<bool, EditorError> {
         self.require_idle()?;
-        self.apply_edit(command)
+        self.apply_edit(command, false)
+    }
+
+    /// Publishes a review capture whose targets were checked against the source document.
+    /// Authored rows can still be edited while unrelated mounts await prefab sources.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn apply_live_review(
+        &mut self,
+        command: EditorCommand,
+    ) -> Result<bool, EditorError> {
+        self.require_idle()?;
+        self.apply_edit(command, true)
     }
 
     pub fn owns_gesture(&self, owner: &EditorGesture) -> bool {
@@ -622,12 +639,18 @@ impl EditorSession {
         if !self.owns_gesture(owner) {
             return Err(EditorError::StaleGesture);
         }
-        self.apply_edit(command)
+        self.apply_edit(command, false)
     }
 
-    fn apply_edit(&mut self, command: EditorCommand) -> Result<bool, EditorError> {
+    fn apply_edit(
+        &mut self,
+        command: EditorCommand,
+        allow_unresolved_prefabs: bool,
+    ) -> Result<bool, EditorError> {
         let scene = &mut self.document.scene;
-        if let Some(slots) = edits::local_slots(scene, &self.projection, &command) {
+        if let Some(slots) =
+            edits::local_slots(scene, &self.projection, &command, allow_unresolved_prefabs)
+        {
             let rows = edits::prepare_rows(scene, &self.registry, slots, command)?;
             if rows.is_empty() {
                 return Ok(false);
@@ -720,8 +743,12 @@ impl EditorSession {
         }
         let mut scene = self.document.scene.clone();
         entry.patch.apply(&mut scene, forward);
-        self.projection =
-            SceneProjection::admitted(prefabs::expand(&scene, &self.prefabs, &self.registry)?);
+        if !matches!(self.projection, SceneProjection::AwaitingPrefabs)
+            || !entry.patch.local_rows_only()
+        {
+            self.projection =
+                SceneProjection::admitted(prefabs::expand(&scene, &self.prefabs, &self.registry)?);
+        }
         self.document.scene = scene;
         self.history.cursor = index + usize::from(forward);
         self.advance_revision();

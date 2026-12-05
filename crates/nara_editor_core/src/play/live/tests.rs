@@ -1,4 +1,4 @@
-use nara_reflect::{ComponentSchemaCatalog, Schema};
+use nara_reflect::{ComponentCapability, ComponentSchemaCatalog, Schema};
 use nara_scene::{
     authoring::{PrefabInstance, SceneEntity, builtin_component_schemas},
     spatial::{Transform2d, Transform3d},
@@ -6,6 +6,8 @@ use nara_scene::{
 
 use super::*;
 use crate::{EditorDocument, EditorRegistry};
+
+mod audit;
 
 fn scene() -> SceneDocument {
     SceneDocument::new("97270f99-fd97-483f-a605-a1e7acaea745".parse().unwrap())
@@ -74,6 +76,418 @@ fn local() -> (PlayBaselineSnapshot, EditorSession, LiveFieldSample) {
         EditorSession::new(EditorDocument::new(scene).unwrap(), registry()),
         sample,
     )
+}
+
+#[test]
+fn batch_captures_multiple_fields_components_and_entities_in_one_undo() {
+    let (baseline, mut authoring, samples) = multiple_fields();
+    let before = authoring.document().scene().clone();
+    let mut unchanged = samples[0].clone();
+    unchanged.value = scalar(10.0);
+    let revision = authoring.revision();
+    let report = baseline
+        .capture_live_batch(&mut authoring, &[unchanged], BatchCapturePolicy::default())
+        .unwrap();
+    assert_eq!(report.captured_count, 0);
+    assert_eq!(authoring.revision(), revision);
+    assert!(!authoring.can_undo());
+    let report = baseline
+        .capture_live_batch(&mut authoring, &samples, BatchCapturePolicy::default())
+        .unwrap();
+    assert_eq!(report.captured_count, samples.len());
+    for sample in &samples {
+        assert_eq!(
+            baseline.diff(&authoring, sample).unwrap(),
+            LiveFieldDiff3Way::ConvergedSameValue
+        );
+    }
+    let revision = authoring.revision();
+    let unchanged = baseline
+        .capture_live_batch(&mut authoring, &samples, BatchCapturePolicy::default())
+        .unwrap();
+    assert_eq!(unchanged.captured_count, 0);
+    assert_eq!(authoring.revision(), revision);
+    assert!(authoring.undo().unwrap());
+    assert_eq!(authoring.document().scene(), &before);
+    assert!(!authoring.can_undo());
+}
+
+#[test]
+fn batch_rejects_a_live_value_that_would_change_in_compact_ron() {
+    let (baseline, mut authoring, mut samples) = multiple_fields();
+    let before = authoring.document().scene().clone();
+    let revision = authoring.revision();
+    samples[2].value = scalar(0.100_000_000_000_01);
+    assert!(matches!(
+        baseline.capture_live_batch(&mut authoring, &samples, BatchCapturePolicy::default()),
+        Err(BatchCaptureError::InvalidSample { index: 2, source, .. })
+            if matches!(*source, CaptureError::RoundTripMismatch)
+    ));
+    assert_eq!(authoring.document().scene(), &before);
+    assert_eq!(authoring.revision(), revision);
+    assert!(!authoring.can_undo());
+}
+
+fn multiple_fields() -> (PlayBaselineSnapshot, EditorSession, Vec<LiveFieldSample>) {
+    let mut authored = scene();
+    let mut first = row();
+    first.set(&Transform3d::default()).unwrap();
+    let mut second = row();
+    second.id = "e66193e0-2e80-4a44-934a-08330b93cb76".parse().unwrap();
+    let x = sample(first.id, 12.0);
+    let mut y = sample(first.id, 6.0);
+    y.field.path = "translation.y".parse().unwrap();
+    let mut three_d = sample(first.id, 2.0);
+    three_d.field.component = ComponentTypeId::new(Transform3d::COMPONENT_ID);
+    let other = sample(second.id, 15.0);
+    authored.entities = vec![first, second];
+    let baseline = PlayBaselineSnapshot::for_instance(authored.clone(), 37, LiveSceneInstanceId(2));
+    let authoring = EditorSession::new(EditorDocument::new(authored).unwrap(), registry());
+    (baseline, authoring, vec![x, y, three_d, other])
+}
+
+#[test]
+fn batch_rejects_duplicate_or_mismatched_provenance_without_an_edit() {
+    let (baseline, mut authoring, mut samples) = multiple_fields();
+    let before = authoring.document().scene().clone();
+    let revision = authoring.revision();
+    let mut duplicate = samples[0].clone();
+    duplicate.value = scalar(32.0);
+    assert!(matches!(
+        baseline.capture_live_batch(&mut authoring, &[samples[0].clone(), duplicate], BatchCapturePolicy::default()),
+        Err(BatchCaptureError::DuplicateField { index: 1, field }) if field == samples[0].field
+    ));
+    samples[2].field.target.instance = LiveSceneInstanceId(3);
+    assert!(matches!(
+        baseline.capture_live_batch(&mut authoring, &samples, BatchCapturePolicy::OverwriteConflicts),
+        Err(BatchCaptureError::InvalidSample { index: 2, source, .. })
+            if matches!(*source, CaptureError::ProvenanceMismatch)
+    ));
+    assert_eq!(authoring.document().scene(), &before);
+    assert_eq!(authoring.revision(), revision);
+    assert!(!authoring.can_undo());
+}
+
+#[test]
+fn batch_conflict_policies_report_decisions_and_preserve_a_single_undo() {
+    let (baseline, mut authoring, samples) = multiple_fields();
+    apply(&mut authoring, &samples[0], 20.0);
+    apply(&mut authoring, &samples[1], 30.0);
+    let before = authoring.document().scene().clone();
+    let revision = authoring.revision();
+    let Err(BatchCaptureError::Conflicts(conflicts)) =
+        baseline.capture_live_batch(&mut authoring, &samples, BatchCapturePolicy::default())
+    else {
+        panic!("expected unresolved conflicts");
+    };
+    assert_eq!(conflicts.len(), 2);
+    assert_eq!(conflicts[0].field, samples[0].field);
+    assert_eq!(conflicts[0].values.baseline, scalar(10.0));
+    assert_eq!(conflicts[0].values.live, scalar(12.0));
+    assert_eq!(conflicts[0].values.authoring, scalar(20.0));
+    assert_eq!(conflicts[1].field, samples[1].field);
+    assert_eq!(authoring.document().scene(), &before);
+    assert_eq!(authoring.revision(), revision);
+
+    let mut with_detached = samples.clone();
+    with_detached[0].stamp.session_epoch += 1;
+    apply(&mut authoring, &samples[3], 21.0);
+    assert!(matches!(
+        baseline.capture_live_batch(&mut authoring, &with_detached, BatchCapturePolicy::default()),
+        Err(BatchCaptureError::Conflicts(found))
+            if found.len() == 2 && found[0] == conflicts[1] && found[1].field == samples[3].field
+    ));
+    assert!(authoring.undo().unwrap());
+    let revision = authoring.revision();
+
+    let skipped = baseline
+        .capture_live_batch(
+            &mut authoring,
+            &samples[..2],
+            BatchCapturePolicy::SkipConflicts,
+        )
+        .unwrap();
+    assert_eq!(skipped.skipped_conflicts, conflicts);
+    assert_eq!(skipped.captured_count, 0);
+    assert_eq!(authoring.revision(), revision);
+
+    let incomplete = BatchCapturePolicy::PerField(BTreeMap::from([(
+        samples[0].field.clone(),
+        CaptureResolution::OverwriteWithLive,
+    )]));
+    assert!(matches!(
+        baseline.capture_live_batch(&mut authoring, &samples, incomplete),
+        Err(BatchCaptureError::Conflicts(remaining)) if remaining == conflicts[1..]
+    ));
+    assert_eq!(authoring.revision(), revision);
+
+    let per_field = BatchCapturePolicy::PerField(BTreeMap::from([
+        (
+            samples[0].field.clone(),
+            CaptureResolution::OverwriteWithLive,
+        ),
+        (
+            samples[1].field.clone(),
+            CaptureResolution::PreserveAuthoring,
+        ),
+    ]));
+    for (policy, expected_skipped) in [
+        (BatchCapturePolicy::SkipConflicts, &conflicts[..]),
+        (BatchCapturePolicy::OverwriteConflicts, &conflicts[..0]),
+        (per_field, &conflicts[1..]),
+    ] {
+        let report = baseline
+            .capture_live_batch(&mut authoring, &samples, policy)
+            .unwrap();
+        assert_eq!(report.skipped_conflicts, expected_skipped);
+        assert_eq!(
+            report.captured_count,
+            samples.len() - expected_skipped.len()
+        );
+        for sample in &samples {
+            let expected = if expected_skipped
+                .iter()
+                .any(|conflict| conflict.field == sample.field)
+            {
+                LiveFieldDiff3Way::ConflictBothChanged
+            } else {
+                LiveFieldDiff3Way::ConvergedSameValue
+            };
+            assert_eq!(baseline.diff(&authoring, sample).unwrap(), expected);
+        }
+        assert!(authoring.undo().unwrap());
+        assert_eq!(authoring.document().scene(), &before);
+    }
+    assert!(authoring.undo().unwrap());
+    assert!(authoring.undo().unwrap());
+    assert!(!authoring.can_undo());
+}
+
+#[test]
+fn workspace_capture_restores_prefab_overrides_and_preserves_paired_history() {
+    let mut prefab = SceneDocument::new("984b4fef-996d-4cfc-b84a-3cd00a0a8209".parse().unwrap());
+    let asset = AssetId::try_from_uuid(prefab.id.as_uuid()).unwrap();
+    prefab.entities.push(row());
+    let mut authored = scene();
+    let entity = "e66193e0-2e80-4a44-934a-08330b93cb77".parse().unwrap();
+    let mut root = SceneEntity::new(entity, "Instance");
+    root.prefab = Some(PrefabInstance::new(asset));
+    authored.entities.push(root);
+
+    let mut workspace = PrefabApplyWorkspace::new();
+    let source = workspace
+        .open_prefab(
+            asset,
+            EditorSession::new(EditorDocument::new(prefab.clone()).unwrap(), registry()),
+        )
+        .unwrap();
+    let document = workspace
+        .open_scene(EditorSession::new(
+            EditorDocument::new(authored).unwrap(),
+            registry(),
+        ))
+        .unwrap();
+    let x = sample(entity, 14.0);
+    let mut y = sample(entity, 7.0);
+    y.field.path = "translation.y".parse().unwrap();
+    let set = |sample: &LiveFieldSample, value| EditorCommand::SetField {
+        entities: vec![entity],
+        component: sample.field.component.clone(),
+        path: sample.field.path.clone(),
+        value: scalar(value),
+    };
+    workspace.apply(document, set(&y, 4.0)).unwrap();
+    let edit = workspace
+        .session(document)
+        .unwrap()
+        .prefab_overrides(entity)
+        .pop()
+        .unwrap();
+    let plan = workspace.prepare_prefab_apply(document, &edit).unwrap();
+    workspace.confirm_prefab_apply(plan).unwrap();
+    workspace.apply(document, set(&x, 11.0)).unwrap();
+
+    let session = workspace.session(document).unwrap();
+    let before = session.document().scene().clone();
+    let flat = flatten_snapshot(
+        &before,
+        session.prefab_sources(),
+        session.registry().catalog(),
+    )
+    .unwrap()
+    .unwrap();
+    let baseline = PlayBaselineSnapshot::for_instance(flat, 37, LiveSceneInstanceId(2));
+    let source_before = workspace
+        .session(source)
+        .unwrap()
+        .document()
+        .scene()
+        .clone();
+    let report = baseline
+        .capture_live_batch_in_workspace(
+            &mut workspace,
+            document,
+            &[x.clone(), y.clone()],
+            BatchCapturePolicy::default(),
+        )
+        .unwrap();
+    assert_eq!(report.captured_count, 2);
+    let session = workspace.session(document).unwrap();
+    assert_eq!(session.prefab_overrides(entity).len(), 2);
+    assert_eq!(
+        baseline.diff(session, &x).unwrap(),
+        LiveFieldDiff3Way::ConvergedSameValue
+    );
+    assert_eq!(
+        baseline.diff(session, &y).unwrap(),
+        LiveFieldDiff3Way::ConvergedSameValue
+    );
+    assert_eq!(
+        workspace.session(source).unwrap().document().scene(),
+        &source_before
+    );
+    assert!(workspace.undo(document).unwrap());
+    assert_eq!(
+        workspace.session(document).unwrap().document().scene(),
+        &before
+    );
+    assert!(workspace.undo(document).unwrap());
+    assert!(
+        workspace
+            .session(document)
+            .unwrap()
+            .prefab_overrides(entity)
+            .is_empty()
+    );
+    assert!(workspace.undo(document).unwrap());
+    assert_eq!(
+        workspace.session(source).unwrap().document().scene(),
+        &prefab
+    );
+    assert_eq!(
+        workspace
+            .session(document)
+            .unwrap()
+            .prefab_overrides(entity)
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn post_play_review_recomputes_pending_changes_after_capture_undo_and_deletion() {
+    let (baseline, mut authoring, samples) = multiple_fields();
+    let review = PostPlayReview::new(baseline, None, false, samples.clone()).unwrap();
+    assert_eq!(review.pending_changes(&authoring).unwrap().len(), 4);
+    let first = &samples[0];
+    review
+        .baseline
+        .capture_live_value(&mut authoring, first, CaptureResolution::default())
+        .unwrap();
+    assert!(!review.pending_changes(&authoring).unwrap().iter().any(|pending| {
+        matches!(pending, PendingLiveChange::Changed { sample, .. } if sample.field == first.field)
+    }));
+    assert!(authoring.undo().unwrap());
+    assert_eq!(review.pending_changes(&authoring).unwrap().len(), 4);
+
+    let deleted = &samples[3];
+    authoring
+        .apply(EditorCommand::Delete(vec![deleted.field.target.entity]))
+        .unwrap();
+    let pending = review.pending_changes(&authoring).unwrap();
+    let detached = DetachedLiveField {
+        field: deleted.field.clone(),
+        reason: DetachedLiveReason::MissingAuthoringField,
+    };
+    assert!(pending.contains(&PendingLiveChange::Detached(detached.clone())));
+    assert_eq!(
+        pending
+            .iter()
+            .filter(|change| matches!(change, PendingLiveChange::Changed { .. }))
+            .count(),
+        3
+    );
+    let before = authoring.document().scene().clone();
+    let report = review
+        .keep_all(&mut authoring, BatchCapturePolicy::default())
+        .unwrap();
+    assert_eq!(report.captured_count, 3);
+    assert_eq!(report.detached, [detached]);
+    assert!(authoring.undo().unwrap());
+    assert_eq!(authoring.document().scene(), &before);
+}
+
+#[test]
+fn review_keep_scopes_each_commit_one_undo() {
+    let (baseline, mut authoring, samples) = multiple_fields();
+    let review = PostPlayReview::new(baseline, None, false, samples.clone()).unwrap();
+    let entity = samples[0].field.target.entity;
+    let component = &samples[0].field.component;
+    let s = samples[3].field.clone();
+    let before = authoring.document().scene().clone();
+    for expected in 1..=4 {
+        let policy = BatchCapturePolicy::default();
+        let report = match expected {
+            1 => review.keep_fields(&mut authoring, std::slice::from_ref(&s), policy),
+            2 => review.keep_component(&mut authoring, entity, component, policy),
+            3 => review.keep_entity(&mut authoring, entity, policy),
+            _ => review.keep_all(&mut authoring, policy),
+        }
+        .unwrap();
+        assert_eq!(report.captured_count, expected);
+        let pending = review.pending_changes(&authoring).unwrap();
+        let remaining = match expected {
+            1 => &samples[..3],
+            _ => &samples[expected..],
+        };
+        assert_eq!(pending.len(), remaining.len());
+        for (actual, expected) in pending.iter().zip(remaining) {
+            assert!(
+                matches!(actual, PendingLiveChange::Changed { sample, .. } if sample == expected)
+            );
+        }
+        assert!(authoring.undo().unwrap());
+        assert_eq!(authoring.document().scene(), &before);
+        assert!(!authoring.can_undo());
+    }
+}
+
+#[test]
+fn review_cache_updates_existing_addresses_evicts_oldest_and_rejects_wrong_epoch() {
+    let (baseline, _, first) = local();
+    let at = |index: usize| {
+        let mut sample = first.clone();
+        sample.field.path = format!("translation[{index}]").parse().unwrap();
+        sample
+    };
+    let mut refreshed = at(0);
+    refreshed.value = scalar(30.0);
+    let review = PostPlayReview::new(
+        baseline.clone(),
+        None,
+        false,
+        (0..LIVE_SAMPLE_CACHE_CAPACITY)
+            .map(at)
+            .chain([refreshed.clone(), at(LIVE_SAMPLE_CACHE_CAPACITY)]),
+    )
+    .unwrap();
+    assert_eq!(review.latest_samples().len(), LIVE_SAMPLE_CACHE_CAPACITY);
+    assert!(review.latest_samples().any(|sample| sample == &refreshed));
+    assert!(
+        !review
+            .latest_samples()
+            .any(|sample| sample.field == at(1).field)
+    );
+    assert_eq!(
+        review.latest_samples().last(),
+        Some(&at(LIVE_SAMPLE_CACHE_CAPACITY))
+    );
+    let mut wrong = first;
+    wrong.stamp.session_epoch += 1;
+    assert!(matches!(
+        PostPlayReview::new(baseline, None, false, [wrong]),
+        Err(CaptureError::ProvenanceMismatch)
+    ));
 }
 
 #[test]
@@ -342,6 +756,20 @@ fn capture_rejects_an_unsaveable_path_reference_before_changing_authoring_or_und
     );
     assert_eq!(authoring.document().scene(), &before);
     assert!(!authoring.can_undo());
+
+    let x = sample(live.field.target.entity, 14.0);
+    let mut y = sample(live.field.target.entity, 5.0);
+    y.field.path = "translation.y".parse().unwrap();
+    let revision = authoring.revision();
+    let result =
+        baseline.capture_live_batch(&mut authoring, &[x, y, live], BatchCapturePolicy::default());
+    assert!(
+        matches!(result, Err(BatchCaptureError::InvalidSample { index: 2, source, .. })
+        if matches!(*source, CaptureError::Editor(EditorError::NonCompactAssetReference(_))))
+    );
+    assert_eq!(authoring.document().scene(), &before);
+    assert_eq!(authoring.revision(), revision);
+    assert!(!authoring.can_undo());
 }
 
 #[test]
@@ -386,14 +814,16 @@ fn captures_an_omitted_nested_default_and_undo_restores_its_absence() {
     let version = ComponentSchemaVersion::ONE;
     let schema = ComponentSchema::new(component.clone(), "OptionalSettings", version)
         .with_capabilities([ComponentCapability::Edit])
-        .with_fields([ComponentFieldSchema::optional_with_default(
-            ComponentFieldId::new("amount"),
-            "amount",
-            path.clone(),
-            ComponentValueKind::F64,
-            scalar(1.0),
-        )
-        .with_capability(ComponentCapability::Edit)]);
+        .with_fields(["amount", "rate"].map(|name| {
+            ComponentFieldSchema::optional_with_default(
+                ComponentFieldId::new(name),
+                name,
+                format!("group.{name}").parse().unwrap(),
+                ComponentValueKind::F64,
+                scalar(1.0),
+            )
+            .with_capability(ComponentCapability::Edit)
+        }));
     let registry = EditorRegistry::new(
         builtin_component_schemas().unwrap(),
         ComponentSchemaCatalog::from_components([schema]).unwrap(),
@@ -423,6 +853,27 @@ fn captures_an_omitted_nested_default_and_undo_restores_its_absence() {
     );
     assert!(editor.undo().unwrap());
     assert_eq!(editor.document().scene(), &authored);
+
+    let mut other = live.clone();
+    other.field.path = "group.rate".parse().unwrap();
+    other.value = scalar(3.0);
+    let samples = [live, other];
+    assert_eq!(
+        baseline
+            .capture_live_batch(&mut editor, &samples, BatchCapturePolicy::default())
+            .unwrap()
+            .captured_count,
+        2
+    );
+    for sample in &samples {
+        assert_eq!(
+            baseline.diff(&editor, sample).unwrap(),
+            LiveFieldDiff3Way::ConvergedSameValue
+        );
+    }
+    assert!(editor.undo().unwrap());
+    assert_eq!(editor.document().scene(), &authored);
+    assert!(!editor.can_undo());
 }
 
 #[test]
@@ -502,19 +953,15 @@ fn timed_out_write_never_consumes_a_late_ack_as_a_new_reply() {
         kind: ReplyKind::Write(key, 1),
         result: None,
     };
-    pending.receive(&DevChannelFrame::ack(
-        3,
-        TOPIC_BRIDGE,
-        DevFrameEncoding::Json,
-        vec![],
-    ));
+    pending.receive(
+        &DevChannelFrame::ack(3, TOPIC_BRIDGE, DevFrameEncoding::Json, vec![]),
+        None,
+    );
     assert!(pending.result.is_none());
-    pending.receive(&DevChannelFrame::ack(
-        4,
-        TOPIC_BRIDGE,
-        DevFrameEncoding::Json,
-        vec![],
-    ));
+    pending.receive(
+        &DevChannelFrame::ack(4, TOPIC_BRIDGE, DevFrameEncoding::Json, vec![]),
+        None,
+    );
     assert!(
         matches!(pending.result, Some(Err(LiveRequestError::UnknownOutcome {
             key: found, request_op_count: 1, reason: UnknownOutcomeReason::Timeout,

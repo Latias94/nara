@@ -149,6 +149,17 @@ struct AssetPatch {
 }
 
 impl ScenePatch {
+    pub(super) fn local_rows_only(&self) -> bool {
+        self.assets.is_none()
+            && self.before.len() == self.after.len()
+            && self.before.iter().zip(&self.after).all(|(before, after)| {
+                before.id == after.id
+                    && before.parent == after.parent
+                    && before.prefab.is_none()
+                    && after.prefab.is_none()
+            })
+    }
+
     fn is_empty(&self) -> bool {
         self.entities.is_empty() && self.assets.is_none()
     }

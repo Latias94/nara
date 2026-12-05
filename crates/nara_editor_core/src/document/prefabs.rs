@@ -332,7 +332,7 @@ pub(super) fn known<'a>(
         .ok_or_else(|| EditorError::ReadOnlyComponent(component.clone()))
 }
 
-pub(super) fn check_editable_field(
+pub(crate) fn check_editable_field(
     schema: &ComponentSchema,
     path: &ComponentFieldPath,
 ) -> Result<(), EditorError> {

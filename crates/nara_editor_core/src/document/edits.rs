@@ -23,8 +23,9 @@ pub(super) fn local_slots(
     scene: &SceneDocument,
     projection: &SceneProjection,
     command: &EditorCommand,
+    allow_unresolved_prefabs: bool,
 ) -> Option<Vec<RowSlot>> {
-    if matches!(projection, SceneProjection::AwaitingPrefabs) {
+    if !allow_unresolved_prefabs && matches!(projection, SceneProjection::AwaitingPrefabs) {
         return None;
     }
     let mut entities = BTreeSet::new();
@@ -250,7 +251,7 @@ pub(super) fn validate_compact_assets(
     Ok(())
 }
 
-fn compact_assets(shape: &ComponentValueShape, value: &ComponentValue) -> bool {
+pub(crate) fn compact_assets(shape: &ComponentValueShape, value: &ComponentValue) -> bool {
     use ComponentValue as Value;
     use ComponentValueShape as Shape;
     match (shape, value) {
