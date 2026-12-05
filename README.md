@@ -245,8 +245,10 @@ register the adapter with `nara_import_baozi::register` and mount the registry w
 their sources or companions change. Exported games load the model, meshes, materials, images,
 skins, and clips from `game.npak` with `scene-cooked`.
 
-Cook writes NPAK v1 archives with v1 product formats, including NMDL, NMSH, NMAT3, NIMG, and
-NTLS. Its local `NIC1` cache stores import bundles and their input manifests. The
+Cook writes NPAK v1 archives with v1 product formats, including `NMDL`, `NMSH`, `NMAT`, `NIMG`,
+`NTLS`, the cooked UI document (`NUID`), and the cooked UI atlas (`NUIA`). Cook publishes a
+segmented build at `.nara/assets.manifest` (`NMAN` v1), and Web Export publishes `assets.manifest`.
+The local `NIC1` cache stores import bundles and their input manifests. The
 [integration notes](docs/architecture/baozi-and-fret-integration.md) cover Baozi import and Fret
 hosting.
 

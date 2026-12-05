@@ -5,7 +5,7 @@ use CookedModelAssetError::InvalidCooked;
 
 fn check_envelope<T>(
     bytes: &[u8],
-    magic: &[u8],
+    magic: &[u8; 4],
     decode: fn(&[u8]) -> Result<T, CookedModelAssetError>,
 ) {
     assert_eq!(&bytes[..magic.len()], magic);
@@ -273,7 +273,7 @@ fn nskl_round_trips_in_palette_order_and_rejects_bad_joint_rows() {
 }
 
 #[test]
-fn nmat3_round_trips_material_slots_and_alpha_modes() {
+fn nmat_round_trips_material_slots_and_alpha_modes() {
     let opaque = Material3dAsset::default();
     let blend = Material3dAsset::new(Material3dDescriptor {
         alpha_mode: MaterialAlphaMode::Blend,
@@ -289,13 +289,13 @@ fn nmat3_round_trips_material_slots_and_alpha_modes() {
         let decoded = Material3dAsset::from_cooked(&bytes).unwrap();
         assert_eq!(decoded, asset);
         assert_eq!(decoded.encode_cooked().unwrap(), bytes);
-        check_envelope(&bytes, b"NMAT3", Material3dAsset::from_cooked);
+        check_envelope(&bytes, b"NMAT", Material3dAsset::from_cooked);
     }
 }
 
 #[test]
-fn nmat3_rejects_invalid_texture_tags_references_and_factors() {
-    const FACTORS: usize = 7;
+fn nmat_rejects_invalid_texture_tags_references_and_factors() {
+    const FACTORS: usize = 6;
     const MASK: usize = FACTORS + 18 * 4;
     const FIRST_IMAGE: usize = MASK + 1 + 4 + 1 + 1 + 1;
     const FIRST_SAMPLER: usize = FIRST_IMAGE + 32 + 1;

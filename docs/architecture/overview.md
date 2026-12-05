@@ -46,8 +46,9 @@ See the [Open-GPUI package table](../plans/v2-refactor-master-plan.md#open-gpui-
 six framework packages and the [integration notes](baozi-and-fret-integration.md) for Baozi and Fret.
 
 Cook reads authoring files and product dependencies, reuses verified import bundles from the
-project-local `NIC1` cache, and writes v1 payloads into NPAK v1. The runtime loads the same cooked
-product interfaces from archives and from development mounts.
+project-local `NIC1` cache, and writes v1 payloads into NPAK v1. The cooked UI document (`NUID`)
+and cooked UI atlas (`NUIA`) carry typed resource links. The runtime loads the same cooked product
+interfaces from archives and from development mounts.
 
 ## Accepted Decisions
 

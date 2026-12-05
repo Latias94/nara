@@ -136,17 +136,17 @@ impl FretDocumentAsset {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum FretAssetError {
-    #[error("Fret bundle is missing its entry document '{0}'")]
+    #[error("UI document bundle is missing its entry document '{0}'")]
     MissingEntry(AssetSourcePath),
-    #[error("duplicate Fret asset URI '{0}'")]
+    #[error("duplicate UI asset URI '{0}'")]
     DuplicateUri(AssetSourcePath),
-    #[error("unsupported Fret dependency kind {0:?}")]
+    #[error("unsupported UI asset dependency kind {0:?}")]
     UnsupportedLink(NpakEntryKind),
-    #[error("invalid cooked Fret asset: {0}")]
+    #[error("invalid cooked UI asset: {0}")]
     Invalid(&'static str),
-    #[error("unsupported cooked Fret asset version {0}")]
+    #[error("unsupported cooked UI asset version {0}")]
     UnsupportedVersion(u16),
-    #[error("Fret asset {what} exceeds the limit of {maximum}")]
+    #[error("UI asset {what} exceeds the limit of {maximum}")]
     Limit { what: &'static str, maximum: usize },
     #[error(transparent)]
     Path(#[from] AssetPathError),

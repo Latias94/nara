@@ -385,6 +385,9 @@ mod tests {
         let escaped = "&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt; &quot;&amp;&#39;";
         assert!(html.contains(&format!("<title>{escaped}</title>")));
         assert!(html.contains(&format!("aria-label=\"{escaped}\"")));
+        assert!(
+            html.contains(r#"<meta name="nara-asset-manifest" content="./assets.manifest" />"#)
+        );
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(!html.contains("nara-boot-module"));
     }
@@ -395,6 +398,22 @@ mod tests {
         assert!(html.contains(
             r#"<meta name="nara-boot-module" content="./scripts/a&quot;&amp;&#39;&lt;&gt;.js" />"#
         ));
+    }
+
+    #[test]
+    fn static_files_cannot_claim_the_asset_manifest_filename() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path();
+        let staging = project.join("staging");
+        let name = "ASSETS.MANIFEST";
+        fs::create_dir(&staging).unwrap();
+        fs::create_dir(project.join("static")).unwrap();
+        fs::write(project.join("static").join(name), b"static content").unwrap();
+
+        let error =
+            stage_static_files(project, &staging, "static", None, &mut || false).unwrap_err();
+        assert!(error.to_string().contains("reserved for the engine bundle"));
+        assert!(!staging.join(name).exists());
     }
 
     #[test]

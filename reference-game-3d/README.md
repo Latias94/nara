@@ -53,10 +53,10 @@ Run `relay-vault` (`relay-vault.exe` on Windows) from the export directory. The 
 `game.npak` beside itself. The export uses cooked products and the standalone runtime.
 
 For WebGPU, add `--target web` to the export command and serve the output over HTTPS or localhost.
-The browser fetches `assets.namf`, then streams the content-addressed boot pack containing the
-initial scene and the cooked `NFRD` HUD and terminal. The game requests the remaining startup
-products by ID and fetches the idle music segment separately. Plain HTTP GET works without Range
-support or cross-origin isolation.
+The browser fetches `assets.manifest` (`NMAN` v1), then streams the content-addressed boot pack
+containing the initial scene and the HUD and terminal as cooked UI documents (`NUID`). The game
+requests the remaining startup products by ID and fetches the idle music segment separately.
+Plain HTTP GET works without Range support or cross-origin isolation.
 
 - `--verify-replay` records the complete fixed-step route and verifies it in a fresh simulation.
 - `--verify-3d` drives Idle, Run, and Jump, verifies the visor morph and footstep markers, and

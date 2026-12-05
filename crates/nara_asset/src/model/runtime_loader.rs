@@ -80,7 +80,7 @@ impl AssetLoader for SkeletonAssetLoader {
     }
 }
 
-/// Loads NMAT3 parameters and records the linked texture products as dependencies.
+/// Loads NMAT parameters and records the linked texture products as dependencies.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Material3dAssetLoader;
 

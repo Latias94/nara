@@ -8,16 +8,16 @@ use crate::{
     },
 };
 
-use super::{CookedModelAssetError, InvalidCooked, Reader, write_floats};
+use super::{CookedModelAssetError, InvalidCooked, Reader, header, write_floats};
 
 #[cfg(test)]
 mod tests;
 
-const MAGIC: &[u8] = b"NMAT3";
+const MAGIC: &[u8; 4] = b"NMAT";
 const VERSION: u16 = 1;
 
 impl Material3dAsset {
-    /// Encodes NMAT3 v1. After the magic and little-endian `u16` version, the factors are
+    /// Encodes NMAT v1. After the magic and little-endian `u16` version, the factors are
     /// little-endian `f32`: linear base RGBA, metallic, roughness, linear emissive RGB, base
     /// normal scale, occlusion strength, clearcoat factor, clearcoat roughness, clearcoat normal
     /// scale, linear sheen RGB, and sheen roughness. Then come the alpha tag (0 opaque, 1 mask
@@ -33,7 +33,7 @@ impl Material3dAsset {
     pub fn encode_cooked(&self) -> Result<Vec<u8>, CookedModelAssetError> {
         let descriptor = self.descriptor();
         let Color { r, g, b, a } = descriptor.base_color;
-        let mut bytes = [MAGIC, &VERSION.to_le_bytes()].concat();
+        let mut bytes = header(MAGIC, VERSION);
         write_floats(
             &mut bytes,
             [r, g, b, a, descriptor.metallic, descriptor.roughness],
@@ -75,7 +75,7 @@ impl Material3dAsset {
         Ok(bytes)
     }
 
-    /// Decodes one NMAT3 v1 material and validates its factors, UV transforms, samplers, and
+    /// Decodes one NMAT v1 material and validates its factors, UV transforms, samplers, and
     /// texture references.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedModelAssetError> {
         let mut reader = Reader::open_version(bytes, MAGIC, VERSION)?;

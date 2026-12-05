@@ -40,7 +40,7 @@ style ".toggle:focus-visible" { border-width 1; border-color "#8de7d8"; }
 
 template Metrics {
     box id=frame-metrics class="panel" inset-start="safe-start+12" width=348 {
-        text class="title" value="Frame metrics  ·  F3"
+        text class="title" value="Frame metrics (F3)"
         text class="body" value="{rate}"
         box height=30 align-items=end gap=2 pointer-events=none {
             for item="sample" in="{samples}" key="id" {
@@ -71,7 +71,7 @@ template Inspector {
             width="{width}" height="{height}" border-width=1 border-color="#8de7d8" pointer-events=none
     }
     box id=ui-inspector class="panel" inset-end="safe-end+12" width=270 pointer-events=none {
-        text class="title" value="UI inspector  ·  F12"
+        text class="title" value="UI inspector (F12)"
         text class="body" value="{node}"
         text class="secondary" value="{rect}"
     }

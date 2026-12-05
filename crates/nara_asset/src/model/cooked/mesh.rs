@@ -9,7 +9,7 @@ use crate::model::{
     VertexSkin,
 };
 
-const MAGIC: &[u8] = b"NMSH";
+const MAGIC: &[u8; 4] = b"NMSH";
 const VERSION: u16 = 1;
 const ATTRIBUTE_BYTES: [usize; 6] = [12, 16, 8, 8, 16, 24];
 const VEC3_BYTES: usize = 3 * size_of::<f32>();

@@ -193,7 +193,7 @@ try {
     throw new Error("WebGPU is unavailable. Use a browser with WebGPU and open the game over HTTPS or localhost.");
   }
   const bootModule = document.querySelector('meta[name="nara-boot-module"]')?.content;
-  const manifestUrl = document.querySelector('meta[name="nara-asset-manifest"]')?.content ?? "./assets.namf";
+  const manifestUrl = document.querySelector('meta[name="nara-asset-manifest"]')?.content ?? "./assets.manifest";
   const [gameModule, bootstrap, wasm] = await Promise.all([
     bootModule ? undefined : import("./game.js"),
     readManifest(manifestUrl).then((manifest) => ({

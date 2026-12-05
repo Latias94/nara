@@ -88,7 +88,7 @@ impl ExportTarget {
 
 #[derive(Debug)]
 pub struct DeliveryReport {
-    /// Primary asset entry point. Cook and host export report `game.npak`. Web export reports `assets.namf`.
+    /// Primary asset entry point. Cook and host export report `game.npak`. Web export reports `assets.manifest`.
     pub archive: PathBuf,
     /// Segmented asset artifacts, present for Cook and Web export.
     pub segmented: Option<SegmentedDeliveryReport>,
@@ -273,7 +273,7 @@ impl DeliveryError {
     }
 }
 
-/// Bakes entry scenes and dependencies into `.nara/game.npak` and `.nara/assets.namf` plus packs.
+/// Bakes entry scenes and dependencies into `.nara/game.npak` and `.nara/assets.manifest` plus packs.
 /// Untrusted Cook reads existing sidecars and Schema caches and only writes project state.
 pub fn cook_project(
     project: &Path,

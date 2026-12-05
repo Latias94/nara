@@ -58,11 +58,11 @@ and Cook. Archive rows store the codec actually used.
 | `NSCN` | Flat `.nscn` scene with 32-byte product keys, entity UUID and parent-index rows, component-type columns, packed arrays, and shared animation target scopes. |
 | `NMDL` | Node UUIDs, exact product links, skin palette bindings, node morph weights, cameras, and punctual lights with node-local axes; node transforms enforce the same finite shear-free TRS validity at Cook/decode and runtime instantiation. |
 | `NMSH`, `NSKL` | Mesh and skeleton. Meshes store dense or sparse position, normal, and tangent deltas with default morph weights. |
-| `NMAT3` | PBR and unlit shading, clearcoat, sheen, and each texture slot's effective UV set and affine transform. |
+| `NMAT` | PBR and unlit shading, clearcoat, sheen, and each texture slot's effective UV set and affine transform. |
 | `NIMG`, `NTLS` | Image and tileset. Images carry explicit mip counts and tightly packed levels. Tilesets and 3D materials preserve mip selection and the 1× to 16× sampler anisotropy limit. |
 | `NPAN`, `NSAN`, `NAUD` | Property animation, sprite animation, and cooked audio. |
 | `NNAV` | Recast bakes `.nav.ron` into little-endian XYZ vertices and triangle indices. Shared indexed XYZ edges form walkable portals. Endpoint projection uses 3D proximity to select a floor. `NavMeshAsset` loads the result. |
-| `NFRD`, `NFRA` | Fret document bundles and atlases with typed resource links. |
+| `NUID`, `NUIA` | The cooked UI document (`NUID`) and cooked UI atlas (`NUIA`) carry typed resource links. |
 
 - NSCN loads typed components directly into ECS. Derived Schema declares the native Postcard
   codec in the catalog. Handwritten Schema supplies a matching codec before Cook or native
@@ -93,12 +93,14 @@ events (`unload` / `pagehide`).
 
 `SaveBackend` exposes explicit-commit async `load_slot` and `commit(key, expected_revision,
 operation_id, mutation)` returning typed receipts (`Conflict`, `Aborted`, quota, permission,
-`Indeterminate`). Native storage uses a single-slot primary/backup container with cross-process
-locking and atomic rename; headless tests use `MemorySaveBackend`; browsers use IndexedDB
+`Indeterminate`). Native storage atomically replaces a primary/backup container in
+`{hash}.slot.nsav` under the `{hash}.slot.lock` cross-process lock. The hash comes from the slot
+key. Slot keys forbid dots, so `<slot>.nsav` and `<slot>.nsav.bak` remain distinct explicit import
+sources. Headless tests use `MemorySaveBackend`. Browsers use IndexedDB
 (`Uint8Array`, stable project-UUID keyspace preventing shared-origin collisions, single short
 `readwrite` transaction with CAS `(incarnation, revision)` and `durability: "strict"` confirmed
 strictly on `oncomplete`, plus explicit capability reporting and NSAV export/import for ephemeral
-WebKit iframes). Legacy file pairs and `localStorage` hex remain one-time explicit import sources.
+WebKit iframes). Legacy `localStorage` hex remains a one-time explicit import source.
 
 ## Consequences & Trade-offs
 

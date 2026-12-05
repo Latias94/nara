@@ -2,7 +2,7 @@ use crate::{AssetProductRef, NpakEntryKind, model::Material3dAssetError};
 
 use super::*;
 
-const EXTENDED_FACTORS: usize = 7 + 11 * size_of::<f32>();
+const EXTENDED_FACTORS: usize = 6 + 11 * size_of::<f32>();
 const ALPHA_TAG: usize = EXTENDED_FACTORS + 7 * size_of::<f32>();
 const OPAQUE_SHADING_TAG: usize = ALPHA_TAG + 2;
 const OPAQUE_TEXTURES: usize = OPAQUE_SHADING_TAG + 1;
@@ -37,7 +37,7 @@ fn texture(slot: u8) -> MaterialTexture {
 }
 
 #[test]
-fn nmat3_preserves_advanced_factors_and_all_ten_texture_slots() {
+fn nmat_preserves_advanced_factors_and_all_ten_texture_slots() {
     let descriptor = Material3dDescriptor {
         shading_model: ShadingModel3d::Pbr,
         base_color: Color::rgba(0.25, 0.5, 0.75, 0.875),
@@ -66,7 +66,7 @@ fn nmat3_preserves_advanced_factors_and_all_ten_texture_slots() {
     };
     let asset = Material3dAsset::new(descriptor.clone()).unwrap();
     let bytes = asset.encode_cooked().unwrap();
-    assert_eq!(&bytes[..7], b"NMAT3\x01\x00");
+    assert_eq!(&bytes[..6], b"NMAT\x01\x00");
     let extended = [0.75, 0.25, -0.5, 0.125, 0.375, 0.875, 0.625];
     assert!(
         bytes[EXTENDED_FACTORS..ALPHA_TAG]
@@ -97,7 +97,7 @@ fn nmat3_preserves_advanced_factors_and_all_ten_texture_slots() {
 }
 
 #[test]
-fn nmat3_preserves_unlit_with_identity_uvs_and_neutral_layer_defaults() {
+fn nmat_preserves_unlit_with_identity_uvs_and_neutral_layer_defaults() {
     let defaults = Material3dDescriptor::default();
     assert_eq!(defaults.shading_model, ShadingModel3d::Pbr);
     assert_eq!(
@@ -134,7 +134,7 @@ fn nmat3_preserves_unlit_with_identity_uvs_and_neutral_layer_defaults() {
 }
 
 #[test]
-fn nmat3_rejects_unsupported_versions_bad_magic_truncation_and_trailing_data() {
+fn nmat_rejects_unsupported_versions_bad_magic_truncation_and_trailing_data() {
     let bytes = Material3dAsset::default().encode_cooked().unwrap();
     for len in 0..bytes.len() {
         assert!(
@@ -147,14 +147,14 @@ fn nmat3_rejects_unsupported_versions_bad_magic_truncation_and_trailing_data() {
     }
     let mut invalid = bytes.clone();
     for version in [0_u16, 2, 3, 4, u16::MAX] {
-        invalid[5..7].copy_from_slice(&version.to_le_bytes());
+        invalid[4..6].copy_from_slice(&version.to_le_bytes());
         assert!(matches!(
             Material3dAsset::from_cooked(&invalid),
             Err(CookedModelAssetError::UnsupportedVersion(found)) if found == version
         ));
     }
     invalid.clone_from(&bytes);
-    invalid[4] = b'2';
+    invalid[0] = b'!';
     assert!(matches!(
         Material3dAsset::from_cooked(&invalid),
         Err(InvalidCooked("incorrect magic"))
@@ -168,7 +168,7 @@ fn nmat3_rejects_unsupported_versions_bad_magic_truncation_and_trailing_data() {
 }
 
 #[test]
-fn nmat3_rejects_malformed_extension_data() {
+fn nmat_rejects_malformed_extension_data() {
     let bytes = Material3dAsset::new(Material3dDescriptor {
         sheen_roughness_texture: Some(texture(10)),
         ..Default::default()

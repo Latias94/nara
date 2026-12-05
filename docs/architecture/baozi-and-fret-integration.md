@@ -28,7 +28,7 @@ model node for each palette slot and stable node UUIDs for animation targets. St
 OBJ, STL, and PLY passed DX12 and Vulkan readback, including visible skin animation in the
 GLB and glTF cases. Baozi runs during authoring and Cook. The exported game reads cooked
 products with its own loaders. [Skin adapter](../../crates/nara_import_baozi/src/geometry/skin.rs)
-· [Verification](../plans/v2-refactor-master-plan.md#baozi-model-import-and-standalone-delivery)
+[Verification](../plans/v2-refactor-master-plan.md#baozi-model-import-and-standalone-delivery)
 
 The adapter normalizes animation keyframe quaternions in `f64` before storing them as `f32`.
 This preserves finite, nonzero rotations whose squared length would overflow or underflow in
@@ -37,11 +37,11 @@ This preserves finite, nonzero rotations whose squared length would overflow or 
 
 NMDL v1 stores cameras, punctual lights, and node morph weight overrides. NMSH v1 preserves
 dense and sparse morph target deltas and mesh default weights. Morph animation is stored in
-indexed scalar NPAN v1 tracks. NMAT3 v1 preserves unlit, clearcoat, sheen, and per-slot texture
+indexed scalar NPAN v1 tracks. NMAT v1 preserves unlit, clearcoat, sheen, and per-slot texture
 transforms. The PBR renderer uses those material parameters and texture mappings. Unsupported
 extensions such as `KHR_materials_transmission` and `KHR_materials_ior` return import errors.
 [Geometry conversion](../../crates/nara_import_baozi/src/geometry.rs)
-· [Material conversion](../../crates/nara_import_baozi/src/appearance.rs)
+[Material conversion](../../crates/nara_import_baozi/src/appearance.rs)
 
 Baozi revision `7baa112` rejects a tightly packed `UNSIGNED_BYTE VEC4` `JOINTS_0` accessor
 whose buffer view omits `byteStride`. A local reproduction adapted from Cesium's `RiggedSimple`
@@ -50,8 +50,8 @@ Validator `2.0.0-dev.3.10` reported zero errors for both files. The current pin 
 packing. Relay Vault's asset generator omits the redundant stride. The delivery tests use both
 the unmodified upstream U16 `RiggedSimple` and a separate packed U8 fixture.
 [Source model](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/RiggedSimple)
-· [Baozi revision](https://github.com/Latias94/baozi/commit/59d83757e3b0f0da3cf440357edac55fcc3e2704)
-· [Asset generator](../../reference-game-3d/tools/generate_assets.py)
+[Baozi revision](https://github.com/Latias94/baozi/commit/59d83757e3b0f0da3cf440357edac55fcc3e2704)
+[Asset generator](../../reference-game-3d/tools/generate_assets.py)
 
 ### Texture roles and mipmaps
 
@@ -65,7 +65,7 @@ An explicit glTF minification mode without mipmapping still samples only the bas
 If Baozi cannot generate tangents for one primitive's geometry or UVs, that primitive uses
 the renderer's screen-space derivative fallback. Other primitives retain their tangents.
 [Image baking](../../crates/nara_import_baozi/src/appearance/images.rs)
-· [Sampler mapping](../../crates/nara_import_baozi/src/appearance.rs)
+[Sampler mapping](../../crates/nara_import_baozi/src/appearance.rs)
 
 Khronos `MetalRoughSpheresNoTextures` and `WaterBottle` cooked together into a 231-product
 NPAK and passed pixel readback and native presentation on Windows with DX12 and Vulkan. The
@@ -80,13 +80,13 @@ rejects. Baozi strict import rejects `ClearCoatTest` at `NORMAL` accessor 4 on t
 revision. The shortest of the accessor's 1,113 float normals has length 0.999952434, outside
 Baozi's float direction tolerance of four `f32::EPSILON`.
 [CompareClearcoat](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/CompareClearcoat)
-· [ClearCoatTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/ClearCoatTest)
+[ClearCoatTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/ClearCoatTest)
 
 The binary `TextureTransformMultiTest` also fails Baozi's unit direction check, at accessor 18.
 The separate `TextureTransformTest` glTF and its companion files cook successfully. The PBR
 viewer frames imported geometry from the front of Baozi's WGPU scene space, along `-Z`.
 [TextureTransformMultiTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/TextureTransformMultiTest)
-· [TextureTransformTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/TextureTransformTest)
+[TextureTransformTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/TextureTransformTest)
 
 Unmodified `ClearCoatCarPaint`, `CompareSheen`, `UnlitTest`, `TextureTransformTest`, and
 `AnimatedMorphCube` cooked into one 45-product archive. All five passed `pbr_demo --verify-model`
@@ -113,8 +113,9 @@ mesh and primitive ordinal. The report also carries Baozi's warning codes and so
 When a re-export removes a referenced product, Cook identifies the source and the scene or
 asset that references it.
 
-The cache key includes the adapter version `nara.baozi.v1`. The primary model ID comes from its
-source sidecar. The adapter retains typed Baozi errors with their reported path and error code.
+The cache key includes the adapter version `nara.baozi.v3` and the cooked product format version.
+The primary model ID comes from its source sidecar. The adapter retains typed Baozi errors with
+their reported path and error code.
 [Baozi source-ordinal change](https://github.com/Latias94/baozi/commit/447bb53f)
 
 OBJ mesh and node keys are scoped to objects, not groups. OBJ diffuse images are decoded by
@@ -135,14 +136,15 @@ material. PLY validates and skips extra declared elements and list properties.
 ## Fret
 
 `presentation-ui` installs the hostless overlay in a normal game. `UiDocument` mounts a named
-template and keeps its retained Fret state. `mount_ui_asset` loads the same template and its typed
-resources from an NPAK. During development, enable `ui-authoring` and `asset-watch`, register the
-Fret importers on the project source, and install `ProjectImportWatchPlugin` after `AssetPlugin`.
-A texture such as `texture="ui.atlas.json/panel"` resolves to the cooked sprite region and its
-nine-slice insets. Use a portable relative sprite name after the atlas path. `ui.wgsl` and
-`ui.wesl` assets use the Fret custom quad interface.
+template and keeps its retained Fret state. `mount_ui_asset` loads the cooked UI document (`NUID`)
+and its typed resources from an NPAK. During development, enable `ui-authoring` and `asset-watch`,
+register the Fret importers on the project source, and install `ProjectImportWatchPlugin` after
+`AssetPlugin`. A texture such as `texture="ui.atlas.json/panel"` resolves to a sprite region and
+its nine-slice insets in the cooked UI atlas (`NUIA`). Use a portable relative sprite name after
+the atlas path. `ui.wgsl` and `ui.wesl` assets use the Fret custom quad interface.
 
-[First game](../../examples/first_game.rs) · [Fret authoring](../../crates/nara_ui/src/authoring.rs)
+[First game](../../examples/first_game.rs)
+[Fret authoring](../../crates/nara_ui/src/authoring.rs)
 
 ### Shared WGPU and steady rendering
 
@@ -152,7 +154,7 @@ pin also lacked the `TextureFormat::is_srgb()` method Fret calls. Nara and the c
 Open-GPUI integration resolve the crates.io `wgpu 30.0.2` release. One revision pins the five
 hostless Fret crates, including atlas parsing and the shared quad ABI used by Cook.
 [Dependency contract](adr/ADR-001-workspace-and-dependency-law.md)
-· [Fret revision](https://github.com/Latias94/fret/commit/5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724)
+[Fret revision](https://github.com/Latias94/fret/commit/5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724)
 
 The previous Fret revision uploaded instance data when preparing an unchanged nonempty draw
 list, so the host cached preparation. Fret now tracks the draw-list identity and revision, render
@@ -180,7 +182,7 @@ unconsumed gameplay input and targets rumble at the controller that activated th
 probe covers ECS actions, audio submission, and the rumble request with a synthetic seat on the
 actual window.
 [Input routing](../../crates/nara_ui/src/input_route.rs)
-· [Window probe](../../examples/game_ui/verify.rs)
+[Window probe](../../examples/game_ui/verify.rs)
 
 Run the game UI example with `gamepad` and `audio-device` to use the process-owned provider for
 rumble on Windows and for evdev on Linux. The reusable Windows provider supplies input with

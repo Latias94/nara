@@ -73,10 +73,10 @@ Delivery:
   nara export <project> [--target <host|web>] --out <new directory> --trusted [--json]
 
 Cook uses the last compatible Schema cache unless --trusted refreshes it.
-Cook writes .nara/game.npak, .nara/assets.namf, and .nara/packs/.
+Cook writes .nara/game.npak, .nara/assets.manifest, and .nara/packs/.
 Export builds with Cargo defaults disabled. Host export packages the executable,
 game.npak, and delivery.extra_files. Web export packages a static WebGPU site with
-assets.namf and packs/ and starts the game through nara_segmented_start.
+assets.manifest and packs/ and starts the game through nara_segmented_start.
 ";
 #[cfg(not(feature = "delivery"))]
 const DELIVERY_HELP: &str = "";

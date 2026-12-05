@@ -7,7 +7,7 @@ use super::{
     cooked::{HEADER_BYTES, LINK_BYTES, Reader, output, put_string, string_bytes},
 };
 
-const ATLAS_MAGIC: &[u8; 4] = b"NFRA";
+const ATLAS_MAGIC: &[u8; 4] = b"NUIA";
 const MAX_PAGES: usize = 256;
 const MAX_SPRITES: usize = 65_536;
 
@@ -119,6 +119,7 @@ impl FretAtlasAsset {
                 .sum::<usize>()
     }
 
+    /// Encodes a cooked UI atlas (`NUIA`).
     pub fn encode_cooked(&self) -> Result<Vec<u8>, FretAssetError> {
         let mut bytes = output(ATLAS_MAGIC, self.encoded_len())?;
         bytes.extend_from_slice(&(self.pages.len() as u16).to_le_bytes());
@@ -143,6 +144,7 @@ impl FretAtlasAsset {
         Ok(bytes)
     }
 
+    /// Decodes a cooked UI atlas (`NUIA`).
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, FretAssetError> {
         let mut reader = Reader::open(bytes, ATLAS_MAGIC)?;
         let pages = reader.u16()? as usize;

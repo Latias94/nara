@@ -129,7 +129,7 @@ fn area(a: Point2<f64>, b: Point2<f64>, c: Point2<f64>) -> f64 {
 }
 
 fn projection(from: Point2<f64>, to: Point2<f64>, value: Point2<f64>) -> f64 {
-    // Expand (value - from) · (to - from) so a far perpendicular query
+    // Expand the dot product of (value - from) and (to - from) so a far perpendicular query
     // cannot round away the offset along the edge.
     precise_sum([
         value.x * to.x,

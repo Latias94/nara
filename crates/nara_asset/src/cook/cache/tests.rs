@@ -17,6 +17,29 @@ fn key() -> ImportCacheKey {
 }
 
 #[test]
+fn cooked_product_format_version_invalidates_existing_nic1_bundles() {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"nara.import-cache.key.v1\0");
+    for field in [
+        b"nara.import-cache.codec.v1".as_slice(),
+        b"source",
+        b"meta",
+        b"v1",
+        b"host",
+    ] {
+        hash_field(&mut hash, field);
+    }
+    let previous_key = ImportCacheKey(hash.finalize());
+    let project = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(project.path()).unwrap();
+    let previous = bundle(b"previous product bytes");
+    cache.publish_explicit(previous_key, &previous).unwrap();
+
+    assert_eq!(cache.read_bundle(previous_key).unwrap(), Some(previous));
+    assert_eq!(cache.read_bundle(key()).unwrap(), None);
+}
+
+#[test]
 fn cache_io_stays_on_the_open_directory_after_its_path_is_replaced() {
     let project = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(project.path()).unwrap();

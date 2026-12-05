@@ -80,7 +80,8 @@ both fonts and their license in Cook.
 FontTools 4.61.1 generated both static OpenType subsets from the pinned upstream files using
 `python -m fontTools.subset`, `--name-IDs=*`, and the Unicode selections below. The font metadata
 retains the upstream copyright notice, © 2014–2021 Adobe.
-[Pinned Noto CJK revision](https://github.com/notofonts/noto-cjk/tree/523d033d6cb47f4a80c58a35753646f5c3608a78) · [Bundled license](assets/fonts/NOTO-OFL.txt)
+[Pinned Noto CJK revision](https://github.com/notofonts/noto-cjk/tree/523d033d6cb47f4a80c58a35753646f5c3608a78)
+[Bundled license](assets/fonts/NOTO-OFL.txt)
 
 | Subset | Upstream path | `--unicodes` |
 | --- | --- | --- |

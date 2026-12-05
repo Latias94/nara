@@ -16,8 +16,8 @@ mod mesh;
 
 const SKELETON_VERSION: u16 = 1;
 const MODEL_VERSION: u16 = 1;
-const SKELETON_MAGIC: &[u8] = b"NSKL";
-const MODEL_MAGIC: &[u8] = b"NMDL";
+const SKELETON_MAGIC: &[u8; 4] = b"NSKL";
+const MODEL_MAGIC: &[u8; 4] = b"NMDL";
 const AFFINE_BYTES: usize = 12 * size_of::<f32>();
 const HIERARCHY_ROW_BYTES: usize = size_of::<u32>() + AFFINE_BYTES + size_of::<u16>();
 const PRODUCT_BYTES: usize = 32;
@@ -212,8 +212,8 @@ impl ModelAsset {
     }
 }
 
-fn header(magic: &[u8], version: u16) -> Vec<u8> {
-    [magic, &version.to_le_bytes()].concat()
+fn header(magic: &[u8; 4], version: u16) -> Vec<u8> {
+    [magic.as_slice(), &version.to_le_bytes()].concat()
 }
 
 fn reserve(bytes: &mut Vec<u8>, additional: usize) -> Result<(), CookedModelAssetError> {
@@ -308,7 +308,7 @@ struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
     fn open_version(
         bytes: &'a [u8],
-        magic: &[u8],
+        magic: &[u8; 4],
         expected: u16,
     ) -> Result<Self, CookedModelAssetError> {
         if bytes.len() > MAX_NPAK_ENTRY_BYTES {

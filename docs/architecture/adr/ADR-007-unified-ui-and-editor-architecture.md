@@ -25,8 +25,9 @@ the games need to stay usable independently of the editor shell.
 - Publish window hit geometry and IME state after the matching frame presents. Route unconsumed
   input to game actions. Retain text composition, caret, and focus when a validated UI update
   permits it. Apply window safe-area insets and route rumble to the activating controller.
-- `mount_ui_asset` loads cooked `.fret` bundles, imports, and typed resources from NPAK. A
-  development mount reuses the same importers and patches the retained tree after validation.
+- `mount_ui_asset` loads the cooked UI document (`NUID`) and typed resources such as the cooked UI
+  atlas (`NUIA`) from NPAK. A development mount reuses the same importers and patches the retained
+  tree after validation.
   See [Fret integration](../baozi-and-fret-integration.md#fret).
 
 ### Editor core and interactions

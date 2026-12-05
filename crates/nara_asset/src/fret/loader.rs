@@ -76,7 +76,7 @@ impl AssetLoader for FretShaderAssetLoader {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum FretAssetLoaderError {
-    #[error("Fret asset loaders require cooked products")]
+    #[error("UI asset loaders require cooked products")]
     SourceUnsupported,
     #[error(transparent)]
     Cooked(#[from] FretAssetError),

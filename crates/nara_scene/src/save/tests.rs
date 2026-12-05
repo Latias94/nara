@@ -42,7 +42,7 @@ fn damaged_primary_preserves_the_last_usable_backup() {
     let directory = temp.path().join("portable").join("saves");
     let store = Store::in_dir(&directory);
     let key = SaveSlotKey::new("slot").unwrap();
-    let path = slot_path(&store, "slot", ".nsac");
+    let path = slot_path(&store, "slot", ".slot.nsav");
     assert!(
         block_on(store.load_async::<Progress>(&key))
             .unwrap()
@@ -165,7 +165,7 @@ fn migration_receives_the_intact_old_payload_and_no_implicit_write() {
     let key = SaveSlotKey::new("slot").unwrap();
     let old = Progress { checkpoint: 3 };
     let original = store.save("slot", &old).unwrap();
-    let path = slot_path(&store, "slot", ".nsac");
+    let path = slot_path(&store, "slot", ".slot.nsav");
     let before = fs::read(&path).unwrap();
     assert!(matches!(
         store.load::<ProgressV2>("slot"),
@@ -230,7 +230,7 @@ fn rejects_header_damage_before_migration_and_never_resets_metadata() {
     let store = Store::in_dir(temp.path());
     let key = SaveSlotKey::new("slot").unwrap();
     store.save("slot", &Progress { checkpoint: 1 }).unwrap();
-    let path = slot_path(&store, "slot", ".nsac");
+    let path = slot_path(&store, "slot", ".slot.nsav");
     let mut bytes = fs::read(&path).unwrap();
     let primary = primary_offset(&bytes);
     bytes[primary + 6] = 3;
@@ -283,7 +283,7 @@ fn caps_snapshot_size_before_touching_storage_and_bounds_container_reads() {
     assert!(!directory.exists());
 
     fs::create_dir(&directory).unwrap();
-    fs::File::create(slot_path(&store, "slot", ".nsac"))
+    fs::File::create(slot_path(&store, "slot", ".slot.nsav"))
         .unwrap()
         .set_len(SaveSlotRecord::MAX_ENCODED_BYTES as u64 + 1)
         .unwrap();
@@ -298,7 +298,7 @@ fn legacy_pair_import_is_explicit_and_preserves_originals_on_failure() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::in_dir(temp.path());
     let key = SaveSlotKey::new("slot").unwrap();
-    let path = slot_path(&store, "slot", ".nsac");
+    let path = slot_path(&store, "slot", ".slot.nsav");
     let primary = Store::encode_snapshot(&Progress { checkpoint: 2 }).unwrap();
     let backup = Store::encode_snapshot(&Progress { checkpoint: 1 }).unwrap();
     let legacy_primary = temp.path().join("slot.sav");
@@ -380,7 +380,7 @@ fn truncated_backup_preserves_primary_metadata_and_can_be_repaired() {
     let key = SaveSlotKey::new("slot").unwrap();
     store.save("slot", &Progress { checkpoint: 1 }).unwrap();
     let receipt = store.save("slot", &Progress { checkpoint: 2 }).unwrap();
-    let path = slot_path(&store, "slot", ".nsac");
+    let path = slot_path(&store, "slot", ".slot.nsav");
     let mut bytes = fs::read(&path).unwrap();
     bytes.pop();
     fs::write(&path, bytes).unwrap();
@@ -409,7 +409,7 @@ fn truncated_backup_preserves_primary_metadata_and_can_be_repaired() {
 fn case_distinct_slots_have_independent_containers_locks_and_revisions() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::in_dir(temp.path());
-    for suffix in [".nsac", ".lock"] {
+    for suffix in [".slot.nsav", ".slot.lock"] {
         assert_ne!(
             slot_path(&store, "profile", suffix),
             slot_path(&store, "PROFILE", suffix)
@@ -418,6 +418,9 @@ fn case_distinct_slots_have_independent_containers_locks_and_revisions() {
     for (slot, checkpoint) in [("profile", 1), ("PROFILE", 2)] {
         let receipt = store.save(slot, &Progress { checkpoint }).unwrap();
         assert_eq!(receipt.revision.revision, 1);
+        let hash = blake3::hash(slot.as_bytes());
+        assert!(temp.path().join(format!("{hash}.slot.nsav")).is_file());
+        assert!(temp.path().join(format!("{hash}.slot.lock")).is_file());
     }
     assert_eq!(store.load::<Progress>("profile").unwrap().checkpoint, 1);
     assert_eq!(store.load::<Progress>("PROFILE").unwrap().checkpoint, 2);
@@ -439,7 +442,7 @@ fn missing_ancestors_are_synced_before_the_first_strict_commit() {
     assert!(
         matches!(store.save("slot", &Progress { checkpoint: 1 }), Err(SaveError::Io { path, .. }) if path == parent)
     );
-    assert!(!slot_path(&store, "slot", ".nsac").exists());
+    assert!(!slot_path(&store, "slot", ".slot.nsav").exists());
     assert_eq!(
         store
             .save("slot", &Progress { checkpoint: 1 })
@@ -497,7 +500,7 @@ fn rejects_nonportable_application_ids_and_unsafe_entries() {
     }
     let temp = tempfile::tempdir().unwrap();
     let store = Store::in_dir(temp.path());
-    let path = slot_path(&store, "slot", ".nsac");
+    let path = slot_path(&store, "slot", ".slot.nsav");
     fs::create_dir(&path).unwrap();
     assert!(
         matches!(store.load::<Progress>("slot"), Err(SaveError::UnsafePath(entry)) if entry == path)
@@ -505,7 +508,7 @@ fn rejects_nonportable_application_ids_and_unsafe_entries() {
     assert!(
         matches!(store.save("slot", &Progress { checkpoint: 1 }), Err(SaveError::UnsafePath(entry)) if entry == path)
     );
-    let lock = slot_path(&store, "other", ".lock");
+    let lock = slot_path(&store, "other", ".slot.lock");
     fs::create_dir(&lock).unwrap();
     assert!(
         matches!(store.save("other", &Progress { checkpoint: 1 }), Err(SaveError::UnsafePath(entry)) if entry == lock)
@@ -523,8 +526,8 @@ fn rejects_links_at_slot_lock_and_managed_directories() {
     let store = Store::in_dir(temp.path());
     let value = Progress { checkpoint: 1 };
     store.save("target", &value).unwrap();
-    let target = slot_path(&store, "target", ".nsac");
-    let primary = slot_path(&store, "slot", ".nsac");
+    let target = slot_path(&store, "target", ".slot.nsav");
+    let primary = slot_path(&store, "slot", ".slot.nsav");
     if let Err(error) = link_file(&target, &primary) {
         #[cfg(windows)]
         if error.raw_os_error() == Some(1314) {
@@ -540,7 +543,7 @@ fn rejects_links_at_slot_lock_and_managed_directories() {
     );
     assert_eq!(store.load::<Progress>("target").unwrap(), value);
 
-    let lock = slot_path(&store, "other", ".lock");
+    let lock = slot_path(&store, "other", ".slot.lock");
     link_file(temp.path().join("missing.lock"), &lock).unwrap();
     assert!(
         matches!(store.save("other", &value), Err(SaveError::UnsafePath(path)) if path == lock)

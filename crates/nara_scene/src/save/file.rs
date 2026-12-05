@@ -13,8 +13,11 @@ use super::{
     SaveOperationId, SavePersistence, SaveSlotKey, SaveSlotRecord, SaveStore, is_portable_id,
 };
 
-/// Stores each slot as one `.nsac` file. A separate stable lock
-/// file coordinates writers across processes and stays in place after deleting a slot.
+const SLOT_SUFFIX: &str = ".slot.nsav";
+
+/// Stores each slot in `{hash}.slot.nsav`, where `hash` is the BLAKE3 hash of the slot key.
+/// Slot keys forbid dots, so a legacy `<slot>.nsav` or `<slot>.nsav.bak` cannot collide.
+/// The separate `{hash}.slot.lock` coordinates writers across processes and remains after deletion.
 /// The directory and its ancestors must stay under the caller's control during access.
 #[derive(Debug, Clone)]
 pub struct FileSaveBackend {
@@ -150,7 +153,7 @@ impl FileSaveBackend {
     }
 
     fn lock(&self, key: &SaveSlotKey) -> Result<File, SaveError> {
-        let path = self.path(key, ".lock");
+        let path = self.path(key, ".slot.lock");
         check_file_entry(&path)?;
         let file = safe_options(false)
             .create(true)
@@ -231,7 +234,7 @@ impl FileSaveBackend {
             result => result?,
         };
         let _lock = self.lock(key)?;
-        let path = self.path(key, ".nsac");
+        let path = self.path(key, SLOT_SUFFIX);
         if let Some(record) = self.read_record(&path)? {
             return Err(SaveError::Conflict {
                 current_revision: Some(record.revision()),
@@ -272,7 +275,7 @@ impl SaveBackend for FileSaveBackend {
         Box::pin(async move {
             let backend = self.clone();
             let key = key.clone();
-            let path = self.path(&key, ".nsac");
+            let path = self.path(&key, SLOT_SUFFIX);
             nara_app::tasks::io_pool()
                 .spawn(async move {
                     let record = backend.read_existing(&path)?;
@@ -298,7 +301,7 @@ impl SaveBackend for FileSaveBackend {
                     let request = request.prepare()?;
                     let directory = backend.prepare_directory(true)?;
                     let _lock = backend.lock(request.key())?;
-                    let path = backend.path(request.key(), ".nsac");
+                    let path = backend.path(request.key(), SLOT_SUFFIX);
                     let record = backend.read_record(&path)?;
                     if record.is_none() {
                         backend.require_legacy_import(request.key())?;
@@ -317,7 +320,7 @@ impl SaveBackend for FileSaveBackend {
         Box::pin(async move {
             let backend = self.clone();
             let key = key.clone();
-            let path = self.path(&key, ".nsac");
+            let path = self.path(&key, SLOT_SUFFIX);
             nara_app::tasks::io_pool()
                 .spawn(async move {
                     let directory = match backend.prepare_directory(false) {

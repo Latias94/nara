@@ -31,7 +31,7 @@ fn cooked_document_bundle_preserves_uris_bytes_and_typed_resources() {
     .unwrap();
     let bytes = bundle.encode_cooked().unwrap();
     assert_eq!(bytes.len(), bundle.encoded_len());
-    assert_eq!(&bytes[..6], b"NFRD\x01\x00");
+    assert_eq!(&bytes[..6], b"NUID\x01\x00");
     let decoded = FretDocumentAsset::from_cooked(&bytes).unwrap();
     assert_eq!(decoded, bundle);
     assert_eq!(
@@ -60,7 +60,7 @@ fn cooked_atlas_has_validated_page_and_slice_geometry() {
     let atlas =
         FretAtlasAsset::new(pages.clone(), BTreeMap::from([("panel".into(), sliced)])).unwrap();
     let mut bytes = atlas.encode_cooked().unwrap();
-    assert_eq!(&bytes[..6], b"NFRA\x01\x00");
+    assert_eq!(&bytes[..6], b"NUIA\x01\x00");
     let decoded = FretAtlasAsset::from_cooked(&bytes).unwrap();
     assert_eq!(decoded, atlas);
     assert_eq!(decoded.sprite("panel"), Some(sliced));

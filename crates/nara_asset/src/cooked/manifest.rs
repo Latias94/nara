@@ -1,6 +1,6 @@
-//! Canonical NAMF v1 build manifest. Integers are little-endian.
+//! Canonical NMAN v1 build manifest. Integers are little-endian.
 //!
-//! `NAMF`, version u32, build BLAKE3 (32 bytes), pack count u32, product count u32,
+//! `NMAN`, version u32, build BLAKE3 (32 bytes), pack count u32, product count u32,
 //! then descriptors in segment ID order (boot is zero). Each descriptor contains
 //! the pack length u64, digest (32 bytes), product count u32, dependency count u32,
 //! and sorted dependency IDs u32. Sorted 32-byte product keys followed by their
@@ -13,7 +13,7 @@ use crate::{AssetProductRef, NpakEntryKind};
 
 use super::{HEADER_BYTES, MAX_NPAK_ENTRIES, TOC_ROW_BYTES};
 
-pub const ASSET_BUILD_MANIFEST: &str = "assets.namf";
+pub const ASSET_BUILD_MANIFEST: &str = "assets.manifest";
 pub const ASSET_BUILD_SCHEMA_VERSION: u32 = 1;
 pub const MAX_ASSET_BUILD_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 
@@ -110,7 +110,7 @@ impl AssetBuildManifest {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"NAMF");
+        bytes.extend_from_slice(b"NMAN");
         bytes.extend_from_slice(&self.schema_version().to_le_bytes());
         bytes.extend_from_slice(self.build_id.as_bytes());
         bytes.extend_from_slice(&((self.segments.len() + 1) as u32).to_le_bytes());
@@ -138,7 +138,7 @@ impl AssetBuildManifest {
             return Err(invalid("manifest length"));
         }
         let expected_build = build_digest(bytes);
-        if take::<4>(&mut bytes)? != *b"NAMF" {
+        if take::<4>(&mut bytes)? != *b"NMAN" {
             return Err(invalid("magic"));
         }
         let version = take_u32(&mut bytes)?;

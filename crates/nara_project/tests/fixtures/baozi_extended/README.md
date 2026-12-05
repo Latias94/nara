@@ -14,7 +14,7 @@ edited independently to exercise companion reload. Values below are in glTF sour
 The unnamed animation targets `Bone.001` with translation, rotation, and scale channels. Each
 channel has 50 linear keys spanning about `0.04166662` to `2.083333` seconds.
 [Upstream model](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d8d7330a5372bc2b4d00d39a4a9d7997ea/Models/RiggedSimple)
-· [Source license](RiggedSimple/LICENSE.md)
+[Source license](RiggedSimple/LICENSE.md)
 
 ## morph.gltf
 
@@ -91,7 +91,7 @@ the four source positions, skin palette `[Tip, Root]`, and inverse binds, with t
 The `Tip` bind translation is `[0, 0.25, 0]`. Its inverse bind translates by `[0, -0.25, 0]`,
 and the `Root` inverse bind is identity. The other authored fixtures and PNG also use
 Nara's `MIT OR Apache-2.0` license. [MIT](../../../../../LICENSE-MIT)
-· [Apache-2.0](../../../../../LICENSE-APACHE)
+[Apache-2.0](../../../../../LICENSE-APACHE)
 
 ## Source validation
 

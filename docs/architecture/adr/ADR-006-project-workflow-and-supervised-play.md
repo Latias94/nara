@@ -41,17 +41,18 @@ cache so host and WebGPU products use distinct target keys where required.
   overlays cooked snapshot products by exact key on the watched project source, with an optional
   archive fallback for absent products. Live edits affect the running world.
 - List stable entry-scene IDs in `[delivery]`. Cook publishes `.nara/game.npak` and the segmented
-  build at `.nara/assets.namf` plus `.nara/packs/`. A project lock serializes publication and a
+  build at `.nara/assets.manifest` plus `.nara/packs/`. A project lock serializes publication and a
   recovery record lets the next Cook repair a process abort between the two replacements. Unix
   syncs pack files and their directory before manifest replacement and syncs its parent afterward
   for crash durability. The two filenames have independent atomic replacements.
 - Host Export stages a native executable and `game.npak` in a new directory. Web Export stages a
-  static WebGPU site with `assets.namf` (NAMF v1) and content-addressed `packs/*.npak`. Both disable
-  Cargo defaults and add selected and required features, using `delivery.web_features` for web
-  when set. Qualify the packaged game from a clean directory.
+  static WebGPU site with `assets.manifest` (`NMAN` v1) and content-addressed `packs/*.npak`. Both
+  disable Cargo defaults and add selected and required features, using `delivery.web_features` for
+  web when set. Qualify the packaged game from a clean directory.
 - Desktop Export copies only project-relative files and directories whitelisted in
-  `delivery.extra_files`. Web Export stages `delivery.web_static_dir` and imports the configured
-  `delivery.web_boot_module` from it. `boot.js` awaits `beforeInit` before importing and starting
+  `delivery.extra_files`. Web Export stages `delivery.web_static_dir`, reserves `assets.manifest`
+  for the engine, and imports the configured `delivery.web_boot_module` from the static directory.
+  `boot.js` awaits `beforeInit` before importing and starting
   the game. `game.js` and `game_bg.wasm` expose `nara_segmented_start`, which requests the boot
   pack containing the initial scene closure, declared boot fonts and UI, and their exact
   dependencies. Other packs stream by HTTP GET when requested by the game. `boot.js` calls

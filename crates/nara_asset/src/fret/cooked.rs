@@ -4,7 +4,7 @@ use super::{
     MAX_FRET_PATH_BYTES, MAX_FRET_PRODUCT_BYTES, NpakEntryKind, check_limit,
 };
 
-const DOCUMENT_MAGIC: &[u8; 4] = b"NFRD";
+const DOCUMENT_MAGIC: &[u8; 4] = b"NUID";
 const VERSION: u16 = 1;
 pub(super) const HEADER_BYTES: usize = 6;
 pub(super) const LINK_BYTES: usize = 32;
@@ -26,6 +26,7 @@ impl FretDocumentAsset {
                 .sum::<usize>()
     }
 
+    /// Encodes a cooked UI document (`NUID`).
     pub fn encode_cooked(&self) -> Result<Vec<u8>, FretAssetError> {
         let mut bytes = output(DOCUMENT_MAGIC, self.encoded_len())?;
         bytes.extend_from_slice(&(self.documents.len() as u16).to_le_bytes());
@@ -46,6 +47,7 @@ impl FretDocumentAsset {
         Ok(bytes)
     }
 
+    /// Decodes a cooked UI document (`NUID`).
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, FretAssetError> {
         let mut reader = Reader::open(bytes, DOCUMENT_MAGIC)?;
         let document_count = reader.u16()? as usize;

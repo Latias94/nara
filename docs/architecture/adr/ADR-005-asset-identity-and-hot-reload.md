@@ -22,9 +22,9 @@ the last usable scene when an edit is incomplete or invalid.
   maps persistent `AssetProductRef` keys onto runtime slots identified by `AssetHandleId(u64)`.
   `Handle<T>::id()` returns that runtime ID. Importers emit a primary, auxiliary products, and
   exact product dependencies. Cook traverses dependencies across sources.
-- Delivery supports async segmented loading over `NPAK v1` without changing the archive wire
-  format: Cook emits a versioned build manifest, a small boot `NPAK v1` (fonts, boot UI, initial
-  scene closure), and on-demand segment `NPAK v1` packs. `RuntimeAssetBackend` provides
+- Delivery supports async segmented loading over `NPAK v1`. Cook emits `.nara/assets.manifest`
+  (`NMAN` v1), a small boot `NPAK v1` (fonts, boot UI, initial scene closure), and on-demand segment
+  `NPAK v1` packs. `RuntimeAssetBackend` provides
   deterministic `read_resident` (returning `NotResident` on uncached remote reads) and cancellable
   async `request` with plain HTTP `GET` streaming as the mandatory baseline (optional `206` Range
   under the same contract) bounded by explicit JS, WASM decode, output, and GPU staging budgets.
@@ -42,17 +42,17 @@ the last usable scene when an edit is incomplete or invalid.
 ### Dependency-tracked `NIC1` cache
 
 - Key `.nara/cache/` bundles by source bytes, sidecar bytes, importer version, delivery target,
-  codec version, and logical path when path-dependent. A root-scoped reader records companion
-  paths, UUIDs, sidecar hashes, and content lengths and hashes when read. Revalidate these inputs
+  cache codec and cooked product format versions, and logical path when path-dependent. A
+  root-scoped reader records companion paths, UUIDs, sidecar hashes, and content lengths and hashes. Revalidate these inputs
   before reuse. Importers with untracked inputs or unavailable optional companions bypass disk
   caching. WESL imports use that reader, and the embedded module library also feeds the cache key.
 - A `NIC1` entry stores the `NIC1` magic and a 32-byte BLAKE3 checksum, followed by the
   path-ordered dependency manifest and complete bundle payload. Compute the checksum over the
   domain `nara.import-cache.bundle.v1\0` (including the trailing NUL), the 32-byte cache key,
   and the manifest plus bundle payload bytes (`crates/nara_asset/src/cook/cache.rs`). Verify the
-  checksum before decoding or consulting companions. Include `nara.import-cache.codec.v1` in keys
-  and bump it for incompatible wire changes. Explicit keys account for every input and store an
-  empty manifest.
+  checksum before decoding or consulting companions. Bump `nara.import-cache.codec.v1` in keys
+  for cache codec changes and `nara.cooked-products.v1` for incompatible cooked product changes.
+  Explicit keys account for every input and store an empty manifest.
 - The bundle starts with a little-endian `u32` product count, then the primary and subproducts.
   Each record holds a 32-byte reference, `u64` kind, `u32` dependency count, and a `u32` length
   with `ProductCompression` in its top two bits, followed by dependency keys and product bytes.

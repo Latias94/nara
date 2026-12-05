@@ -222,7 +222,7 @@ fn recover(state: &SourceDirectory) -> io::Result<()> {
     let mut header = [0; 40];
     let committed = if let Some(mut manifest) = optional(state.open_file(ASSET_BUILD_MANIFEST))? {
         match manifest.read_exact(&mut header) {
-            Ok(()) => &header[..8] == b"NAMF\x01\0\0\0" && &header[8..] == build,
+            Ok(()) => &header[..8] == b"NMAN\x01\0\0\0" && &header[8..] == build,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
             Err(error) => return Err(error),
         }

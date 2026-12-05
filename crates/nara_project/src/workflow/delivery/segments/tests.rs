@@ -41,7 +41,7 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
             ),
             (third, payload(NpakEntryKind::Scene, vec![shared], b"third")),
             (shared, payload(NpakEntryKind::Raw, vec![], b"shared")),
-            (ui, payload(NpakEntryKind::FretBundle, vec![atlas], b"NFRD")),
+            (ui, payload(NpakEntryKind::FretBundle, vec![atlas], b"NUID")),
             (
                 atlas,
                 payload(NpakEntryKind::FretAtlas, vec![texture], b"atlas"),
@@ -194,7 +194,7 @@ fn untrusted_cook_rejects_links_at_packs_before_writing_any_pack() {
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
     assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"untouched");
     assert!(!project.join(".nara/game.npak").exists());
-    assert!(!project.join(".nara/assets.namf").exists());
+    assert!(!project.join(".nara/assets.manifest").exists());
 }
 
 #[test]
@@ -385,6 +385,7 @@ fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
     )
     .unwrap();
     let report = packs.report(output.path());
+    assert_eq!(report.manifest, output.path().join("assets.manifest"));
     let manifest_bytes = fs::read(&report.manifest).unwrap();
     assert_eq!(hex(&manifest_bytes), fixture["manifest"].as_str().unwrap());
     assert_eq!(report.packs, output.path().join("packs"));

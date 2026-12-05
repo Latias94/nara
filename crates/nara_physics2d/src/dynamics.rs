@@ -38,9 +38,9 @@ impl Velocity2d {
 /// Remove this component or set both fields to zero to stop applying the force and torque.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExternalForce2d {
-    /// World-space force in mass · scene units / seconds².
+    /// World-space force in mass * scene units / seconds².
     pub force: Vec2,
-    /// Torque in mass · scene units² / seconds², positive counterclockwise.
+    /// Torque in mass * scene units² / seconds², positive counterclockwise.
     pub torque: f32,
 }
 
@@ -50,9 +50,9 @@ pub struct ExternalForce2d {
 /// while the entity is invalid, static, kinematic, or lacks a mass-supplying collider.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExternalImpulse2d {
-    /// World-space impulse in mass · scene units / seconds.
+    /// World-space impulse in mass * scene units / seconds.
     pub impulse: Vec2,
-    /// Angular impulse in mass · scene units² / seconds, positive counterclockwise.
+    /// Angular impulse in mass * scene units² / seconds, positive counterclockwise.
     pub torque_impulse: f32,
 }
 

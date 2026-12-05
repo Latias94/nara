@@ -10,7 +10,7 @@ const manifest = Uint8Array.from(Buffer.from(fixture.manifest, "hex"));
 const archive = fixture.packs.map((pack) => Buffer.from(pack, "hex"));
 
 function decodeManifest(bytes) {
-  assert.equal(Buffer.from(bytes.subarray(0, 4)).toString(), "NAMF");
+  assert.equal(Buffer.from(bytes.subarray(0, 4)).toString(), "NMAN");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   assert.equal(view.getUint32(4, true), 1);
   assert.ok(bytes.subarray(8, 40).some(Boolean));
@@ -86,14 +86,14 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
     document: {
       getElementById: () => status,
       querySelector(key) {
-        return { content: key.includes("asset-manifest") ? "./assets.namf" : "./hook.js" };
+        return { content: key.includes("asset-manifest") ? "./assets.manifest" : "./hook.js" };
       },
     },
     window: { addEventListener() {} },
     navigator: { gpu: {} },
     async fetch(url, options) {
       gets.push([url, options?.headers?.Range ?? null]);
-      if (url === "./assets.namf") return response(manifest, { type: "byob" });
+      if (url === "./assets.manifest") return response(manifest, { type: "byob" });
       if (url === "./game_bg.wasm") return { ok: true };
       assert.equal(options.method, "GET");
       const index = packs.findIndex((pack) => `./${pack.path}` === url);
@@ -177,7 +177,7 @@ test("initializes hooks in order and only fetches the second scene on its first 
   const result = await harness();
   assert.equal(result.status.dataset.state, undefined);
   assert.deepEqual(result.calls, ["beforeInit", "import game", "init game", "async start", "afterInit"]);
-  assert.deepEqual(result.gets, [["./assets.namf", null], ["./game_bg.wasm", null], [packUrl(0), null]]);
+  assert.deepEqual(result.gets, [["./assets.manifest", null], ["./game_bg.wasm", null], [packUrl(0), null]]);
   assert.deepEqual(result.received, [1]);
   assert.equal(result.boot.manifest, undefined);
   await result.requestProduct(2);
