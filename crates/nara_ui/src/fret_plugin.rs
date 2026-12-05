@@ -26,6 +26,7 @@ impl Plugin for UiPlugin {
             .register_asset_loader(crate::mounted_asset::BundleLoader)?
             .add_message::<UiActionEvent>()?;
         crate::mounted_asset::install(app)?;
+        crate::world_ui::install(app)?;
         let ui = Ui::default();
         #[cfg(feature = "wgpu")]
         crate::native_ui::install(app, &ui)?;

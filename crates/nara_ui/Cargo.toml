@@ -60,6 +60,7 @@ runtime = [
     "dep:nara_ecs",
     "dep:nara_input",
     "dep:nara_render_core",
+    "nara_render_core/runtime",
     "dep:nara_scene",
     "dep:nara_window",
 ]

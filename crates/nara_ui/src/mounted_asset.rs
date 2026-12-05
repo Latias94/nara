@@ -31,8 +31,10 @@ impl UiResources {
     }
 }
 
+/// A cooked Fret document and its linked resources. Load it by product reference with
+/// [`nara_asset::load_asset_product_sync`] after installing [`crate::UiPlugin`].
 #[derive(Debug)]
-pub(crate) struct LoadedUiBundle {
+pub struct UiDocumentAsset {
     document: FretDocumentAsset,
     resources: Arc<UiResources>,
 }
@@ -40,7 +42,7 @@ pub(crate) struct LoadedUiBundle {
 pub(crate) struct BundleLoader;
 
 impl AssetLoader for BundleLoader {
-    type Asset = LoadedUiBundle;
+    type Asset = UiDocumentAsset;
     type Error = UiAssetError;
 
     fn cooked_kind(&self) -> Option<NpakEntryKind> {
@@ -106,7 +108,7 @@ impl AssetLoader for BundleLoader {
                 kind => return Err(FretAssetError::UnsupportedLink(kind).into()),
             }
         }
-        Ok(LoadedUiBundle {
+        Ok(UiDocumentAsset {
             document,
             resources: Arc::new(resources),
         })
@@ -120,6 +122,8 @@ pub enum UiAssetError {
     MissingUi,
     #[error("the loaded Fret bundle is unavailable")]
     MissingBundle,
+    #[error("the Fret bundle requires an explicit template name")]
+    TemplateRequired,
     #[error("a Fret document bundle links to itself")]
     SelfReference,
     #[error("Fret atlas '{name}' declares a different extent for page {page}")]
@@ -149,25 +153,56 @@ pub fn mount_ui_asset(
     if world.get_non_send::<Ui>().is_none() {
         return Err(UiAssetError::MissingUi);
     }
-    let handle = load_asset_product_sync::<LoadedUiBundle>(world, reference)?;
-    let assets = world.resource::<Assets<LoadedUiBundle>>();
+    let handle = load_asset_product_sync::<UiDocumentAsset>(world, reference)?;
+    let assets = world.resource::<Assets<UiDocumentAsset>>();
+    let (document, slot) = instantiate(assets, handle, Some(template))?;
+    Ok(world.non_send_mut::<Ui>().mount_asset(document, mode, slot))
+}
+
+pub(crate) fn instantiate(
+    assets: &Assets<UiDocumentAsset>,
+    handle: Handle<UiDocumentAsset>,
+    template: Option<&str>,
+) -> Result<(UiDocument, MountedAsset), UiAssetError> {
     let bundle = assets.get(handle).ok_or(UiAssetError::MissingBundle)?;
-    let mut document = UiDocument::new(load_fret_blueprint(&bundle.document)?, template)?;
+    let blueprint = load_fret_blueprint(&bundle.document)?;
+    let default_template;
+    let template = if let Some(template) = template {
+        template
+    } else {
+        let manifest = blueprint.extract_manifest()?;
+        let [entry] = manifest.templates.as_slice() else {
+            return Err(UiAssetError::TemplateRequired);
+        };
+        default_template = entry.name.clone();
+        &default_template
+    };
+    let mut document = UiDocument::new(blueprint, template)?;
     document.replace_resources(Arc::clone(&bundle.resources));
     let slot = MountedAsset {
         handle,
         observed: assets.slot_revision(handle),
     };
-    let mut ui = world.non_send_mut::<Ui>();
-    let id = ui.mount(document, mode);
-    if let Some(surface) = ui.surfaces.borrow_mut().get_mut(&id) {
-        surface.asset = Some(slot);
+    Ok((document, slot))
+}
+
+impl Ui {
+    pub(crate) fn mount_asset(
+        &mut self,
+        document: UiDocument,
+        mode: UiSurfaceMode,
+        slot: MountedAsset,
+    ) -> UiId {
+        let id = self.mount(document, mode);
+        if let Some(surface) = self.surfaces.borrow_mut().get_mut(&id) {
+            surface.asset = Some(slot);
+        }
+        id
     }
-    Ok(id)
 }
 
 pub(crate) struct MountedAsset {
-    handle: Handle<LoadedUiBundle>,
+    handle: Handle<UiDocumentAsset>,
     observed: AssetSlotRevision,
 }
 
@@ -191,9 +226,9 @@ pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
     )
 }
 
-fn patch_bundles(
+pub(crate) fn patch_bundles(
     ui: NonSendMut<Ui>,
-    assets: Res<Assets<LoadedUiBundle>>,
+    assets: Res<Assets<UiDocumentAsset>>,
     states: Res<AssetStates>,
 ) {
     for surface in ui.surfaces.borrow_mut().values_mut() {
@@ -275,6 +310,69 @@ mod tests {
         fn on_device_lost(&self, _: &Arc<dyn Fn() + Send + Sync>) {}
     }
 
+    #[test]
+    fn asset_backed_panels_mount_when_resident_and_own_independent_documents() {
+        use std::time::Duration;
+
+        use nara_asset::{AssetPlugin, allocate_anonymous_handle};
+        use nara_core::Vec2;
+        use nara_input::InputPlugin;
+
+        use crate::{UiPlugin, WorldUi3d};
+
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
+            .unwrap();
+        let handle = allocate_anonymous_handle::<UiDocumentAsset>().unwrap();
+        let world = app.world_mut().unwrap();
+        let panel = WorldUi3d::from_document(handle, Vec2::ONE, Extent2d::new(100, 100).unwrap());
+        let first = world.spawn(panel.clone()).id();
+        let second = world.spawn(panel).id();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(app.world().non_send::<Ui>().world_ui_id(first).is_none());
+
+        let path = AssetSourcePath::new("panel.fret").unwrap();
+        let asset = |text: &str| {
+            let source = format!(r#"template Terminal {{ button id=power label="{text}"; }}"#);
+            UiDocumentAsset {
+                document: FretDocumentAsset::new(
+                    path.clone(),
+                    BTreeMap::from([(path.clone(), Arc::from(source.into_bytes()))]),
+                    BTreeMap::new(),
+                )
+                .unwrap(),
+                resources: Arc::default(),
+            }
+        };
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<UiDocumentAsset>>()
+            .insert(handle, asset("Ready"));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let ui = app.world().non_send::<Ui>();
+        let a = ui.world_ui_id(first).unwrap();
+        let b = ui.world_ui_id(second).unwrap();
+        assert_ne!(a, b);
+        let tree = ui.document(a).unwrap().tree().id();
+        assert_ne!(tree, ui.document(b).unwrap().tree().id());
+
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<UiDocumentAsset>>()
+            .insert(handle, asset("Reloaded"));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let ui = app.world().non_send::<Ui>();
+        assert_eq!(ui.world_ui_id(first), Some(a));
+        assert_eq!(ui.document(a).unwrap().tree().id(), tree);
+        assert!(ui.reload_error(a).is_none());
+
+        app.world_mut().unwrap().despawn(first);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let ui = app.world().non_send::<Ui>();
+        assert!(ui.document(a).is_none());
+        assert!(ui.document(b).is_some());
+    }
+
     fn complete<T>(future: impl Future<Output = T>) -> T {
         let mut future = std::pin::pin!(future);
         let mut context = Context::from_waker(Waker::noop());
@@ -345,7 +443,7 @@ mod tests {
                 r##"template Hud {{ text value="{text}" color="#ffffff" width=112 height=32; }}"##
             );
             let path = AssetSourcePath::new("hud.fret").unwrap();
-            LoadedUiBundle {
+            UiDocumentAsset {
                 document: FretDocumentAsset::new(
                     path.clone(),
                     BTreeMap::from([(path, Arc::from(source.into_bytes()))]),
@@ -399,7 +497,7 @@ mod tests {
             vec![64; 4096 * 3072 / 2],
         )
         .unwrap();
-        world.resource_mut::<Assets<LoadedUiBundle>>().insert(
+        world.resource_mut::<Assets<UiDocumentAsset>>().insert(
             handle,
             bundle(
                 "Updated",

@@ -8,11 +8,11 @@ use std::{
 use fret_core::layout::{Edges, ViewportMetrics};
 use fret_render::{ColorTransfer, UiSurface};
 use fret_wgpu::{BackdropSource, PassTargetKey, UiPassState, UiRenderPass, WgpuUiRenderer};
-use nara_core::{Mat3, Mat4, Vec3, Vec4};
+use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{DetectChangesMut, World};
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderTarget,
-    RenderViewId, ViewportRect,
+    ExtractedView, RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderLayers,
+    RenderTarget, RenderViewId, ViewportRect,
     gpu::{RenderPass, RenderPassContext, RenderPresentationHook, WgpuRenderError, wgpu},
     runtime_integration::PresentedDepthPanels,
 };
@@ -22,7 +22,7 @@ use nara_window::{
 };
 
 use crate::{
-    Ui, UiFrameWork, UiId, UiPresentation, UiSurfaceMode,
+    Ui, UiFrameWork, UiId, UiPresentation, UiSafeAreaMode, UiSurfaceMode,
     surface::{Surface, WorldUiPresentation},
 };
 
@@ -59,6 +59,7 @@ pub(crate) struct FretOverlay {
     recorded: Vec<RecordedSurface>,
     touched: Vec<UiId>,
     order: Vec<PanelOrder>,
+    view_layers: BTreeMap<RenderViewId, RenderLayers>,
 }
 
 struct RecordedSurface {
@@ -100,11 +101,27 @@ impl FretOverlay {
             recorded: Vec::new(),
             touched: Vec::new(),
             order: Vec::new(),
+            view_layers: BTreeMap::new(),
         }
     }
 }
 
 impl RenderPass for FretOverlay {
+    fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
+        if matches!(self.kind, OverlayKind::World) {
+            self.view_layers.clear();
+            self.view_layers.extend(frame.views().iter().map(|view| {
+                (
+                    view.id,
+                    world
+                        .get::<RenderLayers>(view.camera_entity)
+                        .copied()
+                        .unwrap_or_default(),
+                )
+            }));
+        }
+    }
+
     fn begin_frame(&mut self) {
         self.recorded.clear();
         self.touched.clear();
@@ -139,8 +156,17 @@ impl RenderPass for FretOverlay {
                 .get(id)
                 .is_some_and(|surface| self.kind.owns(surface.mode))
         });
-        self.kind
-            .draw_order(&surfaces, context.active_view(), &mut self.order);
+        let view_layers = context
+            .active_view()
+            .and_then(|view| self.view_layers.get(&view.id))
+            .copied()
+            .unwrap_or_default();
+        self.kind.draw_order(
+            &surfaces,
+            context.active_view(),
+            view_layers,
+            &mut self.order,
+        );
         for entry in &self.order {
             let id = entry.ui;
             let Some(surface) = surfaces.get_mut(&id) else {
@@ -217,18 +243,10 @@ impl RenderPass for FretOverlay {
                 gpu.resources
                     .apply(&mut gpu.renderer, &mut surface.document, staged);
             }
-            let scale = draw.surface.scale_factor();
             if gpu.prepared_targets == 0 || matches!(self.kind, OverlayKind::Screen) {
                 surface
                     .document
-                    .prepare_surface(
-                        ViewportMetrics {
-                            safe_area: logical_safe_area(draw.safe_area, scale),
-                            ..ViewportMetrics::new(draw.surface.logical_size().into())
-                        },
-                        draw.surface,
-                        elapsed,
-                    )
+                    .prepare_surface(draw.metrics(surface.safe_area_mode), draw.surface, elapsed)
                     .map_err(validation)?;
             }
             gpu.frame = Some(stamp);
@@ -338,7 +356,7 @@ impl RenderPass for FretOverlay {
                         frame_index: stamp.1,
                         work: surface.work,
                     },
-                    world: if matches!(self.kind, OverlayKind::World) {
+                    world: if matches!(self.kind, OverlayKind::World) && surface.world.interactive {
                         context.active_view().map(|view| {
                             (view.id, surface.mode, surface.document.prepared_revision())
                         })
@@ -404,7 +422,9 @@ impl RenderPresentationHook for FretOverlay {
                 if matches!(self.kind, OverlayKind::Screen) {
                     surface.screen_owner = Some(window.id);
                 }
-                if let Some((view, mode, layout_revision)) = record.world {
+                if let Some((view, mode, layout_revision)) = record.world
+                    && let Some(view) = frame.views().iter().find(|candidate| candidate.id == view)
+                {
                     let current = surface.world_presented.entry(window.id).or_insert_with(|| {
                         WorldUiPresentation {
                             frame_index: presented.frame_index,
@@ -416,7 +436,7 @@ impl RenderPresentationHook for FretOverlay {
                     current.frame_index = presented.frame_index;
                     current.layout_revision = layout_revision;
                     current.mode = mode;
-                    current.views.push(view);
+                    current.views.push(*view);
                 }
             }
             false
@@ -428,10 +448,7 @@ impl RenderPresentationHook for FretOverlay {
                     .get(&window.id)
                     .is_some_and(|previous| previous.views.is_empty())
                 {
-                    surface.world_presented.remove(&window.id);
-                    if surface.world_presented.is_empty() {
-                        surface.document.blur_world_input();
-                    }
+                    surface.retire_world_window(window.id);
                 }
             }
             let views = surfaces
@@ -447,19 +464,15 @@ impl RenderPresentationHook for FretOverlay {
                             }
                         )
                 })
-                .flat_map(|present| present.views.iter().copied());
+                .flat_map(|present| present.views.iter().map(|view| view.id));
             PresentedDepthPanels::publish(world, window.id, frame.frame_index(), views);
         }
-        if matches!(self.kind, OverlayKind::Screen) {
-            let mut screen_surfaces = surfaces.values_mut().rev().filter(|surface| {
-                matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
-                    && surface
-                        .presented
-                        .is_some_and(|current| current.window == window.id)
-            });
-            let ime = screen_surfaces.find_map(ime_state).unwrap_or_default();
-            set_ime(world, window.id, ime);
-        }
+        let ime = window_ime(
+            &mut surfaces,
+            window.id,
+            window.resolution.scale_factor as f32,
+        );
+        set_ime(world, window.id, ime.unwrap_or_default());
         // Screen hooks run first. Let the world hook settle the cursor after it publishes its views.
         let has_pointer_surface = surfaces.values().any(|surface| match surface.mode {
             UiSurfaceMode::ScreenOverlay { .. } => surface
@@ -486,11 +499,7 @@ impl RenderPresentationHook for FretOverlay {
             .values_mut()
             .filter(|surface| self.kind.owns(surface.mode))
         {
-            if surface.world_presented.remove(&window).is_some()
-                && surface.world_presented.is_empty()
-            {
-                surface.document.blur_world_input();
-            }
+            surface.retire_world_window(window);
             if surface
                 .presented
                 .is_some_and(|previous| previous.window == window)
@@ -533,6 +542,7 @@ impl OverlayKind {
         self,
         surfaces: &BTreeMap<UiId, Surface>,
         view: Option<&ExtractedView>,
+        view_layers: RenderLayers,
         order: &mut Vec<PanelOrder>,
     ) {
         order.clear();
@@ -543,7 +553,7 @@ impl OverlayKind {
         });
         for (&ui, surface) in surfaces
             .iter()
-            .filter(|(_, surface)| self.owns(surface.mode))
+            .filter(|(_, surface)| self.owns(surface.mode) && surface.world.visible)
         {
             let (depth_test, distance) = match surface.mode {
                 UiSurfaceMode::WorldSpace3d {
@@ -551,6 +561,13 @@ impl OverlayKind {
                     depth_test,
                     ..
                 } => {
+                    if surface
+                        .world
+                        .layers
+                        .is_some_and(|layers| !layers.intersects(view_layers))
+                    {
+                        continue;
+                    }
                     let Some(plane) = near_plane else { continue };
                     (depth_test, plane.dot(transform.w_axis.as_dvec4()))
                 }
@@ -564,6 +581,8 @@ impl OverlayKind {
         }
         if matches!(self, Self::World) {
             order.sort_unstable_by(|a, b| b.front_to_back(a));
+        } else {
+            order.sort_unstable_by_key(|entry| surfaces[&entry.ui].overlay_order(entry.ui));
         }
     }
 
@@ -665,6 +684,16 @@ impl OverlayKind {
     }
 }
 
+impl DrawSurface {
+    fn metrics(&self, safe_area: UiSafeAreaMode) -> ViewportMetrics {
+        let mut metrics = ViewportMetrics::new(self.surface.logical_size().into());
+        if safe_area == UiSafeAreaMode::ApplyInsets {
+            metrics.safe_area = logical_safe_area(self.safe_area, self.surface.scale_factor());
+        }
+        metrics
+    }
+}
+
 fn front_facing(world_to_clip: Mat4, transform: Mat4) -> bool {
     let clip = world_to_clip * transform;
     let xyw = |column: Vec4| Vec3::new(column.x, column.y, column.w);
@@ -685,7 +714,37 @@ fn logical_safe_area(insets: WindowSafeAreaInsets, scale: f32) -> Edges<f32> {
     }
 }
 
-pub(crate) fn ime_state(surface: &mut Surface) -> Option<(WindowImeState, WindowImeClient)> {
+pub(crate) fn window_ime(
+    surfaces: &mut BTreeMap<UiId, Surface>,
+    window: WindowId,
+    scale: f32,
+) -> Option<(WindowImeState, WindowImeClient)> {
+    let world = surfaces.iter().rev().find_map(|(&id, surface)| {
+        (surface.document.tree().focused().is_some() && surface.world_focus_view(window).is_some())
+            .then_some(id)
+    });
+    let id = world.or_else(|| {
+        surfaces
+            .iter()
+            .filter(|(_, surface)| {
+                matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
+                    && (surface.screen_owner == Some(window)
+                        || surface
+                            .route_owner
+                            .is_some_and(|(owner, _)| owner == window))
+                    && surface.document.tree().focused().is_some()
+            })
+            .max_by_key(|(id, surface)| surface.overlay_order(**id))
+            .map(|(&id, _)| id)
+    })?;
+    ime_state(surfaces.get_mut(&id)?, window, scale)
+}
+
+fn ime_state(
+    surface: &mut Surface,
+    window: WindowId,
+    scale: f32,
+) -> Option<(WindowImeState, WindowImeClient)> {
     let query = surface.document.ime_query()?;
     let tree = surface.document.tree().id();
     if !surface
@@ -695,10 +754,19 @@ pub(crate) fn ime_state(surface: &mut Surface) -> Option<(WindowImeState, Window
         surface.ime_client = Some((tree, query.node, WindowImeClient::allocate()));
     }
     let area = query.cursor_area;
-    let candidate_rect = [area.x, area.y, area.width, area.height]
-        .into_iter()
-        .all(f32::is_finite)
-        .then(|| WindowImeRect::new([area.x, area.y], [area.width, area.height]));
+    let candidate_rect = if let Some(view) = surface.world_focus_view(window) {
+        project_ime_rect(
+            view,
+            surface.world_presented.get(&window)?.mode,
+            area,
+            scale,
+        )
+    } else {
+        [area.x, area.y, area.width, area.height]
+            .into_iter()
+            .all(f32::is_finite)
+            .then(|| WindowImeRect::new([area.x, area.y], [area.width, area.height]))
+    };
     Some((
         WindowImeState {
             enabled: true,
@@ -708,12 +776,50 @@ pub(crate) fn ime_state(surface: &mut Surface) -> Option<(WindowImeState, Window
     ))
 }
 
+fn project_ime_rect(
+    view: &ExtractedView,
+    mode: UiSurfaceMode,
+    area: fret_render::Rect,
+    scale: f32,
+) -> Option<WindowImeRect> {
+    let UiSurfaceMode::WorldSpace3d {
+        transform,
+        size_meters,
+        resolution,
+        ..
+    } = mode
+    else {
+        return None;
+    };
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let extent = Vec2::new(resolution.width as f32, resolution.height as f32);
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    for x in [area.x, area.x + area.width] {
+        for y in [area.y, area.y + area.height] {
+            let local = (Vec2::new(x, y) / extent - Vec2::splat(0.5)) * size_meters;
+            let world = transform.transform_point3(Vec3::new(local.x, -local.y, 0.0));
+            let point = view.world_to_viewport_3d(world)?.truncate() / scale;
+            min = min.min(point);
+            max = max.max(point);
+        }
+    }
+    Some(WindowImeRect::new(min.to_array(), (max - min).to_array()))
+}
+
 fn set_ime(world: &mut World, id: WindowId, (ime, client): (WindowImeState, WindowImeClient)) {
-    if let Some((_, mut current, mut current_client)) = world
+    if let Some((window, mut current, mut current_client)) = world
         .query::<(&Window, &mut WindowImeState, &mut WindowImeClient)>()
         .iter_mut(world)
         .find(|(window, ..)| window.id == id)
     {
+        let (ime, client) = if window.focused {
+            (ime, client)
+        } else {
+            Default::default()
+        };
         current.set_if_neq(ime);
         current_client.set_if_neq(client);
     }

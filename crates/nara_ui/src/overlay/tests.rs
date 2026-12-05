@@ -81,6 +81,69 @@ fn document() -> UiDocument {
     .unwrap()
 }
 
+#[test]
+fn screen_draws_low_z_first_and_breaks_ties_by_mount_order() {
+    let mut ui = Ui::default();
+    let mode = UiSurfaceMode::ScreenOverlay {
+        target: RenderTarget::PrimaryWindow,
+    };
+    let top = ui.mount(document(), mode);
+    let first_tie = ui.mount(document(), mode);
+    let second_tie = ui.mount(document(), mode);
+    let bottom = ui.mount(document(), mode);
+    assert!(ui.set_overlay_z_order(top, 5));
+    assert!(ui.set_overlay_z_order(bottom, -5));
+    let mut order = Vec::new();
+    OverlayKind::Screen.draw_order(
+        &ui.surfaces.borrow(),
+        None,
+        RenderLayers::DEFAULT,
+        &mut order,
+    );
+    assert_eq!(
+        order.iter().map(|entry| entry.ui).collect::<Vec<_>>(),
+        [bottom, first_tie, second_tie, top]
+    );
+}
+
+#[test]
+fn safe_area_mode_changes_the_root_insets_in_logical_pixels() {
+    let target = RenderTarget::PrimaryWindow;
+    let mut ui = Ui::default();
+    let id = ui.mount(document(), UiSurfaceMode::ScreenOverlay { target });
+    let draw = DrawSurface {
+        surface: UiSurface::ScreenOverlay {
+            width: 180.0,
+            height: 120.0,
+            scale_factor: 2.0,
+        },
+        safe_area: WindowSafeAreaInsets {
+            left: 24.0,
+            top: 16.0,
+            right: 4.0,
+            bottom: 6.0,
+        },
+        view: None,
+        depth: false,
+    };
+    let check = |ui: &Ui, expected| {
+        let mut surfaces = ui.surfaces.borrow_mut();
+        let surface = surfaces.get_mut(&id).unwrap();
+        surface
+            .document
+            .prepare_surface(draw.metrics(surface.safe_area_mode), draw.surface, 0.0)
+            .unwrap();
+        let child = surface.document.tree().children(surface.document.root())[0];
+        let bounds = surface.document.tree().bounds(child).unwrap();
+        assert_eq!([bounds.x, bounds.y], expected);
+    };
+    check(&ui, [12.0, 8.0]);
+    assert!(ui.set_safe_area_mode(id, UiSafeAreaMode::IgnoreInsets));
+    check(&ui, [0.0, 0.0]);
+    assert!(ui.set_safe_area_mode(id, UiSafeAreaMode::ApplyInsets));
+    check(&ui, [12.0, 8.0]);
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -112,10 +175,15 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
         assert_eq!(gpu.adapter().get_info().backend, backend);
     }
     let window = Window {
-        resolution: WindowResolution::new(160, 80),
+        resolution: WindowResolution::new(320, 160).with_safe_area_insets(WindowSafeAreaInsets {
+            left: 32.0,
+            top: 24.0,
+            right: 16.0,
+            bottom: 12.0,
+        }),
         ..Default::default()
     };
-    let extent = Extent2d::new(160, 80).unwrap();
+    let extent = Extent2d::new(320, 160).unwrap();
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let color = gpu.device().create_texture(&wgpu::TextureDescriptor {
         label: Some("Fret overlay test color"),
@@ -128,7 +196,7 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let color_view = color.create_view(&Default::default());
@@ -136,7 +204,11 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
     let panel = ui.mount(
         UiDocument::new(
             crate::parse_blueprint(
-                r##"template Hud { text value="Fret" color="#ffffff" width=96 height=32; }"##,
+                r##"template Hud {
+                    box bg="#38a889" width=224 height=96 padding=16 {
+                        text value="World UI" color="#ffffff" font-size=22 width=180 height=42;
+                    }
+                }"##,
             )
             .unwrap(),
             "Hud",
@@ -146,6 +218,19 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
             target: RenderTarget::PrimaryWindow,
         },
     );
+    let background = ui.mount(
+        UiDocument::new(
+            crate::parse_blueprint(r##"template Hud { box bg="#243759" width=320 height=160; }"##)
+                .unwrap(),
+            "Hud",
+        )
+        .unwrap(),
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+    );
+    assert!(ui.set_safe_area_mode(background, UiSafeAreaMode::IgnoreInsets));
+    assert!(ui.set_overlay_z_order(panel, 1));
     let mut renderer = Renderer::new(gpu.clone());
     ui.install_overlays(renderer.passes_mut()).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
@@ -196,6 +281,72 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
             assert_eq!((work.new_buffers, work.new_textures), (0, 0));
         }
     }
+    let pixels = readback(&gpu, &color, extent);
+    let pixel = |x: u32, y: u32| {
+        let index = (y * extent.width + x) as usize * 4;
+        &pixels[index..index + 4]
+    };
+    assert_eq!(pixel(4, 4), &[0x24, 0x37, 0x59, 0xff]);
+    assert_eq!(pixel(52, 102), &[0x38, 0xa8, 0x89, 0xff]);
+    assert_eq!(pixel(272, 120), &[0x24, 0x37, 0x59, 0xff]);
+    if let Some(path) = std::env::var_os("NARA_UI_CAPTURE_PPM") {
+        use std::io::Write;
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        writeln!(file, "P6\n{} {}\n255", extent.width, extent.height).unwrap();
+        for rgba in pixels.chunks_exact(4) {
+            file.write_all(&rgba[..3]).unwrap();
+        }
+        file.flush().unwrap();
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn readback(
+    gpu: &nara_render_core::gpu::GpuContext,
+    texture: &wgpu::Texture,
+    extent: Extent2d,
+) -> Vec<u8> {
+    let row_bytes = extent.width * 4;
+    let stride = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let device = gpu.device();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Fret overlay readback"),
+        size: u64::from(stride) * u64::from(extent.height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    let submitted = gpu.queue().submit([encoder.finish()]);
+    let (send, receive) = std::sync::mpsc::channel();
+    buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+        let _ = send.send(result);
+    });
+    let timeout = std::time::Duration::from_secs(5);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submitted),
+            timeout: Some(timeout),
+        })
+        .unwrap();
+    receive.recv_timeout(timeout).unwrap().unwrap();
+    buffer
+        .get_mapped_range(..)
+        .unwrap()
+        .chunks_exact(stride as usize)
+        .flat_map(|row| row[..row_bytes as usize].iter().copied())
+        .collect()
 }
 
 fn at(center: Vec3, tested: bool) -> UiSurfaceMode {
@@ -221,10 +372,54 @@ fn draw_order_uses_view_depth_then_mount_order_with_overlays_on_top() {
         nara_core::camera::rh::proj::directx::perspective_infinite_reverse(1.0, 1.0, 0.1),
         nara_core::camera::rh::proj::directx::orthographic(-50.0, 50.0, -50.0, 50.0, 10.0, 0.1),
     ] {
-        OverlayKind::World.draw_order(&ui.surfaces.borrow(), Some(&view(projection)), &mut order);
+        OverlayKind::World.draw_order(
+            &ui.surfaces.borrow(),
+            Some(&view(projection)),
+            RenderLayers::DEFAULT,
+            &mut order,
+        );
         assert_eq!(
             order.iter().map(|entry| entry.ui).collect::<Vec<_>>(),
             [far, near, tie, overlay_far, overlay_near]
+        );
+    }
+}
+
+#[test]
+fn world_draw_order_respects_visibility_and_camera_layers() {
+    let mut ui = Ui::default();
+    let usual = ui.mount(document(), panel(Mat4::IDENTITY));
+    let private = ui.mount(document(), panel(Mat4::IDENTITY));
+    let hidden = ui.mount(document(), panel(Mat4::IDENTITY));
+    for (id, visible, layers) in [
+        (usual, true, RenderLayers::DEFAULT),
+        (private, true, RenderLayers::layer(3)),
+        (hidden, false, RenderLayers::ALL),
+    ] {
+        ui.sync_world_surface(
+            id,
+            panel(Mat4::IDENTITY),
+            crate::world_ui::WorldSurfaceSettings {
+                visible,
+                interactive: true,
+                layers: Some(layers),
+            },
+        );
+    }
+    let mut order = Vec::new();
+    for (camera, expected) in [
+        (RenderLayers::DEFAULT, usual),
+        (RenderLayers::layer(3), private),
+    ] {
+        OverlayKind::World.draw_order(
+            &ui.surfaces.borrow(),
+            Some(&view(Mat4::IDENTITY)),
+            camera,
+            &mut order,
+        );
+        assert_eq!(
+            order.iter().map(|entry| entry.ui).collect::<Vec<_>>(),
+            [expected]
         );
     }
 }
@@ -251,7 +446,7 @@ fn invalidating_one_window_preserves_focus_until_the_last_presentation_is_gone()
                 frame_index: 1,
                 layout_revision: surface.document.prepared_revision(),
                 mode,
-                views: vec![RenderViewId::try_acquire().unwrap()],
+                views: vec![view(Mat4::IDENTITY)],
             },
         );
     }

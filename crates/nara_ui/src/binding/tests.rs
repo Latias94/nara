@@ -316,6 +316,54 @@ fn component_binding_targets_one_entity_and_rejects_duplicate_paths() {
     assert!(!app.world().get::<Dial>(other).unwrap().0);
 }
 
+#[test]
+fn rebinding_projects_unchanged_targets_and_commits_only_to_the_selected_entity() {
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    let world = app.world_mut().unwrap();
+    let original = world.spawn(Dial(true)).id();
+    let selected = world.spawn(Dial(false)).id();
+    app.bind_ui_component::<Dial>(ui, original, "selected")
+        .unwrap();
+    declare_path(&mut app, ui, "expanded", PathOrigin::Local);
+    let root = app.world().non_send::<Ui>().document(ui).unwrap().root();
+    let field = "selected.enabled";
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(value(&app, ui, field), true.encode());
+
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .non_send_mut::<Ui>()
+            .set_bound_entity(ui, Some(selected))
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(value(&app, ui, field), false.encode());
+    let commit = edit_event(&app, ui, field, EditPhase::Commit, UiValue::Bool(true));
+    app.world_mut().unwrap().write_message(commit).unwrap();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    assert!(app.world().get::<Dial>(selected).unwrap().0);
+
+    let commit = edit_event(&app, ui, field, EditPhase::Commit, UiValue::Bool(false));
+    app.world_mut().unwrap().write_message(commit).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(!app.world().get::<Dial>(selected).unwrap().0);
+    assert!(app.world().get::<Dial>(original).unwrap().0);
+
+    let commit = edit_event(&app, ui, field, EditPhase::Commit, UiValue::Bool(true));
+    let world = app.world_mut().unwrap();
+    assert!(world.non_send_mut::<Ui>().set_bound_entity(ui, None));
+    world.write_message(commit).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(value(&app, ui, field), Some(UiValue::Null));
+    assert_eq!(value(&app, ui, "expanded"), 2_i32.encode());
+    assert!(!app.world().get::<Dial>(selected).unwrap().0);
+    assert_eq!(
+        app.world().non_send::<Ui>().document(ui).unwrap().root(),
+        root
+    );
+}
+
 #[derive(Resource)]
 struct Rows(Arc<[UiValue]>);
 

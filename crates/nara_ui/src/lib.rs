@@ -27,12 +27,12 @@ mod native_ui;
 mod overlay;
 #[cfg(feature = "runtime")]
 mod surface;
+#[cfg(feature = "runtime")]
+mod world_ui;
 
 #[cfg(feature = "debug-hud")]
 pub use debug_hud::UiDebugHudPlugin;
 pub use font::{FontFace, FontFaceError, FontFaceId, MAX_FONT_CONTAINER_BYTES};
-#[cfg(feature = "wgpu")]
-pub use native_ui::{SCREEN_UI_PASS, UiCueEvent, UiInputSeat, UiSounds, WORLD_UI_PASS};
 #[cfg(feature = "fret-assets")]
 pub use {
     bundle::{FretBundleParseError, load_fret_blueprint},
@@ -45,6 +45,17 @@ pub use {
     fret_core::{self as core, UiAction as FretAction},
     fret_plugin::{UI_PLUGIN_ID, UiPlugin},
     fret_render as render, fret_widgets as widgets,
-    mounted_asset::{UiAssetError, mount_ui_asset},
-    surface::{Ui, UiActionEvent, UiFrameWork, UiId, UiPresentation, UiSurfaceMode},
+    mounted_asset::{UiAssetError, UiDocumentAsset, mount_ui_asset},
+    surface::{
+        Ui, UiActionEvent, UiFrameWork, UiId, UiPresentation, UiSafeAreaMode, UiSurfaceMode,
+    },
+    world_ui::{WorldUi3d, WorldUiBillboard, WorldUiSource},
+};
+#[cfg(feature = "wgpu")]
+pub use {
+    input_route::UiNavigationRepeatSettings,
+    native_ui::{
+        SCREEN_UI_PASS, UiCueEvent, UiInputSeat, UiInputSeats, UiPointerState, UiSounds,
+        WORLD_UI_PASS,
+    },
 };

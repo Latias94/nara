@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use fret_core::{InputResponse, NodeId, PseudoState, UiTree, layout::ViewportMetrics};
+use fret_core::{InputResponse, NodeId, PseudoState, UiTree, Utf16Range, layout::ViewportMetrics};
 use fret_data::{DataStore, UiValue, parse_blueprint};
 use nara_app::{App, RuntimeInstance};
 use nara_asset::AssetPlugin;
@@ -8,8 +8,10 @@ use nara_core::{Mat4, Ray3d, Vec3};
 use nara_ecs::IntoScheduleConfigs;
 use nara_ecs::bevy_ecs::message::Messages;
 use nara_input::{
+    AxisValue,
     ButtonTransitionPhase::{Pressed, Released},
-    InputEdge, InputPlugin, InputWindowId, MouseButton,
+    GamepadAxis, GamepadButton, GamepadInputKind, ImeEventKind, InputEdge, InputPlugin,
+    InputWindowId, KeyCode, KeyboardContext, MouseButton,
 };
 use nara_render_core::{
     Color, Extent2d, ExtractedView, ExtractedViews, RenderTarget, ViewLoadOp, ViewMapping3d,
@@ -19,7 +21,8 @@ use nara_render_core::{
 use nara_window::WindowResolution;
 
 use crate::{
-    UiActionEvent, UiDocument, UiFrameWork, UiPlugin, UiPresentation, surface::WorldUiPresentation,
+    UiActionEvent, UiDocument, UiFrameWork, UiInputSeat, UiPlugin, UiPresentation,
+    surface::WorldUiPresentation,
 };
 
 use super::*;
@@ -29,6 +32,7 @@ struct Fixture {
     camera: nara_ecs::Entity,
     view: RenderViewId,
     window: Window,
+    window_entity: nara_ecs::Entity,
 }
 
 impl Fixture {
@@ -49,7 +53,7 @@ impl Fixture {
             ..Default::default()
         };
         let world = app.world_mut().unwrap();
-        world.spawn(window.clone());
+        let window_entity = world.spawn(window.clone()).id();
         let camera = world.spawn_empty().id();
         let view = RenderViewId::try_acquire().unwrap();
         let mut views = ExtractedViews::default();
@@ -88,6 +92,7 @@ impl Fixture {
             camera,
             view,
             window,
+            window_entity,
         }
     }
 
@@ -132,7 +137,15 @@ impl Fixture {
                     frame_index: 1,
                     layout_revision: revision,
                     mode,
-                    views: vec![view],
+                    views: vec![ExtractedView {
+                        id: view,
+                        camera_entity: self.camera,
+                        target: RenderTarget::PrimaryWindow,
+                        viewport: ViewportRect::new(0, 0, 100, 100).unwrap(),
+                        mapping: ViewMapping3d::new(Mat4::IDENTITY).unwrap().into(),
+                        order: 0,
+                        load: ViewLoadOp::Load,
+                    }],
                 },
             );
         }
@@ -144,20 +157,42 @@ impl Fixture {
     }
 
     fn send(&mut self, kinds: impl IntoIterator<Item = InputEdgeKind>, exact: bool) -> Vec<String> {
+        self.send_to(InputSeatId::PRIMARY, kinds, exact, 16)
+    }
+
+    fn send_to(
+        &mut self,
+        seat: InputSeatId,
+        kinds: impl IntoIterator<Item = InputEdgeKind>,
+        exact: bool,
+        millis: u64,
+    ) -> Vec<String> {
         let window = InputWindowId::new(self.window.id.get());
         let edges = kinds
             .into_iter()
-            .map(|kind| InputEdge::new(window, InputSeatId::PRIMARY, kind));
+            .map(|kind| InputEdge::new(window, seat, kind));
+        self.drive(edges, exact, millis)
+            .into_iter()
+            .filter_map(|event| event.name)
+            .collect()
+    }
+
+    fn drive(
+        &mut self,
+        edges: impl IntoIterator<Item = InputEdge>,
+        exact: bool,
+        millis: u64,
+    ) -> Vec<UiActionEvent> {
         self.app
             .world_mut()
             .unwrap()
             .resource_mut::<Messages<InputEdge>>()
             .write_batch(edges);
         if exact {
-            self.app.step_fixed(Duration::from_millis(16)).unwrap();
+            self.app.step_fixed(Duration::from_millis(millis)).unwrap();
         } else {
             self.app
-                .update_with_delta(Duration::from_millis(16))
+                .update_with_delta(Duration::from_millis(millis))
                 .unwrap();
         }
         self.app
@@ -165,8 +200,19 @@ impl Fixture {
             .unwrap()
             .resource_mut::<Messages<UiActionEvent>>()
             .drain()
-            .filter_map(|event| event.name)
             .collect()
+    }
+
+    fn tick(&mut self, millis: u64) {
+        self.drive([], false, millis);
+    }
+
+    fn focused_key(&self, id: UiId, seat: InputSeatId) -> Option<String> {
+        let doc = self.app.world().non_send::<Ui>().document(id).unwrap();
+        doc.tree()
+            .focused_for_seat(SeatId(seat.get()))
+            .and_then(|node| doc.tree().key(node))
+            .map(str::to_owned)
     }
 
     fn assert_focus(&self, ui: UiId, focused: bool) {
@@ -757,6 +803,397 @@ fn primary_press_moves_focus_between_world_panels_and_clears_it_on_scene_and_hud
     );
     assert_eq!(fixture.click(false), ["hud"]);
     fixture.assert_focus(left, false);
+}
+
+#[test]
+fn hud_and_world_focus_changes_preserve_input_order_within_one_batch() {
+    let mut fixture = Fixture::new();
+    let world = fixture.mount("world", panel(0.5, true), fixture.view);
+    let hud = fixture.mount_source(
+        r#"template Hud { button width=45 height=100 on-click="hud"; }"#,
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+        fixture.view,
+    );
+    let hud_point = Vec2::new(25.0, 50.0);
+    let world_point = Vec2::new(75.0, 50.0);
+    let actions = fixture.send(
+        click_at(world_point).into_iter().chain(click_at(hud_point)),
+        false,
+    );
+    assert_eq!(actions, ["world", "hud"]);
+    fixture.assert_focus(world, false);
+    fixture.assert_focus(hud, true);
+
+    let activate = || [key(KeyCode::Enter, Pressed), key(KeyCode::Enter, Released)];
+    let actions = fixture.send(
+        activate()
+            .into_iter()
+            .chain(click_at(world_point))
+            .chain(activate())
+            .chain(click_at(hud_point))
+            .chain(activate()),
+        true,
+    );
+    assert_eq!(actions, ["hud", "world", "world", "hud", "hud"]);
+    fixture.assert_focus(world, false);
+    fixture.assert_focus(hud, true);
+}
+
+#[test]
+fn text_before_a_second_hud_click_stays_in_the_first_field() {
+    let mut fixture = Fixture::new();
+    let hud = fixture.mount_source(
+        r#"extern "first" "string"
+        extern "second" "string"
+        template Hud {
+            box width=100 height=100 flex-direction=column {
+                text-input id=first width=100 height=35 bind:value="{first}";
+                text-input id=second width=100 height=35 bind:value="{second}";
+            }
+        }"#,
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+        fixture.view,
+    );
+    let first = Vec2::new(20.0, 12.0);
+    let second = Vec2::new(20.0, 46.0);
+    fixture.send(click_at(first), false);
+    fixture.send(
+        [InputEdgeKind::Text("甲".into())]
+            .into_iter()
+            .chain(click_at(second))
+            .chain([InputEdgeKind::Text("乙".into())]),
+        true,
+    );
+
+    let doc = fixture.app.world().non_send::<Ui>().document(hud).unwrap();
+    let container = doc.tree().children(doc.root())[0];
+    let fields = doc.tree().children(container);
+    for (field, text) in fields.iter().zip(["甲", "乙"]) {
+        assert_eq!(
+            doc.tree()
+                .text_for_range_utf16(*field, Utf16Range::new(0, 1)),
+            Some(text)
+        );
+    }
+}
+
+#[test]
+fn keyboard_and_gamepad_activate_the_focused_world_panel() {
+    let mut fixture = Fixture::new();
+    let panel = fixture.mount("world", panel(0.5, true), fixture.view);
+    assert_eq!(fixture.click(false), ["world"]);
+    fixture.assert_focus(panel, true);
+    assert_eq!(
+        fixture.send(
+            [InputEdgeKind::Key {
+                key: KeyCode::Enter,
+                phase: Pressed,
+            }],
+            true,
+        ),
+        ["world"]
+    );
+    assert_eq!(
+        fixture.send(
+            [InputEdgeKind::Gamepad {
+                gamepad: 4,
+                kind: GamepadInputKind::Button {
+                    button: GamepadButton::South,
+                    phase: Pressed,
+                },
+            }],
+            false,
+        ),
+        ["world"]
+    );
+}
+
+#[test]
+fn world_text_edit_receives_paired_text_preedit_commit_and_backspace_repeat() {
+    let mut fixture = Fixture::new();
+    let id = fixture.mount_source(
+        r#"extern "value" "string"
+        template Hud { text-input id=entry width=100 height=35 bind:value="{value}"; }"#,
+        panel(0.5, true),
+        fixture.view,
+    );
+    let point = Vec2::new(22.0, 12.0);
+    fixture.send(
+        [moved(point), button(MouseButton::Left, Pressed, point)],
+        false,
+    );
+    let state = *fixture.app.world().resource::<UiPointerState>();
+    assert_eq!(state.hovered_ui(), Some(id));
+    assert_eq!(state.focused_ui(), Some(id));
+    assert!(state.is_over_ui() && state.is_capturing_pointer() && state.is_capturing_keyboard());
+    let ime = |fixture: &Fixture| {
+        *fixture
+            .app
+            .world()
+            .get::<WindowImeState>(fixture.window_entity)
+            .unwrap()
+    };
+    assert!(ime(&fixture).enabled && ime(&fixture).candidate_rect.is_some());
+
+    let window = InputWindowId::new(fixture.window.id.get());
+    let edge = |kind| InputEdge::new(window, InputSeatId::PRIMARY, kind);
+    fixture.drive(
+        [
+            edge(button(MouseButton::Left, Released, point)),
+            edge(key(KeyCode::KeyA, Pressed)),
+            edge(InputEdgeKind::Text("abc".into()))
+                .with_keyboard_context(KeyboardContext::TextFromPress(KeyCode::KeyA)),
+            edge(InputEdgeKind::Ime(ImeEventKind::Preedit {
+                text: "中".into(),
+                cursor: Some((3, 3)),
+            })),
+        ],
+        true,
+        16,
+    );
+    let draft = |fixture: &Fixture, range| {
+        let doc = fixture.app.world().non_send::<Ui>().document(id).unwrap();
+        let node = doc.tree().focused().unwrap();
+        (
+            doc.tree()
+                .text_for_range_utf16(node, range)
+                .map(str::to_owned),
+            doc.tree().marked_range_utf16(node),
+        )
+    };
+    assert_eq!(
+        draft(&fixture, Utf16Range::new(0, 4)),
+        (Some("abc中".into()), Some(Utf16Range::new(3, 4)))
+    );
+    fixture.send(
+        [InputEdgeKind::Ime(ImeEventKind::Commit("文".into()))],
+        false,
+    );
+    assert_eq!(
+        draft(&fixture, Utf16Range::new(0, 4)),
+        (Some("abc文".into()), None)
+    );
+    fixture.send([key(KeyCode::Backspace, Pressed)], false);
+    assert_eq!(
+        draft(&fixture, Utf16Range::new(0, 3)).0.as_deref(),
+        Some("abc")
+    );
+    fixture.tick(399);
+    assert_eq!(
+        draft(&fixture, Utf16Range::new(0, 3)).0.as_deref(),
+        Some("abc")
+    );
+    fixture.tick(1);
+    assert_eq!(
+        draft(&fixture, Utf16Range::new(0, 2)).0.as_deref(),
+        Some("ab")
+    );
+    fixture.send([key(KeyCode::Backspace, Released)], true);
+    fixture.send(
+        [InputEdgeKind::Window(InputWindowEvent::Focused(false))],
+        false,
+    );
+    let state = *fixture.app.world().resource::<UiPointerState>();
+    assert_eq!(state.focused_ui(), None);
+    assert!(!state.is_over_ui() && !state.is_capturing_pointer() && !state.is_capturing_keyboard());
+    assert!(!ime(&fixture).enabled);
+}
+
+fn key(key: KeyCode, phase: ButtonTransitionPhase) -> InputEdgeKind {
+    InputEdgeKind::Key { key, phase }
+}
+
+fn pad(button: GamepadButton, phase: ButtonTransitionPhase) -> InputEdgeKind {
+    InputEdgeKind::Gamepad {
+        gamepad: 4,
+        kind: GamepadInputKind::Button { button, phase },
+    }
+}
+
+fn stick(axis: GamepadAxis, value: f32) -> InputEdgeKind {
+    InputEdgeKind::Gamepad {
+        gamepad: 4,
+        kind: GamepadInputKind::Axis {
+            axis,
+            value: AxisValue::new(value).unwrap(),
+        },
+    }
+}
+
+const MENU: &str = r#"
+template Hud {
+    box width=100 height=100 flex-direction=column {
+        button id=one width=100 height=20 on-click="one"
+        button id=two width=100 height=20 on-click="two"
+        button id=three width=100 height=20 on-click="three"
+        button id=four width=100 height=20 on-click="four"
+    }
+}
+"#;
+
+#[test]
+fn arrows_and_dpad_repeat_on_real_time_until_released() {
+    let mut fixture = Fixture::new();
+    let screen = UiSurfaceMode::ScreenOverlay {
+        target: RenderTarget::PrimaryWindow,
+    };
+    let id = fixture.mount_source(MENU, screen, fixture.view);
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .insert_resource(UiNavigationRepeatSettings {
+            initial_delay: Duration::from_millis(45),
+            repeat_interval: Duration::from_millis(20),
+        });
+    fixture.send(click_at(Vec2::new(25.0, 10.0)), false);
+    let assert_focus = |fixture: &Fixture, target| {
+        assert_eq!(
+            fixture.focused_key(id, InputSeatId::PRIMARY).as_deref(),
+            Some(target)
+        );
+    };
+    assert_focus(&fixture, "one");
+    fixture.send([key(KeyCode::ArrowDown, Pressed)], false);
+    assert_focus(&fixture, "two");
+    fixture.tick(44);
+    assert_focus(&fixture, "two");
+    fixture.tick(1);
+    assert_focus(&fixture, "three");
+    fixture.tick(19);
+    assert_focus(&fixture, "three");
+    fixture.tick(1);
+    assert_focus(&fixture, "four");
+    fixture.send(
+        [
+            key(KeyCode::ArrowDown, Released),
+            pad(GamepadButton::DPadUp, Pressed),
+        ],
+        true,
+    );
+    assert_focus(&fixture, "three");
+    fixture.tick(45);
+    assert_focus(&fixture, "two");
+    fixture.send([pad(GamepadButton::DPadUp, Released)], false);
+    fixture.tick(100);
+    assert_focus(&fixture, "two");
+}
+
+#[test]
+fn left_stick_uses_hysteresis_and_shoulders_follow_tab_order() {
+    use GamepadAxis::LeftStickY;
+
+    let mut fixture = Fixture::new();
+    let id = fixture.mount_source(MENU, panel(0.5, false), fixture.view);
+    fixture.send(click_at(Vec2::new(25.0, 10.0)), false);
+    let focus = |fixture: &Fixture| fixture.focused_key(id, InputSeatId::PRIMARY).unwrap();
+    fixture.send([stick(LeftStickY, -0.49)], true);
+    assert_eq!(focus(&fixture), "one");
+    fixture.send([stick(LeftStickY, -0.8)], true);
+    assert_eq!(focus(&fixture), "two");
+    fixture.send([stick(LeftStickY, -0.48), stick(LeftStickY, -0.58)], false);
+    assert_eq!(focus(&fixture), "two");
+    fixture.tick(400);
+    assert_eq!(focus(&fixture), "three");
+    fixture.send([stick(LeftStickY, -0.3)], false);
+    fixture.tick(100);
+    assert_eq!(focus(&fixture), "three");
+    fixture.send([pad(GamepadButton::RightShoulder, Pressed)], false);
+    assert_eq!(focus(&fixture), "four");
+    fixture.send([pad(GamepadButton::LeftShoulder, Pressed)], true);
+    assert_eq!(focus(&fixture), "three");
+}
+
+#[test]
+fn active_seats_route_to_independent_world_and_screen_menus() {
+    let mut fixture = Fixture::new();
+    let world = fixture.mount_source(MENU, panel(0.5, false), fixture.view);
+    let screen = fixture.mount_source(
+        MENU,
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+        fixture.view,
+    );
+    let first = InputSeatId::PRIMARY;
+    let second = InputSeatId::new(2);
+    let mut seats = UiInputSeats::new([first, second]);
+    assert!(seats.set_target(first, Some(screen)));
+    assert!(seats.set_target(second, Some(world)));
+    fixture.app.world_mut().unwrap().insert_resource(seats);
+
+    for (id, seat) in [(screen, first), (world, second)] {
+        fixture.send_to(
+            seat,
+            [
+                pad(GamepadButton::DPadDown, Pressed),
+                pad(GamepadButton::DPadDown, Released),
+            ],
+            false,
+            16,
+        );
+        assert_eq!(fixture.focused_key(id, seat).as_deref(), Some("one"));
+    }
+    fixture.send_to(
+        second,
+        [pad(GamepadButton::RightShoulder, Pressed)],
+        true,
+        16,
+    );
+    assert_eq!(fixture.focused_key(world, second).as_deref(), Some("two"));
+    assert_eq!(fixture.focused_key(screen, first).as_deref(), Some("one"));
+    assert_eq!(
+        fixture.send_to(second, [pad(GamepadButton::South, Pressed)], false, 16),
+        ["two"]
+    );
+    assert_eq!(
+        fixture.send_to(first, [pad(GamepadButton::South, Pressed)], false, 16),
+        ["one"]
+    );
+    assert!(
+        fixture
+            .send_to(
+                InputSeatId::new(99),
+                [pad(GamepadButton::South, Pressed)],
+                false,
+                16
+            )
+            .is_empty()
+    );
+}
+
+#[test]
+fn pointer_hits_follow_overlay_z_order_with_ui_id_ties() {
+    let mut fixture = Fixture::new();
+    let mode = UiSurfaceMode::ScreenOverlay {
+        target: RenderTarget::PrimaryWindow,
+    };
+    let lower = fixture.mount("earlier", mode, fixture.view);
+    let higher = fixture.mount("later", mode, fixture.view);
+    assert_eq!(fixture.click(false), ["later"]);
+    assert_eq!(
+        fixture
+            .app
+            .world()
+            .resource::<UiPointerState>()
+            .hovered_ui(),
+        Some(higher)
+    );
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        assert_eq!(ui.overlay_z_order(lower), 0);
+        assert!(ui.set_overlay_z_order(lower, 4));
+    }
+    assert_eq!(fixture.click(true), ["earlier"]);
+    let state = *fixture.app.world().resource::<UiPointerState>();
+    assert_eq!(state.hovered_ui(), Some(lower));
+    assert_eq!(state.focused_ui(), Some(lower));
+    assert!(state.is_over_ui());
+    assert!(!state.is_capturing_pointer());
 }
 
 #[test]

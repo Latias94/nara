@@ -135,6 +135,88 @@ impl UiDocument {
         self.tree.set_focus(node);
     }
 
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn clear_input_focus(&mut self) {
+        let seats = self
+            .tree
+            .focused_seats()
+            .map(|(seat, _)| seat)
+            .collect::<Vec<_>>();
+        for seat in seats {
+            self.tree.clear_focus_for_seat(seat);
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn clear_seat_focus(&mut self, seat: SeatId) {
+        self.tree.clear_focus_for_seat(seat);
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn page_gamepad_focus(&mut self, seat: SeatId, backwards: bool) -> InputResponse {
+        use fret_core::behaviors::{FocusDirection, FocusStep, Interaction, RovingFocus};
+
+        let root = self.root();
+        let mut pending: Vec<_> = self
+            .tree
+            .surface_layers(root)
+            .map(|layer| layer.root)
+            .collect();
+        pending.push(root);
+        let mut candidates = Vec::new();
+        while let Some(node) = pending.pop() {
+            if !self.tree.eligibility(node).is_focus_eligible() {
+                continue;
+            }
+            pending.extend(
+                self.tree
+                    .children(node)
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&child| !self.tree.layers().is_layer_root(child)),
+            );
+            if let Some(style) = self.tree.style(node)
+                && style.tab_index.map_or(style.focusable, |index| index >= 0)
+                && self
+                    .tree
+                    .can_interact_for_seat(root, seat, node, Interaction::Focus)
+            {
+                candidates.push((
+                    style
+                        .tab_index
+                        .filter(|&index| index > 0)
+                        .unwrap_or(i32::MAX),
+                    node,
+                ));
+            }
+        }
+        candidates.sort_by_key(|(index, _)| *index);
+        let current = self.tree.focused_for_seat(seat);
+        let target = RovingFocus::step_index(
+            candidates.len(),
+            candidates
+                .iter()
+                .position(|(_, node)| Some(*node) == current),
+            FocusStep {
+                direction: if backwards {
+                    FocusDirection::Backward
+                } else {
+                    FocusDirection::Forward
+                },
+                wrap: false,
+            },
+        )
+        .map(|index| candidates[index].1);
+        let consumed =
+            target.is_some_and(|node| self.tree.navigate_focus_for_seat(root, seat, node));
+        InputResponse {
+            consumed,
+            target,
+            ..Default::default()
+        }
+    }
+
     /// Registers a validated game font as a sans-serif fallback or named family.
     pub fn register_font_face(&mut self, font: &crate::FontFace) {
         self.register_font(Blob::new(font.shared_bytes()));

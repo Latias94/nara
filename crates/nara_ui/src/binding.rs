@@ -9,7 +9,7 @@ use nara_app::{
     FrameIntentSet, PluginError, RealTime,
 };
 use nara_ecs::{
-    Commands, Component, DetectChanges, DetectChangesMut, Entity, IntoScheduleConfigs, Mut,
+    Commands, Component, DetectChanges, DetectChangesMut, Entity, IntoScheduleConfigs, Local, Mut,
     NonSend, NonSendMut, Query, Ref, Res, ResMut, Resource, SystemSet, World,
     bevy_ecs::{
         self,
@@ -311,7 +311,7 @@ impl UiBindingAppExt for App {
                 publish(host, ui, &projection_fields, &*source);
             }
         };
-        install(self, ui, fields, project, |world, field, commit| {
+        install(self, ui, fields, project, |world, _, field, commit| {
             apply(
                 world
                     .get_resource_mut::<R>()
@@ -330,22 +330,42 @@ impl UiBindingAppExt for App {
     ) -> Result<&mut Self, PluginError> {
         let fields = binding_fields(prefix, C::FIELDS)?;
         let projection_fields = Arc::clone(&fields);
-        let project = move |host: Option<NonSendMut<Ui>>, sources: Query<Ref<C>>| {
-            if let Ok(source) = sources.get(entity)
-                && source.is_changed()
-            {
-                publish(host, ui, &projection_fields, &*source);
-            }
-        };
-        install(self, ui, fields, project, move |world, field, commit| {
-            apply(
-                world
-                    .get_mut::<C>(entity)
-                    .ok_or(UiCommitError::MissingSource)?,
-                field,
-                commit,
-            )
-        })
+        let project =
+            move |host: Option<NonSendMut<Ui>>,
+                  sources: Query<Ref<C>>,
+                  mut previous: Local<Option<(Option<Entity>, bool)>>| {
+                let Some(mut host) = host else { return };
+                let override_target = host.bound_entity(ui);
+                let target = override_target.unwrap_or(Some(entity));
+                let source = target.and_then(|target| sources.get(target).ok());
+                let current = (target, source.is_some());
+                let changed = previous.replace(current) != Some(current)
+                    || source.as_ref().is_some_and(DetectChanges::is_changed);
+                if changed
+                    && (source.is_some() || override_target.is_some())
+                    && let Some(mut document) = host.document_mut(ui)
+                {
+                    publish_fields(document.data_mut(), &projection_fields, source.as_deref());
+                }
+            };
+        install(
+            self,
+            ui,
+            fields,
+            project,
+            move |world, target, field, commit| {
+                let target = target
+                    .unwrap_or(Some(entity))
+                    .ok_or(UiCommitError::MissingSource)?;
+                apply(
+                    world
+                        .get_mut::<C>(target)
+                        .ok_or(UiCommitError::MissingSource)?,
+                    field,
+                    commit,
+                )
+            },
+        )
     }
 }
 
@@ -354,7 +374,9 @@ struct Field {
     relative: &'static str,
 }
 
-type Edit = dyn Fn(&mut World, &str, &UiCommit) -> Result<bool, UiCommitError> + Send + Sync;
+type Edit = dyn Fn(&mut World, Option<Option<Entity>>, &str, &UiCommit) -> Result<bool, UiCommitError>
+    + Send
+    + Sync;
 
 struct BoundEdit {
     relative: &'static str,
@@ -404,7 +426,10 @@ fn install<M>(
     ui: UiId,
     fields: Arc<[Field]>,
     project: impl IntoScheduleConfigs<ScheduleSystem, M> + Clone,
-    edit: impl Fn(&mut World, &str, &UiCommit) -> Result<bool, UiCommitError> + Send + Sync + 'static,
+    edit: impl Fn(&mut World, Option<Option<Entity>>, &str, &UiCommit) -> Result<bool, UiCommitError>
+    + Send
+    + Sync
+    + 'static,
 ) -> Result<&mut App, PluginError> {
     if let Some(document) = app
         .world()
@@ -471,14 +496,15 @@ fn publish<T: UiBindable>(host: Option<NonSendMut<Ui>>, ui: UiId, fields: &[Fiel
     let Some(mut document) = host.document_mut(ui) else {
         return;
     };
-    publish_fields(document.data_mut(), fields, source);
+    publish_fields(document.data_mut(), fields, Some(source));
 }
 
-fn publish_fields<T: UiBindable>(store: &mut DataStore, fields: &[Field], source: &T) {
+fn publish_fields<T: UiBindable>(store: &mut DataStore, fields: &[Field], source: Option<&T>) {
     for field in fields {
         let path = store.path(&field.path);
         if store.is_host_source(path) {
-            let _ = store.set(path, source.ui_field(field.relative).unwrap_or_default());
+            let value = source.and_then(|source| source.ui_field(field.relative));
+            let _ = store.set(path, value.unwrap_or_default());
         }
     }
 }
@@ -531,8 +557,10 @@ fn apply_commits(
             }
         };
         let (ui, path) = (event.ui, *path);
+        let target = host.as_ref().and_then(|host| host.bound_entity(ui));
         commands.queue(move |world: &mut World| {
-            let outcome = edit.and_then(|(edit, relative, commit)| edit(world, relative, &commit));
+            let outcome =
+                edit.and_then(|(edit, relative, commit)| edit(world, target, relative, &commit));
             world.write_message(UiBindingResult { ui, path, outcome });
         });
     }

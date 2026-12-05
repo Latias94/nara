@@ -8,13 +8,19 @@ use fret_core::{Ray3, UiAction, WorldUiFace, WorldUiHit, WorldUiQuad};
 use fret_render::UiSurface;
 use nara_asset::Handle;
 use nara_core::{Mat4, Ray3d, Vec2, Vec3};
-use nara_ecs::bevy_ecs::{self, message::Message};
+use nara_ecs::{
+    Entity,
+    bevy_ecs::{self, message::Message},
+};
 use nara_render_core::{Extent2d, RenderImage2d, RenderTarget};
 #[cfg(feature = "wgpu")]
-use nara_render_core::{PresentedRay3d, RenderViewId};
+use nara_render_core::{ExtractedView, PresentedRay3d, RenderViewId};
 use nara_window::WindowId;
 
-use crate::UiDocument;
+use crate::{
+    UiAssetError, UiDocument,
+    world_ui::{WorldSurfaceSettings, WorldUiMount},
+};
 
 /// Identity of a mounted UI document in an app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -34,6 +40,14 @@ pub enum UiSurfaceMode {
         double_sided: bool,
         depth_test: bool,
     },
+}
+
+/// Controls whether a surface's layout uses the window's safe-area insets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum UiSafeAreaMode {
+    #[default]
+    ApplyInsets,
+    IgnoreInsets,
 }
 
 impl UiSurfaceMode {
@@ -123,6 +137,7 @@ pub struct UiActionEvent {
 #[derive(Default)]
 pub struct Ui {
     pub(crate) surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
+    pub(crate) world_mounts: BTreeMap<Entity, WorldUiMount>,
     #[cfg(feature = "wgpu")]
     pub(crate) detached_routes: RefCell<std::collections::BTreeSet<WindowId>>,
     next: u64,
@@ -138,9 +153,16 @@ impl Ui {
                 entry.insert(Surface {
                     document,
                     mode,
+                    overlay_z_order: 0,
+                    safe_area_mode: UiSafeAreaMode::default(),
+                    bound_entity: None,
+                    world_entity: None,
+                    world: WorldSurfaceSettings::default(),
                     presented: None,
                     #[cfg(feature = "wgpu")]
                     world_presented: BTreeMap::new(),
+                    #[cfg(feature = "wgpu")]
+                    world_focus: None,
                     work: UiFrameWork::default(),
                     asset: None,
                     reload_error: None,
@@ -195,6 +217,62 @@ impl Ui {
         self.surfaces.borrow().get(&id)?.presented
     }
 
+    pub fn surface_mode(&self, id: UiId) -> Option<UiSurfaceMode> {
+        Some(self.surfaces.borrow().get(&id)?.mode)
+    }
+
+    /// Returns the live mount of a synced world panel.
+    pub fn world_ui_id(&self, entity: Entity) -> Option<UiId> {
+        let id = self.world_mounts.get(&entity)?.id?;
+        self.surfaces.borrow().contains_key(&id).then_some(id)
+    }
+
+    /// Returns the error from the most recent attempt to instantiate a world panel's asset.
+    pub fn world_ui_mount_error(&self, entity: Entity) -> Option<&UiAssetError> {
+        Some(&self.world_mounts.get(&entity)?.error.as_ref()?.1)
+    }
+
+    /// Higher screen overlays paint later and take pointer priority. Equal layers use mount order.
+    pub fn set_overlay_z_order(&mut self, id: UiId, z_order: i32) -> bool {
+        let mut surfaces = self.surfaces.borrow_mut();
+        let Some(surface) = surfaces.get_mut(&id) else {
+            return false;
+        };
+        surface.overlay_z_order = z_order;
+        true
+    }
+
+    pub fn overlay_z_order(&self, id: UiId) -> i32 {
+        self.surfaces
+            .borrow()
+            .get(&id)
+            .map_or(0, |surface| surface.overlay_z_order)
+    }
+
+    pub fn set_safe_area_mode(&mut self, id: UiId, mode: UiSafeAreaMode) -> bool {
+        let mut surfaces = self.surfaces.borrow_mut();
+        let Some(surface) = surfaces.get_mut(&id) else {
+            return false;
+        };
+        surface.safe_area_mode = mode;
+        true
+    }
+
+    /// Overrides the initial target of this document's component bindings. `None` clears their
+    /// projected fields and suspends edits. Resource bindings keep their original sources.
+    pub fn set_bound_entity(&mut self, id: UiId, entity: Option<Entity>) -> bool {
+        let mut surfaces = self.surfaces.borrow_mut();
+        let Some(surface) = surfaces.get_mut(&id) else {
+            return false;
+        };
+        surface.bound_entity = Some(entity);
+        true
+    }
+
+    pub(crate) fn bound_entity(&self, id: UiId) -> Option<Option<Entity>> {
+        self.surfaces.borrow().get(&id)?.bound_entity
+    }
+
     pub fn work(&self, id: UiId) -> Option<UiFrameWork> {
         Some(self.surfaces.borrow().get(&id)?.work)
     }
@@ -223,14 +301,69 @@ impl Ui {
         }
         true
     }
+
+    pub(crate) fn claim_world_surface(&mut self, id: UiId, entity: Entity) -> Option<UiId> {
+        let mut surfaces = self.surfaces.borrow_mut();
+        let surface = surfaces.get_mut(&id)?;
+        if surface.world_entity.is_some_and(|owner| owner != entity) {
+            return None;
+        }
+        surface.world_entity = Some(entity);
+        Some(id)
+    }
+
+    pub(crate) fn unmount_if_unclaimed(&mut self, id: UiId) {
+        let unclaimed = self
+            .surfaces
+            .borrow()
+            .get(&id)
+            .is_some_and(|surface| surface.world_entity.is_none());
+        if unclaimed {
+            self.unmount(id);
+        }
+    }
+
+    pub(crate) fn sync_world_surface(
+        &mut self,
+        id: UiId,
+        mode: UiSurfaceMode,
+        settings: WorldSurfaceSettings,
+    ) {
+        if !matches!(
+            self.surface_mode(id),
+            Some(UiSurfaceMode::WorldSpace3d { .. })
+        ) {
+            self.set_surface(id, mode);
+        }
+        if let Some(surface) = self.surfaces.borrow_mut().get_mut(&id) {
+            if !settings.visible {
+                surface.presented = None;
+            }
+            #[cfg(feature = "wgpu")]
+            if !settings.visible || !settings.interactive || settings.layers != surface.world.layers
+            {
+                surface.invalidate_world_input();
+            }
+            // Input still uses the last presented matrix while ECS prepares the next frame.
+            surface.mode = mode;
+            surface.world = settings;
+        }
+    }
 }
 
 pub(crate) struct Surface {
     pub(crate) document: UiDocument,
     pub(crate) mode: UiSurfaceMode,
+    pub(crate) overlay_z_order: i32,
+    pub(crate) safe_area_mode: UiSafeAreaMode,
+    bound_entity: Option<Option<Entity>>,
+    world_entity: Option<Entity>,
+    pub(crate) world: WorldSurfaceSettings,
     pub(crate) presented: Option<UiPresentation>,
     #[cfg(feature = "wgpu")]
     pub(crate) world_presented: BTreeMap<WindowId, WorldUiPresentation>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) world_focus: Option<(WindowId, RenderViewId)>,
     pub(crate) work: UiFrameWork,
     pub(crate) asset: Option<crate::mounted_asset::MountedAsset>,
     pub(crate) reload_error: Option<String>,
@@ -255,15 +388,43 @@ pub(crate) struct WorldUiPresentation {
     pub(crate) frame_index: u64,
     pub(crate) layout_revision: u64,
     pub(crate) mode: UiSurfaceMode,
-    pub(crate) views: Vec<RenderViewId>,
+    pub(crate) views: Vec<ExtractedView>,
 }
 
 #[cfg(feature = "wgpu")]
 impl Surface {
+    pub(crate) fn overlay_order(&self, id: UiId) -> (i32, UiId) {
+        (self.overlay_z_order, id)
+    }
+
     pub(crate) fn invalidate_world_input(&mut self) {
+        self.world_focus = None;
         if !self.world_presented.is_empty() {
             self.world_presented.clear();
             self.document.blur_world_input();
+        }
+    }
+
+    pub(crate) fn retire_world_window(&mut self, window: WindowId) {
+        if self.world_presented.remove(&window).is_some()
+            && (self.world_presented.is_empty()
+                || self.world_focus.is_some_and(|(owner, _)| owner == window))
+        {
+            self.world_focus = None;
+            self.document.blur_world_input();
+        }
+    }
+
+    pub(crate) fn world_focus_view(&self, window: WindowId) -> Option<&ExtractedView> {
+        let presented = self.world_presented.get(&window)?;
+        match self.world_focus {
+            Some((owner, view)) if owner == window => presented
+                .views
+                .iter()
+                .find(|candidate| candidate.id == view)
+                .or_else(|| presented.views.first()),
+            Some(_) => None,
+            None => presented.views.first(),
         }
     }
 
@@ -280,8 +441,7 @@ impl Surface {
         let presented = self.world_presented.get(&window)?;
         (presented.frame_index == frame_index
             && presented.layout_revision == self.document.prepared_revision()
-            && presented.mode == self.mode
-            && presented.views.contains(&view))
+            && presented.views.iter().any(|candidate| candidate.id == view))
         .then_some(presented.mode)
     }
 }
