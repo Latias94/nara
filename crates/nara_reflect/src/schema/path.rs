@@ -261,9 +261,16 @@ impl ComponentMemberPath {
             return Err(ComponentMemberPathError::MustEndWithMember);
         }
         for segment in &self.segments {
-            if let ComponentMemberPathSegment::Member(id) = segment {
-                id.validate()
-                    .map_err(|_| ComponentMemberPathError::InvalidMemberId(id.clone()))?;
+            match segment {
+                ComponentMemberPathSegment::Member(id) => id
+                    .validate()
+                    .map_err(|_| ComponentMemberPathError::InvalidMemberId(id.clone()))?,
+                ComponentMemberPathSegment::Variant(id)
+                    if !crate::path::valid_variant_name(id.as_str()) =>
+                {
+                    return Err(ComponentMemberPathError::InvalidMemberId(id.clone()));
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -318,7 +325,18 @@ fn collect_member_paths(
                 declaration.pop();
             }
         }
-        ComponentValueShape::KeyedList { item, .. } => {
+        ComponentValueShape::Enum { variants } => {
+            for variant in variants {
+                if let Some(payload) = &variant.payload {
+                    declaration.push(ComponentMemberPathSegment::Variant(
+                        super::ComponentFieldId::new(&variant.name),
+                    ));
+                    collect_member_paths(payload, declaration, paths);
+                    declaration.pop();
+                }
+            }
+        }
+        ComponentValueShape::List { item } | ComponentValueShape::KeyedList { item, .. } => {
             declaration.push(ComponentMemberPathSegment::ListItem);
             collect_member_paths(item, declaration, paths);
             declaration.pop();

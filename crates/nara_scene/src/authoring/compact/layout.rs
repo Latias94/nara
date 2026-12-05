@@ -7,6 +7,9 @@ use nara_reflect::{
 
 use super::{CompactValueError, explicit_product};
 
+static UNIT: ComponentValueShape =
+    ComponentValueShape::scalar(nara_reflect::ComponentValueKind::Null);
+
 pub(super) enum Layout<'a> {
     Leaf(&'a ComponentFieldSchema),
     Fields(Vec<(&'a str, Self)>),
@@ -50,10 +53,16 @@ impl<'a> Layout<'a> {
         let Some((segment, remaining)) = path.split_first() else {
             return false;
         };
+        if matches!(
+            remaining.first(),
+            Some(ComponentFieldPathSegment::Variant(_))
+        ) {
+            return false;
+        }
         let child = || match remaining.first() {
             Some(ComponentFieldPathSegment::Field(_)) => Self::Fields(Vec::new()),
             Some(ComponentFieldPathSegment::Index(_)) => Self::Indices(BTreeMap::new()),
-            None => Self::Leaf(field),
+            _ => Self::Leaf(field),
         };
         let child = match (self, segment) {
             (Self::Fields(fields), ComponentFieldPathSegment::Field(name)) => {
@@ -94,10 +103,10 @@ fn validate_asset_defaults(
     use ComponentValueShape as Shape;
     match (shape, default) {
         (
-            Shape::AssetRef { .. } | Shape::StableAssetRef { .. },
+            Shape::AssetRef { .. } | Shape::AssetProductRef { .. } | Shape::StableAssetRef { .. },
             ComponentValue::AssetReference(_),
         ) => {}
-        (Shape::AssetRef { .. }, _) => {
+        (Shape::AssetRef { .. } | Shape::AssetProductRef { .. }, _) => {
             explicit_product(default)?;
         }
         (Shape::StableAssetRef { .. }, _) => {
@@ -107,7 +116,10 @@ fn validate_asset_defaults(
         (Shape::Optional { value }, default) if *default != ComponentValue::Null => {
             validate_asset_defaults(value, default)?;
         }
-        (Shape::List { item } | Shape::KeyedList { item, .. }, ComponentValue::List(defaults)) => {
+        (
+            Shape::List { item } | Shape::KeyedList { item, .. } | Shape::Set { item },
+            ComponentValue::List(defaults),
+        ) => {
             for default in defaults {
                 validate_asset_defaults(item, default)?;
             }
@@ -119,9 +131,20 @@ fn validate_asset_defaults(
         }
         (Shape::Record { members }, ComponentValue::Map(defaults)) => {
             for member in members {
-                if let Some(default) = defaults.get(&member.name) {
+                if let Some(default) = defaults.get(&member.name).or(member.default_value.as_ref())
+                {
                     validate_asset_defaults(&member.shape, default)?;
                 }
+            }
+        }
+        (Shape::Enum { variants }, ComponentValue::Map(defaults)) => {
+            if let Some((name, value)) = defaults.first_key_value()
+                && let Some(payload) = variants
+                    .iter()
+                    .find(|variant| variant.name == *name)
+                    .and_then(|variant| variant.payload.as_ref())
+            {
+                validate_asset_defaults(payload, value)?;
             }
         }
         _ => {}
@@ -160,6 +183,10 @@ impl<'a> Node<'a> {
                 .find(|member| member.name == name)
                 .map(|member| Self::Shape(&member.shape)),
             Self::Shape(ComponentValueShape::Map { value }) => Some(Self::Shape(value)),
+            Self::Shape(ComponentValueShape::Enum { variants }) => variants
+                .iter()
+                .find(|variant| variant.name == name)
+                .map(|variant| Self::Shape(variant.payload.as_ref().unwrap_or(&UNIT))),
             Self::Dynamic | Self::Shape(ComponentValueShape::DynamicMap { .. }) => {
                 Some(Self::Dynamic)
             }
@@ -173,7 +200,9 @@ impl<'a> Node<'a> {
                 indices.get(&u32::try_from(index).ok()?).map(Self::Layout)
             }
             Self::Shape(
-                ComponentValueShape::List { item } | ComponentValueShape::KeyedList { item, .. },
+                ComponentValueShape::List { item }
+                | ComponentValueShape::KeyedList { item, .. }
+                | ComponentValueShape::Set { item },
             ) => Some(Self::Shape(item)),
             Self::Dynamic => Some(Self::Dynamic),
             _ => None,
@@ -197,6 +226,17 @@ fn wire_eq(shape: &ComponentValueShape, left: &ComponentValue, right: &Component
     }
     match (shape, left, right) {
         (Shape::Optional { value }, _, _) => wire_eq(value, left, right),
+        (Shape::Enum { variants }, ComponentValue::Map(left), ComponentValue::Map(right)) => {
+            left.first_key_value().is_some_and(|(name, left)| {
+                right.get(name).is_some_and(|right| {
+                    variants
+                        .iter()
+                        .find(|variant| variant.name == *name)
+                        .and_then(|variant| variant.payload.as_ref())
+                        .is_some_and(|shape| wire_eq(shape, left, right))
+                })
+            })
+        }
         (
             Shape::Scalar {
                 numeric_domain: Some(ComponentNumericDomain::F32),

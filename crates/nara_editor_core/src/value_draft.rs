@@ -129,7 +129,9 @@ impl ValueDraft {
             } => Self::Bool(source.and_then(ComponentValue::as_bool)),
             ComponentValueShape::EntityRef
             | ComponentValueShape::Scalar { .. }
+            | ComponentValueShape::Bitmask { .. }
             | ComponentValueShape::AssetRef { .. }
+            | ComponentValueShape::AssetProductRef { .. }
             | ComponentValueShape::StableAssetRef { .. } => Self::Text {
                 text: source.map_or_else(String::new, |value| scalar_text(shape, value)),
                 entered: source.is_some(),
@@ -142,7 +144,9 @@ impl ValueDraft {
                             member.name.clone(),
                             Self::from_value(
                                 &member.shape,
-                                source.and_then(|value| value.get(&member.name)),
+                                source
+                                    .and_then(|value| value.get(&member.name))
+                                    .or(member.default_value.as_ref()),
                             ),
                         )
                     })
@@ -187,7 +191,10 @@ impl ValueDraft {
                 text: String::new(),
                 entered: false,
             },
-            ComponentValueShape::Opaque { .. } | ComponentValueShape::KeyedList { .. } => {
+            ComponentValueShape::Opaque { .. }
+            | ComponentValueShape::KeyedList { .. }
+            | ComponentValueShape::Set { .. }
+            | ComponentValueShape::Enum { .. } => {
                 unreachable!("unsupported shapes never open a draft")
             }
         }
@@ -300,8 +307,10 @@ impl ValueDraft {
 pub fn supported(shape: &ComponentValueShape) -> bool {
     match shape {
         ComponentValueShape::Scalar { .. }
+        | ComponentValueShape::Bitmask { .. }
         | ComponentValueShape::EntityRef
         | ComponentValueShape::AssetRef { .. }
+        | ComponentValueShape::AssetProductRef { .. }
         | ComponentValueShape::StableAssetRef { .. } => !matches!(
             shape.value_kind(),
             ComponentValueKind::PackedU16
@@ -319,6 +328,8 @@ pub fn supported(shape: &ComponentValueShape) -> bool {
         // Collection controls currently support scalar items, not keyed Record rows.
         ComponentValueShape::DynamicMap { .. }
         | ComponentValueShape::Opaque { .. }
+        | ComponentValueShape::Enum { .. }
+        | ComponentValueShape::Set { .. }
         | ComponentValueShape::KeyedList { .. } => false,
     }
 }
@@ -326,8 +337,10 @@ pub fn supported(shape: &ComponentValueShape) -> bool {
 fn scalar_item(shape: &ComponentValueShape) -> bool {
     match shape {
         ComponentValueShape::Scalar { .. }
+        | ComponentValueShape::Bitmask { .. }
         | ComponentValueShape::EntityRef
         | ComponentValueShape::AssetRef { .. }
+        | ComponentValueShape::AssetProductRef { .. }
         | ComponentValueShape::StableAssetRef { .. } => supported(shape),
         ComponentValueShape::Optional { value } => scalar_item(value),
         _ => false,
@@ -338,7 +351,10 @@ fn scalar_text(shape: &ComponentValueShape, value: &ComponentValue) -> String {
     if let ComponentValue::AssetReference(id) = value {
         return id.to_string();
     }
-    if matches!(shape, ComponentValueShape::AssetRef { .. }) {
+    if matches!(
+        shape,
+        ComponentValueShape::AssetRef { .. } | ComponentValueShape::AssetProductRef { .. }
+    ) {
         return decode_asset_reference_value(value)
             .map(|reference| reference.to_string())
             .unwrap_or_default();
@@ -359,8 +375,10 @@ fn scalar_text(shape: &ComponentValueShape, value: &ComponentValue) -> String {
 }
 
 pub fn parse_scalar(shape: &ComponentValueShape, text: &str) -> Result<ComponentValue, String> {
-    if matches!(shape, ComponentValueShape::AssetRef { .. })
-        && let Some(reference) = text.trim().strip_prefix("product:")
+    if matches!(
+        shape,
+        ComponentValueShape::AssetRef { .. } | ComponentValueShape::AssetProductRef { .. }
+    ) && let Some(reference) = text.trim().strip_prefix("product:")
     {
         let invalid = || "Expected product:<source UUID>/<product UUID or primary>".to_owned();
         let (source, product) = reference.split_once('/').ok_or_else(invalid)?;
@@ -377,7 +395,9 @@ pub fn parse_scalar(shape: &ComponentValueShape, text: &str) -> Result<Component
     }
     if matches!(
         shape,
-        ComponentValueShape::AssetRef { .. } | ComponentValueShape::StableAssetRef { .. }
+        ComponentValueShape::AssetRef { .. }
+            | ComponentValueShape::AssetProductRef { .. }
+            | ComponentValueShape::StableAssetRef { .. }
     ) {
         return text
             .trim()

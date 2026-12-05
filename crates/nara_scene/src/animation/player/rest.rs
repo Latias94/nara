@@ -2,10 +2,7 @@ use std::mem::discriminant;
 
 use bevy_ecs::{entity::Entity, world::World};
 use nara_core::{Color, Quat, Vec2, Vec3, Vec4};
-use nara_reflect::{
-    __macro_support::PersistentFieldCodec, ComponentFieldPath, ComponentTypeId, ComponentValue,
-    Schema,
-};
+use nara_reflect::{ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, SchemaValue};
 
 use super::{
     KeyframeValue, MorphWeights3d, PropertyAnimationError, PropertyApplier, PropertyAppliers,

@@ -41,10 +41,10 @@ impl PrefabOverridePath {
     ) -> Result<Self, PrefabOverrideError> {
         let child_path: Vec<_> = child_path.into_iter().take(MAX_PREFAB_DEPTH + 1).collect();
         if child_path.len() > MAX_PREFAB_DEPTH
-            || !matches!(
-                field.segments().first(),
-                Some(ComponentFieldPathSegment::Field(_))
-            )
+            || !field
+                .segments()
+                .iter()
+                .all(ComponentFieldPathSegment::has_valid_variant_name)
         {
             return Err(PrefabOverrideError::InvalidPath);
         }
@@ -127,6 +127,15 @@ impl PrefabOverridePath {
                 write!(output, "{child}/")?;
             }
         }
+        let delimiter = if delimiter == "."
+            && matches!(
+                self.field.segments().first(),
+                Some(ComponentFieldPathSegment::Variant(_))
+            ) {
+            ""
+        } else {
+            delimiter
+        };
         write!(output, "{}{delimiter}{}", self.component, self.field)
     }
 
@@ -150,7 +159,11 @@ impl PrefabOverridePath {
         let shape = nested_shape(field.shape(), tail).ok_or(PrefabOverrideError::UnknownField)?;
         Ok(OverrideValueSchema {
             shape,
-            depth: self.field.segments().len().saturating_sub(1),
+            depth: self
+                .field
+                .segments()
+                .len()
+                .saturating_sub(usize::from(!field.path().is_empty())),
             choice_field: (tail.is_empty() && !field.choices().is_empty()).then_some(field),
         })
     }
@@ -301,10 +314,10 @@ fn split_component<'a, 'ids>(
     }
     let mut found = None;
     for id in component_ids {
-        if let Some(tail) = text
-            .strip_prefix(id.as_str())
-            .and_then(|tail| tail.strip_prefix('.'))
-        {
+        if let Some(tail) = text.strip_prefix(id.as_str()).and_then(|tail| {
+            tail.strip_prefix('.')
+                .or_else(|| tail.starts_with('#').then_some(tail))
+        }) {
             if found.is_some_and(|(other, _)| other != id) {
                 return Err(PrefabOverrideError::AmbiguousComponent);
             }
@@ -327,6 +340,22 @@ pub(super) fn nested_shape<'a>(
                 &members.iter().find(|member| &member.name == name)?.shape
             }
             (ComponentValueShape::Map { value }, ComponentFieldPathSegment::Field(_)) => value,
+            (ComponentValueShape::Enum { variants }, ComponentFieldPathSegment::Variant(name)) => {
+                match variants
+                    .iter()
+                    .find(|variant| variant.name == *name)?
+                    .payload
+                    .as_ref()
+                {
+                    Some(payload) => payload,
+                    None if index + 1 == tail.len() => {
+                        return Some(ValueShape::Declared(Cow::Owned(
+                            ComponentValueShape::scalar(ComponentValueKind::Null),
+                        )));
+                    }
+                    None => return None,
+                }
+            }
             (ComponentValueShape::DynamicMap { .. }, ComponentFieldPathSegment::Field(_)) => {
                 return Some(ValueShape::Dynamic);
             }

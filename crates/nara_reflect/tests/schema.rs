@@ -355,7 +355,7 @@ fn stable_references_dense_fields_and_paths_share_the_same_value_tree() {
         "cells[4294967296]",
         "images.",
         "images..field",
-        "[0]",
+        "[0]field",
         "images[\"unterminated]",
     ] {
         assert!(malformed.parse::<FieldPath>().is_err(), "{malformed}");

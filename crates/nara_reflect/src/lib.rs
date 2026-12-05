@@ -66,21 +66,21 @@ mod value;
 mod value_ref;
 
 pub use asset_reference::{decode_asset_reference_value, encode_asset_reference_value};
-pub use authoring::Schema;
+pub use authoring::{Schema, SchemaValue};
 #[cfg(feature = "postcard")]
-pub use binary::PostcardReference;
+pub use binary::{PostcardDecodeBudget, PostcardField, PostcardReference};
 pub use codec::ComponentCodecError;
 #[cfg(feature = "serde")]
 pub use format::{ComponentCatalogFileError, ComponentCatalogFileLimits};
 pub use nara_asset::AssetReferenceDemand;
-pub use nara_reflect_derive::Schema;
+pub use nara_reflect_derive::{Schema, SchemaValue};
 pub use numeric_interval::{ComponentNumericBound, ComponentNumericInterval};
 pub use packed::{Bytes, PackedF32, PackedI32, PackedU16, PackedU32};
 /// A path relative to a component's stable ID.
 pub use path::ComponentFieldPath as FieldPath;
 pub use path::{
     ComponentFieldPath, ComponentFieldPathError, ComponentFieldPathParseError,
-    ComponentFieldPathSegment, MAX_COMPONENT_FIELD_PATH_SEGMENTS,
+    ComponentFieldPathSegment, ComponentVariantMismatch, MAX_COMPONENT_FIELD_PATH_SEGMENTS,
 };
 pub use plugin::{
     COMPONENT_REGISTRY_PLUGIN_DECLARATION, COMPONENT_REGISTRY_PLUGIN_ID, ComponentRegistryPlugin,
@@ -100,13 +100,13 @@ pub use runtime_actions::{
     drain_runtime_action_queue,
 };
 pub use schema::{
-    AliasError, CatalogFingerprint, CatalogFingerprintParseError, ComponentCapability,
-    ComponentFieldEditorHint, ComponentFieldId, ComponentFieldIdError, ComponentFieldSchema,
-    ComponentMemberPath, ComponentMemberPathError, ComponentMemberPathSegment,
-    ComponentNumericDomain, ComponentPropertyKey, ComponentSchema, ComponentSchemaCatalog,
-    ComponentSchemaVersion, ComponentShapeError, ComponentShapeErrorKind, ComponentShapeMember,
-    ComponentTypeId, ComponentTypeIdError, ComponentValueKind, ComponentValueShape, SchemaHash,
-    TypeSchema,
+    AliasError, BitmaskPatch, CatalogFingerprint, CatalogFingerprintParseError,
+    ComponentCapability, ComponentEnumVariant, ComponentFieldEditorHint, ComponentFieldId,
+    ComponentFieldIdError, ComponentFieldSchema, ComponentMemberPath, ComponentMemberPathError,
+    ComponentMemberPathSegment, ComponentNumericDomain, ComponentPropertyKey, ComponentSchema,
+    ComponentSchemaCatalog, ComponentSchemaVersion, ComponentShapeError, ComponentShapeErrorKind,
+    ComponentShapeMember, ComponentTypeId, ComponentTypeIdError, ComponentValueKind,
+    ComponentValueShape, SchemaHash, SetPatch, TypeSchema, sort_set_items,
 };
 #[cfg(any(feature = "serde", feature = "postcard"))]
 pub use value::ComponentValueDecodeBudget;
@@ -120,20 +120,25 @@ pub mod __macro_support {
     pub use crate::__schema_postcard_methods;
     #[cfg(feature = "postcard")]
     pub use crate::binary::{
-        PostcardReference, check_postcard_choice, finish_postcard, read_postcard_field,
+        PostcardDecodeBudget, PostcardField, PostcardReference, WriteField, check_postcard_choice,
+        finish_postcard, read_postcard_field, read_postcard_field_with_budget, read_tuple_field,
         visit_postcard_field_references, write_postcard_field,
     };
     pub use crate::{
-        AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentFieldEditorHint,
-        ComponentFieldId, ComponentFieldPath, ComponentFieldSchema, ComponentFloat,
-        ComponentNumericBound, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
-        ComponentValueRef, ComponentValueShape, Schema, TypeSchema,
+        AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentEnumVariant,
+        ComponentFieldEditorHint, ComponentFieldId, ComponentFieldPath, ComponentFieldPathSegment,
+        ComponentFieldSchema, ComponentFloat, ComponentNumericBound, ComponentSchemaVersion,
+        ComponentShapeMember, ComponentTypeId, ComponentValue, ComponentValueRef,
+        ComponentValueShape, Schema, SchemaValue, TypeSchema,
         authoring::{
-            PersistentFieldCodec, PersistentNumericField, decode_persistent_field,
-            encode_persistent_field, read_persistent_field, split_field_path, update_schema_field,
+            BitmaskStorage, PersistentNumericField, PreparedValueWrite, decode_persistent_field,
+            decode_record_member, encode_persistent_field, read_persistent_field, split_field_path,
+            update_schema_field, validate_bitmask,
         },
         validate_component_value,
     };
+    #[cfg(feature = "postcard")]
+    pub use serde as postcard_serde;
 }
 
 #[cfg(feature = "postcard")]
@@ -154,6 +159,6 @@ pub mod prelude {
     pub use crate::{
         ComponentCapability, ComponentFieldEditorHint, ComponentFieldSchema, ComponentSchema,
         ComponentSchemaCatalog, ComponentValue, ComponentValueRef, ComponentValueShape, FieldPath,
-        RegisterSchema, Schema, TypeSchema,
+        RegisterSchema, Schema, SchemaValue, TypeSchema,
     };
 }

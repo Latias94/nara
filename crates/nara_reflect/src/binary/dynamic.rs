@@ -3,7 +3,7 @@ use nara_core::{Aabb3d, Ray3d};
 
 use crate::{
     ComponentCodecError, ComponentNumericDomain, ComponentValue, ComponentValueShape, TypeSchema,
-    authoring::PersistentFieldCodec,
+    authoring::SchemaValue,
     decode_asset_reference_value,
     schema::{GeometryRecord, record_geometry},
     validate_component_value,
@@ -83,6 +83,11 @@ fn write_value(
             write_postcard_field(bytes, id, field)?;
             visit(PostcardReference::Asset(AssetProductRef::primary(*id)));
         }
+        (Shape::AssetProductRef { .. }, value) => {
+            let product = AssetProductRef::decode(value.into(), field)?;
+            write_postcard_field(bytes, &product, field)?;
+            visit(PostcardReference::Asset(product));
+        }
         (Shape::AssetRef { .. }, value) => {
             let reference = decode_asset_reference_value(value)?;
             let product = referenced_product(&reference, field)?;
@@ -109,10 +114,40 @@ fn write_value(
             for member in members {
                 let value = values
                     .get(&member.name)
+                    .or(member.default_value.as_ref())
                     .ok_or_else(|| ComponentCodecError::missing_field(&member.name))?;
                 write_value(bytes, value, &member.shape, field, depth + 1, visit)?;
             }
         }
+        (Shape::Enum { variants }, Value::Map(values)) => {
+            if values.len() != 1 {
+                return Err(ComponentCodecError::invalid_field(
+                    field,
+                    "a single-entry externally tagged enum",
+                ));
+            }
+            let (name, value) = values
+                .first_key_value()
+                .ok_or_else(|| ComponentCodecError::missing_field(field))?;
+            let variant = variants
+                .iter()
+                .find(|variant| variant.name == *name)
+                .ok_or_else(|| {
+                    ComponentCodecError::invalid_field(field, "a declared enum variant")
+                })?;
+            write_postcard_field(bytes, &variant.discriminant, field)?;
+            if let Some(payload) = &variant.payload {
+                write_value(bytes, value, payload, field, depth + 1, visit)?;
+            }
+        }
+        (Shape::Set { item }, Value::List(values)) => {
+            let ordered = crate::sort_set_items(item, values)?;
+            write_length(bytes, ordered.len(), field)?;
+            for value in ordered {
+                write_value(bytes, value, item, field, depth + 1, visit)?;
+            }
+        }
+        (Shape::Bitmask { .. }, Value::U64(value)) => write_postcard_field(bytes, value, field)?,
         (Shape::List { item } | Shape::KeyedList { item, .. }, Value::List(values)) => {
             write_length(bytes, values.len(), field)?;
             for value in values {
@@ -158,6 +193,7 @@ fn write_scalar(
     }
 
     match (value, domain) {
+        (Value::Null, None) => Ok(()),
         (Value::Bool(value), None) => write_postcard_field(bytes, value, field),
         (Value::String(value), None) => write_postcard_field(bytes, value, field),
         (Value::I64(value), None) => write_postcard_field(bytes, value, field),

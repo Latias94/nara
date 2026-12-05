@@ -17,5 +17,30 @@ pub use nara_core::RenderLayerMask;
 /// direct `#[derive(Schema)]` types in this crate.
 pub fn builtin_render_data_schemas()
 -> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
-    Ok(Vec::new())
+    use nara_reflect::Schema as _;
+
+    Ok(vec![RenderLayers::type_schema()?])
+}
+
+/// Registers the render schemas in the app's installed reflection and scene registries.
+#[cfg(feature = "runtime")]
+pub fn register_render_data_schemas(
+    app: &mut nara_app::App,
+) -> Result<(), Box<nara_scene::SceneError>> {
+    use nara_reflect::{RegisterSchema as _, Schema as _, component_registry};
+    use nara_scene::{RegisterSceneComponent as _, SceneRegistry};
+
+    if app.world().contains_resource::<SceneRegistry>() {
+        app.register_scene_component::<RenderLayers>()
+            .map_err(Box::new)?;
+    } else if let Some(catalog) = component_registry(app.world())
+        && !catalog
+            .components()
+            .iter()
+            .any(|schema| schema.id().as_str() == RenderLayers::COMPONENT_ID)
+    {
+        app.register_schema::<RenderLayers>()
+            .map_err(|error| Box::new(nara_scene::SceneError::from(error)))?;
+    }
+    Ok(())
 }

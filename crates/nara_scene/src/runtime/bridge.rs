@@ -442,7 +442,9 @@ impl ResponseBudget {
             for path in paths {
                 self.reserve::<ComponentFieldPathSegment>(path.segments().len())?;
                 for segment in path.segments() {
-                    if let ComponentFieldPathSegment::Field(name) = segment {
+                    if let ComponentFieldPathSegment::Field(name)
+                    | ComponentFieldPathSegment::Variant(name) = segment
+                    {
                         self.reserve_bytes(name.capacity())?;
                     }
                 }

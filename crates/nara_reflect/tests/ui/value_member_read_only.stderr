@@ -1,0 +1,5 @@
+error: attribute is only supported on component fields
+ --> tests/ui/value_member_read_only.rs:5:14
+  |
+5 |     #[schema(read_only)]
+  |              ^^^^^^^^^

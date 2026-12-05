@@ -1,12 +1,20 @@
 use nara_core::RenderLayerMask;
 use nara_ecs::Component;
+use nara_reflect::Schema;
 
 /// ECS component wrapping [`RenderLayerMask`] to control which cameras, lights, and passes
 /// match an entity.
 ///
 /// Up to 64 independent layers (`0..64`) are supported. Entities without an explicit
 /// `RenderLayers` component are treated as belonging to [`RenderLayers::DEFAULT`] (layer `0`).
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Component, Schema, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[schema(
+    id = "nara.RenderLayers",
+    version = 1,
+    group = "Rendering",
+    transparent,
+    default
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
 pub struct RenderLayers(pub RenderLayerMask);
@@ -139,5 +147,52 @@ mod tests {
         assert!(RenderLayers::NONE.is_empty());
         assert!(RenderLayers::ALL.intersects(RenderLayers::DEFAULT));
         assert_eq!(RenderLayerMask::from(mask), mask.mask());
+    }
+
+    #[test]
+    fn render_layers_schema_and_codecs_round_trip() {
+        use nara_reflect::{
+            BitmaskPatch, ComponentSchemaCatalog, ComponentValue, ComponentValueShape, FieldPath,
+            Schema,
+        };
+
+        let schemas = crate::builtin_render_data_schemas().unwrap();
+        assert_eq!(schemas.len(), 1);
+        let schema = schemas[0].clone();
+        assert_eq!(schema.id().as_str(), RenderLayers::COMPONENT_ID);
+        assert_eq!(
+            schema.fields()[0].shape(),
+            &ComponentValueShape::bitmask_with_registry(64, "render_layers")
+        );
+        ComponentSchemaCatalog::from_components(schemas).unwrap();
+
+        let mut layers = RenderLayers::layer(0).with(5).with(63);
+        let encoded = layers.encode_component().unwrap();
+        assert_eq!(encoded, ComponentValue::U64(layers.bits()));
+        assert_eq!(
+            RenderLayers::decode_component((&encoded).into()).unwrap(),
+            layers
+        );
+
+        let patched_bits = BitmaskPatch {
+            set: 1_u64 << 2,
+            clear: 1_u64 << 5,
+        }
+        .apply(layers.bits(), 64)
+        .unwrap();
+        layers
+            .set_field(&FieldPath::empty(), ComponentValue::U64(patched_bits))
+            .unwrap();
+        assert_eq!(layers, RenderLayers::layer(0).with(2).with(63));
+
+        #[cfg(feature = "cooked")]
+        {
+            let native = layers.encode_postcard().unwrap();
+            let dynamic = schema
+                .encode_postcard_value(&layers.encode_component().unwrap())
+                .unwrap();
+            assert_eq!(native, dynamic);
+            assert_eq!(RenderLayers::decode_postcard(&dynamic).unwrap(), layers);
+        }
     }
 }

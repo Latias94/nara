@@ -496,6 +496,9 @@ where
                 let mut replacement =
                     decode_override_value(&edit.path, edit.raw, self.schemas, enclosing.assets)
                         .map_err(invalid)?;
+                if let Some(shape) = edit.path.value_shape(self.schemas).map_err(invalid)? {
+                    shape.materialize_defaults(&mut replacement);
+                }
                 enclosing.remap(&mut replacement, Some(prefab));
                 edit.previous = value
                     .set_path(edit.path.field(), replacement)

@@ -28,7 +28,7 @@ impl ComponentSchema {
     #[must_use]
     pub fn postcard_schema_hash(&self) -> SchemaHash {
         let mut hasher = blake3::Hasher::new();
-        feed_bytes(&mut hasher, b"nara.postcard-schema.v1");
+        feed_bytes(&mut hasher, b"nara.postcard-schema.v2");
         feed_schema(&mut hasher, self, false);
         CatalogFingerprint(*hasher.finalize().as_bytes())
     }
@@ -125,14 +125,16 @@ impl ComponentNumericDomain {
 fn feed_schema(hasher: &mut blake3::Hasher, schema: &ComponentSchema, include_metadata: bool) {
     feed_bytes(hasher, b"component");
     feed_str(hasher, schema.id.as_str());
-    feed_len(hasher, schema.aliases.len());
-    let mut aliases = schema.aliases.iter().collect::<Vec<_>>();
-    aliases.sort();
-    for alias in aliases {
-        feed_str(hasher, alias);
+    if include_metadata {
+        feed_len(hasher, schema.aliases.len());
+        let mut aliases = schema.aliases.iter().collect::<Vec<_>>();
+        aliases.sort();
+        for alias in aliases {
+            feed_str(hasher, alias);
+        }
     }
     feed_bytes(hasher, &schema.version.get().to_le_bytes());
-    if let Some(group) = &schema.group {
+    if include_metadata && let Some(group) = &schema.group {
         feed_bytes(hasher, b"group");
         feed_str(hasher, group);
     }
@@ -144,27 +146,41 @@ fn feed_schema(hasher: &mut blake3::Hasher, schema: &ComponentSchema, include_me
     for field in &schema.fields {
         feed_bytes(hasher, b"field");
         feed_str(hasher, field.id.as_str());
-        feed_len(hasher, field.aliases.len());
-        let mut aliases = field.aliases.iter().collect::<Vec<_>>();
-        aliases.sort();
-        for alias in aliases {
-            feed_str(hasher, alias);
+        if include_metadata {
+            feed_len(hasher, field.aliases.len());
+            let mut aliases = field.aliases.iter().collect::<Vec<_>>();
+            aliases.sort();
+            for alias in aliases {
+                feed_str(hasher, alias);
+            }
         }
         feed_path(hasher, &field.path);
         feed_shape(hasher, &field.shape, include_metadata);
-        let mut tombstones = field.member_tombstones.iter().collect::<Vec<_>>();
-        tombstones.sort();
+        let mut tombstones: Vec<_> = field
+            .member_tombstones
+            .iter()
+            .map(|path| tombstone_key(path.segments(), &field.shape, include_metadata))
+            .collect();
+        tombstones.sort_unstable();
         feed_len(hasher, tombstones.len());
         for tombstone in tombstones {
-            feed_len(hasher, tombstone.segments().len());
-            for segment in tombstone.segments() {
+            feed_len(hasher, tombstone.len());
+            for segment in tombstone {
                 match segment {
-                    ComponentMemberPathSegment::Member(id) => {
+                    TombstoneSegment::Member(id) => {
                         feed_bytes(hasher, &[0]);
-                        feed_str(hasher, id.as_str());
+                        feed_str(hasher, id);
                     }
-                    ComponentMemberPathSegment::ListItem => feed_bytes(hasher, &[1]),
-                    ComponentMemberPathSegment::MapEntry => feed_bytes(hasher, &[2]),
+                    TombstoneSegment::ListItem => feed_bytes(hasher, &[1]),
+                    TombstoneSegment::MapEntry => feed_bytes(hasher, &[2]),
+                    TombstoneSegment::VariantName(id) => {
+                        feed_bytes(hasher, &[3]);
+                        feed_str(hasher, id);
+                    }
+                    TombstoneSegment::Discriminant(id) => {
+                        feed_bytes(hasher, &[4]);
+                        feed_bytes(hasher, &id.to_le_bytes());
+                    }
                 }
             }
         }
@@ -176,33 +192,31 @@ fn feed_schema(hasher: &mut blake3::Hasher, schema: &ComponentSchema, include_me
         match &field.default_value {
             Some(value) => {
                 feed_bytes(hasher, &[1]);
-                feed_value(hasher, value);
+                feed_shaped_value(hasher, value, &field.shape, include_metadata);
             }
             None => feed_bytes(hasher, &[0]),
         }
-        if !field.choices.is_empty() {
-            feed_bytes(hasher, b"field-choices");
-            feed_len(hasher, field.choices.len());
-            for choice in &field.choices {
-                feed_str(hasher, choice);
+        feed_choices(hasher, &field.choices, b"field-choices", include_metadata);
+        if include_metadata {
+            if let Some(step) = field.step {
+                feed_bytes(hasher, b"field-step");
+                feed_bytes(hasher, &step.get().to_le_bytes());
             }
-        }
-        if let Some(step) = field.step {
-            feed_bytes(hasher, b"field-step");
-            feed_bytes(hasher, &step.get().to_le_bytes());
-        }
-        for (tag, text) in [
-            (b"field-unit".as_slice(), &field.unit),
-            (b"field-tooltip", &field.tooltip),
-        ] {
-            if let Some(text) = text {
-                feed_bytes(hasher, tag);
-                feed_str(hasher, text);
+            for (tag, text) in [
+                (b"field-unit".as_slice(), &field.unit),
+                (b"field-tooltip", &field.tooltip),
+            ] {
+                if let Some(text) = text {
+                    feed_bytes(hasher, tag);
+                    feed_str(hasher, text);
+                }
             }
-        }
-        match field.editor_hint {
-            Some(ComponentFieldEditorHint::LinearRgba) => feed_bytes(hasher, b"editor-linear-rgba"),
-            None => {}
+            match field.editor_hint {
+                Some(ComponentFieldEditorHint::LinearRgba) => {
+                    feed_bytes(hasher, b"editor-linear-rgba")
+                }
+                None => {}
+            }
         }
         if include_metadata {
             feed_attributes(hasher, &field.attributes);
@@ -225,6 +239,93 @@ fn feed_schema(hasher: &mut blake3::Hasher, schema: &ComponentSchema, include_me
     }
     if include_metadata {
         feed_attributes(hasher, &schema.attributes);
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum TombstoneSegment<'a> {
+    Member(&'a str),
+    ListItem,
+    MapEntry,
+    VariantName(&'a str),
+    Discriminant(u16),
+}
+
+fn tombstone_key<'a>(
+    path: &'a [ComponentMemberPathSegment],
+    shape: &ComponentValueShape,
+    include_metadata: bool,
+) -> Vec<TombstoneSegment<'a>> {
+    use ComponentMemberPathSegment as Segment;
+    use ComponentValueShape as Shape;
+    let mut shape = Some(shape);
+    path.iter()
+        .map(|segment| {
+            while let Some(Shape::Optional { value }) = shape {
+                shape = Some(value);
+            }
+            match segment {
+                Segment::Member(id) => {
+                    shape = match shape {
+                        Some(Shape::Record { members }) => members
+                            .iter()
+                            .find(|member| member.id.as_ref() == Some(id))
+                            .map(|member| &member.shape),
+                        _ => None,
+                    };
+                    TombstoneSegment::Member(id.as_str())
+                }
+                Segment::ListItem => {
+                    shape = match shape {
+                        Some(Shape::List { item } | Shape::KeyedList { item, .. }) => Some(item),
+                        _ => None,
+                    };
+                    TombstoneSegment::ListItem
+                }
+                Segment::MapEntry => {
+                    shape = match shape {
+                        Some(Shape::Map { value }) => Some(value),
+                        _ => None,
+                    };
+                    TombstoneSegment::MapEntry
+                }
+                Segment::Variant(id) => {
+                    let variant = match shape {
+                        Some(Shape::Enum { variants }) => {
+                            variants.iter().find(|variant| variant.name == id.as_str())
+                        }
+                        _ => None,
+                    };
+                    shape = variant.and_then(|variant| variant.payload.as_ref());
+                    match variant {
+                        Some(variant) if !include_metadata => {
+                            TombstoneSegment::Discriminant(variant.discriminant)
+                        }
+                        _ => TombstoneSegment::VariantName(id.as_str()),
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+fn feed_choices(
+    hasher: &mut blake3::Hasher,
+    choices: &[String],
+    tag: &[u8],
+    include_metadata: bool,
+) {
+    if choices.is_empty() {
+        return;
+    }
+    feed_bytes(hasher, tag);
+    feed_len(hasher, choices.len());
+    let mut ordered: Vec<_> = choices.iter().collect();
+    if !include_metadata {
+        ordered.sort_unstable();
+    }
+    for choice in ordered {
+        feed_str(hasher, choice);
     }
 }
 
@@ -259,6 +360,7 @@ fn feed_shape(hasher: &mut blake3::Hasher, shape: &ComponentValueShape, include_
         }
         ComponentValueShape::EntityRef => feed_bytes(hasher, &[1]),
         ComponentValueShape::AssetRef { demand }
+        | ComponentValueShape::AssetProductRef { demand }
         | ComponentValueShape::StableAssetRef { demand }
         | ComponentValueShape::DynamicMap { demand } => {
             let demand = match demand {
@@ -267,6 +369,7 @@ fn feed_shape(hasher: &mut blake3::Hasher, shape: &ComponentValueShape, include_
             };
             let tag = match shape {
                 ComponentValueShape::StableAssetRef { .. } => 9,
+                ComponentValueShape::AssetProductRef { .. } => 14,
                 ComponentValueShape::DynamicMap { .. } => 10,
                 _ => 2,
             };
@@ -274,8 +377,7 @@ fn feed_shape(hasher: &mut blake3::Hasher, shape: &ComponentValueShape, include_
         }
         ComponentValueShape::Record { members } => {
             feed_bytes(hasher, &[3]);
-            // Geometry uses the existing Postcard layout. Only the authoring metadata changes.
-            if include_metadata && let Some(geometry) = record_geometry(members) {
+            if let Some(geometry) = record_geometry(members) {
                 feed_bytes(hasher, b"record-geometry");
                 feed_bytes(
                     hasher,
@@ -296,6 +398,39 @@ fn feed_shape(hasher: &mut blake3::Hasher, shape: &ComponentValueShape, include_
                     None => feed_bytes(hasher, &[0]),
                 }
                 feed_shape(hasher, &member.shape, include_metadata);
+                if let Some(default) = &member.default_value {
+                    feed_bytes(hasher, b"member-default");
+                    feed_shaped_value(hasher, default, &member.shape, include_metadata);
+                }
+                feed_choices(hasher, &member.choices, b"member-choices", include_metadata);
+            }
+        }
+        ComponentValueShape::Enum { variants } => {
+            feed_bytes(hasher, &[11]);
+            feed_len(hasher, variants.len());
+            let mut ordered: Vec<_> = variants.iter().collect();
+            if !include_metadata {
+                ordered.sort_unstable_by_key(|variant| variant.discriminant);
+            }
+            for variant in ordered {
+                if include_metadata {
+                    feed_str(hasher, &variant.name);
+                }
+                feed_bytes(hasher, &variant.discriminant.to_le_bytes());
+                feed_bytes(hasher, &[u8::from(variant.payload.is_some())]);
+                if let Some(payload) = &variant.payload {
+                    feed_shape(hasher, payload, include_metadata);
+                }
+            }
+        }
+        ComponentValueShape::Set { item } => {
+            feed_bytes(hasher, &[12]);
+            feed_shape(hasher, item, include_metadata);
+        }
+        ComponentValueShape::Bitmask { bits, registry } => {
+            feed_bytes(hasher, &[13, *bits]);
+            if include_metadata && let Some(registry) = registry {
+                feed_str(hasher, registry);
             }
         }
         ComponentValueShape::List { item } => {
@@ -329,11 +464,89 @@ fn feed_path(hasher: &mut blake3::Hasher, path: &ComponentFieldPath) {
                 feed_bytes(hasher, &[0]);
                 feed_str(hasher, field);
             }
+            ComponentFieldPathSegment::Variant(name) => {
+                feed_bytes(hasher, &[2]);
+                feed_str(hasher, name);
+            }
             ComponentFieldPathSegment::Index(index) => {
                 feed_bytes(hasher, &[1]);
                 feed_bytes(hasher, &index.to_le_bytes());
             }
         }
+    }
+}
+
+fn feed_shaped_value(
+    hasher: &mut blake3::Hasher,
+    value: &ComponentValue,
+    shape: &ComponentValueShape,
+    include_metadata: bool,
+) {
+    use ComponentValueShape as Shape;
+    if include_metadata {
+        return feed_value(hasher, value);
+    }
+    match (shape, value) {
+        (Shape::Optional { value: inner }, value) => feed_shaped_value(hasher, value, inner, false),
+        (Shape::Enum { variants }, ComponentValue::Map(values))
+            if values.len() == 1
+                && let Some((name, payload)) = values.first_key_value()
+                && let Some(variant) = variants.iter().find(|variant| variant.name == *name) =>
+        {
+            feed_bytes(hasher, b"enum-default");
+            feed_bytes(hasher, &variant.discriminant.to_le_bytes());
+            if let Some(shape) = &variant.payload {
+                feed_shaped_value(hasher, payload, shape, false);
+            }
+        }
+        (Shape::Record { members }, ComponentValue::Map(values)) => {
+            feed_bytes(hasher, &[component_value_kind_tag(value.kind())]);
+            feed_len(hasher, members.len());
+            for member in members {
+                feed_str(hasher, &member.name);
+                match values.get(&member.name).or(member.default_value.as_ref()) {
+                    Some(entry) => feed_shaped_value(hasher, entry, &member.shape, false),
+                    None => feed_bytes(hasher, b"missing-record-member"),
+                }
+            }
+        }
+        (Shape::Set { item }, ComponentValue::List(values)) => {
+            let Ok(ordered) = super::sort_set_items(item, values) else {
+                return feed_value(hasher, value);
+            };
+            feed_bytes(hasher, &[component_value_kind_tag(value.kind())]);
+            feed_len(hasher, ordered.len());
+            for value in ordered {
+                feed_shaped_value(hasher, value, item, false);
+            }
+        }
+        (Shape::AssetProductRef { .. }, value)
+            if let Some(product) = super::asset_product(value.into()) =>
+        {
+            feed_bytes(hasher, b"asset-product-default");
+            feed_bytes(hasher, product.source_id().as_uuid().as_bytes());
+            if let Some(product_id) = product.product().as_subproduct() {
+                feed_bytes(hasher, product_id.as_bytes());
+            } else {
+                feed_bytes(hasher, &[]);
+            }
+        }
+        (Shape::Map { value: inner }, ComponentValue::Map(values)) => {
+            feed_bytes(hasher, &[component_value_kind_tag(value.kind())]);
+            feed_len(hasher, values.len());
+            for (name, value) in values {
+                feed_str(hasher, name);
+                feed_shaped_value(hasher, value, inner, false);
+            }
+        }
+        (Shape::List { item } | Shape::KeyedList { item, .. }, ComponentValue::List(values)) => {
+            feed_bytes(hasher, &[component_value_kind_tag(value.kind())]);
+            feed_len(hasher, values.len());
+            for value in values {
+                feed_shaped_value(hasher, value, item, false);
+            }
+        }
+        _ => feed_value(hasher, value),
     }
 }
 
@@ -344,11 +557,7 @@ fn feed_value(hasher: &mut blake3::Hasher, value: &ComponentValue) {
         ComponentValue::Bool(value) => feed_bytes(hasher, &[u8::from(*value)]),
         ComponentValue::I64(value) => feed_bytes(hasher, &value.to_le_bytes()),
         ComponentValue::U64(value) => feed_bytes(hasher, &value.to_le_bytes()),
-        ComponentValue::F64(value) => {
-            let number = value.get();
-            let number = if number == 0.0 { 0.0 } else { number };
-            feed_bytes(hasher, &number.to_bits().to_le_bytes());
-        }
+        ComponentValue::F64(value) => feed_bytes(hasher, &value.get().to_bits().to_le_bytes()),
         ComponentValue::String(value) => feed_str(hasher, value),
         ComponentValue::List(values) => {
             feed_len(hasher, values.len());
@@ -368,13 +577,9 @@ fn feed_value(hasher: &mut blake3::Hasher, value: &ComponentValue) {
         ComponentValue::PackedU16(values) => feed_packed(hasher, values, u16::to_le_bytes),
         ComponentValue::PackedU32(values) => feed_packed(hasher, values, u32::to_le_bytes),
         ComponentValue::PackedI32(values) => feed_packed(hasher, values, i32::to_le_bytes),
-        ComponentValue::PackedF32(values) => feed_packed(hasher, values, |value| {
-            if value == 0.0 {
-                0_f32.to_le_bytes()
-            } else {
-                value.to_le_bytes()
-            }
-        }),
+        ComponentValue::PackedF32(values) => {
+            feed_packed(hasher, values, |value| value.to_bits().to_le_bytes())
+        }
         ComponentValue::Bytes(values) => feed_bytes(hasher, values),
     }
 }

@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: bitmask width exceeds inner storage capacity
+ --> tests/ui/bitmask_exceeds_storage.rs:3:10
+  |
+3 | #[derive(SchemaValue)]
+  |          ^^^^^^^^^^^ evaluation of `_` failed here

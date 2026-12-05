@@ -1,4 +1,4 @@
-use crate::{ComponentFieldPathError, ComponentValueError};
+use crate::{ComponentFieldPathError, ComponentShapeError, ComponentValueError};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ComponentCodecError {
@@ -10,6 +10,8 @@ pub enum ComponentCodecError {
     Value(#[from] ComponentValueError),
     #[error(transparent)]
     FieldPath(#[from] ComponentFieldPathError),
+    #[error(transparent)]
+    Shape(#[from] ComponentShapeError),
     #[error("component field '{field}' is read-only")]
     ReadOnlyField { field: String },
     #[cfg(feature = "postcard")]

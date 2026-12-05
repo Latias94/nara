@@ -9,8 +9,8 @@ use crate::{ComponentFieldPath, ComponentFieldPathSegment, ComponentValue, Compo
 use super::{
     ComponentFieldId, ComponentFieldSchema, ComponentMemberPathSegment, ComponentPropertyKey,
     ComponentSchema, ComponentShapeError, ComponentShapeErrorKind, ComponentShapeMember,
-    ComponentValueKind, ComponentValueShape, GeometryRecord, MAX_SHAPE_BYTES, ShapeBudget,
-    keyed_list_member,
+    ComponentValueKind, ComponentValueShape, GeometryRecord, MAX_SHAPE_BYTES, SetItemKey,
+    ShapeBudget, keyed_list_member, validate_alias, validate_mask,
 };
 
 pub(super) const MAX_SHAPE_DEPTH: usize = 40;
@@ -200,7 +200,70 @@ impl ComponentValueShape {
                         budget.bytes = budget.bytes.saturating_add(id.as_str().len());
                     }
                     member.shape.validate_shape_node(depth + 1, budget, path)?;
+                    if let Some(default) = &member.default_value {
+                        validate_value_tree(default, depth + 1, budget, path)?;
+                        validate_member_value(member, default.into(), depth + 1, path)?;
+                    }
+                    for choice in &member.choices {
+                        budget.observe(depth + 1, choice.len(), path)?;
+                    }
                     path.pop();
+                }
+            }
+            Self::Enum { variants } => {
+                if variants.is_empty() {
+                    return Err(shape_error(path, ComponentShapeErrorKind::EmptyEnum));
+                }
+                let mut names = BTreeSet::new();
+                let mut discriminants = BTreeSet::new();
+                for variant in variants {
+                    if !crate::path::valid_variant_name(&variant.name) {
+                        return Err(shape_error(
+                            path,
+                            ComponentShapeErrorKind::InvalidVariantName(variant.name.clone()),
+                        ));
+                    }
+                    path.push(ComponentFieldPathSegment::variant(&variant.name));
+                    budget.observe(depth + 1, variant.name.len() + 2, path)?;
+                    if !names.insert(&variant.name) {
+                        return Err(shape_error(
+                            path,
+                            ComponentShapeErrorKind::DuplicateVariantName(variant.name.clone()),
+                        ));
+                    }
+                    if !discriminants.insert(variant.discriminant) {
+                        return Err(shape_error(
+                            path,
+                            ComponentShapeErrorKind::DuplicateDiscriminant(variant.discriminant),
+                        ));
+                    }
+                    if let Some(payload) = &variant.payload {
+                        payload.validate_shape_node(depth + 1, budget, path)?;
+                    }
+                    path.pop();
+                }
+            }
+            Self::Set { item } => {
+                if !SetItemKey::supports(item) {
+                    return Err(shape_error(
+                        path,
+                        ComponentShapeErrorKind::InvalidSetItemShape,
+                    ));
+                }
+                item.validate_shape_node(depth + 1, budget, path)?;
+            }
+            Self::Bitmask { bits, registry } => {
+                validate_mask(*bits, 0).map_err(|kind| shape_error(path, kind))?;
+                if let Some(registry) = registry {
+                    validate_alias(registry).map_err(|_| {
+                        shape_error(
+                            path,
+                            ComponentShapeErrorKind::InvalidBitmaskRegistry(registry.clone()),
+                        )
+                    })?;
+                    budget
+                        .add_bytes(registry.len())
+                        .map_err(|kind| shape_error(path, kind))?;
                 }
             }
             Self::List { item } => item.validate_shape_node(depth + 1, budget, path)?,
@@ -257,14 +320,14 @@ impl ComponentValueShape {
     fn validate_value_node(
         &self,
         value: ComponentValueRef<'_>,
-        outer_depth: usize,
+        absolute_depth: usize,
         path: &mut Vec<ComponentFieldPathSegment>,
     ) -> Result<(), ComponentShapeError> {
         let expected = self.value_kind();
         match (self, value.kind()) {
             (Self::Optional { .. }, ComponentValueKind::Null) => Ok(()),
             (Self::Optional { value: shape }, _) => {
-                shape.validate_value_node(value, outer_depth, path)
+                shape.validate_value_node(value, absolute_depth, path)
             }
             (
                 Self::Scalar {
@@ -299,13 +362,14 @@ impl ComponentValueShape {
             }
             (Self::EntityRef, ComponentValueKind::EntityRef) => Ok(()),
             (Self::StableAssetRef { .. }, ComponentValueKind::AssetRef) => Ok(()),
+            (Self::AssetProductRef { .. }, _) if super::asset_product(value).is_some() => Ok(()),
             (Self::AssetRef { .. }, _) if crate::decode_asset_reference_value(value).is_ok() => {
                 Ok(())
             }
             (Self::Opaque { kind }, actual) if actual == *kind => Ok(()),
             (Self::DynamicMap { .. }, ComponentValueKind::Map) => validate_value_tree(
                 value.as_value(),
-                outer_depth.saturating_add(path.len()),
+                absolute_depth,
                 &mut ShapeBudget::default(),
                 path,
             ),
@@ -316,14 +380,17 @@ impl ComponentValueShape {
                     .map(|member| member.name.as_str())
                     .collect::<BTreeSet<_>>();
                 for member in members {
-                    let value = values.get(&member.name).ok_or_else(|| {
-                        shape_error(
-                            path,
-                            ComponentShapeErrorKind::MissingMember(member.name.clone()),
-                        )
-                    })?;
+                    let value = values
+                        .get(&member.name)
+                        .or_else(|| member.default_value.as_ref().map(Into::into))
+                        .ok_or_else(|| {
+                            shape_error(
+                                path,
+                                ComponentShapeErrorKind::MissingMember(member.name.clone()),
+                            )
+                        })?;
                     path.push(ComponentFieldPathSegment::field(&member.name));
-                    member.shape.validate_value_node(value, outer_depth, path)?;
+                    validate_member_value(member, value, absolute_depth + 1, path)?;
                     path.pop();
                 }
                 for name in values.keys() {
@@ -341,11 +408,60 @@ impl ComponentValueShape {
                 }
                 Ok(())
             }
+            (Self::Enum { variants }, ComponentValueKind::Map) => {
+                let values = value.as_map().expect("Map kind checked");
+                let (name, payload) = values
+                    .iter()
+                    .next()
+                    .filter(|_| values.len() == 1)
+                    .ok_or_else(|| {
+                        shape_error(path, ComponentShapeErrorKind::ExpectedTaggedVariant)
+                    })?;
+                let variant = variants
+                    .iter()
+                    .find(|variant| variant.name == name)
+                    .ok_or_else(|| {
+                        shape_error(path, ComponentShapeErrorKind::UnknownVariant(name.into()))
+                    })?;
+                path.push(ComponentFieldPathSegment::variant(name));
+                let unit = Self::scalar(ComponentValueKind::Null);
+                variant
+                    .payload
+                    .as_ref()
+                    .unwrap_or(&unit)
+                    .validate_value_node(payload, absolute_depth + 1, path)?;
+                path.pop();
+                Ok(())
+            }
+            (Self::Set { item }, ComponentValueKind::List) => {
+                let mut seen = BTreeSet::new();
+                for (index, value) in value
+                    .as_list()
+                    .expect("List kind checked")
+                    .iter()
+                    .enumerate()
+                {
+                    path.push(ComponentFieldPathSegment::index(index as u32));
+                    item.validate_value_node(value, absolute_depth + 1, path)?;
+                    let key = SetItemKey::new(item, value).ok_or_else(|| {
+                        shape_error(path, ComponentShapeErrorKind::InvalidSetItemShape)
+                    })?;
+                    if !seen.insert(key) {
+                        return Err(shape_error(path, ComponentShapeErrorKind::DuplicateSetItem));
+                    }
+                    path.pop();
+                }
+                Ok(())
+            }
+            (Self::Bitmask { bits, .. }, ComponentValueKind::U64) => {
+                validate_mask(*bits, value.as_u64().expect("U64 kind checked"))
+                    .map_err(|kind| shape_error(path, kind))
+            }
             (Self::List { item }, ComponentValueKind::List) => {
                 let values = value.as_list().expect("List kind checked");
                 for (index, value) in values.iter().enumerate() {
                     path.push(ComponentFieldPathSegment::index(index as u32));
-                    item.validate_value_node(value, outer_depth, path)?;
+                    item.validate_value_node(value, absolute_depth + 1, path)?;
                     path.pop();
                 }
                 Ok(())
@@ -357,7 +473,7 @@ impl ComponentValueShape {
                 let mut keys = BTreeSet::new();
                 for (index, value) in values.iter().enumerate() {
                     path.push(ComponentFieldPathSegment::index(index as u32));
-                    item.validate_value_node(value, outer_depth, path)?;
+                    item.validate_value_node(value, absolute_depth + 1, path)?;
                     let key = value
                         .get(&member.name)
                         .and_then(ComponentPropertyKey::from_value)
@@ -380,7 +496,7 @@ impl ComponentValueShape {
             (Self::Map { value: shape }, ComponentValueKind::Map) => {
                 for (name, value) in value.as_map().expect("Map kind checked").iter() {
                     path.push(ComponentFieldPathSegment::field(name));
-                    shape.validate_value_node(value, outer_depth, path)?;
+                    shape.validate_value_node(value, absolute_depth + 1, path)?;
                     path.pop();
                 }
                 Ok(())
@@ -394,6 +510,27 @@ impl ComponentValueShape {
             )),
         }
     }
+}
+
+fn validate_member_value(
+    member: &ComponentShapeMember,
+    value: ComponentValueRef<'_>,
+    absolute_depth: usize,
+    path: &mut Vec<ComponentFieldPathSegment>,
+) -> Result<(), ComponentShapeError> {
+    member
+        .shape
+        .validate_value_node(value, absolute_depth, path)?;
+    if let Some(text) = value.as_str()
+        && !member.choices.is_empty()
+        && !member.choices.iter().any(|choice| choice == text)
+    {
+        return Err(shape_error(
+            path,
+            ComponentShapeErrorKind::UndeclaredChoice(text.into()),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn record_geometry(members: &[ComponentShapeMember]) -> Option<GeometryRecord> {
@@ -486,7 +623,8 @@ fn validate_field_shape_budget(
         .iter()
         .fold(0_usize, |bytes, segment| {
             bytes.saturating_add(match segment {
-                ComponentFieldPathSegment::Field(name) => name.len(),
+                ComponentFieldPathSegment::Field(name)
+                | ComponentFieldPathSegment::Variant(name) => name.len(),
                 ComponentFieldPathSegment::Index(_) => 4,
             })
         });
@@ -501,7 +639,8 @@ fn validate_field_shape_budget(
         })?;
         for (index, segment) in tombstone.segments().iter().enumerate() {
             let bytes = match segment {
-                ComponentMemberPathSegment::Member(id) => id.as_str().len(),
+                ComponentMemberPathSegment::Member(id)
+                | ComponentMemberPathSegment::Variant(id) => id.as_str().len(),
                 _ => 1,
             };
             budget.observe(index.saturating_add(1), bytes, &path)?;

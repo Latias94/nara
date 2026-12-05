@@ -2,10 +2,10 @@
 
 mod math;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nara_asset::AssetRef;
-use nara_core::{AssetId, Color, EntityUuid};
+use nara_core::{AssetId, Color, EntityUuid, RenderLayerMask};
 use nara_ecs::Component;
 
 use crate::{
@@ -33,6 +33,9 @@ pub trait Schema: Component + Sized + 'static {
 
     /// Reads a field by its path relative to this component.
     fn get_field(&self, path: &ComponentFieldPath) -> Result<ComponentValue, ComponentCodecError> {
+        if !path.is_empty() && Self::type_schema()?.field_at_path(path).is_none() {
+            return Err(ComponentCodecError::missing_field(path.to_string()));
+        }
         Ok(self.encode_component()?.read_path(path)?)
     }
 
@@ -44,9 +47,7 @@ pub trait Schema: Component + Sized + 'static {
     ) -> Result<(), ComponentCodecError> {
         let schema = Self::type_schema()?;
         let field = schema
-            .fields()
-            .iter()
-            .find(|field| path.segments().starts_with(field.path().segments()))
+            .field_at_path(path)
             .ok_or_else(|| ComponentCodecError::missing_field(path.to_string()))?;
         ensure_editable(field, path)?;
         let mut encoded = self.encode_component()?;
@@ -68,9 +69,7 @@ pub trait Schema: Component + Sized + 'static {
         staged: &mut Option<ComponentValue>,
     ) -> Result<PreparedFieldWrite<Self>, ComponentCodecError> {
         let field = schema
-            .fields()
-            .iter()
-            .find(|field| path.segments().starts_with(field.path().segments()))
+            .field_at_path(path)
             .ok_or_else(|| ComponentCodecError::missing_field(path.to_string()))?;
         ensure_editable(field, path)?;
         let mut encoded = match staged.take() {
@@ -90,15 +89,16 @@ pub trait Schema: Component + Sized + 'static {
     }
 
     #[doc(hidden)]
-    fn prepare_native_field<T: PersistentFieldCodec>(
+    fn prepare_native_field<T: SchemaValue>(
         native: &T,
         path: &ComponentFieldPath,
         value: ComponentValue,
         field: &ComponentFieldSchema,
         staged: &mut Option<ComponentValue>,
-    ) -> Result<Option<T>, ComponentCodecError> {
+    ) -> Result<PreparedFieldWrite<T>, ComponentCodecError> {
         ensure_editable(field, field.path())?;
         check_optional_nesting::<T>()?;
+        field.shape().path_kind(path.segments())?;
         let ComponentValue::Map(fields) =
             staged.get_or_insert_with(|| ComponentValue::Map(BTreeMap::new()))
         else {
@@ -107,17 +107,17 @@ pub trait Schema: Component + Sized + 'static {
             ));
         };
         let id = field.id().as_str();
-        let mut encoded = match fields.remove(id) {
-            Some(value) => value,
+        let mut encoded = match fields.get(id) {
+            Some(value) => value.clone(),
             None => native.encode()?,
         };
-        let changed = stage_path(&mut encoded, path, value)?;
+        if !stage_path(&mut encoded, path, value)? {
+            return Ok(None);
+        }
         validate_field_value(field, &encoded)?;
-        let prepared = changed
-            .then(|| T::decode((&encoded).into(), id))
-            .transpose()?;
+        let prepared = T::prepare_update_path(&encoded, path.segments(), id)?;
         fields.insert(id.to_owned(), encoded);
-        Ok(prepared)
+        Ok(Some(prepared))
     }
 
     /// Encodes one complete component payload in declaration order, without field names.
@@ -143,7 +143,11 @@ pub trait Schema: Component + Sized + 'static {
     }
 }
 
-type PreparedFieldWrite<T> = Option<Box<dyn FnOnce(&mut T)>>;
+type PreparedFieldWrite<T> = Option<PreparedValueWrite<T>>;
+
+/// An already validated value change that can be committed without decoding again.
+#[doc(hidden)]
+pub type PreparedValueWrite<T> = Box<dyn FnOnce(&mut T)>;
 
 fn stage_path(
     encoded: &mut ComponentValue,
@@ -157,10 +161,10 @@ fn stage_path(
     Ok(true)
 }
 
-#[doc(hidden)]
-pub trait PersistentFieldCodec: private::Sealed + Sized + 'static {
+/// A typed, ECS-independent value with an authored shape and value codec.
+pub trait SchemaValue: Sized + 'static {
     /// Whether this codec's actual recursive shape declares any asset reference leaves.
-    const HAS_ASSET_REFERENCES: bool;
+    const HAS_ASSET_REFERENCES: bool = false;
     const EDITOR_HINT: Option<ComponentFieldEditorHint> = None;
     const IS_OPTION: bool = false;
     const HAS_NESTED_OPTION: bool = false;
@@ -169,11 +173,45 @@ pub trait PersistentFieldCodec: private::Sealed + Sized + 'static {
         None
     }
 
-    fn value_shape() -> ComponentValueShape;
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError>;
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError>;
 
     fn encode(&self) -> Result<ComponentValue, ComponentCodecError>;
+
+    /// Writes one complete typed value with no component framing.
+    #[cfg(feature = "postcard")]
+    fn encode_value_postcard(&self) -> Result<Vec<u8>, ComponentCodecError>
+    where
+        Self: crate::PostcardField,
+    {
+        let mut bytes = Vec::new();
+        crate::binary::write_postcard_field(&mut bytes, self, "<root>")?;
+        Ok(bytes)
+    }
+
+    /// Reads one complete typed value and rejects trailing bytes.
+    #[cfg(feature = "postcard")]
+    fn decode_value_postcard(mut bytes: &[u8]) -> Result<Self, ComponentCodecError>
+    where
+        Self: crate::PostcardField,
+    {
+        let value = crate::binary::read_postcard_field(&mut bytes, "<root>")?;
+        crate::binary::finish_postcard(bytes)?;
+        Ok(value)
+    }
+
+    /// Prepares a native write from the complete, validated value after the edit.
+    /// Aggregate codecs delegate to the addressed child to preserve their other native fields.
+    #[doc(hidden)]
+    fn prepare_update_path(
+        value: &ComponentValue,
+        _path: &[ComponentFieldPathSegment],
+        field: &str,
+    ) -> Result<PreparedValueWrite<Self>, ComponentCodecError> {
+        let replacement = Self::decode(value.into(), field)?;
+        Ok(Box::new(move |target| *target = replacement))
+    }
 
     fn read_path(
         &self,
@@ -190,9 +228,69 @@ pub trait PersistentFieldCodec: private::Sealed + Sized + 'static {
     }
 }
 
+#[doc(hidden)]
+pub trait BitmaskStorage: Sized {
+    const MAX_BITS: u8;
+
+    fn bits(&self) -> u64;
+    fn from_bits(bits: u64) -> Option<Self>;
+}
+
+macro_rules! bitmask_storage {
+    ($($storage:ty),+ $(,)?) => {$ (
+        impl BitmaskStorage for $storage {
+            const MAX_BITS: u8 = <$storage>::BITS as u8;
+
+            fn bits(&self) -> u64 {
+                u64::from(*self)
+            }
+
+            fn from_bits(bits: u64) -> Option<Self> {
+                Self::try_from(bits).ok()
+            }
+        }
+    )+};
+}
+
+bitmask_storage!(u8, u16, u32, u64);
+
+impl BitmaskStorage for RenderLayerMask {
+    const MAX_BITS: u8 = 64;
+
+    fn bits(&self) -> u64 {
+        (*self).bits()
+    }
+
+    fn from_bits(bits: u64) -> Option<Self> {
+        Some(Self::from_bits(bits))
+    }
+}
+
+#[doc(hidden)]
+pub fn validate_bitmask(bits: u8, value: u64) -> Result<(), ComponentCodecError> {
+    crate::schema::validate_mask(bits, value).map_err(|kind| crate::ComponentShapeError {
+        path: ComponentFieldPath::empty(),
+        kind,
+    })?;
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn decode_record_member<T: SchemaValue>(
+    value: ComponentValueRef<'_>,
+    member: &crate::ComponentShapeMember,
+) -> Result<T, ComponentCodecError> {
+    check_optional_nesting::<T>()?;
+    let value = value
+        .get(&member.name)
+        .or_else(|| member.default_value.as_ref().map(Into::into))
+        .ok_or_else(|| ComponentCodecError::missing_field(&member.name))?;
+    T::decode(value, &member.name)
+}
+
 /// Numeric primitives supported by the derive's scalar range literals.
 #[doc(hidden)]
-pub trait PersistentNumericField: PersistentFieldCodec + Copy {
+pub trait PersistentNumericField: SchemaValue + Copy {
     fn numeric_interval(
         min: Option<crate::ComponentNumericBound<Self>>,
         max: Option<crate::ComponentNumericBound<Self>>,
@@ -240,7 +338,7 @@ pub fn decode_persistent_field<T>(
     field: &ComponentFieldSchema,
 ) -> Result<T, ComponentCodecError>
 where
-    T: PersistentFieldCodec,
+    T: SchemaValue,
 {
     let field_id = field.id().as_str();
     check_optional_nesting::<T>()?;
@@ -260,22 +358,23 @@ where
 #[doc(hidden)]
 pub fn encode_persistent_field<T>(value: &T) -> Result<ComponentValue, ComponentCodecError>
 where
-    T: PersistentFieldCodec,
+    T: SchemaValue,
 {
     check_optional_nesting::<T>()?;
     value.encode()
 }
 
 #[doc(hidden)]
-pub fn read_persistent_field<T: PersistentFieldCodec>(
+pub fn read_persistent_field<T: SchemaValue>(
     value: &T,
     path: &ComponentFieldPath,
 ) -> Result<ComponentValue, ComponentCodecError> {
     check_optional_nesting::<T>()?;
+    T::value_shape()?.path_kind(path.segments())?;
     value.read_path(path, 0)
 }
 
-fn check_optional_nesting<T: PersistentFieldCodec>() -> Result<(), ComponentCodecError> {
+fn check_optional_nesting<T: SchemaValue>() -> Result<(), ComponentCodecError> {
     if T::HAS_NESTED_OPTION {
         return Err(ComponentCodecError::Message(
             "nested Option is not supported in reflected fields".into(),
@@ -285,7 +384,7 @@ fn check_optional_nesting<T: PersistentFieldCodec>() -> Result<(), ComponentCode
 }
 
 #[doc(hidden)]
-pub fn update_schema_field<T: PersistentFieldCodec>(
+pub fn update_schema_field<T: SchemaValue>(
     native: &mut T,
     path: &ComponentFieldPath,
     value: ComponentValue,
@@ -293,6 +392,7 @@ pub fn update_schema_field<T: PersistentFieldCodec>(
 ) -> Result<(), ComponentCodecError> {
     ensure_editable(field, field.path())?;
     check_optional_nesting::<T>()?;
+    field.shape().path_kind(path.segments())?;
     let value = if path.is_empty() {
         value
     } else {
@@ -302,7 +402,7 @@ pub fn update_schema_field<T: PersistentFieldCodec>(
     };
     let field_id = field.id().as_str();
     validate_field_value(field, &value)?;
-    *native = T::decode((&value).into(), field_id)?;
+    T::prepare_update_path(&value, path.segments(), field_id)?(native);
     Ok(())
 }
 
@@ -341,11 +441,11 @@ pub fn split_field_path(
     }
 }
 
-impl PersistentFieldCodec for bool {
+impl SchemaValue for bool {
     const HAS_ASSET_REFERENCES: bool = false;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::scalar(ComponentValueKind::Bool)
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::scalar(ComponentValueKind::Bool))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -359,11 +459,11 @@ impl PersistentFieldCodec for bool {
     }
 }
 
-impl PersistentFieldCodec for String {
+impl SchemaValue for String {
     const HAS_ASSET_REFERENCES: bool = false;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::scalar(ComponentValueKind::String)
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::scalar(ComponentValueKind::String))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -380,12 +480,12 @@ impl PersistentFieldCodec for String {
 
 macro_rules! narrow_integer_codec {
     ($ty:ty, $kind:ident, $getter:ident, $wire:ty, $domain:ident) => {
-        impl PersistentFieldCodec for $ty {
+        impl SchemaValue for $ty {
             const HAS_ASSET_REFERENCES: bool = false;
 
-            fn value_shape() -> ComponentValueShape {
-                ComponentValueShape::scalar(ComponentValueKind::$kind)
-                    .with_numeric_domain(ComponentNumericDomain::$domain)
+            fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+                Ok(ComponentValueShape::scalar(ComponentValueKind::$kind)
+                    .with_numeric_domain(ComponentNumericDomain::$domain))
             }
 
             fn decode(
@@ -412,12 +512,12 @@ narrow_integer_codec!(u8, U64, as_u64, u64, U8);
 narrow_integer_codec!(u16, U64, as_u64, u64, U16);
 narrow_integer_codec!(u32, U64, as_u64, u64, U32);
 
-impl PersistentFieldCodec for f32 {
+impl SchemaValue for f32 {
     const HAS_ASSET_REFERENCES: bool = false;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::scalar(ComponentValueKind::F64)
-            .with_numeric_domain(ComponentNumericDomain::F32)
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::scalar(ComponentValueKind::F64)
+            .with_numeric_domain(ComponentNumericDomain::F32))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -433,11 +533,11 @@ impl PersistentFieldCodec for f32 {
     }
 }
 
-impl PersistentFieldCodec for f64 {
+impl SchemaValue for f64 {
     const HAS_ASSET_REFERENCES: bool = false;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::scalar(ComponentValueKind::F64)
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::scalar(ComponentValueKind::F64))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -451,11 +551,11 @@ impl PersistentFieldCodec for f64 {
     }
 }
 
-impl PersistentFieldCodec for i64 {
+impl SchemaValue for i64 {
     const HAS_ASSET_REFERENCES: bool = false;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::scalar(ComponentValueKind::I64)
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::scalar(ComponentValueKind::I64))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -469,11 +569,11 @@ impl PersistentFieldCodec for i64 {
     }
 }
 
-impl PersistentFieldCodec for u64 {
+impl SchemaValue for u64 {
     const HAS_ASSET_REFERENCES: bool = false;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::scalar(ComponentValueKind::U64)
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::scalar(ComponentValueKind::U64))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -487,15 +587,62 @@ impl PersistentFieldCodec for u64 {
     }
 }
 
-impl PersistentFieldCodec for Color {
+impl SchemaValue for RenderLayerMask {
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::bitmask_with_registry(
+            Self::MAX_LAYERS,
+            "render_layers",
+        ))
+    }
+
+    fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
+        u64::decode(value, field).map(Self::from_bits)
+    }
+
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+        Ok(ComponentValue::U64(self.bits()))
+    }
+}
+
+macro_rules! set_codec {
+    ($($item:ty),+ $(,)?) => {$(
+        impl SchemaValue for BTreeSet<$item> {
+            const HAS_ASSET_REFERENCES: bool = <$item>::HAS_ASSET_REFERENCES;
+
+            fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+                Ok(ComponentValueShape::set(<$item>::value_shape()?))
+            }
+
+            fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
+                Self::value_shape()?.validate_value(value)?;
+                let items = value.as_list().ok_or_else(|| ComponentCodecError::invalid_field(field, "set"))?;
+                items.iter().map(|value| <$item>::decode(value, field)).collect()
+            }
+
+            fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+                self.iter().map(SchemaValue::encode).collect::<Result<Vec<_>, _>>().map(ComponentValue::List)
+            }
+        }
+    )+};
+}
+
+set_codec!(String, u32, u64, i32, i64, bool, EntityUuid, AssetId);
+
+impl SchemaValue for Color {
     const HAS_ASSET_REFERENCES: bool = false;
     const EDITOR_HINT: Option<ComponentFieldEditorHint> =
         Some(ComponentFieldEditorHint::LinearRgba);
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::record(
-            ["r", "g", "b", "a"].map(|channel| (channel.to_owned(), f32::value_shape())),
-        )
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::record(["r", "g", "b", "a"].map(
+            |channel| {
+                (
+                    channel.to_owned(),
+                    ComponentValueShape::scalar(ComponentValueKind::F64)
+                        .with_numeric_domain(ComponentNumericDomain::F32),
+                )
+            },
+        )))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -523,11 +670,11 @@ impl PersistentFieldCodec for Color {
     }
 }
 
-impl PersistentFieldCodec for EntityUuid {
+impl SchemaValue for EntityUuid {
     const HAS_ASSET_REFERENCES: bool = false;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::EntityRef
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::EntityRef)
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -542,11 +689,13 @@ impl PersistentFieldCodec for EntityUuid {
     }
 }
 
-impl PersistentFieldCodec for AssetId {
+impl SchemaValue for AssetId {
     const HAS_ASSET_REFERENCES: bool = true;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::stable_asset_ref(AssetReferenceDemand::Immediate)
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::stable_asset_ref(
+            AssetReferenceDemand::Immediate,
+        ))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -561,11 +710,13 @@ impl PersistentFieldCodec for AssetId {
     }
 }
 
-impl PersistentFieldCodec for AssetRef {
+impl SchemaValue for AssetRef {
     const HAS_ASSET_REFERENCES: bool = true;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::asset_ref(AssetReferenceDemand::Immediate)
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::asset_ref(
+            AssetReferenceDemand::Immediate,
+        ))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -578,22 +729,17 @@ impl PersistentFieldCodec for AssetRef {
     }
 }
 
-impl PersistentFieldCodec for nara_asset::AssetProductRef {
+impl SchemaValue for nara_asset::AssetProductRef {
     const HAS_ASSET_REFERENCES: bool = true;
 
-    fn value_shape() -> ComponentValueShape {
-        AssetRef::value_shape()
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::AssetProductRef {
+            demand: AssetReferenceDemand::Immediate,
+        })
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
-        let reference = AssetRef::decode(value, field)?;
-        reference
-            .as_product()
-            .or_else(|| {
-                AssetId::try_from(reference.as_stable_id()?)
-                    .ok()
-                    .map(Self::primary)
-            })
+        crate::schema::asset_product(value)
             .ok_or_else(|| ComponentCodecError::invalid_field(field, "stable asset product"))
     }
 
@@ -606,12 +752,12 @@ impl PersistentFieldCodec for nara_asset::AssetProductRef {
     }
 }
 
-impl<T: PersistentFieldCodec> PersistentFieldCodec for Vec<T> {
+impl<T: SchemaValue> SchemaValue for Vec<T> {
     const HAS_ASSET_REFERENCES: bool = T::HAS_ASSET_REFERENCES;
     const HAS_NESTED_OPTION: bool = T::HAS_NESTED_OPTION;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::list(T::value_shape())
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::list(T::value_shape()?))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -627,9 +773,29 @@ impl<T: PersistentFieldCodec> PersistentFieldCodec for Vec<T> {
 
     fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
         self.iter()
-            .map(PersistentFieldCodec::encode)
+            .map(SchemaValue::encode)
             .collect::<Result<Vec<_>, _>>()
             .map(ComponentValue::List)
+    }
+
+    fn prepare_update_path(
+        value: &ComponentValue,
+        path: &[ComponentFieldPathSegment],
+        field: &str,
+    ) -> Result<PreparedValueWrite<Self>, ComponentCodecError> {
+        if let [ComponentFieldPathSegment::Index(index), rest @ ..] = path {
+            let index = *index as usize;
+            let ComponentValue::List(items) = value else {
+                return Err(ComponentCodecError::invalid_field(field, "list"));
+            };
+            let Some(item) = items.get(index) else {
+                return Err(ComponentCodecError::missing_field(field));
+            };
+            let update = T::prepare_update_path(item, rest, field)?;
+            return Ok(Box::new(move |target| update(&mut target[index])));
+        }
+        let replacement = Self::decode(value.into(), field)?;
+        Ok(Box::new(move |target| *target = replacement))
     }
 
     fn read_path(
@@ -655,12 +821,12 @@ impl<T: PersistentFieldCodec> PersistentFieldCodec for Vec<T> {
     }
 }
 
-impl<T: PersistentFieldCodec> PersistentFieldCodec for BTreeMap<String, T> {
+impl<T: SchemaValue> SchemaValue for BTreeMap<String, T> {
     const HAS_ASSET_REFERENCES: bool = T::HAS_ASSET_REFERENCES;
     const HAS_NESTED_OPTION: bool = T::HAS_NESTED_OPTION;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::map(T::value_shape())
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::map(T::value_shape()?))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -683,6 +849,25 @@ impl<T: PersistentFieldCodec> PersistentFieldCodec for BTreeMap<String, T> {
             .map(ComponentValue::Map)
     }
 
+    fn prepare_update_path(
+        value: &ComponentValue,
+        path: &[ComponentFieldPathSegment],
+        field: &str,
+    ) -> Result<PreparedValueWrite<Self>, ComponentCodecError> {
+        if let [ComponentFieldPathSegment::Field(key), rest @ ..] = path {
+            let entry = value
+                .get(key)
+                .ok_or_else(|| ComponentCodecError::missing_field(key))?;
+            let update = T::prepare_update_path(entry, rest, key)?;
+            let key = key.clone();
+            return Ok(Box::new(move |target| {
+                update(target.get_mut(&key).expect("prepared map entry"))
+            }));
+        }
+        let replacement = Self::decode(value.into(), field)?;
+        Ok(Box::new(move |target| *target = replacement))
+    }
+
     fn read_path(
         &self,
         path: &ComponentFieldPath,
@@ -695,11 +880,11 @@ impl<T: PersistentFieldCodec> PersistentFieldCodec for BTreeMap<String, T> {
     }
 }
 
-impl PersistentFieldCodec for BTreeMap<String, ComponentValue> {
+impl SchemaValue for BTreeMap<String, ComponentValue> {
     const HAS_ASSET_REFERENCES: bool = true;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::dynamic_map()
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::dynamic_map())
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -756,7 +941,7 @@ fn read_map_entry<'a, T>(
         })
 }
 
-impl<T: PersistentFieldCodec> PersistentFieldCodec for Option<T> {
+impl<T: SchemaValue> SchemaValue for Option<T> {
     const HAS_ASSET_REFERENCES: bool = T::HAS_ASSET_REFERENCES;
     const IS_OPTION: bool = true;
     const HAS_NESTED_OPTION: bool = T::IS_OPTION || T::HAS_NESTED_OPTION;
@@ -765,10 +950,10 @@ impl<T: PersistentFieldCodec> PersistentFieldCodec for Option<T> {
         Some(ComponentValue::Null)
     }
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::Optional {
-            value: Box::new(T::value_shape()),
-        }
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::Optional {
+            value: Box::new(T::value_shape()?),
+        })
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -783,6 +968,21 @@ impl<T: PersistentFieldCodec> PersistentFieldCodec for Option<T> {
             None => Ok(ComponentValue::Null),
             Some(value) => value.encode(),
         }
+    }
+
+    fn prepare_update_path(
+        value: &ComponentValue,
+        path: &[ComponentFieldPathSegment],
+        field: &str,
+    ) -> Result<PreparedValueWrite<Self>, ComponentCodecError> {
+        if !path.is_empty() {
+            let update = T::prepare_update_path(value, path, field)?;
+            return Ok(Box::new(move |target| {
+                update(target.as_mut().expect("prepared optional value"))
+            }));
+        }
+        let replacement = Self::decode(value.into(), field)?;
+        Ok(Box::new(move |target| *target = replacement))
     }
 
     fn read_path(
@@ -802,11 +1002,11 @@ impl<T: PersistentFieldCodec> PersistentFieldCodec for Option<T> {
 
 macro_rules! packed_codec {
     ($kind:ident, $is_valid:expr) => {
-        impl PersistentFieldCodec for $kind {
+        impl SchemaValue for $kind {
             const HAS_ASSET_REFERENCES: bool = false;
 
-            fn value_shape() -> ComponentValueShape {
-                ComponentValueShape::scalar(ComponentValueKind::$kind)
+            fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+                Ok(ComponentValueShape::scalar(ComponentValueKind::$kind))
             }
 
             fn decode(
@@ -844,44 +1044,6 @@ fn decode_f32_component(
     field: &str,
     axis: &str,
 ) -> Result<f32, ComponentCodecError> {
-    <f32 as PersistentFieldCodec>::decode(value.field(axis)?, axis)
+    <f32 as SchemaValue>::decode(value.field(axis)?, axis)
         .map_err(|_| ComponentCodecError::invalid_field(format!("{field}.{axis}"), "finite f32"))
-}
-
-mod private {
-    use std::collections::BTreeMap;
-
-    use nara_asset::AssetRef;
-    use nara_core::{AssetId, Color, EntityUuid};
-
-    use crate::{Bytes, ComponentValue, PackedF32, PackedI32, PackedU16, PackedU32};
-
-    pub trait Sealed {}
-
-    impl Sealed for bool {}
-    impl Sealed for String {}
-    impl Sealed for f32 {}
-    impl Sealed for f64 {}
-    impl Sealed for i8 {}
-    impl Sealed for i16 {}
-    impl Sealed for i32 {}
-    impl Sealed for i64 {}
-    impl Sealed for u8 {}
-    impl Sealed for u16 {}
-    impl Sealed for u32 {}
-    impl Sealed for u64 {}
-    impl Sealed for Color {}
-    impl Sealed for EntityUuid {}
-    impl Sealed for AssetId {}
-    impl Sealed for AssetRef {}
-    impl Sealed for nara_asset::AssetProductRef {}
-    impl Sealed for PackedU16 {}
-    impl Sealed for PackedU32 {}
-    impl Sealed for PackedI32 {}
-    impl Sealed for PackedF32 {}
-    impl Sealed for Bytes {}
-    impl<T: super::PersistentFieldCodec> Sealed for Vec<T> {}
-    impl<T: super::PersistentFieldCodec> Sealed for BTreeMap<String, T> {}
-    impl Sealed for BTreeMap<String, ComponentValue> {}
-    impl<T: super::PersistentFieldCodec> Sealed for Option<T> {}
 }

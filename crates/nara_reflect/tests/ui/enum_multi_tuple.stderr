@@ -1,0 +1,5 @@
+error: schema enum tuple variants must have exactly one field
+ --> tests/ui/enum_multi_tuple.rs:6:9
+  |
+6 |     Pair(u32, u32),
+  |         ^^^^^^^^^^

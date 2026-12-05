@@ -1,3 +1,4 @@
+use nara_asset::AssetRef;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -242,7 +243,7 @@ pub(super) fn validate_compact_assets(
     value: &ComponentValue,
 ) -> Result<(), EditorError> {
     for field in schema.fields() {
-        if let Ok(value) = value.get_path(field.path())
+        if let Some(value) = value.get_path(field.path()).ok().or(field.default_value())
             && !compact_assets(field.shape(), value)
         {
             return Err(EditorError::NonCompactAssetReference(field.path().clone()));
@@ -252,26 +253,60 @@ pub(super) fn validate_compact_assets(
 }
 
 pub(crate) fn compact_assets(shape: &ComponentValueShape, value: &ComponentValue) -> bool {
+    walk_asset_references(value, Some(shape), &mut |reference| {
+        !matches!(reference, AssetRef::Path(_))
+    })
+}
+
+/// Visits effective asset references until the visitor returns false.
+pub(super) fn walk_asset_references(
+    value: &ComponentValue,
+    shape: Option<&ComponentValueShape>,
+    visit: &mut impl FnMut(AssetRef) -> bool,
+) -> bool {
     use ComponentValue as Value;
     use ComponentValueShape as Shape;
     match (shape, value) {
-        (Shape::AssetRef { .. }, Value::AssetReference(_)) => true,
-        (Shape::AssetRef { .. }, _) => decode_asset_reference_value(value)
-            .is_ok_and(|reference| reference.as_product().is_some()),
-        (Shape::Optional { value: inner }, value) if *value != Value::Null => {
-            compact_assets(inner, value)
+        (Some(Shape::Optional { value: inner }), value) if !matches!(value, Value::Null) => {
+            walk_asset_references(value, Some(inner), visit)
         }
-        (Shape::List { item } | Shape::KeyedList { item, .. }, Value::List(items)) => {
-            items.iter().all(|value| compact_assets(item, value))
+        (Some(Shape::AssetRef { .. } | Shape::AssetProductRef { .. }), _) => {
+            decode_asset_reference_value(value).is_ok_and(visit)
         }
-        (Shape::Map { value: inner }, Value::Map(items)) => {
-            items.values().all(|value| compact_assets(inner, value))
+        (Some(Shape::Enum { variants }), Value::Map(values)) => {
+            let Some((name, payload)) = values.first_key_value() else {
+                return true;
+            };
+            variants
+                .iter()
+                .find(|variant| variant.name == *name)
+                .and_then(|variant| variant.payload.as_ref())
+                .is_none_or(|shape| walk_asset_references(payload, Some(shape), visit))
         }
-        (Shape::Record { members }, Value::Map(items)) => members.iter().all(|member| {
+        (Some(Shape::Record { members }), Value::Map(items)) => members.iter().all(|member| {
             items
                 .get(&member.name)
-                .is_none_or(|value| compact_assets(&member.shape, value))
+                .or(member.default_value.as_ref())
+                .is_none_or(|value| walk_asset_references(value, Some(&member.shape), visit))
         }),
+        (
+            Some(Shape::List { item } | Shape::KeyedList { item, .. } | Shape::Set { item }),
+            Value::List(items),
+        ) => items
+            .iter()
+            .all(|value| walk_asset_references(value, Some(item), visit)),
+        (Some(Shape::Map { value: inner }), Value::Map(items)) => items
+            .values()
+            .all(|value| walk_asset_references(value, Some(inner), visit)),
+        (None | Some(Shape::DynamicMap { .. }), Value::Map(items)) => items
+            .values()
+            .all(|value| walk_asset_references(value, None, visit)),
+        (None, Value::List(items)) => items
+            .iter()
+            .all(|value| walk_asset_references(value, None, visit)),
+        (None | Some(Shape::StableAssetRef { .. }), Value::AssetReference(id)) => {
+            visit(AssetRef::StableId((*id).into()))
+        }
         _ => true,
     }
 }

@@ -1,0 +1,5 @@
+error: enum variant requires `#[schema(discriminant = ...)]`
+ --> tests/ui/enum_missing_discriminant.rs:5:5
+  |
+5 |     Unit,
+  |     ^^^^

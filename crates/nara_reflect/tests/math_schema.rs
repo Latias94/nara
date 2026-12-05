@@ -242,7 +242,7 @@ fn spatial_schema_rejects_invalid_records_and_edits() {
 #[cfg(feature = "serde")]
 #[test]
 fn exported_schema_catalog_preserves_geometry_constraints() {
-    use nara_reflect::{__macro_support::PersistentFieldCodec, ComponentSchemaCatalog};
+    use nara_reflect::{ComponentSchemaCatalog, SchemaValue};
 
     let catalog =
         ComponentSchemaCatalog::from_components([SpatialSample::type_schema().unwrap()]).unwrap();
@@ -253,7 +253,9 @@ fn exported_schema_catalog_preserves_geometry_constraints() {
     let schema = &imported.components()[0];
     let mut legacy = schema.clone();
     let vector_pair = |names: [&str; 2]| {
-        ComponentValueShape::record(names.map(|name| (name.to_owned(), Vec3::value_shape())))
+        ComponentValueShape::record(
+            names.map(|name| (name.to_owned(), Vec3::value_shape().unwrap())),
+        )
     };
     let ray = vector_pair(["origin", "direction"]);
     let bounds = vector_pair(["min", "max"]);
@@ -268,7 +270,7 @@ fn exported_schema_catalog_preserves_geometry_constraints() {
     }
     assert_ne!(schema.schema_hash(), legacy.schema_hash());
     #[cfg(feature = "postcard")]
-    assert_eq!(schema.postcard_schema_hash(), legacy.postcard_schema_hash());
+    assert_ne!(schema.postcard_schema_hash(), legacy.postcard_schema_hash());
 
     let mut reversed = spatial_sample().encode_component().unwrap();
     reversed
@@ -284,7 +286,7 @@ fn exported_schema_catalog_preserves_geometry_constraints() {
 #[cfg(feature = "postcard")]
 #[test]
 fn spatial_schema_writes_the_same_postcard_as_native_fields() {
-    use nara_reflect::__macro_support::PersistentFieldCodec;
+    use nara_reflect::SchemaValue;
 
     let schema = SpatialSample::type_schema().unwrap();
     let mut sample = spatial_sample();

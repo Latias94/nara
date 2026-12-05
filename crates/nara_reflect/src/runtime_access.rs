@@ -11,10 +11,9 @@ use nara_ecs::{Entity, Resource, World, bevy_ecs::component::Mutable};
 use thiserror::Error;
 
 use crate::{
-    ComponentCodecError, ComponentFieldPath, ComponentFieldPathSegment, ComponentFieldSchema,
-    ComponentRegistryError, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
-    ComponentValueKind, ComponentValueShape, Schema, TypeSchema, component_registry,
-    registry::validate_schema,
+    ComponentCodecError, ComponentFieldPath, ComponentFieldSchema, ComponentRegistryError,
+    ComponentSchemaVersion, ComponentTypeId, ComponentValue, Schema, TypeSchema,
+    component_registry, registry::validate_schema,
 };
 
 /// An allowlist grants exactly the listed paths. Selecting a field returns its entire value.
@@ -511,13 +510,7 @@ fn declared_field<'schema>(
     path: &ComponentFieldPath,
 ) -> Result<&'schema ComponentFieldSchema, RuntimeAccessError> {
     schema
-        .fields()
-        .iter()
-        .find(|field| {
-            path.segments()
-                .strip_prefix(field.path().segments())
-                .is_some_and(|relative| shape_has_path(field.shape(), relative))
-        })
+        .field_at_path(path)
         .ok_or_else(|| RuntimeAccessError::UnknownField {
             component: schema.id().clone(),
             path: path.clone(),
@@ -535,32 +528,6 @@ fn editable_field(
         });
     }
     Ok(())
-}
-
-fn shape_has_path(shape: &ComponentValueShape, path: &[ComponentFieldPathSegment]) -> bool {
-    use ComponentFieldPathSegment::{Field, Index};
-    use ComponentValueShape::{DynamicMap, KeyedList, List, Map, Optional, Record};
-    match (shape, path) {
-        (_, []) => true,
-        (Optional { value }, _) => shape_has_path(value, path),
-        (Record { members }, [Field(name), rest @ ..]) => members
-            .iter()
-            .any(|member| member.name == *name && shape_has_path(&member.shape, rest)),
-        (List { item } | KeyedList { item, .. }, [Index(_), rest @ ..]) => {
-            shape_has_path(item, rest)
-        }
-        (Map { value }, [Field(_), rest @ ..]) => shape_has_path(value, rest),
-        (DynamicMap { .. }, [Field(_), ..]) => true,
-        (shape, [Index(_)]) => matches!(
-            shape.value_kind(),
-            ComponentValueKind::PackedU16
-                | ComponentValueKind::PackedU32
-                | ComponentValueKind::PackedI32
-                | ComponentValueKind::PackedF32
-                | ComponentValueKind::Bytes
-        ),
-        _ => false,
-    }
 }
 
 fn read_component<T: Schema>(
@@ -621,6 +588,7 @@ fn write_field<T: Schema<Mutability = Mutable>>(
             },
             ComponentCodecError::InvalidField { .. }
             | ComponentCodecError::MissingField { .. }
+            | ComponentCodecError::Shape(_)
             | ComponentCodecError::FieldPath(_) => validation_error(schema, error),
             _ => codec_error(schema, error),
         })?;

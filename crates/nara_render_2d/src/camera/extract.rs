@@ -36,6 +36,12 @@ impl Plugin for Camera2dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_render_data::register_render_data_schemas(app).map_err(|error| {
+            PluginError::SetupFailed {
+                plugin: CAMERA_2D_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })?;
         app.init_resource::<AdditionalViews>()?
             .init_resource::<CameraLayers2d>()?
             .add_systems(
@@ -49,6 +55,15 @@ impl Plugin for Camera2dPlugin {
                 ),
             )?;
         Ok(())
+    }
+
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_render_data::register_render_data_schemas(app).map_err(|error| {
+            PluginError::SetupFailed {
+                plugin: CAMERA_2D_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })
     }
 }
 

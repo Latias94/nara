@@ -32,7 +32,9 @@ pub(super) fn sample_bytes(sample: &LiveFieldSample) -> usize {
         .saturating_add(sample.field.component.as_str().len());
     for segment in sample.field.path.segments() {
         total = total.saturating_add(std::mem::size_of::<ComponentFieldPathSegment>());
-        if let ComponentFieldPathSegment::Field(name) = segment {
+        if let ComponentFieldPathSegment::Field(name) | ComponentFieldPathSegment::Variant(name) =
+            segment
+        {
             total = total.saturating_add(name.capacity());
         }
     }

@@ -12,7 +12,8 @@ use nara_core::{AssetId, EntityUuid};
 use crate::{
     codec::ComponentCodecError,
     path::{
-        ComponentFieldPath, ComponentFieldPathError, ComponentFieldPathSegment, component_path_with,
+        ComponentFieldPath, ComponentFieldPathError, ComponentFieldPathSegment,
+        ComponentVariantMismatch, component_path_with,
     },
     schema::{ComponentShapeError, ComponentValueKind, validate_component_value_tree},
 };
@@ -208,6 +209,10 @@ impl ComponentValue {
                                 field: field.clone(),
                             })?;
                 }
+                ComponentFieldPathSegment::Variant(expected) => {
+                    current = current
+                        .variant_payload(expected, || component_path_with(&visited, segment))?;
+                }
                 ComponentFieldPathSegment::Index(index) => {
                     let child_path = component_path_with(&visited, segment);
                     let ComponentValue::List(items) = current else {
@@ -294,6 +299,10 @@ impl ComponentValue {
                 };
                 Ok(fields.insert(field.clone(), value))
             }
+            ComponentFieldPathSegment::Variant(expected) => {
+                let payload = parent.variant_payload_mut(expected, || path.clone())?;
+                Ok(Some(std::mem::replace(payload, value)))
+            }
             ComponentFieldPathSegment::Index(index) => {
                 if let Some(result) = parent.replace_packed(path, *index, &value) {
                     return result.map(Some);
@@ -347,6 +356,10 @@ impl ComponentValue {
                     .insert(field.clone(), value)
                     .expect("field presence checked before replacement"))
             }
+            ComponentFieldPathSegment::Variant(expected) => {
+                let payload = parent.variant_payload_mut(expected, || path.clone())?;
+                Ok(std::mem::replace(payload, value))
+            }
             ComponentFieldPathSegment::Index(index) => {
                 if let Some(result) = parent.replace_packed(path, *index, &value) {
                     return result;
@@ -393,6 +406,10 @@ impl ComponentValue {
                         field: field.clone(),
                     })
             }
+            ComponentFieldPathSegment::Variant(expected) => {
+                parent.variant_payload(expected, || path.clone())?;
+                Err(ComponentFieldPathError::CannotRemoveVariant { path: path.clone() })
+            }
             ComponentFieldPathSegment::Index(index) => {
                 let ComponentValue::List(items) = parent else {
                     return Err(ComponentFieldPathError::ExpectedList { path: parent_path });
@@ -435,6 +452,10 @@ impl ComponentValue {
                         }
                     })?;
                 }
+                ComponentFieldPathSegment::Variant(expected) => {
+                    current = current
+                        .variant_payload_mut(expected, || component_path_with(&visited, segment))?;
+                }
                 ComponentFieldPathSegment::Index(index) => {
                     let child_path = component_path_with(&visited, segment);
                     let ComponentValue::List(items) = current else {
@@ -458,6 +479,41 @@ impl ComponentValue {
         }
 
         Ok(current)
+    }
+
+    fn variant_payload(
+        &self,
+        expected: &str,
+        path: impl FnOnce() -> ComponentFieldPath,
+    ) -> Result<&Self, ComponentFieldPathError> {
+        let active = match self {
+            Self::Map(fields) if fields.len() == 1 => fields.first_key_value(),
+            _ => None,
+        };
+        match active {
+            Some((name, value)) if name == expected => Ok(value),
+            _ => Err(ComponentFieldPathError::VariantMismatch(Box::new(
+                ComponentVariantMismatch {
+                    path: path(),
+                    expected: expected.into(),
+                    actual: active.map(|(name, _)| name.clone()),
+                },
+            ))),
+        }
+    }
+
+    fn variant_payload_mut(
+        &mut self,
+        expected: &str,
+        path: impl FnOnce() -> ComponentFieldPath,
+    ) -> Result<&mut Self, ComponentFieldPathError> {
+        self.variant_payload(expected, path)?;
+        let Self::Map(fields) = self else {
+            unreachable!()
+        };
+        Ok(fields
+            .get_mut(expected)
+            .expect("active variant was checked"))
     }
 
     fn packed_len(&self) -> Option<usize> {

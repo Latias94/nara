@@ -20,6 +20,12 @@ impl Plugin for UiPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_render_data::register_render_data_schemas(app).map_err(|error| {
+            PluginError::SetupFailed {
+                plugin: UI_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })?;
         app.register_asset_loader(FretAtlasAssetLoader)?
             .register_asset_loader(FretShaderAssetLoader)?
             .register_asset_loader(crate::FontFaceLoader)?
@@ -33,6 +39,15 @@ impl Plugin for UiPlugin {
         crate::native_ui::install(app, &ui)?;
         app.world_mut()?.insert_non_send(ui);
         Ok(())
+    }
+
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_render_data::register_render_data_schemas(app).map_err(|error| {
+            PluginError::SetupFailed {
+                plugin: UI_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })
     }
 }
 

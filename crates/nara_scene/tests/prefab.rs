@@ -1236,3 +1236,156 @@ fn rejects_bad_roots_cycles_and_expansion_limits() {
         Err(PrefabError::EntityLimit { limit }) if limit == MAX_EXPANDED_ENTITIES)
     );
 }
+
+#[test]
+fn omitted_nested_entity_defaults_remap_in_inherited_components_and_overrides() {
+    use nara_reflect::ComponentEnumVariant;
+
+    let target_default = ComponentValue::EntityReference(entity_id(12));
+    let mut target = ComponentShapeMember::new("target", ComponentValueShape::EntityRef);
+    target.default_value = Some(target_default.clone());
+    let mut explicit_null = ComponentShapeMember::new(
+        "optional",
+        ComponentValueShape::optional(ComponentValueShape::EntityRef),
+    );
+    explicit_null.default_value = Some(target_default);
+    let payload = ComponentValueShape::record_members([target, explicit_null]);
+    let active = ComponentValueShape::enum_variants([ComponentEnumVariant {
+        name: "Active".into(),
+        discriminant: 7,
+        payload: Some(payload),
+    }]);
+    let schema = ComponentSchema::new(
+        ComponentTypeId::new("game.Target"),
+        "Target",
+        ComponentSchemaVersion::ONE,
+    )
+    .with_fields([
+        field("mode", active).with_capabilities([ComponentCapability::EntityRef]),
+        field(
+            "override_mode",
+            ComponentValueShape::enum_variants([
+                ComponentEnumVariant {
+                    name: "Idle".into(),
+                    discriminant: 1,
+                    payload: None,
+                },
+                ComponentEnumVariant {
+                    name: "Active".into(),
+                    discriminant: 7,
+                    payload: Some(ComponentValueShape::record_members({
+                        let mut target =
+                            ComponentShapeMember::new("target", ComponentValueShape::EntityRef);
+                        target.default_value = Some(ComponentValue::EntityReference(entity_id(12)));
+                        [target]
+                    })),
+                },
+            ]),
+        )
+        .with_capabilities([ComponentCapability::EntityRef]),
+    ]);
+    let catalog = ComponentSchemaCatalog::from_components([schema]).unwrap();
+    let mut root = entity(11, None);
+    root.components.insert(
+        ComponentTypeId::new("game.Target"),
+        known(ComponentValue::map([
+            (
+                "mode",
+                ComponentValue::map([(
+                    "Active",
+                    ComponentValue::map([("optional", ComponentValue::Null)]),
+                )]),
+            ),
+            (
+                "override_mode",
+                ComponentValue::map([("Idle", ComponentValue::Null)]),
+            ),
+        ])),
+    );
+    let prefab = document([root, entity(12, Some(11))]);
+    let mut mount = entity(100, None);
+    let mut mounted = instance(700);
+    mounted
+        .overrides
+        .insert("game.Target.override_mode".into(), raw(r#"{"Active": ()}"#));
+    mount.prefab = Some(mounted);
+    let expanded = expand_prefabs(&document([mount]), &catalog, |_| {
+        Ok::<_, &str>(prefab.clone())
+    })
+    .unwrap();
+    let mount_id = entity_id(100);
+    let target = value(row(&expanded, mount_id), "game.Target");
+    let child = expanded
+        .resolve_target(mount_id, &[entity_id(12)])
+        .unwrap()
+        .id;
+    let read = |path: &str| target.get_path(&path.parse().unwrap()).unwrap();
+    assert_eq!(
+        read("mode#Active.target"),
+        &ComponentValue::EntityReference(child)
+    );
+    assert_eq!(read("mode#Active.optional"), &ComponentValue::Null);
+    assert_eq!(
+        read("override_mode#Active.target"),
+        &ComponentValue::EntityReference(child)
+    );
+}
+
+#[test]
+fn root_list_index_override_paths_round_trip() {
+    let component = ComponentTypeId::new("game.Weights");
+    let list = ComponentValueShape::list(ComponentValueKind::F64.into());
+    let schema = ComponentSchema::new(component.clone(), "Weights", ComponentSchemaVersion::ONE)
+        .with_fields([ComponentFieldSchema::required(
+            ComponentFieldId::new("value"),
+            "value",
+            ComponentFieldPath::empty(),
+            list,
+        )]);
+    let catalog = ComponentSchemaCatalog::from_components([schema]).unwrap();
+    let path = PrefabOverridePath::new([], component, "[0]".parse().unwrap()).unwrap();
+    assert_eq!(
+        PrefabOverridePath::parse(&path.canonical_key(&catalog), &catalog).unwrap(),
+        path
+    );
+}
+
+#[test]
+fn compact_overrides_sort_sets_and_write_sparse_coordinate_defaults() {
+    let component = ComponentTypeId::new("game.CompactDefaults");
+    let mut y =
+        ComponentShapeMember::new("y", ComponentValueShape::scalar(ComponentValueKind::F64));
+    y.default_value = Some(ComponentValue::f64(1.0).unwrap());
+    let schema = ComponentSchema::new(component.clone(), "Compact", ComponentSchemaVersion::ONE)
+        .with_fields([
+            field(
+                "point",
+                ComponentValueShape::record_members([
+                    ComponentShapeMember::new("x", ComponentValueKind::F64),
+                    y,
+                ]),
+            ),
+            field(
+                "tags",
+                ComponentValueShape::set(ComponentValueKind::String.into()),
+            ),
+        ]);
+    let catalog = ComponentSchemaCatalog::from_components([schema]).unwrap();
+    let assets = BTreeMap::new();
+    let point = PrefabOverridePath::new([], component.clone(), "point".parse().unwrap()).unwrap();
+    let x = ComponentValue::f64(3.0).unwrap();
+    let sparse = ComponentValue::map([("x", x.clone())]);
+    let raw = encode_override_value(&point, &sparse, &catalog, &assets).unwrap();
+    assert_eq!(
+        decode_override_value(&point, &raw, &catalog, &assets).unwrap(),
+        ComponentValue::map([("x", x), ("y", ComponentValue::f64(1.0).unwrap())])
+    );
+    let tags = PrefabOverridePath::new([], component, "tags".parse().unwrap()).unwrap();
+    let values = ["z", "a"].map(|value| ComponentValue::String(value.into()));
+    let unsorted = ComponentValue::List(values.to_vec());
+    let sorted = ComponentValue::List(values.into_iter().rev().collect());
+    assert_eq!(
+        encode_override_value(&tags, &unsorted, &catalog, &assets).unwrap(),
+        encode_override_value(&tags, &sorted, &catalog, &assets).unwrap()
+    );
+}

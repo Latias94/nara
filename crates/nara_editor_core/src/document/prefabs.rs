@@ -6,7 +6,7 @@ use std::{
 use nara_core::{AssetId, DocumentId, EntityUuid};
 use nara_reflect::{
     ComponentCapability, ComponentFieldPath, ComponentSchema, ComponentTypeId, ComponentValue,
-    ComponentValueShape, decode_asset_reference_value, validate_component_value,
+    ComponentValueShape, validate_component_value,
 };
 use nara_scene::authoring::{
     PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneEntity,
@@ -769,53 +769,18 @@ fn visit_assets(
     shape: Option<&ComponentValueShape>,
     visit: &mut impl FnMut(AssetId),
 ) {
-    use ComponentValue as Value;
-    use ComponentValueShape as Shape;
-
-    match (shape, value) {
-        (Some(Shape::Optional { value: inner }), _) => visit_assets(value, Some(inner), visit),
-        (Some(Shape::AssetRef { .. }), _) => {
-            if let Ok(reference) = decode_asset_reference_value(value) {
-                if let Some(id) = reference
-                    .as_stable_id()
-                    .and_then(|id| AssetId::try_from(id).ok())
-                {
+    super::edits::walk_asset_references(value, shape, &mut |reference| {
+        match reference {
+            nara_asset::AssetRef::StableId(id) => {
+                if let Ok(id) = AssetId::try_from(id) {
                     visit(id);
-                } else if let Some(product) = reference.as_product() {
-                    visit(product.source_id());
                 }
             }
+            nara_asset::AssetRef::Product(product) => visit(product.source_id()),
+            nara_asset::AssetRef::Path(_) => {}
         }
-        (Some(Shape::Record { members }), Value::Map(items)) => {
-            for member in members {
-                if let Some(item) = items.get(&member.name) {
-                    visit_assets(item, Some(&member.shape), visit);
-                }
-            }
-        }
-        (Some(Shape::Map { value: inner }), Value::Map(items)) => {
-            for item in items.values() {
-                visit_assets(item, Some(inner), visit);
-            }
-        }
-        (Some(Shape::List { item } | Shape::KeyedList { item, .. }), Value::List(items)) => {
-            for value in items {
-                visit_assets(value, Some(item), visit);
-            }
-        }
-        (None | Some(Shape::DynamicMap { .. }), Value::Map(items)) => {
-            for item in items.values() {
-                visit_assets(item, None, visit);
-            }
-        }
-        (None, Value::List(items)) => {
-            for item in items {
-                visit_assets(item, None, visit);
-            }
-        }
-        (None | Some(Shape::StableAssetRef { .. }), Value::AssetReference(id)) => visit(*id),
-        _ => {}
-    }
+        true
+    });
 }
 
 #[cfg(test)]
@@ -847,4 +812,42 @@ mod tests {
         copy_asset_aliases(&mut prefab, &scene, &selection, Some(&shape));
         assert_eq!(prefab.assets.values().collect::<Vec<_>>(), [&alias]);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn active_variant_asset_sets_and_omitted_defaults_are_checked_and_visited() {
+    use nara_asset::AssetRef;
+    use nara_reflect::{
+        AssetReferenceDemand, ComponentEnumVariant, ComponentShapeMember,
+        encode_asset_reference_value,
+    };
+
+    let default_id = "26c27aed-2c06-44ce-9432-3317fb04f8d4".parse().unwrap();
+    let selected_id = "bcbaa580-417c-4e5b-93ba-dcbe4686c58c".parse().unwrap();
+    let asset = ComponentValueShape::asset_ref(AssetReferenceDemand::Immediate);
+    let mut default = ComponentShapeMember::new("default", asset.clone());
+    default.default_value = Some(ComponentValue::AssetReference(default_id));
+    let selection = ComponentShapeMember::new("selected", ComponentValueShape::set(asset));
+    let shape = ComponentValueShape::enum_variants([ComponentEnumVariant {
+        name: "Show".into(),
+        discriminant: 1,
+        payload: Some(ComponentValueShape::record_members([default, selection])),
+    }]);
+    let value = |asset| {
+        ComponentValue::map([(
+            "Show",
+            ComponentValue::map([("selected", ComponentValue::List(vec![asset]))]),
+        )])
+    };
+    let authored = value(ComponentValue::AssetReference(selected_id));
+    assert!(super::edits::compact_assets(&shape, &authored));
+    let mut assets = BTreeSet::new();
+    visit_assets(&authored, Some(&shape), &mut |id| {
+        assets.insert(id);
+    });
+    assert_eq!(assets, BTreeSet::from([default_id, selected_id]));
+    let path = AssetRef::path("unresolved.png").unwrap();
+    let authored = value(encode_asset_reference_value(&path).unwrap());
+    assert!(!super::edits::compact_assets(&shape, &authored));
 }

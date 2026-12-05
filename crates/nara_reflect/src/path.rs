@@ -120,15 +120,18 @@ impl ComponentFieldPath {
         component: &ComponentTypeId,
         qualified: &str,
     ) -> Result<Self, ComponentFieldPathParseError> {
-        let prefix_len = component.as_str().len() + 1;
         let relative = qualified
             .strip_prefix(component.as_str())
-            .and_then(|suffix| suffix.strip_prefix('.'))
+            .and_then(|suffix| {
+                suffix
+                    .strip_prefix('.')
+                    .or_else(|| suffix.starts_with('#').then_some(suffix))
+            })
             .ok_or_else(|| ComponentFieldPathParseError::ComponentPrefix(component.clone()))?;
         relative.parse().map_err(|error| match error {
             ComponentFieldPathParseError::Syntax { offset } => {
                 ComponentFieldPathParseError::Syntax {
-                    offset: prefix_len + offset,
+                    offset: qualified.len() - relative.len() + offset,
                 }
             }
             error => error,
@@ -157,6 +160,7 @@ impl Display for ComponentFieldPath {
                     formatter.write_str(field)?;
                 }
                 ComponentFieldPathSegment::Field(field) => write!(formatter, "[{field:?}]")?,
+                ComponentFieldPathSegment::Variant(name) => write!(formatter, "#{name}")?,
                 ComponentFieldPathSegment::Index(list_index) => {
                     write!(formatter, "[{list_index}]")?;
                 }
@@ -175,25 +179,28 @@ impl FromStr for ComponentFieldPath {
             text,
             chars: text.chars(),
         };
-        let first = if parser.peek() == Some('[') {
-            let segment = parser.bracket()?;
-            if !matches!(segment, ComponentFieldPathSegment::Field(_)) {
-                return Err(ComponentFieldPathParseError::Syntax { offset: 0 });
-            }
-            segment
-        } else {
-            ComponentFieldPathSegment::Field(parser.field()?)
+        if text == "<root>" {
+            return Ok(Self::empty());
+        }
+        let first = match parser.peek() {
+            Some('[') => parser.bracket()?,
+            Some('#') => parser.variant()?,
+            _ => ComponentFieldPathSegment::Field(parser.field()?),
         };
         let mut path = Self {
             segments: vec![first],
         };
         while let Some(next) = parser.peek() {
+            if path.segments.len() == MAX_COMPONENT_FIELD_PATH_SEGMENTS {
+                return Err(parser.error());
+            }
             let segment = match next {
                 '.' => {
                     parser.chars.next();
                     ComponentFieldPathSegment::Field(parser.field()?)
                 }
                 '[' => parser.bracket()?,
+                '#' => parser.variant()?,
                 _ => return Err(parser.error()),
             };
             path.segments.push(segment);
@@ -256,6 +263,16 @@ impl FieldPathParser<'_> {
 
     fn field(&mut self) -> Result<String, ComponentFieldPathParseError> {
         self.token(bare_field_char).map(str::to_owned)
+    }
+
+    fn variant(&mut self) -> Result<ComponentFieldPathSegment, ComponentFieldPathParseError> {
+        self.consume('#')?;
+        let offset = self.offset();
+        let name = self.token(variant_char)?;
+        if !valid_variant_name(name) {
+            return Err(ComponentFieldPathParseError::Syntax { offset });
+        }
+        Ok(ComponentFieldPathSegment::variant(name))
     }
 
     fn bracket(&mut self) -> Result<ComponentFieldPathSegment, ComponentFieldPathParseError> {
@@ -323,10 +340,24 @@ fn bare_field_char(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
 }
 
+fn variant_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+pub(crate) fn valid_variant_name(name: &str) -> bool {
+    name.len() <= crate::ComponentFieldId::MAX_BYTES
+        && name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        && name.chars().all(variant_char)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ComponentFieldPathSegment {
     Field(String),
     Index(u32),
+    Variant(String),
 }
 
 impl ComponentFieldPathSegment {
@@ -339,6 +370,20 @@ impl ComponentFieldPathSegment {
     pub const fn index(index: u32) -> Self {
         Self::Index(index)
     }
+
+    #[must_use]
+    pub fn variant(name: impl Into<String>) -> Self {
+        Self::Variant(name.into())
+    }
+
+    /// Checks whether this segment uses a valid enum variant name.
+    #[must_use]
+    pub fn has_valid_variant_name(&self) -> bool {
+        match self {
+            Self::Variant(name) => valid_variant_name(name),
+            _ => true,
+        }
+    }
 }
 
 #[cfg(feature = "postcard")]
@@ -347,6 +392,7 @@ impl ComponentFieldPathSegment {
 enum BinaryFieldPathSegment {
     Field(String),
     Index(u32),
+    Variant(String),
 }
 
 #[cfg(any(feature = "serde", feature = "postcard"))]
@@ -387,7 +433,13 @@ impl<'de> serde::Deserialize<'de> for ComponentFieldPathSegment {
             ));
         }
         #[cfg(feature = "postcard")]
-        return BinaryFieldPathSegment::deserialize(deserializer);
+        {
+            let segment = BinaryFieldPathSegment::deserialize(deserializer)?;
+            if !segment.has_valid_variant_name() {
+                return Err(serde::de::Error::custom("invalid enum variant name"));
+            }
+            Ok(segment)
+        }
         #[cfg(not(feature = "postcard"))]
         Err(serde::de::Error::custom(
             "enable the postcard feature for binary field paths",
@@ -408,6 +460,10 @@ fn serialize_text_segment<S: serde::Serializer>(
             state.serialize_field("kind", "field")?;
             state.serialize_field("value", field)?;
         }
+        ComponentFieldPathSegment::Variant(name) => {
+            state.serialize_field("kind", "variant")?;
+            state.serialize_field("value", name)?;
+        }
         ComponentFieldPathSegment::Index(index) => {
             state.serialize_field("kind", "index")?;
             state.serialize_field("value", index)?;
@@ -420,7 +476,7 @@ fn serialize_text_segment<S: serde::Serializer>(
 fn deserialize_text_segment<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ComponentFieldPathSegment, D::Error> {
-    use ComponentFieldPathSegment::{Field, Index};
+    use ComponentFieldPathSegment::{Field, Index, Variant};
 
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -440,6 +496,10 @@ fn deserialize_text_segment<'de, D: serde::Deserializer<'de>>(
     match (wire.kind.as_str(), wire.value) {
         ("field", SegmentValue::Field(field)) => Ok(Field(field)),
         ("index", SegmentValue::Index(index)) => Ok(Index(index)),
+        ("variant", SegmentValue::Field(name)) if valid_variant_name(&name) => Ok(Variant(name)),
+        ("variant", _) => Err(serde::de::Error::custom(
+            "invalid component enum variant name",
+        )),
         ("field", _) => Err(serde::de::Error::custom(
             "component field path segment 'field' value must be a string",
         )),
@@ -450,6 +510,13 @@ fn deserialize_text_segment<'de, D: serde::Deserializer<'de>>(
             "unknown component field path segment kind '{kind}'"
         ))),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentVariantMismatch {
+    pub path: ComponentFieldPath,
+    pub expected: String,
+    pub actual: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -469,6 +536,10 @@ pub enum ComponentFieldPathError {
         path: ComponentFieldPath,
         index: u32,
         len: usize,
+    },
+    VariantMismatch(Box<ComponentVariantMismatch>),
+    CannotRemoveVariant {
+        path: ComponentFieldPath,
     },
     InvalidPackedElement {
         path: ComponentFieldPath,
@@ -497,6 +568,22 @@ impl Display for ComponentFieldPathError {
                     "component field path '{path}' index {index} is out of bounds for list length {len}"
                 )
             }
+            Self::VariantMismatch(mismatch) => match &mismatch.actual {
+                Some(actual) => write!(
+                    formatter,
+                    "expected variant '{}' at '{}', found '{actual}'",
+                    mismatch.expected, mismatch.path
+                ),
+                None => write!(
+                    formatter,
+                    "expected a single active variant '{}' at '{}'",
+                    mismatch.expected, mismatch.path
+                ),
+            },
+            Self::CannotRemoveVariant { path } => write!(
+                formatter,
+                "cannot remove the active enum variant at '{path}'"
+            ),
             Self::InvalidPackedElement { path } => {
                 write!(
                     formatter,

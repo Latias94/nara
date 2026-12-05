@@ -1,8 +1,11 @@
-use crate::{AssetReferenceDemand, ComponentNumericInterval, ComponentValueRef};
+use crate::{
+    AssetReferenceDemand, ComponentCodecError, ComponentFieldPath, ComponentFieldPathSegment,
+    ComponentNumericInterval, ComponentValue, ComponentValueRef,
+};
 
 use super::{
-    ComponentFieldId, ComponentNumericDomain, ComponentShapeError, ComponentShapeErrorKind,
-    ComponentShapeMember, ComponentValueKind, ComponentValueShape,
+    ComponentEnumVariant, ComponentFieldId, ComponentNumericDomain, ComponentShapeError,
+    ComponentShapeErrorKind, ComponentShapeMember, ComponentValueKind, ComponentValueShape,
     validation::{MAX_SHAPE_DEPTH, shape_error},
 };
 
@@ -31,6 +34,8 @@ impl ComponentShapeMember {
             id: None,
             shape: shape.into(),
             record_geometry: None,
+            default_value: None,
+            choices: Vec::new(),
         }
     }
 
@@ -53,6 +58,108 @@ impl From<ComponentValueKind> for ComponentValueShape {
 }
 
 impl ComponentValueShape {
+    /// Fills omitted record members in this validated value, including inside containers.
+    pub fn materialize_defaults(&self, value: &mut ComponentValue) {
+        match (self, value) {
+            (Self::Optional { value: shape }, value) if !matches!(value, ComponentValue::Null) => {
+                shape.materialize_defaults(value);
+            }
+            (Self::Record { members }, ComponentValue::Map(values)) => {
+                for member in members {
+                    let value = match values.get_mut(&member.name) {
+                        Some(value) => value,
+                        None => {
+                            let Some(default) = &member.default_value else {
+                                continue;
+                            };
+                            values
+                                .entry(member.name.clone())
+                                .or_insert_with(|| default.clone())
+                        }
+                    };
+                    member.shape.materialize_defaults(value);
+                }
+            }
+            (Self::Enum { variants }, ComponentValue::Map(values)) => {
+                if let Some((name, value)) = values.iter_mut().next()
+                    && let Some(shape) = variants
+                        .iter()
+                        .find(|variant| variant.name == *name)
+                        .and_then(|variant| variant.payload.as_ref())
+                {
+                    shape.materialize_defaults(value);
+                }
+            }
+            (Self::List { item } | Self::KeyedList { item, .. }, ComponentValue::List(values)) => {
+                for value in values {
+                    item.materialize_defaults(value);
+                }
+            }
+            (Self::Map { value: shape }, ComponentValue::Map(values)) => {
+                for value in values.values_mut() {
+                    shape.materialize_defaults(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Resolves the declared kind of a path. A dynamic entry has no declared kind.
+    pub fn path_kind(
+        &self,
+        path: &[ComponentFieldPathSegment],
+    ) -> Result<Option<ComponentValueKind>, ComponentCodecError> {
+        self.find_path_kind(path).ok_or_else(|| {
+            ComponentCodecError::missing_field(
+                ComponentFieldPath::new(path.iter().cloned()).to_string(),
+            )
+        })
+    }
+
+    fn find_path_kind(
+        &self,
+        path: &[ComponentFieldPathSegment],
+    ) -> Option<Option<ComponentValueKind>> {
+        use ComponentFieldPathSegment::{Field, Index, Variant};
+        use ComponentValueKind as Kind;
+        match (self, path) {
+            (_, []) => Some(Some(self.value_kind())),
+            (Self::Optional { value }, _) => value.find_path_kind(path),
+            (Self::Record { members }, [Field(name), rest @ ..]) => members
+                .iter()
+                .find(|member| member.name == *name)?
+                .shape
+                .find_path_kind(rest),
+            (Self::List { item } | Self::KeyedList { item, .. }, [Index(_), rest @ ..]) => {
+                item.find_path_kind(rest)
+            }
+            (Self::Map { value }, [Field(_), rest @ ..]) => value.find_path_kind(rest),
+            (Self::Enum { variants }, [Variant(name), rest @ ..]) => {
+                match &variants
+                    .iter()
+                    .find(|variant| variant.name == *name)?
+                    .payload
+                {
+                    Some(payload) => payload.find_path_kind(rest),
+                    None if rest.is_empty() => Some(Some(Kind::Null)),
+                    None => None,
+                }
+            }
+            (Self::DynamicMap { .. }, [Field(_), rest @ ..])
+                if rest.iter().all(|segment| !matches!(segment, Variant(_))) =>
+            {
+                Some(None)
+            }
+            (shape, [Index(_)]) => match shape.value_kind() {
+                Kind::PackedU16 | Kind::PackedU32 | Kind::Bytes => Some(Some(Kind::U64)),
+                Kind::PackedI32 => Some(Some(Kind::I64)),
+                Kind::PackedF32 => Some(Some(Kind::F64)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Declares a logical asset reference and its current preparation demand.
     #[must_use]
     pub const fn asset_ref(demand: AssetReferenceDemand) -> Self {
@@ -77,6 +184,36 @@ impl ComponentValueShape {
     pub fn list(item: Self) -> Self {
         Self::List {
             item: Box::new(item),
+        }
+    }
+
+    #[must_use]
+    pub fn set(item: Self) -> Self {
+        Self::Set {
+            item: Box::new(item),
+        }
+    }
+
+    #[must_use]
+    pub fn enum_variants(variants: impl IntoIterator<Item = ComponentEnumVariant>) -> Self {
+        Self::Enum {
+            variants: variants.into_iter().collect(),
+        }
+    }
+
+    #[must_use]
+    pub const fn bitmask(bits: u8) -> Self {
+        Self::Bitmask {
+            bits,
+            registry: None,
+        }
+    }
+
+    #[must_use]
+    pub fn bitmask_with_registry(bits: u8, registry: impl Into<String>) -> Self {
+        Self::Bitmask {
+            bits,
+            registry: Some(registry.into()),
         }
     }
 
@@ -160,6 +297,7 @@ impl ComponentValueShape {
     fn replace_asset_reference_demand(&mut self, replacement: AssetReferenceDemand) -> bool {
         match self {
             Self::AssetRef { demand }
+            | Self::AssetProductRef { demand }
             | Self::StableAssetRef { demand }
             | Self::DynamicMap { demand } => {
                 *demand = replacement;
@@ -172,13 +310,25 @@ impl ComponentValueShape {
                 }
                 replaced
             }
-            Self::List { item } | Self::KeyedList { item, .. } => {
+            Self::Enum { variants } => {
+                let mut replaced = false;
+                for payload in variants
+                    .iter_mut()
+                    .filter_map(|variant| variant.payload.as_mut())
+                {
+                    replaced |= payload.replace_asset_reference_demand(replacement);
+                }
+                replaced
+            }
+            Self::List { item } | Self::KeyedList { item, .. } | Self::Set { item } => {
                 item.replace_asset_reference_demand(replacement)
             }
             Self::Map { value } | Self::Optional { value } => {
                 value.replace_asset_reference_demand(replacement)
             }
-            Self::Scalar { .. } | Self::EntityRef | Self::Opaque { .. } => false,
+            Self::Scalar { .. } | Self::EntityRef | Self::Opaque { .. } | Self::Bitmask { .. } => {
+                false
+            }
         }
     }
 
@@ -253,13 +403,21 @@ impl ComponentValueShape {
             match current {
                 Self::Scalar { kind, .. } | Self::Opaque { kind } => return *kind,
                 Self::EntityRef => return ComponentValueKind::EntityRef,
-                Self::AssetRef { .. } | Self::StableAssetRef { .. } => {
+                Self::AssetRef { .. }
+                | Self::AssetProductRef { .. }
+                | Self::StableAssetRef { .. } => {
                     return ComponentValueKind::AssetRef;
                 }
-                Self::Record { .. } | Self::Map { .. } | Self::DynamicMap { .. } => {
+                Self::Record { .. }
+                | Self::Map { .. }
+                | Self::DynamicMap { .. }
+                | Self::Enum { .. } => {
                     return ComponentValueKind::Map;
                 }
-                Self::List { .. } | Self::KeyedList { .. } => return ComponentValueKind::List,
+                Self::List { .. } | Self::KeyedList { .. } | Self::Set { .. } => {
+                    return ComponentValueKind::List;
+                }
+                Self::Bitmask { .. } => return ComponentValueKind::U64,
                 Self::Optional { value } => current = value,
             }
         }
@@ -304,7 +462,13 @@ impl ComponentValueShape {
             Self::Record { members } => members
                 .iter()
                 .any(|member| member.shape.declares_kind(kind)),
-            Self::List { item } | Self::KeyedList { item, .. } => item.declares_kind(kind),
+            Self::List { item } | Self::KeyedList { item, .. } | Self::Set { item } => {
+                item.declares_kind(kind)
+            }
+            Self::Enum { variants } => variants
+                .iter()
+                .filter_map(|variant| variant.payload.as_ref())
+                .any(|payload| payload.declares_kind(kind)),
             Self::Map { value } | Self::Optional { value } => value.declares_kind(kind),
             Self::DynamicMap { .. } => true,
             Self::Opaque { .. } => false,

@@ -41,7 +41,7 @@ default = []
 runtime = [
     "dep:nara_app",
     "dep:nara_ecs",
-    "dep:nara_render_data",
+    "nara_render_data/runtime",
     "dep:nara_scene",
     "nara_asset/runtime",
     "nara_window/runtime",

@@ -10,6 +10,7 @@ use syn::{
 };
 
 mod metadata;
+mod values;
 
 use metadata::{Attributes, FieldMetadata};
 
@@ -23,6 +24,15 @@ use metadata::{Attributes, FieldMetadata};
 pub fn derive_schema(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_schema(input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+/// Derives the schema and codecs for a value that does not need to be an ECS component.
+#[proc_macro_derive(SchemaValue, attributes(schema))]
+pub fn derive_schema_value(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    values::expand_value(input)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
@@ -80,6 +90,8 @@ struct ComponentArgs {
     group: Option<LitStr>,
     use_default: Option<Span>,
     attributes: Attributes,
+    transparent: Option<Span>,
+    bitmask: Option<values::Bitmask>,
 }
 
 #[derive(Default)]
@@ -145,6 +157,10 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
             "Schema supports only non-generic structs",
         ));
     }
+    let args = parse_component_args(&input.attrs)?;
+    if matches!(input.data, Data::Enum(_)) || args.transparent.is_some() || args.bitmask.is_some() {
+        return values::expand_root_component(input, args);
+    }
     let (fields, is_unit) = match input.data {
         Data::Struct(data) => match data.fields {
             Fields::Named(fields) => (fields.named, false),
@@ -164,7 +180,6 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         }
     };
 
-    let args = parse_component_args(&input.attrs)?;
     let component_id = require(args.id, input.ident.span(), "missing component `id`")?;
     let version = require(
         args.version,
@@ -194,7 +209,10 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
     let mut persistent_fields = Vec::with_capacity(fields.len());
     let mut field_ids = BTreeMap::new();
     for field in fields {
-        let persistent = parse_field(field, &default_field_capabilities, &component_capabilities)?;
+        let persistent = parse_field(
+            field,
+            Some((&default_field_capabilities, &component_capabilities)),
+        )?;
         if persistent.metadata.skip.is_some() {
             persistent_fields.push(persistent);
             continue;
@@ -402,11 +420,11 @@ fn field_accessors(fields: &[PersistentField], support: &TokenStream2) -> TokenS
         let ident = &field.ident;
         let id = &field.id;
         quote!(#id => {
-            let value = <Self as #support::Schema>::prepare_native_field(
+            let update = <Self as #support::Schema>::prepare_native_field(
                 &self.#ident, &relative, value, &schema.fields()[#index], staged,
             )?;
-            ::core::result::Result::Ok(value.map(|value| {
-                ::std::boxed::Box::new(move |component: &mut Self| component.#ident = value) as _
+            ::core::result::Result::Ok(update.map(|update| {
+                ::std::boxed::Box::new(move |component: &mut Self| update(&mut component.#ident)) as _
             }))
         })
     });
@@ -468,7 +486,7 @@ fn postcard_methods(
         let ident = &field.ident;
         let ty = &field.ty;
         let id = &field.id;
-        quote!(#ident: #support::read_postcard_field::<#ty>(&mut bytes, #id)?)
+        quote!(#ident: #support::read_postcard_field_with_budget::<#ty>(&mut bytes, #id, &mut budget)?)
     });
     let references = fields.iter().map(|field| {
         let ident = &field.ident;
@@ -479,9 +497,11 @@ fn postcard_methods(
     } else {
         quote!(Self { #(#reads,)* #(#skipped_decoders,)* })
     };
-    let write_checks = postcard_checks(fields, quote!(self), support);
-    let read_checks = postcard_checks(fields, quote!(component), support);
+    let write_checks = postcard_checks(fields, |ident| quote!(self.#ident), support);
+    let read_checks = postcard_checks(fields, |ident| quote!(component.#ident), support);
     let mutable = (!fields.is_empty()).then(|| quote!(mut));
+    let budget = (!fields.is_empty())
+        .then(|| quote!(let mut budget = #support::PostcardDecodeBudget::default();));
     quote! {
         #support::__schema_postcard_methods! {
             fn encode_postcard(&self) -> ::core::result::Result<::std::vec::Vec<u8>, #support::ComponentCodecError> {
@@ -492,6 +512,7 @@ fn postcard_methods(
             }
 
             fn decode_postcard(#mutable bytes: &[u8]) -> ::core::result::Result<Self, #support::ComponentCodecError> {
+                #budget
                 let component = #constructed;
                 #support::finish_postcard(bytes)?;
                 #read_checks
@@ -511,22 +532,22 @@ fn postcard_methods(
 
 fn postcard_checks(
     fields: &[PersistentField],
-    receiver: TokenStream2,
+    access: impl Fn(&Ident) -> TokenStream2,
     support: &TokenStream2,
 ) -> TokenStream2 {
     let checks = fields.iter().map(|field| {
         let id = &field.id;
-        let ident = &field.ident;
+        let value = access(&field.ident);
         let ty = &field.ty;
         let choices = field.metadata.choices.as_ref().map(|choices| quote! {
-            #support::check_postcard_choice(&#receiver.#ident, #id, &[#(#choices),*])?;
+            #support::check_postcard_choice(&#value, #id, &[#(#choices),*])?;
         });
         let range = field.range.as_ref().map(|range| {
             let min = range.min.as_ref().map(|(inclusive, bound)| {
                 let compare = if *inclusive { quote!(<) } else { quote!(<=) };
                 quote! {
                     let minimum: #ty = #bound;
-                    if #receiver.#ident #compare minimum {
+                    if #value #compare minimum {
                         return ::core::result::Result::Err(#support::ComponentCodecError::invalid_field(#id, "value in schema range"));
                     }
                 }
@@ -535,7 +556,7 @@ fn postcard_checks(
                 let compare = if *inclusive { quote!(>) } else { quote!(>=) };
                 quote! {
                     let maximum: #ty = #bound;
-                    if #receiver.#ident #compare maximum {
+                    if #value #compare maximum {
                         return ::core::result::Result::Err(#support::ComponentCodecError::invalid_field(#id, "value in schema range"));
                     }
                 }
@@ -572,6 +593,17 @@ fn parse_component_args(attributes: &[Attribute]) -> Result<ComponentArgs> {
                     meta.value()?.parse()?,
                     meta.path.span(),
                     "group",
+                )
+            } else if meta.path.is_ident("transparent") {
+                let span = meta.path.span();
+                set_once(&mut args.transparent, span, span, "transparent")
+            } else if meta.path.is_ident("bitmask") {
+                let span = meta.path.span();
+                set_once(
+                    &mut args.bitmask,
+                    values::Bitmask::parse(meta)?,
+                    span,
+                    "bitmask",
                 )
             } else if meta.path.is_ident("attr") {
                 args.attributes.parse(&meta)
@@ -618,8 +650,7 @@ fn parse_component_args(attributes: &[Attribute]) -> Result<ComponentArgs> {
 
 fn parse_field(
     field: Field,
-    default_capabilities: &[Capability],
-    component_capabilities: &[Capability],
+    component_capabilities: Option<(&[Capability], &[Capability])>,
 ) -> Result<PersistentField> {
     if let Some(attribute) = field
         .attrs
@@ -641,6 +672,23 @@ fn parse_field(
         .filter(|attribute| attribute.path().is_ident("schema"))
     {
         attribute.parse_nested_meta(|meta| {
+            if component_capabilities.is_none()
+                && [
+                    "alias",
+                    "capabilities",
+                    "initial",
+                    "read_only",
+                    "color_srgb",
+                    "step",
+                    "unit",
+                    "tooltip",
+                    "attr",
+                ]
+                .iter()
+                .any(|name| meta.path.is_ident(name))
+            {
+                return Err(meta.error("attribute is only supported on component fields"));
+            }
             if meta.path.is_ident("id") {
                 set_once(&mut args.id, meta.value()?.parse()?, meta.path.span(), "id")
             } else if meta.path.is_ident("alias") {
@@ -700,6 +748,7 @@ fn parse_field(
     if args.aliases.is_empty() {
         args.aliases.push(id.clone());
     }
+    let (default_capabilities, component_capabilities) = component_capabilities.unwrap_or_default();
     let mut capabilities = args
         .capabilities
         .unwrap_or_else(|| default_capabilities.to_vec());
@@ -890,7 +939,7 @@ fn asset_demand_checks(
                 }
                 impl __NaraAssetDemandCheck for #name {
                     const VALID: () = ::core::assert!(
-                        <#ty as #support::PersistentFieldCodec>::HAS_ASSET_REFERENCES,
+                        <#ty as #support::SchemaValue>::HAS_ASSET_REFERENCES,
                         "asset_demand requires at least one AssetRef leaf in the field type"
                     );
                 }
@@ -948,7 +997,50 @@ fn field_schema(
     use_default: bool,
 ) -> TokenStream2 {
     let ty = &field.ty;
-    let shape = quote!(<#ty as #support::PersistentFieldCodec>::value_shape());
+    let shape = field_shape(field, support);
+    let id = &field.id;
+    let primary_alias = &field.aliases[0];
+    let additional_aliases = alias_extension(&field.aliases[1..]);
+    let capability_tokens = field
+        .capabilities
+        .iter()
+        .map(|capability| capability.tokens(support));
+    let ident = &field.ident;
+    let default_value = field_default(
+        field,
+        support,
+        use_default.then(|| quote!(schema_defaults.#ident)),
+    );
+    let field_metadata = field.metadata.tokens(support);
+    let editor_hint = if field.metadata.color_srgb.is_some() {
+        quote!(#support::ComponentFieldEditorHint::LinearRgba)
+    } else {
+        quote!(<#ty as #support::SchemaValue>::EDITOR_HINT)
+    };
+    quote! {
+        {
+            let field = #support::ComponentFieldSchema::required(
+                #support::ComponentFieldId::new(#id),
+                #primary_alias,
+                #support::ComponentFieldPath::from_fields([#id]),
+                #shape,
+            )
+            #additional_aliases
+            .with_capabilities([#(#capability_tokens),*])
+            .with_reference_capabilities()
+            .with_editor_hint(#editor_hint)
+            #field_metadata;
+            match #default_value {
+                ::core::option::Option::Some(value) => field.with_default_value(value),
+                ::core::option::Option::None => field,
+            }
+        }
+    }
+}
+
+fn field_shape(field: &PersistentField, support: &TokenStream2) -> TokenStream2 {
+    let ty = &field.ty;
+    let shape = quote!(<#ty as #support::SchemaValue>::value_shape()?);
     let shape = match field.asset_demand {
         Some((demand, span)) => {
             let demand = demand.tokens(support);
@@ -959,13 +1051,6 @@ fn field_schema(
         }
         None => shape,
     };
-    let id = &field.id;
-    let primary_alias = &field.aliases[0];
-    let additional_aliases = alias_extension(&field.aliases[1..]);
-    let capability_tokens = field
-        .capabilities
-        .iter()
-        .map(|capability| capability.tokens(support));
     let interval = field.range.as_ref().map(|range| {
         let bound_tokens = |bound: &Option<(bool, Expr)>| match bound {
             None => quote!(::core::option::Option::None),
@@ -987,42 +1072,26 @@ fn field_schema(
             <#ty as #support::PersistentNumericField>::numeric_interval(#min, #max)?
         ) }
     });
-    let ident = &field.ident;
-    let default_value = match &field.metadata.default {
+    quote!((#shape) #interval)
+}
+
+fn field_default(
+    field: &PersistentField,
+    support: &TokenStream2,
+    fallback: Option<TokenStream2>,
+) -> TokenStream2 {
+    let ty = &field.ty;
+    match &field.metadata.default {
         Some(default) => {
             let value = metadata::rust_default(Some(default), ty);
             quote!(::core::option::Option::Some(#support::encode_persistent_field(&#value)?))
         }
-        None if use_default => {
-            quote!(::core::option::Option::Some(#support::encode_persistent_field(&schema_defaults.#ident)?))
-        }
-        None => quote!(<#ty as #support::PersistentFieldCodec>::default_value()),
-    };
-    let field_metadata = field.metadata.tokens(support);
-    let editor_hint = if field.metadata.color_srgb.is_some() {
-        quote!(#support::ComponentFieldEditorHint::LinearRgba)
-    } else {
-        quote!(<#ty as #support::PersistentFieldCodec>::EDITOR_HINT)
-    };
-    quote! {
-        {
-            let field = #support::ComponentFieldSchema::required(
-                #support::ComponentFieldId::new(#id),
-                #primary_alias,
-                #support::ComponentFieldPath::from_fields([#id]),
-                #shape,
-            )
-            #additional_aliases
-            .with_capabilities([#(#capability_tokens),*])
-            .with_reference_capabilities()
-            .with_editor_hint(#editor_hint)
-            #interval
-            #field_metadata;
-            match #default_value {
-                ::core::option::Option::Some(value) => field.with_default_value(value),
-                ::core::option::Option::None => field,
+        None => match fallback {
+            Some(value) => {
+                quote!(::core::option::Option::Some(#support::encode_persistent_field(&#value)?))
             }
-        }
+            None => quote!(<#ty as #support::SchemaValue>::default_value()),
+        },
     }
 }
 

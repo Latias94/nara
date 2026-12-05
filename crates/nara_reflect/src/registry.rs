@@ -63,6 +63,11 @@ pub enum ComponentRegistryError {
         component_id: ComponentTypeId,
         field_id: ComponentFieldId,
     },
+    #[error("declared field path '{path}' in component '{component_id}' contains a variant")]
+    VariantInComponentFieldPath {
+        component_id: ComponentTypeId,
+        path: ComponentFieldPath,
+    },
     #[error("duplicate field path '{path}' in component '{component_id}'")]
     DuplicateComponentFieldPath {
         component_id: ComponentTypeId,
@@ -322,6 +327,17 @@ fn validate_field(
     schema: &ComponentSchema,
     field: &ComponentFieldSchema,
 ) -> Result<(), ComponentRegistryError> {
+    if field
+        .path()
+        .segments()
+        .iter()
+        .any(|segment| matches!(segment, ComponentFieldPathSegment::Variant(_)))
+    {
+        return Err(ComponentRegistryError::VariantInComponentFieldPath {
+            component_id: schema.id.clone(),
+            path: field.path().clone(),
+        });
+    }
     validate_aliases(&schema.id, Some(&field.id), &field.aliases)?;
     validate_attributes(field.attributes()).map_err(|reason| {
         ComponentRegistryError::InvalidAttributes {

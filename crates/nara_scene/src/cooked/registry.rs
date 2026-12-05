@@ -47,6 +47,13 @@ impl CookedRegistry {
         Self::default()
     }
 
+    #[cfg(feature = "runtime")]
+    pub(crate) fn contains<T: Schema>(&self) -> bool {
+        self.entries
+            .get(&wire::type_hash(T::COMPONENT_ID))
+            .is_some_and(|entry| entry.native_type == std::any::TypeId::of::<T>())
+    }
+
     /// Registers one native schema with a declared Postcard codec under its stable component ID.
     pub fn register<T: Component + Schema>(&mut self) -> Result<&mut Self, CookedSceneError> {
         let component = T::COMPONENT_ID;
@@ -72,6 +79,8 @@ impl CookedRegistry {
             type_hash,
             Entry {
                 component,
+                #[cfg(feature = "runtime")]
+                native_type: std::any::TypeId::of::<T>(),
                 schema_hash: *schema.postcard_schema_hash().as_bytes(),
                 has_references: schema.fields().iter().any(|field| {
                     field.has_capability(ComponentCapability::AssetRef)
@@ -219,6 +228,8 @@ type DecodeColumn =
 #[derive(Clone)]
 struct Entry {
     component: &'static str,
+    #[cfg(feature = "runtime")]
+    native_type: std::any::TypeId,
     schema_hash: [u8; 32],
     has_references: bool,
     decode: DecodeColumn,

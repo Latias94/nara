@@ -7,6 +7,7 @@ license.workspace = true
 description = "Headless, GPU- and window-free rendering authoring components and codecs for Nara."
 
 [dependencies]
+nara_app = { workspace = true, optional = true }
 nara_asset.workspace = true
 nara_core.workspace = true
 nara_ecs.workspace = true
@@ -19,7 +20,7 @@ thiserror.workspace = true
 default = []
 authoring = ["nara_scene/authoring", "nara_asset/authoring"]
 cooked = ["nara_scene/cooked", "nara_reflect/postcard"]
-runtime = ["nara_scene/runtime"]
+runtime = ["dep:nara_app", "nara_scene/runtime"]
 serde = [
     "dep:serde",
     "nara_core/serde",

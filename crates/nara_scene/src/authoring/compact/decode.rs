@@ -80,10 +80,15 @@ impl<'de> DeserializeSeed<'de> for Decode<'_> {
                 }
             }
             Node::Layout(Layout::Indices(_))
-            | Node::Shape(Shape::List { .. } | Shape::KeyedList { .. }) => {
+            | Node::Shape(Shape::List { .. } | Shape::KeyedList { .. } | Shape::Set { .. }) => {
                 deserializer.deserialize_seq(self)
             }
-            Node::Shape(Shape::Map { .. }) => deserializer.deserialize_map(self),
+            Node::Shape(Shape::Map { .. } | Shape::Enum { .. }) => {
+                deserializer.deserialize_map(self)
+            }
+            Node::Shape(Shape::Bitmask { .. }) => {
+                u64::deserialize(deserializer).map(ComponentValue::U64)
+            }
             Node::Shape(Shape::DynamicMap { .. }) | Node::Dynamic => {
                 let mut budget = ComponentValueDecodeBudget::default();
                 let dynamic = DynamicValue {
@@ -109,7 +114,7 @@ impl<'de> DeserializeSeed<'de> for Decode<'_> {
                     .map(ComponentValue::AssetReference)
                     .map_err(D::Error::custom)
             }
-            Node::Shape(Shape::AssetRef { .. }) => {
+            Node::Shape(Shape::AssetRef { .. } | Shape::AssetProductRef { .. }) => {
                 let reference = String::deserialize(deserializer)?;
                 decode_asset_locator(&reference, self.assets).map_err(D::Error::custom)
             }

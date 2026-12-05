@@ -1,0 +1,11 @@
+error: bitmask width must be an integer in 1..=64
+ --> tests/ui/bitmask_invalid_width.rs:4:25
+  |
+4 | #[schema(bitmask(bits = 0))]
+  |                         ^
+
+error: bitmask width must be an integer in 1..=64
+ --> tests/ui/bitmask_invalid_width.rs:8:25
+  |
+8 | #[schema(bitmask(bits = 65))]
+  |                         ^^

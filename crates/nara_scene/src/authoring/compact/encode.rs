@@ -49,19 +49,21 @@ impl Writer<'_> {
                     self.output.push('(');
                     for (position, name) in names.iter().enumerate() {
                         self.separator(position);
+                        let member = members
+                            .iter()
+                            .find(|member| member.name == *name)
+                            .ok_or_else(|| CompactValueError::Layout((*name).into()))?;
                         let item = values
                             .get(*name)
+                            .or(member.default_value.as_ref())
                             .ok_or_else(|| CompactValueError::Layout((*name).into()))?;
-                        let shape = node
-                            .field(name)
-                            .ok_or_else(|| CompactValueError::Layout((*name).into()))?;
-                        self.value(shape, item)?;
+                        self.value(Node::Shape(&member.shape), item)?;
                     }
                     self.output.push(')');
                     Ok(())
                 } else {
                     let present = members.iter().filter_map(|member| {
-                        let value = values.get(&member.name)?;
+                        let value = values.get(&member.name).or(member.default_value.as_ref())?;
                         Some((member.name.as_str(), Node::Shape(&member.shape), value))
                     });
                     self.fields(node.named_fields(), present)
@@ -73,6 +75,15 @@ impl Writer<'_> {
                     .iter()
                     .map(|(name, value)| (name.as_str(), Node::Shape(inner), value)),
             ),
+            (Node::Shape(Shape::Enum { .. }), ComponentValue::Map(values)) => {
+                let (name, payload) = values
+                    .first_key_value()
+                    .ok_or(CompactValueError::InvalidValue(value.kind()))?;
+                let payload_node = node
+                    .field(name)
+                    .ok_or_else(|| CompactValueError::Layout(name.clone()))?;
+                self.fields(false, [(name.as_str(), payload_node, payload)])
+            }
             (
                 Node::Dynamic | Node::Shape(Shape::DynamicMap { .. }),
                 ComponentValue::Map(values),
@@ -82,6 +93,18 @@ impl Writer<'_> {
                     .iter()
                     .map(|(key, value)| (key.as_str(), Node::Dynamic, value)),
             ),
+            (Node::Shape(Shape::Set { item }), ComponentValue::List(values)) => {
+                self.output.push('[');
+                for (index, value) in nara_reflect::sort_set_items(item, values)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    self.separator(index);
+                    self.value(Node::Shape(item), value)?;
+                }
+                self.output.push(']');
+                Ok(())
+            }
             (
                 Node::Dynamic
                 | Node::Layout(Layout::Indices(_))
@@ -105,10 +128,14 @@ impl Writer<'_> {
                 self.token(&id.to_string())
             }
             (
-                Node::Shape(Shape::AssetRef { .. } | Shape::StableAssetRef { .. }),
+                Node::Shape(
+                    Shape::AssetRef { .. }
+                    | Shape::AssetProductRef { .. }
+                    | Shape::StableAssetRef { .. },
+                ),
                 ComponentValue::AssetReference(id),
             ) => self.token(&asset_text(*id, self.assets)),
-            (Node::Shape(Shape::AssetRef { .. }), _) => {
+            (Node::Shape(Shape::AssetRef { .. } | Shape::AssetProductRef { .. }), _) => {
                 let reference = explicit_product(value)?;
                 let source = asset_text(reference.source_id(), self.assets);
                 self.token(&format!("product:{source}/{}", reference.product()))
@@ -128,7 +155,7 @@ impl Writer<'_> {
                 shape.validate_value(&wire)?;
                 self.token(&rounded)
             }
-            (Node::Shape(Shape::Scalar { .. }), _) => self.scalar(value),
+            (Node::Shape(Shape::Scalar { .. } | Shape::Bitmask { .. }), _) => self.scalar(value),
             (Node::Shape(Shape::Opaque { kind }), _) => Err(CompactValueError::OpaqueShape(*kind)),
             _ => Err(CompactValueError::InvalidValue(value.kind())),
         }

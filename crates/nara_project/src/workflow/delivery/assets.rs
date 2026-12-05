@@ -124,7 +124,8 @@ impl Cooker {
             scan_mode,
             &importers,
         )?;
-        let builtin = builtin_component_schemas()?;
+        let mut builtin = builtin_component_schemas()?;
+        builtin.extend(nara_render_data::builtin_render_data_schemas()?);
         let custom = project_schemas
             .components()
             .iter()
@@ -600,7 +601,7 @@ impl Cooker {
             fingerprint.update(id.as_uuid().as_bytes());
             fingerprint.update(hash.as_bytes());
         }
-        let version = format!("nara.scene.nscn.v1.{}", fingerprint.finalize().to_hex());
+        let version = format!("nara.scene.nscn.v2.{}", fingerprint.finalize().to_hex());
         let (bytes, hit) = self.cached(asset, source, &version, NpakEntryKind::Scene, |_| {
             cook_flattened_scene(&expanded.document, &self.catalog)
                 .map(|scene| scene.bytes)

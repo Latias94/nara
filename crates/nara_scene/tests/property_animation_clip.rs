@@ -311,16 +311,37 @@ fn tracks_reject_invalid_paths_times_and_values() {
         ComponentFieldPath::empty(),
         ComponentFieldPath::new([ComponentFieldPathSegment::Index(0)]),
     ] {
-        assert!(matches!(
-            PropertyTrack::new(
-                None,
-                ComponentTypeId::new("game.Gate"),
-                path,
-                vec![one.clone()]
-            ),
-            Err(PropertyAnimationClipError::InvalidPath)
-        ));
+        let track = PropertyTrack::new(
+            None,
+            ComponentTypeId::new("game.Gate"),
+            path.clone(),
+            vec![one.clone()],
+        )
+        .unwrap();
+        assert_eq!(track.path, path);
+        #[cfg(feature = "cooked")]
+        {
+            let clip = PropertyAnimationClip::new(
+                Duration::from_nanos(30),
+                PropertyPlaybackMode::Once,
+                vec![track],
+                vec![],
+            )
+            .unwrap();
+            let decoded =
+                PropertyAnimationClip::from_cooked(&clip.encode_cooked().unwrap()).unwrap();
+            assert_eq!(decoded, clip);
+        }
     }
+    assert!(matches!(
+        PropertyTrack::new(
+            None,
+            ComponentTypeId::new("game.Gate"),
+            ComponentFieldPath::new([ComponentFieldPathSegment::variant("Bad-Tag")]),
+            vec![one.clone()]
+        ),
+        Err(PropertyAnimationClipError::InvalidPath)
+    ));
     assert!(matches!(
         PropertyTrack::new(
             None,

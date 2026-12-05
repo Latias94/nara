@@ -22,9 +22,8 @@ use nara_asset::{
 };
 use nara_core::{AssetId, EntityUuid, Vec2};
 use nara_reflect::{
-    __macro_support::PersistentFieldCodec, ComponentCodecError, ComponentFieldPath,
-    ComponentFieldPathSegment, ComponentTypeId, ComponentValue, ComponentValueKind,
-    ComponentValueShape, Schema,
+    ComponentCodecError, ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId,
+    ComponentValue, ComponentValueKind, Schema, SchemaValue,
 };
 
 use crate::{
@@ -827,9 +826,7 @@ fn schema_value<T: Schema>(
     value: &KeyframeValue,
 ) -> Result<ComponentValue, PropertyAnimationError> {
     let field = schema
-        .fields()
-        .iter()
-        .find(|field| path.segments().starts_with(field.path().segments()))
+        .field_at_path(path)
         .ok_or_else(|| ComponentCodecError::missing_field(path.to_string()))?;
     if field.is_read_only() {
         return Err(ComponentCodecError::ReadOnlyField {
@@ -839,7 +836,7 @@ fn schema_value<T: Schema>(
     }
     if let KeyframeValue::I64(value) = value {
         let relative = &path.segments()[field.path().segments().len()..];
-        let kind = leaf_value_kind(field.shape(), relative);
+        let kind = field.shape().path_kind(relative)?;
         if kind == Some(ComponentValueKind::U64)
             || kind.is_none() && matches!(component.get_field(path), Ok(ComponentValue::U64(_)))
         {
@@ -859,33 +856,6 @@ fn schema_value<T: Schema>(
         KeyframeValue::I64(value) => value.encode(),
         KeyframeValue::String(value) => value.encode(),
     }?)
-}
-
-fn leaf_value_kind(
-    shape: &ComponentValueShape,
-    path: &[ComponentFieldPathSegment],
-) -> Option<ComponentValueKind> {
-    use ComponentFieldPathSegment::{Field, Index};
-    use ComponentValueShape::{KeyedList, List, Map, Optional, Record};
-    match (shape, path) {
-        (shape, []) => Some(shape.value_kind()),
-        (Optional { value }, path) => leaf_value_kind(value, path),
-        (Record { members }, [Field(name), rest @ ..]) => leaf_value_kind(
-            &members.iter().find(|member| member.name == *name)?.shape,
-            rest,
-        ),
-        (List { item } | KeyedList { item, .. }, [Index(_), rest @ ..]) => {
-            leaf_value_kind(item, rest)
-        }
-        (Map { value }, [Field(_), rest @ ..]) => leaf_value_kind(value, rest),
-        (shape, [Index(_)]) => match shape.value_kind() {
-            ComponentValueKind::PackedU16
-            | ComponentValueKind::PackedU32
-            | ComponentValueKind::Bytes => Some(ComponentValueKind::U64),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 fn validate_typed_property<T: Schema>(

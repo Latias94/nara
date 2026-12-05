@@ -10,7 +10,7 @@ use crate::{
     ComponentValueKind, ComponentValueRef, ComponentValueShape, schema::GeometryRecord,
 };
 
-use super::{PersistentFieldCodec, private::Sealed};
+use super::SchemaValue;
 
 fn require_record(
     value: ComponentValueRef<'_>,
@@ -25,7 +25,7 @@ fn require_record(
     }
 }
 
-fn decode_member<T: PersistentFieldCodec>(
+fn decode_member<T: SchemaValue>(
     value: ComponentValueRef<'_>,
     field: &str,
     name: &str,
@@ -47,15 +47,15 @@ fn decode_member<T: PersistentFieldCodec>(
 
 macro_rules! math_record_codec {
     ($native:ty, $member:ty, $new:ident, $expected:literal; $($axis:ident),+) => {
-        impl Sealed for $native {}
 
-        impl PersistentFieldCodec for $native {
+
+        impl SchemaValue for $native {
             const HAS_ASSET_REFERENCES: bool = false;
 
-            fn value_shape() -> ComponentValueShape {
-                ComponentValueShape::record([
-                    $((stringify!($axis).to_owned(), <$member>::value_shape())),+
-                ])
+            fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+                Ok(ComponentValueShape::record([
+                    $((stringify!($axis).to_owned(), <$member>::value_shape()?)),+
+                ]))
             }
 
             fn decode(
@@ -93,17 +93,18 @@ impl GeometryRecord {
         }
     }
 
-    fn value_shape(self) -> ComponentValueShape {
+    fn value_shape(self) -> Result<ComponentValueShape, ComponentCodecError> {
+        let shape = Vec3::value_shape()?;
         let [first, last] = self
             .members()
-            .map(|name| ComponentShapeMember::new(name, Vec3::value_shape()));
-        ComponentValueShape::record_members([
+            .map(|name| ComponentShapeMember::new(name, shape.clone()));
+        Ok(ComponentValueShape::record_members([
             first,
             ComponentShapeMember {
                 record_geometry: Some(self),
                 ..last
             },
-        ])
+        ]))
     }
 
     pub(crate) fn matches_shape(self, members: &[ComponentShapeMember]) -> bool {
@@ -149,16 +150,14 @@ fn is_vec3_shape(shape: &ComponentValueShape) -> bool {
         })
 }
 
-impl Sealed for Affine3A {}
-
-impl PersistentFieldCodec for Affine3A {
+impl SchemaValue for Affine3A {
     const HAS_ASSET_REFERENCES: bool = false;
 
-    fn value_shape() -> ComponentValueShape {
-        ComponentValueShape::record([
-            ("linear".into(), Mat3::value_shape()),
-            ("translation".into(), Vec3::value_shape()),
-        ])
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Ok(ComponentValueShape::record([
+            ("linear".into(), Mat3::value_shape()?),
+            ("translation".into(), Vec3::value_shape()?),
+        ]))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
@@ -177,12 +176,10 @@ impl PersistentFieldCodec for Affine3A {
     }
 }
 
-impl Sealed for Ray3d {}
-
-impl PersistentFieldCodec for Ray3d {
+impl SchemaValue for Ray3d {
     const HAS_ASSET_REFERENCES: bool = false;
 
-    fn value_shape() -> ComponentValueShape {
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
         GeometryRecord::Ray3d.value_shape()
     }
 
@@ -203,12 +200,10 @@ impl PersistentFieldCodec for Ray3d {
     }
 }
 
-impl Sealed for Aabb3d {}
-
-impl PersistentFieldCodec for Aabb3d {
+impl SchemaValue for Aabb3d {
     const HAS_ASSET_REFERENCES: bool = false;
 
-    fn value_shape() -> ComponentValueShape {
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
         GeometryRecord::Aabb3d.value_shape()
     }
 
@@ -229,22 +224,20 @@ impl PersistentFieldCodec for Aabb3d {
     }
 }
 
-impl Sealed for BoundingSphere {}
-
-impl PersistentFieldCodec for BoundingSphere {
+impl SchemaValue for BoundingSphere {
     const HAS_ASSET_REFERENCES: bool = false;
 
-    fn value_shape() -> ComponentValueShape {
-        let radius = f32::value_shape().with_numeric_interval(ComponentNumericInterval::F64 {
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        let radius = f32::value_shape()?.with_numeric_interval(ComponentNumericInterval::F64 {
             min: Some(ComponentNumericBound::Included(
                 ComponentFloat::new(0.0).expect("zero is finite"),
             )),
             max: None,
         });
-        ComponentValueShape::record([
-            ("center".into(), Vec3::value_shape()),
+        Ok(ComponentValueShape::record([
+            ("center".into(), Vec3::value_shape()?),
             ("radius".into(), radius),
-        ])
+        ]))
     }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {

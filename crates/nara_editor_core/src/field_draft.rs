@@ -707,7 +707,9 @@ fn text_shape(shape: &ComponentValueShape) -> bool {
             !matches!(kind, ComponentValueKind::Null | ComponentValueKind::Bool)
         }
         ComponentValueShape::EntityRef
+        | ComponentValueShape::Bitmask { .. }
         | ComponentValueShape::AssetRef { .. }
+        | ComponentValueShape::AssetProductRef { .. }
         | ComponentValueShape::StableAssetRef { .. } => true,
         _ => false,
     }

@@ -1,0 +1,11 @@
+error: duplicate schema discriminant
+ --> tests/ui/enum_duplicate_discriminant.rs:7:29
+  |
+7 |     #[schema(discriminant = 4)]
+  |                             ^
+
+error: first declared here
+ --> tests/ui/enum_duplicate_discriminant.rs:5:29
+  |
+5 |     #[schema(discriminant = 4)]
+  |                             ^

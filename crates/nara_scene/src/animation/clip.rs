@@ -432,11 +432,11 @@ impl PropertyTrack {
         )?;
         ComponentTypeId::try_new(self.component.as_str())?;
         let segments = self.path.segments();
-        if !matches!(segments.first(), Some(ComponentFieldPathSegment::Field(_))) {
-            return Err(PropertyAnimationClipError::InvalidPath);
-        }
         check_limit("field path segments", segments.len(), MAX_PATH_SEGMENTS)?;
         for segment in segments {
+            if !segment.has_valid_variant_name() {
+                return Err(PropertyAnimationClipError::InvalidPath);
+            }
             if let ComponentFieldPathSegment::Field(name) = segment {
                 check_limit("field name bytes", name.len(), MAX_PATH_BYTES)?;
             }

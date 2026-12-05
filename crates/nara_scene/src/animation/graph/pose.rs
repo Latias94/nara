@@ -392,7 +392,7 @@ impl Pose {
         }
         let binding = fields.field(key);
         let path = binding.path.segments();
-        (1..path.len()).rev().any(|len| {
+        (0..path.len()).rev().any(|len| {
             fields
                 .find(binding, &path[..len])
                 .is_some_and(|ancestor| self.fields.contains_key(&ancestor))

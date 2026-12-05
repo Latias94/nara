@@ -14,6 +14,7 @@ use crate::{
 mod attributes;
 mod field;
 mod fingerprint;
+mod patch;
 mod path;
 mod shape;
 mod validation;
@@ -21,6 +22,8 @@ mod validation;
 #[cfg(feature = "serde")]
 use attributes::deserialize_attributes;
 pub(crate) use attributes::validate_attributes;
+pub use patch::{BitmaskPatch, SetPatch, sort_set_items};
+pub(crate) use patch::{SetItemKey, asset_product, validate_mask};
 pub(crate) use path::validate_alias;
 use path::{SchemaIdErrorKind, insert_field_default, stable_schema_id, validate_schema_id};
 #[cfg(feature = "serde")]
@@ -243,6 +246,16 @@ impl ComponentSchema {
         self.capabilities.contains(&capability)
     }
 
+    /// Resolves a concrete path to its enclosing declared field.
+    #[must_use]
+    pub fn field_at_path(&self, path: &ComponentFieldPath) -> Option<&ComponentFieldSchema> {
+        self.fields.iter().find(|field| {
+            path.segments()
+                .strip_prefix(field.path().segments())
+                .is_some_and(|tail| field.shape().path_kind(tail).is_ok())
+        })
+    }
+
     /// Validates this component and its field declarations for catalog admission.
     pub fn validate(&self) -> Result<(), crate::ComponentRegistryError> {
         crate::registry::validate_schema(self)
@@ -265,6 +278,11 @@ impl ComponentSchema {
             }
         }
         validate_component_value(self, &value)?;
+        for field in &self.fields {
+            if let Ok(value) = value.get_path_mut(field.path()) {
+                field.shape().materialize_defaults(value);
+            }
+        }
         Ok(value)
     }
 
@@ -315,6 +333,7 @@ pub enum ComponentMemberPathSegment {
     Member(ComponentFieldId),
     ListItem,
     MapEntry,
+    Variant(ComponentFieldId),
 }
 
 /// Root-relative member lineage retained even when the current shape has no Record.
@@ -362,6 +381,14 @@ pub enum ComponentValueShape {
         )]
         demand: AssetReferenceDemand,
     },
+    /// A stable product identity. Primary products use the stable UUID wire representation.
+    AssetProductRef {
+        #[cfg_attr(
+            feature = "serde",
+            serde(serialize_with = "serialize_asset_reference_demand")
+        )]
+        demand: AssetReferenceDemand,
+    },
     /// A stable source UUID, without a path or product selector.
     StableAssetRef {
         #[cfg_attr(
@@ -375,6 +402,20 @@ pub enum ComponentValueShape {
     },
     List {
         item: Box<Self>,
+    },
+    Set {
+        item: Box<Self>,
+    },
+    Enum {
+        variants: Vec<ComponentEnumVariant>,
+    },
+    Bitmask {
+        bits: u8,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        registry: Option<String>,
     },
     /// An ordered collection whose items are identified by one required Record member.
     KeyedList {
@@ -414,6 +455,19 @@ pub(crate) enum GeometryRecord {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct ComponentEnumVariant {
+    pub name: String,
+    pub discriminant: u16,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub payload: Option<ComponentValueShape>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct ComponentShapeMember {
     pub name: String,
     #[cfg_attr(
@@ -422,6 +476,16 @@ pub struct ComponentShapeMember {
     )]
     pub id: Option<ComponentFieldId>,
     pub shape: ComponentValueShape,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub default_value: Option<ComponentValue>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub choices: Vec<String>,
     // The direction or maximum marks its containing record as built-in geometry.
     #[cfg_attr(
         feature = "serde",
@@ -498,6 +562,20 @@ pub enum ComponentShapeErrorKind {
     InvalidListKeyShape(ComponentFieldId),
     DuplicateListKey(ComponentPropertyKey),
     InvalidOptional,
+    EmptyEnum,
+    InvalidVariantName(String),
+    DuplicateVariantName(String),
+    DuplicateDiscriminant(u16),
+    ExpectedTaggedVariant,
+    UnknownVariant(String),
+    InvalidSetItemShape,
+    DuplicateSetItem,
+    InvalidBitmaskWidth(u8),
+    InvalidBitmaskRegistry(String),
+    BitmaskOutOfRange {
+        bits: u8,
+        value: u64,
+    },
     MissingAssetReferenceLeaf,
     DepthLimit,
     NodeLimit,

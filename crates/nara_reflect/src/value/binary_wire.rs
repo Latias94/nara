@@ -131,7 +131,11 @@ impl PostcardField for BTreeMap<String, ComponentValue> {
         BinaryValue::Map(self).serialize(serializer)
     }
 
-    fn read<'de, D: Deserializer<'de>>(deserializer: D, depth: usize) -> Result<Self, D::Error> {
+    fn read<'de, D: Deserializer<'de>>(
+        deserializer: D,
+        depth: usize,
+        _budget: &mut crate::PostcardDecodeBudget,
+    ) -> Result<Self, D::Error> {
         let seed = ValueSeed {
             depth,
             budget: &mut ComponentValueDecodeBudget::default(),

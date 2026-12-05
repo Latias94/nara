@@ -70,6 +70,12 @@ impl Plugin for Render3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_render_data::register_render_data_schemas(app).map_err(|error| {
+            PluginError::SetupFailed {
+                plugin: RENDER_3D_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })?;
         register_model_asset_loaders(app)?;
         model_scene::install(app)?;
         camera::install(app)?;
@@ -86,5 +92,14 @@ impl Plugin for Render3dPlugin {
                 message: error.to_string(),
             })?;
         Ok(())
+    }
+
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_render_data::register_render_data_schemas(app).map_err(|error| {
+            PluginError::SetupFailed {
+                plugin: RENDER_3D_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })
     }
 }

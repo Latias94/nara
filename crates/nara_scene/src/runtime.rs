@@ -405,6 +405,7 @@ pub fn register_scene_dependency_validator<T: Component>(
 
 pub trait RegisterSceneComponent {
     /// Registers both the native scene codec and its discoverable Schema.
+    /// Re-registering an installed native type has no effect.
     fn register_scene_component<T: Schema>(&mut self) -> Result<&mut Self, SceneError>;
 }
 
@@ -414,6 +415,9 @@ impl RegisterSceneComponent for App {
             .world()
             .get_resource::<SceneRegistry>()
             .ok_or(SceneError::MissingPlugin)?;
+        if registry.native.contains::<T>() {
+            return Ok(self);
+        }
         let mut native = registry.native.clone();
         native.register::<T>()?;
         #[cfg(feature = "cook")]
@@ -422,7 +426,20 @@ impl RegisterSceneComponent for App {
         let mut schemas = shared
             .write()
             .map_err(|_| SceneAssetError::SchemaUnavailable)?;
-        self.register_schema::<T>()?;
+        let matching_schema =
+            nara_reflect::component_registry(self.world()).is_some_and(|catalog| {
+                catalog
+                    .components()
+                    .iter()
+                    .find(|schema| schema.id().as_str() == T::COMPONENT_ID)
+                    .is_some_and(|registered| {
+                        T::type_schema()
+                            .is_ok_and(|schema| registered.schema_hash() == schema.schema_hash())
+                    })
+            });
+        if !matching_schema {
+            self.register_schema::<T>()?;
+        }
         #[cfg(feature = "cook")]
         {
             *schemas = Arc::new(

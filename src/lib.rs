@@ -132,6 +132,8 @@ mod live_bridge_plugin {
     .with_observer(observe_live_startup);
 }
 #[cfg(feature = "runtime-core")]
+pub use nara_reflect::SchemaValue;
+#[cfg(feature = "runtime-core")]
 pub use {nara_app as app, nara_asset as asset, nara_core as core, nara_ecs as ecs};
 #[cfg(feature = "runtime-core")]
 pub use {nara_app::tasks, nara_reflect as reflect, nara_scene as scene};
@@ -243,7 +245,7 @@ pub mod prelude {
     pub use nara_physics3d::{
         CollisionEvent, PhysicsInterpolation, PhysicsInterpolationSettings, SensorEvent,
     };
-    pub use nara_reflect::{RegisterSchema, Schema};
+    pub use nara_reflect::{RegisterSchema, Schema, SchemaValue};
     #[cfg(feature = "presentation-2d")]
     pub use nara_render_2d::Trail2d;
     #[cfg(feature = "runtime-2d")]
