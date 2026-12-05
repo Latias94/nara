@@ -1,0 +1,520 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt::{self, Display, Formatter},
+};
+
+use crate::{ComponentFieldPath, ComponentFieldPathSegment, ComponentValue, ComponentValueRef};
+
+use super::{
+    ComponentFieldId, ComponentFieldSchema, ComponentMemberPathSegment, ComponentPropertyKey,
+    ComponentSchema, ComponentShapeError, ComponentShapeErrorKind, ComponentShapeMember,
+    ComponentValueKind, ComponentValueShape, GeometryRecord, MAX_SHAPE_BYTES, ShapeBudget,
+    keyed_list_member,
+};
+
+pub(super) const MAX_SHAPE_DEPTH: usize = 40;
+const MAX_SHAPE_NODES: usize = 16_384;
+
+impl ComponentPropertyKey {
+    fn from_value(value: ComponentValueRef<'_>) -> Option<Self> {
+        match value.kind() {
+            ComponentValueKind::String => value.as_str().map(|value| Self::String(value.into())),
+            ComponentValueKind::I64 => value.as_i64().map(Self::I64),
+            ComponentValueKind::U64 => value.as_u64().map(Self::U64),
+            _ => None,
+        }
+    }
+}
+
+impl Display for ComponentShapeError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "component shape at '{}': {:?}",
+            self.path, self.kind
+        )
+    }
+}
+
+impl Error for ComponentShapeError {}
+
+impl ShapeBudget {
+    pub(crate) fn check_depth(depth: usize) -> Result<(), ComponentShapeErrorKind> {
+        if depth > MAX_SHAPE_DEPTH {
+            Err(ComponentShapeErrorKind::DepthLimit)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn check_nodes(&self, count: usize) -> Result<(), ComponentShapeErrorKind> {
+        if count > MAX_SHAPE_NODES - self.nodes {
+            Err(ComponentShapeErrorKind::NodeLimit)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn check_bytes(&self, bytes: usize) -> Result<(), ComponentShapeErrorKind> {
+        if self.bytes.saturating_add(bytes) > MAX_SHAPE_BYTES {
+            Err(ComponentShapeErrorKind::ByteLimit)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn add_bytes(&mut self, bytes: usize) -> Result<(), ComponentShapeErrorKind> {
+        self.check_bytes(bytes)?;
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    pub(crate) fn add_node(
+        &mut self,
+        depth: usize,
+        bytes: usize,
+    ) -> Result<(), ComponentShapeErrorKind> {
+        Self::check_depth(depth)?;
+        self.check_nodes(1)?;
+        self.add_bytes(bytes)?;
+        self.nodes += 1;
+        Ok(())
+    }
+
+    fn observe(
+        &mut self,
+        depth: usize,
+        bytes: usize,
+        path: &[ComponentFieldPathSegment],
+    ) -> Result<(), ComponentShapeError> {
+        self.add_node(depth, bytes)
+            .map_err(|kind| shape_error(path, kind))
+    }
+}
+
+pub(super) fn shape_error(
+    path: &[ComponentFieldPathSegment],
+    kind: ComponentShapeErrorKind,
+) -> ComponentShapeError {
+    ComponentShapeError {
+        path: ComponentFieldPath::new(path.iter().cloned()),
+        kind,
+    }
+}
+
+impl ComponentValueShape {
+    pub fn validate(&self) -> Result<(), ComponentShapeError> {
+        self.validate_shape_node(0, &mut ShapeBudget::default(), &mut Vec::new())
+    }
+
+    fn validate_shape_node(
+        &self,
+        depth: usize,
+        budget: &mut ShapeBudget,
+        path: &mut Vec<ComponentFieldPathSegment>,
+    ) -> Result<(), ComponentShapeError> {
+        budget.observe(depth, 1, path)?;
+        match self {
+            Self::Scalar {
+                kind,
+                numeric_domain,
+                numeric_interval,
+            } => {
+                if let Some(domain) = numeric_domain
+                    && domain.value_kind() != *kind
+                {
+                    return Err(shape_error(
+                        path,
+                        ComponentShapeErrorKind::InvalidNumericDomain {
+                            kind: *kind,
+                            domain: *domain,
+                        },
+                    ));
+                }
+                if matches!(
+                    kind,
+                    ComponentValueKind::List
+                        | ComponentValueKind::Map
+                        | ComponentValueKind::AssetRef
+                        | ComponentValueKind::EntityRef
+                ) {
+                    return Err(shape_error(
+                        path,
+                        ComponentShapeErrorKind::InvalidScalarKind(*kind),
+                    ));
+                }
+                if let Some(interval) = numeric_interval {
+                    interval
+                        .validate(*kind, *numeric_domain)
+                        .map_err(|kind| shape_error(path, kind))?;
+                }
+            }
+            Self::Opaque { kind }
+                if !matches!(kind, ComponentValueKind::List | ComponentValueKind::Map) =>
+            {
+                return Err(shape_error(
+                    path,
+                    ComponentShapeErrorKind::InvalidOpaqueKind(*kind),
+                ));
+            }
+            Self::Record { members } => {
+                let mut names = BTreeSet::new();
+                let mut ids = BTreeSet::new();
+                for member in members {
+                    if let Some(geometry) = member.record_geometry
+                        && !geometry.matches_shape(members)
+                    {
+                        return Err(shape_error(
+                            path,
+                            ComponentShapeErrorKind::InvalidGeometryRecord,
+                        ));
+                    }
+                    if member.name.is_empty()
+                        || member.name.len() > ComponentFieldId::MAX_BYTES
+                        || member.name.chars().any(char::is_control)
+                    {
+                        return Err(shape_error(
+                            path,
+                            ComponentShapeErrorKind::InvalidRecordMember,
+                        ));
+                    }
+                    if !names.insert(&member.name) {
+                        return Err(shape_error(
+                            path,
+                            ComponentShapeErrorKind::DuplicateRecordMember(member.name.clone()),
+                        ));
+                    }
+                    budget.bytes = budget.bytes.saturating_add(member.name.len());
+                    path.push(ComponentFieldPathSegment::field(&member.name));
+                    if let Some(id) = &member.id {
+                        id.validate().map_err(|_| {
+                            shape_error(path, ComponentShapeErrorKind::InvalidMemberId(id.clone()))
+                        })?;
+                        if !ids.insert(id) {
+                            return Err(shape_error(
+                                path,
+                                ComponentShapeErrorKind::DuplicateMemberId(id.clone()),
+                            ));
+                        }
+                        budget.bytes = budget.bytes.saturating_add(id.as_str().len());
+                    }
+                    member.shape.validate_shape_node(depth + 1, budget, path)?;
+                    path.pop();
+                }
+            }
+            Self::List { item } => item.validate_shape_node(depth + 1, budget, path)?,
+            Self::KeyedList { item, key } => {
+                key.validate().map_err(|_| {
+                    shape_error(path, ComponentShapeErrorKind::InvalidListKey(key.clone()))
+                })?;
+                budget.bytes = budget.bytes.saturating_add(key.as_str().len());
+                item.validate_shape_node(depth + 1, budget, path)?;
+                keyed_list_member(item, key).map_err(|kind| shape_error(path, kind))?;
+            }
+            Self::Map { value } => value.validate_shape_node(depth + 1, budget, path)?,
+            Self::Optional { value } => {
+                if matches!(
+                    value.as_ref(),
+                    Self::Optional { .. }
+                        | Self::Scalar {
+                            kind: ComponentValueKind::Null,
+                            ..
+                        }
+                ) {
+                    return Err(shape_error(path, ComponentShapeErrorKind::InvalidOptional));
+                }
+                value.validate_shape_node(depth + 1, budget, path)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn accepts_value<'a>(&self, value: impl Into<ComponentValueRef<'a>>) -> bool {
+        self.validate_value(value).is_ok()
+    }
+
+    /// Checks the declared shape of a component value.
+    pub fn validate_value<'a>(
+        &self,
+        value: impl Into<ComponentValueRef<'a>>,
+    ) -> Result<(), ComponentShapeError> {
+        self.validate_value_at(value.into(), 0)
+    }
+
+    /// Checks a value at its existing depth within a field, whose root has depth zero.
+    pub fn validate_value_at(
+        &self,
+        value: ComponentValueRef<'_>,
+        outer_depth: usize,
+    ) -> Result<(), ComponentShapeError> {
+        self.validate()?;
+        self.validate_value_node(value, outer_depth, &mut Vec::new())
+    }
+
+    fn validate_value_node(
+        &self,
+        value: ComponentValueRef<'_>,
+        outer_depth: usize,
+        path: &mut Vec<ComponentFieldPathSegment>,
+    ) -> Result<(), ComponentShapeError> {
+        let expected = self.value_kind();
+        match (self, value.kind()) {
+            (Self::Optional { .. }, ComponentValueKind::Null) => Ok(()),
+            (Self::Optional { value: shape }, _) => {
+                shape.validate_value_node(value, outer_depth, path)
+            }
+            (
+                Self::Scalar {
+                    kind,
+                    numeric_domain,
+                    numeric_interval,
+                },
+                actual,
+            ) if actual == *kind => {
+                if let ComponentValue::PackedF32(values) = value.as_value()
+                    && values.iter().any(|value| !value.is_finite())
+                {
+                    return Err(shape_error(
+                        path,
+                        ComponentShapeErrorKind::NonFinitePackedFloat,
+                    ));
+                }
+                if let Some(domain) = numeric_domain
+                    && !domain.accepts_value(value)
+                {
+                    return Err(shape_error(
+                        path,
+                        ComponentShapeErrorKind::NumericDomain(*domain),
+                    ));
+                }
+                if let Some(interval) = numeric_interval
+                    && !interval.accepts_value(value, *numeric_domain)
+                {
+                    return Err(shape_error(path, ComponentShapeErrorKind::NumericInterval));
+                }
+                Ok(())
+            }
+            (Self::EntityRef, ComponentValueKind::EntityRef) => Ok(()),
+            (Self::StableAssetRef { .. }, ComponentValueKind::AssetRef) => Ok(()),
+            (Self::AssetRef { .. }, _) if crate::decode_asset_reference_value(value).is_ok() => {
+                Ok(())
+            }
+            (Self::Opaque { kind }, actual) if actual == *kind => Ok(()),
+            (Self::DynamicMap { .. }, ComponentValueKind::Map) => validate_value_tree(
+                value.as_value(),
+                outer_depth.saturating_add(path.len()),
+                &mut ShapeBudget::default(),
+                path,
+            ),
+            (Self::Record { members }, ComponentValueKind::Map) => {
+                let values = value.as_map().expect("Map kind checked");
+                let declared = members
+                    .iter()
+                    .map(|member| member.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                for member in members {
+                    let value = values.get(&member.name).ok_or_else(|| {
+                        shape_error(
+                            path,
+                            ComponentShapeErrorKind::MissingMember(member.name.clone()),
+                        )
+                    })?;
+                    path.push(ComponentFieldPathSegment::field(&member.name));
+                    member.shape.validate_value_node(value, outer_depth, path)?;
+                    path.pop();
+                }
+                for name in values.keys() {
+                    if !declared.contains(name) {
+                        return Err(shape_error(
+                            path,
+                            ComponentShapeErrorKind::UndeclaredMember(name.to_owned()),
+                        ));
+                    }
+                }
+                if let Some(geometry) = record_geometry(members) {
+                    geometry
+                        .validate_value(value)
+                        .map_err(|kind| shape_error(path, kind))?;
+                }
+                Ok(())
+            }
+            (Self::List { item }, ComponentValueKind::List) => {
+                let values = value.as_list().expect("List kind checked");
+                for (index, value) in values.iter().enumerate() {
+                    path.push(ComponentFieldPathSegment::index(index as u32));
+                    item.validate_value_node(value, outer_depth, path)?;
+                    path.pop();
+                }
+                Ok(())
+            }
+            (Self::KeyedList { item, key }, ComponentValueKind::List) => {
+                let values = value.as_list().expect("List kind checked");
+                let member =
+                    keyed_list_member(item, key).map_err(|kind| shape_error(path, kind))?;
+                let mut keys = BTreeSet::new();
+                for (index, value) in values.iter().enumerate() {
+                    path.push(ComponentFieldPathSegment::index(index as u32));
+                    item.validate_value_node(value, outer_depth, path)?;
+                    let key = value
+                        .get(&member.name)
+                        .and_then(ComponentPropertyKey::from_value)
+                        .ok_or_else(|| {
+                            shape_error(
+                                path,
+                                ComponentShapeErrorKind::MissingMember(member.name.clone()),
+                            )
+                        })?;
+                    if !keys.insert(key.clone()) {
+                        return Err(shape_error(
+                            path,
+                            ComponentShapeErrorKind::DuplicateListKey(key),
+                        ));
+                    }
+                    path.pop();
+                }
+                Ok(())
+            }
+            (Self::Map { value: shape }, ComponentValueKind::Map) => {
+                for (name, value) in value.as_map().expect("Map kind checked").iter() {
+                    path.push(ComponentFieldPathSegment::field(name));
+                    shape.validate_value_node(value, outer_depth, path)?;
+                    path.pop();
+                }
+                Ok(())
+            }
+            _ => Err(shape_error(
+                path,
+                ComponentShapeErrorKind::ValueKind {
+                    expected,
+                    actual: value.kind(),
+                },
+            )),
+        }
+    }
+}
+
+pub(crate) fn record_geometry(members: &[ComponentShapeMember]) -> Option<GeometryRecord> {
+    members.get(1).and_then(|member| member.record_geometry)
+}
+
+fn validate_value_tree(
+    value: &ComponentValue,
+    depth: usize,
+    budget: &mut ShapeBudget,
+    path: &mut Vec<ComponentFieldPathSegment>,
+) -> Result<(), ComponentShapeError> {
+    let bytes = match value {
+        ComponentValue::Map(values) => return validate_map_node(values, depth, budget, path),
+        ComponentValue::String(value) => value.len(),
+        ComponentValue::AssetReference(_) | ComponentValue::EntityReference(_) => 16,
+        ComponentValue::PackedU16(values) => std::mem::size_of_val(values.as_slice()),
+        ComponentValue::PackedU32(values) => std::mem::size_of_val(values.as_slice()),
+        ComponentValue::PackedI32(values) => std::mem::size_of_val(values.as_slice()),
+        ComponentValue::PackedF32(values) => std::mem::size_of_val(values.as_slice()),
+        ComponentValue::Bytes(values) => values.len(),
+        _ => 8,
+    };
+    budget.observe(depth, bytes, path)?;
+    match value {
+        ComponentValue::List(values) => {
+            for (index, value) in values.iter().enumerate() {
+                path.push(ComponentFieldPathSegment::index(index as u32));
+                validate_value_tree(value, depth + 1, budget, path)?;
+                path.pop();
+            }
+        }
+        ComponentValue::PackedF32(values) if values.iter().any(|value| !value.is_finite()) => {
+            return Err(shape_error(
+                path,
+                ComponentShapeErrorKind::NonFinitePackedFloat,
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_map_node(
+    values: &BTreeMap<String, ComponentValue>,
+    depth: usize,
+    budget: &mut ShapeBudget,
+    path: &mut Vec<ComponentFieldPathSegment>,
+) -> Result<(), ComponentShapeError> {
+    budget.observe(depth, 8, path)?;
+    for (name, value) in values {
+        budget
+            .add_bytes(name.len())
+            .map_err(|kind| shape_error(path, kind))?;
+        path.push(ComponentFieldPathSegment::field(name));
+        validate_value_tree(value, depth + 1, budget, path)?;
+        path.pop();
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_dynamic_map(
+    values: &BTreeMap<String, ComponentValue>,
+    depth: usize,
+) -> Result<(), ComponentShapeError> {
+    validate_map_node(values, depth, &mut ShapeBudget::default(), &mut Vec::new())
+}
+
+pub(crate) fn validate_component_shape_budget(
+    schema: &ComponentSchema,
+) -> Result<(), (ComponentFieldId, ComponentShapeError)> {
+    let mut budget = ShapeBudget::default();
+    for field in &schema.fields {
+        validate_field_shape_budget(field, &mut budget)
+            .map_err(|error| (field.id.clone(), error))?;
+    }
+    Ok(())
+}
+
+fn validate_field_shape_budget(
+    field: &ComponentFieldSchema,
+    budget: &mut ShapeBudget,
+) -> Result<(), ComponentShapeError> {
+    if field.path.segments().len() > MAX_SHAPE_DEPTH {
+        return Err(shape_error(&[], ComponentShapeErrorKind::DepthLimit));
+    }
+    let path_bytes = field
+        .path
+        .segments()
+        .iter()
+        .fold(0_usize, |bytes, segment| {
+            bytes.saturating_add(match segment {
+                ComponentFieldPathSegment::Field(name) => name.len(),
+                ComponentFieldPathSegment::Index(_) => 4,
+            })
+        });
+    budget.bytes = budget.bytes.saturating_add(path_bytes);
+    if budget.bytes > MAX_SHAPE_BYTES {
+        return Err(shape_error(&[], ComponentShapeErrorKind::ByteLimit));
+    }
+    let mut path = field.path.segments().to_vec();
+    for tombstone in &field.member_tombstones {
+        tombstone.validate().map_err(|error| {
+            shape_error(&path, ComponentShapeErrorKind::InvalidMemberPath(error))
+        })?;
+        for (index, segment) in tombstone.segments().iter().enumerate() {
+            let bytes = match segment {
+                ComponentMemberPathSegment::Member(id) => id.as_str().len(),
+                _ => 1,
+            };
+            budget.observe(index.saturating_add(1), bytes, &path)?;
+        }
+    }
+    field
+        .shape
+        .validate_shape_node(path.len(), budget, &mut path)
+}
+
+pub(crate) fn validate_component_value_tree(
+    value: &ComponentValue,
+    depth: usize,
+) -> Result<(), ComponentShapeError> {
+    validate_value_tree(value, depth, &mut ShapeBudget::default(), &mut Vec::new())
+}
