@@ -15,7 +15,8 @@ use nara::{
     scene::{
         SceneAsset, SceneManager,
         authoring::{
-            SceneAsset as SceneAssetAlias, SceneDocument, SceneEntity, builtin_component_schemas,
+            SceneAsset as SceneAssetAlias, SceneComponent, SceneDocument, SceneEntity,
+            builtin_component_schemas,
         },
         components::{Collider3dSource, ModelScene3dSource, RigidBody3dSource},
     },
@@ -210,6 +211,45 @@ fn snapshot_mount_imports_project_products_without_an_archive() -> GameResult<()
     }
     assert!(!root.join("game.npak").exists());
     assert_only_import_cache(root)?;
+    Ok(())
+}
+
+#[test]
+fn snapshot_mount_cooks_render_layers_from_the_scene_and_its_prefab() -> GameResult<()> {
+    use nara::{
+        render_data::{RenderLayers, builtin_render_data_schemas},
+        scene::cooked::{CookedRegistry, CookedScene},
+    };
+
+    let project = copy_project()?;
+    let root = project.path();
+    let assets = root.join("assets");
+    let schemas = builtin_render_data_schemas()?;
+    for (file, layer) in [(ROOM, 2), ("work-light.prefab.ron", 5)] {
+        let path = assets.join(file);
+        let mut document = SceneDocument::read_with(&path, &schemas)?;
+        document.entities[0].components.insert(
+            schemas[0].id().clone(),
+            SceneComponent::known(
+                schemas[0].version(),
+                RenderLayers::layer(layer).encode_component()?,
+            ),
+        );
+        document.write_with(&path, &schemas)?;
+    }
+    let source = editor_play::mount_snapshot(root, &assets.join(ROOM), None)?;
+    let scene = product(&source, VAULT_SCENE, NpakEntryKind::Scene)?;
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins()?.register::<RenderLayers>()?;
+    let mut world = World::new();
+    CookedScene::parse(&scene)?.instantiate(&mut world, &registry)?;
+    let mut masks: Vec<_> = world
+        .query::<&RenderLayers>()
+        .iter(&world)
+        .map(|layers| layers.0.bits())
+        .collect();
+    masks.sort_unstable();
+    assert_eq!(masks, [4, 32]);
     Ok(())
 }
 

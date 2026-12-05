@@ -6,7 +6,10 @@ use std::{
 };
 
 use nara_core::vfs::write_atomic;
-use nara_reflect::{ComponentCatalogFileError, ComponentCatalogFileLimits, ComponentSchemaCatalog};
+use nara_reflect::{
+    ComponentCatalogFileError, ComponentCatalogFileLimits, ComponentCodecError, ComponentSchema,
+    ComponentSchemaCatalog,
+};
 use thiserror::Error;
 
 use crate::play::{
@@ -15,6 +18,21 @@ use crate::play::{
 
 pub const SCHEMA_BINARY: &str = "nara_schema";
 pub const SCHEMA_CACHE_PATH: &str = ".nara/schema_cache.json";
+
+pub(super) fn scene_schemas(
+    project: &ComponentSchemaCatalog,
+) -> Result<Vec<ComponentSchema>, ComponentCodecError> {
+    let mut builtin = nara_scene::authoring::builtin_component_schemas()?;
+    builtin.extend(nara_render_data::builtin_render_data_schemas()?);
+    let mut schemas: Vec<_> = project
+        .components()
+        .iter()
+        .filter(|schema| builtin.iter().all(|internal| internal.id() != schema.id()))
+        .cloned()
+        .collect();
+    schemas.extend(builtin);
+    Ok(schemas)
+}
 
 #[derive(Debug, Error)]
 pub enum SchemaCacheError {

@@ -1042,6 +1042,110 @@ fn tilemap_cook_links_and_caches_the_atlas_and_rejects_missing_tiles() {
 }
 
 #[test]
+fn cook_and_inspect_resolve_render_layers_in_scenes_and_nested_prefabs_without_schema_cache() {
+    use nara_render_data::RenderLayers;
+    use nara_scene::cooked::CookedRegistry;
+
+    const INNER: &str = "0193a100-1111-7000-8000-000000000007";
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let assets = project.join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(
+        project.join("nara.toml"),
+        format!(
+            "[project]\nname = 'Layers'\nversion = '0.1.0'\n[delivery]\nscenes = ['{ENTRY}']\n"
+        ),
+    )
+    .unwrap();
+    for (filename, id, importer, source) in [
+        (
+            "entry.scene.ron",
+            ENTRY,
+            "nara.scene",
+            format!(
+                r#"
+Scene(version: 1, id: "0513a100-1111-7000-8000-000000000001",
+    assets: {{"outer": (id: "{PREFAB}", hint: "outer.prefab.ron")}},
+    entities: [
+        (id: "0513a100-1111-7000-8000-000000000002", name: "Scene layers",
+            components: {{"nara.RenderLayers": 4}}),
+        (id: "0513a100-1111-7000-8000-000000000003", name: "Mount", prefab: "@outer"),
+    ])"#
+            ),
+        ),
+        (
+            "outer.prefab.ron",
+            PREFAB,
+            "nara.prefab",
+            format!(
+                r#"
+Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000004",
+    assets: {{"inner": (id: "{INNER}", hint: "inner.prefab.ron")}},
+    entities: [(id: "0513a100-1111-7000-8000-000000000005", name: "Inner mount", prefab: "@inner")])"#
+            ),
+        ),
+        (
+            "inner.prefab.ron",
+            INNER,
+            "nara.prefab",
+            r#"
+Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000006",
+    entities: [(id: "0513a100-1111-7000-8000-000000000007", name: "Prefab layers",
+        components: {"nara.RenderLayers": 32})])"#
+                .into(),
+        ),
+    ] {
+        fs::write(assets.join(filename), source).unwrap();
+        fs::write(
+            assets.join(format!("{filename}.meta")),
+            format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+        )
+        .unwrap();
+    }
+    assert!(!project.join(SCHEMA_CACHE_PATH).exists());
+
+    let report = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    let bytes = archive
+        .read_kind(ENTRY.parse().unwrap(), NpakEntryKind::Scene)
+        .unwrap();
+    let mut registry = CookedRegistry::new();
+    registry
+        .register_builtins()
+        .unwrap()
+        .register::<RenderLayers>()
+        .unwrap();
+    let mut world = nara_ecs::World::new();
+    CookedScene::parse(&bytes)
+        .unwrap()
+        .instantiate(&mut world, &registry)
+        .unwrap();
+    let mut masks: Vec<_> = world
+        .query::<&RenderLayers>()
+        .iter(&world)
+        .map(|layers| layers.0.bits())
+        .collect();
+    masks.sort_unstable();
+    assert_eq!(masks, [4, 32]);
+
+    for filename in ["entry.scene.ron", "inner.prefab.ron"] {
+        let inspection = crate::workflow::inspect::inspect_scene(project, filename).unwrap();
+        assert_eq!(
+            inspection.prefab_expansion.expanded_entity_count,
+            Some(inspection.entities.len())
+        );
+        let layers = inspection
+            .entities
+            .iter()
+            .flat_map(|entity| &entity.components)
+            .find(|component| component.type_id.as_str() == RenderLayers::COMPONENT_ID)
+            .unwrap();
+        assert!(!layers.unknown);
+    }
+}
+
+#[test]
 fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
     let temp = tempfile::tempdir().unwrap();
     fixture(temp.path());

@@ -23,7 +23,7 @@ pub use gc::{ImportCacheGcPolicy, ImportCacheGcReport};
 use disk::{PayloadReader, Staging, read_array, read_bytes, read_cached};
 
 const CHECKSUM_DOMAIN: &[u8] = b"nara.import-cache.bundle.v1\0";
-const NIC1_CODEC_VERSION: &[u8] = b"nara.import-cache.codec.v1";
+const NIC1_CODEC_VERSION: &[u8] = b"nara.import-cache.codec.v2";
 // Invalidate cached product bytes independently of the NIC1 envelope.
 const COOKED_PRODUCT_FORMAT_VERSION: &[u8] = b"nara.cooked-products.v2";
 const LOCK_FILE: &str = ".gc.lock";
@@ -273,7 +273,7 @@ impl ImportCache {
     ) -> io::Result<Option<ImportedBundle>> {
         let directory = self.directory(true)?;
         let lock = shared_lock(&directory)?;
-        let mut staging = Staging::write(&directory, key, &DependencyManifest::new(), bundle)?;
+        let mut staging = Staging::write(&directory, key, &DependencyManifest::default(), bundle)?;
         let name = key.filename();
         if staging.publish_if_absent(&name)? {
             return Ok(None);

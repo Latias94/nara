@@ -1,5 +1,8 @@
 use super::*;
-use syn::meta::ParseNestedMeta;
+use syn::{
+    meta::ParseNestedMeta,
+    visit_mut::{self, VisitMut},
+};
 
 pub(super) struct Bitmask {
     bits: u8,
@@ -303,12 +306,13 @@ fn value_impl(
     support: &TokenStream2,
 ) -> Result<TokenStream2> {
     if let Some(bitmask) = bitmask {
-        let field = newtype_field(data, "bitmask")?;
+        let mut field = newtype_field(data, "bitmask")?;
+        ReplaceSelf(name).visit_type_mut(&mut field.ty);
         return Ok(bitmask_impl(name, &field.ty, bitmask, support));
     }
     let (cases, tagged) = match data {
         Data::Struct(data) if matches!(data.fields, Fields::Named(_)) => {
-            (vec![Case::new(None, data.fields)?], false)
+            (vec![Case::new(name, None, data.fields)?], false)
         }
         Data::Enum(data) => {
             if data.variants.is_empty() {
@@ -335,7 +339,7 @@ fn value_impl(
                         error.combine(Error::new(first, "first declared here"));
                         return Err(error);
                     }
-                    Case::new(Some((variant.ident, value)), variant.fields)
+                    Case::new(name, Some((variant.ident, value)), variant.fields)
                 })
                 .collect::<Result<Vec<_>>>()?;
             (cases, true)
@@ -505,8 +509,23 @@ struct Case {
     skipped: Vec<PersistentField>,
 }
 
+/// Resolves field types against the derived type before emitting a local Postcard visitor.
+struct ReplaceSelf<'a>(&'a Ident);
+
+impl VisitMut for ReplaceSelf<'_> {
+    fn visit_path_mut(&mut self, path: &mut Path) {
+        if path.leading_colon.is_none()
+            && let Some(first) = path.segments.first_mut()
+            && first.ident == "Self"
+        {
+            first.ident = self.0.clone();
+        }
+        visit_mut::visit_path_mut(self, path);
+    }
+}
+
 impl Case {
-    fn new(tag: Option<(Ident, u16)>, fields: Fields) -> Result<Self> {
+    fn new(name: &Ident, tag: Option<(Ident, u16)>, fields: Fields) -> Result<Self> {
         let (style, fields) = match fields {
             Fields::Unit => (Style::Unit, Vec::new()),
             Fields::Named(fields) => (Style::Named, fields.named.into_iter().collect()),
@@ -529,7 +548,8 @@ impl Case {
         let mut active = Vec::new();
         let mut skipped = Vec::new();
         let mut seen = BTreeMap::new();
-        for field in fields {
+        for mut field in fields {
+            ReplaceSelf(name).visit_type_mut(&mut field.ty);
             let field = parse_field(field, None)?;
             if matches!(style, Style::Tuple)
                 && (field.metadata.skip.is_some() || field.metadata.choices.is_some())
@@ -799,7 +819,7 @@ fn postcard_impl(
         let extra_depth = usize::from(tagged && matches!(case.style, Style::Named));
         let fields = case.fields.iter().map(|field| {
             let binding = Case::bind(&field.ident);
-            quote!(SerializeTuple::serialize_element(&mut tuple, &#support::WriteField(#binding, _depth + 1 + #extra_depth))?;)
+            quote!(SerializeTuple::serialize_element(&mut tuple, &#support::WriteField::new(#binding, _depth + 1 + #extra_depth, _budget))?;)
         });
         quote!(#pattern => {
             (|| -> ::core::result::Result<(), #support::ComponentCodecError> {
@@ -863,13 +883,13 @@ fn postcard_impl(
             impl #support::PostcardField for #name {
                 const HAS_REFERENCES: bool = false #(|| <#types as #support::PostcardField>::HAS_REFERENCES)*;
 
-                fn write<S: #support::postcard_serde::Serializer>(&self, serializer: S, _depth: usize) -> ::core::result::Result<S::Ok, S::Error> {
+                fn write<S: #support::postcard_serde::Serializer>(&self, serializer: S, _depth: usize, _budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<S::Ok, S::Error> {
                     use #support::postcard_serde::ser::SerializeTuple;
                     match self { #(#writes,)* }
                 }
 
-                fn read<'de, D: #support::postcard_serde::Deserializer<'de>>(deserializer: D, depth: usize, budget: &mut #support::PostcardDecodeBudget) -> ::core::result::Result<Self, D::Error> {
-                    struct ReadValue<'a>(usize, &'a mut #support::PostcardDecodeBudget);
+                fn read<'de, D: #support::postcard_serde::Deserializer<'de>>(deserializer: D, depth: usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<Self, D::Error> {
+                    struct ReadValue<'a>(usize, &'a mut #support::PostcardElementBudget);
                     impl<'de> #support::postcard_serde::de::Visitor<'de> for ReadValue<'_> {
                         type Value = #name;
 
@@ -941,13 +961,13 @@ fn bitmask_impl(
 
         #support::__schema_postcard_methods! {
             impl #support::PostcardField for #name {
-                fn write<S: #support::postcard_serde::Serializer>(&self, serializer: S, depth: usize) -> ::core::result::Result<S::Ok, S::Error> {
+                fn write<S: #support::postcard_serde::Serializer>(&self, serializer: S, depth: usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<S::Ok, S::Error> {
                     #raw
                     #support::validate_bitmask(#bits, raw).map_err(#support::postcard_serde::ser::Error::custom)?;
-                    <u64 as #support::PostcardField>::write(&raw, serializer, depth)
+                    <u64 as #support::PostcardField>::write(&raw, serializer, depth, budget)
                 }
 
-                fn read<'de, D: #support::postcard_serde::Deserializer<'de>>(deserializer: D, depth: usize, budget: &mut #support::PostcardDecodeBudget) -> ::core::result::Result<Self, D::Error> {
+                fn read<'de, D: #support::postcard_serde::Deserializer<'de>>(deserializer: D, depth: usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<Self, D::Error> {
                     let raw = <u64 as #support::PostcardField>::read(deserializer, depth, budget)?;
                     let value = #support::ComponentValue::U64(raw);
                     <Self as #support::SchemaValue>::decode((&value).into(), "<bitmask>")

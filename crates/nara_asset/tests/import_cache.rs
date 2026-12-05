@@ -28,6 +28,7 @@ const OTHER_ID: &str = "0193a100-1111-7000-8000-000000000003";
 const COMPOUND: &str = "test.compound";
 const CACHE_HEADER_BYTES: usize = 4 + blake3::OUT_LEN;
 const BUNDLE_CHECKSUM_DOMAIN: &[u8] = b"nara.import-cache.bundle.v1\0";
+const EMPTY_MANIFEST_BYTES: usize = 2 * size_of::<u32>();
 
 fn cache_entry(root: &Path) -> PathBuf {
     let mut entries = cache_entries(root);
@@ -349,8 +350,10 @@ fn explicit_keys_round_trip_exact_products_after_an_empty_manifest() {
         bytes,
         frame_cache_entry(&path, b"NIC1", BUNDLE_CHECKSUM_DOMAIN, payload)
     );
-    assert_eq!(&payload[..8], &[0, 0, 0, 0, 3, 0, 0, 0]);
-    assert_eq!(&payload[40..56], b"\x0e\0\0\0\0\0\0\0\x02\0\0\0\x07\0\0\0");
+    let (manifest, bundle) = payload.split_at(EMPTY_MANIFEST_BYTES);
+    assert_eq!(manifest, &[0; EMPTY_MANIFEST_BYTES]);
+    assert_eq!(&bundle[..4], &3u32.to_le_bytes());
+    assert_eq!(&bundle[36..52], b"\x0e\0\0\0\0\0\0\0\x02\0\0\0\x07\0\0\0");
 }
 
 #[test]
@@ -393,7 +396,7 @@ fn nic1_preserves_custom_kinds_and_compression_hints_but_rejects_reserved_tags()
     let path = cache_entry(root.path());
     let bytes = fs::read(&path).unwrap();
     let mut payload = bytes[CACHE_HEADER_BYTES..].to_vec();
-    let kind_offset = 4 + 4 + 32;
+    let kind_offset = EMPTY_MANIFEST_BYTES + 4 + 32;
     assert_eq!(
         &payload[kind_offset..kind_offset + 8],
         &kind.to_wire().to_le_bytes()
@@ -568,10 +571,10 @@ fn contextual_cache_validates_companion_content_metadata_and_identity() {
         .unwrap();
     assert!(!hit);
     assert_eq!(initial.primary().bytes, b"ab");
-    let manifest = dependencies.as_ref().unwrap();
-    assert_eq!(manifest.len(), 1);
+    let files = dependencies.as_ref().unwrap().files();
+    assert_eq!(files.len(), 1);
     assert_eq!(
-        manifest[&AssetSourcePath::new(companion).unwrap()],
+        files[&AssetSourcePath::new(companion).unwrap()],
         DependencyFingerprint {
             id: DEPENDENCY_ID.parse().unwrap(),
             meta: blake3::hash(&fs::read(root.join(format!("{companion}.meta"))).unwrap()),
@@ -687,7 +690,8 @@ fn contextual_cache_replaces_a_valid_bundle_for_another_source() {
     let bytes = fs::read(&path).unwrap();
     let mut payload = bytes[CACHE_HEADER_BYTES..].to_vec();
     let other = AssetProductRef::primary(OTHER_ID.parse().unwrap());
-    payload[8..40].copy_from_slice(&other.to_bytes());
+    let bundle = &mut payload[EMPTY_MANIFEST_BYTES..];
+    bundle[4..36].copy_from_slice(&other.to_bytes());
     fs::write(
         &path,
         frame_cache_entry(&path, b"NIC1", BUNDLE_CHECKSUM_DOMAIN, &payload),

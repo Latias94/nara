@@ -44,7 +44,8 @@ Check the active milestone's exit gates and record observed results and platform
   free of `wgpu` and `winit`.
 - Route all authoring filename suffix rules through `crates/nara_asset/src/classification.rs`
   (explicit `.2d`/`.3d`/`.post`/`.ui` shader roles, bare `.wesl`/`.wgsl` library modules via
-  `nara.shader-lib`, `.flipbook.ron`, `.mat2d.ron`, and explicit `.meta` required for `.po`/`.csv`).
+  `nara.shader-lib`, `.flipbook.ron`, `.mat2d.ron`, and explicit `.meta` required for unclaimed
+  `.po`/`.csv`).
 - Consult `repo-ref/` as read-only reference material and keep it out of commits. Retain `vendor/winit`
   until a compatible upstream release passes the native checks in ADR-007.
 
@@ -52,7 +53,8 @@ Check the active milestone's exit gates and record observed results and platform
 
 - Build from a `reference-game` or `reference-game-3d` need or a real editor workflow. Ship cooked
   data and hostless UI through the runtime profiles. `3d` installs `ScenePlugin` for cooked scene
-  loading. `full-2d` and `full-3d` include `save` on all targets and WebStorage on browser Wasm.
+  loading. `full-2d` and `full-3d` include `save` on all targets and IndexedDB
+  (`IndexedDbSaveBackend`) on browser Wasm.
 - Resolve exactly one crates.io `wgpu = "=30.0.2"` identity in each active lockfile. Keep
   `nara_editor_core` UI-framework independent and wire native widgets in the editor shell.
 - Remove pre-1.0 APIs, frontends, and fixtures when their replacements land. Keep prior implementations

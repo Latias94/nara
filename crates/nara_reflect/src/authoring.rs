@@ -4,7 +4,7 @@ mod math;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nara_asset::AssetRef;
+use nara_asset::{AssetProductRef, AssetRef};
 use nara_core::{AssetId, Color, EntityUuid, RenderLayerMask};
 use nara_ecs::Component;
 
@@ -626,7 +626,17 @@ macro_rules! set_codec {
     )+};
 }
 
-set_codec!(String, u32, u64, i32, i64, bool, EntityUuid, AssetId);
+set_codec!(
+    String,
+    u32,
+    u64,
+    i32,
+    i64,
+    bool,
+    EntityUuid,
+    AssetId,
+    AssetProductRef
+);
 
 impl SchemaValue for Color {
     const HAS_ASSET_REFERENCES: bool = false;
@@ -729,7 +739,7 @@ impl SchemaValue for AssetRef {
     }
 }
 
-impl SchemaValue for nara_asset::AssetProductRef {
+impl SchemaValue for AssetProductRef {
     const HAS_ASSET_REFERENCES: bool = true;
 
     fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {

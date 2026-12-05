@@ -115,8 +115,8 @@ impl AssetWatcher {
         let target = root.clone();
         let mut watcher = RecommendedWatcher::new(
             move |event| {
-                if let Some(remount) = relevant_change(event, &target) {
-                    signal.lock().unwrap().record(Instant::now(), remount);
+                if let Some(kind) = relevant_change(event, &target) {
+                    signal.lock().unwrap().record(Instant::now(), kind);
                 }
             },
             Config::default().with_follow_symlinks(false),
@@ -149,15 +149,19 @@ impl AssetWatcher {
     /// A directory creation or replacement may reconfigure native watches here. A failed
     /// remount leaves a batch pending for retry.
     pub fn take_changed(&self) -> notify::Result<bool> {
+        Ok(self.take_change()?.is_some())
+    }
+
+    fn take_change(&self) -> notify::Result<Option<ChangeKind>> {
         let mut watches = self.watches.lock()?;
         let change = self.changes.lock().unwrap().take(Instant::now());
-        if change == Some(true)
+        if change == Some(ChangeKind::Remount)
             && let Err(error) = watches.remount(&self.root)
         {
             self.changes.lock().unwrap().retry_remount(Instant::now());
             return Err(error);
         }
-        Ok(change.is_some())
+        Ok(change)
     }
 }
 
@@ -170,22 +174,29 @@ struct PendingChange {
 struct ChangeBatch {
     started: Instant,
     deadline: Instant,
-    remount: bool,
+    kind: ChangeKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ChangeKind {
+    Content,
+    Catalogue,
+    Remount,
 }
 
 impl PendingChange {
-    fn record(&mut self, now: Instant, remount: bool) {
+    fn record(&mut self, now: Instant, kind: ChangeKind) {
         let batch = self.batch.get_or_insert(ChangeBatch {
             started: now,
             deadline: now,
-            remount: false,
+            kind,
         });
         batch.deadline = (now + QUIET_INTERVAL).min(batch.started + MAX_BATCH_INTERVAL);
-        batch.remount |= remount;
+        batch.kind = batch.kind.max(kind);
     }
 
     fn retry_remount(&mut self, now: Instant) {
-        self.record(now, true);
+        self.record(now, ChangeKind::Remount);
         self.retry_at = Some(now + REMOUNT_RETRY_INTERVAL);
     }
 
@@ -196,18 +207,18 @@ impl PendingChange {
             && self.retry_at.is_none_or(|retry_at| now >= retry_at)
     }
 
-    fn take(&mut self, now: Instant) -> Option<bool> {
+    fn take(&mut self, now: Instant) -> Option<ChangeKind> {
         if !self.ready(now) {
             return None;
         }
         self.retry_at = None;
-        self.batch.take().map(|batch| batch.remount)
+        self.batch.take().map(|batch| batch.kind)
     }
 }
 
-fn relevant_change(event: notify::Result<notify::Event>, root: &Path) -> Option<bool> {
-    let (paths, topology) = match event {
-        Ok(event) if event.need_rescan() => return Some(true),
+fn relevant_change(event: notify::Result<notify::Event>, root: &Path) -> Option<ChangeKind> {
+    let (paths, topology, uncertain) = match event {
+        Ok(event) if event.need_rescan() => return Some(ChangeKind::Remount),
         Ok(event) => {
             if event.kind.is_access()
                 && event.kind != EventKind::Access(AccessKind::Close(AccessMode::Write))
@@ -220,25 +231,35 @@ fn relevant_change(event: notify::Result<notify::Event>, root: &Path) -> Option<
                     | EventKind::Remove(_)
                     | EventKind::Modify(ModifyKind::Name(_))
             );
-            (event.paths, topology)
+            let uncertain = matches!(
+                event.kind,
+                EventKind::Any | EventKind::Other | EventKind::Modify(ModifyKind::Other)
+            );
+            (event.paths, topology, uncertain)
         }
-        Err(error) if error.paths.is_empty() => return Some(true),
-        Err(error) => (error.paths, true),
+        Err(error) if error.paths.is_empty() => return Some(ChangeKind::Remount),
+        Err(error) => (error.paths, true, true),
     };
-    if topology && paths.iter().any(|path| root.starts_with(path)) {
-        Some(true)
-    } else if paths.iter().any(|path| {
-        path.strip_prefix(root).is_ok_and(|relative| {
-            !relative.as_os_str().is_empty()
+    paths
+        .iter()
+        .filter_map(|path| {
+            if topology && root.starts_with(path) {
+                return Some(ChangeKind::Remount);
+            }
+            let relative = path.strip_prefix(root).ok()?;
+            let visible = !relative.as_os_str().is_empty()
                 && relative
                     .components()
-                    .all(|part| !part.as_os_str().as_encoded_bytes().starts_with(b"."))
+                    .all(|part| !part.as_os_str().as_encoded_bytes().starts_with(b"."));
+            visible.then(|| {
+                if topology || uncertain || path.extension().is_some_and(|ext| ext == "meta") {
+                    ChangeKind::Catalogue
+                } else {
+                    ChangeKind::Content
+                }
+            })
         })
-    }) {
-        Some(false)
-    } else {
-        None
-    }
+        .max()
 }
 
 struct DirectoryWatches {

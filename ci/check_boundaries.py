@@ -343,6 +343,8 @@ if __name__ == "__main__":
             rf"{shipping.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|{native_devices})$"
         ),
         "--all-features",
+        "--target",
+        "all",
     )
     for renderer in ("nara_render_core", "nara_render_2d"):
         check_dependencies(renderer, re.compile(r"^nara_ui$"), "--all-features")

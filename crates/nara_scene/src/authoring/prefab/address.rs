@@ -357,6 +357,7 @@ pub(super) fn nested_shape<'a>(
                 }
             }
             (ComponentValueShape::DynamicMap { .. }, ComponentFieldPathSegment::Field(_)) => {
+                shape.path_kind(&tail[index..]).ok()?;
                 return Some(ValueShape::Dynamic);
             }
             (

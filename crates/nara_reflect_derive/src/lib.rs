@@ -480,7 +480,7 @@ fn postcard_methods(
     let writes = fields.iter().map(|field| {
         let ident = &field.ident;
         let id = &field.id;
-        quote!(#support::write_postcard_field(&mut bytes, &self.#ident, #id)?;)
+        quote!(#support::write_postcard_field_with_budget(&mut bytes, &self.#ident, #id, &mut budget)?;)
     });
     let reads = fields.iter().map(|field| {
         let ident = &field.ident;
@@ -501,12 +501,13 @@ fn postcard_methods(
     let read_checks = postcard_checks(fields, |ident| quote!(component.#ident), support);
     let mutable = (!fields.is_empty()).then(|| quote!(mut));
     let budget = (!fields.is_empty())
-        .then(|| quote!(let mut budget = #support::PostcardDecodeBudget::default();));
+        .then(|| quote!(let mut budget = #support::PostcardElementBudget::default();));
     quote! {
         #support::__schema_postcard_methods! {
             fn encode_postcard(&self) -> ::core::result::Result<::std::vec::Vec<u8>, #support::ComponentCodecError> {
                 #write_checks
                 let #mutable bytes = ::std::vec::Vec::new();
+                #budget
                 #(#writes)*
                 ::core::result::Result::Ok(bytes)
             }

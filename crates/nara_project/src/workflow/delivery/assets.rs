@@ -29,16 +29,14 @@ use nara_render_2d::{
 use nara_render_core::shader::validate_post_process_wgsl;
 use nara_scene::{
     animation::PropertyAnimationClip,
-    authoring::{
-        SceneDocument, SpriteSource, TilemapSource, builtin_component_schemas,
-        prefab::expand_prefabs,
-    },
+    authoring::{SceneDocument, SpriteSource, TilemapSource, prefab::expand_prefabs},
     components::{AnimationSource, SpriteAnimatorSource},
     cook::{CookSceneError, cook_flattened_scene},
     cooked::CookedScene,
 };
 
 use super::{DeliveryError, DeliveryReport, ExportTarget, check_stop};
+use crate::workflow::schema::scene_schemas;
 
 pub(super) use nara_asset::cook::host_import_target as host_platform;
 
@@ -50,7 +48,6 @@ pub(super) struct Cooker {
     source: DirAssetSource,
     database: ProjectAssetDatabase,
     scope: AssetPathScope,
-    project_schemas: ComponentSchemaCatalog,
     catalog: ComponentSchemaCatalog,
     cache: Option<ImportCache>,
     importers: ImporterRegistry,
@@ -116,14 +113,7 @@ impl Cooker {
             scan_mode,
             &importers,
         )?;
-        let mut builtin = builtin_component_schemas()?;
-        builtin.extend(nara_render_data::builtin_render_data_schemas()?);
-        let custom = project_schemas
-            .components()
-            .iter()
-            .filter(|schema| builtin.iter().all(|internal| internal.id() != schema.id()));
-        let catalog =
-            ComponentSchemaCatalog::from_components(builtin.iter().chain(custom).cloned())?;
+        let catalog = ComponentSchemaCatalog::from_components(scene_schemas(&project_schemas)?)?;
         let cache = ImportCache::new(source.root())
             .ok()
             .map(ImportCache::best_effort);
@@ -131,7 +121,6 @@ impl Cooker {
             source,
             database,
             scope: AssetPathScope::under(root),
-            project_schemas,
             catalog,
             cache,
             importers,
@@ -730,7 +719,7 @@ impl Cooker {
         asset: Source<'_>,
         bytes: &[u8],
     ) -> Result<SceneDocument, DeliveryError> {
-        SceneDocument::parse_with(asset.utf8(bytes)?, self.project_schemas.components())
+        SceneDocument::parse_with(asset.utf8(bytes)?, self.catalog.components())
             .map_err(|error| asset.error(error))
     }
 

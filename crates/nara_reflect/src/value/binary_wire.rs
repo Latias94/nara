@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     ComponentCodecError,
-    binary::{PostcardField, PostcardReference},
+    binary::{PostcardElementBudget, PostcardField, PostcardReference},
     schema::validate_dynamic_map,
 };
 
@@ -126,7 +126,12 @@ pub(super) fn deserialize_bounded<'de, D: Deserializer<'de>>(
 impl PostcardField for BTreeMap<String, ComponentValue> {
     const HAS_REFERENCES: bool = true;
 
-    fn write<S: Serializer>(&self, serializer: S, depth: usize) -> Result<S::Ok, S::Error> {
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        depth: usize,
+        _budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
         validate_dynamic_map(self, depth).map_err(serde::ser::Error::custom)?;
         BinaryValue::Map(self).serialize(serializer)
     }
@@ -134,7 +139,7 @@ impl PostcardField for BTreeMap<String, ComponentValue> {
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         depth: usize,
-        _budget: &mut crate::PostcardDecodeBudget,
+        _budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         let seed = ValueSeed {
             depth,

@@ -138,9 +138,11 @@ fn feed_schema(hasher: &mut blake3::Hasher, schema: &ComponentSchema, include_me
         feed_bytes(hasher, b"group");
         feed_str(hasher, group);
     }
-    feed_len(hasher, schema.capabilities.len());
-    for capability in &schema.capabilities {
-        feed_bytes(hasher, &[component_capability_tag(*capability)]);
+    if include_metadata {
+        feed_len(hasher, schema.capabilities.len());
+        for capability in &schema.capabilities {
+            feed_bytes(hasher, &[component_capability_tag(*capability)]);
+        }
     }
     feed_len(hasher, schema.fields.len());
     for field in &schema.fields {
@@ -185,9 +187,11 @@ fn feed_schema(hasher: &mut blake3::Hasher, schema: &ComponentSchema, include_me
             }
         }
         feed_bytes(hasher, &[u8::from(field.required)]);
-        feed_len(hasher, field.capabilities.len());
-        for capability in &field.capabilities {
-            feed_bytes(hasher, &[component_capability_tag(*capability)]);
+        if include_metadata {
+            feed_len(hasher, field.capabilities.len());
+            for capability in &field.capabilities {
+                feed_bytes(hasher, &[component_capability_tag(*capability)]);
+            }
         }
         match &field.default_value {
             Some(value) => {

@@ -17,8 +17,9 @@ lifecycle across desktop and browser targets.
   (`#[derive(SchemaValue)]`) supply type and field metadata, defaults, dynamic access, and typed
   RON and binary codecs. `ComponentValueShape` supports first-class `Enum` (explicit `u16` wire
   discriminants), `Set` (`SetPatch`), and `Bitmask` (`BitmaskPatch`). `postcard_schema_hash()` v2
-  (`nara.postcard-schema.v2`) hashes pure wire layout (excluding read aliases and editor presentation
-  metadata) and typed Postcard decoders enforce shared upfront element-budget reservation.
+  (`nara.postcard-schema.v2`) hashes wire layout, defaults, and validation constraints. Read aliases,
+  presentation metadata, and edit permissions are excluded. Native and dynamic Postcard encoders
+  and typed decoders reserve collection elements against one 65,536-element budget per payload.
   `ComponentSchema` and `ComponentFieldSchema` carry optional
   `attributes: BTreeMap<String, ComponentValue>` through `#[schema(attr(...))]`. Empty attributes
   are elided. Use `PackedU16`, `PackedU32`, `PackedI32`, `PackedF32`, and byte payloads for bulk

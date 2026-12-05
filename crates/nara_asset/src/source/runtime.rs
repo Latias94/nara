@@ -1,3 +1,5 @@
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+use std::sync::{PoisonError, RwLock};
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use nara_core::{AssetId, vfs::MemoryAssetSource};
@@ -335,7 +337,7 @@ impl RuntimeAssetSource {
         )?;
         let project = ProjectBackend {
             directory,
-            database,
+            database: RwLock::new(database),
             scope: AssetPathScope::under(asset_root),
             imports,
         };
@@ -363,12 +365,28 @@ impl RuntimeAssetSource {
         Some((project.directory.root(), project.scope.prefix()?.as_str()))
     }
 
+    pub(crate) fn refresh_project_catalogue(&self) -> Result<(), crate::AssetScanError> {
+        if let Some(project) = &self.import_project
+            && let Some(root) = project.scope.prefix()
+        {
+            let report = crate::ProjectAssetDatabase::scan_read_only(
+                &project.directory,
+                std::slice::from_ref(root),
+            )?;
+            *project
+                .database
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = report.database;
+        }
+        Ok(())
+    }
+
     pub(crate) fn project_import(
         &self,
         reference: AssetProductRef,
     ) -> Result<Option<Arc<crate::runtime::ProjectImport>>, AssetLoadError> {
         match &self.import_project {
-            Some(project) => project.imported(reference),
+            Some(project) => project.imported(reference, &project.database()),
             None => Ok(None),
         }
     }
@@ -520,7 +538,7 @@ fn validate_product_kind(
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 struct ProjectBackend {
     directory: nara_core::vfs::DirAssetSource,
-    database: crate::ProjectAssetDatabase,
+    database: RwLock<crate::ProjectAssetDatabase>,
     scope: crate::AssetPathScope,
     imports: Option<project_imports::ProjectImports>,
 }
@@ -548,15 +566,16 @@ impl RuntimeAssetBackend for ProjectBackend {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-        if let Some(import) = self.imported(reference)? {
+        let database = self.database();
+        if let Some(import) = self.imported(reference, &database)? {
             return import.read_product(reference, expected);
         }
         let id = reference.source_id();
-        if !reference.is_primary() || self.database.record_for_stable_id(id.into()).is_none() {
+        if !reference.is_primary() || database.record_for_stable_id(id.into()).is_none() {
             return Err(AssetLoadError::NotFound { reference });
         }
         if let Some(expected) = expected {
-            self.validate_primary_kind(id, expected, self.source_kind(id))
+            Self::validate_primary_kind(&database, id, expected, Self::source_kind(&database, id))
                 .map_err(read_kind_error)?;
         }
         let limit = match expected {
@@ -566,12 +585,13 @@ impl RuntimeAssetBackend for ProjectBackend {
             }
             _ => crate::importer::DEFAULT_SOURCE_LIMIT,
         };
-        let bytes = self.read_source(id, limit as u64)?;
+        let bytes = self.read_source(&database, id, limit as u64)?;
         Ok(RuntimeAssetPayload::new(bytes, self.mode()))
     }
 
     fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {
-        let record = self.database.record_for_path(&self.scope.resolve(path))?;
+        let database = self.database();
+        let record = database.record_for_path(&self.scope.resolve(path))?;
         AssetId::try_from_uuid(record.stable_id().as_uuid()).ok()
     }
 
@@ -583,20 +603,16 @@ impl RuntimeAssetBackend for ProjectBackend {
         &self,
         reference: AssetProductRef,
     ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
-        if let Some(import) = self.imported(reference)? {
-            return Ok(import.bundle.get(reference).map(|product| product.kind));
-        }
-        Ok(reference
-            .is_primary()
-            .then(|| self.source_kind(reference.source_id()))
-            .flatten())
+        self.kind_in_catalogue(reference, &self.database())
     }
 
     fn validate_kind(&self, id: AssetId, expected: NpakEntryKind) -> Result<(), AssetError> {
+        let database = self.database();
+        let reference = AssetProductRef::primary(id);
         let actual = self
-            .kind(id)
-            .map_err(|error| error.into_kind_request(AssetProductRef::primary(id)))?;
-        self.validate_primary_kind(id, expected, actual)
+            .kind_in_catalogue(reference, &database)
+            .map_err(|error| error.into_kind_request(reference))?;
+        Self::validate_primary_kind(&database, id, expected, actual)
     }
 
     fn validate_product_kind(
@@ -615,7 +631,7 @@ impl RuntimeAssetBackend for ProjectBackend {
     }
 
     fn meta(&self, id: AssetId) -> Option<crate::AssetMeta> {
-        self.database
+        self.database()
             .record_for_stable_id(id.into())?
             .meta()
             .cloned()
@@ -667,18 +683,40 @@ impl crate::runtime::ProjectImport {
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 impl ProjectBackend {
-    fn source_kind(&self, id: AssetId) -> Option<NpakEntryKind> {
-        let record = self.database.record_for_stable_id(id.into())?;
+    /// Holds a consistent catalogue snapshot without locking during I/O.
+    fn database(&self) -> crate::ProjectAssetDatabase {
+        self.database
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn kind_in_catalogue(
+        &self,
+        reference: AssetProductRef,
+        database: &crate::ProjectAssetDatabase,
+    ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+        if let Some(import) = self.imported(reference, database)? {
+            return Ok(import.bundle.get(reference).map(|product| product.kind));
+        }
+        Ok(reference
+            .is_primary()
+            .then(|| Self::source_kind(database, reference.source_id()))
+            .flatten())
+    }
+
+    fn source_kind(database: &crate::ProjectAssetDatabase, id: AssetId) -> Option<NpakEntryKind> {
+        let record = database.record_for_stable_id(id.into())?;
         crate::builtin_importer_primary_kind(record.meta()?.importer())
     }
 
     fn validate_primary_kind(
-        &self,
+        database: &crate::ProjectAssetDatabase,
         id: AssetId,
         expected: NpakEntryKind,
         actual: Option<NpakEntryKind>,
     ) -> Result<(), AssetError> {
-        if actual.is_none() && self.database.record_for_stable_id(id.into()).is_some() {
+        if actual.is_none() && database.record_for_stable_id(id.into()).is_some() {
             return Err(AssetError::UnknownRuntimeKind(id));
         }
         validate_kind(id, expected, actual)

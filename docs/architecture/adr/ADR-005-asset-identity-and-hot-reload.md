@@ -48,14 +48,17 @@ the last usable scene when an edit is incomplete or invalid.
 
 - Key `.nara/cache/` bundles by source bytes, sidecar bytes, importer version, delivery target,
   cache codec and cooked product format versions, and logical path when path-dependent. A
-  root-scoped reader records companion paths, UUIDs, sidecar hashes, and content lengths and hashes. Revalidate these inputs
-  before reuse. Importers with untracked inputs or unavailable optional companions bypass disk
-  caching. WESL imports use that reader, and the embedded module library also feeds the cache key.
+  root-scoped reader records companion paths, UUIDs, sidecar hashes, content lengths and hashes,
+  and stem lookups with their candidate extensions and unique matches. Revalidate both file
+  fingerprints and stem uniqueness before reuse. Importers with untracked inputs or unavailable
+  optional companions bypass disk caching. WESL imports use that reader, and the embedded module
+  library also feeds the cache key.
 - A `NIC1` entry stores the `NIC1` magic and a 32-byte BLAKE3 checksum, followed by the
-  path-ordered dependency manifest and complete bundle payload. Compute the checksum over the
-  domain `nara.import-cache.bundle.v1\0` (including the trailing NUL), the 32-byte cache key,
+  dependency manifest and complete bundle payload. The manifest stores file fingerprints in
+  path order, then stem resolutions ordered by scoped stem and extension set. Compute the checksum
+  over the domain `nara.import-cache.bundle.v1\0` (including the trailing NUL), the 32-byte cache key,
   and the manifest plus bundle payload bytes (`crates/nara_asset/src/cook/cache.rs`). Verify the
-  checksum before decoding or consulting companions. Bump `nara.import-cache.codec.v1` in keys
+  checksum before decoding or consulting companions. Bump `nara.import-cache.codec.v2` in keys
   for cache codec changes and `nara.cooked-products.v2` for incompatible cooked product changes.
   Explicit keys account for every input and store an empty manifest.
 - The bundle starts with a little-endian `u32` product count, then the primary and subproducts.
@@ -77,7 +80,8 @@ the last usable scene when an edit is incomplete or invalid.
 - Optional `hot-reload` uses upstream `notify` for source scenes, prefabs, shaders, materials, and
   textures in editor and development Play. Edits to a WESL entry or its resolved modules prepare
   fresh materials. `ProjectImportWatchPlugin` revalidates manifests and raw bytes observed by
-  resident loaders, including nested decodes. Prepare all products from a changed source before
+  resident loaders, including nested decodes. Catalogue changes refresh the registered source
+  index before revalidation. Prepare all products from a changed source before
   publishing the batch. Keep handles and last usable values on failure. Release observations when
   slots are removed or replaced or the project mount closes.
 - `nara_asset` owns CPU image import, Cook, cache, and reload. `nara_render_core` owns prepared

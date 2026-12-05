@@ -19,12 +19,12 @@ use crate::{
     },
 };
 
-use super::{AssetWatcher, RELOAD_RETRY_DELAYS, is_transient_reload_error};
+use super::{AssetWatcher, ChangeKind, RELOAD_RETRY_DELAYS, is_transient_reload_error};
 
 /// Refreshes resident products that read from the monitored project source.
 ///
-/// Install after `AssetPlugin`. Uses the catalogue of the current development mount. Remount
-/// with a fresh catalogue to discover newly registered files or reflect source moves.
+/// Install after `AssetPlugin`. The development mount refreshes its read-only catalogue when
+/// paths or sidecars change, then revalidates resident imports against the current registrations.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProjectImportWatchPlugin;
 
@@ -77,6 +77,7 @@ struct ProjectImportWatch {
     watcher: Option<AssetWatcher>,
     pending: BTreeMap<AssetId, Retry>,
     attach_retry: Option<Retry>,
+    catalogue_retry: Option<Retry>,
     reported_remount_error: bool,
 }
 
@@ -114,30 +115,51 @@ impl ProjectImportWatch {
                 }
             }
         }
+        let mut changed = false;
         if let Some(watcher) = &self.watcher
             && watcher.change_is_ready()
         {
-            match watcher.take_changed() {
-                Ok(true) => {
-                    #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-                    crate::runtime::invalidate_pending_project_imports(world);
-                    for id in resident_project_import_sources(world) {
-                        self.pending.insert(
-                            id,
-                            Retry {
-                                due: now,
-                                attempt: 0,
-                            },
-                        );
+            match watcher.take_change() {
+                Ok(Some(kind)) => {
+                    if kind >= ChangeKind::Catalogue {
+                        self.catalogue_retry = Some(Retry {
+                            due: now,
+                            attempt: 0,
+                        });
                     }
+                    changed = true;
                     self.reported_remount_error = false;
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(error) => {
                     if !std::mem::replace(&mut self.reported_remount_error, true) {
                         return Err(BevyError::warning(error));
                     }
                 }
+            }
+        }
+        if let Some(retry) = self.catalogue_retry.take_if(|retry| retry.due <= now) {
+            if let Err(error) = source.refresh_project_catalogue() {
+                self.catalogue_retry = retry.next();
+                if self.catalogue_retry.is_none() {
+                    self.pending.clear();
+                    return Err(BevyError::warning(error));
+                }
+                return Ok(());
+            }
+            changed = true;
+        }
+        if changed && self.catalogue_retry.is_none() {
+            #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+            crate::runtime::invalidate_pending_project_imports(world);
+            for id in resident_project_import_sources(world) {
+                self.pending.insert(
+                    id,
+                    Retry {
+                        due: now,
+                        attempt: 0,
+                    },
+                );
             }
         }
         Ok(())
@@ -146,6 +168,9 @@ impl ProjectImportWatch {
     fn refresh_pending(&mut self, world: &mut World, source: &RuntimeAssetSource) {
         let now = Instant::now();
         prune_project_imports(world, now);
+        if self.catalogue_retry.is_some() {
+            return;
+        }
         let due = self
             .pending
             .extract_if(.., |_, retry| retry.due <= now)

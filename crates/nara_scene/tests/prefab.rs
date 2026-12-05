@@ -670,6 +670,29 @@ fn canonical_addresses_round_trip_with_ambiguous_component_ids_and_quoted_keys()
 }
 
 #[test]
+fn override_addresses_reject_enum_variants_inside_dynamic_maps() {
+    let shape = ComponentValueShape::dynamic_map();
+    let schema = ComponentSchema::new(
+        ComponentTypeId::new("game.Metadata"),
+        "Metadata",
+        ComponentSchemaVersion::ONE,
+    )
+    .with_fields([field("metadata", shape.clone()).with_reference_capabilities()]);
+    let catalog = ComponentSchemaCatalog::from_components([schema]).unwrap();
+
+    let value =
+        PrefabOverridePath::parse("game.Metadata.metadata.entry[0].name", &catalog).unwrap();
+    assert!(value.value_shape(&catalog).unwrap().is_none());
+
+    let path: ComponentFieldPath = "entry#Active".parse().unwrap();
+    assert!(shape.path_kind(path.segments()).is_err());
+    assert!(matches!(
+        PrefabOverridePath::parse("game.Metadata.metadata.entry#Active", &catalog),
+        Err(PrefabOverrideError::UnknownField)
+    ));
+}
+
+#[test]
 fn override_addresses_use_the_components_on_the_target() {
     let shorter = ComponentTypeId::new("game.Stats");
     let longer = ComponentTypeId::new("game.Stats.pose");

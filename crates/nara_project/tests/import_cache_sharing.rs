@@ -18,9 +18,9 @@ use std::{
 
 use nara_app::App;
 use nara_asset::{
-    AssetAppExt, AssetImporter, AssetPlugin, AssetProductRef, Assets, ImportContext, ImportError,
-    ImportedBundle, ImporterRegistry, NpakEntryKind, RuntimeAssetMode, RuntimeAssetPayload,
-    RuntimeAssetSource,
+    AssetAppExt, AssetImporter, AssetPlugin, AssetProductRef, AssetStates, Assets, ImportContext,
+    ImportError, ImportedBundle, ImporterRegistry, LoadState, NpakEntryKind, RuntimeAssetMode,
+    RuntimeAssetPayload, RuntimeAssetSource,
     cook::host_import_target,
     image::{ImageAsset, ImageFormat},
     load_asset_sync,
@@ -343,6 +343,49 @@ fn warm_cache_overlays_keep_observing_wesl_companion_edits() {
         }
         assert_eq!(calls.load(Ordering::Relaxed), index + 1);
     }
+
+    let sibling = assets.join("tuning.wgsl");
+    let sidecar = assets.join("tuning.wgsl.meta");
+    fs::write(&sibling, "fn gain() -> f32 { return 0.5; }").unwrap();
+    fs::write(&sidecar, r#"AssetMeta(id: "0193a100-1111-7000-8000-000000000005", importer: "nara.shader-lib", settings: ())"#).unwrap();
+    let load_state = |app: &App| {
+        app.world()
+            .resource::<AssetStates>()
+            .state(shader.id())
+            .unwrap()
+            .load_state()
+            .clone()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update().unwrap();
+        if let LoadState::Failed { message } = load_state(&app) {
+            assert!(
+                message.contains("ambiguous module 'tuning': matches tuning.wesl, tuning.wgsl"),
+                "{message}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "new companion did not invalidate the warm import"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(contains(&app, "0.125"));
+
+    fs::remove_file(sidecar).unwrap();
+    fs::remove_file(sibling).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while load_state(&app) != LoadState::Loaded {
+        app.update().unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "removed companion did not restore the import"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(contains(&app, "0.125"));
 }
 
 #[test]

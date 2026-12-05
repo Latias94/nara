@@ -7,7 +7,7 @@ use std::{
 use std::{path::Path, sync::OnceLock};
 
 use crate::{
-    ImportContext, ImportedBundle, ImporterRegistry,
+    ImportContext, ImportedBundle, ImporterRegistry, ProjectAssetDatabase,
     importer::project_dependencies::DependencyManifest,
     runtime::{ProjectImport, ProjectImportInputs, catch_asset_load},
     source::{ProjectAssetSource, open_indexed_source, read_bounded},
@@ -128,15 +128,13 @@ impl ProjectImports {
 }
 
 impl ProjectBackend {
-    fn import_record(&self, reference: AssetProductRef) -> Option<&crate::AssetRecord> {
-        let imports = self.imports.as_ref()?;
-        let record = self.database.record_for_stable_id(reference.source())?;
-        imports.registry.get(record.meta()?.importer())?;
-        Some(record)
-    }
-
-    pub(super) fn read_source(&self, id: AssetId, limit: u64) -> Result<Vec<u8>, AssetLoadError> {
-        ProjectAssetSource::new(&self.directory, &self.database)
+    pub(super) fn read_source(
+        &self,
+        database: &ProjectAssetDatabase,
+        id: AssetId,
+        limit: u64,
+    ) -> Result<Vec<u8>, AssetLoadError> {
+        ProjectAssetSource::new(&self.directory, database)
             .open_asset(id)
             .and_then(|file| read_bounded(file, limit))
             .map_err(|source| AssetLoadError::Read { id, source })
@@ -145,15 +143,23 @@ impl ProjectBackend {
     pub(super) fn imported(
         &self,
         reference: AssetProductRef,
+        database: &ProjectAssetDatabase,
     ) -> Result<Option<Arc<ProjectImport>>, AssetLoadError> {
         let Some(imports) = &self.imports else {
             return Ok(None);
         };
-        let Some(record) = self.import_record(reference) else {
+        let Some(record) = database
+            .record_for_stable_id(reference.source())
+            .filter(|record| {
+                record
+                    .meta()
+                    .is_some_and(|meta| imports.registry.get(meta.importer()).is_some())
+            })
+        else {
             return Ok(None);
         };
         let id = reference.source_id();
-        let source = ProjectAssetSource::new(&self.directory, &self.database);
+        let source = ProjectAssetSource::new(&self.directory, database);
         catch_asset_load(reference, || {
             let slot = imports.slot(id);
             let mut cached = slot.lock().unwrap_or_else(PoisonError::into_inner);

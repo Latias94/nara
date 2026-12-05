@@ -468,6 +468,46 @@ fn cook_resolves_wgsl_and_case_preserved_shader_libs_and_rejects_ambiguous_pairs
 }
 
 #[test]
+fn warm_cook_reports_the_same_ambiguity_as_cold_cook_after_adding_a_shader_lib() {
+    const SIBLING: &str = "0193a200-1111-7000-8000-000000000098";
+    let warm = tempfile::tempdir().unwrap();
+    let cold = tempfile::tempdir().unwrap();
+    for project in [&warm, &cold] {
+        shader_fixture(project.path());
+    }
+    let cook = |project: &Path| cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+    let report = cook(warm.path()).unwrap();
+    let archive = fs::read(&report.archive).unwrap();
+    assert_eq!(cook(warm.path()).unwrap().cache_hits, 5);
+
+    for project in [&warm, &cold] {
+        let shaders = project.path().join("assets/shaders");
+        fs::write(shaders.join("tuning.wgsl"), GAIN).unwrap();
+        fs::write(
+            shaders.join("tuning.wgsl.meta"),
+            format!(
+                r#"AssetMeta(id: "{SIBLING}", importer: "{SHADER_LIB_IMPORTER}", settings: ())"#
+            ),
+        )
+        .unwrap();
+    }
+    let diagnostic = |project: &Path| match cook(project).unwrap_err() {
+        DeliveryError::Asset { id, message, .. } => (id, message),
+        error => panic!("expected a shader import error, got {error}"),
+    };
+    let cold_error = diagnostic(cold.path());
+    assert!(
+        cold_error.1.contains(
+            "ambiguous module 'shaders/tuning': matches shaders/tuning.wesl, shaders/tuning.wgsl"
+        ),
+        "{}",
+        cold_error.1
+    );
+    assert_eq!(diagnostic(warm.path()), cold_error);
+    assert_eq!(fs::read(report.archive).unwrap(), archive);
+}
+
+#[test]
 fn default_importers_leave_ktx2_open_for_custom_decoders_and_report_clear_unsupported_error() {
     use nara_asset::{AssetImporter, ImportContext, ImportError};
 

@@ -12,6 +12,7 @@ use nara::{
     ecs::World,
     nav::bake::{MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides},
     reflect::{ComponentSchemaCatalog, RegisterRuntimeAccess, RuntimeComponentPermissions},
+    render_data::builtin_render_data_schemas,
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentationDriver},
     scene::{
         authoring::{SceneDocument, builtin_component_schemas, prefab::expand_prefabs},
@@ -103,7 +104,12 @@ pub(super) fn mount_snapshot_with_identity(
     archive: Option<&Path>,
 ) -> GameResult<(RuntimeAssetSource, DocumentId)> {
     let scene_id: AssetId = VAULT_SCENE.parse()?;
-    let scene = SceneDocument::read(snapshot)?;
+    let schemas = ComponentSchemaCatalog::from_components(
+        builtin_component_schemas()?
+            .into_iter()
+            .chain(builtin_render_data_schemas()?),
+    )?;
+    let scene = SceneDocument::read_with(snapshot, schemas.components())?;
     let document = scene.id;
     let nav_id: AssetId = VAULT_NAV.parse()?;
     let root = AssetSourcePath::new("assets")?;
@@ -126,11 +132,13 @@ pub(super) fn mount_snapshot_with_identity(
         .ok_or("the vault navigation recipe has no asset root")?;
     let recipe = io.read_path(RECIPE, MAX_NAV_RECIPE_SOURCE_BYTES)?;
 
-    let schemas = ComponentSchemaCatalog::from_components(builtin_component_schemas()?)?;
     let scene = if scene.entities.iter().any(|row| row.prefab.is_some()) {
         expand_prefabs(&scene, &schemas, |id| -> GameResult<SceneDocument> {
             let bytes = context.read_dependency_source(id, 64 * 1024 * 1024)?;
-            Ok(SceneDocument::parse(std::str::from_utf8(&bytes)?)?)
+            Ok(SceneDocument::parse_with(
+                std::str::from_utf8(&bytes)?,
+                schemas.components(),
+            )?)
         })?
         .document
     } else {

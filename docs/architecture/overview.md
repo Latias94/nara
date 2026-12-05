@@ -47,10 +47,12 @@ See the [Open-GPUI package table](../plans/v2-refactor-master-plan.md#open-gpui-
 six framework packages and the [integration notes](baozi-and-fret-integration.md) for Baozi and Fret.
 
 Cook reads authoring files and product dependencies through the canonical `nara_asset` suffix
-table, reuses verified import bundles from the project-local `NIC1` cache (`nara.cooked-products.v2`),
-and writes cooked payloads (`NpakEntryKind 1..=27`) into NPAK v1. The cooked UI document (`NUID`)
-and cooked UI atlas (`NUIA`) carry typed resource links. The runtime loads the same cooked product
-interfaces from archives and from development mounts.
+table, reuses verified import bundles from the project-local `NIC1` cache
+(`nara.import-cache.codec.v2` / `nara.cooked-products.v2`), and writes cooked payloads into NPAK
+v1 (`NpakEntryKind 1..=27` are allocated built-in tags; `1..=19` ship today while `20..=27` stay
+reserved pending their Wave 1–9 delivery validators). The cooked UI document (`NUID`) and cooked
+UI atlas (`NUIA`) carry typed resource links. The runtime loads the same cooked product interfaces
+from archives and from development mounts.
 
 ## Accepted Decisions
 

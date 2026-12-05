@@ -10,8 +10,8 @@ use crate::{
 };
 
 use super::{
-    PostcardReference, referenced_product, visit_postcard_field_references, write_postcard_field,
-    write_postcard_field_at_depth,
+    PostcardElementBudget, PostcardReference, referenced_product, visit_postcard_field_references,
+    write_postcard_field, write_postcard_field_at_depth,
 };
 
 impl TypeSchema {
@@ -33,6 +33,7 @@ impl TypeSchema {
     ) -> Result<Vec<u8>, ComponentCodecError> {
         validate_component_value(self, value)?;
         let mut bytes = Vec::new();
+        let mut budget = PostcardElementBudget::default();
         let absent = ComponentValue::Null;
         for field in self.fields() {
             let name = field.id().as_str();
@@ -54,7 +55,15 @@ impl TypeSchema {
                 }
             };
             let depth = field.path().segments().len().saturating_sub(1);
-            write_value(&mut bytes, value, field.shape(), name, depth, &mut visit)?;
+            write_value(
+                &mut bytes,
+                value,
+                field.shape(),
+                name,
+                depth,
+                &mut budget,
+                &mut visit,
+            )?;
         }
         Ok(bytes)
     }
@@ -66,6 +75,7 @@ fn write_value(
     shape: &ComponentValueShape,
     field: &str,
     depth: usize,
+    budget: &mut PostcardElementBudget,
     visit: &mut dyn FnMut(PostcardReference),
 ) -> Result<(), ComponentCodecError> {
     use ComponentValue as Value;
@@ -97,7 +107,7 @@ fn write_value(
         (Shape::Optional { .. }, Value::Null) => bytes.push(0),
         (Shape::Optional { value: inner }, value) => {
             bytes.push(1);
-            write_value(bytes, value, inner, field, depth, visit)?;
+            write_value(bytes, value, inner, field, depth, budget, visit)?;
         }
         (Shape::Record { members }, value @ Value::Map(values)) => {
             match record_geometry(members) {
@@ -116,7 +126,7 @@ fn write_value(
                     .get(&member.name)
                     .or(member.default_value.as_ref())
                     .ok_or_else(|| ComponentCodecError::missing_field(&member.name))?;
-                write_value(bytes, value, &member.shape, field, depth + 1, visit)?;
+                write_value(bytes, value, &member.shape, field, depth + 1, budget, visit)?;
             }
         }
         (Shape::Enum { variants }, Value::Map(values)) => {
@@ -137,32 +147,32 @@ fn write_value(
                 })?;
             write_postcard_field(bytes, &variant.discriminant, field)?;
             if let Some(payload) = &variant.payload {
-                write_value(bytes, value, payload, field, depth + 1, visit)?;
+                write_value(bytes, value, payload, field, depth + 1, budget, visit)?;
             }
         }
         (Shape::Set { item }, Value::List(values)) => {
+            write_collection_length(bytes, values.len(), field, budget)?;
             let ordered = crate::sort_set_items(item, values)?;
-            write_length(bytes, ordered.len(), field)?;
             for value in ordered {
-                write_value(bytes, value, item, field, depth + 1, visit)?;
+                write_value(bytes, value, item, field, depth + 1, budget, visit)?;
             }
         }
         (Shape::Bitmask { .. }, Value::U64(value)) => write_postcard_field(bytes, value, field)?,
         (Shape::List { item } | Shape::KeyedList { item, .. }, Value::List(values)) => {
-            write_length(bytes, values.len(), field)?;
+            write_collection_length(bytes, values.len(), field, budget)?;
             for value in values {
-                write_value(bytes, value, item, field, depth + 1, visit)?;
+                write_value(bytes, value, item, field, depth + 1, budget, visit)?;
             }
         }
         (Shape::Map { value: item }, Value::Map(values)) => {
-            write_length(bytes, values.len(), field)?;
+            write_collection_length(bytes, values.len(), field, budget)?;
             for (name, value) in values {
                 write_postcard_field(bytes, name, field)?;
-                write_value(bytes, value, item, field, depth + 1, visit)?;
+                write_value(bytes, value, item, field, depth + 1, budget, visit)?;
             }
         }
         (Shape::DynamicMap { .. }, Value::Map(values)) => {
-            write_postcard_field_at_depth(bytes, values, field, depth)?;
+            write_postcard_field_at_depth(bytes, values, field, depth, budget)?;
             visit_postcard_field_references(values, visit)?;
         }
         _ => {
@@ -218,6 +228,18 @@ fn write_scalar(
             "a typed Postcard scalar",
         )),
     }
+}
+
+fn write_collection_length(
+    bytes: &mut Vec<u8>,
+    length: usize,
+    field: &str,
+    budget: &mut PostcardElementBudget,
+) -> Result<(), ComponentCodecError> {
+    budget
+        .reserve(length)
+        .map_err(|error| error.at_field(field))?;
+    write_length(bytes, length, field)
 }
 
 fn write_length(

@@ -27,20 +27,54 @@ pub fn builtin_render_data_schemas()
 pub fn register_render_data_schemas(
     app: &mut nara_app::App,
 ) -> Result<(), Box<nara_scene::SceneError>> {
-    use nara_reflect::{RegisterSchema as _, Schema as _, component_registry};
+    use nara_reflect::{
+        RegisterSchema as _, Schema as _, SchemaRegistrationError, component_registry,
+    };
     use nara_scene::{RegisterSceneComponent as _, SceneRegistry};
 
     if app.world().contains_resource::<SceneRegistry>() {
         app.register_scene_component::<RenderLayers>()
             .map_err(Box::new)?;
-    } else if let Some(catalog) = component_registry(app.world())
-        && !catalog
-            .components()
-            .iter()
-            .any(|schema| schema.id().as_str() == RenderLayers::COMPONENT_ID)
-    {
-        app.register_schema::<RenderLayers>()
-            .map_err(|error| Box::new(nara_scene::SceneError::from(error)))?;
+    } else if let Some(catalog) = component_registry(app.world()) {
+        let expected = RenderLayers::type_schema()
+            .map_err(SchemaRegistrationError::from)
+            .map_err(nara_scene::SceneError::from)?;
+        if !catalog.components().contains(&expected) {
+            app.register_schema::<RenderLayers>()
+                .map_err(nara_scene::SceneError::from)?;
+        }
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "runtime"))]
+mod tests {
+    use nara_app::App;
+    use nara_ecs::Component;
+    use nara_reflect::{ComponentRegistryPlugin, RegisterSchema, Schema, SchemaRegistrationError};
+    use nara_scene::SceneError;
+
+    use super::{RenderLayers, register_render_data_schemas};
+
+    #[derive(Component, Schema)]
+    #[schema(id = "nara.RenderLayers", version = 1)]
+    struct ConflictingLayers {
+        mask: String,
+    }
+
+    #[test]
+    fn reflection_only_registration_reuses_equal_schemas_and_rejects_conflicts() {
+        let mut app = App::new();
+        app.add_plugin(ComponentRegistryPlugin).unwrap();
+        app.register_schema::<RenderLayers>().unwrap();
+        register_render_data_schemas(&mut app).unwrap();
+
+        let mut conflicting = App::new();
+        conflicting.add_plugin(ComponentRegistryPlugin).unwrap();
+        conflicting.register_schema::<ConflictingLayers>().unwrap();
+        assert!(matches!(
+            *register_render_data_schemas(&mut conflicting).unwrap_err(),
+            SceneError::Registration(SchemaRegistrationError::Catalog(_))
+        ));
+    }
 }

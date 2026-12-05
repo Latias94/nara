@@ -68,7 +68,7 @@ mod value_ref;
 pub use asset_reference::{decode_asset_reference_value, encode_asset_reference_value};
 pub use authoring::{Schema, SchemaValue};
 #[cfg(feature = "postcard")]
-pub use binary::{PostcardDecodeBudget, PostcardField, PostcardReference};
+pub use binary::{PostcardElementBudget, PostcardField, PostcardReference};
 pub use codec::ComponentCodecError;
 #[cfg(feature = "serde")]
 pub use format::{ComponentCatalogFileError, ComponentCatalogFileLimits};
@@ -120,9 +120,9 @@ pub mod __macro_support {
     pub use crate::__schema_postcard_methods;
     #[cfg(feature = "postcard")]
     pub use crate::binary::{
-        PostcardDecodeBudget, PostcardField, PostcardReference, WriteField, check_postcard_choice,
+        PostcardElementBudget, PostcardField, PostcardReference, WriteField, check_postcard_choice,
         finish_postcard, read_postcard_field, read_postcard_field_with_budget, read_tuple_field,
-        visit_postcard_field_references, write_postcard_field,
+        visit_postcard_field_references, write_postcard_field, write_postcard_field_with_budget,
     };
     pub use crate::{
         AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentEnumVariant,

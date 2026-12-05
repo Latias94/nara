@@ -3,6 +3,7 @@
 mod dynamic;
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fmt,
     marker::PhantomData,
@@ -16,7 +17,7 @@ use nara_core::{
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{DeserializeSeed, SeqAccess, Visitor},
-    ser::{SerializeMap, SerializeSeq},
+    ser::{SerializeMap, SerializeSeq, SerializeTuple},
 };
 use uuid::Uuid;
 
@@ -33,11 +34,16 @@ pub enum PostcardReference {
 pub trait PostcardField: Sized {
     const HAS_REFERENCES: bool = false;
 
-    fn write<S: Serializer>(&self, serializer: S, depth: usize) -> Result<S::Ok, S::Error>;
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error>;
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         depth: usize,
-        budget: &mut PostcardDecodeBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error>;
 
     fn visit_references(
@@ -48,11 +54,26 @@ pub trait PostcardField: Sized {
     }
 }
 
-pub struct WriteField<'a, T>(pub &'a T, pub usize);
+pub struct WriteField<'a, T> {
+    value: &'a T,
+    depth: usize,
+    budget: RefCell<&'a mut PostcardElementBudget>,
+}
+
+impl<'a, T> WriteField<'a, T> {
+    pub fn new(value: &'a T, depth: usize, budget: &'a mut PostcardElementBudget) -> Self {
+        Self {
+            value,
+            depth,
+            budget: RefCell::new(budget),
+        }
+    }
+}
 
 impl<T: PostcardField> Serialize for WriteField<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.write(serializer, self.1)
+        self.value
+            .write(serializer, self.depth, &mut self.budget.borrow_mut())
     }
 }
 
@@ -60,12 +81,12 @@ const MAX_POSTCARD_ELEMENTS: usize = 65_536;
 
 /// Shared element budget for a complete typed component payload.
 #[doc(hidden)]
-pub struct PostcardDecodeBudget {
+pub struct PostcardElementBudget {
     remaining: usize,
     exceeded: bool,
 }
 
-impl Default for PostcardDecodeBudget {
+impl Default for PostcardElementBudget {
     fn default() -> Self {
         Self {
             remaining: MAX_POSTCARD_ELEMENTS,
@@ -74,20 +95,38 @@ impl Default for PostcardDecodeBudget {
     }
 }
 
-impl PostcardDecodeBudget {
-    fn reserve<E: serde::de::Error>(&mut self, count: usize) -> Result<(), E> {
-        if count > self.remaining {
+impl PostcardElementBudget {
+    fn reserve(&mut self, count: usize) -> Result<(), ElementBudgetExceeded> {
+        let Some(remaining) = self.remaining.checked_sub(count) else {
             self.exceeded = true;
-            return Err(E::custom("Postcard collection element budget exceeded"));
-        }
-        self.remaining -= count;
+            return Err(ElementBudgetExceeded);
+        };
+        self.remaining = remaining;
         Ok(())
+    }
+
+    fn field_error(&self, field: &str, error: postcard::Error) -> ComponentCodecError {
+        if self.exceeded {
+            ElementBudgetExceeded.at_field(field)
+        } else {
+            binary_error(field, error)
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Postcard collection element budget exceeded")]
+struct ElementBudgetExceeded;
+
+impl ElementBudgetExceeded {
+    fn at_field(self, field: &str) -> ComponentCodecError {
+        ComponentCodecError::invalid_field(field, self.to_string())
     }
 }
 
 struct FieldSeed<'a, T> {
     depth: usize,
-    budget: &'a mut PostcardDecodeBudget,
+    budget: &'a mut PostcardElementBudget,
     value: PhantomData<T>,
 }
 
@@ -102,7 +141,7 @@ impl<'de, T: PostcardField> DeserializeSeed<'de> for FieldSeed<'_, T> {
 pub fn read_tuple_field<'de, T: PostcardField, A: SeqAccess<'de>>(
     source: &mut A,
     depth: usize,
-    budget: &mut PostcardDecodeBudget,
+    budget: &mut PostcardElementBudget,
     field: &str,
 ) -> Result<T, A::Error> {
     source
@@ -115,7 +154,7 @@ pub fn read_tuple_field<'de, T: PostcardField, A: SeqAccess<'de>>(
 }
 
 /// Reads a Postcard length-prefixed collection by splitting the varint `usize` length from the
-/// element stream so `PostcardDecodeBudget::reserve` rejects oversized zero-byte collections before
+/// element stream so `PostcardElementBudget::reserve` rejects oversized zero-byte collections before
 /// decoding any element (`postcard`'s `SeqAccess::size_hint` intentionally returns `None`).
 trait CountedCollectionVisitor<'de>: Sized {
     type Value;
@@ -124,13 +163,13 @@ trait CountedCollectionVisitor<'de>: Sized {
         self,
         deserializer: D,
         len: usize,
-        budget: &mut PostcardDecodeBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self::Value, D::Error>;
 }
 
 fn read_counted_collection<'de, D, C>(
     deserializer: D,
-    budget: &mut PostcardDecodeBudget,
+    budget: &mut PostcardElementBudget,
     visitor: C,
 ) -> Result<C::Value, D::Error>
 where
@@ -139,7 +178,7 @@ where
 {
     struct ItemsSeed<'a, C> {
         len: usize,
-        budget: &'a mut PostcardDecodeBudget,
+        budget: &'a mut PostcardElementBudget,
         visitor: C,
     }
 
@@ -155,7 +194,7 @@ where
     }
 
     struct HeaderVisitor<'a, C> {
-        budget: &'a mut PostcardDecodeBudget,
+        budget: &'a mut PostcardElementBudget,
         visitor: C,
     }
 
@@ -170,7 +209,7 @@ where
             let len: usize = source
                 .next_element()?
                 .ok_or_else(|| serde::de::Error::custom("missing Postcard collection length"))?;
-            self.budget.reserve(len)?;
+            self.budget.reserve(len).map_err(serde::de::Error::custom)?;
             source
                 .next_element_seed(ItemsSeed {
                     len,
@@ -185,14 +224,19 @@ where
 }
 
 impl PostcardField for RenderLayerMask {
-    fn write<S: Serializer>(&self, serializer: S, depth: usize) -> Result<S::Ok, S::Error> {
-        self.bits().write(serializer, depth)
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
+        self.bits().write(serializer, depth, budget)
     }
 
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         depth: usize,
-        budget: &mut PostcardDecodeBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         u64::read(deserializer, depth, budget).map(Self::from_bits)
     }
@@ -201,10 +245,18 @@ impl PostcardField for RenderLayerMask {
 impl<T: Ord + PostcardField> PostcardField for BTreeSet<T> {
     const HAS_REFERENCES: bool = T::HAS_REFERENCES;
 
-    fn write<S: Serializer>(&self, serializer: S, depth: usize) -> Result<S::Ok, S::Error> {
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
+        budget
+            .reserve(self.len())
+            .map_err(serde::ser::Error::custom)?;
         let mut sequence = serializer.serialize_seq(Some(self.len()))?;
         for item in self {
-            sequence.serialize_element(&WriteField(item, depth + 1))?;
+            sequence.serialize_element(&WriteField::new(item, depth + 1, budget))?;
         }
         sequence.end()
     }
@@ -212,7 +264,7 @@ impl<T: Ord + PostcardField> PostcardField for BTreeSet<T> {
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         depth: usize,
-        budget: &mut PostcardDecodeBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         struct ReadSetItems<T>(usize, PhantomData<T>);
 
@@ -223,9 +275,9 @@ impl<T: Ord + PostcardField> PostcardField for BTreeSet<T> {
                 self,
                 deserializer: D2,
                 len: usize,
-                budget: &mut PostcardDecodeBudget,
+                budget: &mut PostcardElementBudget,
             ) -> Result<Self::Value, D2::Error> {
-                struct ReadSet<'a, T>(usize, &'a mut PostcardDecodeBudget, PhantomData<T>);
+                struct ReadSet<'a, T>(usize, &'a mut PostcardElementBudget, PhantomData<T>);
 
                 impl<'de, T: Ord + PostcardField> Visitor<'de> for ReadSet<'_, T> {
                     type Value = BTreeSet<T>;
@@ -278,7 +330,16 @@ pub fn write_postcard_field<T: PostcardField>(
     value: &T,
     field: &str,
 ) -> Result<(), ComponentCodecError> {
-    write_postcard_field_at_depth(bytes, value, field, 0)
+    write_postcard_field_with_budget(bytes, value, field, &mut PostcardElementBudget::default())
+}
+
+pub fn write_postcard_field_with_budget<T: PostcardField>(
+    bytes: &mut Vec<u8>,
+    value: &T,
+    field: &str,
+    budget: &mut PostcardElementBudget,
+) -> Result<(), ComponentCodecError> {
+    write_postcard_field_at_depth(bytes, value, field, 0, budget)
 }
 
 fn write_postcard_field_at_depth<T: PostcardField>(
@@ -286,32 +347,28 @@ fn write_postcard_field_at_depth<T: PostcardField>(
     value: &T,
     field: &str,
     depth: usize,
+    budget: &mut PostcardElementBudget,
 ) -> Result<(), ComponentCodecError> {
-    postcard::to_io(&WriteField(value, depth), bytes)
+    postcard::to_io(&WriteField::new(value, depth, budget), bytes)
         .map(|_| ())
-        .map_err(|error| binary_error(field, error))
+        .map_err(|error| budget.field_error(field, error))
 }
 
 pub fn read_postcard_field<T: PostcardField>(
     bytes: &mut &[u8],
     field: &str,
 ) -> Result<T, ComponentCodecError> {
-    read_postcard_field_with_budget(bytes, field, &mut PostcardDecodeBudget::default())
+    read_postcard_field_with_budget(bytes, field, &mut PostcardElementBudget::default())
 }
 
 pub fn read_postcard_field_with_budget<T: PostcardField>(
     bytes: &mut &[u8],
     field: &str,
-    budget: &mut PostcardDecodeBudget,
+    budget: &mut PostcardElementBudget,
 ) -> Result<T, ComponentCodecError> {
     let mut deserializer = postcard::Deserializer::from_bytes(bytes);
-    let value = T::read(&mut deserializer, 0, budget).map_err(|error| {
-        if budget.exceeded {
-            ComponentCodecError::invalid_field(field, "Postcard collection element budget exceeded")
-        } else {
-            binary_error(field, error)
-        }
-    })?;
+    let value =
+        T::read(&mut deserializer, 0, budget).map_err(|error| budget.field_error(field, error))?;
     *bytes = deserializer
         .finalize()
         .map_err(|error| binary_error(field, error))?;
@@ -378,11 +435,11 @@ pub fn check_postcard_choice(
 macro_rules! native_field {
     ($($native:ty),+) => {$(
         impl PostcardField for $native {
-            fn write<S: Serializer>(&self, serializer: S, _depth: usize) -> Result<S::Ok, S::Error> {
+            fn write<S: Serializer>(&self, serializer: S, _depth: usize, _budget: &mut PostcardElementBudget) -> Result<S::Ok, S::Error> {
                 self.serialize(serializer)
             }
 
-            fn read<'de, D: Deserializer<'de>>(deserializer: D, _depth: usize, _budget: &mut PostcardDecodeBudget) -> Result<Self, D::Error> {
+            fn read<'de, D: Deserializer<'de>>(deserializer: D, _depth: usize, _budget: &mut PostcardElementBudget) -> Result<Self, D::Error> {
                 Self::deserialize(deserializer)
             }
         }
@@ -394,14 +451,14 @@ native_field!(bool, String, i8, i16, i32, i64, u8, u16, u32, u64);
 macro_rules! finite_float {
     ($($native:ty),+) => {$(
         impl PostcardField for $native {
-            fn write<S: Serializer>(&self, serializer: S, _depth: usize) -> Result<S::Ok, S::Error> {
+            fn write<S: Serializer>(&self, serializer: S, _depth: usize, _budget: &mut PostcardElementBudget) -> Result<S::Ok, S::Error> {
                 if !self.is_finite() {
                     return Err(serde::ser::Error::custom("expected a finite float"));
                 }
                 self.serialize(serializer)
             }
 
-            fn read<'de, D: Deserializer<'de>>(deserializer: D, _depth: usize, _budget: &mut PostcardDecodeBudget) -> Result<Self, D::Error> {
+            fn read<'de, D: Deserializer<'de>>(deserializer: D, _depth: usize, _budget: &mut PostcardElementBudget) -> Result<Self, D::Error> {
                 let value = Self::deserialize(deserializer)?;
                 if value.is_finite() {
                     Ok(value)
@@ -418,16 +475,23 @@ finite_float!(f32, f64);
 macro_rules! math_field {
     ($native:ty, $new:ident, $count:literal, $($channel:ident),+) => {
         impl PostcardField for $native {
-            fn write<S: Serializer>(&self, serializer: S, _depth: usize) -> Result<S::Ok, S::Error> {
-                [$(WriteField(&self.$channel, 0)),+].serialize(serializer)
+            fn write<S: Serializer>(
+                &self,
+                serializer: S,
+                _depth: usize,
+                budget: &mut PostcardElementBudget,
+            ) -> Result<S::Ok, S::Error> {
+                let mut tuple = serializer.serialize_tuple($count)?;
+                $(tuple.serialize_element(&WriteField::new(&self.$channel, 0, budget))?;)+
+                tuple.end()
             }
 
             fn read<'de, D: Deserializer<'de>>(
                 deserializer: D,
                 _depth: usize,
-                budget: &mut PostcardDecodeBudget,
+                budget: &mut PostcardElementBudget,
             ) -> Result<Self, D::Error> {
-                struct ReadMath<'a>(&'a mut PostcardDecodeBudget);
+                struct ReadMath<'a>(&'a mut PostcardElementBudget);
 
                 impl<'de> Visitor<'de> for ReadMath<'_> {
                     type Value = $native;
@@ -458,14 +522,26 @@ math_field!(Quat, from_xyzw, 4, x, y, z, w);
 math_field!(Mat3, from_cols, 3, x_axis, y_axis, z_axis);
 math_field!(Mat4, from_cols, 4, x_axis, y_axis, z_axis, w_axis);
 
+fn write_pair<S: Serializer>(
+    serializer: S,
+    budget: &mut PostcardElementBudget,
+    first: &impl PostcardField,
+    second: &impl PostcardField,
+) -> Result<S::Ok, S::Error> {
+    let mut tuple = serializer.serialize_tuple(2)?;
+    tuple.serialize_element(&WriteField::new(first, 0, budget))?;
+    tuple.serialize_element(&WriteField::new(second, 0, budget))?;
+    tuple.end()
+}
+
 fn read_pair<'de, A: PostcardField, B: PostcardField, D: Deserializer<'de>>(
     deserializer: D,
-    budget: &mut PostcardDecodeBudget,
+    budget: &mut PostcardElementBudget,
     first_name: &'static str,
     second_name: &'static str,
 ) -> Result<(A, B), D::Error> {
     struct ReadPair<'a, A, B>(
-        &'a mut PostcardDecodeBudget,
+        &'a mut PostcardElementBudget,
         &'static str,
         &'static str,
         PhantomData<(A, B)>,
@@ -489,18 +565,24 @@ fn read_pair<'de, A: PostcardField, B: PostcardField, D: Deserializer<'de>>(
 }
 
 impl PostcardField for Affine3A {
-    fn write<S: Serializer>(&self, serializer: S, _depth: usize) -> Result<S::Ok, S::Error> {
-        (
-            WriteField(&Mat3::from(self.matrix3), 0),
-            WriteField(&Vec3::from(self.translation), 0),
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        _depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
+        write_pair(
+            serializer,
+            budget,
+            &Mat3::from(self.matrix3),
+            &Vec3::from(self.translation),
         )
-            .serialize(serializer)
     }
 
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         _depth: usize,
-        budget: &mut PostcardDecodeBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         let (linear, translation) = read_pair(deserializer, budget, "linear", "translation")?;
         Ok(Self::from_mat3_translation(linear, translation))
@@ -508,18 +590,19 @@ impl PostcardField for Affine3A {
 }
 
 impl PostcardField for Ray3d {
-    fn write<S: Serializer>(&self, serializer: S, _depth: usize) -> Result<S::Ok, S::Error> {
-        [
-            WriteField(&self.origin(), 0),
-            WriteField(&self.direction(), 0),
-        ]
-        .serialize(serializer)
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        _depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
+        write_pair(serializer, budget, &self.origin(), &self.direction())
     }
 
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         _depth: usize,
-        budget: &mut PostcardDecodeBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         let (origin, direction) = read_pair(deserializer, budget, "origin", "direction")?;
         Self::new(origin, direction)
@@ -528,14 +611,19 @@ impl PostcardField for Ray3d {
 }
 
 impl PostcardField for Aabb3d {
-    fn write<S: Serializer>(&self, serializer: S, _depth: usize) -> Result<S::Ok, S::Error> {
-        [WriteField(&self.min(), 0), WriteField(&self.max(), 0)].serialize(serializer)
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        _depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
+        write_pair(serializer, budget, &self.min(), &self.max())
     }
 
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         _depth: usize,
-        budget: &mut PostcardDecodeBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         let (min, max) = read_pair(deserializer, budget, "min", "max")?;
         Self::new(min, max)
@@ -544,14 +632,19 @@ impl PostcardField for Aabb3d {
 }
 
 impl PostcardField for BoundingSphere {
-    fn write<S: Serializer>(&self, serializer: S, _depth: usize) -> Result<S::Ok, S::Error> {
-        (WriteField(&self.center(), 0), WriteField(&self.radius(), 0)).serialize(serializer)
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        _depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
+        write_pair(serializer, budget, &self.center(), &self.radius())
     }
 
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         _depth: usize,
-        budget: &mut PostcardDecodeBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         let (center, radius) = read_pair(deserializer, budget, "center", "radius")?;
         Self::new(center, radius)
@@ -564,11 +657,11 @@ macro_rules! uuid_field {
         impl PostcardField for $native {
             const HAS_REFERENCES: bool = true;
 
-            fn write<S: Serializer>(&self, serializer: S, _depth: usize) -> Result<S::Ok, S::Error> {
+            fn write<S: Serializer>(&self, serializer: S, _depth: usize, _budget: &mut PostcardElementBudget) -> Result<S::Ok, S::Error> {
                 self.as_uuid().as_bytes().serialize(serializer)
             }
 
-            fn read<'de, D: Deserializer<'de>>(deserializer: D, _depth: usize, _budget: &mut PostcardDecodeBudget) -> Result<Self, D::Error> {
+            fn read<'de, D: Deserializer<'de>>(deserializer: D, _depth: usize, _budget: &mut PostcardElementBudget) -> Result<Self, D::Error> {
                 let bytes = <[u8; 16]>::deserialize(deserializer)?;
                 Self::try_from_uuid(Uuid::from_bytes(bytes)).map_err(serde::de::Error::custom)
             }
@@ -599,7 +692,12 @@ enum AssetLocator<'a> {
 impl PostcardField for AssetRef {
     const HAS_REFERENCES: bool = true;
 
-    fn write<S: Serializer>(&self, serializer: S, _depth: usize) -> Result<S::Ok, S::Error> {
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        _depth: usize,
+        _budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
         let locator = match self {
             Self::Path(path) => AssetLocator::Path(path.as_str()),
             Self::StableId(id) => AssetLocator::StableId(*id.as_uuid().as_bytes()),
@@ -617,7 +715,7 @@ impl PostcardField for AssetRef {
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         _depth: usize,
-        _budget: &mut PostcardDecodeBudget,
+        _budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         match AssetLocator::deserialize(deserializer)? {
             AssetLocator::Path(path) => Self::path(path).map_err(serde::de::Error::custom),
@@ -652,19 +750,24 @@ impl PostcardField for AssetRef {
 impl PostcardField for AssetProductRef {
     const HAS_REFERENCES: bool = true;
 
-    fn write<S: Serializer>(&self, serializer: S, depth: usize) -> Result<S::Ok, S::Error> {
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
         let reference = if self.is_primary() {
             AssetRef::StableId(self.source())
         } else {
             AssetRef::Product(*self)
         };
-        reference.write(serializer, depth)
+        reference.write(serializer, depth, budget)
     }
 
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         depth: usize,
-        budget: &mut PostcardDecodeBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         referenced_product(
             &AssetRef::read(deserializer, depth, budget)?,
@@ -699,18 +802,23 @@ fn referenced_product(
 impl<T: PostcardField> PostcardField for Option<T> {
     const HAS_REFERENCES: bool = T::HAS_REFERENCES;
 
-    fn write<S: Serializer>(&self, serializer: S, depth: usize) -> Result<S::Ok, S::Error> {
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
         self.as_ref()
-            .map(|value| WriteField(value, depth))
+            .map(|value| WriteField::new(value, depth, budget))
             .serialize(serializer)
     }
 
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         depth: usize,
-        budget: &mut PostcardDecodeBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
-        struct ReadOption<'a, T>(usize, &'a mut PostcardDecodeBudget, PhantomData<T>);
+        struct ReadOption<'a, T>(usize, &'a mut PostcardElementBudget, PhantomData<T>);
 
         impl<'de, T: PostcardField> Visitor<'de> for ReadOption<'_, T> {
             type Value = Option<T>;
@@ -748,10 +856,18 @@ impl<T: PostcardField> PostcardField for Option<T> {
 impl<T: PostcardField> PostcardField for Vec<T> {
     const HAS_REFERENCES: bool = T::HAS_REFERENCES;
 
-    fn write<S: Serializer>(&self, serializer: S, depth: usize) -> Result<S::Ok, S::Error> {
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
+        budget
+            .reserve(self.len())
+            .map_err(serde::ser::Error::custom)?;
         let mut sequence = serializer.serialize_seq(Some(self.len()))?;
         for value in self {
-            sequence.serialize_element(&WriteField(value, depth + 1))?;
+            sequence.serialize_element(&WriteField::new(value, depth + 1, budget))?;
         }
         sequence.end()
     }
@@ -759,7 +875,7 @@ impl<T: PostcardField> PostcardField for Vec<T> {
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         depth: usize,
-        budget: &mut PostcardDecodeBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         struct ReadListItems<T>(usize, PhantomData<T>);
 
@@ -770,9 +886,9 @@ impl<T: PostcardField> PostcardField for Vec<T> {
                 self,
                 deserializer: D2,
                 len: usize,
-                budget: &mut PostcardDecodeBudget,
+                budget: &mut PostcardElementBudget,
             ) -> Result<Self::Value, D2::Error> {
-                struct ReadList<'a, T>(usize, &'a mut PostcardDecodeBudget, PhantomData<T>);
+                struct ReadList<'a, T>(usize, &'a mut PostcardElementBudget, PhantomData<T>);
 
                 impl<'de, T: PostcardField> Visitor<'de> for ReadList<'_, T> {
                     type Value = Vec<T>;
@@ -818,10 +934,18 @@ impl<T: PostcardField> PostcardField for Vec<T> {
 impl<T: PostcardField> PostcardField for BTreeMap<String, T> {
     const HAS_REFERENCES: bool = T::HAS_REFERENCES;
 
-    fn write<S: Serializer>(&self, serializer: S, depth: usize) -> Result<S::Ok, S::Error> {
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
+        budget
+            .reserve(self.len())
+            .map_err(serde::ser::Error::custom)?;
         let mut map = serializer.serialize_map(Some(self.len()))?;
         for (name, value) in self {
-            map.serialize_entry(name, &WriteField(value, depth + 1))?;
+            map.serialize_entry(name, &WriteField::new(value, depth + 1, budget))?;
         }
         map.end()
     }
@@ -829,7 +953,7 @@ impl<T: PostcardField> PostcardField for BTreeMap<String, T> {
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         depth: usize,
-        budget: &mut PostcardDecodeBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         struct ReadMapItems<T>(usize, PhantomData<T>);
 
@@ -840,9 +964,9 @@ impl<T: PostcardField> PostcardField for BTreeMap<String, T> {
                 self,
                 deserializer: D2,
                 len: usize,
-                budget: &mut PostcardDecodeBudget,
+                budget: &mut PostcardElementBudget,
             ) -> Result<Self::Value, D2::Error> {
-                struct EntrySeed<'a, T>(usize, &'a mut PostcardDecodeBudget, PhantomData<T>);
+                struct EntrySeed<'a, T>(usize, &'a mut PostcardElementBudget, PhantomData<T>);
 
                 impl<'de, T: PostcardField> DeserializeSeed<'de> for EntrySeed<'_, T> {
                     type Value = (String, T);
@@ -853,7 +977,7 @@ impl<T: PostcardField> PostcardField for BTreeMap<String, T> {
                     ) -> Result<Self::Value, D3::Error> {
                         struct EntryVisitor<'a, T>(
                             usize,
-                            &'a mut PostcardDecodeBudget,
+                            &'a mut PostcardElementBudget,
                             PhantomData<T>,
                         );
 
@@ -878,7 +1002,7 @@ impl<T: PostcardField> PostcardField for BTreeMap<String, T> {
                     }
                 }
 
-                struct ReadMap<'a, T>(usize, &'a mut PostcardDecodeBudget, PhantomData<T>);
+                struct ReadMap<'a, T>(usize, &'a mut PostcardElementBudget, PhantomData<T>);
 
                 impl<'de, T: PostcardField> Visitor<'de> for ReadMap<'_, T> {
                     type Value = BTreeMap<String, T>;
@@ -934,6 +1058,7 @@ macro_rules! packed_field {
                 &self,
                 serializer: S,
                 _depth: usize,
+                _budget: &mut PostcardElementBudget,
             ) -> Result<S::Ok, S::Error> {
                 if !($is_valid)(self.0.as_slice()) {
                     return Err(serde::ser::Error::custom("expected finite packed floats"));
@@ -954,7 +1079,7 @@ macro_rules! packed_field {
             fn read<'de, D: Deserializer<'de>>(
                 deserializer: D,
                 _depth: usize,
-                _budget: &mut PostcardDecodeBudget,
+                _budget: &mut PostcardElementBudget,
             ) -> Result<Self, D::Error> {
                 let bytes = <&[u8]>::deserialize(deserializer)?;
                 const WIDTH: usize = std::mem::size_of::<$element>();
@@ -984,14 +1109,19 @@ packed_field!(PackedF32, f32, |values: &[f32]| values
     .all(|value| value.is_finite()));
 
 impl PostcardField for Bytes {
-    fn write<S: Serializer>(&self, serializer: S, _depth: usize) -> Result<S::Ok, S::Error> {
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        _depth: usize,
+        _budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
         serializer.serialize_bytes(&self.0)
     }
 
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         _depth: usize,
-        _budget: &mut PostcardDecodeBudget,
+        _budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         let bytes = <&[u8]>::deserialize(deserializer)?;
         Ok(Self(bytes.to_vec()))

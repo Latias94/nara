@@ -155,7 +155,7 @@ pub(super) fn read_cached(
     if checksum != key.checksum().update(&payload).finalize().as_bytes() {
         return Err(invalid("checksum mismatch"));
     }
-    let mut input = PayloadReader(&payload);
+    let mut input = PayloadReader::new(&payload);
     let decode_error = |error: io::Error| match error.kind() {
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => invalid(&error.to_string()),
         _ => error,
@@ -205,7 +205,11 @@ fn needs_touch(metadata: &Metadata, now: SystemTime, min_interval: Duration) -> 
 
 pub(super) struct PayloadReader<'a>(&'a [u8]);
 
-impl PayloadReader<'_> {
+impl<'a> PayloadReader<'a> {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
     pub(super) fn remaining(&self) -> u64 {
         self.0.len() as u64
     }

@@ -19,9 +19,53 @@ use super::DEFAULT_SOURCE_LIMIT;
 
 pub(crate) const MAX_DEPENDENCIES: usize = 4_096;
 pub(crate) const MAX_DEPENDENCY_PATH_BYTES: usize = 4_096;
+pub(crate) const MAX_STEM_EXTENSIONS: usize = 32;
+pub(crate) const MAX_STEM_EXTENSION_BYTES: usize = 64;
 
-/// The exact observations for the registered companion paths used by an import.
-pub type DependencyManifest = BTreeMap<AssetSourcePath, DependencyFingerprint>;
+/// The registered files and unique stem resolutions observed during an import.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DependencyManifest {
+    pub(crate) files: BTreeMap<AssetSourcePath, DependencyFingerprint>,
+    pub(crate) stem_resolutions: BTreeMap<StemProbe, AssetSourcePath>,
+}
+
+#[cfg(any(feature = "cook", feature = "runtime"))]
+impl DependencyManifest {
+    #[must_use]
+    pub fn files(&self) -> &BTreeMap<AssetSourcePath, DependencyFingerprint> {
+        &self.files
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.stem_resolutions.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct StemProbe {
+    pub(crate) stem: AssetSourcePath,
+    pub(crate) extensions: Vec<String>,
+}
+
+impl StemProbe {
+    fn new(stem: AssetSourcePath, extensions: &[&str]) -> Option<Self> {
+        if extensions.len() > MAX_STEM_EXTENSIONS
+            || extensions
+                .iter()
+                .any(|ext| ext.len() > MAX_STEM_EXTENSION_BYTES)
+        {
+            return None;
+        }
+        let mut extensions: Vec<_> = extensions
+            .iter()
+            .map(|ext| ext.to_ascii_lowercase())
+            .collect();
+        extensions.sort_unstable();
+        extensions.dedup();
+        Some(Self { stem, extensions })
+    }
+}
 
 /// The identity, sidecar, and optional contents observed for a companion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,67 +134,31 @@ impl ImportDependencyIo {
             let record = self.source.record(&path)?;
             self.read_record(record, limit.min(DEFAULT_SOURCE_LIMIT))
         });
-        self.observe(result)
+        self.observe(result, None)
     }
 
     /// Resolves a registered source under the asset root by extension-free `stem` across
     /// `extensions` (ASCII case-insensitive), returning the registered relative spelling and bytes.
-    /// Rejects ambiguous stems matching more than one registered file and tracks the matched file.
+    /// Rejects ambiguous stems and tracks the lookup as well as the matched file.
     pub fn read_path_with_extensions(
         &self,
         stem: &str,
         extensions: &[&str],
         limit: usize,
     ) -> io::Result<(String, Vec<u8>)> {
-        let result = self.source.path(stem).and_then(|scoped_stem| {
-            let prefix = scoped_stem.as_str();
-            let mut matches = Vec::new();
-            for record in self.source.database.records() {
-                let candidate = record.path().as_str();
-                let Some(rest) = candidate
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.strip_prefix('.'))
-                else {
-                    continue;
-                };
-                if extensions.iter().any(|ext| rest.eq_ignore_ascii_case(ext))
-                    && self.source.scope.relative_path(record.path()).is_some()
-                {
-                    matches.push(record);
-                }
-            }
-            match matches.as_slice() {
-                [] => Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("module '{stem}' was not found under the asset root"),
-                )),
-                [record] => {
-                    let relative = self
-                        .source
-                        .scope
-                        .relative_path(record.path())
-                        .ok_or(io::ErrorKind::PermissionDenied)?
-                        .to_owned();
+        let scoped_stem = self
+            .source
+            .path(stem)
+            .inspect_err(|_| self.invalidate_observations())?;
+        let result =
+            self.source
+                .resolve_stem(&scoped_stem, extensions)
+                .and_then(|(record, relative)| {
                     let (bytes, path, fingerprint) =
                         self.read_record(record, limit.min(DEFAULT_SOURCE_LIMIT))?;
-                    Ok(((relative, bytes), path, fingerprint))
-                }
-                many => {
-                    let candidates: Vec<_> = many
-                        .iter()
-                        .filter_map(|record| self.source.scope.relative_path(record.path()))
-                        .collect();
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "ambiguous module '{stem}': matches {}",
-                            candidates.join(", ")
-                        ),
-                    ))
-                }
-            }
-        });
-        self.observe(result)
+                    Ok(((relative.to_owned(), bytes), path, fingerprint))
+                });
+        self.observe(result, Some((scoped_stem, extensions)))
     }
 
     /// Resolves a registered asset-root-relative path and tracks its identity, sidecar, and bytes.
@@ -169,7 +177,7 @@ impl ImportDependencyIo {
             });
             Ok((fingerprint.id, path, fingerprint))
         });
-        self.observe(result)
+        self.observe(result, None)
     }
 
     /// Prevents cache reuse when the importer observed an input outside the recorded streams,
@@ -203,7 +211,7 @@ impl ImportDependencyIo {
             let (_, fingerprint) = self.source.inspect(self.source.record(&path)?)?;
             Ok((fingerprint.id, path, fingerprint))
         })();
-        self.observe(result)
+        self.observe(result, None)
     }
 
     pub(super) fn read_id(&self, id: AssetId, limit: usize) -> io::Result<Vec<u8>> {
@@ -213,7 +221,7 @@ impl ImportDependencyIo {
             .record_for_stable_id(id.into())
             .ok_or(io::ErrorKind::NotFound.into())
             .and_then(|record| self.read_record(record, limit));
-        self.observe(result)
+        self.observe(result, None)
     }
 
     fn read_record(
@@ -233,11 +241,12 @@ impl ImportDependencyIo {
     fn observe<T>(
         &self,
         result: io::Result<(T, AssetSourcePath, DependencyFingerprint)>,
+        stem_lookup: Option<(AssetSourcePath, &[&str])>,
     ) -> io::Result<T> {
         match result {
             Ok((value, path, fingerprint)) => {
                 if let Some(recorder) = &self.recorder {
-                    recorder.record(path, fingerprint);
+                    recorder.record(path, fingerprint, stem_lookup);
                 }
                 Ok(value)
             }
@@ -263,7 +272,11 @@ impl ImportDependencyIo {
 
     #[cfg(any(feature = "cook", feature = "runtime"))]
     pub(super) fn matches(&self, manifest: &DependencyManifest) -> bool {
-        manifest.iter().all(|(path, fingerprint)| {
+        manifest.stem_resolutions.iter().all(|(probe, expected)| {
+            self.source
+                .resolve_stem(&probe.stem, &probe.extensions)
+                .is_ok_and(|(record, _)| record.path() == expected)
+        }) && manifest.files().iter().all(|(path, fingerprint)| {
             self.source
                 .matches_input(path, *fingerprint)
                 .is_ok_and(|matches| matches)
@@ -286,6 +299,52 @@ impl ScopedSource {
         self.database
             .record_for_path(path)
             .ok_or(io::ErrorKind::NotFound.into())
+    }
+
+    fn resolve_stem(
+        &self,
+        scoped_stem: &AssetSourcePath,
+        extensions: &[impl AsRef<str>],
+    ) -> io::Result<(&AssetRecord, &str)> {
+        let stem = self
+            .scope
+            .relative_path(scoped_stem)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let prefix = format!("{scoped_stem}.");
+        let mut matches = self
+            .database
+            .records_with_prefix(&prefix)
+            .filter_map(|record| {
+                let rest = record.path().as_str().strip_prefix(&prefix)?;
+                if extensions
+                    .iter()
+                    .any(|ext| rest.eq_ignore_ascii_case(ext.as_ref()))
+                {
+                    Some((record, self.scope.relative_path(record.path())?))
+                } else {
+                    None
+                }
+            });
+        let first = matches.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("module '{stem}' was not found under the asset root"),
+            )
+        })?;
+        if let Some((_, second)) = matches.next() {
+            let candidates: Vec<_> = [first.1, second]
+                .into_iter()
+                .chain(matches.map(|(_, relative)| relative))
+                .collect();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ambiguous module '{stem}': matches {}",
+                    candidates.join(", ")
+                ),
+            ));
+        }
+        Ok(first)
     }
 
     fn inspect(&self, record: &AssetRecord) -> io::Result<(File, DependencyFingerprint)> {
@@ -337,13 +396,18 @@ struct RecordedDependencies {
 pub(super) struct DependencyRecorder(Arc<Mutex<RecordedDependencies>>);
 
 impl DependencyRecorder {
-    fn record(&self, path: AssetSourcePath, fingerprint: DependencyFingerprint) {
+    fn record(
+        &self,
+        path: AssetSourcePath,
+        fingerprint: DependencyFingerprint,
+        stem_lookup: Option<(AssetSourcePath, &[&str])>,
+    ) {
         let mut active = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if active.incomplete {
             return;
         }
-        let manifest = &mut active.manifest;
-        if let Some(previous) = manifest.get_mut(&path) {
+        let files = &mut active.manifest.files;
+        if let Some(previous) = files.get_mut(&path) {
             if previous.id != fingerprint.id
                 || previous.meta != fingerprint.meta
                 || (previous.content.is_some()
@@ -354,12 +418,26 @@ impl DependencyRecorder {
             } else if fingerprint.content.is_some() {
                 previous.content = fingerprint.content;
             }
-        } else if manifest.len() < MAX_DEPENDENCIES
-            && path.as_str().len() <= MAX_DEPENDENCY_PATH_BYTES
+        } else if files.len() < MAX_DEPENDENCIES && path.as_str().len() <= MAX_DEPENDENCY_PATH_BYTES
         {
-            manifest.insert(path, fingerprint);
+            files.insert(path.clone(), fingerprint);
         } else {
             active.incomplete = true;
+        }
+
+        if let Some((stem, extensions)) = stem_lookup {
+            let Some(probe) = StemProbe::new(stem, extensions) else {
+                active.incomplete = true;
+                return;
+            };
+            let probes = &mut active.manifest.stem_resolutions;
+            if let Some(previous) = probes.get(&probe) {
+                active.incomplete |= previous != &path;
+            } else if probes.len() < MAX_DEPENDENCIES {
+                probes.insert(probe, path);
+            } else {
+                active.incomplete = true;
+            }
         }
     }
 
@@ -437,9 +515,9 @@ mod tests {
         fs::write(&path, b"edit").unwrap();
         assert_eq!(bytes, b"used");
         let manifest = recorder.finish().unwrap();
-        assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest.files().len(), 1);
         assert_eq!(
-            manifest["models/materials/paint.mtl"].content,
+            manifest.files()["models/materials/paint.mtl"].content,
             Some(ContentFingerprint {
                 len: 4,
                 hash: blake3::hash(b"used"),

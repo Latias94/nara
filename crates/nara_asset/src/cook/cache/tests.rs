@@ -1,7 +1,10 @@
 use std::fs;
 
 use super::*;
-use crate::NpakEntryKind;
+use crate::{
+    NpakEntryKind,
+    importer::project_dependencies::{ContentFingerprint, DependencyFingerprint, StemProbe},
+};
 
 fn bundle(bytes: &[u8]) -> ImportedBundle {
     ImportedBundle::primary_only(
@@ -17,26 +20,73 @@ fn key() -> ImportCacheKey {
 }
 
 #[test]
-fn cooked_product_format_version_invalidates_existing_nic1_bundles() {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"nara.import-cache.key.v1\0");
-    for field in [
-        b"nara.import-cache.codec.v1".as_slice(),
-        b"source",
-        b"meta",
-        b"v1",
-        b"host",
-    ] {
-        hash_field(&mut hash, field);
-    }
-    let previous_key = ImportCacheKey(hash.finalize());
+fn cache_key_versions_invalidate_existing_nic1_bundles() {
     let project = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(project.path()).unwrap();
     let previous = bundle(b"previous product bytes");
-    cache.publish_explicit(previous_key, &previous).unwrap();
-
-    assert_eq!(cache.read_bundle(previous_key).unwrap(), Some(previous));
+    for (codec, product_format) in [
+        (
+            b"nara.import-cache.codec.v1".as_slice(),
+            Some(COOKED_PRODUCT_FORMAT_VERSION),
+        ),
+        (NIC1_CODEC_VERSION, None),
+    ] {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"nara.import-cache.key.v1\0");
+        for field in [codec].into_iter().chain(product_format).chain([
+            b"source".as_slice(),
+            b"meta",
+            b"v1",
+            b"host",
+        ]) {
+            hash_field(&mut hash, field);
+        }
+        let previous_key = ImportCacheKey(hash.finalize());
+        cache.publish_explicit(previous_key, &previous).unwrap();
+        assert_eq!(
+            cache.read_bundle(previous_key).unwrap().as_ref(),
+            Some(&previous)
+        );
+    }
     assert_eq!(cache.read_bundle(key()).unwrap(), None);
+}
+
+#[test]
+fn nic1_stem_resolutions_round_trip_and_require_a_fingerprinted_match() {
+    let mut manifest = DependencyManifest::default();
+    let matched = AssetSourcePath::new("assets/tuning.WESL").unwrap();
+    let fingerprint = DependencyFingerprint {
+        id: "0193a100-1111-7000-8000-000000000002".parse().unwrap(),
+        meta: blake3::hash(b"sidecar"),
+        content: Some(ContentFingerprint {
+            len: 4,
+            hash: blake3::hash(b"code"),
+        }),
+    };
+    manifest.files.insert(matched.clone(), fingerprint);
+    manifest.stem_resolutions.insert(
+        StemProbe {
+            stem: AssetSourcePath::new("assets/tuning").unwrap(),
+            extensions: vec!["wesl".into(), "wgsl".into()],
+        },
+        matched,
+    );
+    let mut bytes = Vec::new();
+    manifest::write(&mut bytes, &manifest).unwrap();
+    let mut input = PayloadReader::new(&bytes);
+    assert_eq!(manifest::read(&mut input).unwrap(), manifest);
+    assert_eq!(input.remaining(), 0);
+
+    manifest.files.clear();
+    bytes.clear();
+    manifest::write(&mut bytes, &manifest).unwrap();
+    let error = manifest::read(&mut PayloadReader::new(&bytes)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        error
+            .to_string()
+            .contains("does not identify a recorded companion")
+    );
 }
 
 #[test]
@@ -54,7 +104,7 @@ fn cache_io_stays_on_the_open_directory_after_its_path_is_replaced() {
     fs::write(path.join(&name), b"replacement directory").unwrap();
     let lock = shared_lock(&directory).unwrap();
     let expected = bundle(b"verified directory");
-    let stage = Staging::write(&directory, key, &DependencyManifest::new(), &expected).unwrap();
+    let stage = Staging::write(&directory, key, &DependencyManifest::default(), &expected).unwrap();
     assert!(fs::read_dir(&opened).unwrap().any(|entry| {
         entry
             .unwrap()
@@ -69,7 +119,7 @@ fn cache_io_stays_on_the_open_directory_after_its_path_is_replaced() {
             .all(|entry| entry.unwrap().file_name() == LOCK_FILE)
     );
 
-    Staging::write(&directory, key, &DependencyManifest::new(), &expected)
+    Staging::write(&directory, key, &DependencyManifest::default(), &expected)
         .unwrap()
         .publish(&name, true)
         .unwrap();
@@ -108,7 +158,7 @@ fn corrupt_checksum_is_rejected_before_visiting_dependencies_or_decoding() {
     Staging::write(
         &directory,
         key,
-        &DependencyManifest::new(),
+        &DependencyManifest::default(),
         &bundle(b"data"),
     )
     .unwrap()
@@ -138,11 +188,12 @@ fn an_explicit_producer_can_republish_if_the_winner_disappears() {
     let name = key.filename();
     let winner = bundle(b"winner");
     let local = bundle(b"local");
-    Staging::write(&directory, key, &DependencyManifest::new(), &winner)
+    Staging::write(&directory, key, &DependencyManifest::default(), &winner)
         .unwrap()
         .publish(&name, false)
         .unwrap();
-    let mut staging = Staging::write(&directory, key, &DependencyManifest::new(), &local).unwrap();
+    let mut staging =
+        Staging::write(&directory, key, &DependencyManifest::default(), &local).unwrap();
     assert!(!staging.publish_if_absent(&name).unwrap());
     assert!(
         directory

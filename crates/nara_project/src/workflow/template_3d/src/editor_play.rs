@@ -13,6 +13,7 @@ use nara::{
     core::AssetId,
     ecs::World,
     reflect::{ComponentSchemaCatalog, Schema},
+    render_data::builtin_render_data_schemas,
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentationDriver},
     scene::{authoring::SceneDocument, cook::cook_scene},
     winit::supervised::{SupervisedPlayHooks, run_supervised_play},
@@ -98,7 +99,9 @@ fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource,
         )
         .into());
     }
-    let schemas = ComponentSchemaCatalog::from_components([Turntable::type_schema()?])?;
+    let mut schemas = builtin_render_data_schemas()?;
+    schemas.push(Turntable::type_schema()?);
+    let schemas = ComponentSchemaCatalog::from_components(schemas)?;
     let document = SceneDocument::read_with(snapshot, schemas.components())?;
     let cooked = cook_scene(&document, &schemas, |id| -> Result<_, Box<dyn Error>> {
         let backend = source.backend();

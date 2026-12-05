@@ -232,6 +232,20 @@ impl ProjectAssetDatabase {
         self.index.by_path.values()
     }
 
+    #[cfg(all(feature = "authoring", any(unix, windows)))]
+    pub(crate) fn records_with_prefix<'a>(
+        &'a self,
+        prefix: &str,
+    ) -> impl Iterator<Item = &'a AssetRecord> {
+        use std::ops::Bound::{Included, Unbounded};
+
+        self.index
+            .by_path
+            .range::<str, _>((Included(prefix), Unbounded))
+            .take_while(move |(path, _)| path.as_str().starts_with(prefix))
+            .map(|(_, record)| record)
+    }
+
     /// Removes a record only while the source path still has exactly the expected identity.
     ///
     /// This updates all catalogue indexes together. An equal record is a comparison guard, not

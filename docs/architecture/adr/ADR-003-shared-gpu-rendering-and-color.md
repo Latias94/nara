@@ -113,11 +113,11 @@ the stock passes on desktop and WebGPU.
   with the resolved source file and declaration line.
 - `Material2dGeneration::from_shader_source` / `from_wesl` and `Material3d` accept plain WGSL and
   lowered WESL through their shader contracts. Module-wide directives belong to the complete
-  shader. 2D opaque hooks preserve fragment coverage. `Material3d` custom hooks (`.3d.wesl`) keep
-  every WebGPU layout tier (`FullPbr`, `LeanPbr`, `UnlitCustom`) within the `16` sampled textures,
-  `16` samplers, `8` fragment storage buffers, and `4` bind groups budget (including late
-  scene-color/depth reads and optional lightmap arrays), with Naga checking Group 3 uniform layout
-  and opaque coverage through the call graph.
+  shader. 2D opaque hooks preserve fragment coverage. A `Material3d` hook extends stock PBR color
+  with optional typed `MaterialParameters`, with Naga checking Group 3 uniform layout and opaque
+  coverage while stock vertex, depth, and shadow rules apply. Wave 3 adds `.3d.wesl` delivery
+  (`Material3dShader`, tag 22) and three-tier WebGPU layouts (`FullPbr`, `LeanPbr`, `UnlitCustom`)
+  within the `16` textures / `16` samplers / `8` fragment storage buffers / `4` bind groups budget.
 - `.post.wesl` and `.post.wgsl` produce `PostProcessShaderAsset` entries with source texture and
   sampler in group 0 and an optional typed uniform at binding 2. `CustomPostProcess` keeps the last
   validated effect active while validating a replacement shader or parameter layout.

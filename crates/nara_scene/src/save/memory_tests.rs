@@ -28,7 +28,11 @@ fn golden_nsav_v2() {
         wire::SaveFile::parse(v1, || panic!("valid v1 envelope")),
         Err(SaveError::UnsupportedFormatVersion(1))
     ));
-    let golden = b"NSAV\x02\0\x01\0\0\0\0\0\x02\0\0\0\xe1\x97\x5b\x2e\x88\x27\x1a\x49\xcc\x06\x25\x16\x37\x1b\xca\x21\x89\x94\xe6\x7a\x9d\xce\xfb\x7c\x1b\x84\xd6\x11\x91\xe6\x93\x00\xe9\xf7\xe8\x44\x5f\x18\x28\xe1\xe0\x54\x3d\x8a\x23\xa9\x3e\x0e\x87\x02";
+    let golden = b"NSAV\x02\0\x01\0\0\0\0\0\x02\0\0\0\
+        \x5e\xef\x8c\x76\x81\x0b\x4b\x53\x2a\x9a\x12\xae\x49\x17\x89\xc1\
+        \x08\x8b\x5c\x67\xd3\x16\x4d\xe1\xd0\xc3\x41\xff\x3f\xd4\xfd\xbc\
+        \x3a\x7a\x79\x26\x44\x7d\x99\xeb\x89\x9a\xbf\x0b\x97\x87\x7a\xd7\
+        \x87\x02";
     let store = Store::with_backend(MemorySaveBackend::default());
     let key = SaveSlotKey::new("portable").unwrap();
     let expected = Progress { checkpoint: 263 };
@@ -49,6 +53,42 @@ fn golden_nsav_v2() {
             store.export_async(&key).await.unwrap().as_deref(),
             Some(golden.as_slice())
         );
+    });
+}
+
+#[test]
+fn an_oversized_collection_cannot_replace_a_readable_save() {
+    #[derive(Component, Debug, PartialEq, Schema)]
+    #[schema(crate = "nara_reflect", id = "game.Inventory", version = 1)]
+    struct Inventory {
+        carried: Vec<u32>,
+        stored: Vec<u32>,
+    }
+
+    let store = Store::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("inventory").unwrap();
+    let mut inventory = Inventory {
+        carried: vec![0; 40_000],
+        stored: vec![0; 25_536],
+    };
+    block_on(async {
+        let receipt = store
+            .commit_async(&key, None, SaveOperationId(1), &inventory)
+            .await
+            .unwrap();
+        let saved = store.export_async(&key).await.unwrap().unwrap();
+        assert_eq!(&saved[..4], b"NSAV");
+
+        inventory.stored.push(0);
+        assert!(matches!(
+            store.commit_async(&key, Some(receipt.revision), SaveOperationId(2), &inventory).await,
+            Err(SaveError::Codec(error)) if error.to_string().contains("collection element budget exceeded")
+        ));
+        inventory.stored.pop();
+        let loaded = store.load_async::<Inventory>(&key).await.unwrap();
+        assert_eq!(loaded.value, Some(inventory));
+        assert_eq!(loaded.revision, Some(receipt.revision));
+        assert_eq!(store.export_async(&key).await.unwrap(), Some(saved));
     });
 }
 

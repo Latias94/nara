@@ -418,6 +418,36 @@ fn postcard_schema_hash_ignores_presentation_metadata_and_tracks_wire_constraint
     );
 }
 
+#[cfg(feature = "postcard")]
+#[test]
+fn read_only_permissions_preserve_the_postcard_schema_hash() {
+    #[derive(Component, Schema)]
+    #[schema(id = "nara.test.Permissions", version = 1, alias = "Permissions")]
+    struct Editable {
+        amount: u32,
+    }
+
+    #[derive(Component, Schema)]
+    #[schema(id = "nara.test.Permissions", version = 1, alias = "Permissions")]
+    struct ReadOnly {
+        #[schema(read_only)]
+        amount: u32,
+    }
+
+    let editable = Editable::type_schema().unwrap();
+    let read_only = ReadOnly::type_schema().unwrap();
+    assert!(!editable.fields()[0].is_read_only());
+    assert!(read_only.fields()[0].is_read_only());
+    assert_ne!(editable.schema_hash(), read_only.schema_hash());
+    assert_eq!(
+        editable.postcard_schema_hash(),
+        read_only.postcard_schema_hash()
+    );
+
+    let bytes = Editable { amount: 17 }.encode_postcard().unwrap();
+    assert_eq!(ReadOnly::decode_postcard(&bytes).unwrap().amount, 17);
+}
+
 #[test]
 fn set_and_bitmask_validation_and_patches_are_deterministic() {
     let set_shape =
@@ -595,6 +625,52 @@ fn float_ranges_use_the_tuple_and_named_payload_types() {
 
 #[cfg(feature = "postcard")]
 #[test]
+fn postcard_value_visitors_resolve_self_in_struct_and_enum_field_types() {
+    trait ScalarType {
+        type Scalar;
+    }
+
+    #[derive(Debug, PartialEq, SchemaValue)]
+    struct ScalarRecord {
+        #[schema(range = 1..=15)]
+        scalar: <Self as ScalarType>::Scalar,
+    }
+
+    impl ScalarType for ScalarRecord {
+        type Scalar = u32;
+    }
+
+    #[derive(Debug, PartialEq, SchemaValue)]
+    enum ScalarPayload {
+        #[schema(discriminant = 1)]
+        Tuple(Option<<Self as ScalarType>::Scalar>),
+        #[schema(discriminant = 2)]
+        Named {
+            scalar: <Self as ScalarType>::Scalar,
+        },
+    }
+
+    impl ScalarType for ScalarPayload {
+        type Scalar = i32;
+    }
+
+    let record = ScalarRecord { scalar: 12 };
+    let bytes = record.encode_value_postcard().unwrap();
+    assert_eq!(ScalarRecord::decode_value_postcard(&bytes).unwrap(), record);
+    for payload in [
+        ScalarPayload::Tuple(Some(-13)),
+        ScalarPayload::Named { scalar: 14 },
+    ] {
+        let bytes = payload.encode_value_postcard().unwrap();
+        assert_eq!(
+            ScalarPayload::decode_value_postcard(&bytes).unwrap(),
+            payload
+        );
+    }
+}
+
+#[cfg(feature = "postcard")]
+#[test]
 fn zero_byte_collection_elements_consume_a_shared_budget() {
     use std::sync::atomic::{AtomicU32, Ordering};
     static DECODED: AtomicU32 = AtomicU32::new(0);
@@ -634,6 +710,144 @@ fn zero_byte_collection_elements_consume_a_shared_budget() {
             .contains("collection element budget exceeded")
     );
     assert_eq!(DECODED.load(Ordering::Relaxed), 40_000);
+}
+
+#[cfg(feature = "postcard")]
+#[test]
+fn postcard_encoding_shares_the_element_budget_across_fields_and_nested_lists() {
+    use std::collections::BTreeMap;
+
+    #[derive(Component, Debug, PartialEq, Schema)]
+    #[schema(id = "nara.test.TwoLists", version = 1)]
+    struct TwoLists {
+        first: Vec<u32>,
+        second: Vec<u32>,
+    }
+
+    #[derive(Debug, PartialEq, SchemaValue)]
+    enum NestedLists {
+        #[schema(discriminant = 1)]
+        Active { items: Vec<Vec<u8>> },
+    }
+
+    #[derive(Component, Debug, PartialEq, Schema)]
+    #[schema(id = "nara.test.NestedLists", version = 1)]
+    struct Nested {
+        state: Option<NestedLists>,
+    }
+
+    #[derive(Component, Debug, PartialEq, Schema)]
+    #[schema(id = "nara.test.MapAndSet", version = 1)]
+    struct MapAndSet {
+        list: Vec<u8>,
+        set: BTreeSet<u32>,
+        map: BTreeMap<String, u32>,
+    }
+
+    fn check<T: Schema + std::fmt::Debug + PartialEq>(component: T, fits: bool) {
+        let schema = T::type_schema().unwrap();
+        let value = component.encode_component().unwrap();
+        let native = component.encode_postcard();
+        let dynamic = schema.encode_postcard_value(&value);
+        if fits {
+            let native = native.unwrap();
+            let dynamic = dynamic.unwrap();
+            assert_eq!(native, dynamic);
+            assert_eq!(T::decode_postcard(&dynamic).unwrap(), component);
+        } else {
+            for result in [native, dynamic] {
+                let Err(error) = result else {
+                    panic!("encoded more than 65,536 elements")
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains("collection element budget exceeded")
+                );
+            }
+        }
+    }
+
+    for extra in [0, 1] {
+        check(
+            TwoLists {
+                first: vec![0; 40_000],
+                second: vec![0; 25_536 + extra],
+            },
+            extra == 0,
+        );
+        check(
+            Nested {
+                state: Some(NestedLists::Active {
+                    items: vec![vec![0; 40_000], vec![0; 25_534 + extra]],
+                }),
+            },
+            extra == 0,
+        );
+        check(
+            MapAndSet {
+                list: vec![0; 65_531 + extra],
+                set: BTreeSet::from([1, 2, 3]),
+                map: BTreeMap::from([("a".into(), 4), ("b".into(), 5)]),
+            },
+            extra == 0,
+        );
+    }
+}
+
+#[cfg(feature = "postcard")]
+#[test]
+fn asset_product_sets_use_the_same_canonical_order_in_both_postcard_encoders() {
+    use nara_asset::AssetProductRef;
+
+    #[derive(Component, Debug, PartialEq, Schema)]
+    #[schema(id = "nara.test.ProductSet", version = 1)]
+    struct ProductSet {
+        products: BTreeSet<AssetProductRef>,
+    }
+
+    let first = asset_id("0193f100-bbbb-7000-8000-000000000003");
+    let second = asset_id("0193f100-bbbb-7000-8000-000000000004");
+    let expected = ProductSet {
+        products: BTreeSet::from([
+            AssetProductRef::named(second, "tangent").unwrap(),
+            AssetProductRef::named(first, "mesh").unwrap(),
+            AssetProductRef::primary(second),
+            AssetProductRef::named(first, "material").unwrap(),
+            AssetProductRef::primary(first),
+        ]),
+    };
+    let encoded = expected.encode_component().unwrap();
+    let mut authored = encoded.clone();
+    let ComponentValue::Map(fields) = &mut authored else {
+        unreachable!()
+    };
+    let ComponentValue::List(products) = fields.get_mut("products").unwrap() else {
+        unreachable!()
+    };
+    products.reverse();
+
+    let ron = ron::to_string(&authored).unwrap();
+    let authored: ComponentValue = ron::from_str(&ron).unwrap();
+    let from_ron = ProductSet::decode_component((&authored).into()).unwrap();
+    assert_eq!(from_ron, expected);
+    assert_eq!(from_ron.encode_component().unwrap(), encoded);
+
+    let native = expected.encode_postcard().unwrap();
+    let mut references = Vec::new();
+    let dynamic = ProductSet::type_schema()
+        .unwrap()
+        .encode_postcard_value_with_references(&authored, |reference| references.push(reference))
+        .unwrap();
+    assert_eq!(native, dynamic);
+    assert_eq!(ProductSet::decode_postcard(&dynamic).unwrap(), expected);
+    assert!(
+        references.into_iter().eq(expected
+            .products
+            .iter()
+            .copied()
+            .map(PostcardReference::Asset))
+    );
 }
 
 #[cfg(feature = "postcard")]
