@@ -20,6 +20,8 @@ struct ViewData {
     cluster: ClusterView,
     // Camera reflection slot index, probe cluster word offset, camera shading mode, reserved.
     reflection_view: vec4u,
+    // Environment intensity, sine and cosine of its Y rotation, reserved.
+    environment: vec4f,
 };
 
 // Match CameraShading3d on the host. Wireframe uses separate raster entry points.
@@ -37,6 +39,7 @@ struct Light {
     shadow_base: u32,
     shadow_outer_angle: f32,
     padding: u32,
+    shadow_filter: vec4f,
 };
 
 struct LocalShadowTile {
@@ -116,6 +119,7 @@ const DIRECTIONAL: u32 = 0u;
 const SPOT: u32 = 2u;
 const REFLECTED_TRANSFORM: u32 = 2u;
 const REFLECTED_SKIN: u32 = 8u;
+const NO_SHADOW_RECEIVER: u32 = 16u;
 
 struct Vertex {
     @location(0) position: vec3<f32>,

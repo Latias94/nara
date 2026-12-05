@@ -52,15 +52,15 @@ impl DeviceData {
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let layout = record
-            .data
-            .local_atlas
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D shadow atlas requires a tile layout",
-            ))?;
+        let (layout, cameras) =
+            record
+                .data
+                .local_atlas(record.view.id)
+                .ok_or(WgpuRenderError::InvalidTarget(
+                    "3D shadow atlas requires a tile layout",
+                ))?;
         let depth = graph.write(0)?.target;
         let camera_group = shadow_camera(record)?;
-        let cameras = record.data.local_shadows();
         self.prepare_shadow_commands(context, record, cameras)?;
         #[cfg(feature = "debug-draw")]
         for camera in cameras {
@@ -96,7 +96,9 @@ impl DeviceData {
         self.shadow_commands.clear();
         for &index in &record.scene.instances.order {
             let draw = &record.scene.instances.draws[index];
-            if !shadows::casts_shadow(record.scene, draw) {
+            if !record.batches.layers.intersects(draw.layers)
+                || !shadows::casts_shadow(record.scene, draw)
+            {
                 continue;
             }
             let visible_in = shadow_mask(cameras, draw.bounds);

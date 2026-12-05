@@ -1,4 +1,4 @@
-//! World-space particles, billboards, and ribbons for the 3D renderer.
+//! Particles, world-space billboards, and ribbons for the 3D renderer.
 
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_asset::AssetProductRef;
@@ -13,16 +13,33 @@ mod scene;
 mod trail;
 
 pub use curve::{LifetimeCurve, LifetimeCurveError};
-pub use decal::{Decal3d, DecalCoverage3d};
+pub use decal::{Decal3d, DecalCoverage3d, DecalMaterial3d, NotDecalReceiver};
 pub use particle::{
-    MAX_PARTICLES_PER_EMITTER, ParticleEmitter3d, ParticleSettings3d, ParticleShape3d,
+    EmissionShape3d, MAX_PARTICLES_PER_EMITTER, ParticleEmitter3d, ParticleSettings3d,
+    ParticleShape3d,
 };
 pub(crate) use scene::{QuadFacing, RibbonPoint, VfxGeometry, VfxItem, VfxScene, VfxStyle};
 pub use trail::{MAX_POINTS_PER_TRAIL, Ribbon3d, Trail3d, TrailSettings3d};
 
+pub(crate) const FULL_UV_RECT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
 /// Maximum captured particle, billboard, and ribbon segment instances per render frame.
 /// Effects that exceed the cap are omitted from that capture and remain in simulation.
 pub const MAX_VFX_INSTANCES_PER_FRAME: usize = 65_536;
+
+/// How an effect composites its linear color into the scene.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VfxBlendMode {
+    /// Premultiplied alpha compositing.
+    #[default]
+    Alpha,
+    /// Adds alpha-weighted RGB and composites alpha coverage.
+    Additive,
+}
+
+/// Blend override for particles, billboards, and trails on this entity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component)]
+pub struct VfxBlend3d(pub VfxBlendMode);
 
 /// Orientation of a world-space billboard.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

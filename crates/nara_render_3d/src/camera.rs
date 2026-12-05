@@ -208,6 +208,8 @@ pub struct Camera3d {
     pub msaa: MsaaSamples,
     pub shading: CameraShading3d,
     pub order: i32,
+    /// Exposure compensation in EV stops. A value of `1.0` doubles scene-linear brightness.
+    pub exposure: f32,
 }
 
 impl Default for Camera3d {
@@ -222,11 +224,49 @@ impl Default for Camera3d {
             msaa: MsaaSamples::default(),
             shading: CameraShading3d::default(),
             order: 0,
+            exposure: 0.0,
         }
     }
 }
 
 impl Camera3d {
+    #[must_use]
+    pub const fn with_projection(mut self, projection: Projection3d) -> Self {
+        self.projection = projection;
+        self
+    }
+
+    /// Sets a clear color. `None` restores the default clear behavior for the target.
+    #[must_use]
+    pub fn with_clear_color(mut self, color: impl Into<Option<Color>>) -> Self {
+        self.clear_color = color.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn with_order(mut self, order: i32) -> Self {
+        self.order = order;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_target(mut self, target: RenderTarget) -> Self {
+        self.target = target;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_exposure(mut self, exposure: f32) -> Self {
+        self.exposure = exposure;
+        self
+    }
+
     /// Combines the camera projection and its authored aspect ratio with a world transform.
     #[must_use]
     pub fn view_mapping(

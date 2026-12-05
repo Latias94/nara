@@ -9,6 +9,7 @@ use nara_window::{Window, WindowResolution};
 use crate::vfx::{Decal3d, DecalCoverage3d};
 
 use super::*;
+use crate::gpu::readback::capture_pixels;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -468,14 +469,4 @@ fn cached_group(renderer: &mut Renderer, view: &wgpu::TextureView) -> Option<wgp
         .images
         .frame_image_group(view)
         .cloned()
-}
-
-fn capture_pixels(name: &str, samples: MsaaSamples, extent: Extent2d, pixels: &[[u8; 4]]) {
-    if let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") {
-        let path = std::path::PathBuf::from(directory).join(format!(
-            "{name}-{samples:?}-{}x{}.rgba",
-            extent.width, extent.height
-        ));
-        std::fs::write(path, bytemuck::cast_slice(pixels)).unwrap();
-    }
 }

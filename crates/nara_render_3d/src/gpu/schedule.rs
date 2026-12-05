@@ -7,9 +7,7 @@ use nara_render_core::{
 use crate::{MsaaSamples, Outline3d, Render3dShared};
 
 use super::{
-    Gpu3dPass, gtao, ibl,
-    local_shadows::{self, AtlasLayout},
-    msaa,
+    Gpu3dPass, gtao, ibl, local_shadows, msaa,
     pipeline::{DEPTH_FORMAT, OUTLINE_FORMAT},
     scene::ViewSettings,
     shadows, validate_viewport,
@@ -35,6 +33,7 @@ pub(super) const DEPTH_RESOLVE_LOAD: u8 = 16;
 pub(super) const NORMAL: u8 = 17;
 pub(super) const NORMAL_LOAD: u8 = 18;
 pub(super) const AFTER_TRANSPARENT: u8 = 19;
+pub(super) const DECAL_EXCLUSIONS: u8 = 20;
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -49,7 +48,7 @@ pub(super) fn plan(
     let load = matches!(view.load, ViewLoadOp::Load);
     let needs_gtao = needs_gtao(batches, settings);
     let needs_decals = has_decals(renderer, batches);
-    let needs_vfx = !renderer.vfx_scene.is_empty();
+    let needs_vfx = renderer.vfx_scene.has_layers(batches.layers);
     let transparent = !batches.transparent().is_empty() || needs_vfx;
     let after_opaque = !renderer.after_opaque.is_empty();
     let after_transparent = !renderer.after_transparent.is_empty();
@@ -109,15 +108,24 @@ pub(super) fn plan(
     let mut csm = None;
     let mut atlas = None;
     if batches.needs_lighting() {
-        let resolution = shadows::resolution(graph.device());
+        let resolution = shadows::resolution(renderer.scene.shadow_config, graph.device());
         if batches.cascades(&renderer.scene, resolution).is_some() {
             let map = graph.transient("3d.cascades", shadows::descriptor(resolution));
             graph.add_pass(PassId("3d.csm"), CSM, &[], &[map]);
             csm = Some(map);
         }
-        if let Some(layout) = AtlasLayout::for_scene(&renderer.scene, graph.device())? {
-            let (map, first) = graph
-                .shared_transient("3d.local_shadow_atlas", local_shadows::descriptor(layout))?;
+        let max_dimension = graph.device().limits().max_texture_dimension_2d;
+        if let Some(plan) = batches.local_shadows(&renderer.scene, view.id, max_dimension) {
+            let descriptor = local_shadows::descriptor(plan.layout);
+            let (map, first) = if renderer
+                .draws
+                .shared_atlas_owner(&renderer.scene, max_dimension)
+                .is_some()
+            {
+                graph.shared_transient("3d.local_shadow_atlas", descriptor)?
+            } else {
+                (graph.transient("3d.local_shadow_atlas", descriptor), true)
+            };
             if first {
                 graph.add_pass(PassId("3d.shadow_atlas"), ATLAS, &[], &[map]);
             }
@@ -228,6 +236,19 @@ pub(super) fn plan(
     }
     let mut mesh_color = opaque_color;
     if needs_decals {
+        let excluded = batches.has_decal_exclusions.then(|| {
+            let mask = graph.transient(
+                "3d.decal_exclusions",
+                depth_descriptor(extent, samples, true),
+            );
+            graph.add_pass(
+                PassId("3d.decal_exclusions"),
+                DECAL_EXCLUSIONS,
+                &[],
+                &[mask],
+            );
+            mask
+        });
         mesh_color = graph.next_version(opaque_color);
         let decal_resolves = multisampled && !continues_color;
         scene_color = if decal_resolves {
@@ -238,7 +259,8 @@ pub(super) fn plan(
         graph.add_pass(
             PassId("3d.decals"),
             DECALS,
-            &[raster_depth, opaque_color],
+            &[raster_depth, opaque_color, excluded.unwrap_or(raster_depth)]
+                [..2 + usize::from(excluded.is_some())],
             &[mesh_color, scene_color][..1 + usize::from(decal_resolves)],
         );
     }
@@ -467,8 +489,10 @@ fn plan_outline(
 }
 
 pub(super) fn has_decals(renderer: &Gpu3dPass, batches: &super::ViewBatches) -> bool {
-    !renderer.decal_scene.is_empty()
-        && batches.has_decal_receivers(!renderer.after_opaque.is_empty())
+    batches.has_decal_receivers(!renderer.after_opaque.is_empty())
+        && renderer
+            .decal_scene
+            .has_for_view(batches.layers, &batches.frustum)
 }
 
 pub(super) fn needs_gtao(batches: &super::ViewBatches, settings: Option<&ViewSettings>) -> bool {

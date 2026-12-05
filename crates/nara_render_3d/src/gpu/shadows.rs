@@ -1,7 +1,9 @@
 use nara_asset::model::MeshTopology;
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec2, Vec3, Vec4, camera::rh::view::look_to_mat4};
-use nara_render_core::{Extent2d, gpu::PooledTextureDescriptor};
+use nara_render_core::{Extent2d, RenderLayers, gpu::PooledTextureDescriptor};
 use nara_scene::spatial::Frustum;
+
+use crate::ShadowConfig3d;
 
 use super::{
     instances::Draw,
@@ -14,10 +16,7 @@ use super::{
 mod render_tests;
 
 pub(super) const CASCADE_COUNT: usize = 3;
-const SHADOW_DISTANCE: f32 = 128.0;
-const SHADOW_RESOLUTION: u32 = 1024;
-// Match the receiver transition interval in the shader.
-const CASCADE_OVERLAP: f32 = 0.10;
+const NORMAL_OFFSET_TEXELS: f32 = 0.6;
 
 pub(super) struct Cascades {
     pub(super) matrices: [Mat4; CASCADE_COUNT],
@@ -25,20 +24,22 @@ pub(super) struct Cascades {
     texel_sizes: [f32; CASCADE_COUNT],
     inverse_depth_spans: [f32; CASCADE_COUNT],
     light: usize,
+    overlap: f32,
 }
 
 impl Cascades {
-    pub(super) fn new(scene: &Scene, camera: Camera, resolution: u32) -> Option<Self> {
-        let light = scene.shadow_light?;
-        if !scene
-            .instances
-            .draws
-            .iter()
-            .any(|draw| casts_shadow(scene, draw))
-        {
-            return None;
-        }
-        let [x, y, z, _] = scene.lights[light].direction_outer;
+    pub(super) fn new(
+        scene: &Scene,
+        camera: Camera,
+        layers: RenderLayers,
+        resolution: u32,
+    ) -> Option<Self> {
+        let lighting = scene.lighting(layers);
+        let light = lighting.sun_shadow?;
+        let config = scene.shadow_config;
+        let [x, y, z, _] = lighting.data[light].direction_outer;
+        let [_, normal_bias, softness, _] = lighting.data[light].shadow_filter;
+        let margin = projection_margin(NORMAL_OFFSET_TEXELS * normal_bias, softness, resolution);
         let light_direction = Vec3::new(x, y, z);
         let up = if light_direction.y.abs() < 0.95 {
             Vec3::Y
@@ -52,7 +53,7 @@ impl Cascades {
             .draws
             .iter()
             .filter_map(|draw| {
-                casts_shadow(scene, draw)
+                (layers.intersects(draw.layers) && casts_shadow(scene, draw))
                     .then_some(draw.bounds)??
                     .transformed(light_transform)
             })
@@ -62,9 +63,9 @@ impl Cascades {
         let far_center = far_center_clip.truncate() / far_center_clip.w;
         let finite_far = camera.distance(far_center);
         let last = if finite_far.is_finite() && finite_far > 0.0 {
-            finite_far.min(SHADOW_DISTANCE)
+            finite_far.min(config.shadow_distance)
         } else {
-            SHADOW_DISTANCE
+            config.shadow_distance
         };
         if last <= 0.0 {
             return None;
@@ -100,7 +101,7 @@ impl Cascades {
                 0.0
             } else {
                 let prior = if index == 1 { 0.0 } else { splits[index - 2] };
-                splits[index - 1] * (1.0 - CASCADE_OVERLAP) + prior * CASCADE_OVERLAP
+                splits[index - 1] * (1.0 - config.cascade_overlap) + prior * config.cascade_overlap
             };
             let end = splits[index];
             let mut corners = [Vec3::ZERO; 8];
@@ -113,7 +114,13 @@ impl Cascades {
                 corners[corner] = ray.point_at((start - origin) / rate);
                 corners[corner + 4] = ray.point_at((end - origin) / rate);
             }
-            let fit = fit_cascade(corners, light_from_world, &caster_bounds, resolution)?;
+            let fit = fit_cascade(
+                corners,
+                light_from_world,
+                &caster_bounds,
+                resolution,
+                margin,
+            )?;
             *matrix = fit.matrix;
             texel_sizes[index] = fit.texel_size;
             inverse_depth_spans[index] = fit.inverse_depth_span;
@@ -124,12 +131,14 @@ impl Cascades {
             texel_sizes,
             inverse_depth_spans,
             light,
+            overlap: config.cascade_overlap,
         })
     }
 
     pub(super) fn write_view(&self, data: &mut ViewData, camera: Camera) {
         data.shadow_matrices = self.matrices.map(|matrix| matrix.to_cols_array_2d());
         data.shadow_splits[..CASCADE_COUNT].copy_from_slice(&self.splits);
+        data.shadow_splits[3] = self.overlap;
         data.shadow_texel_sizes[..CASCADE_COUNT].copy_from_slice(&self.texel_sizes);
         data.shadow_inverse_depth_spans[..CASCADE_COUNT].copy_from_slice(&self.inverse_depth_spans);
         data.shadow_depth_axis = camera
@@ -141,12 +150,23 @@ impl Cascades {
 }
 
 pub(super) fn casts_shadow(scene: &Scene, draw: &Draw) -> bool {
-    scene.instances.materials.get(draw.material).alpha != Alpha::Blend
+    !draw.no_shadow_caster
+        && scene.instances.materials.get(draw.material).alpha != Alpha::Blend
         && draw.mesh.0.topology() == MeshTopology::TriangleList
 }
 
-pub(super) fn resolution(device: &wgpu::Device) -> u32 {
-    SHADOW_RESOLUTION.min(device.limits().max_texture_dimension_2d)
+pub(super) fn resolution(config: ShadowConfig3d, device: &wgpu::Device) -> u32 {
+    config
+        .cascade_resolution
+        .min(device.limits().max_texture_dimension_2d)
+}
+
+pub(super) fn projection_margin(normal_offset: f32, filter_radius: f32, resolution: u32) -> f32 {
+    // Leave room for the normal offset, bilinear footprint, and cascade texel snapping.
+    (normal_offset + filter_radius + 1.0)
+        .ceil()
+        .max(3.0)
+        .min(resolution as f32 * 0.25)
 }
 
 pub(super) fn descriptor(resolution: u32) -> PooledTextureDescriptor {
@@ -179,6 +199,7 @@ fn fit_cascade(
     light_from_world: Mat4,
     caster_bounds: &[Aabb3d],
     resolution: u32,
+    margin: f32,
 ) -> Option<CascadeFit> {
     let center: Vec3 = corners.iter().map(|&corner| corner * 0.125).sum();
     let radius = corners
@@ -190,8 +211,7 @@ fn fit_cascade(
     }
     // Quantize the footprint and snap its center to shadow texels to reduce camera-motion shimmer.
     let radius = (radius * 16.0).ceil() / 16.0;
-    // Reserve three texels per edge for snapping, the receiver offset and comparison filtering.
-    let radius = radius / (1.0 - 6.0 / resolution as f32);
+    let radius = radius / (1.0 - 2.0 * margin / resolution as f32);
     let texel = 2.0 * radius / resolution as f32;
     let center = light_from_world.transform_point3(center);
     let center_xy = (center.truncate() / texel).round() * texel;
@@ -243,6 +263,8 @@ fn fit_cascade(
 mod tests {
     use super::*;
 
+    const SHADOW_RESOLUTION: u32 = 1024;
+
     #[test]
     fn cascade_keeps_the_comparison_margin_after_texel_snapping() {
         let texel = 8.0 / (SHADOW_RESOLUTION - 6) as f32;
@@ -258,7 +280,7 @@ mod tests {
             Vec3::ZERO,
         ]
         .map(|axis| center + axis * 4.0);
-        let fit = fit_cascade(corners, Mat4::IDENTITY, &[], SHADOW_RESOLUTION).unwrap();
+        let fit = fit_cascade(corners, Mat4::IDENTITY, &[], SHADOW_RESOLUTION, 3.0).unwrap();
         let margin = corners
             .iter()
             .map(|&corner| {
@@ -284,9 +306,15 @@ mod tests {
         .map(Vec3::from_array);
         let high_caster =
             Aabb3d::new(Vec3::new(-1.0, -1.0, 90.0), Vec3::new(1.0, 1.0, 100.0)).unwrap();
-        let fit = fit_cascade(corners, Mat4::IDENTITY, &[], SHADOW_RESOLUTION).unwrap();
-        let extended =
-            fit_cascade(corners, Mat4::IDENTITY, &[high_caster], SHADOW_RESOLUTION).unwrap();
+        let fit = fit_cascade(corners, Mat4::IDENTITY, &[], SHADOW_RESOLUTION, 3.0).unwrap();
+        let extended = fit_cascade(
+            corners,
+            Mat4::IDENTITY,
+            &[high_caster],
+            SHADOW_RESOLUTION,
+            3.0,
+        )
+        .unwrap();
         assert_eq!(fit.texel_size, extended.texel_size);
         assert!(extended.inverse_depth_span < fit.inverse_depth_span);
 

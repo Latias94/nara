@@ -5,6 +5,8 @@ use nara_render_core::{
     shader::builtin::{PBR_VFX, PBR_VFX_MSAA},
 };
 
+use crate::vfx::VfxBlendMode;
+
 use super::{
     super::{mesh::Vertex, pipeline::DEPTH_FORMAT},
     geometry::{Instance, ViewUniform},
@@ -15,6 +17,7 @@ pub(super) struct PipelineKey {
     pub(super) format: wgpu::TextureFormat,
     pub(super) mesh: Option<wgpu::PrimitiveTopology>,
     pub(super) samples: u32,
+    pub(super) blend: VfxBlendMode,
 }
 
 pub(super) struct Pipelines {
@@ -116,7 +119,7 @@ impl Pipelines {
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format: key.format,
-                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            blend: Some(blend_state(key.blend)),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
                     }),
@@ -189,6 +192,20 @@ impl Pipelines {
                 },
             ],
         })
+    }
+}
+
+fn blend_state(blend: VfxBlendMode) -> wgpu::BlendState {
+    match blend {
+        VfxBlendMode::Alpha => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        VfxBlendMode::Additive => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        },
     }
 }
 

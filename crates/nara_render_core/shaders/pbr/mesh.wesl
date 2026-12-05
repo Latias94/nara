@@ -1,6 +1,6 @@
 import package::core::math::unit;
 import package::pbr::bindings::{
-    MATERIAL_UNLIT, SHADING_AMBIENT_OCCLUSION, SHADING_LIT, SHADING_NORMALS, SHADING_UNLIT, SurfaceData, Vertex,
+    MATERIAL_UNLIT, NO_SHADOW_RECEIVER, SHADING_AMBIENT_OCCLUSION, SHADING_LIT, SHADING_NORMALS, SHADING_UNLIT, SurfaceData, Vertex,
     base_image, base_sampler, draws, emissive_image, emissive_sampler, lights, metal_rough_image,
     metal_rough_sampler, normal_image, normal_sampler, occlusion_image, occlusion_sampler,
     surfaces, view,
@@ -137,6 +137,7 @@ fn shade_lit(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, vi
         }
     }
     var outgoing = indirect * (ao * (1.0 - sheen_strength * sheen_view_albedo));
+    let receives_shadows = (draws[input.draw_index].flags & NO_SHADOW_RECEIVER) == 0u;
     let rotation = shadow_rotation(input.position.xy);
     let local_range = cluster_lights(input.position.xy, input.world);
     let light_count = view.counts.w + local_range.y - local_range.x;
@@ -154,10 +155,12 @@ fn shade_lit(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, vi
             continue;
         }
         var visibility = 1.0;
-        if view.counts.z == index + 1u {
-            visibility = directional_shadow(input.world, geometric, l.xyz, rotation, g);
-        } else if light.shadow_base != 0u {
-            visibility = local_shadow(light, input.world, geometric, l.xyz, rotation, g);
+        if receives_shadows {
+            if view.counts.z == index + 1u {
+                visibility = directional_shadow(input.world, geometric, l.xyz, rotation, light.shadow_filter.xyz, g);
+            } else if light.shadow_base != 0u {
+                visibility = local_shadow(light, input.world, geometric, l.xyz, rotation, g);
+            }
         }
         let radiance = light.radiance * (l.w * visibility);
         var base_scale = 1.0;
@@ -278,9 +281,9 @@ fn fs_sky(input: SkyVertex) -> @location(0) vec4<f32> {
         let far = view.clip_to_world * vec4(input.clip, 0.0, 1.0);
         let direction = unit(far.xyz - near.xyz * (far.w / near.w), view.forward.xyz);
         let color = environment(direction);
-        return vec4(color.rgb * color.a, color.a);
+        return vec4(color.rgb * (color.a * view.fog.near_center.w), color.a);
     }
-    return vec4(view.sky_color.rgb * view.sky_color.a, view.sky_color.a);
+    return vec4(view.sky_color.rgb * (view.sky_color.a * view.fog.near_center.w), view.sky_color.a);
 }
 
 fn material_color(input: MaterialInput) -> vec3f {

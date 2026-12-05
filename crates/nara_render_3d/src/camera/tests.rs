@@ -7,6 +7,44 @@ use nara_window::{WindowId, WindowResolution};
 use super::*;
 
 #[test]
+fn camera_builders_chain_and_preserve_other_settings() {
+    let viewport = ViewportRect::new(8, 12, 64, 48);
+    let original = Camera3d {
+        msaa: MsaaSamples::X4,
+        viewport,
+        ..Default::default()
+    };
+    assert_eq!(original.exposure, 0.0);
+
+    let projection = Projection3d::Orthographic {
+        viewport_height: 5.0,
+        near: 0.1,
+        far: 10.0,
+    };
+    let target = RenderTarget::Window(WindowId::new(25));
+    let camera = original
+        .with_projection(projection)
+        .with_clear_color(Color::BLACK)
+        .with_order(3)
+        .with_target(target)
+        .with_enabled(false)
+        .with_exposure(-2.0);
+    assert_eq!(
+        camera,
+        Camera3d {
+            projection,
+            clear_color: Some(Color::BLACK),
+            order: 3,
+            target,
+            enabled: false,
+            exposure: -2.0,
+            ..original
+        }
+    );
+    assert_eq!(camera.with_clear_color(None).clear_color, None);
+}
+
+#[test]
 fn reverse_z_depth_and_offset_viewport_rays_agree() {
     let viewport = ViewportRect::new(11, 29, 200, 100).unwrap();
     let camera_to_world = Mat4::from_translation(Vec3::new(3.0, 4.0, 5.0));

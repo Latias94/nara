@@ -1,8 +1,8 @@
 use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Aabb3d, Vec2, Vec3};
-use nara_render_core::{ExtractedView, gpu::WgpuRenderError};
+use nara_core::{Aabb3d, Affine3A, Vec2, Vec3};
+use nara_render_core::{ExtractedView, RenderLayers, gpu::WgpuRenderError};
 use nara_scene::spatial::Frustum;
 
 use crate::vfx::{QuadFacing, RibbonPoint, VfxGeometry, VfxItem, VfxScene};
@@ -31,6 +31,8 @@ pub(super) struct Instance {
     end_side_v: [f32; 4],
     start_color: [f32; 4],
     end_color: [f32; 4],
+    uv_rect: [f32; 4],
+    orientation: [f32; 4],
 }
 
 impl Instance {
@@ -40,10 +42,16 @@ impl Instance {
         attributes: &wgpu::vertex_attr_array![
             8 => Float32x4, 9 => Float32x4, 10 => Float32x4,
             11 => Float32x4, 12 => Float32x4, 13 => Float32x4,
+            14 => Float32x4, 15 => Float32x4,
         ],
     };
 
-    fn strip(start: Side, end: Side, softness: f32) -> (Self, Option<Aabb3d>, Vec3) {
+    fn strip(
+        start: Side,
+        end: Side,
+        softness: f32,
+        uv_rect: [f32; 4],
+    ) -> (Self, Option<Aabb3d>, Vec3) {
         let min = (start.center - start.axis.abs()).min(end.center - end.axis.abs());
         let max = (start.center + start.axis.abs()).max(end.center + end.axis.abs());
         (
@@ -54,6 +62,8 @@ impl Instance {
                 end_side_v: end.axis.extend(end.v).to_array(),
                 start_color: start.color,
                 end_color: end.color,
+                uv_rect,
+                orientation: [0.0; 4],
             },
             Aabb3d::new(min, max).filter(|_| start.axis.is_finite() && end.axis.is_finite()),
             start.center * 0.5 + end.center * 0.5,
@@ -84,7 +94,7 @@ impl ViewInstances {
     pub(super) fn prepare(
         &mut self,
         scene: &VfxScene,
-        view: &ExtractedView,
+        (view, layers): (&ExtractedView, RenderLayers),
         fog: ViewFog,
     ) -> Result<ViewUniform, WgpuRenderError> {
         const INVALID: WgpuRenderError =
@@ -102,6 +112,9 @@ impl ViewInstances {
             .try_reserve(scene.items.len())
             .map_err(|_| WgpuRenderError::Capacity("3D VFX view instances"))?;
         for (index, item) in scene.items.iter().enumerate() {
+            if !layers.intersects(scene.styles[item.style].layers) {
+                continue;
+            }
             if let Some(prepared) = facing.prepare_item(scene, item, index, &frustum) {
                 self.items.push(prepared);
             }
@@ -164,33 +177,41 @@ impl Facing {
                         v: 0.0,
                     },
                     soft,
+                    item.uv_rect,
                 )
             }
             VfxGeometry::Mesh {
                 center,
+                orientation,
                 scale,
                 color,
             } => {
                 let mesh = scene.styles[item.style].mesh.as_ref()?;
-                let bounds = mesh.bounds();
-                let world_bounds = Aabb3d::new(
-                    *center + bounds.min() * *scale,
-                    *center + bounds.max() * *scale,
-                )?;
+                let transform = Affine3A::from_scale_rotation_translation(
+                    Vec3::splat(*scale),
+                    *orientation,
+                    *center,
+                );
+                let world_bounds = mesh.bounds().transformed(transform)?;
                 (
                     Instance {
                         start_softness: center.extend(soft).to_array(),
                         end_scale: [0.0, 0.0, 0.0, *scale],
                         start_color: *color,
+                        uv_rect: item.uv_rect,
+                        orientation: orientation.to_array(),
                         ..Instance::zeroed()
                     },
                     Some(world_bounds),
                     world_bounds.center(),
                 )
             }
-            VfxGeometry::Ribbon { start, end } => {
-                Instance::strip(self.ribbon_side(*start), self.ribbon_side(*end), soft)
-            }
+            VfxGeometry::Ribbon { start, end } => Instance::strip(
+                self.ribbon_side(*start),
+                self.ribbon_side(*end),
+                soft,
+                item.uv_rect,
+            ),
         };
         let depth = self.camera.distance(center);
         if !depth.is_finite() || !frustum.intersects_aabb(bounds?) {
@@ -272,7 +293,10 @@ mod tests {
         shader::builtin::{PBR_VFX, PBR_VFX_MSAA},
     };
 
-    use crate::{Projection3d, vfx::VfxStyle};
+    use crate::{
+        Projection3d,
+        vfx::{FULL_UV_RECT, VfxBlendMode, VfxStyle},
+    };
 
     use super::*;
 
@@ -307,8 +331,8 @@ mod tests {
     }
 
     #[test]
-    fn perspective_view_culls_behind_camera_and_sorts_visible_instances() {
-        let quad = |z| VfxItem {
+    fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
+        let quad = |z, style| VfxItem {
             geometry: VfxGeometry::Quad {
                 center: Vec3::new(0.0, 0.0, z),
                 size: Vec2::ONE,
@@ -316,18 +340,31 @@ mod tests {
                 facing: QuadFacing::Screen,
             },
             soft_depth: 0.0,
-            style: 0,
+            style,
+            uv_rect: FULL_UV_RECT,
         };
         let scene = VfxScene {
-            items: vec![quad(-2.0), quad(1.0), quad(-5.0), quad(-2.0)],
-            styles: vec![VfxStyle {
-                mesh: None,
-                image: None,
-            }],
+            items: vec![
+                quad(-2.0, 0),
+                quad(1.0, 0),
+                quad(-5.0, 0),
+                quad(-2.0, 0),
+                quad(-4.0, 1),
+            ],
+            styles: [RenderLayers::DEFAULT, RenderLayers::layer(1)]
+                .into_iter()
+                .map(|layers| VfxStyle {
+                    mesh: None,
+                    image: None,
+                    layers,
+                    blend: VfxBlendMode::Alpha,
+                })
+                .collect(),
         };
         let mut prepared = ViewInstances::default();
+        let view = view(Mat4::IDENTITY);
         prepared
-            .prepare(&scene, &view(Mat4::IDENTITY), ViewFog::default())
+            .prepare(&scene, (&view, RenderLayers::DEFAULT), ViewFog::default())
             .unwrap();
         let ordered = prepared
             .items
@@ -335,6 +372,11 @@ mod tests {
             .map(|item| item.original_index)
             .collect::<Vec<_>>();
         assert_eq!(ordered, [2, 0, 3]);
+        prepared
+            .prepare(&scene, (&view, RenderLayers::layer(1)), ViewFog::default())
+            .unwrap();
+        assert_eq!(prepared.items.len(), 1);
+        assert_eq!(prepared.items[0].original_index, 4);
     }
 
     #[test]

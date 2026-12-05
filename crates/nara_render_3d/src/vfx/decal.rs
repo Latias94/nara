@@ -1,3 +1,4 @@
+use nara_asset::{Handle, image::ImageAsset};
 use nara_core::{Color, Vec3};
 use nara_ecs::Component;
 use nara_scene::spatial::Transform3d;
@@ -24,6 +25,7 @@ impl Default for DecalCoverage3d {
 }
 
 /// Projects a tint onto opaque and alpha-masked geometry inside a world-space box.
+/// Add [`DecalMaterial3d`] to tint a texture projected onto the same geometry.
 /// The entity's [`Transform3d`] orients and scales the box. Local XY defines the footprint,
 /// and local Z defines the projection depth. Coverage fades near the ends of the projection
 /// depth and on surfaces perpendicular to the footprint. Rotate the local XY plane to align it
@@ -56,3 +58,15 @@ impl Default for Decal3d {
         }
     }
 }
+
+/// Optional texture on a [`Decal3d`] entity. The decal's color tints the texels.
+#[derive(Clone, Copy, Debug, Default, Component)]
+pub struct DecalMaterial3d {
+    /// A resident image sampled across the projector's local XY plane. U increases with X and
+    /// V increases toward local -Y. An absent or unavailable image uses a white texel.
+    pub texture: Option<Handle<ImageAsset>>,
+}
+
+/// Suppresses decal projection onto the visible opaque or alpha-masked fragments of a mesh.
+#[derive(Clone, Copy, Debug, Default, Component)]
+pub struct NotDecalReceiver;

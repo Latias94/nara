@@ -9,11 +9,13 @@ mod fog;
 pub mod geometry;
 mod gpu;
 mod gtao;
+mod lod;
 pub mod material;
 mod model_scene;
 pub mod picking;
 mod reflection_probe;
 mod render_feature;
+mod shadow;
 mod skin;
 pub mod vfx;
 
@@ -22,10 +24,11 @@ pub use camera::{Camera3d, CameraShading3d, MsaaSamples, Projection3d};
 pub use camera_rig::SpringArmCollision3d;
 pub use camera_rig::{CameraRig3dPlugin, FlyCamera3d, OrbitCamera3d, SpringArmCamera3d};
 pub use components::*;
-pub use environment_map::{EnvironmentMap, EnvironmentMapError};
+pub use environment_map::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 pub use fog::{Fog3d, FogMode3d};
 pub use gpu::{Gpu3dPass, Render3dShared};
 pub use gtao::GtaoSettings;
+pub use lod::{LodGroup3d, LodLevel3d};
 pub use material::{Material3d, Material3dShaderError};
 pub use model_scene::{
     ModelAnimations, ModelInstance3d, ModelNode3d, ModelScene3d, ModelSceneError,
@@ -37,6 +40,7 @@ pub use reflection_probe::ReflectionProbe3d;
 pub use render_feature::{
     RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
 };
+pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
 pub use skin::{MeshSkin3d, MeshSkinError};
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
@@ -65,7 +69,9 @@ impl Plugin for Render3dPlugin {
         register_model_asset_loaders(app)?;
         model_scene::install(app)?;
         camera::install(app)?;
+        lod::install(app)?;
         vfx::install(app)?;
+        app.init_resource::<ShadowConfig3d>()?;
         let world = app.world_mut()?;
         world.init_non_send::<RenderPassRegistry>();
         world

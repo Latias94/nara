@@ -103,14 +103,18 @@ impl RayPickQuery3d<'_, '_> {
     fn occluder_distance(&self, ray: PresentedRay3d) -> Option<f32> {
         let far = ray.far_distance.unwrap_or(f32::MAX);
         #[cfg(feature = "physics")]
-        let solid = self
-            .cast_collider(ray.ray, far, PhysicsQueryFilter3d::default())
-            .map(|hit| hit.distance);
+        {
+            let solid = self
+                .cast_collider(ray.ray, far, PhysicsQueryFilter3d::default())
+                .map(|hit| hit.distance);
+            self.meshes
+                .occluder_distance(ray.ray, solid.unwrap_or(far))
+                .or(solid)
+        }
         #[cfg(not(feature = "physics"))]
-        let solid = None;
-        self.meshes
-            .occluder_distance(ray.ray, solid.unwrap_or(far))
-            .or(solid)
+        {
+            self.meshes.occluder_distance(ray.ray, far)
+        }
     }
 
     #[cfg(feature = "physics")]

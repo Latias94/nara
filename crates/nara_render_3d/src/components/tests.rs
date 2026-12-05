@@ -1,7 +1,83 @@
-use nara_asset::image::{ImageColorSpace, ImageExtent, ImageFormat};
-use nara_core::Vec3;
+use nara_asset::{
+    image::{ImageColorSpace, ImageExtent, ImageFormat},
+    model::{TextureUvSet, UvTransform2d},
+};
 
 use super::*;
+
+#[test]
+fn material_builders_validate_and_keep_the_original_asset() -> Result<(), Material3dAssetError> {
+    let original = StandardMaterial::default();
+    let color = Color::rgb(0.2, 0.5, 0.8);
+    let texture = MaterialTexture {
+        image: AssetProductRef::primary("00000000-0000-0000-0000-000000000001".parse().unwrap()),
+        sampler: Default::default(),
+        uv_set: TextureUvSet::Uv1,
+        uv_transform: UvTransform2d::IDENTITY,
+    };
+    let material = original
+        .clone()
+        .with_base_color(color)?
+        .with_metallic(0.5)?
+        .with_roughness(0.25)?
+        .with_emissive(Vec3::splat(4.0))?
+        .with_alpha_mode(MaterialAlphaMode::Blend)?
+        .with_base_color_texture(texture)?
+        .with_normal_map(texture)?
+        .with_double_sided(true)?
+        .with_unlit(true)?;
+    assert_eq!(
+        material.0.descriptor(),
+        &Material3dDescriptor {
+            base_color: color,
+            metallic: 0.5,
+            roughness: 0.25,
+            emissive: Vec3::splat(4.0),
+            alpha_mode: MaterialAlphaMode::Blend,
+            base_color_texture: Some(texture),
+            normal_texture: Some(texture),
+            double_sided: true,
+            shading_model: ShadingModel3d::Unlit,
+            ..Default::default()
+        }
+    );
+    let changed = material.with_normal_map(None)?.with_unlit(false)?;
+    assert_eq!(changed.0.descriptor().normal_texture, None);
+    assert_eq!(changed.0.descriptor().shading_model, ShadingModel3d::Pbr);
+    assert!(matches!(
+        original.clone().with_roughness(f32::NAN),
+        Err(Material3dAssetError::InvalidFactor("roughness"))
+    ));
+    assert_eq!(original.0.descriptor(), &Material3dDescriptor::default());
+    Ok(())
+}
+
+#[test]
+fn named_morph_weights_use_target_indices_and_reject_invalid_updates() {
+    let names = MorphTargetNames3d {
+        names: Vec::from(["", "Smile", "Brow", "Brow", "Jaw"].map(str::to_owned)),
+    };
+    let mut weights = MorphWeights3d {
+        weights: vec![0.25, 0.0, 0.0, 0.0],
+    };
+    assert_eq!(names.index("Smile"), Some(1));
+    assert_eq!(names.index("smile"), None);
+    assert_eq!(names.index(""), None);
+    set_weight_by_name(&mut weights, &names, "Smile", -0.5).unwrap();
+    assert!(matches!(
+        set_weight_by_name(&mut weights, &names, "Brow", 1.0),
+        Err(MorphWeightByNameError::UnknownOrAmbiguous { .. })
+    ));
+    assert_eq!(
+        set_weight_by_name(&mut weights, &names, "Jaw", 1.0),
+        Err(MorphWeightByNameError::MissingWeight { index: 4 })
+    );
+    assert_eq!(
+        set_weight_by_name(&mut weights, &names, "Smile", f32::NAN),
+        Err(MorphWeightByNameError::NonFiniteWeight)
+    );
+    assert_eq!(weights.weights, [0.25, -0.5, 0.0, 0.0]);
+}
 
 #[test]
 fn local_light_shadows_are_opt_in() {

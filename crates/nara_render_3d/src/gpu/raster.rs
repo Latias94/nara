@@ -20,6 +20,7 @@ impl DeviceData {
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
         clear: Option<&wgpu::RenderPipeline>,
+        exclusions_only: bool,
     ) -> Result<(), WgpuRenderError> {
         let batches = record.batches.opaque();
         let depth = graph.write(0)?.target;
@@ -52,7 +53,22 @@ impl DeviceData {
         pass.set_bind_group(0, &view, &[]);
         pass.set_bind_group(1, &record.data.geometry, &[]);
         for (command, batch) in self.commands.iter().zip(batches) {
-            draws += command.draw(&mut pass, record.scene, batch.instances.clone(), None);
+            if exclusions_only {
+                let slots = &record.draw_indices
+                    [batch.instances.start as usize..batch.instances.end as usize];
+                let excludes =
+                    |slot: u32| record.scene.instances.draws[slot as usize].no_decal_receiver;
+                let mut start = batch.instances.start;
+                for run in slots.chunk_by(|&a, &b| excludes(a) == excludes(b)) {
+                    let end = start + run.len() as u32;
+                    if excludes(run[0]) {
+                        draws += command.draw(&mut pass, record.scene, start..end, None);
+                    }
+                    start = end;
+                }
+            } else {
+                draws += command.draw(&mut pass, record.scene, batch.instances.clone(), None);
+            }
         }
         drop(pass);
         context.record_draw_calls(draws);
@@ -170,7 +186,7 @@ impl DeviceData {
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let lit = record.batches.needs_lighting();
         let has_csm = lit && !record.data.cascades(record.view.id).is_empty();
-        let has_atlas = lit && record.data.local_atlas.is_some();
+        let has_atlas = lit && record.data.local_atlas(record.view.id).is_some();
         let has_gtao =
             schedule::needs_gtao(record.batches, record.scene.views.get(&record.view.id));
         let csm = has_csm.then(|| graph.read(1)).transpose()?;

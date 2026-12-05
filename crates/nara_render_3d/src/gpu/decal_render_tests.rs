@@ -1,15 +1,19 @@
 use std::{f32::consts::FRAC_PI_2, sync::Arc};
 
-use nara_asset::model::{
-    Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
-    ShadingModel3d,
+use nara_asset::{
+    Assets, allocate_anonymous_handle,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    model::{
+        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
+        ShadingModel3d,
+    },
 };
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3, camera::rh::view::look_at_mat4};
 use nara_ecs::{Entity, Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-    ViewportRect, build_image_render_frame_packet,
+    RenderImage2d, RenderImagePacket, RenderLayers, RenderTarget, RenderViewId, ViewDimension,
+    ViewLoadOp, ViewportRect, build_image_render_frame_packet,
     gpu::{
         GpuContext, RenderInput, RenderReport, Renderer, WgpuImageOutput, post_process::HdrSettings,
     },
@@ -19,10 +23,10 @@ use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d
 use crate::{
     Camera3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass, Material3d, Mesh3d, MsaaSamples,
     Projection3d, StandardMaterial,
-    vfx::{Billboard3d, Decal3d, DecalCoverage3d},
+    vfx::{Billboard3d, Decal3d, DecalCoverage3d, DecalMaterial3d, NotDecalReceiver},
 };
 
-use super::readback::{read_image, wait_for_submission};
+use super::readback::{capture_pixels, read_image, wait_for_submission};
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -135,6 +139,117 @@ fn decals_project_onto_visible_opaque_depth_before_translucency() {
     assert!(
         hit[0] > receiver[0] + 10 && hit[1] < receiver[1] && hit[1] == hit[2],
         "decal at a cluster boundary: {receiver:?} -> {hit:?}"
+    );
+    probe.renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers() {
+    let mut world = World::new();
+    let layer = RenderLayers::layer(5);
+    let camera = world
+        .spawn((Camera3d::default(), RenderLayers::DEFAULT.union(layer)))
+        .id();
+    let gray = unlit(Color::rgb(0.2, 0.2, 0.2));
+    world.spawn((rect(Vec2::splat(-0.9), Vec2::splat(0.9), 0.0), gray.clone()));
+    // The left edge crosses the center of a raster pixel with two samples on each side.
+    let edge_x = -0.484375;
+    world.spawn((
+        rect(Vec2::new(edge_x, 0.40), Vec2::new(-0.26, 0.83), 0.12),
+        gray.clone(),
+        NotDecalReceiver,
+    ));
+    world.spawn((
+        rect(Vec2::splat(-0.72), Vec2::splat(-0.40), -0.12),
+        gray,
+        NotDecalReceiver,
+    ));
+
+    let texture = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+        texture,
+        ImageAsset::new(
+            ImageExtent::new(2, 2),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            [
+                [255, 0, 0, 255],
+                [0, 255, 0, 255],
+                [0, 0, 255, 255],
+                [255, 255, 255, 0],
+            ]
+            .concat(),
+        )
+        .unwrap(),
+    );
+    let material = DecalMaterial3d {
+        texture: Some(texture),
+    };
+    let decal = Decal3d {
+        half_extents: Vec3::new(0.8, 0.8, 0.35),
+        color: Color::rgb(1.0, 0.5, 1.0),
+        coverage: DecalCoverage3d::Box { feather: 0.0 },
+        order: 0,
+    };
+    world.spawn((decal, material, layer));
+    world.spawn((
+        Decal3d {
+            half_extents: Vec3::new(0.07, 0.07, 0.35),
+            color: Color::rgba(0.0, 1.0, 0.0, 0.5),
+            order: 1,
+            ..decal
+        },
+        Transform3d::from_translation(Vec3::new(-0.61, 0.61, 0.0)),
+        layer,
+    ));
+    world.spawn((
+        Decal3d {
+            half_extents: Vec3::new(0.11, 0.11, 0.35),
+            color: Color::rgba(1.0, 1.0, 1.0, 0.5),
+            order: 2,
+            ..decal
+        },
+        Transform3d::from_translation(Vec3::new(-0.53, 0.53, 0.0)),
+        material,
+        layer,
+    ));
+
+    prepare_world(&mut world);
+    let mut probe = Probe::new(
+        camera,
+        Mat4::from_translation(Vec3::Z * 2.0),
+        Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        },
+    );
+    let bare = [124, 124, 124, 255];
+    for (frame, samples) in [(1, MsaaSamples::Off), (2, MsaaSamples::X4)] {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        let (output, _) = probe.render(&world, frame);
+        let pixels = read_image(&probe.gpu, &output);
+        let at = |x, y| probe.pixel(&pixels, Vec3::new(x, y, 0.0));
+        assert_pixel_near(at(-0.70, 0.48), [255, 0, 0, 255], samples);
+        assert_pixel_near(at(0.55, 0.55), [0, 188, 0, 255], samples);
+        assert_pixel_near(at(-0.55, -0.55), [0, 0, 255, 255], samples);
+        assert_pixel_near(at(0.55, -0.55), bare, samples);
+        assert_pixel_near(at(-0.40, 0.55), bare, samples);
+        assert_pixel_near(at(-0.609375, 0.609375), [225, 137, 0, 255], samples);
+        if samples == MsaaSamples::X4 {
+            assert_pixel_near(at(edge_x, 0.72), [203, 89, 89, 255], samples);
+        }
+        capture_pixels("textured-decals", samples, probe.image.extent(), &pixels);
+    }
+
+    *world.get_mut::<RenderLayers>(camera).unwrap() = RenderLayers::DEFAULT;
+    let (output, _) = probe.render(&world, 3);
+    let pixels = read_image(&probe.gpu, &output);
+    assert_pixel_near(
+        probe.pixel(&pixels, Vec3::new(-0.70, 0.48, 0.0)),
+        bare,
+        MsaaSamples::X4,
     );
     probe.renderer.check_errors().unwrap();
 }

@@ -8,6 +8,7 @@ struct DecalView {
     viewport: vec4u,
     cluster: ClusterView,
     fog_camera: FogCamera,
+    has_excluded_depth: u32,
 }
 
 struct DecalData {
@@ -16,6 +17,7 @@ struct DecalData {
     color: vec4f,
     feather: f32,
     elliptical: u32,
+    textured: u32,
 }
 
 @group(0) @binding(0) var<uniform> decal_view: DecalView;
@@ -23,6 +25,10 @@ struct DecalData {
 @if(!DECAL_MSAA) @group(0) @binding(1) var decal_depth: texture_depth_2d;
 @group(0) @binding(2) var<storage, read> decals: array<DecalData>;
 @group(0) @binding(3) var<storage, read> decal_clusters: array<u32>;
+@if(DECAL_MSAA) @group(0) @binding(4) var excluded_depth_msaa: texture_depth_multisampled_2d;
+@if(!DECAL_MSAA) @group(0) @binding(4) var excluded_depth: texture_depth_2d;
+@group(0) @binding(5) var decal_texture: texture_2d<f32>;
+@group(0) @binding(6) var decal_sampler: sampler;
 
 struct DecalVertex {
     @builtin(position) position: vec4f,
@@ -45,6 +51,11 @@ fn depth_at(pixel: vec2i, sample: u32) -> f32 {
     }
     @if(DECAL_MSAA) return textureLoad(decal_depth_msaa, pixel, sample);
     @if(!DECAL_MSAA) return textureLoad(decal_depth, pixel, 0);
+}
+
+fn excluded_depth_at(pixel: vec2i, sample: u32) -> f32 {
+    @if(DECAL_MSAA) return textureLoad(excluded_depth_msaa, pixel, sample);
+    @if(!DECAL_MSAA) return textureLoad(excluded_depth, pixel, 0);
 }
 
 fn depth_slope_error(center: f32, neighbor: f32, outer: f32) -> f32 {
@@ -74,13 +85,10 @@ fn surface_tangent(
     }
     let step = vec2f(axis) * ndc_per_pixel * side;
     let delta = decal_view.clip_to_relative * vec4f(step, neighbor_depth - depth, 0.0);
-    // The positive perspective divisor does not change the tangent direction.
-    return unit((delta.xyz - relative * delta.w) * side, vec3f(0.0));
+    return (delta.xyz - relative * delta.w) * side;
 }
 
-fn decal_footprint(decal: DecalData, world: vec3f) -> f32 {
-    // Subtract the world-space center before scaling thin decals into local space.
-    let local = abs(decal.local_from_center * (world - decal.center.xyz));
+fn decal_footprint(decal: DecalData, local: vec3f) -> f32 {
     if !all(local <= vec3f(1.0)) {
         return 0.0;
     }
@@ -107,6 +115,9 @@ fn fs_decals(fragment: DecalVertex, @if(DECAL_MSAA) @builtin(sample_index) sampl
     if !(depth > 0.0) {
         discard;
     }
+    if decal_view.has_excluded_depth != 0u && excluded_depth_at(pixel, sample) >= depth {
+        discard;
+    }
 
     let ndc_per_pixel = vec2f(2.0, -2.0) / vec2f(decal_view.viewport.zw);
     let viewport_origin = vec2f(decal_view.viewport.xy);
@@ -129,34 +140,53 @@ fn fs_decals(fragment: DecalVertex, @if(DECAL_MSAA) @builtin(sample_index) sampl
     }
     // Lists are ordered bottom to top. Accumulate premultiplied color from the top down.
     var normal = vec3f(0.0);
+    var tangent_x = vec3f(0.0);
+    var tangent_y = vec3f(0.0);
     var result = vec4f(0.0);
     while end > start && result.a < 1.0 {
         end -= 1u;
         let decal = decals[decal_clusters[end]];
-        let footprint = decal_footprint(decal, world);
+        let inverse = decal.local_from_center;
+        // Subtract the world-space center before scaling thin decals into local space.
+        let local = inverse * (world - decal.center.xyz);
+        let footprint = decal_footprint(decal, abs(local));
         if footprint == 0.0 {
             continue;
         }
         if all(normal == vec3f(0.0)) {
-            let tangent_x = surface_tangent(pixel, vec2i(1, 0), ndc_per_pixel, relative, depth, sample);
-            let tangent_y = surface_tangent(pixel, vec2i(0, 1), ndc_per_pixel, relative, depth, sample);
-            normal = unit(cross(tangent_y, tangent_x), vec3f(0.0));
+            tangent_x = surface_tangent(pixel, vec2i(1, 0), ndc_per_pixel, relative, depth, sample);
+            tangent_y = surface_tangent(pixel, vec2i(0, 1), ndc_per_pixel, relative, depth, sample);
+            let direction_x = unit(tangent_x, vec3f(0.0));
+            let direction_y = unit(tangent_y, vec3f(0.0));
+            normal = unit(cross(direction_y, direction_x), vec3f(0.0));
             if all(normal == vec3f(0.0)) {
                 discard;
             }
         }
-        let inverse = decal.local_from_center;
         let projector = unit(vec3f(inverse[0].z, inverse[1].z, inverse[2].z), vec3f(0.0));
         let angle_fade = smoothstep(0.15, 0.45, abs(dot(normal, projector)));
-        let weight = (1.0 - result.a) * decal.color.a * footprint * angle_fade;
-        result += vec4f(decal.color.rgb * weight, weight);
+        var texel = vec4f(1.0);
+        if decal.textured != 0u {
+            let uv_scale = vec2f(0.5, -0.5);
+            let uv = local.xy * uv_scale + 0.5;
+            // Project the reconstructed surface differentials into UV space for mip selection.
+            let gradient_scale = uv_scale / homogeneous.w;
+            let dx = (inverse * tangent_x).xy * gradient_scale;
+            let dy = (inverse * tangent_y).xy * gradient_scale;
+            texel = textureSampleGrad(decal_texture, decal_sampler, uv, dx, dy);
+        }
+        let weight = (1.0 - result.a) * (decal.color.a * texel.a) * footprint * angle_fade;
+        result += vec4f(decal.color.rgb * texel.rgb * weight, weight);
     }
     if result.a == 0.0 {
         discard;
     }
     let fog_camera = decal_view.fog_camera;
     if fog_camera.settings.color_mode.w == 0.0 {
-        return result;
+        // Exposure is linear, so it can act on the premultiplied color directly.
+        let exposed = apply_fog_with(result.rgb, world, fog_camera.settings,
+            fog_camera.eye, fog_camera.forward.xyz);
+        return vec4f(exposed, result.a);
     }
     // All accumulated layers lie on the same receiver. Fog the straight composite once.
     let shaded = apply_fog_with(result.rgb / result.a, world, fog_camera.settings,

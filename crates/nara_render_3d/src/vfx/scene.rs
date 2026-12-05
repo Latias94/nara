@@ -1,15 +1,17 @@
 use std::sync::Arc;
 
 use nara_asset::{AssetProductRef, image::ImageAsset, model::MeshAsset};
-use nara_core::{Vec2, Vec3};
-use nara_ecs::World;
+use nara_core::{Quat, Vec2, Vec3};
+use nara_ecs::{EntityRef, World};
+use nara_render_core::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::resolve_image_product;
 
 use super::{
-    Billboard3d, BillboardAlignment3d, MAX_VFX_INSTANCES_PER_FRAME, ParticleEmitter3d,
-    ParticleShape3d, Trail3d, nonnegative, visible_color,
+    Billboard3d, BillboardAlignment3d, FULL_UV_RECT, MAX_VFX_INSTANCES_PER_FRAME,
+    ParticleEmitter3d, ParticleShape3d, Trail3d, VfxBlend3d, VfxBlendMode, nonnegative,
+    particle::emitter_orientation, visible_color,
 };
 
 #[derive(Default)]
@@ -21,12 +23,15 @@ pub(crate) struct VfxScene {
 pub(crate) struct VfxStyle {
     pub(crate) image: Option<ImageAsset>,
     pub(crate) mesh: Option<Arc<MeshAsset>>,
+    pub(crate) layers: RenderLayers,
+    pub(crate) blend: VfxBlendMode,
 }
 
 pub(crate) struct VfxItem {
     pub(crate) geometry: VfxGeometry,
     pub(crate) soft_depth: f32,
     pub(crate) style: usize,
+    pub(crate) uv_rect: [f32; 4],
 }
 
 pub(crate) enum VfxGeometry {
@@ -38,6 +43,7 @@ pub(crate) enum VfxGeometry {
     },
     Mesh {
         center: Vec3,
+        orientation: Quat,
         scale: f32,
         color: [f32; 4],
     },
@@ -66,35 +72,38 @@ pub(crate) struct RibbonPoint {
 }
 
 impl VfxScene {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty()
+    /// Checks the layers of effects that produced at least one captured instance.
+    pub(crate) fn has_layers(&self, layers: RenderLayers) -> bool {
+        self.styles
+            .iter()
+            .any(|style| layers.intersects(style.layers))
     }
 
     /// Builds an immutable snapshot. Planning and recording can capture the same world without
     /// advancing time, consuming bursts, or retaining obsolete texture products.
-    pub(crate) fn capture(&mut self, world: &World) {
+    pub(crate) fn capture(&mut self, world: &World, layers: RenderLayers) {
         self.items.clear();
         self.styles.clear();
-        self.capture_billboards(world);
-        self.capture_emitters(world);
-        self.capture_trails(world);
+        if layers.is_empty() {
+            return;
+        }
+        self.capture_billboards(world, layers);
+        self.capture_emitters(world, layers);
+        self.capture_trails(world, layers);
     }
 
-    fn capture_billboards(&mut self, world: &World) {
-        let Some(mut query) = world.try_query::<(
-            &Billboard3d,
-            &GlobalTransform3d,
-            Option<&InheritedVisibility>,
-        )>() else {
+    fn capture_billboards(&mut self, world: &World, layers: RenderLayers) {
+        let Some(mut query) = world.try_query::<(EntityRef, &Billboard3d, &GlobalTransform3d)>()
+        else {
             return;
         };
-        for (billboard, transform, visibility) in query.iter(world) {
+        for (entity, billboard, transform) in query.iter(world) {
             if self.items.len() == MAX_VFX_INSTANCES_PER_FRAME {
                 break;
             }
-            if !visible(visibility) {
+            let Some(entity_layers) = visible_layers(entity, layers) else {
                 continue;
-            }
+            };
             let affine = transform.affine();
             let center = transform.translation();
             let size = Vec2::new(
@@ -122,27 +131,51 @@ impl VfxScene {
                 },
                 soft_depth: nonnegative(billboard.soft_depth),
                 style: self.styles.len(),
+                uv_rect: FULL_UV_RECT,
             });
-            self.styles.push(style(world, billboard.texture, None));
+            self.styles
+                .push(style(world, billboard.texture, None, entity, entity_layers));
         }
     }
 
-    fn capture_emitters(&mut self, world: &World) {
-        let Some(mut query) =
-            world.try_query::<(&ParticleEmitter3d, Option<&InheritedVisibility>)>()
-        else {
+    fn capture_emitters(&mut self, world: &World, layers: RenderLayers) {
+        let Some(mut query) = world.try_query::<(EntityRef, &ParticleEmitter3d)>() else {
             return;
         };
-        for (emitter, visibility) in query.iter(world) {
+        for (entity, emitter) in query.iter(world) {
             if self.items.len() == MAX_VFX_INSTANCES_PER_FRAME {
                 break;
             }
-            if !visible(visibility) {
+            let Some(entity_layers) = visible_layers(entity, layers) else {
+                continue;
+            };
+            if emitter.particles().is_empty() {
                 continue;
             }
             let settings = &emitter.settings;
             let first = self.items.len();
             let soft_depth = nonnegative(settings.soft_depth);
+            let mesh = match &settings.shape {
+                ParticleShape3d::Mesh(mesh) => Some(Arc::clone(mesh)),
+                _ => None,
+            };
+            let style = style(world, settings.texture, mesh, entity, entity_layers);
+            let half_texel = style.image.as_ref().map_or(Vec2::ZERO, |image| {
+                let extent = image.extent();
+                Vec2::new(0.5 / extent.width as f32, 0.5 / extent.height as f32)
+            });
+            let local_frame = entity
+                .get::<GlobalTransform3d>()
+                .map(GlobalTransform3d::affine)
+                .filter(|affine| affine.is_finite())
+                .map(|affine| {
+                    let orientation = if style.mesh.is_some() {
+                        emitter_orientation(affine)
+                    } else {
+                        Quat::IDENTITY
+                    };
+                    (affine, orientation)
+                });
             for particle in emitter.particles() {
                 if self.items.len() == MAX_VFX_INSTANCES_PER_FRAME {
                     break;
@@ -153,10 +186,13 @@ impl VfxScene {
                 if size == 0.0 || color[3] == 0.0 {
                     continue;
                 }
-                let center = particle.position;
+                let Some((center, velocity, orientation)) = particle.world_pose(local_frame) else {
+                    continue;
+                };
                 let geometry = match &settings.shape {
                     ParticleShape3d::Mesh(_) => VfxGeometry::Mesh {
                         center,
+                        orientation,
                         scale: size,
                         color,
                     },
@@ -167,7 +203,7 @@ impl VfxScene {
                         facing: match shape {
                             ParticleShape3d::VelocityStretched { stretch_seconds } => {
                                 QuadFacing::Velocity {
-                                    velocity: particle.velocity,
+                                    velocity,
                                     stretch_seconds: nonnegative(*stretch_seconds),
                                 }
                             }
@@ -179,29 +215,26 @@ impl VfxScene {
                     geometry,
                     soft_depth,
                     style: self.styles.len(),
+                    uv_rect: flipbook_uv(emitter.flipbook, age, half_texel),
                 });
             }
             if self.items.len() != first {
-                let mesh = match &settings.shape {
-                    ParticleShape3d::Mesh(mesh) => Some(Arc::clone(mesh)),
-                    _ => None,
-                };
-                self.styles.push(style(world, settings.texture, mesh));
+                self.styles.push(style);
             }
         }
     }
 
-    fn capture_trails(&mut self, world: &World) {
-        let Some(mut query) = world.try_query::<(&Trail3d, Option<&InheritedVisibility>)>() else {
+    fn capture_trails(&mut self, world: &World, layers: RenderLayers) {
+        let Some(mut query) = world.try_query::<(EntityRef, &Trail3d)>() else {
             return;
         };
-        for (trail, visibility) in query.iter(world) {
+        for (entity, trail) in query.iter(world) {
             if self.items.len() == MAX_VFX_INSTANCES_PER_FRAME {
                 break;
             }
-            if !visible(visibility) {
+            let Some(entity_layers) = visible_layers(entity, layers) else {
                 continue;
-            }
+            };
             let first = self.items.len();
             let soft_depth = nonnegative(trail.settings.soft_depth);
             let lifetime = nonnegative(trail.settings.lifetime);
@@ -227,17 +260,30 @@ impl VfxScene {
                     geometry: VfxGeometry::Ribbon { start, end },
                     soft_depth,
                     style: self.styles.len(),
+                    uv_rect: FULL_UV_RECT,
                 });
             }
             if self.items.len() != first {
-                self.styles.push(style(world, trail.settings.texture, None));
+                self.styles.push(style(
+                    world,
+                    trail.settings.texture,
+                    None,
+                    entity,
+                    entity_layers,
+                ));
             }
         }
     }
 }
 
-fn visible(visibility: Option<&InheritedVisibility>) -> bool {
-    visibility.is_none_or(|visibility| visibility.get())
+fn visible_layers(entity: EntityRef<'_>, active_layers: RenderLayers) -> Option<RenderLayers> {
+    // Read optional components through EntityRef so capture works before they are registered.
+    let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
+    (active_layers.intersects(layers)
+        && entity
+            .get::<InheritedVisibility>()
+            .is_none_or(|visibility| visibility.get()))
+    .then_some(layers)
 }
 
 fn scaled_length(axis: Vec3, length: f32) -> f32 {
@@ -248,13 +294,39 @@ fn style(
     world: &World,
     texture: Option<AssetProductRef>,
     mesh: Option<Arc<MeshAsset>>,
+    entity: EntityRef<'_>,
+    layers: RenderLayers,
 ) -> VfxStyle {
     VfxStyle {
         image: texture
             .and_then(|reference| resolve_image_product(world, reference))
             .cloned(),
         mesh,
+        layers,
+        blend: entity.get::<VfxBlend3d>().copied().unwrap_or_default().0,
     }
+}
+
+fn flipbook_uv(grid: Option<(u32, u32)>, age: f32, half_texel: Vec2) -> [f32; 4] {
+    let Some((columns, rows)) = grid.filter(|&(columns, rows)| columns != 0 && rows != 0) else {
+        return FULL_UV_RECT;
+    };
+    let frames = u64::from(columns) * u64::from(rows);
+    let frame = ((f64::from(age) * frames as f64) as u64).min(frames - 1);
+    let column = (frame % u64::from(columns)) as f32;
+    let row = (frame / u64::from(columns)) as f32;
+    let cell = Vec2::new(1.0 / columns as f32, 1.0 / rows as f32);
+    // Keep linear sampling inside each tile at the base mip level.
+    let mut inset = half_texel.min(cell * 0.5);
+    if columns == 1 {
+        inset.x = 0.0;
+    }
+    if rows == 1 {
+        inset.y = 0.0;
+    }
+    let offset = Vec2::new(column, row) * cell + inset;
+    let scale = cell - 2.0 * inset;
+    [offset.x, offset.y, scale.x, scale.y]
 }
 
 fn ribbon_point(trail: &Trail3d, index: usize, lifetime: f32) -> RibbonPoint {

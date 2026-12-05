@@ -19,8 +19,8 @@ use nara_scene::spatial::{
 };
 
 use crate::{
-    DirectionalLight, EnvironmentMap, Fog3d, FogMode3d, Gpu3dPass, Material3d, Mesh3d, PointLight,
-    Projection3d, StandardMaterial, geometry,
+    Camera3d, DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Fog3d, FogMode3d, Gpu3dPass,
+    Material3d, Mesh3d, PointLight, Projection3d, StandardMaterial, geometry,
     gpu::{
         readback::{read_image, wait_for_submission},
         schedule::{ATLAS, IBL_BAKE, OPAQUE, TRANSPARENT},
@@ -363,6 +363,102 @@ fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
             "{radiance}"
         );
     }
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn environment_settings_rotate_and_scale_the_sky_and_mirror_without_rebaking() {
+    let mut world = World::new();
+    world.insert_resource(HdrSettings::default());
+    let faces = [
+        [0.0; 3],
+        [0.0; 3],
+        [0.0; 3],
+        [0.0; 3],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let camera = world
+        .spawn((
+            Camera3d::default(),
+            EnvironmentMap::cubemap(4, faces.map(|color| vec![color; 16])).unwrap(),
+        ))
+        .id();
+    world.spawn((
+        Mesh3d(geometry::quad(Vec2::splat(1.0)).unwrap()),
+        StandardMaterial(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                metallic: 1.0,
+                roughness: 0.05,
+                ..Default::default()
+            })
+            .unwrap(),
+        )),
+    ));
+    let extent = Extent2d::new(32, 32).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        order: 0,
+        viewport,
+        mapping: Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        }
+        .view_mapping(Mat4::from_translation(Vec3::Z * 2.0), viewport)
+        .unwrap()
+        .into(),
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut render = |world: &World, frame| {
+        let packet = build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap();
+        let input = RenderInput::capture(world, packet);
+        let (output, report) = renderer.render_to_image(world, &input).unwrap();
+        if frame > 1 {
+            assert_eq!(report.work.issued_texture_write_calls, 0);
+        }
+        let pixels = read_image(&gpu, &output);
+        [pixels[0], pixels[16 * 32 + 16]]
+    };
+    let [sky, mirror] = render(&world, 1);
+    assert!(sky[2] > 200 && sky[0] < 10, "{sky:?}");
+    assert!(mirror[0] > 200 && mirror[2] < 10, "{mirror:?}");
+
+    world.entity_mut(camera).insert(EnvironmentSettings3d {
+        intensity: 0.25,
+        rotation_y: std::f32::consts::PI,
+    });
+    let [sky, mirror] = render(&world, 2);
+    assert!((100..170).contains(&sky[0]) && sky[2] < 10, "{sky:?}");
+    assert!(
+        (100..170).contains(&mirror[2]) && mirror[0] < 10,
+        "{mirror:?}"
+    );
+
+    world
+        .entity_mut(camera)
+        .insert(Camera3d::default().with_exposure(2.0));
+    let [sky, mirror] = render(&world, 3);
+    assert!(sky[0] > 200 && mirror[2] > 200, "{sky:?} {mirror:?}");
     renderer.check_errors().unwrap();
 }
 

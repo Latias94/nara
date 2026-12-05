@@ -22,6 +22,8 @@ struct VfxInstance {
     @location(11) end_side_v: vec4<f32>,
     @location(12) start_color: vec4<f32>,
     @location(13) end_color: vec4<f32>,
+    @location(14) uv_rect: vec4<f32>,
+    @location(15) orientation: vec4<f32>,
 }
 
 struct VfxMeshVertex {
@@ -43,6 +45,10 @@ fn vfx_vertex(world: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, softness: f32) 
     return VfxFragment(vfx_view.world_to_clip * vec4<f32>(world, 1.0), uv, color, world, softness);
 }
 
+fn vfx_uv(uv: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
+    return rect.xy + uv * rect.zw;
+}
+
 // Billboards, particle quads, and ribbon segments share these two edge rows.
 // Adjacent ribbon instances receive identical positions at their shared edge.
 @vertex fn vs_vfx_quad(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxFragment {
@@ -56,12 +62,18 @@ fn vfx_vertex(world: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, softness: f32) 
     let side = select(instance.start_side_v, instance.end_side_v, last);
     let color = select(instance.start_color, instance.end_color, last);
     let world = center + (corner.x * 2.0 - 1.0) * side.xyz;
-    return vfx_vertex(world, vec2<f32>(corner.x, side.w), color, instance.start_softness.w);
+    let uv = vfx_uv(vec2<f32>(corner.x, side.w), instance.uv_rect);
+    return vfx_vertex(world, uv, color, instance.start_softness.w);
 }
 
 @vertex fn vs_vfx_mesh(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxFragment {
-    let world = instance.start_softness.xyz + vertex.position * instance.end_scale.w;
-    return vfx_vertex(world, vertex.uv, vertex.color * instance.start_color, instance.start_softness.w);
+    let offset = vertex.position * instance.end_scale.w;
+    let orientation = instance.orientation;
+    let twice_cross = 2.0 * cross(orientation.xyz, offset);
+    let rotated = offset + orientation.w * twice_cross + cross(orientation.xyz, twice_cross);
+    let world = instance.start_softness.xyz + rotated;
+    let uv = vfx_uv(vertex.uv, instance.uv_rect);
+    return vfx_vertex(world, uv, vertex.color * instance.start_color, instance.start_softness.w);
 }
 
 @fragment fn fs_vfx(fragment: VfxFragment, @if(VFX_MSAA) @builtin(sample_index) sample: u32) -> @location(0) vec4<f32> {

@@ -1,16 +1,20 @@
-use std::{sync::Arc, time::Duration};
+use std::{f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
 
 use nara_app::App;
-use nara_asset::model::{
-    Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
-    ShadingModel3d,
+use nara_asset::{
+    AssetProductRef, AssetServer, Assets,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    model::{
+        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
+        ShadingModel3d,
+    },
 };
-use nara_core::{Color, Mat4, Vec2, Vec3};
+use nara_core::{Color, Mat4, Quat, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-    ViewportRect, build_image_render_frame_packet,
+    RenderImage2d, RenderImagePacket, RenderLayers, RenderTarget, RenderViewId, ViewDimension,
+    ViewLoadOp, ViewportRect, build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
 };
 use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
@@ -19,11 +23,11 @@ use crate::{
     Camera3d, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d, StandardMaterial,
     vfx::{
         self, Billboard3d, BillboardAlignment3d, LifetimeCurve, ParticleEmitter3d,
-        ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d,
+        ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d, VfxBlend3d, VfxBlendMode,
     },
 };
 
-use super::super::readback::read_image;
+use super::super::readback::{capture_pixels, read_image};
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -174,6 +178,194 @@ fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
         assert_eq!(pixels[16 * 64 + 41], [255, 0, 0, 255], "{samples:?}");
     }
     renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn layered_vfx_composites_additive_batches_and_renders_rotated_meshes_and_flipbook_frames() {
+    let mut app = App::new();
+    app.add_plugin(Spatial3dPlugin).unwrap();
+    vfx::install(&mut app).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(HdrSettings::default());
+    let layer = RenderLayers::layer(3);
+    let main = world.spawn(Camera3d::default()).id();
+    let effects = world.spawn((Camera3d::default(), layer)).id();
+    let additive = add_layered_effects(world, layer);
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .unwrap();
+    let extent = Extent2d::new(128, 32).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let target = RenderFrameTarget::Image(image);
+    let mut views = ExtractedViews::default();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 2.0,
+        near: 0.1,
+        far: 10.0,
+    };
+    for (order, camera_entity, load) in [
+        (0, main, ViewLoadOp::Clear(Color::TRANSPARENT)),
+        (1, effects, ViewLoadOp::Load),
+    ] {
+        let viewport = ViewportRect::new(order as u32 * 64, 0, 64, 32).unwrap();
+        views.push(ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity,
+            target: RenderTarget::Image(image.image()),
+            viewport,
+            mapping: projection
+                .view_mapping(Mat4::IDENTITY, viewport)
+                .unwrap()
+                .into(),
+            order,
+            load,
+        });
+    }
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let render = |renderer: &mut Renderer, world: &World, frame| {
+        let packet = build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap();
+        let input = RenderInput::capture(world, packet);
+        renderer.render_to_image(world, &input).unwrap()
+    };
+
+    let (output, report) = render(&mut renderer, app.world(), 0);
+    assert_eq!(report.world_instances(target), 6);
+    let pixels = read_image(&gpu, &output);
+    let pixel = |x: usize, y: usize| pixels[y * 128 + x];
+    let transparent = [0; 4];
+    let mixed = pixel(12, 16);
+    assert!(
+        mixed[0].abs_diff(137) <= 2
+            && mixed[1].abs_diff(137) <= 2
+            && mixed[2].abs_diff(188) <= 2
+            && mixed[3].abs_diff(219) <= 2,
+        "expected linear RGB (0.25, 0.25, 0.5) after the alpha and additive batches: {mixed:?}"
+    );
+    assert_eq!(pixel(32, 10), [255, 255, 0, 255], "rotated mesh");
+    assert_eq!(pixel(37, 16), transparent, "unrotated mesh extent");
+    assert_eq!(
+        pixel(76, 16),
+        transparent,
+        "billboards excluded from layer 3"
+    );
+    assert_eq!(pixel(96, 10), transparent, "mesh excluded from layer 3");
+    assert_eq!(pixel(52, 16), transparent, "flipbook excluded from layer 0");
+    assert_eq!(pixel(119, 16), [255, 0, 0, 255], "first flipbook frame");
+    capture_pixels("layered-additive-vfx", MsaaSamples::Off, extent, &pixels);
+    drop(output);
+
+    for entity in additive {
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .remove::<VfxBlend3d>();
+    }
+    let (output, alpha_report) = render(&mut renderer, app.world(), 1);
+    assert_eq!(alpha_report.world_instances(target), 6);
+    assert_eq!(
+        report.draw_calls(target),
+        alpha_report.draw_calls(target) + 2
+    );
+    drop(output);
+
+    for _ in 0..5 {
+        app.update_with_delta(Duration::from_millis(250)).unwrap();
+    }
+    let (output, _) = render(&mut renderer, app.world(), 2);
+    let pixels = read_image(&gpu, &output);
+    assert_eq!(
+        pixels[16 * 128 + 113],
+        [0, 0, 255, 255],
+        "second flipbook frame"
+    );
+    capture_pixels("vfx-flipbook-next", MsaaSamples::Off, extent, &pixels);
+    renderer.check_errors().unwrap();
+}
+
+fn add_layered_effects(world: &mut World, layer: RenderLayers) -> [Entity; 2] {
+    let mut billboard = |z, color| {
+        world
+            .spawn((
+                Billboard3d {
+                    size: Vec2::splat(0.6),
+                    color,
+                    ..Default::default()
+                },
+                Transform3d::from_xyz(-1.25, 0.0, z),
+            ))
+            .id()
+    };
+    billboard(-3.0, Color::rgba(1.0, 0.0, 0.0, 0.5));
+    let additive = [
+        billboard(-2.8, Color::rgba(0.0, 1.0, 0.0, 0.25)),
+        billboard(-2.7, Color::rgba(0.0, 1.0, 0.0, 0.25)),
+    ];
+    billboard(-2.5, Color::rgba(0.0, 0.0, 1.0, 0.5));
+    for entity in additive {
+        world
+            .entity_mut(entity)
+            .insert(VfxBlend3d(VfxBlendMode::Additive));
+    }
+
+    let mut mesh_particle = ParticleEmitter3d::new(ParticleSettings3d {
+        shape: ParticleShape3d::Mesh(rectangle(
+            Vec2::new(-0.45, -0.12),
+            Vec2::new(0.45, 0.12),
+            0.0,
+        )),
+        rate: 0.0,
+        size: LifetimeCurve::constant(1.0),
+        color: LifetimeCurve::constant(Color::rgb(1.0, 1.0, 0.0)),
+        ..Default::default()
+    });
+    mesh_particle.burst(1);
+    world.spawn((
+        mesh_particle,
+        Transform3d::from_xyz(0.0, 0.0, -2.0).with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
+    ));
+
+    let atlas = AssetProductRef::from_bytes([3; 32]).unwrap();
+    let handle = world
+        .get_resource_or_init::<AssetServer>()
+        .reserve_product::<ImageAsset>(atlas)
+        .unwrap();
+    let pixels = vec![255, 0, 0, 255, 0, 0, 255, 255];
+    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+        handle,
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            pixels,
+        )
+        .unwrap(),
+    );
+    let mut flipbook = ParticleEmitter3d::new(ParticleSettings3d {
+        rate: 0.0,
+        lifetime: 2.0,
+        velocity: Vec3::ZERO,
+        velocity_spread: Vec3::ZERO,
+        size: LifetimeCurve::constant(0.6),
+        color: LifetimeCurve::constant(Color::WHITE),
+        texture: Some(atlas),
+        ..Default::default()
+    });
+    flipbook.flipbook = Some((2, 1));
+    flipbook.burst(1);
+    world.spawn((flipbook, Transform3d::from_xyz(1.25, 0.0, -2.0), layer));
+    additive
 }
 
 fn add_effects(world: &mut World) -> [Entity; 7] {

@@ -1,16 +1,20 @@
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
+use nara_asset::{
+    Assets,
+    image::{ImageAsset, ImageContentHash, SamplerDescriptor},
+};
 use nara_core::{BoundingSphere, Mat3, Mat4};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
-    ExtractedView,
+    ExtractedView, RenderLayers,
     gpu::{RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError},
     shader::builtin::{DECALS, DECALS_MSAA},
 };
 use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
 
-use crate::vfx::{Decal3d, DecalCoverage3d};
+use crate::vfx::{Decal3d, DecalCoverage3d, DecalMaterial3d};
 
 use super::{
     clusters::{ClusterGrid, ClusterLists, ClusterView},
@@ -26,11 +30,15 @@ const CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D decal upload");
 #[derive(Default)]
 pub(super) struct DecalScene {
     items: Vec<Decal>,
-    frusta: Vec<Frustum>,
+    frusta: Vec<(RenderLayers, Frustum)>,
 }
 
 impl DecalScene {
-    pub(super) fn capture(&mut self, world: &World, frusta: impl Iterator<Item = Frustum>) {
+    pub(super) fn capture(
+        &mut self,
+        world: &World,
+        frusta: impl Iterator<Item = (RenderLayers, Frustum)>,
+    ) {
         self.items.clear();
         self.frusta.clear();
         self.frusta.extend(frusta);
@@ -42,14 +50,25 @@ impl DecalScene {
         else {
             return;
         };
+        let images = world.get_resource::<Assets<ImageAsset>>();
         for (entity, decal, transform, visibility) in query.iter(world) {
-            if visibility.get()
-                && let Some(projector) = Decal::new(entity, *decal, transform.matrix())
+            if !visibility.get() {
+                continue;
+            }
+            let layers = world
+                .get::<RenderLayers>(entity)
+                .copied()
+                .unwrap_or_default();
+            if let Some(mut projector) = Decal::new(entity, *decal, transform.matrix(), layers)
                 && self
                     .frusta
                     .iter()
-                    .any(|frustum| frustum.intersects_sphere(projector.bounds))
+                    .any(|(layers, frustum)| projector.in_view(*layers, frustum))
             {
+                projector.image = images
+                    .zip(world.get::<DecalMaterial3d>(entity))
+                    .and_then(|(images, material)| images.get(material.texture?))
+                    .cloned();
                 self.items.push(projector);
             }
         }
@@ -61,8 +80,10 @@ impl DecalScene {
         self.items.sort_unstable_by_key(|decal| decal.order);
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.items.is_empty()
+    pub(super) fn has_for_view(&self, layers: RenderLayers, frustum: &Frustum) -> bool {
+        self.items
+            .iter()
+            .any(|decal| decal.in_view(layers, frustum))
     }
 }
 
@@ -70,10 +91,12 @@ struct Decal {
     data: DecalData,
     bounds: BoundingSphere,
     order: (i32, u64),
+    layers: RenderLayers,
+    image: Option<ImageAsset>,
 }
 
 impl Decal {
-    fn new(entity: Entity, decal: Decal3d, transform: Mat4) -> Option<Self> {
+    fn new(entity: Entity, decal: Decal3d, transform: Mat4, layers: RenderLayers) -> Option<Self> {
         let (elliptical, feather) = match decal.coverage {
             DecalCoverage3d::Box { feather } => (0, feather),
             DecalCoverage3d::Ellipse { feather } => (1, feather),
@@ -120,11 +143,22 @@ impl Decal {
                 color: [r.max(0.0), g.max(0.0), b.max(0.0), a.min(1.0)],
                 feather: feather.clamp(0.0, 1.0),
                 elliptical,
-                _padding: [0; 2],
+                textured: 0,
+                _padding: 0,
             },
             bounds,
             order: (decal.order, entity.to_bits()),
+            layers,
+            image: None,
         })
+    }
+
+    fn in_view(&self, layers: RenderLayers, frustum: &Frustum) -> bool {
+        layers.intersects(self.layers) && frustum.intersects_sphere(self.bounds)
+    }
+
+    fn image_hash(&self) -> Option<ImageContentHash> {
+        self.image.as_ref().map(ImageAsset::content_hash)
     }
 }
 
@@ -136,7 +170,8 @@ struct DecalData {
     color: [f32; 4],
     feather: f32,
     elliptical: u32,
-    _padding: [u32; 2],
+    textured: u32,
+    _padding: u32,
 }
 
 #[repr(C)]
@@ -146,10 +181,14 @@ struct DecalView {
     viewport: [u32; 4],
     cluster: ClusterView,
     fog_camera: FogCamera,
+    has_excluded_depth: u32,
+    _padding: [u32; 3],
 }
 
 pub(super) struct DecalTargets<'a> {
     pub(super) depth: RenderTargetView<'a>,
+    /// Reverse-Z depth of excluded opaque and masked fragments, at scene depth's sample count.
+    pub(super) excluded: Option<RenderTargetView<'a>>,
     pub(super) color: RenderTargetView<'a>,
     pub(super) resolve: Option<RenderTargetView<'a>>,
 }
@@ -160,6 +199,7 @@ pub(super) struct GpuDecals {
     data: Vec<DecalData>,
     clusters: ClusterLists,
     bytes: Vec<u8>,
+    runs: Vec<DecalRun>,
 }
 
 impl GpuDecals {
@@ -168,23 +208,30 @@ impl GpuDecals {
     }
 
     /// Loads scene color and reconstructs the projection at the matching depth sample.
-    /// The last multisampled color writer may also resolve to the graph's scene color.
+    /// All texture runs share a render pass and its optional MSAA resolve.
     pub(super) fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
         scene: &DecalScene,
-        view: &ExtractedView,
+        (view, layers): (&ExtractedView, RenderLayers),
         fog: ViewFog,
         targets: DecalTargets<'_>,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
+        let samples = validate_targets(view, &targets)?;
         let DecalTargets {
             depth,
+            excluded,
             color,
             resolve,
         } = targets;
-        let samples = validate_targets(view, depth, color, resolve)?;
-        let layout = self.prepare(scene, view, fog, &context.device.limits())?;
+        let layout = self.prepare(
+            scene,
+            (view, layers),
+            fog,
+            excluded.is_some(),
+            &context.device.limits(),
+        )?;
         let Some(layout) = layout else {
             // A view can cull every projector and still be the final multisampled writer.
             if resolve.is_some() {
@@ -209,43 +256,64 @@ impl GpuDecals {
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
             &self.bytes,
         )?;
-        let group = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(LABEL),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    buffer_entry(0, &buffer, layout.view),
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(depth.view),
-                    },
-                    buffer_entry(2, &buffer, layout.decals),
-                    buffer_entry(3, &buffer, layout.clusters),
-                ],
-            });
+        let bind_group_layout = pipeline.get_bind_group_layout(0);
+        let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
+        let excluded_depth = excluded.unwrap_or(depth).view;
+        let mut groups = Vec::new();
+        groups
+            .try_reserve_exact(self.runs.len())
+            .map_err(|_| CAPACITY)?;
+        for run in &self.runs {
+            let image = match &scene.items[run.texture_source].image {
+                Some(image) => context.sampled_image(image)?,
+                None => context.white_image()?,
+            };
+            let group = context
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(LABEL),
+                    layout: &bind_group_layout,
+                    entries: &[
+                        buffer_entry(0, &buffer, &layout.view),
+                        texture_entry(1, depth.view),
+                        buffer_entry(2, &buffer, &layout.decals),
+                        buffer_entry(3, &buffer, &run.clusters),
+                        texture_entry(4, excluded_depth),
+                        texture_entry(5, &image),
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                    ],
+                });
+            groups.push(group);
+        }
         {
             let mut pass = begin_pass(context.encoder, color, resolve);
             set_viewport(&mut pass, view.viewport);
             pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.draw(0..3, 0..1);
+            for group in &groups {
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         context.record_world_instances(self.data.len());
-        context.record_draw_calls(1);
+        context.record_draw_calls(groups.len());
         Ok(())
     }
 
     fn prepare(
         &mut self,
         scene: &DecalScene,
-        view: &ExtractedView,
+        (view, layers): (&ExtractedView, RenderLayers),
         fog: ViewFog,
+        has_excluded_depth: bool,
         limits: &wgpu::Limits,
     ) -> Result<Option<UploadLayout>, WgpuRenderError> {
         self.data.clear();
         self.bytes.clear();
-        if scene.is_empty() {
+        self.runs.clear();
+        if scene.items.is_empty() {
             return Ok(None);
         }
         let camera =
@@ -256,18 +324,17 @@ impl GpuDecals {
                 ))?;
         let viewport = view.viewport;
         let grid = ClusterGrid::new(camera, viewport);
-        let data = &mut self.data;
-        data.try_reserve(scene.items.len()).map_err(|_| CAPACITY)?;
-        let entries = scene.items.iter().filter_map(|decal| {
-            let span = grid.sphere(decal.bounds.center(), decal.bounds.radius())?;
-            let index = data.len() as u32;
-            data.push(decal.data);
-            Some((index, span))
-        });
-        let words = self
-            .clusters
-            .pack(entries, limits.max_storage_buffer_binding_size)?;
-        if data.is_empty() {
+        let mut visible = scene
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, decal)| layers.intersects(decal.layers))
+            .filter_map(|(index, decal)| {
+                let span = grid.sphere(decal.bounds.center(), decal.bounds.radius())?;
+                Some((index, span))
+            })
+            .peekable();
+        if visible.peek().is_none() {
             return Ok(None);
         }
         let fog_camera = FogCamera::new(camera, fog);
@@ -283,59 +350,93 @@ impl GpuDecals {
             ],
             cluster: grid.view,
             fog_camera,
+            has_excluded_depth: u32::from(has_excluded_depth),
+            _padding: [0; 3],
         };
-        let storage = bytemuck::cast_slice(data);
-        let clusters = bytemuck::cast_slice(words);
-        let layout = UploadLayout::new(storage.len(), clusters.len(), limits)?;
+        let uniform = bytemuck::bytes_of(&uniform);
+        if uniform.len() as u64 > limits.max_uniform_buffer_binding_size {
+            return Err(CAPACITY);
+        }
         self.bytes
-            .try_reserve(layout.clusters.end)
+            .try_reserve(uniform.len())
             .map_err(|_| CAPACITY)?;
-        self.bytes.extend_from_slice(bytemuck::bytes_of(&uniform));
-        self.bytes.resize(layout.decals.start, 0);
-        self.bytes.extend_from_slice(storage);
-        self.bytes.resize(layout.clusters.start, 0);
-        self.bytes.extend_from_slice(clusters);
-        Ok(Some(layout))
+        self.bytes.extend_from_slice(uniform);
+        let data = &mut self.data;
+        data.try_reserve(scene.items.len()).map_err(|_| CAPACITY)?;
+        self.runs
+            .try_reserve(scene.items.len())
+            .map_err(|_| CAPACITY)?;
+        // Draw the runs bottom to top. Group only adjacent textures in the visible list so each
+        // cluster retains its composition order, including repeated textures in later runs.
+        while let Some(&(texture_source, _)) = visible.peek() {
+            let texture = scene.items[texture_source].image_hash();
+            let entries = std::iter::from_fn(|| {
+                let &(index, _) = visible.peek()?;
+                let decal = &scene.items[index];
+                if decal.image_hash() != texture {
+                    return None;
+                }
+                let (_, span) = visible.next()?;
+                let index = data.len() as u32;
+                data.push(DecalData {
+                    textured: u32::from(texture.is_some()),
+                    ..decal.data
+                });
+                Some((index, span))
+            });
+            let words = self
+                .clusters
+                .pack(entries, limits.max_storage_buffer_binding_size)?;
+            let clusters = append_storage(&mut self.bytes, bytemuck::cast_slice(words), limits)?;
+            self.runs.push(DecalRun {
+                texture_source,
+                clusters,
+            });
+        }
+        let decals = append_storage(&mut self.bytes, bytemuck::cast_slice(data), limits)?;
+        Ok(Some(UploadLayout {
+            view: 0..uniform.len(),
+            decals,
+        }))
     }
 }
 
 struct UploadLayout {
     view: Range<usize>,
     decals: Range<usize>,
+}
+
+struct DecalRun {
+    texture_source: usize,
     clusters: Range<usize>,
 }
 
-impl UploadLayout {
-    fn new(decals: usize, clusters: usize, limits: &wgpu::Limits) -> Result<Self, WgpuRenderError> {
-        let alignment = limits.min_storage_buffer_offset_alignment as usize;
-        let uniform = size_of::<DecalView>();
-        let decals_start = uniform
-            .checked_next_multiple_of(alignment)
-            .ok_or(CAPACITY)?;
-        let decals_end = decals_start.checked_add(decals).ok_or(CAPACITY)?;
-        let clusters_start = decals_end
-            .checked_next_multiple_of(alignment)
-            .ok_or(CAPACITY)?;
-        let end = clusters_start.checked_add(clusters).ok_or(CAPACITY)?;
-        if uniform as u64 > limits.max_uniform_buffer_binding_size
-            || decals.max(clusters) as u64 > limits.max_storage_buffer_binding_size
-            || end as u64 > limits.max_buffer_size
-        {
-            return Err(CAPACITY);
-        }
-        Ok(Self {
-            view: 0..uniform,
-            decals: decals_start..decals_end,
-            clusters: clusters_start..end,
-        })
+fn append_storage(
+    bytes: &mut Vec<u8>,
+    storage: &[u8],
+    limits: &wgpu::Limits,
+) -> Result<Range<usize>, WgpuRenderError> {
+    let start = bytes
+        .len()
+        .checked_next_multiple_of(limits.min_storage_buffer_offset_alignment as usize)
+        .ok_or(CAPACITY)?;
+    let end = start.checked_add(storage.len()).ok_or(CAPACITY)?;
+    if storage.len() as u64 > limits.max_storage_buffer_binding_size
+        || end as u64 > limits.max_buffer_size
+    {
+        return Err(CAPACITY);
     }
+    bytes.try_reserve(end - bytes.len()).map_err(|_| CAPACITY)?;
+    bytes.resize(start, 0);
+    bytes.extend_from_slice(storage);
+    Ok(start..end)
 }
 
-fn buffer_entry(
+fn buffer_entry<'a>(
     binding: u32,
-    buffer: &wgpu::Buffer,
-    range: Range<usize>,
-) -> wgpu::BindGroupEntry<'_> {
+    buffer: &'a wgpu::Buffer,
+    range: &Range<usize>,
+) -> wgpu::BindGroupEntry<'a> {
     wgpu::BindGroupEntry {
         binding,
         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -346,24 +447,33 @@ fn buffer_entry(
     }
 }
 
+fn texture_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    }
+}
+
 fn validate_targets(
     view: &ExtractedView,
-    depth: RenderTargetView<'_>,
-    color: RenderTargetView<'_>,
-    resolve: Option<RenderTargetView<'_>>,
+    targets: &DecalTargets<'_>,
 ) -> Result<u32, WgpuRenderError> {
+    let color = targets.color;
     validate_viewport(view.viewport, color.extent)?;
     let samples = color.view.texture().sample_count();
-    if depth.extent != color.extent
-        || depth.format != DEPTH_FORMAT
-        || depth.view.texture().sample_count() != samples
-        || !depth
-            .view
-            .texture()
-            .usage()
-            .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+    let matching_depth = |depth: RenderTargetView<'_>| {
+        let texture = depth.view.texture();
+        depth.extent == color.extent
+            && depth.format == DEPTH_FORMAT
+            && texture.sample_count() == samples
+            && texture
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+    };
+    if !matching_depth(targets.depth)
+        || targets.excluded.is_some_and(|depth| !matching_depth(depth))
         || !matches!(samples, 1 | 4)
-        || resolve.is_some_and(|resolve| {
+        || targets.resolve.is_some_and(|resolve| {
             samples != 4
                 || resolve.format != color.format
                 || resolve.extent != color.extent

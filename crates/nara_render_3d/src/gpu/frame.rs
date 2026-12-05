@@ -1,4 +1,4 @@
-use std::{collections::HashMap, mem::size_of, num::NonZeroU64, sync::Weak};
+use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range, sync::Weak};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
@@ -17,11 +17,12 @@ use super::{
     clusters::{ClusterGrid, ClusterLists},
     ibl::IblBindings,
     instances::{DrawData, InstanceTable},
-    local_shadows::{AtlasLayout, MAX_TILES, TileData},
+    lighting::{LightData, ViewLights},
+    local_shadows::{AtlasLayout, LocalShadows, MAX_TILES, TileData},
     material::{ImageBindings, SurfaceData},
     pipeline::Pipelines,
     reflections::Probe,
-    scene::{LightData, Scene},
+    scene::Scene,
     shadows::{self, CASCADE_COUNT},
 };
 
@@ -187,10 +188,6 @@ impl GeometryBindings {
 pub(super) struct FrameData {
     buffer: wgpu::Buffer,
     views: HashMap<RenderViewId, ViewBindings>,
-    lights: Binding,
-    local_shadow_tiles: Binding,
-    pub(super) local_atlas: Option<AtlasLayout>,
-    local_tile_count: usize,
     parameters: Vec<Option<wgpu::BindGroup>>,
     shadow_views: Vec<ShadowCamera>,
     pub(super) shadow_camera: Option<wgpu::BindGroup>,
@@ -201,6 +198,14 @@ struct ViewBindings {
     main: Binding,
     cluster_words: Binding,
     first_cascade: Option<usize>,
+    lighting: LightBindings,
+}
+
+#[derive(Clone)]
+struct LightBindings {
+    data: Binding,
+    tiles: Binding,
+    atlas: Option<(AtlasLayout, Range<usize>)>,
 }
 
 pub(super) struct ShadowCamera {
@@ -253,33 +258,12 @@ impl FrameData {
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment as usize;
         let storage_alignment = limits.min_storage_buffer_offset_alignment as usize;
         let environments = scene.environments(context.device);
-        let local_lights = &scene.lights[scene.directional_count..];
         let empty_clusters = append(bytes, bytemuck::bytes_of(&0u32), storage_alignment)?;
-        let local_atlas = if view_draws.needs_lighting() {
-            AtlasLayout::for_scene(scene, context.device)?
-        } else {
-            None
-        };
+        let empty_tiles = append_storage(bytes, bytemuck::bytes_of(&TileData::zeroed()), &limits)?;
+        let max_dimension = limits.max_texture_dimension_2d;
+        let shared_atlas = view_draws.shared_atlas_owner(scene, max_dimension);
+        let mut lighting_cache = HashMap::new();
         let mut shadow_views = Vec::new();
-        let mut tiles = [TileData::zeroed(); MAX_TILES as usize];
-        if let Some(atlas) = local_atlas {
-            shadow_views
-                .try_reserve_exact(scene.local_shadow_tile_count as usize)
-                .map_err(|_| WgpuRenderError::Capacity("3D local shadow cameras"))?;
-            for light in scene.lights.iter().filter_map(LightData::local_shadow) {
-                for matrix in light.projections()? {
-                    let index = shadow_views.len();
-                    tiles[index] = TileData::new(matrix, atlas.tile(index as u32));
-                    shadow_views.push(ShadowCamera::append(
-                        bytes,
-                        matrix,
-                        uniform_alignment,
-                        "3D local shadow requires a valid light frustum",
-                    )?);
-                }
-            }
-        }
-        let local_tile_count = shadow_views.len();
 
         let mut views = HashMap::new();
         views
@@ -301,6 +285,24 @@ impl FrameData {
         {
             let batches = view_draws.view(view.id)?;
             let camera = batches.camera;
+            let lights = scene.lighting(batches.layers);
+            let local_lights = &lights.data[lights.directional_count..];
+            let local_shadows = batches.local_shadows(scene, view.id, max_dimension);
+            let key = (
+                batches.layers,
+                local_shadows.map(|_| shared_atlas.unwrap_or(view.id)),
+            );
+            let lighting = match lighting_cache.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(append_lighting(
+                    bytes,
+                    &limits,
+                    lights,
+                    local_shadows,
+                    empty_tiles,
+                    &mut shadow_views,
+                )?),
+            };
             let mut data = scene.view_data(view, camera);
             data.reflection_view[0] = view_index as u32;
             let probes = environments.probes(scene);
@@ -312,7 +314,7 @@ impl FrameData {
                 let (words, probe_offset) = cluster_lists.pack_view(
                     has_lights.then(|| {
                         grid.assign(
-                            scene.directional_count,
+                            lights.directional_count,
                             local_lights.iter().map(LightData::sphere),
                         )
                     }),
@@ -324,9 +326,10 @@ impl FrameData {
             } else {
                 empty_clusters
             };
-            let first_cascade = if let Some(cascades) =
-                batches.cascades(scene, shadows::resolution(context.device))
-            {
+            let first_cascade = if let Some(cascades) = batches.cascades(
+                scene,
+                shadows::resolution(scene.shadow_config, context.device),
+            ) {
                 cascades.write_view(&mut data, camera);
                 shadow_views
                     .try_reserve(CASCADE_COUNT)
@@ -351,6 +354,7 @@ impl FrameData {
                     main,
                     cluster_words,
                     first_cascade,
+                    lighting: lighting.clone(),
                 },
             );
         }
@@ -375,15 +379,8 @@ impl FrameData {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut storage = |data: &[u8]| {
-            if data.len() as u64 > limits.max_storage_buffer_binding_size {
-                return Err(WgpuRenderError::Capacity("3D storage buffer binding"));
-            }
-            append(bytes, data, storage_alignment)
-        };
-        let lights = storage(nonempty(&scene.lights, &LightData::zeroed()))?;
+        let mut storage = |data: &[u8]| append_storage(bytes, data, &limits);
         let joints = storage(nonempty(&scene.instances.joints, &[[0.0f32; 4]; 4]))?;
-        let local_shadow_tiles = storage(bytemuck::cast_slice(&tiles[..local_tile_count.max(1)]))?;
         let instances = storage(nonempty(&view_draws.instances, &0))?;
         let surfaces = storage(nonempty(
             &scene.instances.materials.surfaces,
@@ -436,10 +433,6 @@ impl FrameData {
         Ok(Self {
             buffer,
             views,
-            lights,
-            local_shadow_tiles,
-            local_atlas,
-            local_tile_count,
             parameters,
             shadow_views,
             shadow_camera,
@@ -462,7 +455,7 @@ impl FrameData {
             layout: &pipeline.view_layout,
             entries: &[
                 view.main.entry(0, &self.buffer),
-                self.lights.entry(1, &self.buffer),
+                view.lighting.data.entry(1, &self.buffer),
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(shadow_map),
@@ -475,7 +468,7 @@ impl FrameData {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(local_atlas),
                 },
-                self.local_shadow_tiles.entry(8, &self.buffer),
+                view.lighting.tiles.entry(8, &self.buffer),
                 irradiance,
                 specular,
                 brdf,
@@ -566,9 +559,73 @@ impl FrameData {
             })
     }
 
-    pub(super) fn local_shadows(&self) -> &[ShadowCamera] {
-        &self.shadow_views[..self.local_tile_count]
+    pub(super) fn local_atlas(&self, id: RenderViewId) -> Option<(AtlasLayout, &[ShadowCamera])> {
+        let (layout, cameras) = self.views.get(&id)?.lighting.atlas.as_ref()?;
+        Some((*layout, &self.shadow_views[cameras.clone()]))
     }
+}
+
+fn append_lighting(
+    bytes: &mut Vec<u8>,
+    limits: &wgpu::Limits,
+    lights: &ViewLights,
+    plan: Option<&LocalShadows>,
+    empty_tiles: Binding,
+    shadow_views: &mut Vec<ShadowCamera>,
+) -> Result<LightBindings, WgpuRenderError> {
+    let Some(plan) = plan else {
+        return Ok(LightBindings {
+            data: append_storage(bytes, nonempty(&lights.data, &LightData::zeroed()), limits)?,
+            tiles: empty_tiles,
+            atlas: None,
+        });
+    };
+    let mut data = Vec::new();
+    data.try_reserve_exact(lights.data.len())
+        .map_err(|_| WgpuRenderError::Capacity("3D light data"))?;
+    data.extend_from_slice(&lights.data);
+    for &(index, base) in &plan.light_tiles {
+        data[index].shadow_base = base;
+    }
+    let data = append_storage(bytes, bytemuck::cast_slice(&data), limits)?;
+    let first = shadow_views.len();
+    shadow_views
+        .try_reserve(plan.matrices.len())
+        .map_err(|_| WgpuRenderError::Capacity("3D local shadow cameras"))?;
+    let mut tiles = [TileData::zeroed(); MAX_TILES as usize];
+    for (index, &matrix) in plan.matrices.iter().enumerate() {
+        tiles[index] = TileData::new(matrix, plan.layout.tile(index as u32));
+        shadow_views.push(ShadowCamera::append(
+            bytes,
+            matrix,
+            limits.min_uniform_buffer_offset_alignment as usize,
+            "3D local shadow requires a valid light frustum",
+        )?);
+    }
+    Ok(LightBindings {
+        data,
+        tiles: append_storage(
+            bytes,
+            bytemuck::cast_slice(&tiles[..plan.matrices.len()]),
+            limits,
+        )?,
+        atlas: Some((plan.layout, first..shadow_views.len())),
+    })
+}
+
+fn append_storage(
+    bytes: &mut Vec<u8>,
+    data: &[u8],
+    limits: &wgpu::Limits,
+) -> Result<Binding, WgpuRenderError> {
+    if data.len() as u64 > limits.max_storage_buffer_binding_size {
+        return Err(WgpuRenderError::Capacity("3D storage buffer binding"));
+    }
+    append(
+        bytes,
+        data,
+        limits.min_storage_buffer_offset_alignment as usize,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

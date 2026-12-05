@@ -4,13 +4,7 @@ use nara_scene::spatial::Frustum;
 
 use crate::CameraShading3d;
 
-use super::{
-    ViewDraws,
-    local_shadows::AtlasLayout,
-    material::Alpha,
-    scene::{LightData, Scene},
-    shadows,
-};
+use super::{ViewDraws, material::Alpha, scene::Scene, shadows};
 
 pub(super) fn declare(
     scene: &Scene,
@@ -61,28 +55,30 @@ pub(super) fn declare(
     }
     let mut frusta = Vec::new();
     for &id in &scene.view_order {
-        if let Some(cascades) = draws.view(id)?.cascades(scene, shadows::resolution(device)) {
-            frusta.extend(
-                cascades
-                    .matrices
-                    .into_iter()
-                    .filter_map(Frustum::from_clip_matrix),
-            );
-        }
-    }
-    if AtlasLayout::for_scene(scene, device)?.is_some() {
-        for light in scene.lights.iter().filter_map(LightData::local_shadow) {
-            frusta.extend(light.projections()?.filter_map(Frustum::from_clip_matrix));
-        }
+        let view = draws.view(id)?;
+        let cascades = view.cascades(scene, shadows::resolution(scene.shadow_config, device));
+        let locals = view.local_shadows(scene, id, device.limits().max_texture_dimension_2d);
+        let matrices = cascades
+            .into_iter()
+            .flat_map(|cascades| &cascades.matrices)
+            .chain(locals.into_iter().flat_map(|locals| &locals.matrices));
+        frusta.extend(
+            matrices
+                .copied()
+                .filter_map(Frustum::from_clip_matrix)
+                .map(|frustum| (view.layers, frustum)),
+        );
     }
     for draw in &scene.instances.draws {
         let material = scene.instances.materials.get(draw.material);
         if let Some(image) = material.images.render_image
             && material.alpha == Alpha::Mask
             && shadows::casts_shadow(scene, draw)
-            && frusta.iter().any(|frustum| {
-                draw.bounds
-                    .is_none_or(|bounds| frustum.intersects_aabb(bounds))
+            && frusta.iter().any(|(layers, frustum)| {
+                layers.intersects(draw.layers)
+                    && draw
+                        .bounds
+                        .is_none_or(|bounds| frustum.intersects_aabb(bounds))
             })
         {
             read(image);

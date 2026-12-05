@@ -1,7 +1,10 @@
-use std::sync::Arc;
+use std::{
+    f32::consts::{FRAC_PI_2, PI},
+    sync::Arc,
+};
 
 use nara_asset::{AssetProductRef, model::MeshAsset};
-use nara_core::{Affine3A, Color, Vec3};
+use nara_core::{Affine3A, Color, Quat, Vec3, try_decompose_affine_trs};
 use nara_ecs::Component;
 use nara_scene::spatial::Transform3d;
 
@@ -23,7 +26,69 @@ pub enum ParticleShape3d {
     Mesh(Arc<MeshAsset>),
 }
 
-/// Continuous emission, world-space motion, and appearance of a particle effect.
+/// The emitter-local region that supplies particle birth positions.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum EmissionShape3d {
+    #[default]
+    Point,
+    Sphere {
+        radius: f32,
+        /// Samples the surface when true and the full volume when false.
+        surface_only: bool,
+    },
+    /// Emits from a disc in the XZ plane, tilting initial velocities away from local `+Y`.
+    Cone {
+        /// Half-angle in radians at the edge of the disc, clamped to `[0, π/2]`.
+        angle: f32,
+        /// Radius of the emission disc. Zero emits from its center with the same angular spread.
+        radius: f32,
+    },
+    /// Samples the volume of an axis-aligned box centered on the emitter.
+    Box { half_extents: Vec3 },
+}
+
+impl EmissionShape3d {
+    fn sample(self, velocity: Vec3, seed: u64, sequence: &mut u64) -> (Vec3, Vec3) {
+        let mut sample = || signed_sample(seed, sequence);
+        match self {
+            Self::Point => (Vec3::ZERO, velocity),
+            Self::Sphere {
+                radius,
+                surface_only,
+            } => {
+                let y = sample();
+                let xz = radial_direction(sample()) * (1.0 - y * y).sqrt();
+                let depth = if surface_only {
+                    1.0
+                } else {
+                    (0.5 * sample() + 0.5).cbrt()
+                };
+                let offset = (xz + Vec3::Y * y) * (nonnegative(radius) * depth);
+                (offset, velocity)
+            }
+            Self::Cone { angle, radius } => {
+                let radial = radial_direction(sample());
+                let fraction = (0.5 * sample() + 0.5).sqrt();
+                let tilt = nonnegative(angle).min(FRAC_PI_2) * fraction;
+                let rotation = Quat::from_axis_angle(Vec3::Y.cross(radial), tilt);
+                let offset = radial * (nonnegative(radius) * fraction);
+                (offset, rotation * velocity)
+            }
+            Self::Box { half_extents } => {
+                let extent = Vec3::from_array(half_extents.to_array().map(nonnegative));
+                let offset = Vec3::new(sample(), sample(), sample()) * extent;
+                (offset, velocity)
+            }
+        }
+    }
+}
+
+fn radial_direction(sample: f32) -> Vec3 {
+    let (sin, cos) = (sample * PI).sin_cos();
+    Vec3::new(cos, 0.0, sin)
+}
+
+/// Continuous emission, motion, and appearance of a particle effect.
 #[derive(Clone, Debug)]
 pub struct ParticleSettings3d {
     pub shape: ParticleShape3d,
@@ -35,7 +100,7 @@ pub struct ParticleSettings3d {
     pub velocity: Vec3,
     /// Independent half-ranges of the initial local velocity on each axis.
     pub velocity_spread: Vec3,
-    /// World-space acceleration in units per second squared.
+    /// Acceleration in units per second squared, in the particle's simulation space.
     pub gravity: Vec3,
     /// Linear drag coefficient in inverse seconds.
     pub drag: f32,
@@ -49,7 +114,7 @@ pub struct ParticleSettings3d {
     pub soft_depth: f32,
     /// The live particle limit, clamped to [`MAX_PARTICLES_PER_EMITTER`].
     pub max_particles: usize,
-    /// Seed for initial velocity variation.
+    /// Seed for birth positions and initial velocity variation.
     pub seed: u64,
 }
 
@@ -74,16 +139,25 @@ impl Default for ParticleSettings3d {
 }
 
 /// Simulates an emitter after 3D transform propagation using the App's virtual frame clock.
-/// Existing particles keep their world positions while new particles follow the emitter.
+/// Particles simulate in world space by default. Mesh particles inherit the emitter orientation
+/// at birth and keep it as they travel.
 #[derive(Debug, Default, Component)]
 #[require(Transform3d)]
 pub struct ParticleEmitter3d {
     pub settings: ParticleSettings3d,
+    pub emission_shape: EmissionShape3d,
+    /// New particles simulate relative to the emitter and follow its pose. Existing particles
+    /// retain the simulation space they were born in. Particle sizes remain in world units.
+    pub local_space: bool,
+    /// `(columns, rows)` of the texture sheet. Frames play once over each particle's lifetime,
+    /// from left to right, then top to bottom. A zero dimension uses the full texture.
+    pub flipbook: Option<(u32, u32)>,
     particles: Vec<Particle>,
     previous_origin: Option<Vec3>,
     credit: f64,
     pending: usize,
     sequence: u64,
+    paused: bool,
 }
 
 impl ParticleEmitter3d {
@@ -95,7 +169,7 @@ impl ParticleEmitter3d {
         }
     }
 
-    /// Queues particles for the next update at the current emitter pose.
+    /// Queues particles for the next unpaused update at the current emitter pose.
     /// Requests beyond the available live capacity expire on that update.
     pub fn burst(&mut self, count: usize) {
         self.pending = self
@@ -104,9 +178,39 @@ impl ParticleEmitter3d {
             .min(MAX_PARTICLES_PER_EMITTER);
     }
 
+    /// Freezes particle motion, aging, and emission. Local particles still follow the emitter.
+    pub fn pause(&mut self) {
+        self.paused = true;
+        self.previous_origin = None;
+    }
+
+    /// Resumes simulation, including any queued bursts.
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Removes live particles and drops queued bursts and fractional emission credit.
+    pub fn clear(&mut self) {
+        self.particles.clear();
+        self.previous_origin = None;
+        self.credit = 0.0;
+        self.pending = 0;
+    }
+
+    /// Returns the number of live particles, excluding queued births.
+    #[must_use]
+    pub fn particle_count(&self) -> usize {
+        self.particles.len()
+    }
+
     #[must_use]
     pub fn live_count(&self) -> usize {
-        self.particles.len()
+        self.particle_count()
     }
 
     pub(super) fn particles(&self) -> &[Particle] {
@@ -114,6 +218,9 @@ impl ParticleEmitter3d {
     }
 
     pub(super) fn advance(&mut self, transform: Affine3A, delta: f64) {
+        if self.paused {
+            return;
+        }
         let origin = transform.translation.into();
         let previous = std::mem::replace(
             &mut self.previous_origin,
@@ -142,10 +249,40 @@ impl ParticleEmitter3d {
         }
 
         let continuous = (credit.floor() as usize).min(limit - self.particles.len() - burst);
+        if continuous == 0 && burst == 0 {
+            return;
+        }
         let spread = settings
             .velocity_spread
             .to_array()
             .map(|value| nonnegative(value.abs()));
+        let space = if self.local_space {
+            ParticleSpace::Local
+        } else {
+            ParticleSpace::World(emitter_orientation(transform))
+        };
+        let shape = self.emission_shape;
+        let seed = settings.seed;
+        let sequence = &mut self.sequence;
+        let mut spawn = |position| {
+            let variation = spread.map(|spread| signed_sample(seed, sequence) * spread);
+            let velocity = settings.velocity + Vec3::from_array(variation);
+            let (offset, velocity) = shape.sample(velocity, seed, sequence);
+            let (position, velocity) = match space {
+                ParticleSpace::Local => (offset, velocity),
+                ParticleSpace::World(_) => (
+                    position + transform.transform_vector3(offset),
+                    transform.transform_vector3(velocity),
+                ),
+            };
+            Particle {
+                position,
+                velocity,
+                space,
+                age: 0.0,
+                lifetime,
+            }
+        };
         for index in (0..continuous).rev() {
             let age = ((index as f64 + self.credit) / rate).min(delta);
             if age >= lifetime {
@@ -157,38 +294,31 @@ impl ParticleEmitter3d {
                     .lerp(previous.as_dvec3(), age / delta)
                     .as_vec3()
             });
-            let mut particle = spawn(
-                settings,
-                transform,
-                position,
-                spread,
-                lifetime,
-                &mut self.sequence,
-            );
+            let mut particle = spawn(position);
             if particle.advance(age, Motion::new(age, gravity, drag)) {
                 self.particles.push(particle);
             }
         }
         for _ in 0..burst {
-            let particle = spawn(
-                settings,
-                transform,
-                origin,
-                spread,
-                lifetime,
-                &mut self.sequence,
-            );
-            if particle.velocity.is_finite() {
+            let particle = spawn(origin);
+            if particle.position.is_finite() && particle.velocity.is_finite() {
                 self.particles.push(particle);
             }
         }
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ParticleSpace {
+    World(Quat),
+    Local,
+}
+
 #[derive(Debug)]
 pub(super) struct Particle {
     pub(super) position: Vec3,
     pub(super) velocity: Vec3,
+    space: ParticleSpace,
     age: f64,
     lifetime: f64,
 }
@@ -196,6 +326,24 @@ pub(super) struct Particle {
 impl Particle {
     pub(super) fn normalized_age(&self) -> f32 {
         (self.age / self.lifetime) as f32
+    }
+
+    pub(super) fn world_pose(
+        &self,
+        local_frame: Option<(Affine3A, Quat)>,
+    ) -> Option<(Vec3, Vec3, Quat)> {
+        let (center, velocity, orientation) = match self.space {
+            ParticleSpace::World(orientation) => (self.position, self.velocity, orientation),
+            ParticleSpace::Local => {
+                let (transform, orientation) = local_frame?;
+                (
+                    transform.transform_point3(self.position),
+                    transform.transform_vector3(self.velocity),
+                    orientation,
+                )
+            }
+        };
+        (center.is_finite() && velocity.is_finite()).then_some((center, velocity, orientation))
     }
 
     fn advance(&mut self, delta: f64, motion: Motion) -> bool {
@@ -242,22 +390,19 @@ impl Motion {
     }
 }
 
-fn spawn(
-    settings: &ParticleSettings3d,
-    transform: Affine3A,
-    position: Vec3,
-    spread: [f32; 3],
-    lifetime: f64,
-    sequence: &mut u64,
-) -> Particle {
-    let variation = spread.map(|spread| signed_sample(settings.seed, sequence) * spread);
-    let velocity = transform.transform_vector3(settings.velocity + Vec3::from_array(variation));
-    Particle {
-        position,
-        velocity,
-        age: 0.0,
-        lifetime,
-    }
+pub(super) fn emitter_orientation(transform: Affine3A) -> Quat {
+    try_decompose_affine_trs(transform)
+        .map(|(_, rotation, _)| rotation)
+        .or_else(|| {
+            // Preserve the emitter's forward and up directions when ancestors introduce shear.
+            Transform3d::looking_to(
+                Vec3::ZERO,
+                -Vec3::from(transform.matrix3.z_axis),
+                transform.matrix3.y_axis.into(),
+            )
+            .map(|pose| pose.rotation)
+        })
+        .unwrap_or(Quat::IDENTITY)
 }
 
 fn signed_sample(seed: u64, sequence: &mut u64) -> f32 {

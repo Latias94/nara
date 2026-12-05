@@ -5,13 +5,16 @@ use std::sync::Arc;
 use nara_asset::{
     AssetProductRef, AssetServer, Assets, Handle,
     image::ImageAsset,
-    model::{MAX_SKELETON_JOINTS, Material3dAsset, MeshAsset},
+    model::{
+        MAX_SKELETON_JOINTS, Material3dAsset, Material3dAssetError, Material3dDescriptor,
+        MaterialAlphaMode, MaterialTexture, MeshAsset, ShadingModel3d,
+    },
 };
-use nara_core::{Color, Mat4, Vec4};
+use nara_core::{Color, Mat4, Vec3, Vec4};
 use nara_ecs::{Component, World};
 use nara_render_core::RenderImage2d;
 pub use nara_scene::components::{AmbientLight, DirectionalLight, PointLight, SpotLight};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::{MorphWeights3d, Transform3d};
 
 /// An instance of a shared mesh asset.
 #[derive(Debug, Clone, Component)]
@@ -34,16 +37,116 @@ impl Outline3d {
 }
 
 /// A shared metallic-roughness material for a mesh instance.
+/// The `with_*` material edits validate the updated descriptor. Existing instances using
+/// the original asset keep their values.
 #[derive(Debug, Default, Clone, Component)]
 pub struct StandardMaterial(pub Arc<Material3dAsset>);
 
 impl StandardMaterial {
+    pub fn with_base_color(self, color: Color) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.base_color = color)
+    }
+
+    pub fn with_metallic(self, metallic: f32) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.metallic = metallic)
+    }
+
+    pub fn with_roughness(self, roughness: f32) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.roughness = roughness)
+    }
+
+    /// Sets the linear RGB emission, including values above one for HDR.
+    pub fn with_emissive(self, emissive: Vec3) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.emissive = emissive)
+    }
+
+    pub fn with_alpha_mode(
+        self,
+        alpha_mode: MaterialAlphaMode,
+    ) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.alpha_mode = alpha_mode)
+    }
+
+    pub fn with_double_sided(self, double_sided: bool) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.double_sided = double_sided)
+    }
+
+    pub fn with_unlit(self, unlit: bool) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| {
+            descriptor.shading_model = if unlit {
+                ShadingModel3d::Unlit
+            } else {
+                ShadingModel3d::Pbr
+            };
+        })
+    }
+
+    /// Sets the base-color image and its sampling parameters. `None` clears the slot.
+    pub fn with_base_color_texture(
+        self,
+        texture: impl Into<Option<MaterialTexture>>,
+    ) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.base_color_texture = texture.into())
+    }
+
+    pub fn with_metallic_roughness_texture(
+        self,
+        texture: impl Into<Option<MaterialTexture>>,
+    ) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.metallic_roughness_texture = texture.into())
+    }
+
+    /// Sets the normal map and its sampling parameters. `None` clears the slot.
+    pub fn with_normal_map(
+        self,
+        texture: impl Into<Option<MaterialTexture>>,
+    ) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.normal_texture = texture.into())
+    }
+
+    pub fn with_normal_scale(self, scale: f32) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.normal_scale = scale)
+    }
+
+    pub fn with_occlusion_texture(
+        self,
+        texture: impl Into<Option<MaterialTexture>>,
+    ) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.occlusion_texture = texture.into())
+    }
+
+    pub fn with_occlusion_strength(self, strength: f32) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.occlusion_strength = strength)
+    }
+
+    pub fn with_emissive_texture(
+        self,
+        texture: impl Into<Option<MaterialTexture>>,
+    ) -> Result<Self, Material3dAssetError> {
+        self.with_descriptor(|descriptor| descriptor.emissive_texture = texture.into())
+    }
+
     /// Bundles this material with a live base-color image override for a mesh entity.
     pub fn with_base_color_render_image(
         self,
         image: Handle<RenderImage2d>,
     ) -> (Self, BaseColorRenderImage) {
         (self, BaseColorRenderImage(image))
+    }
+
+    fn with_descriptor(
+        mut self,
+        edit: impl FnOnce(&mut Material3dDescriptor),
+    ) -> Result<Self, Material3dAssetError> {
+        let mut descriptor = self.0.descriptor().clone();
+        edit(&mut descriptor);
+        let material = Material3dAsset::new(descriptor)?;
+        if let Some(current) = Arc::get_mut(&mut self.0) {
+            *current = material;
+        } else {
+            self.0 = Arc::new(material);
+        }
+        Ok(self)
     }
 }
 
@@ -56,6 +159,66 @@ impl StandardMaterial {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Component)]
 #[require(StandardMaterial)]
 pub struct BaseColorRenderImage(pub Handle<RenderImage2d>);
+
+/// Optional names for morph targets on a mesh entity or its model node, in weight index order.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Component)]
+pub struct MorphTargetNames3d {
+    /// Use an empty string for each unnamed target to preserve its index.
+    pub names: Vec<String>,
+}
+
+impl MorphTargetNames3d {
+    /// Returns the index of a unique nonempty name. Matching is case-sensitive.
+    #[must_use]
+    pub fn index(&self, name: &str) -> Option<usize> {
+        if name.is_empty() {
+            return None;
+        }
+        let mut matches = self
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| target.as_str() == name);
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
+}
+
+/// Updates the initialized weight slot for a unique name. Finite weights may extrapolate
+/// beyond the `0.0..=1.0` range.
+pub fn set_weight_by_name(
+    weights: &mut MorphWeights3d,
+    names: &MorphTargetNames3d,
+    name: &str,
+    weight: f32,
+) -> Result<(), MorphWeightByNameError> {
+    let index = names
+        .index(name)
+        .ok_or_else(|| MorphWeightByNameError::UnknownOrAmbiguous {
+            name: name.to_owned(),
+        })?;
+    let slot = weights
+        .weights
+        .get_mut(index)
+        .ok_or(MorphWeightByNameError::MissingWeight { index })?;
+    if !weight.is_finite() {
+        return Err(MorphWeightByNameError::NonFiniteWeight);
+    }
+    *slot = weight;
+    Ok(())
+}
+
+/// Failure to resolve a named morph to an initialized weight slot or to set a finite value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MorphWeightByNameError {
+    #[error("morph target name '{name}' is missing or ambiguous")]
+    UnknownOrAmbiguous { name: String },
+    #[error("morph target weight at index {index} is not initialized")]
+    MissingWeight { index: usize },
+    #[error("morph target weight must be finite")]
+    NonFiniteWeight,
+}
 
 /// Looks up a resident image by its complete product reference.
 ///

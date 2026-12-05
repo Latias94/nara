@@ -10,21 +10,31 @@ const SKY_PROCEDURAL: u32 = 2u;
 const SKY_HDR: u32 = 3u;
 const BRDF_LUT_SIZE: u32 = 128u;
 
+fn environment_direction(world: vec3f) -> vec3f {
+    let s = view.environment.y;
+    let c = view.environment.z;
+    return vec3f(c * world.x - s * world.z, world.y, s * world.x + c * world.z);
+}
+
+fn camera_radiance(direction: vec3f, lod: f32) -> vec3f {
+    return sample_camera_reflection(environment_direction(direction), lod) * view.environment.x;
+}
+
 fn ibl_sky(direction: vec3f) -> vec3f {
     if view.counts.y == 1u || view.counts.y == SKY_HDR {
-        return sample_camera_reflection(direction, 0.0);
+        return camera_radiance(direction, 0.0);
     }
     return vec3f(0.0);
 }
 
 // Stores E / PI. Multiply by the diffuse reflectance and Fresnel energy split.
 fn ibl_diffuse(normal: vec3<f32>) -> vec3<f32> {
-    let basis = irradiance_basis(normal);
+    let basis = irradiance_basis(environment_direction(normal));
     var result = vec3f(0.0);
     for (var i = 0u; i < IRRADIANCE_TERMS; i += 1u) {
         result += ibl_irradiance[i].rgb * basis[i];
     }
-    return max(result, vec3f(0.0));
+    return max(result, vec3f(0.0)) * view.environment.x;
 }
 
 struct EnvironmentSpecular {
@@ -60,14 +70,16 @@ fn environment(direction: vec3<f32>) -> vec4<f32> {
         return vec4(ibl_sky(direction), 1.0);
     }
     if view.counts.y == SKY_PROCEDURAL {
-        return procedural_environment(direction);
+        let sky = procedural_environment(direction);
+        return vec4(sky.rgb * view.environment.x, sky.a);
     }
+    let map_direction = environment_direction(direction);
     var u = 0.5;
-    if any(direction.xz != vec2(0.0)) {
-        u += atan2(direction.z, direction.x) / (2.0 * PI);
+    if any(map_direction.xz != vec2(0.0)) {
+        u += atan2(map_direction.z, map_direction.x) / (2.0 * PI);
     }
-    let v = acos(clamp(direction.y, -1.0, 1.0)) / PI;
-    return vec4(textureSampleLevel(sky_image, sky_sampler, vec2(u, v), 0.0).rgb, 1.0);
+    let v = acos(clamp(map_direction.y, -1.0, 1.0)) / PI;
+    return vec4(textureSampleLevel(sky_image, sky_sampler, vec2(u, v), 0.0).rgb * view.environment.x, 1.0);
 }
 
 fn diffuse_environment(n: vec3<f32>) -> vec3<f32> {
@@ -79,7 +91,7 @@ fn diffuse_environment(n: vec3<f32>) -> vec3<f32> {
     let odd = (view.sky_zenith.rgb - view.sky_ground.rgb) * 0.5;
     let even = (view.sky_zenith.rgb + view.sky_ground.rgb) * 0.5 - view.sky_color.rgb;
     let p2 = 0.5 * (3.0 * y * y - 1.0);
-    return max(view.sky_color.rgb + odd * ((2.0 / 3.0) * y) + even * (0.5 + 0.15625 * p2), vec3(0.0));
+    return max(view.sky_color.rgb + odd * ((2.0 / 3.0) * y) + even * (0.5 + 0.15625 * p2), vec3(0.0)) * view.environment.x;
 }
 
 fn procedural_radiance(n: vec3f, reflection: vec3f, rough: f32) -> vec3f {
@@ -101,9 +113,9 @@ fn environment_radiance(n: vec3f, v: vec3f, rough: f32, pixel: vec2f, world: vec
     let ray = reflect(-v, n);
     var radiance = vec3f(0.0);
     if view.counts.y == SKY_PROCEDURAL {
-        radiance = procedural_radiance(n, ray, rough);
+        radiance = procedural_radiance(n, ray, rough) * view.environment.x;
     } else if view.counts.y == 1u || view.counts.y == SKY_HDR {
-        radiance = sample_camera_reflection(ray, rough);
+        radiance = camera_radiance(ray, rough);
     }
     return local_reflection(pixel, world, ray, rough, radiance);
 }
@@ -111,7 +123,7 @@ fn environment_radiance(n: vec3f, v: vec3f, rough: f32, pixel: vec2f, world: vec
 fn ibl_specular(n: vec3f, v: vec3f, rough: f32, f0: vec3f) -> EnvironmentSpecular {
     var radiance = vec3f(0.0);
     if view.counts.y == 1u || view.counts.y == SKY_HDR {
-        radiance = sample_camera_reflection(reflect(-v, n), rough);
+        radiance = camera_radiance(reflect(-v, n), rough);
     }
     let brdf = brdf_lookup(dot(n, v), rough).xy;
     return EnvironmentSpecular(radiance, f0 * brdf.x + brdf.y);

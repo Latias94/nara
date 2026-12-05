@@ -4,8 +4,6 @@ import package::pbr::bindings::{
 import package::core::math::PI;
 import package::pbr::fragment::MaterialGradients;
 
-// A 1.4 texel radius leaves room for the half-texel comparison footprint in the overscan.
-const SHADOW_FILTER_RADIUS: f32 = 1.4;
 const GOLDEN_ANGLE: f32 = 2.39996323;
 
 fn shadow_rotation(pixel: vec2f) -> f32 {
@@ -13,8 +11,8 @@ fn shadow_rotation(pixel: vec2f) -> f32 {
     return noise * (2.0 * PI);
 }
 
-fn shadow_sample_offset(tap: u32, count: u32, rotation: f32) -> vec2f {
-    let radius = SHADOW_FILTER_RADIUS * sqrt((f32(tap) + 0.5) / f32(count));
+fn shadow_sample_offset(tap: u32, count: u32, rotation: f32, softness: f32) -> vec2f {
+    let radius = softness * sqrt((f32(tap) + 0.5) / f32(count));
     let angle = f32(tap) * GOLDEN_ANGLE + rotation;
     return radius * vec2f(cos(angle), sin(angle));
 }
@@ -44,10 +42,10 @@ fn comparison_footprint_bias(slope: vec2f) -> f32 {
 }
 
 fn sample_cascade(
-    cascade: u32, world: vec3f, offset_normal: vec3f, rotation: f32, g: MaterialGradients,
+    cascade: u32, world: vec3f, offset_normal: vec3f, rotation: f32, settings: vec3f, g: MaterialGradients,
 ) -> f32 {
     let texel = view.shadow_texel_sizes[cascade];
-    let receiver = world + offset_normal * (0.6 * texel);
+    let receiver = world + offset_normal * (0.6 * settings.y * texel);
     let world_to_clip = view.shadow_matrices[cascade];
     let clip = world_to_clip * vec4(receiver, 1.0);
     let ndc = clip.xyz / clip.w;
@@ -58,10 +56,10 @@ fn sample_cascade(
     let extent = vec2f(textureDimensions(shadow_map));
     let depth_per_texel = texel * view.shadow_inverse_depth_spans[cascade];
     let slope = receiver_plane_slope(world_to_clip, clip.w, ndc, extent, g, 4.0 * depth_per_texel);
-    let bias = 0.1 * depth_per_texel + comparison_footprint_bias(slope);
+    let bias = 0.1 * settings.x * depth_per_texel + comparison_footprint_bias(slope);
     var visibility = 0.0;
     for (var tap = 0u; tap < 16u; tap += 1u) {
-        let offset = shadow_sample_offset(tap, 16u, rotation);
+        let offset = shadow_sample_offset(tap, 16u, rotation, settings.z);
         let sample_uv = uv + offset / extent;
         let depth = clamp(ndc.z + bias + dot(offset, slope), 0.0, 1.0);
         visibility += textureSampleCompareLevel(shadow_map, shadow_sampler, sample_uv, i32(cascade), depth);
@@ -70,7 +68,7 @@ fn sample_cascade(
 }
 
 fn directional_shadow(
-    world: vec3f, geometric: vec3f, light: vec3f, rotation: f32, g: MaterialGradients,
+    world: vec3f, geometric: vec3f, light: vec3f, rotation: f32, settings: vec3f, g: MaterialGradients,
 ) -> f32 {
     let depth = dot(vec4(world, 1.0), view.shadow_depth_axis);
     let splits = view.shadow_splits;
@@ -82,18 +80,18 @@ fn directional_shadow(
     if depth > splits.y { cascade = 2u; }
     let previous = select(0.0, splits[max(cascade, 1u) - 1u], cascade > 0u);
     let end = splits[cascade];
-    let start = mix(end, previous, 0.10);
+    let start = mix(end, previous, splits.w);
     // Keep the receiver offset on the visible side at a smooth-shaded terminator.
     let no_l = clamp(dot(geometric, light), -1.0, 1.0);
     let grazing = sqrt(max(0.0, 1.0 - no_l * no_l));
     let offset_normal = geometric * grazing;
-    let current = sample_cascade(cascade, world, offset_normal, rotation, g);
+    let current = sample_cascade(cascade, world, offset_normal, rotation, settings, g);
     if depth <= start {
         return current;
     }
     var next = 1.0;
     if cascade < 2u {
-        next = sample_cascade(cascade + 1u, world, offset_normal, rotation, g);
+        next = sample_cascade(cascade + 1u, world, offset_normal, rotation, settings, g);
     }
     return mix(current, next, smoothstep(start, end, depth));
 }
@@ -140,7 +138,8 @@ fn local_shadow(
         let axis = light.direction_outer.xyz;
         offset_normal -= axis * dot(offset_normal, axis);
     }
-    let offset = world_to_clip * vec4(offset_normal * (0.3 * world_texel * grazing), 0.0);
+    let settings = light.shadow_filter.xyz;
+    let offset = world_to_clip * vec4(offset_normal * (0.3 * settings.y * world_texel * grazing), 0.0);
     let clip = receiver + offset;
     if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) > vec2(clip.w)) {
         return 1.0;
@@ -154,11 +153,11 @@ fn local_shadow(
     // Reverse-Z perspective depth is B/W - A, with A equal to the length of clip Z's spatial row.
     let depth_per_texel = (ndc.z + length(clip_z)) * (world_texel / clip.w);
     let slope = receiver_plane_slope(world_to_clip, clip.w, ndc, size, g, min(4.0 * depth_per_texel, 0.25));
-    let bias = ndc.z * 0.0001 + 0.0000001 + comparison_footprint_bias(slope);
+    let bias = settings.x * (ndc.z * 0.0001 + 0.0000001) + comparison_footprint_bias(slope);
     var visibility = 0.0;
     for (var tap = 0u; tap < 9u; tap += 1u) {
         // Keep the entire bilinear footprint inside this tile, even at point-face seams.
-        let texel = clamp(sample_center + shadow_sample_offset(tap, 9u, rotation), vec2f(0.55), size - vec2f(0.55));
+        let texel = clamp(sample_center + shadow_sample_offset(tap, 9u, rotation, settings.z), vec2f(0.55), size - vec2f(0.55));
         let atlas_uv = (origin + texel) / atlas_size;
         let depth = clamp(ndc.z + bias + dot(texel - sample_center, slope), 0.0, 1.0);
         visibility += textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, depth);

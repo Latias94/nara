@@ -2,7 +2,7 @@ use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
 
 use nara_asset::image::{ImageAsset, ImageContentHash, SamplerDescriptor};
 use nara_render_core::{
-    ExtractedView,
+    ExtractedView, RenderLayers,
     gpu::{GpuMesh, GpuMeshCache, GraphPass, RenderPassContext, RenderTargetView, WgpuRenderError},
 };
 
@@ -58,18 +58,18 @@ impl GpuVfx {
         &'a mut self,
         context: &mut RenderPassContext<'_>,
         scene: &'a VfxScene,
-        view: &ExtractedView,
+        (view, layers): (&ExtractedView, RenderLayers),
         pass: GraphPass<'_>,
         fog: ViewFog,
         frame: u64,
     ) -> Result<Option<VfxDraws<'a>>, WgpuRenderError> {
-        if scene.is_empty() {
+        if !scene.has_layers(layers) {
             return Ok(None);
         }
         let color = pass.write(0)?.target;
         let depth = pass.read(0)?.target;
         let samples = validate_target(view, color, depth)?;
-        let uniform = self.view.prepare(scene, view, fog)?;
+        let uniform = self.view.prepare(scene, (view, layers), fog)?;
         if self.view.items.is_empty() {
             return Ok(None);
         }
@@ -244,6 +244,7 @@ impl DeviceVfx {
                 PipelineKey {
                     format,
                     samples,
+                    blend: style.blend,
                     mesh: style
                         .mesh
                         .as_ref()
@@ -311,7 +312,9 @@ impl DeviceVfx {
 }
 
 fn same_style(a: &VfxStyle, b: &VfxStyle) -> bool {
-    a.image.as_ref().map(ImageAsset::content_hash) == b.image.as_ref().map(ImageAsset::content_hash)
+    a.blend == b.blend
+        && a.image.as_ref().map(ImageAsset::content_hash)
+            == b.image.as_ref().map(ImageAsset::content_hash)
         && match (&a.mesh, &b.mesh) {
             (None, None) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),

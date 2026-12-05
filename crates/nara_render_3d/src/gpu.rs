@@ -7,13 +7,13 @@ use crate::{
 use nara_asset::Handle;
 use nara_ecs::World;
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, ViewLoadOp, ViewportRect,
+    Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderLayers, ViewLoadOp,
+    ViewportRect,
     gpu::{
         GpuMesh, GpuMeshCache, GraphPass, RenderPassContext, RenderViewPass, ViewGraph,
         WgpuRenderError, begin_color_pass, premultiplied_clear_color,
     },
 };
-use nara_scene::spatial::Frustum;
 
 mod batch;
 mod clusters;
@@ -30,6 +30,7 @@ mod gtao;
 mod gtao_render_tests;
 mod ibl;
 mod instances;
+mod lighting;
 mod local_shadows;
 mod material;
 mod mesh;
@@ -129,8 +130,7 @@ impl Gpu3dPass {
 
     fn prepare_target(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
         self.uploaded = None;
-        let feature_cameras = self.requires_linear_scene();
-        self.scene.capture(world, frame, outlines, feature_cameras);
+        self.scene.capture(world, frame, outlines);
         if self.scene.instances.draws.is_empty()
             && let Some(gpu) = &mut self.gpu
             && gpu.instances.release_resident()
@@ -144,15 +144,18 @@ impl Gpu3dPass {
         if let Some(gpu) = &mut self.gpu {
             gpu.reflection_buffer.clear_target();
         }
-        if !self.scene.views.is_empty() {
-            self.vfx_scene.capture(world);
-        }
+        let layers = self
+            .scene
+            .views
+            .values()
+            .fold(RenderLayers::NONE, |layers, view| layers.union(view.layers));
+        self.vfx_scene.capture(world, layers);
         let decal_frusta = self.scene.view_order.iter().filter_map(|&id| {
             let batches = self.draws.view(id).ok()?;
             if !batches.has_decal_receivers(!self.after_opaque.is_empty()) {
                 return None;
             }
-            Frustum::from_clip_matrix(batches.camera.mapping.world_to_clip_matrix())
+            Some((batches.layers, batches.frustum))
         });
         self.decal_scene.capture(world, decal_frusta);
         for feature in self
@@ -250,12 +253,8 @@ impl RenderViewPass for Gpu3dPass {
         if images.iter(world).next().is_none() {
             return Ok(());
         }
-        self.scene.capture(
-            world,
-            frame,
-            has_consumer(crate::Outline3d::MASK_LABEL),
-            false,
-        );
+        self.scene
+            .capture(world, frame, has_consumer(crate::Outline3d::MASK_LABEL));
         self.draws.prepare(&self.scene, frame);
         frame_images::declare(&self.scene, &self.draws, device, read)
     }
@@ -296,7 +295,8 @@ impl RenderViewPass for Gpu3dPass {
         let batches = self.draws.view(view.id)?;
         let settings = self.scene.views.get(&view.id);
         let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
-        let transparent = !batches.transparent().is_empty() || !self.vfx_scene.is_empty();
+        let transparent =
+            !batches.transparent().is_empty() || self.vfx_scene.has_layers(batches.layers);
         let after_transparent = !self.after_transparent.is_empty();
         let continues_color = transparent || after_transparent;
         if step == schedule::DECALS {
@@ -307,12 +307,17 @@ impl RenderViewPass for Gpu3dPass {
             return self.decals.record(
                 context,
                 &self.decal_scene,
-                view,
+                (view, batches.layers),
                 self.scene.view_fog(view.id, batches.camera),
                 DecalTargets {
                     depth: pass.read(0)?.target,
                     color: pass.write(0)?.target,
                     resolve,
+                    excluded: batches
+                        .has_decal_exclusions
+                        .then(|| pass.read(2))
+                        .transpose()?
+                        .map(|read| read.target),
                 },
                 self.frame,
             );
@@ -331,13 +336,7 @@ impl RenderViewPass for Gpu3dPass {
             view,
             view_proj: batches.camera.mapping.world_to_clip_matrix(),
             inv_view_proj: batches.camera.mapping.clip_to_world_matrix(),
-            camera_position: if batches.camera.eye.w == 0.0 {
-                settings
-                    .and_then(|settings| settings.camera_position)
-                    .unwrap_or(batches.camera.near_center)
-            } else {
-                batches.camera.eye.truncate()
-            },
+            camera_position: batches.camera.position(settings),
             viewport: view.viewport,
             color_format: format,
             depth_format: DEPTH_FORMAT,
@@ -470,6 +469,7 @@ impl RenderViewPass for Gpu3dPass {
         let record = ViewRecord {
             scene: &self.scene,
             batches,
+            draw_indices: &self.draws.instances,
             data,
             view,
             background,
@@ -483,8 +483,9 @@ impl RenderViewPass for Gpu3dPass {
             schedule::CSM => gpu.record_cascades(context, record, pass),
             schedule::ATLAS => gpu.record_atlas(context, record, pass),
             schedule::DEPTH | schedule::DEPTH_LOAD => {
-                gpu.record_depth(context, record, pass, depth_clear.as_ref())
+                gpu.record_depth(context, record, pass, depth_clear.as_ref(), false)
             }
+            schedule::DECAL_EXCLUSIONS => gpu.record_depth(context, record, pass, None, true),
             schedule::OUTLINE_FIRST | schedule::OUTLINE_NEXT => {
                 gpu.record_outline(context, record, pass, step == schedule::OUTLINE_FIRST)
             }
@@ -495,7 +496,7 @@ impl RenderViewPass for Gpu3dPass {
                 let vfx = self.vfx.prepare(
                     context,
                     &self.vfx_scene,
-                    view,
+                    (view, batches.layers),
                     pass,
                     self.scene.view_fog(view.id, batches.camera),
                     self.frame,
@@ -680,6 +681,7 @@ impl DeviceData {
 struct ViewRecord<'a> {
     scene: &'a Scene,
     batches: &'a ViewBatches,
+    draw_indices: &'a [u32],
     data: &'a FrameData,
     view: &'a ExtractedView,
     background: Option<&'a Background>,

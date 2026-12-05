@@ -1,7 +1,9 @@
-use std::time::Duration;
+use std::{f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
 
+use nara_asset::model::{MeshAsset, MeshAttributes};
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::World;
+use nara_render_core::RenderLayers;
 use nara_scene::spatial::{Spatial3dPlugin, Visibility};
 
 use super::*;
@@ -25,6 +27,89 @@ fn bursts_limit_live_particles_and_retire_expired_state() {
     assert_eq!(emitter.live_count(), 2);
     emitter.advance(Affine3A::IDENTITY, 2.0);
     assert_eq!(emitter.live_count(), 0);
+}
+
+#[test]
+fn pause_freezes_simulation_and_clear_discards_pending_emission() {
+    let mut emitter = emitter();
+    emitter.burst(1);
+    emitter.advance(Affine3A::IDENTITY, 0.0);
+
+    emitter.pause();
+    assert!(emitter.is_paused());
+    emitter.burst(2);
+    let moved = Affine3A::from_translation(10.0 * Vec3::X);
+    emitter.advance(moved, 3.0);
+    assert_eq!(emitter.particle_count(), 1);
+    assert_eq!(emitter.particles()[0].position, Vec3::ZERO);
+    assert_eq!(emitter.particles()[0].normalized_age(), 0.0);
+
+    emitter.resume();
+    assert!(!emitter.is_paused());
+    emitter.advance(moved, 0.25);
+    assert_eq!(emitter.particle_count(), 3);
+    assert_eq!(emitter.particles()[0].position, 0.25 * Vec3::X);
+    assert_eq!(emitter.particles()[1].position, 10.0 * Vec3::X);
+
+    emitter.settings.rate = 4.0;
+    emitter.advance(moved, 0.125);
+    emitter.burst(32);
+    emitter.pause();
+    emitter.clear();
+    assert!(emitter.is_paused());
+    assert_eq!(emitter.particle_count(), 0);
+    emitter.resume();
+    emitter.advance(moved, 0.125);
+    assert_eq!(emitter.particle_count(), 0);
+}
+
+#[test]
+fn emission_shapes_sample_deterministic_positions_and_cone_directions() {
+    let sample = |shape| {
+        let mut emitter = emitter();
+        emitter.settings.velocity = Vec3::Y;
+        emitter.emission_shape = shape;
+        emitter.burst(32);
+        emitter.advance(Affine3A::IDENTITY, 0.0);
+        assert_eq!(emitter.particle_count(), 32);
+        emitter
+            .particles()
+            .iter()
+            .map(|particle| (particle.position, particle.velocity))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        sample(EmissionShape3d::Point)
+            .iter()
+            .all(|&(position, velocity)| { position == Vec3::ZERO && velocity == Vec3::Y })
+    );
+
+    let sphere = |surface_only| EmissionShape3d::Sphere {
+        radius: 2.0,
+        surface_only,
+    };
+    for (position, _) in sample(sphere(true)) {
+        assert!((position.length() - 2.0).abs() < 1e-5);
+    }
+    let volume = sample(sphere(false));
+    assert!(volume.iter().all(|(position, _)| position.length() <= 2.0));
+    assert!(volume.iter().any(|(position, _)| position.length() < 1.5));
+    assert_eq!(volume, sample(sphere(false)));
+
+    let half_extents = Vec3::new(1.0, 2.0, 0.0);
+    for (position, _) in sample(EmissionShape3d::Box { half_extents }) {
+        assert!(position.abs().cmple(half_extents).all());
+        assert_ne!(position, Vec3::ZERO);
+    }
+
+    let angle = 0.5;
+    for (position, velocity) in sample(EmissionShape3d::Cone { angle, radius: 2.0 }) {
+        assert_eq!(position.y, 0.0);
+        assert!(position.length() <= 2.0);
+        let (sin, cos) = (angle * position.length() * 0.5).sin_cos();
+        let direction = Vec3::Y * cos + position.normalize_or_zero() * sin;
+        assert!(velocity.abs_diff_eq(direction, 1e-5));
+    }
 }
 
 #[test]
@@ -120,7 +205,7 @@ fn trails_filter_near_samples_and_split_disconnected_strips() {
     let mut world = World::new();
     let entity = world.spawn(trail).id();
     let mut scene = VfxScene::default();
-    scene.capture(&world);
+    scene.capture(&world, RenderLayers::DEFAULT);
     assert_eq!(scene.items.len(), 2);
     for (item, x) in scene.items.iter().zip([0.0, 3.0]) {
         assert!(matches!(&item.geometry, VfxGeometry::Ribbon { start, end }
@@ -129,8 +214,8 @@ fn trails_filter_near_samples_and_split_disconnected_strips() {
     let mut trail = world.get_mut::<Trail3d>(entity).unwrap();
     trail.settings.emitting = false;
     trail.advance(Vec3::X * 3.5, 1.0);
-    scene.capture(&world);
-    assert!(scene.is_empty());
+    scene.capture(&world, RenderLayers::DEFAULT);
+    assert!(!scene.has_layers(RenderLayers::ALL));
 }
 
 #[test]
@@ -150,14 +235,14 @@ fn app_updates_matching_transforms_once_and_capture_preserves_visibility() {
 
     let mut scene = VfxScene::default();
     for _ in 0..2 {
-        scene.capture(app.world());
+        scene.capture(app.world(), RenderLayers::DEFAULT);
         assert_eq!(scene.items.len(), 1);
         assert!(
             matches!(&scene.items[0].geometry, VfxGeometry::Quad { center, .. } if *center == start)
         );
     }
     app.update_with_delta(Duration::from_millis(100)).unwrap();
-    scene.capture(app.world());
+    scene.capture(app.world(), RenderLayers::DEFAULT);
     assert!(
         matches!(&scene.items[0].geometry, VfxGeometry::Quad { center, .. }
         if center.abs_diff_eq(start + 0.1 * Vec3::X, 1e-5))
@@ -166,6 +251,129 @@ fn app_updates_matching_transforms_once_and_capture_preserves_visibility() {
         .unwrap()
         .entity_mut(entity)
         .remove::<ParticleEmitter3d>();
-    scene.capture(app.world());
-    assert!(scene.is_empty());
+    scene.capture(app.world(), RenderLayers::DEFAULT);
+    assert!(!scene.has_layers(RenderLayers::ALL));
+}
+
+#[test]
+fn local_particles_follow_the_emitter_and_world_particles_keep_their_birth_pose() {
+    let mut app = App::new();
+    app.add_plugin(Spatial3dPlugin).unwrap();
+    install(&mut app).unwrap();
+    let mut emitter = emitter();
+    emitter.settings.shape = ParticleShape3d::Mesh(Arc::new(
+        MeshAsset::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            vec![0, 1, 2],
+            MeshAttributes::default(),
+        )
+        .unwrap(),
+    ));
+    emitter.burst(1);
+    let initial = Vec3::new(2.0, 1.0, -3.0);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            emitter,
+            Transform3d::from_translation(initial).with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world_mut().unwrap();
+    let mut emitter = world.get_mut::<ParticleEmitter3d>(entity).unwrap();
+    emitter.local_space = true;
+    emitter.burst(1);
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let moved = Vec3::new(-1.0, 2.0, -4.0);
+    *app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(entity)
+        .unwrap() = Transform3d::from_translation(moved)
+        .with_rotation(Quat::from_rotation_y(FRAC_PI_2))
+        .with_scale(Vec3::splat(2.0));
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+
+    let mut scene = VfxScene::default();
+    scene.capture(app.world(), RenderLayers::DEFAULT);
+    assert_eq!(scene.items.len(), 2);
+    for (item, (position, axis)) in scene.items.iter().zip([
+        (initial + Vec3::Y * 0.1, Vec3::Y),
+        (moved + Vec3::NEG_Z * 0.2, Vec3::NEG_Z),
+    ]) {
+        assert!(matches!(
+            &item.geometry,
+            VfxGeometry::Mesh { center, orientation, .. }
+                if center.abs_diff_eq(position, 1e-5)
+                    && (*orientation * Vec3::X).abs_diff_eq(axis, 1e-5)
+        ));
+    }
+}
+
+#[test]
+fn flipbook_frames_advance_left_to_right_then_top_to_bottom() {
+    let mut emitter = emitter();
+    emitter.flipbook = Some((2, 2));
+    emitter.burst(1);
+    emitter.advance(Affine3A::IDENTITY, 0.0);
+    let mut world = World::new();
+    let entity = world.spawn(emitter).id();
+    let mut scene = VfxScene::default();
+    for (u, v) in [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)] {
+        scene.capture(&world, RenderLayers::DEFAULT);
+        assert_eq!(scene.items[0].uv_rect, [u, v, 0.5, 0.5]);
+        world
+            .get_mut::<ParticleEmitter3d>(entity)
+            .unwrap()
+            .advance(Affine3A::IDENTITY, 0.5);
+    }
+    let mut emitter = world.get_mut::<ParticleEmitter3d>(entity).unwrap();
+    emitter.flipbook = Some((0, 2));
+    emitter.burst(1);
+    emitter.advance(Affine3A::IDENTITY, 0.0);
+    scene.capture(&world, RenderLayers::DEFAULT);
+    assert_eq!(scene.items[0].uv_rect, FULL_UV_RECT);
+}
+
+#[test]
+fn capture_admits_live_effects_only_on_active_layers() {
+    let particles = RenderLayers::layer(3);
+    let ribbons = RenderLayers::layer(5);
+    let empty = RenderLayers::layer(7);
+    let additive = VfxBlend3d(VfxBlendMode::Additive);
+    let mut world = World::new();
+    world.spawn(Billboard3d::default());
+    world.spawn((Billboard3d::default(), RenderLayers::NONE));
+    world.spawn((ParticleEmitter3d::default(), empty));
+    let mut emitter = emitter();
+    emitter.burst(1);
+    emitter.advance(Affine3A::IDENTITY, 0.0);
+    world.spawn((emitter, particles, additive));
+    let mut ribbon = Ribbon3d::default();
+    ribbon.advance(Vec3::ZERO, 0.0);
+    ribbon.advance(Vec3::X, 0.1);
+    world.spawn((ribbon, ribbons, additive));
+
+    let mut scene = VfxScene::default();
+    scene.capture(&world, particles.union(ribbons).union(empty));
+    assert_eq!(scene.items.len(), 2);
+    assert!(scene.has_layers(particles));
+    assert!(scene.has_layers(ribbons));
+    assert!(!scene.has_layers(empty.union(RenderLayers::DEFAULT)));
+    assert!(
+        scene
+            .styles
+            .iter()
+            .all(|style| style.blend == VfxBlendMode::Additive)
+    );
+
+    scene.capture(&world, RenderLayers::DEFAULT);
+    assert_eq!(scene.items.len(), 1);
+    assert_eq!(scene.styles[0].layers, RenderLayers::DEFAULT);
+    assert_eq!(scene.styles[0].blend, VfxBlendMode::Alpha);
+
+    scene.capture(&world, RenderLayers::NONE);
+    assert!(!scene.has_layers(RenderLayers::ALL));
 }

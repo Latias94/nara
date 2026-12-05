@@ -35,13 +35,22 @@ impl FogCamera {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct ViewFog {
     color_mode: [f32; 4],
     profile: [f32; 4],
     sun_color: [f32; 4],
     sun_direction: [f32; 4],
     near_center: [f32; 4],
+}
+
+impl Default for ViewFog {
+    fn default() -> Self {
+        Self {
+            near_center: [0.0, 0.0, 0.0, 1.0],
+            ..Self::zeroed()
+        }
+    }
 }
 
 impl ViewFog {
@@ -75,8 +84,17 @@ impl ViewFog {
             profile: [fog.base_height, fog.height_falloff, start_or_density, end],
             sun_color: linear_rgb(fog.sun_scattering).extend(0.0).to_array(),
             sun_direction: sun_direction.extend(0.0).to_array(),
-            near_center: near_center.extend(0.0).to_array(),
+            near_center: near_center.extend(1.0).to_array(),
         }
+    }
+
+    pub(super) fn with_exposure(mut self, stops: f32) -> Self {
+        self.near_center[3] = if stops.is_finite() {
+            stops.clamp(-32.0, 32.0).exp2()
+        } else {
+            1.0
+        };
+        self
     }
 }
 

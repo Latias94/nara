@@ -8,14 +8,14 @@ use nara_render_core::{
 };
 use nara_scene::spatial::Frustum;
 
-use super::{pipeline::DEPTH_FORMAT, scene::Scene, shadows};
+use crate::ShadowConfig3d;
 
-const TILE_SIDE: u32 = 512;
+use super::{lighting::ViewLights, pipeline::DEPTH_FORMAT, shadows::projection_margin};
+
 const MAX_TILES_PER_AXIS: u32 = 8;
 pub(super) const MAX_TILES: u32 = MAX_TILES_PER_AXIS * MAX_TILES_PER_AXIS;
 const NEAR_FRACTION: f32 = 0.001;
-// Reserve three texels per edge for the receiver offset and comparison footprint.
-const PROJECTION_SCALE: f32 = 1.0 - 6.0 / TILE_SIDE as f32;
+const NORMAL_OFFSET_TEXELS: f32 = 0.3;
 
 // Keep the face order in sync with point_shadow_face in pbr/shadows.wesl.
 const POINT_DIRECTIONS: [Vec3; 6] = [
@@ -28,60 +28,125 @@ const POINT_DIRECTIONS: [Vec3; 6] = [
 ];
 pub(super) const POINT_FACE_COUNT: u32 = POINT_DIRECTIONS.len() as u32;
 
+/// The selected atlas is specific to the view's layers and shadow priority.
+pub(super) struct LocalShadows {
+    pub(super) layout: AtlasLayout,
+    pub(super) light_tiles: Vec<(usize, u32)>,
+    pub(super) matrices: Vec<Mat4>,
+}
+
+impl LocalShadows {
+    pub(super) fn new(
+        lights: &ViewLights,
+        eye: Vec3,
+        config: ShadowConfig3d,
+        max_dimension: u32,
+    ) -> Option<Self> {
+        let tile_side = config.local_shadow_resolution.max(8).min(max_dimension);
+        let budget = config
+            .local_shadow_budget
+            .min(AtlasLayout::capacity(tile_side, max_dimension));
+        if budget == 0 || lights.local_shadow_candidates.is_empty() {
+            return None;
+        }
+        let mut candidates: Vec<_> = lights
+            .local_shadow_candidates
+            .iter()
+            .map(|&(index, entity)| {
+                let light = &lights.data[index];
+                (
+                    index,
+                    entity,
+                    light.local_shadow(),
+                    light.shadow_importance(eye),
+                )
+            })
+            .collect();
+        if candidates
+            .iter()
+            .map(|entry| u64::from(entry.2.tile_count()))
+            .sum::<u64>()
+            > u64::from(budget)
+        {
+            candidates.sort_unstable_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
+        }
+        let mut selected = Vec::new();
+        let mut tiles = 0;
+        for (index, _, light, _) in candidates {
+            if light.tile_count() > budget - tiles {
+                continue;
+            }
+            let [_, normal_bias, softness, _] = lights.data[index].shadow_filter;
+            let margin = projection_margin(NORMAL_OFFSET_TEXELS * normal_bias, softness, tile_side);
+            if let Ok(projections) = light.projections(tile_side, margin) {
+                let mut matrices = [Mat4::IDENTITY; POINT_FACE_COUNT as usize];
+                let valid = matrices.iter_mut().zip(projections).all(|(slot, matrix)| {
+                    *slot = matrix;
+                    Frustum::from_clip_matrix(matrix).is_some()
+                });
+                if valid {
+                    tiles += light.tile_count();
+                    selected.push((index, matrices, light.tile_count()));
+                }
+            }
+            if tiles == budget {
+                break;
+            }
+        }
+        let layout = AtlasLayout::new(tiles, tile_side)?;
+        // Keep atlas order independent of the camera whenever the selected lights match.
+        selected.sort_unstable_by_key(|(index, ..)| *index);
+        let mut matrices = Vec::with_capacity(tiles as usize);
+        let mut light_tiles = Vec::with_capacity(selected.len());
+        for (index, projections, count) in selected {
+            light_tiles.push((index, matrices.len() as u32 + 1));
+            matrices.extend_from_slice(&projections[..count as usize]);
+        }
+        Some(Self {
+            layout,
+            light_tiles,
+            matrices,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct AtlasLayout {
     extent: Extent2d,
+    tile_side: u32,
 }
 
 impl AtlasLayout {
-    pub(super) fn for_scene(
-        scene: &Scene,
-        device: &wgpu::Device,
-    ) -> Result<Option<Self>, WgpuRenderError> {
-        if scene.local_shadow_tile_count == 0
-            || !scene
-                .instances
-                .draws
-                .iter()
-                .any(|draw| shadows::casts_shadow(scene, draw))
-        {
-            return Ok(None);
+    fn capacity(tile_side: u32, max_dimension: u32) -> u32 {
+        if tile_side < 8 {
+            return 0;
         }
-        Self::new(
-            scene.local_shadow_tile_count,
-            device.limits().max_texture_dimension_2d,
-        )
+        (max_dimension / tile_side).min(MAX_TILES_PER_AXIS).pow(2)
     }
 
-    pub(super) fn new(
-        tile_count: u32,
-        max_dimension: u32,
-    ) -> Result<Option<Self>, WgpuRenderError> {
+    fn new(tile_count: u32, tile_side: u32) -> Option<Self> {
         if tile_count == 0 {
-            return Ok(None);
-        }
-        let limit = (max_dimension / TILE_SIDE).min(MAX_TILES_PER_AXIS);
-        if tile_count > limit * limit {
-            return Err(WgpuRenderError::Capacity("3D local shadow atlas tiles"));
+            return None;
         }
         let root = tile_count.isqrt();
         let columns = root + u32::from(root * root < tile_count);
         let rows = tile_count.div_ceil(columns);
-        Ok(Some(Self {
+        Some(Self {
             extent: Extent2d {
-                width: columns * TILE_SIDE,
-                height: rows * TILE_SIDE,
+                width: columns * tile_side,
+                height: rows * tile_side,
             },
-        }))
+            tile_side,
+        })
     }
 
     pub(super) fn tile(self, index: u32) -> ViewportRect {
-        let columns = self.extent.width / TILE_SIDE;
+        let columns = self.extent.width / self.tile_side;
         ViewportRect {
-            physical_x: (index % columns) * TILE_SIDE,
-            physical_y: (index / columns) * TILE_SIDE,
-            physical_width: TILE_SIDE,
-            physical_height: TILE_SIDE,
+            physical_x: (index % columns) * self.tile_side,
+            physical_y: (index / columns) * self.tile_side,
+            physical_width: self.tile_side,
+            physical_height: self.tile_side,
         }
     }
 }
@@ -120,18 +185,20 @@ pub(super) struct LocalShadowLight {
     pub(super) spot: Option<(Vec3, f32)>,
 }
 
-pub(super) fn can_project(position: Vec3, range: f32, spot: Option<(Vec3, f32)>) -> bool {
-    LocalShadowLight {
-        position,
-        range,
-        spot,
-    }
-    .projections()
-    .is_ok_and(|mut matrices| matrices.all(|matrix| Frustum::from_clip_matrix(matrix).is_some()))
-}
-
 impl LocalShadowLight {
-    pub(super) fn projections(&self) -> Result<impl Iterator<Item = Mat4> + '_, WgpuRenderError> {
+    fn tile_count(&self) -> u32 {
+        if self.spot.is_some() {
+            1
+        } else {
+            POINT_FACE_COUNT
+        }
+    }
+
+    fn projections(
+        &self,
+        resolution: u32,
+        margin: f32,
+    ) -> Result<impl Iterator<Item = Mat4> + '_, WgpuRenderError> {
         let (directions, half_angle) = match &self.spot {
             Some((direction, angle)) => (std::slice::from_ref(direction), *angle),
             None => (POINT_DIRECTIONS.as_slice(), FRAC_PI_4),
@@ -142,7 +209,7 @@ impl LocalShadowLight {
             ));
         }
         let near = self.range * NEAR_FRACTION;
-        let scale = PROJECTION_SCALE / half_angle.tan();
+        let scale = (1.0 - 2.0 * margin / resolution as f32) / half_angle.tan();
         // A subnormal near plane can flush to zero in GPU clip-space arithmetic.
         if !(near >= f32::MIN_POSITIVE
             && near < self.range
@@ -176,12 +243,14 @@ impl LocalShadowLight {
 mod tests {
     use nara_core::Aabb3d;
 
+    const TILE_SIDE: u32 = 512;
+
     use super::*;
 
     #[test]
     fn atlas_packs_point_faces_and_spots_without_overlapping_tiles() {
         let count = POINT_FACE_COUNT * 2 + 1;
-        let atlas = AtlasLayout::new(count, 4096).unwrap().unwrap();
+        let atlas = AtlasLayout::new(count, TILE_SIDE).unwrap();
         let descriptor = descriptor(atlas);
         assert_eq!(descriptor.size.width, 4 * TILE_SIDE);
         assert_eq!(descriptor.size.height, 4 * TILE_SIDE);
@@ -198,16 +267,10 @@ mod tests {
             assert_eq!(tile.extent().height, TILE_SIDE);
         }
 
-        assert!(AtlasLayout::new(0, 4096).unwrap().is_none());
-        assert!(AtlasLayout::new(MAX_TILES, 4096).is_ok());
-        assert!(matches!(
-            AtlasLayout::new(MAX_TILES + 1, 8192),
-            Err(WgpuRenderError::Capacity(_))
-        ));
-        assert!(matches!(
-            AtlasLayout::new(17, 2048),
-            Err(WgpuRenderError::Capacity(_))
-        ));
+        assert!(AtlasLayout::new(0, TILE_SIDE).is_none());
+        assert_eq!(AtlasLayout::capacity(TILE_SIDE, 4096), MAX_TILES);
+        assert_eq!(AtlasLayout::capacity(TILE_SIDE, 2048), 16);
+        assert_eq!(AtlasLayout::capacity(1024, 2048), 4);
     }
 
     #[test]
@@ -217,7 +280,7 @@ mod tests {
             range: 16.0,
             spot: None,
         };
-        let faces: Vec<_> = light.projections().unwrap().collect();
+        let faces: Vec<_> = light.projections(TILE_SIDE, 3.0).unwrap().collect();
         assert_eq!(faces.len(), POINT_DIRECTIONS.len());
         for (matrix, direction) in faces.into_iter().zip(POINT_DIRECTIONS) {
             let project = |delta: Vec3| {
@@ -248,7 +311,7 @@ mod tests {
             range: 10.0,
             spot: Some((axis, FRAC_PI_4 * 0.5)),
         };
-        let mut projections = light.projections().unwrap();
+        let mut projections = light.projections(TILE_SIDE, 3.0).unwrap();
         let clip = projections.next().unwrap() * axis.extend(1.0);
         assert!(clip.truncate().truncate().length() < 1e-6);
         assert!(clip.z > 0.0 && clip.z < clip.w);
@@ -257,7 +320,7 @@ mod tests {
         for angle in [0.0, FRAC_PI_2] {
             light.spot = Some((axis, angle));
             assert!(matches!(
-                light.projections(),
+                light.projections(TILE_SIDE, 3.0),
                 Err(WgpuRenderError::InvalidTarget(_))
             ));
         }
@@ -271,27 +334,11 @@ mod tests {
                 range: 30.0,
                 spot: Some((Vec3::NEG_Z, half_angle)),
             };
-            let matrix = light.projections().unwrap().next().unwrap();
+            let matrix = light.projections(TILE_SIDE, 3.0).unwrap().next().unwrap();
             let cone_edge = Vec3::new(half_angle.tan(), 0.0, -1.0);
             let clip = matrix * cone_edge.extend(1.0);
             let margin = (1.0 - clip.x / clip.w) * TILE_SIDE as f32 * 0.5;
             assert!((margin - 3.0).abs() < 1e-4, "{half_angle}: {margin}");
         }
-    }
-
-    #[test]
-    fn local_shadow_admission_rejects_subnormal_depth_and_nonfinite_clip_matrices() {
-        assert!(!can_project(Vec3::ZERO, f32::MIN_POSITIVE, None));
-        assert!(!can_project(
-            Vec3::splat(f32::MAX),
-            10.0,
-            Some((Vec3::ONE.normalize(), FRAC_PI_4)),
-        ));
-        assert!(can_project(Vec3::ZERO, 10.0, None));
-        assert!(can_project(
-            Vec3::ZERO,
-            10.0,
-            Some((Vec3::NEG_Z, FRAC_PI_4)),
-        ));
     }
 }

@@ -1,14 +1,15 @@
 use std::{cell::OnceCell, collections::HashMap, ops::Range, sync::Arc};
 
-use nara_render_core::{RenderFramePacket, RenderViewId, gpu::WgpuRenderError};
+use nara_render_core::{RenderFramePacket, RenderLayers, RenderViewId, gpu::WgpuRenderError};
 use nara_scene::spatial::Frustum;
 
 use crate::CameraShading3d;
 
 use super::{
+    local_shadows::LocalShadows,
     material::Alpha,
     scene::{Camera, Scene},
-    shadows::Cascades,
+    shadows::{Cascades, casts_shadow},
 };
 
 #[derive(Default)]
@@ -18,11 +19,13 @@ pub(super) struct ViewDraws {
     scratch: BatchScratch,
     pub(super) instances: Vec<u32>,
     capacity_error: Option<&'static str>,
+    shared_atlas: OnceCell<Option<RenderViewId>>,
 }
 
 impl ViewDraws {
     pub(super) fn prepare(&mut self, scene: &Scene, frame: &RenderFramePacket) {
         self.views.clear();
+        self.shared_atlas.take();
         self.instances.clear();
         self.capacity_error = self.capture(scene, frame).err();
     }
@@ -40,31 +43,37 @@ impl ViewDraws {
                 continue;
             };
             let slot = self.views.len();
-            let shading = scene
-                .views
-                .get(&view.id)
-                .map_or(CameraShading3d::Lit, |view| view.shading);
+            let settings = scene.views.get(&view.id);
+            let shading = settings.map_or(CameraShading3d::Lit, |view| view.shading);
+            let layers = settings.map_or(RenderLayers::DEFAULT, |view| view.layers);
             if self.batches.len() == slot {
                 self.batches
                     .try_reserve(1)
                     .map_err(|_| "3D view draw lists")?;
                 self.batches.push(ViewBatches {
                     camera,
+                    frustum,
                     shading,
+                    layers,
                     batches: Vec::new(),
                     outlines: Vec::new(),
                     transparent: 0,
                     cascades: OnceCell::new(),
+                    local_shadows: OnceCell::new(),
+                    shadow_casters: false,
+                    has_decal_exclusions: false,
                 });
             }
             let batches = &mut self.batches[slot];
             batches.camera = camera;
+            batches.frustum = frustum;
             batches.shading = shading;
+            batches.layers = layers;
             batches.cascades.take();
-            self.scratch.append_view(
+            batches.local_shadows.take();
+            (batches.shadow_casters, batches.has_decal_exclusions) = self.scratch.append_view(
                 scene,
-                camera,
-                frustum,
+                (camera, frustum, layers),
                 &mut self.instances,
                 &mut batches.batches,
             )?;
@@ -110,15 +119,41 @@ impl ViewDraws {
             .values()
             .any(|&slot| self.batches[slot].needs_lighting())
     }
+
+    /// Views can reuse the atlas when both their casters and admitted lights match.
+    pub(super) fn shared_atlas_owner(
+        &self,
+        scene: &Scene,
+        max_dimension: u32,
+    ) -> Option<RenderViewId> {
+        *self.shared_atlas.get_or_init(|| {
+            let mut plans = scene.view_order.iter().filter_map(|&id| {
+                let view = self.view(id).ok()?;
+                let plan = view.local_shadows(scene, id, max_dimension)?;
+                Some((id, view.layers, &plan.light_tiles))
+            });
+            let (first, layers, lights) = plans.next()?;
+            plans
+                .all(|(_, other_layers, other_lights)| {
+                    layers == other_layers && lights == other_lights
+                })
+                .then_some(first)
+        })
+    }
 }
 
 pub(super) struct ViewBatches {
     pub(super) camera: Camera,
+    pub(super) frustum: Frustum,
     pub(super) shading: CameraShading3d,
+    pub(super) layers: RenderLayers,
+    pub(super) has_decal_exclusions: bool,
     batches: Vec<DrawBatch>,
     pub(super) outlines: Vec<DrawBatch>,
     transparent: usize,
     cascades: OnceCell<Option<Cascades>>,
+    local_shadows: OnceCell<Option<LocalShadows>>,
+    shadow_casters: bool,
 }
 
 impl ViewBatches {
@@ -143,11 +178,32 @@ impl ViewBatches {
     }
 
     pub(super) fn cascades(&self, scene: &Scene, resolution: u32) -> Option<&Cascades> {
-        if !self.needs_lighting() {
+        if !self.needs_lighting() || !self.shadow_casters {
             return None;
         }
         self.cascades
-            .get_or_init(|| Cascades::new(scene, self.camera, resolution))
+            .get_or_init(|| Cascades::new(scene, self.camera, self.layers, resolution))
+            .as_ref()
+    }
+
+    pub(super) fn local_shadows(
+        &self,
+        scene: &Scene,
+        id: RenderViewId,
+        max_dimension: u32,
+    ) -> Option<&LocalShadows> {
+        if !self.needs_lighting() || !self.shadow_casters {
+            return None;
+        }
+        self.local_shadows
+            .get_or_init(|| {
+                LocalShadows::new(
+                    scene.lighting(self.layers),
+                    self.camera.position(scene.views.get(&id)),
+                    scene.shadow_config,
+                    max_dimension,
+                )
+            })
             .as_ref()
     }
 }
@@ -200,13 +256,18 @@ impl BatchScratch {
     fn append_view(
         &mut self,
         scene: &Scene,
-        camera: Camera,
-        frustum: Frustum,
+        (camera, frustum, layers): (Camera, Frustum, RenderLayers),
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(bool, bool), &'static str> {
         self.visible.clear();
+        let mut shadow_casters = false;
+        let mut decal_exclusions = false;
         for (index, draw) in scene.instances.draws.iter().enumerate() {
+            if !layers.intersects(draw.layers) {
+                continue;
+            }
+            shadow_casters |= !shadow_casters && casts_shadow(scene, draw);
             if draw
                 .bounds
                 .is_some_and(|bounds| !frustum.intersects_aabb(bounds))
@@ -217,6 +278,7 @@ impl BatchScratch {
                 .try_reserve(1)
                 .map_err(|_| "3D visible draws")?;
             let blend = scene.instances.materials.get(draw.material).alpha == Alpha::Blend;
+            decal_exclusions |= !blend && draw.no_decal_receiver;
             self.visible
                 .push((index, blend, camera.distance(draw.center)));
         }
@@ -252,7 +314,8 @@ impl BatchScratch {
             batches,
             &mut self.groups,
             &mut self.members,
-        )
+        )?;
+        Ok((shadow_casters, decal_exclusions))
     }
 }
 
@@ -310,6 +373,15 @@ fn append_batches(
 
 #[cfg(test)]
 mod tests {
+    use nara_core::{Color, Mat4, Vec2, Vec3};
+    use nara_ecs::World;
+    use nara_render_core::{
+        Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket, RenderTarget, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
+    };
+
+    use crate::{Camera3d, Mesh3d, NotShadowCaster, Projection3d, ShadowConfig3d, geometry};
+
     use super::*;
 
     #[test]
@@ -343,6 +415,94 @@ mod tests {
                 .map(|batch| (batch.draw, batch.instances.clone()))
                 .collect();
             assert_eq!(commands, [(7, 1..3), (9, 3..4), (6, 4..5), (4, 5..6)]);
+        }
+    }
+
+    #[test]
+    fn camera_layers_filter_draws_and_shadow_casters_before_batching() {
+        let mut world = World::new();
+        let mesh = geometry::quad(Vec2::ONE).unwrap();
+        let first = world.spawn(Mesh3d(Arc::clone(&mesh))).id();
+        let second = world
+            .spawn((Mesh3d(mesh), RenderLayers::layer(2), NotShadowCaster))
+            .id();
+        let mut views = ExtractedViews::default();
+        let extent = Extent2d::new(16, 16).unwrap();
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let projection = Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 20.0,
+        };
+        let mapping = projection
+            .view_mapping(Mat4::from_translation(Vec3::Z * 2.0), viewport)
+            .unwrap();
+        let sun = crate::DirectionalLight {
+            shadows_enabled: true,
+            ..Default::default()
+        };
+        world.spawn(sun);
+        world.spawn((sun, RenderLayers::layer(2)));
+        world.insert_resource(ShadowConfig3d {
+            shadow_distance: 9.0,
+            cascade_overlap: 0.25,
+            ..Default::default()
+        });
+        let cases = [
+            (None, vec![first]),
+            (Some(RenderLayers::layer(2)), vec![second]),
+            (Some(RenderLayers::ALL), vec![first, second]),
+            (Some(RenderLayers::NONE), vec![]),
+        ];
+        let mut expected = Vec::new();
+        for (order, (layers, entities)) in cases.into_iter().enumerate() {
+            let mut camera = world.spawn(Camera3d::default());
+            if let Some(layers) = layers {
+                camera.insert(layers);
+            }
+            let id = RenderViewId::try_acquire().unwrap();
+            expected.push((id, entities));
+            views.push(ExtractedView {
+                id,
+                camera_entity: camera.id(),
+                target: RenderTarget::Image(image.image()),
+                viewport,
+                mapping: mapping.into(),
+                order: order as i32,
+                load: ViewLoadOp::Clear(Color::BLACK),
+            });
+        }
+        let frame = build_image_render_frame_packet(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+            image,
+        )
+        .unwrap()
+        .unwrap();
+        let mut scene = Scene::default();
+        scene.capture(&world, &frame, false);
+        let mut draws = ViewDraws::default();
+        draws.prepare(&scene, &frame);
+        for (id, entities) in expected {
+            let view = draws.view(id).unwrap();
+            let drawn: Vec<_> = view
+                .opaque()
+                .iter()
+                .flat_map(|batch| batch.instances.clone())
+                .map(|index| scene.instances.draws[draws.instances[index as usize] as usize].entity)
+                .collect();
+            assert_eq!(drawn, entities);
+            let cascades = view.cascades(&scene, 128);
+            assert_eq!(cascades.is_some(), entities.contains(&first));
+            if let Some(cascades) = cascades {
+                let extracted = views.as_slice().iter().find(|view| view.id == id).unwrap();
+                let mut gpu = scene.view_data(extracted, view.camera);
+                cascades.write_view(&mut gpu, view.camera);
+                assert_eq!(gpu.shadow_splits, [3.0, 6.0, 9.0, 0.25]);
+            }
         }
     }
 }

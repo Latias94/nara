@@ -5,6 +5,8 @@ use nara_render_core::{
     gpu::{GpuContext, WgpuImageOutput},
 };
 
+use crate::MsaaSamples;
+
 pub(super) fn wait_for_submission(gpu: &GpuContext, submission: wgpu::SubmissionIndex) {
     gpu.device()
         .poll(wgpu::PollType::Wait {
@@ -17,6 +19,21 @@ pub(super) fn wait_for_submission(gpu: &GpuContext, submission: wgpu::Submission
 pub(super) fn read_image(gpu: &GpuContext, output: &WgpuImageOutput) -> Vec<[u8; 4]> {
     let size = output.native_texture().unwrap().size();
     ImageReadback::new(gpu, Extent2d::new(size.width, size.height).unwrap()).read(gpu, output)
+}
+
+pub(super) fn capture_pixels(
+    name: &str,
+    samples: MsaaSamples,
+    extent: Extent2d,
+    pixels: &[[u8; 4]],
+) {
+    if let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") {
+        let path = std::path::PathBuf::from(directory).join(format!(
+            "{name}-{samples:?}-{}x{}.rgba",
+            extent.width, extent.height
+        ));
+        std::fs::write(path, bytemuck::cast_slice(pixels)).unwrap();
+    }
 }
 
 pub(super) struct ImageReadback {

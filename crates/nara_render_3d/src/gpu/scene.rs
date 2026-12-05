@@ -1,7 +1,6 @@
 use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
-    f32::consts::FRAC_PI_4,
     ops::Range,
 };
 
@@ -9,16 +8,18 @@ use bytemuck::{Pod, Zeroable};
 use nara_asset::{image::ImageAsset, model::VertexSkin};
 use nara_core::{Aabb3d, Affine3A, Color, Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
-use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewLoadOp, ViewMapping3d};
+use nara_render_core::{
+    ExtractedView, RenderFramePacket, RenderLayers, RenderViewId, ViewLoadOp, ViewMapping3d,
+};
 use nara_scene::{
     components::EnvironmentMapSource,
-    spatial::{Children, Frustum, GlobalTransform3d, InheritedVisibility},
+    spatial::{Children, Frustum, GlobalTransform3d},
 };
 
 use crate::{
-    AmbientLight, Camera3d, CameraShading3d, DirectionalLight, EnvironmentMap, Fog3d, GtaoSettings,
-    ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, PointLight, ProceduralSky, Skybox,
-    SpotLight, resolve_image_product,
+    Camera3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d, Fog3d, GtaoSettings,
+    ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky, ShadowConfig3d, Skybox,
+    resolve_image_product,
 };
 
 use super::{
@@ -27,72 +28,12 @@ use super::{
     fog::ViewFog,
     ibl::IblSource,
     instances::InstanceTable,
-    local_shadows::{LocalShadowLight, POINT_FACE_COUNT, can_project},
+    lighting::{SceneLights, ViewLights},
     reflections::{Environments, Probe},
     shadows::CASCADE_COUNT,
 };
 
 pub(super) type Matrix = [[f32; 4]; 4];
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct LightData {
-    position_range: [f32; 4],
-    pub(super) direction_outer: [f32; 4],
-    radiance: [f32; 3],
-    kind: u32,
-    inner: f32,
-    // One-based atlas tile index. Point lights use six consecutive tiles.
-    shadow_base: u32,
-    shadow_outer_angle: f32,
-    padding: u32,
-}
-
-impl LightData {
-    const DIRECTIONAL: u32 = 0;
-    const POINT: u32 = 1;
-    const SPOT: u32 = 2;
-
-    pub(super) fn sphere(&self) -> (Vec3, f32) {
-        let sphere = Vec4::from_array(self.position_range);
-        let position = sphere.truncate();
-        let range = sphere.w;
-        if self.kind != Self::SPOT {
-            return (position, range);
-        }
-
-        // A spherical sector's smallest enclosing sphere either touches its tip and rim
-        // or is centered on the rim plane. At a hemisphere the center is the light itself.
-        let direction = Vec4::from_array(self.direction_outer);
-        let cosine = direction.w.max(0.0);
-        let angle = self.shadow_outer_angle;
-        let (offset, radius) = if angle <= FRAC_PI_4 {
-            let radius = range / (2.0 * cosine);
-            (radius, radius)
-        } else {
-            (range * cosine, range * angle.sin())
-        };
-        let center = position + direction.truncate() * offset;
-        if center.is_finite() {
-            (center, radius)
-        } else {
-            (position, range)
-        }
-    }
-
-    pub(super) fn local_shadow(&self) -> Option<LocalShadowLight> {
-        (self.shadow_base != 0).then(|| {
-            let [x, y, z, range] = self.position_range;
-            let [dx, dy, dz, _] = self.direction_outer;
-            LocalShadowLight {
-                position: Vec3::new(x, y, z),
-                range,
-                spot: (self.kind == Self::SPOT)
-                    .then(|| (Vec3::new(dx, dy, dz), self.shadow_outer_angle)),
-            }
-        })
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -115,6 +56,7 @@ pub(super) struct ViewData {
     pub(super) cluster: ClusterView,
     // Camera reflection slot index, probe cluster word offset, camera shading mode, reserved.
     pub(super) reflection_view: [u32; 4],
+    environment: [f32; 4],
 }
 
 #[derive(Default)]
@@ -127,11 +69,8 @@ pub(super) struct Scene {
     pub(super) view_order: Vec<RenderViewId>,
     environments: OnceCell<Environments>,
     pub(super) probes: Vec<Probe>,
-    pub(super) lights: Vec<LightData>,
-    pub(super) directional_count: usize,
-    pub(super) ambient: Vec3,
-    pub(super) shadow_light: Option<usize>,
-    pub(super) local_shadow_tile_count: u32,
+    lights: HashMap<RenderLayers, ViewLights>,
+    pub(super) shadow_config: ShadowConfig3d,
 }
 
 pub(super) struct ViewSettings {
@@ -140,7 +79,10 @@ pub(super) struct ViewSettings {
     pub(super) background: Option<Background>,
     pub(super) camera_position: Option<Vec3>,
     pub(super) gtao: Option<GtaoSettings>,
+    pub(super) layers: RenderLayers,
     fog: Option<Fog3d>,
+    exposure: f32,
+    environment: EnvironmentSettings3d,
 }
 
 pub(super) struct Background {
@@ -182,19 +124,9 @@ impl Scene {
         self.environments.take();
         self.probes.clear();
         self.lights.clear();
-        self.directional_count = 0;
-        self.ambient = Vec3::ZERO;
-        self.shadow_light = None;
-        self.local_shadow_tile_count = 0;
     }
 
-    pub(super) fn capture(
-        &mut self,
-        world: &World,
-        frame: &RenderFramePacket,
-        outlines: bool,
-        feature_cameras: bool,
-    ) {
+    pub(super) fn capture(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
         self.clear_target();
         for view in frame
             .views()
@@ -234,18 +166,23 @@ impl Scene {
                     samples,
                     shading,
                     background,
-                    camera_position: feature_cameras
-                        .then(|| {
-                            world
-                                .get::<GlobalTransform3d>(view.camera_entity)
-                                .map(GlobalTransform3d::translation)
-                        })
-                        .flatten(),
+                    camera_position: world
+                        .get::<GlobalTransform3d>(view.camera_entity)
+                        .map(GlobalTransform3d::translation),
                     gtao: world
                         .get::<GtaoSettings>(view.camera_entity)
                         .copied()
                         .filter(|settings| shading.uses_gtao() && settings.is_active()),
                     fog: world.get::<Fog3d>(view.camera_entity).copied(),
+                    layers: world
+                        .get::<RenderLayers>(view.camera_entity)
+                        .copied()
+                        .unwrap_or_default(),
+                    exposure: camera.map_or(0.0, |camera| camera.exposure),
+                    environment: world
+                        .get::<EnvironmentSettings3d>(view.camera_entity)
+                        .copied()
+                        .unwrap_or_default(),
                 },
             );
         }
@@ -267,7 +204,22 @@ impl Scene {
                 .keys()
                 .any(|&entity| self.instances.contains(entity));
         }
-        self.capture_lights(world);
+        self.shadow_config = world
+            .get_resource::<ShadowConfig3d>()
+            .copied()
+            .unwrap_or_default()
+            .resolved();
+        let lights = SceneLights::capture(world, self.shadow_config);
+        for view in self.views.values() {
+            self.lights
+                .entry(view.layers)
+                .or_insert_with(|| lights.for_layers(view.layers));
+        }
+    }
+
+    pub(super) fn lighting(&self, layers: RenderLayers) -> &ViewLights {
+        static EMPTY: ViewLights = ViewLights::EMPTY;
+        self.lights.get(&layers).unwrap_or(&EMPTY)
     }
 
     pub(super) fn outline(&self, slot: usize) -> Option<bool> {
@@ -310,139 +262,49 @@ impl Scene {
             .get_or_init(|| Environments::new(self, device))
     }
 
-    fn capture_lights(&mut self, world: &World) {
-        if let Some(mut query) = world.try_query::<(&AmbientLight, Option<&InheritedVisibility>)>()
-        {
-            for (light, visibility) in query.iter(world) {
-                if visible(visibility)
-                    && let Some(radiance) = radiance(light.color, light.intensity)
-                {
-                    self.ambient = (self.ambient + radiance).min(Vec3::splat(f32::MAX));
-                }
-            }
-        }
-        if let Some(mut query) = world.try_query::<(
-            Entity,
-            &DirectionalLight,
-            &GlobalTransform3d,
-            Option<&InheritedVisibility>,
-        )>() {
-            let mut directional: Vec<_> = query.iter(world).collect();
-            directional.sort_unstable_by_key(|(entity, ..)| entity.to_bits());
-            for (_, light, transform, visibility) in directional {
-                if visible(visibility)
-                    && let Some(radiance) = radiance(light.color, light.intensity)
-                    && let Some(direction) = direction(transform)
-                {
-                    if light.shadows_enabled {
-                        self.shadow_light.get_or_insert(self.lights.len());
-                    }
-                    self.lights.push(LightData {
-                        direction_outer: direction.extend(0.0).to_array(),
-                        radiance: radiance.to_array(),
-                        ..LightData::zeroed()
-                    });
-                }
-            }
-        }
-        self.directional_count = self.lights.len();
-        if let Some(mut query) = world.try_query::<(
-            &PointLight,
-            &GlobalTransform3d,
-            Option<&InheritedVisibility>,
-        )>() {
-            for (light, transform, visibility) in query.iter(world) {
-                let position = transform.translation();
-                if visible(visibility)
-                    && position.is_finite()
-                    && valid_range(light.range)
-                    && let Some(radiance) = radiance(light.color, light.intensity)
-                {
-                    self.lights.push(LightData {
-                        position_range: position.extend(light.range).to_array(),
-                        radiance: radiance.to_array(),
-                        kind: LightData::POINT,
-                        shadow_base: reserve_shadow_tiles(
-                            &mut self.local_shadow_tile_count,
-                            light.shadows_enabled && can_project(position, light.range, None),
-                            POINT_FACE_COUNT,
-                        ),
-                        ..LightData::zeroed()
-                    });
-                }
-            }
-        }
-        if let Some(mut query) =
-            world.try_query::<(&SpotLight, &GlobalTransform3d, Option<&InheritedVisibility>)>()
-        {
-            for (light, transform, visibility) in query.iter(world) {
-                let position = transform.translation();
-                if visible(visibility)
-                    && position.is_finite()
-                    && valid_range(light.range)
-                    && (0.0..=light.outer_angle).contains(&light.inner_angle)
-                    && (0.0..=std::f32::consts::FRAC_PI_2).contains(&light.outer_angle)
-                    && let Some(radiance) = radiance(light.color, light.intensity)
-                    && let Some(direction) = direction(transform)
-                {
-                    self.lights.push(LightData {
-                        position_range: position.extend(light.range).to_array(),
-                        direction_outer: direction.extend(light.outer_angle.cos()).to_array(),
-                        radiance: radiance.to_array(),
-                        kind: LightData::SPOT,
-                        inner: light.inner_angle.cos(),
-                        shadow_base: reserve_shadow_tiles(
-                            &mut self.local_shadow_tile_count,
-                            light.shadows_enabled
-                                && can_project(
-                                    position,
-                                    light.range,
-                                    Some((direction, light.outer_angle)),
-                                ),
-                            1,
-                        ),
-                        shadow_outer_angle: light.outer_angle,
-                        padding: 0,
-                    });
-                }
-            }
-        }
-    }
-
     pub(super) fn view_fog(&self, id: RenderViewId, camera: Camera) -> ViewFog {
-        let Some(fog) = self
-            .views
-            .get(&id)
-            .filter(|settings| settings.shading == CameraShading3d::Lit)
-            .and_then(|settings| settings.fog)
-        else {
+        let Some(settings) = self.views.get(&id) else {
             return ViewFog::default();
         };
-        let toward_sun = self
-            .lights
-            .first()
-            .filter(|light| light.kind == LightData::DIRECTIONAL)
-            .map_or(Vec3::ZERO, |light| {
-                -Vec4::from_array(light.direction_outer).truncate()
-            });
-        ViewFog::new(fog, camera.near_center, toward_sun)
+        let mut fog = ViewFog::default();
+        if settings.shading == CameraShading3d::Lit
+            && let Some(source) = settings.fog
+        {
+            let toward_sun = self.lighting(settings.layers).sun_direction();
+            fog = ViewFog::new(source, camera.near_center, toward_sun);
+        }
+        fog.with_exposure(settings.exposure)
     }
 
     pub(super) fn view_data(&self, view: &ExtractedView, camera: Camera) -> ViewData {
         let settings = self.views.get(&view.id);
+        let lights = self.lighting(settings.map_or(RenderLayers::DEFAULT, |view| view.layers));
+        let environment =
+            settings.map_or_else(EnvironmentSettings3d::default, |view| view.environment);
+        let intensity = if environment.intensity.is_finite() {
+            environment.intensity.max(0.0)
+        } else {
+            1.0
+        };
+        let (sin, cos) = if environment.rotation_y.is_finite() {
+            environment.rotation_y.sin_cos()
+        } else {
+            (0.0, 1.0)
+        };
         let mut data = ViewData {
             world_to_clip: camera.mapping.world_to_clip_matrix().to_cols_array_2d(),
             clip_to_world: camera.mapping.clip_to_world_matrix().to_cols_array_2d(),
             eye: camera.eye.to_array(),
             forward: camera.forward.extend(0.0).to_array(),
-            ambient: self.ambient.extend(0.0).to_array(),
+            ambient: lights.ambient.extend(0.0).to_array(),
             counts: [
-                self.lights.len() as u32,
+                lights.data.len() as u32,
                 0,
                 0,
-                self.directional_count as u32,
+                lights.directional_count as u32,
             ],
             fog: self.view_fog(view.id, camera),
+            environment: [intensity, sin, cos, 0.0],
             reflection_view: [
                 0,
                 0,
@@ -499,19 +361,6 @@ fn capture_outlines(world: &World) -> HashMap<Entity, bool> {
     outlined
 }
 
-fn reserve_shadow_tiles(count: &mut u32, enabled: bool, tiles: u32) -> u32 {
-    if !enabled {
-        return 0;
-    }
-    let base = count.saturating_add(1);
-    *count = count.saturating_add(tiles);
-    base
-}
-
-fn visible(visibility: Option<&InheritedVisibility>) -> bool {
-    visibility.is_none_or(|visibility| visibility.get())
-}
-
 fn color_array(color: Color) -> [f32; 4] {
     [color.r, color.g, color.b, color.a]
 }
@@ -525,25 +374,6 @@ fn sky_color(color: Color) -> [f32; 4] {
         }
     });
     [r, g, b, a.min(1.0)]
-}
-
-fn direction(transform: &GlobalTransform3d) -> Option<Vec3> {
-    transform
-        .affine()
-        .transform_vector3(Vec3::NEG_Z)
-        .try_normalize()
-}
-
-fn valid_range(range: f32) -> bool {
-    range.is_finite() && range > 0.0
-}
-
-fn radiance(color: Color, intensity: f32) -> Option<Vec3> {
-    if !intensity.is_finite() || intensity <= 0.0 {
-        return None;
-    }
-    let radiance = Vec3::new(color.r, color.g, color.b).max(Vec3::ZERO) * intensity;
-    (radiance.is_finite() && radiance.max_element() > 0.0).then_some(radiance)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -643,84 +473,23 @@ impl Camera {
     pub(super) fn distance(self, world: Vec3) -> f32 {
         (world - self.near_center).dot(self.depth_axis)
     }
+
+    pub(super) fn position(self, settings: Option<&ViewSettings>) -> Vec3 {
+        if self.eye.w != 0.0 {
+            self.eye.truncate()
+        } else {
+            settings
+                .and_then(|settings| settings.camera_position)
+                .unwrap_or(self.near_center)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_6};
+    use nara_scene::spatial::InheritedVisibility;
 
     use super::*;
-
-    #[test]
-    fn local_lights_with_unrepresentable_shadows_keep_their_radiance() {
-        let mut world = World::new();
-        for outer_angle in [0.0, FRAC_PI_2] {
-            world.spawn((
-                SpotLight {
-                    inner_angle: 0.0,
-                    outer_angle,
-                    shadows_enabled: true,
-                    ..SpotLight::default()
-                },
-                GlobalTransform3d::IDENTITY,
-            ));
-        }
-        for range in [f32::MIN_POSITIVE, 10.0] {
-            world.spawn((
-                PointLight {
-                    range,
-                    shadows_enabled: true,
-                    ..PointLight::default()
-                },
-                GlobalTransform3d::IDENTITY,
-            ));
-        }
-        let mut scene = Scene::default();
-        scene.capture_lights(&world);
-
-        assert_eq!(scene.lights.len(), 4);
-        assert_eq!(scene.local_shadow_tile_count, POINT_FACE_COUNT);
-        for light in &scene.lights {
-            assert_eq!(light.radiance, [1.0; 3]);
-            let valid = light.kind == LightData::POINT && light.position_range[3] == 10.0;
-            assert_eq!(light.shadow_base, u32::from(valid));
-        }
-    }
-
-    #[test]
-    fn spot_cluster_bounds_enclose_the_spherical_sector_tightly() {
-        let position = Vec3::new(3.0, -4.0, 2.0);
-        let direction = Vec3::new(0.6, 0.8, 0.0);
-        let range = 10.0;
-        let sqrt_3 = 3.0_f32.sqrt();
-        for (angle, offset, radius) in [
-            (0.0, 0.5, 0.5),
-            (FRAC_PI_6, 1.0 / sqrt_3, 1.0 / sqrt_3),
-            (FRAC_PI_4, FRAC_1_SQRT_2, FRAC_1_SQRT_2),
-            (FRAC_PI_3, 0.5, sqrt_3 * 0.5),
-            (FRAC_PI_2, 0.0, 1.0),
-        ] {
-            let light = LightData {
-                position_range: position.extend(range).to_array(),
-                direction_outer: direction.extend(angle.cos()).to_array(),
-                kind: LightData::SPOT,
-                shadow_outer_angle: angle,
-                ..LightData::zeroed()
-            };
-            let (center, actual_radius) = light.sphere();
-            assert!(center.abs_diff_eq(position + direction * (range * offset), 1.0e-5));
-            assert!((actual_radius - range * radius).abs() < 1.0e-5);
-            let rim = position + (direction * angle.cos() + Vec3::Z * angle.sin()) * range;
-            for point in [position, position + direction * range, rim] {
-                assert!(point.distance(center) <= actual_radius + 1.0e-5);
-            }
-            let point = LightData {
-                kind: LightData::POINT,
-                ..light
-            };
-            assert_eq!(point.sphere(), (position, range));
-        }
-    }
 
     #[test]
     fn skin_winding_accounts_for_mixed_and_missing_influences() {

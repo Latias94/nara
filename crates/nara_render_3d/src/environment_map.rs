@@ -7,6 +7,24 @@ const MAX_DIMENSION: u32 = 8_192;
 const MAX_TEXELS: u64 = 16_777_216;
 const MAX_RADIANCE: f32 = 65_504.0;
 
+/// Per-camera adjustments for the skybox and image-based lighting.
+#[derive(Debug, Clone, Copy, PartialEq, Component)]
+pub struct EnvironmentSettings3d {
+    /// Multiplier for scene-linear environment radiance.
+    pub intensity: f32,
+    /// Right-handed rotation of the environment around world `+Y`, in radians.
+    pub rotation_y: f32,
+}
+
+impl Default for EnvironmentSettings3d {
+    fn default() -> Self {
+        Self {
+            intensity: 1.0,
+            rotation_y: 0.0,
+        }
+    }
+}
+
 /// Immutable linear RGB radiance. Attach it to a 3D camera to supply its sky and image-based lighting.
 /// Each channel must be finite and in `0..=65504`, the nonnegative half-float range. An environment
 /// can contain at most 16,777,216 texels, with each dimension at most 8192. Clones share the texels.
@@ -133,6 +151,21 @@ pub enum EnvironmentMapError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_environment_defaults_to_unit_intensity_and_zero_rotation() {
+        let mut world = nara_ecs::World::new();
+        let camera = world
+            .spawn((crate::Camera3d::default(), EnvironmentSettings3d::default()))
+            .id();
+        assert_eq!(
+            world.get::<EnvironmentSettings3d>(camera),
+            Some(&EnvironmentSettings3d {
+                intensity: 1.0,
+                rotation_y: 0.0,
+            })
+        );
+    }
 
     #[test]
     fn validates_projection_extents_and_each_faces_texel_count() {

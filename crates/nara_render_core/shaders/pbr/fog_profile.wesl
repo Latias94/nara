@@ -5,7 +5,7 @@ struct ViewFog {
     profile: vec4f,
     sun_color: vec4f,
     sun_direction: vec4f,
-    near_center: vec4f,
+    near_center: vec4f, // World-space near center and linear exposure multiplier.
 }
 
 struct FogCamera {
@@ -42,7 +42,7 @@ fn mean_height_density(start: f32, end: f32, base: f32, falloff: f32) -> f32 {
 fn apply_fog_with(shaded: vec3f, world: vec3f, fog: ViewFog, eye: vec4f, forward: vec3f) -> vec3f {
     let mode = fog.color_mode.w;
     if mode == 0.0 {
-        return shaded;
+        return shaded * fog.near_center.w;
     }
 
     var direction = forward;
@@ -71,5 +71,5 @@ fn apply_fog_with(shaded: vec3f, world: vec3f, fog: ViewFog, eye: vec4f, forward
     let aligned = toward_sun * toward_sun;
     let lobe = aligned * aligned;
     let in_scattering = fog.sun_color.rgb * (lobe * lobe);
-    return mix(shaded, fog.color_mode.rgb + in_scattering, amount);
+    return mix(shaded, fog.color_mode.rgb + in_scattering, amount) * fog.near_center.w;
 }

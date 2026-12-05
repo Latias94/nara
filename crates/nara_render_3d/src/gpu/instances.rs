@@ -19,12 +19,13 @@ use nara_ecs::{
         world::{EntityRef, WorldId},
     },
 };
-use nara_render_core::RenderImage2d;
+use nara_render_core::{RenderImage2d, RenderLayers};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d};
 
 use crate::{
-    BaseColorRenderImage, Material3d, Mesh3d, MeshSkin3d, SkinnedMesh, StandardMaterial,
-    model_scene::ModelMorphWeights,
+    BaseColorRenderImage, Material3d, Mesh3d, MeshSkin3d, NotShadowCaster, NotShadowReceiver,
+    SkinnedMesh, StandardMaterial, lod::LodCulled3d, model_scene::ModelMorphWeights,
+    vfx::NotDecalReceiver,
 };
 
 use super::{
@@ -39,6 +40,7 @@ mod tests;
 
 const REFLECTED_TRANSFORM: u32 = 1 << 1;
 const REFLECTED_SKIN: u32 = 1 << 3;
+const NO_SHADOW_RECEIVER: u32 = 1 << 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -78,6 +80,9 @@ pub(super) struct Draw {
     pub(super) center: Vec3,
     pub(super) reflected: bool,
     pub(super) double_sided: bool,
+    pub(super) layers: RenderLayers,
+    pub(super) no_shadow_caster: bool,
+    pub(super) no_decal_receiver: bool,
     transform: Affine3A,
     uncertain_winding: bool,
 }
@@ -151,9 +156,13 @@ impl InstanceTable {
             world.try_query::<(EntityRef, &Mesh3d, &GlobalTransform3d, &InheritedVisibility)>()
         {
             for (entity, mesh, transform, visibility) in query.iter(world) {
-                if !visibility.get() {
+                if !visibility.get() || entity.contains::<LodCulled3d>() {
                     continue;
                 }
+                let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
+                let no_shadow_caster = entity.contains::<NotShadowCaster>();
+                let no_shadow_receiver = entity.contains::<NotShadowReceiver>();
+                let no_decal_receiver = entity.contains::<NotDecalReceiver>();
                 let slot = self.slots.get(&entity.id()).copied();
                 let previous = slot.map(|slot| &self.draws[slot]);
                 let transform_changed =
@@ -172,7 +181,16 @@ impl InstanceTable {
                     && !deformed
                     && !material_changed
                 {
-                    self.draws[slot].order = order;
+                    let draw = &mut self.draws[slot];
+                    draw.order = order;
+                    draw.layers = layers;
+                    draw.no_shadow_caster = no_shadow_caster;
+                    draw.no_decal_receiver = no_decal_receiver;
+                    let flags = &mut self.data[slot].flags;
+                    if (*flags & NO_SHADOW_RECEIVER != 0) != no_shadow_receiver {
+                        *flags ^= NO_SHADOW_RECEIVER;
+                        self.dirty.insert(slot);
+                    }
                     self.order.push(slot);
                     continue;
                 }
@@ -211,6 +229,8 @@ impl InstanceTable {
                 };
                 let reflected =
                     (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
+                data.flags = (data.flags & !NO_SHADOW_RECEIVER)
+                    | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
                 let draw = Draw {
                     entity: entity.id(),
                     order,
@@ -220,6 +240,9 @@ impl InstanceTable {
                     center: bounds.map_or_else(|| transform.translation(), Aabb3d::center),
                     reflected,
                     double_sided: double_sided || uncertain_winding,
+                    layers,
+                    no_shadow_caster,
+                    no_decal_receiver,
                     transform: transform.affine(),
                     uncertain_winding,
                 };
