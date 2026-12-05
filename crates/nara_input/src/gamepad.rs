@@ -56,6 +56,47 @@ standard_controls! {
     }
 }
 
+/// Controller family used to choose control labels or glyphs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum GamepadLayout {
+    Xbox,
+    PlayStation,
+    Nintendo,
+    #[default]
+    Generic,
+}
+
+impl GamepadLayout {
+    /// Uses recognized product names and USB vendor IDs. Browser IDs may embed the vendor ID
+    /// in their name (for example, `Vendor: 054c`).
+    #[must_use]
+    pub fn from_name_and_vendor(name: &str, vendor: Option<u16>) -> Self {
+        let name = name.to_ascii_lowercase();
+        let has = |markers: &[&str]| markers.iter().any(|marker| name.contains(marker));
+        if has(&["playstation", "dualshock", "dualsense", "sixaxis"]) {
+            return Self::PlayStation;
+        }
+        if has(&["nintendo", "joy-con", "joycon", "switch pro"]) {
+            return Self::Nintendo;
+        }
+        if has(&["xbox", "x-box", "xinput"]) {
+            return Self::Xbox;
+        }
+        let vendor = vendor.or_else(|| {
+            let (_, suffix) = name.split_once("vendor:")?;
+            let hex = suffix.split_ascii_whitespace().next()?;
+            u16::from_str_radix(hex, 16).ok()
+        });
+        match vendor {
+            Some(0x045e) => Self::Xbox,
+            Some(0x054c) => Self::PlayStation,
+            Some(0x057e) => Self::Nintendo,
+            _ => Self::Generic,
+        }
+    }
+}
+
 standard_controls! {
     /// Portable normalized gamepad axes. The positive Y direction follows Gilrs mappings.
     /// Trigger axes `LeftZ` and `RightZ` use `0.0` at rest and `1.0` when fully pressed.
@@ -93,4 +134,35 @@ pub enum GamepadInputKind {
         axis: GamepadAxis,
         value: AxisValue,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GamepadLayout;
+
+    #[test]
+    fn layout_uses_product_names_and_vendor_ids_when_available() {
+        use GamepadLayout::{Generic, Nintendo, PlayStation, Xbox};
+        for (name, vendor, expected) in [
+            ("XBOX Wireless Controller", None, Xbox),
+            ("Sony DualSense Wireless Controller", None, PlayStation),
+            ("DUALSHOCK 4", None, PlayStation),
+            ("Joy-Con (R)", Some(0x1209), Nintendo),
+            ("Wireless Controller", Some(0x054c), PlayStation),
+            ("HID Gamepad", Some(0x045e), Xbox),
+            (
+                "Pro Controller (STANDARD GAMEPAD Vendor: 057e Product: 2009)",
+                None,
+                Nintendo,
+            ),
+            ("Wireless Controller", None, Generic),
+            ("HID Gamepad", Some(0x1209), Generic),
+        ] {
+            assert_eq!(
+                GamepadLayout::from_name_and_vendor(name, vendor),
+                expected,
+                "{name}"
+            );
+        }
+    }
 }

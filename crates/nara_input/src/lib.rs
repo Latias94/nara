@@ -25,18 +25,20 @@ mod keys;
 mod native_gamepad;
 mod physical;
 mod plugin;
+mod relative;
 #[cfg(feature = "replay")]
 pub mod replay;
 mod rumble;
 mod state;
+mod trigger;
 
 pub use action_types::{
-    ActionContext, ActionId, ActionIdError, ActionPhase, ActionValue, InputBinding,
+    ActionContext, ActionId, ActionIdError, ActionPhase, ActionValue, InputBinding, MouseAxis,
 };
 pub use actions::{ActionEdge, ActionSeat, ActionState};
 pub use active_device::{ActiveInputDevice, InputDeviceKind};
 pub use axis::{AxisDeadZone, AxisValue, AxisValueError, RadialDeadZone};
-pub use binding::{ActionBinding, ActionTransform, ActionValueKind, AxisDirection};
+pub use binding::{ActionBinding, ActionTransform, ActionValueKind, Axis2dBinding, AxisDirection};
 pub use buffer::ActionBuffer;
 pub use capture::{InputCapture, InputCaptureResult};
 pub use definition::{
@@ -51,7 +53,7 @@ pub use events::{
     ButtonTransitionPhase, InputEdge, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
     InputWindowEvent, InputWindowId, KeyboardContext, MouseButton,
 };
-pub use gamepad::{GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind};
+pub use gamepad::{GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind, GamepadLayout};
 pub use keys::KeyCode;
 #[cfg(all(
     feature = "gamepad",
@@ -70,3 +72,4 @@ pub use physical::{ButtonInput, ButtonTransition, PointerState};
 pub use plugin::{INPUT_PLUGIN_DECLARATION, INPUT_PLUGIN_ID, InputPlugin, InputSet};
 pub use rumble::{GamepadRumble, MAX_GAMEPAD_RUMBLE_DURATION};
 pub use state::{ActionMap, ActionMapInstallError, ActionMaps, MAX_SEAT_ACTION_MAPS};
+pub use trigger::ActionTrigger;

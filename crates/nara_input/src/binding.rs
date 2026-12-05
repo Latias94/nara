@@ -1,8 +1,13 @@
-//! Typed physical bindings and their scalar action transformations.
+//! Typed physical bindings and their action transformations.
+
+use std::time::Duration;
+
+use nara_core::Vec2;
 
 use crate::{
-    ActionContext, ActionId, ActionValue, AxisDeadZone, AxisValue, ButtonTransitionPhase,
-    InputBinding, KeyCode, MouseButton,
+    ActionContext, ActionId, ActionTrigger, ActionValue, AxisDeadZone, AxisValue,
+    ButtonTransitionPhase, GamepadAxis, GamepadButton, InputBinding, KeyCode, MouseAxis,
+    MouseButton, RadialDeadZone,
 };
 
 /// The value domain shared by every binding of an action in one context.
@@ -11,6 +16,7 @@ use crate::{
 pub enum ActionValueKind {
     Button,
     Axis,
+    Axis2d,
 }
 
 /// The signed endpoint contributed while a digital axis binding is pressed.
@@ -21,8 +27,41 @@ pub enum AxisDirection {
     Positive,
 }
 
+impl AxisDirection {
+    fn endpoint(self, pressed: bool) -> AxisValue {
+        match (pressed, self) {
+            (false, _) => AxisValue::ZERO,
+            (true, Self::Negative) => AxisValue::NEGATIVE,
+            (true, Self::Positive) => AxisValue::POSITIVE,
+        }
+    }
+}
+
+/// A source for a native 2D action. Directional buttons map right and up to positive values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Axis2dBinding {
+    Digital {
+        left: InputBinding,
+        right: InputBinding,
+        down: InputBinding,
+        up: InputBinding,
+    },
+    Gamepad {
+        x: GamepadAxis,
+        y: GamepadAxis,
+        dead_zone: RadialDeadZone,
+    },
+    /// Uses the pointer's coordinate convention. Raw motion and cursor movement typically use
+    /// positive Y for downward movement.
+    MouseMotion {
+        x: MouseAxis,
+        y: MouseAxis,
+        dead_zone: RadialDeadZone,
+    },
+}
+
 /// Explicit conversion from a physical input to an action value.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub enum ActionTransform {
@@ -35,59 +74,95 @@ pub enum ActionTransform {
         dead_zone: AxisDeadZone,
         inverted: bool,
     },
+    Axis2dButton {
+        axis: MouseAxis,
+        direction: AxisDirection,
+    },
+    /// The binding supplies X and `y` supplies Y, sampled from the same device.
+    Axis2d {
+        y: InputBinding,
+        dead_zone: RadialDeadZone,
+    },
+    /// Use [`ActionBinding::with_trigger`] to attach a trigger to a transformation.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    Triggered {
+        transform: Box<ActionTransform>,
+        trigger: ActionTrigger,
+    },
 }
 
 /// One physical contribution to a typed action in a declared context.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ActionBinding {
     pub action: ActionId,
     pub input: InputBinding,
     pub context: ActionContext,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub transform: ActionTransform,
 }
 
 impl ActionBinding {
-    #[must_use]
-    pub fn key(action: ActionId, key: KeyCode) -> Self {
+    pub(crate) fn new(action: ActionId, input: InputBinding, transform: ActionTransform) -> Self {
         Self {
             action,
-            input: InputBinding::Key(key),
+            input,
             context: ActionContext::default(),
-            transform: ActionTransform::Button,
+            transform,
         }
+    }
+
+    #[must_use]
+    pub fn key(action: ActionId, key: KeyCode) -> Self {
+        Self::new(action, InputBinding::Key(key), ActionTransform::Button)
     }
 
     #[must_use]
     pub fn mouse(action: ActionId, button: MouseButton) -> Self {
-        Self {
-            action,
-            input: InputBinding::Mouse(button),
-            context: ActionContext::default(),
-            transform: ActionTransform::Button,
-        }
+        Self::new(action, InputBinding::Mouse(button), ActionTransform::Button)
     }
 
     #[must_use]
     pub fn gamepad_button(action: ActionId, button: u16) -> Self {
-        Self {
+        Self::new(
             action,
-            input: InputBinding::GamepadButton(button),
-            context: ActionContext::default(),
-            transform: ActionTransform::Button,
-        }
+            InputBinding::GamepadButton(button),
+            ActionTransform::Button,
+        )
+    }
+
+    #[must_use]
+    pub fn gamepad_button_typed(action: ActionId, button: GamepadButton) -> Self {
+        Self::gamepad_button(action, button.code())
     }
 
     #[must_use]
     pub fn key_axis(action: ActionId, key: KeyCode, direction: AxisDirection) -> Self {
-        Self {
+        Self::new(
             action,
-            input: InputBinding::Key(key),
-            context: ActionContext::default(),
-            transform: ActionTransform::AxisButton { direction },
-        }
+            InputBinding::Key(key),
+            ActionTransform::AxisButton { direction },
+        )
+    }
+
+    /// Binds one component of relative mouse movement to a normalized scalar action.
+    #[must_use]
+    pub fn mouse_motion_axis(action: ActionId, axis: MouseAxis) -> Self {
+        Self::analog(
+            action,
+            InputBinding::MouseMotionAxis(axis),
+            AxisDeadZone::NONE,
+            false,
+        )
+    }
+
+    /// Binds one component of scrolling to a normalized scalar action.
+    #[must_use]
+    pub fn mouse_wheel_axis(action: ActionId, axis: MouseAxis) -> Self {
+        Self::analog(
+            action,
+            InputBinding::MouseWheelAxis(axis),
+            AxisDeadZone::NONE,
+            false,
+        )
     }
 
     #[must_use]
@@ -97,15 +172,33 @@ impl ActionBinding {
         dead_zone: AxisDeadZone,
         inverted: bool,
     ) -> Self {
-        Self {
+        Self::analog(action, InputBinding::GamepadAxis(axis), dead_zone, inverted)
+    }
+
+    #[must_use]
+    pub fn gamepad_axis_typed(
+        action: ActionId,
+        axis: GamepadAxis,
+        dead_zone: AxisDeadZone,
+        inverted: bool,
+    ) -> Self {
+        Self::gamepad_axis(action, axis.code(), dead_zone, inverted)
+    }
+
+    fn analog(
+        action: ActionId,
+        input: InputBinding,
+        dead_zone: AxisDeadZone,
+        inverted: bool,
+    ) -> Self {
+        Self::new(
             action,
-            input: InputBinding::GamepadAxis(axis),
-            context: ActionContext::default(),
-            transform: ActionTransform::Axis {
+            input,
+            ActionTransform::Axis {
                 dead_zone,
                 inverted,
             },
-        }
+        )
     }
 
     #[must_use]
@@ -114,56 +207,137 @@ impl ActionBinding {
         self
     }
 
+    /// Sets the trigger while preserving the physical binding and its value conversion.
     #[must_use]
-    pub const fn value_kind(&self) -> ActionValueKind {
-        match self.transform {
-            ActionTransform::Button => ActionValueKind::Button,
-            ActionTransform::AxisButton { .. } | ActionTransform::Axis { .. } => {
-                ActionValueKind::Axis
+    pub fn with_trigger(mut self, trigger: ActionTrigger) -> Self {
+        let transform = match self.transform {
+            ActionTransform::Triggered { transform, .. } => *transform,
+            transform => transform,
+        };
+        self.transform = if trigger == ActionTrigger::Down {
+            transform
+        } else {
+            ActionTransform::Triggered {
+                transform: Box::new(transform),
+                trigger,
             }
+        };
+        self
+    }
+
+    #[must_use]
+    pub fn with_hold(self, duration: Duration) -> Self {
+        self.with_trigger(ActionTrigger::Hold { duration })
+    }
+
+    #[must_use]
+    pub fn with_tap(self, max_duration: Duration) -> Self {
+        self.with_trigger(ActionTrigger::Tap { max_duration })
+    }
+
+    #[must_use]
+    pub fn with_double_tap(self, max_gap: Duration, max_tap_duration: Duration) -> Self {
+        self.with_trigger(ActionTrigger::DoubleTap {
+            max_gap,
+            max_tap_duration,
+        })
+    }
+
+    #[must_use]
+    pub fn with_chord(self, modifiers: &[InputBinding]) -> Self {
+        self.with_trigger(ActionTrigger::Chord {
+            modifiers: modifiers.to_vec(),
+        })
+    }
+
+    #[must_use]
+    pub fn trigger(&self) -> &ActionTrigger {
+        match &self.transform {
+            ActionTransform::Triggered { trigger, .. } => trigger,
+            _ => &ActionTrigger::Down,
         }
+    }
+
+    pub(crate) fn base_transform(&self) -> &ActionTransform {
+        match &self.transform {
+            ActionTransform::Triggered { transform, .. } => transform,
+            transform => transform,
+        }
+    }
+
+    #[must_use]
+    pub fn value_kind(&self) -> ActionValueKind {
+        self.transform.value_kind()
+    }
+
+    pub(crate) fn inputs(&self) -> impl Iterator<Item = InputBinding> + '_ {
+        let y = match self.base_transform() {
+            ActionTransform::Axis2d { y, .. } => Some(*y),
+            _ => None,
+        };
+        std::iter::once(self.input)
+            .chain(y)
+            .chain(self.trigger().modifiers().iter().copied())
     }
 
     pub(crate) fn is_transform_valid(&self) -> bool {
-        matches!(
-            (self.input, self.transform),
-            (
-                InputBinding::Key(_) | InputBinding::Mouse(_) | InputBinding::GamepadButton(_),
-                ActionTransform::Button | ActionTransform::AxisButton { .. },
-            ) | (InputBinding::GamepadAxis(_), ActionTransform::Axis { .. })
-        )
+        match self.base_transform() {
+            ActionTransform::Button
+            | ActionTransform::AxisButton { .. }
+            | ActionTransform::Axis2dButton { .. } => self.input.is_button(),
+            ActionTransform::Axis { .. } => {
+                matches!(self.input, InputBinding::GamepadAxis(_)) || self.input.is_relative()
+            }
+            ActionTransform::Axis2d { y, dead_zone } => {
+                *y != self.input
+                    && dead_zone.is_valid()
+                    && matches!(
+                        (self.input, *y),
+                        (InputBinding::GamepadAxis(_), InputBinding::GamepadAxis(_))
+                            | (
+                                InputBinding::MouseMotionAxis(_),
+                                InputBinding::MouseMotionAxis(_)
+                            )
+                    )
+            }
+            ActionTransform::Triggered { .. } => false,
+        }
     }
 
     pub(crate) fn value_for_button(&self, phase: ButtonTransitionPhase) -> Option<ActionValue> {
-        if !self.is_transform_valid() {
+        if !self.input.is_button() {
             return None;
         }
         let pressed = phase == ButtonTransitionPhase::Pressed;
-        match self.transform {
+        match *self.base_transform() {
             ActionTransform::Button => Some(ActionValue::Button(pressed)),
             ActionTransform::AxisButton { direction } => {
-                let value = match (pressed, direction) {
-                    (false, _) => AxisValue::ZERO,
-                    (true, AxisDirection::Negative) => AxisValue::new(-1.0).ok()?,
-                    (true, AxisDirection::Positive) => AxisValue::new(1.0).ok()?,
-                };
-                Some(ActionValue::Axis(value))
+                Some(ActionValue::Axis(direction.endpoint(pressed)))
             }
-            ActionTransform::Axis { .. } => None,
+            ActionTransform::Axis2dButton { axis, direction } => {
+                let value = direction.endpoint(pressed).get();
+                Some(ActionValue::Axis2d(match axis {
+                    MouseAxis::X => Vec2::new(value, 0.0),
+                    MouseAxis::Y => Vec2::new(0.0, value),
+                }))
+            }
+            _ => None,
         }
     }
 
     pub(crate) fn value_for_axis(&self, value: AxisValue) -> Option<ActionValue> {
-        match (self.input, self.transform) {
+        match (self.input, self.base_transform()) {
             (
-                InputBinding::GamepadAxis(_),
+                InputBinding::GamepadAxis(_)
+                | InputBinding::MouseMotionAxis(_)
+                | InputBinding::MouseWheelAxis(_),
                 ActionTransform::Axis {
                     dead_zone,
                     inverted,
                 },
             ) => {
                 let value = dead_zone.apply(value);
-                let value = if inverted {
+                let value = if *inverted {
                     AxisValue::new(-value.get()).ok()?
                 } else {
                     value
@@ -172,6 +346,75 @@ impl ActionBinding {
             }
             _ => None,
         }
+    }
+}
+
+impl ActionTransform {
+    fn value_kind(&self) -> ActionValueKind {
+        match self {
+            ActionTransform::Button => ActionValueKind::Button,
+            ActionTransform::AxisButton { .. } | ActionTransform::Axis { .. } => {
+                ActionValueKind::Axis
+            }
+            ActionTransform::Axis2dButton { .. } | ActionTransform::Axis2d { .. } => {
+                ActionValueKind::Axis2d
+            }
+            ActionTransform::Triggered { transform, .. } => transform.value_kind(),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for ActionBinding {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Binding<'a> {
+            action: &'a ActionId,
+            input: InputBinding,
+            context: &'a ActionContext,
+            transform: &'a ActionTransform,
+            #[serde(skip_serializing_if = "ActionTrigger::is_down")]
+            trigger: &'a ActionTrigger,
+        }
+        Binding {
+            action: &self.action,
+            input: self.input,
+            context: &self.context,
+            transform: self.base_transform(),
+            trigger: self.trigger(),
+        }
+        .serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ActionBinding {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Binding {
+            action: ActionId,
+            input: InputBinding,
+            context: ActionContext,
+            #[serde(default)]
+            transform: ActionTransform,
+            #[serde(default)]
+            trigger: ActionTrigger,
+        }
+        let Binding {
+            action,
+            input,
+            context,
+            transform,
+            trigger,
+        } = Binding::deserialize(deserializer)?;
+        Ok(Self {
+            action,
+            input,
+            context,
+            transform,
+        }
+        .with_trigger(trigger))
     }
 }
 

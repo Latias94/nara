@@ -3,6 +3,8 @@ use std::{
     fmt::{self, Display, Formatter},
 };
 
+use nara_core::Vec2;
+
 use crate::{ActionValueKind, AxisValue, KeyCode, MAX_ACTION_IDENTIFIER_BYTES, MouseButton};
 
 macro_rules! action_name {
@@ -106,6 +108,41 @@ pub enum InputBinding {
     Mouse(MouseButton),
     GamepadButton(u16),
     GamepadAxis(u16),
+    MouseMotionAxis(MouseAxis),
+    MouseWheelAxis(MouseAxis),
+}
+
+impl InputBinding {
+    pub(crate) const fn is_button(self) -> bool {
+        matches!(self, Self::Key(_) | Self::Mouse(_) | Self::GamepadButton(_))
+    }
+
+    pub(crate) const fn is_relative(self) -> bool {
+        matches!(self, Self::MouseMotionAxis(_) | Self::MouseWheelAxis(_))
+    }
+
+    pub(crate) fn relative_component(self, delta: Vec2) -> Option<f32> {
+        match self {
+            Self::MouseMotionAxis(axis) | Self::MouseWheelAxis(axis) => Some(axis.component(delta)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum MouseAxis {
+    X,
+    Y,
+}
+
+impl MouseAxis {
+    pub(crate) fn component(self, value: Vec2) -> f32 {
+        match self {
+            Self::X => value.x,
+            Self::Y => value.y,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -119,11 +156,23 @@ pub enum ActionPhase {
     Released,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ActionValue {
     Button(bool),
     Axis(AxisValue),
+    Axis2d(#[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_vector"))] Vec2),
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_vector<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec2, D::Error> {
+    let value = <Vec2 as serde::Deserialize>::deserialize(deserializer)?;
+    if !value.is_finite() || value.length_squared() > 1.0 + 4.0 * f32::EPSILON {
+        return Err(serde::de::Error::custom(
+            "an action vector must be finite and within the unit circle",
+        ));
+    }
+    Ok(value)
 }
 
 impl Default for ActionValue {
@@ -148,6 +197,7 @@ impl ActionValue {
         match self {
             Self::Button(_) => ActionValueKind::Button,
             Self::Axis(_) => ActionValueKind::Axis,
+            Self::Axis2d(_) => ActionValueKind::Axis2d,
         }
     }
 
@@ -156,6 +206,15 @@ impl ActionValue {
         match self {
             Self::Button(pressed) => pressed,
             Self::Axis(value) => value != AxisValue::ZERO,
+            Self::Axis2d(value) => value.is_finite() && value != Vec2::ZERO,
+        }
+    }
+
+    pub(crate) const fn neutral(kind: ActionValueKind) -> Self {
+        match kind {
+            ActionValueKind::Button => Self::released(),
+            ActionValueKind::Axis => Self::Axis(AxisValue::ZERO),
+            ActionValueKind::Axis2d => Self::Axis2d(Vec2::ZERO),
         }
     }
 }

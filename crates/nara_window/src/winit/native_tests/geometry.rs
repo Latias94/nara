@@ -5,6 +5,7 @@
 //! the retained window on its owner thread; Winit supplies the message hook's valid MSG pointer.
 
 use super::*;
+use crate::{MonitorInfo, Monitors};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{cell::Cell, process::Command, rc::Rc, sync::Weak};
 use windows_sys::Win32::{
@@ -32,6 +33,7 @@ const MOVE: u32 = WM_APP + 0x4e41;
 const MARKED_MOVE: u32 = MOVE + 1;
 const BASE: [f64; 2] = [360.0, 240.0];
 const OVERRIDE: [f64; 2] = [424.0, 272.0];
+const LIVE_TITLE: &str = "nara mixed-DPI runtime resize";
 const QUIET: Duration = Duration::from_millis(300);
 const LEG_BUDGET: Duration = Duration::from_secs(2);
 
@@ -81,6 +83,40 @@ fn hwnd(window: &WinitWindow) -> Result<HWND, String> {
     }
 }
 
+fn assert_monitor_snapshot(state: &WinitApp, window: &WinitWindow) -> Result<(), String> {
+    let monitors = state.runtime.world().resource::<Monitors>();
+    let current = window
+        .current_monitor()
+        .ok_or("Winit reported no current monitor")?;
+    let primary = window
+        .primary_monitor()
+        .ok_or("Winit reported no primary monitor")?;
+    let expected = |monitor: &MonitorHandle| MonitorInfo {
+        name: monitor.name(),
+        physical_width: monitor.size().width,
+        physical_height: monitor.size().height,
+        refresh_rate_millihertz: monitor.refresh_rate_millihertz(),
+        scale_factor: monitor.scale_factor(),
+        is_primary: monitor == &primary,
+    };
+    let available: Vec<_> = window
+        .available_monitors()
+        .map(|monitor| expected(&monitor))
+        .collect();
+    if monitors.as_slice().len() != available.len()
+        || available
+            .iter()
+            .any(|monitor| !monitors.as_slice().contains(monitor))
+        || monitors.primary() != Some(&expected(&primary))
+        || monitors.current(WindowId::PRIMARY) != Some(&expected(&current))
+    {
+        return Err(format!(
+            "Runtime monitor snapshot disagrees with Winit: {monitors:?}"
+        ));
+    }
+    Ok(())
+}
+
 struct GeometryProbe {
     state: WinitApp,
     original: Option<(WinitWindowId, Weak<WinitWindow>)>,
@@ -103,6 +139,7 @@ impl GeometryProbe {
             .platform_windows
             .get(&WindowId::PRIMARY)
             .ok_or("the original WinitApp did not create its primary window")?;
+        assert_monitor_snapshot(&self.state, window)?;
         self.original = Some((window.id(), Arc::downgrade(window)));
         for monitor in event_loop.available_monitors() {
             let mut info = MONITORINFO {
@@ -156,7 +193,22 @@ impl GeometryProbe {
                 "requires at least two actual monitors with different DPI; no mixed-DPI pair found",
             )?;
         self.pair = [source, target];
-        let _ = window.request_inner_size(LogicalSize::new(BASE[0], BASE[1]));
+        let size = LogicalSize::new(BASE[0], BASE[1]).to_physical::<u32>(window.scale_factor());
+        let (entity, _) =
+            configured_window_target(&self.state.runtime).map_err(|error| error.to_string())?;
+        self.state
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    let mut window = world
+                        .get_mut::<Window>(entity)
+                        .ok_or_else(|| AppRunError::runner("missing ECS window during resize"))?;
+                    window.title = LIVE_TITLE.to_owned();
+                    window.resolution.physical_width = size.width;
+                    window.resolution.physical_height = size.height;
+                    Ok::<_, AppRunError>(())
+                })
+            })
+            .map_err(|error| error.to_string())?;
         self.start_leg()
     }
 
@@ -234,6 +286,10 @@ impl GeometryProbe {
         let timed_out = self.started.elapsed() >= LEG_BUDGET;
         if !timed_out && self.quiet_since.elapsed() < QUIET {
             return Ok(());
+        }
+        assert_monitor_snapshot(&self.state, window)?;
+        if window.title() != LIVE_TITLE {
+            return Err("the runtime title was not applied to the original HWND".into());
         }
         let logical = geometry.inner.to_logical::<f64>(geometry.scale);
         let resolution = configured_primary_window(&self.state.runtime)
@@ -377,7 +433,7 @@ fn native_mixed_dpi_geometry_controls_and_retirement() {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "native_tests::geometry::native_mixed_dpi_geometry_controls_and_retirement",
+                "winit::native_tests::geometry::native_mixed_dpi_geometry_controls_and_retirement",
                 "--ignored",
                 "--nocapture",
                 "--test-threads=1",

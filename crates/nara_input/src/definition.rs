@@ -1,11 +1,12 @@
 //! Finite immutable action definitions shared by code and native source files.
 
-use std::{any::Any, error::Error, fmt, mem::size_of, sync::Arc};
+use std::{any::Any, collections::BTreeSet, error::Error, fmt, mem::size_of, sync::Arc};
 
 use nara_core::{ByteLimit, ItemLimit};
 
 use crate::{
-    ActionBinding, ActionContext, ActionId, ActionTransform, ActionValueKind, InputBinding,
+    ActionBinding, ActionContext, ActionId, ActionTransform, ActionValueKind, Axis2dBinding,
+    AxisDirection, InputBinding, MouseAxis,
 };
 
 pub const MAX_ACTION_IDENTIFIER_BYTES: usize = 128;
@@ -145,7 +146,7 @@ pub enum RebindPolicy {
     AllowDuplicate,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ActionMapError {
     LimitExceeded {
         kind: ActionMapLimitKind,
@@ -170,6 +171,11 @@ pub enum ActionMapError {
         context: ActionContext,
         input: InputBinding,
         transform: ActionTransform,
+    },
+    InvalidTrigger {
+        action: ActionId,
+        context: ActionContext,
+        input: InputBinding,
     },
     InconsistentValueKind {
         action: ActionId,
@@ -212,6 +218,14 @@ impl fmt::Display for ActionMapError {
             } => write!(
                 f,
                 "invalid transform {transform:?} for action {action} in context {context}: {input:?}"
+            ),
+            Self::InvalidTrigger {
+                action,
+                context,
+                input,
+            } => write!(
+                f,
+                "invalid trigger for action {action} in context {context}: {input:?}"
             ),
             Self::InconsistentValueKind {
                 action,
@@ -421,6 +435,14 @@ impl ActionMapDefinition {
         &self,
         input: InputBinding,
     ) -> impl Iterator<Item = usize> + '_ {
+        self.affected_by_input(input)
+            .filter(move |&index| self.data.bindings[index].input == input)
+    }
+
+    pub(crate) fn affected_by_input(
+        &self,
+        input: InputBinding,
+    ) -> impl Iterator<Item = usize> + '_ {
         let start = self.data.by_input.partition_point(|(key, _)| *key < input);
         self.data.by_input[start..]
             .iter()
@@ -495,7 +517,7 @@ pub struct ActionMapBuilder {
     limits: ActionMapLimits,
     contexts: Vec<ActionContextDefinition>,
     bindings: Vec<ActionBinding>,
-    string_bytes: usize,
+    payload_bytes: usize,
 }
 
 impl ActionMapBuilder {
@@ -505,7 +527,7 @@ impl ActionMapBuilder {
             limits,
             contexts: Vec::new(),
             bindings: Vec::new(),
-            string_bytes: 0,
+            payload_bytes: 0,
         }
     }
 
@@ -523,14 +545,14 @@ impl ActionMapBuilder {
         if self.contexts.iter().any(|entry| entry.context == context) {
             return Err(ActionMapError::DuplicateContext(context));
         }
-        let string_bytes = self
-            .string_bytes
+        let payload_bytes = self
+            .payload_bytes
             .checked_add(context.as_str().len())
             .ok_or(ActionMapError::CostOverflow)?;
-        self.admit(self.contexts.len() + 1, self.bindings.len(), string_bytes)?;
+        self.admit(self.contexts.len() + 1, self.bindings.len(), payload_bytes)?;
         self.contexts
             .push(ActionContextDefinition { context, enabled });
-        self.string_bytes = string_bytes;
+        self.payload_bytes = payload_bytes;
         Ok(self)
     }
 
@@ -555,6 +577,46 @@ impl ActionMapBuilder {
                 context: binding.context,
                 input: binding.input,
                 transform: binding.transform,
+            });
+        }
+        let trigger_bytes = match &binding.transform {
+            ActionTransform::Triggered { trigger, .. } => {
+                let capacity = match trigger {
+                    crate::ActionTrigger::Chord { modifiers } => modifiers.capacity(),
+                    _ => 0,
+                };
+                capacity
+                    .checked_mul(size_of::<InputBinding>())
+                    .and_then(|bytes| bytes.checked_add(size_of::<ActionTransform>()))
+                    .ok_or(ActionMapError::CostOverflow)?
+            }
+            _ => 0,
+        };
+        let extra_indices = binding.trigger().modifiers().len()
+            + usize::from(matches!(
+                binding.base_transform(),
+                ActionTransform::Axis2d { .. }
+            ));
+        let payload_bytes = self
+            .payload_bytes
+            .checked_add(binding.action.as_str().len() + binding.context.as_str().len())
+            .and_then(|bytes| bytes.checked_add(trigger_bytes))
+            .and_then(|bytes| {
+                bytes.checked_add(extra_indices.checked_mul(size_of::<(InputBinding, usize)>())?)
+            })
+            .ok_or(ActionMapError::CostOverflow)?;
+        self.admit(self.contexts.len(), self.bindings.len() + 1, payload_bytes)?;
+
+        let mut modifiers = BTreeSet::new();
+        if (binding.input.is_relative() && binding.trigger().is_timed())
+            || binding.trigger().modifiers().iter().any(|&input| {
+                !input.is_button() || input == binding.input || !modifiers.insert(input)
+            })
+        {
+            return Err(ActionMapError::InvalidTrigger {
+                action: binding.action,
+                context: binding.context,
+                input: binding.input,
             });
         }
         if self.bindings.iter().any(|entry| {
@@ -584,38 +646,95 @@ impl ActionMapBuilder {
                 });
             }
         }
-        let fanout = self
-            .bindings
-            .iter()
-            .filter(|entry| entry.input == binding.input)
-            .count()
-            + 1;
-        check_limit(
-            ActionMapLimitKind::BindingsPerInput,
-            fanout,
-            self.limits
-                .bindings_per_input
-                .get()
-                .min(MAX_BINDINGS_PER_INPUT),
-        )?;
-        let string_bytes = self
-            .string_bytes
-            .checked_add(binding.action.as_str().len())
-            .and_then(|bytes| bytes.checked_add(binding.context.as_str().len()))
-            .ok_or(ActionMapError::CostOverflow)?;
-        self.admit(self.contexts.len(), self.bindings.len() + 1, string_bytes)?;
+        for input in binding.inputs() {
+            let fanout = self
+                .bindings
+                .iter()
+                .filter(|entry| entry.inputs().any(|other| other == input))
+                .count()
+                + 1;
+            check_limit(
+                ActionMapLimitKind::BindingsPerInput,
+                fanout,
+                self.limits
+                    .bindings_per_input
+                    .get()
+                    .min(MAX_BINDINGS_PER_INPUT),
+            )?;
+        }
         self.bindings.push(binding);
-        self.string_bytes = string_bytes;
+        self.payload_bytes = payload_bytes;
         Ok(self)
     }
 
+    /// Binds a native 2D source in the declared `gameplay` context.
+    pub fn bind_axis_2d(
+        &mut self,
+        action: ActionId,
+        source: Axis2dBinding,
+    ) -> Result<&mut Self, ActionMapError> {
+        self.bind_axis_2d_in(ActionContext::gameplay(), action, source)
+    }
+
+    /// Adds a complete 2D source atomically. Digital directions are individually rebindable.
+    pub fn bind_axis_2d_in(
+        &mut self,
+        context: ActionContext,
+        action: ActionId,
+        source: Axis2dBinding,
+    ) -> Result<&mut Self, ActionMapError> {
+        let pair = |x, y, dead_zone| {
+            ActionBinding::new(action.clone(), x, ActionTransform::Axis2d { y, dead_zone })
+                .with_context(context.clone())
+        };
+        match source {
+            Axis2dBinding::Gamepad { x, y, dead_zone } => self.bind(pair(
+                InputBinding::GamepadAxis(x.code()),
+                InputBinding::GamepadAxis(y.code()),
+                dead_zone,
+            )),
+            Axis2dBinding::MouseMotion { x, y, dead_zone } => self.bind(pair(
+                InputBinding::MouseMotionAxis(x),
+                InputBinding::MouseMotionAxis(y),
+                dead_zone,
+            )),
+            Axis2dBinding::Digital {
+                left,
+                right,
+                down,
+                up,
+            } => {
+                let previous = (self.bindings.len(), self.payload_bytes);
+                for (input, axis, direction) in [
+                    (left, MouseAxis::X, AxisDirection::Negative),
+                    (right, MouseAxis::X, AxisDirection::Positive),
+                    (down, MouseAxis::Y, AxisDirection::Negative),
+                    (up, MouseAxis::Y, AxisDirection::Positive),
+                ] {
+                    let binding = ActionBinding::new(
+                        action.clone(),
+                        input,
+                        ActionTransform::Axis2dButton { axis, direction },
+                    )
+                    .with_context(context.clone());
+                    if let Err(error) = self.bind(binding) {
+                        self.bindings.truncate(previous.0);
+                        self.payload_bytes = previous.1;
+                        return Err(error);
+                    }
+                }
+                Ok(self)
+            }
+        }
+    }
+
     pub fn compile(self) -> Result<ActionMapDefinition, ActionMapError> {
-        let cost = self.admit(self.contexts.len(), self.bindings.len(), self.string_bytes)?;
+        let cost = self.admit(self.contexts.len(), self.bindings.len(), self.payload_bytes)?;
         let mut by_input = self
             .bindings
             .iter()
             .enumerate()
-            .map(|(index, binding)| (binding.input, index))
+            .flat_map(|(index, binding)| binding.inputs().map(move |input| (input, index)))
             .collect::<Vec<_>>();
         by_input.sort_unstable();
         let context_slots = self
@@ -656,7 +775,7 @@ impl ActionMapBuilder {
         &self,
         contexts: usize,
         bindings: usize,
-        strings: usize,
+        payload_bytes: usize,
     ) -> Result<ActionMapCompileCost, ActionMapError> {
         // Output includes owned strings, boxed tables, indices and both shared-owner words.
         let retained = size_of::<CompiledActionMap>()
@@ -677,7 +796,7 @@ impl ActionMapBuilder {
                     )
                     .and_then(|extra| bytes.checked_add(extra))
             })
-            .and_then(|bytes| bytes.checked_add(strings))
+            .and_then(|bytes| bytes.checked_add(payload_bytes))
             .ok_or(ActionMapError::CostOverflow)?;
         // Geometric builder capacity and shrink-to-box peaks coexist with the final output.
         let work = retained

@@ -8,6 +8,8 @@ pub(crate) const GAMEPAD_NEUTRAL: f32 = 0.15;
 
 /// A continuous circular dead zone and response curve for two-axis controls.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct RadialDeadZone {
     pub inner: f32,
     pub outer: f32,
@@ -25,18 +27,26 @@ impl Default for RadialDeadZone {
 }
 
 impl RadialDeadZone {
+    /// Linear response from zero to one, with circular clamping.
+    pub const NONE: Self = Self {
+        inner: 0.0,
+        outer: 1.0,
+        curve: 1.0,
+    };
+
+    pub(crate) fn is_valid(self) -> bool {
+        self.curve.is_finite()
+            && self.curve > 0.0
+            && (0.0..self.outer).contains(&self.inner)
+            && self.outer <= 1.0
+    }
+
     /// Remaps magnitude to `[0, 1]` while preserving direction. Invalid settings and samples
     /// produce neutral input. A curve of 1 is linear, and larger values soften initial motion.
     #[must_use]
     pub fn apply(self, value: Vec2) -> Vec2 {
         let magnitude = value.length();
-        if !magnitude.is_finite()
-            || !self.curve.is_finite()
-            || self.curve <= 0.0
-            || !(0.0..self.outer).contains(&self.inner)
-            || self.outer > 1.0
-            || magnitude <= self.inner
-        {
+        if !magnitude.is_finite() || !self.is_valid() || magnitude <= self.inner {
             return Vec2::ZERO;
         }
         let remapped = ((magnitude - self.inner) / (self.outer - self.inner)).min(1.0);
@@ -87,6 +97,9 @@ impl Default for AxisValue {
 impl AxisValue {
     /// The neutral axis value, represented as positive zero.
     pub const ZERO: Self = Self(0.0);
+
+    pub(crate) const NEGATIVE: Self = Self(-1.0);
+    pub(crate) const POSITIVE: Self = Self(1.0);
 
     /// Validates an already normalized axis value without clamping it.
     ///

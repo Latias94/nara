@@ -3,8 +3,11 @@ use std::{collections::BTreeSet, time::Duration};
 use nara_app::AppExitRequests;
 use nara_ecs::{Local, NonSendMut, Res, bevy_ecs::message::MessageReader};
 
-use super::{GamepadDevice, GamepadDevices, GamepadRoute, MAX_DEVICES, NativeGamepads};
-use crate::{GamepadRumble, InputEdge, InputEdgeKind, InputFrame, InputWindowEvent, InputWindowId};
+use super::{GamepadDevices, GamepadRoute, MAX_DEVICES, NativeGamepads};
+use crate::{
+    GamepadRumble, InputEdge, InputEdgeKind, InputFrame, InputSeatId, InputWindowEvent,
+    InputWindowId,
+};
 
 pub(super) fn apply_native_rumble(
     native: NonSendMut<NativeGamepads>,
@@ -28,7 +31,9 @@ pub(super) fn apply_native_rumble(
 
     let devices = devices.connected();
     let pending = pending_requests(
-        devices.iter().map(GamepadDevice::id),
+        devices
+            .iter()
+            .map(|device| (device.id(), device.route().map(|route| route.seat))),
         messages.read().copied(),
     );
     for (device, request) in devices.iter().zip(pending) {
@@ -55,16 +60,41 @@ enum Request {
     Stop,
 }
 
+impl Request {
+    fn pulse(strong: f32, weak: f32, duration: Duration) -> Self {
+        if duration.is_zero() || (strong == 0.0 && weak == 0.0) {
+            Self::Stop
+        } else {
+            Self::Play(Pulse {
+                strong,
+                weak,
+                duration,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Controllers(Option<u64>),
+    Seat(InputSeatId),
+}
+
+impl Target {
+    fn includes(self, id: u64, seat: Option<InputSeatId>) -> bool {
+        match self {
+            Self::Controllers(target) => target.is_none_or(|target| target == id),
+            Self::Seat(target) => seat == Some(target),
+        }
+    }
+}
+
 fn pending_requests(
-    connected: impl ExactSizeIterator<Item = u64>,
+    connected: impl ExactSizeIterator<Item = (u64, Option<InputSeatId>)> + Clone,
     requests: impl Iterator<Item = GamepadRumble>,
 ) -> impl Iterator<Item = Option<Request>> {
     let count = connected.len();
-    let mut pending = [(0, None); MAX_DEVICES];
-    let targets = &mut pending[..count];
-    for (entry, id) in targets.iter_mut().zip(connected) {
-        entry.0 = id;
-    }
+    let mut pending = [None; MAX_DEVICES];
     // Keep the latest command per device so gameplay bursts produce bounded native work.
     for message in requests {
         let (target, request) = match message.normalized() {
@@ -73,29 +103,25 @@ fn pending_requests(
                 strong,
                 weak,
                 duration,
-            } if !duration.is_zero() && (strong > 0.0 || weak > 0.0) => (
-                gamepad,
-                Request::Play(Pulse {
-                    strong,
-                    weak,
-                    duration,
-                }),
+            } => (
+                Target::Controllers(gamepad),
+                Request::pulse(strong, weak, duration),
             ),
-            GamepadRumble::Pulse { gamepad, .. } | GamepadRumble::Stop { gamepad } => {
-                (gamepad, Request::Stop)
-            }
+            GamepadRumble::PulseForSeat {
+                seat,
+                strong,
+                weak,
+                duration,
+            } => (Target::Seat(seat), Request::pulse(strong, weak, duration)),
+            GamepadRumble::Stop { gamepad } => (Target::Controllers(gamepad), Request::Stop),
         };
-        if let Some(id) = target {
-            if let Some(entry) = targets.iter_mut().find(|entry| entry.0 == id) {
-                entry.1 = Some(request);
-            }
-        } else {
-            for entry in &mut *targets {
-                entry.1 = Some(request);
+        for ((id, seat), entry) in connected.clone().zip(&mut pending) {
+            if target.includes(id, seat) {
+                *entry = Some(request);
             }
         }
     }
-    pending.into_iter().take(count).map(|(_, request)| request)
+    pending.into_iter().take(count)
 }
 
 #[derive(Default)]
@@ -137,7 +163,7 @@ impl RumbleFocus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{InputSeatId, MAX_GAMEPAD_RUMBLE_DURATION};
+    use crate::MAX_GAMEPAD_RUMBLE_DURATION;
 
     #[test]
     fn rumble_uses_the_latest_command_for_each_connected_target() {
@@ -154,7 +180,11 @@ mod tests {
             pulse(Some(9), Duration::from_millis(10)),
         ];
         assert!(
-            pending_requests([1, 2, 3].into_iter(), requests.into_iter()).eq([
+            pending_requests(
+                [(1, None), (2, None), (3, None)].into_iter(),
+                requests.into_iter()
+            )
+            .eq([
                 Some(Request::Play(Pulse {
                     strong: 0.5,
                     weak: 1.0,
@@ -167,9 +197,45 @@ mod tests {
 
         let requests = [requests[0], GamepadRumble::Stop { gamepad: None }];
         assert!(
-            pending_requests([1, 2, 3].into_iter(), requests.into_iter())
-                .eq([Some(Request::Stop); 3])
+            pending_requests(
+                [(1, None), (2, None), (3, None)].into_iter(),
+                requests.into_iter()
+            )
+            .eq([Some(Request::Stop); 3])
         );
+    }
+
+    #[test]
+    fn seat_requests_target_the_current_routes_and_respect_later_commands() {
+        let primary = InputSeatId::PRIMARY;
+        let other = InputSeatId::new(2);
+        let duration = Duration::from_millis(75);
+        let pulse = GamepadRumble::request_for_seat(other, 0.25, 0.75, duration);
+        let play = Some(Request::Play(Pulse {
+            strong: 0.25,
+            weak: 0.75,
+            duration,
+        }));
+        let devices = [
+            (1, Some(primary)),
+            (2, Some(other)),
+            (3, None),
+            (4, Some(other)),
+        ];
+        assert!(
+            pending_requests(devices.into_iter(), [pulse].into_iter()).eq([None, play, None, play])
+        );
+        assert!(
+            pending_requests(
+                devices.into_iter(),
+                [pulse, GamepadRumble::Stop { gamepad: Some(2) }].into_iter()
+            )
+            .eq([None, Some(Request::Stop), None, play])
+        );
+        let devices = [(1, Some(other)), (2, Some(primary)), (3, None)];
+        assert!(pending_requests(devices.into_iter(), [pulse].into_iter()).eq([play, None, None]));
+        let absent = GamepadRumble::request_for_seat(InputSeatId::new(3), 1.0, 1.0, duration);
+        assert!(pending_requests(devices.into_iter(), [absent].into_iter()).eq([None; 3]));
     }
 
     #[test]

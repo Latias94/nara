@@ -5,12 +5,26 @@ writes `InputEdge` messages automatically. A headless host can write the same me
 `World::write_message` before updating or stepping the app.
 
 Install `ActionMaps::new(ActionMap::from_bindings(bindings)?)` as a resource for a single-seat game.
-Read `ActionState::button`, `axis`, or `axis_2d` in `FixedUpdate`. The two-dimensional accessor
-reads `<action>.x` and `<action>.y`. Use `axis_2d_with_deadzone` for a circular dead zone and response
-curve. On a frame with several fixed ticks, held values are the same in every tick. Read ordered
+Read `ActionState::button`, `axis`, or `axis_2d` in `FixedUpdate`. Declare native vectors with
+`ActionMapBuilder::bind_axis_2d` and an `Axis2dBinding` for digital directions, a stick, or mouse
+motion. Vector values use radial clamping. `axis_2d` also reads `<action>.x` and `<action>.y` when
+there is no native value. Apply a radial response to those scalar pairs with `axis_2d_with_deadzone`.
+On a frame with several fixed ticks, held values are the same in every tick. Read ordered
 actions or `just_pressed` and `just_released` once per frame after `InputSet::ResolveActions` in
 `PreUpdate`, or in `FrameIntentSet::Collect` to include exact steps. Use `ActionState::for_seat` for
-other seats, `ActiveInputDevice` for control prompts, and `ActionBuffer` for single-use press timing.
+other seats and `pressed_in`, `axis_in`, or `axis_2d_in` to select a context.
+
+Use `ActionBinding::mouse_motion_axis` and `mouse_wheel_axis` for frame-local normalized scalars.
+Motion uses relative device input when available and cursor movement otherwise. Wheel bindings sum
+unconsumed scroll samples as reported by the window host before normalization. The `MouseWheel`
+message exposes their original line or pixel units.
+
+Binding triggers default to `Down`. `with_hold` starts once at its threshold and reports normalized
+`trigger_progress` until release. `with_tap` and `with_double_tap` emit pulses on qualified releases.
+The double-tap gap is measured from the first release to the second press. Timed triggers use real
+frame time, including the supplied delta in exact steps. `with_chord` requires its modifiers in the
+same window and seat. Use `ActionBuffer::record_for_seat` and `consume_for_seat` to keep a press for
+one use. `InputPlugin` ages buffer entries once per input frame using virtual time.
 
 UI adapters inspect `InputFrame::edges()` in `InputSet::RouteUi` and call `consume(index)` for an
 edge the UI handles. Register the routing system in `First` and `FrameIntent` to cover frame updates
@@ -48,10 +62,11 @@ Standalone games on Linux select `GamepadPlugin::process_owned(false)` to enable
 and Linux or through CoreHaptics on macOS. The pinned Gilrs worker relies on process exit for its
 final shutdown. Linux builds require `libudev-dev` and `pkg-config`.
 
-The default route is the first window and primary seat. Use `GamepadDevices` to check availability
-and assign controllers. Assignments take effect at the start of the next native poll. Use
-`GamepadButton::code()` and `GamepadAxis::code()` for bindings and
-`Messages<GamepadRumble>` to request pulses or stops on devices reporting `supports_rumble()`.
+The default route is the first window and primary seat. Use `GamepadDevices` to check availability,
+read the connected controller's `layout()`, and assign controllers. Assignments take effect at the
+start of the next native poll. Use `ActionBinding::gamepad_button_typed` and `gamepad_axis_typed`
+to bind standard controls. `Messages<GamepadRumble>` accepts device-routed commands and pulses from
+`GamepadRumble::request_for_seat` for connected controllers that support rumble.
 Failed native initialization keeps keyboard, mouse, and synthetic input available. Polling runs
 once before projection in ordinary frames and exact fixed steps. Games that wait for explicit
 frame requests need to continue driving frames while controller input is enabled. See the

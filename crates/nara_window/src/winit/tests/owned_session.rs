@@ -2,6 +2,7 @@ use super::*;
 use crate::backend::{
     WindowSurfaceHandleSource, WindowSurfaceLease, WindowTargetFault, WindowTargetPhase,
 };
+use crate::winit::window_controls::ClientResizeTarget;
 use nara_app::{
     Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, PluginShutdownContext,
     RealTime, RuntimeCloseContext, RuntimeCloseParticipant, RuntimeCloseParticipantError,
@@ -43,6 +44,356 @@ impl HasDisplayHandle for TestWindowSource {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         Err(HandleError::NotSupported)
     }
+}
+
+fn resize_test_app() -> (WinitApp, Entity) {
+    let window = Window::new("resize", WindowResolution::new(800, 600));
+    let mut app = App::new();
+    app.add_plugin(WindowPlugin {
+        primary_window: Some(window.clone()),
+    })
+    .unwrap();
+    app.insert_resource(crate::WindowResizeSync::new(&window))
+        .unwrap();
+    let state = platform_app(start_runtime(app));
+    let (entity, _) = configured_window_target(&state.runtime).unwrap();
+    state
+        .backend_windows
+        .insert_with_resolution(
+            window.id,
+            WindowHandleProvider::new(Arc::new(TestWindowSource(Arc::default()))),
+            window.resolution,
+        )
+        .unwrap();
+    (state, entity)
+}
+
+fn propose_extent(state: &mut WinitApp, entity: Entity, size: PhysicalSize<u32>) {
+    state
+        .runtime
+        .apply_command(move |world: &mut nara_ecs::World| {
+            let mut window = world.get_mut::<Window>(entity).unwrap();
+            window.resolution.physical_width = size.width;
+            window.resolution.physical_height = size.height;
+        })
+        .unwrap();
+}
+
+fn assert_synced_extent(state: &WinitApp, expected: (u32, u32)) {
+    assert_eq!(
+        configured_primary_window(&state.runtime)
+            .unwrap()
+            .resolution
+            .physical_extent(),
+        expected,
+    );
+    assert_eq!(
+        state
+            .backend_windows
+            .surface_lifecycle(WindowId::PRIMARY)
+            .unwrap()
+            .resolution
+            .physical_extent(),
+        expected,
+    );
+}
+
+#[test]
+fn resize_reports_never_echo_or_overwrite_a_newer_app_proposal() {
+    let (mut state, entity) = resize_test_app();
+    let id = WindowId::PRIMARY;
+    let os_size = PhysicalSize::new(900, 600);
+    state
+        .handle_mapped_window_event(id, WinitWindowEvent::Resized(os_size))
+        .unwrap();
+    state.run_frame_transition(Duration::ZERO);
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |_| {
+            panic!("user resize was echoed")
+        })
+        .unwrap();
+
+    let requested = PhysicalSize::new(1024, 768);
+    let late_report = PhysicalSize::new(960, 640);
+    propose_extent(&mut state, entity, requested);
+    state
+        .handle_mapped_window_event(id, WinitWindowEvent::Resized(late_report))
+        .unwrap();
+    state.run_frame_transition(Duration::ZERO);
+    assert_eq!(
+        state
+            .backend_windows
+            .surface_lifecycle(id)
+            .unwrap()
+            .resolution,
+        WindowResolution::new(960, 640)
+    );
+    assert_eq!(
+        configured_primary_window(&state.runtime)
+            .unwrap()
+            .resolution,
+        WindowResolution::new(1024, 768)
+    );
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |size| {
+            assert_eq!(size, requested);
+            None
+        })
+        .unwrap();
+    assert_eq!(
+        configured_primary_window(&state.runtime)
+            .unwrap()
+            .resolution,
+        WindowResolution::new(960, 640)
+    );
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |_| {
+            panic!("asynchronous request was retried")
+        })
+        .unwrap();
+
+    state
+        .handle_mapped_window_event(id, WinitWindowEvent::Resized(requested))
+        .unwrap();
+    state.run_frame_transition(Duration::ZERO);
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |_| {
+            panic!("resize acknowledgement was echoed")
+        })
+        .unwrap();
+    assert_eq!(
+        configured_primary_window(&state.runtime)
+            .unwrap()
+            .resolution,
+        WindowResolution::new(1024, 768)
+    );
+    finish_unit_app(state);
+}
+
+#[test]
+fn queued_os_geometry_preserves_an_app_request_in_the_same_frame() {
+    let (mut state, entity) = resize_test_app();
+    let id = WindowId::PRIMARY;
+    let reported = PhysicalSize::new(960, 640);
+    let requested = PhysicalSize::new(1024, 768);
+    state
+        .handle_mapped_window_event(id, WinitWindowEvent::Resized(reported))
+        .unwrap();
+    propose_extent(&mut state, entity, requested);
+    state.run_frame_transition(Duration::ZERO);
+    assert_eq!(
+        state
+            .backend_windows
+            .surface_lifecycle(id)
+            .unwrap()
+            .resolution
+            .physical_extent(),
+        (reported.width, reported.height),
+    );
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |size| {
+            assert_eq!(size, requested);
+            Some(size)
+        })
+        .unwrap();
+    assert_synced_extent(&state, requested.into());
+
+    state.run_frame_transition(Duration::ZERO);
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |_| {
+            panic!("the frame ingress echoed a completed resize")
+        })
+        .unwrap();
+    assert_synced_extent(&state, requested.into());
+
+    // The app can also request exactly the geometry already measured by the OS.
+    state
+        .handle_mapped_window_event(id, WinitWindowEvent::Resized(reported))
+        .unwrap();
+    propose_extent(&mut state, entity, reported);
+    state.run_frame_transition(Duration::ZERO);
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |_| {
+            panic!("the requested size already matched the OS geometry")
+        })
+        .unwrap();
+    assert_synced_extent(&state, reported.into());
+    finish_unit_app(state);
+}
+
+#[test]
+fn immediate_resize_reports_the_actual_size_without_waiting_for_an_os_event() {
+    let (mut state, entity) = resize_test_app();
+    let id = WindowId::PRIMARY;
+    let proposed = PhysicalSize::new(1200, 800);
+    let actual = PhysicalSize::new(1000, 700);
+    let resolution = WindowResolution::new(actual.width, actual.height);
+    propose_extent(&mut state, entity, proposed);
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |size| {
+            assert_eq!(size, proposed);
+            Some(actual)
+        })
+        .unwrap();
+    assert_eq!(
+        state
+            .backend_windows
+            .surface_lifecycle(id)
+            .unwrap()
+            .resolution,
+        resolution
+    );
+    assert_eq!(
+        configured_primary_window(&state.runtime)
+            .unwrap()
+            .resolution,
+        resolution
+    );
+    assert_eq!(
+        state.runtime.world().resource::<WindowEvents>().as_slice(),
+        &[WindowEvent::Resized {
+            window_id: id,
+            resolution
+        }],
+    );
+
+    state.run_frame_transition(Duration::ZERO);
+    propose_extent(&mut state, entity, proposed);
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |size| {
+            assert_eq!(size, proposed);
+            Some(actual)
+        })
+        .unwrap();
+    assert_eq!(
+        configured_primary_window(&state.runtime)
+            .unwrap()
+            .resolution,
+        resolution
+    );
+    assert!(
+        state
+            .runtime
+            .world()
+            .resource::<WindowEvents>()
+            .as_slice()
+            .is_empty()
+    );
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |_| {
+            panic!("rejected proposal was retried")
+        })
+        .unwrap();
+
+    propose_extent(&mut state, entity, PhysicalSize::new(0, 0));
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |_| {
+            panic!("zero-sized proposal reached Winit")
+        })
+        .unwrap();
+    assert_eq!(
+        configured_primary_window(&state.runtime)
+            .unwrap()
+            .resolution,
+        resolution
+    );
+    finish_unit_app(state);
+}
+
+#[test]
+fn client_resize_defers_during_fullscreen_exit_and_respects_fullscreen_geometry() {
+    use ClientResizeTarget::*;
+
+    let (mut state, entity) = resize_test_app();
+    let id = WindowId::PRIMARY;
+    let fullscreen_size = PhysicalSize::new(1920, 1080);
+    let requested = PhysicalSize::new(1280, 720);
+    state
+        .handle_mapped_window_event(id, WinitWindowEvent::Resized(fullscreen_size))
+        .unwrap();
+    state.run_frame_transition(Duration::ZERO);
+    propose_extent(&mut state, entity, requested);
+    state
+        .sync_window_size(id, entity, Fullscreen, |_| {
+            panic!("fullscreen geometry must come from the display mode")
+        })
+        .unwrap();
+    assert_synced_extent(&state, fullscreen_size.into());
+    assert!(!state.frame_requested);
+
+    propose_extent(&mut state, entity, requested);
+    state
+        .sync_window_size(id, entity, AwaitingWindowed, |_| {
+            panic!("the transition still owns the fullscreen size")
+        })
+        .unwrap();
+    assert_synced_extent(&state, fullscreen_size.into());
+    assert!(!state.frame_requested);
+
+    let latest_request = PhysicalSize::new(1366, 768);
+    propose_extent(&mut state, entity, latest_request);
+    state
+        .sync_window_size(id, entity, AwaitingWindowed, |_| {
+            panic!("the native window is still fullscreen")
+        })
+        .unwrap();
+    assert_synced_extent(&state, fullscreen_size.into());
+
+    let restored = PhysicalSize::new(800, 600);
+    state
+        .handle_mapped_window_event(id, WinitWindowEvent::Resized(restored))
+        .unwrap();
+    state.run_frame_transition(Duration::ZERO);
+    assert_synced_extent(&state, restored.into());
+    state
+        .sync_window_size(id, entity, Windowed, |size| {
+            assert_eq!(size, latest_request);
+            Some(size)
+        })
+        .unwrap();
+    assert_synced_extent(&state, latest_request.into());
+    state
+        .sync_window_size(id, entity, Windowed, |_| {
+            panic!("the deferred proposal was already applied")
+        })
+        .unwrap();
+    finish_unit_app(state);
+}
+
+#[test]
+fn client_resize_clamps_to_live_limits_and_skips_already_applied_sizes() {
+    let (mut state, entity) = resize_test_app();
+    let id = WindowId::PRIMARY;
+    state
+        .runtime
+        .apply_command(move |world: &mut nara_ecs::World| {
+            let mut window = world.get_mut::<Window>(entity).unwrap();
+            window.min_inner_size = Some((640, 480));
+            window.max_inner_size = Some((1600, 900));
+        })
+        .unwrap();
+
+    for (proposal, expected) in [((480, 1200), (640, 900)), ((1920, 360), (1600, 480))] {
+        propose_extent(&mut state, entity, proposal.into());
+        state
+            .sync_window_size(id, entity, ClientResizeTarget::Windowed, |size| {
+                assert_eq!(size, PhysicalSize::from(expected));
+                Some(size)
+            })
+            .unwrap();
+        assert_synced_extent(&state, expected);
+    }
+
+    state.run_frame_transition(Duration::ZERO);
+    propose_extent(&mut state, entity, PhysicalSize::new(1920, 360));
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |_| {
+            panic!("the current geometry already satisfies the clamped request")
+        })
+        .unwrap();
+    assert_synced_extent(&state, (1600, 480));
+    assert!(!state.frame_requested);
+    finish_unit_app(state);
 }
 
 struct TestSurface {

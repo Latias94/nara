@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use nara_ecs::{ResMut, Resource};
+use nara_ecs::{Res, ResMut, Resource};
 
 use crate::{
-    ActionState,
+    ActionMaps, ActionState,
     ButtonTransitionPhase::Pressed,
     GamepadButton, ImeEventKind, InputBinding, InputEdge, InputEdgeKind, InputFrame, InputSeatId,
     InputWindowId, KeyCode,
@@ -11,6 +11,7 @@ use crate::{
     control::{Control, ControlLoss, Sample},
     devices::DeviceMessageWriters,
     physical::PhysicalInput,
+    relative,
 };
 
 const AXIS_ACTIVATION: f32 = 0.5;
@@ -97,7 +98,7 @@ impl InputCapture {
         self.result = None;
     }
 
-    fn route(&mut self, edge: &InputEdge) -> bool {
+    fn route(&mut self, edge: &InputEdge, relative: Option<InputBinding>) -> bool {
         if let Some(loss) = ControlLoss::from_edge(edge) {
             self.held
                 .retain(|&(seat, control), _| !loss.affects(seat, control));
@@ -121,11 +122,23 @@ impl InputCapture {
             .as_mut()
             .filter(|request| request.endpoint == endpoint);
         let Some((control, sample)) = Control::sample(edge) else {
-            return request.is_some()
-                && matches!(
-                    edge.kind,
-                    InputEdgeKind::Wheel { .. } | InputEdgeKind::Touch { .. }
-                );
+            let Some(request) = request else {
+                return false;
+            };
+            if request.kind == CaptureKind::Axis
+                && request.opening_buttons.is_empty()
+                && request.pending_result.is_none()
+                && let Some(binding) = relative
+            {
+                request.pending_result = Some(InputCaptureResult::Captured(binding));
+            }
+            return matches!(
+                edge.kind,
+                InputEdgeKind::Wheel { .. }
+                    | InputEdgeKind::Touch { .. }
+                    | InputEdgeKind::MouseMotion { .. }
+                    | InputEdgeKind::PointerMoved { .. }
+            );
         };
         let address = (edge.seat, control);
         let active = match sample {
@@ -176,6 +189,7 @@ pub(crate) fn capture_input(
     mut frame: ResMut<InputFrame>,
     mut capture: ResMut<InputCapture>,
     mut physical: ResMut<PhysicalInput>,
+    maps: Res<ActionMaps>,
     mut actions: ResMut<ActionState>,
     mut messages: DeviceMessageWriters,
 ) {
@@ -195,8 +209,15 @@ pub(crate) fn capture_input(
                 .copied()
                 .filter(|(player, control)| (control.window, *player) == (window, seat)),
         );
-        actions.release(|player, control| (control.window, player) == (window, seat));
+        actions.release(&maps, |player, control| {
+            (control.window, player) == (window, seat)
+        });
     }
+    let raw = capture
+        .request
+        .as_ref()
+        .filter(|request| request.kind == CaptureKind::Axis)
+        .map(|_| relative::raw_pointers(&frame));
     for index in 0..frame.edges().len() {
         let edge = &frame.edges()[index];
         let text_blocked = blocked_text == Some((edge.window, edge.seat))
@@ -209,7 +230,10 @@ pub(crate) fn capture_input(
                             | ImeEventKind::Commit(_)
                     )
             );
-        if capture.route(edge) || text_blocked {
+        let relative = raw
+            .as_ref()
+            .and_then(|raw| relative::capture_binding(&frame, index, raw));
+        if capture.route(edge, relative) || text_blocked {
             frame.consume(index);
         }
         if !text_blocked {

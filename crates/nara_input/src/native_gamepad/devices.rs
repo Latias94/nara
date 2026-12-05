@@ -1,6 +1,6 @@
 use std::{error::Error, fmt, sync::Arc};
 
-use crate::{InputSeatId, InputWindowId};
+use crate::{GamepadLayout, InputSeatId, InputWindowId};
 use nara_ecs::Resource;
 
 use super::DeviceId;
@@ -42,6 +42,7 @@ impl Eq for GamepadDeviceToken {}
 pub struct GamepadDevice {
     pub(super) token: GamepadDeviceToken,
     pub(super) name: String,
+    pub(super) layout: GamepadLayout,
     pub(super) route: Option<GamepadRoute>,
     pub(super) emitted_route: Option<GamepadRoute>,
     pub(super) native: DeviceId,
@@ -62,6 +63,11 @@ impl GamepadDevice {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    #[must_use]
+    pub const fn layout(&self) -> GamepadLayout {
+        self.layout
     }
 
     #[must_use]

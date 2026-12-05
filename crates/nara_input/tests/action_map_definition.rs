@@ -538,7 +538,7 @@ fn invalid_input_transforms_cannot_enter_the_compiled_definition() {
                     action: action.clone(),
                     input,
                     context: ActionContext::gameplay(),
-                    transform,
+                    transform: transform.clone(),
                 })
                 .unwrap_err(),
             ActionMapError::InvalidTransform {

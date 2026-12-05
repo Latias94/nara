@@ -7,11 +7,10 @@ use nara_ecs::{
     schedule::{IntoScheduleConfigs, SystemSet},
 };
 
-#[cfg(test)]
-use crate::WindowId;
 use crate::{
-    PresentMode, PrimaryWindow, PrimaryWindowId, Window, WindowCloseRequests, WindowEvent,
-    WindowEvents, WindowMode, backend,
+    CursorGrabMode, FileDropEvent, Monitors, PresentMode, PrimaryWindow, PrimaryWindowId, Window,
+    WindowCloseRequests, WindowEvent, WindowEvents, WindowId, WindowLevel, WindowMode,
+    WindowResolution, WindowSafeAreaInsets, backend,
 };
 
 #[doc(hidden)]
@@ -24,6 +23,62 @@ const MAX_PENDING_WINDOW_EVENTS: usize = 4_096;
 
 #[derive(Debug, Default, Resource)]
 struct PendingWindowEvents(Vec<WindowEvent>);
+
+/// Tracks the extent last published to ECS for the Winit-owned window. The backend registry
+/// separately tracks the latest reported geometry, even before the frame applies its events.
+#[derive(Debug, Resource)]
+pub(crate) struct WindowResizeSync {
+    id: WindowId,
+    published_extent: (u32, u32),
+    #[cfg(feature = "winit")]
+    deferred_extent: Option<(u32, u32)>,
+}
+
+impl WindowResizeSync {
+    #[cfg(feature = "winit")]
+    pub(crate) fn new(window: &Window) -> Self {
+        Self {
+            id: window.id,
+            published_extent: window.resolution.physical_extent(),
+            deferred_extent: None,
+        }
+    }
+
+    pub(crate) fn requested_extent(&self, window: &Window) -> Option<(u32, u32)> {
+        let extent = window.resolution.physical_extent();
+        (window.id == self.id && extent != self.published_extent).then_some(extent)
+    }
+
+    #[cfg(feature = "winit")]
+    pub(crate) fn deferred_extent(&self) -> Option<(u32, u32)> {
+        self.deferred_extent
+    }
+
+    #[cfg(feature = "winit")]
+    pub(crate) fn finish_request(
+        &mut self,
+        resolution: WindowResolution,
+        deferred_extent: Option<(u32, u32)>,
+    ) {
+        self.published_extent = resolution.physical_extent();
+        self.deferred_extent = deferred_extent;
+    }
+
+    fn resolve_report(
+        &mut self,
+        window: &Window,
+        resolution: WindowResolution,
+    ) -> WindowResolution {
+        if self.requested_extent(window).is_some() {
+            // A resize can arrive after the game writes a new extent but before the runner
+            // consumes it. Keep the proposal while updating the OS-owned scale factor.
+            window.resolution.with_scale_factor(resolution.scale_factor)
+        } else {
+            self.published_extent = resolution.physical_extent();
+            resolution
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WindowDriverEventError {
@@ -169,7 +224,7 @@ pub struct WindowPlugin {
 
 pub const WINDOW_PLUGIN_ID: nara_app::PluginId = nara_app::PluginId::new("nara.window");
 const WINDOW_PLUGIN_DEFINITION_ID: nara_app::PluginDefinitionId =
-    nara_app::PluginDefinitionId::new("nara.window.configured", 1);
+    nara_app::PluginDefinitionId::new("nara.window.configured", 2);
 pub const WINDOW_PLUGIN_DECLARATION: nara_app::PluginDeclaration =
     nara_app::PluginDeclaration::new(WINDOW_PLUGIN_ID, nara_app::PluginCategory::Platform);
 
@@ -188,9 +243,9 @@ pub fn plugin(primary_window: Option<Window>) -> nara_app::PluginDefinition {
 
 fn window_plugin_configuration(primary_window: Option<&Window>) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(
-        primary_window.map_or(32, |window| 96_usize.saturating_add(window.title.len())),
+        primary_window.map_or(32, |window| 112_usize.saturating_add(window.title.len())),
     );
-    bytes.extend_from_slice(b"nara.window.plugin-config.v1\0");
+    bytes.extend_from_slice(b"nara.window.plugin-config.v2\0");
     let Some(window) = primary_window else {
         bytes.push(0);
         return bytes;
@@ -202,6 +257,15 @@ fn window_plugin_configuration(primary_window: Option<&Window>) -> Vec<u8> {
     bytes.extend_from_slice(&window.resolution.physical_width.to_le_bytes());
     bytes.extend_from_slice(&window.resolution.physical_height.to_le_bytes());
     bytes.extend_from_slice(&window.resolution.scale_factor.to_bits().to_le_bytes());
+    let WindowSafeAreaInsets {
+        left,
+        top,
+        right,
+        bottom,
+    } = window.resolution.safe_area_insets;
+    for inset in [left, top, right, bottom] {
+        bytes.extend_from_slice(&inset.to_bits().to_le_bytes());
+    }
     bytes.push(match window.mode {
         WindowMode::Windowed => 0,
         WindowMode::BorderlessFullscreen => 1,
@@ -216,6 +280,29 @@ fn window_plugin_configuration(primary_window: Option<&Window>) -> Vec<u8> {
     });
     bytes.push(u8::from(window.resizable));
     bytes.push(u8::from(window.focused));
+    bytes.push(u8::from(window.decorations));
+    bytes.push(u8::from(window.transparent));
+    bytes.push(match window.window_level {
+        WindowLevel::Normal => 0,
+        WindowLevel::AlwaysOnTop => 1,
+        WindowLevel::AlwaysOnBottom => 2,
+    });
+    for limit in [window.min_inner_size, window.max_inner_size] {
+        if let Some((width, height)) = limit {
+            bytes.push(1);
+            bytes.extend_from_slice(&width.to_le_bytes());
+            bytes.extend_from_slice(&height.to_le_bytes());
+        } else {
+            bytes.push(0);
+        }
+    }
+    bytes.push(window.initial_cursor.icon as u8);
+    bytes.push(u8::from(window.initial_cursor.visible));
+    bytes.push(match window.initial_cursor.grab_mode {
+        CursorGrabMode::None => 0,
+        CursorGrabMode::Confined => 1,
+        CursorGrabMode::Locked => 2,
+    });
     bytes
 }
 
@@ -236,6 +323,8 @@ impl Plugin for WindowPlugin {
         app.init_resource::<WindowEvents>()?;
         app.init_resource::<PendingWindowEvents>()?;
         app.init_resource::<WindowCloseRequests>()?;
+        app.init_resource::<Monitors>()?;
+        app.add_message::<FileDropEvent>()?;
         app.init_resource::<backend::BackendWindowHandles>()?;
         app.insert_resource(PrimaryWindowId::default())?;
 
@@ -267,6 +356,7 @@ impl Plugin for WindowPlugin {
 fn apply_pending_window_events(
     mut pending: ResMut<PendingWindowEvents>,
     mut close_requests: ResMut<WindowCloseRequests>,
+    mut resize_sync: Option<ResMut<WindowResizeSync>>,
     mut windows: Query<&mut Window>,
 ) {
     for event in pending.0.drain(..) {
@@ -280,7 +370,20 @@ fn apply_pending_window_events(
                 | WindowEvent::ScaleFactorChanged { .. }
         ) {
             for mut window in &mut windows {
-                if window_event_changes_window(&window, &event) {
+                if let WindowEvent::Resized {
+                    window_id,
+                    resolution,
+                } = &event
+                    && *window_id == window.id
+                    && let Some(sync) = resize_sync
+                        .as_deref_mut()
+                        .filter(|sync| sync.id == window.id)
+                {
+                    let resolution = sync.resolve_report(&window, *resolution);
+                    if window.resolution != resolution {
+                        window.resolution = resolution;
+                    }
+                } else if window_event_changes_window(&window, &event) {
                     apply_window_event_to_window(&mut window, &event);
                 }
             }
@@ -375,6 +478,51 @@ mod tests {
 
         assert_eq!(query.next(), Some(&window));
         assert_eq!(query.next(), None);
+    }
+
+    #[test]
+    fn window_plugin_definition_distinguishes_desktop_properties_and_cursor() {
+        use crate::{CursorGrabMode, CursorIcon, CursorOptions, WindowLevel, WindowSafeAreaInsets};
+
+        let window = Window::default();
+        let mut app = App::new();
+        app.add_plugins(plugin(Some(window.clone()))).unwrap();
+
+        for changed in [
+            window.clone().with_resizable(false),
+            window.clone().with_decorations(false),
+            window.clone().with_transparent(true),
+            window
+                .clone()
+                .with_window_level(WindowLevel::AlwaysOnBottom),
+            window.clone().with_min_inner_size((640, 480)),
+            window.clone().with_max_inner_size((1600, 900)),
+            window.clone().with_cursor(CursorOptions {
+                icon: CursorIcon::Text,
+                ..CursorOptions::default()
+            }),
+            window
+                .clone()
+                .with_cursor(CursorOptions::default().with_visible(false)),
+            window
+                .clone()
+                .with_cursor(CursorOptions::default().with_grab_mode(CursorGrabMode::Locked)),
+            Window {
+                resolution: window
+                    .resolution
+                    .with_safe_area_insets(WindowSafeAreaInsets::new(1.0, 2.0, 3.0, 4.0).unwrap()),
+                ..window.clone()
+            },
+        ] {
+            assert!(matches!(
+                app.add_plugins(plugin(Some(changed))),
+                Err(nara_app::AddPluginsError::Plan(
+                    nara_app::PluginPlanError::Duplicate {
+                        plugin: WINDOW_PLUGIN_ID
+                    }
+                ))
+            ));
+        }
     }
 
     #[test]

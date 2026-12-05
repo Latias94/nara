@@ -2,16 +2,22 @@ use nara_ecs::{Entity, World};
 use nara_input::{InputCapture, InputWindowId};
 use winit::{
     dpi::{LogicalPosition, LogicalSize, PhysicalSize},
-    window::{CursorGrabMode as WinitCursorGrabMode, CursorIcon as WinitCursorIcon, Fullscreen},
+    window::{
+        CursorGrabMode as WinitCursorGrabMode, CursorIcon as WinitCursorIcon, Fullscreen,
+        WindowAttributes, WindowLevel as WinitWindowLevel,
+    },
 };
 
 use crate::{
     CursorGrabMode, CursorIcon, CursorOptions, Window, WindowCursorHint, WindowId, WindowImeClient,
-    WindowImeRect, WindowImeState, WindowMode,
+    WindowImeRect, WindowImeState, WindowLevel, WindowMode, WindowResizeSync,
     backend::{PresentedWindowIme, WindowPresentationRequirement},
 };
 
-use super::{AppRunError, WinitApp, WinitWindow, window_mode};
+use super::{
+    AppRunError, RuntimeWorldAccessError, WinitApp, WinitWindow, window_mode,
+    with_runtime_driver_scope,
+};
 
 /// Control state for the session's original target. Native ownership stays with the runner.
 pub(super) struct NativeWindowControls {
@@ -20,6 +26,7 @@ pub(super) struct NativeWindowControls {
     pub(super) close_pending: bool,
     requested_mode: WindowMode,
     pending_mode: Option<ModeRequest>,
+    properties: AppliedWindowProperties,
     cursor: CursorOptions,
     requested_grab: CursorGrabMode,
     applied_grab: CursorGrabMode,
@@ -32,19 +39,26 @@ enum ModeRequest {
     Live(PhysicalSize<u32>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClientResizeTarget {
+    Windowed,
+    AwaitingWindowed,
+    Fullscreen,
+}
+
 impl NativeWindowControls {
     pub(super) fn new(
-        id: WindowId,
+        window: &Window,
         entity: Entity,
-        requested_mode: WindowMode,
         deferred_fullscreen: Option<Fullscreen>,
     ) -> Self {
         Self {
-            id,
+            id: window.id,
             entity,
             close_pending: false,
-            requested_mode,
+            requested_mode: window.mode,
             pending_mode: deferred_fullscreen.map(ModeRequest::Startup),
+            properties: AppliedWindowProperties::from(window),
             cursor: CursorOptions::default(),
             requested_grab: CursorGrabMode::None,
             applied_grab: CursorGrabMode::None,
@@ -126,17 +140,29 @@ impl WinitApp {
         let target = controls.window(world);
         if let Some((entity, window)) = target {
             controls.entity = entity;
-            if window.mode != controls.requested_mode {
-                controls.requested_mode = window.mode;
-                controls.pending_mode = Some(ModeRequest::Live(PhysicalSize::new(
-                    window.resolution.physical_width,
-                    window.resolution.physical_height,
-                )));
+            if !controls.close_pending {
+                controls
+                    .properties
+                    .sync(window, |change| change.apply(native));
+                if window.mode != controls.requested_mode {
+                    controls.requested_mode = window.mode;
+                    controls.pending_mode = Some(ModeRequest::Live(PhysicalSize::from(
+                        window.resolution.physical_extent(),
+                    )));
+                } else if window.mode == WindowMode::Fullscreen
+                    && let Some(ModeRequest::Live(extent)) = &mut controls.pending_mode
+                    && let Some(request) = world
+                        .get_resource::<WindowResizeSync>()
+                        .and_then(|sync| sync.requested_extent(window))
+                {
+                    *extent = PhysicalSize::from(request);
+                }
             }
         }
         // A minimized Win32 window cannot update its fullscreen styles. Restoration wakes
         // the runner through the native resize or focus event.
-        if self.initial_visibility
+        if !controls.close_pending
+            && self.initial_visibility
             && let Some(request) = controls
                 .pending_mode
                 .take_if(|_| native.is_minimized() != Some(true))
@@ -171,7 +197,98 @@ impl WinitApp {
             controls.requested_grab = effective_grab;
         }
         controls.cursor = cursor;
+        if let Some((entity, window)) = target
+            && !controls.close_pending
+        {
+            let resize_target = match window.mode {
+                WindowMode::Windowed
+                    if controls.pending_mode.is_some() || native.fullscreen().is_some() =>
+                {
+                    ClientResizeTarget::AwaitingWindowed
+                }
+                WindowMode::Windowed => ClientResizeTarget::Windowed,
+                WindowMode::BorderlessFullscreen | WindowMode::Fullscreen => {
+                    ClientResizeTarget::Fullscreen
+                }
+            };
+            controls
+                .properties
+                .sync_size_limits(window, resize_target, |change| change.apply(native));
+            let native = native.clone();
+            self.sync_window_size(id, entity, resize_target, |size| {
+                request_window_size(&native, size)
+            })?;
+        }
         self.sync_window_ime()
+    }
+
+    pub(super) fn sync_window_size(
+        &mut self,
+        id: WindowId,
+        entity: Entity,
+        target: ClientResizeTarget,
+        request_inner_size: impl FnOnce(PhysicalSize<u32>) -> Option<PhysicalSize<u32>>,
+    ) -> Result<(), AppRunError> {
+        let world = self.runtime.world();
+        let Some(window) = world.get::<Window>(entity) else {
+            return Ok(());
+        };
+        let Some(sync) = world.get_resource::<WindowResizeSync>() else {
+            return Ok(());
+        };
+        let new_extent = sync.requested_extent(window);
+        let Some(extent) = new_extent.or_else(|| sync.deferred_extent()) else {
+            return Ok(());
+        };
+        if target == ClientResizeTarget::AwaitingWindowed && new_extent.is_none() {
+            return Ok(());
+        }
+        let reported = self
+            .backend_windows
+            .surface_lifecycle(id)
+            .ok_or_else(|| AppRunError::runner("native window target is no longer registered"))?
+            .resolution;
+        let reported_size = PhysicalSize::from(reported.physical_extent());
+        let nonzero = extent.0 != 0 && extent.1 != 0;
+        let deferred =
+            (nonzero && target == ClientResizeTarget::AwaitingWindowed).then_some(extent);
+        let request = (nonzero && target == ClientResizeTarget::Windowed)
+            .then(|| WindowSizeLimits::from(window).constrain(PhysicalSize::from(extent)))
+            .filter(|size| *size != reported_size);
+        // Some backends return the applied size immediately and never emit a resize event.
+        let size = request
+            .and_then(request_inner_size)
+            .unwrap_or(reported_size);
+        let actual = if size != reported_size
+            || reported.safe_area_insets != window.resolution.safe_area_insets
+        {
+            let actual = self.handle_window_resize(id, size)?;
+            if let Some(controls) = self.window_controls.as_mut() {
+                controls.invalidate_ime_area();
+            }
+            actual
+        } else {
+            reported
+        };
+
+        // Keep client geometry OS-owned while waiting for a fullscreen exit or an asynchronous
+        // resize. Only a new reported geometry needs to wake the event loop for another frame.
+        with_runtime_driver_scope(&mut self.runtime, |scope| {
+            scope.with_world_mut(|world| {
+                world
+                    .get_resource_mut::<WindowResizeSync>()
+                    .ok_or(RuntimeWorldAccessError::MissingResource {
+                        type_name: std::any::type_name::<WindowResizeSync>(),
+                    })?
+                    .finish_request(actual, deferred);
+                if let Some(mut window) = world.get_mut::<Window>(entity)
+                    && window.resolution != actual
+                {
+                    window.resolution = actual;
+                }
+                Ok::<_, RuntimeWorldAccessError>(())
+            })
+        })
     }
 
     pub(super) fn sync_window_ime(&mut self) -> Result<(), AppRunError> {
@@ -294,6 +411,192 @@ impl WinitApp {
             .as_ref()
             .is_some_and(|controls| controls.id == id && controls.close_pending)
     }
+}
+
+pub(super) fn window_attributes(window: &Window, visible: bool) -> WindowAttributes {
+    let mut attributes = WinitWindow::default_attributes()
+        .with_title(window.title.clone())
+        .with_resizable(window.resizable)
+        .with_decorations(window.decorations)
+        .with_transparent(window.transparent)
+        .with_window_level(native_window_level(window.window_level))
+        .with_visible(visible)
+        .with_active(visible);
+    let limits = WindowSizeLimits::from(window);
+    attributes.min_inner_size = limits.min.map(Into::into);
+    attributes.max_inner_size = limits.max.map(Into::into);
+    attributes
+}
+
+fn native_window_level(level: WindowLevel) -> WinitWindowLevel {
+    match level {
+        WindowLevel::Normal => WinitWindowLevel::Normal,
+        WindowLevel::AlwaysOnTop => WinitWindowLevel::AlwaysOnTop,
+        WindowLevel::AlwaysOnBottom => WinitWindowLevel::AlwaysOnBottom,
+    }
+}
+
+struct AppliedWindowProperties {
+    title: String,
+    resizable: bool,
+    decorations: bool,
+    level: WinitWindowLevel,
+    size_limits: WindowSizeLimits,
+    refresh_size_limits: bool,
+}
+
+impl From<&Window> for AppliedWindowProperties {
+    fn from(window: &Window) -> Self {
+        Self {
+            title: window.title.clone(),
+            resizable: window.resizable,
+            decorations: window.decorations,
+            level: native_window_level(window.window_level),
+            size_limits: WindowSizeLimits::from(window),
+            refresh_size_limits: false,
+        }
+    }
+}
+
+impl AppliedWindowProperties {
+    fn sync<'a>(&mut self, window: &'a Window, mut apply: impl FnMut(WindowPropertyChange<'a>)) {
+        if self.title != window.title {
+            self.title.clone_from(&window.title);
+            apply(WindowPropertyChange::Title(&window.title));
+        }
+        if let Some(resizable) = changed(&mut self.resizable, window.resizable) {
+            self.refresh_size_limits |= resizable;
+            apply(WindowPropertyChange::Resizable(resizable));
+        }
+        for change in [
+            changed(&mut self.decorations, window.decorations)
+                .map(WindowPropertyChange::Decorations),
+            changed(&mut self.level, native_window_level(window.window_level))
+                .map(WindowPropertyChange::Level),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            apply(change);
+        }
+    }
+
+    fn sync_size_limits<'a>(
+        &mut self,
+        window: &'a Window,
+        target: ClientResizeTarget,
+        mut apply: impl FnMut(WindowPropertyChange<'a>),
+    ) {
+        // Setting a size limit can itself resize the client area on macOS and Windows.
+        if target != ClientResizeTarget::Windowed {
+            return;
+        }
+        let limits = WindowSizeLimits::from(window);
+        // Some backends replace size hints while interactive resizing is disabled.
+        let refresh = std::mem::take(&mut self.refresh_size_limits);
+        let min_changed = self.size_limits.min != limits.min || refresh;
+        let mut max_changed = self.size_limits.max != limits.max || refresh;
+        if min_changed && max_changed && limits_cross(limits.min, self.size_limits.max) {
+            // A backend can enforce each setter immediately. Raise the cap before the floor.
+            if limits_cross(self.size_limits.min, limits.max) {
+                // The width and height ranges cross in opposite directions.
+                apply(WindowPropertyChange::MaxInnerSize(None));
+            } else {
+                apply(WindowPropertyChange::MaxInnerSize(limits.max));
+                max_changed = false;
+            }
+        }
+        if min_changed {
+            apply(WindowPropertyChange::MinInnerSize(limits.min));
+        }
+        if max_changed {
+            apply(WindowPropertyChange::MaxInnerSize(limits.max));
+        }
+        self.size_limits = limits;
+    }
+}
+
+fn limits_cross(min: Option<PhysicalSize<u32>>, max: Option<PhysicalSize<u32>>) -> bool {
+    min.zip(max)
+        .is_some_and(|(min, max)| min.width > max.width || min.height > max.height)
+}
+
+struct WindowSizeLimits {
+    min: Option<PhysicalSize<u32>>,
+    max: Option<PhysicalSize<u32>>,
+}
+
+impl From<&Window> for WindowSizeLimits {
+    fn from(window: &Window) -> Self {
+        let min = window.min_inner_size.map(PhysicalSize::from);
+        let (min_width, min_height) = window.min_inner_size.unwrap_or_default();
+        // An inverted range is invalid on Wayland. A minimum takes precedence on that axis.
+        let max = window.max_inner_size.map(|(width, height)| {
+            PhysicalSize::new(width.max(min_width).max(1), height.max(min_height).max(1))
+        });
+        Self { min, max }
+    }
+}
+
+impl WindowSizeLimits {
+    fn constrain(&self, size: PhysicalSize<u32>) -> PhysicalSize<u32> {
+        let min = self.min.unwrap_or_default();
+        let max = self.max.unwrap_or(PhysicalSize::new(u32::MAX, u32::MAX));
+        PhysicalSize::new(
+            size.width.clamp(min.width, max.width),
+            size.height.clamp(min.height, max.height),
+        )
+    }
+}
+
+fn changed<T: Copy + PartialEq>(applied: &mut T, desired: T) -> Option<T> {
+    if *applied == desired {
+        return None;
+    }
+    *applied = desired;
+    Some(desired)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WindowPropertyChange<'a> {
+    Title(&'a str),
+    Resizable(bool),
+    Decorations(bool),
+    Level(WinitWindowLevel),
+    MinInnerSize(Option<PhysicalSize<u32>>),
+    MaxInnerSize(Option<PhysicalSize<u32>>),
+}
+
+impl WindowPropertyChange<'_> {
+    fn apply(self, native: &WinitWindow) {
+        match self {
+            Self::Title(title) => native.set_title(title),
+            Self::Resizable(resizable) => native.set_resizable(resizable),
+            Self::Decorations(decorations) => native.set_decorations(decorations),
+            Self::Level(level) => native.set_window_level(level),
+            Self::MinInnerSize(size) => native.set_min_inner_size(size),
+            Self::MaxInnerSize(size) => native.set_max_inner_size(size),
+        }
+    }
+}
+
+fn request_window_size(native: &WinitWindow, size: PhysicalSize<u32>) -> Option<PhysicalSize<u32>> {
+    #[cfg(unix)]
+    {
+        use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+
+        if native
+            .display_handle()
+            .is_ok_and(|handle| matches!(handle.as_raw(), RawDisplayHandle::Wayland(_)))
+        {
+            let size = size.to_logical::<u32>(native.scale_factor());
+            // Wayland's decoration frame requires nonzero logical dimensions.
+            if size.width == 0 || size.height == 0 {
+                return Some(native.inner_size());
+            }
+        }
+    }
+    native.request_inner_size(size)
 }
 
 #[cfg(target_os = "windows")]
@@ -446,6 +749,182 @@ mod tests {
     use super::*;
 
     #[test]
+    fn initial_attributes_apply_desktop_properties_and_physical_limits() {
+        let defaults = window_attributes(&Window::default(), true);
+        assert!(defaults.decorations);
+        assert!(defaults.resizable);
+        assert!(!defaults.transparent);
+        assert_eq!(defaults.window_level, WinitWindowLevel::Normal);
+        assert_eq!(defaults.min_inner_size, None);
+        assert_eq!(defaults.max_inner_size, None);
+
+        let window = Window::default()
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_window_level(WindowLevel::AlwaysOnBottom)
+            .with_min_inner_size((320, 180))
+            .with_max_inner_size((1600, 900));
+        let attributes = window_attributes(&window, false);
+        assert_eq!(attributes.title, window.title);
+        assert!(!attributes.resizable);
+        assert!(!attributes.decorations);
+        assert!(attributes.transparent);
+        assert!(!attributes.visible);
+        assert!(!attributes.active);
+        assert_eq!(attributes.window_level, WinitWindowLevel::AlwaysOnBottom);
+        assert_eq!(
+            attributes.min_inner_size,
+            Some(PhysicalSize::new(320, 180).into())
+        );
+        assert_eq!(
+            attributes.max_inner_size,
+            Some(PhysicalSize::new(1600, 900).into())
+        );
+    }
+
+    #[test]
+    fn property_sync_emits_only_changed_values_and_can_clear_size_limits() {
+        use WindowPropertyChange::*;
+
+        let initial = Window::default();
+        let mut applied = AppliedWindowProperties::from(&initial);
+        applied.sync(&initial, |_| {
+            panic!("startup properties were already applied")
+        });
+        applied.sync_size_limits(&initial, ClientResizeTarget::Windowed, |_| {
+            panic!("startup limits were already applied")
+        });
+
+        let changed = Window {
+            title: "updated".into(),
+            ..initial
+                .with_resizable(false)
+                .with_decorations(false)
+                .with_window_level(WindowLevel::AlwaysOnTop)
+                .with_min_inner_size((480, 270))
+                .with_max_inner_size((1920, 1080))
+        };
+        let mut changes = Vec::new();
+        applied.sync(&changed, |change| changes.push(change));
+        applied.sync_size_limits(&changed, ClientResizeTarget::Windowed, |change| {
+            changes.push(change)
+        });
+        assert_eq!(
+            changes,
+            [
+                Title("updated"),
+                Resizable(false),
+                Decorations(false),
+                Level(WinitWindowLevel::AlwaysOnTop),
+                MinInnerSize(Some(PhysicalSize::new(480, 270))),
+                MaxInnerSize(Some(PhysicalSize::new(1920, 1080))),
+            ],
+        );
+        applied.sync(&changed, |_| {
+            panic!("unchanged properties should stay applied")
+        });
+        applied.sync_size_limits(&changed, ClientResizeTarget::Windowed, |_| {
+            panic!("unchanged limits should stay applied")
+        });
+
+        let cleared = changed
+            .with_window_level(WindowLevel::Normal)
+            .with_min_inner_size(None)
+            .with_max_inner_size(None);
+        let mut changes = Vec::new();
+        applied.sync(&cleared, |change| changes.push(change));
+        applied.sync_size_limits(&cleared, ClientResizeTarget::Windowed, |change| {
+            changes.push(change)
+        });
+        assert_eq!(
+            changes,
+            [
+                Level(WinitWindowLevel::Normal),
+                MinInnerSize(None),
+                MaxInnerSize(None)
+            ]
+        );
+    }
+
+    #[test]
+    fn live_limits_cannot_resize_a_fullscreen_client_and_are_applied_after_exit() {
+        use ClientResizeTarget::*;
+        use WindowPropertyChange::*;
+
+        let initial = Window::default().with_resizable(false);
+        let mut applied = AppliedWindowProperties::from(&initial);
+        let window = initial
+            .with_resizable(true)
+            .with_min_inner_size((640, 480))
+            .with_max_inner_size((600, 900));
+        let mut changes = Vec::new();
+        applied.sync(&window, |change| changes.push(change));
+        for target in [Fullscreen, AwaitingWindowed] {
+            applied.sync_size_limits(&window, target, |_| {
+                panic!("a size limit can resize the fullscreen client")
+            });
+        }
+        applied.sync_size_limits(&window, Windowed, |change| changes.push(change));
+        assert_eq!(
+            changes,
+            [
+                Resizable(true),
+                MinInnerSize(Some(PhysicalSize::new(640, 480))),
+                MaxInnerSize(Some(PhysicalSize::new(640, 900)))
+            ],
+        );
+    }
+
+    #[test]
+    fn changing_disjoint_size_limits_keeps_each_intermediate_range_valid() {
+        use WindowPropertyChange::{MaxInnerSize, MinInnerSize};
+
+        let low = Window::default()
+            .with_min_inner_size((300, 250))
+            .with_max_inner_size((400, 350));
+        let high = low
+            .clone()
+            .with_min_inner_size((600, 450))
+            .with_max_inner_size((800, 650));
+        let crossed = high
+            .clone()
+            .with_min_inner_size((900, 250))
+            .with_max_inner_size((1000, 350));
+        let mut applied = AppliedWindowProperties::from(&low);
+        for (window, expected) in [
+            (
+                &high,
+                vec![
+                    MaxInnerSize(Some(PhysicalSize::new(800, 650))),
+                    MinInnerSize(Some(PhysicalSize::new(600, 450))),
+                ],
+            ),
+            (
+                &crossed,
+                vec![
+                    MaxInnerSize(None),
+                    MinInnerSize(Some(PhysicalSize::new(900, 250))),
+                    MaxInnerSize(Some(PhysicalSize::new(1000, 350))),
+                ],
+            ),
+            (
+                &low,
+                vec![
+                    MinInnerSize(Some(PhysicalSize::new(300, 250))),
+                    MaxInnerSize(Some(PhysicalSize::new(400, 350))),
+                ],
+            ),
+        ] {
+            let mut changes = Vec::new();
+            applied.sync_size_limits(window, ClientResizeTarget::Windowed, |change| {
+                changes.push(change)
+            });
+            assert_eq!(changes, expected);
+        }
+    }
+
+    #[test]
     fn native_cursor_maps_standard_shapes_to_winit_equivalents() {
         for (icon, expected) in [
             (CursorIcon::Move, WinitCursorIcon::Move),
@@ -514,6 +993,28 @@ mod tests {
         assert_eq!(
             world.get::<CursorOptions>(default),
             Some(&CursorOptions::default())
+        );
+
+        let locked = CursorOptions::locked_hidden();
+        let configured = world
+            .spawn((Window::default().with_cursor(locked), fallback))
+            .id();
+        assert_eq!(
+            cursor_options(&world, configured),
+            CursorOptions {
+                icon: CursorIcon::NeswResize,
+                ..locked
+            },
+        );
+        world
+            .entity_mut(configured)
+            .insert(CursorOptions::default());
+        assert_eq!(
+            cursor_options(&world, configured),
+            CursorOptions {
+                icon: CursorIcon::NeswResize,
+                ..CursorOptions::default()
+            },
         );
     }
 

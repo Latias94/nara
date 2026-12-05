@@ -4,7 +4,9 @@ use wasm_bindgen::JsCast;
 use web_sys::{Gamepad, GamepadButton as WebButton, GamepadMappingType, Navigator};
 
 use super::{BackendEvent, DeviceInfo, GamepadPlugin, MAX_DEVICES};
-use crate::{AxisValue, ButtonTransitionPhase, GamepadAxis, GamepadButton, GamepadInputKind};
+use crate::{
+    AxisValue, ButtonTransitionPhase, GamepadAxis, GamepadButton, GamepadInputKind, GamepadLayout,
+};
 
 pub(super) type DeviceId = u32;
 
@@ -196,6 +198,7 @@ fn device_info(id: DeviceId, name: &str) -> DeviceInfo {
     DeviceInfo {
         id,
         name: name.chars().take(128).collect(),
+        layout: GamepadLayout::from_name_and_vendor(name, None),
         supports_rumble: false,
     }
 }

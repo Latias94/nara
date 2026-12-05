@@ -337,6 +337,115 @@ fn window_input_activation_without_input_plugin_keeps_input_optional() {
 }
 
 #[test]
+fn native_file_drop_wakes_wait_mode_and_messages_retire_after_two_frames() {
+    use crate::FileDropEvent;
+    use nara_ecs::bevy_ecs::message::MessageReader;
+    use std::path::PathBuf;
+
+    #[derive(Default, Resource)]
+    struct ObservedDrops(Vec<FileDropEvent>);
+
+    let window = WindowId::new(9);
+    let mut app = App::new();
+    app.add_plugin(WindowPlugin {
+        primary_window: Some(Window::default().with_id(window)),
+    })
+    .unwrap();
+    app.init_resource::<ObservedDrops>().unwrap();
+    app.add_systems(
+        CoreStage::Update,
+        |mut events: MessageReader<FileDropEvent>, mut observed: ResMut<ObservedDrops>| {
+            observed.0.extend(events.read().cloned());
+        },
+    )
+    .unwrap();
+    let mut state = platform_app(start_runtime(app));
+    state.control_flow = WinitControlFlow::Wait;
+    assert_eq!(
+        state.service_boundary_transition(Instant::now()),
+        EventLoopDirective::Wait
+    );
+    let path = PathBuf::from("example.scene.ron");
+    let second_path = PathBuf::from("another scene.scene.ron");
+    for event in [
+        WinitWindowEvent::HoveredFile(path.clone()),
+        WinitWindowEvent::HoveredFileCancelled,
+        WinitWindowEvent::HoveredFile(second_path.clone()),
+        WinitWindowEvent::DroppedFile(second_path.clone()),
+    ] {
+        state.frame_requested = false;
+        state.handle_mapped_window_event(window, event).unwrap();
+        assert!(state.frame_requested);
+    }
+
+    assert_eq!(
+        state.service_boundary_transition(Instant::now()),
+        EventLoopDirective::Wait
+    );
+    let expected = [
+        FileDropEvent::Hovered { window, path },
+        FileDropEvent::Cancelled { window },
+        FileDropEvent::Hovered {
+            window,
+            path: second_path.clone(),
+        },
+        FileDropEvent::Dropped {
+            window,
+            path: second_path,
+        },
+    ];
+    let world = state.runtime.world();
+    assert_eq!(world.resource::<ObservedDrops>().0, expected);
+    let messages = world.resource::<Messages<FileDropEvent>>();
+    assert_eq!(messages.len(), expected.len());
+    assert_eq!(messages.iter_current_update_messages().len(), 0);
+
+    // An idle native boundary performs maintenance without advancing message buffers.
+    assert_eq!(
+        state.service_boundary_transition(Instant::now()),
+        EventLoopDirective::Wait
+    );
+    assert_eq!(
+        state
+            .runtime
+            .world()
+            .resource::<Messages<FileDropEvent>>()
+            .len(),
+        expected.len()
+    );
+    state.frame_requested = true;
+    assert_eq!(
+        state.service_boundary_transition(Instant::now()),
+        EventLoopDirective::Wait
+    );
+    assert!(
+        state
+            .runtime
+            .world()
+            .resource::<Messages<FileDropEvent>>()
+            .is_empty()
+    );
+    assert_eq!(
+        state.runtime.world().resource::<ObservedDrops>().0,
+        expected
+    );
+
+    state.set_native_resumed(false);
+    state
+        .handle_mapped_window_event(window, WinitWindowEvent::HoveredFileCancelled)
+        .unwrap();
+    assert!(!state.frame_requested);
+    assert!(
+        state
+            .runtime
+            .world()
+            .resource::<Messages<FileDropEvent>>()
+            .is_empty()
+    );
+    finish_unit_app(state);
+}
+
+#[test]
 fn canceled_native_close_reopens_the_focused_input_endpoint() {
     let mut app = window_app();
     app.add_plugin(InputPlugin).unwrap();
@@ -348,7 +457,7 @@ fn canceled_native_close_reopens_the_focused_input_endpoint() {
     let mut state = platform_app(start_runtime(app));
     let (entity, window) = configured_window_target(&state.runtime).unwrap();
     let id = window.id;
-    state.window_controls = Some(NativeWindowControls::new(id, entity, window.mode, None));
+    state.window_controls = Some(NativeWindowControls::new(window, entity, None));
     state
         .handle_mapped_window_event(id, WinitWindowEvent::CloseRequested)
         .unwrap();

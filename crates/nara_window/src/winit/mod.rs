@@ -20,6 +20,7 @@
 mod input_events;
 mod keyboard;
 mod maintenance_wake;
+mod monitors;
 #[cfg(all(test, target_os = "windows"))]
 mod native_tests;
 #[cfg(all(feature = "supervised-play", any(unix, windows)))]
@@ -80,7 +81,7 @@ use std::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::WindowPresentationRequirement;
 use crate::{
-    Window, WindowEvent, WindowId, WindowResolution,
+    FileDropEvent, Window, WindowEvent, WindowId, WindowResizeSync, WindowResolution,
     backend::{BackendWindowHandles, WindowHandleProvider, WindowTargetPhase},
     push_window_driver_event,
 };
@@ -88,7 +89,7 @@ use bevy_platform::time::Instant;
 use nara_app::{
     AppExit, AppRunError, RuntimeControl, RuntimeControlRequestResult, RuntimeDriveError,
     RuntimeDriverScope, RuntimeFault, RuntimeFrameKind, RuntimeInstance, RuntimeScopeError,
-    RuntimeState,
+    RuntimeState, RuntimeWorldAccessError,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use nara_app::{
@@ -105,11 +106,11 @@ use winit::keyboard::{KeyCode as WinitKeyCode, PhysicalKey};
 #[cfg(not(target_arch = "wasm32"))]
 use winit::{
     application::ApplicationHandler,
-    dpi::PhysicalSize,
     event_loop::ControlFlow,
     platform::pump_events::{EventLoopExtPumpEvents, PumpStatus},
 };
 use winit::{
+    dpi::PhysicalSize,
     event::{
         DeviceEvent as WinitDeviceEvent, DeviceId as WinitDeviceId, ElementState,
         MouseButton as WinitMouseButton, RawKeyEvent, WindowEvent as WinitWindowEvent,
@@ -1204,11 +1205,7 @@ impl WinitApp {
                 "native window target is already registered",
             ));
         }
-        let attributes = WinitWindow::default_attributes()
-            .with_title(window.title.clone())
-            .with_resizable(window.resizable)
-            .with_visible(self.initial_visibility)
-            .with_active(self.initial_visibility);
+        let attributes = window_controls::window_attributes(window, self.initial_visibility);
         #[cfg(not(target_arch = "wasm32"))]
         let (attributes, deferred_fullscreen) = {
             let fullscreen = window_mode::initial_fullscreen(window, event_loop.primary_monitor())?;
@@ -1253,11 +1250,11 @@ impl WinitApp {
             .map_err(|_| AppRunError::runner("native window target is already registered"))?;
         self.owned_window_ids.insert(window_id);
         self.window_controls = Some(NativeWindowControls::new(
-            window_id,
+            window,
             entity,
-            window.mode,
             deferred_fullscreen,
         ));
+        let resize_sync = WindowResizeSync::new(window);
         #[cfg(not(target_arch = "wasm32"))]
         {
             let focused = platform_window.has_focus();
@@ -1272,8 +1269,10 @@ impl WinitApp {
             }
         }
         self.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| world.insert_resource(resize_sync));
             push_window_driver_event(scope, WindowEvent::Created { window_id })
         })?;
+        self.refresh_monitors(window_id)?;
         #[cfg(target_arch = "wasm32")]
         self.attach_web_input(window_id, &platform_window)?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1407,8 +1406,8 @@ impl WinitApp {
     }
 
     fn finish_running_transition(&mut self, now: Instant) -> EventLoopDirective {
-        // Apply controls after presentation. Native resize events carry the resulting geometry
-        // into the next App frame, and presentation may have published a new IME area.
+        // Apply controls after presentation. Reported geometry takes effect in the next App
+        // frame, and presentation may have published a new IME area.
         if let Err(error) = self
             .sync_surface_input()
             .and_then(|()| self.sync_window_controls())
@@ -1600,49 +1599,9 @@ impl WinitApp {
                 })?;
             }
             WinitWindowEvent::Resized(size) => {
-                let scale_factor = self
-                    .platform_windows
-                    .get(&window_id)
-                    .map_or(1.0, |window| window.scale_factor());
-                let resolution =
-                    WindowResolution::new(size.width, size.height).with_scale_factor(scale_factor);
-                let resolution = self
-                    .runtime
-                    .world()
-                    .iter_entities()
-                    .filter_map(|entity| entity.get::<Window>())
-                    .find(|window| window.id == window_id)
-                    .map_or(resolution, |window| {
-                        resolution.with_safe_area_insets(window.resolution.safe_area_insets)
-                    });
-                let logical_size = nara_core::Vec2::new(
-                    size.width as f32 / scale_factor as f32,
-                    size.height as f32 / scale_factor as f32,
-                );
-                let previous = self.backend_windows.surface_lifecycle(window_id);
-                self.with_driver_scope(|scope| {
-                    push_window_driver_event(
-                        scope,
-                        WindowEvent::Resized {
-                            window_id,
-                            resolution,
-                        },
-                    )
-                })?;
-                #[cfg(not(target_arch = "wasm32"))]
-                if !resolution.is_zero_sized()
-                    && previous.is_some_and(|state| state.resolution.is_zero_sized())
-                {
-                    self.backend_windows.set_occluded(window_id, false);
-                }
-                self.sync_surface_input()?;
-                if previous.is_none_or(|state| state.resolution != resolution) {
-                    self.submit_input(
-                        window_id,
-                        InputEdgeKind::Window(InputWindowEvent::Resized { logical_size }),
-                    )?;
-                }
+                self.handle_window_resize(window_id, size)?;
             }
+            WinitWindowEvent::Moved(_) => self.refresh_monitors(window_id)?,
             WinitWindowEvent::Focused(focused) => {
                 self.apply_focus_driver_event(window_id, focused)?;
             }
@@ -1666,6 +1625,22 @@ impl WinitApp {
                         }),
                     )?;
                 }
+                self.refresh_monitors(window_id)?;
+            }
+            WinitWindowEvent::HoveredFile(path) => {
+                self.publish_file_drop(FileDropEvent::Hovered {
+                    window: window_id,
+                    path,
+                })?;
+            }
+            WinitWindowEvent::DroppedFile(path) => {
+                self.publish_file_drop(FileDropEvent::Dropped {
+                    window: window_id,
+                    path,
+                })?;
+            }
+            WinitWindowEvent::HoveredFileCancelled => {
+                self.publish_file_drop(FileDropEvent::Cancelled { window: window_id })?;
             }
             WinitWindowEvent::Occluded(occluded) => {
                 self.with_driver_scope(|scope| {
@@ -1765,6 +1740,73 @@ impl WinitApp {
             self.sync_window_ime()?;
         }
         Ok(())
+    }
+
+    fn handle_window_resize(
+        &mut self,
+        window_id: WindowId,
+        size: PhysicalSize<u32>,
+    ) -> Result<WindowResolution, AppRunError> {
+        let scale_factor = self
+            .platform_windows
+            .get(&window_id)
+            .map_or(1.0, |window| window.scale_factor());
+        let resolution =
+            WindowResolution::new(size.width, size.height).with_scale_factor(scale_factor);
+        let resolution = self
+            .runtime
+            .world()
+            .iter_entities()
+            .filter_map(|entity| entity.get::<Window>())
+            .find(|window| window.id == window_id)
+            .map_or(resolution, |window| {
+                resolution.with_safe_area_insets(window.resolution.safe_area_insets)
+            });
+        let logical_size = nara_core::Vec2::new(
+            size.width as f32 / scale_factor as f32,
+            size.height as f32 / scale_factor as f32,
+        );
+        let previous = self.backend_windows.surface_lifecycle(window_id);
+        self.with_driver_scope(|scope| {
+            push_window_driver_event(
+                scope,
+                WindowEvent::Resized {
+                    window_id,
+                    resolution,
+                },
+            )
+        })?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if !resolution.is_zero_sized()
+            && previous.is_some_and(|state| state.resolution.is_zero_sized())
+        {
+            self.backend_windows.set_occluded(window_id, false);
+        }
+        self.sync_surface_input()?;
+        if previous.is_none_or(|state| state.resolution != resolution) {
+            self.submit_input(
+                window_id,
+                InputEdgeKind::Window(InputWindowEvent::Resized { logical_size }),
+            )?;
+        }
+        Ok(resolution)
+    }
+
+    fn publish_file_drop(&mut self, event: FileDropEvent) -> Result<(), AppRunError> {
+        if !self.is_healthy_live() || !self.native_resumed {
+            return Ok(());
+        }
+        self.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                let mut messages = world.get_resource_mut::<Messages<FileDropEvent>>().ok_or(
+                    RuntimeWorldAccessError::MissingResource {
+                        type_name: std::any::type_name::<Messages<FileDropEvent>>(),
+                    },
+                )?;
+                messages.write(event);
+                Ok::<_, RuntimeWorldAccessError>(())
+            })
+        })
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -2358,10 +2400,12 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.set_native_resumed(true);
-        if let Err(error) = self
-            .create_primary_window(event_loop)
-            .and_then(|()| self.sync_window_ime())
-        {
+        let result = if let Some(window_id) = self.platform_windows.keys().next().copied() {
+            self.refresh_monitors(window_id)
+        } else {
+            self.create_primary_window(event_loop)
+        };
+        if let Err(error) = result.and_then(|()| self.sync_window_ime()) {
             self.fail(event_loop, error);
         }
     }

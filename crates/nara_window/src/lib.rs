@@ -3,10 +3,16 @@
 //! The `runtime` feature enables App/ECS integration and native handle ownership.
 //! The `winit` feature adds the desktop or browser event loop on supported targets.
 
-use std::collections::{BTreeMap, btree_map::Values};
+use std::{
+    collections::{BTreeMap, btree_map::Values},
+    path::PathBuf,
+};
 
 #[cfg(feature = "runtime")]
-use nara_ecs::{Component, Resource};
+use nara_ecs::{
+    Component, Resource,
+    bevy_ecs::{lifecycle::HookContext, message::Message, world::DeferredWorld},
+};
 
 #[cfg(feature = "runtime")]
 pub mod backend;
@@ -144,6 +150,11 @@ impl WindowResolution {
     pub const fn is_zero_sized(&self) -> bool {
         self.physical_width == 0 || self.physical_height == 0
     }
+
+    #[cfg(feature = "runtime")]
+    const fn physical_extent(&self) -> (u32, u32) {
+        (self.physical_width, self.physical_height)
+    }
 }
 
 /// Requested native window mode at startup and during a desktop session.
@@ -165,10 +176,22 @@ pub enum WindowMode {
     Fullscreen,
 }
 
+/// Requested stacking level. The windowing system decides whether to honor it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum WindowLevel {
+    #[default]
+    Normal,
+    AlwaysOnTop,
+    AlwaysOnBottom,
+}
+
 /// Standard CSS cursor shape for a window's client area.
 ///
 /// The desktop backend and platform cursor theme determine its appearance.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u8)]
 pub enum CursorIcon {
     #[default]
     Default,
@@ -223,6 +246,7 @@ pub enum CursorGrabMode {
 /// Game-owned pointer appearance and grab mode for a window. The default cursor is visible and unlocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "runtime", derive(Component))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CursorOptions {
     pub icon: CursorIcon,
     pub visible: bool,
@@ -315,6 +339,7 @@ pub enum PresentMode {
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "runtime", derive(Component))]
+#[cfg_attr(feature = "runtime", component(on_add = initialize_cursor_options))]
 #[cfg_attr(
     feature = "runtime",
     require(CursorOptions, WindowCursorHint, WindowImeState, WindowImeClient)
@@ -323,11 +348,36 @@ pub enum PresentMode {
 pub struct Window {
     pub id: WindowId,
     pub title: String,
+    /// The client geometry reported by the windowing system. On Winit, setting a nonzero
+    /// physical extent requests a client resize within the windowed size limits. A request
+    /// made while returning to windowed mode can take effect after the fullscreen exit.
+    /// Fullscreen extent follows the display mode.
     pub resolution: WindowResolution,
     pub mode: WindowMode,
     pub present_mode: PresentMode,
     pub resizable: bool,
     pub focused: bool,
+    #[cfg_attr(feature = "serde", serde(default = "default_decorations"))]
+    pub decorations: bool,
+    /// Transparency hint used when creating the native window.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub transparent: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub window_level: WindowLevel,
+    /// Minimum client width and height in physical pixels.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub min_inner_size: Option<(u32, u32)>,
+    /// Maximum client width and height in physical pixels. On Winit, a limit that is below
+    /// the corresponding minimum is raised to that minimum.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_inner_size: Option<(u32, u32)>,
+    /// Seeds the default [`CursorOptions`] component when this window is added to the world.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub initial_cursor: CursorOptions,
+}
+
+const fn default_decorations() -> bool {
+    true
 }
 
 impl Default for Window {
@@ -340,6 +390,12 @@ impl Default for Window {
             present_mode: PresentMode::default(),
             resizable: true,
             focused: true,
+            decorations: default_decorations(),
+            transparent: false,
+            window_level: WindowLevel::Normal,
+            min_inner_size: None,
+            max_inner_size: None,
+            initial_cursor: CursorOptions::default(),
         }
     }
 }
@@ -359,6 +415,72 @@ impl Window {
         self.id = id;
         self
     }
+
+    #[must_use]
+    pub fn with_resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
+        self
+    }
+
+    #[must_use]
+    pub fn with_decorations(mut self, decorations: bool) -> Self {
+        self.decorations = decorations;
+        self
+    }
+
+    #[must_use]
+    pub fn with_transparent(mut self, transparent: bool) -> Self {
+        self.transparent = transparent;
+        self
+    }
+
+    #[must_use]
+    pub fn with_window_level(mut self, window_level: WindowLevel) -> Self {
+        self.window_level = window_level;
+        self
+    }
+
+    #[must_use]
+    pub fn with_min_inner_size(mut self, size: impl Into<Option<(u32, u32)>>) -> Self {
+        self.min_inner_size = size.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_inner_size(mut self, size: impl Into<Option<(u32, u32)>>) -> Self {
+        self.max_inner_size = size.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_mode(mut self, mode: WindowMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Seeds default cursor options when the window is first added. An existing non-default
+    /// component takes precedence. Edit [`CursorOptions`] for live changes.
+    #[must_use]
+    pub fn with_cursor(mut self, cursor: CursorOptions) -> Self {
+        self.initial_cursor = cursor;
+        self
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn initialize_cursor_options(mut world: DeferredWorld<'_>, context: HookContext) {
+    let Some(initial) = world
+        .get::<Window>(context.entity)
+        .map(|window| window.initial_cursor)
+    else {
+        return;
+    };
+    if initial != CursorOptions::default()
+        && let Some(mut cursor) = world.get_mut::<CursorOptions>(context.entity)
+        && *cursor == CursorOptions::default()
+    {
+        *cursor = initial;
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +494,65 @@ pub struct PrimaryWindowId(pub WindowId);
 impl Default for PrimaryWindowId {
     fn default() -> Self {
         Self(WindowId::PRIMARY)
+    }
+}
+
+/// Display characteristics reported by the windowing system.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MonitorInfo {
+    pub name: Option<String>,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub refresh_rate_millihertz: Option<u32>,
+    pub scale_factor: f64,
+    pub is_primary: bool,
+}
+
+/// Last reported monitor snapshot. A headless or browser host can leave it empty.
+#[derive(Debug, Default, Clone, PartialEq)]
+#[cfg_attr(feature = "runtime", derive(Resource))]
+pub struct Monitors {
+    available: Vec<MonitorInfo>,
+    current: BTreeMap<WindowId, usize>,
+}
+
+impl Monitors {
+    #[must_use]
+    pub fn as_slice(&self) -> &[MonitorInfo] {
+        &self.available
+    }
+
+    #[must_use]
+    pub fn primary(&self) -> Option<&MonitorInfo> {
+        self.available.iter().find(|monitor| monitor.is_primary)
+    }
+
+    #[must_use]
+    pub fn current(&self, window: WindowId) -> Option<&MonitorInfo> {
+        self.current
+            .get(&window)
+            .and_then(|&index| self.available.get(index))
+    }
+}
+
+/// An OS file drag or drop targeting a window. Each hovered or dropped file has its own message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "runtime", derive(Message))]
+pub enum FileDropEvent {
+    Hovered { window: WindowId, path: PathBuf },
+    Dropped { window: WindowId, path: PathBuf },
+    Cancelled { window: WindowId },
+}
+
+impl FileDropEvent {
+    #[must_use]
+    pub const fn window_id(&self) -> WindowId {
+        match self {
+            Self::Hovered { window, .. }
+            | Self::Dropped { window, .. }
+            | Self::Cancelled { window } => *window,
+        }
     }
 }
 
@@ -525,6 +706,76 @@ mod tests {
         assert_eq!(window.id, WindowId::PRIMARY);
         assert_eq!(window.title, "nara");
         assert!(!window.resolution.is_zero_sized());
+        assert!(window.resizable);
+        assert!(window.decorations);
+        assert!(!window.transparent);
+        assert_eq!(window.window_level, WindowLevel::Normal);
+        assert_eq!(window.min_inner_size, None);
+        assert_eq!(window.max_inner_size, None);
+        assert_eq!(window.initial_cursor, CursorOptions::default());
+    }
+
+    #[test]
+    fn window_builders_preserve_existing_constructor_data() {
+        let resolution = WindowResolution::new(960, 540).with_scale_factor(1.5);
+        let cursor = CursorOptions::locked_hidden();
+        let window = Window::new("configured", resolution)
+            .with_id(WindowId::new(7))
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_window_level(WindowLevel::AlwaysOnBottom)
+            .with_min_inner_size((320, 180))
+            .with_max_inner_size(Some((1920, 1080)))
+            .with_mode(WindowMode::BorderlessFullscreen)
+            .with_cursor(cursor);
+
+        assert_eq!(window.id, WindowId::new(7));
+        assert_eq!(window.title, "configured");
+        assert_eq!(window.resolution, resolution);
+        assert!(!window.resizable);
+        assert!(!window.decorations);
+        assert!(window.transparent);
+        assert_eq!(window.window_level, WindowLevel::AlwaysOnBottom);
+        assert_eq!(window.min_inner_size, Some((320, 180)));
+        assert_eq!(window.max_inner_size, Some((1920, 1080)));
+        assert_eq!(window.mode, WindowMode::BorderlessFullscreen);
+        assert_eq!(window.initial_cursor, cursor);
+
+        let window = window.with_min_inner_size(None).with_max_inner_size(None);
+        assert_eq!(window.min_inner_size, None);
+        assert_eq!(window.max_inner_size, None);
+    }
+
+    #[test]
+    fn monitor_snapshot_distinguishes_current_and_primary_monitors() {
+        let window = WindowId::new(2);
+        let primary = MonitorInfo {
+            name: Some("Display".into()),
+            physical_width: 2560,
+            physical_height: 1440,
+            refresh_rate_millihertz: Some(144_000),
+            scale_factor: 1.25,
+            is_primary: true,
+        };
+        let secondary = MonitorInfo {
+            name: None,
+            refresh_rate_millihertz: None,
+            scale_factor: 2.0,
+            is_primary: false,
+            ..primary.clone()
+        };
+        let monitors = Monitors {
+            available: vec![secondary.clone(), primary.clone()],
+            current: BTreeMap::from([(window, 0)]),
+        };
+
+        assert_eq!(monitors.primary(), Some(&primary));
+        assert_eq!(monitors.current(window), Some(&secondary));
+        assert_eq!(monitors.current(WindowId::PRIMARY), None);
+        assert_eq!(monitors.as_slice(), &[secondary, primary]);
+        assert_eq!(Monitors::default().primary(), None);
+        assert!(Monitors::default().as_slice().is_empty());
     }
 
     #[test]
@@ -573,5 +824,28 @@ mod tests {
         assert_eq!(world.get::<CursorOptions>(secondary), Some(&cursor));
         assert_eq!(world.get::<WindowCursorHint>(secondary), Some(&hint));
         assert_eq!(world.get::<WindowImeState>(secondary), Some(&ime));
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn cursor_builder_seeds_the_component_and_allows_live_overrides() {
+        let mut world = nara_ecs::World::new();
+        let initial = CursorOptions::locked_hidden();
+        let configured = Window::default().with_cursor(initial);
+        let window = world.spawn(configured.clone()).id();
+        assert_eq!(world.get::<CursorOptions>(window), Some(&initial));
+
+        world.entity_mut(window).insert(CursorOptions::default());
+        assert_eq!(
+            world.get::<CursorOptions>(window),
+            Some(&CursorOptions::default())
+        );
+
+        let explicit = CursorOptions {
+            icon: CursorIcon::Text,
+            ..CursorOptions::default()
+        };
+        let override_window = world.spawn((configured, explicit)).id();
+        assert_eq!(world.get::<CursorOptions>(override_window), Some(&explicit));
     }
 }

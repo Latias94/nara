@@ -37,17 +37,30 @@ impl Deref for FixedInput {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct RecordedActions {
     pub(crate) held: Vec<(InputSeatId, ActionId, ActionContext, ActionValue)>,
     pub(crate) edges: Vec<ActionEdge>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub(crate) progress: Vec<(InputSeatId, ActionId, ActionContext, f32)>,
 }
 
 impl RecordedActions {
     fn within_limits(&self) -> bool {
         self.held.len() <= ReplayLog::MAX_HELD_ACTIONS_PER_TICK
             && self.edges.len() <= ReplayLog::MAX_EDGES_PER_TICK
+            && self.progress.len() <= ReplayLog::MAX_HELD_ACTIONS_PER_TICK
+    }
+
+    fn valid_progress(&self) -> bool {
+        let mut progress = BTreeSet::new();
+        self.progress.iter().all(|(seat, action, context, value)| {
+            (0.0..=1.0).contains(value) && progress.insert((*seat, action, context))
+        })
     }
 
     fn has_unique_held_keys(&self) -> bool {
@@ -59,7 +72,7 @@ impl RecordedActions {
 }
 
 /// A captured fixed tick with its simulation checksum.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RecordedTick {
     pub tick: u64,
@@ -82,7 +95,7 @@ pub struct ReplayMetadata {
 }
 
 /// The input and digest sequence for one contiguous stretch of fixed simulation.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ReplayLog {
     ticks: Vec<RecordedTick>,
@@ -186,6 +199,7 @@ impl ReplayLog {
                 || tick.delta.is_zero()
                 || !tick.actions.within_limits()
                 || !tick.actions.has_unique_held_keys()
+                || !tick.actions.valid_progress()
             {
                 return Err(Some(tick.tick));
             }
@@ -688,6 +702,88 @@ mod tests {
     }
 
     #[test]
+    fn fixed_replay_restores_native_vectors_and_incomplete_hold_progress() {
+        use crate::{ActionMapBuilder, ActionMapLimits, Axis2dBinding, MouseAxis, RadialDeadZone};
+        use nara_core::{ByteLimit, Vec2};
+
+        fn replay_app() -> App {
+            let mut app = App::new();
+            app.add_plugins((InputPlugin, FixedInputReplayPlugin))
+                .unwrap();
+            app
+        }
+
+        fn vector_and_hold_digest(world: &World) -> [u8; 32] {
+            let inputs = world.resource::<FixedInput>();
+            let vector = inputs.axis_2d("look");
+            let mut digest = [0; 32];
+            digest[..4].copy_from_slice(&vector.x.to_le_bytes());
+            digest[4..8].copy_from_slice(&vector.y.to_le_bytes());
+            digest[8..12].copy_from_slice(&inputs.trigger_progress("hold").to_le_bytes());
+            digest[12] = u8::from(inputs.just_pressed("hold"));
+            digest
+        }
+
+        let mut builder = ActionMapBuilder::new(ActionMapLimits::default());
+        builder
+            .declare_context(ActionContext::gameplay(), true)
+            .unwrap();
+        builder
+            .bind(
+                ActionBinding::key(ActionId::new("hold").unwrap(), KeyCode::Space)
+                    .with_hold(Duration::from_millis(32)),
+            )
+            .unwrap();
+        builder
+            .bind_axis_2d(
+                ActionId::new("look").unwrap(),
+                Axis2dBinding::MouseMotion {
+                    x: MouseAxis::X,
+                    y: MouseAxis::Y,
+                    dead_zone: RadialDeadZone::NONE,
+                },
+            )
+            .unwrap();
+        let map = ActionMap::new(
+            builder.compile().unwrap().into_bindings(),
+            ByteLimit::new(ActionMap::required_state_bytes()).unwrap(),
+        )
+        .unwrap();
+        let mut recorder = replay_app();
+        recorder.insert_resource(ActionMaps::new(map)).unwrap();
+        edit(&mut recorder).start_recording(vector_and_hold_digest);
+        send_space(&mut recorder, ButtonTransitionPhase::Pressed);
+        let step = Duration::from_millis(16);
+        recorder.step_fixed(step).unwrap();
+        recorder
+            .world_mut()
+            .unwrap()
+            .write_message(InputEdge::primary(InputEdgeKind::MouseMotion {
+                pointer: crate::InputPointerId::PRIMARY,
+                delta: Vec2::new(0.75, -0.25),
+            }))
+            .unwrap();
+        recorder.step_fixed(step).unwrap();
+        let input = recorder.world().resource::<FixedInput>();
+        assert_eq!(input.axis_2d("look"), Vec2::new(0.75, -0.25));
+        assert_eq!(input.trigger_progress("hold"), 0.5);
+        recorder.step_fixed(step).unwrap();
+        let log = edit(&mut recorder).finish_recording().unwrap();
+        assert_eq!(log.ticks()[2].digest[12], 1);
+        #[cfg(feature = "serde")]
+        let log: ReplayLog = serde_json::from_str(&serde_json::to_string(&log).unwrap()).unwrap();
+
+        let mut playback = replay_app();
+        edit(&mut playback)
+            .start_playback(log, vector_and_hold_digest)
+            .unwrap();
+        for _ in 0..3 {
+            playback.step_fixed(step).unwrap();
+        }
+        assert_eq!(edit(&mut playback).playback_progress(), Some((3, 3)));
+    }
+
+    #[test]
     fn catch_up_records_edges_once_per_frame_and_stopping_clears_the_snapshot() {
         let step = FixedTime::DEFAULT_TIMESTEP;
         let mut recorder = fixture();
@@ -748,6 +844,7 @@ mod tests {
                 delta: FixedTime::DEFAULT_TIMESTEP,
                 digest: [0; 32],
                 actions: RecordedActions {
+                    progress: Vec::new(),
                     held: vec![
                         key.clone(),
                         (
@@ -799,6 +896,7 @@ mod tests {
                 delta: FixedTime::DEFAULT_TIMESTEP,
                 digest: [0; 32],
                 actions: RecordedActions {
+                    progress: Vec::new(),
                     held: Vec::new(),
                     edges: vec![edge; ReplayLog::MAX_EDGES_PER_TICK + 1],
                 },

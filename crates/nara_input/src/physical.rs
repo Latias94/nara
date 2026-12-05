@@ -268,7 +268,16 @@ pub(crate) fn project_input(
                     continue;
                 }
                 let owner = (endpoint, *pointer);
-                pointers.positions.insert(owner, *position);
+                let previous = pointers.positions.insert(owner, *position);
+                if let Some(previous) = previous
+                    && !physical.blurred.contains(&edge.window)
+                {
+                    let delta = *position - previous;
+                    if delta.is_finite() && delta != Vec2::ZERO {
+                        let index = frame.edges.len();
+                        frame.pointer_deltas.push((index, delta));
+                    }
+                }
                 pointers.last = Some(owner);
                 None
             }

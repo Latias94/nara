@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use nara_ecs::bevy_ecs::message::Message;
 
+use crate::InputSeatId;
+
 /// The longest duration accepted for a single gamepad rumble pulse.
 pub const MAX_GAMEPAD_RUMBLE_DURATION: Duration = Duration::from_secs(2);
 
@@ -17,29 +19,58 @@ pub enum GamepadRumble {
         weak: f32,
         duration: Duration,
     },
+    /// Replaces a pulse on the connected controllers currently assigned to this seat.
+    PulseForSeat {
+        seat: InputSeatId,
+        strong: f32,
+        weak: f32,
+        duration: Duration,
+    },
     /// Stops playback for the specified controller, or for every controller with `None`.
     Stop { gamepad: Option<u64> },
 }
 
 impl GamepadRumble {
+    /// Creates a seat-routed pulse with low- and high-frequency motor strengths.
+    #[must_use]
+    pub const fn request_for_seat(
+        seat: InputSeatId,
+        low: f32,
+        high: f32,
+        duration: Duration,
+    ) -> Self {
+        Self::PulseForSeat {
+            seat,
+            strong: low,
+            weak: high,
+            duration,
+        }
+    }
+
     /// Clamps each motor to `0.0..=1.0`, treats NaN as zero, and caps the duration at
     /// [`MAX_GAMEPAD_RUMBLE_DURATION`]. Preserves the command variant and target.
     #[must_use]
-    pub fn normalized(self) -> Self {
-        match self {
+    pub fn normalized(mut self) -> Self {
+        match &mut self {
             Self::Pulse {
-                gamepad,
                 strong,
                 weak,
                 duration,
-            } => Self::Pulse {
-                gamepad,
-                strong: motor_strength(strong),
-                weak: motor_strength(weak),
-                duration: duration.min(MAX_GAMEPAD_RUMBLE_DURATION),
-            },
-            Self::Stop { .. } => self,
+                ..
+            }
+            | Self::PulseForSeat {
+                strong,
+                weak,
+                duration,
+                ..
+            } => {
+                *strong = motor_strength(*strong);
+                *weak = motor_strength(*weak);
+                *duration = (*duration).min(MAX_GAMEPAD_RUMBLE_DURATION);
+            }
+            Self::Stop { .. } => {}
         }
+        self
     }
 }
 

@@ -12,7 +12,7 @@ use nara_app::RuntimeCloseProgress;
 
 use super::rumble::Pulse;
 use super::{BackendEvent, BackendOwnership, DeviceInfo, GamepadDevice, GamepadPlugin, controls};
-use crate::{AxisValue, ButtonTransitionPhase, GamepadInputKind};
+use crate::{AxisValue, ButtonTransitionPhase, GamepadInputKind, GamepadLayout};
 
 mod rumble;
 use rumble::{FF_CLOSE_GRACE, NativeRumble};
@@ -153,6 +153,7 @@ fn device_info(gamepad: Gamepad<'_>, force_feedback: bool) -> DeviceInfo {
     DeviceInfo {
         id: gamepad.id(),
         name: gamepad.name().chars().take(128).collect(),
+        layout: GamepadLayout::from_name_and_vendor(gamepad.name(), gamepad.vendor_id()),
         supports_rumble: force_feedback && gamepad.is_ff_supported(),
     }
 }

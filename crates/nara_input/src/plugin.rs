@@ -9,9 +9,9 @@ use nara_ecs::{
 };
 
 use crate::{
-    ActionMaps, ActionState, ActiveInputDevice, ButtonInput, GamepadInput, GamepadRumble, ImeEvent,
-    InputCapture, InputEdge, InputFrame, KeyCode, MouseButton, MouseWheel, PointerState, TextInput,
-    TouchInput,
+    ActionBuffer, ActionMaps, ActionState, ActiveInputDevice, ButtonInput, GamepadInput,
+    GamepadRumble, ImeEvent, InputCapture, InputEdge, InputFrame, KeyCode, MouseButton, MouseWheel,
+    PointerState, TextInput, TouchInput,
     actions::resolve_actions,
     capture::capture_input,
     physical::{PhysicalInput, project_input},
@@ -49,6 +49,7 @@ impl Plugin for InputPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<ActionMaps>()?;
+        app.init_resource::<ActionBuffer>()?;
         app.init_resource::<InputFrame>()?;
         app.init_resource::<InputCapture>()?;
         app.init_resource::<ActiveInputDevice>()?;

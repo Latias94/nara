@@ -21,8 +21,8 @@ use nara_ecs::{
 };
 
 use crate::{
-    GamepadInputKind, INPUT_PLUGIN_ID, InputEdge, InputEdgeKind, InputSeatId, InputSet,
-    InputWindowId, plugin::needs_input_projection,
+    GamepadInputKind, GamepadLayout, INPUT_PLUGIN_ID, InputEdge, InputEdgeKind, InputSeatId,
+    InputSet, InputWindowId, plugin::needs_input_projection,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use {
@@ -66,6 +66,7 @@ const PRIMARY_ROUTE: GamepadRoute = GamepadRoute::new(InputWindowId::PRIMARY, In
 struct DeviceInfo {
     id: DeviceId,
     name: String,
+    layout: GamepadLayout,
     supports_rumble: bool,
 }
 
@@ -319,6 +320,7 @@ fn connect(
             serial,
         },
         name: info.name,
+        layout: info.layout,
         route: config.default_route,
         emitted_route: None,
         native: info.id,

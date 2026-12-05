@@ -582,9 +582,21 @@ impl Device {
             return None;
         }
         // SAFETY: This retained controller is being configured on the main thread.
-        let name = unsafe { native.vendorName() }
+        let name: String = unsafe { native.vendorName() }
             .map(|name| name.to_string().chars().take(128).collect())
             .unwrap_or_else(|| "Game Controller".into());
+        let layout = if native.respondsToSelector(sel!(productCategory)) {
+            // SAFETY: The retained controller supports this selector and is queried on the main thread.
+            let category = unsafe { native.productCategory() };
+            super::GamepadLayout::from_name_and_vendor(&category.to_string(), None)
+        } else {
+            super::GamepadLayout::Generic
+        };
+        let layout = if layout == super::GamepadLayout::Generic {
+            super::GamepadLayout::from_name_and_vendor(&name, None)
+        } else {
+            layout
+        };
         let haptics = if force_feedback {
             Haptics::discover(&native)
         } else {
@@ -595,6 +607,7 @@ impl Device {
                 info: DeviceInfo {
                     id,
                     name,
+                    layout,
                     supports_rumble: haptics.is_some(),
                 },
                 input: InputState::default(),
@@ -853,6 +866,7 @@ mod tests {
             info: DeviceInfo {
                 id,
                 name: "Controller".into(),
+                layout: super::GamepadLayout::Generic,
                 supports_rumble: false,
             },
             input: InputState::default(),
