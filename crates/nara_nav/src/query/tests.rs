@@ -73,13 +73,35 @@ fn curved_hallway_follows_the_inner_arc_between_tangent_segments() {
 #[test]
 fn grounded_agent_follows_a_lifted_path_at_sixty_hz_and_respects_floor_height() {
     let mut agent = crate::NavAgent3d::default();
-    let route = NavPath3d {
-        points: vec![
-            Vec3::Y * 0.075,
-            Vec3::new(1.0, 0.075, 0.0),
-            Vec3::new(1.0, 3.0, 1.0),
+    let start = Vec3::Y * 0.075;
+    let corner = Vec3::new(1.0, 0.075, 0.0);
+    let end = Vec3::new(1.0, 3.0, 1.0);
+    let mesh = NavMeshAsset::new(
+        vec![
+            start - Vec3::Z,
+            corner - Vec3::Z,
+            corner + Vec3::X - Vec3::Z,
+            start,
+            corner,
+            corner + Vec3::X,
+            end,
+            end + Vec3::X,
         ],
-    };
+        vec![
+            [0, 1, 4],
+            [0, 4, 3],
+            [1, 2, 5],
+            [1, 5, 4],
+            [4, 5, 7],
+            [4, 7, 6],
+        ],
+    )
+    .unwrap();
+    let route = NavMeshQuery::new(Arc::new(mesh))
+        .unwrap()
+        .find_path(start, end, 0.0)
+        .unwrap();
+    assert_eq!(route.points(), &[start, corner, end]);
     agent.set_path(route.clone());
     assert_eq!(agent.advance(route.points()[0], 0.0), route.points()[0]);
     assert_eq!(agent.advance_xz(Vec3::ZERO, 0.0, 0.1), Vec3::ZERO);

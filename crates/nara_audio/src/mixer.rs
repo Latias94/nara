@@ -1,5 +1,5 @@
 use std::{
-    borrow::Cow,
+    borrow::{Borrow, Cow},
     collections::BTreeMap,
     fmt,
     sync::{
@@ -11,20 +11,29 @@ use std::{
 
 use bevy_ecs::prelude::Resource;
 use kira::{
-    Decibels, Frame, Panning, PlaySoundError, PlaybackRate, Tween,
+    Capacities, Decibels, Frame, Panning, PlaySoundError, PlaybackRate, Tween,
     effect::{
         Effect, EffectBuilder,
         volume_control::{VolumeControlBuilder, VolumeControlHandle},
     },
     info::Info,
     sound::{
-        Region, Sound, SoundData,
+        Region, SoundData,
         static_sound::{StaticSoundHandle, StaticSoundSettings},
     },
     track::{MainTrackBuilder, TrackBuilder, TrackHandle},
 };
 
-use crate::{AudioClip, backend::OutputBackend};
+use crate::{AudioClip, backend::OutputBackend, one_shot::AudioRandom};
+
+mod ducking;
+mod voice;
+
+pub use ducking::BusDucking;
+use ducking::{DuckingControl, DuckingEffect, DuckingInput};
+pub use voice::AudioClockMode;
+pub(super) use voice::RoutedVoice;
+use voice::{ClockGate, PauseGate, VoiceConfig, VoiceSlots};
 
 /// The name of a mixer bus. Gameplay sounds default to [`Self::SFX`].
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -104,6 +113,14 @@ pub enum AudioError {
     InvalidVolume,
     #[error("pitch must be finite and between 0.25 and 4.0")]
     InvalidPitch,
+    #[error("pan must be finite and between -1.0 and 1.0")]
+    InvalidPan,
+    #[error("audio variation needs finite, non-negative jitter and ordered ranges")]
+    InvalidVariation,
+    #[error(
+        "bus ducking requires distinct buses, a non-negative finite threshold, and gain in 0.0..=1.0"
+    )]
+    InvalidDucking,
     #[error(transparent)]
     Stream(#[from] crate::AudioStreamError),
 }
@@ -113,8 +130,10 @@ pub enum AudioError {
 pub struct AudioMixer {
     backend: OutputBackend,
     master: BusMix,
-    buses: BTreeMap<AudioBusId, Bus>,
+    buses: BTreeMap<AudioBusId, AudioBus>,
     paused: Arc<AtomicBool>,
+    clock: Arc<ClockGate>,
+    pub(super) random: AudioRandom,
     pub(super) bgm: Option<crate::StreamPlayback>,
     device_error: Option<String>,
 }
@@ -155,7 +174,7 @@ impl AudioMixer {
 
     fn main_track() -> (MainTrackBuilder, BusMix) {
         let mut builder = MainTrackBuilder::new();
-        let mix = BusMix::new(true, |effect| builder.add_built_effect(effect));
+        let mix = BusMix::new(|effect| builder.add_built_effect(effect));
         (builder, mix)
     }
 
@@ -165,6 +184,8 @@ impl AudioMixer {
             master,
             buses: BTreeMap::new(),
             paused: Arc::default(),
+            clock: Arc::default(),
+            random: AudioRandom::default(),
             bgm: None,
             device_error: None,
         };
@@ -191,37 +212,125 @@ impl AudioMixer {
     /// its clock and ignores this call. Duration shorter than one sample carries into the next call.
     /// Native streaming voices advance when their background decoders have supplied audio.
     pub fn advance_mock(&mut self, elapsed: Duration) {
-        self.backend.advance_mock(elapsed);
+        self.backend.advance_mock(elapsed, AudioClockMode::Gameplay);
+        self.reap_voices();
+    }
+
+    pub(super) fn advance_clock(&mut self, elapsed: Duration, clock: AudioClockMode) {
+        if self.output() == AudioOutput::Mock
+            && (clock == AudioClockMode::Gameplay
+                || self.buses.values().any(|bus| bus.voices.has_realtime()))
+        {
+            self.clock.set_mock_phase(Some(clock));
+            self.backend.advance_mock(elapsed, clock);
+            self.clock.set_mock_phase(None);
+        }
+        self.reap_voices();
+    }
+
+    fn reap_voices(&mut self) {
+        for bus in self.buses.values_mut() {
+            bus.voices.reap();
+        }
+    }
+
+    pub(super) fn pause_gameplay(&self, paused: bool) {
+        self.clock.pause_gameplay(paused);
     }
 
     /// Adds a named bus routed to master.
     pub fn add_bus(&mut self, id: AudioBusId) -> Result<(), AudioError> {
+        self.create_sub_bus(id, AudioBusId::MASTER)
+    }
+
+    /// Adds an immutable route through an existing parent bus. A parent's gain, mute and pause
+    /// apply to all its descendants. Soloing a bus also selects its subtree.
+    pub fn create_sub_bus(
+        &mut self,
+        id: AudioBusId,
+        parent: impl Borrow<AudioBusId>,
+    ) -> Result<(), AudioError> {
         if id.as_str().is_empty() {
             return Err(AudioError::EmptyBusName);
         }
         if id == AudioBusId::MASTER || self.buses.contains_key(&id) {
             return Err(AudioError::DuplicateBus(id));
         }
+        if self.buses.len() >= Capacities::default().sub_track_capacity {
+            return Err(AudioError::BusCapacity);
+        }
 
+        let parent = parent.borrow();
+        let audible = !self.any_soloed() || self.soloed_branch(parent);
         let mut builder = TrackBuilder::new();
-        let mix = BusMix::new(!self.any_soloed(), |effect| {
-            builder.add_built_effect(effect)
-        });
-        let track = self
-            .backend
-            .add_track(builder)
-            .map_err(|_| AudioError::BusCapacity)?;
+        let mix = BusMix::new(|effect| builder.add_built_effect(effect));
+        let mut parent_gate = None;
+        let track = if *parent == AudioBusId::MASTER {
+            self.backend.add_track(builder)
+        } else {
+            let parent_bus = self.sound_bus(parent)?;
+            parent_gate = Some(parent_bus.voices.pause_gate.clone());
+            parent_bus.track.add_sub_track(builder)
+        }
+        .map_err(|_| AudioError::BusCapacity)?;
+        let pause_gate = PauseGate::new(
+            self.paused.clone(),
+            self.clock.clone(),
+            parent_gate.as_ref(),
+        );
+        let voices = VoiceSlots::new(pause_gate, audible);
         self.buses.insert(
             id,
-            Bus {
+            AudioBus {
                 track,
                 mix,
-                pause_gate: PauseGate {
-                    mixer: self.paused.clone(),
-                    bus: Arc::default(),
-                },
+                parent: parent.clone(),
+                voices,
             },
         );
+        Ok(())
+    }
+
+    /// Returns the bus that directly receives this bus's output.
+    #[must_use]
+    pub fn bus_parent(&self, id: &AudioBusId) -> Option<&AudioBusId> {
+        self.bus(id).map(AudioBus::parent)
+    }
+
+    /// Looks up a named child bus. Use [`Self::bus_settings`] for the master output settings.
+    #[must_use]
+    pub fn bus(&self, id: &AudioBusId) -> Option<&AudioBus> {
+        self.buses.get(id)
+    }
+
+    /// Sets or clears the target bus's sidechain. The attack and release run on the output
+    /// sample clock. The trigger is measured after its own gain and before its parent gain.
+    pub fn set_bus_ducking(
+        &mut self,
+        target: &AudioBusId,
+        ducking: impl Into<Option<BusDucking>>,
+    ) -> Result<(), AudioError> {
+        let input = ducking
+            .into()
+            .map(|settings| {
+                if settings.trigger == *target
+                    || !settings.threshold.is_finite()
+                    || settings.threshold < 0.0
+                    || !(0.0..=1.0).contains(&settings.duck_gain)
+                {
+                    return Err(AudioError::InvalidDucking);
+                }
+                let meter = self.mix(&settings.trigger)?.meter.clone();
+                Ok(DuckingInput {
+                    meter,
+                    threshold: settings.threshold,
+                    duck_gain: settings.duck_gain,
+                    attack: settings.attack,
+                    release: settings.release,
+                })
+            })
+            .transpose()?;
+        self.mix(target)?.ducking.set(input);
         Ok(())
     }
 
@@ -230,7 +339,7 @@ impl AudioMixer {
         if *id == AudioBusId::MASTER {
             Some(self.master.settings)
         } else {
-            self.buses.get(id).map(|bus| bus.mix.settings)
+            self.bus(id).map(AudioBus::settings)
         }
     }
 
@@ -247,16 +356,16 @@ impl AudioMixer {
         duration: Duration,
     ) -> Result<(), AudioError> {
         validate_volume(volume)?;
-        let (mix, enabled) = self.mix_mut(id)?;
+        let mix = self.mix_mut(id)?;
         mix.settings.volume = volume;
-        mix.apply_gain(enabled, Some(duration));
+        mix.apply_gain(Some(duration));
         Ok(())
     }
 
     pub fn set_bus_muted(&mut self, id: &AudioBusId, muted: bool) -> Result<(), AudioError> {
-        let (mix, enabled) = self.mix_mut(id)?;
+        let mix = self.mix_mut(id)?;
         mix.settings.muted = muted;
-        mix.apply_gain(enabled, None);
+        mix.apply_gain(None);
         Ok(())
     }
 
@@ -278,7 +387,7 @@ impl AudioMixer {
             self.set_paused(paused);
         } else {
             let bus = self.sound_bus(id)?;
-            bus.pause_gate.bus.store(paused, Ordering::Relaxed);
+            bus.voices.pause_gate.set_local(paused);
         }
         Ok(())
     }
@@ -299,7 +408,7 @@ impl AudioMixer {
         if *id == AudioBusId::MASTER {
             Some(self.paused.load(Ordering::Relaxed))
         } else {
-            self.buses.get(id).map(|bus| bus.pause_gate.is_paused())
+            self.bus(id).map(AudioBus::is_paused)
         }
     }
 
@@ -318,9 +427,10 @@ impl AudioMixer {
             .ok_or_else(|| AudioError::UnknownBus(id.clone()))?;
         bus.mix.settings.soloed = soloed;
         let any_soloed = self.any_soloed();
-        for bus in self.buses.values_mut() {
-            bus.mix
-                .apply_gain(!any_soloed || bus.mix.settings.soloed, None);
+        for (id, bus) in &self.buses {
+            bus.voices
+                .audible
+                .store(!any_soloed || self.soloed_branch(id), Ordering::Relaxed);
         }
         Ok(())
     }
@@ -340,17 +450,34 @@ impl AudioMixer {
         self.buses.values().any(|bus| bus.mix.settings.soloed)
     }
 
-    fn mix_mut(&mut self, id: &AudioBusId) -> Result<(&mut BusMix, bool), AudioError> {
-        if *id == AudioBusId::MASTER {
-            return Ok((&mut self.master, true));
+    fn soloed_branch(&self, id: &AudioBusId) -> bool {
+        let mut next = self.buses.get(id);
+        while let Some(bus) = next {
+            if bus.mix.settings.soloed {
+                return true;
+            }
+            next = self.buses.get(&bus.parent);
         }
-        let any_soloed = self.any_soloed();
-        let bus = self
-            .buses
-            .get_mut(id)
-            .ok_or_else(|| AudioError::UnknownBus(id.clone()))?;
-        let enabled = !any_soloed || bus.mix.settings.soloed;
-        Ok((&mut bus.mix, enabled))
+        false
+    }
+
+    fn mix(&self, id: &AudioBusId) -> Result<&BusMix, AudioError> {
+        if *id == AudioBusId::MASTER {
+            Ok(&self.master)
+        } else {
+            self.buses
+                .get(id)
+                .map(|bus| &bus.mix)
+                .ok_or_else(|| AudioError::UnknownBus(id.clone()))
+        }
+    }
+
+    fn mix_mut(&mut self, id: &AudioBusId) -> Result<&mut BusMix, AudioError> {
+        if *id == AudioBusId::MASTER {
+            Ok(&mut self.master)
+        } else {
+            Ok(&mut self.sound_bus(id)?.mix)
+        }
     }
 
     pub(super) fn start_sound(
@@ -365,15 +492,24 @@ impl AudioMixer {
                 .volume(decibels(settings.gain))
                 .playback_rate(PlaybackRate(f64::from(settings.pitch)))
                 .panning(Panning(settings.pan))
+                .start_position(settings.start.as_secs_f64())
+                .fade_in_tween((!settings.fade_in.is_zero()).then(|| tween(settings.fade_in)))
                 .loop_region(loop_region(settings.looping)),
         );
-        bus.play(sound).map_err(|error| match error {
-            PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
-            PlaySoundError::IntoSoundError(()) => AudioError::SoundInitialization(id.clone()),
-        })
+        let config = VoiceConfig {
+            priority: Some(settings.priority),
+            clock_mode: settings.clock_mode,
+            occlusion: settings.clock_mode.map(|_| settings.occlusion),
+        };
+        bus.voices
+            .play(&mut bus.track, sound, config)
+            .map_err(|error| match error {
+                PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
+                PlaySoundError::IntoSoundError(()) => AudioError::SoundInitialization(id.clone()),
+            })
     }
 
-    pub(super) fn sound_bus(&mut self, id: &AudioBusId) -> Result<&mut Bus, AudioError> {
+    pub(super) fn sound_bus(&mut self, id: &AudioBusId) -> Result<&mut AudioBus, AudioError> {
         if *id == AudioBusId::MASTER {
             return Err(AudioError::MasterIsOutputOnly);
         }
@@ -383,126 +519,84 @@ impl AudioMixer {
     }
 }
 
-pub(super) struct Bus {
+/// A named routing node in the mixer. Change its controls through [`AudioMixer`].
+pub struct AudioBus {
     track: TrackHandle,
     mix: BusMix,
-    pause_gate: PauseGate,
+    parent: AudioBusId,
+    voices: VoiceSlots,
 }
 
-impl Bus {
+impl AudioBus {
+    #[must_use]
+    pub fn parent(&self) -> &AudioBusId {
+        &self.parent
+    }
+
+    #[must_use]
+    pub fn settings(&self) -> AudioBusSettings {
+        self.mix.settings
+    }
+
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.voices.pause_gate.is_paused()
+    }
+
     pub(super) fn play<D: SoundData>(
         &mut self,
         data: D,
     ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
-        self.track.play(RoutedSoundData {
+        self.voices
+            .play(&mut self.track, data, VoiceConfig::default())
+    }
+
+    pub(super) fn play_gameplay<D: SoundData>(
+        &mut self,
+        data: D,
+    ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
+        self.voices.play(
+            &mut self.track,
             data,
-            pause_gate: self.pause_gate.clone(),
-        })
-    }
-}
-
-#[derive(Clone)]
-struct PauseGate {
-    mixer: Arc<AtomicBool>,
-    bus: Arc<AtomicBool>,
-}
-
-impl PauseGate {
-    fn is_paused(&self) -> bool {
-        self.mixer.load(Ordering::Relaxed) || self.bus.load(Ordering::Relaxed)
-    }
-}
-
-pub(super) struct RoutedVoice<H> {
-    pub(super) handle: H,
-    pause_gate: PauseGate,
-}
-
-impl<H> RoutedVoice<H> {
-    pub(super) fn is_paused(&self) -> bool {
-        self.pause_gate.is_paused()
-    }
-}
-
-struct RoutedSoundData<D> {
-    data: D,
-    pause_gate: PauseGate,
-}
-
-impl<D: SoundData> SoundData for RoutedSoundData<D> {
-    type Error = D::Error;
-    type Handle = RoutedVoice<D::Handle>;
-
-    fn into_sound(self) -> Result<(Box<dyn Sound>, Self::Handle), Self::Error> {
-        let (sound, handle) = self.data.into_sound()?;
-        let voice = RoutedVoice {
-            handle,
-            pause_gate: self.pause_gate.clone(),
-        };
-        let sound = RoutedSound {
-            sound,
-            paused: voice.is_paused(),
-            pause_gate: self.pause_gate,
-        };
-        Ok((Box::new(sound), voice))
-    }
-}
-
-struct RoutedSound {
-    sound: Box<dyn Sound>,
-    pause_gate: PauseGate,
-    paused: bool,
-}
-
-impl Sound for RoutedSound {
-    fn on_start_processing(&mut self) {
-        self.paused = self.pause_gate.is_paused();
-        self.sound.on_start_processing();
-    }
-
-    fn process(&mut self, out: &mut [Frame], dt: f64, info: &Info) {
-        if self.paused {
-            // Apply immediate transport commands, including stop, without advancing the sound.
-            self.sound.process(&mut [], dt, info);
-            out.fill(Frame::ZERO);
-        } else {
-            self.sound.process(out, dt, info);
-        }
-    }
-
-    fn finished(&self) -> bool {
-        self.sound.finished()
+            VoiceConfig {
+                clock_mode: Some(AudioClockMode::Gameplay),
+                ..VoiceConfig::default()
+            },
+        )
     }
 }
 
 struct BusMix {
     volume: VolumeControlHandle,
     meter: PeakMeter,
+    ducking: DuckingControl,
     settings: AudioBusSettings,
     audible: bool,
 }
 
 impl BusMix {
-    fn new(audible: bool, mut add_effect: impl FnMut(Box<dyn Effect>)) -> Self {
-        let initial_gain = if audible { 1.0 } else { 0.0 };
-        let (effect, volume) = VolumeControlBuilder::new(decibels(initial_gain)).build();
+    fn new(mut add_effect: impl FnMut(Box<dyn Effect>)) -> Self {
+        let (effect, volume) = VolumeControlBuilder::new(Decibels::IDENTITY).build();
         let meter = PeakMeter::default();
+        let ducking = DuckingControl::default();
         add_effect(effect);
+        add_effect(Box::new(DuckingEffect::new(ducking.clone())));
         add_effect(Box::new(meter.clone()));
         Self {
             volume,
             meter,
+            ducking,
             settings: AudioBusSettings {
                 volume: 1.0,
                 muted: false,
                 soloed: false,
             },
-            audible,
+            audible: true,
         }
     }
 
-    fn apply_gain(&mut self, enabled: bool, fade: Option<Duration>) {
-        let audible = enabled && !self.settings.muted;
+    fn apply_gain(&mut self, fade: Option<Duration>) {
+        let audible = !self.settings.muted;
         if self.audible != audible || (audible && fade.is_some()) {
             let target = if audible { self.settings.volume } else { 0.0 };
             self.volume
@@ -545,6 +639,27 @@ pub(super) struct VoiceSettings {
     pub(super) pitch: f32,
     pub(super) pan: f32,
     pub(super) looping: bool,
+    pub(super) priority: u8,
+    pub(super) clock_mode: Option<AudioClockMode>,
+    pub(super) occlusion: f32,
+    pub(super) start: Duration,
+    pub(super) fade_in: Duration,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            pitch: 1.0,
+            pan: 0.0,
+            looping: false,
+            priority: 0,
+            clock_mode: None,
+            occlusion: 0.0,
+            start: Duration::ZERO,
+            fade_in: Duration::ZERO,
+        }
+    }
 }
 
 pub(super) fn validate_volume(volume: f32) -> Result<(), AudioError> {
@@ -552,6 +667,14 @@ pub(super) fn validate_volume(volume: f32) -> Result<(), AudioError> {
         Ok(())
     } else {
         Err(AudioError::InvalidVolume)
+    }
+}
+
+pub(super) fn validate_pitch(pitch: f32) -> Result<(), AudioError> {
+    if (0.25..=4.0).contains(&pitch) {
+        Ok(())
+    } else {
+        Err(AudioError::InvalidPitch)
     }
 }
 

@@ -4,22 +4,25 @@ use bevy_ecs::{
 };
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId,
+    PluginError, PluginId, RealTime, RuntimeTimeSettings, VirtualTime,
 };
 use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetServer, RuntimeAssetSource};
 use nara_scene::spatial::SpatialSet;
 
 use crate::{
-    AudioClip, AudioClipLoader, AudioMixer, setup_audio,
+    AudioClip, AudioClipLoader, AudioClockMode, AudioMixer,
+    player::{sync_player_clocks, update_gameplay_players, update_realtime_players},
+    setup_audio,
     source::{hydrate_audio_sources, restart_recovered_audio_sources},
-    update_audio_players,
+    stream::update_stream_players,
 };
 
 pub const AUDIO_PLUGIN_ID: PluginId = PluginId::new("nara.audio");
 const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(AUDIO_PLUGIN_ID, PluginCategory::Runtime);
 
-/// Installs the shared mixer and advances playback once per finalized simulation tick.
+/// Installs the shared mixer. Gameplay clip players run in fixed-step finalization.
+/// Realtime clip players continue in frame updates when virtual time is paused.
 ///
 /// The default runs with a deterministic mock clock. [`AudioPlugin::device`] selects the
 /// default output device when available and keeps mock playback available when it cannot open.
@@ -76,13 +79,15 @@ impl Plugin for AudioPlugin {
         if app.has_plugin(nara_scene::SCENE_PLUGIN_ID) {
             register_clip_source(app)?;
         }
+        app.add_systems(CoreStage::First, (sync_gameplay_pause, sync_player_clocks))?;
         app.add_systems(
             CoreStage::FixedUpdate,
             (
                 hydrate_audio_sources.run_if(resource_exists::<RuntimeAssetSource>),
-                advance_mock,
+                advance_gameplay_clock,
                 (
-                    update_audio_players,
+                    update_gameplay_players,
+                    update_stream_players,
                     restart_recovered_audio_sources.run_if(resource_exists::<RuntimeAssetSource>),
                 )
                     .chain_ignore_deferred(),
@@ -90,6 +95,10 @@ impl Plugin for AudioPlugin {
                 .chain()
                 .after(SpatialSet::AfterFixed)
                 .in_set(FixedUpdateSet::Finalize),
+        )?;
+        app.add_systems(
+            CoreStage::Update,
+            (advance_realtime_clock, update_realtime_players).chain(),
         )?;
         Ok(())
     }
@@ -133,6 +142,24 @@ fn register_clip_loader(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
-fn advance_mock(time: Res<FixedTime>, mut mixer: ResMut<AudioMixer>) {
-    mixer.advance_mock(time.delta());
+fn sync_gameplay_pause(
+    settings: Res<RuntimeTimeSettings>,
+    real_time: Res<RealTime>,
+    virtual_time: Res<VirtualTime>,
+    mixer: Res<AudioMixer>,
+) {
+    mixer.pause_gameplay(
+        settings.paused()
+            || settings.time_scale() == 0.0
+            || (!real_time.delta.is_zero() && virtual_time.delta.is_zero()),
+    );
+}
+
+fn advance_gameplay_clock(time: Res<FixedTime>, mut mixer: ResMut<AudioMixer>) {
+    mixer.pause_gameplay(false);
+    mixer.advance_clock(time.delta(), AudioClockMode::Gameplay);
+}
+
+fn advance_realtime_clock(time: Res<RealTime>, mut mixer: ResMut<AudioMixer>) {
+    mixer.advance_clock(time.delta, AudioClockMode::Realtime);
 }

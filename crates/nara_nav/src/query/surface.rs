@@ -1,0 +1,366 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use glam::{DVec2, DVec3, Vec3Swizzles};
+use nara_core::Vec3;
+use rstar::AABB;
+
+use super::{NavMeshQuery, NavQueryFilter, Projection, SurfaceQuery, SurfaceTriangle};
+
+/// The first boundary of a connected walkable surface along an XZ segment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavRaycastHit {
+    pub point: Vec3,
+    /// Fraction along the segment in XZ, from zero to one.
+    pub t: f32,
+    /// The walkable triangle at the boundary, indexed as in [`crate::NavMeshAsset::triangles`].
+    pub triangle: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Carve {
+    pub(crate) base: Vec3,
+    pub(crate) radius: f32,
+    pub(crate) height: f32,
+}
+
+impl NavMeshQuery {
+    /// Traces a segment in XZ from the floor nearest `start.y` at the start's XZ position.
+    /// A boundary hit carries the surface height there. Returns `None` for a clear segment or
+    /// an unavailable start surface. Only shared portals participate in the trace.
+    #[must_use]
+    pub fn raycast(&self, start: Vec3, end: Vec3) -> Option<NavRaycastHit> {
+        self.raycast_with_filter(start, end, &self.filter)
+    }
+
+    #[must_use]
+    pub fn raycast_with_filter(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        filter: &NavQueryFilter,
+    ) -> Option<NavRaycastHit> {
+        if !start.is_finite() || !end.is_finite() {
+            return None;
+        }
+        let surface = self.surface.as_ref()?;
+        let origin = surface.vertical_projection(start.as_dvec3(), filter)?;
+        if !surface.walkable(origin.triangle, filter) {
+            return None;
+        }
+        let (t, hit) = surface.trace(origin, end.as_dvec3().xz(), filter);
+        (t < 1.0).then_some(NavRaycastHit {
+            point: hit.position.as_vec3(),
+            t: t as f32,
+            triangle: hit.triangle,
+        })
+    }
+
+    /// Samples reachable ground within the 3D radius of `center`, using a deterministic seed.
+    /// Reachability follows available portals and directed links, including routes that pass
+    /// outside the radius. Sampling favors larger intersecting faces and stays on the surface.
+    #[must_use]
+    pub fn random_reachable_point(&self, center: Vec3, radius: f32, seed: u64) -> Option<Vec3> {
+        self.random_reachable_point_with_filter(center, radius, seed, &self.filter)
+    }
+
+    #[must_use]
+    pub fn random_reachable_point_with_filter(
+        &self,
+        center: Vec3,
+        radius: f32,
+        seed: u64,
+        filter: &NavQueryFilter,
+    ) -> Option<Vec3> {
+        let surface = self.surface.as_ref()?;
+        let start = surface.project(center, radius, |id| Some(surface.walkable(id, filter)))?;
+        if !surface.walkable(start.triangle, filter) {
+            return None;
+        }
+        let center = center.as_dvec3();
+        let radius = f64::from(radius);
+        let radius_squared = radius * radius;
+        let mut rng = SampleRng(seed);
+        let mut sample = start.position;
+        let mut anchor = start.position;
+        let mut weight_sum = 0.0;
+        let mut pending = vec![start.triangle];
+        let mut visited = vec![false; surface.areas.len()];
+        while let Some(id) = pending.pop() {
+            if visited[id as usize] || !surface.walkable(id, filter) {
+                continue;
+            }
+            visited[id as usize] = true;
+            let face = surface.triangle(id);
+            let closest = face.closest(center);
+            if closest.distance_squared(center) < radius_squared {
+                let [a, b, c] = face.points;
+                let weight = ((b - a).cross(c - a).length() * 0.5)
+                    .min(std::f64::consts::PI * radius_squared);
+                weight_sum += weight;
+                if rng.unit() * weight_sum < weight {
+                    anchor = closest;
+                    let u = rng.unit().sqrt();
+                    let v = rng.unit();
+                    sample = a + (b - a) * (u * (1.0 - v)) + (c - a) * (u * v);
+                }
+            }
+            pending.extend(
+                surface
+                    .graph
+                    .portals(id)
+                    .iter()
+                    .flatten()
+                    .map(|edge| (edge / 3) as u32),
+            );
+            pending.extend(surface.graph.links_from(id).filter_map(|key| {
+                let (link, _, end) = surface.graph.traverse(key);
+                filter.area_mask.contains(link.area).then_some(end.triangle)
+            }));
+        }
+        if sample.distance_squared(center) > radius_squared {
+            // The triangle and ball are convex. Keep the sample on the segment inside both.
+            let budget = (radius - anchor.distance(center)).max(0.0);
+            sample = anchor.lerp(sample, rng.unit() * budget / anchor.distance(sample));
+        }
+        [sample, anchor, start.position]
+            .into_iter()
+            .map(DVec3::as_vec3)
+            .find(|point| point.as_dvec3().distance_squared(center) <= radius_squared)
+    }
+
+    pub(crate) fn constrain_step(
+        &self,
+        start: Vec3,
+        end: DVec2,
+        filter: &NavQueryFilter,
+    ) -> Option<Vec3> {
+        let surface = self.surface.as_ref()?;
+        let origin = surface.vertical_projection(start.as_dvec3(), filter)?;
+        surface
+            .walkable(origin.triangle, filter)
+            .then(|| surface.trace(origin, end, filter).1.position.as_vec3())
+    }
+
+    pub(crate) fn set_carves(&mut self, carves: Vec<Carve>) -> bool {
+        let Some(surface) = self.surface.as_mut() else {
+            return false;
+        };
+        if carves == surface.carves {
+            return false;
+        }
+        let mut carved = vec![false; surface.areas.len()];
+        for &carve in &carves {
+            let center = carve.base.as_dvec3();
+            let radius = f64::from(carve.radius);
+            let extent = DVec3::new(radius, 0.0, radius);
+            let envelope = AABB::from_corners(
+                (center - extent).to_array(),
+                (center + extent + DVec3::Y * f64::from(carve.height)).to_array(),
+            );
+            for triangle in surface.surfaces.locate_in_envelope_intersecting(envelope) {
+                let blocked = &mut carved[triangle.index as usize];
+                if !*blocked {
+                    *blocked = triangle.intersects_carve(carve);
+                }
+            }
+        }
+        surface.carves = carves;
+        if surface.carved != carved {
+            surface.carved = carved;
+            self.carve_revision = Arc::new(());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl SurfaceQuery {
+    pub(super) fn vertical_projection(
+        &self,
+        point: DVec3,
+        filter: &NavQueryFilter,
+    ) -> Option<Projection> {
+        if !point.is_finite() {
+            return None;
+        }
+        // Poses and waypoints round to f32 when published. Admit that rounding at an edge.
+        let tolerance = f64::from(f32::EPSILON) * point.xz().abs().max_element().max(1.0);
+        let envelope = AABB::from_corners(
+            [point.x - tolerance, f64::MIN, point.z - tolerance],
+            [point.x + tolerance, f64::MAX, point.z + tolerance],
+        );
+        let mut best = None;
+        for face in self.surfaces.locate_in_envelope_intersecting(envelope) {
+            let xz = point.xz();
+            if face
+                .sides()
+                .into_iter()
+                .any(|(a, edge)| signed_distance(a, edge, xz) < -tolerance)
+            {
+                continue;
+            }
+            let surface = face.surface_point(xz);
+            let rank = (
+                surface.distance_squared(point),
+                !self.walkable(face.index, filter),
+                face.index,
+            );
+            if best.as_ref().is_none_or(|(current, _)| rank < *current) {
+                best = Some((
+                    rank,
+                    Projection {
+                        position: surface,
+                        triangle: face.index,
+                    },
+                ));
+            }
+        }
+        best.map(|(_, projection)| projection)
+    }
+
+    fn trace(&self, start: Projection, end: DVec2, filter: &NavQueryFilter) -> (f64, Projection) {
+        let origin = start.position.xz();
+        let tolerance = 64.0 * f64::EPSILON * origin.abs().max(end.abs()).max_element().max(1.0);
+        let mut furthest = (0.0, start);
+        let mut pending = vec![(0.0, start.triangle)];
+        let mut visited = HashSet::new();
+        while let Some((entry, id)) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let face = self.triangle(id);
+            let sides = face.sides();
+            let entry_point = origin.lerp(end, entry);
+            let mut exit = 1.0_f64;
+            for (a, edge) in sides {
+                let beyond = signed_distance(a, edge, end);
+                if beyond < -tolerance {
+                    let inside = signed_distance(a, edge, entry_point).max(0.0);
+                    exit = exit.min(entry + (1.0 - entry) * inside / (inside - beyond));
+                }
+            }
+            let xz = origin.lerp(end, exit);
+            if exit > furthest.0 || (exit == furthest.0 && id < furthest.1.triangle) {
+                furthest = (
+                    exit,
+                    Projection {
+                        position: face.surface_point(xz),
+                        triangle: id,
+                    },
+                );
+            }
+            if exit == 1.0 {
+                break;
+            }
+            // A vertex can touch several triangles at the same fraction. Follow the open
+            // portals around it, including faces of zero span, before deciding it is a wall.
+            for ((a, edge), portal) in sides.into_iter().zip(self.graph.portals(id)).rev() {
+                let Some(other) = portal.map(|edge| (edge / 3) as u32) else {
+                    continue;
+                };
+                if signed_distance(a, edge, xz).abs() <= tolerance && self.walkable(other, filter) {
+                    pending.push((exit, other));
+                }
+            }
+        }
+        furthest
+    }
+}
+
+impl SurfaceTriangle {
+    fn sides(&self) -> [(DVec2, DVec2); 3] {
+        let [a, b, c] = self.xz();
+        [(a, b - a), (b, c - b), (c, a - c)]
+    }
+
+    fn surface_point(&self, xz: DVec2) -> DVec3 {
+        let [a, b, c] = self.points;
+        let [ab, ac] = [(b - a).xz(), (c - a).xz()];
+        let offset = xz - a.xz();
+        let area = ab.perp_dot(ac);
+        let u = offset.perp_dot(ac) / area;
+        let v = ab.perp_dot(offset) / area;
+        let height = a.y + (b.y - a.y) * u + (c.y - a.y) * v;
+        let point = DVec3::new(xz.x, height, xz.y);
+        if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+            point
+        } else {
+            self.closest(point)
+        }
+    }
+
+    fn intersects_carve(&self, carve: Carve) -> bool {
+        let base = carve.base.as_dvec3();
+        let top = base.y + f64::from(carve.height);
+        let radius_squared = f64::from(carve.radius).powi(2);
+        if self
+            .points
+            .iter()
+            .all(|point| (base.y..=top).contains(&point.y))
+        {
+            return intersects_circle(&self.points, base.xz(), radius_squared);
+        }
+        let bottom = clip_height(&self.points, base.y, true);
+        let clipped = clip_height(&bottom, top, false);
+        intersects_circle(&clipped, base.xz(), radius_squared)
+    }
+}
+
+fn signed_distance(start: DVec2, edge: DVec2, point: DVec2) -> f64 {
+    edge.perp_dot(point - start) / edge.length()
+}
+
+fn clip_height(polygon: &[DVec3], height: f64, above: bool) -> Vec<DVec3> {
+    let mut result = Vec::new();
+    for (&a, &b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        let inside_a = if above { a.y >= height } else { a.y <= height };
+        let inside_b = if above { b.y >= height } else { b.y <= height };
+        if inside_a {
+            result.push(a);
+        }
+        if inside_a != inside_b {
+            result.push(a.lerp(b, (height - a.y) / (b.y - a.y)));
+        }
+    }
+    result
+}
+
+fn intersects_circle(polygon: &[DVec3], center: DVec2, radius_squared: f64) -> bool {
+    let Some(first) = polygon.first() else {
+        return false;
+    };
+    let mut inside = true;
+    let mut area = 0.0;
+    for (&a, &b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        let (a, b) = (a.xz(), b.xz());
+        let edge = b - a;
+        let offset = center - a;
+        let length_squared = edge.length_squared();
+        let t = if length_squared == 0.0 {
+            0.0
+        } else {
+            (offset.dot(edge) / length_squared).clamp(0.0, 1.0)
+        };
+        if offset.distance_squared(edge * t) <= radius_squared {
+            return true;
+        }
+        area += (a - first.xz()).perp_dot(b - first.xz());
+        inside &= edge.perp_dot(offset) >= 0.0;
+    }
+    inside && area > 0.0
+}
+
+struct SampleRng(u64);
+
+impl SampleRng {
+    fn unit(&mut self) -> f64 {
+        // SplitMix64. Use 53 bits so conversion never rounds up to one.
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut bits = self.0;
+        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((bits ^ (bits >> 31)) >> 11) as f64 * (1.0 / (1_u64 << 53) as f64)
+    }
+}

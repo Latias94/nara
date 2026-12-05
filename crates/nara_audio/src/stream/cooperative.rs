@@ -1,93 +1,8 @@
-use std::sync::{
-    Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use kira::Frame;
 
-use kira::{
-    Decibels, Easing, Frame, Tween, Tweenable,
-    info::Info,
-    sound::{PlaybackState, Sound, SoundData},
-};
-
-use super::{AudioStreamError, StreamDecoder, StreamSettings};
-
-pub(super) struct StreamSoundData {
-    pub(super) decoder: StreamDecoder,
-    pub(super) settings: StreamSettings,
-}
-
-pub(super) struct StreamSoundHandle(Arc<Shared>);
-
-impl StreamSoundHandle {
-    pub(super) fn position(&self) -> f64 {
-        f64::from_bits(self.0.position.load(Ordering::Relaxed))
-    }
-
-    pub(super) fn state(&self) -> PlaybackState {
-        if self.0.finished.load(Ordering::Relaxed) {
-            PlaybackState::Stopped
-        } else {
-            PlaybackState::Playing
-        }
-    }
-
-    pub(super) fn stop(&mut self, fade: Tween) {
-        *lock(&self.0.stop) = Some(fade);
-    }
-
-    pub(super) fn pop_error(&mut self) -> Option<AudioStreamError> {
-        lock(&self.0.error).take()
-    }
-}
-
-#[derive(Default)]
-struct Shared {
-    position: AtomicU64,
-    finished: AtomicBool,
-    stop: Mutex<Option<Tween>>,
-    error: Mutex<Option<AudioStreamError>>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-impl SoundData for StreamSoundData {
-    type Error = AudioStreamError;
-    type Handle = StreamSoundHandle;
-
-    fn into_sound(self) -> Result<(Box<dyn Sound>, Self::Handle), Self::Error> {
-        let rate = f64::from(self.decoder.info().sample_rate);
-        let position = self.settings.start as f64;
-        let shared = Arc::new(Shared {
-            position: AtomicU64::new((position / rate).to_bits()),
-            ..Default::default()
-        });
-        let end = self
-            .settings
-            .loop_region
-            .as_ref()
-            .map_or(self.decoder.info().frames, |region| region.end);
-        let mut window = PacketWindow::new(self.decoder);
-        window.sample(self.settings.start)?;
-        let sound = StreamSound {
-            window,
-            samples: None,
-            position,
-            rate,
-            end,
-            loop_start: self.settings.loop_region.map(|region| region.start),
-            gain: self.settings.volume.as_amplitude(),
-            fade_in: self.settings.fade_in.as_secs_f64(),
-            elapsed: 0.0,
-            fade_out: None,
-            shared: Arc::clone(&shared),
-        };
-        Ok((Box::new(sound), StreamSoundHandle(shared)))
-    }
-}
+#[cfg(any(target_arch = "wasm32", test))]
+use super::transport::{self, SampleWindow};
+use super::{AudioStreamError, StreamDecoder, transport::ReadRange};
 
 struct PacketWindow {
     decoder: StreamDecoder,
@@ -125,14 +40,7 @@ impl PacketWindow {
             return Ok(sample);
         }
         if self.current.frames.is_empty() || index < self.current.start {
-            self.previous = Packet::default();
-            self.current = Packet::default();
-            #[cfg(test)]
-            {
-                self.seeks += 1;
-            }
-            self.current.start = self.decoder.seek_packet(index)?;
-            self.current.frames = self.decoder.decode_chunk()?;
+            self.seek(index)?;
         }
         loop {
             if let Some(sample) = self.current.sample(index) {
@@ -145,137 +53,93 @@ impl PacketWindow {
             };
         }
     }
+
+    fn seek(&mut self, index: usize) -> Result<(), AudioStreamError> {
+        #[cfg(test)]
+        {
+            self.seeks += 1;
+        }
+        self.previous = Packet::default();
+        self.current = Packet {
+            start: self.decoder.seek_packet(index)?,
+            frames: self.decoder.decode_chunk()?,
+        };
+        Ok(())
+    }
 }
 
-struct StreamSound {
-    window: PacketWindow,
-    samples: Option<(usize, Frame, Frame)>,
-    position: f64,
-    rate: f64,
-    end: usize,
-    loop_start: Option<usize>,
-    gain: f32,
-    fade_in: f64,
-    elapsed: f64,
-    fade_out: Option<FadeOut>,
-    shared: Arc<Shared>,
+pub(super) struct DecodedWindow {
+    packets: PacketWindow,
+    range: ReadRange,
+    seek_pending: bool,
 }
 
-struct FadeOut {
-    start: f64,
-    gain: f32,
-    tween: Tween,
+impl DecodedWindow {
+    pub(super) fn new(decoder: StreamDecoder, range: ReadRange) -> Result<Self, AudioStreamError> {
+        let mut packets = PacketWindow::new(decoder);
+        packets.sample(range.start)?;
+        Ok(Self {
+            packets,
+            range,
+            seek_pending: false,
+        })
+    }
+
+    pub(super) fn reset(&mut self, range: ReadRange) {
+        self.range = range;
+        self.seek_pending = true;
+    }
+
+    pub(super) fn frame(&mut self, offset: u64) -> Result<Option<Frame>, AudioStreamError> {
+        let Some(index) = self.range.frame(offset) else {
+            return Ok(None);
+        };
+        if std::mem::take(&mut self.seek_pending)
+            && self.packets.current.sample(index).is_none()
+            && self.packets.previous.sample(index).is_none()
+        {
+            self.packets.seek(index)?;
+        }
+        self.packets.sample(index).map(Some)
+    }
 }
 
-impl StreamSound {
-    fn sample(&mut self) -> Result<Frame, AudioStreamError> {
-        let index = self.position as usize;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) type StreamSoundData = transport::StreamSoundData<CooperativeWindow>;
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) struct CooperativeWindow {
+    decoded: DecodedWindow,
+    samples: Option<(u64, Frame, Frame)>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl SampleWindow for CooperativeWindow {
+    fn new(decoder: StreamDecoder, range: ReadRange) -> Result<Self, AudioStreamError> {
+        Ok(Self {
+            decoded: DecodedWindow::new(decoder, range)?,
+            samples: None,
+        })
+    }
+
+    fn reset(&mut self, range: ReadRange) {
+        self.decoded.reset(range);
+        self.samples = None;
+    }
+
+    fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, AudioStreamError> {
         let (current, next) = match self.samples {
-            Some((cached, current, next)) if cached == index => (current, next),
+            Some((cached, current, next)) if cached == offset => (current, next),
             _ => {
-                let current = self.window.sample(index)?;
-                let next = if index + 1 < self.end {
-                    self.window.sample(index + 1)?
-                } else if let Some(loop_start) = self.loop_start {
-                    self.window.sample(loop_start)?
-                } else {
-                    current
+                let Some(current) = self.decoded.frame(offset)? else {
+                    return Ok(None);
                 };
-                self.samples = Some((index, current, next));
+                let next = self.decoded.frame(offset + 1)?.unwrap_or(current);
+                self.samples = Some((offset, current, next));
                 (current, next)
             }
         };
-        let t = (self.position - index as f64) as f32;
-        Ok(current * (1.0 - t) + next * t)
-    }
-
-    fn gain(&self) -> f32 {
-        if let Some(fade) = &self.fade_out {
-            let fraction =
-                ((self.elapsed - fade.start) / fade.tween.duration.as_secs_f64()).clamp(0.0, 1.0);
-            let amount = match fade.tween.easing {
-                Easing::InPowi(power) => fraction.powi(power),
-                _ => fraction,
-            };
-            return fade.gain
-                * Decibels::interpolate(Decibels::IDENTITY, Decibels::SILENCE, amount)
-                    .as_amplitude();
-        }
-        let fade_in = if self.elapsed < self.fade_in {
-            let fraction = 1.0 - (1.0 - self.elapsed / self.fade_in).powi(4);
-            Decibels::interpolate(Decibels::SILENCE, Decibels::IDENTITY, fraction).as_amplitude()
-        } else {
-            1.0
-        };
-        self.gain * fade_in
-    }
-}
-
-impl Sound for StreamSound {
-    fn on_start_processing(&mut self) {
-        if let Some(fade) = lock(&self.shared.stop).take() {
-            if fade.duration.is_zero() {
-                self.shared.finished.store(true, Ordering::Relaxed);
-            } else {
-                self.fade_out = Some(FadeOut {
-                    start: self.elapsed,
-                    gain: self.gain(),
-                    tween: fade,
-                });
-            }
-        }
-    }
-
-    fn process(&mut self, out: &mut [Frame], dt: f64, _: &Info) {
-        for frame in out {
-            *frame = Frame::ZERO;
-            if self.finished() {
-                continue;
-            }
-            match self.sample() {
-                Ok(sample) => *frame = sample * self.gain(),
-                Err(error) => {
-                    *lock(&self.shared.error) = Some(error);
-                    self.window
-                        .decoder
-                        .failure_flag()
-                        .store(true, Ordering::Relaxed);
-                    self.shared.finished.store(true, Ordering::Relaxed);
-                    continue;
-                }
-            }
-            self.elapsed += dt;
-            self.position += dt * self.rate;
-            if self.position >= self.end as f64 {
-                if let Some(start) = self.loop_start {
-                    self.position = start as f64
-                        + (self.position - self.end as f64) % (self.end - start) as f64;
-                } else {
-                    self.position = self.end as f64;
-                    self.shared.finished.store(true, Ordering::Relaxed);
-                }
-            }
-            if self
-                .fade_out
-                .as_ref()
-                .is_some_and(|fade| self.elapsed - fade.start >= fade.tween.duration.as_secs_f64())
-            {
-                self.shared.finished.store(true, Ordering::Relaxed);
-            }
-        }
-        self.shared
-            .position
-            .store((self.position / self.rate).to_bits(), Ordering::Relaxed);
-    }
-
-    fn finished(&self) -> bool {
-        self.shared.finished.load(Ordering::Relaxed)
-    }
-}
-
-impl Drop for StreamSound {
-    fn drop(&mut self) {
-        self.shared.finished.store(true, Ordering::Relaxed);
+        Ok(Some(current * (1.0 - fraction) + next * fraction))
     }
 }
 
@@ -283,9 +147,20 @@ impl Drop for StreamSound {
 mod tests {
     use std::time::Duration;
 
+    use kira::{
+        Decibels, Easing, PlaybackRate, Tween,
+        info::MockInfoBuilder,
+        sound::{Sound, SoundData},
+    };
+
     use crate::{
-        AudioBusId, AudioBusMeter, AudioMixer, AudioStream, AudioStreamSettings, cook_audio,
-        stream::test_ogg::{fixture, pages, update_crc},
+        AudioBusId, AudioBusMeter, AudioMixer, AudioStream, AudioStreamOptions,
+        AudioStreamSettings, PlaybackState, cook_audio,
+        mixer::tween,
+        stream::{
+            test_ogg::{fixture, pages, update_crc},
+            transport::{StreamSound, StreamSoundHandle},
+        },
     };
 
     use super::*;
@@ -307,16 +182,16 @@ mod tests {
         let mut voice = mixer
             .sound_bus(&AudioBusId::BGM)
             .unwrap()
-            .play(StreamSoundData {
-                decoder: open(),
-                settings: AudioStreamSettings {
+            .play(StreamSoundData::new(
+                open(),
+                AudioStreamSettings {
                     start_position: ms(2100),
                     loop_region: Some(ms(2200)..ms(2300)),
                     ..Default::default()
                 }
                 .resolve(stream.info)
                 .unwrap(),
-            })
+            ))
             .unwrap();
         let position = |voice: &StreamSoundHandle| Duration::from_secs_f64(voice.position());
         mixer.advance_mock(ms(250));
@@ -341,18 +216,18 @@ mod tests {
         let mut tail = mixer
             .sound_bus(&AudioBusId::BGM)
             .unwrap()
-            .play(StreamSoundData {
-                decoder: open(),
-                settings: AudioStreamSettings {
+            .play(StreamSoundData::new(
+                open(),
+                AudioStreamSettings {
                     start_position: ms(2950),
                     ..Default::default()
                 }
                 .resolve(stream.info)
                 .unwrap(),
-            })
+            ))
             .unwrap();
         mixer.advance_mock(ms(100));
-        assert_eq!(tail.handle.state(), PlaybackState::Stopped);
+        assert_eq!(tail.handle.state(), PlaybackState::Finished);
         assert_eq!(position(&tail.handle), stream.duration());
         assert!(tail.handle.pop_error().is_none());
     }
@@ -392,12 +267,12 @@ mod tests {
         assert!(corrupt.duration() > Duration::from_secs(2));
         let decoder = StreamDecoder::open(corrupt.source.open().unwrap()).unwrap();
         assert!(matches!(
-            StreamSoundData {
+            StreamSoundData::new(
                 decoder,
-                settings: AudioStreamSettings::default()
+                AudioStreamSettings::default()
                     .resolve(corrupt.info)
                     .unwrap(),
-            }
+            )
             .into_sound(),
             Err(AudioStreamError::Decode(_))
         ));
@@ -438,70 +313,69 @@ mod tests {
         let mut end = 17_000;
         window.sample(end).unwrap();
         end = window.current.start + window.current.frames.len();
-        let mut sound = StreamSound {
-            window,
+        let mut window = CooperativeWindow {
+            decoded: DecodedWindow {
+                packets: window,
+                range: ReadRange {
+                    start: end - 2,
+                    end: end + 2,
+                    loop_start: Some(end - 2),
+                },
+                seek_pending: false,
+            },
             samples: None,
-            position: (end - 2) as f64,
-            rate: f64::from(stream.sample_rate()),
-            end: end + 2,
-            loop_start: Some(end - 2),
-            gain: 1.0,
-            fade_in: 0.0,
-            elapsed: 0.0,
-            fade_out: None,
-            shared: Arc::default(),
         };
-        let seeks = sound.window.seeks;
-        for _ in 0..64 {
-            for frame in end - 2..end + 2 {
-                sound.position = frame as f64 + 0.5;
-                assert!(sound.sample().unwrap().left.is_finite());
-            }
+        let seeks = window.decoded.packets.seeks;
+        for offset in 0..64 * 4 {
+            assert!(
+                window
+                    .sample(offset, 0.5)
+                    .unwrap()
+                    .unwrap()
+                    .left
+                    .is_finite()
+            );
         }
-        assert_eq!(sound.window.seeks, seeks);
+        assert_eq!(window.decoded.packets.seeks, seeks);
     }
 
     #[test]
     fn repeated_stop_and_rapid_crossfade_never_raise_outgoing_gain() {
         let stream = AudioStream::from_bytes(fixture()).unwrap();
-        let make = |fade_in| StreamSound {
-            window: PacketWindow::new(StreamDecoder::open(stream.source.open().unwrap()).unwrap()),
-            samples: None,
-            position: 0.0,
-            rate: f64::from(stream.sample_rate()),
-            end: stream.info.frames,
-            loop_start: None,
-            gain: 1.0,
-            fade_in,
-            elapsed: 0.0,
-            fade_out: None,
-            shared: Arc::default(),
+        let make = |fade_in| {
+            let decoder = StreamDecoder::open(stream.source.open().unwrap()).unwrap();
+            let mut settings = AudioStreamSettings::default().resolve(stream.info).unwrap();
+            settings.fade_in = Duration::from_secs(fade_in);
+            StreamSoundData::new(decoder, settings)
+                .into_stream()
+                .unwrap()
         };
-        let mut a = make(0.0);
-        let mut b = make(1.0);
-        let mut c = make(1.0);
-        let stop = |sound: &mut StreamSound| {
+        let (mut a, mut a_handle) = make(0);
+        let (mut b, mut b_handle) = make(1);
+        let (mut c, _c_handle) = make(1);
+        let stop = |sound: &mut StreamSound<CooperativeWindow>, handle: &mut StreamSoundHandle| {
             let before = sound.gain();
-            StreamSoundHandle(Arc::clone(&sound.shared)).stop(Tween {
+            handle.stop(Tween {
                 easing: Easing::InPowi(4),
-                ..crate::mixer::tween(Duration::from_secs(1))
+                ..tween(Duration::from_secs(1))
             });
             sound.on_start_processing();
             assert_eq!(sound.gain(), before);
         };
-        stop(&mut a);
+        let info = MockInfoBuilder::new().build();
+        stop(&mut a, &mut a_handle);
         for frame in 0..1_100 {
             if frame == 50 {
-                stop(&mut b);
+                stop(&mut b, &mut b_handle);
             }
             if frame == 90 {
-                stop(&mut a);
-                stop(&mut b);
+                stop(&mut a, &mut a_handle);
+                stop(&mut b, &mut b_handle);
             }
-            for sound in [&mut a, &mut b, &mut c] {
+            for (sound, fading) in [(&mut a, true), (&mut b, frame >= 50), (&mut c, false)] {
                 let before = sound.gain();
-                sound.elapsed += 0.001;
-                if sound.fade_out.is_some() {
+                sound.process_one(0.001, &info);
+                if fading {
                     assert!(sound.gain() <= before);
                 } else {
                     assert!(sound.gain() >= before);
@@ -511,5 +385,55 @@ mod tests {
         assert_eq!(a.gain(), 0.0);
         assert_eq!(b.gain(), 0.0);
         assert_eq!(c.gain(), 1.0);
+    }
+
+    #[test]
+    fn cooperative_controls_seek_while_paused_and_tween_on_the_voice_clock() {
+        let stream = AudioStream::from_bytes(fixture()).unwrap();
+        let ms = Duration::from_millis;
+        let settings = AudioStreamSettings {
+            start_position: ms(2100),
+            loop_region: Some(ms(2100)..ms(2500)),
+            ..Default::default()
+        }
+        .resolve(stream.info)
+        .unwrap()
+        .with_options(AudioStreamOptions {
+            pitch: 2.0,
+            paused: true,
+        })
+        .unwrap();
+        let decoder = StreamDecoder::open(stream.source.open().unwrap()).unwrap();
+        let mut mixer = AudioMixer::mock().unwrap();
+        let mut voice = mixer
+            .sound_bus(&AudioBusId::BGM)
+            .unwrap()
+            .play(StreamSoundData::new(decoder, settings))
+            .unwrap()
+            .handle;
+
+        assert_eq!(voice.state(), PlaybackState::Paused);
+        assert_eq!(Duration::from_secs_f64(voice.position()), ms(2100));
+        voice.seek_to(17_200);
+        voice.set_pitch(PlaybackRate(0.5), tween(ms(40)));
+        mixer.advance_mock(ms(100));
+        assert_eq!(Duration::from_secs_f64(voice.position()), ms(2150));
+        assert_eq!(
+            mixer.meter_snapshot()[&AudioBusId::BGM],
+            AudioBusMeter::default()
+        );
+
+        voice.set_paused(false);
+        mixer.advance_mock(ms(40));
+        assert!(Duration::from_secs_f64(voice.position()).abs_diff(ms(2200)) < ms(1));
+        assert!(mixer.meter_snapshot()[&AudioBusId::BGM].peak_left > 0.01);
+        voice.set_volume(Decibels::SILENCE, tween(ms(20)));
+        mixer.advance_mock(ms(40));
+        assert!(Duration::from_secs_f64(voice.position()).abs_diff(ms(2220)) < ms(1));
+        assert_eq!(
+            mixer.meter_snapshot()[&AudioBusId::BGM],
+            AudioBusMeter::default()
+        );
+        assert!(voice.pop_error().is_none());
     }
 }

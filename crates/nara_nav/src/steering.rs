@@ -1,24 +1,229 @@
+use std::sync::Arc;
+
 use nara_core::Vec3;
-use nara_ecs::Component;
+use nara_ecs::{Component, SystemSet};
 
-use crate::NavPath3d;
+use crate::{NavAreaMask, NavMeshAsset, NavPath3d};
 
-/// A reusable waypoint cursor for a fixed-step character, vehicle, or drone controller.
-#[derive(Debug, Default, Component)]
+mod orca;
+mod planner;
+mod pose;
+mod simulation;
+pub(crate) use simulation::update;
+
+/// Runs the carve, planning, avoidance, and motion phases in `FixedUpdateSet::Simulate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
+pub struct NavUpdateSet;
+
+/// A vertical cylinder rising from the obstacle's world-space `Transform3d` origin.
+/// Dimensions use scene units. Moving obstacles contribute their measured motion to avoidance.
+#[derive(Clone, Copy, Debug, PartialEq, Component)]
+pub struct NavObstacle3d {
+    pub radius: f32,
+    pub height: f32,
+    /// Blocks whole triangles intersected by the cylinder. Smaller triangles give finer carves.
+    pub carve: bool,
+    pub enabled: bool,
+}
+
+impl Default for NavObstacle3d {
+    fn default() -> Self {
+        Self {
+            radius: 0.3,
+            height: 1.75,
+            carve: false,
+            enabled: true,
+        }
+    }
+}
+
+/// A manual waypoint cursor or an autonomous fixed-step agent.
+///
+/// [`Self::set_target`] starts autonomous planning. The plugin reads the world-space origin of
+/// the entity's `Transform3d` as the agent's feet. With `auto_move_transform` disabled, a
+/// controller can consume the solved [`Self::velocity`] and apply it to the pose itself.
+/// Surface steps follow shared portals and use the mesh height. A committed off-mesh crossing
+/// interpolates between the anchors, then resumes surface steering. XZ crowd avoidance uses
+/// overlapping height spans and yields to the walkable surface boundary.
+#[derive(Debug, Component)]
 pub struct NavAgent3d {
+    /// Travel speed in scene units per second. Nonpositive or nonfinite values stop steering.
+    pub speed: f32,
+    /// Speed change in scene units per second squared. ORCA can redirect the preferred motion.
+    pub acceleration: f32,
+    /// Maximum yaw change in radians per second. A nonpositive value leaves rotation to the game.
+    pub turn_speed: f32,
+    /// Slowdown radius measured along the remaining path. The agent still reaches its last point.
+    pub stopping_distance: f32,
+    /// World-space avoidance cylinder radius.
+    pub radius: f32,
+    /// World-space avoidance cylinder height, measured up from the feet.
+    pub height: f32,
+    /// Repairs invalidated routes and retries partial routes when carves change. Complete routes
+    /// that remain walkable survive carve edits. With replanning disabled, invalid routes stop.
+    pub auto_repath: bool,
+    /// Combined with the active query's default area mask.
+    pub area_mask: NavAreaMask,
+    pub enabled: bool,
+    pub auto_move_transform: bool,
+    /// Higher values take a smaller share of the correction when both agents can steer.
+    pub avoidance_priority: u8,
+    /// XZ neighbor range. Overlapping cylinders also qualify.
+    pub neighbor_distance: f32,
+    /// Forward prediction time in seconds. A nonpositive or nonfinite value uses one fixed step.
+    pub time_horizon: f32,
+    /// Maximum 3D snap distance when binding a target or finding the current surface.
+    pub max_snap_distance: f32,
     path: Option<NavPath3d>,
     next: usize,
+    target: Option<Vec3>,
+    plan: Option<PlanStamp>,
+    partial: bool,
+    traversing_link: bool,
+    velocity: Vec3,
+    desired_velocity: Vec3,
+}
+
+#[derive(Debug)]
+struct PlanStamp {
+    revision: Arc<()>,
+    carve_revision: Arc<()>,
+    asset: Option<Arc<NavMeshAsset>>,
+    area_mask: NavAreaMask,
+    max_snap_distance: f32,
+    auto_repath: bool,
+}
+
+impl Default for NavAgent3d {
+    fn default() -> Self {
+        Self {
+            speed: 3.5,
+            acceleration: 12.0,
+            turn_speed: 8.0,
+            stopping_distance: 0.5,
+            radius: 0.3,
+            height: 1.75,
+            auto_repath: true,
+            area_mask: NavAreaMask::ALL,
+            enabled: true,
+            auto_move_transform: false,
+            avoidance_priority: 50,
+            neighbor_distance: 5.0,
+            time_horizon: 2.0,
+            max_snap_distance: 0.5,
+            path: None,
+            next: 0,
+            target: None,
+            plan: None,
+            partial: false,
+            traversing_link: false,
+            velocity: Vec3::ZERO,
+            desired_velocity: Vec3::ZERO,
+        }
+    }
 }
 
 impl NavAgent3d {
+    #[must_use]
+    pub fn autonomous(target: Vec3) -> Self {
+        let mut agent = Self::default();
+        agent.set_target(target);
+        agent
+    }
+
+    /// Installs a path for manual advancement and clears the autonomous target.
     pub fn set_path(&mut self, path: NavPath3d) {
+        self.clear();
         self.path = Some(path);
-        self.next = 0;
     }
 
     pub fn clear(&mut self) {
+        self.target = None;
+        self.plan = None;
+        self.reset_route();
+        self.velocity = Vec3::ZERO;
+        self.desired_velocity = Vec3::ZERO;
+    }
+
+    /// Enables automatic transform motion and requests a world-space destination. Use
+    /// [`Self::with_auto_move_transform`] or the field of the same name for external motion.
+    /// A nonfinite destination clears the target.
+    pub fn set_target(&mut self, target: Vec3) {
+        if !target.is_finite() {
+            self.clear_target();
+            return;
+        }
+        if self.target != Some(target) {
+            self.target = Some(target);
+            self.plan = None;
+            self.reset_route();
+        }
+        self.auto_move_transform = true;
+    }
+
+    pub fn clear_target(&mut self) {
+        if self.target.is_some() {
+            self.clear();
+        }
+    }
+
+    #[must_use]
+    pub fn target(&self) -> Option<Vec3> {
+        self.target
+    }
+
+    /// Whether the current route has waypoints still to traverse.
+    #[must_use]
+    pub fn has_path(&self) -> bool {
+        !self.remaining().is_empty()
+    }
+
+    /// True once the current route is exhausted or the agent is idle. An autonomous agent
+    /// waiting for a route reports false. Use [`Self::is_partial`] to identify a fallback route.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        !self.has_path() && (self.target.is_none() || self.path.is_some())
+    }
+
+    #[must_use]
+    pub fn is_partial(&self) -> bool {
+        self.partial
+    }
+
+    /// Distance along the remaining waypoints from a world-space position.
+    #[must_use]
+    pub fn remaining_distance(&self, position: Vec3) -> f32 {
+        self.route_distance(position) as f32
+    }
+
+    /// Last fixed step's solved world-space velocity.
+    #[must_use]
+    pub fn velocity(&self) -> Vec3 {
+        self.velocity
+    }
+
+    /// Last fixed step's route velocity before acceleration and avoidance.
+    #[must_use]
+    pub fn desired_velocity(&self) -> Vec3 {
+        self.desired_velocity
+    }
+
+    fn reset_route(&mut self) {
         self.path = None;
         self.next = 0;
+        self.partial = false;
+        self.traversing_link = false;
+    }
+
+    fn route_distance(&self, position: Vec3) -> f64 {
+        self.remaining()
+            .iter()
+            .copied()
+            .fold((0.0, position.as_dvec3()), |(distance, previous), point| {
+                let point = point.as_dvec3();
+                (distance + previous.distance(point), point)
+            })
+            .0
     }
 
     /// Waypoints still to be reached, including the current target waypoint.
@@ -76,6 +281,92 @@ impl NavAgent3d {
             distance -= remaining;
         }
         position
+    }
+}
+
+impl NavAgent3d {
+    #[must_use]
+    pub fn with_speed(mut self, speed: f32) -> Self {
+        self.speed = speed;
+        self
+    }
+
+    #[must_use]
+    pub fn with_acceleration(mut self, acceleration: f32) -> Self {
+        self.acceleration = acceleration;
+        self
+    }
+
+    #[must_use]
+    pub fn with_turn_speed(mut self, turn_speed: f32) -> Self {
+        self.turn_speed = turn_speed;
+        self
+    }
+
+    #[must_use]
+    pub fn with_stopping_distance(mut self, stopping_distance: f32) -> Self {
+        self.stopping_distance = stopping_distance;
+        self
+    }
+
+    #[must_use]
+    pub fn with_radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    #[must_use]
+    pub fn with_height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    #[must_use]
+    pub fn with_auto_repath(mut self, auto_repath: bool) -> Self {
+        self.auto_repath = auto_repath;
+        self
+    }
+
+    #[must_use]
+    pub fn with_area_mask(mut self, area_mask: NavAreaMask) -> Self {
+        self.area_mask = area_mask;
+        self
+    }
+
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_auto_move_transform(mut self, auto_move_transform: bool) -> Self {
+        self.auto_move_transform = auto_move_transform;
+        self
+    }
+
+    #[must_use]
+    pub fn with_avoidance_priority(mut self, avoidance_priority: u8) -> Self {
+        self.avoidance_priority = avoidance_priority;
+        self
+    }
+
+    #[must_use]
+    pub fn with_neighbor_distance(mut self, neighbor_distance: f32) -> Self {
+        self.neighbor_distance = neighbor_distance;
+        self
+    }
+
+    #[must_use]
+    pub fn with_time_horizon(mut self, time_horizon: f32) -> Self {
+        self.time_horizon = time_horizon;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_snap_distance(mut self, max_snap_distance: f32) -> Self {
+        self.max_snap_distance = max_snap_distance;
+        self
     }
 }
 

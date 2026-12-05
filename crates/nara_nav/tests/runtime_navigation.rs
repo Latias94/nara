@@ -1,0 +1,744 @@
+use std::{sync::Arc, time::Duration};
+
+use nara_app::App;
+use nara_asset::AssetPlugin;
+use nara_core::{Quat, Vec3};
+use nara_ecs::Entity;
+use nara_nav::{
+    Nav3dPlugin, NavAgent3d, NavAreaId, NavAreaMask, NavMeshAsset, NavMeshQuery, NavObstacle3d,
+    NavQueryError, NavQueryFilter, OffMeshLink3d,
+};
+use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d};
+
+const STEP: Duration = Duration::from_millis(50);
+
+fn ground(x: f32, z: f32) -> Vec3 {
+    Vec3::new(x, 0.0, z)
+}
+
+fn rectangles(tiles: &[(Vec3, Vec3)]) -> NavMeshAsset {
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    for &(lo, hi) in tiles {
+        let first = vertices.len() as u32;
+        vertices.extend([
+            lo,
+            Vec3::new(hi.x, hi.y, lo.z),
+            hi,
+            Vec3::new(lo.x, lo.y, hi.z),
+        ]);
+        triangles.extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
+    }
+    NavMeshAsset::new(vertices, triangles).unwrap()
+}
+
+fn grid(width: u32, depth: u32, keep: impl Fn(u32, u32) -> bool) -> NavMeshAsset {
+    let vertices = (0..=depth)
+        .flat_map(|z| (0..=width).map(move |x| ground(x as f32, z as f32)))
+        .collect();
+    let mut triangles = Vec::new();
+    for z in 0..depth {
+        for x in 0..width {
+            if keep(x, z) {
+                let a = z * (width + 1) + x;
+                let b = a + 1;
+                let d = a + width + 1;
+                let c = d + 1;
+                triangles.extend([[a, b, c], [a, c, d]]);
+            }
+        }
+    }
+    NavMeshAsset::new(vertices, triangles).unwrap()
+}
+
+fn query(mesh: NavMeshAsset) -> NavMeshQuery {
+    NavMeshQuery::new(Arc::new(mesh)).unwrap()
+}
+
+fn app(nav: NavMeshQuery) -> App {
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.add_plugin(Nav3dPlugin).unwrap();
+    app.world_mut().unwrap().insert_resource(nav);
+    app
+}
+
+fn tick(app: &mut App) {
+    app.step_fixed(STEP).unwrap();
+}
+
+fn pose(app: &App, entity: Entity) -> Transform3d {
+    *app.world().get::<Transform3d>(entity).unwrap()
+}
+
+fn agent(app: &App, entity: Entity) -> &NavAgent3d {
+    app.world().get::<NavAgent3d>(entity).unwrap()
+}
+
+fn nav(app: &App) -> &NavMeshQuery {
+    app.world().resource::<NavMeshQuery>()
+}
+
+fn spawn(app: &mut App, start: Vec3, agent: NavAgent3d) -> Entity {
+    app.world_mut()
+        .unwrap()
+        .spawn((Transform3d::from_translation(start), agent))
+        .id()
+}
+
+fn obstacle(app: &mut App, at: Vec3, radius: f32, carve: bool) -> Entity {
+    app.world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::from_translation(at),
+            NavObstacle3d {
+                radius,
+                carve,
+                ..Default::default()
+            },
+        ))
+        .id()
+}
+
+fn link(start: Vec3, end: Vec3, cost_multiplier: f32, area: NavAreaId, tag: u32) -> OffMeshLink3d {
+    OffMeshLink3d {
+        start,
+        end,
+        bidirectional: false,
+        cost_multiplier,
+        area,
+        tag,
+    }
+}
+
+#[test]
+fn weighted_links_can_beat_a_short_direct_link_and_respect_masks_and_direction() {
+    let (start, remote, goal) = (ground(1.0, 1.0), ground(1.0, 26.0), ground(11.0, 1.0));
+    let mut nav = query(rectangles(&[
+        (ground(0.0, 0.0), ground(2.0, 2.0)),
+        (ground(0.0, 25.0), ground(2.0, 27.0)),
+        (ground(10.0, 0.0), ground(12.0, 2.0)),
+    ]));
+    let walk = NavAreaId(0);
+    let jump = NavAreaId(4);
+    assert!(nav.find_path(start, goal, 0.0).is_none());
+    let direct = nav
+        .add_off_mesh_link(
+            OffMeshLink3d {
+                bidirectional: true,
+                ..link(start, goal, 0.4, walk, 41)
+            },
+            0.0,
+        )
+        .unwrap();
+    let via_remote = nav
+        .add_off_mesh_link(link(start, remote, 0.02, jump, 42), 0.0)
+        .unwrap();
+    nav.add_off_mesh_link(link(remote, goal, 0.02, jump, 43), 0.0)
+        .unwrap();
+
+    let route = nav.find_path(start, goal, 0.0).unwrap();
+    assert_eq!(route.points(), &[start, remote, goal]);
+    assert_eq!(
+        route
+            .links()
+            .iter()
+            .map(|marker| marker.tag)
+            .collect::<Vec<_>>(),
+        [42, 43]
+    );
+    assert_eq!(route.links()[0].id, via_remote);
+    assert_eq!(route.links()[1].start_index, 1);
+    let reverse = nav.find_path(goal, start, 0.0).unwrap();
+    assert_eq!(reverse.points(), &[goal, start]);
+    assert_eq!(reverse.links()[0].id, direct);
+
+    let mut filter = NavQueryFilter::default();
+    filter.set_area_cost(jump, 10.0).unwrap();
+    let costlier = nav
+        .find_path_with_options(start, goal, 0.0, &filter, false)
+        .unwrap();
+    assert_eq!(costlier.path.links()[0].id, direct);
+    filter.set_area_cost(jump, 1.0).unwrap();
+    filter.area_mask = NavAreaMask::from_area(walk);
+    let masked = nav
+        .find_path_with_options(start, goal, 0.0, &filter, false)
+        .unwrap();
+    assert_eq!(masked.path.links()[0].id, direct);
+    assert!(nav.remove_off_mesh_link(direct));
+    assert!(!nav.remove_off_mesh_link(direct));
+    assert!(nav.find_path(goal, start, 0.0).is_none());
+    assert!(nav.find_path(start, goal, 0.0).is_some());
+    assert!(
+        nav.find_path_with_options(start, goal, 0.0, &filter, false)
+            .is_none()
+    );
+    assert_eq!(
+        nav.add_off_mesh_link(link(start, ground(6.0, 20.0), 1.0, walk, 99), 0.0),
+        Err(NavQueryError::InvalidLinkEndpoints)
+    );
+}
+
+#[test]
+fn link_search_charges_the_last_walking_leg_even_inside_the_goal_triangle() {
+    let start = ground(0.5, 0.25);
+    let (near_entry, goal) = (ground(10.5, 0.25), ground(27.0, 0.25));
+    let mut nav = query(rectangles(&[
+        (Vec3::ZERO, ground(2.0, 2.0)),
+        (ground(10.0, 0.0), ground(30.0, 2.0)),
+    ]));
+    nav.add_off_mesh_link(link(start, near_entry, 0.05, NavAreaId(0), 1), 0.0)
+        .unwrap();
+    let best = nav
+        .add_off_mesh_link(link(start, goal, 0.1, NavAreaId(0), 2), 0.0)
+        .unwrap();
+    let path = nav.find_path(start, goal, 0.0).unwrap();
+    assert_eq!(path.links()[0].id, best);
+    assert_eq!(path.points(), &[start, goal]);
+}
+
+#[test]
+fn expensive_and_masked_triangles_route_around_the_same_strip() {
+    let mut nav = query(grid(7, 5, |_, _| true));
+    let (start, goal) = (ground(0.5, 2.5), ground(6.5, 2.5));
+    let expensive = NavAreaId(63);
+    for x in 2..=4 {
+        let face = 2 * (2 * 7 + x);
+        nav.set_triangle_area(face, expensive).unwrap();
+        nav.set_triangle_area(face + 1, expensive).unwrap();
+    }
+    assert_eq!(
+        nav.find_path(start, goal, 0.0).unwrap().points(),
+        &[start, goal]
+    );
+    let mut filter = NavQueryFilter::default();
+    assert_eq!(
+        filter.set_area_cost(expensive, f32::INFINITY),
+        Err(NavQueryError::InvalidCost)
+    );
+    assert_eq!(
+        nav.set_triangle_area(0, NavAreaId(64)),
+        Err(NavQueryError::InvalidArea(NavAreaId(64)))
+    );
+    filter.set_area_cost(expensive, 20.0).unwrap();
+    nav.set_filter(filter.clone());
+    let detour = nav.find_path(start, goal, 0.0).unwrap();
+    assert!(
+        detour
+            .points()
+            .iter()
+            .any(|point| (point.z - 2.5).abs() >= 0.49),
+        "{detour:?}"
+    );
+    filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+    let masked = nav
+        .find_path_with_options(start, goal, 0.0, &filter, false)
+        .unwrap();
+    assert!(
+        masked
+            .path
+            .points()
+            .iter()
+            .any(|point| (point.z - 2.5).abs() >= 0.49),
+        "{masked:?}"
+    );
+    assert!(
+        nav.project_with_filter(ground(3.5, 2.5), 0.0, &filter)
+            .is_none()
+    );
+    let hit = nav.raycast_with_filter(start, goal, &filter).unwrap();
+    assert!(hit.point.abs_diff_eq(ground(2.0, 2.5), 1e-5));
+}
+
+#[test]
+fn partial_path_ends_at_the_closest_reachable_surface_for_disconnected_and_masked_goals() {
+    let (start, goal) = (ground(0.5, 0.25), ground(6.0, 1.3));
+    let nav = query(rectangles(&[
+        (Vec3::ZERO, ground(2.0, 2.0)),
+        (ground(5.0, 0.0), ground(7.0, 2.0)),
+    ]));
+    assert!(nav.find_path(start, goal, 0.0).is_none());
+    let partial = nav
+        .find_path_with_options(start, goal, 0.0, nav.filter(), true)
+        .unwrap();
+    assert!(partial.is_partial);
+    assert_eq!(partial.path.points(), &[start, ground(2.0, 1.3)]);
+
+    let mut nav = query(grid(3, 1, |_, _| true));
+    let blocked = NavAreaId(1);
+    nav.set_triangle_area(4, blocked).unwrap();
+    nav.set_triangle_area(5, blocked).unwrap();
+    let mut filter = nav.filter().clone();
+    filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+    nav.set_filter(filter);
+    let goal = ground(2.5, 0.25);
+    assert!(nav.find_path(start, goal, 1.0).is_none());
+    let partial = nav
+        .find_path_with_options(start, goal, 1.0, nav.filter(), true)
+        .unwrap();
+    assert!(partial.is_partial);
+    assert_eq!(partial.path.points().last(), Some(&ground(2.0, 0.25)));
+    assert!(
+        nav.find_path_with_options(goal, start, 1.0, nav.filter(), true)
+            .is_none()
+    );
+    let outside = nav
+        .find_path_with_options(start, ground(10.0, 0.5), 0.0, nav.filter(), true)
+        .unwrap();
+    assert!(outside.is_partial);
+    assert_eq!(outside.path.points().last(), Some(&ground(2.0, 0.5)));
+}
+
+#[test]
+fn raycast_walks_portals_through_vertices_and_reports_holes_and_slope_height() {
+    let hole = query(grid(3, 3, |x, z| (x, z) != (1, 1)));
+    let hit = hole.raycast(ground(0.25, 1.5), ground(2.75, 1.5)).unwrap();
+    assert!(hit.point.abs_diff_eq(ground(1.0, 1.5), 1e-6));
+    assert!((hit.t - 0.3).abs() < 1e-6);
+    assert!(
+        hole.mesh()
+            .unwrap()
+            .triangles()
+            .get(hit.triangle as usize)
+            .is_some()
+    );
+    assert!(hole.raycast(ground(0.25, 0.5), ground(2.75, 0.5)).is_none());
+    let clean = query(grid(3, 3, |_, _| true));
+    assert!(
+        clean
+            .raycast(ground(0.25, 0.25), ground(2.75, 2.75))
+            .is_none()
+    );
+
+    let slopes = query(rectangles(&[
+        (Vec3::ZERO, Vec3::new(2.0, 2.0, 2.0)),
+        (Vec3::Y * 5.0, Vec3::new(1.0, 5.0, 2.0)),
+    ]));
+    let from = Vec3::new(0.5, 0.5, 0.25);
+    let to = Vec3::new(3.0, 10.0, 0.25);
+    let lower = slopes.raycast(from, to).unwrap();
+    assert!(lower.point.abs_diff_eq(Vec3::new(2.0, 2.0, 0.25), 1e-6));
+    assert!((lower.t - 0.6).abs() < 1e-6);
+    let upper = slopes.raycast(from.with_y(4.99), to).unwrap();
+    assert!(upper.point.abs_diff_eq(Vec3::new(1.0, 5.0, 0.25), 1e-6));
+}
+
+#[test]
+fn seeded_samples_respect_radius_reachable_floors_and_directed_links() {
+    let (center, far) = (ground(0.75, 0.5), ground(6.0, 0.5));
+    let mut nav = query(rectangles(&[
+        (Vec3::ZERO, ground(2.0, 2.0)),
+        (Vec3::Y * 3.0, Vec3::new(2.0, 3.0, 2.0)),
+        (ground(5.0, 0.0), ground(7.0, 2.0)),
+    ]));
+    let first = nav.random_reachable_point(center, 10.0, 0).unwrap();
+    assert_eq!(nav.random_reachable_point(center, 10.0, 0), Some(first));
+    let mut varied = false;
+    for seed in 0..36 {
+        let sample = nav.random_reachable_point(center, 10.0, seed).unwrap();
+        assert_eq!(sample.y, 0.0);
+        assert!(sample.x <= 2.0);
+        varied |= sample != first;
+        let near = nav.random_reachable_point(center, 0.06, seed).unwrap();
+        assert!(near.distance(center) <= 0.06);
+        assert!(nav.find_path(center, near, 0.0001).is_some());
+        assert_eq!(
+            nav.random_reachable_point(center + Vec3::Y * 3.0, 10.0, seed)
+                .unwrap()
+                .y,
+            3.0
+        );
+    }
+    assert!(varied);
+    assert_eq!(nav.random_reachable_point(center, 0.0, 42), Some(center));
+    assert!(nav.random_reachable_point(center, f32::NAN, 0).is_none());
+    nav.add_off_mesh_link(link(center, far, 1.0, NavAreaId(1), 1), 0.0)
+        .unwrap();
+    assert!((0..36).any(|seed| nav.random_reachable_point(center, 10.0, seed).unwrap().x >= 5.0));
+    for seed in 0..36 {
+        assert!(nav.random_reachable_point(far, 10.0, seed).unwrap().x >= 5.0);
+        let mut filter = NavQueryFilter::default();
+        filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+        assert!(
+            nav.random_reachable_point_with_filter(center, 10.0, seed, &filter)
+                .unwrap()
+                .x
+                <= 2.0
+        );
+    }
+}
+
+#[test]
+fn fixed_step_accelerates_turns_slows_and_leaves_manual_agents_alone() {
+    let (start, goal) = (ground(1.5, 2.5), ground(7.5, 2.5));
+    let nav = query(grid(10, 6, |_, _| true));
+    let manual_start = ground(1.5, 5.0);
+    let manual_goal = ground(7.5, 5.0);
+    let route = nav.find_path(manual_start, manual_goal, 0.0).unwrap();
+    let mut manual = NavAgent3d::default();
+    manual.set_path(route.clone());
+    let mut app = app(nav);
+    let manual = spawn(&mut app, manual_start, manual);
+    let entity = spawn(
+        &mut app,
+        start,
+        NavAgent3d::autonomous(goal)
+            .with_speed(2.0)
+            .with_acceleration(2.0)
+            .with_turn_speed(1.0)
+            .with_stopping_distance(1.5),
+    );
+    tick(&mut app);
+    let steering = agent(&app, entity);
+    assert!(steering.has_path());
+    assert!((steering.velocity().x - 0.1).abs() < 1e-4);
+    assert!(steering.desired_velocity().x > 1.9);
+    assert!(pose(&app, entity).rotation.angle_between(Quat::IDENTITY) <= 0.0501);
+    assert!(steering.remaining_distance(pose(&app, entity).translation) < 6.0);
+
+    let mut slowing = false;
+    for _ in 0..160 {
+        tick(&mut app);
+        let position = pose(&app, entity).translation;
+        let steering = agent(&app, entity);
+        assert!(position.x <= goal.x + 1e-4);
+        assert!(steering.velocity().length() <= 2.001);
+        if (0.05..0.25).contains(&position.distance(goal)) {
+            slowing |= steering.desired_velocity().length() < 1.0;
+        }
+    }
+    assert!(slowing);
+    assert!(pose(&app, entity).translation.abs_diff_eq(goal, 1e-4));
+    assert!((pose(&app, entity).rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::X, 1e-3));
+    assert!(agent(&app, entity).is_finished());
+    assert!(!agent(&app, entity).has_path());
+    assert_eq!(agent(&app, entity).velocity(), Vec3::ZERO);
+    assert_eq!(pose(&app, manual).translation, manual_start);
+    assert_eq!(agent(&app, manual).remaining(), route.points());
+
+    let reroute = ground(8.5, 4.0);
+    let world = app.world_mut().unwrap();
+    let mut steering = world.get_mut::<NavAgent3d>(entity).unwrap();
+    steering.set_target(reroute);
+    steering.auto_move_transform = false;
+    tick(&mut app);
+    assert_eq!(agent(&app, entity).target(), Some(reroute));
+    assert!(agent(&app, entity).velocity().length() > 0.0);
+    assert!(pose(&app, entity).translation.abs_diff_eq(goal, 1e-4));
+    app.world_mut()
+        .unwrap()
+        .get_mut::<NavAgent3d>(entity)
+        .unwrap()
+        .clear_target();
+    tick(&mut app);
+    assert!(agent(&app, entity).is_finished());
+    assert_eq!(agent(&app, entity).velocity(), Vec3::ZERO);
+}
+
+#[test]
+fn reciprocal_agents_pass_head_on_without_contact_and_reach_both_goals() {
+    let (left, right) = (ground(1.0, 3.5), ground(10.0, 3.5));
+    let mut app = app(query(grid(11, 7, |_, _| true)));
+    let first = spawn(
+        &mut app,
+        left,
+        NavAgent3d::autonomous(right)
+            .with_speed(2.5)
+            .with_radius(0.35),
+    );
+    let second = spawn(
+        &mut app,
+        right,
+        NavAgent3d::autonomous(left)
+            .with_speed(2.5)
+            .with_radius(0.35),
+    );
+    let mut separation = f32::INFINITY;
+    let mut detour = 0.0_f32;
+    for _ in 0..180 {
+        tick(&mut app);
+        let (a, b) = (
+            pose(&app, first).translation,
+            pose(&app, second).translation,
+        );
+        separation = separation.min(a.distance(b));
+        detour = detour.max((a.z - left.z).abs());
+    }
+    assert!(separation >= 0.69, "minimum separation {separation}");
+    assert!(detour >= 0.25, "lateral progress {detour}");
+    assert!(pose(&app, first).translation.abs_diff_eq(right, 1e-4));
+    assert!(pose(&app, second).translation.abs_diff_eq(left, 1e-4));
+    assert!(agent(&app, first).is_finished() && agent(&app, second).is_finished());
+}
+
+#[test]
+fn agent_passes_a_stationary_non_carving_circle_centered_on_its_route() {
+    let (start, goal, center) = (ground(1.0, 3.5), ground(10.0, 3.5), ground(5.5, 3.5));
+    let mut app = app(query(grid(11, 7, |_, _| true)));
+    let circle = obstacle(&mut app, center, 0.55, false);
+    let walker = spawn(
+        &mut app,
+        start,
+        NavAgent3d::autonomous(goal)
+            .with_speed(2.4)
+            .with_radius(0.3),
+    );
+    let mut separation = f32::INFINITY;
+    let mut detour = 0.0_f32;
+    for _ in 0..220 {
+        tick(&mut app);
+        let at = pose(&app, walker).translation;
+        separation = separation.min(at.distance(center));
+        detour = detour.max((at.z - center.z).abs());
+    }
+    assert!(separation >= 0.84, "minimum separation {separation}");
+    assert!(detour >= 0.8, "lateral progress {detour}");
+    assert_eq!(pose(&app, circle).translation, center);
+    assert!(nav(&app).raycast(start, goal).is_none());
+    assert!(pose(&app, walker).translation.abs_diff_eq(goal, 1e-4));
+    assert!(agent(&app, walker).is_finished());
+}
+
+#[test]
+fn agent_avoids_a_moving_non_carving_obstacle_crossing_its_route() {
+    let (start, goal) = (ground(1.0, 3.5), ground(10.0, 3.5));
+    let mut app = app(query(grid(11, 7, |_, _| true)));
+    let circle = obstacle(&mut app, ground(5.0, 1.3), 0.45, false);
+    let walker = spawn(
+        &mut app,
+        start,
+        NavAgent3d::autonomous(goal)
+            .with_speed(2.4)
+            .with_radius(0.3),
+    );
+    let mut separation = f32::INFINITY;
+    let mut detour = 0.0_f32;
+    for tick_index in 0..160 {
+        let center = ground(5.0, 1.3 + (tick_index.min(85) as f32) * 0.05);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(circle)
+            .unwrap()
+            .translation = center;
+        tick(&mut app);
+        let at = pose(&app, walker).translation;
+        separation = separation.min(at.distance(center));
+        detour = detour.max((at.z - start.z).abs());
+    }
+    assert!(separation >= 0.745, "minimum separation {separation}");
+    assert!(detour >= 0.15, "lateral progress {detour}");
+    assert!(nav(&app).raycast(start, goal).is_none());
+    assert!(pose(&app, walker).translation.abs_diff_eq(goal, 1e-4));
+    assert!(agent(&app, walker).is_finished());
+}
+
+#[test]
+fn avoidance_can_exceed_the_waypoint_budget_when_needed_to_separate() {
+    let (start, goal, center) = (ground(3.0, 2.5), ground(3.02, 2.5), ground(3.58, 2.5));
+    let mut app = app(query(grid(8, 5, |_, _| true)));
+    obstacle(&mut app, center, 0.4, false);
+    let walker = spawn(
+        &mut app,
+        start,
+        NavAgent3d::autonomous(goal).with_radius(0.3),
+    );
+    tick(&mut app);
+    let at = pose(&app, walker).translation;
+    assert!(at.x < 2.89, "{at:?}");
+    assert!(at.distance(center) >= 0.699, "{at:?}");
+    assert!(agent(&app, walker).velocity().x < -2.2);
+}
+
+#[test]
+fn a_moved_carve_invalidates_the_corridor_and_a_distant_carve_preserves_progress() {
+    let (start, goal) = (ground(0.5, 3.5), ground(9.5, 3.5));
+    let mut app = app(query(grid(10, 7, |_, _| true)));
+    let circle = obstacle(&mut app, ground(4.5, 1.5), 0.22, true);
+    let walker = spawn(
+        &mut app,
+        start,
+        NavAgent3d::autonomous(goal)
+            .with_speed(2.5)
+            .with_radius(0.14),
+    );
+    for _ in 0..10 {
+        tick(&mut app);
+    }
+    assert_eq!(agent(&app, walker).remaining(), &[goal]);
+    let center = ground(4.5, 3.5);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(circle)
+        .unwrap()
+        .translation = center;
+    tick(&mut app);
+    let hit = nav(&app).raycast(start, goal).unwrap();
+    assert!(hit.point.abs_diff_eq(ground(4.0, 3.5), 1e-5));
+    let detour = agent(&app, walker).remaining().to_vec();
+    assert!(
+        detour.len() > 1
+            && detour
+                .iter()
+                .any(|point| (point.z - center.z).abs() >= 0.49)
+    );
+    obstacle(&mut app, ground(8.5, 0.5), 0.22, true);
+    tick(&mut app);
+    assert_eq!(agent(&app, walker).remaining(), detour.as_slice());
+
+    let mut separation = f32::INFINITY;
+    for _ in 0..150 {
+        tick(&mut app);
+        separation = separation.min(pose(&app, walker).translation.distance(center));
+    }
+    assert!(separation >= 0.35, "minimum clearance {separation}");
+    assert!(pose(&app, walker).translation.abs_diff_eq(goal, 1e-4));
+    app.world_mut()
+        .unwrap()
+        .get_mut::<NavObstacle3d>(circle)
+        .unwrap()
+        .enabled = false;
+    tick(&mut app);
+    assert!(nav(&app).raycast(start, goal).is_none());
+}
+
+#[test]
+fn disabled_repath_stops_an_invalid_route_and_lower_carves_spare_the_upper_floor() {
+    let low = Vec3::ZERO;
+    let high = Vec3::Y * 4.0;
+    let (start, goal) = (ground(0.25, 0.5), ground(6.5, 0.5));
+    let mut app = app(query(rectangles(&[
+        (low, ground(2.0, 1.0)),
+        (ground(5.0, 0.0), ground(7.0, 1.0)),
+        (high, ground(2.0, 1.0) + high),
+        (ground(5.0, 0.0) + high, ground(7.0, 1.0) + high),
+    ])));
+    let from = ground(1.75, 0.5);
+    let to = ground(5.25, 0.5);
+    for floor in [low, high] {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NavMeshQuery>()
+            .add_off_mesh_link(link(from + floor, to + floor, 1.0, NavAreaId(0), 10), 0.0)
+            .unwrap();
+    }
+    let walker = spawn(
+        &mut app,
+        start,
+        NavAgent3d::autonomous(goal).with_auto_repath(false),
+    );
+    tick(&mut app);
+    assert!(agent(&app, walker).has_path());
+    let prior = pose(&app, walker).translation;
+    obstacle(&mut app, to, 0.15, true);
+    tick(&mut app);
+    assert_eq!(pose(&app, walker).translation, prior);
+    assert_eq!(agent(&app, walker).velocity(), Vec3::ZERO);
+    assert!(!agent(&app, walker).has_path());
+    assert!(
+        nav(&app)
+            .find_path(start + high, goal + high, 0.0)
+            .is_some()
+    );
+    assert!(nav(&app).find_path(start, goal, 0.0).is_none());
+}
+
+#[test]
+fn the_plugin_crosses_a_link_and_finishes_a_committed_crossing_after_removal() {
+    let (start, goal) = (ground(0.5, 0.5), Vec3::new(6.5, 1.0, 0.5));
+    let (takeoff, landing) = (ground(1.75, 0.5), Vec3::new(5.25, 1.0, 0.5));
+    let mut navigation = query(rectangles(&[
+        (Vec3::ZERO, ground(2.0, 2.0)),
+        (Vec3::new(5.0, 1.0, 0.0), Vec3::new(7.0, 1.0, 2.0)),
+    ]));
+    let id = navigation
+        .add_off_mesh_link(link(takeoff, landing, 1.0, NavAreaId(0), 87), 0.0)
+        .unwrap();
+    let mut app = app(navigation);
+    let walker = spawn(
+        &mut app,
+        start,
+        NavAgent3d::autonomous(goal).with_speed(2.5),
+    );
+    let mut airborne = false;
+    for _ in 0..120 {
+        tick(&mut app);
+        let position = pose(&app, walker).translation;
+        if position.x > 2.1 && position.x < 4.9 {
+            assert!((position.y - (position.x - takeoff.x) / (landing.x - takeoff.x)).abs() < 1e-4);
+            if !airborne {
+                airborne = true;
+                assert!(
+                    app.world_mut()
+                        .unwrap()
+                        .resource_mut::<NavMeshQuery>()
+                        .remove_off_mesh_link(id)
+                );
+            }
+        }
+    }
+    assert!(airborne);
+    assert!(pose(&app, walker).translation.abs_diff_eq(goal, 1e-4));
+    assert!(agent(&app, walker).is_finished());
+    assert!(nav(&app).find_path(start, goal, 0.0).is_none());
+}
+
+#[test]
+fn simultaneous_parent_and_child_motion_writes_world_destinations_through_a_spacer() {
+    let mut app = app(query(grid(15, 13, |_, _| true)));
+    app.add_plugin(Spatial3dPlugin).unwrap();
+    let parent_start = ground(4.0, 7.0);
+    let parent_goal = ground(4.0, 10.0);
+    let parent_pose = Transform3d {
+        translation: parent_start,
+        rotation: Quat::from_rotation_y(0.7),
+        scale: Vec3::new(1.5, 2.0, 0.5),
+    };
+    let child_local = Transform3d::from_xyz(2.0, 0.0, 0.0);
+    let child_start = parent_pose
+        .affine()
+        .transform_point3(child_local.translation);
+    let child_goal = child_start + Vec3::X * 4.0;
+    let world = app.world_mut().unwrap();
+    let parent = world
+        .spawn((
+            parent_pose,
+            NavAgent3d::autonomous(parent_goal).with_radius(0.0),
+        ))
+        .id();
+    let spacer = world.spawn(ChildOf(parent)).id();
+    let child = world
+        .spawn((
+            child_local,
+            NavAgent3d::autonomous(child_goal).with_radius(0.0),
+            ChildOf(spacer),
+        ))
+        .id();
+
+    tick(&mut app);
+    let position = |app: &App, id| {
+        app.world()
+            .get::<GlobalTransform3d>(id)
+            .unwrap()
+            .translation()
+    };
+    assert!(position(&app, parent).abs_diff_eq(parent_start + Vec3::Z * 0.03, 1e-4));
+    assert!(position(&app, child).abs_diff_eq(child_start + Vec3::X * 0.03, 1e-4));
+    for _ in 0..100 {
+        tick(&mut app);
+    }
+    assert!(position(&app, parent).abs_diff_eq(parent_goal, 1e-4));
+    assert!(position(&app, child).abs_diff_eq(child_goal, 1e-4));
+    assert_eq!(pose(&app, parent).scale, parent_pose.scale);
+    assert_eq!(pose(&app, child).scale, child_local.scale);
+    let world_forward = app
+        .world()
+        .get::<GlobalTransform3d>(child)
+        .unwrap()
+        .affine()
+        .transform_vector3(Vec3::NEG_Z)
+        .normalize();
+    assert!(
+        world_forward.abs_diff_eq(Vec3::X, 1e-3),
+        "{world_forward:?}"
+    );
+}

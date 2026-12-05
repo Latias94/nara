@@ -1,0 +1,133 @@
+use std::collections::{HashMap, HashSet};
+
+use nara_core::{Affine3A, Quat, Vec3};
+use nara_ecs::{
+    ChildOf, Entity, Query,
+    bevy_ecs::{entity_disabling::Disabled, query::Allow},
+};
+use nara_scene::spatial::Transform3d;
+
+pub(super) type PoseQuery<'w, 's> =
+    Query<'w, 's, (Option<&'static Transform3d>, Option<&'static ChildOf>), Allow<Disabled>>;
+
+#[derive(Clone, Copy)]
+pub(super) struct WorldPose {
+    pub(super) affine: Affine3A,
+    pub(super) depth: usize,
+}
+
+impl Default for WorldPose {
+    fn default() -> Self {
+        Self {
+            affine: Affine3A::IDENTITY,
+            depth: 0,
+        }
+    }
+}
+
+/// Resolve live local poses, including ancestors without a 3D transform. Navigation can run
+/// with only the asset and navigation plugins and can see local writes from fixed preparation.
+#[derive(Default)]
+pub(super) struct PoseCache {
+    known: HashMap<Entity, Option<WorldPose>>,
+    chain: Vec<(Entity, Option<Transform3d>)>,
+    visiting: HashSet<Entity>,
+}
+
+impl PoseCache {
+    pub(super) fn resolve(
+        &mut self,
+        entity: Entity,
+        poses: &PoseQuery<'_, '_>,
+    ) -> Option<WorldPose> {
+        let mut cursor = Some(entity);
+        let mut result = Some(WorldPose::default());
+        while let Some(ancestor) = cursor {
+            if let Some(&known) = self.known.get(&ancestor) {
+                result = known;
+                break;
+            }
+            let Ok((local, parent)) = poses.get(ancestor) else {
+                break;
+            };
+            if !self.visiting.insert(ancestor) {
+                result = None;
+                break;
+            }
+            self.chain.push((ancestor, local.copied()));
+            cursor = parent.map(ChildOf::parent);
+        }
+        self.visiting.clear();
+        for (ancestor, local) in self.chain.drain(..).rev() {
+            result = result.and_then(|parent| combine(parent, local.as_ref()));
+            self.known.insert(ancestor, result);
+        }
+        result
+    }
+
+    pub(super) fn parent(
+        &mut self,
+        entity: Entity,
+        poses: &PoseQuery<'_, '_>,
+    ) -> Option<WorldPose> {
+        let (_, parent) = poses.get(entity).ok()?;
+        match parent {
+            Some(parent) => self.resolve(parent.parent(), poses),
+            None => Some(WorldPose::default()),
+        }
+    }
+
+    pub(super) fn stage(&mut self, entity: Entity, parent: WorldPose, local: &Transform3d) {
+        self.known.insert(entity, combine(parent, Some(local)));
+    }
+}
+
+fn combine(parent: WorldPose, local: Option<&Transform3d>) -> Option<WorldPose> {
+    let affine = local.map_or(parent.affine, |local| parent.affine * local.affine());
+    affine.is_finite().then_some(WorldPose {
+        affine,
+        depth: parent.depth + 1,
+    })
+}
+
+pub(super) fn inverse(affine: Affine3A) -> Option<Affine3A> {
+    let determinant = affine.matrix3.determinant();
+    if !determinant.is_finite() || determinant == 0.0 {
+        return None;
+    }
+    let inverse = affine.inverse();
+    inverse.is_finite().then_some(inverse)
+}
+
+pub(super) fn local_motion(
+    mut local: Transform3d,
+    parent: Affine3A,
+    destination: Vec3,
+    velocity: Vec3,
+    turn: f64,
+) -> Option<Transform3d> {
+    let inverse = inverse(parent)?;
+    local.translation = inverse.transform_point3(destination);
+    if !local.translation.is_finite() {
+        return None;
+    }
+    if turn > 0.0 && (velocity.x != 0.0 || velocity.z != 0.0) {
+        let orientation = local.orientation();
+        let forward = orientation * Vec3::NEG_Z;
+        if let Some(world_forward) = parent.transform_vector3(forward).try_normalize()
+            && (world_forward.x != 0.0 || world_forward.z != 0.0)
+        {
+            let from = (-world_forward.x).atan2(-world_forward.z);
+            let to = (-velocity.x).atan2(-velocity.z);
+            let delta = (to - from + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            let yaw = f64::from(delta).clamp(-turn, turn) as f32;
+            let world_forward = Quat::from_rotation_y(yaw) * world_forward;
+            if let Some(local_forward) = inverse.transform_vector3(world_forward).try_normalize() {
+                local.rotation =
+                    (Quat::from_rotation_arc(forward, local_forward) * orientation).normalize();
+            }
+        }
+    }
+    Some(local)
+}

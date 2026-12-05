@@ -18,6 +18,8 @@ use web_sys::{
     },
 };
 
+use crate::AudioClockMode;
+
 use super::web_state::{
     AudioEpoch, AudioLifecycle, AudioState, CHANNELS, CHUNK_FRAMES, CHUNK_SAMPLES, ContextState,
     PCM_CHUNKS, PcmCredits,
@@ -57,7 +59,7 @@ impl WebAudioBackend {
         Arc::clone(&self.startup_error)
     }
 
-    pub(super) fn advance_mock(&mut self, elapsed: Duration) {
+    pub(super) fn advance_mock(&mut self, elapsed: Duration, clock: AudioClockMode) {
         let mut output = self.output.borrow_mut();
         let Output {
             renderer,
@@ -66,7 +68,7 @@ impl WebAudioBackend {
             ..
         } = &mut *output;
         if let Some(renderer) = renderer {
-            silent_clock.advance(renderer, *rate, elapsed);
+            silent_clock.advance(renderer, *rate, elapsed, clock);
         }
     }
 }

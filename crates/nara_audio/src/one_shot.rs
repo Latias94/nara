@@ -1,0 +1,188 @@
+use std::time::Duration;
+
+use bevy_ecs::prelude::Component;
+use kira::sound::{PlaybackState as KiraPlaybackState, static_sound::StaticSoundHandle};
+use nara_asset::Handle;
+
+use crate::{
+    AudioBusId, AudioClip, AudioError, AudioMixer, PlaybackState,
+    mixer::{RoutedVoice, VoiceSettings, validate_pitch, validate_volume},
+};
+
+/// Controls a single play of a clip. Jitter is an additive half-width about the base value.
+/// Variation is sampled from the mixer's deterministic random sequence, then clamped to the
+/// supported volume and pitch ranges. Larger priorities can replace lower-priority clips.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OneShotOptions {
+    pub volume: f32,
+    pub pitch: f32,
+    pub pan: f32,
+    pub bus: AudioBusId,
+    pub pitch_jitter: f32,
+    pub volume_jitter: f32,
+    pub priority: u8,
+}
+
+impl Default for OneShotOptions {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            pitch: 1.0,
+            pan: 0.0,
+            bus: AudioBusId::SFX,
+            pitch_jitter: 0.0,
+            volume_jitter: 0.0,
+            priority: 0,
+        }
+    }
+}
+
+/// A deterministic collection of variations of the same sound cue.
+#[derive(Component, Clone, Debug)]
+pub struct AudioClipBank {
+    pub clips: Vec<Handle<AudioClip>>,
+    pub pitch_range: (f32, f32),
+    pub volume_range: (f32, f32),
+    cursor: usize,
+    previous: Option<Handle<AudioClip>>,
+    random: AudioRandom,
+}
+
+impl Default for AudioClipBank {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+impl AudioClipBank {
+    #[must_use]
+    pub fn new(clips: impl Into<Vec<Handle<AudioClip>>>) -> Self {
+        Self {
+            clips: clips.into(),
+            pitch_range: (1.0, 1.0),
+            volume_range: (1.0, 1.0),
+            cursor: 0,
+            previous: None,
+            random: AudioRandom::default(),
+        }
+    }
+
+    /// Selects the next clip in round-robin order, skipping duplicate entries of the previous
+    /// handle if another clip is available. The returned options contain the sampled settings.
+    pub fn select(&mut self) -> Result<Option<(Handle<AudioClip>, OneShotOptions)>, AudioError> {
+        let len = self.clips.len();
+        if len == 0 {
+            return Ok(None);
+        }
+        let (min_pitch, max_pitch) = self.pitch_range;
+        let (min_volume, max_volume) = self.volume_range;
+        validate_pitch(min_pitch)?;
+        validate_pitch(max_pitch)?;
+        validate_volume(min_volume)?;
+        validate_volume(max_volume)?;
+        if min_pitch > max_pitch || min_volume > max_volume {
+            return Err(AudioError::InvalidVariation);
+        }
+        let start = self.cursor % len;
+        let index = (start..len)
+            .chain(0..start)
+            .find(|&index| Some(self.clips[index]) != self.previous)
+            .unwrap_or(start);
+        let clip = self.clips[index];
+        self.cursor = index + 1;
+        self.previous = Some(clip);
+        Ok(Some((
+            clip,
+            OneShotOptions {
+                pitch: self.random.between(min_pitch, max_pitch),
+                volume: self.random.between(min_volume, max_volume),
+                ..OneShotOptions::default()
+            },
+        )))
+    }
+}
+
+/// Observes a one-shot. Dropping it leaves the sound playing on its bus.
+pub struct OneShot(RoutedVoice<StaticSoundHandle>);
+
+impl OneShot {
+    #[must_use]
+    pub fn state(&self) -> PlaybackState {
+        if self.0.was_stolen() {
+            PlaybackState::Stopped
+        } else if self.0.handle.state() == KiraPlaybackState::Stopped {
+            PlaybackState::Finished
+        } else if self.0.is_paused() {
+            PlaybackState::Paused
+        } else {
+            PlaybackState::Playing
+        }
+    }
+
+    /// Returns the last published playback position on the audio clock.
+    #[must_use]
+    pub fn position(&self) -> Duration {
+        Duration::from_secs_f64(self.0.handle.position())
+    }
+}
+
+impl AudioMixer {
+    /// Starts a non-looping clip immediately at normal volume and pitch.
+    pub fn play_one_shot(
+        &mut self,
+        clip: &AudioClip,
+        bus: &AudioBusId,
+    ) -> Result<OneShot, AudioError> {
+        self.start_sound(clip, bus, VoiceSettings::default())
+            .map(OneShot)
+    }
+
+    /// Plays a clip with variation and priority. On a full bus, the oldest voice among the
+    /// lowest strictly lower priority is replaced. Streams keep their reserved slots.
+    pub fn play_one_shot_with(
+        &mut self,
+        clip: &AudioClip,
+        options: OneShotOptions,
+    ) -> Result<OneShot, AudioError> {
+        validate_volume(options.volume)?;
+        validate_pitch(options.pitch)?;
+        if !(-1.0..=1.0).contains(&options.pan) {
+            return Err(AudioError::InvalidPan);
+        }
+        if !options.pitch_jitter.is_finite()
+            || options.pitch_jitter < 0.0
+            || !options.volume_jitter.is_finite()
+            || options.volume_jitter < 0.0
+        {
+            return Err(AudioError::InvalidVariation);
+        }
+        let pitch = options.pitch + self.random.between(-1.0, 1.0) * options.pitch_jitter;
+        let gain = options.volume + self.random.between(-1.0, 1.0) * options.volume_jitter;
+        self.start_sound(
+            clip,
+            &options.bus,
+            VoiceSettings {
+                gain: gain.clamp(0.0, 2.0),
+                pitch: pitch.clamp(0.25, 4.0),
+                pan: options.pan,
+                priority: options.priority,
+                ..VoiceSettings::default()
+            },
+        )
+        .map(OneShot)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct AudioRandom(u64);
+
+impl AudioRandom {
+    fn between(&mut self, min: f32, max: f32) -> f32 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut bits = self.0;
+        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let fraction = ((bits ^ (bits >> 31)) >> 40) as f32 / 16_777_216.0;
+        min + (max - min) * fraction
+    }
+}

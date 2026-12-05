@@ -5,9 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nara_app::{App, RuntimeTimeSettings};
 use nara_audio::{
-    AudioBusId, AudioBusMeter, AudioError, AudioMixer, AudioStream, AudioStreamError,
-    AudioStreamFormat, AudioStreamSettings, PlaybackState,
+    AudioBusId, AudioBusMeter, AudioError, AudioMixer, AudioPlugin, AudioStream, AudioStreamError,
+    AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback, AudioStreamPlayer,
+    AudioStreamSettings, PlaybackState,
 };
 
 #[cfg(feature = "device")]
@@ -171,6 +173,283 @@ fn bgm_crossfade_overlaps_streams_and_holds_while_the_mixer_is_paused() {
     );
 }
 
+#[test]
+fn native_stream_seeks_after_prefetching_the_tail_and_combines_pause_gates() {
+    let stream = opus();
+    let mut mixer = AudioMixer::mock().unwrap();
+    let settings = AudioStreamSettings {
+        volume: 0.75,
+        start_position: millis(4),
+        loop_region: None,
+    };
+    assert!(matches!(
+        mixer.play_stream_with_options(
+            &stream,
+            &AudioBusId::BGM,
+            settings.clone(),
+            AudioStreamOptions {
+                pitch: f32::INFINITY,
+                paused: true
+            },
+        ),
+        Err(AudioError::InvalidPitch)
+    ));
+    let mut playback = mixer
+        .play_stream_with_options(
+            &stream,
+            &AudioBusId::BGM,
+            settings,
+            AudioStreamOptions {
+                pitch: 2.0,
+                paused: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(playback.volume(), 0.75);
+    assert_eq!(playback.pitch(), 2.0);
+    assert!(playback.is_paused());
+    mixer.advance_mock(millis(40));
+    assert_eq!(playback.position(), millis(4));
+    assert_eq!(bgm_meter(&mixer), AudioBusMeter::default());
+
+    assert!(matches!(
+        playback.seek(Duration::MAX),
+        Err(AudioStreamError::InvalidSeek)
+    ));
+    mixer.pause_bus(&AudioBusId::BGM).unwrap();
+    playback.seek(millis(60)).unwrap();
+    playback.seek(millis(94)).unwrap();
+    mixer.advance_mock(millis(10));
+    assert_eq!(playback.position(), millis(94));
+    playback.resume();
+    mixer.advance_mock(millis(30));
+    assert!(!playback.is_paused());
+    assert_eq!(playback.state(), PlaybackState::Paused);
+    assert_eq!(playback.position(), millis(94));
+
+    mixer.resume_bus(&AudioBusId::BGM).unwrap();
+    advance_until(&mut mixer, |mixer| {
+        playback.position() >= millis(105) && bgm_meter(mixer).peak_right > 0.1
+    });
+    playback.seek(millis(4)).unwrap();
+    mixer.advance_mock(millis(1));
+    assert!(bgm_meter(&mixer).peak_right < 0.1);
+    advance_until(&mut mixer, |mixer| bgm_meter(mixer).peak_left > 0.1);
+    assert!(playback.position() < millis(35));
+
+    playback.pause();
+    let cursor = playback.position();
+    mixer.advance_mock(millis(50));
+    assert!(playback.is_paused());
+    assert_eq!(playback.position(), cursor);
+    assert_eq!(bgm_meter(&mixer), AudioBusMeter::default());
+    assert!(playback.take_error().is_none());
+}
+
+#[test]
+fn native_stream_wraps_large_seeks_and_uses_the_audio_clock_for_tweens() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut playback = mixer
+        .play_stream(&opus(), &AudioBusId::BGM, looping(60, 60, 145))
+        .unwrap();
+    playback.pause();
+    playback.seek(Duration::MAX).unwrap();
+    mixer.advance_mock(millis(1));
+    assert!((millis(60)..millis(145)).contains(&playback.position()));
+    playback.seek(millis(155)).unwrap();
+    mixer.advance_mock(millis(1));
+    assert_eq!(playback.position(), millis(70));
+    playback.resume();
+    advance_until(&mut mixer, |mixer| bgm_meter(mixer).peak_right > 0.17);
+    let baseline = bgm_meter(&mixer).peak_right;
+
+    assert!(matches!(
+        playback.set_volume(f32::NAN, millis(20)),
+        Err(AudioError::InvalidVolume)
+    ));
+    assert!(matches!(
+        playback.set_pitch(0.0, millis(20)),
+        Err(AudioError::InvalidPitch)
+    ));
+    assert_eq!(playback.volume(), 1.0);
+    assert_eq!(playback.pitch(), 1.0);
+    playback.set_volume(0.25, millis(20)).unwrap();
+    playback.set_pitch(2.0, millis(20)).unwrap();
+    assert_eq!(playback.volume(), 0.25);
+    assert_eq!(playback.pitch(), 2.0);
+    let start = playback.position();
+    mixer.pause_all();
+    mixer.advance_mock(millis(50));
+    assert_eq!(playback.position(), start);
+    assert_eq!(bgm_meter(&mixer), AudioBusMeter::default());
+
+    mixer.resume_all();
+    mixer.advance_mock(millis(10));
+    assert!(playback.position().abs_diff(start + millis(12)) < millis(2));
+    assert!((0.35..0.65).contains(&(bgm_meter(&mixer).peak_right / baseline)));
+    mixer.advance_mock(millis(10));
+    assert!(playback.position().abs_diff(start + millis(30)) < millis(2));
+    assert!((0.17..0.36).contains(&(bgm_meter(&mixer).peak_right / baseline)));
+    playback.set_volume(0.0, Duration::ZERO).unwrap();
+    mixer.advance_mock(millis(1));
+    assert_eq!(bgm_meter(&mixer), AudioBusMeter::default());
+}
+
+#[test]
+fn ecs_stream_applies_manual_play_live_controls_and_releases_removed_voices() {
+    let mut app = App::new();
+    app.add_plugins(AudioPlugin::mock()).unwrap();
+    let player = AudioStreamPlayer {
+        bus: AudioBusId::BGM,
+        autoplay: false,
+        paused: true,
+        ..AudioStreamPlayer::new(opus())
+    };
+    let entity = app.world_mut().unwrap().spawn(player.clone()).id();
+    let state = |app: &App| {
+        app.world()
+            .get::<AudioStreamPlayback>(entity)
+            .unwrap()
+            .state()
+    };
+    let position = |app: &App| {
+        app.world()
+            .get::<AudioStreamPlayback>(entity)
+            .unwrap()
+            .position()
+    };
+    let meter = |app: &App| bgm_meter(app.world().resource::<AudioMixer>());
+
+    app.step_fixed(millis(1)).unwrap();
+    assert_eq!(state(&app), PlaybackState::Idle);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AudioStreamPlayback>(entity)
+        .unwrap()
+        .play();
+    app.step_fixed(millis(1)).unwrap();
+    assert_eq!(state(&app), PlaybackState::Paused);
+    assert_eq!(position(&app), Some(Duration::ZERO));
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AudioStreamPlayer>(entity)
+        .unwrap()
+        .paused = false;
+    step_until(&mut app, |app| meter(app).peak_left > 0.17);
+
+    let cursor = position(&app);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(true);
+    app.update_with_delta(millis(50)).unwrap();
+    assert_eq!(state(&app), PlaybackState::Paused);
+    assert_eq!(position(&app), cursor);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(false);
+
+    {
+        let mut controls = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<AudioStreamPlayer>(entity)
+            .unwrap();
+        controls.looping = true;
+        controls.pitch = 2.0;
+        controls.volume = 0.0;
+    }
+    step_until(&mut app, |app| {
+        position(app).is_some_and(|position| position >= millis(130))
+    });
+    assert_eq!(meter(&app), AudioBusMeter::default());
+    step_until(&mut app, |app| {
+        position(app).is_some_and(|position| position < millis(40))
+    });
+    assert_eq!(state(&app), PlaybackState::Playing);
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AudioStreamPlayer>(entity)
+        .unwrap()
+        .volume = 1.0;
+    step_until(&mut app, |app| {
+        meter(app).peak_left.max(meter(app).peak_right) > 0.1
+    });
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<AudioStreamPlayer>();
+    assert_eq!(state(&app), PlaybackState::Idle);
+    app.step_fixed(millis(1)).unwrap();
+    assert_eq!(meter(&app), AudioBusMeter::default());
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .insert(AudioStreamPlayer {
+            autoplay: true,
+            looping: true,
+            paused: false,
+            ..player
+        });
+    step_until(&mut app, |app| meter(app).peak_left > 0.17);
+    app.world_mut().unwrap().despawn(entity);
+    app.step_fixed(millis(1)).unwrap();
+    assert_eq!(meter(&app), AudioBusMeter::default());
+}
+
+#[test]
+fn ecs_stream_reports_typed_errors_and_retries_on_manual_play() {
+    let mut app = App::new();
+    app.add_plugins(AudioPlugin::mock()).unwrap();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn(AudioStreamPlayer {
+            bus: AudioBusId::new("missing"),
+            ..AudioStreamPlayer::new(opus())
+        })
+        .id();
+    app.step_fixed(millis(1)).unwrap();
+    let playback = app.world().get::<AudioStreamPlayback>(entity).unwrap();
+    assert_eq!(playback.state(), PlaybackState::Failed);
+    assert!(
+        matches!(playback.error(), Some(AudioError::UnknownBus(bus)) if bus.as_str() == "missing")
+    );
+
+    let world = app.world_mut().unwrap();
+    world.get_mut::<AudioStreamPlayer>(entity).unwrap().bus = AudioBusId::BGM;
+    world.get_mut::<AudioStreamPlayback>(entity).unwrap().play();
+    app.step_fixed(millis(1)).unwrap();
+    let playback = app.world().get::<AudioStreamPlayback>(entity).unwrap();
+    assert_eq!(playback.state(), PlaybackState::Playing);
+    assert!(playback.error().is_none());
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AudioStreamPlayer>(entity)
+        .unwrap()
+        .pitch = f32::NAN;
+    app.step_fixed(millis(1)).unwrap();
+    let playback = app.world().get::<AudioStreamPlayback>(entity).unwrap();
+    assert_eq!(playback.state(), PlaybackState::Failed);
+    assert!(matches!(playback.error(), Some(AudioError::InvalidPitch)));
+}
+
+fn step_until(app: &mut App, ready: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !ready(app) {
+        assert!(
+            Instant::now() < deadline,
+            "stream player did not reach the requested state"
+        );
+        thread::sleep(millis(1));
+        app.step_fixed(millis(1)).unwrap();
+    }
+}
+
 fn opus() -> AudioStream {
     // FFmpeg/libopus encoded 160 ms of stereo audio. The tone moves from left to right at 35 ms.
     AudioStream::from_bytes(hex_bytes(include_str!("fixtures/stereo.opus.hex"))).unwrap()
@@ -191,7 +470,7 @@ fn advance_until(mixer: &mut AudioMixer, ready: impl Fn(&AudioMixer) -> bool) {
             Instant::now() < deadline,
             "stream did not reach the requested playback state"
         );
-        // Kira's worker fills its ring independently of the mock renderer.
+        // The native worker prefetches independently of the mock renderer.
         thread::sleep(millis(1));
         mixer.advance_mock(millis(1));
     }

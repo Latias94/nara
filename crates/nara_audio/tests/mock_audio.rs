@@ -5,21 +5,22 @@ use bevy_ecs::{
     entity_disabling::Disabled,
     prelude::{Entity, Mut, On, Query, ResMut, Resource, Schedule, World},
 };
-use nara_app::App;
+use nara_app::{App, RuntimeTimeSettings, VirtualTime};
 use nara_asset::{
     AssetAppExt, AssetEvents, AssetPlugin, AssetReferenceDemand, AssetStates, Assets, Handle,
     NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource, allocate_anonymous_handle,
     load_asset_sync, source::asset_id_path,
 };
 use nara_audio::{
-    AudioBusId, AudioBusMeter, AudioClip, AudioClipError, AudioClipSource, AudioError,
-    AudioFinished, AudioListener, AudioListener3d, AudioMixer, AudioOutput, AudioPlayback,
-    AudioPlayer, AudioPlugin, AudioPosition2d, PlaybackState, SpatialAudio, SpatialAudio3d,
-    cook_audio, setup_audio, update_audio_players,
+    AttenuationModel, AudioAttenuation, AudioBusId, AudioBusMeter, AudioClip, AudioClipBank,
+    AudioClipError, AudioClipSource, AudioClockMode, AudioCone3d, AudioError, AudioFinished,
+    AudioListener, AudioListener3d, AudioMixer, AudioOcclusion, AudioOutput, AudioPlayback,
+    AudioPlayer, AudioPlugin, AudioPosition2d, BusDucking, OneShotOptions, PlaybackState,
+    SpatialAudio, SpatialAudio3d, cook_audio, setup_audio, update_audio_players,
 };
 use nara_core::{AssetId, Quat, Vec2, Vec3, vfs::MemoryAssetSource};
 use nara_reflect::{ComponentValue, ComponentValueShape, Schema};
-use nara_scene::spatial::{ChildOf, Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{ChildOf, GlobalTransform2d, Spatial3dPlugin, Transform2d, Transform3d};
 
 const CLIP_ID: &str = "0193a100-1111-7000-8000-000000000001";
 const STEP: Duration = Duration::from_millis(20);
@@ -847,6 +848,511 @@ fn spatial_3d_uses_propagated_positions_and_listener_orientation() {
     app.step_fixed(STEP).unwrap();
     assert_silent(meter(app.world(), &AudioBusId::SFX));
     assert_eq!(state(app.world(), emitter), PlaybackState::Playing);
+}
+
+#[test]
+fn attenuation_curves_reach_the_same_endpoints_and_change_rendered_gain() {
+    let (mut world, mut schedule) = runtime();
+    let clip = add_tone(&mut world, 300);
+    world.spawn(AudioListener);
+    let emitter = world
+        .spawn((
+            AudioPlayer::new(clip),
+            SpatialAudio {
+                min_distance: 1.0,
+                max_distance: 9.0,
+            },
+            AudioPosition2d(Vec2::Y * 5.0),
+        ))
+        .id();
+    for (model, expected) in [
+        (AttenuationModel::Linear, 0.25),
+        (AttenuationModel::InverseDistance { rolloff: 1.0 }, 0.05),
+        (
+            AttenuationModel::Logarithmic { rolloff: 1.0 },
+            0.5 * (1.0 - 5.0_f32.ln() / 9.0_f32.ln()),
+        ),
+        (AttenuationModel::Exponential { exponent: 2.0 }, 0.125),
+    ] {
+        assert_eq!(model.gain(0.0, 1.0, 9.0), 1.0);
+        assert_eq!(model.gain(9.0, 1.0, 9.0), 0.0);
+        world.entity_mut(emitter).insert(AudioAttenuation {
+            model,
+            pan_width: None,
+        });
+        schedule.run(&mut world);
+        advance(&mut world, &mut schedule, 30);
+        assert_level(meter(&world, &AudioBusId::SFX).peak_left, expected);
+    }
+}
+
+#[test]
+fn rotated_2d_listener_pans_nearby_sounds_using_the_configured_width() {
+    use std::f32::consts::FRAC_PI_2;
+
+    let (mut world, mut schedule) = runtime();
+    let clip = add_tone(&mut world, 500);
+    let pose = |rotation| {
+        GlobalTransform2d::from_transform(Transform2d {
+            rotation,
+            ..Default::default()
+        })
+    };
+    let listener = world.spawn((AudioListener, pose(FRAC_PI_2))).id();
+    world.spawn((
+        AudioPlayer::new(clip),
+        SpatialAudio {
+            min_distance: 5.0,
+            max_distance: 5_000.0,
+        },
+        AudioPosition2d(Vec2::Y * 2.0),
+        AudioAttenuation {
+            pan_width: Some(2.0),
+            ..Default::default()
+        },
+    ));
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 40);
+    let right = meter(&world, &AudioBusId::SFX);
+    assert_level(right.peak_left, 0.0);
+    assert!(right.peak_right > 0.5);
+
+    world.entity_mut(listener).insert(pose(-FRAC_PI_2));
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 40);
+    let left = meter(&world, &AudioBusId::SFX);
+    assert_level(left.peak_left, right.peak_right);
+    assert_level(left.peak_right, 0.0);
+}
+
+#[test]
+fn emitter_cone_uses_propagated_forward_and_smoothly_transitions_to_outer_gain() {
+    use std::f32::consts::{FRAC_PI_3, FRAC_PI_4, PI};
+
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, AudioPlugin::mock()))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world, 500);
+    let parent = world.spawn(Transform3d::default()).id();
+    world.spawn((AudioListener3d, Transform3d::from_translation(-Vec3::Z)));
+    world.spawn((
+        AudioPlayer::new(clip),
+        Transform3d::default(),
+        ChildOf(parent),
+        SpatialAudio3d {
+            min_distance: 1.0,
+            max_distance: 20.0,
+        },
+        AudioCone3d {
+            inner_angle: FRAC_PI_3,
+            outer_angle: 2.0 * FRAC_PI_3,
+            outer_gain: 0.25,
+        },
+    ));
+    for (rotation, expected) in [(0.0, 0.5), (FRAC_PI_4, 0.3125), (PI, 0.125)] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(parent)
+            .unwrap()
+            .rotation = Quat::from_rotation_y(rotation);
+        app.step_fixed(STEP).unwrap();
+        app.step_fixed(STEP).unwrap();
+        assert_level(meter(app.world(), &AudioBusId::SFX).peak_left, expected);
+    }
+}
+
+#[test]
+fn occlusion_attenuates_gain_and_filters_only_the_obstructed_voice() {
+    let (mut world, mut schedule) = runtime();
+    let dc = add_tone(&mut world, 1_000);
+    let high_frequency = allocate_anonymous_handle().unwrap();
+    let mut wav = tone_wav(1_000);
+    for frame in wav[44..].chunks_exact_mut(4) {
+        frame[2..].copy_from_slice(&(-16_384_i16).to_le_bytes());
+    }
+    world
+        .resource_mut::<Assets<AudioClip>>()
+        .insert(high_frequency, AudioClip::from_bytes(wav).unwrap());
+    let blocked = world.spawn(AudioPlayer::new(dc)).id();
+    let noisy = world
+        .spawn(AudioPlayer {
+            bus: AudioBusId::BGM,
+            ..AudioPlayer::new(high_frequency)
+        })
+        .id();
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 40);
+    assert_level(meter(&world, &AudioBusId::BGM).peak_left, 0.5);
+
+    world.entity_mut(blocked).insert(AudioOcclusion {
+        factor: 0.5,
+        min_gain: 0.2,
+    });
+    world.entity_mut(noisy).insert(AudioOcclusion {
+        factor: 1.0,
+        min_gain: 1.0,
+    });
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 40);
+    assert_level(meter(&world, &AudioBusId::SFX).peak_left, 0.3);
+    assert!(meter(&world, &AudioBusId::BGM).peak_left < 0.01);
+
+    world.entity_mut(noisy).remove::<AudioOcclusion>();
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 40);
+    assert_level(meter(&world, &AudioBusId::BGM).peak_left, 0.5);
+}
+
+#[test]
+fn realtime_players_start_and_advance_in_update_while_virtual_time_is_paused() {
+    let mut app = App::new();
+    app.add_plugins(AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world, 1_000);
+    let gameplay = world.spawn(AudioPlayer::new(clip)).id();
+    app.step_fixed(STEP).unwrap();
+    app.step_fixed(STEP).unwrap();
+    let world = app.world_mut().unwrap();
+    let gameplay_start = world.get::<AudioPlayback>(gameplay).unwrap().position();
+    world.resource_mut::<RuntimeTimeSettings>().set_paused(true);
+    let ui = world
+        .spawn(AudioPlayer {
+            bus: AudioBusId::VOICE,
+            ..AudioPlayer::new(clip).with_clock_mode(AudioClockMode::Realtime)
+        })
+        .id();
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(state(app.world(), ui), PlaybackState::Playing);
+    app.update_with_delta(STEP * 3).unwrap();
+    let world = app.world();
+    assert_eq!(world.resource::<VirtualTime>().delta, Duration::ZERO);
+    assert_eq!(state(world, gameplay), PlaybackState::Paused);
+    assert_eq!(
+        world.get::<AudioPlayback>(gameplay).unwrap().position(),
+        gameplay_start
+    );
+    assert!(
+        world
+            .get::<AudioPlayback>(ui)
+            .unwrap()
+            .position()
+            .unwrap()
+            .abs_diff(STEP * 3)
+            < Duration::from_millis(1)
+    );
+    assert!(meter(world, &AudioBusId::VOICE).peak_left > 0.0);
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(false);
+    app.update_with_delta(STEP * 2).unwrap();
+    let world = app.world();
+    assert!(world.get::<AudioPlayback>(gameplay).unwrap().position() > gameplay_start);
+    assert!(
+        world
+            .get::<AudioPlayback>(ui)
+            .unwrap()
+            .position()
+            .unwrap()
+            .abs_diff(STEP * 5)
+            < Duration::from_millis(1)
+    );
+}
+
+#[test]
+fn moving_a_live_realtime_voice_to_gameplay_holds_while_virtual_time_is_paused() {
+    let mut app = App::new();
+    app.add_plugins(AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<RuntimeTimeSettings>().set_paused(true);
+    let clip = add_tone(world, 1_000);
+    let entity = world
+        .spawn(AudioPlayer::new(clip).with_clock_mode(AudioClockMode::Realtime))
+        .id();
+    app.update_with_delta(STEP).unwrap();
+    app.update_with_delta(STEP).unwrap();
+    let position = |app: &App| {
+        app.world()
+            .get::<AudioPlayback>(entity)
+            .unwrap()
+            .position()
+            .unwrap()
+    };
+    let before = position(&app);
+    assert!(before > Duration::ZERO);
+
+    let world = app.world_mut().unwrap();
+    world.get_mut::<AudioPlayer>(entity).unwrap().clock_mode = AudioClockMode::Gameplay;
+    app.update_with_delta(STEP * 2).unwrap();
+    assert_eq!(position(&app), before);
+    assert_eq!(state(app.world(), entity), PlaybackState::Paused);
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(false);
+    app.update_with_delta(STEP * 2).unwrap();
+    assert!(position(&app) > before);
+    assert_eq!(state(app.world(), entity), PlaybackState::Playing);
+}
+
+#[test]
+fn clip_transport_seeks_when_paused_and_applies_play_and_stop_fades() {
+    let (mut world, mut schedule) = runtime();
+    let clip = add_tone(&mut world, 1_000);
+    let player = world
+        .spawn(AudioPlayer {
+            autoplay: false,
+            ..AudioPlayer::new(clip)
+        })
+        .id();
+    let millis = Duration::from_millis;
+    let mut playback = world.get_mut::<AudioPlayback>(player).unwrap();
+    playback.play_with_fade(millis(100));
+    playback.seek(millis(100));
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 50);
+    let fade_in = meter(&world, &AudioBusId::SFX).peak_left;
+    assert!(fade_in > 0.0 && fade_in < 0.1);
+    advance(&mut world, &mut schedule, 70);
+    assert_level(meter(&world, &AudioBusId::SFX).peak_left, 0.5);
+
+    let mut playback = world.get_mut::<AudioPlayback>(player).unwrap();
+    playback.pause();
+    playback.seek(millis(500));
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 50);
+    assert_eq!(
+        world.get::<AudioPlayback>(player).unwrap().position(),
+        Some(millis(500))
+    );
+    assert_silent(meter(&world, &AudioBusId::SFX));
+    world.get_mut::<AudioPlayback>(player).unwrap().resume();
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 50);
+    assert!(
+        world
+            .get::<AudioPlayback>(player)
+            .unwrap()
+            .position()
+            .unwrap()
+            .abs_diff(millis(550))
+            < millis(1)
+    );
+
+    world
+        .get_mut::<AudioPlayback>(player)
+        .unwrap()
+        .stop_with_fade(millis(100));
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 50);
+    let fade_out = meter(&world, &AudioBusId::SFX).peak_left;
+    assert!(fade_out > 0.0 && fade_out < 0.1);
+    advance(&mut world, &mut schedule, 70);
+    assert_eq!(state(&world, player), PlaybackState::Stopped);
+    assert_silent(meter(&world, &AudioBusId::SFX));
+    assert!(world.resource::<Finished>().0.is_empty());
+}
+
+#[test]
+fn one_shot_controls_and_jitter_affect_rendered_position_and_levels() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let clip = tone(1000);
+    let options = OneShotOptions {
+        volume: 0.5,
+        pitch: 2.0,
+        pan: -1.0,
+        bus: AudioBusId::VOICE,
+        ..Default::default()
+    };
+    let voice = mixer.play_one_shot_with(&clip, options).unwrap();
+    mixer.advance_mock(STEP);
+    assert!(voice.position().abs_diff(STEP * 2) < Duration::from_millis(1));
+    let meters = mixer.meter_snapshot();
+    assert_level(meters[&AudioBusId::VOICE].peak_left, 0.25 * 2.0_f32.sqrt());
+    assert_level(meters[&AudioBusId::VOICE].peak_right, 0.0);
+    assert_silent(meters[&AudioBusId::SFX]);
+
+    let measure = |mixer: &mut AudioMixer, clip: &AudioClip| {
+        let voice = mixer
+            .play_one_shot_with(
+                clip,
+                OneShotOptions {
+                    pitch_jitter: 0.25,
+                    volume_jitter: 0.2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        mixer.advance_mock(STEP);
+        let peak = mixer.meter_snapshot()[&AudioBusId::SFX].peak_left;
+        assert!((0.4..=0.6).contains(&peak));
+        assert!(
+            (Duration::from_millis(14)..=Duration::from_millis(26)).contains(&voice.position())
+        );
+        (voice.position(), peak)
+    };
+    let short_clip = tone(30);
+    let first = measure(&mut mixer, &short_clip);
+    mixer.advance_mock(STEP * 3);
+    let second = measure(&mut mixer, &short_clip);
+    assert_ne!(first.0, second.0);
+    assert_ne!(first.1, second.1);
+    assert!(matches!(
+        mixer.play_one_shot_with(
+            &clip,
+            OneShotOptions {
+                pan: f32::NAN,
+                ..Default::default()
+            }
+        ),
+        Err(AudioError::InvalidPan)
+    ));
+}
+
+#[test]
+fn clip_bank_round_robins_distinct_handles_and_samples_repeatable_ranges() {
+    let handles = [
+        allocate_anonymous_handle().unwrap(),
+        allocate_anonymous_handle().unwrap(),
+    ];
+    let mut bank = AudioClipBank::new(vec![handles[0], handles[0], handles[1]]);
+    bank.pitch_range = (0.8, 1.2);
+    bank.volume_range = (0.4, 0.8);
+    let mut duplicate = bank.clone();
+    let mut previous_pitch = 0.0;
+    for expected in handles.into_iter().cycle().take(6) {
+        let (clip, options) = bank.select().unwrap().unwrap();
+        assert_eq!(
+            (clip, options.clone()),
+            duplicate.select().unwrap().unwrap()
+        );
+        assert_eq!(clip, expected);
+        assert!((0.8..=1.2).contains(&options.pitch));
+        assert!((0.4..=0.8).contains(&options.volume));
+        assert_ne!(previous_pitch, options.pitch);
+        previous_pitch = options.pitch;
+    }
+    bank.clips.clear();
+    assert!(bank.select().unwrap().is_none());
+}
+
+#[test]
+fn bus_hierarchy_preserves_child_routes_through_volume_mute_solo_and_pause() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let effects = AudioBusId::new("effects");
+    let footsteps = AudioBusId::new("footsteps");
+    mixer.add_bus(effects.clone()).unwrap();
+    mixer.create_sub_bus(footsteps.clone(), &effects).unwrap();
+    assert_eq!(mixer.bus_parent(&footsteps), Some(&effects));
+    let clip = tone(1_000);
+    let voice = mixer.play_one_shot(&clip, &footsteps).unwrap();
+    mixer.play_one_shot(&clip, &effects).unwrap();
+    mixer.play_one_shot(&clip, &AudioBusId::SFX).unwrap();
+    mixer.set_bus_volume(&effects, 0.5).unwrap();
+    mixer.set_bus_volume(&footsteps, 0.5).unwrap();
+    mixer.set_bus_soloed(&footsteps, true).unwrap();
+    mixer.advance_mock(STEP);
+    let meters = mixer.meter_snapshot();
+    assert_level(meters[&footsteps].peak_left, 0.25);
+    assert_level(meters[&effects].peak_left, 0.125);
+    assert_level(meters[&AudioBusId::MASTER].peak_left, 0.125);
+    assert_silent(meters[&AudioBusId::SFX]);
+
+    mixer.set_bus_soloed(&effects, true).unwrap();
+    mixer.set_bus_soloed(&footsteps, false).unwrap();
+    mixer.advance_mock(STEP);
+    assert_level(mixer.meter_snapshot()[&AudioBusId::MASTER].peak_left, 0.375);
+    mixer.set_bus_muted(&effects, true).unwrap();
+    mixer.advance_mock(STEP);
+    assert_silent(mixer.meter_snapshot()[&AudioBusId::MASTER]);
+    assert_level(mixer.meter_snapshot()[&footsteps].peak_left, 0.25);
+
+    mixer.pause_bus(&effects).unwrap();
+    let position = voice.position();
+    mixer.advance_mock(STEP);
+    assert_eq!(voice.state(), PlaybackState::Paused);
+    assert_eq!(voice.position(), position);
+    mixer.resume_bus(&effects).unwrap();
+    mixer.advance_mock(STEP);
+    assert!(voice.position() > position);
+}
+
+#[test]
+fn ducking_attacks_and_releases_on_the_render_clock() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let peak = |mixer: &AudioMixer| mixer.meter_snapshot()[&AudioBusId::BGM].peak_left;
+    mixer.set_bus_volume(&AudioBusId::BGM, 0.8).unwrap();
+    mixer
+        .set_bus_ducking(
+            &AudioBusId::BGM,
+            BusDucking {
+                trigger: AudioBusId::VOICE,
+                threshold: 0.2,
+                duck_gain: 0.25,
+                attack: STEP * 4,
+                release: STEP * 5,
+            },
+        )
+        .unwrap();
+    mixer.play_one_shot(&tone(1_000), &AudioBusId::BGM).unwrap();
+    mixer.set_bus_volume(&AudioBusId::VOICE, 0.2).unwrap();
+    mixer
+        .play_one_shot(&tone(1_000), &AudioBusId::VOICE)
+        .unwrap();
+    mixer.advance_mock(STEP * 6);
+    assert_level(peak(&mixer), 0.4);
+
+    mixer.set_bus_volume(&AudioBusId::VOICE, 1.0).unwrap();
+    mixer.advance_mock(STEP * 2);
+    assert!((0.1..0.4).contains(&peak(&mixer)));
+    mixer.advance_mock(STEP * 4);
+    assert_level(peak(&mixer), 0.1);
+    mixer.set_bus_muted(&AudioBusId::VOICE, true).unwrap();
+    mixer.advance_mock(STEP * 2);
+    assert!((0.1..0.4).contains(&peak(&mixer)));
+    mixer.advance_mock(STEP * 5);
+    assert_level(peak(&mixer), 0.4);
+}
+
+#[test]
+fn full_bus_replaces_the_oldest_lowest_priority_voice_and_rejects_equal_priority() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let clip = tone(150);
+    let options = |priority| OneShotOptions {
+        priority,
+        ..Default::default()
+    };
+    let protected = mixer.play_one_shot_with(&clip, options(2)).unwrap();
+    let oldest = mixer.play_one_shot(&clip, &AudioBusId::SFX).unwrap();
+    let second = mixer.play_one_shot(&clip, &AudioBusId::SFX).unwrap();
+    for _ in 3..128 {
+        mixer.play_one_shot_with(&clip, options(2)).unwrap();
+    }
+    assert!(matches!(
+        mixer.play_one_shot(&clip, &AudioBusId::SFX),
+        Err(AudioError::SoundCapacity(_))
+    ));
+
+    let replacement = mixer.play_one_shot_with(&clip, options(1)).unwrap();
+    assert_eq!(oldest.state(), PlaybackState::Stopped);
+    assert_eq!(second.state(), PlaybackState::Playing);
+    mixer.play_one_shot_with(&clip, options(1)).unwrap();
+    assert_eq!(second.state(), PlaybackState::Stopped);
+    assert!(matches!(
+        mixer.play_one_shot_with(&clip, options(1)),
+        Err(AudioError::SoundCapacity(_))
+    ));
+
+    mixer.advance_mock(STEP);
+    assert!(replacement.position() > Duration::ZERO);
+    assert!(protected.position() > Duration::ZERO);
+    assert_eq!(oldest.position(), Duration::ZERO);
+    mixer.advance_mock(STEP * 10);
+    assert_eq!(protected.state(), PlaybackState::Finished);
+    assert!(mixer.play_one_shot(&clip, &AudioBusId::SFX).is_ok());
 }
 
 #[test]

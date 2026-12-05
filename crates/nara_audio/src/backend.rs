@@ -13,7 +13,7 @@ use kira::{
     track::{MainTrackBuilder, TrackBuilder, TrackHandle},
 };
 
-use crate::AudioOutput;
+use crate::{AudioClockMode, AudioOutput};
 
 #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
 mod web;
@@ -144,18 +144,18 @@ impl OutputBackend {
         }
     }
 
-    pub(super) fn advance_mock(&mut self, elapsed: Duration) {
+    pub(super) fn advance_mock(&mut self, elapsed: Duration, clock: AudioClockMode) {
         if self.output() == AudioOutput::Device {
             return;
         }
         match self {
             #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
-            Self::Device { manager, .. } => manager.backend_mut().advance_mock(elapsed),
+            Self::Device { manager, .. } => manager.backend_mut().advance_mock(elapsed, clock),
             #[cfg(all(feature = "device", not(target_family = "wasm")))]
             Self::Device { .. } => (),
-            Self::Mock(manager) => manager.backend_mut().advance(elapsed),
+            Self::Mock(manager) => manager.backend_mut().advance(elapsed, clock),
             #[cfg(test)]
-            Self::StartingWebAudio(manager, _) => manager.backend_mut().advance(elapsed),
+            Self::StartingWebAudio(manager, _) => manager.backend_mut().advance(elapsed, clock),
         }
     }
 }
@@ -172,26 +172,38 @@ pub(super) struct MockBackend {
 
 #[derive(Default)]
 struct SilentClock {
-    frame_remainder: u128,
+    gameplay_remainder: u128,
+    realtime_remainder: u128,
 }
 
 impl MockBackend {
-    fn advance(&mut self, elapsed: Duration) {
+    fn advance(&mut self, elapsed: Duration, clock: AudioClockMode) {
         let Some(renderer) = &mut self.renderer else {
             return;
         };
         let renderer = renderer
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.clock.advance(renderer, MOCK_SAMPLE_RATE, elapsed);
+        self.clock
+            .advance(renderer, MOCK_SAMPLE_RATE, elapsed, clock);
     }
 }
 
 impl SilentClock {
-    fn advance(&mut self, renderer: &mut Renderer, rate: u32, elapsed: Duration) {
-        let sample_nanos = elapsed.as_nanos() * u128::from(rate) + self.frame_remainder;
+    fn advance(
+        &mut self,
+        renderer: &mut Renderer,
+        rate: u32,
+        elapsed: Duration,
+        clock: AudioClockMode,
+    ) {
+        let remainder = match clock {
+            AudioClockMode::Gameplay => &mut self.gameplay_remainder,
+            AudioClockMode::Realtime => &mut self.realtime_remainder,
+        };
+        let sample_nanos = elapsed.as_nanos() * u128::from(rate) + *remainder;
         let mut remaining_frames = sample_nanos / NANOS_PER_SECOND;
-        self.frame_remainder = sample_nanos % NANOS_PER_SECOND;
+        *remainder = sample_nanos % NANOS_PER_SECOND;
 
         let mut samples = [0.0; BLOCK_FRAMES * 2];
         renderer.on_start_processing();

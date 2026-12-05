@@ -1,10 +1,4 @@
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, atomic::AtomicBool};
-
 use kira::Frame;
-#[cfg(not(target_arch = "wasm32"))]
-use kira::sound::streaming::Decoder;
 use symphonia::{
     core::{
         codecs::audio::{
@@ -45,7 +39,6 @@ pub(super) struct StreamDecoder {
     next_frame: Option<usize>,
     pending: Option<Vec<Frame>>,
     samples: Vec<f32>,
-    failed: Arc<AtomicBool>,
 }
 
 impl StreamDecoder {
@@ -138,16 +131,11 @@ impl StreamDecoder {
             next_frame: None,
             pending: None,
             samples: Vec::new(),
-            failed: Arc::default(),
         })
     }
 
     pub(super) fn info(&self) -> StreamInfo {
         self.info
-    }
-
-    pub(super) fn failure_flag(&self) -> Arc<AtomicBool> {
-        self.failed.clone()
     }
 
     fn read_frames(&mut self) -> Result<(usize, Vec<Frame>), AudioStreamError> {
@@ -296,37 +284,6 @@ impl StreamDecoder {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl Decoder for StreamDecoder {
-    type Error = AudioStreamError;
-
-    fn sample_rate(&self) -> u32 {
-        self.info.sample_rate
-    }
-
-    fn num_frames(&self) -> usize {
-        self.info.frames
-    }
-
-    fn decode(&mut self) -> Result<Vec<Frame>, Self::Error> {
-        if self.failed.load(Ordering::Relaxed) {
-            // Kira stops this voice on the next render callback. Let its worker fill the bounded
-            // queue with silence in the meantime instead of retrying the failed read in a loop.
-            return Ok(vec![Frame::ZERO; 128]);
-        }
-        self.decode_chunk()
-            .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))
-    }
-
-    fn seek(&mut self, index: usize) -> Result<usize, Self::Error> {
-        if self.failed.load(Ordering::Relaxed) {
-            return Ok(index);
-        }
-        self.seek_packet(index)
-            .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))
-    }
-}
-
 fn decode_error(error: impl std::fmt::Display) -> AudioStreamError {
     AudioStreamError::Decode(error.to_string())
 }
@@ -362,10 +319,10 @@ mod tests {
         let mut decoder = StreamDecoder::open(Box::new(Cursor::new(long))).unwrap();
         let loop_end = 12_000;
         assert!(loop_end < decoder.info().frames);
-        decoder.seek(0).unwrap();
+        decoder.seek_packet(0).unwrap();
         let mut position = 0;
         while position < loop_end {
-            match decoder.decode() {
+            match decoder.decode_chunk() {
                 Ok(frames) => position += frames.len(),
                 Err(AudioStreamError::Decode(message)) => {
                     assert!(message.contains("gap in Ogg audio"), "{message}");
@@ -392,20 +349,20 @@ mod tests {
         let mut decoder = StreamDecoder::open(Box::new(Cursor::new(ogg))).unwrap();
         let loop_region = 17_000..21_000;
         let mut first_pass = Vec::new();
-        assert_eq!(decoder.seek(0).unwrap(), 0);
+        assert_eq!(decoder.seek_packet(0).unwrap(), 0);
         while first_pass.len() < loop_region.end {
-            first_pass.extend(decoder.decode().unwrap());
+            first_pass.extend(decoder.decode_chunk().unwrap());
         }
 
-        let preroll_start = decoder.seek(loop_region.start).unwrap();
-        let half_second = decoder.sample_rate() as usize / 2;
+        let preroll_start = decoder.seek_packet(loop_region.start).unwrap();
+        let half_second = decoder.info().sample_rate as usize / 2;
         assert!(
             (1..=loop_region.start - half_second).contains(&preroll_start),
             "seek began at frame {preroll_start}"
         );
         let mut second_pass = Vec::new();
         while preroll_start + second_pass.len() < loop_region.end {
-            second_pass.extend(decoder.decode().unwrap());
+            second_pass.extend(decoder.decode_chunk().unwrap());
         }
         let seeked_region = loop_region.start - preroll_start..loop_region.end - preroll_start;
         let expected = &first_pass[loop_region];

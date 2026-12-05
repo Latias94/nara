@@ -1,0 +1,285 @@
+use std::collections::HashMap;
+
+use glam::{DVec3, Vec3Swizzles};
+use nara_app::FixedTime;
+use nara_core::Vec3;
+use nara_ecs::{DetectChangesMut, Entity, Local, ParamSet, Query, Res, ResMut, With};
+use nara_scene::spatial::Transform3d;
+use rstar::RTree;
+
+use crate::{NavAreaMask, NavMeshQuery, NavQueryFilter, query::Carve};
+
+use super::{
+    NavAgent3d, NavObstacle3d,
+    orca::{self, Body, Intent},
+    planner::{Steering, Travel, nonnegative},
+    pose::{self, PoseCache, PoseQuery},
+};
+
+type TransformAccess<'w, 's> = ParamSet<
+    'w,
+    's,
+    (
+        PoseQuery<'static, 'static>,
+        Query<'static, 'static, &'static mut Transform3d>,
+    ),
+>;
+
+struct AgentFrame {
+    entity: Entity,
+    position: Vec3,
+    depth: usize,
+    steering: Steering,
+    body: Option<Body>,
+}
+
+struct Motion {
+    entity: Entity,
+    depth: usize,
+    from: Vec3,
+    to: Vec3,
+    velocity: Vec3,
+    turn: f64,
+    travel: Travel,
+}
+
+pub(crate) fn update(
+    time: Res<FixedTime>,
+    mut nav: ResMut<NavMeshQuery>,
+    mut transforms: TransformAccess<'_, '_>,
+    mut agents: Query<(Entity, &mut NavAgent3d), With<Transform3d>>,
+    obstacles: Query<(Entity, &NavObstacle3d), With<Transform3d>>,
+    mut previous: Local<HashMap<Entity, Vec3>>,
+) {
+    let dt = time.delta().as_secs_f64();
+    if dt <= 0.0 {
+        return;
+    }
+    let mut current = HashMap::new();
+    let mut crowd = Vec::new();
+    let mut moving = Vec::new();
+    let mut filter = nav.filter().clone();
+    let default_mask = filter.area_mask.0;
+    {
+        let poses = transforms.p0();
+        let mut cache = PoseCache::default();
+        let mut carves = Vec::new();
+        for (entity, obstacle) in &obstacles {
+            let radius = nonnegative(obstacle.radius);
+            let height = nonnegative(obstacle.height);
+            if !obstacle.enabled || radius == 0.0 || height == 0.0 {
+                continue;
+            }
+            let Some(pose) = cache.resolve(entity, &poses) else {
+                continue;
+            };
+            let position = Vec3::from(pose.affine.translation);
+            current.insert(entity, position);
+            let velocity = measured_velocity(&previous, entity, position, dt);
+            crowd.push(Body {
+                entity,
+                position: position.as_dvec3(),
+                velocity: velocity.xz(),
+                radius,
+                height,
+                intent: None,
+            });
+            if obstacle.carve {
+                carves.push((
+                    entity,
+                    Carve {
+                        base: position,
+                        radius: obstacle.radius,
+                        height: obstacle.height,
+                    },
+                ));
+            }
+        }
+        carves.sort_unstable_by_key(|(entity, _)| *entity);
+        if nav
+            .bypass_change_detection()
+            .set_carves(carves.into_iter().map(|(_, carve)| carve).collect())
+        {
+            nav.set_changed();
+        }
+
+        for (entity, mut agent) in &mut agents {
+            let placement = agent
+                .enabled
+                .then(|| cache.resolve(entity, &poses))
+                .flatten();
+            let Some(world) = placement else {
+                zero_velocity(&mut agent);
+                continue;
+            };
+            let position = Vec3::from(world.affine.translation);
+            current.insert(entity, position);
+            filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
+            let can_move = agent.target.is_some()
+                && (!agent.auto_move_transform
+                    || cache
+                        .parent(entity, &poses)
+                        .and_then(|parent| pose::inverse(parent.affine))
+                        .is_some());
+            let steering = if can_move {
+                agent.prepare(&nav, &filter, position, dt)
+            } else {
+                None
+            };
+            let radius = nonnegative(agent.radius);
+            let height = nonnegative(agent.height);
+            let body = (radius > 0.0 && height > 0.0).then(|| {
+                let velocity = if steering.is_some() && agent.auto_move_transform {
+                    agent.velocity.as_dvec3()
+                } else {
+                    measured_velocity(&previous, entity, position, dt)
+                };
+                Body {
+                    entity,
+                    position: position.as_dvec3(),
+                    velocity: velocity.xz(),
+                    radius,
+                    height,
+                    intent: steering
+                        .filter(|steering| steering.travel != Travel::Link)
+                        .map(|steering| Intent {
+                            desired: steering.desired.xz(),
+                            priority: agent.avoidance_priority,
+                            neighbor_distance: nonnegative(agent.neighbor_distance),
+                            time_horizon: nonnegative(agent.time_horizon),
+                        }),
+                }
+            });
+            crowd.extend(body);
+            if let Some(steering) = steering {
+                moving.push(AgentFrame {
+                    entity,
+                    position,
+                    depth: world.depth,
+                    steering,
+                    body,
+                });
+            } else {
+                zero_velocity(&mut agent);
+            }
+        }
+    }
+    *previous = current;
+    if moving.is_empty() {
+        return;
+    }
+    let crowd = RTree::bulk_load(crowd);
+    let mut motions = Vec::new();
+    for frame in moving {
+        let Ok((entity, mut agent)) = agents.get_mut(frame.entity) else {
+            continue;
+        };
+        filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
+        let speed = nonnegative(agent.speed);
+        let destination = destination(&frame, speed, dt, &crowd, &nav, &filter);
+        let velocity = ((destination.as_dvec3() - frame.position.as_dvec3()) / dt).as_vec3();
+        agent.desired_velocity = frame.steering.desired.as_vec3();
+        agent.velocity = if velocity.is_finite() {
+            velocity
+        } else {
+            Vec3::ZERO
+        };
+        if agent.auto_move_transform {
+            motions.push(Motion {
+                entity,
+                depth: frame.depth,
+                from: frame.position,
+                to: destination,
+                velocity: agent.velocity,
+                turn: nonnegative(agent.turn_speed) * dt,
+                travel: frame.steering.travel,
+            });
+        }
+    }
+
+    // Every agent solves from the same snapshot. Convert destinations to local space using
+    // the final parent pose, staging ancestors before descendants.
+    motions.sort_unstable_by_key(|motion| (motion.depth, motion.entity));
+    let mut staged = Vec::new();
+    {
+        let poses = transforms.p0();
+        let mut cache = PoseCache::default();
+        for motion in motions {
+            let result = cache.parent(motion.entity, &poses).and_then(|parent| {
+                let (local, _) = poses.get(motion.entity).ok()?;
+                let local = pose::local_motion(
+                    *local?,
+                    parent.affine,
+                    motion.to,
+                    motion.velocity,
+                    motion.turn,
+                )?;
+                Some((parent, local))
+            });
+            let Ok((_, mut agent)) = agents.get_mut(motion.entity) else {
+                continue;
+            };
+            if let Some((parent, local)) = result {
+                cache.stage(motion.entity, parent, &local);
+                staged.push((motion.entity, local));
+                agent.commit_travel(motion.travel, motion.from, motion.to);
+            } else {
+                agent.velocity = Vec3::ZERO;
+            }
+        }
+    }
+    let mut transforms = transforms.p1();
+    for (entity, pose) in staged {
+        if let Ok(mut transform) = transforms.get_mut(entity) {
+            transform.set_if_neq(pose);
+        }
+    }
+}
+
+fn destination(
+    frame: &AgentFrame,
+    speed: f64,
+    dt: f64,
+    crowd: &RTree<Body>,
+    nav: &NavMeshQuery,
+    filter: &NavQueryFilter,
+) -> Vec3 {
+    let start = frame.position.as_dvec3();
+    let steering = frame.steering;
+    if steering.travel == Travel::Link {
+        return (start + steering.preferred * dt).as_vec3();
+    }
+    let preferred = steering.preferred.xz();
+    let waypoint_speed = (steering.target - start).xz().length() / dt;
+    let velocity = frame.body.map_or(preferred, |body| {
+        orca::solve(body, preferred, speed, waypoint_speed, dt, crowd)
+    });
+    let step = velocity * dt;
+    let end = start.xz() + step;
+    if steering.travel == Travel::Approach {
+        DVec3::new(end.x, start.y + steering.preferred.y * dt, end.y).as_vec3()
+    } else if step.length_squared() == 0.0 {
+        frame.position
+    } else {
+        nav.constrain_step(frame.position, end, filter)
+            .unwrap_or(frame.position)
+    }
+}
+
+fn measured_velocity(
+    previous: &HashMap<Entity, Vec3>,
+    entity: Entity,
+    position: Vec3,
+    dt: f64,
+) -> DVec3 {
+    previous.get(&entity).map_or(DVec3::ZERO, |before| {
+        (position.as_dvec3() - before.as_dvec3()) / dt
+    })
+}
+
+fn zero_velocity(agent: &mut nara_ecs::Mut<'_, NavAgent3d>) {
+    if agent.velocity != Vec3::ZERO || agent.desired_velocity != Vec3::ZERO {
+        agent.velocity = Vec3::ZERO;
+        agent.desired_velocity = Vec3::ZERO;
+    }
+}

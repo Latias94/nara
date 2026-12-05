@@ -1,7 +1,8 @@
 //! Game audio for typed clips, ECS players, a shared mixer, and bounded music streams.
 //!
-//! Install [`AudioPlugin`] to run audio after fixed-step spatial propagation. When scheduling
-//! audio directly, install an [`AudioMixer`] with [`setup_audio`] and call
+//! Install [`AudioPlugin`] to run gameplay audio after fixed-step spatial propagation and
+//! realtime clip players during frame updates. When scheduling audio directly, install an
+//! [`AudioMixer`] with [`setup_audio`] and call
 //! [`AudioMixer::advance_mock`] before [`update_audio_players`] in headless runs. The device
 //! callback owns the playback clock when hardware is active.
 //!
@@ -14,9 +15,11 @@
 mod backend;
 mod clip;
 mod mixer;
+mod one_shot;
 mod player;
 mod plugin;
 mod source;
+mod spatial;
 mod stream;
 
 #[cfg(feature = "authoring")]
@@ -25,14 +28,22 @@ pub use clip::{
     AudioClip, AudioClipError, AudioClipLoader, AudioCodec, NAUD_HEADER_BYTES, cook_audio,
     cooked_audio_codec, validate_cooked_audio,
 };
-pub use mixer::{AudioBusId, AudioBusMeter, AudioBusSettings, AudioError, AudioMixer, AudioOutput};
+pub use mixer::{
+    AudioBus, AudioBusId, AudioBusMeter, AudioBusSettings, AudioClockMode, AudioError, AudioMixer,
+    AudioOutput, BusDucking,
+};
 pub use nara_scene::spatial::{AudioListener3d, SpatialAudio3d};
+pub use one_shot::{AudioClipBank, OneShot, OneShotOptions};
 pub use player::{
-    AudioFinished, AudioListener, AudioPlayback, AudioPlayer, AudioPosition2d, OneShot,
-    PlaybackState, SpatialAudio, setup_audio, update_audio_players,
+    AudioFinished, AudioPlayback, AudioPlayer, PlaybackState, setup_audio, update_audio_players,
 };
 pub use plugin::{AUDIO_PLUGIN_ID, AudioPlugin};
 pub use source::AudioClipSource;
+pub use spatial::{
+    AttenuationModel, AudioAttenuation, AudioCone3d, AudioListener, AudioOcclusion,
+    AudioPosition2d, SpatialAudio,
+};
 pub use stream::{
-    AudioStream, AudioStreamError, AudioStreamFormat, AudioStreamSettings, StreamPlayback,
+    AudioStream, AudioStreamError, AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback,
+    AudioStreamPlayer, AudioStreamSettings, StreamPlayback,
 };

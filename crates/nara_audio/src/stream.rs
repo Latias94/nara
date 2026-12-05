@@ -2,41 +2,40 @@ use std::{
     fmt,
     io::{self, Cursor},
     ops::Range,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
-use kira::{Decibels, PlaySoundError, Tween, sound::PlaybackState as KiraPlaybackState};
-#[cfg(not(target_arch = "wasm32"))]
-use kira::{
-    Easing,
-    sound::{
-        PlaybackPosition, Region,
-        streaming::{StreamingSoundData, StreamingSoundHandle, StreamingSoundSettings},
-    },
-};
+use kira::{PlaySoundError, PlaybackRate, Tween};
 #[cfg(not(target_family = "wasm"))]
-use std::{fs::File, path::Path};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
 use symphonia::core::io::MediaSource;
 
 use crate::{
     AudioBusId, AudioCodec, AudioError, AudioMixer, PlaybackState,
     clip::{NAUD_HEADER_BYTES, parse_cooked_header},
-    mixer::{RoutedVoice, decibels, tween, validate_volume},
+    mixer::{RoutedVoice, decibels, tween, validate_pitch, validate_volume},
 };
 
 use self::decode::{StreamDecoder, StreamInfo};
+use self::transport::StreamSoundHandle;
 
-#[cfg(any(target_arch = "wasm32", test))]
 mod cooperative;
 mod decode;
-#[cfg(target_arch = "wasm32")]
-use cooperative::{StreamSoundData, StreamSoundHandle};
 #[cfg(not(target_arch = "wasm32"))]
-type StreamSoundHandle = StreamingSoundHandle<AudioStreamError>;
+mod native;
+mod player;
+mod transport;
+
+#[cfg(target_arch = "wasm32")]
+use cooperative::StreamSoundData;
+#[cfg(not(target_arch = "wasm32"))]
+use native::StreamSoundData;
+pub(crate) use player::update_stream_players;
+pub use player::{AudioStreamPlayback, AudioStreamPlayer};
 
 /// The codec of a seekable Ogg audio stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,12 +47,12 @@ pub enum AudioStreamFormat {
 /// A reusable source of mono or stereo Ogg Vorbis or native Ogg Opus audio.
 ///
 /// Opus uses channel mapping family 0.
-/// Each playback holds a bounded PCM window. Native files read encoded data on demand. Browsers
-/// decode from shared encoded bytes on the mixer thread and retain two adjacent PCM packets for
-/// interpolation and short loops, without requiring a worker or shared memory.
+/// Each playback holds a bounded PCM window. Native streams prefetch on a decoder thread and
+/// read encoded files on demand. Browsers decode shared encoded bytes on the mixer thread and
+/// retain two adjacent PCM packets for interpolation and short loops.
 #[derive(Clone)]
 pub struct AudioStream {
-    source: StreamSource,
+    source: Arc<StreamSource>,
     info: StreamInfo,
 }
 
@@ -61,7 +60,7 @@ impl AudioStream {
     /// Opens a seekable Ogg file and reads its metadata. Playback reopens the file.
     #[cfg(not(target_family = "wasm"))]
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, AudioStreamError> {
-        Self::new(StreamSource::File(std::path::absolute(path)?.into()))
+        Self::new(StreamSource::File(std::path::absolute(path)?))
     }
 
     /// Reads metadata from encoded bytes shared by all playbacks of this stream.
@@ -98,7 +97,10 @@ impl AudioStream {
 
     fn new(source: StreamSource) -> Result<Self, AudioStreamError> {
         let info = StreamDecoder::open(source.open()?)?.info();
-        Ok(Self { source, info })
+        Ok(Self {
+            source: Arc::new(source),
+            info,
+        })
     }
 
     #[must_use]
@@ -128,10 +130,9 @@ impl fmt::Debug for AudioStream {
     }
 }
 
-#[derive(Clone)]
 enum StreamSource {
     #[cfg(not(target_family = "wasm"))]
-    File(Arc<Path>),
+    File(PathBuf),
     Bytes(EncodedBytes),
 }
 
@@ -182,20 +183,13 @@ impl Default for AudioStreamSettings {
 impl AudioStreamSettings {
     fn resolve(self, info: StreamInfo) -> Result<StreamSettings, AudioError> {
         validate_volume(self.volume)?;
-        let source_frame = |time: Duration| {
-            let nanos_per_second = 1_000_000_000;
-            usize::try_from(
-                (time.as_nanos() * u128::from(info.sample_rate) + nanos_per_second / 2)
-                    / nanos_per_second,
-            )
-        };
-        let start = source_frame(self.start_position)
-            .ok()
+        let frame = |time| usize::try_from(source_frame(time, info.sample_rate)).ok();
+        let start = frame(self.start_position)
             .filter(|&frame| frame < info.frames)
             .ok_or(AudioStreamError::InvalidStart)?;
         let loop_region = if let Some(region) = self.loop_region {
-            let from = source_frame(region.start).map_err(|_| AudioStreamError::InvalidLoop)?;
-            let to = source_frame(region.end).map_err(|_| AudioStreamError::InvalidLoop)?;
+            let from = frame(region.start).ok_or(AudioStreamError::InvalidLoop)?;
+            let to = frame(region.end).ok_or(AudioStreamError::InvalidLoop)?;
             if from >= to || start >= to || to > info.frames {
                 return Err(AudioStreamError::InvalidLoop.into());
             }
@@ -204,7 +198,9 @@ impl AudioStreamSettings {
             None
         };
         Ok(StreamSettings {
-            volume: decibels(self.volume),
+            volume: self.volume,
+            pitch: 1.0,
+            paused: false,
             start,
             loop_region,
             fade_in: Duration::ZERO,
@@ -212,28 +208,44 @@ impl AudioStreamSettings {
     }
 }
 
+fn source_frame(position: Duration, sample_rate: u32) -> u128 {
+    let nanos_per_second = 1_000_000_000;
+    (position.as_nanos() * u128::from(sample_rate) + nanos_per_second / 2) / nanos_per_second
+}
+
+/// Additional controls applied before a stream renders its first sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioStreamOptions {
+    /// Playback rate and pitch multiplier in `0.25..=4.0`.
+    pub pitch: f32,
+    /// Hold the stream at the initial position until resumed.
+    pub paused: bool,
+}
+
+impl Default for AudioStreamOptions {
+    fn default() -> Self {
+        Self {
+            pitch: 1.0,
+            paused: false,
+        }
+    }
+}
+
 struct StreamSettings {
-    volume: Decibels,
+    volume: f32,
+    pitch: f32,
+    paused: bool,
     start: usize,
     loop_region: Option<Range<usize>>,
     fade_in: Duration,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl StreamSettings {
-    fn into_kira(self) -> StreamingSoundSettings {
-        StreamingSoundSettings::new()
-            .volume(self.volume)
-            .start_position(PlaybackPosition::Samples(self.start))
-            .loop_region(self.loop_region.map(|region| {
-                Region::from(
-                    PlaybackPosition::Samples(region.start)..PlaybackPosition::Samples(region.end),
-                )
-            }))
-            .fade_in_tween((!self.fade_in.is_zero()).then(|| Tween {
-                easing: Easing::OutPowi(4),
-                ..tween(self.fade_in)
-            }))
+    fn with_options(mut self, options: AudioStreamOptions) -> Result<Self, AudioError> {
+        validate_pitch(options.pitch)?;
+        self.pitch = options.pitch;
+        self.paused = options.paused;
+        Ok(self)
     }
 }
 
@@ -247,37 +259,129 @@ pub enum AudioStreamError {
     SourceChanged,
     #[error("stream start must be before the end of the audio")]
     InvalidStart,
+    #[error("stream seek must be before the end of non-looping audio")]
+    InvalidSeek,
     #[error(
         "stream loop must contain at least one source frame, fit the audio, and end after the initial position"
     )]
     InvalidLoop,
+    #[error("could not start the audio stream decoder ({0})")]
+    DecoderThread(#[source] io::Error),
 }
 
 /// Owns playback of a stream. Dropping the handle stops it unless a stop fade is already pending.
 pub struct StreamPlayback {
     voice: RoutedVoice<StreamSoundHandle>,
-    decode_failed: Arc<AtomicBool>,
-    stopped: bool,
+    sample_rate: u32,
+    frames: usize,
+    loop_region: Option<Range<usize>>,
+    volume: f32,
+    pitch: f32,
+    paused: bool,
+    stopping: bool,
 }
 
 impl StreamPlayback {
+    /// Returns the local transport state combined with the bus and mixer pause gates.
     #[must_use]
     pub fn state(&self) -> PlaybackState {
-        if self.decode_failed.load(Ordering::Relaxed) {
-            return PlaybackState::Failed;
-        }
         match self.voice.handle.state() {
-            KiraPlaybackState::Stopped if self.stopped => PlaybackState::Stopped,
-            KiraPlaybackState::Stopped => PlaybackState::Finished,
-            _ if self.voice.is_paused() => PlaybackState::Paused,
-            _ => PlaybackState::Playing,
+            PlaybackState::Playing | PlaybackState::Paused => {
+                if self.paused || self.voice.is_paused() {
+                    PlaybackState::Paused
+                } else {
+                    PlaybackState::Playing
+                }
+            }
+            ended => ended,
         }
+    }
+
+    /// Returns the requested local pause. [`Self::state`] includes mixer and bus pauses.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Returns the target linear gain.
+    #[must_use]
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    /// Returns the target playback rate and pitch multiplier.
+    #[must_use]
+    pub fn pitch(&self) -> f32 {
+        self.pitch
     }
 
     /// Returns the last published source position, which wraps to the loop start on each repeat.
     #[must_use]
     pub fn position(&self) -> Duration {
         Duration::from_secs_f64(self.voice.handle.position())
+    }
+
+    /// Holds the source position at the next rendering boundary.
+    pub fn pause(&mut self) {
+        self.set_paused(true);
+    }
+
+    /// Releases the local pause at the next rendering boundary.
+    pub fn resume(&mut self) {
+        self.set_paused(false);
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        if !self.stopping && self.paused != paused {
+            self.paused = paused;
+            self.voice.handle.set_paused(paused);
+        }
+    }
+
+    /// Tweens to a linear gain in `0.0..=2.0` while the voice is advancing.
+    /// A zero duration applies at the next rendering boundary.
+    pub fn set_volume(&mut self, volume: f32, duration: Duration) -> Result<(), AudioError> {
+        validate_volume(volume)?;
+        self.volume = volume;
+        self.voice
+            .handle
+            .set_volume(decibels(volume), tween(duration));
+        Ok(())
+    }
+
+    /// Tweens to a playback rate and pitch multiplier in `0.25..=4.0` while advancing.
+    /// A zero duration applies at the next rendering boundary.
+    pub fn set_pitch(&mut self, pitch: f32, duration: Duration) -> Result<(), AudioError> {
+        validate_pitch(pitch)?;
+        self.pitch = pitch;
+        self.voice
+            .handle
+            .set_pitch(PlaybackRate(f64::from(pitch)), tween(duration));
+        Ok(())
+    }
+
+    /// Seeks a live voice to an absolute source position, rounded to the nearest frame.
+    /// Seeks within the intro play it again. Seeks at or beyond a loop end wrap into that loop.
+    /// A non-looping stream requires a position before the end. The renderer applies the most
+    /// recent seek at its next processing boundary, including while paused.
+    pub fn seek(&mut self, position: Duration) -> Result<(), AudioStreamError> {
+        let requested = source_frame(position, self.sample_rate);
+        let frame = if let Some(region) = self
+            .loop_region
+            .as_ref()
+            .filter(|region| requested >= region.end as u128)
+        {
+            region.start + ((requested - region.end as u128) % region.len() as u128) as usize
+        } else {
+            usize::try_from(requested)
+                .ok()
+                .filter(|&frame| frame < self.frames)
+                .ok_or(AudioStreamError::InvalidSeek)?
+        };
+        if !self.stopping {
+            self.voice.handle.seek_to(frame);
+        }
+        Ok(())
     }
 
     /// Stops playback. A nonzero fade follows the bus playback clock.
@@ -291,15 +395,21 @@ impl StreamPlayback {
     }
 
     fn stop_with(&mut self, fade: Tween) {
-        self.stopped = true;
+        self.stopping = true;
         self.voice.handle.stop(fade);
     }
 }
 
 impl Drop for StreamPlayback {
     fn drop(&mut self) {
-        if !self.stopped && self.voice.handle.state() != KiraPlaybackState::Stopped {
-            self.stop(Duration::ZERO);
+        if !self.stopping {
+            if matches!(
+                self.voice.handle.state(),
+                PlaybackState::Playing | PlaybackState::Paused
+            ) {
+                self.stop(Duration::ZERO);
+            }
+            self.voice.release();
         }
     }
 }
@@ -312,7 +422,20 @@ impl AudioMixer {
         bus: &AudioBusId,
         settings: AudioStreamSettings,
     ) -> Result<StreamPlayback, AudioError> {
-        self.start_stream(stream, bus, settings.resolve(stream.info)?)
+        self.play_stream_with_options(stream, bus, settings, AudioStreamOptions::default())
+    }
+
+    /// Starts a stream with checked initial pitch and pause controls.
+    pub fn play_stream_with_options(
+        &mut self,
+        stream: &AudioStream,
+        bus: &AudioBusId,
+        settings: AudioStreamSettings,
+        options: AudioStreamOptions,
+    ) -> Result<StreamPlayback, AudioError> {
+        let settings = settings.resolve(stream.info)?.with_options(options)?;
+        let route = self.sound_bus(bus)?;
+        start_stream(stream, bus, settings, |data| route.play(data))
     }
 
     /// Starts a mixer-owned stream on the BGM bus and fades out the previous mixer-owned stream.
@@ -325,7 +448,9 @@ impl AudioMixer {
     ) -> Result<(), AudioError> {
         let mut settings = settings.resolve(stream.info)?;
         settings.fade_in = duration;
-        let incoming = self.start_stream(stream, &AudioBusId::BGM, settings)?;
+        let id = &AudioBusId::BGM;
+        let route = self.sound_bus(id)?;
+        let incoming = start_stream(stream, id, settings, |data| route.play(data))?;
         if let Some(mut outgoing) = self.bgm.replace(incoming) {
             outgoing.stop_with(Tween {
                 easing: kira::Easing::InPowi(4),
@@ -344,33 +469,36 @@ impl AudioMixer {
     pub fn bgm_playback_mut(&mut self) -> Option<&mut StreamPlayback> {
         self.bgm.as_mut()
     }
+}
 
-    fn start_stream(
-        &mut self,
-        stream: &AudioStream,
-        id: &AudioBusId,
-        settings: StreamSettings,
-    ) -> Result<StreamPlayback, AudioError> {
-        let bus = self.sound_bus(id)?;
-        let decoder = StreamDecoder::open(stream.source.open().map_err(AudioStreamError::from)?)?;
-        if decoder.info() != stream.info {
-            return Err(AudioStreamError::SourceChanged.into());
-        }
-        let decode_failed = decoder.failure_flag();
-        #[cfg(not(target_arch = "wasm32"))]
-        let data = StreamingSoundData::from_decoder(decoder).with_settings(settings.into_kira());
-        #[cfg(target_arch = "wasm32")]
-        let data = StreamSoundData { decoder, settings };
-        let voice = bus.play(data).map_err(|error| match error {
-            PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
-            PlaySoundError::IntoSoundError(error) => error.into(),
-        })?;
-        Ok(StreamPlayback {
-            voice,
-            decode_failed,
-            stopped: false,
-        })
+fn start_stream(
+    stream: &AudioStream,
+    id: &AudioBusId,
+    settings: StreamSettings,
+    play: impl FnOnce(
+        StreamSoundData,
+    ) -> Result<RoutedVoice<StreamSoundHandle>, PlaySoundError<AudioStreamError>>,
+) -> Result<StreamPlayback, AudioError> {
+    let decoder = StreamDecoder::open(stream.source.open().map_err(AudioStreamError::from)?)?;
+    if decoder.info() != stream.info {
+        return Err(AudioStreamError::SourceChanged.into());
     }
+    let loop_region = settings.loop_region.clone();
+    let (volume, pitch, paused) = (settings.volume, settings.pitch, settings.paused);
+    let voice = play(StreamSoundData::new(decoder, settings)).map_err(|error| match error {
+        PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
+        PlaySoundError::IntoSoundError(error) => error.into(),
+    })?;
+    Ok(StreamPlayback {
+        voice,
+        sample_rate: stream.info.sample_rate,
+        frames: stream.info.frames,
+        loop_region,
+        volume,
+        pitch,
+        paused,
+        stopping: false,
+    })
 }
 
 #[cfg(test)]
