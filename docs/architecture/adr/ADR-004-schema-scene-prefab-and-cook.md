@@ -49,7 +49,9 @@ entries and 256 MiB per decoded entry. Stored LZ4 blocks are capped at 15 MiB.
 
 `NpakEntryKind::Custom(u64)` reserves bit 63 for extensions. Derive the tag from the first eight
 BLAKE3 bytes of a portable dot-separated name, read little-endian, with bit 63 set. Built-ins keep
-tags `1..=19`, and decoders reject `0` and `20..(1 << 63)`. `ProductCompression` carries the
+tags `1..=27`, and decoders reject `0` and `28..(1 << 63)`. Tags `23..=27` identify `NLOC`,
+`NTBL`, `NTML`, `NMS2`, and `NAMX` respectively. Cook does not yet admit those payloads.
+`ProductCompression` carries the
 feature-independent import hint `Auto` (0), `None` (1), `Lz4` (2), or `Zstd` (3) through `NIC1`
 and Cook. Archive rows store the codec actually used.
 
@@ -75,10 +77,10 @@ and Cook. Archive rows store the codec actually used.
 - PNG imports default to RGBA8 and can opt into mip generation. Model textures use role-specific
   filters and may use BC7, BC5, or BC4 for block-aligned base extents. Devices without BC support
   expand the cooked textures during upload.
-- Sprite material descriptors hold stable shader UUIDs and linear RGBA uniforms. Cook validates
-  `.wesl` and `.wgsl` hooks against the same 2D interface. `Shader` entries hold UTF-8 WGSL.
-  `.post.wesl` lowers to complete WGSL in `PostProcessShader` entries. Imported source modules
-  remain in the project.
+- Sprite material descriptors (`.mat2d.ron`) hold stable shader UUIDs and linear RGBA uniforms.
+  Cook validates `.2d.wesl` and `.2d.wgsl` hooks against the same 2D interface. `Shader` entries
+  hold UTF-8 WGSL. Both `.post.wesl` and `.post.wgsl` produce complete WGSL `PostProcessShader`
+  entries. Bare `.wesl` and `.wgsl` are library modules and do not produce standalone entries.
 - The asset server preloads scene products and their dependencies. At the scene update boundary,
   activation rechecks the source and resident assets before committing an additive instance or
   replacing the main scene.

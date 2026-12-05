@@ -38,6 +38,102 @@ mod targets;
 mod wesl;
 
 #[test]
+fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixes() {
+    use nara_asset::{
+        self as asset, AssetSourcePath, SuffixClassification, classify_authoring_suffix,
+    };
+
+    let registry = default_importers().unwrap();
+    let adapters = [
+        (asset::AUDIO_IMPORTER, asset::AUDIO_EXTENSIONS),
+        (asset::FONT_IMPORTER, asset::FONT_EXTENSIONS),
+        (asset::MATERIAL_IMPORTER, asset::MATERIAL_EXTENSIONS),
+        (asset::TILESET_IMPORTER, asset::TILESET_EXTENSIONS),
+        (
+            asset::SPRITE_ANIMATION_IMPORTER,
+            asset::SPRITE_ANIMATION_EXTENSIONS,
+        ),
+        (
+            asset::PROPERTY_ANIMATION_IMPORTER,
+            asset::PROPERTY_ANIMATION_EXTENSIONS,
+        ),
+        (asset::NAV_MESH_IMPORTER, asset::NAV_MESH_EXTENSIONS),
+        (asset::SHADER_IMPORTER, asset::SHADER_EXTENSIONS),
+        (asset::WESL_SHADER_IMPORTER, asset::WESL_SHADER_EXTENSIONS),
+        (
+            asset::POST_PROCESS_SHADER_IMPORTER,
+            asset::POST_PROCESS_SHADER_EXTENSIONS,
+        ),
+        (
+            asset::FRET_DOCUMENT_IMPORTER,
+            asset::FRET_DOCUMENT_EXTENSIONS,
+        ),
+        (asset::FRET_ATLAS_IMPORTER, asset::FRET_ATLAS_EXTENSIONS),
+        (asset::FRET_SHADER_IMPORTER, asset::FRET_SHADER_EXTENSIONS),
+    ];
+    assert_eq!(
+        registry.get(asset::IMAGE_IMPORTER).unwrap().extensions(),
+        &["png"]
+    );
+    for (id, suffixes) in adapters {
+        assert_eq!(registry.get(id).unwrap().extensions(), suffixes, "{id}");
+    }
+    #[cfg(feature = "baozi-importer")]
+    assert_eq!(
+        registry.get(asset::MODEL_IMPORTER).unwrap().extensions(),
+        asset::MODEL_EXTENSIONS
+    );
+
+    for (importer_id, suffixes) in adapters.into_iter().chain([
+        (asset::IMAGE_IMPORTER, asset::IMAGE_EXTENSIONS),
+        (asset::SCENE_IMPORTER, asset::SCENE_EXTENSIONS),
+        (asset::PREFAB_IMPORTER, asset::PREFAB_EXTENSIONS),
+        (asset::MODEL_IMPORTER, asset::MODEL_EXTENSIONS),
+        (asset::AUDIO_MIX_IMPORTER, asset::AUDIO_MIX_EXTENSIONS),
+        (asset::MATERIAL_3D_IMPORTER, asset::MATERIAL_3D_EXTENSIONS),
+        (asset::MESH_2D_IMPORTER, asset::MESH_2D_EXTENSIONS),
+        (
+            asset::ANIMATION_GRAPH_IMPORTER,
+            asset::ANIMATION_GRAPH_EXTENSIONS,
+        ),
+        (asset::TIMELINE_IMPORTER, asset::TIMELINE_EXTENSIONS),
+        (asset::LOCALIZATION_IMPORTER, asset::LOCALIZATION_EXTENSIONS),
+        (asset::DATA_TABLE_IMPORTER, asset::DATA_TABLE_EXTENSIONS),
+        (asset::SHADER_3D_IMPORTER, asset::SHADER_3D_EXTENSIONS),
+        (asset::SHADER_LIB_IMPORTER, asset::SHADER_LIB_EXTENSIONS),
+    ]) {
+        for &suffix in suffixes {
+            let path =
+                AssetSourcePath::new(format!("assets/sample.{}", suffix.to_ascii_uppercase()))
+                    .unwrap();
+            assert!(
+                matches!(
+                    classify_authoring_suffix(&path),
+                    Some(SuffixClassification::Importer { suffix: matched, importer, .. })
+                        if matched == suffix && importer == importer_id
+                ),
+                "{path}"
+            );
+            assert_eq!(
+                registry.match_importer_for_path(&path),
+                Some((suffix, importer_id)),
+                "{path}"
+            );
+            assert_eq!(
+                registry.importer_for_path(&path),
+                Some(importer_id),
+                "{path}"
+            );
+        }
+    }
+    for filename in ["binary.bin", "text.PO", "data.CSV"] {
+        let path = AssetSourcePath::new(filename).unwrap();
+        assert_eq!(registry.importer_for_path(&path), None, "{path}");
+    }
+    assert!(registry.get(asset::SHADER_LIB_IMPORTER).is_none());
+}
+
+#[test]
 fn cook_supplies_uuid_source_to_uncached_path_independent_importers() {
     use nara_asset::{AssetImporter, ImportContext, ImportError, ImportedBundle};
 
@@ -783,7 +879,7 @@ fn animation_assets_follow_scene_dependencies_and_revalidate_warm_cooks() {
     let tracks: AssetId = "0193a100-1111-7000-8000-000000000024".parse().unwrap();
     for (name, id, importer, source) in [
         (
-            "actor.sanim.ron",
+            "actor.flipbook.ron",
             frames,
             "nara.sprite-animation",
             r#"(clips: [(name: "idle", mode: once, frames: [(min: (0.0, 0.0), size: (1.0, 1.0), duration_nanos: 100000000)])])"#,
@@ -863,7 +959,7 @@ fn animation_assets_follow_scene_dependencies_and_revalidate_warm_cooks() {
         })
         .unwrap();
     scene.write(&scene_path).unwrap();
-    let frames_path = root.join("actor.sanim.ron");
+    let frames_path = root.join("actor.flipbook.ron");
     let frames_source = fs::read_to_string(&frames_path).unwrap();
     fs::write(&frames_path, frames_source.replace("\"idle\"", "\"run\"")).unwrap();
     assert_rejected(r#"unknown clip "idle""#);
@@ -1008,10 +1104,10 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
     let root = temp.path().join("assets");
     fs::rename(root.join("pixel.png"), root.join("renamed.png")).unwrap();
     fs::rename(root.join("pixel.png.meta"), root.join("renamed.png.meta")).unwrap();
-    fs::rename(root.join("effect.wgsl"), root.join("renamed.wgsl")).unwrap();
+    fs::rename(root.join("effect.2d.wgsl"), root.join("renamed.2d.wgsl")).unwrap();
     fs::rename(
-        root.join("effect.wgsl.meta"),
-        root.join("renamed.wgsl.meta"),
+        root.join("effect.2d.wgsl.meta"),
+        root.join("renamed.2d.wgsl.meta"),
     )
     .unwrap();
     let moved = cook();
@@ -1028,7 +1124,7 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
     let edited_bytes = fs::read(&edited.archive).unwrap();
     assert_ne!(first_bytes, edited_bytes);
 
-    fs::write(root.join("renamed.wgsl"), "invalid WGSL").unwrap();
+    fs::write(root.join("renamed.2d.wgsl"), "invalid WGSL").unwrap();
     let error = cook_project(temp.path(), ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
     assert!(matches!(error, DeliveryError::Asset { id, .. } if id == SHADER.parse().unwrap()));
     assert_eq!(edited_bytes, fs::read(&edited.archive).unwrap());
@@ -1481,7 +1577,7 @@ Scene(version: 1, id: "0513a100-1111-7000-8000-000000000001",
     );
     put("node.prefab.ron", PREFAB, "nara.prefab", format!(r#"
 Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000003",
-    assets: {{"pixel": (id: "{PNG}", hint: "pixel.png"), "paint": (id: "{MATERIAL}", hint: "effect.material.ron")}},
+    assets: {{"pixel": (id: "{PNG}", hint: "pixel.png"), "paint": (id: "{MATERIAL}", hint: "effect.mat2d.ron")}},
     entities: [(id: "0513a100-1111-7000-8000-000000000004", name: "Sprite",
         components: {{"nara.SpriteSource": (size: (12.0, 8.0), image: "@pixel", material: "@paint")}})])"#).as_bytes());
     put(
@@ -1491,13 +1587,13 @@ Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000003",
         include_bytes!("../../../../../reference-game/assets/power-cell.png"),
     );
     put(
-        "effect.material.ron",
+        "effect.mat2d.ron",
         MATERIAL,
         "nara.material",
         format!(r#"SpriteMaterial(shader: "{SHADER}")"#).as_bytes(),
     );
     put(
-        "effect.wgsl",
+        "effect.2d.wgsl",
         SHADER,
         "nara.shader",
         VALID_SHADER.as_bytes(),

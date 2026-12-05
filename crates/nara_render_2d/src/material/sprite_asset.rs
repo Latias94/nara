@@ -46,6 +46,7 @@ impl SpriteMaterialAsset {
     }
 
     #[cfg(feature = "material-authoring")]
+    /// Parses an authored `.mat2d.ron` descriptor referencing a `.2d.wesl` or `.2d.wgsl` shader.
     pub fn from_ron(source: &str) -> Result<Self, SpriteMaterialAssetError> {
         if source.len() > MAX_SOURCE_LEN {
             return Err(SpriteMaterialAssetError::SourceTooLarge);

@@ -7,7 +7,7 @@ use super::{Material2dBinding, SpriteMaterialAsset, SpriteMaterialAssetError};
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpriteMaterialBindingAsset(pub Material2dBinding);
 
-/// Loads an NSMT or source sprite material and reads its shader from the same runtime source.
+/// Loads an NSMT or `.mat2d.ron` sprite material and resolves its shader in the same runtime source.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpriteMaterialLoader;
 

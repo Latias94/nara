@@ -743,10 +743,41 @@ fn project_source_rejects_unmapped_importers_when_a_kind_is_expected() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("assets");
     fs::create_dir(&root).unwrap();
-    for (id, name, importer) in [
+    let unmapped = [
         (MAIN, "example.prefab.ron", "nara.prefab"),
         (DEPENDENCY, "example.txt", "custom.example"),
-    ] {
+        (
+            "0193a100-1111-7000-8000-000000000041",
+            "hook.2d.wesl",
+            "nara.shader-wesl",
+        ),
+        (
+            "0193a100-1111-7000-8000-000000000042",
+            "filter.post.wgsl",
+            "nara.post-process-shader",
+        ),
+        (
+            "0193a100-1111-7000-8000-000000000043",
+            "shared.wesl",
+            "nara.shader-lib",
+        ),
+        (
+            "0193a100-1111-7000-8000-000000000044",
+            "hud.fret",
+            "nara.fret",
+        ),
+        (
+            "0193a100-1111-7000-8000-000000000045",
+            "map.nav.ron",
+            "nara.nav-mesh",
+        ),
+        (
+            "0193a100-1111-7000-8000-000000000046",
+            "model.glb",
+            "nara.baozi",
+        ),
+    ];
+    for (id, name, importer) in unmapped {
         fs::write(root.join(name), b"example").unwrap();
         fs::write(
             root.join(format!("{name}.meta")),
@@ -756,7 +787,9 @@ fn project_source_rejects_unmapped_importers_when_a_kind_is_expected() {
     }
     let source = RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap();
     let (mut app, hits) = app(source.clone());
-    for id in [MAIN, DEPENDENCY].map(|id| id.parse::<AssetId>().unwrap()) {
+    for (id, _, _) in unmapped {
+        let id = id.parse::<AssetId>().unwrap();
+        assert_eq!(source.backend().kind(id).unwrap(), None);
         assert_eq!(source.backend().read_asset(id, None).unwrap(), b"example");
         assert!(
             source

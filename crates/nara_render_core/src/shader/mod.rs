@@ -37,13 +37,13 @@ pub use self::post_process::PostProcessShaderLoader;
 pub use self::post_process::{
     PostProcessShaderAsset, PostProcessShaderError, validate_post_process_wgsl,
 };
-#[cfg(all(feature = "material", feature = "shader-wesl"))]
-pub use self::wesl::compile_post_process_wesl;
 #[cfg(feature = "shader-wesl")]
 pub use self::wesl::{
-    LoweredWesl, WeslError, WeslSource, compile_wesl, lower_wesl, validate_shader_wgsl,
-    wesl_library_fingerprint,
+    LoweredWesl, WeslError, WeslSource, compile_wesl, lower_wesl, lower_wesl_modules,
+    validate_shader_wgsl, wesl_library_fingerprint,
 };
+#[cfg(all(feature = "material", feature = "shader-wesl"))]
+pub use self::wesl::{compile_post_process_wesl, compile_post_process_wesl_modules};
 #[cfg(feature = "shader-wesl")]
 pub use self::wgsl::{parse_wgsl, validate_wgsl};
 

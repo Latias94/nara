@@ -87,7 +87,7 @@ fn material_color(input: MaterialInput) -> vec3f {
 pub fn build_reactor_material(
     params: &ReactorMaterialParams,
 ) -> Result<Material3d, Box<dyn Error>> {
-    let source = WeslSource::new("materials/reactor_core.wesl", REACTOR_MATERIAL_WESL);
+    let source = WeslSource::new("materials/reactor_core.3d.wesl", REACTOR_MATERIAL_WESL);
     let material = Material3d::from_wesl_parameters(source, params, |path, _limit| {
         if path == "materials/palette.wesl" {
             Ok(REACTOR_PALETTE_WESL.to_owned())

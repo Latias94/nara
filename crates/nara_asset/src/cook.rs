@@ -14,13 +14,15 @@ pub use cache::{
 };
 
 use crate::{
-    AssetMeta, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
+    AssetMeta, IMAGE_IMPORTER, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
     image::{MAX_PNG_BYTES, decode_png_source},
-    meta::IMAGE_IMPORTER,
 };
 
 /// Version of the PNG-to-NIMG importer, for cache keys.
 pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.png-rgba8.v1";
+
+const PNG_EXTENSIONS: &[&str] = &["png"];
+const KTX2_IDENTIFIER: &[u8; 12] = b"\xabKTX 20\xbb\r\n\x1a\n";
 
 /// Returns the native import target shared by host Cook and development mounts.
 #[must_use]
@@ -41,13 +43,20 @@ pub fn host_import_target() -> String {
     )
 }
 
-/// Registers the built-in PNG-to-NIMG importer.
+/// Registers the built-in PNG image importer. Leaves `.ktx2` unregistered so projects can install
+/// a dedicated KTX2 decoder until native KTX2 transcoding lands.
 pub fn register_png_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
-    importers.register_limited_path_independent_adapter(
+    importers.register_limited_path_independent_adapter_with_extensions(
         IMAGE_IMPORTER,
         IMAGE_IMPORTER_VERSION,
         MAX_PNG_BYTES,
+        PNG_EXTENSIONS,
         |bytes, context| {
+            if bytes.starts_with(KTX2_IDENTIFIER) {
+                return Err(ImportError::adapter(
+                    "KTX2 image decoding is not supported by the built-in PNG importer yet; register a custom KTX2 importer or convert to PNG",
+                ));
+            }
             let cooked = cook_png(bytes, context.meta()).map_err(ImportError::adapter)?;
             Ok(ImportedBundle::primary_only(
                 context.source_id(),

@@ -668,26 +668,8 @@ impl crate::runtime::ProjectImport {
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 impl ProjectBackend {
     fn source_kind(&self, id: AssetId) -> Option<NpakEntryKind> {
-        use crate::meta::{
-            AUDIO_IMPORTER, FONT_IMPORTER, IMAGE_IMPORTER, MATERIAL_IMPORTER,
-            PROPERTY_ANIMATION_IMPORTER, RAW_IMPORTER, SCENE_IMPORTER, SHADER_IMPORTER,
-            SPRITE_ANIMATION_IMPORTER, TILESET_IMPORTER,
-        };
-
         let record = self.database.record_for_stable_id(id.into())?;
-        match record.meta()?.importer() {
-            AUDIO_IMPORTER => Some(NpakEntryKind::Audio),
-            FONT_IMPORTER => Some(NpakEntryKind::Font),
-            IMAGE_IMPORTER => Some(NpakEntryKind::Image),
-            MATERIAL_IMPORTER => Some(NpakEntryKind::Material),
-            RAW_IMPORTER => Some(NpakEntryKind::Raw),
-            SCENE_IMPORTER => Some(NpakEntryKind::Scene),
-            SHADER_IMPORTER => Some(NpakEntryKind::Shader),
-            TILESET_IMPORTER => Some(NpakEntryKind::TileSet),
-            SPRITE_ANIMATION_IMPORTER => Some(NpakEntryKind::SpriteAnimation),
-            PROPERTY_ANIMATION_IMPORTER => Some(NpakEntryKind::PropertyAnimation),
-            _ => None,
-        }
+        crate::builtin_importer_primary_kind(record.meta()?.importer())
     }
 
     fn validate_primary_kind(

@@ -1,6 +1,7 @@
 //! Typed asset handles and stores, code-first loading, and authored asset references.
 
 mod assets;
+mod classification;
 #[cfg(feature = "cook")]
 pub mod cook;
 #[cfg(feature = "cooked")]
@@ -43,6 +44,7 @@ use std::{
 };
 
 pub use assets::{Asset, AssetSlotRevision, Assets, Handle, allocate_anonymous_handle};
+pub use classification::*;
 pub use database::{
     AssetDatabaseError, AssetRecord, AssetReferenceResolver, AssetSourceKind, ProjectAssetDatabase,
 };
@@ -60,13 +62,8 @@ pub use load_state::{
     AssetEvent, AssetEventKind, AssetEvents, AssetState, AssetStateError, AssetStates,
     AssetVersion, LoadState,
 };
-#[cfg(all(feature = "authoring", any(unix, windows)))]
-pub use meta::RAW_IMPORTER;
 #[cfg(feature = "authoring")]
-pub use meta::{
-    AUDIO_IMPORTER, AssetMeta, AssetMetaError, MODEL_IMPORTER, PREFAB_IMPORTER, SCENE_IMPORTER,
-};
-pub use model::MODEL_EXTENSIONS;
+pub use meta::{AssetMeta, AssetMetaError};
 pub use nara_core::source::{
     AssetPathError, AssetSourcePath, StableAssetId, StableAssetIdError,
     StableAssetIdGenerationError,

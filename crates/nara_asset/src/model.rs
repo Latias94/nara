@@ -38,8 +38,7 @@ pub use runtime_loader::{
 };
 pub use skeleton::{MAX_SKELETON_JOINTS, SkeletonAsset, SkeletonAssetError, SkeletonJoint};
 
-/// Filename extensions recognized by the built-in model importer.
-pub const MODEL_EXTENSIONS: &[&str] = &["glb", "gltf", "obj", "ply", "stl"];
+pub use crate::MODEL_EXTENSIONS;
 
 /// Tests a filename extension, without a leading dot, case-insensitively.
 #[must_use]

@@ -538,9 +538,9 @@ mod tests {
             ("power-cell.png", "cell.png"),
             ("cell-breathe.anim.ron", "cell-motion.anim.ron"),
             ("courier.png", "pilot.png"),
-            ("courier.sanim.ron", "pilot.sanim.ron"),
-            ("gate.material.ron", "gate.material.ron"),
-            ("gate.wgsl", "gate.wgsl"),
+            ("courier.flipbook.ron", "pilot.flipbook.ron"),
+            ("gate.mat2d.ron", "gate.mat2d.ron"),
+            ("gate.2d.wgsl", "gate.2d.wgsl"),
         ] {
             for suffix in ["", ".meta"] {
                 fs::copy(

@@ -2,6 +2,7 @@ use std::sync::LazyLock;
 
 use nara_asset::{
     AssetImporter, ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
+    WESL_SHADER_EXTENSIONS, WESL_SHADER_IMPORTER,
 };
 use nara_render_core::shader::{
     lower_project_wesl, register_post_process_wesl_importer, wesl_library_fingerprint,
@@ -9,7 +10,7 @@ use nara_render_core::shader::{
 
 use super::SpriteMaterialAsset;
 
-/// Registers the WESL sprite hook and full post-process shader importers.
+/// Registers the `.2d.wesl` sprite hook and full post-process shader importers.
 /// Imported modules are scoped to the asset root and the products contain plain WGSL.
 /// Sidecar settings may be `()` or a record such as `(features: {"FLAG": true})`.
 pub fn register_wesl_importers(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
@@ -24,17 +25,17 @@ struct SpriteWeslImporter;
 
 impl AssetImporter for SpriteWeslImporter {
     fn id(&self) -> &str {
-        "nara.shader-wesl"
+        WESL_SHADER_IMPORTER
     }
 
     fn version(&self) -> &str {
         static SPRITE: LazyLock<String> =
-            LazyLock::new(|| format!("nara.wesl.wgsl.v1.{}", wesl_library_fingerprint()));
+            LazyLock::new(|| format!("nara.wesl.wgsl.v2.{}", wesl_library_fingerprint()));
         &SPRITE
     }
 
     fn extensions(&self) -> &[&str] {
-        &["wesl"]
+        WESL_SHADER_EXTENSIONS
     }
 
     fn source_limit(&self) -> usize {

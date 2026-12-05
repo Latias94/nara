@@ -12,8 +12,10 @@ use fret_data::asset::{
 use fret_data::atlas::ResourceMap;
 use fret_render::Rect;
 use nara_asset::{
-    AssetImporter, AssetProductRef, AssetSourcePath, ImportContext, ImportDependencyIo,
-    ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
+    AssetImporter, AssetProductRef, AssetSourcePath, FRET_ATLAS_EXTENSIONS, FRET_ATLAS_IMPORTER,
+    FRET_DOCUMENT_EXTENSIONS, FRET_DOCUMENT_IMPORTER, ImportContext, ImportDependencyIo,
+    ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind, SuffixClassification,
+    classify_authoring_suffix,
     fret::{
         FretAssetLink, FretAtlasAsset, FretAtlasPage, FretAtlasSprite, FretDocumentAsset,
         MAX_FRET_DOCUMENT_BYTES, MAX_FRET_DOCUMENT_FILES, MAX_FRET_PRODUCT_BYTES,
@@ -38,17 +40,17 @@ struct DocumentImporter;
 
 impl AssetImporter for DocumentImporter {
     fn id(&self) -> &str {
-        "nara.fret"
+        FRET_DOCUMENT_IMPORTER
     }
 
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> =
-            LazyLock::new(|| format!("nara.fret.v1.5a5e2fbf.{}", crate::kit::fingerprint()));
+            LazyLock::new(|| format!("nara.fret.v2.5a5e2fbf.{}", crate::kit::fingerprint()));
         VERSION.as_str()
     }
 
     fn extensions(&self) -> &[&str] {
-        &["fret"]
+        FRET_DOCUMENT_EXTENSIONS
     }
 
     fn source_limit(&self) -> usize {
@@ -174,40 +176,39 @@ fn ready(bytes: &Arc<[u8]>) -> AssetStatus {
 }
 
 fn referenced_kind(uri: &str) -> Result<Option<NpakEntryKind>, ImportError> {
-    let name = uri.rsplit('/').next().unwrap_or(uri).to_ascii_lowercase();
-    if name.ends_with(".atlas.json") {
-        return Ok(Some(NpakEntryKind::FretAtlas));
-    }
-    if name.ends_with(".ui.wgsl") || name.ends_with(".ui.wesl") {
-        return Ok(Some(NpakEntryKind::FretShader));
-    }
-    let Some((_, suffix)) = name.rsplit_once('.') else {
+    if !uri.rsplit('/').next().unwrap_or(uri).contains('.') {
         return Ok(None);
-    };
-    let kind = match suffix {
-        "png" => NpakEntryKind::Image,
-        "ttf" | "otf" | "ttc" => NpakEntryKind::Font,
-        "wav" | "ogg" => NpakEntryKind::Audio,
-        _ => {
-            return Err(ImportError::adapter(format!(
-                "unsupported Fret resource '{uri}'"
-            )));
-        }
-    };
-    Ok(Some(kind))
+    }
+    let path = AssetSourcePath::new(uri).map_err(ImportError::adapter)?;
+    match classify_authoring_suffix(&path) {
+        Some(SuffixClassification::Importer {
+            primary_kind:
+                Some(
+                    kind @ (NpakEntryKind::FretAtlas
+                    | NpakEntryKind::FretShader
+                    | NpakEntryKind::Image
+                    | NpakEntryKind::Font
+                    | NpakEntryKind::Audio),
+                ),
+            ..
+        }) => Ok(Some(kind)),
+        _ => Err(ImportError::adapter(format!(
+            "unsupported Fret resource '{uri}'"
+        ))),
+    }
 }
 
 struct AtlasImporter;
 
 impl AssetImporter for AtlasImporter {
     fn id(&self) -> &str {
-        "nara.fret-atlas"
+        FRET_ATLAS_IMPORTER
     }
     fn version(&self) -> &str {
         "nara.fret-atlas.v1"
     }
     fn extensions(&self) -> &[&str] {
-        &["atlas.json"]
+        FRET_ATLAS_EXTENSIONS
     }
     fn source_limit(&self) -> usize {
         MAX_FRET_DOCUMENT_BYTES

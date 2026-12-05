@@ -6,7 +6,8 @@ use std::{
 use nara_app::{App, RuntimeInstance};
 use nara_asset::{
     AssetAppExt, AssetEventKind, AssetEvents, AssetHandleId, AssetPlugin, Assets,
-    RuntimeAssetSource, load_asset_sync, watch::ProjectImportWatchPlugin,
+    POST_PROCESS_SHADER_IMPORTER, RuntimeAssetSource, SHADER_LIB_IMPORTER, load_asset_sync,
+    watch::ProjectImportWatchPlugin,
 };
 use nara_core::Color;
 use nara_render_core::{
@@ -68,8 +69,8 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
     fs::write(&entry, ENTRY).unwrap();
     fs::write(&tuning, RED).unwrap();
     for (file, id, importer) in [
-        ("filter.post.wesl", SHADER, "nara.post-process-shader"),
-        ("tuning.wesl", TUNING, "nara.shader-wesl"),
+        ("filter.post.wesl", SHADER, POST_PROCESS_SHADER_IMPORTER),
+        ("tuning.wesl", TUNING, SHADER_LIB_IMPORTER),
     ] {
         fs::write(
             assets.join(format!("{file}.meta")),

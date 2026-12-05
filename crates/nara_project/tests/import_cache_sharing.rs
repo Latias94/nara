@@ -78,7 +78,7 @@ fn fixture() -> tempfile::TempDir {
     for (path, id, importer, settings) in [
         ("power-cell.png", PNG, "nara.image", "(mipmaps: true)"),
         ("effect.post.wesl", SHADER, "nara.post-process-shader", "()"),
-        ("tuning.wesl", MODULE, "nara.shader-wesl", "()"),
+        ("tuning.wesl", MODULE, nara_asset::SHADER_LIB_IMPORTER, "()"),
     ] {
         fs::write(
             assets.join(format!("{path}.meta")),
@@ -107,6 +107,9 @@ impl AssetImporter for CountedImporter {
     }
     fn version(&self) -> &str {
         self.adapter().version()
+    }
+    fn extensions(&self) -> &[&str] {
+        self.adapter().extensions()
     }
     fn uses_source_path(&self) -> bool {
         self.adapter().uses_source_path()

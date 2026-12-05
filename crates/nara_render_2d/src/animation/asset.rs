@@ -10,7 +10,7 @@ use super::{
 };
 use crate::sprite::TextureRegion;
 
-/// Maximum byte length of a `.sanim.ron` document.
+/// Maximum byte length of a `.flipbook.ron` document.
 pub const MAX_SPRITE_ANIMATION_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Validates a scene entity's clip reference against its loaded or staged animation set.
@@ -235,7 +235,7 @@ pub enum SpriteAnimationAssetError {
     Allocation(#[from] TryReserveError),
 }
 
-/// Loads an NSAN sprite animation or an authored `.sanim.ron` document.
+/// Loads an NSAN sprite animation or an authored `.flipbook.ron` document.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpriteAnimationLoader;
 

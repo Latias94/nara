@@ -3,40 +3,12 @@ use std::{error::Error, fmt};
 use ron::{error::SpannedError, value::RawValue};
 use serde::{Deserialize, Serialize};
 
-use crate::{AssetSourceKind, StableAssetId};
+use crate::{
+    AUDIO_IMPORTER, AssetSourceKind, FONT_IMPORTER, IMAGE_IMPORTER, PREFAB_IMPORTER,
+    SCENE_IMPORTER, StableAssetId,
+};
 
 pub(crate) const MAX_META_BYTES: usize = 64 * 1024;
-
-pub(crate) const IMAGE_IMPORTER: &str = "nara.image";
-pub const AUDIO_IMPORTER: &str = "nara.audio";
-pub(crate) const FONT_IMPORTER: &str = "nara.font";
-pub const SCENE_IMPORTER: &str = "nara.scene";
-pub const PREFAB_IMPORTER: &str = "nara.prefab";
-pub const MODEL_IMPORTER: &str = "nara.baozi";
-#[cfg(any(unix, windows))]
-pub(crate) const MATERIAL_IMPORTER: &str = "nara.material";
-#[cfg(any(unix, windows))]
-pub(crate) const TILESET_IMPORTER: &str = "nara.tileset";
-#[cfg(any(unix, windows))]
-pub(crate) const SPRITE_ANIMATION_IMPORTER: &str = "nara.sprite-animation";
-#[cfg(any(unix, windows))]
-pub(crate) const PROPERTY_ANIMATION_IMPORTER: &str = "nara.property-animation";
-#[cfg(any(unix, windows))]
-pub(crate) const NAV_MESH_IMPORTER: &str = "nara.nav-mesh";
-#[cfg(any(unix, windows))]
-pub(crate) const SHADER_IMPORTER: &str = "nara.shader";
-#[cfg(any(unix, windows))]
-pub(crate) const WESL_SHADER_IMPORTER: &str = "nara.shader-wesl";
-#[cfg(any(unix, windows))]
-pub(crate) const POST_PROCESS_SHADER_IMPORTER: &str = "nara.post-process-shader";
-#[cfg(any(unix, windows))]
-pub(crate) const FRET_DOCUMENT_IMPORTER: &str = "nara.fret";
-#[cfg(any(unix, windows))]
-pub(crate) const FRET_ATLAS_IMPORTER: &str = "nara.fret-atlas";
-#[cfg(any(unix, windows))]
-pub(crate) const FRET_SHADER_IMPORTER: &str = "nara.fret-shader";
-#[cfg(any(unix, windows))]
-pub const RAW_IMPORTER: &str = "nara.raw";
 
 /// The stable identity and importer settings stored in a source file's `.meta` sidecar.
 #[derive(Debug, Clone, PartialEq, Eq)]

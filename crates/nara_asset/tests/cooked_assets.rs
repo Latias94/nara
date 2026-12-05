@@ -156,10 +156,15 @@ fn archive_matches_the_fixed_wire_and_sorts_payloads_by_product_key_bytes() {
 }
 
 #[test]
-fn archive_round_trips_custom_kinds_and_rejects_reserved_tags() {
+fn archive_round_trips_allocated_kinds_and_rejects_reserved_tags() {
     let reference = product(9, 1);
     let bytes = b"cooked dialogue";
     for kind in [
+        NpakEntryKind::LocalizationCatalog,
+        NpakEntryKind::DataTable,
+        NpakEntryKind::Timeline,
+        NpakEntryKind::Mesh2d,
+        NpakEntryKind::AudioMix,
         NpakEntryKind::custom("vendor.dialogue.v1").unwrap(),
         NpakEntryKind::Custom(CUSTOM_TAG_BIT | 1),
     ] {
@@ -183,7 +188,7 @@ fn archive_round_trips_custom_kinds_and_rejects_reserved_tags() {
             &encoded[kind_offset..kind_offset + 8],
             &kind.to_wire().to_le_bytes()
         );
-        for tag in [0u64, 23, 100] {
+        for tag in [0u64, 28, 100, CUSTOM_TAG_BIT - 1] {
             encoded[kind_offset..kind_offset + 8].copy_from_slice(&tag.to_le_bytes());
             assert!(matches!(
                 NpakArchive::from_bytes(encoded.as_slice()),

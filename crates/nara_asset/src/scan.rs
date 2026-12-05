@@ -13,14 +13,7 @@ use nara_core::{
 
 use crate::{
     AssetDatabaseError, AssetMeta, AssetMetaError, AssetRecord, AssetSourcePath, ImporterRegistry,
-    ProjectAssetDatabase, StableAssetId,
-    meta::{
-        FRET_ATLAS_IMPORTER, FRET_DOCUMENT_IMPORTER, FRET_SHADER_IMPORTER, IMAGE_IMPORTER,
-        MATERIAL_IMPORTER, MODEL_IMPORTER, NAV_MESH_IMPORTER, POST_PROCESS_SHADER_IMPORTER,
-        PREFAB_IMPORTER, PROPERTY_ANIMATION_IMPORTER, RAW_IMPORTER, SCENE_IMPORTER,
-        SHADER_IMPORTER, SPRITE_ANIMATION_IMPORTER, TILESET_IMPORTER, WESL_SHADER_IMPORTER,
-    },
-    model::is_model_extension,
+    ProjectAssetDatabase, RAW_IMPORTER, StableAssetId, SuffixClassification,
     source::{ReadMetaError, read_meta},
 };
 
@@ -47,6 +40,14 @@ pub enum AssetScanError {
     InvalidEntry { path: PathBuf, reason: &'static str },
     #[error("asset '{path}' is missing its '.meta' sidecar")]
     MissingSidecar { path: AssetSourcePath },
+    #[error(
+        "asset '{path}' has an ambiguous '.{suffix}' suffix: {reason}. Declare an importer in its '.meta' sidecar or register a matching suffix"
+    )]
+    AmbiguousImporter {
+        path: AssetSourcePath,
+        suffix: &'static str,
+        reason: &'static str,
+    },
     #[error("asset sidecar '{path}' has no matching regular source file with the same spelling")]
     OrphanSidecar { path: AssetSourcePath },
     #[error("invalid asset sidecar '{path}': {source}")]
@@ -93,9 +94,8 @@ impl ProjectAssetDatabase {
         Self::scan_with_importers(project_root, roots, mode, &ImporterRegistry::default())
     }
 
-    /// Scans a project using registered filename suffixes to choose importers for new sidecars.
-    /// Existing sidecars keep their declared importer. Unregistered suffixes use the built-in
-    /// discovery defaults.
+    /// Scans a project using the most specific registered or built-in suffix for new sidecars.
+    /// Registrations win ties. Existing sidecars keep their declared importer.
     pub fn scan_with_importers(
         project_root: impl AsRef<Path>,
         roots: &[AssetSourcePath],
@@ -120,13 +120,31 @@ impl ProjectAssetDatabase {
             }
         }
 
-        for (path, sidecar) in missing {
-            if mode == AssetScanMode::ReadOnly {
-                return Err(AssetScanError::MissingSidecar { path });
-            }
-            let importer = importers
-                .importer_for_path(&path)
-                .unwrap_or_else(|| default_importer(&path));
+        if mode == AssetScanMode::ReadOnly {
+            return match missing.into_iter().next() {
+                Some((path, _)) => Err(AssetScanError::MissingSidecar { path }),
+                None => Ok(database),
+            };
+        }
+
+        let discoveries = missing
+            .into_iter()
+            .map(|(path, sidecar)| {
+                let importer = match importers.classify_for_discovery(&path) {
+                    Some(SuffixClassification::Importer { importer, .. }) => importer,
+                    Some(SuffixClassification::RequiresExplicitMeta { suffix, reason }) => {
+                        return Err(AssetScanError::AmbiguousImporter {
+                            path,
+                            suffix,
+                            reason,
+                        });
+                    }
+                    None => RAW_IMPORTER,
+                };
+                Ok((path, sidecar, importer))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (path, sidecar, importer) in discoveries {
             discover_sidecar(&source, &mut database, path, &sidecar, importer)?;
         }
         Ok(database)
@@ -446,50 +464,6 @@ fn read_sidecar(source: &DirAssetSource, path: &VfsPath) -> Result<AssetMeta, As
     })
 }
 
-fn default_importer(path: &AssetSourcePath) -> &'static str {
-    let name = path.as_str().to_ascii_lowercase();
-    if name.ends_with(".png") {
-        IMAGE_IMPORTER
-    } else if name.ends_with(".ogg") || name.ends_with(".wav") {
-        crate::meta::AUDIO_IMPORTER
-    } else if name.ends_with(".ttf") || name.ends_with(".otf") || name.ends_with(".ttc") {
-        crate::meta::FONT_IMPORTER
-    } else if name.ends_with(".scene.ron") {
-        SCENE_IMPORTER
-    } else if name.ends_with(".prefab.ron") {
-        PREFAB_IMPORTER
-    } else if name.ends_with(".material.ron") {
-        MATERIAL_IMPORTER
-    } else if name.ends_with(".tileset.ron") {
-        TILESET_IMPORTER
-    } else if name.ends_with(".sanim.ron") {
-        SPRITE_ANIMATION_IMPORTER
-    } else if name.ends_with(".anim.ron") {
-        PROPERTY_ANIMATION_IMPORTER
-    } else if name.ends_with(".nav.ron") {
-        NAV_MESH_IMPORTER
-    } else if name.ends_with(".fret") {
-        FRET_DOCUMENT_IMPORTER
-    } else if name.ends_with(".atlas.json") {
-        FRET_ATLAS_IMPORTER
-    } else if name.ends_with(".ui.wgsl") || name.ends_with(".ui.wesl") {
-        FRET_SHADER_IMPORTER
-    } else if name.ends_with(".wgsl") {
-        SHADER_IMPORTER
-    } else if name.ends_with(".post.wesl") {
-        POST_PROCESS_SHADER_IMPORTER
-    } else if name.ends_with(".wesl") {
-        WESL_SHADER_IMPORTER
-    } else if name
-        .rsplit_once('.')
-        .is_some_and(|(_, extension)| is_model_extension(extension))
-    {
-        MODEL_IMPORTER
-    } else {
-        RAW_IMPORTER
-    }
-}
-
 fn is_sidecar(path: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("meta"))
@@ -574,6 +548,7 @@ pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::IMAGE_IMPORTER;
 
     #[test]
     fn a_discovery_race_adopts_the_winner_and_cleans_up_its_own_temporary_file() {

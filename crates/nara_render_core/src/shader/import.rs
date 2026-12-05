@@ -2,14 +2,15 @@ use std::{collections::BTreeMap, io, str, sync::LazyLock};
 
 use nara_asset::{
     AssetImporter, ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
+    POST_PROCESS_SHADER_EXTENSIONS, POST_PROCESS_SHADER_IMPORTER, SHADER_LIB_EXTENSIONS,
 };
 
 use super::{
-    LoweredWesl, MAX_SHADER_SOURCE_BYTES, WeslError, WeslSource, compile_post_process_wesl,
-    lower_wesl, wesl_library_fingerprint,
+    LoweredWesl, MAX_SHADER_SOURCE_BYTES, WeslError, WeslSource, compile_post_process_wesl_modules,
+    lower_wesl_modules, validate_post_process_wgsl, wesl_library_fingerprint,
 };
 
-/// Registers a `.post.wesl` importer for Cook and development project mounts.
+/// Registers the `.post.wesl` and `.post.wgsl` importer for Cook and development project mounts.
 /// The product contains a complete WGSL post-process module with a validated binding layout.
 pub fn register_post_process_wesl_importer(
     importers: &mut ImporterRegistry,
@@ -21,17 +22,17 @@ struct PostProcessWeslImporter;
 
 impl AssetImporter for PostProcessWeslImporter {
     fn id(&self) -> &str {
-        "nara.post-process-shader"
+        POST_PROCESS_SHADER_IMPORTER
     }
 
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> =
-            LazyLock::new(|| format!("nara.wesl.wgsl.v1.{}", wesl_library_fingerprint()));
+            LazyLock::new(|| format!("nara.post-process.wgsl.v2.{}", wesl_library_fingerprint()));
         &VERSION
     }
 
     fn extensions(&self) -> &[&str] {
-        &["post.wesl"]
+        POST_PROCESS_SHADER_EXTENSIONS
     }
 
     fn source_limit(&self) -> usize {
@@ -43,13 +44,28 @@ impl AssetImporter for PostProcessWeslImporter {
         bytes: &[u8],
         context: &ImportContext<'_>,
     ) -> Result<ImportedBundle, ImportError> {
-        let wgsl = compile_project_wesl(bytes, context, |source, reader| {
-            compile_post_process_wesl(source, reader)
-        })?;
+        let wgsl = if context
+            .source_path()
+            .and_then(|path| path.as_str().rsplit_once('.'))
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("wgsl"))
+        {
+            let text = str::from_utf8(bytes).map_err(ImportError::adapter)?;
+            context
+                .meta()
+                .settings::<()>()
+                .map_err(ImportError::adapter)?;
+            validate_post_process_wgsl(text).map_err(ImportError::adapter)?;
+            bytes.to_vec()
+        } else {
+            compile_project_wesl(bytes, context, |source, reader| {
+                compile_post_process_wesl_modules(source, reader)
+            })?
+            .into_bytes()
+        };
         Ok(ImportedBundle::primary_only(
             context.source_id(),
             NpakEntryKind::PostProcessShader,
-            wgsl.into_bytes(),
+            wgsl,
             Vec::new(),
         ))
     }
@@ -61,7 +77,9 @@ pub fn lower_project_wesl(
     bytes: &[u8],
     context: &ImportContext<'_>,
 ) -> Result<LoweredWesl, ImportError> {
-    compile_project_wesl(bytes, context, |source, reader| lower_wesl(source, reader))
+    compile_project_wesl(bytes, context, |source, reader| {
+        lower_wesl_modules(source, reader)
+    })
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -70,7 +88,7 @@ struct WeslSettings {
     features: BTreeMap<String, bool>,
 }
 
-type ReadModule<'a> = dyn FnMut(&str, usize) -> Result<String, String> + 'a;
+type ReadModule<'a> = dyn FnMut(&str, usize) -> Result<(String, String), String> + 'a;
 
 fn compile_project_wesl<T>(
     bytes: &[u8],
@@ -96,13 +114,16 @@ fn compile_project_wesl<T>(
         .collect();
     let source = WeslSource::new(project.entry_path(), text).with_features(&features);
     let mut read_error = None;
-    let mut read_module = |path: &str, limit: usize| {
-        let bytes = project.read_path(path, limit).map_err(|error| {
-            let diagnostic = error.to_string();
-            read_error = Some(error);
-            diagnostic
-        })?;
-        String::from_utf8(bytes).map_err(|error| error.to_string())
+    let mut read_module = |stem: &str, limit: usize| {
+        let (display_path, bytes) = project
+            .read_path_with_extensions(stem, SHADER_LIB_EXTENSIONS, limit)
+            .map_err(|error| {
+                let diagnostic = error.to_string();
+                read_error = Some(error);
+                diagnostic
+            })?;
+        let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
+        Ok((display_path, text))
     };
     compile(source, &mut read_module).map_err(|diagnostic| match read_error {
         Some(source) => ImportError::adapter(ModuleReadError { diagnostic, source }),

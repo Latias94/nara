@@ -3,10 +3,10 @@ Scene(
     id: "f1c2a96d-38f4-4c7a-92eb-03ab7843dd02",
     assets: {
         "courier": (id: "0193f100-2222-7000-8000-000000000102", hint: "courier.png"),
-        "courier_animation": (id: "0193f100-2222-7000-8000-000000000101", hint: "courier.sanim.ron"),
+        "courier_animation": (id: "0193f100-2222-7000-8000-000000000101", hint: "courier.flipbook.ron"),
         "relay_deck": (id: "0193f100-2222-7000-8000-000000000104", hint: "relay-deck.tileset.ron"),
         "arrival": (id: "0193f100-2222-7000-8000-000000000003", hint: "arrival.wav"),
-        "gate_material": (id: "01a21a30-ef81-76a6-8eab-ca52f3bae4dc", hint: "gate.material.ron"),
+        "gate_material": (id: "01a21a30-ef81-76a6-8eab-ca52f3bae4dc", hint: "gate.mat2d.ron"),
         "power_cell": (id: "01a219be-557a-7c47-82c3-84a2b7f7894c", hint: "power-cell.prefab.ron"),
     },
     entities: [

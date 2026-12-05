@@ -43,6 +43,16 @@ pub enum NpakEntryKind {
     AnimationGraph,
     /// A validated multi-pass 3D material WGSL bundle compiled from `.3d.wesl`.
     Material3dShader,
+    /// A cooked NLOC localization catalog.
+    LocalizationCatalog,
+    /// A cooked NTBL typed data table.
+    DataTable,
+    /// A cooked NTML sequencer timeline.
+    Timeline,
+    /// A cooked NMS2 custom 2D mesh.
+    Mesh2d,
+    /// A cooked NAMX audio mix graph and its snapshots.
+    AudioMix,
     /// An extension-defined wire tag with [`CUSTOM_TAG_BIT`] set.
     Custom(u64),
 }
@@ -104,6 +114,11 @@ impl NpakEntryKind {
             Self::Prefab => 20,
             Self::AnimationGraph => 21,
             Self::Material3dShader => 22,
+            Self::LocalizationCatalog => 23,
+            Self::DataTable => 24,
+            Self::Timeline => 25,
+            Self::Mesh2d => 26,
+            Self::AudioMix => 27,
             Self::Custom(tag) => tag | CUSTOM_TAG_BIT,
         }
     }
@@ -143,6 +158,11 @@ impl NpakEntryKind {
             20 => Some(Self::Prefab),
             21 => Some(Self::AnimationGraph),
             22 => Some(Self::Material3dShader),
+            23 => Some(Self::LocalizationCatalog),
+            24 => Some(Self::DataTable),
+            25 => Some(Self::Timeline),
+            26 => Some(Self::Mesh2d),
+            27 => Some(Self::AudioMix),
             _ => Self::custom_raw(tag),
         }
     }
@@ -171,6 +191,11 @@ impl NpakEntryKind {
             Self::Prefab => "prefab",
             Self::AnimationGraph => "animation_graph",
             Self::Material3dShader => "material3d_shader",
+            Self::LocalizationCatalog => "localization_catalog",
+            Self::DataTable => "data_table",
+            Self::Timeline => "timeline",
+            Self::Mesh2d => "mesh2d",
+            Self::AudioMix => "audio_mix",
             Self::Custom(_) => return None,
         })
     }
@@ -239,16 +264,30 @@ mod tests {
             Prefab,
             AnimationGraph,
             Material3dShader,
+            LocalizationCatalog,
+            DataTable,
+            Timeline,
+            Mesh2d,
+            AudioMix,
         ];
-        for (tag, kind) in (1..=22).zip(builtin) {
+        for (tag, kind) in (1..=27).zip(builtin) {
             assert_eq!(kind.to_wire(), tag);
             assert_eq!(kind.checked_to_wire(), Some(tag));
             assert_eq!(NpakEntryKind::from_wire(tag), Some(kind));
             assert_eq!(NpakEntryKind::custom_raw(tag), None);
         }
-        for tag in [0, 23, 100, CUSTOM_TAG_BIT - 1] {
+        for tag in [0, 28, 100, CUSTOM_TAG_BIT - 1] {
             assert_eq!(NpakEntryKind::from_wire(tag), None);
             assert_eq!(NpakEntryKind::custom_raw(tag), None);
+        }
+        for (kind, name) in [
+            (LocalizationCatalog, "localization_catalog"),
+            (DataTable, "data_table"),
+            (Timeline, "timeline"),
+            (Mesh2d, "mesh2d"),
+            (AudioMix, "audio_mix"),
+        ] {
+            assert_eq!(kind.builtin_name(), Some(name));
         }
     }
 

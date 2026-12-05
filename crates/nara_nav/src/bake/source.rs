@@ -6,7 +6,7 @@ use std::{
 
 use nara_asset::{
     AssetImporter, AssetPath, ImportContext, ImportError, ImportedBundle, ImporterRegistry,
-    NpakEntryKind,
+    NAV_MESH_EXTENSIONS, NAV_MESH_IMPORTER, NpakEntryKind,
 };
 use nara_core::{Affine3A, AssetId, Quat, Vec3, vfs::AssetPath as VfsAssetPath};
 use nara_physics3d::{Collider3d, PhysicsPose3d};
@@ -36,7 +36,7 @@ struct NavImporter;
 
 impl AssetImporter for NavImporter {
     fn id(&self) -> &str {
-        "nara.nav-mesh"
+        NAV_MESH_IMPORTER
     }
 
     fn version(&self) -> &str {
@@ -44,7 +44,7 @@ impl AssetImporter for NavImporter {
     }
 
     fn extensions(&self) -> &[&str] {
-        &["nav.ron"]
+        NAV_MESH_EXTENSIONS
     }
 
     fn uses_source_path(&self) -> bool {

@@ -102,10 +102,10 @@ A drone's authored position is its starting position, and moving it shifts the e
 The three cells share `assets/power-cell.prefab.ron`. Each instance adds its own `PowerCell` role
 and order, overrides its position, and inherits the shared color, texture, collider, and starting
 rotation. Move source assets with their `.meta` sidecars so the scene, prefab, and texture IDs
-continue to resolve. The gate uses `gate.material.ron` and `gate.wgsl` to demonstrate live changes
+continue to resolve. The gate uses `gate.mat2d.ron` and `gate.2d.wgsl` to demonstrate live changes
 to a sprite material and its shader.
 
-The courier's `idle` and `thrust` clips use `courier.sanim.ron` and `courier.png`.
+The courier's `idle` and `thrust` clips use `courier.flipbook.ron` and `courier.png`.
 `cell-breathe.anim.ron` animates the shared prefab's `Transform2d.scale`. Sector 2's
 `TilemapSource` and `relay-deck.tileset.ron` describe the floor and outer wall colliders.
 Each sector declares its camera through `Camera2dSource`. The desktop game adds the follow rig,

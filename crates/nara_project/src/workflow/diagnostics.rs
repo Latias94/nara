@@ -136,6 +136,9 @@ impl From<&AssetScanError> for Diagnostic {
             AssetScanError::Io { path, .. } => ("io", Some(path_text(path))),
             AssetScanError::InvalidEntry { path, .. } => ("invalid_entry", Some(path_text(path))),
             AssetScanError::MissingSidecar { path } => ("missing_sidecar", Some(path.to_string())),
+            AssetScanError::AmbiguousImporter { path, .. } => {
+                ("ambiguous_importer", Some(path.to_string()))
+            }
             AssetScanError::OrphanSidecar { path } => ("orphan_sidecar", Some(path.to_string())),
             AssetScanError::InvalidSidecar { path, source } => {
                 if let AssetMetaError::Ron(source) = source {

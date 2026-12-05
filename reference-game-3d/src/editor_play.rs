@@ -165,6 +165,7 @@ fn open_project_assets(project: &Path) -> GameResult<RuntimeAssetSource> {
     nara_import_baozi::register(&mut importers)?;
     register_png_importer(&mut importers)?;
     register_audio_importer(&mut importers)?;
+    nara::render_core::shader::register_post_process_wesl_importer(&mut importers)?;
     nara::ui::authoring::register_fret_importers(&mut importers)?;
     register_raw_importer(&mut importers)?;
     Ok(
@@ -242,6 +243,37 @@ mod tests {
         assert_eq!(select_default_archive(&project, sibling.clone()), cooked);
         assert_eq!(select_default_archive(&checkout, sibling.clone()), cooked);
         assert_eq!(select_default_archive(&export, sibling.clone()), sibling);
+        Ok(())
+    }
+
+    #[test]
+    fn editor_play_mount_imports_post_process_wgsl_sources() -> GameResult<()> {
+        const POST_ID: &str = "0193f300-657f-7000-8000-000000000099";
+        const POST_WGSL: &str = r#"
+@group(0) @binding(0) var source_texture: texture_2d<f32>;
+@group(0) @binding(1) var source_sampler: sampler;
+@fragment fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = position.xy / vec2<f32>(textureDimensions(source_texture));
+    return textureSample(source_texture, source_sampler, uv);
+}
+"#;
+        let temporary = tempfile::tempdir()?;
+        let assets = temporary.path().join("assets");
+        fs::create_dir(&assets)?;
+        fs::write(assets.join("grade.post.wgsl"), POST_WGSL)?;
+        fs::write(
+            assets.join("grade.post.wgsl.meta"),
+            format!(
+                r#"AssetMeta(id: "{POST_ID}", importer: "nara.post-process-shader", settings: ())"#
+            ),
+        )?;
+        let source = open_project_assets(temporary.path())?;
+        let loaded = nara::asset::prepare_asset(
+            &source,
+            POST_ID.parse()?,
+            &nara::render_core::shader::PostProcessShaderLoader,
+        )?;
+        assert_eq!(loaded.value().wgsl(), POST_WGSL);
         Ok(())
     }
 }

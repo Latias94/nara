@@ -1,7 +1,8 @@
 use std::{fs, path::Path, sync::Arc};
 
 use nara_asset::{
-    AssetSourcePath, ImportedBundle, RuntimeAssetSource,
+    AssetScanMode, AssetSourcePath, ImportedBundle, POST_PROCESS_SHADER_IMPORTER,
+    ProjectAssetDatabase, RuntimeAssetSource, SHADER_LIB_IMPORTER, WESL_SHADER_IMPORTER,
     cooked::{NpakArchive, NpakEntryKind},
     prepare_asset,
 };
@@ -45,8 +46,8 @@ fn shader_fixture(project: &Path) {
     let root = project.join("assets");
     fs::create_dir(root.join("shaders")).unwrap();
     fs::create_dir(root.join("effects")).unwrap();
-    fs::remove_file(root.join("effect.wgsl")).unwrap();
-    fs::remove_file(root.join("effect.wgsl.meta")).unwrap();
+    fs::remove_file(root.join("effect.2d.wgsl")).unwrap();
+    fs::remove_file(root.join("effect.2d.wgsl.meta")).unwrap();
     let write_shader = |name: &str, id, importer, settings, source| {
         fs::write(root.join(name), source).unwrap();
         fs::write(
@@ -56,23 +57,23 @@ fn shader_fixture(project: &Path) {
         .unwrap();
     };
     write_shader(
-        "effect.wesl",
+        "effect.2d.wesl",
         SHADER,
-        "nara.shader-wesl",
+        WESL_SHADER_IMPORTER,
         r#"(features: {"USE_LIBRARY": true})"#,
         SPRITE,
     );
     write_shader(
         "effects/filter.post.wesl",
         POST_SHADER,
-        "nara.post-process-shader",
+        POST_PROCESS_SHADER_IMPORTER,
         "()",
         POST_PROCESS,
     );
     write_shader(
         "shaders/tuning.wesl",
         SHARED_MODULE,
-        "nara.shader-wesl",
+        SHADER_LIB_IMPORTER,
         "()",
         GAIN,
     );
@@ -131,6 +132,80 @@ fn cook_does_not_pack_raw_wesl() {
 }
 
 #[test]
+fn cook_refuses_to_publish_a_shader_library_as_a_standalone_asset() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    shader_fixture(project);
+    let manifest = project.join("nara.toml");
+    let source = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, source.replace(POST_SHADER, SHARED_MODULE)).unwrap();
+
+    let error = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
+    assert!(matches!(error, DeliveryError::Asset { id, message, .. }
+        if id == SHARED_MODULE.parse().unwrap()
+            && message == "shader library modules are compiled through entry shaders during Cook"));
+}
+
+#[test]
+fn cook_discovers_and_validates_post_process_wgsl_as_an_entry_shader() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    fixture(project);
+    let entry = AssetSourcePath::new("assets/filter.POST.WGSL").unwrap();
+    let shader = POST_PROCESS.replace("import package::shaders::tuning::gain;", GAIN);
+    fs::write(project.join(entry.as_str()), &shader).unwrap();
+    let assets = AssetSourcePath::new("assets").unwrap();
+    let database = ProjectAssetDatabase::scan_with_importers(
+        project,
+        &[assets],
+        AssetScanMode::Discover,
+        &default_importers().unwrap(),
+    )
+    .unwrap();
+    let meta = database.record_for_path(&entry).unwrap().meta().unwrap();
+    assert_eq!(meta.importer(), POST_PROCESS_SHADER_IMPORTER);
+    let id = nara_core::AssetId::try_from(meta.id()).unwrap();
+    let manifest = project.join("nara.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{text}assets = ['{id}']\n")).unwrap();
+
+    let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+    let report = cook().unwrap();
+    let archive = NpakArchive::from_bytes(fs::read(&report.archive).unwrap()).unwrap();
+    assert_eq!(
+        archive
+            .read_kind(id, NpakEntryKind::PostProcessShader)
+            .unwrap(),
+        shader.as_bytes()
+    );
+
+    let sidecar = project.join(entry.meta_path());
+    fs::write(
+        &sidecar,
+        format!(r#"AssetMeta(id: "{id}", importer: "{POST_PROCESS_SHADER_IMPORTER}", settings: (features: {{"FLAG": true}}))"#),
+    )
+    .unwrap();
+    assert!(matches!(cook(), Err(DeliveryError::Asset { id: rejected, .. }) if rejected == id));
+    fs::write(&sidecar, meta.as_ron()).unwrap();
+
+    for (source, expected) in [
+        (&[0xff][..], "utf-8"),
+        (
+            b"@compute @workgroup_size(1) fn compute_only() {}",
+            "invalid post-process shader ABI",
+        ),
+    ] {
+        fs::write(project.join(entry.as_str()), source).unwrap();
+        let error = cook().unwrap_err();
+        assert!(
+            matches!(&error, DeliveryError::Asset { id: rejected, message, .. }
+            if *rejected == id && message.contains(expected)),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();
@@ -139,12 +214,19 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     let post_path = AssetSourcePath::new("assets/effects/filter.POST.WESL").unwrap();
     assert_eq!(
         registry.importer_for_path(&post_path),
-        Some("nara.post-process-shader")
+        Some(POST_PROCESS_SHADER_IMPORTER)
     );
-    let version = format!("nara.wesl.wgsl.v1.{}", wesl_library_fingerprint());
-    for id in ["nara.shader-wesl", "nara.post-process-shader"] {
-        assert_eq!(registry.get(id).unwrap().version(), version);
-    }
+    assert_eq!(
+        registry.get(WESL_SHADER_IMPORTER).unwrap().version(),
+        format!("nara.wesl.wgsl.v2.{}", wesl_library_fingerprint())
+    );
+    assert_eq!(
+        registry
+            .get(POST_PROCESS_SHADER_IMPORTER)
+            .unwrap()
+            .version(),
+        format!("nara.post-process.wgsl.v2.{}", wesl_library_fingerprint())
+    );
     assert_eq!(NpakEntryKind::PostProcessShader.to_wire(), 15);
 
     let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
@@ -181,7 +263,7 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     );
     assert_eq!(fs::read(&metadata_edit.archive).unwrap(), edited_bytes);
 
-    let entry = project.join("assets/effect.wesl.meta");
+    let entry = project.join("assets/effect.2d.wesl.meta");
     fs::write(
         &entry,
         fs::read_to_string(&entry).unwrap().replace("true", "false"),
@@ -294,4 +376,141 @@ fn wesl_type_errors_keep_the_last_archive_and_abort_export_before_building() {
     );
     assert!(!output.exists());
     assert_eq!(fs::read(&report.archive).unwrap(), archive);
+}
+
+#[test]
+fn cook_resolves_wgsl_and_case_preserved_shader_libs_and_rejects_ambiguous_pairs() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    shader_fixture(project);
+    let root = project.join("assets");
+
+    // Replace shaders/tuning.wesl with a bare .wgsl library module (nara.shader-lib).
+    fs::rename(
+        root.join("shaders/tuning.wesl"),
+        root.join("shaders/tuning.wgsl"),
+    )
+    .unwrap();
+    fs::rename(
+        root.join("shaders/tuning.wesl.meta"),
+        root.join("shaders/tuning.wgsl.meta"),
+    )
+    .unwrap();
+
+    let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    let first = cook();
+    assert_eq!((first.cache_hits, first.cache_misses), (0, 5));
+    let [sprite, post] = read_shaders(fs::read(&first.archive).unwrap());
+    assert!(sprite.contains("0.25") && post.contains("0.25"));
+
+    let warm = cook();
+    assert_eq!((warm.cache_hits, warm.cache_misses), (5, 0));
+
+    // Edit the .wgsl companion and confirm cache invalidation + updated lowered WGSL.
+    fs::write(
+        root.join("shaders/tuning.wgsl"),
+        GAIN.replace("0.25", "0.75"),
+    )
+    .unwrap();
+    let edited = cook();
+    assert_eq!((edited.cache_hits, edited.cache_misses), (3, 2));
+    for shader in read_shaders(fs::read(&edited.archive).unwrap()) {
+        assert!(shader.contains("0.75") && !shader.contains("0.25"));
+    }
+
+    // Syntax/type error inside .wgsl reports the actual shaders/tuning.wgsl display filename.
+    fs::write(
+        root.join("shaders/tuning.wgsl"),
+        "\nfn gain() -> f32 { return vec2f(0.5); }",
+    )
+    .unwrap();
+    let error = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
+    assert!(
+        matches!(&error, DeliveryError::Asset { id, message, .. }
+            if *id == SHADER.parse().unwrap() && message.contains("shaders/tuning.wgsl:2:")),
+        "{error}"
+    );
+    fs::write(root.join("shaders/tuning.wgsl"), GAIN).unwrap();
+
+    // Ambiguous companion pair (.wesl + .wgsl for the same module stem) fails deterministically.
+    const SECOND_MODULE: &str = "0193a200-1111-7000-8000-000000000098";
+    fs::write(root.join("shaders/tuning.wesl"), GAIN).unwrap();
+    fs::write(
+        root.join("shaders/tuning.wesl.meta"),
+        format!(r#"AssetMeta(id: "{SECOND_MODULE}", importer: "nara.shader-lib", settings: ())"#),
+    )
+    .unwrap();
+    let error = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
+    assert!(
+        matches!(&error, DeliveryError::Asset { message, .. }
+            if message.contains("ambiguous module 'shaders/tuning'")
+                && message.contains("shaders/tuning.wesl")
+                && message.contains("shaders/tuning.wgsl")),
+        "{error}"
+    );
+
+    // Uppercase .WESL single module resolves cleanly after removing the .wgsl sibling.
+    fs::remove_file(root.join("shaders/tuning.wgsl")).unwrap();
+    fs::remove_file(root.join("shaders/tuning.wgsl.meta")).unwrap();
+    fs::rename(
+        root.join("shaders/tuning.wesl"),
+        root.join("shaders/tuning.WESL"),
+    )
+    .unwrap();
+    fs::rename(
+        root.join("shaders/tuning.wesl.meta"),
+        root.join("shaders/tuning.WESL.meta"),
+    )
+    .unwrap();
+    let upper = cook();
+    let [sprite, post] = read_shaders(fs::read(&upper.archive).unwrap());
+    assert!(sprite.contains("0.25") && post.contains("0.25"));
+}
+
+#[test]
+fn default_importers_leave_ktx2_open_for_custom_decoders_and_report_clear_unsupported_error() {
+    use nara_asset::{AssetImporter, ImportContext, ImportError};
+
+    struct CustomKtx2Importer;
+    impl AssetImporter for CustomKtx2Importer {
+        fn id(&self) -> &str {
+            "test.ktx2"
+        }
+        fn version(&self) -> &str {
+            "1"
+        }
+        fn extensions(&self) -> &[&str] {
+            &["ktx2"]
+        }
+        fn import(
+            &self,
+            _bytes: &[u8],
+            _ctx: &ImportContext<'_>,
+        ) -> Result<ImportedBundle, ImportError> {
+            unreachable!("only testing registration and suffix routing")
+        }
+    }
+
+    let mut importers = default_importers().unwrap();
+    importers.register(CustomKtx2Importer).unwrap();
+    assert_eq!(
+        importers.importer_for_path(&AssetSourcePath::new("assets/albedo.ktx2").unwrap()),
+        Some("test.ktx2")
+    );
+
+    let stock = default_importers().unwrap();
+    let meta = nara_asset::AssetMeta::from_ron(
+        r#"AssetMeta(id: "0193a200-1111-7000-8000-000000000097", importer: "nara.image", settings: ())"#,
+    )
+    .unwrap();
+    let context = ImportContext::new(&meta, "test");
+    let error = stock
+        .import(b"\xabKTX 20\xbb\r\n\x1a\n\0\0\0\0", &context)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("KTX2 image decoding is not supported by the built-in PNG importer"),
+        "{error}"
+    );
 }

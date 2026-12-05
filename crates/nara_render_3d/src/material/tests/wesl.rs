@@ -2,7 +2,7 @@ use nara_render_core::shader::WeslSource;
 
 use super::{Material3d, Material3dShaderError, TYPED, Tint, parameters, parse_wgsl};
 
-const ENTRY: &str = "materials/finish.wesl";
+const ENTRY: &str = "materials/finish.3d.wesl";
 const HELPER_PATH: &str = "materials/helper.wesl";
 const IMPORTING_HOOK: &str = r#"
 import package::materials::helper::{color};
@@ -119,7 +119,7 @@ fn wesl_naga_diagnostics_point_to_authored_hook_and_import_declarations() {
     )
     .unwrap_err();
     assert!(
-        error.to_string().contains("materials/finish.wesl:3:"),
+        error.to_string().contains(&format!("{ENTRY}:3:")),
         "{error}"
     );
 
@@ -129,7 +129,7 @@ fn wesl_naga_diagnostics_point_to_authored_hook_and_import_declarations() {
     })
     .unwrap_err();
     assert!(
-        error.to_string().contains("materials/helper.wesl:2:"),
+        error.to_string().contains(&format!("{HELPER_PATH}:2:")),
         "{error}"
     );
 }

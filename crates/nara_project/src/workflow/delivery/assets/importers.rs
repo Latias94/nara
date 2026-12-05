@@ -1,7 +1,10 @@
 use std::str;
 
 use nara_asset::{
-    AssetProductRef, ImportContext, ImportError, ImportedBundle, ImporterRegistry,
+    AssetProductRef, FONT_EXTENSIONS, FONT_IMPORTER, ImportContext, ImportError, ImportedBundle,
+    ImporterRegistry, MATERIAL_EXTENSIONS, MATERIAL_IMPORTER, PROPERTY_ANIMATION_EXTENSIONS,
+    PROPERTY_ANIMATION_IMPORTER, SHADER_EXTENSIONS, SHADER_IMPORTER, SPRITE_ANIMATION_EXTENSIONS,
+    SPRITE_ANIMATION_IMPORTER, TILESET_EXTENSIONS, TILESET_IMPORTER,
     cook::register_png_importer,
     register_raw_importer,
     tilemap::{MAX_TILESET_SOURCE_BYTES, TileSetAsset},
@@ -18,7 +21,8 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     register_png_importer(&mut importers)?;
     register(
         &mut importers,
-        MATERIAL,
+        MATERIAL_IMPORTER,
+        MATERIAL_EXTENSIONS,
         "nara.material.nsmt.v1",
         64 * 1024,
         NpakEntryKind::Material,
@@ -33,7 +37,8 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     )?;
     register(
         &mut importers,
-        SHADER,
+        SHADER_IMPORTER,
+        SHADER_EXTENSIONS,
         "nara.shader.sprite-wgsl.v1",
         1024 * 1024,
         NpakEntryKind::Shader,
@@ -51,7 +56,8 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     register_audio_importer(&mut importers)?;
     register(
         &mut importers,
-        FONT,
+        FONT_IMPORTER,
+        FONT_EXTENSIONS,
         "nara.font.sfnt.v1",
         nara_ui::MAX_FONT_CONTAINER_BYTES,
         NpakEntryKind::Font,
@@ -62,7 +68,8 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     )?;
     register(
         &mut importers,
-        TILESET,
+        TILESET_IMPORTER,
+        TILESET_EXTENSIONS,
         "nara.tileset.ntls.v1",
         MAX_TILESET_SOURCE_BYTES,
         NpakEntryKind::TileSet,
@@ -76,7 +83,8 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     )?;
     register(
         &mut importers,
-        SPRITE_ANIMATION,
+        SPRITE_ANIMATION_IMPORTER,
+        SPRITE_ANIMATION_EXTENSIONS,
         "nara.sprite-animation.nsan.v1",
         MAX_SPRITE_ANIMATION_SOURCE_BYTES,
         NpakEntryKind::SpriteAnimation,
@@ -89,7 +97,8 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     )?;
     register(
         &mut importers,
-        PROPERTY_ANIMATION,
+        PROPERTY_ANIMATION_IMPORTER,
+        PROPERTY_ANIMATION_EXTENSIONS,
         "nara.property-animation.npan.v1",
         MAX_PROPERTY_ANIMATION_SOURCE_BYTES,
         NpakEntryKind::PropertyAnimation,
@@ -109,6 +118,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
 fn register(
     registry: &mut ImporterRegistry,
     id: &'static str,
+    extensions: &'static [&'static str],
     version: &'static str,
     limit: usize,
     kind: NpakEntryKind,
@@ -117,15 +127,21 @@ fn register(
     + Sync
     + 'static,
 ) -> Result<(), ImportError> {
-    registry.register_limited_path_independent_adapter(id, version, limit, move |bytes, ctx| {
-        let (bytes, dependencies) = convert(bytes, ctx)?;
-        Ok(ImportedBundle::primary_only(
-            ctx.source_id(),
-            kind,
-            bytes,
-            dependencies,
-        ))
-    })
+    registry.register_limited_path_independent_adapter_with_extensions(
+        id,
+        version,
+        limit,
+        extensions,
+        move |bytes, ctx| {
+            let (bytes, dependencies) = convert(bytes, ctx)?;
+            Ok(ImportedBundle::primary_only(
+                ctx.source_id(),
+                kind,
+                bytes,
+                dependencies,
+            ))
+        },
+    )
 }
 
 fn utf8(bytes: &[u8]) -> Result<&str, ImportError> {

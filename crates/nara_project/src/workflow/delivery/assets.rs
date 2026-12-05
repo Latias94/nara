@@ -6,8 +6,8 @@ use std::{
 
 use nara_asset::{
     AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetScanMode, AssetSourcePath,
-    ImportContext, ImportedBundle, ImportedProduct, ImporterRegistry, ProductCompression,
-    ProjectAssetDatabase, RAW_IMPORTER,
+    ImportContext, ImportedBundle, ImportedProduct, ImporterRegistry, PREFAB_IMPORTER,
+    ProductCompression, ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER, SHADER_LIB_IMPORTER,
     cook::{ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheKey},
     cooked::{
         MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError, NpakInput, write_npak,
@@ -15,6 +15,7 @@ use nara_asset::{
     fret::{FretAtlasAsset, FretAtlasPage},
     image::{ImageAsset, ImageExtent},
     model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset, TextureUvSet},
+    requires_cooked_importer,
     source::ProjectAssetSource,
     tilemap::TileSetAsset,
 };
@@ -42,15 +43,6 @@ use super::{DeliveryError, DeliveryReport, ExportTarget, check_stop};
 pub(super) use nara_asset::cook::host_import_target as host_platform;
 
 pub(super) mod importers;
-
-const SCENE: &str = "nara.scene";
-const PREFAB: &str = "nara.prefab";
-const MATERIAL: &str = "nara.material";
-const SHADER: &str = "nara.shader";
-const FONT: &str = "nara.font";
-const TILESET: &str = "nara.tileset";
-const SPRITE_ANIMATION: &str = "nara.sprite-animation";
-const PROPERTY_ANIMATION: &str = "nara.property-animation";
 
 const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -348,32 +340,22 @@ impl Cooker {
     ) -> Result<(ImportedBundle, bool), DeliveryError> {
         let importer = asset.meta.importer();
         // Scene documents need the project Schema catalog and prefab graph before wire encoding.
-        if importer == SCENE {
+        if importer == SCENE_IMPORTER {
             let (bytes, hit) = self.cook_scene(asset, links)?;
             return Ok((
                 ImportedBundle::primary_only(asset.id, NpakEntryKind::Scene, bytes, Vec::new()),
                 hit,
             ));
         }
-        if importer == PREFAB {
+        if importer == PREFAB_IMPORTER {
             return Err(asset.error("prefabs are expanded into scenes during Cook"));
         }
-        if importer == RAW_IMPORTER {
-            let path = asset.record.path().as_str().to_ascii_lowercase();
-            if [
-                ".ron",
-                ".meta",
-                ".png",
-                ".wesl",
-                ".wgsl",
-                ".fret",
-                ".atlas.json",
-            ]
-            .iter()
-            .any(|suffix| path.ends_with(suffix))
-            {
-                return Err(asset.error("authoring files require a cooked importer"));
-            }
+        if importer == SHADER_LIB_IMPORTER {
+            return Err(asset
+                .error("shader library modules are compiled through entry shaders during Cook"));
+        }
+        if importer == RAW_IMPORTER && requires_cooked_importer(asset.record.path()) {
+            return Err(asset.error("authoring files require a cooked importer"));
         }
         let adapter = self
             .importers
@@ -549,7 +531,12 @@ impl Cooker {
             }
             NpakEntryKind::Prefab
             | NpakEntryKind::AnimationGraph
-            | NpakEntryKind::Material3dShader => {
+            | NpakEntryKind::Material3dShader
+            | NpakEntryKind::LocalizationCatalog
+            | NpakEntryKind::DataTable
+            | NpakEntryKind::Timeline
+            | NpakEntryKind::Mesh2d
+            | NpakEntryKind::AudioMix => {
                 return Err(asset.error(format!(
                     "product kind '{kind}' does not yet have a delivery validator"
                 )));
@@ -587,7 +574,7 @@ impl Cooker {
         let scene = self.parse_document(asset, &source)?;
         let mut prefab_inputs = BTreeMap::new();
         let expanded = expand_prefabs(&scene, &self.catalog, |id| {
-            let prefab = self.require_importer(id, PREFAB)?;
+            let prefab = self.require_importer(id, PREFAB_IMPORTER)?;
             let source = self.read(prefab, DOCUMENT_LIMIT)?;
             let mut fingerprint = blake3::Hasher::new();
             fingerprint.update(blake3::hash(&source).as_bytes());

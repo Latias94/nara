@@ -216,7 +216,7 @@ fn prefab_cook_is_deterministic_and_matches_the_native_authored_components() {
         "gate".into(),
         SceneAsset {
             id: asset(250),
-            hint: AssetPath::new("assets/gate.material.ron").unwrap(),
+            hint: AssetPath::new("assets/gate.mat2d.ron").unwrap(),
         },
     );
     prefab.assets.insert(

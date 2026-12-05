@@ -22,6 +22,7 @@ editor-play = [
     "nara/audio-authoring",
     "nara/nav-bake",
     "nara/scene-cook",
+    "nara/shader-authoring",
     "nara/supervised-play",
     "nara/ui-authoring",
 ]

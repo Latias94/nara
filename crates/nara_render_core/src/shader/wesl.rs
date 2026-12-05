@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     sync::LazyLock,
 };
@@ -173,7 +173,21 @@ pub fn lower_wesl(
     source: WeslSource<'_>,
     mut read_import: impl FnMut(&str, usize) -> Result<String, String>,
 ) -> Result<LoweredWesl, WeslError> {
-    lower(source, &mut read_import, false)
+    lower_wesl_modules(source, |stem, limit| {
+        let file = format!("{stem}.wesl");
+        let text = read_import(&file, limit).map_err(|message| format!("{file}: {message}"))?;
+        Ok((file, text))
+    })
+}
+
+/// Resolves WESL imports by extension-free module stem (e.g. `shaders/tuning`), accepting the
+/// resolved display filename (such as `shaders/tuning.wgsl` or `shaders/tuning.WESL`) alongside
+/// the UTF-8 source so diagnostics report the real project file.
+pub fn lower_wesl_modules(
+    source: WeslSource<'_>,
+    mut read_module: impl FnMut(&str, usize) -> Result<(String, String), String>,
+) -> Result<LoweredWesl, WeslError> {
+    lower(source, &mut read_module, false)
 }
 
 /// Translates WESL and validates the complete, portable WGSL module with Naga.
@@ -181,7 +195,12 @@ pub fn compile_wesl(
     source: WeslSource<'_>,
     mut read_import: impl FnMut(&str, usize) -> Result<String, String>,
 ) -> Result<String, WeslError> {
-    let lowered = lower(source, &mut read_import, true)?;
+    let mut read_module = |stem: &str, limit: usize| {
+        let file = format!("{stem}.wesl");
+        let text = read_import(&file, limit).map_err(|message| format!("{file}: {message}"))?;
+        Ok((file, text))
+    };
+    let lowered = lower(source, &mut read_module, true)?;
     let wgsl = lowered.wgsl();
     let module = lowered.parse_assembled(wgsl, 0).map_err(WeslError::Wgsl)?;
     require_entry_point(&module)?;
@@ -197,7 +216,20 @@ pub fn compile_post_process_wesl(
     source: WeslSource<'_>,
     mut read_import: impl FnMut(&str, usize) -> Result<String, String>,
 ) -> Result<String, WeslError> {
-    let lowered = lower(source, &mut read_import, true)?;
+    compile_post_process_wesl_modules(source, |stem, limit| {
+        let file = format!("{stem}.wesl");
+        let text = read_import(&file, limit).map_err(|message| format!("{file}: {message}"))?;
+        Ok((file, text))
+    })
+}
+
+/// Translates a fullscreen WESL effect using extension-aware project module resolution.
+#[cfg(feature = "material")]
+pub fn compile_post_process_wesl_modules(
+    source: WeslSource<'_>,
+    mut read_module: impl FnMut(&str, usize) -> Result<(String, String), String>,
+) -> Result<String, WeslError> {
+    let lowered = lower(source, &mut read_module, true)?;
     let wgsl = lowered.wgsl();
     let module = lowered.parse_assembled(wgsl, 0).map_err(WeslError::Wgsl)?;
     let info = lowered
@@ -231,7 +263,7 @@ fn require_entry_point(module: &naga::Module) -> Result<(), WeslError> {
     }
 }
 
-type ReadImport<'a> = dyn FnMut(&str, usize) -> Result<String, String> + 'a;
+type ReadImport<'a> = dyn FnMut(&str, usize) -> Result<(String, String), String> + 'a;
 
 fn lower<'reader>(
     source: WeslSource<'_>,
@@ -270,6 +302,7 @@ fn lower<'reader>(
         root_path: source.path,
         remaining: Cell::new((MAX_PROJECT_MODULES - 1, remaining_bytes)),
         read_import: RefCell::new(read_import),
+        display_names: RefCell::new(HashMap::new()),
     };
     let mut features = Features::default();
     for &(name, enabled) in source.features {
@@ -390,6 +423,7 @@ struct ProjectResolver<'source, 'reader> {
     root_path: &'source str,
     remaining: Cell<(usize, usize)>,
     read_import: RefCell<&'reader mut ReadImport<'reader>>,
+    display_names: RefCell<HashMap<ModulePath, String>>,
 }
 
 impl Resolver for ProjectResolver<'_, '_> {
@@ -403,7 +437,7 @@ impl Resolver for ProjectResolver<'_, '_> {
             });
         }
         let error = |reason| ResolveError::ModuleNotFound(path.clone(), reason);
-        let file = project_module_path(path)
+        let stem = project_module_stem(path)
             .ok_or_else(|| error("expected a project or nara module".into()))?;
         let (modules, bytes) = self.remaining.get();
         if modules == 0 || bytes == 0 {
@@ -411,20 +445,27 @@ impl Resolver for ProjectResolver<'_, '_> {
                 "WESL project module or source byte limit reached".into(),
             ));
         }
-        let source = (self.read_import.borrow_mut())(&file, bytes)
-            .map_err(|message| error(format!("{file}: {message}")))?;
+        let (display_name, source) =
+            (self.read_import.borrow_mut())(&stem, bytes).map_err(error)?;
         let bytes = bytes
             .checked_sub(source.len())
             .ok_or_else(|| error("WESL project sources exceed 1 MiB".into()))?;
         self.remaining.set((modules - 1, bytes));
+        self.display_names
+            .borrow_mut()
+            .insert(path.clone(), display_name);
         Ok(Cow::Owned(source))
     }
 
     fn display_name(&self, path: &ModulePath) -> Option<String> {
         if path == self.root {
             Some(self.root_path.to_owned())
+        } else if let Some(name) = self.display_names.borrow().get(path) {
+            Some(name.clone())
         } else {
-            project_module_path(path).or_else(|| Some(format!("{path}.wesl")))
+            project_module_stem(path)
+                .map(|stem| format!("{stem}.wesl"))
+                .or_else(|| Some(format!("{path}.wesl")))
         }
     }
 }
@@ -498,12 +539,12 @@ fn check_project_imports(module: &mut TranslationUnit) -> Result<(), Diagnostic>
     Ok(())
 }
 
-fn project_module_path(path: &ModulePath) -> Option<String> {
+fn project_module_stem(path: &ModulePath) -> Option<String> {
     if path.origin != PathOrigin::Absolute || path.components.is_empty() {
         return None;
     }
-    let path = format!("{}.wesl", path.components.join("/"));
-    AssetPath::new(&path).ok().map(|_| path)
+    let stem = path.components.join("/");
+    AssetPath::new(&stem).ok().map(|_| stem)
 }
 
 #[cfg(test)]

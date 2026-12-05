@@ -93,6 +93,66 @@ impl ImportDependencyIo {
         self.observe(result)
     }
 
+    /// Resolves a registered source under the asset root by extension-free `stem` across
+    /// `extensions` (ASCII case-insensitive), returning the registered relative spelling and bytes.
+    /// Rejects ambiguous stems matching more than one registered file and tracks the matched file.
+    pub fn read_path_with_extensions(
+        &self,
+        stem: &str,
+        extensions: &[&str],
+        limit: usize,
+    ) -> io::Result<(String, Vec<u8>)> {
+        let result = self.source.path(stem).and_then(|scoped_stem| {
+            let prefix = scoped_stem.as_str();
+            let mut matches = Vec::new();
+            for record in self.source.database.records() {
+                let candidate = record.path().as_str();
+                let Some(rest) = candidate
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                else {
+                    continue;
+                };
+                if extensions.iter().any(|ext| rest.eq_ignore_ascii_case(ext))
+                    && self.source.scope.relative_path(record.path()).is_some()
+                {
+                    matches.push(record);
+                }
+            }
+            match matches.as_slice() {
+                [] => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("module '{stem}' was not found under the asset root"),
+                )),
+                [record] => {
+                    let relative = self
+                        .source
+                        .scope
+                        .relative_path(record.path())
+                        .ok_or(io::ErrorKind::PermissionDenied)?
+                        .to_owned();
+                    let (bytes, path, fingerprint) =
+                        self.read_record(record, limit.min(DEFAULT_SOURCE_LIMIT))?;
+                    Ok(((relative, bytes), path, fingerprint))
+                }
+                many => {
+                    let candidates: Vec<_> = many
+                        .iter()
+                        .filter_map(|record| self.source.scope.relative_path(record.path()))
+                        .collect();
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "ambiguous module '{stem}': matches {}",
+                            candidates.join(", ")
+                        ),
+                    ))
+                }
+            }
+        });
+        self.observe(result)
+    }
+
     /// Resolves a registered asset-root-relative path and tracks its identity, sidecar, and bytes.
     pub fn resolve_path(&self, path: &str) -> io::Result<AssetId> {
         let result = self.source.path(path).and_then(|path| {

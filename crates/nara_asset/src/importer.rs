@@ -11,7 +11,8 @@ use nara_core::{AssetId, vfs::AssetSource};
 
 use crate::{
     AssetMeta, AssetProductIdentityError, AssetProductRef, AssetSourcePath, NpakEntryKind,
-    ProductCompression,
+    ProductCompression, SuffixClassification, classification::dot_suffixes,
+    classify_authoring_suffix,
 };
 
 #[cfg(any(unix, windows))]
@@ -29,10 +30,11 @@ pub(crate) const DEFAULT_SOURCE_LIMIT: usize = 256 * 1024 * 1024;
 /// Registers the built-in importer for source bytes stored directly as raw products.
 #[cfg(all(feature = "cooked", any(unix, windows)))]
 pub fn register_raw_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
-    importers.register_limited_path_independent_adapter(
+    importers.register_limited_path_independent_adapter_with_extensions(
         crate::RAW_IMPORTER,
         "nara.raw.v1",
         crate::cooked::MAX_NPAK_ENTRY_BYTES,
+        crate::RAW_EXTENSIONS,
         |bytes, context| {
             Ok(ImportedBundle::primary_only(
                 context.source_id(),
@@ -455,6 +457,7 @@ impl ImporterRegistry {
         self.register(Adapter {
             id: id.into(),
             version: version.into(),
+            extensions: &[],
             source_limit,
             uses_source_path: true,
             import,
@@ -485,9 +488,31 @@ impl ImporterRegistry {
         + Sync
         + 'static,
     ) -> Result<(), ImportError> {
+        self.register_limited_path_independent_adapter_with_extensions(
+            id,
+            version,
+            source_limit,
+            &[],
+            import,
+        )
+    }
+
+    /// Registers a path-independent byte adapter and its filename suffixes for discovery.
+    pub fn register_limited_path_independent_adapter_with_extensions(
+        &mut self,
+        id: impl Into<String>,
+        version: impl Into<String>,
+        source_limit: usize,
+        extensions: &'static [&'static str],
+        import: impl Fn(&[u8], &ImportContext<'_>) -> Result<ImportedBundle, ImportError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), ImportError> {
         self.register(Adapter {
             id: id.into(),
             version: version.into(),
+            extensions,
             source_limit,
             uses_source_path: false,
             import,
@@ -499,19 +524,57 @@ impl ImporterRegistry {
         self.importers.get(id).map(Arc::as_ref)
     }
 
-    /// Selects the longest registered suffix of a logical filename, ignoring ASCII case.
+    /// Selects the importer that discovery would assign for the longest recognized suffix,
+    /// ignoring ASCII case. Ambiguous formats requiring explicit `.meta` return `None`.
     #[must_use]
     pub fn importer_for_path(&self, path: &AssetSourcePath) -> Option<&str> {
-        let name = path.as_str().rsplit('/').next()?;
-        let name = name.to_ascii_lowercase();
-        let mut suffix = name.as_str();
-        while let Some((_, extension)) = suffix.split_once('.') {
-            if let Some(id) = self.extensions.get(extension) {
-                return Some(id);
-            }
-            suffix = extension;
+        self.match_importer_for_path(path)
+            .map(|(_, importer)| importer)
+    }
+
+    /// Returns the matched suffix and importer ID using the same discovery rules as
+    /// [`crate::ProjectAssetDatabase::scan_with_importers`]. Registrations win ties.
+    #[must_use]
+    pub fn match_importer_for_path(&self, path: &AssetSourcePath) -> Option<(&str, &str)> {
+        match self.classify_for_discovery(path)? {
+            SuffixClassification::Importer {
+                suffix, importer, ..
+            } => Some((suffix, importer)),
+            SuffixClassification::RequiresExplicitMeta { .. } => None,
         }
-        None
+    }
+
+    /// Classifies `path` for asset discovery using both registered suffixes and canonical built-in
+    /// rules. Longest dot-delimited suffix wins; explicit registrations win exact-length ties.
+    #[must_use]
+    pub fn classify_for_discovery(
+        &self,
+        path: &AssetSourcePath,
+    ) -> Option<SuffixClassification<'_>> {
+        let registered = self.registered_importer_for_path(path);
+        let builtin = classify_authoring_suffix(path);
+        match registered {
+            Some((suffix, importer))
+                if builtin.is_none_or(|rule| suffix.len() >= rule.suffix().len()) =>
+            {
+                Some(SuffixClassification::Importer {
+                    suffix,
+                    importer,
+                    primary_kind: None,
+                })
+            }
+            _ => builtin,
+        }
+    }
+
+    /// Returns the longest suffix and importer explicitly registered on this registry, ignoring
+    /// built-in authoring defaults.
+    #[must_use]
+    pub fn registered_importer_for_path(&self, path: &AssetSourcePath) -> Option<(&str, &str)> {
+        let lowercase = path.as_str().to_ascii_lowercase();
+        dot_suffixes(&lowercase)
+            .find_map(|suffix| self.extensions.get_key_value(suffix))
+            .map(|(suffix, importer)| (suffix.as_str(), importer.as_str()))
     }
 
     /// Looks up the sidecar's importer so callers can retrieve its cache version.
@@ -587,6 +650,7 @@ impl ImporterRegistry {
 struct Adapter<F> {
     id: String,
     version: String,
+    extensions: &'static [&'static str],
     source_limit: usize,
     uses_source_path: bool,
     import: F,
@@ -602,6 +666,10 @@ where
 
     fn version(&self) -> &str {
         &self.version
+    }
+
+    fn extensions(&self) -> &[&str] {
+        self.extensions
     }
 
     fn source_limit(&self) -> usize {

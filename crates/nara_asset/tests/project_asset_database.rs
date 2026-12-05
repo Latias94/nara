@@ -5,7 +5,8 @@ use std::{error::Error as _, fs, io::ErrorKind, path::Path};
 use nara_asset::{
     AssetDatabaseError, AssetImporter, AssetMeta, AssetMetaError, AssetPath, AssetPathScope,
     AssetRef, AssetScanError, AssetScanMode, AssetSourceKind, AssetSourcePath, ImportContext,
-    ImportError, ImportedBundle, ImporterRegistry, ProjectAssetDatabase, StableAssetId,
+    ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind, ProjectAssetDatabase,
+    StableAssetId, SuffixClassification, classify_authoring_suffix, requires_cooked_importer,
     source::{ProjectAssetSource, asset_id_path, read_asset},
 };
 use nara_core::vfs::{AssetPath as VfsPath, AssetSource, DirAssetSource};
@@ -29,6 +30,23 @@ fn scan(root: &Path, mode: AssetScanMode) -> Result<ProjectAssetDatabase, AssetS
 
 fn fixture_meta(importer: &str) -> String {
     format!("AssetMeta(id: \"{FIXTURE_ID}\", importer: \"{importer}\", settings: ())\n")
+}
+
+struct SuffixImporter(&'static str, &'static [&'static str]);
+
+impl AssetImporter for SuffixImporter {
+    fn id(&self) -> &str {
+        self.0
+    }
+    fn version(&self) -> &str {
+        "1"
+    }
+    fn extensions(&self) -> &[&str] {
+        self.1
+    }
+    fn import(&self, _: &[u8], _: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
+        unreachable!("discovery only reads extension metadata")
+    }
 }
 
 #[test]
@@ -72,6 +90,163 @@ fn default_discovery_uses_fret_importers_and_preserves_existing_sidecars() {
         fs::read_to_string(root.join("assets/legacy.fret.meta")).unwrap(),
         existing
     );
+}
+
+#[test]
+fn discovery_classifies_normalized_assets_and_shader_libraries() {
+    use NpakEntryKind::*;
+
+    let root = tempfile::tempdir().unwrap();
+    let sources = [
+        ("ktx2", "nara.image", Some(Image)),
+        ("audiomix.ron", "nara.audio-mix", Some(AudioMix)),
+        ("mat2d.ron", "nara.material", Some(Material)),
+        ("mat3d.ron", "nara.material-3d", Some(Material3d)),
+        ("mesh2d.ron", "nara.mesh2d", Some(Mesh2d)),
+        (
+            "flipbook.ron",
+            "nara.sprite-animation",
+            Some(SpriteAnimation),
+        ),
+        (
+            "anim.ron",
+            "nara.property-animation",
+            Some(PropertyAnimation),
+        ),
+        (
+            "animgraph.ron",
+            "nara.animation-graph",
+            Some(AnimationGraph),
+        ),
+        ("timeline.ron", "nara.timeline", Some(Timeline)),
+        ("loc.ron", "nara.localization", Some(LocalizationCatalog)),
+        ("table.ron", "nara.data-table", Some(DataTable)),
+        ("nav.ron", "nara.nav-mesh", Some(NavMesh)),
+        ("tileset.ron", "nara.tileset", Some(TileSet)),
+        ("2d.wesl", "nara.shader-wesl", Some(Shader)),
+        ("2d.wgsl", "nara.shader", Some(Shader)),
+        ("3d.wesl", "nara.shader-3d", Some(Material3dShader)),
+        ("3d.wgsl", "nara.shader-3d", Some(Material3dShader)),
+        (
+            "post.wesl",
+            "nara.post-process-shader",
+            Some(PostProcessShader),
+        ),
+        (
+            "post.wgsl",
+            "nara.post-process-shader",
+            Some(PostProcessShader),
+        ),
+        ("ui.wesl", "nara.fret-shader", Some(FretShader)),
+        ("ui.wgsl", "nara.fret-shader", Some(FretShader)),
+        ("wesl", "nara.shader-lib", None),
+        ("wgsl", "nara.shader-lib", None),
+    ];
+    let raw = ["blob.bin", "track.opus", "notice.txt", "dir.2d.wesl/entry"];
+    for (suffix, _, _) in sources {
+        write(
+            root.path(),
+            &format!("assets/sample.{}", suffix.to_ascii_uppercase()),
+            [],
+        );
+    }
+    for file in raw {
+        write(root.path(), &format!("assets/{file}"), []);
+    }
+    write(root.path(), "assets/not2d.wgsl", []);
+
+    let database = scan(root.path(), AssetScanMode::Discover).unwrap();
+    let importer_at = |path| {
+        database
+            .record_for_path(&path)?
+            .meta()
+            .map(AssetMeta::importer)
+    };
+    for (suffix, importer, primary_kind) in sources {
+        let file = path(&format!("assets/sample.{}", suffix.to_ascii_uppercase()));
+        assert_eq!(importer_at(file.clone()), Some(importer), "{file}");
+        assert_eq!(
+            classify_authoring_suffix(&file),
+            Some(SuffixClassification::Importer {
+                suffix,
+                importer,
+                primary_kind
+            }),
+            "{file}"
+        );
+    }
+    for file in raw {
+        assert_eq!(
+            importer_at(path(&format!("assets/{file}"))),
+            Some("nara.raw")
+        );
+    }
+    assert_eq!(
+        importer_at(path("assets/not2d.wgsl")),
+        Some("nara.shader-lib")
+    );
+}
+
+#[test]
+fn raw_cook_guard_uses_filename_suffixes_and_covers_unclassified_authoring_files() {
+    for (file, expected) in [
+        ("assets/mat.mat2d.RON", true),
+        ("assets/custom.RON", true),
+        ("assets/a.META", true),
+        ("assets/a.PNG", true),
+        ("assets/a.KTX2", true),
+        ("assets/hook.2D.WESL", true),
+        ("assets/hook.POST.WGSL", true),
+        ("assets/module.WGSL", true),
+        ("assets/ui.FRET", true),
+        ("assets/page.ATLAS.JSON", true),
+        ("assets/page.NOTATLAS.JSON", false),
+        ("assets/a.WESL/module", false),
+        ("assets/a.PO", false),
+        ("assets/a.CSV", false),
+        ("assets/a.BIN", false),
+    ] {
+        assert_eq!(requires_cooked_importer(&path(file)), expected, "{file}");
+    }
+}
+
+#[test]
+fn ambiguous_sources_need_explicit_metadata_before_discovery_writes_sidecars() {
+    for (filename, suffix, importer) in [
+        ("dialogue.PO", "po", "custom.catalog"),
+        ("levels.CSV", "csv", "nara.raw"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let file = path(&format!("assets/{filename}"));
+        write(root, file.as_str(), []);
+        write(root, "assets/00-unrelated.png", []);
+
+        assert!(matches!(
+            scan(root, AssetScanMode::Discover),
+            Err(AssetScanError::AmbiguousImporter { path, suffix: matched, reason })
+                if path == file && matched == suffix && !reason.is_empty()
+        ));
+        assert!(!root.join(file.meta_path()).exists());
+        assert!(!root.join("assets/00-unrelated.png.meta").exists());
+
+        let sidecar = fixture_meta(importer);
+        write(root, file.meta_path().as_str(), &sidecar);
+        let discovered = scan(root, AssetScanMode::Discover).unwrap();
+        let read_only = scan(root, AssetScanMode::ReadOnly).unwrap();
+        let report = ProjectAssetDatabase::scan_read_only(
+            &DirAssetSource::new(root).unwrap(),
+            &[path("assets")],
+        )
+        .unwrap();
+        assert_eq!(read_only, discovered);
+        assert_eq!(report.database, discovered);
+        assert!(report.errors.is_empty());
+        let meta = discovered.record_for_path(&file).unwrap().meta().unwrap();
+        assert_eq!(meta.importer(), importer);
+        assert_eq!(meta.as_ron(), sidecar);
+        assert_eq!(meta.id().to_string(), FIXTURE_ID);
+    }
 }
 
 #[test]
@@ -119,9 +294,9 @@ fn discovery_indexes_project_paths_and_moving_the_sidecar_preserves_identity() {
         "assets/levels/main.nara.scene.ron",
         "assets/levels/props.prefab.ron",
         "assets/nonlinear.POST.WESL",
-        "assets/paint.material.ron",
-        "assets/program.WESL",
-        "assets/program.WGSL",
+        "assets/paint.mat2d.ron",
+        "assets/program.2D.WESL",
+        "assets/program.2D.WGSL",
         "shared/beep.ogg",
         "shared/font.TTF",
         "shared/sweep.wav",
@@ -184,17 +359,17 @@ fn discovery_indexes_project_paths_and_moving_the_sidecar_preserves_identity() {
                 AssetSourceKind::Other("nara.post-process-shader".into())
             ),
             (
-                "assets/paint.material.ron",
+                "assets/paint.mat2d.ron",
                 "nara.material",
                 AssetSourceKind::Other("nara.material".into())
             ),
             (
-                "assets/program.WESL",
+                "assets/program.2D.WESL",
                 "nara.shader-wesl",
                 AssetSourceKind::Other("nara.shader-wesl".into())
             ),
             (
-                "assets/program.WGSL",
+                "assets/program.2D.WGSL",
                 "nara.shader",
                 AssetSourceKind::Other("nara.shader".into())
             ),
@@ -243,23 +418,6 @@ fn discovery_indexes_project_paths_and_moving_the_sidecar_preserves_identity() {
 
 #[test]
 fn discovery_uses_registered_suffixes_without_altering_existing_sidecars() {
-    struct Importer(&'static str, &'static [&'static str]);
-
-    impl AssetImporter for Importer {
-        fn id(&self) -> &str {
-            self.0
-        }
-        fn version(&self) -> &str {
-            "1"
-        }
-        fn extensions(&self) -> &[&str] {
-            self.1
-        }
-        fn import(&self, _: &[u8], _: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
-            unreachable!("discovery only reads extension metadata")
-        }
-    }
-
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     for path in [
@@ -280,13 +438,13 @@ fn discovery_uses_registered_suffixes_without_altering_existing_sidecars() {
 
     let mut importers = ImporterRegistry::new();
     importers
-        .register(Importer("test.model", &["glb", ".GLTF", "obj"]))
+        .register(SuffixImporter("test.model", &["glb", ".GLTF", "obj"]))
         .unwrap();
     importers
-        .register(Importer("test.enriched", &["mesh.obj"]))
+        .register(SuffixImporter("test.enriched", &["mesh.obj"]))
         .unwrap();
     assert!(matches!(
-        importers.register(Importer("test.conflict", &["bin", ".OBJ"])),
+        importers.register(SuffixImporter("test.conflict", &["bin", ".OBJ"])),
         Err(ImportError::DuplicateImporterExtension { .. })
     ));
     assert!(importers.get("test.conflict").is_none());
@@ -320,6 +478,68 @@ fn discovery_uses_registered_suffixes_without_altering_existing_sidecars() {
         fs::read_to_string(root.join("assets/legacy.obj.meta")).unwrap(),
         fixture_meta("custom.existing")
     );
+}
+
+#[test]
+fn discovery_prefers_the_longest_suffix_and_lets_registrations_claim_ambiguous_files() {
+    let root = tempfile::tempdir().unwrap();
+    let mut importers = ImporterRegistry::new();
+    for (importer, suffixes) in [
+        ("custom.base", &["wesl", "ron"][..]),
+        ("custom.sprite", &[".2D.WESL"][..]),
+        ("custom.effect", &["hdr.post.wesl"][..]),
+        ("custom.catalog", &["po", "strings.csv"][..]),
+        ("custom.csv", &["csv"][..]),
+    ] {
+        importers
+            .register(SuffixImporter(importer, suffixes))
+            .unwrap();
+    }
+    let cases = [
+        ("sample.mat2d.ron", "nara.material"),
+        ("sample.ui.wesl", "nara.fret-shader"),
+        ("sample.2d.wesl", "custom.sprite"),
+        ("sample.HDR.post.WESL", "custom.effect"),
+        ("sample.PO", "custom.catalog"),
+        ("sample.strings.CSV", "custom.catalog"),
+        ("sample.csv", "custom.csv"),
+    ];
+    for (file, _) in cases {
+        write(root.path(), &format!("assets/{file}"), []);
+    }
+    assert_eq!(
+        importers.registered_importer_for_path(&path("assets/sample.ui.wesl")),
+        Some(("wesl", "custom.base"))
+    );
+    assert_eq!(
+        importers.registered_importer_for_path(&path("assets/sample.mat2d.ron")),
+        Some(("ron", "custom.base"))
+    );
+    let database = ProjectAssetDatabase::scan_with_importers(
+        root.path(),
+        &[path("assets")],
+        AssetScanMode::Discover,
+        &importers,
+    )
+    .unwrap();
+    for (file, importer) in cases {
+        let file = path(&format!("assets/{file}"));
+        assert_eq!(
+            importers.importer_for_path(&file),
+            Some(importer),
+            "importer_for_path must match discovery for {file}"
+        );
+        assert_eq!(
+            database
+                .record_for_path(&file)
+                .unwrap()
+                .meta()
+                .unwrap()
+                .importer(),
+            importer,
+            "{file}"
+        );
+    }
 }
 
 #[test]

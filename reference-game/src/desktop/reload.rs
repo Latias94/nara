@@ -738,9 +738,9 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let temporary = staged_project()?;
         let assets = temporary.path().join("assets");
-        let entry = assets.join("gate.wesl");
-        fs::remove_file(assets.join("gate.wgsl"))?;
-        let old_sidecar = assets.join("gate.wgsl.meta");
+        let entry = assets.join("gate.2d.wesl");
+        fs::remove_file(assets.join("gate.2d.wgsl"))?;
+        let old_sidecar = assets.join("gate.2d.wgsl.meta");
         fs::write(
             entry.with_extension("wesl.meta"),
             fs::read_to_string(&old_sidecar)?.replace("nara.shader", "nara.shader-wesl"),
@@ -758,7 +758,7 @@ mod tests {
         fs::write(&module, "fn gain() -> f32 { return 0.25; }")?;
         fs::write(
             module.with_extension("wesl.meta"),
-            r#"AssetMeta(id: "0193a100-1111-7000-8000-000000000051", importer: "nara.shader-wesl", settings: ())"#,
+            r#"AssetMeta(id: "0193a100-1111-7000-8000-000000000051", importer: "nara.shader-lib", settings: ())"#,
         )?;
 
         let (mut app, mut reload) = staged_app(temporary.path(), None)?;
@@ -866,7 +866,7 @@ mod tests {
             fs::read_to_string(&scene)?
                 .replace("material: \"@gate_material\"", "image: \"@gate_material\""),
         )?;
-        let binding = assets.join("gate.material.ron");
+        let binding = assets.join("gate.mat2d.ron");
         fs::write(
             &binding,
             fs::read_to_string(&binding)?.replace(
@@ -933,7 +933,7 @@ mod tests {
     fn an_animation_reload_with_a_missing_clip_preserves_the_resident_set()
     -> Result<(), Box<dyn Error>> {
         let temporary = staged_project()?;
-        let motion = temporary.path().join("assets/courier.sanim.ron");
+        let motion = temporary.path().join("assets/courier.flipbook.ron");
         let original = fs::read_to_string(&motion)?;
         let (mut app, mut reload) = staged_app(temporary.path(), None)?;
         let id = "0193f100-2222-7000-8000-000000000101".parse()?;
@@ -1329,7 +1329,7 @@ mod tests {
         let assets_dir = temporary.path().join("assets");
         let scene_file = assets_dir.join("night-relay.scene.ron");
         let prefab_file = assets_dir.join("power-cell.prefab.ron");
-        let material_file = assets_dir.join("gate.material.ron");
+        let material_file = assets_dir.join("gate.mat2d.ron");
         let image_file = assets_dir.join("power-cell.png");
         let image_meta_file = assets_dir.join("power-cell.png.meta");
         let scene_source = fs::read_to_string(&scene_file)?;
@@ -1441,7 +1441,7 @@ mod tests {
             .get_resource::<RuntimeAssetSource>()
             .unwrap()
             .backend()
-            .resolve_path(&nara::asset::AssetPath::new("gate.wgsl")?)
+            .resolve_path(&nara::asset::AssetPath::new("gate.2d.wgsl")?)
             .unwrap();
         assert_eq!(
             app.world()

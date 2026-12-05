@@ -175,7 +175,8 @@ fn adjust(color: vec4<f32>, elapsed: f32) -> vec4<f32> {
         let mut imports = Vec::new();
         let generation = Material2dGeneration::from_wesl(
             tint_declaration(),
-            WeslSource::new("materials/palette.wesl", ROOT).with_features(&[("TINT_SCALE", true)]),
+            WeslSource::new("materials/palette.2d.wesl", ROOT)
+                .with_features(&[("TINT_SCALE", true)]),
             |path, _| {
                 imports.push(path.to_owned());
                 Ok(tone.to_owned())
@@ -195,9 +196,10 @@ fn adjust(color: vec4<f32>, elapsed: f32) -> vec4<f32> {
     #[test]
     fn lowered_wesl_reports_the_imported_source_line_on_a_type_error() {
         let invalid = "\nfn adjust(color: vec4<f32>, elapsed: f32) -> vec4<f32> { return 1.0; }\n";
-        let lowered = lower_wesl(WeslSource::new("materials/palette.wesl", ROOT), |_, _| {
-            Ok(invalid.to_owned())
-        })
+        let lowered = lower_wesl(
+            WeslSource::new("materials/palette.2d.wesl", ROOT),
+            |_, _| Ok(invalid.to_owned()),
+        )
         .unwrap();
         let error =
             Material2dGeneration::from_lowered_wesl(tint_declaration(), &lowered).unwrap_err();
@@ -213,7 +215,7 @@ fn adjust(color: vec4<f32>, elapsed: f32) -> vec4<f32> {
         let body = format!("{PASS_THROUGH}\n@group(3) @binding(0) var extra: texture_2d<f32>;");
         let result = Material2dGeneration::from_wesl(
             tint_declaration(),
-            WeslSource::new("materials/palette.wesl", &body),
+            WeslSource::new("materials/palette.2d.wesl", &body),
             |path, _| panic!("unexpected import {path}"),
         );
 

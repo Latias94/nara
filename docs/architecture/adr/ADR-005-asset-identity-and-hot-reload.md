@@ -15,8 +15,10 @@ the last usable scene when an edit is incomplete or invalid.
 
 - Identify persistent assets with `nara_core::AssetId(Uuid)`. First discovery generates a UUIDv7
   and records it as `StableAssetId` alongside the importer ID and settings in a RON `<asset>.meta`
-  sidecar. Move the source and sidecar together. Register byte importers by ID and use registered
-  suffixes for discovery.
+  sidecar. Move the source and sidecar together. Discovery chooses the longest dot-delimited
+  suffix, ignoring ASCII case. A registered importer wins a tie with a built-in rule. `.po` and
+  `.csv` need a matching registration or an explicit sidecar. Existing sidecars retain their IDs
+  and declared importers.
 - `AssetProductRef` pairs a persistent source UUID and product UUID (the primary aliases the source
   UUID). Derive auxiliary UUIDv5 keys from stable intrinsic names or source ordinals. `nara_asset`
   maps persistent `AssetProductRef` keys onto runtime slots identified by `AssetHandleId(u64)`.

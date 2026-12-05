@@ -3,7 +3,8 @@ use std::{collections::TryReserveError, fmt, io, path::Path, sync::Arc, time::Du
 use kira::{Frame, sound::static_sound::StaticSoundData};
 #[cfg(feature = "authoring")]
 use nara_asset::{
-    AUDIO_IMPORTER, ImportError, ImportedBundle, ImporterRegistry, cooked::MAX_NPAK_ENTRY_BYTES,
+    AUDIO_EXTENSIONS, AUDIO_IMPORTER, ImportError, ImportedBundle, ImporterRegistry,
+    cooked::MAX_NPAK_ENTRY_BYTES,
 };
 use nara_asset::{AssetLoadContext, AssetLoader, NpakEntryKind, RuntimeAssetMode};
 
@@ -112,10 +113,11 @@ pub enum AudioClipError {
 /// Registers the built-in source clip importer for NAUD products.
 #[cfg(feature = "authoring")]
 pub fn register_audio_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
-    importers.register_limited_path_independent_adapter(
+    importers.register_limited_path_independent_adapter_with_extensions(
         AUDIO_IMPORTER,
         "nara.audio.naud.v1",
         MAX_NPAK_ENTRY_BYTES - NAUD_HEADER_BYTES,
+        AUDIO_EXTENSIONS,
         |bytes, context| {
             let cooked = cook_audio(bytes).map_err(ImportError::adapter)?;
             Ok(ImportedBundle::primary_only(

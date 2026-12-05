@@ -15,7 +15,8 @@ use std::{
 use nara_app::{App, RuntimeInstance};
 use nara_asset::{
     AssetAppExt, AssetPlugin, AssetStates, AssetVersion, Assets, ImporterRegistry, LoadState,
-    RuntimeAssetSource, load_asset_sync, watch::ProjectImportWatchPlugin,
+    MATERIAL_IMPORTER, RuntimeAssetSource, SHADER_LIB_IMPORTER, WESL_SHADER_IMPORTER,
+    load_asset_sync, watch::ProjectImportWatchPlugin,
 };
 use nara_render_2d::material::{
     SpriteMaterialBindingAsset, SpriteMaterialLoader, register_wesl_importers,
@@ -59,31 +60,37 @@ fn project_watcher_reloads_a_resident_material_on_wesl_entry_and_module_edits() 
     fs::create_dir(&assets).unwrap();
     fixture(
         &assets,
-        "pulse.material.ron",
+        "pulse.mat2d.ron",
         MATERIAL,
-        "nara.material",
+        MATERIAL_IMPORTER,
         &format!(r#"SpriteMaterial(shader: "{SHADER}")"#),
     );
-    fixture(&assets, "pulse.wesl", SHADER, "nara.shader-wesl", ENTRY);
     fixture(
         &assets,
-        "other.material.ron",
+        "pulse.2d.wesl",
+        SHADER,
+        WESL_SHADER_IMPORTER,
+        ENTRY,
+    );
+    fixture(
+        &assets,
+        "other.mat2d.ron",
         OTHER_MATERIAL,
-        "nara.material",
+        MATERIAL_IMPORTER,
         &format!(r#"SpriteMaterial(shader: "{SHADER}")"#),
     );
     fixture(
         &assets,
-        "other.wesl",
+        "other.2d.wesl",
         OTHER_SHADER,
-        "nara.shader-wesl",
+        WESL_SHADER_IMPORTER,
         ENTRY.replace("0.5", "0.875").as_str(),
     );
     fixture(
         &assets,
         "tuning.wesl",
         MODULE,
-        "nara.shader-wesl",
+        SHADER_LIB_IMPORTER,
         "fn gain() -> f32 { return 0.25; }",
     );
 
@@ -138,7 +145,7 @@ fn project_watcher_reloads_a_resident_material_on_wesl_entry_and_module_edits() 
     assert!(wgsl(&runtime).contains("0.25"));
     assert_eq!(version(&runtime), Some(AssetVersion::from_raw(1)));
     for (name, text, want, next) in [
-        ("pulse.wesl", ENTRY.replace("0.5", "0.75"), "0.75", 2),
+        ("pulse.2d.wesl", ENTRY.replace("0.5", "0.75"), "0.75", 2),
         (
             "tuning.wesl",
             "fn gain() -> f32 { return 0.125; }".to_owned(),
@@ -183,8 +190,8 @@ fn project_watcher_reloads_a_resident_material_on_wesl_entry_and_module_edits() 
     });
     assert!(wgsl(&runtime).contains("0.625"));
 
-    fs::write(assets.join("other.material.ron"), "broken").unwrap();
-    fs::write(assets.join("pulse.wesl"), ENTRY.replace("0.5", "0.375")).unwrap();
+    fs::write(assets.join("other.mat2d.ron"), "broken").unwrap();
+    fs::write(assets.join("pulse.2d.wesl"), ENTRY.replace("0.5", "0.375")).unwrap();
     drive_until(&mut runtime, |runtime| {
         version(runtime) == Some(AssetVersion::from_raw(5))
             && matches!(
@@ -199,9 +206,9 @@ fn project_watcher_reloads_a_resident_material_on_wesl_entry_and_module_edits() 
     });
     assert!(wgsl(&runtime).contains("0.375"));
 
-    fs::write(assets.join("pulse.wesl"), "broken old shader").unwrap();
+    fs::write(assets.join("pulse.2d.wesl"), "broken old shader").unwrap();
     fs::write(
-        assets.join("pulse.material.ron"),
+        assets.join("pulse.mat2d.ron"),
         format!(r#"SpriteMaterial(shader: "{OTHER_SHADER}")"#),
     )
     .unwrap();
@@ -209,4 +216,82 @@ fn project_watcher_reloads_a_resident_material_on_wesl_entry_and_module_edits() 
         version(runtime) == Some(AssetVersion::from_raw(6))
     });
     assert!(wgsl(&runtime).contains("0.875"));
+}
+
+#[test]
+fn project_watcher_reloads_a_resident_material_on_wgsl_shader_lib_edits() {
+    let project = tempfile::tempdir().unwrap();
+    let assets = project.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    fixture(
+        &assets,
+        "pulse.mat2d.ron",
+        MATERIAL,
+        "nara.material",
+        &format!(r#"SpriteMaterial(shader: "{SHADER}")"#),
+    );
+    fixture(&assets, "pulse.2d.wesl", SHADER, "nara.shader-wesl", ENTRY);
+    fixture(
+        &assets,
+        "tuning.wgsl",
+        MODULE,
+        "nara.shader-lib",
+        "fn gain() -> f32 { return 0.25; }",
+    );
+
+    let mut importers = ImporterRegistry::new();
+    register_wesl_importers(&mut importers).unwrap();
+    let source = RuntimeAssetSource::from_project_dir_with_importers(
+        project.path(),
+        "assets",
+        importers,
+        "development",
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin)
+        .unwrap()
+        .register_asset_loader(SpriteMaterialLoader)
+        .unwrap()
+        .set_asset_source(source)
+        .unwrap()
+        .add_plugin(ProjectImportWatchPlugin)
+        .unwrap();
+    let handle = load_asset_sync::<SpriteMaterialBindingAsset>(
+        app.world_mut().unwrap(),
+        MATERIAL.parse().unwrap(),
+    )
+    .unwrap();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let version = |runtime: &RuntimeInstance| {
+        runtime
+            .world()
+            .resource::<AssetStates>()
+            .version(handle.id())
+    };
+    let wgsl = |runtime: &RuntimeInstance| {
+        runtime
+            .world()
+            .resource::<Assets<SpriteMaterialBindingAsset>>()
+            .get(handle)
+            .unwrap()
+            .0
+            .generation()
+            .shader()
+            .user_source()
+            .to_owned()
+    };
+
+    assert!(wgsl(&runtime).contains("0.25"));
+    assert_eq!(version(&runtime), Some(AssetVersion::from_raw(1)));
+
+    fs::write(
+        assets.join("tuning.wgsl"),
+        "fn gain() -> f32 { return 0.625; }",
+    )
+    .unwrap();
+    drive_until(&mut runtime, |runtime| {
+        version(runtime) == Some(AssetVersion::from_raw(2))
+    });
+    assert!(wgsl(&runtime).contains("0.625"));
 }

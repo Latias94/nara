@@ -2,11 +2,11 @@ use std::{collections::BTreeMap, sync::LazyLock};
 
 use fret_render::QUAD_SHADER_PRELUDE;
 use nara_asset::{
-    AssetImporter, ImportContext, ImportError, ImportedBundle, NpakEntryKind,
-    fret::MAX_FRET_SHADER_BYTES,
+    AssetImporter, FRET_SHADER_EXTENSIONS, FRET_SHADER_IMPORTER, ImportContext, ImportError,
+    ImportedBundle, NpakEntryKind, SHADER_LIB_EXTENSIONS, fret::MAX_FRET_SHADER_BYTES,
 };
 use nara_render_core::shader::{
-    WeslSource, lower_wesl, parse_wgsl, validate_wgsl, wesl_library_fingerprint,
+    WeslSource, lower_wesl_modules, parse_wgsl, validate_wgsl, wesl_library_fingerprint,
 };
 
 pub(super) struct ShaderImporter;
@@ -19,13 +19,13 @@ struct ShaderSettings {
 
 impl AssetImporter for ShaderImporter {
     fn id(&self) -> &str {
-        "nara.fret-shader"
+        FRET_SHADER_IMPORTER
     }
 
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "nara.fret-shader.v1.{}.{}",
+                "nara.fret-shader.v2.{}.{}",
                 wesl_library_fingerprint(),
                 blake3::hash(QUAD_SHADER_PRELUDE.as_bytes()),
             )
@@ -34,7 +34,7 @@ impl AssetImporter for ShaderImporter {
     }
 
     fn extensions(&self) -> &[&str] {
-        &["ui.wgsl", "ui.wesl"]
+        FRET_SHADER_EXTENSIONS
     }
 
     fn source_limit(&self) -> usize {
@@ -68,13 +68,14 @@ impl AssetImporter for ShaderImporter {
                 .iter()
                 .map(|(key, &value)| (key.as_str(), value))
                 .collect();
-            let wesl = lower_wesl(
+            let wesl = lower_wesl_modules(
                 WeslSource::new(path, text).with_features(&features),
-                |path, limit| {
-                    let data = project
-                        .read_path(path, limit)
+                |stem, limit| {
+                    let (display_path, data) = project
+                        .read_path_with_extensions(stem, SHADER_LIB_EXTENSIONS, limit)
                         .map_err(|error| error.to_string())?;
-                    String::from_utf8(data).map_err(|error| error.to_string())
+                    let text = String::from_utf8(data).map_err(|error| error.to_string())?;
+                    Ok((display_path, text))
                 },
             )
             .map_err(ImportError::adapter)?;

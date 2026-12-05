@@ -82,6 +82,7 @@ fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource,
     let entry: AssetId = ENTRY_SCENE.parse()?;
     let mut importers = ImporterRegistry::new();
     register_png_importer(&mut importers)?;
+    nara::render_core::shader::register_post_process_wesl_importer(&mut importers)?;
     register_raw_importer(&mut importers)?;
     let source = RuntimeAssetSource::from_project_dir_with_importers_and_cache(
         project, "assets", importers,

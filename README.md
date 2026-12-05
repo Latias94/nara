@@ -98,13 +98,16 @@ For native gamepads in a standalone Linux game, use
 when the process exits. Pass `false` for input without rumble. The same builder works on Windows
 and macOS and selects the browser gamepad provider on Wasm.
 
-Cook accepts sprite hooks in `.wgsl` or `.wesl` and complete post-process shaders in `.post.wesl`.
-Use `package::` for asset-root imports and `nara::` for embedded shader helpers. Put conditional
-flags in the shader sidecar with `settings: (features: {"FEATURE": true})`. Development source
-mounts can register `render2d::material::register_wesl_importers` and watch entry and module edits.
-The `shader-authoring` feature also exposes `render_core::shader::register_post_process_wesl_importer`
-for projects that only need the `.post.wesl` importer.
-The archive stores WGSL. See the [shader architecture](docs/architecture/adr/ADR-003-shared-gpu-rendering-and-color.md#shader-modules).
+Cook accepts sprite hooks in `.2d.wgsl` or `.2d.wesl` and complete post-process shaders in
+`.post.wgsl` or `.post.wesl`. Bare `.wesl` and `.wgsl` files are discovered as `nara.shader-lib`
+shared library modules imported through `package::` (alongside embedded `nara::` helpers) and are
+compiled through entry shaders rather than delivered standalone. Plain `.2d.wgsl` and `.post.wgsl`
+entries accept `settings: ()`, while `.2d.wesl` and `.post.wesl` entries also accept conditional
+flags with `settings: (features: {"FEATURE": true})`. Development source mounts can register
+`render2d::material::register_wesl_importers` and watch entry and module edits. The
+`shader-authoring` feature also exposes `render_core::shader::register_post_process_wesl_importer`
+for projects that only need the `.post.wesl` / `.post.wgsl` importer. The archive stores WGSL. See
+the [shader architecture](docs/architecture/adr/ADR-003-shared-gpu-rendering-and-color.md#shader-modules).
 
 For navigation, add a `.nav.ron` recipe to the delivery assets. The
 [Relay Vault recipe](reference-game-3d/assets/vault.nav.ron) defines agent clearance and static

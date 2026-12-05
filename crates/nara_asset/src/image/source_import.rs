@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use crate::{AssetMeta, meta::IMAGE_IMPORTER};
+use crate::{AssetMeta, IMAGE_IMPORTER};
 
 use super::{ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageDecodeError, ImageMipFilter};
 

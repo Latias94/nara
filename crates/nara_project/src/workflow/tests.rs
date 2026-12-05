@@ -223,6 +223,7 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
             "desktop",
             "source",
             "nara/asset-cook",
+            "nara/shader-authoring",
             "nara/supervised-play"
         ]
     );

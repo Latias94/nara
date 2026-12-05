@@ -33,7 +33,7 @@ Sampling allocates no storage.
 
 ## Authoring and playback
 
-The `animation-authoring` feature enables `.sanim.ron` loading and parsing. Clip names are
+The `animation-authoring` feature enables `.flipbook.ron` loading and parsing. Clip names are
 case-sensitive. Omit `event` on frames that have no marker.
 
 ```ron

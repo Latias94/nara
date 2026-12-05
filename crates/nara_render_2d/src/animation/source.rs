@@ -34,7 +34,7 @@ struct FrameSource {
 }
 
 impl SpriteAnimationSet {
-    /// Parses a bounded `.sanim.ron` document and admits its clips and frames.
+    /// Parses a bounded `.flipbook.ron` document and admits its clips and frames.
     pub fn from_ron(source: &str) -> Result<Self, SpriteAnimationAssetError> {
         validate_source_len(source.len())?;
         let source: AnimationSource = ron::from_str(source)?;
