@@ -1,11 +1,16 @@
 //! Fixed-step 2D physics for Nara's ECS. Distances and velocities use scene units and seconds.
 //!
-//! Install [`Physics2dPlugin`] and spawn [`RigidBody2d`] and either [`Collider2d`] or
-//! [`CompoundCollider2d`] components. Systems before [`Physics2dSet::Step`] can author kinematic
+//! Install [`Physics2dPlugin`] and spawn [`RigidBody2d`] with [`Collider2d`], [`ColliderShape2d`],
+//! or [`CompoundCollider2d`]. Systems before [`Physics2dSet::Step`] can author kinematic
 //! targets and dynamic inputs. Systems after it can read collision messages, queries, scene
 //! transforms, and dynamic velocities from the latest step.
 //! [`Joint2d`] connects simulated bodies. [`Ccd2d`] enables continuous collision detection for
 //! fast dynamic bodies.
+//! Add [`CharacterMotor2d`] alongside a [`TopDownCharacter`] or [`PlatformerCharacter`] to drive
+//! a root kinematic body from ECS. Read the result in [`CharacterState2d`].
+//! Use [`PhysicsInterpolation`] to smooth local transforms for rendering. Fixed gameplay can read
+//! committed poses through [`PhysicsWorld2d::body_pose`] or author motion in fixed preparation,
+//! after [`Physics2dSet::RestoreTransforms`].
 //!
 //! ```
 //! use std::time::Duration;
@@ -37,8 +42,10 @@ mod character;
 mod compound;
 mod dynamics;
 mod joint;
+mod motor;
 mod platformer;
 mod query;
+mod shape;
 mod simulation;
 #[cfg(feature = "scene-runtime")]
 mod tilemap;
@@ -46,10 +53,16 @@ mod tilemap;
 pub mod stateless;
 
 use bevy_ecs::prelude::{Component, IntoScheduleConfigs, SystemSet};
-use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_app::{
+    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
+    PluginId,
+};
 use nara_core::Vec2;
 use nara_reflect::Schema;
-use nara_scene::spatial::{SpatialPropagation, Transform2d, propagate_spatial, register_spatial};
+use nara_scene::{
+    SpatialSet,
+    spatial::{SpatialPropagation, Transform2d, propagate_spatial, register_spatial},
+};
 use rapier2d::{
     math::{Pose, Vector},
     prelude::{Group, InteractionGroups, InteractionTestMode, SharedShape},
@@ -59,17 +72,25 @@ use thiserror::Error;
 pub use character::CharacterMovement;
 pub use compound::{CompoundBox2d, CompoundCollider2d, GridRect, merge_solid_grid_rects};
 pub use dynamics::{
-    Ccd2d, Damping2d, ExternalForce2d, ExternalImpulse2d, GravityScale2d, LockedAxes2d,
+    Ccd2d, ColliderMass2d, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
+    ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, LockedAxes2d, MassProperties2d,
     PhysicsMaterial2d, Velocity2d,
 };
 pub use joint::{Joint2d, JointKind2d};
-pub use nara_physics::CollisionEvent;
+pub use motor::{CharacterMotor2d, CharacterMovement2d, CharacterState2d};
+pub use nara_physics::{
+    CollisionEvent, PhysicsInterpolation, PhysicsInterpolationSettings, SensorEvent,
+};
 pub use platformer::{
     PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers,
     PlatformerMovement,
 };
-pub use query::{PhysicsQueryFilter2d, RayHit2d, ShapeHit2d, TopDownCharacter};
-pub use simulation::{ColliderGeometry2d, CompoundColliderGeometry2d, PhysicsWorld2d};
+pub use query::{PhysicsQueryFilter2d, PointProjection2d, RayHit2d, ShapeHit2d, TopDownCharacter};
+pub use shape::ColliderShape2d;
+pub use simulation::{
+    ColliderGeometry2d, CompoundColliderGeometry2d, ContactEvent2d, ContactForceEvent2d,
+    ContactPair2d, PhysicsWorld2d,
+};
 #[cfg(feature = "scene-runtime")]
 pub use tilemap::{TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, TilemapColliders2d};
 
@@ -78,9 +99,11 @@ pub const PHYSICS_2D_PLUGIN_ID: PluginId = PluginId::new("nara.physics2d");
 const PHYSICS_2D_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(PHYSICS_2D_PLUGIN_ID, PluginCategory::Runtime);
 
-/// The complete 2D physics boundary within [`nara_physics::PhysicsStep::TwoD`].
+/// System sets for preparing and stepping 2D physics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
 pub enum Physics2dSet {
+    /// Restores authoritative local poses before fixed-step gameplay prepares motion.
+    RestoreTransforms,
     /// Synchronizes ECS inputs, steps physics, and publishes dynamic poses and velocities.
     Step,
 }
@@ -100,13 +123,32 @@ impl Plugin for Physics2dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         nara_physics::install_collision_events(app)?;
         app.init_resource::<PhysicsWorld2d>()?
+            .init_resource::<bevy_ecs::message::Messages<ContactEvent2d>>()?
+            .init_resource::<bevy_ecs::message::Messages<ContactForceEvent2d>>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
-                Physics2dSet::Step.in_set(nara_physics::PhysicsStep::TwoD),
+                (
+                    Physics2dSet::RestoreTransforms.before(FixedUpdateSet::Prepare),
+                    Physics2dSet::Step.in_set(nara_physics::PhysicsStep::TwoD),
+                ),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
+                    simulation::restore_physics_transforms.in_set(Physics2dSet::RestoreTransforms),
+                    simulation::advance_contact_events
+                        .in_set(nara_physics::PhysicsStep::TwoD)
+                        .before(Physics2dSet::Step),
+                ),
+            )?
+            .add_systems(
+                CoreStage::PostUpdate,
+                simulation::interpolate_physics_transforms.before(SpatialSet::PostUpdate),
+            )?
+            .add_systems(
+                CoreStage::FixedUpdate,
+                (
+                    motor::drive_characters,
                     propagate_physics_spatial,
                     #[cfg(feature = "scene-runtime")]
                     (
@@ -174,6 +216,8 @@ pub enum RigidBody2d {
     Kinematic,
     /// The scene supplies the initial pose. Physics then writes back position and rotation.
     /// A dynamic body belongs on a scene root. Its collider supplies its mass.
+    /// Use [`Teleport2d`] for immediate placement with any interpolation mode. When smoothing is
+    /// enabled, edits to the local pose also request immediate placement.
     Dynamic,
 }
 
@@ -313,6 +357,14 @@ pub enum PhysicsError {
     InvalidCollider,
     #[error("an entity can have either a primitive or a compound collider")]
     ConflictingColliders,
+    #[error("a line collider requires a static or kinematic body")]
+    MasslessDynamicCollider,
+    #[error("mass, density, center of mass, and resulting inertia must be representable")]
+    InvalidMassProperties,
+    #[error("the query point must be finite")]
+    InvalidQueryPoint,
+    #[error("an ECS character needs one controller and a root position-based kinematic body")]
+    InvalidCharacterBody,
     #[error("gravity must be finite")]
     InvalidGravity,
     #[error("linear and angular velocity must be finite")]
@@ -341,6 +393,8 @@ pub enum PhysicsError {
     InvalidDisplacement,
     #[error("the character's separation margin must be finite and positive")]
     InvalidMargin,
+    #[error("a character's shape must be convex")]
+    ConcaveQueryShape,
     #[error("the character's up vector must be finite and nonzero")]
     InvalidCharacterUp,
     #[error("slope angles must be finite and in [0, pi/2] radians")]
@@ -361,6 +415,9 @@ fn nonnegative_finite(value: f32) -> bool {
 
 fn validate_local_shape(shape: &SharedShape) -> Result<(), PhysicsError> {
     validate_shape_pose(shape, &Pose::IDENTITY)?;
+    if shape.as_segment().is_some() || shape.as_polyline().is_some() {
+        return Ok(());
+    }
     let mass = shape.mass_properties(1.0);
     if positive_finite(mass.mass()) && positive_finite(mass.principal_inertia()) {
         Ok(())
@@ -372,10 +429,11 @@ fn validate_local_shape(shape: &SharedShape) -> Result<(), PhysicsError> {
 fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsError> {
     let bounds = shape.compute_aabb(pose);
     let extents = bounds.extents();
+    let line = shape.as_segment().is_some() || shape.as_polyline().is_some();
     if bounds.mins.is_finite()
         && bounds.maxs.is_finite()
         && extents.is_finite()
-        && extents.min_element() > 0.0
+        && (extents.min_element() > 0.0 || (line && extents.max_element() > 0.0))
     {
         Ok(())
     } else {

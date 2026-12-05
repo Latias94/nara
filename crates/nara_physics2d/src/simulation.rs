@@ -1,25 +1,36 @@
-use std::{collections::HashMap, sync::mpsc};
+use std::collections::HashMap;
 
 use bevy_ecs::{
     entity::EntityHashMap,
-    prelude::{Commands, Entity, Has, Local, Messages, Or, Query, Res, ResMut, Resource, With},
+    prelude::{Commands, Entity, Has, Local, Or, Query, Res, ResMut, Resource, With},
     query::QueryData,
 };
 use nara_app::FixedTime;
 use nara_core::Vec2;
+use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
 use rapier2d::prelude::{
-    ActiveCollisionTypes, ActiveEvents, ChannelEventCollector, ColliderBuilder, ColliderHandle,
-    ColliderSet, CollisionEvent as RapierCollisionEvent, ImpulseJointHandle, InteractionGroups,
-    PhysicsWorld, RigidBodyBuilder, RigidBodyHandle, RigidBodyType, SharedShape,
+    ActiveCollisionTypes, ActiveEvents, ColliderBuilder, ColliderHandle, ColliderSet,
+    ImpulseJointHandle, InteractionGroups, PhysicsWorld, RigidBodyBuilder, RigidBodyHandle,
+    RigidBodyType, SharedShape,
 };
 
 use crate::{
-    Ccd2d, Collider2d, CollisionEvent, CollisionGroups2d, CompoundBox2d, CompoundCollider2d,
-    ExternalImpulse2d, Joint2d, PhysicsError, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d,
-    Sensor2d, Teleport2d, Velocity2d, dynamics::DynamicsInput, native_vector, scene_vector,
-    validate_shape_pose,
+    Ccd2d, Collider2d, ColliderShape2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d,
+    ExternalImpulse2d, ExternalImpulseAtPoint2d, Joint2d, MassProperties2d, PhysicsError,
+    PhysicsMaterial2d, PhysicsPose2d, RigidBody2d, Sensor2d, Teleport2d, Velocity2d,
+    dynamics::{ConsumedImpulses, DynamicsInput},
+    native_vector, scene_vector, validate_shape_pose,
 };
+
+mod events;
+mod interpolation;
+
+pub(crate) use events::advance_contact_events;
+pub use events::{ContactEvent2d, ContactForceEvent2d, ContactPair2d};
+use events::{ContactMessages, RapierEvents};
+use interpolation::PreviousPhysicsPose2d;
+pub(crate) use interpolation::{interpolate_physics_transforms, restore_physics_transforms};
 
 /// The latest committed fixed-step physics state. Queries reuse the native acceleration structure.
 ///
@@ -31,6 +42,8 @@ pub struct PhysicsWorld2d {
     bodies: EntityHashMap<BodyEntry>,
     collider_entities: HashMap<ColliderHandle, Entity>,
     removed_colliders: Vec<ColliderHandle>,
+    visual_bodies: Vec<Entity>,
+    moving_bodies: Vec<Entity>,
     errors: EntityHashMap<PhysicsError>,
     joints: EntityHashMap<JointEntry>,
     joint_errors: EntityHashMap<PhysicsError>,
@@ -105,13 +118,15 @@ impl PhysicsWorld2d {
     pub fn colliders(&self) -> impl Iterator<Item = ColliderGeometry2d> + '_ {
         self.bodies.iter().filter_map(|(&entity, entry)| {
             let entry = entry.collider.as_ref()?;
-            let ColliderSpec::Primitive(shape) = &entry.spec else {
-                return None;
+            let shape = match &entry.spec {
+                ColliderSpec::Primitive(shape)
+                | ColliderSpec::Extended(ColliderShape2d::Primitive(shape)) => *shape,
+                _ => return None,
             };
             let collider = self.native.colliders.get(entry.handle)?;
             Some(ColliderGeometry2d {
                 entity,
-                shape: *shape,
+                shape,
                 pose: PhysicsPose2d::from_native(collider.position()),
                 sensor: collider.is_sensor(),
             })
@@ -143,7 +158,31 @@ impl PhysicsWorld2d {
         self.bodies.get(&entity).map(|entry| entry.handle)
     }
 
-    fn synchronize(&mut self, input: BodyInputItem<'_, '_>) -> Result<bool, PhysicsError> {
+    /// The last committed world pose, including collider-only entities.
+    #[must_use]
+    pub fn body_pose(&self, entity: Entity) -> Option<PhysicsPose2d> {
+        let body = self.native.bodies.get(self.body_handle(entity)?)?;
+        Some(PhysicsPose2d::from_native(body.position()))
+    }
+
+    pub(super) fn record_character_target(
+        &mut self,
+        entity: Entity,
+        base: PhysicsPose2d,
+        target: PhysicsPose2d,
+    ) {
+        if let Some(entry) = self.bodies.get_mut(&entity)
+            && base == entry.pose.current
+        {
+            entry.pose.character_target = Some(target);
+        }
+    }
+
+    fn synchronize(
+        &mut self,
+        input: BodyInputItem<'_, '_>,
+        default_mode: PhysicsInterpolation,
+    ) -> Result<ConsumedImpulses, PhysicsError> {
         let entity = input.entity;
         let body_type = match input.kind.copied().unwrap_or_default() {
             RigidBody2d::Static => RigidBodyType::Fixed,
@@ -153,6 +192,13 @@ impl PhysicsWorld2d {
         };
 
         input.dynamics.validate()?;
+        let mass = input.mass.copied();
+        if let Some(mass) = mass {
+            mass.validate()?;
+        }
+        if body_type.is_dynamic() && input.extended.is_some_and(ColliderShape2d::is_line) {
+            return Err(PhysicsError::MasslessDynamicCollider);
+        }
         let material = input.material.copied().unwrap_or_default();
         material.validate()?;
         let settings = ColliderSettings {
@@ -163,8 +209,15 @@ impl PhysicsWorld2d {
 
         let prior = self.bodies.get(&entity);
         let prior_body = prior.map(|entry| &self.native.bodies[entry.handle]);
+        let local = PhysicsPose2d::from_transform(input.local);
+        let edited = prior.is_some_and(|entry| {
+            local != entry.pose.current && Some(local) != entry.pose.character_target
+        });
+        let mode = input.interpolation.copied().unwrap_or(default_mode);
+        let reposition = input.teleport
+            || (edited && body_type.is_dynamic() && mode != PhysicsInterpolation::None);
         let pose = match prior_body {
-            Some(body) if body.is_dynamic() && body_type.is_dynamic() && !input.teleport => {
+            Some(body) if body.is_dynamic() && body_type.is_dynamic() && !reposition => {
                 *body.position()
             }
             _ => input.authored_pose()?.native()?,
@@ -172,13 +225,19 @@ impl PhysicsWorld2d {
 
         let prior_collider = prior.and_then(|entry| entry.collider.as_ref());
         let prior_spec = prior_collider.map(|entry| &entry.spec);
-        let has_collider = input.collider.is_some() || input.compound.is_some();
-        let replacement = match (input.collider, input.compound) {
-            (Some(_), Some(_)) => return Err(PhysicsError::ConflictingColliders),
-            (Some(spec), None) if !matches!(prior_spec, Some(ColliderSpec::Primitive(previous)) if spec == previous) => {
+        let has_collider =
+            input.collider.is_some() || input.extended.is_some() || input.compound.is_some();
+        let replacement = match (input.collider, input.extended, input.compound) {
+            (Some(_), Some(_), _) | (_, Some(_), Some(_)) | (Some(_), _, Some(_)) => {
+                return Err(PhysicsError::ConflictingColliders);
+            }
+            (Some(spec), None, None) if !matches!(prior_spec, Some(ColliderSpec::Primitive(previous)) if spec == previous) => {
                 Some((ColliderSpec::Primitive(*spec), spec.native_shape()?))
             }
-            (None, Some(spec)) if !matches!(prior_spec, Some(ColliderSpec::Compound(previous)) if spec == previous) => {
+            (None, Some(spec), None) if !matches!(prior_spec, Some(ColliderSpec::Extended(previous)) if spec == previous) => {
+                Some((ColliderSpec::Extended(spec.clone()), spec.native_shape()?))
+            }
+            (None, None, Some(spec)) if !matches!(prior_spec, Some(ColliderSpec::Compound(previous)) if spec == previous) => {
                 Some((ColliderSpec::Compound(spec.clone()), spec.shape.clone()))
             }
             _ => None,
@@ -197,10 +256,13 @@ impl PhysicsWorld2d {
                 .native
                 .insert_body(RigidBodyBuilder::new(body_type).pose(pose)),
             collider: None,
+            pose: PreviousPhysicsPose2d::new(local),
         });
         let body = &self.native.bodies[entry.handle];
         let type_changed = body.body_type() != body_type;
-        if type_changed || input.teleport {
+        entry.pose.snap |= edited || type_changed || input.teleport;
+        entry.pose.character_target = None;
+        if type_changed || reposition {
             let body = &mut self.native.bodies[entry.handle];
             body.set_body_type(body_type, true);
             body.set_position(pose, true);
@@ -214,27 +276,45 @@ impl PhysicsWorld2d {
             self.native.bodies[entry.handle].enable_ccd(ccd_enabled);
         }
 
-        let mass_changed = type_changed || replacement.is_some();
+        let mass_changed = type_changed
+            || replacement.is_some()
+            || entry
+                .collider
+                .as_ref()
+                .is_some_and(|collider| !has_collider || collider.mass != mass);
         if let Some((spec, shape)) = replacement {
             let handle = if let Some(collider) = &entry.collider {
                 self.native.colliders[collider.handle].set_shape(shape);
                 collider.handle
             } else {
-                let handle = settings.insert(&mut self.native, entry.handle, shape);
+                let handle = settings.insert(&mut self.native, entity, entry.handle, shape);
                 self.collider_entities.insert(handle, entity);
                 handle
             };
-            entry.collider = Some(BodyCollider { spec, handle });
+            entry.collider = Some(BodyCollider {
+                spec,
+                handle,
+                mass: None,
+            });
         } else if !has_collider && let Some(collider) = entry.collider.take() {
             self.native.remove_collider(collider.handle);
             self.removed_colliders.push(collider.handle);
         }
-        if let Some(collider) = &entry.collider {
+        if let Some(collider) = &mut entry.collider {
             settings.update(&mut self.native.colliders, collider.handle);
+            if mass_changed {
+                let native = &mut self.native.colliders[collider.handle];
+                if let Some(spec) = mass {
+                    native.set_mass_properties(spec.native(native.shape())?);
+                } else {
+                    native.set_density(1.0);
+                }
+                collider.mass = mass;
+            }
         }
-        Ok(input
+        input
             .dynamics
-            .synchronize(&mut self.native, entry.handle, mass_changed))
+            .synchronize(&mut self.native, entry.handle, mass_changed)
     }
 
     fn synchronize_joints(&mut self, joints: &Query<(Entity, &Joint2d)>) {
@@ -290,17 +370,6 @@ impl PhysicsWorld2d {
         })
     }
 
-    fn collision_event(&self, event: RapierCollisionEvent) -> Option<CollisionEvent> {
-        let first = self.collider_entity(event.collider1())?;
-        let second = self.collider_entity(event.collider2())?;
-        let (first, second) = (first.min(second), first.max(second));
-        Some(if event.started() {
-            CollisionEvent::Started(first, second)
-        } else {
-            CollisionEvent::Stopped(first, second)
-        })
-    }
-
     fn forget_removed_colliders(&mut self) {
         for handle in self.removed_colliders.drain(..) {
             self.collider_entities.remove(&handle);
@@ -342,6 +411,7 @@ fn refresh_joint_contacts(native: &mut PhysicsWorld, bodies: [RigidBodyHandle; 2
 struct BodyEntry {
     handle: RigidBodyHandle,
     collider: Option<BodyCollider>,
+    pose: PreviousPhysicsPose2d,
 }
 
 impl BodyEntry {
@@ -356,10 +426,12 @@ impl BodyEntry {
 struct BodyCollider {
     spec: ColliderSpec,
     handle: ColliderHandle,
+    mass: Option<MassProperties2d>,
 }
 
 enum ColliderSpec {
     Primitive(Collider2d),
+    Extended(ColliderShape2d),
     Compound(CompoundCollider2d),
 }
 
@@ -370,9 +442,12 @@ pub(super) struct BodyInput {
     global: &'static GlobalTransform2d,
     kind: Option<&'static RigidBody2d>,
     collider: Option<&'static Collider2d>,
+    extended: Option<&'static ColliderShape2d>,
     compound: Option<&'static CompoundCollider2d>,
     groups: Option<&'static CollisionGroups2d>,
     material: Option<&'static PhysicsMaterial2d>,
+    mass: Option<&'static MassProperties2d>,
+    interpolation: Option<&'static PhysicsInterpolation>,
     dynamics: DynamicsInput,
     ccd: Has<Ccd2d>,
     parented: Has<ChildOf>,
@@ -415,6 +490,7 @@ impl ColliderSettings {
     fn insert(
         &self,
         native: &mut PhysicsWorld,
+        entity: Entity,
         parent: RigidBodyHandle,
         shape: SharedShape,
     ) -> ColliderHandle {
@@ -422,12 +498,14 @@ impl ColliderSettings {
             | ActiveCollisionTypes::KINEMATIC_FIXED
             | ActiveCollisionTypes::KINEMATIC_KINEMATIC;
         let builder = ColliderBuilder::new(shape)
+            .user_data(entity.to_bits().into())
             .sensor(self.sensor)
             .collision_groups(self.groups)
             .friction(self.material.friction)
             .restitution(self.material.restitution)
             .active_collision_types(pair_types)
-            .active_events(ActiveEvents::COLLISION_EVENTS);
+            .active_events(ActiveEvents::COLLISION_EVENTS | ActiveEvents::CONTACT_FORCE_EVENTS)
+            .contact_force_event_threshold(0.0);
         native.insert_collider(builder, Some(parent))
     }
 
@@ -450,34 +528,18 @@ impl ColliderSettings {
 type BodyFilter = Or<(
     With<RigidBody2d>,
     With<Collider2d>,
+    With<ColliderShape2d>,
     With<CompoundCollider2d>,
 )>;
 
-pub(super) struct RapierEvents {
-    collector: ChannelEventCollector,
-    collisions: mpsc::Receiver<RapierCollisionEvent>,
-}
-
-impl Default for RapierEvents {
-    fn default() -> Self {
-        let (collision_tx, collisions) = mpsc::channel();
-        let (force_tx, _) = mpsc::channel();
-        let (tear_tx, _) = mpsc::channel();
-        Self {
-            collector: ChannelEventCollector::new(collision_tx, force_tx, tear_tx),
-            collisions,
-        }
-    }
-}
-
 pub(super) fn step_physics(
-    time: Res<FixedTime>,
+    (time, settings): (Res<FixedTime>, Res<PhysicsInterpolationSettings>),
     mut physics: ResMut<PhysicsWorld2d>,
     bodies: Query<BodyInput, BodyFilter>,
     joints: Query<(Entity, &Joint2d)>,
-    mut collisions: ResMut<Messages<CollisionEvent>>,
+    mut messages: ContactMessages<'_>,
     mut commands: Commands,
-    events: Local<RapierEvents>,
+    mut events: Local<RapierEvents>,
 ) {
     let physics = &mut *physics;
     physics.errors.clear();
@@ -491,13 +553,18 @@ pub(super) fn step_physics(
     });
     for input in &bodies {
         let (entity, teleport) = (input.entity, input.teleport);
-        match physics.synchronize(input) {
-            Ok(consumed_impulse) => {
+        match physics.synchronize(input, settings.default_mode) {
+            Ok(consumed) => {
                 if teleport {
                     commands.entity(entity).remove::<Teleport2d>();
                 }
-                if consumed_impulse {
+                if consumed.center {
                     commands.entity(entity).insert(ExternalImpulse2d::default());
+                }
+                if consumed.at_point {
+                    commands
+                        .entity(entity)
+                        .insert(ExternalImpulseAtPoint2d::default());
                 }
             }
             Err(error) => {
@@ -511,35 +578,40 @@ pub(super) fn step_physics(
 
     physics.synchronize_joints(&joints);
     physics.native.integration_parameters.dt = time.delta().as_secs_f32();
-    physics.native.step_with_events(&(), &events.collector);
-    collisions.write_batch(
-        events
-            .collisions
-            .try_iter()
-            .filter_map(|event| physics.collision_event(event)),
-    );
+    events.step(physics, &mut messages);
     physics.forget_removed_colliders();
 }
 
 pub(super) fn write_back_dynamic_state(
-    physics: Res<PhysicsWorld2d>,
+    time: Res<FixedTime>,
+    mut physics: ResMut<PhysicsWorld2d>,
     mut state: Query<(&mut Transform2d, Option<&mut Velocity2d>), With<RigidBody2d>>,
 ) {
-    for (&entity, entry) in &physics.bodies {
+    let physics = &mut *physics;
+    physics.moving_bodies.clear();
+    for (&entity, entry) in &mut physics.bodies {
         let body = &physics.native.bodies[entry.handle];
-        if body.is_dynamic()
+        if !body.is_fixed()
             && let Ok((mut transform, velocity)) = state.get_mut(entity)
         {
-            let pose = PhysicsPose2d::from_native(body.position());
-            if transform.translation != pose.translation || transform.rotation != pose.rotation {
-                transform.translation = pose.translation;
-                transform.rotation = pose.rotation;
-            }
-            if let Some(mut velocity) = velocity {
-                let result = Velocity2d::from_native(body);
-                if *velocity != result {
-                    *velocity = result;
+            let local = PhysicsPose2d::from_transform(&transform);
+            let pose = if body.is_dynamic() {
+                let pose = PhysicsPose2d::from_native(body.position());
+                if local != pose {
+                    pose.write_transform(&mut transform);
                 }
+                if let Some(mut velocity) = velocity {
+                    let result = Velocity2d::from_native(body);
+                    if *velocity != result {
+                        *velocity = result;
+                    }
+                }
+                pose
+            } else {
+                local
+            };
+            if entry.pose.commit(pose, time.tick()) {
+                physics.moving_bodies.push(entity);
             }
         }
     }

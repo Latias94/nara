@@ -1,8 +1,10 @@
 use bevy_ecs::{component::Component, query::QueryData};
 use nara_core::Vec2;
-use rapier2d::prelude::{LockedAxes, PhysicsWorld, RigidBody, RigidBodyHandle};
+use rapier2d::prelude::{
+    LockedAxes, MassProperties, PhysicsWorld, RigidBody, RigidBodyHandle, Shape,
+};
 
-use crate::{PhysicsError, native_vector, nonnegative_finite, scene_vector};
+use crate::{PhysicsError, native_vector, nonnegative_finite, positive_finite, scene_vector};
 
 /// Enables full continuous collision detection for a dynamic [`crate::RigidBody2d`].
 ///
@@ -131,11 +133,109 @@ impl LockedAxes2d {
     }
 }
 
+/// A persistent world-space force applied at a world-space point, producing force and torque.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExternalForceAtPoint2d {
+    pub force: Vec2,
+    pub point: Vec2,
+}
+
+/// A queued world-space impulse at a world-space point. Physics clears it once applied.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExternalImpulseAtPoint2d {
+    pub impulse: Vec2,
+    pub point: Vec2,
+}
+
+/// An explicit collider mass or a density scaled by the shape's area.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ColliderMass2d {
+    Mass(f32),
+    Density(f32),
+}
+
+/// Overrides collider-derived mass. Inertia follows the shape at the specified mass or density.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct MassProperties2d {
+    pub mass: ColliderMass2d,
+    /// Optional center of mass in body-local scene coordinates.
+    pub center_of_mass: Option<Vec2>,
+}
+
+impl MassProperties2d {
+    #[must_use]
+    pub const fn mass(mass: f32) -> Self {
+        Self {
+            mass: ColliderMass2d::Mass(mass),
+            center_of_mass: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn density(density: f32) -> Self {
+        Self {
+            mass: ColliderMass2d::Density(density),
+            center_of_mass: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_center_of_mass(mut self, center: Vec2) -> Self {
+        self.center_of_mass = Some(center);
+        self
+    }
+
+    pub(super) fn validate(self) -> Result<(), PhysicsError> {
+        let (ColliderMass2d::Mass(value) | ColliderMass2d::Density(value)) = self.mass;
+        if !positive_finite(value)
+            || self
+                .center_of_mass
+                .is_some_and(|center| !center.is_finite())
+        {
+            return Err(PhysicsError::InvalidMassProperties);
+        }
+        Ok(())
+    }
+
+    pub(super) fn native(self, shape: &dyn Shape) -> Result<MassProperties, PhysicsError> {
+        let mut mass = match self.mass {
+            ColliderMass2d::Mass(value) => {
+                let mut properties = shape.mass_properties(1.0);
+                properties.set_mass(value, true);
+                properties
+            }
+            ColliderMass2d::Density(value) => shape.mass_properties(value),
+        };
+        if let Some(center) = self.center_of_mass {
+            mass.local_com = native_vector(center);
+        }
+        let inertia = mass.principal_inertia();
+        if !positive_finite(mass.mass()) || !mass.local_com.is_finite() || !positive_finite(inertia)
+        {
+            return Err(PhysicsError::InvalidMassProperties);
+        }
+        Ok(mass)
+    }
+}
+
+/// Contact solver dominance. A body with a higher group is unaffected by a lower group's forces.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dominance2d(pub i8);
+
+#[derive(Default)]
+pub(super) struct ConsumedImpulses {
+    pub(super) center: bool,
+    pub(super) at_point: bool,
+}
+
 #[derive(QueryData)]
 pub(super) struct DynamicsInput {
     velocity: Option<&'static Velocity2d>,
     force: Option<&'static ExternalForce2d>,
     impulse: Option<&'static ExternalImpulse2d>,
+    force_at_point: Option<&'static ExternalForceAtPoint2d>,
+    impulse_at_point: Option<&'static ExternalImpulseAtPoint2d>,
+    dominance: Option<&'static Dominance2d>,
     damping: Option<&'static Damping2d>,
     gravity_scale: Option<&'static GravityScale2d>,
     locked_axes: Option<&'static LockedAxes2d>,
@@ -158,6 +258,18 @@ impl DynamicsInputItem<'_, '_> {
         {
             return Err(PhysicsError::InvalidImpulse);
         }
+        if self
+            .force_at_point
+            .is_some_and(|force| !force.force.is_finite() || !force.point.is_finite())
+        {
+            return Err(PhysicsError::InvalidForce);
+        }
+        if self
+            .impulse_at_point
+            .is_some_and(|impulse| !impulse.impulse.is_finite() || !impulse.point.is_finite())
+        {
+            return Err(PhysicsError::InvalidImpulse);
+        }
         if let Some(damping) = self.damping
             && (!nonnegative_finite(damping.linear) || !nonnegative_finite(damping.angular))
         {
@@ -171,71 +283,91 @@ impl DynamicsInputItem<'_, '_> {
         Ok(())
     }
 
-    /// Returns whether the step has accepted a queued impulse for consumption.
     pub(super) fn synchronize(
         &self,
         native: &mut PhysicsWorld,
         handle: RigidBodyHandle,
         mass_changed: bool,
-    ) -> bool {
-        let body = &native.bodies[handle];
+    ) -> Result<ConsumedImpulses, PhysicsError> {
+        let body = &mut native.bodies[handle];
+        let dominance = self.dominance.copied().unwrap_or_default().0;
+        if body.dominance_group() != dominance {
+            body.set_dominance_group(dominance);
+        }
         if !body.is_dynamic() {
-            return false;
+            return Ok(ConsumedImpulses::default());
         }
 
         let locks = self.locked_axes.copied().unwrap_or_default();
         let damping = self.damping.copied().unwrap_or_default();
         let gravity_scale = self.gravity_scale.copied().unwrap_or_default().0;
         let force = self.force.copied().unwrap_or_default();
-        let impulse = self.impulse.copied().filter(|impulse| {
-            *impulse != ExternalImpulse2d::default() && !body.colliders().is_empty()
-        });
+        let force_at_point = self.force_at_point.copied().unwrap_or_default();
+        let impulse = self
+            .impulse
+            .copied()
+            .filter(|impulse| *impulse != ExternalImpulse2d::default());
+        let impulse_at_point = self
+            .impulse_at_point
+            .copied()
+            .filter(|impulse| impulse.impulse != Vec2::ZERO);
         let current_velocity = Velocity2d::from_native(body);
         let mut velocity = self.velocity.copied().unwrap_or(current_velocity);
         locks.constrain_velocity(&mut velocity);
         let axes = locks.native();
-        let linear_force = native_vector(force.force);
-        let force_changed = body.user_force() != linear_force;
-        let torque_changed = body.user_torque() != force.torque;
-        let gravity_changed = body.gravity_scale() != gravity_scale;
-        if !force_changed
-            && !torque_changed
-            && !gravity_changed
-            && impulse.is_none()
-            && body.locked_axes() == axes
-            && body.linear_damping() == damping.linear
-            && body.angular_damping() == damping.angular
-            && current_velocity == velocity
-        {
-            return false;
+        if mass_changed {
+            // Force application points and impulses use the updated center of mass immediately.
+            body.recompute_mass_properties_from_colliders(&native.colliders);
         }
-
-        let body = &mut native.bodies[handle];
-        body.set_locked_axes(axes, true);
-        body.set_linvel(native_vector(velocity.linear), true);
-        body.set_angvel(velocity.angular, true);
-        body.set_linear_damping(damping.linear);
-        body.set_angular_damping(damping.angular);
-        if gravity_changed {
+        let linear_force = native_vector(force.force + force_at_point.force);
+        let lever = native_vector(force_at_point.point) - body.center_of_mass();
+        let torque = force.torque + lever.perp_dot(native_vector(force_at_point.force));
+        if !linear_force.is_finite() || !torque.is_finite() {
+            return Err(PhysicsError::InvalidForce);
+        }
+        if body.locked_axes() != axes {
+            body.set_locked_axes(axes, true);
+        }
+        if velocity != current_velocity {
+            body.set_linvel(native_vector(velocity.linear), true);
+            body.set_angvel(velocity.angular, true);
+        }
+        if body.linear_damping() != damping.linear {
+            body.set_linear_damping(damping.linear);
+        }
+        if body.angular_damping() != damping.angular {
+            body.set_angular_damping(damping.angular);
+        }
+        if body.gravity_scale() != gravity_scale {
             body.set_gravity_scale(gravity_scale, true);
         }
-        if force_changed {
+        if body.user_force() != linear_force {
             body.reset_forces(true);
             body.add_force(linear_force, true);
         }
-        if torque_changed {
+        if body.user_torque() != torque {
             body.reset_torques(true);
-            body.add_torque(force.torque, true);
+            body.add_torque(torque, true);
+        }
+        if body.mass() <= 0.0 {
+            return Ok(ConsumedImpulses::default());
+        }
+        if let Some(impulse) = impulse_at_point {
+            let point = native_vector(impulse.point);
+            let vector = native_vector(impulse.impulse);
+            let lever = point - body.center_of_mass();
+            if !lever.perp_dot(vector).is_finite() {
+                return Err(PhysicsError::InvalidImpulse);
+            }
+            body.apply_impulse_at_point(vector, point, true);
         }
         if let Some(impulse) = impulse {
-            if mass_changed {
-                // The impulse uses mass immediately, before Rapier refreshes it in the step.
-                body.recompute_mass_properties_from_colliders(&native.colliders);
-            }
             body.apply_impulse(native_vector(impulse.impulse), true);
             body.apply_torque_impulse(impulse.torque_impulse, true);
-            return true;
         }
-        false
+        Ok(ConsumedImpulses {
+            center: impulse.is_some(),
+            at_point: impulse_at_point.is_some(),
+        })
     }
 }

@@ -1,0 +1,113 @@
+use std::time::Duration;
+
+use nara_app::App;
+use nara_core::Vec2;
+use nara_physics2d::{
+    Collider2d, ExternalForceAtPoint2d, ExternalImpulseAtPoint2d, MassProperties2d,
+    Physics2dPlugin, PhysicsError, PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d,
+    RigidBody2d, Velocity2d,
+};
+use nara_scene::spatial::Transform2d;
+
+#[test]
+fn extended_shapes_participate_in_rays_sweeps_and_point_projections() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let line = world.spawn(Collider2d::segment(Vec2::NEG_X, Vec2::X)).id();
+    let path = world
+        .spawn((
+            Collider2d::polyline([Vec2::NEG_X, Vec2::ZERO, Vec2::new(1.0, 0.25)]),
+            Transform2d::from_xy(0.0, -2.0),
+        ))
+        .id();
+    let polygon = world
+        .spawn((
+            Collider2d::convex_polygon([Vec2::NEG_X, Vec2::X, Vec2::Y]),
+            Transform2d::from_xy(0.0, -4.0),
+        ))
+        .id();
+    let malformed = world.spawn(Collider2d::segment(Vec2::X, Vec2::X)).id();
+    app.step_fixed(Duration::from_millis(10)).unwrap();
+    let physics = app.world().resource::<PhysicsWorld2d>();
+    let filter = PhysicsQueryFilter2d::default();
+    let hits = physics
+        .cast_ray_all(Vec2::new(-0.5, 2.0), Vec2::NEG_Y, 6.0, filter)
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|hit| hit.entity).collect::<Vec<_>>(),
+        [line, path, polygon]
+    );
+    assert_eq!(hits[0].point, Vec2::new(-0.5, 0.0));
+    assert_eq!(
+        physics.body_error(malformed),
+        Some(PhysicsError::InvalidCollider)
+    );
+
+    let hit = physics
+        .cast_shape(
+            Collider2d::Circle { radius: 0.3 },
+            PhysicsPose2d::new(Vec2::Y, 0.0),
+            Vec2::NEG_Y,
+            filter,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.entity, line);
+    assert!(hit.normal.abs_diff_eq(Vec2::Y, 1.0e-4));
+    assert!(hit.point.y.abs() < 1.0e-4);
+    let point = physics
+        .project_point(Vec2::new(0.0, -3.8), true, filter)
+        .unwrap()
+        .unwrap();
+    assert_eq!(point.entity, polygon);
+    assert!(point.is_inside && point.distance == 0.0);
+    assert_eq!(
+        physics.project_point(Vec2::splat(f32::NAN), false, filter),
+        Err(PhysicsError::InvalidQueryPoint)
+    );
+}
+
+#[test]
+fn mass_override_and_world_force_points_update_linear_and_angular_velocity() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<PhysicsWorld2d>()
+        .set_gravity(Vec2::ZERO)
+        .unwrap();
+    let actor = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::Circle { radius: 0.5 },
+            Velocity2d::default(),
+            MassProperties2d::mass(2.0),
+            ExternalImpulseAtPoint2d {
+                impulse: Vec2::X * 2.0,
+                point: Vec2::Y,
+            },
+        ))
+        .id();
+    let delta = Duration::from_millis(20);
+    app.step_fixed(delta).unwrap();
+    let world = app.world();
+    let first = *world.get::<Velocity2d>(actor).unwrap();
+    assert!((first.linear.x - 1.0).abs() < 1.0e-5 && first.angular < -1.0);
+    assert_eq!(
+        *world.get::<ExternalImpulseAtPoint2d>(actor).unwrap(),
+        ExternalImpulseAtPoint2d::default()
+    );
+
+    app.world_mut().unwrap().entity_mut(actor).insert((
+        MassProperties2d::mass(4.0),
+        ExternalForceAtPoint2d {
+            force: Vec2::X * 4.0,
+            point: Vec2::Y,
+        },
+    ));
+    app.step_fixed(delta).unwrap();
+    let second = *app.world().get::<Velocity2d>(actor).unwrap();
+    assert!((second.linear.x - first.linear.x - 0.02).abs() < 1.0e-4);
+    assert!(second.angular < first.angular);
+}

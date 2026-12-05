@@ -3,10 +3,19 @@ use std::{
     time::Duration,
 };
 
+use bevy_ecs::prelude::{Component, Entity};
 use nara_core::Vec3;
 use rapier3d::{
-    control::{CharacterAutostep, CharacterLength, KinematicCharacterController},
-    prelude::SharedShape,
+    control::{
+        CharacterAutostep, CharacterCollision, CharacterLength, KinematicCharacterController,
+    },
+    geometry::ContactManifold,
+    math::{Pose, Vector},
+    parry::{
+        bounding_volume::BoundingVolume,
+        query::{DefaultQueryDispatcher, PersistentQueryDispatcher, contact},
+    },
+    prelude::{Collider, ColliderHandle, QueryPipeline, Shape, SharedShape},
 };
 
 use crate::{
@@ -37,6 +46,10 @@ pub struct CharacterConfig3d {
     /// Maximum downward snap distance in scene units when leaving support.
     pub snap_to_ground: Option<f32>,
     pub autostep: Option<CharacterAutostep3d>,
+    /// Enable pushing dynamic bodies when using the mutating movement query or the ECS motor.
+    pub push_dynamic_bodies: bool,
+    /// Mass used for character impulses. Defaults to the shape's mass at density 1.
+    pub character_mass: Option<f32>,
 }
 
 impl Default for CharacterConfig3d {
@@ -48,6 +61,8 @@ impl Default for CharacterConfig3d {
             min_slope_slide_angle: FRAC_PI_4,
             snap_to_ground: None,
             autostep: None,
+            push_dynamic_bodies: false,
+            character_mass: None,
         }
     }
 }
@@ -56,10 +71,12 @@ impl Default for CharacterConfig3d {
 ///
 /// The caller owns pose, gravity, and velocity. If the starting position might overlap an
 /// obstacle, check placement with [`PhysicsWorld3d::overlap_shape`].
-#[derive(Clone, Debug)]
+#[derive(Component, Clone, Debug)]
 pub struct CharacterController3d {
     shape: SharedShape,
     native: KinematicCharacterController,
+    push_mass: Option<f32>,
+    margin: f32,
 }
 
 impl CharacterController3d {
@@ -86,8 +103,22 @@ impl CharacterController3d {
         {
             return Err(PhysicsError::InvalidCharacterDistance);
         }
+        if config
+            .character_mass
+            .is_some_and(|mass| !positive_finite(mass))
+        {
+            return Err(PhysicsError::InvalidCharacterMass);
+        }
+        let shape = shape.native_shape()?;
+        let push_mass = config.push_dynamic_bodies.then(|| {
+            config
+                .character_mass
+                .unwrap_or_else(|| shape.mass_properties(1.0).mass())
+        });
         Ok(Self {
-            shape: shape.native_shape()?,
+            shape,
+            push_mass,
+            margin: config.margin,
             native: KinematicCharacterController {
                 up: native_vector(up),
                 offset: CharacterLength::Absolute(config.margin),
@@ -118,6 +149,17 @@ pub struct CharacterMovement3d {
     pub sliding: bool,
     /// Number of native collision callbacks. Repeated hits on one collider are possible.
     pub collision_count: u32,
+    pub ground_normal: Option<Vec3>,
+    pub ground_entity: Option<Entity>,
+    /// World displacement contributed by the starting support and allowed by the carry sweep.
+    pub ground_carry: Vec3,
+    pub wall_normal: Option<Vec3>,
+    pub wall_entity: Option<Entity>,
+    pub hit_ceiling: bool,
+    pub ceiling_normal: Option<Vec3>,
+    pub ceiling_entity: Option<Entity>,
+    /// Angle between the supporting normal and configured up, in radians.
+    pub slope_angle: Option<f32>,
 }
 
 impl PhysicsWorld3d {
@@ -134,20 +176,317 @@ impl PhysicsWorld3d {
         filter: PhysicsQueryFilter3d,
     ) -> Result<CharacterMovement3d, PhysicsError> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
-        let mut collision_count = 0;
-        let movement = character.native.move_shape(
-            delta.as_secs_f32(),
-            &self.queries(filter),
-            character.shape.as_ref(),
-            &pose,
-            native_vector(displacement),
-            |_| collision_count += 1,
-        );
-        Ok(CharacterMovement3d {
-            translation: scene_vector(movement.translation),
-            grounded: movement.grounded,
-            sliding: movement.is_sliding_down_slope,
-            collision_count,
+        self.with_queries(filter, |queries| {
+            character.sweep(
+                queries,
+                pose,
+                native_vector(displacement),
+                delta.as_secs_f32(),
+                |_| {},
+            )
         })
+    }
+
+    /// Sweeps as in [`Self::move_character`] and applies impulses if pushing is enabled.
+    /// Apply the returned character displacement once. Dynamic body poses update at the fixed step.
+    pub fn move_character_and_push(
+        &mut self,
+        character: &CharacterController3d,
+        pose: PhysicsPose3d,
+        displacement: Vec3,
+        delta: Duration,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<CharacterMovement3d, PhysicsError> {
+        let Some(mass) = character.push_mass.filter(|_| !delta.is_zero()) else {
+            return self.move_character(character, pose, displacement, delta, filter);
+        };
+        let pose = validate_sweep(&character.shape, pose, displacement)?;
+        let seconds = delta.as_secs_f32();
+        if !(displacement / seconds).length_squared().is_finite() {
+            return Err(PhysicsError::InvalidDisplacement);
+        }
+        let mut hits = Vec::new();
+        let movement = self.with_queries(filter, |queries| {
+            character.sweep(queries, pose, native_vector(displacement), seconds, |hit| {
+                hits.push(hit)
+            })
+        })?;
+        if !hits.is_empty() {
+            let predicate =
+                |_, collider: &Collider| filter.includes(collider) && !collider.is_sensor();
+            let native = &mut self.native;
+            let mut queries = native.broad_phase.as_query_pipeline_mut(
+                native.narrow_phase.query_dispatcher(),
+                &mut native.bodies,
+                &mut native.colliders,
+                filter.native(&predicate),
+            );
+            character.native.solve_character_collision_impulses(
+                seconds,
+                &mut queries,
+                character.shape.as_ref(),
+                mass,
+                &hits,
+            );
+        }
+        Ok(movement)
+    }
+}
+
+// Use the same support threshold and prediction distance as Rapier's controller.
+const GROUND_DOT: f32 = 1.0e-3;
+const GROUND_PREDICTION: f32 = 0.05;
+
+#[derive(Clone, Copy)]
+struct GroundHit {
+    collider: ColliderHandle,
+    normal: Vector,
+    point: Vector,
+    distance: f32,
+}
+
+impl GroundHit {
+    fn prefer(self, other: Self, up: Vector) -> Self {
+        if (
+            other.distance,
+            -other.normal.dot(up),
+            other.collider.into_raw_parts(),
+        ) < (
+            self.distance,
+            -self.normal.dot(up),
+            self.collider.into_raw_parts(),
+        ) {
+            other
+        } else {
+            self
+        }
+    }
+
+    fn carry(self, queries: &QueryPipeline, seconds: f32) -> Vector {
+        queries
+            .colliders
+            .get(self.collider)
+            .and_then(Collider::parent)
+            .and_then(|handle| queries.bodies.get(handle))
+            .filter(|body| !body.is_fixed())
+            .map_or(Vector::ZERO, |body| {
+                body.velocity_at_point(self.point) * seconds
+            })
+    }
+}
+
+impl CharacterController3d {
+    fn sweep(
+        &self,
+        queries: QueryPipeline<'_>,
+        pose: Pose,
+        desired: Vector,
+        seconds: f32,
+        mut on_hit: impl FnMut(CharacterCollision),
+    ) -> Result<CharacterMovement3d, PhysicsError> {
+        let up = self.native.up;
+        let mut movement = CharacterMovement3d::default();
+        let mut sweep_segment = |query: &QueryPipeline, pose: &Pose, desired| {
+            // We apply support motion explicitly, including for idle characters and dynamic
+            // ground bodies. A zero dt disables Rapier's implicit kinematic carry.
+            self.native
+                .move_shape(0.0, query, self.shape.as_ref(), pose, desired, |hit| {
+                    movement.collision_count += 1;
+                    let collider = query.colliders.get(hit.handle);
+                    let normal = collider.map_or(hit.hit.normal1, |collider| {
+                        self.surface_normal(collider, &hit)
+                    });
+                    let facing = normal.dot(up);
+                    let entity =
+                        collider.map(|collider| Entity::from_bits(collider.user_data as u64));
+                    if facing < -GROUND_DOT && !movement.hit_ceiling {
+                        movement.hit_ceiling = true;
+                        movement.ceiling_normal = Some(scene_vector(normal));
+                        movement.ceiling_entity = entity;
+                    } else if facing >= -GROUND_DOT
+                        && movement.wall_normal.is_none()
+                        && facing.clamp(-1.0, 1.0).acos() >= self.native.max_slope_climb_angle
+                    {
+                        movement.wall_normal = Some(scene_vector(normal));
+                        movement.wall_entity = entity;
+                    }
+                    on_hit(hit);
+                })
+        };
+
+        let starting_ground = self.ground(&queries, &pose, None);
+        let swept = sweep_segment(&queries, &pose, desired);
+        let end = Pose::from_translation(swept.translation) * pose;
+        let taking_off = desired.dot(up) > 0.0 && swept.translation.dot(up) > self.margin * 0.1;
+        let mut ground = if taking_off {
+            None
+        } else {
+            self.ground(&queries, &end, None)
+        };
+        let mut carry = Vector::ZERO;
+        let mut sliding = swept.is_sliding_down_slope;
+        if let Some(support) = starting_ground
+            && ground.is_none_or(|ground| ground.collider == support.collider)
+        {
+            let displacement = support.carry(&queries, seconds);
+            if displacement != Vector::ZERO {
+                validate_sweep(
+                    &self.shape,
+                    PhysicsPose3d::from_native(&end),
+                    scene_vector(displacement),
+                )?;
+                let obstacles =
+                    queries.with_filter(queries.filter.exclude_collider(support.collider));
+                let carried = sweep_segment(&obstacles, &end, displacement);
+                carry = carried.translation;
+                sliding |= carried.is_sliding_down_slope;
+                let carried_end = Pose::from_translation(carry) * end;
+                ground = self.ground(&obstacles, &carried_end, None);
+                if !taking_off {
+                    // Test the moving support relative to its predicted translation.
+                    let relative_end = Pose::from_translation(carry - displacement) * end;
+                    if let Some(hit) = self.ground(&queries, &relative_end, Some(support.collider))
+                    {
+                        ground = Some(ground.map_or(hit, |other| hit.prefer(other, up)));
+                    }
+                }
+            }
+        }
+        movement.translation = scene_vector(swept.translation + carry);
+        movement.sliding = sliding;
+        movement.ground_carry = scene_vector(carry);
+        movement.grounded = ground.is_some();
+        if let Some(ground) = ground {
+            movement.ground_normal = Some(scene_vector(ground.normal));
+            movement.ground_entity = queries
+                .colliders
+                .get(ground.collider)
+                .map(|collider| Entity::from_bits(collider.user_data as u64));
+            movement.slope_angle = Some(ground.normal.dot(up).clamp(0.0, 1.0).acos());
+        }
+        Ok(movement)
+    }
+
+    fn surface_normal(&self, collider: &Collider, hit: &CharacterCollision) -> Vector {
+        let normal = hit.hit.normal1;
+        let collider_pose = *collider.position();
+        let (pose, shape): (_, &dyn Shape) = if let Some(compound) = collider.shape().as_compound()
+        {
+            let Some((pose, shape)) = compound.shapes().get(hit.hit.subshape1 as usize) else {
+                return normal;
+            };
+            (collider_pose * *pose, shape.as_ref())
+        } else {
+            (collider_pose, collider.shape())
+        };
+        // Recheck the surface near the impact. Shape-cast witness normals can be noisy at the skin.
+        contact(
+            &pose,
+            shape,
+            &hit.character_pos,
+            self.shape.as_ref(),
+            self.margin * 1.1,
+        )
+        .ok()
+        .flatten()
+        .map(|contact| contact.normal1)
+        .filter(|refined| refined.dot(normal) >= 0.9)
+        .unwrap_or(normal)
+    }
+
+    fn ground(
+        &self,
+        queries: &QueryPipeline,
+        pose: &Pose,
+        only: Option<ColliderHandle>,
+    ) -> Option<GroundHit> {
+        let prediction = self.margin + GROUND_PREDICTION;
+        let bounds = self.shape.compute_aabb(pose).loosened(prediction);
+        let mut manifolds: Vec<ContactManifold> = Vec::new();
+        let mut ground = None;
+        for (handle, collider) in queries.intersect_aabb_conservative(bounds) {
+            if only.is_some_and(|only| only != handle) {
+                continue;
+            }
+            manifolds.clear();
+            let relative = collider.position().inv_mul(pose);
+            if DefaultQueryDispatcher
+                .contact_manifolds(
+                    &relative,
+                    collider.shape(),
+                    self.shape.as_ref(),
+                    prediction,
+                    &mut manifolds,
+                    &mut None,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            for manifold in &manifolds {
+                let part = *collider.position()
+                    * manifold.subshape_pos1().copied().unwrap_or(Pose::IDENTITY);
+                let normal = part.rotation * manifold.local_n1;
+                if normal.dot(self.native.up) >= GROUND_DOT
+                    && let Some(point) = manifold
+                        .find_deepest_contact()
+                        .filter(|point| point.dist <= prediction)
+                {
+                    let hit = GroundHit {
+                        collider: handle,
+                        normal,
+                        point: part * point.local_p1,
+                        distance: point.dist,
+                    };
+                    ground = Some(ground.map_or(hit, |other| hit.prefer(other, self.native.up)));
+                }
+            }
+        }
+        ground
+    }
+}
+
+/// Fixed-step grace windows for leaving the ground and pressing jump before landing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CharacterJumpTimers3d {
+    coyote_time: Duration,
+    jump_buffer: Duration,
+    coyote_remaining: Duration,
+    buffer_remaining: Duration,
+}
+
+impl CharacterJumpTimers3d {
+    #[must_use]
+    pub const fn new(coyote_time: Duration, jump_buffer: Duration) -> Self {
+        Self {
+            coyote_time,
+            jump_buffer,
+            coyote_remaining: Duration::ZERO,
+            buffer_remaining: Duration::ZERO,
+        }
+    }
+
+    /// Ages the windows and consumes both when a buffered or new jump is allowed.
+    #[must_use]
+    pub fn tick(&mut self, delta: Duration, grounded: bool, jump_pressed: bool) -> bool {
+        self.coyote_remaining = if grounded {
+            self.coyote_time
+        } else {
+            self.coyote_remaining.saturating_sub(delta)
+        };
+        self.buffer_remaining = if jump_pressed {
+            self.jump_buffer
+        } else {
+            self.buffer_remaining.saturating_sub(delta)
+        };
+        if (grounded || !self.coyote_remaining.is_zero())
+            && (jump_pressed || !self.buffer_remaining.is_zero())
+        {
+            self.coyote_remaining = Duration::ZERO;
+            self.buffer_remaining = Duration::ZERO;
+            true
+        } else {
+            false
+        }
     }
 }

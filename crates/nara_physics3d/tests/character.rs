@@ -1,0 +1,283 @@
+use std::time::Duration;
+
+use nara_app::{App, FixedTime};
+use nara_core::{Quat, Vec3};
+use nara_physics3d::{
+    CharacterConfig3d, CharacterController3d, CharacterJumpTimers3d, CharacterMotor3d,
+    CharacterState3d, Collider3d, Physics3dPlugin, PhysicsPose3d, PhysicsQueryFilter3d,
+    PhysicsWorld3d, RigidBody3d, Velocity3d,
+};
+use nara_scene::spatial::Transform3d;
+
+const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
+const BALL: Collider3d = Collider3d::Sphere { radius: 0.5 };
+
+fn app() -> App {
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::ZERO)
+        .unwrap();
+    app
+}
+
+fn cuboid(x: f32, y: f32, z: f32) -> Collider3d {
+    Collider3d::Cuboid {
+        half_extents: Vec3::new(x, y, z),
+    }
+}
+
+#[test]
+fn movement_reports_support_wall_and_ceiling_geometry() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let ground = world
+        .spawn((cuboid(5.0, 0.5, 5.0), Transform3d::from_xyz(0.0, -0.5, 0.0)))
+        .id();
+    let wall = world
+        .spawn((cuboid(0.5, 2.0, 5.0), Transform3d::from_xyz(2.5, 2.0, 0.0)))
+        .id();
+    let ceiling = world
+        .spawn((cuboid(5.0, 0.5, 5.0), Transform3d::from_xyz(0.0, 3.5, 0.0)))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    let controller = CharacterController3d::new(&BALL, CharacterConfig3d::default()).unwrap();
+    let at = PhysicsPose3d::new(Vec3::Y * 0.52, Quat::IDENTITY);
+    let grounded = physics
+        .move_character(
+            &controller,
+            at,
+            Vec3::new(3.0, -0.25, 0.0),
+            STEP,
+            PhysicsQueryFilter3d::default(),
+        )
+        .unwrap();
+    assert!(grounded.grounded && !grounded.hit_ceiling, "{grounded:?}");
+    assert_eq!(grounded.ground_entity, Some(ground));
+    assert_eq!(grounded.wall_entity, Some(wall));
+    assert!(grounded.ground_normal.unwrap().abs_diff_eq(Vec3::Y, 1.0e-4));
+    assert!(
+        grounded
+            .wall_normal
+            .unwrap()
+            .abs_diff_eq(Vec3::NEG_X, 1.0e-4),
+        "{grounded:?}"
+    );
+    assert!(grounded.slope_angle.unwrap().abs() < 1.0e-4);
+
+    let jumped = physics
+        .move_character(
+            &controller,
+            at,
+            Vec3::Y * 4.0,
+            STEP,
+            PhysicsQueryFilter3d::default(),
+        )
+        .unwrap();
+    assert!(jumped.hit_ceiling && !jumped.grounded, "{jumped:?}");
+    assert_eq!(jumped.ceiling_entity, Some(ceiling));
+    assert!(
+        jumped
+            .ceiling_normal
+            .unwrap()
+            .abs_diff_eq(Vec3::NEG_Y, 1.0e-4),
+        "{jumped:?}"
+    );
+}
+
+#[test]
+fn an_idle_character_reports_angle_on_a_rotated_slope() {
+    let mut app = app();
+    let angle = 0.35;
+    let rotation = Quat::from_rotation_z(angle);
+    let normal = rotation * Vec3::Y;
+    let ramp = app
+        .world_mut()
+        .unwrap()
+        .spawn((cuboid(5.0, 0.5, 5.0), Transform3d::from_rotation(rotation)))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let controller = CharacterController3d::new(&BALL, CharacterConfig3d::default()).unwrap();
+    let movement = app
+        .world()
+        .resource::<PhysicsWorld3d>()
+        .move_character(
+            &controller,
+            PhysicsPose3d::new(normal * 1.01, Quat::IDENTITY),
+            Vec3::ZERO,
+            STEP,
+            PhysicsQueryFilter3d::default(),
+        )
+        .unwrap();
+    assert_eq!(movement.ground_entity, Some(ramp));
+    assert!(movement.ground_normal.unwrap().abs_diff_eq(normal, 1.0e-4));
+    assert!((movement.slope_angle.unwrap() - angle).abs() < 1.0e-4);
+}
+
+#[test]
+fn idle_characters_follow_kinematic_and_dynamic_platforms() {
+    for kind in [RigidBody3d::Kinematic, RigidBody3d::Dynamic] {
+        let mut app = app();
+        let platform = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                kind,
+                cuboid(4.0, 0.5, 4.0),
+                Transform3d::from_xyz(0.0, -0.5, 0.0),
+                Velocity3d {
+                    linear: Vec3::new(1.0, -0.75, 0.0),
+                    angular: Vec3::ZERO,
+                },
+            ))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        if kind == RigidBody3d::Kinematic {
+            app.world_mut()
+                .unwrap()
+                .get_mut::<Transform3d>(platform)
+                .unwrap()
+                .translation += Vec3::new(1.0, -0.75, 0.0) * STEP.as_secs_f32();
+        }
+        app.step_fixed(STEP).unwrap();
+        let physics = app.world().resource::<PhysicsWorld3d>();
+        let start = physics.body_pose(platform).unwrap().translation + Vec3::Y * 1.01;
+        let controller = CharacterController3d::new(&BALL, CharacterConfig3d::default()).unwrap();
+        let movement = physics
+            .move_character(
+                &controller,
+                PhysicsPose3d::new(start, Quat::IDENTITY),
+                Vec3::ZERO,
+                STEP,
+                PhysicsQueryFilter3d::default(),
+            )
+            .unwrap();
+        let expected = Vec3::new(1.0, -0.75, 0.0) * STEP.as_secs_f32();
+        assert_eq!(movement.ground_entity, Some(platform), "{movement:?}");
+        assert!(
+            movement.ground_carry.abs_diff_eq(expected, 2.0e-4),
+            "{movement:?}"
+        );
+        assert!(
+            movement.translation.abs_diff_eq(expected, 2.0e-4),
+            "{movement:?}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_boxes_only_receive_impulses_from_opted_in_mutating_sweeps() {
+    for push in [false, true] {
+        let mut app = app();
+        let block = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                RigidBody3d::Dynamic,
+                cuboid(0.5, 0.5, 0.5),
+                Transform3d::from_xyz(1.5, 0.0, 0.0),
+                Velocity3d::default(),
+            ))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        let controller = CharacterController3d::new(
+            &BALL,
+            CharacterConfig3d {
+                push_dynamic_bodies: push,
+                character_mass: Some(2.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
+        let filter = PhysicsQueryFilter3d::default();
+        let pure = physics
+            .move_character(
+                &controller,
+                PhysicsPose3d::IDENTITY,
+                Vec3::X * 2.0,
+                STEP,
+                filter,
+            )
+            .unwrap();
+        let movement = physics
+            .move_character_and_push(
+                &controller,
+                PhysicsPose3d::IDENTITY,
+                Vec3::X * 2.0,
+                STEP,
+                filter,
+            )
+            .unwrap();
+        assert_eq!(pure, movement);
+        assert_eq!(movement.wall_entity, Some(block));
+        app.step_fixed(STEP).unwrap();
+        let velocity = app.world().get::<Velocity3d>(block).unwrap().linear.x;
+        assert_eq!(velocity > 0.1, push, "{velocity}");
+    }
+}
+
+#[test]
+fn ecs_motor_moves_and_publishes_ground_support() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let floor = world
+        .spawn((
+            cuboid(10.0, 0.5, 10.0),
+            Transform3d::from_xyz(0.0, -0.5, 0.0),
+        ))
+        .id();
+    let actor = world
+        .spawn((
+            CharacterController3d::new(&BALL, CharacterConfig3d::default()).unwrap(),
+            CharacterMotor3d::default(),
+            BALL,
+            Transform3d::from_xyz(0.0, 0.52, 0.0),
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CharacterMotor3d>(actor)
+        .unwrap()
+        .velocity = Vec3::X * 3.0;
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    let movement = world
+        .get::<CharacterState3d>(actor)
+        .unwrap()
+        .movement
+        .unwrap()
+        .unwrap();
+    assert_eq!(movement.ground_entity, Some(floor));
+    assert!(
+        movement
+            .translation
+            .abs_diff_eq(Vec3::X * 3.0 * STEP.as_secs_f32(), 1.0e-4)
+    );
+    assert!(
+        world
+            .resource::<PhysicsWorld3d>()
+            .body_pose(actor)
+            .unwrap()
+            .translation
+            .x
+            > 0.04
+    );
+}
+
+#[test]
+fn jumps_use_coyote_and_buffer_windows_once() {
+    let step = Duration::from_millis(10);
+    let mut timers = CharacterJumpTimers3d::new(step * 3, step * 3);
+    assert!(!timers.tick(step, true, false));
+    assert!(timers.tick(step, false, true));
+    assert!(!timers.tick(step, false, true));
+    assert!(timers.tick(step, true, false));
+    assert!(!timers.tick(step, true, false));
+    assert!(!timers.tick(step * 3, false, true));
+    assert!(!timers.tick(step * 3, true, false));
+}

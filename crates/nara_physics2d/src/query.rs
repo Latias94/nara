@@ -1,16 +1,17 @@
 use std::time::Duration;
 
-use bevy_ecs::entity::Entity;
+use bevy_ecs::prelude::{Component, Entity};
 use nara_core::Vec2;
 use rapier2d::{
     control::KinematicCharacterController,
     math::Pose,
-    parry::query::ShapeCastOptions,
-    prelude::{QueryFilter, QueryPipeline, Ray, SharedShape},
+    parry::query::{RayIntersection, ShapeCastOptions},
+    prelude::{ColliderHandle, QueryFilter, QueryPipeline, Ray, SharedShape},
 };
 
 use crate::{
-    CharacterMovement, Collider2d, CollisionGroups2d, PhysicsError, PhysicsPose2d, PhysicsWorld2d,
+    CharacterMovement, Collider2d, ColliderShape2d, CollisionGroups2d, PhysicsError, PhysicsPose2d,
+    PhysicsWorld2d,
     character::{sweep_character, top_down_controller},
     native_vector, positive_finite, scene_vector, validate_shape_pose,
 };
@@ -35,19 +36,39 @@ pub struct RayHit2d {
     pub normal: Vec2,
 }
 
+impl RayHit2d {
+    fn compare(a: &Self, b: &Self) -> std::cmp::Ordering {
+        a.distance
+            .total_cmp(&b.distance)
+            .then_with(|| a.entity.cmp(&b.entity))
+    }
+}
+
+/// Closest point on a collider matching a point projection query.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointProjection2d {
+    pub entity: Entity,
+    pub point: Vec2,
+    pub distance: f32,
+    pub is_inside: bool,
+}
+
 /// The first collider hit while translating a shape.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShapeHit2d {
     pub entity: Entity,
     /// Fraction of the requested displacement traveled, in `[0, 1]`.
     pub fraction: f32,
+    /// The world-space witness point and outward normal on the hit collider.
+    pub point: Vec2,
+    pub normal: Vec2,
 }
 
 /// A reusable native character shape with top-down sliding and an absolute separation margin.
 ///
 /// Pose and movement history belong to the caller. Check placement with a shape overlap
 /// before moving if the character could start in penetration.
-#[derive(Clone, Debug)]
+#[derive(Component, Clone, Debug)]
 pub struct TopDownCharacter {
     shape: SharedShape,
     controller: KinematicCharacterController,
@@ -55,12 +76,16 @@ pub struct TopDownCharacter {
 
 impl TopDownCharacter {
     /// Builds the shape and validates its separation margin once.
-    pub fn new(shape: Collider2d, margin: f32) -> Result<Self, PhysicsError> {
+    pub fn new(shape: impl Into<ColliderShape2d>, margin: f32) -> Result<Self, PhysicsError> {
         if !positive_finite(margin) {
             return Err(PhysicsError::InvalidMargin);
         }
+        let shape = shape.into().native_shape()?;
+        if !shape.is_convex() {
+            return Err(PhysicsError::ConcaveQueryShape);
+        }
         Ok(Self {
-            shape: shape.native_shape()?,
+            shape,
             controller: top_down_controller(margin),
         })
     }
@@ -77,62 +102,124 @@ impl PhysicsWorld2d {
         max_distance: f32,
         filter: PhysicsQueryFilter2d,
     ) -> Result<Option<RayHit2d>, PhysicsError> {
-        let direction = direction.try_normalize().ok_or(PhysicsError::InvalidRay)?;
-        if !origin.is_finite()
-            || !max_distance.is_finite()
-            || max_distance < 0.0
-            || !(origin + direction * max_distance).is_finite()
-        {
-            return Err(PhysicsError::InvalidRay);
+        let ray = validate_ray(origin, direction, max_distance)?;
+        Ok(self.nearest_ray_hit(self.queries(filter), ray, max_distance))
+    }
+
+    /// Returns one solid-ray hit per collider, ordered by distance and then by entity.
+    pub fn cast_ray_all(
+        &self,
+        origin: Vec2,
+        direction: Vec2,
+        max_distance: f32,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<Vec<RayHit2d>, PhysicsError> {
+        let ray = validate_ray(origin, direction, max_distance)?;
+        let mut hits: Vec<_> = {
+            let query = self.queries(filter);
+            query
+                .intersect_ray(ray, max_distance.next_up(), true)
+                .filter(|(_, _, hit)| hit.time_of_impact <= max_distance)
+                .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
+                .collect()
+        };
+        hits.sort_unstable_by(RayHit2d::compare);
+        Ok(hits)
+    }
+
+    /// Projects onto the nearest collider. With `solid`, interior points project to themselves.
+    pub fn project_point(
+        &self,
+        point: Vec2,
+        solid: bool,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<Option<PointProjection2d>, PhysicsError> {
+        if !point.is_finite() {
+            return Err(PhysicsError::InvalidQueryPoint);
         }
-        let ray = Ray::new(native_vector(origin), native_vector(direction));
-        let hit = self
-            .queries(filter)
-            .cast_ray_and_get_normal(&ray, max_distance, true);
-        Ok(hit.and_then(|(handle, hit)| {
-            let entity = self.collider_entity(handle)?;
-            Some(RayHit2d {
-                entity,
-                distance: hit.time_of_impact,
-                point: origin + direction * hit.time_of_impact,
-                normal: scene_vector(hit.normal),
-            })
-        }))
+        Ok(self.point_projection(self.queries(filter), point, solid))
+    }
+
+    fn nearest_ray_hit(
+        &self,
+        query: QueryPipeline<'_>,
+        ray: Ray,
+        max_distance: f32,
+    ) -> Option<RayHit2d> {
+        let (_, nearest) = query
+            .cast_ray_and_get_normal(&ray, max_distance.next_up(), true)
+            .filter(|(_, hit)| hit.time_of_impact <= max_distance)?;
+        query
+            .intersect_ray(ray, nearest.time_of_impact.next_up(), true)
+            .filter(|(_, _, hit)| hit.time_of_impact <= nearest.time_of_impact)
+            .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
+            .min_by(RayHit2d::compare)
+    }
+
+    fn point_projection(
+        &self,
+        query: QueryPipeline<'_>,
+        point: Vec2,
+        solid: bool,
+    ) -> Option<PointProjection2d> {
+        let (handle, projection) = query.project_point(native_vector(point), f32::MAX, solid)?;
+        let projected = scene_vector(projection.point);
+        Some(PointProjection2d {
+            entity: self.collider_entity(handle)?,
+            point: projected,
+            distance: point.distance(projected),
+            is_inside: projection.is_inside,
+        })
+    }
+
+    fn ray_hit(&self, ray: &Ray, handle: ColliderHandle, hit: RayIntersection) -> Option<RayHit2d> {
+        Some(RayHit2d {
+            entity: self.collider_entity(handle)?,
+            distance: hit.time_of_impact,
+            point: scene_vector(ray.point_at(hit.time_of_impact)),
+            normal: scene_vector(hit.normal),
+        })
     }
 
     /// Sweeps a shape along a world displacement at a constant angle. An initial overlap hits at zero.
     pub fn cast_shape(
         &self,
-        shape: Collider2d,
+        shape: impl Into<ColliderShape2d>,
         pose: PhysicsPose2d,
         displacement: Vec2,
         filter: PhysicsQueryFilter2d,
     ) -> Result<Option<ShapeHit2d>, PhysicsError> {
-        let shape = shape.native_shape()?;
+        let shape = shape.into().native_shape()?;
         let pose = validate_sweep(&shape, pose, displacement)?;
         let hit = self.queries(filter).cast_shape(
             &pose,
             native_vector(displacement),
             shape.as_ref(),
-            ShapeCastOptions::with_max_time_of_impact(1.0),
+            ShapeCastOptions {
+                compute_impact_geometry_on_penetration: true,
+                ..ShapeCastOptions::with_max_time_of_impact(1.0_f32.next_up())
+            },
         );
-        Ok(hit.and_then(|(handle, hit)| {
-            let entity = self.collider_entity(handle)?;
-            Some(ShapeHit2d {
-                entity,
-                fraction: hit.time_of_impact,
-            })
-        }))
+        Ok(hit
+            .filter(|(_, hit)| hit.time_of_impact <= 1.0)
+            .and_then(|(handle, hit)| {
+                Some(ShapeHit2d {
+                    entity: self.collider_entity(handle)?,
+                    fraction: hit.time_of_impact,
+                    point: scene_vector(hit.witness1),
+                    normal: scene_vector(hit.normal1),
+                })
+            }))
     }
 
     /// Returns intersecting collider entities in entity order.
     pub fn overlap_shape(
         &self,
-        shape: Collider2d,
+        shape: impl Into<ColliderShape2d>,
         pose: PhysicsPose2d,
         filter: PhysicsQueryFilter2d,
     ) -> Result<Vec<Entity>, PhysicsError> {
-        let shape = shape.native_shape()?;
+        let shape = shape.into().native_shape()?;
         let pose = pose.native()?;
         validate_shape_pose(&shape, &pose)?;
         let mut entities: Vec<_> = self
@@ -219,6 +306,20 @@ impl PhysicsWorld2d {
         }
         self.native.query_pipeline_with_filter(native)
     }
+}
+
+fn validate_ray(origin: Vec2, direction: Vec2, max_distance: f32) -> Result<Ray, PhysicsError> {
+    let direction = (direction / direction.abs().max_element())
+        .try_normalize()
+        .ok_or(PhysicsError::InvalidRay)?;
+    if !origin.is_finite()
+        || !max_distance.is_finite()
+        || max_distance < 0.0
+        || !(origin + direction * max_distance).is_finite()
+    {
+        return Err(PhysicsError::InvalidRay);
+    }
+    Ok(Ray::new(native_vector(origin), native_vector(direction)))
 }
 
 pub(super) fn validate_sweep(

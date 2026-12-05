@@ -3,12 +3,14 @@ use bevy_ecs::{
     entity::EntityHashMap,
     prelude::{Entity, Query},
 };
+use nara_core::{Quat, Vec3};
+use rapier3d::math::Rotation;
 use rapier3d::prelude::{
-    GenericJoint, GenericJointBuilder, ImpulseJointHandle, InteractionGroups, JointAxesMask,
-    JointAxis, PhysicsWorld, RigidBodyHandle,
+    GenericJoint, ImpulseJointHandle, InteractionGroups, JointAxesMask, JointAxis, PhysicsWorld,
+    RigidBodyHandle, SpringJoint,
 };
 
-use crate::{PhysicsError, PhysicsPose3d};
+use crate::{PhysicsError, PhysicsPose3d, nonnegative_finite, positive_finite, unit_vector};
 
 /// The degrees of freedom allowed between two joint frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -16,12 +18,18 @@ pub enum JointKind3d {
     /// No relative movement between the frames.
     #[default]
     Fixed,
-    /// Free rotation about a shared anchor.
+    /// Rotation about a shared anchor, optionally bounded by a swing cone.
     Spherical,
     /// Rotation about the frames' local X axes, with optional angular limits in radians.
     Revolute { limits: Option<[f32; 2]> },
     /// Translation along the frames' local X axes, with optional limits in scene units.
     Prismatic { limits: Option<[f32; 2]> },
+    /// Pulls or pushes the anchors toward a rest distance.
+    Spring {
+        rest_length: f32,
+        stiffness: f32,
+        damping: f32,
+    },
 }
 
 /// An impulse joint between two bodies in the same fixed physics world.
@@ -36,6 +44,10 @@ pub struct Joint3d {
     pub first_frame: PhysicsPose3d,
     pub second_frame: PhysicsPose3d,
     pub kind: JointKind3d,
+    /// Hinge, slider, or spherical twist axis expressed in each local joint frame.
+    pub local_axis: Vec3,
+    /// Maximum spherical swing angle about `local_axis`, in radians. Twist remains free.
+    pub cone_limit: Option<f32>,
     /// Allow the joint's bodies to generate solid contacts with each other. Defaults to false.
     pub contacts_enabled: bool,
 }
@@ -49,48 +61,130 @@ impl Joint3d {
             first_frame: PhysicsPose3d::IDENTITY,
             second_frame: PhysicsPose3d::IDENTITY,
             kind,
+            local_axis: Vec3::X,
+            cone_limit: None,
             contacts_enabled: false,
         }
     }
 
-    fn native(self) -> Result<GenericJoint, PhysicsError> {
-        let (axes, limited_axis) = match self.kind {
-            JointKind3d::Fixed => (JointAxesMask::LOCKED_FIXED_AXES, None),
-            JointKind3d::Spherical => (JointAxesMask::LOCKED_SPHERICAL_AXES, None),
-            JointKind3d::Revolute { limits } => (
-                JointAxesMask::LOCKED_REVOLUTE_AXES,
-                limits.map(|limits| (JointAxis::AngX, limits)),
-            ),
-            JointKind3d::Prismatic { limits } => (
-                JointAxesMask::LOCKED_PRISMATIC_AXES,
-                limits.map(|limits| (JointAxis::LinX, limits)),
-            ),
+    /// Configures an axis relative to both local joint frames.
+    #[must_use]
+    pub const fn with_axis(mut self, axis: Vec3) -> Self {
+        self.local_axis = axis;
+        self
+    }
+
+    /// Configures a spherical joint's maximum swing angle in `[0, π]` radians.
+    #[must_use]
+    pub const fn with_cone_limit(mut self, angle: f32) -> Self {
+        self.cone_limit = Some(angle);
+        self
+    }
+
+    fn native(self, motor: Option<JointMotor3d>) -> Result<GenericJoint, PhysicsError> {
+        let mut joint = match self.kind {
+            JointKind3d::Fixed => GenericJoint::new(JointAxesMask::LOCKED_FIXED_AXES),
+            JointKind3d::Spherical => GenericJoint::new(JointAxesMask::LOCKED_SPHERICAL_AXES),
+            JointKind3d::Revolute { .. } => GenericJoint::new(JointAxesMask::LOCKED_REVOLUTE_AXES),
+            JointKind3d::Prismatic { .. } => {
+                GenericJoint::new(JointAxesMask::LOCKED_PRISMATIC_AXES)
+            }
+            JointKind3d::Spring {
+                rest_length,
+                stiffness,
+                damping,
+            } if positive_finite(rest_length)
+                && positive_finite(stiffness)
+                && nonnegative_finite(damping) =>
+            {
+                SpringJoint::new(rest_length, stiffness, damping).data
+            }
+            JointKind3d::Spring { .. } => return Err(PhysicsError::InvalidJoint),
         };
-        let mut joint = GenericJointBuilder::new(axes)
-            .local_frame1(
-                self.first_frame
-                    .native()
-                    .map_err(|_| PhysicsError::InvalidJoint)?,
-            )
-            .local_frame2(
-                self.second_frame
-                    .native()
-                    .map_err(|_| PhysicsError::InvalidJoint)?,
-            )
-            .contacts_enabled(self.contacts_enabled);
-        if let Some((axis, [min, max])) = limited_axis {
+        let (axis, limits) = match self.kind {
+            JointKind3d::Revolute { limits } => (Some(JointAxis::AngX), limits),
+            JointKind3d::Prismatic { limits } => (Some(JointAxis::LinX), limits),
+            JointKind3d::Spherical => (Some(JointAxis::AngX), None),
+            _ => (None, None),
+        };
+        let local_axis = unit_vector(self.local_axis).ok_or(PhysicsError::InvalidJoint)?;
+        let alignment =
+            Rotation::from_array(Quat::from_rotation_arc(Vec3::X, local_axis).to_array());
+        let frame = |pose: PhysicsPose3d| {
+            let mut pose = pose.native().map_err(|_| PhysicsError::InvalidJoint)?;
+            if axis.is_some() {
+                pose.rotation *= alignment;
+            }
+            Ok(pose)
+        };
+        joint
+            .set_local_frame1(frame(self.first_frame)?)
+            .set_local_frame2(frame(self.second_frame)?)
+            .set_contacts_enabled(self.contacts_enabled);
+        if let Some(axis) = axis
+            && let Some([min, max]) = limits
+        {
             if !min.is_finite() || !max.is_finite() || min > max {
                 return Err(PhysicsError::InvalidJoint);
             }
-            joint = joint.limits(axis, [min, max]);
+            joint.set_limits(axis, [min, max]);
         }
-        Ok(joint.build())
+        if let Some(angle) = self.cone_limit {
+            if self.kind != JointKind3d::Spherical || !(0.0..=std::f32::consts::PI).contains(&angle)
+            {
+                return Err(PhysicsError::InvalidJoint);
+            }
+            joint.coupled_axes = JointAxesMask::ANG_Y | JointAxesMask::ANG_Z;
+            joint.set_limits(JointAxis::AngY, [0.0, angle]);
+        }
+        if let Some(motor) = motor {
+            motor.apply(&mut joint, axis.ok_or(PhysicsError::InvalidJoint)?)?;
+        }
+        Ok(joint)
     }
 }
+
+/// Optional motor on a revolute, prismatic, or spherical joint's owner. Its axis follows
+/// [`Joint3d::local_axis`]. Targets use scene units or radians and their rates per second.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct JointMotor3d {
+    pub target_pos: f32,
+    pub target_vel: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+    pub max_force: f32,
+}
+
+impl JointMotor3d {
+    fn apply(self, joint: &mut GenericJoint, axis: JointAxis) -> Result<(), PhysicsError> {
+        if !self.target_pos.is_finite()
+            || !self.target_vel.is_finite()
+            || ![self.stiffness, self.damping, self.max_force]
+                .into_iter()
+                .all(nonnegative_finite)
+        {
+            return Err(PhysicsError::InvalidJoint);
+        }
+        joint
+            .set_motor(
+                axis,
+                self.target_pos,
+                self.target_vel,
+                self.stiffness,
+                self.damping,
+            )
+            .set_motor_max_force(axis, self.max_force);
+        Ok(())
+    }
+}
+
+pub(super) type JointInputs<'w, 's> =
+    Query<'w, 's, (Entity, &'static Joint3d, Option<&'static JointMotor3d>)>;
 
 struct JointEntry {
     handle: ImpulseJointHandle,
     spec: Joint3d,
+    motor: Option<JointMotor3d>,
 }
 
 #[derive(Default)]
@@ -98,7 +192,7 @@ pub(super) struct JointState {
     entries: EntityHashMap<JointEntry>,
     errors: EntityHashMap<PhysicsError>,
     retired: Vec<Entity>,
-    pending: Vec<(Entity, Joint3d)>,
+    pending: Vec<(Entity, Joint3d, Option<JointMotor3d>)>,
 }
 
 impl JointState {
@@ -113,7 +207,7 @@ impl JointState {
     pub(super) fn synchronize(
         &mut self,
         native: &mut PhysicsWorld,
-        joints: &Query<(Entity, &Joint3d)>,
+        joints: &JointInputs,
         body_handle: impl Fn(Entity) -> Option<RigidBodyHandle>,
     ) {
         self.errors.clear();
@@ -123,14 +217,18 @@ impl JointState {
                 .copied()
                 .filter(|&entity| !joints.contains(entity)),
         );
-        for (entity, &joint) in joints {
+        for (entity, &joint, motor) in joints {
+            let motor = motor.copied();
             if let Some(entry) = self.entries.get(&entity) {
-                if entry.spec == joint && native.impulse_joints.contains(entry.handle) {
+                if entry.spec == joint
+                    && entry.motor == motor
+                    && native.impulse_joints.contains(entry.handle)
+                {
                     continue;
                 }
                 self.retired.push(entity);
             }
-            self.pending.push((entity, joint));
+            self.pending.push((entity, joint, motor));
         }
         let order = |entity: Entity| (entity.index_u32(), entity.to_bits());
         self.retired.sort_unstable_by_key(|&entity| order(entity));
@@ -140,9 +238,9 @@ impl JointState {
             }
         }
         self.pending
-            .sort_unstable_by_key(|&(entity, _)| order(entity));
-        for (entity, joint) in self.pending.drain(..) {
-            match insert_joint(native, joint, &body_handle) {
+            .sort_unstable_by_key(|&(entity, _, _)| order(entity));
+        for (entity, joint, motor) in self.pending.drain(..) {
+            match insert_joint(native, joint, motor, &body_handle) {
                 Ok(entry) => {
                     self.entries.insert(entity, entry);
                 }
@@ -162,6 +260,7 @@ impl JointState {
 fn insert_joint(
     native: &mut PhysicsWorld,
     spec: Joint3d,
+    motor: Option<JointMotor3d>,
     body_handle: impl Fn(Entity) -> Option<RigidBodyHandle>,
 ) -> Result<JointEntry, PhysicsError> {
     if spec.first == spec.second {
@@ -169,11 +268,15 @@ fn insert_joint(
     }
     let first = body_handle(spec.first).ok_or(PhysicsError::JointBodyUnavailable(spec.first))?;
     let second = body_handle(spec.second).ok_or(PhysicsError::JointBodyUnavailable(spec.second))?;
-    let handle = native.insert_impulse_joint(first, second, spec.native()?);
+    let handle = native.insert_impulse_joint(first, second, spec.native(motor)?);
     if !spec.contacts_enabled {
         refresh_contacts(native, first);
     }
-    Ok(JointEntry { handle, spec })
+    Ok(JointEntry {
+        handle,
+        spec,
+        motor,
+    })
 }
 
 fn remove_joint(native: &mut PhysicsWorld, handle: ImpulseJointHandle) {

@@ -1,48 +1,71 @@
 //! Fixed-step 3D physics for Nara's ECS. Distances and velocities use scene units and seconds.
 //!
-//! Install [`Physics3dPlugin`] and spawn a [`Collider3d`] for fixed geometry or add a
-//! [`RigidBody3d`] to select motion. Read committed poses, collisions, and spatial queries
+//! Install [`Physics3dPlugin`] and spawn a [`Collider3d`] or [`CompoundCollider3d`] for fixed
+//! geometry. Add a [`RigidBody3d`] to select motion. Read committed poses, collisions, and queries
 //! after [`Physics3dSet::Step`].
+//! Add [`CharacterMotor3d`] alongside a [`CharacterController3d`] to drive a root kinematic body
+//! from ECS and read its latest movement in [`CharacterState3d`]. Use [`PhysicsInterpolation`]
+//! to smooth local transforms for rendering. Fixed gameplay can read committed poses through
+//! [`PhysicsWorld3d::body_pose`] or author motion after [`Physics3dSet::RestoreTransforms`].
 
 mod authored;
 mod character;
 mod collider;
 mod dynamics;
 mod joint;
+mod motor;
 mod query;
 mod simulation;
 
 use bevy_ecs::prelude::{Component, IntoScheduleConfigs, SystemSet};
-use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_app::{
+    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
+    PluginId,
+};
 use nara_core::{Quat, Vec3, Vec4};
 use nara_physics::{PhysicsStep, install_collision_events};
-use nara_scene::spatial::{
-    SpatialPropagation3d, Transform3d, propagate_spatial_3d, register_spatial_3d,
+use nara_scene::{
+    SpatialSet,
+    spatial::{SpatialPropagation3d, Transform3d, propagate_spatial_3d, register_spatial_3d},
 };
 use rapier3d::math::{Pose, Rotation, Vector};
 use thiserror::Error;
 
 pub use character::{
-    CharacterAutostep3d, CharacterConfig3d, CharacterController3d, CharacterMovement3d,
+    CharacterAutostep3d, CharacterConfig3d, CharacterController3d, CharacterJumpTimers3d,
+    CharacterMovement3d,
 };
-pub use collider::{Collider3d, ColliderMesh3d, CollisionGroups3d, PhysicsMaterial3d};
+pub use collider::{
+    Collider3d, ColliderMesh3d, ColliderOffset3d, CollisionGroups3d, CompoundCollider3d,
+    PhysicsMaterial3d,
+};
 pub use dynamics::{
-    Ccd3d, Damping3d, ExternalForce3d, ExternalImpulse3d, GravityScale3d, LockedAxes3d, Velocity3d,
+    Ccd3d, ColliderMass3d, Damping3d, Dominance3d, ExternalForce3d, ExternalForceAtPoint3d,
+    ExternalImpulse3d, ExternalImpulseAtPoint3d, GravityScale3d, LockedAxes3d, MassProperties3d,
+    Sleeping3d, Velocity3d,
 };
-pub use joint::{Joint3d, JointKind3d};
-pub use nara_physics::CollisionEvent;
+pub use joint::{Joint3d, JointKind3d, JointMotor3d};
+pub use motor::{CharacterMotor3d, CharacterState3d};
+pub use nara_physics::{
+    CollisionEvent, PhysicsInterpolation, PhysicsInterpolationSettings, SensorEvent,
+};
 pub use nara_scene::components::Sensor3d;
-pub use query::{PhysicsQueryFilter3d, RayHit3d, ShapeHit3d};
-pub use simulation::{ColliderGeometry3d, PhysicsWorld3d};
+pub use query::{PhysicsQueryFilter3d, PointProjection3d, RayHit3d, ShapeHit3d};
+pub use simulation::{
+    ColliderGeometry3d, CompoundColliderGeometry3d, ContactEvent3d, ContactForceEvent3d,
+    ContactPair3d, PhysicsWorld3d,
+};
 
 /// Stable ID for this plugin in Nara plugin groups.
 pub const PHYSICS_3D_PLUGIN_ID: PluginId = PluginId::new("nara.physics3d");
 const PHYSICS_3D_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(PHYSICS_3D_PLUGIN_ID, PluginCategory::Runtime);
 
-/// The complete 3D physics boundary within [`PhysicsStep::ThreeD`].
+/// System sets for preparing and stepping 3D physics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
 pub enum Physics3dSet {
+    /// Restores authoritative local poses before fixed-step gameplay prepares motion.
+    RestoreTransforms,
     /// Synchronizes ECS inputs, steps physics, and publishes poses, velocities, and events.
     Step,
 }
@@ -62,15 +85,34 @@ impl Plugin for Physics3dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         install_collision_events(app)?;
         app.init_resource::<PhysicsWorld3d>()?
+            .init_resource::<bevy_ecs::message::Messages<ContactEvent3d>>()?
+            .init_resource::<bevy_ecs::message::Messages<ContactForceEvent3d>>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
-                Physics3dSet::Step.in_set(PhysicsStep::ThreeD),
+                (
+                    Physics3dSet::RestoreTransforms.before(FixedUpdateSet::Prepare),
+                    Physics3dSet::Step.in_set(PhysicsStep::ThreeD),
+                ),
+            )?
+            .add_systems(
+                CoreStage::FixedUpdate,
+                (
+                    simulation::restore_physics_transforms.in_set(Physics3dSet::RestoreTransforms),
+                    simulation::advance_contact_events
+                        .in_set(nara_physics::PhysicsStep::ThreeD)
+                        .before(Physics3dSet::Step),
+                ),
+            )?
+            .add_systems(
+                CoreStage::PostUpdate,
+                simulation::interpolate_physics_transforms.before(SpatialSet::PostUpdate),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
                     authored::hydrate_bodies,
                     authored::hydrate_colliders,
+                    motor::drive_characters,
                     propagate_physics_spatial,
                     simulation::collect_body_edits,
                     simulation::step_physics,
@@ -101,8 +143,12 @@ pub enum RigidBody3d {
     Static,
     /// The scene supplies the target pose each tick. Use a sweep to constrain authored motion.
     Kinematic,
+    /// Physics integrates the root body's world-space [`Velocity3d`] each tick.
+    KinematicVelocity,
     /// The scene supplies the initial pose. Physics writes subsequent poses on this scene root.
     /// An attached convex collider supplies its mass.
+    /// Use [`Teleport3d`] for immediate placement with any interpolation mode. When smoothing is
+    /// enabled, edits to the local pose also request immediate placement.
     Dynamic,
 }
 
@@ -164,12 +210,18 @@ impl Default for PhysicsPose3d {
 pub enum PhysicsError {
     #[error("a dynamic rigid body must be a scene root")]
     ParentedDynamic,
+    #[error("a velocity-driven kinematic body must be a scene root")]
+    ParentedVelocityKinematic,
     #[error("the pose must have a finite translation and representable orientation")]
     InvalidPose,
     #[error("the collider must have valid dimensions, geometry, and representable bounds")]
     InvalidCollider,
     #[error("a dynamic body's collider must be convex")]
     ConcaveDynamicCollider,
+    #[error("an entity can have either a single or a compound collider")]
+    ConflictingColliders,
+    #[error("mass, density, center of mass, and resulting inertia must be representable")]
+    InvalidMassProperties,
     #[error("a mesh-generated collider must use a static or kinematic body")]
     DynamicMeshCollider,
     #[error("gravity must be finite")]
@@ -190,8 +242,10 @@ pub enum PhysicsError {
     JointSameBody,
     #[error("joint body {0:?} is absent from the physics world")]
     JointBodyUnavailable(bevy_ecs::entity::Entity),
-    #[error("joint frames must have valid poses and joint limits must be finite and ordered")]
+    #[error("joint frames, axes, limits, and motor parameters must be valid and finite")]
     InvalidJoint,
+    #[error("the query point must be finite")]
+    InvalidQueryPoint,
     #[error(
         "a ray needs a finite origin, direction, and endpoint, a nonzero direction, and a nonnegative range"
     )]
@@ -200,6 +254,10 @@ pub enum PhysicsError {
     InvalidDisplacement,
     #[error("a character's shape must be convex")]
     ConcaveQueryShape,
+    #[error("an ECS character needs a root position-based kinematic body")]
+    InvalidCharacterBody,
+    #[error("character mass must be finite and positive")]
+    InvalidCharacterMass,
     #[error("the character's separation margin must be finite and positive")]
     InvalidMargin,
     #[error("the character's up vector must be finite and nonzero")]

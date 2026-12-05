@@ -13,16 +13,17 @@ use rapier3d::{
     prelude::{Group, InteractionGroups, InteractionTestMode, SharedShape},
 };
 
-use crate::{PhysicsError, native_vector, nonnegative_finite, positive_finite};
+use crate::{PhysicsError, PhysicsPose3d, native_vector, nonnegative_finite, positive_finite};
 
 mod triangulate;
 
 pub use triangulate::ColliderMesh3d;
 
-/// One collision shape at the entity's origin, with dimensions in scene units.
+/// One collision shape in scene units, centered at the entity's origin by default.
 ///
 /// A parent can change the world translation. Orientation composes the authored rotations along
 /// the hierarchy. Collider dimensions are independent of the scene's visual scale and shear.
+/// Add [`ColliderOffset3d`] to offset the shape from the entity's origin.
 #[derive(Component, Clone, Debug, PartialEq)]
 #[component(summary_tick)]
 #[require(Transform3d)]
@@ -116,6 +117,63 @@ impl Collider3d {
             }
         }
         Ok(shape)
+    }
+}
+
+/// Moves or rotates a collider relative to its body, in scene units without visual scale.
+/// On a mesh bounds collider this pose is composed before the generated bounds offset.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[component(summary_tick)]
+pub struct ColliderOffset3d(pub PhysicsPose3d);
+
+/// Convex parts attached as a single collider with shared material and collision groups.
+#[derive(Component, Clone, Debug)]
+#[component(summary_tick)]
+#[require(Transform3d)]
+pub struct CompoundCollider3d {
+    parts: Arc<[(PhysicsPose3d, Collider3d)]>,
+    pub(super) shape: SharedShape,
+}
+
+impl PartialEq for CompoundCollider3d {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.parts, &other.parts) || self.parts == other.parts
+    }
+}
+
+impl CompoundCollider3d {
+    /// Validates and builds a nonempty compound from the parts' local poses and shapes.
+    pub fn new(parts: impl Into<Arc<[(PhysicsPose3d, Collider3d)]>>) -> Result<Self, PhysicsError> {
+        let parts = parts.into();
+        if parts.is_empty() || u32::try_from(parts.len()).is_err() {
+            return Err(PhysicsError::InvalidCollider);
+        }
+        let native = parts.iter().map(|(local, part)| {
+            if part.is_concave() {
+                return Err(PhysicsError::InvalidCollider);
+            }
+            let pose = local.native()?;
+            let shape = part.native_shape()?;
+            validate_shape_pose(&shape, &pose)?;
+            Ok((pose, shape))
+        });
+        let shape = SharedShape::compound(native.collect::<Result<Vec<_>, _>>()?);
+        validate_shape_pose(&shape, &Pose::IDENTITY)?;
+        let mass = shape.mass_properties(1.0);
+        let inertia = mass.principal_inertia();
+        if !positive_finite(mass.mass())
+            || !mass.local_com.is_finite()
+            || !inertia.is_finite()
+            || inertia.min_element() <= 0.0
+        {
+            return Err(PhysicsError::InvalidCollider);
+        }
+        Ok(Self { parts, shape })
+    }
+
+    #[must_use]
+    pub fn parts(&self) -> &[(PhysicsPose3d, Collider3d)] {
+        &self.parts
     }
 }
 

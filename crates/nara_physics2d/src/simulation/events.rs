@@ -1,0 +1,302 @@
+use std::{collections::HashMap, sync::mpsc};
+
+use bevy_ecs::{
+    prelude::{Entity, Message, Messages, Res, ResMut},
+    system::SystemParam,
+};
+use nara_app::FixedTime;
+use nara_core::Vec2;
+use rapier2d::{
+    geometry::ContactPair,
+    math::Pose,
+    parry::query::contact,
+    prelude::{
+        ColliderHandle, ColliderSet, CollisionEvent as RapierCollisionEvent,
+        ContactForceEvent as RapierContactForceEvent, EventHandler, RigidBodySet, SoftBodySet,
+        SoftBodyTearEvent,
+    },
+};
+
+use super::PhysicsWorld2d;
+use crate::{CollisionEvent, SensorEvent, scene_vector};
+
+/// Representative geometry for a touching pair from the last fixed step. The point is in world
+/// space, the normal points from `a` to `b`, and penetration is a nonnegative depth. A zero normal
+/// denotes an overlap for which the narrow phase could not provide contact geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContactPair2d {
+    /// First collider in entity order.
+    pub a: Entity,
+    pub b: Entity,
+    pub point: Vec2,
+    pub normal: Vec2,
+    pub penetration: f32,
+    pub is_sensor: bool,
+}
+
+/// A contact or sensor overlap started or ended. Stop messages carry the geometry recorded on
+/// entry, so they remain usable even if a collider was removed.
+#[derive(Message, Clone, Copy, Debug, PartialEq)]
+pub struct ContactEvent2d {
+    pub a: Entity,
+    pub b: Entity,
+    pub point: Vec2,
+    pub normal: Vec2,
+    pub penetration: f32,
+    pub is_sensor: bool,
+    pub started: bool,
+}
+
+/// Contact forces reported by Rapier on a fixed step. Vectors point from `a` toward `b`.
+#[derive(Message, Clone, Copy, Debug, PartialEq)]
+pub struct ContactForceEvent2d {
+    /// First collider in entity order.
+    pub a: Entity,
+    pub b: Entity,
+    /// Vector sum of the forces at the pair's contact points.
+    pub total_force: Vec2,
+    /// Sum of the scalar force magnitudes at all contact points.
+    pub total_force_magnitude: f32,
+    pub max_force_direction: Vec2,
+    pub max_force_magnitude: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ContactGeometry {
+    point: Vec2,
+    normal: Vec2,
+    penetration: f32,
+}
+
+impl ContactGeometry {
+    fn read(
+        colliders: &ColliderSet,
+        first: ColliderHandle,
+        second: ColliderHandle,
+        pair: Option<&ContactPair>,
+    ) -> Self {
+        let (Some(a), Some(b)) = (colliders.get(first), colliders.get(second)) else {
+            return Self::default();
+        };
+        let (pose1, pose2) = (a.position(), b.position());
+        if let Some((manifold, point)) = pair.and_then(ContactPair::find_deepest_contact) {
+            let part1 = *pose1 * manifold.subshape_pos1().copied().unwrap_or(Pose::IDENTITY);
+            let part2 = *pose2 * manifold.subshape_pos2().copied().unwrap_or(Pose::IDENTITY);
+            return Self {
+                point: scene_vector(
+                    (part1 * point.local_p1) * 0.5 + (part2 * point.local_p2) * 0.5,
+                ),
+                normal: scene_vector(manifold.data.normal),
+                penetration: (-point.dist).max(0.0),
+            };
+        }
+        if let Ok(Some(hit)) = contact(pose1, a.shape(), pose2, b.shape(), 0.0) {
+            return Self {
+                point: scene_vector(hit.point1 * 0.5 + hit.point2 * 0.5),
+                normal: scene_vector(hit.normal1),
+                penetration: (-hit.dist).max(0.0),
+            };
+        }
+        Self {
+            point: scene_vector(pose1.translation * 0.5 + pose2.translation * 0.5),
+            ..Self::default()
+        }
+    }
+}
+
+impl PhysicsWorld2d {
+    /// Returns active solid contacts and sensor overlaps in entity order.
+    pub fn contacts_with(&self, entity: Entity) -> Vec<ContactPair2d> {
+        let Some(collider) = self
+            .bodies
+            .get(&entity)
+            .and_then(|body| body.collider.as_ref())
+        else {
+            return Vec::new();
+        };
+        let handle = collider.handle;
+        let solids = self
+            .native
+            .contact_pairs_with(handle)
+            .filter(|pair| pair.has_any_active_contact())
+            .filter_map(|pair| {
+                let (first, second) = (pair.collider1, pair.collider2);
+                let geometry =
+                    ContactGeometry::read(&self.native.colliders, first, second, Some(pair));
+                self.contact_pair(first, second, false, geometry)
+            });
+        let sensors = self
+            .native
+            .intersection_pairs_with(handle)
+            .filter(|&(_, _, _, _, overlapping)| overlapping)
+            .filter_map(|(first, _, second, _, _)| {
+                let geometry = ContactGeometry::read(&self.native.colliders, first, second, None);
+                self.contact_pair(first, second, true, geometry)
+            });
+        let mut contacts: Vec<_> = solids.chain(sensors).collect();
+        contacts.sort_unstable_by_key(|pair| (pair.a, pair.b, pair.is_sensor));
+        contacts
+    }
+
+    fn contact_pair(
+        &self,
+        first: ColliderHandle,
+        second: ColliderHandle,
+        is_sensor: bool,
+        geometry: ContactGeometry,
+    ) -> Option<ContactPair2d> {
+        let (a, b) = (self.collider_entity(first)?, self.collider_entity(second)?);
+        Some(ContactPair2d {
+            a: a.min(b),
+            b: a.max(b),
+            point: geometry.point,
+            normal: if a <= b {
+                geometry.normal
+            } else {
+                -geometry.normal
+            },
+            penetration: geometry.penetration,
+            is_sensor,
+        })
+    }
+}
+
+type Collision = (RapierCollisionEvent, ContactGeometry);
+
+struct Collector {
+    collision_send: mpsc::Sender<Collision>,
+    contact_force_send: mpsc::Sender<RapierContactForceEvent>,
+}
+
+impl EventHandler for Collector {
+    fn handle_collision_event(
+        &self,
+        _: &RigidBodySet,
+        colliders: &ColliderSet,
+        event: RapierCollisionEvent,
+        pair: Option<&ContactPair>,
+    ) {
+        // Capture start geometry here, while the manifold is still valid even on CCD substeps.
+        let geometry = if event.started() {
+            ContactGeometry::read(colliders, event.collider1(), event.collider2(), pair)
+        } else {
+            ContactGeometry::default()
+        };
+        let _ = self.collision_send.send((event, geometry));
+    }
+
+    fn handle_contact_force_event(
+        &self,
+        dt: f32,
+        _: &RigidBodySet,
+        _: &ColliderSet,
+        contact_pair: &ContactPair,
+        total_force_magnitude: f32,
+    ) {
+        let force =
+            RapierContactForceEvent::from_contact_pair(dt, contact_pair, total_force_magnitude);
+        let _ = self.contact_force_send.send(force);
+    }
+
+    fn handle_soft_body_tear_event(&self, _: &SoftBodySet, _: &SoftBodyTearEvent) {}
+}
+
+pub(crate) struct RapierEvents {
+    collector: Collector,
+    collision_recv: mpsc::Receiver<Collision>,
+    contact_force_recv: mpsc::Receiver<RapierContactForceEvent>,
+    active: HashMap<(Entity, Entity, bool), ContactPair2d>,
+}
+
+impl Default for RapierEvents {
+    fn default() -> Self {
+        let (collision_send, collision_recv) = mpsc::channel();
+        let (contact_force_send, contact_force_recv) = mpsc::channel();
+        Self {
+            collector: Collector {
+                collision_send,
+                contact_force_send,
+            },
+            collision_recv,
+            contact_force_recv,
+            active: HashMap::new(),
+        }
+    }
+}
+
+#[derive(SystemParam)]
+pub(crate) struct ContactMessages<'w> {
+    collisions: ResMut<'w, Messages<CollisionEvent>>,
+    sensors: ResMut<'w, Messages<SensorEvent>>,
+    contacts: ResMut<'w, Messages<ContactEvent2d>>,
+    forces: ResMut<'w, Messages<ContactForceEvent2d>>,
+}
+
+impl RapierEvents {
+    pub(super) fn step(
+        &mut self,
+        physics: &mut PhysicsWorld2d,
+        messages: &mut ContactMessages<'_>,
+    ) {
+        physics.native.step_with_events(&(), &self.collector);
+        for (event, geometry) in self.collision_recv.try_iter() {
+            let is_sensor = event.sensor();
+            let Some(mut pair) =
+                physics.contact_pair(event.collider1(), event.collider2(), is_sensor, geometry)
+            else {
+                continue;
+            };
+            let (a, b) = (pair.a, pair.b);
+            let key = (a, b, is_sensor);
+            let started = event.started();
+            if started {
+                self.active.insert(key, pair);
+                messages.collisions.write(CollisionEvent::Started(a, b));
+                if is_sensor {
+                    messages.sensors.write(SensorEvent::Entered(a, b));
+                }
+            } else {
+                pair = self.active.remove(&key).unwrap_or(pair);
+                messages.collisions.write(CollisionEvent::Stopped(a, b));
+                if is_sensor {
+                    messages.sensors.write(SensorEvent::Exited(a, b));
+                }
+            }
+            messages.contacts.write(ContactEvent2d {
+                a,
+                b,
+                point: pair.point,
+                normal: pair.normal,
+                penetration: pair.penetration,
+                is_sensor,
+                started,
+            });
+        }
+        messages
+            .forces
+            .write_batch(self.contact_force_recv.try_iter().filter_map(|force| {
+                let a = physics.collider_entity(force.collider1)?;
+                let b = physics.collider_entity(force.collider2)?;
+                let sign = if a <= b { 1.0 } else { -1.0 };
+                Some(ContactForceEvent2d {
+                    a: a.min(b),
+                    b: a.max(b),
+                    total_force: scene_vector(force.total_force) * sign,
+                    total_force_magnitude: force.total_force_magnitude,
+                    max_force_direction: scene_vector(force.max_force_direction) * sign,
+                    max_force_magnitude: force.max_force_magnitude,
+                })
+            }));
+    }
+}
+
+pub(crate) fn advance_contact_events(
+    time: Res<FixedTime>,
+    mut contacts: ResMut<Messages<ContactEvent2d>>,
+    mut forces: ResMut<Messages<ContactForceEvent2d>>,
+) {
+    if time.steps_this_frame() == 1 {
+        contacts.update();
+        forces.update();
+    }
+}

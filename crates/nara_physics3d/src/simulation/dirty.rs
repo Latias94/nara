@@ -14,8 +14,10 @@ use nara_scene::{
 };
 
 use crate::{
-    Ccd3d, Collider3d, CollisionGroups3d, Damping3d, ExternalForce3d, ExternalImpulse3d,
-    GravityScale3d, LockedAxes3d, PhysicsMaterial3d, RigidBody3d, Sensor3d, Teleport3d, Velocity3d,
+    Ccd3d, Collider3d, ColliderOffset3d, CollisionGroups3d, CompoundCollider3d, Damping3d,
+    Dominance3d, ExternalForce3d, ExternalForceAtPoint3d, ExternalImpulse3d,
+    ExternalImpulseAtPoint3d, GravityScale3d, LockedAxes3d, MassProperties3d, PhysicsMaterial3d,
+    RigidBody3d, Sensor3d, Sleeping3d, Teleport3d, Velocity3d,
 };
 
 use super::{BodyFilter, PhysicsWorld3d};
@@ -145,6 +147,7 @@ impl<T: Component, Filter: ArchetypeFilter + 'static> Edits<'_, '_, T, Filter> {
 type TransformFilter = Or<(
     With<RigidBody3d>,
     With<Collider3d>,
+    With<CompoundCollider3d>,
     With<MeshCollider3d>,
     With<Children>,
 )>;
@@ -153,12 +156,20 @@ type TransformFilter = Or<(
 pub(crate) struct BodyEdits<'w, 's> {
     rigid_body: Edits<'w, 's, RigidBody3d>,
     collider: Edits<'w, 's, Collider3d>,
+    compound: Edits<'w, 's, CompoundCollider3d>,
+    offset: Edits<'w, 's, ColliderOffset3d>,
     mesh_collider: Edits<'w, 's, MeshCollider3d>,
     transform: Edits<'w, 's, Transform3d, TransformFilter>,
     global: Edits<'w, 's, GlobalTransform3d>,
     velocity: Edits<'w, 's, Velocity3d>,
+    sleeping: Edits<'w, 's, Sleeping3d>,
+    mass: Edits<'w, 's, MassProperties3d>,
+    dominance: Edits<'w, 's, Dominance3d>,
     force: Edits<'w, 's, ExternalForce3d>,
+    force_at_point: Query<'w, 's, (Entity, &'static ExternalForceAtPoint3d), BodyFilter>,
+    removed_force_at_point: RemovedComponents<'w, 's, ExternalForceAtPoint3d>,
     impulse: Edits<'w, 's, ExternalImpulse3d>,
+    impulse_at_point: Edits<'w, 's, ExternalImpulseAtPoint3d>,
     teleport: Edits<'w, 's, Teleport3d>,
     material: Edits<'w, 's, PhysicsMaterial3d>,
     groups: Edits<'w, 's, CollisionGroups3d>,
@@ -215,9 +226,14 @@ impl BodyEdits<'_, '_> {
         let mut missed = [
             self.rigid_body.collect(ticks, &mut scans, dirty),
             self.collider.collect(ticks, &mut scans, dirty),
+            self.compound.collect(ticks, &mut scans, dirty),
+            self.offset.collect(ticks, &mut scans, dirty),
             self.mesh_collider.collect(ticks, &mut scans, dirty),
+            self.mass.collect(ticks, &mut scans, dirty),
+            self.dominance.collect(ticks, &mut scans, dirty),
             self.force.collect(ticks, &mut scans, dirty),
             self.impulse.collect(ticks, &mut scans, dirty),
+            self.impulse_at_point.collect(ticks, &mut scans, dirty),
             self.teleport.collect(ticks, &mut scans, dirty),
             self.material.collect(ticks, &mut scans, dirty),
             self.groups.collect(ticks, &mut scans, dirty),
@@ -229,6 +245,18 @@ impl BodyEdits<'_, '_> {
         ]
         .into_iter()
         .any(|missed| missed);
+        // The center of mass can move relative to a persistent world-space force point.
+        dirty.extend(self.force_at_point.iter().map(|(entity, _)| entity));
+        missed |= self
+            .removed_force_at_point
+            .messages()
+            .is_some_and(|messages| {
+                self.removed_force_at_point
+                    .reader()
+                    .missed_messages(messages)
+                    != 0
+            });
+        dirty.extend(self.removed_force_at_point.read());
 
         self.transform.changed(ticks, &mut scans, |entity, tick| {
             if physics.bodies.get(&entity).map_or_else(
@@ -249,6 +277,14 @@ impl BodyEdits<'_, '_> {
                 dirty.insert(entity);
             }
         });
+        self.sleeping.changed(ticks, &mut scans, |entity, tick| {
+            if physics.bodies.get(&entity).map_or_else(
+                || bodies.contains(entity),
+                |entry| entry.sleeping_written != Some(tick),
+            ) {
+                dirty.insert(entity);
+            }
+        });
         self.global.changed(ticks, &mut scans, |entity, _| {
             if physics.bodies.get(&entity).map_or_else(
                 || bodies.contains(entity),
@@ -265,6 +301,9 @@ impl BodyEdits<'_, '_> {
             dirty.insert(entity);
         });
         missed |= self.velocity.removed(|entity| {
+            dirty.insert(entity);
+        });
+        missed |= self.sleeping.removed(|entity| {
             dirty.insert(entity);
         });
 

@@ -3,6 +3,7 @@ use std::{
     time::Duration,
 };
 
+use bevy_ecs::component::Component;
 use nara_core::Vec2;
 use rapier2d::{
     math::{Pose, Vector},
@@ -14,7 +15,7 @@ use rapier2d::{
 };
 
 use crate::{
-    Collider2d, CollisionGroups2d, PhysicsError, PhysicsPose2d, PhysicsQueryFilter2d,
+    ColliderShape2d, CollisionGroups2d, PhysicsError, PhysicsPose2d, PhysicsQueryFilter2d,
     PhysicsWorld2d, native_vector, nonnegative_finite, positive_finite, query::validate_sweep,
     scene_vector, validate_shape_pose,
 };
@@ -79,7 +80,7 @@ impl Default for PlatformerConfig {
 ///
 /// The caller owns the character's pose, gravity, and velocity. Use a shape overlap query to
 /// check placement when starting inside geometry is possible.
-#[derive(Clone, Debug)]
+#[derive(Component, Clone, Debug)]
 pub struct PlatformerCharacter {
     shape: SharedShape,
     config: PlatformerConfig,
@@ -87,7 +88,10 @@ pub struct PlatformerCharacter {
 
 impl PlatformerCharacter {
     /// Validates the character shape and settings. Slope angles are in `[0, π/2]`.
-    pub fn new(shape: Collider2d, mut config: PlatformerConfig) -> Result<Self, PhysicsError> {
+    pub fn new(
+        shape: impl Into<ColliderShape2d>,
+        mut config: PlatformerConfig,
+    ) -> Result<Self, PhysicsError> {
         if !positive_finite(config.margin) {
             return Err(PhysicsError::InvalidMargin);
         }
@@ -108,10 +112,11 @@ impl PlatformerCharacter {
         {
             return Err(PhysicsError::InvalidCharacterDistance);
         }
-        Ok(Self {
-            shape: shape.native_shape()?,
-            config,
-        })
+        let shape = shape.into().native_shape()?;
+        if !shape.is_convex() {
+            return Err(PhysicsError::ConcaveQueryShape);
+        }
+        Ok(Self { shape, config })
     }
 }
 
