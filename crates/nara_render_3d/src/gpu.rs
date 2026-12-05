@@ -16,13 +16,13 @@ use nara_ecs::{
     },
 };
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderLayers, ViewLoadOp,
-    ViewportRect,
+    Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, ViewLoadOp, ViewportRect,
     gpu::{
         GpuMesh, GpuMeshCache, GraphPass, RenderPassContext, RenderViewPass, ViewGraph,
         WgpuRenderError, begin_color_pass, premultiplied_clear_color,
     },
 };
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::GlobalTransform3d;
 
 mod batch;

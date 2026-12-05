@@ -2989,6 +2989,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_reflect"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_reflect_derive",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_reflect_derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "nara_render_2d"
 version = "0.1.0"
 dependencies = [
@@ -3000,6 +3023,7 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_render_core",
+ "nara_render_data",
  "nara_scene",
  "nara_window",
  "thiserror 2.0.21",
@@ -3027,6 +3051,18 @@ dependencies = [
  "thiserror 2.0.21",
  "wesl",
  "wgpu",
+]
+
+[[package]]
+name = "nara_render_data"
+version = "0.1.0"
+dependencies = [
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_reflect",
+ "nara_scene",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

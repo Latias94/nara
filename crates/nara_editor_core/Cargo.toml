@@ -8,9 +8,10 @@ publish = false
 
 [dependencies]
 nara_asset.workspace = true
-nara_core = { workspace = true, features = ["dev-channel"] }
+nara_core = { workspace = true, features = ["dev-channel", "serde"] }
 nara_project.workspace = true
 nara_reflect.workspace = true
+nara_render_data = { workspace = true, features = ["authoring"] }
 nara_scene = { workspace = true, features = ["authoring", "runtime"] }
 ron.workspace = true
 serde.workspace = true

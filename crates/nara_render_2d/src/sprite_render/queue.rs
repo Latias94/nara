@@ -8,7 +8,8 @@ use nara_render_core::ExtractedView;
 use nara_render_core::image::{
     ImageAsset, PreparedImageSnapshot, PreparedImages, image_resource_key,
 };
-use nara_render_core::{ExtractedViews, RenderLayers, ViewMapping2d};
+use nara_render_core::{ExtractedViews, ViewMapping2d};
+use nara_render_data::RenderLayers;
 
 use crate::sprite_render::{
     ExtractedSprite, PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch,

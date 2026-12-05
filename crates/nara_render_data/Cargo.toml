@@ -1,0 +1,29 @@
+[package]
+name = "nara_render_data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless, GPU- and window-free rendering authoring components and codecs for Nara."
+
+[dependencies]
+nara_asset.workspace = true
+nara_core.workspace = true
+nara_ecs.workspace = true
+nara_reflect.workspace = true
+nara_scene.workspace = true
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[features]
+default = []
+authoring = ["nara_scene/authoring", "nara_asset/authoring"]
+cooked = ["nara_scene/cooked", "nara_reflect/postcard"]
+runtime = ["nara_scene/runtime"]
+serde = [
+    "dep:serde",
+    "nara_core/serde",
+    "nara_asset/serde",
+    "nara_reflect/serde",
+    "nara_scene/serde",
+]

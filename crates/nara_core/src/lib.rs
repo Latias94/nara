@@ -4,9 +4,13 @@ mod affine;
 #[cfg(all(feature = "dev-channel", any(unix, windows)))]
 pub mod dev_channel;
 pub mod diagnostic;
+#[cfg(all(feature = "dev-channel", feature = "serde"))]
+pub mod editor_ipc;
 mod geometry;
 pub mod identity;
+mod layers;
 pub mod limits;
+pub mod rng;
 pub mod source;
 pub mod time;
 pub mod vfs;
@@ -19,7 +23,9 @@ pub use geometry::{Aabb3d, BoundingSphere, Ray3d};
 pub use glam::camera;
 pub use glam::{Affine2, Affine3A, IVec2, IVec3, Mat3, Mat4, Quat, UVec2, UVec3, Vec2, Vec3, Vec4};
 pub use identity::{AssetId, DocumentId, EntityUuid, UuidIdError};
+pub use layers::RenderLayerMask;
 pub use limits::{ByteLimit, DepthLimit, ItemLimit, TimeLimit};
+pub use rng::DeterministicRng;
 pub use source::{SourceUniverseId, SourceUniverseIdError};
 pub use time::{Stopwatch, Timer, TimerMode};
 

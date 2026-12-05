@@ -11,11 +11,12 @@ use fret_wgpu::{BackdropSource, PassTargetKey, UiPassState, UiRenderPass, WgpuUi
 use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{DetectChangesMut, World};
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderLayers,
-    RenderTarget, RenderViewId, ViewportRect,
+    ExtractedView, RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderTarget,
+    RenderViewId, ViewportRect,
     gpu::{RenderPass, RenderPassContext, RenderPresentationHook, WgpuRenderError, wgpu},
     runtime_integration::PresentedDepthPanels,
 };
+use nara_render_data::RenderLayers;
 use nara_window::{
     Window, WindowCursorHint, WindowId, WindowImeClient, WindowImeRect, WindowImeState,
     WindowSafeAreaInsets,

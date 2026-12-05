@@ -2,9 +2,10 @@ use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
 
 use nara_asset::image::{ImageAsset, ImageContentHash, SamplerDescriptor};
 use nara_render_core::{
-    ExtractedView, RenderLayers,
+    ExtractedView,
     gpu::{GpuMesh, GpuMeshCache, GraphPass, RenderPassContext, RenderTargetView, WgpuRenderError},
 };
+use nara_render_data::RenderLayers;
 
 use crate::vfx::{VfxScene, VfxStyle};
 

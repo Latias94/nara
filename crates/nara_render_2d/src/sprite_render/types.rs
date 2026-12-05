@@ -8,7 +8,8 @@ use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, Resource};
 use nara_render_core::image::{ImageAsset, PreparedImageSnapshot};
-use nara_render_core::{RenderLayers, RenderTarget, RenderViewId};
+use nara_render_core::{RenderTarget, RenderViewId};
+use nara_render_data::RenderLayers;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractedSpriteKind {

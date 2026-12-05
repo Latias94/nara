@@ -333,6 +333,13 @@ if __name__ == "__main__":
     )
     check_dependencies("nara_project", re.compile(rf"{editor}|^(?:wgpu|winit)$"), "--all-features")
     check_dependencies("nara_import_baozi", re.compile(rf"{editor}|^(?:wgpu|winit)$"))
+    check_dependencies(
+        "nara_render_data",
+        re.compile(
+            rf"{shipping.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|{native_devices})$"
+        ),
+        "--all-features",
+    )
     for renderer in ("nara_render_core", "nara_render_2d"):
         check_dependencies(renderer, re.compile(r"^nara_ui$"), "--all-features")
     check_dependencies("nara_render_3d", re.compile(r"^(nara_ui|nara_render_2d)$"), "--all-features")

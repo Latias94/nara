@@ -2381,6 +2381,7 @@ dependencies = [
  "nara_render_2d",
  "nara_render_3d",
  "nara_render_core",
+ "nara_render_data",
  "nara_scene",
  "nara_ui",
  "nara_window",
@@ -2501,6 +2502,7 @@ dependencies = [
  "nara_core",
  "nara_project",
  "nara_reflect",
+ "nara_render_data",
  "nara_scene",
  "ron",
  "serde",
@@ -2626,6 +2628,7 @@ dependencies = [
  "nara_reflect",
  "nara_render_2d",
  "nara_render_core",
+ "nara_render_data",
  "nara_scene",
  "nara_ui",
  "rustix 1.1.6",
@@ -2677,6 +2680,7 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_render_core",
+ "nara_render_data",
  "nara_scene",
  "nara_window",
  "ron",
@@ -2700,6 +2704,7 @@ dependencies = [
  "nara_input",
  "nara_physics3d",
  "nara_render_core",
+ "nara_render_data",
  "nara_scene",
  "nara_window",
  "thiserror 2.0.21",
@@ -2731,6 +2736,18 @@ dependencies = [
  "wasm-bindgen-futures",
  "wesl",
  "wgpu",
+]
+
+[[package]]
+name = "nara_render_data"
+version = "0.1.0"
+dependencies = [
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_reflect",
+ "nara_scene",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2768,6 +2785,7 @@ dependencies = [
  "nara_ecs",
  "nara_input",
  "nara_render_core",
+ "nara_render_data",
  "nara_scene",
  "nara_window",
  "serde",

@@ -398,7 +398,7 @@ fn nic1_preserves_custom_kinds_and_compression_hints_but_rejects_reserved_tags()
         &payload[kind_offset..kind_offset + 8],
         &kind.to_wire().to_le_bytes()
     );
-    for tag in [0u64, 20, 100] {
+    for tag in [0u64, 23, 100] {
         payload[kind_offset..kind_offset + 8].copy_from_slice(&tag.to_le_bytes());
         fs::write(
             &path,

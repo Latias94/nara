@@ -11,8 +11,9 @@ use nara_ecs::{
     },
 };
 use nara_render_core::{
-    Extent2d, ExtractedViews, RenderLayers, RenderTarget, runtime_integration::RenderExtractSet,
+    Extent2d, ExtractedViews, RenderTarget, runtime_integration::RenderExtractSet,
 };
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 use nara_window::{PrimaryWindowId, WindowId};
 

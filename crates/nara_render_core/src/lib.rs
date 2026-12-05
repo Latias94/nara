@@ -11,7 +11,6 @@ pub mod gpu;
 pub mod graph;
 #[cfg(feature = "image")]
 pub mod image;
-mod layers;
 #[cfg(feature = "material")]
 pub mod material;
 mod prepare;
@@ -52,8 +51,7 @@ pub use frame::{
     build_image_render_frame_packet, build_render_frame_packet,
     build_render_frame_packet_with_world_canvas,
 };
-pub use layers::RenderLayers;
-pub use nara_core::Color;
+pub use nara_core::{Color, RenderLayerMask};
 pub use prepare::{
     RenderResourceContentHash, RenderResourceKey, RenderResourceKind, RenderResourceSnapshot,
 };

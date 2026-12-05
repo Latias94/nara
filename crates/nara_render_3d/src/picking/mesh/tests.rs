@@ -6,7 +6,7 @@ use nara_asset::model::{
 };
 use nara_core::{Quat, Ray3d, Vec3};
 use nara_ecs::{ChildOf, Entity, Schedule, World, bevy_ecs::system::SystemState};
-use nara_render_core::RenderLayers;
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{
     GlobalTransform3d, InheritedVisibility, Transform3d, Visibility, propagate_spatial_3d,
     register_spatial_3d,

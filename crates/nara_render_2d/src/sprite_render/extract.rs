@@ -18,8 +18,8 @@ use nara_ecs::{
         query::{Allow, QueryData},
     },
 };
-use nara_render_core::RenderLayers;
 use nara_render_core::image::{ImageAsset, ImageExtent, PreparedImageSnapshot};
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
 
 use crate::sprite_render::{

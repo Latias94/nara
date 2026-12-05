@@ -1,6 +1,7 @@
 use nara_asset::model::MeshTopology;
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec2, Vec3, Vec4, camera::rh::view::look_to_mat4};
-use nara_render_core::{Extent2d, RenderLayers, gpu::PooledTextureDescriptor};
+use nara_render_core::{Extent2d, gpu::PooledTextureDescriptor};
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
 use crate::ShadowConfig3d;

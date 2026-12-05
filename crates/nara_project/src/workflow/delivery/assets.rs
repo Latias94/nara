@@ -546,6 +546,13 @@ impl Cooker {
                     .insert(reference, material_uv_sets(&material));
                 linked.extend(material.dependencies());
             }
+            NpakEntryKind::Prefab
+            | NpakEntryKind::AnimationGraph
+            | NpakEntryKind::Material3dShader => {
+                return Err(asset.error(format!(
+                    "product kind '{kind}' does not yet have a delivery validator"
+                )));
+            }
         }
         for (target, expected) in linked {
             if target == reference {

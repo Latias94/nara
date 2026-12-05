@@ -3,7 +3,7 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Color, Vec3, Vec4};
 use nara_ecs::{Entity, EntityRef, World};
-use nara_render_core::RenderLayers;
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{AmbientLight, DirectionalLight, PointLight, ShadowBias3d, ShadowConfig3d, SpotLight};

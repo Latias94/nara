@@ -29,6 +29,13 @@ pub use nara_render_3d as render3d;
 pub use nara_render_core as render_core;
 #[cfg(feature = "render-wgpu")]
 pub use nara_render_core::gpu as render_wgpu;
+#[cfg(any(
+    feature = "runtime-2d",
+    feature = "render-3d",
+    feature = "runtime-ui",
+    feature = "render-wgpu"
+))]
+pub use nara_render_data as render_data;
 /// Portable NSAV persistence. On browser Wasm, `web-save` adds IndexedDB and is included
 /// in the `full-2d` and `full-3d` profiles.
 #[cfg(feature = "save")]
@@ -181,7 +188,9 @@ pub mod prelude {
     };
     #[cfg(feature = "scene-3d")]
     pub use nara_core::{Aabb3d, BoundingSphere, Quat, Ray3d};
-    pub use nara_core::{AssetId, Color, Stopwatch, Timer, TimerMode, Vec2, Vec3};
+    pub use nara_core::{
+        AssetId, Color, DeterministicRng, RenderLayerMask, Stopwatch, Timer, TimerMode, Vec2, Vec3,
+    };
     pub use nara_ecs::{
         Bundle, Commands, Component, Entity, Query, Res, ResMut, Resource, SystemParam, World,
     };
@@ -296,13 +305,6 @@ pub mod prelude {
     #[cfg(any(
         feature = "runtime-2d",
         feature = "render-3d",
-        feature = "presentation-ui",
-        feature = "render-wgpu"
-    ))]
-    pub use nara_render_core::RenderLayers;
-    #[cfg(any(
-        feature = "runtime-2d",
-        feature = "render-3d",
         feature = "presentation-ui"
     ))]
     pub use nara_render_core::image::{
@@ -325,6 +327,14 @@ pub mod prelude {
         Extent2d, PostProcessMode, RenderImage2d, RenderImagePacket, RenderImageTargets,
         RenderTarget, RenderTargetDependency,
     };
+    #[cfg(any(
+        feature = "runtime-2d",
+        feature = "render-3d",
+        feature = "runtime-ui",
+        feature = "presentation-ui",
+        feature = "render-wgpu"
+    ))]
+    pub use nara_render_data::RenderLayers;
     pub use nara_scene::spatial::{
         ChildOf, Children, GlobalTransform2d, InheritedVisibility, SpatialPlugin, SpatialSet,
         Transform2d, Visibility,

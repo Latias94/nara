@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nara_asset::{AssetProductRef, image::ImageAsset, model::MeshAsset};
 use nara_core::{Quat, Vec2, Vec3};
 use nara_ecs::{EntityRef, World};
-use nara_render_core::RenderLayers;
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{gpu::VfxQueries, resolve_image_product};

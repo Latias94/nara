@@ -17,9 +17,10 @@ use nara_render_core::image::{
     PreparedImageSnapshot, PreparedImages, image_resource_key,
 };
 use nara_render_core::{
-    ExtractedView, ExtractedViews, RenderImage2d, RenderLayers, RenderPlugin, RenderTarget,
-    RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
+    ExtractedView, ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, RenderViewId,
+    ViewLoadOp, ViewMapping2d, ViewportRect,
 };
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d, Visibility};
 
 mod gameplay;

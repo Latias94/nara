@@ -8,10 +8,11 @@ use nara_asset::{
 use nara_core::{BoundingSphere, Mat3, Mat4};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
-    ExtractedView, RenderLayers,
+    ExtractedView,
     gpu::{RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError},
     shader::builtin::{DECALS, DECALS_MSAA},
 };
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
 
 use crate::vfx::{Decal3d, DecalCoverage3d, DecalMaterial3d};

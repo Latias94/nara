@@ -15,6 +15,7 @@ nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 nara_render_core.workspace = true
+nara_render_data = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
 nara_window.workspace = true
 ron = { workspace = true, optional = true }
@@ -40,6 +41,7 @@ default = []
 runtime = [
     "dep:nara_app",
     "dep:nara_ecs",
+    "dep:nara_render_data",
     "dep:nara_scene",
     "nara_asset/runtime",
     "nara_window/runtime",
@@ -51,6 +53,7 @@ serde = [
     "nara_core/serde",
     "nara_window/serde",
     "nara_render_core/serde",
+    "nara_render_data?/serde",
 ]
 image = ["nara_render_core/image"]
 image-runtime = ["image", "runtime", "nara_render_core/image-runtime"]

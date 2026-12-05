@@ -7,7 +7,8 @@ use nara_ecs::{
     Component, Entity, Resource, World,
     bevy_ecs::{query::QueryState, world::WorldId},
 };
-use nara_render_core::{ExtractedView, RenderLayers, ViewMapping2d};
+use nara_render_core::{ExtractedView, ViewMapping2d};
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility, Transform2d};
 
 use crate::camera::CameraLayers2d;

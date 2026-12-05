@@ -2,7 +2,8 @@ use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Affine3A, Vec2, Vec3};
-use nara_render_core::{ExtractedView, RenderLayers, gpu::WgpuRenderError};
+use nara_render_core::{ExtractedView, gpu::WgpuRenderError};
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
 use crate::vfx::{QuadFacing, RibbonPoint, VfxGeometry, VfxItem, VfxScene};

@@ -476,7 +476,7 @@ fn panel_clicks_use_the_nearest_visible_solid_on_the_camera_layers() {
 #[test]
 fn picking_and_panel_occlusion_respect_camera_render_layers_and_lod_culling() {
     use crate::lod::LodCulled3d;
-    use nara_render_core::RenderLayers;
+    use nara_render_data::RenderLayers;
 
     let mut fixture = Fixture::new();
     fixture.present_depth_panel();

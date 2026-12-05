@@ -40,6 +40,7 @@ members = [
     "crates/nara_reflect",
     "crates/nara_reflect_derive",
     "crates/nara_render_core",
+    "crates/nara_render_data",
     "crates/nara_render_2d",
     "crates/nara_render_3d",
     "crates/nara_scene",
@@ -75,6 +76,7 @@ nara_reflect_derive = { path = "crates/nara_reflect_derive" }
 nara_render_2d = { path = "crates/nara_render_2d" }
 nara_render_3d = { path = "crates/nara_render_3d" }
 nara_render_core = { path = "crates/nara_render_core" }
+nara_render_data = { path = "crates/nara_render_data" }
 nara_scene = { path = "crates/nara_scene" }
 nara_ui = { path = "crates/nara_ui", default-features = false }
 nara_window = { path = "crates/nara_window" }
@@ -142,6 +144,7 @@ nara_reflect = { workspace = true, optional = true }
 nara_render_2d = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_3d = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true, features = ["runtime"] }
+nara_render_data = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
 nara_ui = { workspace = true, optional = true, features = ["runtime"] }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
@@ -192,6 +195,7 @@ runtime-2d = [
     "runtime-window",
     "dep:nara_render_2d",
     "dep:nara_render_core",
+    "dep:nara_render_data",
     "nara_render_2d/animation",
     "nara_render_2d/image-runtime",
     "nara_render_2d/picking-input",
@@ -200,8 +204,8 @@ runtime-2d = [
 ]
 presentation-2d = ["runtime-2d", "nara_render_2d/sprite-render"]
 render-2d = ["presentation-2d", "render-wgpu"]
-render-3d = ["scene-3d", "render-wgpu", "nara_render_core/image-runtime", "dep:nara_render_3d"]
-runtime-ui = ["runtime-input", "runtime-window", "dep:nara_ui"]
+render-3d = ["scene-3d", "render-wgpu", "nara_render_core/image-runtime", "dep:nara_render_data", "dep:nara_render_3d"]
+runtime-ui = ["runtime-input", "runtime-window", "dep:nara_render_data", "dep:nara_ui"]
 presentation-ui = ["runtime-ui", "render-wgpu", "nara_render_core/image-runtime", "nara_ui/wgpu"]
 ui-authoring = ["runtime-ui", "nara_ui/fret-authoring"]
 asset-authoring = ["runtime-core", "nara_asset/authoring"]
@@ -223,7 +227,7 @@ physics-3d = ["scene-3d", "dep:nara_physics3d", "nara_render_3d?/physics"]
 nav-3d = ["scene-3d", "dep:nara_nav"]
 nav-bake = ["nav-3d", "nara_nav/nav-bake"]
 gamepad = ["runtime-input", "nara_input/gamepad"]
-render-wgpu = ["runtime-window", "dep:nara_render_core", "nara_render_core/wgpu", "nara_render_2d?/wgpu"]
+render-wgpu = ["runtime-window", "dep:nara_render_core", "dep:nara_render_data", "nara_render_core/wgpu", "nara_render_2d?/wgpu"]
 serde = [
     "nara_asset?/serde",
     "nara_core?/serde",
@@ -231,6 +235,7 @@ serde = [
     "nara_reflect?/serde",
     "nara_render_2d?/serde",
     "nara_render_core?/serde",
+    "nara_render_data?/serde",
     "nara_window?/serde",
 ]
 

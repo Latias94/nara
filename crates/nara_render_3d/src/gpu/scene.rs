@@ -8,9 +8,8 @@ use bytemuck::{Pod, Zeroable};
 use nara_asset::{image::ImageAsset, model::VertexSkin};
 use nara_core::{Aabb3d, Affine3A, Color, Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
-use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderLayers, RenderViewId, ViewLoadOp, ViewMapping3d,
-};
+use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewLoadOp, ViewMapping3d};
+use nara_render_data::RenderLayers;
 use nara_scene::{
     components::EnvironmentMapSource,
     spatial::{Children, Frustum, GlobalTransform3d},

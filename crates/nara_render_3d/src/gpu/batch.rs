@@ -1,6 +1,8 @@
 use std::{cell::OnceCell, collections::HashMap, ops::Range, sync::Arc};
 
-use nara_render_core::{RenderFramePacket, RenderLayers, RenderViewId, gpu::WgpuRenderError};
+use nara_render_core::{RenderFramePacket, RenderViewId, gpu::WgpuRenderError};
+
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
 use crate::CameraShading3d;

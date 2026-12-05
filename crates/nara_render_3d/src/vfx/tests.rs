@@ -3,7 +3,7 @@ use std::{f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
 use nara_asset::model::{MeshAsset, MeshAttributes};
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::World;
-use nara_render_core::RenderLayers;
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Spatial3dPlugin, Visibility};
 
 use super::*;

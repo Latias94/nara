@@ -19,7 +19,8 @@ use nara_ecs::{
         world::{EntityRef, WorldId},
     },
 };
-use nara_render_core::{RenderImage2d, RenderLayers};
+use nara_render_core::RenderImage2d;
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d};
 
 use crate::{

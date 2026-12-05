@@ -37,6 +37,12 @@ pub enum NpakEntryKind {
     FretShader,
     /// An indexed walkable 3D surface encoded as NNAV.
     NavMesh,
+    /// A pre-flattened runtime-instantiable prefab encoded as NPRF.
+    Prefab,
+    /// A baked 3D animation state/blend graph encoded as NAGR.
+    AnimationGraph,
+    /// A validated multi-pass 3D material WGSL bundle compiled from `.3d.wesl`.
+    Material3dShader,
     /// An extension-defined wire tag with [`CUSTOM_TAG_BIT`] set.
     Custom(u64),
 }
@@ -95,6 +101,9 @@ impl NpakEntryKind {
             Self::FretAtlas => 17,
             Self::FretShader => 18,
             Self::NavMesh => 19,
+            Self::Prefab => 20,
+            Self::AnimationGraph => 21,
+            Self::Material3dShader => 22,
             Self::Custom(tag) => tag | CUSTOM_TAG_BIT,
         }
     }
@@ -131,6 +140,9 @@ impl NpakEntryKind {
             17 => Some(Self::FretAtlas),
             18 => Some(Self::FretShader),
             19 => Some(Self::NavMesh),
+            20 => Some(Self::Prefab),
+            21 => Some(Self::AnimationGraph),
+            22 => Some(Self::Material3dShader),
             _ => Self::custom_raw(tag),
         }
     }
@@ -156,6 +168,9 @@ impl NpakEntryKind {
             Self::FretAtlas => "fret_atlas",
             Self::FretShader => "fret_shader",
             Self::NavMesh => "nav_mesh",
+            Self::Prefab => "prefab",
+            Self::AnimationGraph => "animation_graph",
+            Self::Material3dShader => "material3d_shader",
             Self::Custom(_) => return None,
         })
     }
@@ -221,14 +236,17 @@ mod tests {
             FretAtlas,
             FretShader,
             NavMesh,
+            Prefab,
+            AnimationGraph,
+            Material3dShader,
         ];
-        for (tag, kind) in (1..=19).zip(builtin) {
+        for (tag, kind) in (1..=22).zip(builtin) {
             assert_eq!(kind.to_wire(), tag);
             assert_eq!(kind.checked_to_wire(), Some(tag));
             assert_eq!(NpakEntryKind::from_wire(tag), Some(kind));
             assert_eq!(NpakEntryKind::custom_raw(tag), None);
         }
-        for tag in [0, 20, 100, CUSTOM_TAG_BIT - 1] {
+        for tag in [0, 23, 100, CUSTOM_TAG_BIT - 1] {
             assert_eq!(NpakEntryKind::from_wire(tag), None);
             assert_eq!(NpakEntryKind::custom_raw(tag), None);
         }

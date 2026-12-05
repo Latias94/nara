@@ -16,9 +16,10 @@ use nara_input::{
 #[cfg(feature = "physics")]
 use nara_physics3d::{PhysicsQueryFilter3d, PhysicsWorld3d};
 use nara_render_core::{
-    PresentedRay3d, RenderLayers, RenderViewId, WorldPointer,
+    PresentedRay3d, RenderViewId, WorldPointer,
     runtime_integration::{PresentedDepthPanels, WorldPointerHits3d},
 };
+use nara_render_data::RenderLayers;
 #[cfg(feature = "physics")]
 use nara_scene::spatial::InheritedVisibility;
 use nara_window::{Window, WindowId};

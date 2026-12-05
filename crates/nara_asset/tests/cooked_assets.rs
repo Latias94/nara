@@ -183,7 +183,7 @@ fn archive_round_trips_custom_kinds_and_rejects_reserved_tags() {
             &encoded[kind_offset..kind_offset + 8],
             &kind.to_wire().to_le_bytes()
         );
-        for tag in [0u64, 20, 100] {
+        for tag in [0u64, 23, 100] {
             encoded[kind_offset..kind_offset + 8].copy_from_slice(&tag.to_le_bytes());
             assert!(matches!(
                 NpakArchive::from_bytes(encoded.as_slice()),

@@ -1,22 +1,25 @@
-/// Bitmask controlling which cameras, lights, and render passes see an entity.
-///
-/// Up to 64 independent layers (`0..64`) are supported. Entities without an explicit
-/// `RenderLayers` component are treated as belonging to [`RenderLayers::DEFAULT`] (layer `0`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "runtime", derive(nara_ecs::Component))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct RenderLayers(u64);
+//! Pure 64-bit render layer bitmask independent from ECS and reflection.
 
-impl Default for RenderLayers {
+/// Value-level 64-bit bitmask controlling which cameras, lights, and passes match an entity.
+///
+/// Up to 64 independent layers (`0..64`) are supported. Layer `0` is [`Self::DEFAULT`].
+/// This type carries no ECS or reflection dependencies so low-level rendering and physics
+/// crates can pass masks without depending on higher-level scene or component crates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct RenderLayerMask(u64);
+
+impl Default for RenderLayerMask {
     fn default() -> Self {
         Self::DEFAULT
     }
 }
 
-impl RenderLayers {
+impl RenderLayerMask {
     /// Total number of supported render layers (`0..64`).
     pub const MAX_LAYERS: u8 = 64;
-    /// Layer `0`, used by default when an entity omits [`RenderLayers`].
+    /// Layer `0`, used by default when an entity omits an explicit layer mask.
     pub const DEFAULT: Self = Self(1);
     /// Matches every render layer.
     pub const ALL: Self = Self(u64::MAX);
@@ -117,22 +120,22 @@ impl RenderLayers {
 
 #[cfg(test)]
 mod tests {
-    use super::RenderLayers;
+    use super::RenderLayerMask;
 
     #[test]
-    fn layer_operations_and_iteration() {
-        let mask = RenderLayers::layer(0).with(3).with(63).with(64);
+    fn layer_mask_operations_and_iteration() {
+        let mask = RenderLayerMask::layer(0).with(3).with(63).with(64);
         assert!(mask.contains(0));
         assert!(mask.contains(3));
         assert!(mask.contains(63));
         assert!(!mask.contains(64));
         assert_eq!(mask.iter().collect::<Vec<_>>(), vec![0, 3, 63]);
 
-        let other = RenderLayers::from_layers(&[2, 3]);
+        let other = RenderLayerMask::from_layers(&[2, 3]);
         assert!(mask.intersects(other));
-        assert_eq!(mask.intersection(other), RenderLayers::layer(3));
+        assert_eq!(mask.intersection(other), RenderLayerMask::layer(3));
         assert!(!mask.without(3).intersects(other));
-        assert!(RenderLayers::NONE.is_empty());
-        assert!(RenderLayers::ALL.intersects(RenderLayers::DEFAULT));
+        assert!(RenderLayerMask::NONE.is_empty());
+        assert!(RenderLayerMask::ALL.intersects(RenderLayerMask::DEFAULT));
     }
 }

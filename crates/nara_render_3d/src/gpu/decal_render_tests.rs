@@ -12,12 +12,13 @@ use nara_core::{Color, Mat4, Quat, Vec2, Vec3, camera::rh::view::look_at_mat4};
 use nara_ecs::{Entity, Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget,
-    RenderImage2d, RenderImagePacket, RenderLayers, RenderTarget, RenderViewId, ViewDimension,
-    ViewLoadOp, ViewportRect, build_image_render_frame_packet,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
+    ViewportRect, build_image_render_frame_packet,
     gpu::{
         GpuContext, RenderInput, RenderReport, Renderer, WgpuImageOutput, post_process::HdrSettings,
     },
 };
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 
 use crate::{

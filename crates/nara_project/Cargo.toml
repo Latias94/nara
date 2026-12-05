@@ -30,6 +30,7 @@ nara_nav = { workspace = true, optional = true, features = ["nav-bake"] }
 nara_reflect = { workspace = true, optional = true, features = ["serde"] }
 nara_render_2d = { workspace = true, optional = true, features = ["animation-authoring", "material-authoring", "shader-wesl"] }
 nara_render_core = { workspace = true, optional = true, features = ["shader-wesl"] }
+nara_render_data = { workspace = true, optional = true, features = ["authoring"] }
 nara_scene = { workspace = true, optional = true, features = ["authoring"] }
 nara_ui = { workspace = true, optional = true, features = ["font", "fret-authoring"] }
 serde_json = { workspace = true, optional = true }
@@ -60,6 +61,7 @@ delivery = [
     "dep:nara_nav",
     "dep:nara_render_2d",
     "dep:nara_render_core",
+    "dep:nara_render_data",
     "dep:nara_ui",
     "dep:rustix",
     "dep:tempfile",
@@ -78,6 +80,7 @@ workflow = [
     "dep:thiserror",
     "dep:windows-sys",
     "nara_core/dev-channel",
+    "nara_core/serde",
 ]
 
 [[bin]]

@@ -9,11 +9,11 @@ use nara_ecs::{
     bevy_ecs::error::BevyError,
 };
 use nara_render_core::{
-    ExtractedView, RenderImageTargets, RenderLayers, RenderViewId, ViewDimension, ViewMapping2d,
-    WorldCanvas,
+    ExtractedView, RenderImageTargets, RenderViewId, ViewDimension, ViewMapping2d, WorldCanvas,
     runtime_integration::RenderExtractSet,
     view::{AdditionalViews, resolve_viewport},
 };
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{
     GlobalTransform2d, InheritedVisibility, SPATIAL_PLUGIN_ID, propagate_spatial,
 };
