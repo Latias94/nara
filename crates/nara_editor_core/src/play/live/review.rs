@@ -1,13 +1,13 @@
 use std::{collections::BTreeMap, process::ExitStatus};
 
 use nara_core::EntityUuid;
-use nara_reflect::ComponentTypeId;
+use nara_reflect::{ComponentFieldPathSegment, ComponentTypeId, ComponentValue};
 
 use super::{
     BatchCaptureError, BatchCapturePolicy, BatchCaptureReport, CaptureComparison, CaptureError,
-    DetachedLiveField, DetachedLiveReason, LIVE_SAMPLE_CACHE_CAPACITY, LiveFieldAddress,
-    LiveFieldDiff3Way, LiveFieldSample, LiveSampleCache, LiveSampleStamp, PendingLiveChange,
-    PlayBaselineSnapshot, PostPlayReview, capture::validate_batch_addresses,
+    DetachedLiveField, DetachedLiveReason, LIVE_SAMPLE_CACHE_CAPACITY, LIVE_SAMPLE_CACHE_MAX_BYTES,
+    LiveFieldAddress, LiveFieldDiff3Way, LiveFieldSample, LiveSampleCache, LiveSampleStamp,
+    PendingLiveChange, PlayBaselineSnapshot, PostPlayReview, capture::validate_batch_addresses,
 };
 use crate::{
     EditorSession,
@@ -27,6 +27,63 @@ impl DetachedLiveReason {
     }
 }
 
+pub(super) fn sample_bytes(sample: &LiveFieldSample) -> usize {
+    let mut total = std::mem::size_of::<LiveFieldSample>()
+        .saturating_add(sample.field.component.as_str().len());
+    for segment in sample.field.path.segments() {
+        total = total.saturating_add(std::mem::size_of::<ComponentFieldPathSegment>());
+        if let ComponentFieldPathSegment::Field(name) = segment {
+            total = total.saturating_add(name.capacity());
+        }
+    }
+    let mut stack = vec![&sample.value];
+    while let Some(value) = stack.pop() {
+        match value {
+            ComponentValue::Null
+            | ComponentValue::Bool(_)
+            | ComponentValue::I64(_)
+            | ComponentValue::U64(_)
+            | ComponentValue::F64(_)
+            | ComponentValue::AssetReference(_)
+            | ComponentValue::EntityReference(_) => {}
+            ComponentValue::String(text) => total = total.saturating_add(text.capacity()),
+            ComponentValue::List(items) => {
+                total = total.saturating_add(
+                    items
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<ComponentValue>()),
+                );
+                stack.extend(items.iter());
+            }
+            ComponentValue::Map(entries) => {
+                total = total.saturating_add(
+                    entries
+                        .len()
+                        .saturating_mul(std::mem::size_of::<(String, ComponentValue)>()),
+                );
+                for (key, child) in entries {
+                    total = total.saturating_add(key.capacity());
+                    stack.push(child);
+                }
+            }
+            ComponentValue::PackedU16(items) => {
+                total = total.saturating_add(items.capacity().saturating_mul(2));
+            }
+            ComponentValue::PackedU32(items) => {
+                total = total.saturating_add(items.capacity().saturating_mul(4));
+            }
+            ComponentValue::PackedI32(items) => {
+                total = total.saturating_add(items.capacity().saturating_mul(4));
+            }
+            ComponentValue::PackedF32(items) => {
+                total = total.saturating_add(items.capacity().saturating_mul(4));
+            }
+            ComponentValue::Bytes(bytes) => total = total.saturating_add(bytes.capacity()),
+        }
+    }
+    total
+}
+
 impl LiveSampleCache {
     pub(super) fn record(&mut self, sample: LiveFieldSample) {
         if self
@@ -36,25 +93,43 @@ impl LiveSampleCache {
         {
             return;
         }
+        let bytes = sample_bytes(&sample);
+        if bytes > LIVE_SAMPLE_CACHE_MAX_BYTES {
+            return;
+        }
         if let Some(index) = self
             .samples
             .iter()
-            .position(|seen| seen.field == sample.field)
+            .position(|(seen, _)| seen.field == sample.field)
         {
-            if self.samples[index].stamp > sample.stamp {
+            if self.samples[index].0.stamp > sample.stamp {
                 return;
             }
-            self.samples.remove(index);
-        } else if self.samples.len() == LIVE_SAMPLE_CACHE_CAPACITY {
-            self.samples.pop_front();
+            if let Some((_, old_bytes)) = self.samples.remove(index) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+        while self.samples.len() >= LIVE_SAMPLE_CACHE_CAPACITY
+            || self.total_bytes.saturating_add(bytes) > LIVE_SAMPLE_CACHE_MAX_BYTES
+        {
+            let Some((_, evicted_bytes)) = self.samples.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
         }
         // At the same runtime stamp, the last observation wins.
-        self.samples.push_back(sample);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.samples.push_back((sample, bytes));
     }
 
     pub(super) fn invalidate(&mut self, field: &LiveFieldAddress, stamp: LiveSampleStamp) {
-        self.samples
-            .retain(|seen| seen.stamp > stamp || !fields_intersect(&seen.field, field));
+        self.samples.retain(|(seen, bytes)| {
+            let keep = seen.stamp > stamp || !fields_intersect(&seen.field, field);
+            if !keep {
+                self.total_bytes = self.total_bytes.saturating_sub(*bytes);
+            }
+            keep
+        });
         if let Some(index) = self
             .invalidations
             .iter()
@@ -115,7 +190,7 @@ impl PostPlayReview {
     /// Samples in observation order. Older stamps are ignored and equal stamps use last arrival.
     /// At capacity, the least recently updated field is evicted.
     pub fn latest_samples(&self) -> impl ExactSizeIterator<Item = &LiveFieldSample> {
-        self.samples.samples.iter()
+        self.samples.samples.iter().map(|(sample, _)| sample)
     }
 
     /// Recomputes pending changes against current authoring, including detached sample diagnostics.

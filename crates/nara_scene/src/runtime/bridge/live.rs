@@ -230,6 +230,7 @@ pub enum LiveBridgeResponse {
     Capabilities(LiveCapabilities),
     Field {
         stamp: LiveSampleStamp,
+        #[serde(deserialize_with = "wire::deserialize_component_value")]
         value: ComponentValue,
     },
     Receipt(ReliableWriteReceipt),
@@ -539,23 +540,29 @@ fn dispatch(
         return Err(LiveBridgeError::SessionMismatch);
     }
     let limits = live.limits;
+    let mut budget = ResponseBudget(MAX_RUNTIME_BRIDGE_RESPONSE_BYTES);
     let response = match request {
         LiveBridgeRequest::DescribeCapabilities => {
+            let components: Vec<_> = world
+                .get_resource::<RuntimeCapabilities>()
+                .map_or_else(Vec::new, RuntimeCapabilities::describe_components)
+                .into_iter()
+                .filter(has_permissions)
+                .collect();
+            let registered_actions = world
+                .get_resource::<RuntimeActionRegistry>()
+                .map_or_else(Vec::new, RuntimeActionRegistry::describe_actions);
+            budget
+                .reserve_capabilities(&components, &registered_actions)
+                .map_err(|_| LiveBridgeError::ResponseUnavailable)?;
             LiveBridgeResponse::Capabilities(LiveCapabilities {
                 protocol_version: LIVE_BRIDGE_PROTOCOL_VERSION,
                 stamp,
                 scene_revision: revision(world),
                 main_scene: live.main_scene,
                 startup_document: live.startup.map(|startup| startup.document),
-                components: world
-                    .get_resource::<RuntimeCapabilities>()
-                    .map_or_else(Vec::new, RuntimeCapabilities::describe_components)
-                    .into_iter()
-                    .filter(has_permissions)
-                    .collect(),
-                registered_actions: world
-                    .get_resource::<RuntimeActionRegistry>()
-                    .map_or_else(Vec::new, RuntimeActionRegistry::describe_actions),
+                components,
+                registered_actions,
                 callable_actions: Vec::new(),
                 limits: RuntimeBridgeLimits {
                     max_bulk_transforms: limits.bulk_transform_cap(),
@@ -584,6 +591,9 @@ fn dispatch(
             }
             let value = read_field(world, target, &component, &path)
                 .map_err(|error| LiveBridgeError::ReadFailed(error.into()))?;
+            budget
+                .reserve_value(&value)
+                .map_err(|_| LiveBridgeError::ResponseUnavailable)?;
             LiveBridgeResponse::Field { stamp, value }
         }
         LiveBridgeRequest::LookupOperationStatus(key) => {

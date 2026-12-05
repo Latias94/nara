@@ -91,29 +91,33 @@ pub fn capture_project(
             &mut diagnostics,
         )
         .map_err(|error| error.diagnostics().to_vec())?;
-        let archive = match &options.archive {
+        let (archive, mut existing_archive) = match &options.archive {
             ArchiveSelection::Existing => {
                 let archive = project_archive(project);
                 let verified = nara_asset::source::SourceDirectory::open_root(project)
                     .and_then(|root| root.open_dir(".nara"))
                     .and_then(|state| state.open_file("game.npak"));
-                if let Err(error) = verified {
-                    let (code, message) = if error.kind() == io::ErrorKind::NotFound {
-                        (
-                            "archive_missing",
-                            "No cooked archive. Pass --cook or --archive <path.npak>".to_owned(),
-                        )
-                    } else {
-                        ("invalid_archive", error.to_string())
-                    };
-                    return Err(vec![
-                        failure(code, message).at_path(archive.to_string_lossy()),
-                    ]);
-                }
-                archive
+                let file = match verified {
+                    Ok(file) => file,
+                    Err(error) => {
+                        let (code, message) = if error.kind() == io::ErrorKind::NotFound {
+                            (
+                                "archive_missing",
+                                "No cooked archive. Pass --cook or --archive <path.npak>"
+                                    .to_owned(),
+                            )
+                        } else {
+                            ("invalid_archive", error.to_string())
+                        };
+                        return Err(vec![
+                            failure(code, message).at_path(archive.to_string_lossy()),
+                        ]);
+                    }
+                };
+                (archive, Some(file))
             }
-            ArchiveSelection::Explicit(path) => path.clone(),
-            ArchiveSelection::Cook(_) => project_archive(project),
+            ArchiveSelection::Explicit(path) => (path.clone(), None),
+            ArchiveSelection::Cook(_) => (project_archive(project), None),
         };
         let archive = absolute(&archive, "invalid_archive")?;
         let protected: Vec<_> = std::iter::once(archive.as_path())
@@ -130,7 +134,9 @@ pub fn capture_project(
             .parent()
             .map_or_else(env::temp_dir, Path::to_path_buf);
         check_helper(&cwd, &helper, &mut stop, &mut helper_stderr).map_err(|error| vec![*error])?;
+        let _verified_snapshot: Option<tempfile::TempPath>;
         let archive = if let ArchiveSelection::Cook(trust) = &options.archive {
+            _verified_snapshot = None;
             let cooked = cook_project_read_only(project, *trust, &mut stop, |event| {
                 if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
                     collect_build_diagnostics(diagnostic, &mut diagnostics);
@@ -139,7 +145,31 @@ pub fn capture_project(
             })
             .map_err(|error| vec![Diagnostic::from(&error)])?;
             cooked.archive
+        } else if let Some(mut source) = existing_archive.take() {
+            // Copy from the already-opened verified handle into a private temp snapshot so the
+            // helper reads the exact verified file without a path-replacement TOCTOU window.
+            let mut snapshot = tempfile::Builder::new()
+                .prefix("nara-shot-")
+                .suffix(".npak")
+                .tempfile()
+                .map_err(|error| {
+                    vec![
+                        failure("invalid_archive", error.to_string())
+                            .at_path(archive.to_string_lossy()),
+                    ]
+                })?;
+            io::copy(&mut source, snapshot.as_file_mut()).map_err(|error| {
+                vec![
+                    failure("invalid_archive", error.to_string())
+                        .at_path(archive.to_string_lossy()),
+                ]
+            })?;
+            let path = snapshot.into_temp_path();
+            let snapshot_path = path.to_path_buf();
+            _verified_snapshot = Some(path);
+            snapshot_path
         } else {
+            _verified_snapshot = None;
             archive
         };
         let mut arguments: Vec<OsString> = vec![

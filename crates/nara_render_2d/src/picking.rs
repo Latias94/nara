@@ -87,7 +87,9 @@ mod plugin {
     use nara_core::Vec2;
     use nara_ecs::{
         Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, With,
-        bevy_ecs::{entity::Entities, message::MessageWriter},
+        bevy_ecs::{
+            entity::Entities, entity_disabling::Disabled, message::MessageWriter, query::Allow,
+        },
     };
     use nara_input::{
         ButtonTransitionPhase, INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputSet,
@@ -152,8 +154,8 @@ mod plugin {
         camera_layers: Option<Res<CameraLayers2d>>,
         render_layers: Query<&RenderLayers>,
         sprites: PickableSpriteQuery<'_, '_>,
-        parents: Query<&ChildOf>,
-        children: Query<&Children>,
+        parents: Query<&ChildOf, Allow<Disabled>>,
+        children: Query<&Children, Allow<Disabled>>,
         entities: &Entities,
         mut focus: Local<HashMap<WindowId, bool>>,
         mut stale: ResMut<StaleWindows2d>,
@@ -232,8 +234,8 @@ mod plugin {
 
     fn pick_2d_queries(
         sprites: &PickableSpriteQuery<'_, '_>,
-        parents: &Query<&ChildOf>,
-        children: &Query<&Children>,
+        parents: &Query<&ChildOf, Allow<Disabled>>,
+        children: &Query<&Children, Allow<Disabled>>,
         max_depth: usize,
         world_position: Vec2,
         layers: RenderLayers,
@@ -274,8 +276,8 @@ mod plugin {
     }
 
     fn hierarchy_order_queries(
-        parents: &Query<&ChildOf>,
-        children: &Query<&Children>,
+        parents: &Query<&ChildOf, Allow<Disabled>>,
+        children: &Query<&Children, Allow<Disabled>>,
         max_depth: usize,
         mut entity: Entity,
     ) -> (u32, Vec<usize>) {
@@ -523,15 +525,31 @@ mod tests {
         assert_eq!(hits[0].entity, bottom);
 
         // 3. Right half (logical 75, 50 => physical 150, 100) is covered by `overlay_view` (layer 1).
-        let hits = send(&mut app, false, [press(Vec2::new(75.0, 50.0))]);
+        let hits = send(
+            &mut app,
+            false,
+            [press(Vec2::new(75.0, 50.0)), release(Vec2::new(75.0, 50.0))],
+        );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].entity, overlay_sprite);
         assert_eq!(hits[0].camera, overlay_camera);
         assert_eq!(hits[0].view, overlay_view);
 
-        // 4. UI-consumed edge at (10, 10) emits nothing.
-        let hits = send(&mut app, false, [press(Vec2::new(10.0, 10.0))]);
+        // 4. UI-consumed edge at (10, 10) emits nothing, whereas an unconsumed press at the
+        // neighboring point (12, 10) hits `bottom` (proving consumption, not duplicate press).
+        let hits = send(
+            &mut app,
+            false,
+            [press(Vec2::new(10.0, 10.0)), release(Vec2::new(10.0, 10.0))],
+        );
         assert!(hits.is_empty());
+        let hits = send(
+            &mut app,
+            false,
+            [press(Vec2::new(12.0, 10.0)), release(Vec2::new(12.0, 10.0))],
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entity, bottom);
 
         // 5. Window focus loss blocks picking; resize marks frame stale until next present.
         let hits = send(
@@ -540,6 +558,7 @@ mod tests {
             [
                 InputEdgeKind::Window(InputWindowEvent::Focused(false)),
                 press(Vec2::new(45.0, 50.0)),
+                release(Vec2::new(45.0, 50.0)),
             ],
         );
         assert!(hits.is_empty());
@@ -552,6 +571,7 @@ mod tests {
                     logical_size: Vec2::new(120.0, 100.0),
                 }),
                 press(Vec2::new(45.0, 50.0)),
+                release(Vec2::new(45.0, 50.0)),
             ],
         );
         assert!(hits.is_empty());

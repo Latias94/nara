@@ -341,7 +341,13 @@ fn execute_bounded(
                     error = Some(RuntimeBridgeError::ResponseBudgetExceeded);
                     break;
                 }
-                Err(other) => RuntimeOpResult::Error(other),
+                Err(other) => {
+                    if budget.reserve_error(&other).is_err() {
+                        error = Some(RuntimeBridgeError::ResponseBudgetExceeded);
+                        break;
+                    }
+                    RuntimeOpResult::Error(other)
+                }
                 Ok(result) => result,
             };
             if !measure(&result) {
@@ -376,7 +382,10 @@ impl ResponseBudget {
         Ok(())
     }
 
-    fn reserve_value(&mut self, root: &ComponentValue) -> Result<(), RuntimeBridgeError> {
+    pub(super) fn reserve_value(
+        &mut self,
+        root: &ComponentValue,
+    ) -> Result<(), RuntimeBridgeError> {
         let mut stack = vec![root];
         while let Some(value) = stack.pop() {
             match value {
@@ -387,26 +396,44 @@ impl ResponseBudget {
                 | ComponentValue::F64(_)
                 | ComponentValue::AssetReference(_)
                 | ComponentValue::EntityReference(_) => {}
-                ComponentValue::String(text) => self.reserve_bytes(text.len())?,
+                ComponentValue::String(text) => self.reserve_bytes(text.capacity())?,
                 ComponentValue::List(items) => {
-                    self.reserve::<ComponentValue>(items.len())?;
+                    self.reserve::<ComponentValue>(items.capacity())?;
                     stack.extend(items.iter());
                 }
                 ComponentValue::Map(entries) => {
                     self.reserve::<(String, ComponentValue)>(entries.len())?;
                     for (key, child) in entries {
-                        self.reserve_bytes(key.len())?;
+                        self.reserve_bytes(key.capacity())?;
                         stack.push(child);
                     }
                 }
-                ComponentValue::PackedU16(items) => self.reserve::<u16>(items.len())?,
-                ComponentValue::PackedU32(items) => self.reserve::<u32>(items.len())?,
-                ComponentValue::PackedI32(items) => self.reserve::<i32>(items.len())?,
-                ComponentValue::PackedF32(items) => self.reserve::<f32>(items.len())?,
-                ComponentValue::Bytes(bytes) => self.reserve_bytes(bytes.len())?,
+                ComponentValue::PackedU16(items) => self.reserve::<u16>(items.capacity())?,
+                ComponentValue::PackedU32(items) => self.reserve::<u32>(items.capacity())?,
+                ComponentValue::PackedI32(items) => self.reserve::<i32>(items.capacity())?,
+                ComponentValue::PackedF32(items) => self.reserve::<f32>(items.capacity())?,
+                ComponentValue::Bytes(bytes) => self.reserve_bytes(bytes.capacity())?,
             }
         }
         Ok(())
+    }
+
+    fn reserve_error(&mut self, error: &RuntimeBridgeError) -> Result<(), RuntimeBridgeError> {
+        match error {
+            RuntimeBridgeError::Action(action) => match action {
+                RuntimeActionError::Handler(message) => self.reserve_bytes(message.capacity()),
+                RuntimeActionError::UnknownAction(id) => self.reserve_bytes(id.as_str().len()),
+                RuntimeActionError::MissingArgument { action, name }
+                | RuntimeActionError::UnknownArgument { action, name }
+                | RuntimeActionError::ArgumentKind { action, name, .. } => {
+                    self.reserve_bytes(action.as_str().len())?;
+                    self.reserve_bytes(name.capacity())
+                }
+                RuntimeActionError::QueueFull => Ok(()),
+            },
+            RuntimeBridgeError::Access(access) => self.reserve_bytes(access.to_string().len()),
+            _ => Ok(()),
+        }
     }
 
     fn reserve_field_scope(&mut self, scope: &FieldScope) -> Result<(), RuntimeBridgeError> {
@@ -416,7 +443,7 @@ impl ResponseBudget {
                 self.reserve::<ComponentFieldPathSegment>(path.segments().len())?;
                 for segment in path.segments() {
                     if let ComponentFieldPathSegment::Field(name) = segment {
-                        self.reserve_bytes(name.len())?;
+                        self.reserve_bytes(name.capacity())?;
                     }
                 }
             }
@@ -424,7 +451,7 @@ impl ResponseBudget {
         Ok(())
     }
 
-    fn reserve_capabilities(
+    pub(super) fn reserve_capabilities(
         &mut self,
         components: &[RuntimeComponentCapability],
         actions: &[ActionDescriptor],
@@ -438,11 +465,11 @@ impl ResponseBudget {
         self.reserve::<ActionDescriptor>(actions.len())?;
         for action in actions {
             self.reserve_bytes(action.id.as_str().len())?;
-            self.reserve_bytes(action.doc.len())?;
-            self.reserve::<ActionParamSchema>(action.params.len())?;
+            self.reserve_bytes(action.doc.capacity())?;
+            self.reserve::<ActionParamSchema>(action.params.capacity())?;
             for param in &action.params {
-                self.reserve_bytes(param.name.len())?;
-                self.reserve_bytes(param.doc.len())?;
+                self.reserve_bytes(param.name.capacity())?;
+                self.reserve_bytes(param.doc.capacity())?;
             }
         }
         Ok(())
@@ -715,13 +742,21 @@ pub fn execute_runtime_batch_json(
     let request = decode_json_seed(request_json, request_decode::RequestSeed::new(world))
         .map_err(|error| RuntimeBridgeCodecError::Decode(error.to_string()))?;
     let mut budget = wire::EncodedBudget::new();
+    let mut encode_error = None;
     let response = execute_bounded(world, request, |result| {
         budget.reserve_separator();
-        if !budget.exhausted {
-            let _ = encode_json_to_writer(&mut budget, result);
+        if !budget.exhausted
+            && let Err(error) = encode_json_to_writer(&mut budget, result)
+            && !budget.exhausted
+        {
+            encode_error = Some(error.to_string());
+            return false;
         }
         !budget.exhausted
     });
+    if let Some(error) = encode_error {
+        return Err(RuntimeBridgeCodecError::Encode(error));
+    }
     if response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded) {
         return Err(RuntimeBridgeCodecError::ResponseTooLarge);
     }
@@ -748,13 +783,21 @@ pub fn execute_runtime_batch_postcard(
         ));
     }
     let mut budget = wire::EncodedBudget::new();
+    let mut encode_error = None;
     let response = execute_bounded(world, request, |result| {
         budget.reserve_separator();
-        if !budget.exhausted {
-            let _ = encode_postcard_to_writer(result, &mut budget);
+        if !budget.exhausted
+            && let Err(error) = encode_postcard_to_writer(result, &mut budget)
+            && !budget.exhausted
+        {
+            encode_error = Some(error.to_string());
+            return false;
         }
         !budget.exhausted
     });
+    if let Some(error) = encode_error {
+        return Err(RuntimeBridgeCodecError::Encode(error));
+    }
     if response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded) {
         return Err(RuntimeBridgeCodecError::ResponseTooLarge);
     }

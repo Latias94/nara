@@ -134,12 +134,15 @@ impl TileAtlasLayout {
         }
 
         let atlas_size = self.atlas_size();
-        let min = Vec2::new(
-            self.margin.x + (self.tile_size.x + self.spacing.x) * x as f32,
-            self.margin.y + (self.tile_size.y + self.spacing.y) * y as f32,
-        ) / atlas_size;
+        let min_x = (f64::from(self.margin.x)
+            + (f64::from(self.tile_size.x) + f64::from(self.spacing.x)) * f64::from(x))
+            / f64::from(atlas_size.x);
+        let min_y = (f64::from(self.margin.y)
+            + (f64::from(self.tile_size.y) + f64::from(self.spacing.y)) * f64::from(y))
+            / f64::from(atlas_size.y);
+        let min = Vec2::new(min_x as f32, min_y as f32);
         let size = self.tile_size / atlas_size;
-        Some(TileAtlasRegion { min, size })
+        (min.is_finite() && size.is_finite()).then_some(TileAtlasRegion { min, size })
     }
 
     #[must_use]
@@ -264,5 +267,16 @@ mod tests {
     fn atlas_layout_rejects_stride_overflow_even_with_one_tile() {
         let grid = TileAtlasLayout::new(Vec2::splat(f32::MAX), 1, 1).unwrap();
         assert!(grid.try_with_spacing(Vec2::splat(f32::MAX)).is_none());
+    }
+
+    #[test]
+    fn normalized_region_stays_finite_when_f32_offset_product_would_overflow() {
+        let layout = TileAtlasLayout::new(Vec2::new(f32::from_bits(0x722aaaaa), 1.0), 21, 1)
+            .unwrap()
+            .try_with_spacing(Vec2::new(f32::from_bits(0x7d4cccca), 0.0))
+            .unwrap();
+        let region = layout.normalized_region(TileIndex(20)).unwrap();
+        assert!(region.min.is_finite() && region.size.is_finite());
+        assert!(region.min.x <= 1.0 && region.min.x >= 0.0);
     }
 }

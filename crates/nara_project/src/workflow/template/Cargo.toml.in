@@ -21,6 +21,7 @@ desktop = [
     "nara/scene-cooked",
     "nara/presentation-2d",
     "nara/desktop-winit",
+    "nara/gamepad",
     "nara/render-wgpu",
 ]
 

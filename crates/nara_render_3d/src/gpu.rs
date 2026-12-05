@@ -179,9 +179,13 @@ impl CapturedTarget {
 
 impl TargetCaptures {
     fn clear(&mut self) {
-        for target in &mut self.targets[..self.used] {
+        self.targets.truncate(self.used);
+        for target in &mut self.targets {
             target.views = None;
             target.scene.clear();
+        }
+        if self.targets.is_empty() {
+            self.targets.shrink_to_fit();
         }
         self.stamp = None;
         self.active = None;

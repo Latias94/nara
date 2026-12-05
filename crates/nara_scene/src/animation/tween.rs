@@ -161,7 +161,11 @@ impl TweenCore {
     fn evaluate(&self, elapsed: Duration) -> Option<(f32, bool)> {
         let active = elapsed.checked_sub(self.delay)?;
         if self.duration.is_zero() {
-            return Some((1.0, true));
+            let end = match self.repeat {
+                TweenRepeat::PingPong(Some(max_halves)) if max_halves.is_multiple_of(2) => 0.0,
+                _ => 1.0,
+            };
+            return Some((end, true));
         }
         let dur_nanos = self.duration.as_nanos();
         let active_nanos = active.as_nanos();

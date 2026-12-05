@@ -278,9 +278,13 @@ pub enum PendingLiveChange {
 /// The latest observed sample for each of at most this many distinct fields.
 pub const LIVE_SAMPLE_CACHE_CAPACITY: usize = 4096;
 
+/// Maximum approximate heap bytes retained across all cached live samples.
+pub const LIVE_SAMPLE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 pub(super) struct LiveSampleCache {
-    samples: VecDeque<LiveFieldSample>,
+    samples: VecDeque<(LiveFieldSample, usize)>,
+    total_bytes: usize,
     invalidations: VecDeque<(LiveFieldAddress, LiveSampleStamp)>,
 }
 

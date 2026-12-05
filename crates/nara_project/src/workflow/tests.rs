@@ -235,6 +235,7 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
             "nara/render-3d",
             "nara/physics-3d",
             "nara/desktop-winit",
+            "nara/gamepad",
         ]
     );
 

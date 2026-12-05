@@ -5,7 +5,7 @@ use std::{
 
 use nara_core::dev_channel::{DevChannelFrame, DevFrameEncoding, DevFrameKind, TOPIC_BRIDGE};
 use nara_reflect::{
-    ComponentFieldPath, ComponentTypeId, ComponentValue,
+    ComponentFieldPath, ComponentTypeId, ComponentValue, ComponentValueDecodeBudget,
     runtime_wire::{decode_json, encode_json_to_writer},
 };
 use nara_scene::authoring::document_digest;
@@ -109,12 +109,19 @@ enum Request<'a> {
     LookupOperationStatus(OperationKey),
 }
 
+fn deserialize_component_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ComponentValue, D::Error> {
+    ComponentValueDecodeBudget::default().deserialize_tagged(deserializer, 0)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Response {
     Capabilities(LiveCapabilities),
     Field {
         stamp: LiveSampleStamp,
+        #[serde(deserialize_with = "deserialize_component_value")]
         value: ComponentValue,
     },
     Receipt(ReliableWriteReceipt),
@@ -214,12 +221,22 @@ impl PendingLiveReply {
             (ReplyKind::Lookup(key, count), Ok(Response::OperationStatus(status))) if !matches!(status, OperationStatus::Recorded { receipt } if !valid_receipt(receipt, *key, *count)) => {
                 Ok(LiveReply::OperationStatus(status))
             }
-            (
-                ReplyKind::Write(..),
-                Ok(Response::Error(
-                    LiveBridgeRejection::ResponseUnavailable | LiveBridgeRejection::EndpointError,
-                )),
-            ) => Err(self.uncertain(UnknownOutcomeReason::InvalidReply)),
+            (ReplyKind::Write(..), Ok(Response::Error(error))) => match error {
+                LiveBridgeRejection::SessionClosed
+                | LiveBridgeRejection::SessionMismatch
+                | LiveBridgeRejection::DigestMismatch
+                | LiveBridgeRejection::NotFoundOrExpired
+                | LiveBridgeRejection::ReceiptBudgetExhausted
+                | LiveBridgeRejection::InvalidPayload
+                | LiveBridgeRejection::InvalidBatchLength
+                | LiveBridgeRejection::InvalidRequest
+                | LiveBridgeRejection::BridgeUnavailable => Err(LiveRequestError::Rejected(error)),
+                LiveBridgeRejection::ReadFailed(_)
+                | LiveBridgeRejection::ResponseUnavailable
+                | LiveBridgeRejection::EndpointError => {
+                    Err(self.uncertain(UnknownOutcomeReason::InvalidReply))
+                }
+            },
             (_, Ok(Response::Error(error))) => Err(LiveRequestError::Rejected(error)),
             _ => Err(self.uncertain(UnknownOutcomeReason::InvalidReply)),
         }
@@ -253,7 +270,11 @@ impl Snapshot {
             (_, Ok(LiveReply::Capabilities(capabilities))) => {
                 self.baseline.bind_main_scene(capabilities)
             }
-            (_, Ok(LiveReply::Field(sample))) => self.samples.record(sample.clone()),
+            (_, Ok(LiveReply::Field(sample))) => {
+                if super::review::sample_bytes(sample) <= super::LIVE_SAMPLE_CACHE_MAX_BYTES {
+                    self.samples.record(sample.clone());
+                }
+            }
             (
                 _,
                 Ok(

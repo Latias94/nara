@@ -23,6 +23,7 @@ desktop = [
     "nara/render-3d",
     "nara/physics-3d",
     "nara/desktop-winit",
+    "nara/gamepad",
 ]
 
 [dependencies]
