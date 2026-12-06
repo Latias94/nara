@@ -17,8 +17,7 @@ use nara_ecs::{
 use nara_render_core::{Extent2d, RenderImage2d, RenderTarget};
 #[cfg(feature = "wgpu")]
 use nara_render_core::{
-    ExtractedView, PresentedRay3d, RenderImagePacket, RenderImageTargets, RenderPresentationStamp,
-    RenderViewId,
+    ExtractedView, PresentedRay3d, RenderImageRegistration, RenderPresentationStamp, RenderViewId,
 };
 use nara_window::WindowId;
 
@@ -259,13 +258,9 @@ impl Ui {
     }
 
     #[cfg(feature = "wgpu")]
-    pub(crate) fn retire_unregistered_world_images(&mut self, images: Option<&RenderImageTargets>) {
+    pub(crate) fn retire_expired_world_images(&mut self) {
         for surface in self.surfaces.borrow_mut().values_mut() {
-            surface.world_images.retain(|&image, target| {
-                target.registered_image.is_none_or(|registration| {
-                    images.and_then(|images| images.get(image)) == Some(registration)
-                })
-            });
+            surface.world_images.retain(|_, target| target.is_live());
         }
     }
 
@@ -465,7 +460,16 @@ pub struct WorldUiPresentation {
 pub(crate) struct WorldTargetPresentation {
     pub(crate) stamp: RenderPresentationStamp,
     pub(crate) views: Vec<WorldUiPresentation>,
-    registered_image: Option<RenderImagePacket>,
+    registration: Option<RenderImageRegistration>,
+}
+
+#[cfg(feature = "wgpu")]
+impl WorldTargetPresentation {
+    fn is_live(&self) -> bool {
+        self.registration
+            .as_ref()
+            .is_none_or(RenderImageRegistration::is_live)
+    }
 }
 
 #[cfg(feature = "wgpu")]
@@ -521,25 +525,28 @@ impl Surface {
         target: RenderTarget,
         stamp: RenderPresentationStamp,
         view: WorldUiPresentation,
-        registered_image: Option<RenderImagePacket>,
+        registration: Option<&RenderImageRegistration>,
     ) {
         let empty = || WorldTargetPresentation {
             stamp,
             views: Vec::new(),
-            registered_image,
+            registration: registration.cloned(),
         };
         let current = match target {
             RenderTarget::Window(window) => {
                 self.world_presented.entry(window).or_insert_with(empty)
             }
-            RenderTarget::Image(image) => self.world_images.entry(image).or_insert_with(empty),
+            RenderTarget::Image(image) => {
+                self.world_images.retain(|_, target| target.is_live());
+                self.world_images.entry(image).or_insert_with(empty)
+            }
             RenderTarget::PrimaryWindow => return,
         };
         if current.stamp != stamp {
             current.views.clear();
+            current.stamp = stamp;
+            current.registration = registration.cloned();
         }
-        current.stamp = stamp;
-        current.registered_image = registered_image;
         current.views.push(view);
     }
 
@@ -584,7 +591,7 @@ impl Surface {
         let mut views = presented
             .views
             .iter()
-            .filter(|view| view.layout_revision == self.document.prepared_revision());
+            .filter(|view| view.layout_revision == self.document.layout_revision());
         self.world_focus
             .and_then(|(_, id)| views.clone().find(|view| view.view.id == id))
             .or_else(|| views.next())
@@ -608,12 +615,12 @@ impl Surface {
             RenderTarget::Image(image) => self.world_images.get(&image),
             RenderTarget::PrimaryWindow => None,
         }?;
-        if presented.stamp != stamp {
+        if presented.stamp != stamp || !presented.is_live() {
             return None;
         }
         presented.views.iter().find(|candidate| {
             candidate.view.id == view
-                && candidate.layout_revision == self.document.prepared_revision()
+                && candidate.layout_revision == self.document.layout_revision()
         })
     }
 }

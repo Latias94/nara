@@ -21,8 +21,7 @@ use super::*;
 #[ignore = "requires a native WGPU adapter"]
 fn native_parallax_presents_split_window_and_rtt_with_resident_tiles() {
     let harness = NativeSceneTest::new();
-    assert!(Projection::for_tiles(harness.renderer.context().device()) == Projection::TileUniform);
-    parallax_probe(harness, "uniform");
+    parallax_probe(harness, Projection::TileUniform, "uniform");
 }
 
 #[test]
@@ -33,18 +32,12 @@ fn native_parallax_immediates_follow_split_window_and_rtt() {
     let device = context.device();
     let immediates = device.features().contains(wgpu::Features::IMMEDIATES)
         && device.limits().max_immediate_size >= TILE_VIEW_BYTES;
-    assert_eq!(
-        Projection::for_tiles(device) == Projection::TileImmediate,
-        immediates
-    );
-    parallax_probe(
-        harness,
-        if immediates {
-            "immediate"
-        } else {
-            "uniform-fallback"
-        },
-    );
+    let (projection, label) = if immediates {
+        (Projection::TileImmediate, "immediate")
+    } else {
+        (Projection::TileUniform, "uniform-fallback")
+    };
+    parallax_probe(harness, projection, label);
 }
 
 #[test]
@@ -133,6 +126,13 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
     };
     let first_present = render_window(&mut harness.renderer, app.world(), first_packet);
     let second_present = render_window(&mut harness.renderer, app.world(), second_packet);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<ParallaxLayer2d>(sprite)
+        .unwrap()
+        .offset
+        .x = 0.5;
+    app.update_with_delta(Duration::ZERO).unwrap();
     let later_present = render_window(&mut harness.renderer, app.world(), later_first);
     let starts_at = Vec2::new(3.0, 1.0);
     let ends_at = Vec2::new(5.0, 1.0);
@@ -147,12 +147,30 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
         .map(|hit| hit.entity)
     };
     let world = app.world_mut().unwrap();
-    for present in [
-        &first_present,
-        &second_present,
-        &later_present,
-        &first_present,
-    ] {
+    harness
+        .renderer
+        .passes_mut()
+        .on_presented(world, &first_present)
+        .unwrap();
+    assert_eq!(
+        pick(
+            world,
+            &first_present,
+            first_present.presentation_stamp(),
+            starts_at
+        ),
+        Some(sprite)
+    );
+    assert_eq!(
+        pick(
+            world,
+            &later_present,
+            later_present.presentation_stamp(),
+            ends_at
+        ),
+        None
+    );
+    for present in [&second_present, &later_present, &first_present] {
         harness
             .renderer
             .passes_mut()
@@ -173,7 +191,7 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
             world,
             &later_present,
             later_present.presentation_stamp(),
-            starts_at
+            ends_at
         ),
         Some(sprite)
     );
@@ -187,6 +205,8 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
         None
     );
 
+    world.get_mut::<ParallaxLayer2d>(sprite).unwrap().offset.x = -0.5;
+    app.update_with_delta(Duration::ZERO).unwrap();
     let render_image = |renderer: &mut Renderer, world: &World| {
         let (lease, report) = renderer
             .render_to_image(world, &RenderInput::capture(world, image.clone()))
@@ -197,11 +217,49 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
         );
         lease
     };
+    let world = app.world_mut().unwrap();
     let first_lease = render_image(&mut harness.renderer, world);
     let old = first_lease.presentation_stamp().unwrap();
     assert_eq!(pick(world, &image, old, starts_at), Some(sprite));
     assert_eq!(pick(world, &image, old, Vec2::new(1.0, 1.0)), None);
     assert_eq!(pick(world, &image, old, Vec2::new(6.0, 1.0)), None);
+    let unrelated = render_window(&mut harness.renderer, world, second_packet);
+    harness
+        .renderer
+        .passes_mut()
+        .on_presented(world, &unrelated)
+        .unwrap();
+    assert_eq!(pick(world, &image, old, starts_at), Some(sprite));
+    let mut abandoned = None;
+    for _ in 0..nara_render_core::gpu::TextureCache::MAX_ACTIVE {
+        let target = RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            harness.packet_target.extent(),
+        )
+        .unwrap();
+        let packet = first_packet.with_image_target(target).unwrap();
+        let (lease, report) = harness
+            .renderer
+            .render_to_image(world, &RenderInput::capture(world, packet.clone()))
+            .unwrap();
+        let stamp = lease.presentation_stamp().unwrap();
+        assert_eq!(pick(world, &packet, stamp, starts_at), Some(sprite));
+        abandoned.get_or_insert((packet, stamp));
+        drop(lease);
+        harness
+            .renderer
+            .context()
+            .device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(report.submission),
+                timeout: Some(Duration::from_secs(5)),
+            })
+            .unwrap();
+        harness.renderer.poll_gpu().unwrap();
+    }
+    let (abandoned, abandoned_stamp) = abandoned.unwrap();
+    assert_eq!(pick(world, &abandoned, abandoned_stamp, starts_at), None);
+    assert_eq!(pick(world, &image, old, starts_at), Some(sprite));
     world.get_mut::<ParallaxLayer2d>(sprite).unwrap().offset.x = 0.5;
     app.update_with_delta(Duration::ZERO).unwrap();
 
@@ -233,16 +291,21 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
     assert!(new.submission_id < external_stamp.submission_id);
     assert_eq!(pick(world, &image, new, ends_at), None);
     assert_eq!(pick(world, &image, external_stamp, ends_at), Some(sprite));
+    harness
+        .renderer
+        .passes_mut()
+        .on_image_invalidated(world, harness.packet_target.image());
+    assert_eq!(pick(world, &image, external_stamp, ends_at), None);
     harness.renderer.check_errors().unwrap();
 }
 
-fn parallax_probe(mut harness: NativeSceneTest, projection: &str) {
+fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &str) {
     let adapter = harness.renderer.context().adapter().get_info();
     if std::env::var("NARA_REQUIRE_HARDWARE_GPU").as_deref() == Ok("1") {
         assert_ne!(adapter.device_type, wgpu::DeviceType::Cpu);
     }
     println!(
-        "2D parallax ({projection}) on {:?} ({}, {:?})",
+        "2D parallax ({label}) on {:?} ({}, {:?})",
         adapter.backend, adapter.name, adapter.device_type
     );
     let mut app = App::new();
@@ -339,6 +402,7 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: &str) {
             .renderer
             .render_frame(world, &frame, &[(window.id, attachment)])
             .unwrap();
+        assert_resident_parallax_draws(&mut harness.renderer, rtt, projection);
         let report = &output.report;
         assert_eq!(report.view_count(split.target()), 2);
         assert_eq!(report.view_count(rtt.target()), 1);
@@ -357,8 +421,8 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: &str) {
             assert_parallax_pixels(&pixels, &[3, 5]);
             assert_parallax_pixels(&image_pixels, &[2]);
             if index == 7 {
-                dump_pixels(&harness, projection, "split", &pixels);
-                dump_pixels(&harness, projection, "rtt", &image_pixels);
+                dump_pixels(&harness, label, "split", &pixels);
+                dump_pixels(&harness, label, "rtt", &image_pixels);
             }
         }
         harness
@@ -423,11 +487,53 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: &str) {
             )
             .is_none()
         );
+        if index == 7 {
+            let mut targets = world.resource_mut::<RenderImageTargets>();
+            targets.remove(harness.packet_target.image());
+            targets.insert(harness.packet_target);
+            assert!(
+                RayPick2d::pick_presented_pointer(
+                    world,
+                    rtt.target().logical_id(),
+                    rtt.presentation_stamp(),
+                    rtt.views()[0].id,
+                    Vec2::new(2.5, 1.5),
+                )
+                .is_none()
+            );
+        }
         previous = Some(split.clone());
     }
     assert_eq!(rendered_frames, 7);
 
     let split = previous.unwrap();
+    let camera = split.views()[0].camera_entity;
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform2d>(camera)
+        .unwrap()
+        .translation
+        .x += 32.0;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    let report = harness
+        .renderer
+        .render_to_view(
+            world,
+            &RenderInput::capture(world, split.clone()),
+            attachment,
+        )
+        .unwrap();
+    assert_eq!(report.world_instances(split.target()), 4);
+    assert_resident_parallax_draws(&mut harness.renderer, &split, projection);
+    assert_parallax_pixels(&harness.read_pixels(&harness.target), &[3, 5]);
+    let split = report.presented_packet(split.target()).unwrap().clone();
+    harness
+        .renderer
+        .passes_mut()
+        .on_presented(world, &split)
+        .unwrap();
+    publish_presented_world_frame(world, &split, Some(WorldInputMapping2d::identity()));
     let points = [Vec2::new(3.5, 1.5), Vec2::new(5.5, 1.5)];
     app.world_mut()
         .unwrap()
@@ -454,6 +560,43 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: &str) {
     }
     #[cfg(feature = "picking-input")]
     assert_plugin_picks(&mut app, &split, points, sprite);
+}
+
+fn assert_resident_parallax_draws(
+    renderer: &mut Renderer,
+    frame: &RenderFramePacket,
+    projection: Projection,
+) {
+    let pass = renderer
+        .passes_mut()
+        .view_pass_mut::<SpriteTilePass>(ViewDimension::TwoD)
+        .unwrap();
+    let prepared = pass.prepared.as_ref().unwrap();
+    assert_eq!(prepared.len(), frame.views().len());
+    for (index, view) in prepared.iter().enumerate() {
+        let extraction_index = frame.extraction_view_index(index).unwrap();
+        let tile = pass
+            .sprites
+            .for_view(extraction_index)
+            .find(|batch| batch.kind == SpriteBatchKind::Tilemap)
+            .unwrap();
+        assert!(tile.tile_chunk.is_some());
+        assert_eq!(view.draws.len(), 2);
+        let draw = view
+            .draws
+            .iter()
+            .find(|draw| draw.projection != Projection::Clip)
+            .expect("the resident tile was encoded");
+        assert_eq!(draw.projection, projection);
+        assert_eq!(
+            draw.view_binding.is_some(),
+            projection == Projection::TileUniform
+        );
+        assert_eq!(
+            draw.immediates.is_some(),
+            projection == Projection::TileImmediate
+        );
+    }
 }
 
 fn assert_parallax_pixels(pixels: &[[[u8; 4]; 8]; 4], columns: &[usize]) {

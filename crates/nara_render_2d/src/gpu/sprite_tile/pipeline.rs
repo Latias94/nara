@@ -18,7 +18,7 @@ use super::{
 const MAX_CACHED_PIPELINES: usize = 64;
 const MAX_CACHED_UNIFORM_BINDINGS: usize = 512;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Projection {
     Clip,
     Trail,

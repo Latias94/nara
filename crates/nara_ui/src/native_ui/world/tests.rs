@@ -123,7 +123,7 @@ impl Fixture {
         } else {
             document.prepare(metrics, 1.0, 0.0).unwrap();
         }
-        let revision = document.prepared_revision();
+        let revision = document.layout_revision();
         let mut ui = self.app.world_mut().unwrap().non_send_mut::<Ui>();
         let ui_id = ui.mount(document, mode);
         let mut surfaces = ui.surfaces.borrow_mut();

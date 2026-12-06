@@ -1,4 +1,8 @@
-use std::{any::Any, collections::HashMap};
+use std::{
+    any::Any,
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Weak},
+};
 
 use nara_asset::Handle;
 use nara_ecs::World;
@@ -7,11 +11,22 @@ use nara_window::WindowId;
 use crate::{
     ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, RenderPresentationStamp,
     ViewDimension,
-    gpu::{GraphPass, PostProcessPass, PostProcessStage, WgpuRenderError},
+    gpu::{
+        GraphPass, PostProcessPass, PostProcessStage, TextureCache, TextureLease, WgpuImageOutput,
+        WgpuRenderError,
+    },
     graph::{GraphError, PassId},
 };
 
 use super::{RenderPass, RenderPassContext, RenderPresentationHook, RenderViewPass};
+
+const MAX_PENDING_WINDOW_SUBMISSIONS: usize = 8;
+
+struct LeasedImagePresentation {
+    image: Handle<RenderImage2d>,
+    stamp: RenderPresentationStamp,
+    lease: Weak<TextureLease>,
+}
 
 /// Device-local world renderers, post-process effects, and overlays.
 ///
@@ -24,7 +39,8 @@ pub struct RenderPassRegistry {
     views: HashMap<ViewDimension, Box<dyn RenderViewPass>>,
     view_overlays: Vec<(ViewDimension, PassId, Box<dyn RenderPass>)>,
     post_process: Vec<(PassId, PostProcessStage, Box<dyn PostProcessPass>)>,
-    windows: HashMap<WindowId, RenderPresentationStamp>,
+    windows: HashMap<WindowId, VecDeque<RenderPresentationStamp>>,
+    image_outputs: VecDeque<LeasedImagePresentation>,
 }
 
 impl RenderPassRegistry {
@@ -376,6 +392,7 @@ impl RenderPassRegistry {
 
     pub fn clear_caches(&mut self) {
         self.windows.clear();
+        self.image_outputs.clear();
         for pass in self.views.values_mut() {
             pass.clear_caches();
         }
@@ -399,25 +416,92 @@ impl RenderPassRegistry {
         let RenderFrameTarget::Window(window) = frame.target() else {
             return Ok(());
         };
-        if self.windows.get(&window.id) != Some(&frame.presentation_stamp()) {
+        if !self.take_window_submission(window.id, frame.presentation_stamp()) {
             return Ok(());
         }
-        self.windows.remove(&window.id);
+        let mut result = Ok(());
         for hook in self.hooks() {
-            hook.on_presented(world, frame)?;
+            result = result.and(hook.on_presented(world, frame));
         }
-        Ok(())
+        result
     }
 
-    pub(in crate::gpu) fn on_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
+    /// Releases a submitted window frame that the host will never display.
+    pub fn discard_window_submission(&mut self, window: WindowId, stamp: RenderPresentationStamp) {
+        if self.take_window_submission(window, stamp) {
+            self.notify_window_discarded(window, stamp);
+        }
+    }
+
+    fn take_window_submission(&mut self, window: WindowId, stamp: RenderPresentationStamp) -> bool {
+        let Some(pending) = self.windows.get_mut(&window) else {
+            return false;
+        };
+        let Some(index) = pending.iter().position(|candidate| *candidate == stamp) else {
+            return false;
+        };
+        pending.remove(index);
+        if pending.is_empty() {
+            self.windows.remove(&window);
+        }
+        true
+    }
+
+    fn notify_window_discarded(&mut self, window: WindowId, stamp: RenderPresentationStamp) {
+        for hook in self.hooks() {
+            hook.on_window_discarded(window, stamp);
+        }
+    }
+
+    pub(in crate::gpu) fn on_submitted(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        output: Option<&WgpuImageOutput>,
+    ) {
         match frame.target() {
             RenderFrameTarget::Window(window) => {
-                self.windows.insert(window.id, frame.presentation_stamp());
+                let pending = self.windows.entry(window.id).or_default();
+                pending.push_back(frame.presentation_stamp());
+                if pending.len() > MAX_PENDING_WINDOW_SUBMISSIONS
+                    && let Some(discarded) = pending.pop_front()
+                {
+                    self.notify_window_discarded(window.id, discarded);
+                }
                 for hook in self.hooks() {
                     hook.on_window_submitted(world, frame);
                 }
             }
-            RenderFrameTarget::Image(_) => {
+            RenderFrameTarget::Image(image) => {
+                let registration = frame.image_registration();
+                if registration.is_some_and(|registration| !registration.is_live()) {
+                    return;
+                }
+                let image = image.image();
+                self.image_outputs
+                    .retain(|presented| presented.image != image);
+                if registration.is_none()
+                    && let Some(output) = output
+                {
+                    self.image_outputs.push_back(LeasedImagePresentation {
+                        image,
+                        stamp: frame.presentation_stamp(),
+                        lease: Arc::downgrade(&output.0),
+                    });
+                }
+                // A lease still held by a producer, sampler, or host can still be displayed.
+                while self.image_outputs.len() > TextureCache::MAX_ACTIVE
+                    && let Some(index) = self
+                        .image_outputs
+                        .iter()
+                        .position(|presented| presented.lease.strong_count() == 0)
+                {
+                    let abandoned = self
+                        .image_outputs
+                        .remove(index)
+                        .expect("the lease index exists");
+                    self.notify_image_invalidated(world, abandoned.image, Some(abandoned.stamp));
+                }
                 for hook in self.hooks() {
                     hook.on_image_submitted(world, frame);
                 }
@@ -432,8 +516,28 @@ impl RenderPassRegistry {
         }
     }
 
+    /// Withdraws hit geometry for a host-managed image that is no longer displayed or sampled.
+    /// Call this when retiring an unregistered attachment supplied to `render_to_view`.
+    pub fn on_image_invalidated(&mut self, world: &World, image: Handle<RenderImage2d>) {
+        self.image_outputs
+            .retain(|presented| presented.image != image);
+        self.notify_image_invalidated(world, image, None);
+    }
+
+    fn notify_image_invalidated(
+        &mut self,
+        world: &World,
+        image: Handle<RenderImage2d>,
+        stamp: Option<RenderPresentationStamp>,
+    ) {
+        for hook in self.hooks() {
+            hook.on_image_invalidated(world, image, stamp);
+        }
+    }
+
     pub fn on_surface_detached(&mut self, world: &mut World) {
         self.windows.clear();
+        self.image_outputs.clear();
         for hook in self.hooks() {
             hook.on_surface_detached(world);
         }
@@ -485,6 +589,68 @@ mod tests {
         ) -> Result<(), WgpuRenderError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn pending_window_submissions_are_bounded_and_consumed_by_exact_stamp() {
+        use std::num::NonZeroU64;
+
+        use nara_window::{Window, WindowResolution};
+
+        use crate::{ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration};
+
+        let mut registry = RenderPassRegistry::default();
+        let mut world = World::new();
+        let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let views = ExtractedViews::default();
+        let window = WindowId::new(1);
+        let other = WindowId::new(2);
+        let packet = |id, submission| {
+            let mut window = Window::new("pending presentation", WindowResolution::new(64, 64));
+            window.id = id;
+            let mut builder = RenderFrameBuilder::new(source, 7, &views);
+            builder.add_window(&window, true);
+            let mut packet = builder.build().unwrap().packets()[0].clone();
+            packet.submission_id = NonZeroU64::new(submission);
+            packet
+        };
+        let other_packet = packet(other, 1);
+        registry.on_submitted(&world, &other_packet, None);
+        for index in 1..=MAX_PENDING_WINDOW_SUBMISSIONS as u64 + 1 {
+            registry.on_submitted(&world, &packet(window, index), None);
+        }
+        let pending = &registry.windows[&window];
+        assert_eq!(pending.len(), MAX_PENDING_WINDOW_SUBMISSIONS);
+        assert_eq!(
+            pending.front(),
+            Some(&packet(window, 2).presentation_stamp())
+        );
+        registry
+            .on_presented(&mut world, &packet(window, 1))
+            .unwrap();
+        assert_eq!(
+            registry.windows[&window].len(),
+            MAX_PENDING_WINDOW_SUBMISSIONS
+        );
+        registry
+            .on_presented(&mut world, &packet(window, 2))
+            .unwrap();
+        registry.discard_window_submission(window, packet(window, 3).presentation_stamp());
+        registry
+            .on_presented(&mut world, &packet(window, 3))
+            .unwrap();
+        assert_eq!(
+            registry.windows[&window].front(),
+            Some(&packet(window, 4).presentation_stamp())
+        );
+        registry.on_surface_invalidated(&mut world, window);
+        assert!(!registry.windows.contains_key(&window));
+        assert_eq!(
+            registry.windows[&other].front(),
+            Some(&other_packet.presentation_stamp())
+        );
+        registry.on_presented(&mut world, &other_packet).unwrap();
+        assert!(registry.windows.is_empty());
     }
 
     #[test]

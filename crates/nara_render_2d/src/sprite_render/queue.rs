@@ -3,20 +3,18 @@ use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 use crate::{camera::CameraLayers2d, material::AlphaMode2d, sprite::PainterOrder};
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, Local, Query, Res, ResMut, SystemParam};
-#[cfg(test)]
-use nara_render_core::ExtractedView;
 use nara_render_core::image::{
     ImageAsset, PreparedImageSnapshot, PreparedImages, image_resource_key,
 };
-use nara_render_core::{ExtractedViews, RenderViewId, ViewMapping2d};
+use nara_render_core::{ExtractedView, ExtractedViews, RenderViewId, ViewMapping2d};
 use nara_render_data::RenderLayers;
 
 use crate::camera::parallax::{ParallaxPlacement, ParallaxScene};
 
 use crate::sprite_render::{
-    ExtractedSprite, PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch,
-    SpriteBatchKind, SpriteBatches, SpriteInstance, SpriteMaterialKey, SpriteRenderStats,
-    SpriteTileChunk, TextureUvRect,
+    ExtractedSprite, ExtractedSprites, PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems,
+    SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance, SpriteMaterialKey,
+    SpriteRenderStats, SpriteTileChunk, TextureUvRect,
 };
 
 #[derive(SystemParam)]
@@ -24,61 +22,114 @@ pub(super) struct SpriteViews<'w, 's> {
     views: Res<'w, ExtractedViews>,
     layers: Option<Res<'w, CameraLayers2d>>,
     authored_layers: Query<'w, 's, &'static RenderLayers>,
-    visible: Local<'s, Vec<(usize, ViewMapping2d, RenderLayers)>>,
+    visible: Local<'s, Vec<SpriteView>>,
     parallax: ParallaxScene<'w, 's>,
     placements: Local<'s, HashMap<(RenderViewId, Entity), Option<ParallaxPlacement>>>,
+}
+
+struct SpriteView {
+    index: usize,
+    view: ExtractedView,
+    mapping: ViewMapping2d,
+    layers: RenderLayers,
+}
+
+impl SpriteView {
+    fn new(
+        index: usize,
+        view: &ExtractedView,
+        layers: impl FnOnce() -> RenderLayers,
+    ) -> Option<Self> {
+        Some(Self {
+            index,
+            view: *view,
+            mapping: view.mapping_2d()?,
+            layers: layers(),
+        })
+    }
 }
 
 pub(super) fn queue_sprites(
     mut queued: ResMut<QueuedSpriteItems>,
     mut stats: ResMut<SpriteRenderStats>,
     mut cameras: SpriteViews,
-    extracted: Res<crate::sprite_render::ExtractedSprites>,
+    extracted: Res<ExtractedSprites>,
     prepared_images: Option<Res<PreparedImages>>,
+) {
+    let SpriteViews {
+        views,
+        layers,
+        authored_layers,
+        visible,
+        parallax,
+        placements,
+    } = &mut cameras;
+    visible.clear();
+    placements.clear();
+    visible.extend(
+        views
+            .as_slice()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, view)| {
+                SpriteView::new(index, view, || {
+                    CameraLayers2d::for_view(layers.as_deref(), view, |entity| {
+                        authored_layers.get(entity).copied().ok()
+                    })
+                })
+            }),
+    );
+    let has_parallax = !parallax.is_empty();
+    queue_for_views(
+        &mut queued,
+        &mut stats,
+        &extracted,
+        prepared_images.as_deref(),
+        visible,
+        |view, entity, mapping| {
+            if has_parallax {
+                *placements
+                    .entry((view, entity))
+                    .or_insert_with(|| parallax.placement(entity, mapping))
+            } else {
+                None
+            }
+        },
+    );
+    #[cfg(feature = "wgpu")]
+    {
+        queued.views = Some(Arc::from(views.as_slice()));
+    }
+}
+
+fn queue_for_views(
+    queued: &mut QueuedSpriteItems,
+    stats: &mut SpriteRenderStats,
+    extracted: &ExtractedSprites,
+    prepared_images: Option<&PreparedImages>,
+    views: &[SpriteView],
+    mut placement: impl FnMut(RenderViewId, Entity, ViewMapping2d) -> Option<ParallaxPlacement>,
 ) {
     queued.clear();
     stats.invalid_texture_regions = 0;
-    cameras.visible.clear();
-    cameras.placements.clear();
-    let has_parallax = !cameras.parallax.is_empty();
-    cameras
-        .visible
-        .extend(
-            cameras
-                .views
-                .as_slice()
-                .iter()
-                .enumerate()
-                .filter_map(|(index, view)| {
-                    let mapping = view.mapping_2d()?;
-                    let layers =
-                        CameraLayers2d::for_view(cameras.layers.as_deref(), view, |entity| {
-                            cameras.authored_layers.get(entity).copied().ok()
-                        });
-                    Some((index, mapping, layers))
-                }),
-        );
-
     for (index, sprite) in extracted.as_slice().iter().enumerate() {
         let Some((material, image, material_extension)) =
-            resolve_sprite_material(sprite, prepared_images.as_deref(), &mut stats)
+            resolve_sprite_material(sprite, prepared_images, stats)
         else {
             continue;
         };
         let chunk = extracted.tile_chunk(index, sprite);
-        for &(view_index, mapping, layers) in &*cameras.visible {
+        for &SpriteView {
+            index: view_index,
+            view,
+            mapping,
+            layers,
+        } in views
+        {
             if !layers.intersects(sprite.layers) {
                 continue;
             }
-            let view = &cameras.views.as_slice()[view_index];
-            let placement = if has_parallax {
-                *cameras
-                    .placements
-                    .entry((view.id, sprite.entity))
-                    .or_insert_with(|| cameras.parallax.placement(sprite.entity, mapping))
-            } else {
-                None
-            };
+            let placement = placement(view.id, sprite.entity, mapping);
             let instance = project_sprite(mapping, sprite, placement);
             let translation = placement.map_or(Vec2::ZERO, |pose| pose.presented - pose.authored);
             let margin = if chunk.is_some() {
@@ -156,18 +207,83 @@ pub fn sort_and_batch_sprites(
     mut batches: ResMut<SpriteBatches>,
     mut stats: ResMut<SpriteRenderStats>,
 ) {
+    finish_batches(&mut queued, &mut batches);
+    stats.batches = saturating_u32(batches.len());
+}
+
+fn finish_batches(queued: &mut QueuedSpriteItems, batches: &mut SpriteBatches) {
     queued.sort();
-    let built_batches = build_sprite_batches(queued.as_slice());
-    stats.batches = saturating_u32(built_batches.len());
-    batches.replace(built_batches);
+    batches.replace(build_sprite_batches(queued.as_slice()));
     #[cfg(feature = "wgpu")]
     {
+        batches.views = queued.views.clone();
         batches.picks = queued
             .as_slice()
             .iter()
             .filter(|item| item.pickable)
             .map(crate::sprite_render::presentation::PickQuad2d::from_item)
             .collect();
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl SpriteBatches {
+    pub(crate) fn for_packet(
+        &self,
+        world: &nara_ecs::World,
+        frame: &nara_render_core::RenderFramePacket,
+    ) -> Self {
+        if self.views.as_deref().is_none_or(|queued| {
+            frame.views().iter().enumerate().all(|(local, view)| {
+                view.mapping_2d().is_none()
+                    || frame
+                        .extraction_view_index(local)
+                        .and_then(|index| queued.get(index))
+                        .is_some_and(|candidate| {
+                            *view
+                                == ExtractedView {
+                                    load: view.load,
+                                    ..*candidate
+                                }
+                        })
+            })
+        }) {
+            return self.clone();
+        }
+        // Retained packets can outlive the queue's camera projection and visibility decisions.
+        let Some(extracted) = world.get_resource::<ExtractedSprites>() else {
+            return Self::default();
+        };
+        let layers = world.get_resource::<CameraLayers2d>();
+        let views: Vec<_> = frame
+            .views()
+            .iter()
+            .enumerate()
+            .filter_map(|(local, view)| {
+                SpriteView::new(frame.extraction_view_index(local)?, view, || {
+                    CameraLayers2d::for_view(layers, view, |entity| {
+                        world.get::<RenderLayers>(entity).copied()
+                    })
+                })
+            })
+            .collect();
+        let mut queued = QueuedSpriteItems::default();
+        let mut placements = HashMap::new();
+        queue_for_views(
+            &mut queued,
+            &mut SpriteRenderStats::default(),
+            extracted,
+            world.get_resource::<PreparedImages>(),
+            &views,
+            |view, entity, mapping| {
+                *placements.entry((view, entity)).or_insert_with(|| {
+                    crate::camera::parallax::world_placement(world, entity, mapping)
+                })
+            },
+        );
+        let mut batches = Self::default();
+        finish_batches(&mut queued, &mut batches);
+        batches
     }
 }
 

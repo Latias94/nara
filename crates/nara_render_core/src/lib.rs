@@ -47,9 +47,9 @@ pub use error::RenderFramePacketError;
 #[cfg(feature = "runtime")]
 pub use frame::{
     MAX_VIEWS_PER_TARGET, RenderFrame, RenderFrameBuilder, RenderFramePacket,
-    RenderFrameSourceGeneration, RenderImageTargets, RenderPresentationStamp,
-    RenderTargetDependency, build_image_render_frame_packet, build_render_frame_packet,
-    build_render_frame_packet_with_world_canvas,
+    RenderFrameSourceGeneration, RenderImageRegistration, RenderImageTargets,
+    RenderPresentationStamp, RenderTargetDependency, build_image_render_frame_packet,
+    build_render_frame_packet, build_render_frame_packet_with_world_canvas,
 };
 pub use nara_core::{Color, RenderLayerMask};
 pub use prepare::{

@@ -81,7 +81,11 @@ impl RenderPass for DebugDrawPass {
     }
 
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-        if self.prepared_for.take().as_ref() != Some(context.frame) {
+        if !self
+            .prepared_for
+            .take()
+            .is_some_and(|prepared| prepared.matches_prepared(context.frame))
+        {
             self.vertices.clear();
             self.draws.clear();
         }

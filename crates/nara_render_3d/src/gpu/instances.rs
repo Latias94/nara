@@ -158,13 +158,18 @@ impl InstanceTable {
     pub(super) fn take_history(&mut self) -> Self {
         Self {
             stamp: self.stamp,
-            lods: std::mem::take(&mut self.lods),
+            lods: self.lods.take_history(),
             ..Self::default()
         }
     }
 
-    pub(super) fn shows(&self, view: RenderViewId, draw: &Draw) -> bool {
-        !draw.lod_group || self.lods.shows(view, draw.entity, draw.variant)
+    pub(super) fn shows(
+        &self,
+        target: nara_render_core::RenderTarget,
+        view: RenderViewId,
+        draw: &Draw,
+    ) -> bool {
+        !draw.lod_group || self.lods.shows(target, view, draw.entity, draw.variant)
     }
 
     #[cfg(test)]

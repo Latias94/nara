@@ -781,6 +781,13 @@ impl Renderer {
                 }
                 let mut frame = frame.clone();
                 frame.packet.submission_id = Some(submission_id);
+                if frame.packet.image_registration.is_none()
+                    && let RenderFrameTarget::Image(image) = frame.packet.target()
+                {
+                    frame.packet.image_registration = world
+                        .get_resource::<crate::RenderImageTargets>()
+                        .and_then(|targets| targets.registration(image));
+                }
                 if prepare_overlays {
                     self.passes.prepare(world, frame.packet());
                 }
@@ -912,8 +919,14 @@ impl Renderer {
             self.discard_caches();
         }
         let report = rendered?;
+        let mut image_outputs = images.iter().map(|(_, output)| output);
         for target in &report.targets {
-            self.passes.on_submitted(world, &target.packet);
+            let output = if target.image_output {
+                image_outputs.next()
+            } else {
+                None
+            };
+            self.passes.on_submitted(world, &target.packet, output);
         }
         Ok(RenderFrameOutput { report, images })
     }

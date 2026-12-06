@@ -133,6 +133,9 @@ pub trait RenderPresentationHook {
     /// Retains recorded geometry for a window that can now be presented.
     fn on_window_submitted(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 
+    /// Releases the record of a window submission that will never present.
+    fn on_window_discarded(&mut self, _window: WindowId, _stamp: crate::RenderPresentationStamp) {}
+
     /// Publishes the submitted result once its swapchain image presents.
     fn on_presented(
         &mut self,
@@ -143,6 +146,15 @@ pub trait RenderPresentationHook {
     /// Publishes the geometry of an image output submitted on the renderer's queue.
     /// Hosts displaying a leased image can pair input with that image's presentation stamp.
     fn on_image_submitted(&mut self, _world: &World, _frame: &RenderFramePacket) {}
+
+    /// Withdraws an abandoned output's presentation or all geometry for a retired image.
+    fn on_image_invalidated(
+        &mut self,
+        _world: &World,
+        _image: Handle<RenderImage2d>,
+        _stamp: Option<crate::RenderPresentationStamp>,
+    ) {
+    }
 
     /// Invalidates visible geometry while the host restores or reconfigures the surface.
     fn on_surface_invalidated(&mut self, _world: &mut World, _window: WindowId) {}

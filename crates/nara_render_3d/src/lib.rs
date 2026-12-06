@@ -89,7 +89,7 @@ impl Plugin for Render3dPlugin {
         vfx::install(app)?;
         app.init_resource::<ShadowConfig3d>()?;
         #[cfg(feature = "interaction")]
-        app.init_resource::<gpu::presentation::PresentedLodMeshes3d>()?;
+        app.init_resource::<gpu::presentation::PresentedMeshes3d>()?;
         let world = app.world_mut()?;
         world.init_non_send::<RenderPassRegistry>();
         world

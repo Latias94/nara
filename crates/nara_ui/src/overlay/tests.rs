@@ -490,7 +490,7 @@ fn invalidating_one_window_preserves_focus_until_the_last_presentation_is_gone()
             RenderTarget::Window(window),
             stamp,
             WorldUiPresentation {
-                layout_revision: surface.document.prepared_revision(),
+                layout_revision: surface.document.layout_revision(),
                 mode,
                 work: UiFrameWork::default(),
                 view: view(Mat4::IDENTITY),
@@ -506,7 +506,7 @@ fn invalidating_one_window_preserves_focus_until_the_last_presentation_is_gone()
             RenderTarget::Image(image),
             stamp,
             WorldUiPresentation {
-                layout_revision: surface.document.prepared_revision(),
+                layout_revision: surface.document.layout_revision(),
                 mode,
                 work: UiFrameWork::default(),
                 view: image_view,
@@ -584,7 +584,7 @@ fn presented_hooks_preserve_world_cursor_and_publish_only_current_depth_views() 
                 view,
                 mode,
                 work: UiFrameWork::default(),
-                layout_revision: ui.document(id).unwrap().prepared_revision(),
+                layout_revision: ui.document(id).unwrap().layout_revision(),
             }),
             world_input_revision: 0,
         });
@@ -675,7 +675,7 @@ fn adapted_image_publication_uses_the_physical_target_and_exact_source_generatio
                 view,
                 mode,
                 work: UiFrameWork::default(),
-                layout_revision: ui.document(id).unwrap().prepared_revision(),
+                layout_revision: ui.document(id).unwrap().layout_revision(),
             }),
             world_input_revision: 0,
         });

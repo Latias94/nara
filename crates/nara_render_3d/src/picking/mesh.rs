@@ -6,9 +6,9 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use super::RayPickHit3d;
-use crate::{LodGroup3d, Mesh3d, StandardMaterial, gpu::presentation::PresentedLodMeshes3d};
+use crate::{LodGroup3d, Mesh3d, StandardMaterial, gpu::presentation::PresentedMeshes3d};
 
-/// Opts a visible mesh into ray picking. Presented rays use the view's recorded LOD geometry.
+/// Opts a visible mesh into ray picking. Submitted views use their recorded draw geometry.
 /// Direct world rays use the authored mesh and its propagated world transform.
 /// Both modes use bind-pose positions without skinning or morph deformation.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,7 +37,7 @@ pub(super) struct MeshPicker<'w, 's> {
     meshes: Query<'w, 's, MeshInstance>,
     pickable: Query<'w, 's, (Entity, &'static Pickable3d)>,
     entities: &'w Entities,
-    presented: Option<Res<'w, PresentedLodMeshes3d>>,
+    presented: Option<Res<'w, PresentedMeshes3d>>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +60,7 @@ impl MeshPicker<'_, '_> {
             || self
                 .presented
                 .as_ref()
-                .is_none_or(|snapshot| snapshot.with_view(ray, |_| ()).is_some())
+                .is_some_and(|snapshot| snapshot.with_view(ray, |_| ()).is_some())
     }
 
     /// Uses an inclusive limit and orders equal reported distances by entity.
@@ -95,14 +95,12 @@ impl MeshPicker<'_, '_> {
         presented_ray: Option<PresentedRay3d>,
         depth: bool,
     ) -> Option<RayPickHit3d> {
-        if let Some(ray_info) = presented_ray
-            && let Some(presented) = &self.presented
-            && let Some(hit) = presented.with_view(ray_info, |view| {
-                let authored = self
-                    .authored(layers, depth, true)
-                    .filter(|draw| !view.groups.contains(&draw.entity));
-                let lods = view.draws.iter().filter_map(|draw| {
+        if let Some(ray_info) = presented_ray.filter(|ray| ray.presentation.submission_id.is_some())
+        {
+            return self.presented.as_ref()?.with_view(ray_info, |draws| {
+                let candidates = draws.iter().filter_map(|draw| {
                     if !self.entities.contains(draw.entity)
+                        || layers.is_some_and(|layers| !draw.layers.intersects(layers))
                         || !draw.covers_pixel(ray_info.raster_position)
                     {
                         return None;
@@ -111,25 +109,11 @@ impl MeshPicker<'_, '_> {
                         entity: draw.entity,
                         mesh: &draw.mesh,
                         transform: draw.transform,
-                        surface: self.surface(
-                            draw.entity,
-                            depth,
-                            draw.alpha,
-                            draw.double_sided,
-                            true,
-                        )?,
+                        surface: self.surface(draw.entity, depth, draw.alpha, draw.double_sided)?,
                     })
                 });
-                self.closest(ray, max_distance, authored.chain(lods))
-            })
-        {
-            return hit;
-        }
-        // A retired GPU stamp cannot query newer geometry for the same view.
-        if presented_ray.is_some_and(|ray| ray.presentation.submission_id.is_some())
-            && self.presented.is_some()
-        {
-            return None;
+                self.closest(ray, max_distance, candidates)
+            })?;
         }
         self.closest(
             ray,
@@ -160,7 +144,6 @@ impl MeshPicker<'_, '_> {
                     depth,
                     material.map_or(MaterialAlphaMode::Opaque, |material| material.alpha_mode),
                     material.is_some_and(|material| material.double_sided),
-                    false,
                 )?;
                 Some(Candidate {
                     entity,
@@ -178,7 +161,6 @@ impl MeshPicker<'_, '_> {
         depth: bool,
         alpha: MaterialAlphaMode,
         double_sided: bool,
-        presented: bool,
     ) -> Option<Surface> {
         if depth {
             return (alpha == MaterialAlphaMode::Opaque)
@@ -187,9 +169,7 @@ impl MeshPicker<'_, '_> {
         let (_, precision) = self.pickable.get(entity).ok()?;
         Some(match precision {
             Pickable3d::Bounds => Surface::Bounds,
-            Pickable3d::Triangles => Surface::Triangles {
-                double_sided: !presented || double_sided,
-            },
+            Pickable3d::Triangles => Surface::Triangles { double_sided: true },
         })
     }
 

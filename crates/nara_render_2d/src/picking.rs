@@ -247,19 +247,21 @@ mod plugin {
 
     impl PickSources<'_, '_> {
         fn pick(&self, projected: PresentedPoint2d) -> Option<Entity> {
-            #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
-            if let Some(presented) = self.presented.as_deref() {
-                return Some(
-                    presented
-                        .pick_raster(
-                            projected.target,
-                            projected.presentation,
-                            projected.view,
-                            projected.screen_position,
-                            self.entities,
-                        )?
-                        .entity,
-                );
+            if projected.presentation.submission_id.is_some() {
+                #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
+                return self
+                    .presented
+                    .as_deref()?
+                    .pick_raster(
+                        projected.target,
+                        projected.presentation,
+                        projected.view,
+                        projected.screen_position,
+                        self.entities,
+                    )
+                    .map(|hit| hit.entity);
+                #[cfg(not(all(feature = "sprite-render", feature = "wgpu")))]
+                return None;
             }
             let layers = CameraLayers2d::for_view_id(
                 self.camera_layers.as_deref(),
@@ -440,6 +442,13 @@ mod tests {
         let mut app = App::new();
         app.add_plugins((SpatialPlugin, InputPlugin, RayPick2dPlugin))
             .unwrap();
+        #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
+        app.add_plugins((
+            nara_render_core::RenderPlugin::default(),
+            nara_render_core::image::ImagePreparePlugin,
+            crate::sprite_render::SpriteRenderPlugin,
+        ))
+        .unwrap();
         app.add_systems(First, consume_blocked_edge.in_set(InputSet::RouteUi))
             .unwrap();
 
@@ -519,6 +528,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        assert!(packet.presentation_stamp().submission_id.is_none());
         publish_presented_world_frame(world, &packet, Some(WorldInputMapping2d::identity()));
         app.step_fixed(Duration::from_millis(17)).unwrap();
 
