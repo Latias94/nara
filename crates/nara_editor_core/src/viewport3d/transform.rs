@@ -111,7 +111,10 @@ impl GizmoSelection3D {
         let component = ComponentTypeId::new(Transform3d::COMPONENT_ID);
         session.registry().editable(&component)?;
         let version = Transform3d::type_schema()?.version();
-        let owner = session.begin_gesture()?;
+        let owner = session
+            .begin_gizmo_gesture(targets.iter().map(|target| target.entity))?
+            .gesture()
+            .clone();
         Ok(Some(Self {
             gizmo,
             owner,

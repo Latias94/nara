@@ -458,7 +458,10 @@ fn rename(entity: u64, name: impl Into<String>) -> EditorCommand {
 
 #[test]
 fn ordinary_source_scene_and_spatial_edits_cannot_split_paired_redo() {
-    use crate::spatial_ai::{SpatialProposalBatch, TypedFieldProposal};
+    use nara_core::editor_ipc::{
+        EditorIpcErrorCode, ProposalDecisionWire, ProposalOpWire, ProposalStateWire,
+        SubmitProposalWire,
+    };
 
     let mut fixture = Fixture::new(None);
     let transaction = apply_override(&mut fixture, &[10, 11]);
@@ -476,24 +479,31 @@ fn ordinary_source_scene_and_spatial_edits_cannot_split_paired_redo() {
             Err(EditorError::PairedHistoryBlocked { transaction: found, blocking_doc, reason: PairedHistoryBlockReason::WouldDiscardPartnerBoundary })
             if found == transaction && blocking_doc == partner)
         );
-        let proposal = SpatialProposalBatch::new(
-            workspace.session(document).unwrap(),
-            vec![TypedFieldProposal::Field {
+        let snapshot = workspace.authoring_snapshot(document).unwrap();
+        let proposal_id = document.to_string();
+        let proposal = SubmitProposalWire {
+            proposal_id: proposal_id.clone(),
+            document_id: document,
+            expected_entity_revs: snapshot.expected_entity_revs([id(entity)]),
+            base_scene_rev: snapshot.base_scene_rev,
+            spatial_read_revs: BTreeMap::new(),
+            ops: vec![ProposalOpWire::SetField {
                 entity: id(entity),
-                component: component(),
-                path: "slots[0]".parse().unwrap(),
-                value: ComponentValue::U64(99),
+                component: component().to_string(),
+                field_path: "slots[0]".into(),
+                value_ron: "99".into(),
             }],
-        );
-        assert!(
-            proposal
-                .preview(workspace.session(document).unwrap())
-                .unwrap()
-                .is_some()
-        );
-        assert!(matches!(workspace.commit_spatial_proposals(&proposal),
-            Err(EditorError::PairedHistoryBlocked { transaction: found, blocking_doc, .. })
-            if found == transaction && blocking_doc == partner));
+            verify_badges: None,
+            summary: None,
+        };
+        let status = workspace.submit_proposal(proposal).unwrap();
+        assert_eq!(status.state, ProposalStateWire::Pending);
+        assert!(!status.diffs.is_empty());
+        let blocked = workspace
+            .decide_proposal(ProposalDecisionWire::AcceptAll { proposal_id })
+            .unwrap_err();
+        assert_eq!(blocked.code, EditorIpcErrorCode::Conflict);
+        assert!(blocked.message.contains(&partner.to_string()));
     }
     assert_eq!(workspace.revisions(), revisions);
     assert!(workspace.redo(source).unwrap());
@@ -1008,7 +1018,7 @@ fn workspace_identity_rejects_a_foreign_plan_even_with_matching_revisions() {
 
 #[test]
 fn unrelated_documents_keep_their_projection_revision() {
-    use crate::{outliner::OutlinerSnapshot, spatial_ai::SpatialProposalBatch};
+    use crate::outliner::OutlinerSnapshot;
 
     let mut fixture = Fixture::new(None);
     let document = fixture
@@ -1016,13 +1026,13 @@ fn unrelated_documents_keep_their_projection_revision() {
         .open_scene(session(doc(29), None))
         .unwrap();
     let tab = fixture.workspace.session(document).unwrap();
-    let proposal = SpatialProposalBatch::new(tab, Vec::new());
+    let spatial = tab.authoring_snapshot();
     let snapshot = OutlinerSnapshot::from_session(tab, &BTreeSet::new());
     let revision = tab.revision();
     apply_override(&mut fixture, &[10, 11]);
     let tab = fixture.workspace.session(document).unwrap();
     assert_eq!(tab.revision(), revision);
-    assert!(proposal.preview(tab).unwrap().is_none());
+    assert_eq!(tab.authoring_snapshot(), spatial);
     assert_eq!(
         OutlinerSnapshot::from_session(tab, &BTreeSet::new()).stamp(),
         snapshot.stamp()

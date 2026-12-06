@@ -1,9 +1,9 @@
 use std::path::Path;
 
-use nara_scene::authoring::{SceneDocumentError, prefab::ExpandedScene, read_document_digest};
+use nara_scene::authoring::prefab::ExpandedScene;
 
 use super::*;
-use crate::document::{prefabs, row_index, same_target_path};
+use crate::document::{disk::same_target_path, prefabs, row_index};
 
 type Sessions<'a> = BTreeMap<DocumentId, &'a EditorSession>;
 type Obligations = BTreeMap<(DocumentId, EntityUuid, PrefabOverridePath), ApplyTarget>;
@@ -164,7 +164,7 @@ impl PrefabApplyWorkspace {
         }
         for id in checked {
             if id != document || moved {
-                check_baseline(self.session(id)?)?;
+                self.session(id)?.document.check_baseline()?;
             }
         }
         self.session_mut(document)?.save_as_admitted(path)?;
@@ -471,24 +471,4 @@ fn field_value(
     target: &ApplyTarget,
 ) -> Result<Option<ComponentValue>, EditorError> {
     Ok(value(scene, &project(tab, scene, library)?, target))
-}
-
-pub(super) fn check_baseline(session: &EditorSession) -> Result<(), EditorError> {
-    if let (Some(path), Some(expected)) = (session.document.path(), session.document.baseline_hash)
-    {
-        match read_document_digest(path) {
-            Ok(found) if found == expected => {}
-            Ok(_) => return Err(EditorError::ExternalModification(path.to_owned())),
-            Err(SceneDocumentError::Io { source, .. })
-                if matches!(
-                    source.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::FileTooLarge
-                ) =>
-            {
-                return Err(EditorError::ExternalModification(path.to_owned()));
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
 }
