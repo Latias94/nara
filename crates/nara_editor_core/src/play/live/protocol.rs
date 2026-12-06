@@ -1,9 +1,13 @@
 use std::{
     io,
+    sync::Arc,
+    task::Poll,
     time::{Duration, Instant},
 };
 
-use nara_core::dev_channel::{DevChannelFrame, DevFrameEncoding, DevFrameKind, TOPIC_BRIDGE};
+use nara_core::dev_channel::{
+    DevChannelFrame, DevControlCommand, DevFrameEncoding, DevFrameKind, TOPIC_BRIDGE,
+};
 use nara_reflect::{
     ComponentFieldPath, ComponentTypeId, ComponentValue, ComponentValueDecodeBudget,
     runtime_wire::{decode_json, encode_json_to_writer},
@@ -17,7 +21,9 @@ use super::{
     PendingLiveReply, ReliableWriteBatch, ReliableWritePayload, ReliableWriteReceipt,
     UnknownOutcomeReason, writes,
 };
-use crate::play::{PlayModeSession, PlayState, Snapshot, SnapshotReply};
+use crate::play::{
+    PendingPlaySample, PlayModeSession, PlaySampleRequest, PlayState, Snapshot, SnapshotReply,
+};
 
 pub(super) const PROTOCOL_VERSION: u32 = 1;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -109,6 +115,14 @@ enum Request<'a> {
     LookupOperationStatus(OperationKey),
 }
 
+impl Request<'_> {
+    fn encode(self) -> Result<Vec<u8>, LiveRequestError> {
+        let mut encoded = RequestBuffer::default();
+        encoded.write_json(&self)?;
+        Ok(encoded.0)
+    }
+}
+
 fn deserialize_component_value<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ComponentValue, D::Error> {
@@ -177,6 +191,13 @@ impl PendingLiveReply {
         if self.result.is_none() {
             self.result = Some(Err(self.uncertain(reason)));
         }
+    }
+
+    fn take_result(&mut self) -> Option<Result<LiveReply, LiveRequestError>> {
+        self.result.take().or_else(|| {
+            (Instant::now() >= self.deadline)
+                .then(|| Err(self.uncertain(UnknownOutcomeReason::Timeout)))
+        })
     }
 
     fn uncertain(&self, reason: UnknownOutcomeReason) -> LiveRequestError {
@@ -390,12 +411,70 @@ impl PlayModeSession {
             .live_reply
             .as_mut()
             .filter(|pending| pending.ticket == ticket)?;
-        let result = pending.result.take().or_else(|| {
-            (Instant::now() >= pending.deadline)
-                .then(|| Err(pending.uncertain(UnknownOutcomeReason::Timeout)))
-        })?;
+        let result = pending.take_result()?;
         self.live_reply = None;
         Some(result)
+    }
+
+    /// Queues an Editor Control read in its own slot. The normal Play poll delivers its reply.
+    pub(crate) fn request_play_sample(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<PlaySampleRequest, LiveRequestError> {
+        if self
+            .play_sample
+            .as_ref()
+            .is_some_and(|sample| sample.owner.strong_count() != 0)
+        {
+            return Err(LiveRequestError::Busy);
+        }
+        if !self.snapshot.as_ref().is_some_and(|snapshot| {
+            matches!(
+                snapshot.reply,
+                SnapshotReply::Idle
+                    | SnapshotReply::Control {
+                        control: DevControlCommand::Pause
+                            | DevControlCommand::Resume
+                            | DevControlCommand::Step,
+                        ..
+                    }
+            )
+        }) {
+            return Err(LiveRequestError::Unavailable);
+        }
+        let reply = self.enqueue_live(
+            Request::DescribeCapabilities.encode()?,
+            ReplyKind::Capabilities,
+            timeout,
+        )?;
+        let owner = Arc::new(());
+        self.play_sample = Some(PendingPlaySample {
+            owner: Arc::downgrade(&owner),
+            reply,
+        });
+        Ok(PlaySampleRequest(owner))
+    }
+
+    /// Collects only the requesting owner's reply, even across Play replacements.
+    pub(crate) fn poll_play_sample(
+        &mut self,
+        request: &PlaySampleRequest,
+    ) -> Poll<Result<LiveCapabilities, LiveRequestError>> {
+        let Some(sample) = self
+            .play_sample
+            .as_mut()
+            .filter(|sample| sample.owner.ptr_eq(&Arc::downgrade(&request.0)))
+        else {
+            return Poll::Ready(Err(LiveRequestError::SessionExited));
+        };
+        let Some(result) = sample.reply.take_result() else {
+            return Poll::Pending;
+        };
+        self.play_sample = None;
+        Poll::Ready(result.and_then(|reply| match reply {
+            LiveReply::Capabilities(capabilities) => Ok(capabilities),
+            _ => Err(LiveRequestError::InvalidResponse),
+        }))
     }
 
     fn request_live(
@@ -404,9 +483,7 @@ impl PlayModeSession {
         kind: ReplyKind,
         timeout: Duration,
     ) -> Result<LiveRequestTicket, LiveRequestError> {
-        let mut encoded = RequestBuffer::default();
-        encoded.write_json(&request)?;
-        self.send_live(encoded.0, kind, timeout)
+        self.send_live(request.encode()?, kind, timeout)
     }
 
     fn send_live(
@@ -426,6 +503,18 @@ impl PlayModeSession {
         {
             return Err(LiveRequestError::Unavailable);
         }
+        let pending = self.enqueue_live(payload, kind, timeout)?;
+        let ticket = pending.ticket;
+        self.live_reply = Some(pending);
+        Ok(ticket)
+    }
+
+    fn enqueue_live(
+        &mut self,
+        payload: Vec<u8>,
+        kind: ReplyKind,
+        timeout: Duration,
+    ) -> Result<PendingLiveReply, LiveRequestError> {
         if payload.len() > MAX_REQUEST_BYTES || timeout.is_zero() {
             return Err(LiveRequestError::InvalidRequest);
         }
@@ -441,12 +530,11 @@ impl PlayModeSession {
             session: self.local_id,
             sequence,
         };
-        self.live_reply = Some(PendingLiveReply {
+        Ok(PendingLiveReply {
             ticket,
             deadline,
             kind,
             result: None,
-        });
-        Ok(ticket)
+        })
     }
 }

@@ -297,7 +297,7 @@ pub struct PostPlayReview {
     samples: LiveSampleCache,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveScene {
     pub instance: LiveSceneInstanceId,
     pub asset: AssetId,

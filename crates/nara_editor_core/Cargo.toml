@@ -19,9 +19,9 @@ thiserror.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 nara_project = { workspace = true, features = ["workflow"] }
-tempfile = "3.27"
 
 [target.'cfg(any(unix, windows))'.dependencies]
+tempfile = "3.27"
 nara_asset = { workspace = true, features = ["authoring"] }
 
 [dev-dependencies]

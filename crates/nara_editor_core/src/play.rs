@@ -6,7 +6,10 @@ use std::{
     io,
     path::Path,
     process::ExitStatus,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -138,7 +141,16 @@ pub struct PlayModeSession {
     state: PlayState,
     completed_steps: u64,
     live_reply: Option<live::PendingLiveReply>,
+    play_sample: Option<PendingPlaySample>,
     post_play_review: Option<PostPlayReview>,
+}
+
+/// Owns the right to collect one Editor Control sample from its originating Play session.
+pub(crate) struct PlaySampleRequest(Arc<()>);
+
+struct PendingPlaySample {
+    owner: Weak<()>,
+    reply: live::PendingLiveReply,
 }
 
 struct Snapshot {
@@ -315,6 +327,7 @@ impl PlayModeSession {
             state,
             completed_steps: 0,
             live_reply: None,
+            play_sample: None,
             post_play_review: None,
         }
     }
@@ -325,6 +338,14 @@ impl PlayModeSession {
 
     pub fn state(&self) -> PlayState {
         self.state
+    }
+
+    pub(crate) fn local_session_id(&self) -> u64 {
+        self.local_id
+    }
+
+    pub(crate) fn leader_exited(&mut self) -> io::Result<bool> {
+        self.process.leader_exited()
     }
 
     pub fn pending_control(&self) -> Option<PlayControl> {
@@ -423,10 +444,16 @@ impl PlayModeSession {
         emit_output: Option<&mut dyn FnMut(OutputLine)>,
         mut emit_frame: impl FnMut(DevChannelFrame),
     ) -> Result<PlayState, PlayError> {
+        let _ = self
+            .play_sample
+            .take_if(|sample| sample.owner.strong_count() == 0);
         let mut result = Ok(());
         let receive = |frame: DevChannelFrame| {
             if let Some(pending) = &mut self.live_reply {
                 pending.receive(&frame, self.snapshot.as_mut());
+            }
+            if let Some(sample) = &mut self.play_sample {
+                sample.reply.receive(&frame, None);
             }
             if frame.topic == TOPIC_CONTROL
                 && let Some(snapshot) = &mut self.snapshot
@@ -466,13 +493,11 @@ impl PlayModeSession {
         }
         if self.process.channel_state() == Some(PlayChannelState::Disconnected) {
             let leader_exited = self.process.leader_exited()?;
-            if let Some(pending) = &mut self.live_reply {
-                pending.close(if leader_exited {
-                    UnknownOutcomeReason::SessionExited
-                } else {
-                    UnknownOutcomeReason::Disconnected
-                });
-            }
+            self.close_live_replies(if leader_exited {
+                UnknownOutcomeReason::SessionExited
+            } else {
+                UnknownOutcomeReason::Disconnected
+            });
             if !leader_exited && let Some(snapshot) = &mut self.snapshot {
                 snapshot.note_disconnect();
                 if !matches!(
@@ -563,8 +588,15 @@ impl PlayModeSession {
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.reply = SnapshotReply::Closed;
         }
+        self.close_live_replies(reason);
+    }
+
+    fn close_live_replies(&mut self, reason: UnknownOutcomeReason) {
         if let Some(pending) = &mut self.live_reply {
             pending.close(reason);
+        }
+        if let Some(sample) = &mut self.play_sample {
+            sample.reply.close(reason);
         }
     }
 }
@@ -643,7 +675,7 @@ impl Snapshot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         fs,
         io::{BufRead, Write},
@@ -659,6 +691,7 @@ mod tests {
     use super::*;
 
     mod audit;
+    pub(crate) mod proxy_fixture;
 
     const CONTINUE_READY: &str = "continue-ready";
     const CONTINUE_PAUSE: &str = "continue-pause";
@@ -667,6 +700,8 @@ mod tests {
     const BRIDGE_REPLY: &str = "bridge-reply.json";
     const BRIDGE_FLUSHED: &str = "bridge-flushed";
     const BRIDGE_SILENT: &str = "bridge-silent";
+    const BRIDGE_SILENT_SEEN: &str = "bridge-silent-seen";
+    const BRIDGE_DESCRIBE_ONLY: &str = "bridge-describe-only";
     const HOLD_AFTER_STOPPED: &str = "hold-after-stopped";
     const STOPPED_FLUSHED: &str = "stopped-flushed";
     const CRASH_AFTER_STOPPED: &str = "crash-after-stopped";
@@ -1162,7 +1197,12 @@ mod tests {
                 return;
             }
             if frame.topic == nara_core::dev_channel::TOPIC_BRIDGE {
+                if Path::new(BRIDGE_DESCRIBE_ONLY).is_file() {
+                    assert_eq!(frame.encoding, DevFrameEncoding::Json);
+                    assert_eq!(frame.payload.as_slice(), br#""describe_capabilities""#);
+                }
                 if Path::new(BRIDGE_SILENT).is_file() {
+                    fs::write(BRIDGE_SILENT_SEEN, []).unwrap();
                     fs::write(BRIDGE_FLUSHED, []).unwrap();
                     continue;
                 }

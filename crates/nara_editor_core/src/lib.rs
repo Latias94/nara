@@ -2,6 +2,8 @@
 
 pub mod actions;
 mod document;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod editor_ipc;
 pub mod field_draft;
 mod inspector;
 mod models;

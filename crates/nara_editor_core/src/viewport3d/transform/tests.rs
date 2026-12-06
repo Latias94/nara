@@ -139,6 +139,31 @@ fn mixed_hierarchy_world_translation_has_one_undo_and_moves_descendants_once() {
 }
 
 #[test]
+fn dropping_the_gizmo_selection_restores_the_preview_before_the_next_drag() {
+    let mut session = session([row(1, None, Some(Transform3d::IDENTITY))]);
+    session.selection_mut().replace([id(1)]);
+    let before = session.document().scene().clone();
+    let gizmo = gizmo(Vec3::ZERO, GizmoMode3D::Translate);
+    let mut drag = GizmoSelection3D::begin(&mut session, gizmo, |_| None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        drag.apply(&mut session, GizmoDelta3D::Translation(Vec3::X))
+            .unwrap()
+    );
+    assert_ne!(session.preview_scene(), &before);
+    drop(drag);
+
+    let next = GizmoSelection3D::begin(&mut session, gizmo, |_| None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.document().scene(), &before);
+    assert_eq!(session.preview_scene(), &before);
+    assert!(next.cancel(&mut session));
+    assert!(!session.can_undo());
+}
+
+#[test]
 fn escape_cancel_and_a_return_to_the_press_restore_exact_component_records() {
     let first = Transform3d {
         rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 2.0),

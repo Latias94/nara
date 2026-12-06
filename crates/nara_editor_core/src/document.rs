@@ -1,16 +1,11 @@
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use std::io::Write as _;
+#[cfg(any(unix, windows))]
+use std::path::{Path, PathBuf};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-};
-#[cfg(any(unix, windows))]
-use std::{
-    io,
-    path::{Path, PathBuf},
 };
 
 use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
@@ -19,21 +14,29 @@ use nara_reflect::{
     ComponentTypeId, ComponentValue,
 };
 use nara_scene::authoring::{
-    SceneAsset, SceneComponent, SceneDocument, SceneDocumentError, SceneEntity, SceneSchemaRebind,
+    AuthoringSpatialSnapshot, SceneAsset, SceneComponent, SceneDocument, SceneDocumentError,
+    SceneEntity, SceneSchemaRebind,
     prefab::{ExpandedScene, PrefabError, PrefabOverrideError},
 };
-#[cfg(any(unix, windows))]
-use nara_scene::authoring::{document_digest, read_document_digest};
 use thiserror::Error;
 
-use crate::{EditorRegistry, InspectorPatch, SelectionState};
+use crate::{
+    EditorRegistry, InspectorPatch, SelectionState,
+    spatial_ai::{GizmoLease, GizmoLeaseInfo},
+};
 
+#[cfg(any(unix, windows))]
+mod disk;
 mod edits;
 mod gesture;
 mod history;
 mod paired;
 mod prefabs;
 
+#[cfg(any(unix, windows))]
+pub(crate) use disk::DocumentLock;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) use disk::stage_new_file;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use edits::compact_assets;
 use edits::{RowSlot, row_index, row_mut};
@@ -43,7 +46,6 @@ pub use paired::{
     PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan, PrefabApplyWorkspace,
 };
 pub use prefabs::PrefabFieldOverride;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use prefabs::check_editable_field;
 
 static NEXT_DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -155,8 +157,6 @@ pub enum EditorError {
     NonCompactAssetReference(ComponentFieldPath),
     #[error("saving these documents would create a dependency cycle: {0:?}")]
     SaveDependencyCycle(Vec<DocumentId>),
-    #[error("the document changed after the proposal was made")]
-    StaleDocumentRevision,
     #[error("could not publish prefab {asset}: {message}")]
     PublishPrefab { asset: AssetId, message: String },
     #[error(transparent)]
@@ -180,17 +180,33 @@ pub enum EditorError {
     },
     #[error("finish or cancel the current gesture before continuing")]
     GestureActive,
+    #[error("a gizmo lease requires at least one entity")]
+    EmptyGizmoLease,
+    #[error("the edit extends beyond the entities held by the gizmo lease")]
+    GizmoLeaseScope,
     #[error("this gesture is no longer active")]
     StaleGesture,
+    #[error("the final gizmo pose conflicts with the scene: {0}")]
+    GizmoSpatialConflict(String),
+    #[error("the edit would leave dangling entity references in document {document}: {entities:?}")]
+    ProposalConsumerReferences {
+        document: DocumentId,
+        entities: Vec<EntityUuid>,
+    },
     #[error("save requires a document path")]
     NoPath,
     #[cfg(any(unix, windows))]
-    #[error("document '{}' changed on disk; reload it before saving to this path", .0.display())]
+    #[error("document '{}' changed on disk; resolve the disk changes before saving", .0.display())]
     ExternalModification(PathBuf),
     #[error("the external file has a different document ID")]
     ReloadedDocumentId,
     #[error("reloading changed sources would invalidate an undo or redo state: {0}")]
     ReloadHistoryConflict(#[source] Box<Self>),
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn check_document_file(path: &Path) -> Result<(), EditorError> {
+    disk::regular_metadata(path, path).map(drop)
 }
 
 /// An authored document and its optional native save location.
@@ -204,6 +220,10 @@ pub struct EditorDocument {
     baseline_hash: Option<[u8; 32]>,
     #[cfg(any(unix, windows))]
     saved_scene: Option<Arc<SceneDocument>>,
+    #[cfg(any(unix, windows))]
+    disk_identity: Option<disk::FileIdentity>,
+    #[cfg(any(unix, windows))]
+    reload_conflict: Option<PathBuf>,
 }
 
 impl EditorDocument {
@@ -219,6 +239,10 @@ impl EditorDocument {
             baseline_hash: None,
             #[cfg(any(unix, windows))]
             saved_scene: None,
+            #[cfg(any(unix, windows))]
+            disk_identity: None,
+            #[cfg(any(unix, windows))]
+            reload_conflict: None,
         })
     }
 
@@ -233,10 +257,10 @@ impl EditorDocument {
         path: impl AsRef<Path>,
         schemas: &[ComponentSchema],
     ) -> Result<Self, EditorError> {
-        let path = path.as_ref();
-        let (mut scene, digest) = SceneDocument::read_with_digest(path, &[])?;
-        scene.resolve_unknown_components(schemas)?;
-        Self::from_disk(scene, path.to_owned(), digest)
+        let mut document = disk::open_document(path.as_ref(), &[])?;
+        document.scene.resolve_unknown_components(schemas)?;
+        document.saved_scene = Some(Arc::new(document.scene.clone()));
+        Ok(document)
     }
 
     #[cfg(any(unix, windows))]
@@ -244,21 +268,7 @@ impl EditorDocument {
         path: PathBuf,
         schemas: &[ComponentSchema],
     ) -> Result<Self, EditorError> {
-        let (scene, digest) = SceneDocument::read_with_digest(&path, schemas)?;
-        Self::from_disk(scene, path, digest)
-    }
-
-    #[cfg(any(unix, windows))]
-    fn from_disk(
-        scene: SceneDocument,
-        path: PathBuf,
-        digest: [u8; 32],
-    ) -> Result<Self, EditorError> {
-        let mut document = Self::new(scene)?;
-        document.path = Some(path);
-        document.baseline_hash = Some(digest);
-        document.saved_scene = Some(Arc::new(document.scene.clone()));
-        Ok(document)
+        disk::DocumentLock::acquire(&path)?.read(&path, schemas)
     }
 
     pub fn scene(&self) -> &SceneDocument {
@@ -275,8 +285,8 @@ impl EditorDocument {
 pub(crate) fn read_editor_source(
     path: &Path,
     schemas: &[ComponentSchema],
-) -> Result<SceneDocument, SceneDocumentError> {
-    let mut scene = SceneDocument::read(path)?;
+) -> Result<SceneDocument, EditorError> {
+    let (mut scene, _, _) = disk::read_scene(path, path, &[])?;
     // Cached project schema may lag the file while the project does not compile.
     // Keep undecodable project records opaque. Built-ins are checked by `read`.
     scene.resolve_unknown_components(schemas)?;
@@ -396,7 +406,7 @@ impl EditorSession {
         &mut self,
         registry: EditorRegistry,
     ) -> Result<Vec<SceneDocumentError>, EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         let rebind = SceneSchemaRebind::new(
             self.registry.catalog().components(),
             registry.catalog().components(),
@@ -426,7 +436,7 @@ impl EditorSession {
         &mut self,
         prefabs: BTreeMap<AssetId, SceneDocument>,
     ) -> Result<(), EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         self.projection = SceneProjection::admitted(prefabs::expand(
             &self.document.scene,
             &prefabs,
@@ -459,105 +469,44 @@ impl EditorSession {
         }
     }
 
-    pub(crate) fn preview_batch(
+    /// Uses the same spatial revision projection as headless authoring inspection.
+    pub fn authoring_snapshot(&self) -> AuthoringSpatialSnapshot {
+        self.spatial_snapshot(&self.document.scene, self.expanded_scene())
+    }
+
+    fn spatial_snapshot(
+        &self,
+        scene: &SceneDocument,
+        expanded: Option<&ExpandedScene>,
+    ) -> AuthoringSpatialSnapshot {
+        let schemas = self.registry.catalog();
+        match expanded {
+            Some(expanded) => AuthoringSpatialSnapshot::from_expanded_with_source(
+                scene.id, expanded, scene, schemas,
+            ),
+            None => {
+                AuthoringSpatialSnapshot::from_document_without_prefabs(scene.id, scene, schemas)
+            }
+        }
+    }
+
+    pub(crate) fn preview_proposal<R>(
         &self,
         command: EditorCommand,
-    ) -> Result<Option<SceneDocument>, EditorError> {
-        self.require_idle()?;
-        if let Some(slots) =
-            edits::local_slots(&self.document.scene, &self.projection, &command, false)
-        {
-            let rows = edits::prepare_rows(&self.document.scene, &self.registry, slots, command)?;
-            return Ok((!rows.is_empty()).then(|| {
-                let mut scene = self.preview_scene().clone();
-                for (slot, row) in rows {
-                    scene.entities[slot.projected.unwrap_or(slot.authored)] = row;
-                }
-                scene
-            }));
-        }
-        Ok(edits::prepare_document(
+        review: impl FnOnce(&SceneDocument, AuthoringSpatialSnapshot) -> R,
+    ) -> Result<R, EditorError> {
+        if let Some((source, projection)) = edits::prepare_document(
             &self.document.scene,
             &self.registry,
             &self.prefabs,
             self.projection.expanded(),
             command,
-        )?
-        .map(|(scene, projection)| match projection {
-            SceneProjection::Expanded(expanded) => Arc::unwrap_or_clone(expanded).document,
-            _ => scene,
-        }))
-    }
-
-    /// Installs externally prepared sources without clearing the local Undo history. A changed
-    /// clean scene adds an Undo step. Reloads that change only the baseline bytes return `true`
-    /// without adding an Undo step. Dirty scenes keep their authored rows and save baseline, and
-    /// can still pick up a moved save location or updated prefab dependencies.
-    #[cfg(any(unix, windows))]
-    pub fn reload_sources(
-        &mut self,
-        disk: Option<EditorDocument>,
-        replacements: BTreeMap<AssetId, SceneDocument>,
-    ) -> Result<bool, EditorError> {
-        self.require_idle()?;
-        let accept_disk = !self.is_dirty();
-        let changed_scene = match &disk {
-            Some(disk) if disk.scene.id != self.document.scene.id => {
-                return Err(EditorError::ReloadedDocumentId);
-            }
-            Some(disk) if accept_disk && self.document.scene != disk.scene => Some(&disk.scene),
-            _ => None,
-        };
-        let scene = changed_scene.unwrap_or(&self.document.scene);
-        let mut library = self.prefabs.clone();
-        library.extend(replacements);
-        let changed = changed_scene.is_some() || self.prefabs != library;
-        if changed {
-            let expanded = prefabs::expand(scene, &library, &self.registry)?;
-            let mut history = self.history.clone();
-            if let Some(scene) = changed_scene {
-                history.rebase_redo(scene);
-                history.insert_before_redo(ScenePatch::between(&self.document.scene, scene));
-            }
-            let (undo, redo) = history.entries.split_at(history.cursor);
-            let validate = |scene: &SceneDocument| -> Result<(), EditorError> {
-                scene.validate()?;
-                prefabs::expand(scene, &library, &self.registry)?;
-                Ok(())
-            };
-            let history_error = |error| EditorError::ReloadHistoryConflict(Box::new(error));
-            let mut past = scene.clone();
-            for entry in undo.iter().rev() {
-                entry.patch.apply(&mut past, false);
-                validate(&past).map_err(history_error)?;
-            }
-            let mut future = scene.clone();
-            for entry in redo {
-                entry.patch.apply(&mut future, true);
-                validate(&future).map_err(history_error)?;
-            }
-            self.projection = SceneProjection::admitted(expanded);
-            self.prefabs = library;
-            self.history = history;
-            if let Some(scene) = changed_scene {
-                self.document.scene = scene.clone();
-                self.saved_revision = Some(self.history.revision());
-            }
-            self.advance_revision();
-            self.prune_selection();
+        )? {
+            let snapshot = self.spatial_snapshot(&source, projection.expanded().map(Arc::as_ref));
+            Ok(review(projection.scene(&source), snapshot))
+        } else {
+            Ok(review(self.preview_scene(), self.authoring_snapshot()))
         }
-        let mut baseline_changed = false;
-        if let Some(disk) = disk {
-            if accept_disk {
-                self.document.path = disk.path;
-                baseline_changed = self.document.baseline_hash != disk.baseline_hash;
-                self.document.baseline_hash = disk.baseline_hash;
-                self.document.saved_scene = disk.saved_scene;
-            } else if let Some(path) = disk.path {
-                self.document.path = Some(path);
-            }
-        }
-        Ok(changed || baseline_changed)
     }
 
     /// Preserves a live selection when an asynchronously prepared session is published.
@@ -578,7 +527,7 @@ impl EditorSession {
         if self.document.workspace_managed {
             return Err(EditorError::WorkspaceManagedDocument);
         }
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         let expanded = prefabs::expand(&document.scene, &prefabs, &self.registry)?;
         let registry = std::mem::take(&mut self.registry);
         *self = Self::new(document, registry);
@@ -592,6 +541,7 @@ impl EditorSession {
     }
 
     pub fn selection_mut(&mut self) -> &mut SelectionState {
+        self.poll_gizmo_lease();
         &mut self.selection
     }
 
@@ -616,7 +566,7 @@ impl EditorSession {
     }
 
     pub fn apply(&mut self, command: EditorCommand) -> Result<bool, EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         self.apply_edit(command, false)
     }
 
@@ -627,7 +577,7 @@ impl EditorSession {
         &mut self,
         command: EditorCommand,
     ) -> Result<bool, EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         self.apply_edit(command, true)
     }
 
@@ -642,8 +592,15 @@ impl EditorSession {
         owner: &EditorGesture,
         command: EditorCommand,
     ) -> Result<bool, EditorError> {
+        self.poll_gizmo_lease();
         if !self.owns_gesture(owner) {
             return Err(EditorError::StaleGesture);
+        }
+        if self
+            .gizmo_lease()
+            .is_some_and(|lease| !lease.allows(&command))
+        {
+            return Err(EditorError::GizmoLeaseScope);
         }
         self.apply_edit(command, false)
     }
@@ -695,13 +652,70 @@ impl EditorSession {
     }
 
     pub fn begin_gesture(&mut self) -> Result<EditorGesture, EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         let owner = EditorGesture(Arc::new(()));
-        self.gesture = Some(ActiveGesture::new(owner.clone()));
+        self.gesture = Some(ActiveGesture::new(owner.clone(), None));
         Ok(owner)
     }
 
+    /// Reserves the editable targets of a continuous gizmo operation until commit or cancel.
+    pub fn begin_gizmo_gesture(
+        &mut self,
+        entities: impl IntoIterator<Item = EntityUuid>,
+    ) -> Result<GizmoLease, EditorError> {
+        self.begin_gizmo_gesture_for(entities, None)
+    }
+
+    fn begin_gizmo_gesture_for(
+        &mut self,
+        entities: impl IntoIterator<Item = EntityUuid>,
+        proposal_id: Option<String>,
+    ) -> Result<GizmoLease, EditorError> {
+        self.require_idle_for_edit()?;
+        let entities: BTreeSet<_> = entities.into_iter().collect();
+        if entities.is_empty() {
+            return Err(EditorError::EmptyGizmoLease);
+        }
+        for &entity in &entities {
+            if row_index(self.preview_scene(), entity).is_none() {
+                return Err(EditorError::MissingEntity(entity));
+            }
+        }
+        let owner = EditorGesture(Arc::new(()));
+        let lease = GizmoLease::new(owner.clone(), entities, proposal_id);
+        self.gesture = Some(ActiveGesture::new(owner, Some(lease.reservation())));
+        Ok(lease)
+    }
+
+    pub fn gizmo_lease(&self) -> Option<&GizmoLeaseInfo> {
+        Some(&self.gesture.as_ref()?.lease.as_ref()?.info)
+    }
+
+    /// Restores the working preview if the host dropped the last lease handle.
+    pub fn poll_gizmo_lease(&mut self) -> bool {
+        if self.document.workspace_managed {
+            return false; // The workspace also restores the consumer projections.
+        }
+        self.abandoned_gesture()
+            .is_some_and(|owner| self.cancel_gesture(&owner))
+    }
+
+    fn abandoned_gesture(&self) -> Option<EditorGesture> {
+        let gesture = self.gesture.as_ref()?;
+        gesture
+            .lease
+            .as_ref()?
+            .abandoned()
+            .then(|| gesture.owner.clone())
+    }
+
+    fn require_idle_for_edit(&mut self) -> Result<(), EditorError> {
+        self.poll_gizmo_lease();
+        self.require_idle()
+    }
+
     pub fn end_gesture(&mut self, owner: &EditorGesture) -> bool {
+        self.poll_gizmo_lease();
         if !self.owns_gesture(owner) {
             return false;
         }
@@ -735,7 +749,7 @@ impl EditorSession {
     }
 
     fn step_history(&mut self, forward: bool) -> Result<bool, EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         let Some(index) = self.history_index(forward) else {
             return Ok(false);
         };
@@ -770,141 +784,6 @@ impl EditorSession {
         }
     }
 
-    #[cfg(any(unix, windows))]
-    pub fn save(&mut self) -> Result<(), EditorError> {
-        let path = self.document.path.clone().ok_or(EditorError::NoPath)?;
-        self.save_as(path)
-    }
-
-    #[cfg(any(unix, windows))]
-    pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), EditorError> {
-        if self.document.workspace_managed {
-            return Err(EditorError::WorkspaceManagedDocument);
-        }
-        self.save_as_admitted(path.as_ref())
-    }
-
-    #[cfg(any(unix, windows))]
-    fn save_as_admitted(&mut self, path: &Path) -> Result<(), EditorError> {
-        self.require_idle()?;
-        let conflict = || EditorError::ExternalModification(path.to_owned());
-        let io_error = |source| SceneDocumentError::Io {
-            path: path.to_owned(),
-            source,
-        };
-        let create_new = match self.document.baseline_hash {
-            None => true,
-            Some(expected) => match read_document_digest(path) {
-                Ok(found) if found == expected => false,
-                Ok(_) => return Err(conflict()),
-                Err(SceneDocumentError::Io { source, .. })
-                    if source.kind() == io::ErrorKind::FileTooLarge =>
-                {
-                    return Err(conflict());
-                }
-                Err(SceneDocumentError::Io { ref source, .. })
-                    if source.kind() == io::ErrorKind::NotFound
-                        && !self
-                            .document
-                            .path()
-                            .is_some_and(|current| same_target_path(current, path)) =>
-                {
-                    true
-                }
-                Err(error) => return Err(error.into()),
-            },
-        };
-        if create_new {
-            match path.symlink_metadata() {
-                Ok(_) => return Err(conflict()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(io_error(error).into()),
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            return self.save_new_admitted(path).map_err(|error| match error {
-                EditorError::Scene(SceneDocumentError::Io { source, .. })
-                    if source.kind() == io::ErrorKind::AlreadyExists =>
-                {
-                    conflict()
-                }
-                error => error,
-            });
-        }
-        let source = self
-            .document
-            .scene
-            .to_ron_for_path(path, self.registry.catalog().components())?;
-        nara_core::vfs::write_atomic(path, source.as_bytes()).map_err(io_error)?;
-        self.record_save(path, document_digest(source.as_bytes()));
-        Ok(())
-    }
-
-    /// Saves to a new path, failing when another file already owns that name.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub fn save_new(&mut self, path: &Path) -> Result<(), EditorError> {
-        if self.document.workspace_managed {
-            return Err(EditorError::WorkspaceManagedDocument);
-        }
-        self.save_new_admitted(path)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    fn save_new_admitted(&mut self, path: &Path) -> Result<(), EditorError> {
-        let staging = self.stage_new_admitted(path)?;
-        self.publish_new(path, staging)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(crate) fn stage_new(&self, path: &Path) -> Result<StagedDocument, EditorError> {
-        if self.document.workspace_managed {
-            return Err(EditorError::WorkspaceManagedDocument);
-        }
-        self.stage_new_admitted(path)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    fn stage_new_admitted(&self, path: &Path) -> Result<StagedDocument, EditorError> {
-        self.require_idle()?;
-        let source = self
-            .document
-            .scene
-            .to_ron_for_path(path, self.registry.catalog().components())?;
-        let file =
-            stage_new_file(path, source.as_bytes()).map_err(|source| SceneDocumentError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-        Ok(StagedDocument {
-            file,
-            digest: document_digest(source.as_bytes()),
-        })
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(crate) fn publish_new(
-        &mut self,
-        path: &Path,
-        staging: StagedDocument,
-    ) -> Result<(), EditorError> {
-        staging
-            .file
-            .persist_noclobber(path)
-            .map_err(|error| SceneDocumentError::Io {
-                path: path.to_owned(),
-                source: error.error,
-            })?;
-        self.record_save(path, staging.digest);
-        Ok(())
-    }
-
-    #[cfg(any(unix, windows))]
-    fn record_save(&mut self, path: &Path, digest: [u8; 32]) {
-        self.document.path = Some(path.to_owned());
-        self.document.baseline_hash = Some(digest);
-        self.document.saved_scene = Some(Arc::new(self.document.scene.clone()));
-        self.saved_revision = Some(self.history.revision());
-    }
-
     fn require_idle(&self) -> Result<(), EditorError> {
         if self.gesture_active() {
             Err(EditorError::GestureActive)
@@ -915,6 +794,7 @@ impl EditorSession {
 
     /// Refreshes informational paths for declared aliases and schema-typed references.
     pub fn refresh_asset_hints(&mut self, hint: impl Fn(AssetId) -> Option<AssetPath>) {
+        self.poll_gizmo_lease();
         let scene = &mut self.document.scene;
         let mut assets = scene.assets.clone();
         let hint = |id| hint(id).filter(|path| *path != AssetPath::ROOT);
@@ -952,60 +832,4 @@ impl EditorSession {
         self.selection
             .retain(|entity| row_index(preview, entity).is_some());
     }
-}
-
-#[cfg(any(unix, windows))]
-fn document_parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-#[cfg(any(unix, windows))]
-fn same_target_path(current: &Path, candidate: &Path) -> bool {
-    let (Ok(current_parent), Ok(candidate_parent), Some(current_name), Some(candidate_name)) = (
-        document_parent(current).canonicalize(),
-        document_parent(candidate).canonicalize(),
-        current.file_name(),
-        candidate.file_name(),
-    ) else {
-        return current == candidate;
-    };
-    if current_parent != candidate_parent {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        current_name.to_string_lossy().to_uppercase()
-            == candidate_name.to_string_lossy().to_uppercase()
-    }
-    #[cfg(not(windows))]
-    {
-        current_name == candidate_name
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) struct StagedDocument {
-    file: tempfile::NamedTempFile,
-    digest: [u8; 32],
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) fn stage_new_file(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
-    #[cfg(windows)]
-    if !path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| AssetPath::new(name).is_ok())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a portable filename",
-        ));
-    }
-    let mut staging = tempfile::NamedTempFile::new_in(document_parent(path))?;
-    staging.write_all(bytes)?;
-    staging.as_file().sync_all()?;
-    Ok(staging)
 }

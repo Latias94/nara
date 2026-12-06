@@ -113,7 +113,7 @@ impl EditorSession {
         if self.document.workspace_managed {
             return Err(EditorError::WorkspaceManagedDocument);
         }
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         let PreparedOverride {
             upstream,
             scene: after,
@@ -290,12 +290,19 @@ pub(super) fn expand(
     prefabs: &Library,
     registry: &EditorRegistry,
 ) -> Result<Option<Arc<ExpandedScene>>, EditorError> {
+    expand_resolving(scene, registry, |asset| prefabs.get(&asset))
+}
+
+pub(super) fn expand_resolving<'a>(
+    scene: &SceneDocument,
+    registry: &EditorRegistry,
+    mut load: impl FnMut(AssetId) -> Option<&'a SceneDocument>,
+) -> Result<Option<Arc<ExpandedScene>>, EditorError> {
     if !scene.entities.iter().any(|row| row.prefab.is_some()) {
         return Ok(None);
     }
     let scene = expand_prefabs_for_editor(scene, registry.catalog(), |asset| {
-        prefabs
-            .get(&asset)
+        load(asset)
             .cloned()
             .ok_or(EditorError::MissingPrefab(asset))
     })?;

@@ -1,13 +1,23 @@
 //! View-scoped annotations, typed authoring proposals, and renderer-independent diff geometry.
 
-use nara_core::{Aabb3d, Color, DocumentId, EntityUuid, Quat, Ray3d, Vec3};
-use nara_reflect::{ComponentFieldPath, ComponentTypeId, ComponentValue, Schema};
-use nara_scene::{
-    authoring::{SceneComponent, SceneDocument},
-    spatial::Transform3d,
-};
+use nara_core::{Aabb3d, Color, EntityUuid, Quat, Ray3d, Vec3};
 
-use crate::{DocumentRevision, EditorCommand, EditorError, EditorSession};
+use crate::DocumentRevision;
+
+mod lease;
+mod proposal;
+mod query;
+
+pub(crate) use lease::GizmoReservation;
+pub use lease::{GizmoLease, GizmoLeaseInfo};
+pub(crate) use proposal::check_references;
+pub use proposal::{
+    ProposalDecisionResult, ProposalDiff, ProposalError, ProposalStatus, ProposalStore,
+};
+pub use query::{
+    NoopSpatialQueryProvider, PlacementChecks, PlacementQuery, SpatialQueryProvider,
+    SpatialQueryResult,
+};
 
 /// Logical view ID for headless consumers. A renderer can supply its own exact ID type instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -28,85 +38,6 @@ pub struct SpatialAnnotation<ViewId = RenderViewId> {
     pub target: Option<EntityUuid>,
     pub author: String,
     pub note: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum TypedFieldProposal {
-    Field {
-        entity: EntityUuid,
-        component: ComponentTypeId,
-        path: ComponentFieldPath,
-        value: ComponentValue,
-    },
-    /// A local-space pose, using the same component authoring path as the 3D gizmo.
-    Transform3d {
-        entity: EntityUuid,
-        value: Transform3d,
-    },
-}
-
-impl TypedFieldProposal {
-    fn command(&self) -> Result<EditorCommand, EditorError> {
-        Ok(match self {
-            Self::Field {
-                entity,
-                component,
-                path,
-                value,
-            } => EditorCommand::SetField {
-                entities: vec![*entity],
-                component: component.clone(),
-                path: path.clone(),
-                value: value.clone(),
-            },
-            Self::Transform3d { entity, value } => EditorCommand::SetComponent {
-                entities: vec![*entity],
-                component: ComponentTypeId::new(Transform3d::COMPONENT_ID),
-                value: SceneComponent::known(
-                    Transform3d::type_schema()?.version(),
-                    value.encode_component()?,
-                ),
-            },
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SpatialProposalBatch {
-    pub document: DocumentId,
-    pub revision: DocumentRevision,
-    pub proposals: Vec<TypedFieldProposal>,
-}
-
-impl SpatialProposalBatch {
-    pub fn new(session: &EditorSession, proposals: Vec<TypedFieldProposal>) -> Self {
-        Self {
-            document: session.document().scene().id,
-            revision: session.revision(),
-            proposals,
-        }
-    }
-
-    /// Runs edit admission without copying or changing history. `None` is a valid no-op.
-    pub fn preview(&self, session: &EditorSession) -> Result<Option<SceneDocument>, EditorError> {
-        session.preview_batch(self.command(session)?)
-    }
-
-    /// Publishes the whole proposal as one normal Undo step.
-    pub fn commit(&self, session: &mut EditorSession) -> Result<bool, EditorError> {
-        session.apply(self.command(session)?)
-    }
-
-    fn command(&self, session: &EditorSession) -> Result<EditorCommand, EditorError> {
-        if session.document().scene().id != self.document || session.revision() != self.revision {
-            return Err(EditorError::StaleDocumentRevision);
-        }
-        self.proposals
-            .iter()
-            .map(TypedFieldProposal::command)
-            .collect::<Result<_, _>>()
-            .map(EditorCommand::Batch)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

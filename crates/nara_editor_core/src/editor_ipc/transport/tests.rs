@@ -1,0 +1,489 @@
+use std::{
+    fs,
+    io::{Read as _, Write as _},
+    thread,
+};
+
+use nara_core::editor_ipc::{EditorIpcHandshakeAck, ProposalOpWire, SubmitProposalWire};
+use nara_reflect::runtime_wire::decode_json;
+
+use super::*;
+
+fn bind(root: &Path, boot_epoch: u64) -> ControlTransport {
+    ControlTransport::bind(root, root, boot_epoch).unwrap()
+}
+
+fn wire(server: &ControlTransport, root: &Path) -> Stream {
+    let directory = discovery::open_directory(root, false).unwrap();
+    Stream::connect(&directory, server.record(), Instant::now() + AUTH_TIMEOUT).unwrap()
+}
+
+fn ping(request_id: u64) -> EditorControlEnvelope {
+    EditorControlEnvelope {
+        request_id,
+        request: EditorControlRequest::Ping,
+    }
+}
+
+fn send(stream: &mut Stream, value: &impl serde::Serialize) {
+    let deadline = Instant::now() + AUTH_TIMEOUT;
+    transmit(
+        stream,
+        FrameWriter::encode(value, AUTH_FRAME_BYTES).unwrap(),
+        deadline,
+    )
+    .unwrap();
+}
+
+fn accept_handshake(server: &ControlTransport) -> Stream {
+    let deadline = Instant::now() + AUTH_TIMEOUT;
+    let mut stream = loop {
+        match server.listener.accept() {
+            Ok(stream) => break stream,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("accept failed: {error}"),
+        }
+    };
+    let hello = receive(&mut stream, AUTH_FRAME_BYTES, deadline).unwrap();
+    server.publication.info.verify_handshake(&hello).unwrap();
+    stream
+}
+
+fn poll_until(server: &mut ControlTransport, condition: impl Fn(&ControlTransport) -> bool) {
+    let deadline = Instant::now() + AUTH_TIMEOUT;
+    while !condition(server) {
+        assert!(
+            Instant::now() < deadline,
+            "transport did not reach expected state"
+        );
+        assert!(server.drain().is_empty());
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn discovery_is_replaced_atomically_and_old_owner_cannot_remove_it() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let first = bind(root, 40);
+    let first_endpoint = first.record().clone();
+    let path = discovery_path(root, root).unwrap();
+    let directory = discovery::open_directory(root, false).unwrap();
+    let mut old_file = directory
+        .open_file(path.file_name().unwrap().to_str().unwrap())
+        .unwrap();
+
+    assert_eq!(first.discovery_path(), path);
+    assert_eq!(
+        first_endpoint.workspace_hash,
+        workspace_hash(&root.join(".")).unwrap()
+    );
+    let second = bind(root, 41);
+    assert_eq!(second.discovery_path(), path);
+    assert_ne!(first_endpoint.owner_nonce, second.record().owner_nonce);
+    let mut old_contents = Vec::new();
+    old_file.read_to_end(&mut old_contents).unwrap();
+    let old_info: Discovery = decode_json(&old_contents).unwrap();
+    assert_eq!(old_info.endpoint, first_endpoint);
+    drop(old_file);
+    drop(first);
+
+    let published = discovery::read(&directory, &second.record().workspace_hash).unwrap();
+    assert_eq!(&published.endpoint, second.record());
+    assert_ne!(
+        old_info.client_half_token_hex,
+        published.client_half_token_hex
+    );
+    assert_ne!(
+        old_info.server_half_token_hex,
+        published.server_half_token_hex
+    );
+    drop(second);
+    assert_eq!(
+        fs::metadata(path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn older_boot_epoch_cannot_replace_the_published_endpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let newest = bind(root, 41);
+    let path = newest.discovery_path();
+    let record = fs::read(path).unwrap();
+
+    let error = ControlTransport::bind(root, root, 40)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(error.code, EditorIpcErrorCode::Conflict);
+    assert_eq!(fs::read(path).unwrap(), record);
+}
+
+#[test]
+fn client_reuses_connection_and_reply_port_echoes_id() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let mut server = bind(root, 27);
+    thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let mut client = EditorControlClient::connect(root, root).unwrap();
+            for request_id in [5, 97, 100] {
+                let reply = client.request(ping(request_id)).unwrap();
+                assert_eq!(reply.request_id, request_id);
+                assert_eq!(
+                    reply.response,
+                    EditorControlResponse::Pong {
+                        boot_epoch: 27,
+                        protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
+                    }
+                );
+            }
+        });
+        let deadline = Instant::now() + FRAME_TIMEOUT;
+        let mut seen = Vec::new();
+        while !client.is_finished() {
+            assert!(Instant::now() < deadline);
+            for (envelope, port) in server.drain() {
+                assert_eq!(envelope.request, EditorControlRequest::Ping);
+                seen.push(envelope.request_id);
+                port.send(EditorControlResponse::Pong {
+                    boot_epoch: server.record().boot_epoch,
+                    protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
+                });
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        client.join().unwrap();
+        assert_eq!(seen, [5, 97, 100]);
+    });
+}
+
+#[test]
+fn rejects_wrong_client_version_identity_and_token_without_replying() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let mut server = bind(root, 3);
+    for field in ["version", "workspace", "owner", "epoch", "token"] {
+        let mut stream = wire(&server, root);
+        let mut hello = server.publication.info.handshake();
+        match field {
+            "version" => hello.protocol_version += 1,
+            "workspace" => hello.workspace_hash.push('0'),
+            "owner" => hello.owner_nonce.clear(),
+            "epoch" => hello.boot_epoch += 1,
+            "token" => hello
+                .half_token_hex
+                .clone_from(&server.publication.info.server_half_token_hex),
+            _ => unreachable!(),
+        }
+        send(&mut stream, &hello);
+        assert!(server.drain().is_empty());
+        assert_eq!(server.handshakes.len(), 1);
+        poll_until(&mut server, |server| server.handshakes.is_empty());
+        stream.set_read_timeout(AUTH_TIMEOUT).unwrap();
+        assert_eq!(
+            stream.read(&mut [0]).unwrap(),
+            0,
+            "sent an ack for a bad {field}"
+        );
+    }
+}
+
+#[test]
+fn client_rejects_bad_server_acknowledgments() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = bind(root, 7);
+    for field in ["version", "workspace", "owner", "epoch", "token"] {
+        let mut ack = server.publication.info.acknowledgment();
+        match field {
+            "version" => ack.protocol_version += 1,
+            "workspace" => ack.workspace_hash.push('0'),
+            "owner" => ack.owner_nonce.clear(),
+            "epoch" => ack.boot_epoch += 1,
+            "token" => ack
+                .half_token_hex
+                .clone_from(&server.publication.info.client_half_token_hex),
+            _ => unreachable!(),
+        }
+        thread::scope(|scope| {
+            let client = scope.spawn(|| EditorControlClient::connect(root, root).map(drop));
+            let mut stream = accept_handshake(&server);
+            send(&mut stream, &ack);
+            let error = client.join().unwrap().unwrap_err();
+            let code = if field == "version" {
+                EditorIpcErrorCode::ProtocolMismatch
+            } else {
+                EditorIpcErrorCode::AuthFailed
+            };
+            assert_eq!(error.code, code, "accepted a bad {field}");
+        });
+    }
+}
+
+#[test]
+fn client_closes_after_a_mismatched_reply_id() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = bind(root, 7);
+    thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let mut client = EditorControlClient::connect(root, root).unwrap();
+            assert_eq!(
+                client.request(ping(22)).unwrap_err().code,
+                EditorIpcErrorCode::InvalidFrame
+            );
+            assert_eq!(
+                client.request(ping(23)).unwrap_err().code,
+                EditorIpcErrorCode::NotFound
+            );
+        });
+        let mut stream = accept_handshake(&server);
+        send(&mut stream, &server.publication.info.acknowledgment());
+        let request: EditorControlEnvelope =
+            receive(&mut stream, AUTH_FRAME_BYTES, Instant::now() + AUTH_TIMEOUT).unwrap();
+        assert_eq!(request, ping(22));
+        send(
+            &mut stream,
+            &EditorControlReply {
+                request_id: 23,
+                response: EditorControlResponse::Pong {
+                    boot_epoch: server.record().boot_epoch,
+                    protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
+                },
+            },
+        );
+        client.join().unwrap();
+    });
+}
+
+#[test]
+fn rejects_zero_malformed_and_oversized_request_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let mut server = bind(root, 6);
+    let hello = server.publication.info.handshake();
+    let too_large = u32::try_from(MAX_EDITOR_IPC_FRAME_BYTES + 1)
+        .unwrap()
+        .to_le_bytes();
+    let invalid_frames = [
+        (&[0, 0, 0, 0][..], EditorIpcErrorCode::InvalidFrame),
+        (&[1, 0, 0, 0, b'{'][..], EditorIpcErrorCode::InvalidFrame),
+        (&too_large[..], EditorIpcErrorCode::PayloadTooLarge),
+    ];
+    for (malformed, code) in invalid_frames {
+        let mut reader = FrameReader::default();
+        let mut input = malformed;
+        let result = loop {
+            match reader.advance::<EditorControlEnvelope>(&mut input, MAX_EDITOR_IPC_FRAME_BYTES) {
+                Ok(None) => continue,
+                result => break result,
+            }
+        };
+        assert_eq!(result.unwrap_err().code, code);
+
+        let mut stream = wire(&server, root);
+        send(&mut stream, &hello);
+        poll_until(&mut server, |server| {
+            matches!(
+                server.peers.front().map(|peer| &peer.phase),
+                Some(PeerPhase::Request(_))
+            )
+        });
+        let ack: EditorIpcHandshakeAck =
+            receive(&mut stream, AUTH_FRAME_BYTES, Instant::now() + AUTH_TIMEOUT).unwrap();
+        assert_eq!(ack, server.publication.info.acknowledgment());
+
+        stream.set_write_timeout(AUTH_TIMEOUT).unwrap();
+        stream.write_all(malformed).unwrap();
+        poll_until(&mut server, |server| server.peers.is_empty());
+    }
+}
+
+#[test]
+fn bounds_accepts_and_expires_pending_authentication() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let mut server = bind(root, 17);
+    let _pending: Vec<_> = (0..MAX_HANDSHAKES).map(|_| wire(&server, root)).collect();
+
+    assert!(server.drain().is_empty());
+    assert_eq!(server.handshakes.len(), MAX_ACCEPTS_PER_POLL);
+    poll_until(&mut server, |server| {
+        server.handshakes.len() == MAX_HANDSHAKES
+    });
+    assert!(server.peers.is_empty());
+    for peer in &mut server.handshakes {
+        peer.deadline = Instant::now();
+    }
+    assert!(server.drain().is_empty());
+    assert!(server.handshakes.is_empty());
+}
+
+#[test]
+fn authenticated_client_can_connect_with_a_full_pending_handshake_pool() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let mut server = bind(root, 17);
+    let mut idle: Vec<_> = (0..MAX_HANDSHAKES).map(|_| wire(&server, root)).collect();
+    for _ in 0..3 {
+        assert!(server.drain().is_empty());
+    }
+    let mut client = wire(&server, root);
+    send(&mut client, &server.publication.info.handshake());
+    for _ in 0..5 {
+        assert!(server.drain().is_empty());
+    }
+    let ack: EditorIpcHandshakeAck =
+        receive(&mut client, AUTH_FRAME_BYTES, Instant::now() + AUTH_TIMEOUT).unwrap();
+    assert_eq!(ack, server.publication.info.acknowledgment());
+    idle[0].set_read_timeout(AUTH_TIMEOUT).unwrap();
+    assert_eq!(idle[0].read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn oversized_output_frame_is_rejected_without_writing_it() {
+    let envelope = EditorControlEnvelope {
+        request_id: 4,
+        request: EditorControlRequest::GetProposalStatus {
+            proposal_id: "a".repeat(MAX_EDITOR_IPC_FRAME_BYTES),
+        },
+    };
+    let error = FrameWriter::encode(&envelope, MAX_EDITOR_IPC_FRAME_BYTES)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(error.code, EditorIpcErrorCode::PayloadTooLarge);
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_public_unix_permissions_and_symlinked_records() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = bind(root, 1);
+    let path = server.discovery_path();
+    let directory = path.parent().unwrap();
+
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = EditorControlClient::connect(root, root)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(error.code, EditorIpcErrorCode::AuthFailed);
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    let error = EditorControlClient::connect(root, root)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(error.code, EditorIpcErrorCode::AuthFailed);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let original = path.with_extension("original");
+    fs::rename(path, &original).unwrap();
+    symlink(&original, path).unwrap();
+    let error = EditorControlClient::connect(root, root)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(error.code, EditorIpcErrorCode::AuthFailed);
+}
+
+#[test]
+fn maximum_frame_finishes_at_ten_polls_per_second() {
+    let mut envelope = EditorControlEnvelope {
+        request_id: 4,
+        request: EditorControlRequest::SubmitProposal {
+            proposal: SubmitProposalWire {
+                proposal_id: "maximum frame".into(),
+                document_id: "13299ef7-45b8-46c8-9c5e-0afe10539ae2".parse().unwrap(),
+                base_scene_rev: "a".repeat(64),
+                expected_entity_revs: Default::default(),
+                spatial_read_revs: Default::default(),
+                ops: vec![ProposalOpWire::CreateEntity {
+                    entity: "eacc9233-14de-434b-b8ba-96a74e659710".parse().unwrap(),
+                    parent: None,
+                    name: None,
+                    components_ron: Default::default(),
+                }],
+                verify_badges: None,
+                summary: Some(String::new()),
+            },
+        },
+    };
+    let overhead = nara_reflect::runtime_wire::encode_json(&envelope)
+        .unwrap()
+        .len();
+    let EditorControlRequest::SubmitProposal { proposal } = &mut envelope.request else {
+        unreachable!();
+    };
+    proposal.summary = Some("a".repeat(MAX_EDITOR_IPC_FRAME_BYTES - overhead));
+    proposal.validate_bounds().unwrap();
+    let body = nara_reflect::runtime_wire::encode_json(&envelope).unwrap();
+    assert_eq!(body.len(), MAX_EDITOR_IPC_FRAME_BYTES);
+    let prefix = (body.len() as u32).to_le_bytes();
+    let mut input = prefix.as_slice().chain(body.as_slice());
+    let start = Instant::now();
+    let mut reader = RequestReader::new(start);
+    let tick = Duration::from_millis(100);
+    for poll in 0..100 {
+        let now = start + tick * poll;
+        if let Some(received) = reader.advance(&mut input, true, now).unwrap() {
+            assert!(now - start > FRAME_TIMEOUT);
+            assert_eq!(received, envelope);
+            return;
+        }
+    }
+    panic!("the maximum-size request did not finish");
+}
+
+#[test]
+fn partial_request_expires_on_idle_or_total_deadline() {
+    struct NoData;
+    impl io::Read for NoData {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    let start = Instant::now();
+    let prefix = (1024u32).to_le_bytes();
+    let mut idle = RequestReader::new(start);
+    assert!(
+        idle.advance(&mut prefix.as_slice(), true, start)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        idle.advance(&mut NoData, true, start + FRAME_TIMEOUT / 2)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        idle.advance(&mut NoData, true, start + FRAME_TIMEOUT)
+            .is_err()
+    );
+
+    let mut trickle = RequestReader::new(start);
+    assert!(
+        trickle
+            .advance(&mut prefix.as_slice(), true, start)
+            .unwrap()
+            .is_none()
+    );
+    let mut now = start + FRAME_TIMEOUT / 2;
+    while now < start + MAX_FRAME_TIME {
+        assert!(
+            trickle
+                .advance(&mut &[b' '; 1][..], true, now)
+                .unwrap()
+                .is_none()
+        );
+        now += FRAME_TIMEOUT / 2;
+    }
+    assert!(trickle.advance(&mut &[b' '; 1][..], true, now).is_err());
+}

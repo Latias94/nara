@@ -28,7 +28,10 @@ use serde::{
 };
 use thiserror::Error;
 
-use crate::{EditorDocument, EditorError, document::read_editor_source};
+use crate::{
+    EditorDocument, EditorError,
+    document::{DocumentLock, read_editor_source},
+};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::{EditorSession, document::stage_new_file};
 
@@ -446,10 +449,14 @@ impl EditorProject {
 
     fn document_path(&self, path: &AssetPath) -> Result<PathBuf, ProjectError> {
         let root = self.asset_source()?;
-        let mut physical = root.root().to_path_buf();
-        physical.extend(path.as_str().split('/'));
-        let physical = physical.canonicalize()?;
-        within(&physical, root.root())?;
+        let (parent, name) = path
+            .as_str()
+            .rsplit_once('/')
+            .unwrap_or(("", path.as_str()));
+        let parent = root.root().join(parent).canonicalize()?;
+        within(&parent, root.root())?;
+        let physical = parent.join(name);
+        crate::document::check_document_file(&physical)?;
         Ok(physical)
     }
 
@@ -498,6 +505,7 @@ impl EditorProject {
         session: &mut EditorSession,
         destination: &Path,
     ) -> Result<AssetId, ProjectError> {
+        session.poll_gizmo_lease();
         let mut staged_session = session.snapshot_for_background()?;
         let filename = destination
             .file_name()
@@ -619,7 +627,9 @@ impl EditorProject {
         schemas: &[ComponentSchema],
     ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
         self.validate_bitmask_labels(schemas)?;
-        self.load_prefabs_using(scene, |path| SceneDocument::read_with(path, schemas))
+        self.load_prefabs_using(scene, |path| {
+            DocumentLock::acquire(path)?.read_scene(path, schemas)
+        })
     }
 
     fn validate_bitmask_labels(&self, schemas: &[ComponentSchema]) -> Result<(), ProjectError> {
@@ -631,16 +641,14 @@ impl EditorProject {
     fn load_prefabs_using(
         &self,
         scene: &SceneDocument,
-        read: impl Fn(&Path) -> Result<SceneDocument, SceneDocumentError>,
+        read: impl Fn(&Path) -> Result<SceneDocument, EditorError>,
     ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
         let mut pending = prefab_references(scene).collect::<Vec<_>>();
         let mut prefabs = BTreeMap::new();
         while let Some(id) = pending.pop() {
             if let std::collections::btree_map::Entry::Vacant(entry) = prefabs.entry(id) {
                 let path = self.prefab_path(&self.database, id)?;
-                let prefab = read(&path).map_err(|source| {
-                    ProjectError::AuthoredDocument(Box::new(AuthoredDocumentError { path, source }))
-                })?;
+                let prefab = read(&path).map_err(|error| authored_document_error(&path, error))?;
                 pending.extend(prefab_references(&prefab));
                 entry.insert(prefab);
             }
@@ -662,6 +670,9 @@ impl EditorProject {
         if !expected.contains_key(&id) {
             return Err(ProjectError::PrefabChanged(id));
         }
+        let lock = DocumentLock::acquire(&path)?;
+        let baseline = EditorDocument::open_with(&path, schemas)
+            .map_err(|error| authored_document_error(&path, error))?;
         let mut files = BTreeMap::new();
         let mut dependents = BTreeMap::<_, Vec<_>>::new();
         for record in index.records() {
@@ -674,12 +685,12 @@ impl EditorProject {
                 continue;
             };
             let dependent_path = self.indexed_document_path(&index, asset)?;
-            let source = read_editor_source(&dependent_path, schemas).map_err(|source| {
-                ProjectError::AuthoredDocument(Box::new(AuthoredDocumentError {
-                    path: dependent_path.clone(),
-                    source,
-                }))
-            })?;
+            let source = if asset == id {
+                baseline.scene().clone()
+            } else {
+                read_editor_source(&dependent_path, schemas)
+                    .map_err(|error| authored_document_error(&dependent_path, error))?
+            };
             for target in prefab_references(&source) {
                 dependents.entry(target).or_default().push(asset);
             }
@@ -727,7 +738,11 @@ impl EditorProject {
                 }))
             })?;
         }
-        Ok(prefab.write_with(path, schemas)?)
+        lock.replace_document(&path, &baseline, prefab, schemas)
+            .map_err(|error| match error {
+                EditorError::ExternalModification(_) => ProjectError::PrefabChanged(id),
+                error => error.into(),
+            })
     }
 
     fn prefab_path(
@@ -857,6 +872,18 @@ fn plugin_settings<'de, D: Deserializer<'de>>(
 
 fn is_scene_record(path: &AssetPath, record: &AssetRecord) -> bool {
     AssetKind::of(path) == AssetKind::Scene && record.source_kind() == &AssetSourceKind::Scene
+}
+
+fn authored_document_error(path: &Path, error: EditorError) -> ProjectError {
+    match error {
+        EditorError::Scene(source) => {
+            ProjectError::AuthoredDocument(Box::new(AuthoredDocumentError {
+                path: path.to_owned(),
+                source,
+            }))
+        }
+        error => error.into(),
+    }
 }
 
 fn document_at(

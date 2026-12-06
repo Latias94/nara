@@ -6,14 +6,16 @@ use nara_reflect::ComponentValue;
 use nara_scene::authoring::{SceneDocument, prefab::PrefabOverridePath};
 
 use super::{
-    DocumentRevision, EditorCommand, EditorError, EditorGesture, EditorSession,
-    PrefabFieldOverride, ScenePatch, SceneProjection, history::HistoryPair,
+    DocumentRevision, EditorCommand, EditorError, EditorSession, PrefabFieldOverride, ScenePatch,
+    SceneProjection, history::HistoryPair,
 };
-use crate::SelectionState;
+use crate::{SelectionState, spatial_ai::ProposalStore};
 
+mod gestures;
 mod replay;
 #[cfg(any(unix, windows))]
 mod save;
+mod spatial;
 
 /// Workspace-local identity shared by the two history entries of one prefab apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,6 +79,7 @@ pub struct PrefabApplyWorkspace {
     sessions: BTreeMap<DocumentId, EditorSession>,
     sources: BTreeMap<AssetId, DocumentId>,
     pairs: BTreeMap<PairedTransactionId, ApplyTarget>,
+    proposals: ProposalStore,
     #[cfg(any(unix, windows))]
     obligations: BTreeMap<(DocumentId, EntityUuid, PrefabOverridePath), ApplyTarget>,
 }
@@ -88,6 +91,7 @@ impl Default for PrefabApplyWorkspace {
             sessions: BTreeMap::new(),
             sources: BTreeMap::new(),
             pairs: BTreeMap::new(),
+            proposals: ProposalStore::default(),
             #[cfg(any(unix, windows))]
             obligations: BTreeMap::new(),
         }
@@ -100,11 +104,12 @@ impl PrefabApplyWorkspace {
     }
 
     pub fn open_scene(&mut self, mut session: EditorSession) -> Result<DocumentId, EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         let document = self.check_new(&session)?;
         session.document.workspace_managed = true;
         let projections = self.validate(&self.sources, &[(document, &session)], None, true)?;
         self.publish([(document, session)], projections);
+        self.proposals.observe(&self.sessions[&document]);
         Ok(document)
     }
 
@@ -113,7 +118,7 @@ impl PrefabApplyWorkspace {
         asset: AssetId,
         mut session: EditorSession,
     ) -> Result<DocumentId, EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         let document = self.check_new(&session)?;
         if self.sources.contains_key(&asset) {
             return Err(EditorError::PrefabAlreadyOpen(asset));
@@ -124,6 +129,7 @@ impl PrefabApplyWorkspace {
         let projections = self.validate(&sources, &[(document, &session)], None, true)?;
         self.sources = sources;
         self.publish([(document, session)], projections);
+        self.proposals.observe(&self.sessions[&document]);
         Ok(document)
     }
 
@@ -159,6 +165,7 @@ impl PrefabApplyWorkspace {
         &mut self,
         document: DocumentId,
     ) -> Result<&mut SelectionState, EditorError> {
+        self.poll_gizmo_lease()?;
         Ok(self.session_mut(document)?.selection_mut())
     }
 
@@ -167,109 +174,66 @@ impl PrefabApplyWorkspace {
         document: DocumentId,
         command: EditorCommand,
     ) -> Result<bool, EditorError> {
-        self.edit_local(document, |session| session.apply(command))
-    }
-
-    pub fn commit_spatial_proposals(
-        &mut self,
-        batch: &crate::spatial_ai::SpatialProposalBatch,
-    ) -> Result<bool, EditorError> {
-        self.edit_local(batch.document, |session| batch.commit(session))
+        let changed = self.edit_local(document, |session| session.apply(command))?;
+        if changed {
+            self.proposals.invalidate_consumer_conflicts();
+        }
+        Ok(changed)
     }
 
     pub fn undo(&mut self, document: DocumentId) -> Result<bool, EditorError> {
-        self.step_history(document, false)
+        let changed = self.step_history(document, false)?;
+        if changed {
+            self.proposals.invalidate_consumer_conflicts();
+        }
+        Ok(changed)
     }
 
     pub fn redo(&mut self, document: DocumentId) -> Result<bool, EditorError> {
-        self.step_history(document, true)
-    }
-
-    pub fn begin_gesture(&mut self, document: DocumentId) -> Result<EditorGesture, EditorError> {
-        self.require_idle()?;
-        self.session_mut(document)?.begin_gesture()
-    }
-
-    pub fn apply_gesture(
-        &mut self,
-        document: DocumentId,
-        gesture: &EditorGesture,
-        command: EditorCommand,
-    ) -> Result<bool, EditorError> {
-        let mut staged = self.session(document)?.stage_edit();
-        if !staged.apply_gesture(gesture, command)? {
-            return Ok(false);
+        let changed = self.step_history(document, true)?;
+        if changed {
+            self.proposals.invalidate_consumer_conflicts();
         }
-        let projections = self.validate(&self.sources, &[(document, &staged)], None, false)?;
-        self.publish([(document, staged)], projections);
-        Ok(true)
-    }
-
-    pub fn end_gesture(
-        &mut self,
-        document: DocumentId,
-        gesture: &EditorGesture,
-    ) -> Result<bool, EditorError> {
-        let local = self.session(document)?;
-        let mut staged = local.stage_edit();
-        let changed = staged.end_gesture(gesture);
-        if !changed {
-            if local.owns_gesture(gesture) {
-                self.sessions.insert(document, staged);
-            }
-            return Ok(false);
-        }
-        self.check_pair_insertion(&[local])?;
-        let projections = self.validate(&self.sources, &[(document, &staged)], None, true)?;
-        self.publish([(document, staged)], projections);
-        Ok(true)
-    }
-
-    pub fn cancel_gesture(
-        &mut self,
-        document: DocumentId,
-        gesture: &EditorGesture,
-    ) -> Result<bool, EditorError> {
-        let mut staged = self.session(document)?.stage_edit();
-        if !staged.cancel_gesture(gesture) {
-            return Ok(false);
-        }
-        let projections = self.validate(&self.sources, &[(document, &staged)], None, true)?;
-        self.publish([(document, staged)], projections);
-        Ok(true)
+        Ok(changed)
     }
 
     #[cfg(any(unix, windows))]
     pub fn reload_document(&mut self, document: DocumentId) -> Result<bool, EditorError> {
-        self.require_idle()?;
+        self.reload_disk(document, false)
+    }
+
+    /// Explicitly adopts the disk version as an Undo step, subject to paired history admission.
+    #[cfg(any(unix, windows))]
+    pub fn accept_disk_version(&mut self, document: DocumentId) -> Result<bool, EditorError> {
+        self.reload_disk(document, true)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn reload_disk(
+        &mut self,
+        document: DocumentId,
+        accept_disk: bool,
+    ) -> Result<bool, EditorError> {
+        self.require_idle_for_edit()?;
         let local = self.session(document)?;
         let path = local.document.path().ok_or(EditorError::NoPath)?;
-        let disk = super::EditorDocument::open_for_reload(
-            path.to_owned(),
-            local.registry.catalog().components(),
-        )?;
-        if disk.scene.id != document {
-            return Err(EditorError::ReloadedDocumentId);
-        }
-        let mut staged = local.stage_edit();
-        let changed = disk.baseline_hash != local.document.baseline_hash;
-        if !changed {
+        let lock = super::disk::DocumentLock::acquire(path)?;
+        let disk = lock.read(path, local.registry.catalog().components())?;
+        let reload = local.plan_disk_reload(disk, accept_disk)?;
+        let Some(disk_scene) = reload.scene() else {
             return Ok(false);
-        }
-        self.validate_saved_reload(document, &disk.scene)?;
-        let authored_changed = !local.is_dirty() && disk.scene != local.document.scene;
+        };
+        self.validate_saved_reload(document, disk_scene)?;
+        let mut staged = local.stage_edit();
+        let authored_changed = *disk_scene != local.document.scene;
         if authored_changed {
             self.check_has_no_pair(document)?;
-            staged.history.rebase_redo(&disk.scene);
-            staged
-                .history
-                .insert_before_redo(ScenePatch::between(&local.document.scene, &disk.scene));
-            staged.document.scene = disk.scene;
-            staged.saved_revision = Some(staged.history.revision());
+            staged.history = local.disk_history(disk_scene);
+            staged.document.scene.clone_from(disk_scene);
             staged.advance_revision();
         }
-        staged.document.baseline_hash = disk.baseline_hash;
-        staged.document.saved_scene = disk.saved_scene;
+        staged.saved_revision = Some(staged.history.revision());
+        reload.publish(&mut staged.document);
         let projections = self.validate(
             &self.sources,
             &[(document, &staged)],
@@ -283,7 +247,7 @@ impl PrefabApplyWorkspace {
 
     /// Closes an unpaired tab. A closed prefab reverts to its saved definition in consumers.
     pub fn close_document(&mut self, document: DocumentId) -> Result<(), EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         self.check_has_no_pair(document)?;
         #[cfg(any(unix, windows))]
         if self
@@ -295,6 +259,7 @@ impl PrefabApplyWorkspace {
         }
         let projections = self.validate(&self.sources, &[], Some(document), true)?;
         self.sessions.remove(&document);
+        self.proposals.close_document(document);
         self.sources.retain(|_, id| *id != document);
         self.publish([], projections);
         Ok(())
@@ -378,7 +343,7 @@ impl PrefabApplyWorkspace {
             return Err(EditorError::StalePrefabApplyPlan);
         }
         let ApplyTarget { scene, source, .. } = plan.target;
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         self.check_pair_insertion(&[self.session(source)?, self.session(scene)?])?;
         let prepared = self.session(scene)?.prepare_override(&plan.edit)?;
         if prepared.upstream != plan.source_after || prepared.scene != plan.scene_after {
@@ -469,7 +434,16 @@ impl PrefabApplyWorkspace {
         document: DocumentId,
         edit: impl FnOnce(&mut EditorSession) -> Result<bool, EditorError>,
     ) -> Result<bool, EditorError> {
-        self.require_idle()?;
+        self.edit_local_validated(document, edit, |_, _| Ok(()))
+    }
+
+    fn edit_local_validated(
+        &mut self,
+        document: DocumentId,
+        edit: impl FnOnce(&mut EditorSession) -> Result<bool, EditorError>,
+        validate_consumers: impl FnOnce(&Self, &Projections) -> Result<(), EditorError>,
+    ) -> Result<bool, EditorError> {
+        self.require_idle_for_edit()?;
         let local = self.session(document)?;
         let is_source = self.sources.values().any(|id| *id == document);
         if !is_source && local.history.pairs_discarded_by_push().next().is_none() {
@@ -499,11 +473,13 @@ impl PrefabApplyWorkspace {
         } else {
             BTreeMap::new()
         };
+        validate_consumers(self, &projections)?;
         self.publish([(document, staged)], projections);
         Ok(true)
     }
 
     fn step_history(&mut self, document: DocumentId, forward: bool) -> Result<bool, EditorError> {
+        self.poll_gizmo_lease()?;
         let local = self.session(document)?;
         local.require_idle()?;
         let Some(index) = local.history_index(forward) else {
@@ -575,6 +551,7 @@ impl PrefabApplyWorkspace {
                 session.prune_selection();
             }
         }
+        self.proposals.invalidate_consumer_conflicts();
     }
 
     fn prune_records(&mut self) {
@@ -592,7 +569,7 @@ impl PrefabApplyWorkspace {
     fn check_baselines(&self) -> Result<(), EditorError> {
         #[cfg(any(unix, windows))]
         for session in self.sessions.values() {
-            save::check_baseline(session)?;
+            session.document.check_baseline()?;
         }
         Ok(())
     }
