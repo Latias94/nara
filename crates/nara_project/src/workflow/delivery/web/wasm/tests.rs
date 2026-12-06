@@ -1,12 +1,45 @@
 use std::process::Command;
 
 use super::*;
+use crate::play::{BuildRequest, ProjectTrust, build_interruptible_in_profile};
 
 const WASM: &[u8] = b"\0asm\x01\0\0\0";
 
 #[test]
-fn optimizer_receives_the_wasm_paths_size_flag_and_feature_flags_in_order() {
+fn cargo_config_override_controls_wasm_opt_arguments() {
     let root = tempfile::tempdir().unwrap();
+    let project = root.path().canonicalize().unwrap();
+    fs::create_dir(project.join(".cargo")).unwrap();
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = 'wasm-opt-profile-fixture'\nversion = '0.1.0'\n\n[workspace]\n\n\
+         [[bin]]\nname = 'wasm-opt-profile-fixture'\npath = 'main.rs'\n\n\
+         [profile.wasm-release]\ninherits = 'release'\nopt-level = 's'\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join(".cargo/config.toml"),
+        "[profile.wasm-release]\nopt-level = 'z'\n",
+    )
+    .unwrap();
+    fs::write(project.join("main.rs"), "fn main() {}\n").unwrap();
+    let package = "wasm-opt-profile-fixture";
+    let request = BuildRequest::new(&project, package, package);
+    let mut output = Vec::new();
+    let profile = super::super::build_profile(&request, &mut || false, &mut |event| {
+        output.push(event);
+    })
+    .unwrap();
+    let artifact = build_interruptible_in_profile(
+        &request,
+        profile,
+        &[],
+        ProjectTrust::Trusted,
+        || false,
+        |event| output.push(event),
+    )
+    .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+
     let wasm = root.path().join(GAME_WASM);
     let source = root.path().join("mock.rs");
     let mock = root
@@ -52,15 +85,11 @@ fn main() {
     let resolved = find_optimizer(Some(mock.into_os_string()))
         .unwrap()
         .unwrap();
-    let manifest =
-        toml::from_str("[profile.wasm-release]\ninherits = 'release'\nopt-level = 'z'\n").unwrap();
-    let profile = super::super::WebBuildProfile::from_manifest(&manifest, None);
-    let mut output = Vec::new();
     optimize(
         root.path(),
         &wasm,
         &resolved,
-        profile.size_flag,
+        artifact.opt_level.as_deref(),
         &mut || false,
         &mut |event| {
             output.push(event);

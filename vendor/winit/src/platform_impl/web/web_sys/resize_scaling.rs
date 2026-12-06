@@ -22,7 +22,7 @@ pub struct ResizeScaleHandle(Rc<ResizeScaleInternal>);
 impl ResizeScaleHandle {
     pub(crate) fn new<S, R>(
         window: Window,
-        document: Document,
+        _document: Document,
         canvas: HtmlCanvasElement,
         style: Style,
         scale_handler: S,
@@ -32,14 +32,7 @@ impl ResizeScaleHandle {
         S: 'static + Fn(PhysicalSize<u32>, f64),
         R: 'static + Fn(PhysicalSize<u32>),
     {
-        Self(ResizeScaleInternal::new(
-            window,
-            document,
-            canvas,
-            style,
-            scale_handler,
-            resize_handler,
-        ))
+        Self(ResizeScaleInternal::new(window, canvas, style, scale_handler, resize_handler))
     }
 
     pub(crate) fn notify_resize(&self) {
@@ -51,7 +44,6 @@ impl ResizeScaleHandle {
 /// changes of the `devicePixelRatio`.
 struct ResizeScaleInternal {
     window: Window,
-    document: Document,
     canvas: HtmlCanvasElement,
     style: Style,
     mql: RefCell<MediaQueryListHandle>,
@@ -67,7 +59,6 @@ struct ResizeScaleInternal {
 impl ResizeScaleInternal {
     fn new<S, R>(
         window: Window,
-        document: Document,
         canvas: HtmlCanvasElement,
         style: Style,
         scale_handler: S,
@@ -115,7 +106,6 @@ impl ResizeScaleInternal {
 
             Self {
                 window,
-                document,
                 canvas,
                 style,
                 mql: RefCell::new(mql),
@@ -163,7 +153,7 @@ impl ResizeScaleInternal {
     }
 
     fn notify(&self) {
-        if !self.document.contains(Some(&self.canvas)) || self.style.get("display") == "none" {
+        if !self.canvas.is_connected() || self.style.get("display") == "none" {
             let size = PhysicalSize::new(0, 0);
 
             if self.notify_scale.replace(false) {
@@ -194,7 +184,7 @@ impl ResizeScaleInternal {
                 .and_then(|rects| Reflect::get(&rects, &JsValue::from_str("length")))
                 .ok()
                 .and_then(|length| length.as_f64())
-                .is_none_or(|length| length > 0.);
+                .map_or(true, |length| length > 0.);
         let mut size = if has_layout_box {
             LogicalSize::new(
                 backend::style_size_property(&self.style, "width"),

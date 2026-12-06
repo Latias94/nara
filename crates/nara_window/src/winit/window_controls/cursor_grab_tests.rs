@@ -116,6 +116,33 @@ fn denied_grab_leaves_the_waiting_runtime_unlocked() {
 }
 
 #[test]
+fn fresh_pointer_lock_requests_wait_for_the_pending_unlock() {
+    let mut lock = crate::winit::pointer_lock::PointerLockState::default();
+    let old = lock.request(false).unwrap();
+    assert_eq!(lock.lock_changed(true, None), (None, false));
+    lock.release();
+    assert!(lock.begin_unlock(true));
+    lock.unlock_failed();
+    assert!(lock.begin_unlock(true));
+    assert!(!lock.begin_unlock(true));
+
+    assert_eq!(lock.request(true), None);
+    assert_eq!(lock.request(false), None);
+    assert_eq!(lock.lock_changed(false, None), (None, true));
+    let fresh = lock.request(false).unwrap();
+    assert_ne!(fresh, old);
+    assert_eq!(lock.settled(old, true), None);
+    assert_eq!(lock.pending(), Some(fresh));
+    assert_eq!(lock.lock_changed(true, None), (None, false));
+
+    lock.release();
+    assert!(lock.begin_unlock(true));
+    assert_eq!(lock.request(true), None);
+    lock.release();
+    assert_eq!(lock.lock_changed(false, None), (None, false));
+}
+
+#[test]
 fn failed_mode_change_clears_prior_grab_only_after_an_accepted_release() {
     for release_accepted in [true, false] {
         let (mut app, entity) = window_with_grab_request();

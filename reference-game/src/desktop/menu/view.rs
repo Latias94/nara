@@ -132,6 +132,13 @@ impl View {
         })
     }
 
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(super) fn sync_title_unlock(&self, world: &mut World, unlocked: bool) {
+        if let Some(mut document) = world.non_send_mut::<Ui>().document_mut(self.id) {
+            set(document.data_mut(), UNLOCKED_PATH, UiValue::Bool(unlocked));
+        }
+    }
+
     pub(super) fn sync(
         &self,
         world: &mut World,

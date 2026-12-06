@@ -51,6 +51,7 @@ struct Output {
     sink: Option<WorkletSink>,
     context: Option<Context>,
     hooks: Option<Hooks>,
+    audio_session: Option<AudioSession>,
     document: Document,
     performance: Performance,
     startup_error: Arc<OnceLock<String>>,
@@ -88,7 +89,7 @@ impl Backend for WebAudioBackend {
         let performance = window
             .performance()
             .ok_or("WebAudio requires a monotonic clock")?;
-        request_playback_audio_session(&window);
+        let audio_session = AudioSession::playback(&window);
         let initial = Context::new(None)?;
         let rate = initial.audio.sample_rate().round();
         if !(1.0..=f64::from(u32::MAX)).contains(&f64::from(rate)) {
@@ -110,6 +111,7 @@ impl Backend for WebAudioBackend {
                     sink: None,
                     context: None,
                     hooks: None,
+                    audio_session,
                     document,
                     performance,
                     startup_error: Arc::clone(&startup_error),
@@ -125,7 +127,13 @@ impl Backend for WebAudioBackend {
     fn start(&mut self, renderer: Renderer) -> Result<(), Self::Error> {
         let initial =
             Option::take(&mut self.initial).ok_or("WebAudio output is already started")?;
-        let hooks = Hooks::install(&self.output)?;
+        let hooks = match Hooks::install(&self.output) {
+            Ok(hooks) => hooks,
+            Err(error) => {
+                self.output.borrow_mut().shutdown(&self.output);
+                return Err(error);
+            }
+        };
         let mut output = self.output.borrow_mut();
         output.renderer = Some(renderer);
         let epoch = output.lifecycle.epoch();
@@ -358,6 +366,7 @@ impl Output {
         if let Some(close) = self.lifecycle.shutdown() {
             self.run_command(owner, close);
         }
+        self.audio_session = None;
     }
 
     fn returned(&mut self, owner: &Owner, epoch: AudioEpoch, event: MessageEvent) {
@@ -681,16 +690,34 @@ fn with_output(weak: &Weak<RefCell<Output>>, callback: impl FnOnce(&mut Output, 
     }
 }
 
-fn request_playback_audio_session(window: &Window) {
-    if let Some(navigator) = property(window.as_ref(), "navigator")
-        && let Some(session) = property(&navigator, "audioSession")
-        && session.is_object()
-    {
-        let _ = Reflect::set(
-            &session,
-            &JsValue::from_str("type"),
-            &JsValue::from_str("playback"),
-        );
+struct AudioSession {
+    session: JsValue,
+    previous_type: JsValue,
+}
+
+impl AudioSession {
+    fn playback(window: &Window) -> Option<Self> {
+        let navigator = property(window.as_ref(), "navigator")?;
+        let session = property(&navigator, "audioSession").filter(JsValue::is_object)?;
+        let key = JsValue::from_str("type");
+        let previous_type = Reflect::get(&session, &key).ok()?;
+        let playback = JsValue::from_str("playback");
+        if previous_type == playback || !Reflect::set(&session, &key, &playback).ok()? {
+            return None;
+        }
+        Some(Self {
+            session,
+            previous_type,
+        })
+    }
+}
+
+impl Drop for AudioSession {
+    fn drop(&mut self) {
+        let key = JsValue::from_str("type");
+        if Reflect::get(&self.session, &key).is_ok_and(|current| current == "playback") {
+            let _ = Reflect::set(&self.session, &key, &self.previous_type);
+        }
     }
 }
 

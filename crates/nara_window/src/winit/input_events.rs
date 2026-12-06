@@ -235,12 +235,7 @@ impl WinitApp {
         #[cfg(target_arch = "wasm32")]
         input.browser_capture.set(None);
         if mouse_cancelled {
-            self.submit_input(
-                id,
-                InputEdgeKind::PointerCaptureLost {
-                    pointer: InputPointerId::PRIMARY,
-                },
-            )?;
+            self.submit_mouse_capture_lost(id)?;
         }
         let cancelled = mouse_cancelled || !touches.is_empty();
         for touch in touches.into_values() {
@@ -255,6 +250,34 @@ impl WinitApp {
             )?;
         }
         Ok(cancelled)
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(super) fn cancel_pointer_lock_capture(
+        &mut self,
+        id: WindowId,
+        token: PointerCaptureToken,
+    ) -> Result<(), AppRunError> {
+        let input = self.window_input_state(id);
+        if input.lifecycle.release_capture(token) {
+            // The browser can deliver this button's next release outside the canvas.
+            // A fresh press can start a new capture as soon as it arrives.
+            input.mouse = None;
+            #[cfg(target_arch = "wasm32")]
+            input.browser_capture.set(None);
+            self.submit_mouse_capture_lost(id)?;
+        }
+        Ok(())
+    }
+
+    fn submit_mouse_capture_lost(&mut self, id: WindowId) -> Result<(), AppRunError> {
+        self.submit_input(
+            id,
+            InputEdgeKind::PointerCaptureLost {
+                pointer: InputPointerId::PRIMARY,
+            },
+        )?;
+        Ok(())
     }
 
     pub(super) fn sync_ime_client(

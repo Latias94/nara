@@ -84,6 +84,39 @@ fn title_sector_picker_keeps_its_bounds_clicks_and_unlock_rule() {
 }
 
 #[test]
+fn recovered_campaign_unlocks_continue_on_the_mounted_title() {
+    use crate::{
+        campaign::Campaign,
+        desktop::menu::{MenuFlow, sync_title_progress},
+    };
+
+    let mut world = World::new();
+    world.insert_non_send(Ui::default());
+    world.init_resource::<Campaign>();
+    let title = View::mount(&mut world, Page::Title, &Settings::default(), false, 0, "").unwrap();
+    let id = title.id();
+    let mut flow = MenuFlow::new();
+    flow.view = Some(title);
+    world.insert_resource(flow);
+    let continue_disabled = |world: &mut World| {
+        let mut ui = world.non_send_mut::<Ui>();
+        let mut document = ui.document_mut(id).unwrap();
+        prepare(&mut document);
+        document
+            .tree()
+            .pseudo_state(node(&document, "continue"))
+            .contains(PseudoState::DISABLED)
+    };
+    assert!(continue_disabled(&mut world));
+
+    world.resource_mut::<Campaign>().progress.sector_one_best_ms = Some(3_175);
+    sync_title_progress(&mut world);
+
+    assert_eq!(world.resource::<MenuFlow>().ui_id(), Some(id));
+    assert!(!continue_disabled(&mut world));
+}
+
+#[test]
 fn menu_confirmation_and_cancel_emit_the_page_actions() {
     for (page, event, action) in [
         (

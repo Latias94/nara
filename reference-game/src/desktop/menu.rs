@@ -365,6 +365,20 @@ pub(super) fn install(world: &mut World) -> SystemResult {
     Ok(())
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(super) fn sync_title_progress(world: &mut World) {
+    let unlocked = world.resource::<Campaign>().latest_unlocked() == Sector::Two;
+    if world.contains_resource::<MenuFlow>() {
+        world.resource_scope(|world, flow: Mut<MenuFlow>| {
+            if flow.screen == Screen::Title
+                && let Some(view) = &flow.view
+            {
+                view.sync_title_unlock(world, unlocked);
+            }
+        });
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MenuReaders {
     actions: MessageCursor<UiActionEvent>,

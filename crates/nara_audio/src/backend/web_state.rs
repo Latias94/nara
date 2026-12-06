@@ -142,12 +142,13 @@ impl AudioLifecycle {
         }
         self.context = context;
         self.started |= context == ContextState::Running;
-        match self.playback {
-            Playback::Idle => self.reset_probe(),
-            Playback::VerifyProgress { .. } if context == ContextState::Running => {
-                self.reset_progress_baseline(now, consumed_frames);
-            }
-            _ => {}
+        if context == ContextState::Running
+            && matches!(
+                self.playback,
+                Playback::Idle | Playback::GestureResume { .. } | Playback::VerifyProgress { .. }
+            )
+        {
+            self.reset_progress_baseline(now, consumed_frames);
         }
     }
 
@@ -200,7 +201,16 @@ impl AudioLifecycle {
                 self.suspend_for_probe(now)
             }
             ContextState::Suspended | ContextState::Interrupted => {
-                self.reset_probe();
+                if self.ready && self.started {
+                    let (_, stalled) = self.sample_progress(now, consumed_frames, in_flight);
+                    if stalled {
+                        return Some(GestureAction::Command(if after_probe {
+                            self.retire(now)
+                        } else {
+                            self.suspend_for_probe(now)
+                        }));
+                    }
+                }
                 self.playback = Playback::GestureResume {
                     since: Some(now),
                     after_probe,
@@ -258,6 +268,11 @@ impl AudioLifecycle {
         }
         if !visible {
             self.reset_probe();
+        } else if self.ready
+            && self.started
+            && matches!(self.playback, Playback::GestureResume { .. })
+        {
+            self.sample_progress(now, consumed_frames, in_flight);
         }
         match &mut self.playback {
             Playback::GestureResume { since, .. }
@@ -358,7 +373,9 @@ impl AudioLifecycle {
                     self.playback = Playback::VerifyProgress {
                         after_probe: *after_probe,
                     };
-                    self.reset_progress_baseline(now, consumed_frames);
+                    if self.probe.is_none() {
+                        self.reset_progress_baseline(now, consumed_frames);
+                    }
                 } else {
                     self.playback = Playback::Idle;
                 }

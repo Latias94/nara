@@ -245,6 +245,27 @@ jobs:
           --features nara/asset-cooked,nara/physics-2d,nara/scene-cook
           --features nara/debug-hud,nara_render_2d/material-authoring,nara_render_2d/shader-wesl
           --no-tests fail --no-fail-fast --test-threads 1
+      - name: Test world UI in split-screen and RTT on software Vulkan
+        if: matrix.suite == 'render'
+        env:
+          WGPU_BACKEND: vulkan
+          NARA_WGPU_FORCE_FALLBACK: "1"
+        run: >-
+          cargo nextest run --locked -p nara_ui --features wgpu --lib --run-ignored only
+          -E 'test(split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources)'
+          --no-tests fail --test-threads 1
+      - name: Test cooked LOD rendering and picking on software Vulkan
+        if: matrix.suite == 'render'
+        env:
+          WGPU_BACKEND: vulkan
+          NARA_WGPU_FORCE_FALLBACK: "1"
+        run: |
+          for test in cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view \
+                      presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks; do
+            cargo nextest run --locked -p nara --test builtin_schema_round_trip \
+              --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio \
+              --run-ignored only -E "test(=$test)" --no-tests fail --test-threads 1
+          done
       - name: Cook and verify mixed 2D and 3D rendering on software Vulkan
         if: matrix.suite == 'render'
         env:
@@ -402,6 +423,19 @@ jobs:
           cargo install --locked --version 0.2.130 wasm-bindgen-cli
           cargo install --locked --version 0.8.0 twiggy
           wasm-opt --version
+      - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        if: matrix.project == 'reference-game'
+        with:
+          tool: nextest@0.9.138
+          fallback: none
+      - name: Compare Wasm and host physics replays
+        if: matrix.project == 'reference-game'
+        env:
+          NARA_REQUIRE_WASM_REPLAY: "1"
+        run: |
+          node --version
+          cargo nextest run --locked -p nara_project --features baozi-importer \
+            -E 'test(trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host)' --no-tests fail
       - name: Export with wasm-opt and report the largest Wasm items
         shell: bash
         env:
