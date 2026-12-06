@@ -4,12 +4,10 @@ use std::{error::Error, f32::consts::TAU, sync::Arc};
 
 use nara::{
     asset::model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode, ShadingModel3d},
-    core::Mat4,
-    ecs::{With, Without},
+    ecs::{IntoScheduleConfigs, With, Without, bevy_ecs::error::Result as SystemResult},
     prelude::*,
     render_core::{
-        Extent2d, PostProcessMode, RenderImage2d, RenderImagePacket, RenderTarget, ViewDimension,
-        graph::PassId,
+        Extent2d, RenderImage2d, RenderImagePacket, RenderTarget, ViewDimension, graph::PassId,
     },
     render_wgpu::{
         Bloom2d, Fxaa, PostProcess2d, PostProcessStage, RenderPassRegistry, SelectionOutline,
@@ -24,7 +22,7 @@ use nara::{
         },
     },
     ui::{
-        FontFace, Ui, UiDocument, UiSurfaceMode, UiValue,
+        Ui, UiDocument, UiSurfaceMode, UiValue, WorldUiMount,
         binding::{UiBindable, UiBindingAppExt},
         parse_blueprint,
     },
@@ -32,24 +30,27 @@ use nara::{
 
 use crate::{
     custom_pipeline::ToonCustomPipeline,
-    extensions::{
-        ForcefieldRingFeature, FoundryConfig, ReactorMaterialParams, ScannerBeamFeature,
-        TacticalEdgePostProcess, build_reactor_material,
+    exhibits::{
+        REACTOR_CENTER, ReactorCore, spawn_lod_beacons, spawn_material_exhibits,
+        stock_surface as mat_pbr,
     },
+    extensions::{
+        ForcefieldRingFeature, FoundryConfig, ScannerBeamFeature, TacticalEdgePostProcess,
+    },
+    materials::{AnimatedDisplay, FoundryMaterials},
+    prewarm::{FoundryPrewarm, PsoCounts},
 };
 
 pub const CLUSTER_POINT_LIGHT_COUNT: usize = 122;
-pub const RTT_WIDTH: u32 = 512;
-pub const RTT_HEIGHT: u32 = 288;
+pub const RTT_WIDTH: u32 = 960;
+pub const RTT_HEIGHT: u32 = 540;
+const DISPLAY_LAYER: RenderLayers = RenderLayers::layer(1);
 
 #[derive(Component)]
 pub struct MainCamera;
 
 #[derive(Component)]
 pub struct SecurityCamera;
-
-#[derive(Component)]
-pub struct ReactorCore;
 
 #[derive(Component)]
 pub struct ReactorCradle;
@@ -112,23 +113,20 @@ impl UiBindable for FoundryHudState {
 
 pub struct FoundryHandles {
     pub rtt_packet: RenderImagePacket,
+    pub prewarm: Option<FoundryPrewarm>,
 }
 
-fn mat_pbr(
-    base_color: Color,
-    metallic: f32,
-    roughness: f32,
-    emissive: Vec3,
-) -> Result<StandardMaterial, Box<dyn Error>> {
-    Ok(StandardMaterial(Arc::new(Material3dAsset::new(
-        Material3dDescriptor {
-            base_color,
-            metallic,
-            roughness,
-            emissive,
-            ..Default::default()
-        },
-    )?)))
+impl FoundryHudState {
+    pub fn report_prewarm(&mut self, counts: PsoCounts) {
+        self.stats = format!(
+            "PSO compiled {}  |  Cache hits {}",
+            counts.compiled, counts.cache_hits
+        );
+        self.core_status = format!(
+            "PSO {} COMPILED / {} HITS",
+            counts.compiled, counts.cache_hits
+        );
+    }
 }
 
 fn make_environment_cubemap(warm: bool) -> Result<EnvironmentMap, Box<dyn Error>> {
@@ -172,6 +170,14 @@ fn look_at_transform(eye: Vec3, target: Vec3) -> Transform3d {
     }
 }
 
+fn security_camera_transform(t: f32) -> Transform3d {
+    let sway = (t * 0.56).sin();
+    look_at_transform(
+        Vec3::new(6.20 + sway * 0.11, 3.22 + sway * 0.05, 6.18),
+        Vec3::new(1.70, 1.37, -0.44),
+    )
+}
+
 /// Installs the L1–L3 extensions (or replaces `ViewDimension::ThreeD` with the L4 custom
 /// `ToonCustomPipeline`), builds the Neon Foundry scene, and mounts both 2D and 3D Fret UI.
 pub fn setup_foundry(
@@ -183,10 +189,15 @@ pub fn setup_foundry(
     let rtt_packet = RenderImagePacket::new(
         RenderImage2d::allocate_handle()?,
         Extent2d::new(RTT_WIDTH, RTT_HEIGHT).expect("non-empty RTT extent"),
-    )?
-    .with_post_process_mode(PostProcessMode::Disabled);
+    )?;
 
-    app.insert_resource(FoundryConfig::new(custom_pipeline))?
+    let config = FoundryConfig::new(custom_pipeline);
+    let time = config.time_seconds;
+    let (materials, mut prewarm) = (!custom_pipeline)
+        .then(FoundryMaterials::new)
+        .transpose()?
+        .unzip();
+    app.insert_resource(config)?
         .insert_resource(HdrSettings {
             tone_mapping: ToneMapping::AgX,
             bloom: BloomMode::MipChain,
@@ -194,7 +205,7 @@ pub fn setup_foundry(
         .insert_resource(PostProcess2d {
             bloom: Some(Bloom2d {
                 threshold: 1.05,
-                intensity: 0.42,
+                intensity: 0.31,
                 radius: 8.0,
             }),
             ..Default::default()
@@ -212,7 +223,10 @@ pub fn setup_foundry(
         if custom_pipeline {
             registry.remove_view_pass(ViewDimension::ThreeD);
             registry.register_view_pass(ViewDimension::ThreeD, ToonCustomPipeline::default())?;
-        } else if let Some(pass3d) = registry.view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD) {
+        } else {
+            let pass3d = registry
+                .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+                .ok_or("missing stock 3D view pass")?;
             pass3d.register_feature(
                 RenderFeature3dStage::AfterOpaque,
                 ForcefieldRingFeature::default(),
@@ -221,6 +235,9 @@ pub fn setup_foundry(
                 RenderFeature3dStage::AfterTransparent,
                 ScannerBeamFeature::default(),
             );
+            if interactive && let Some(inventory) = prewarm.take() {
+                inventory.queue_for_window(pass3d)?;
+            }
         }
 
         // L2 custom depth+normal edge pass (runs before tone mapping on the main target only).
@@ -235,7 +252,7 @@ pub fn setup_foundry(
                 PassId("foundry.selection_outline"),
                 PostProcessStage::AfterToneMapping,
                 SelectionOutline::from_view_mask(
-                    Color::rgba(1.0, 0.78, 0.18, 0.92),
+                    Color::rgba(0.35, 0.91, 1.0, 0.54),
                     Outline3d::MASK_LABEL,
                 ),
             )?;
@@ -243,7 +260,7 @@ pub fn setup_foundry(
         registry.register_post_process(
             PassId("foundry.fxaa"),
             PostProcessStage::AfterToneMapping,
-            Fxaa::default().with_target_filter(move |frame| frame.logical_target() == main_target),
+            Fxaa::default(),
         )?;
         registry.register_post_process(
             PassId("foundry.vignette"),
@@ -260,30 +277,29 @@ pub fn setup_foundry(
     let pillar_mesh = geometry::cuboid(Vec3::new(0.85, 7.6, 0.85))?;
     let trim_mesh = geometry::cuboid(Vec3::new(0.14, 6.2, 0.92))?;
     let beam_mesh = geometry::cuboid(Vec3::new(18.0, 0.48, 0.65))?;
-    let pedestal_mesh = geometry::cylinder(1.55, 0.55, 32)?;
-    let reactor_sphere = geometry::sphere(0.95, 48, 32)?;
-    let reactor_torus = geometry::torus(1.38, 0.11, 48, 16)?;
+    let pedestal_mesh = geometry::cylinder(1.65, 0.50, 12)?;
+    let reactor_torus = geometry::torus(1.35, 0.065, 64, 16)?;
     let gallery_sphere = geometry::sphere(0.46, 36, 24)?;
     let gallery_base = geometry::cylinder(0.56, 0.35, 24)?;
-    let screen_quad = geometry::quad(Vec2::new(3.5, 2.0))?;
-    let screen_bezel = geometry::cuboid(Vec3::new(3.75, 2.25, 0.18))?;
+    let screen_quad = geometry::quad(Vec2::new(3.84, 2.16))?;
+    let screen_bezel = geometry::cuboid(Vec3::new(4.08, 2.38, 0.22))?;
     let drone_mesh = geometry::icosphere(0.16, 2)?;
-    let translucent_shield = geometry::cylinder(1.82, 0.75, 40)?;
+    let translucent_shield = geometry::cylinder(1.58, 0.32, 48)?;
 
-    let floor_mat = mat_pbr(Color::rgb(0.10, 0.12, 0.16), 0.62, 0.34, Vec3::ZERO)?;
-    let wall_mat = mat_pbr(Color::rgb(0.08, 0.10, 0.14), 0.35, 0.55, Vec3::ZERO)?;
-    let pillar_mat = mat_pbr(Color::rgb(0.14, 0.17, 0.22), 0.72, 0.30, Vec3::ZERO)?;
+    let floor_mat = mat_pbr(Color::rgb(0.060, 0.082, 0.112), 0.40, 0.57, Vec3::ZERO)?;
+    let wall_mat = mat_pbr(Color::rgb(0.035, 0.046, 0.071), 0.32, 0.71, Vec3::ZERO)?;
+    let pillar_mat = mat_pbr(Color::rgb(0.11, 0.15, 0.205), 0.56, 0.34, Vec3::ZERO)?;
     let cyan_trim_mat = mat_pbr(
         Color::rgb(0.15, 0.85, 1.0),
         0.1,
         0.2,
-        Vec3::new(0.35, 2.2, 3.0),
+        Vec3::new(0.058, 0.62, 1.02),
     )?;
     let amber_trim_mat = mat_pbr(
         Color::rgb(1.0, 0.65, 0.18),
         0.1,
         0.2,
-        Vec3::new(2.8, 1.25, 0.22),
+        Vec3::new(1.16, 0.49, 0.082),
     )?;
     let pedestal_mat = mat_pbr(Color::rgb(0.16, 0.20, 0.26), 0.80, 0.22, Vec3::ZERO)?;
     let bezel_mat = mat_pbr(Color::rgb(0.12, 0.14, 0.18), 0.85, 0.24, Vec3::ZERO)?;
@@ -302,24 +318,6 @@ pub fn setup_foundry(
         double_sided: true,
         ..Default::default()
     })?));
-
-    // L1 custom WESL reactor material (multi-module WESL + typed uniform parameters).
-    let reactor_params = ReactorMaterialParams {
-        time: 1.25,
-        pulse_color: Vec3::new(0.16, 0.92, 1.35),
-        scan_density: 11.0,
-    };
-    let reactor_custom_mat = build_reactor_material(&reactor_params)?;
-    let reactor_base_mat = mat_pbr(
-        Color::rgb(0.14, 0.36, 0.52),
-        0.78,
-        0.18,
-        if custom_pipeline {
-            Vec3::new(0.25, 1.25, 1.75)
-        } else {
-            Vec3::ZERO
-        },
-    )?;
 
     // Showcase material gallery (clearcoat car paint, velvet sheen, chrome, brushed copper).
     let gallery_materials = [
@@ -350,20 +348,21 @@ pub fn setup_foundry(
 
     // Main camera (framed architectural perspective).
     let main_cam_transform =
-        look_at_transform(Vec3::new(0.0, 4.15, 10.6), Vec3::new(0.4, 2.0, -0.5));
+        look_at_transform(Vec3::new(0.0, 4.27, 11.35), Vec3::new(0.04, 2.11, -0.38));
     let mut main_cam = world.spawn((
         Name::new("FoundryMainCamera"),
         MainCamera,
         Camera3d {
             target: main_target,
             projection: Projection3d::Perspective {
-                fov_y: 47.0_f32.to_radians(),
+                fov_y: 43.0_f32.to_radians(),
                 near: 0.1,
                 far: None,
             },
             msaa: MsaaSamples::X4,
             ..Default::default()
         },
+        RenderLayers::DEFAULT.union(DISPLAY_LAYER),
         main_cam_transform,
         Skybox {
             color: Color::rgb(0.02, 0.03, 0.05),
@@ -380,7 +379,7 @@ pub fn setup_foundry(
             intensity: 1.0,
         },
         Fog3d {
-            mode: FogMode3d::Exponential { density: 0.024 },
+            mode: FogMode3d::Exponential { density: 0.012 },
             color: Color::rgb(0.03, 0.055, 0.095),
             base_height: 0.5,
             height_falloff: 0.35,
@@ -399,14 +398,14 @@ pub fn setup_foundry(
             Camera3d {
                 target: RenderTarget::Image(rtt_packet.image()),
                 projection: Projection3d::Perspective {
-                    fov_y: 54.0_f32.to_radians(),
+                    fov_y: 61.0_f32.to_radians(),
                     near: 0.1,
                     far: None,
                 },
                 msaa: MsaaSamples::Off,
                 ..Default::default()
             },
-            look_at_transform(Vec3::new(1.85, 3.6, -1.55), Vec3::new(-1.1, 1.6, 1.5)),
+            security_camera_transform(time),
             cool_env.clone(),
         ));
     }
@@ -421,9 +420,18 @@ pub fn setup_foundry(
     world.spawn((
         Name::new("BackBulkhead"),
         Mesh3d(wall_mesh),
-        wall_mat,
+        wall_mat.clone(),
         Transform3d::from_translation(Vec3::new(0.0, 4.5, -7.2)),
     ));
+    let side_wall = geometry::cuboid(Vec3::new(0.45, 8.6, 16.0))?;
+    for x in [-7.90, 7.90] {
+        world.spawn((
+            Name::new("SideBulkhead"),
+            Mesh3d(side_wall.clone()),
+            wall_mat.clone(),
+            Transform3d::from_translation(Vec3::new(x, 4.30, 0.65)),
+        ));
+    }
     for z in [-4.5_f32, 0.0, 4.5] {
         world.spawn((
             Name::new("OverheadBeam"),
@@ -452,21 +460,73 @@ pub fn setup_foundry(
         }
     }
 
-    // Hero Centerpiece: Reactor pedestal + L1 WESL Reactor Core (+ SelectionOutline) + rotating torus + translucent containment shield.
+    // Recessed bulkhead panels and low runway lights frame the exhibits.
+    let bulkhead_panel = geometry::cuboid(Vec3::new(2.78, 5.35, 0.30))?;
+    let bulkhead_rib = geometry::cuboid(Vec3::new(0.17, 5.7, 0.65))?;
+    let bulkhead_light = geometry::cuboid(Vec3::new(0.065, 2.72, 0.08))?;
+    for (index, x) in [-6.0, -3.0, 0.0, 3.0, 6.0].into_iter().enumerate() {
+        for (name, mesh, material, position) in [
+            (
+                "BulkheadPanel",
+                &bulkhead_panel,
+                &bezel_mat,
+                Vec3::new(x, 2.85, -6.76),
+            ),
+            (
+                "BulkheadRib",
+                &bulkhead_rib,
+                &pillar_mat,
+                Vec3::new(x + 1.48, 2.85, -6.54),
+            ),
+            (
+                "BulkheadLight",
+                &bulkhead_light,
+                if index < 2 {
+                    &cyan_trim_mat
+                } else {
+                    &amber_trim_mat
+                },
+                Vec3::new(x + 1.48, 3.73, -6.17),
+            ),
+        ] {
+            world.spawn((
+                Name::new(name),
+                Mesh3d(mesh.clone()),
+                material.clone(),
+                Transform3d::from_translation(position),
+            ));
+        }
+    }
+    let lane_mesh = geometry::cuboid(Vec3::new(0.045, 0.024, 1.57))?;
+    let lane_mat = mat_pbr(
+        Color::rgb(0.15, 0.42, 0.49),
+        0.35,
+        0.43,
+        Vec3::new(0.05, 0.32, 0.45),
+    )?;
+    for x in [-2.33, 2.33] {
+        for z in [-3.5, -1.55, 0.40, 2.35, 4.30] {
+            world.spawn((
+                Name::new("RunwayLight"),
+                Mesh3d(lane_mesh.clone()),
+                lane_mat.clone(),
+                Transform3d::from_translation(Vec3::new(x, 0.012, z)),
+            ));
+        }
+    }
+
+    // Reactor station and the production-only material exhibits.
     world.spawn((
         Name::new("ReactorPedestal"),
         Mesh3d(pedestal_mesh),
-        pedestal_mat,
-        Transform3d::from_translation(Vec3::new(0.0, 0.275, 0.0)),
+        pedestal_mat.clone(),
+        Transform3d::from_translation(Vec3::new(0.0, 0.25, 0.0)),
     ));
     world.spawn((
-        Name::new("HeroReactorCore"),
-        ReactorCore,
-        Mesh3d(reactor_sphere),
-        reactor_base_mat,
-        reactor_custom_mat,
-        Outline3d::VISIBLE,
-        Transform3d::from_translation(Vec3::new(0.0, 2.15, 0.0)),
+        Name::new("ReactorSupport"),
+        Mesh3d(geometry::cylinder(0.71, 0.62, 10)?),
+        pedestal_mat,
+        Transform3d::from_translation(Vec3::new(0.0, 0.80, 0.0)),
     ));
     world.spawn((
         Name::new("ReactorCradle"),
@@ -474,26 +534,40 @@ pub fn setup_foundry(
         Mesh3d(reactor_torus),
         amber_trim_mat.clone(),
         Transform3d {
-            translation: Vec3::new(0.0, 2.15, 0.0),
+            translation: REACTOR_CENTER,
             rotation: Quat::from_rotation_x(0.75),
             scale: Vec3::ONE,
         },
     ));
-    if !custom_pipeline {
+    if let Some(materials) = materials {
+        spawn_material_exhibits(world, materials, &bezel_mat)?;
+        spawn_lod_beacons(world, &pillar_mat)?;
         world.spawn((
             Name::new("TranslucentContainmentField"),
             Mesh3d(translucent_shield),
             shield_mat,
-            Transform3d::from_translation(Vec3::new(0.0, 0.95, 0.0)),
+            Transform3d::from_translation(Vec3::new(0.0, 0.62, 0.0)),
+        ));
+    } else {
+        world.spawn((
+            Name::new("ToonReactorCore"),
+            Mesh3d(geometry::sphere(1.13, 48, 32)?),
+            mat_pbr(
+                Color::rgb(0.10, 0.37, 0.56),
+                0.78,
+                0.18,
+                Vec3::new(0.045, 0.19, 0.29),
+            )?,
+            Transform3d::from_translation(REACTOR_CENTER),
         ));
     }
 
     // PBR material gallery (Clearcoat, Sheen, Chrome, Copper) along the foreground arc.
     let gallery_positions = [
-        Vec3::new(-3.4, 0.85, 2.2),
-        Vec3::new(-1.8, 0.85, 3.1),
-        Vec3::new(1.8, 0.85, 3.1),
-        Vec3::new(3.4, 0.85, 2.2),
+        Vec3::new(-3.54, 0.78, 1.83),
+        Vec3::new(-2.26, 0.79, 2.72),
+        Vec3::new(2.58, 0.80, 3.12),
+        Vec3::new(3.72, 0.79, 2.61),
     ];
     for (pos, material) in gallery_positions.into_iter().zip(gallery_materials) {
         world.spawn((
@@ -511,14 +585,15 @@ pub fn setup_foundry(
     }
 
     // Live Same-Frame RTT Security Monitor mounted on the right side of the bay.
-    let monitor_pos = Vec3::new(4.25, 2.65, -2.55);
-    let monitor_rot = Quat::from_rotation_y(-0.42);
+    let monitor_pos = Vec3::new(4.63, 3.75, -2.40);
+    let monitor_rot = Quat::from_rotation_y(-0.34);
     world.spawn((
         Name::new("SecurityMonitorBezel"),
         Mesh3d(screen_bezel),
-        bezel_mat,
+        bezel_mat.clone(),
+        DISPLAY_LAYER,
         Transform3d {
-            translation: monitor_pos + monitor_rot * Vec3::new(0.0, 0.0, -0.12),
+            translation: monitor_pos + monitor_rot * Vec3::new(0.0, 0.0, -0.15),
             rotation: monitor_rot,
             scale: Vec3::ONE,
         },
@@ -526,39 +601,32 @@ pub fn setup_foundry(
     let monitor_material =
         StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
             base_color: if custom_pipeline {
-                Color::rgb(0.18, 0.68, 0.92)
+                Color::rgb(0.022, 0.044, 0.072)
             } else {
                 Color::WHITE
             },
             shading_model: ShadingModel3d::Unlit,
-            emissive: if custom_pipeline {
-                Vec3::new(0.12, 0.45, 0.65)
-            } else {
-                Vec3::ZERO
-            },
             ..Default::default()
         })?));
-    if custom_pipeline {
+    let mut display = world.spawn((
+        Name::new("SecurityMonitorDisplay"),
+        Mesh3d(screen_quad),
+        monitor_material,
+        DISPLAY_LAYER,
+        Transform3d::from_translation(monitor_pos).with_rotation(monitor_rot),
+    ));
+    if !custom_pipeline {
+        display.insert(BaseColorRenderImage(rtt_packet.image()));
+    }
+    let status_lamp = geometry::cuboid(Vec3::new(0.075, 0.026, 0.030))?;
+    for x in [1.43, 1.58, 1.73] {
         world.spawn((
-            Name::new("SecurityMonitorDisplay"),
-            Mesh3d(screen_quad),
-            monitor_material,
-            Transform3d {
-                translation: monitor_pos,
-                rotation: monitor_rot,
-                scale: Vec3::ONE,
-            },
-        ));
-    } else {
-        world.spawn((
-            Name::new("SecurityMonitorDisplay"),
-            Mesh3d(screen_quad),
-            monitor_material.with_base_color_render_image(rtt_packet.image()),
-            Transform3d {
-                translation: monitor_pos,
-                rotation: monitor_rot,
-                scale: Vec3::ONE,
-            },
+            Name::new("SecurityMonitorStatusLamp"),
+            Mesh3d(status_lamp.clone()),
+            cyan_trim_mat.clone(),
+            DISPLAY_LAYER,
+            Transform3d::from_translation(monitor_pos + monitor_rot * Vec3::new(x, -1.135, 0.0))
+                .with_rotation(monitor_rot),
         ));
     }
 
@@ -596,7 +664,7 @@ pub fn setup_foundry(
         Name::new("FoundryKeySun"),
         DirectionalLight {
             color: Color::rgb(0.95, 0.92, 1.0),
-            intensity: 2.3,
+            intensity: 1.9,
             shadows_enabled: true,
         },
         look_at_transform(Vec3::new(-6.0, 11.0, 8.0), Vec3::ZERO),
@@ -607,13 +675,13 @@ pub fn setup_foundry(
             Vec3::new(-4.5, 6.4, 3.8),
             Vec3::new(0.0, 1.4, 0.0),
             Color::rgb(0.35, 0.85, 1.0),
-            42.0,
+            34.0,
         ),
         (
             Vec3::new(4.5, 6.4, 3.8),
             Vec3::new(0.0, 1.4, 0.0),
             Color::rgb(1.0, 0.62, 0.25),
-            42.0,
+            36.0,
         ),
         (
             Vec3::new(0.0, 6.6, 5.2),
@@ -686,7 +754,7 @@ pub fn setup_foundry(
             2 => Color::rgb(0.62, 0.35, 1.0),
             _ => Color::rgb(0.22, 1.0, 0.68),
         };
-        let base_intensity = if tier == 0 { 2.8 } else { 2.1 };
+        let base_intensity = if tier == 0 { 2.2 } else { 1.65 };
         let (s, c) = base_angle.sin_cos();
         world.spawn((
             Name::new("ClusteredRingLight"),
@@ -785,7 +853,7 @@ pub fn setup_foundry(
         world.spawn((
             Name::new("PlasmaSparkEmitter"),
             emitter,
-            Transform3d::from_translation(offset),
+            Transform3d::from_translation(REACTOR_CENTER + offset - Vec3::Y * 0.72),
         ));
     }
 
@@ -833,79 +901,88 @@ pub fn setup_foundry(
         ));
     }
 
-    // Mount Fret 2D ScreenOverlay HUD + 3D WorldSpace3d diegetic telemetry console.
+    // The retained telemetry document follows a depth-tested WorldUi3d entity.
     let templates = parse_blueprint(include_str!("foundry.fret"))?;
-    let font = FontFace::from_bytes(
-        include_bytes!("../../reference-game/assets/fonts/NotoSansSC-Callsign.otf").to_vec(),
-        0,
-    )?;
-
-    let mut hud_doc = UiDocument::new(templates.clone(), "FoundryHud")?;
-    hud_doc.register_font_face(&font);
-    let mut world_doc = UiDocument::new(templates, "ReactorTelemetry")?;
-    world_doc.register_font_face(&font);
+    let hud_doc = UiDocument::new(templates.clone(), "FoundryHud")?;
+    let world_doc = UiDocument::new(templates, "ReactorTelemetry")?;
 
     let (hud_id, world_ui_id) = {
         let mut ui = world.non_send_mut::<Ui>();
-        let hud_id = ui.mount(
-            hud_doc,
-            UiSurfaceMode::ScreenOverlay {
-                target: main_target,
-            },
-        );
-        let world_transform = Mat4::from_scale_rotation_translation(
-            Vec3::ONE,
-            Quat::from_rotation_y(0.45),
-            Vec3::new(-4.15, 2.45, -2.35),
-        );
-        let world_ui_id = ui.mount(
-            world_doc,
-            UiSurfaceMode::WorldSpace3d {
-                transform: world_transform,
-                size_meters: Vec2::new(2.8, 1.7),
-                resolution: Extent2d::new(560, 340).expect("non-empty world UI resolution"),
-                double_sided: true,
-                depth_test: true,
-            },
-        );
-        (hud_id, world_ui_id)
+        let overlay = UiSurfaceMode::ScreenOverlay {
+            target: main_target,
+        };
+        (ui.mount(hud_doc, overlay), ui.mount(world_doc, overlay))
     };
+    let terminal_size = Vec2::new(3.46, 1.65);
+    let terminal_mount = Transform3d::from_translation(Vec3::new(-4.20, 3.61, -0.67))
+        .with_rotation(Quat::from_rotation_y(0.21));
+    let (mut panel, mount) = WorldUiMount::from_ui_id(
+        world_ui_id,
+        terminal_size,
+        Extent2d::new(320, 153).expect("non-empty telemetry UI resolution"),
+    );
+    panel.interactive = false;
+    panel.render_layers = DISPLAY_LAYER;
+    world.spawn((
+        Name::new("ReactorTelemetryUi"),
+        panel,
+        mount,
+        terminal_mount,
+    ));
+    world.spawn((
+        Name::new("ReactorTelemetryHousing"),
+        Mesh3d(geometry::cuboid(
+            (terminal_size + Vec2::splat(0.11)).extend(0.20),
+        )?),
+        bezel_mat,
+        DISPLAY_LAYER,
+        Transform3d {
+            translation: terminal_mount.translation - terminal_mount.rotation * Vec3::Z * 0.13,
+            ..terminal_mount
+        },
+    ));
 
     let initial_hud = FoundryHudState {
         mode: if custom_pipeline {
-            "MODE: L4 Custom Toon RenderViewPass + Shared Depth/Normal Ink".to_owned()
+            "NEON FOUNDRY v2  /  L4 CUSTOM TOON".to_owned()
         } else {
-            "MODE: L1 WESL + L2 Depth/Normal Edge + L3 Features & Same-Frame RTT".to_owned()
+            "NEON FOUNDRY v2  /  PRODUCTION PBR".to_owned()
         },
         stats: if custom_pipeline {
-            "L4 Custom Toon Pass | Shared Depth+Normal Ink | Bloom + AgX | FXAA".to_owned()
+            "Custom RenderViewPass  |  Depth + normal ink".to_owned()
         } else {
-            "128 Clustered Lights | 4x MSAA | GTAO | Bloom MipChain + AgX".to_owned()
+            "Startup PSO manifest  |  128 clustered lights".to_owned()
         },
         toggles: if custom_pipeline {
-            "EdgeInk: ON | RimLit: ON | WorldSpace3d UI: LIVE".to_owned()
+            "Rim light  /  AgX  /  WorldSpace3d UI".to_owned()
         } else {
-            "EdgeScan: ON | Forcefield: ON | Scanner: ON | RTT Monitor: LIVE".to_owned()
+            "FullPbr  /  LeanPbr  /  UnlitCustom  |  MSAA 4x + GTAO".to_owned()
         },
         core_status: if custom_pipeline {
             "RENDERER: L4 CUSTOM TOON".to_owned()
         } else {
-            "CORE: L1 WESL PLASMA ONLINE".to_owned()
+            "PLASMA CONTAINMENT ONLINE".to_owned()
         },
         light_count: "ACTIVE LOCAL LIGHTS: 128".to_owned(),
         rtt_status: if custom_pipeline {
             "SHARED DEPTH/NORMAL: ACTIVE".to_owned()
         } else {
-            "RTT SECURITY FEED: 512x288".to_owned()
+            format!("LOD SECURITY FEED  {RTT_WIDTH} x {RTT_HEIGHT}")
         },
     };
 
     app.insert_resource(initial_hud)?
         .bind_ui_resource::<FoundryHudState>(hud_id, "")?
         .bind_ui_resource::<FoundryHudState>(world_ui_id, "")?
-        .add_systems(Update, (animate_foundry, handle_toggles))?;
+        .add_systems(
+            Update,
+            ((animate_foundry, animate_exhibits).chain(), handle_toggles),
+        )?;
 
-    Ok(FoundryHandles { rtt_packet })
+    Ok(FoundryHandles {
+        rtt_packet,
+        prewarm,
+    })
 }
 
 type CradleQuery<'w, 's> = Query<
@@ -958,7 +1035,6 @@ type SecurityCamQuery<'w, 's> = Query<
 fn animate_foundry(
     time: Res<VirtualTime>,
     mut config: ResMut<FoundryConfig>,
-    mut reactor_q: Query<&mut Material3d, With<ReactorCore>>,
     mut cradle_q: CradleQuery<'_, '_>,
     mut lights_q: OrbitLightQuery<'_, '_>,
     mut drones_q: DroneQuery<'_, '_>,
@@ -967,14 +1043,6 @@ fn animate_foundry(
     let dt = time.delta_seconds().clamp(0.0, 0.05);
     config.time_seconds += dt;
     let t = config.time_seconds;
-
-    if let Ok(mut mat) = reactor_q.single_mut() {
-        let _ = mat.set_parameters(&ReactorMaterialParams {
-            time: t,
-            pulse_color: Vec3::new(0.16, 0.92, 1.35),
-            scan_density: 11.0,
-        });
-    }
 
     if let Ok(mut cradle) = cradle_q.single_mut() {
         cradle.rotation =
@@ -1005,10 +1073,23 @@ fn animate_foundry(
     }
 
     if let Ok(mut cam_tr) = sec_cam_q.single_mut() {
-        let sway = (t * 0.45).sin();
-        let eye = Vec3::new(1.85 + sway * 0.25, 3.6 + sway * 0.1, -1.55);
-        *cam_tr = look_at_transform(eye, Vec3::new(-1.1, 1.6, 1.5));
+        *cam_tr = security_camera_transform(t);
     }
+}
+
+fn animate_exhibits(
+    config: Res<FoundryConfig>,
+    mut reactor: Query<&mut Transform3d, With<ReactorCore>>,
+    mut displays: Query<(&AnimatedDisplay, &mut StandardMaterial)>,
+) -> SystemResult {
+    let time = config.time_seconds;
+    if let Ok(mut core) = reactor.single_mut() {
+        core.rotation = Quat::from_rotation_y(time * 2.8);
+    }
+    for (display, mut material) in &mut displays {
+        display.update(&mut material, time)?;
+    }
+    Ok(())
 }
 
 fn handle_toggles(
@@ -1055,7 +1136,7 @@ fn handle_toggles(
         config.bloom_enabled = !config.bloom_enabled;
         post.bloom = config.bloom_enabled.then_some(Bloom2d {
             threshold: 1.05,
-            intensity: 0.42,
+            intensity: 0.31,
             radius: 8.0,
         });
         dirty = true;

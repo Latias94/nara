@@ -1,10 +1,12 @@
-//! Neon Foundry: hardcore production rendering showcase & torture test for Nara's layered
-//! rendering architecture (L1 WESL custom 3D material, L2 shared depth/normal post-process,
-//! L3 RenderFeature3d + same-frame RTT monitor, 128 Clustered Forward lights, GTAO, MSAA 4x,
-//! decals, VFX, WorldSpace3d UI, and L4 `--custom-pipeline` RenderViewPass replacement).
+//! Neon Foundry v2 exercises Nara's three WESL material tiers, per-view LOD, and startup PSOs
+//! alongside the L2 shared depth/normal effect, L3 render features and live RTT feed, and L4
+//! `--custom-pipeline` RenderViewPass replacement.
 
 mod custom_pipeline;
+mod exhibits;
 mod extensions;
+mod materials;
+mod prewarm;
 mod runner;
 mod scene;
 
@@ -63,7 +65,7 @@ fn parse_args() -> Result<Mode, Box<dyn Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Nara Render Foundry\n\
+                    "Neon Foundry v2\n\
                      Usage:\n\
                        render_foundry [--custom-pipeline]\n\
                        render_foundry --verify [--out-dir <dir>]\n\
@@ -99,9 +101,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         } => runner::run_bench(extent, frames, custom_pipeline),
         Mode::Interactive { custom_pipeline } => {
             let title = if custom_pipeline {
-                "Nara Render Foundry | L4 Custom Toon RenderViewPass"
+                "Neon Foundry v2 | L4 Custom Toon"
             } else {
-                "Nara Render Foundry | L1-L3 Production PBR + RTT + 128 Lights"
+                "Neon Foundry v2 | Production PBR"
             };
             let mut app = App::new();
             app.add_plugins(

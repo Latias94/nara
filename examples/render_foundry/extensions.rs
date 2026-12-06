@@ -1,18 +1,19 @@
-//! L1 (WESL Material3d), L2 (shared depth/normal PostProcessPass), and L3 (RenderFeature3d)
-//! production rendering extensions for the Neon Foundry showcase.
+//! L2 shared depth/normal post-process and L3 render features for the Neon Foundry showcase.
 
-use std::{collections::HashMap, error::Error, f32::consts::TAU};
+use std::{collections::HashMap, f32::consts::TAU};
 
 use nara::{
     core::Mat4,
     prelude::*,
-    render_core::{Extent2d, RenderFramePacket, RenderTarget, graph::PassId, shader::WeslSource},
+    render_core::{Extent2d, RenderFramePacket, RenderTarget, graph::PassId},
     render_wgpu::{
         GraphPass, PooledTextureDescriptor, PostProcessPass, RenderPassContext, WgpuRenderError,
         begin_color_pass, wgpu,
     },
     render3d::{Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView},
 };
+
+use crate::exhibits::REACTOR_CENTER;
 
 /// Shared ECS state extracted by L1 material updates, L2 post-process, and L3 render features.
 #[derive(Debug, Clone, Resource)]
@@ -42,60 +43,6 @@ impl FoundryConfig {
             msaa_x4: true,
         }
     }
-}
-
-/// Typed uniform ABI for the L1 WESL custom 3D reactor material.
-#[derive(Clone, Copy, Debug, PartialEq, MaterialParameters)]
-#[material(crate = "nara::render3d::material")]
-pub struct ReactorMaterialParams {
-    #[material(id = "foundry.reactor.time")]
-    pub time: f32,
-    #[material(id = "foundry.reactor.pulse_color")]
-    pub pulse_color: Vec3,
-    #[material(id = "foundry.reactor.scan_density")]
-    pub scan_density: f32,
-}
-
-const REACTOR_PALETTE_WESL: &str = r#"
-fn plasma_ramp(t: f32, accent: vec3f) -> vec3f {
-    let warm = vec3f(1.8, 0.72, 0.14);
-    let cool = accent * 1.65;
-    return mix(cool, warm, clamp(t, 0.0, 1.0));
-}
-"#;
-
-const REACTOR_MATERIAL_WESL: &str = r#"
-import nara::core::math::unit;
-import nara::pbr::brdf::fresnel;
-import super::palette::plasma_ramp;
-
-fn lighting_custom(input: LightingCustomInput) -> vec3f {
-    let n = unit(input.world_normal, vec3f(0.0, 1.0, 0.0));
-    let phase = input.world_position.y * material_parameters.scan_density
-        - material_parameters.time * 2.4;
-    let wave = 0.5 + 0.5 * sin(phase);
-    let band = pow(wave, 5.0);
-    let meridian = pow(0.5 + 0.5 * sin(input.uv0.x * 25.13274 + material_parameters.time * 1.4), 6.0);
-    let grazing = fresnel(vec3f(0.06), abs(n.y)).x;
-    let emission = plasma_ramp(band * 0.75 + meridian * 0.4, material_parameters.pulse_color);
-    let core_glow = emission * (0.45 + 1.9 * band + 0.9 * meridian + 1.1 * grazing);
-    return input.shaded_color * 0.72 + core_glow;
-}
-"#;
-
-/// Builds the L1 multi-module WESL custom 3D material with typed uniform parameters.
-pub fn build_reactor_material(
-    params: &ReactorMaterialParams,
-) -> Result<Material3d, Box<dyn Error>> {
-    let source = WeslSource::new("materials/reactor_core.3d.wesl", REACTOR_MATERIAL_WESL);
-    let material = Material3d::from_wesl_parameters(source, params, |path, _limit| {
-        if path == "materials/palette.wesl" {
-            Ok(REACTOR_PALETTE_WESL.to_owned())
-        } else {
-            Err(format!("unexpected WESL import: {path}"))
-        }
-    })?;
-    Ok(material)
 }
 
 // ============================================================================
@@ -332,7 +279,7 @@ impl RenderFeature3d for ForcefieldRingFeature {
             return Ok(());
         }
         if self.vertex_buffer.is_none() {
-            let vertices = build_ring_strip_mesh(1.55, 0.055, 64, [1.0, 1.0, 1.0, 1.0]);
+            let vertices = build_ring_strip_mesh(1.53, 0.031, 64, [1.0, 1.0, 1.0, 1.0]);
             self.vertex_count = vertices.len() as u32;
             let bytes = raw_bytes(&vertices);
             let buffer = gpu.create_buffer(&wgpu::BufferDescriptor {
@@ -360,17 +307,16 @@ impl RenderFeature3d for ForcefieldRingFeature {
             (
                 Quat::from_rotation_y(self.time * 0.65) * Quat::from_rotation_x(0.42),
                 Vec3::splat(1.0),
-                [0.22, 2.35, 3.20, 1.0],
+                [0.12, 1.27, 1.98, 1.0],
             ),
             (
                 Quat::from_rotation_y(-self.time * 0.50) * Quat::from_rotation_z(0.58),
                 Vec3::splat(1.16),
-                [3.10, 1.25, 0.24, 1.0],
+                [1.90, 0.62, 0.20, 1.0],
             ),
         ];
         for (rotation, scale, tint) in ring_specs {
-            let model =
-                Mat4::from_scale_rotation_translation(scale, rotation, Vec3::new(0.0, 2.15, 0.0));
+            let model = Mat4::from_scale_rotation_translation(scale, rotation, REACTOR_CENTER);
             let uniform = FeatureUniform {
                 view_proj: view.view_proj.to_cols_array_2d(),
                 model: model.to_cols_array_2d(),
@@ -616,7 +562,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         // L1-L3 PBR subtle holographic tactical depth/normal edge accent.
         let scan_band = pow(0.5 + 0.5 * sin(d_c * 240.0 - edge.params.x * 3.5), 10.0);
         let accent = vec3<f32>(0.16, 0.95, 1.35) * color.a;
-        rgb = rgb + accent * (edge_mask * (0.28 + 0.55 * scan_band));
+        rgb = rgb + accent * (edge_mask * (0.045 + 0.24 * scan_band));
     }
     return vec4<f32>(rgb, color.a);
 }
