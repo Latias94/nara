@@ -5,17 +5,25 @@ use std::{error::Error, path::Path, time::Duration};
 use nara::prelude::*;
 
 use crate::{
-    Failure, GamePlugin, PilotInput, Round, RoundStatus, RunRules,
-    arena::CELL_COUNT,
+    GamePlugin,
     campaign::Sector,
     development_root,
-    route::{ESCAPE_ROUTE, at},
+    route::{exercise_round, step as advance},
     scene_roles::register_scene_roles,
 };
 
+#[cfg(test)]
+use crate::{
+    Failure, PilotInput, Round, RoundStatus, RunRules,
+    arena::CELL_COUNT,
+    route::{ESCAPE_ROUTE, at},
+};
+
 type GameResult<T> = Result<T, Box<dyn Error>>;
+#[cfg(test)]
 const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
 pub const MAX_ROUNDS: u32 = 200;
+#[cfg(test)]
 const START: Vec2 = at(2, 2);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,9 +44,9 @@ fn run_stress_in(project_root: &Path, rounds: u32) -> GameResult<StressReport> {
     }
     let mut app = headless_app()?;
     install_project(&mut app, project_root, Sector::One)?;
-    let baseline = exercise_round(&mut app)?;
+    let baseline = exercise_round(&mut app, advance)?;
     for _ in 1..rounds {
-        if exercise_round(&mut app)? != baseline {
+        if exercise_round(&mut app, advance)? != baseline {
             return Err("the fixed-step replay diverged".into());
         }
     }
@@ -67,82 +75,34 @@ fn install_project(app: &mut App, root: &Path, sector: Sector) -> GameResult<()>
     Ok(())
 }
 
-fn exercise_round(app: &mut App) -> GameResult<(u32, Round)> {
-    restart(app)?;
-    for _ in 0..40 {
-        step(app, Vec2::NEG_X)?;
-    }
-    let round = app.world().resource::<Round>();
-    let contacts = round.wall_contacts();
-    if contacts == 0 || round.position().x < at(1, 2).x - 6.1 {
-        return Err("the west wall did not stop the pilot".into());
-    }
-
-    restart(app)?;
-    follow(app, &[(2, 5), (8, 5), (8, 3), (11, 3)])?;
-    for _ in 0..600 {
-        if app.world().resource::<Round>().status() != RoundStatus::Running {
-            break;
-        }
-        step(app, Vec2::ZERO)?;
-    }
-    if app.world().resource::<Round>().status() != RoundStatus::Failed(Failure::ShieldDepleted) {
-        return Err("the patrol did not deplete the pilot's shields".into());
-    }
-
-    restart(app)?;
-    follow(app, &ESCAPE_ROUTE)?;
-    let round = app.world().resource::<Round>();
-    if round.status() != RoundStatus::Escaped || round.collected() != CELL_COUNT {
-        return Err("the pilot could not power the gate and escape".into());
-    }
-    Ok((contacts, round.clone()))
-}
-
+#[cfg(test)]
 fn restart(app: &mut App) -> GameResult<()> {
-    *app.world_mut()?.resource_mut::<PilotInput>() = PilotInput {
-        movement: Vec2::ZERO,
-        restart: true,
-    };
-    app.step_fixed(STEP)?;
-    let round = app.world().resource::<Round>();
-    if round.status() != RoundStatus::Running
-        || round.position() != START
-        || round.collected() != 0
-        || !round.elapsed.is_zero()
-    {
-        return Err("restart did not restore the starting round".into());
-    }
-    Ok(())
+    crate::route::restart(app, &mut crate::route::step)
 }
 
+#[cfg(test)]
 fn step(app: &mut App, movement: Vec2) -> GameResult<()> {
-    app.world_mut()?.resource_mut::<PilotInput>().movement = movement;
-    app.step_fixed(STEP)?;
-    Ok(())
+    crate::route::step(
+        app,
+        PilotInput {
+            movement,
+            restart: false,
+        },
+    )
 }
 
+#[cfg(test)]
 fn follow(app: &mut App, route: &[(usize, usize)]) -> GameResult<()> {
-    follow_points(app, route.iter().map(|&(column, row)| at(column, row)))
+    crate::route::follow_points(
+        app,
+        route.iter().map(|&(column, row)| at(column, row)),
+        &mut crate::route::step,
+    )
 }
 
+#[cfg(test)]
 fn follow_points(app: &mut App, route: impl IntoIterator<Item = Vec2>) -> GameResult<()> {
-    let stride = RunRules::default().move_speed * STEP.as_secs_f32();
-    for target in route {
-        for _ in 0..240 {
-            let round = app.world().resource::<Round>();
-            if round.status() == RoundStatus::Escaped || round.position().distance(target) < 0.1 {
-                break;
-            }
-            let movement = (target - round.position()) / stride;
-            step(app, movement)?;
-        }
-        let round = app.world().resource::<Round>();
-        if round.status() != RoundStatus::Escaped && round.position().distance(target) >= 0.1 {
-            return Err(format!("the pilot did not reach arena waypoint {target:?}").into());
-        }
-    }
-    Ok(())
+    crate::route::follow_points(app, route, &mut crate::route::step)
 }
 
 #[cfg(test)]

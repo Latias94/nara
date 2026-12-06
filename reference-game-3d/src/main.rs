@@ -23,7 +23,7 @@ mod test_support;
 type GameResult<T> = Result<T, Box<dyn Error>>;
 const TITLE: &str = "Relay Vault";
 #[cfg(not(target_arch = "wasm32"))]
-const USAGE: &str = "relay-vault [--archive <game.npak>] [--verify-3d | --verify-audio | --verify-replay | --verify-window]";
+const USAGE: &str = "relay-vault [--archive <game.npak>] [--verify-3d | --verify-audio | --verify-replay | --record-replay <log.json> | --verify-window]";
 
 #[cfg(target_arch = "wasm32")]
 fn main() {}
@@ -63,6 +63,7 @@ async fn start_segmented() -> GameResult<()> {
 fn main() -> GameResult<()> {
     let mut archive = None;
     let mut mode = None;
+    let mut record = None;
     #[cfg(feature = "editor-play")]
     let mut snapshot = None;
     let mut arguments = std::env::args_os().skip(1);
@@ -87,6 +88,9 @@ fn main() -> GameResult<()> {
                         .ok_or("--editor-play requires a scene snapshot path")?,
                 ));
             }
+            Some("--record-replay") if record.is_none() => {
+                record = Some(PathBuf::from(arguments.next().ok_or(USAGE)?));
+            }
             Some("--verify-3d" | "--verify-audio" | "--verify-replay" | "--verify-window")
                 if mode.is_none() =>
             {
@@ -97,7 +101,7 @@ fn main() -> GameResult<()> {
     }
     #[cfg(feature = "editor-play")]
     if let Some(snapshot) = snapshot {
-        if mode.is_some() {
+        if mode.is_some() || record.is_some() {
             return Err("--editor-play cannot be combined with a verification mode".into());
         }
         let project = editor_play::project_root(&snapshot, archive.as_deref())?;
@@ -105,7 +109,29 @@ fn main() -> GameResult<()> {
             editor_play::mount_snapshot_with_identity(&project, &snapshot, archive.as_deref())?;
         return editor_play::run(window_app(&source)?, document);
     }
+    let replay_input = std::env::var_os(nara::input::replay::NARA_REPLAY_LOG_ENV);
+    if record.is_some() && (mode.is_some() || replay_input.is_some()) {
+        return Err("--record-replay requires a standalone replay recording".into());
+    }
+    if !cfg!(feature = "replay-probe") && (record.is_some() || replay_input.is_some()) {
+        return Err("JSON replay requires a build with --features replay-probe".into());
+    }
     let archive = archive.map_or_else(default_archive, Ok)?;
+    if record.is_some()
+        || replay_input.is_some()
+        || mode.as_deref() == Some(OsStr::new("--verify-replay"))
+    {
+        let (source, metadata) = simulation::replay::open_archive(&archive)?;
+        #[cfg(feature = "replay-probe")]
+        if let Some(path) = record {
+            return simulation::replay::record(&source, &metadata, &path);
+        }
+        #[cfg(feature = "replay-probe")]
+        if let Some(input) = replay_input {
+            return simulation::replay::play_recording(&source, &metadata, Path::new(&input));
+        }
+        return simulation::replay::verify(&source, &metadata);
+    }
     let source = RuntimeAssetSource::from_npak(&archive).map_err(|error| {
         format!(
             "{}: {error}. Cook Relay Vault or pass --archive <game.npak>",
@@ -115,7 +141,6 @@ fn main() -> GameResult<()> {
     match mode.as_deref().and_then(OsStr::to_str) {
         Some("--verify-3d") => probe::verify_gpu(source),
         Some("--verify-audio") => presentation::verify_audio(source),
-        Some("--verify-replay") => simulation::verify_replay(&source),
         mode => run_window(source, mode == Some("--verify-window")),
     }
 }

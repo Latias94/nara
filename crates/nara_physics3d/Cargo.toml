@@ -17,5 +17,8 @@ nara_scene = { workspace = true, features = ["cooked"] }
 rapier3d.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+nara_input = { workspace = true, features = ["replay"] }
+
 [features]
 scene-runtime = ["nara_scene/runtime"]

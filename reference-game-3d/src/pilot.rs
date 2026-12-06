@@ -317,7 +317,7 @@ mod tests {
         input::{
             ButtonTransitionPhase::{Pressed, Released},
             KeyCode,
-            replay::FixedInputReplay,
+            replay::{CanonicalDigest, FixedInputReplay, ReplayObservation, ReplaySampleError},
         },
         reflect::{ComponentTypeId, Schema},
         scene::animation::{Easing, KeyframeValue, PropertyKeyframe, PropertyTrack},
@@ -363,21 +363,17 @@ mod tests {
         Ok((app, entity))
     }
 
-    fn animation_digest(world: &World) -> [u8; 32] {
+    fn animation_digest(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
         let entity = world.resource::<PilotRig>().player;
         let player = world.get::<AnimationGraphPlayer>(entity).unwrap();
         let x = world.get::<Transform3d>(entity).unwrap().translation.x;
-        let mut digest = blake3::Hasher::new();
-        digest.update(player.current_state().unwrap_or_default().as_bytes());
-        digest.update(
-            &player
-                .state_elapsed()
-                .unwrap_or_default()
-                .as_nanos()
-                .to_le_bytes(),
-        );
-        digest.update(&x.to_bits().to_le_bytes());
-        *digest.finalize().as_bytes()
+        let mut digest = CanonicalDigest::new("relay-vault.pilot-animation.v1");
+        digest.push_str(player.current_state().unwrap_or_default());
+        let elapsed = player.state_elapsed().unwrap_or_default();
+        digest.push_u64(elapsed.as_secs());
+        digest.push_u32(elapsed.subsec_nanos());
+        digest.push_f32(x)?;
+        Ok(ReplayObservation::digest_only(digest.finish()))
     }
 
     #[test]

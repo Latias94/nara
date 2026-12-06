@@ -115,8 +115,8 @@ uuid = "1.29.3"
 wesl = "=0.6.0"
 winit = { version = "=0.30.13", path = "vendor/winit" }
 pollster = "1.0"
-rapier2d = { version = "=0.36.1", default-features = false, features = ["dim2", "f32", "std"] }
-rapier3d = { version = "=0.36.1", default-features = false, features = ["dim3", "f32", "std"] }
+rapier2d = { version = "=0.36.1", default-features = false, features = ["dim2", "f32", "std", "enhanced-determinism"] }
+rapier3d = { version = "=0.36.1", default-features = false, features = ["dim3", "f32", "std", "enhanced-determinism"] }
 proc-macro-crate = "3.5"
 proc-macro2 = "1"
 quote = "1"

@@ -2391,7 +2391,6 @@ dependencies = [
 name = "nara-reference-game-3d"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "bytemuck",
  "nara",
  "nara_asset",
@@ -2530,6 +2529,7 @@ name = "nara_input"
 version = "0.1.0"
 dependencies = [
  "bevy_ecs",
+ "blake3",
  "block2 0.6.2",
  "dispatch2",
  "gilrs",
@@ -2688,6 +2688,7 @@ dependencies = [
  "nara_render_data",
  "nara_scene",
  "nara_window",
+ "serde",
  "thiserror 2.0.21",
  "wgpu",
 ]
@@ -2813,6 +2814,7 @@ dependencies = [
  "nara_ecs",
  "nara_input",
  "raw-window-handle",
+ "serde",
  "thiserror 2.0.21",
  "wasm-bindgen",
  "web-sys",
@@ -3523,6 +3525,7 @@ dependencies = [
  "foldhash",
  "glamx",
  "hashbrown 0.17.2",
+ "indexmap",
  "log",
  "num-derive 0.5.1",
  "num-traits",
@@ -3549,6 +3552,7 @@ dependencies = [
  "foldhash",
  "glamx",
  "hashbrown 0.17.2",
+ "indexmap",
  "log",
  "num-derive 0.5.1",
  "num-traits",
@@ -4180,6 +4184,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1a7200d82ff1c7b4235efd12f11e2537a402c91cf83a5cb97ce80eef787fde7"
 dependencies = [
  "approx",
+ "libm",
  "num-complex",
  "num-traits",
  "wide",

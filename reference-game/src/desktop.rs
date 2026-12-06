@@ -363,10 +363,7 @@ fn read_controls(
     if active.as_ref().is_some_and(|active| !active.0) {
         return;
     }
-    input.movement = actions.axis_2d_with_deadzone("move", RadialDeadZone::default());
-    if actions.just_pressed("restart") {
-        input.restart = true;
-    }
+    input.read_actions(&actions);
     if active.is_none()
         && actions.edges().iter().any(|edge| {
             edge.action.as_str() == "pause"

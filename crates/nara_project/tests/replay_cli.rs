@@ -4,11 +4,13 @@
 ))]
 
 use std::{
+    ffi::OsStr,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
+use nara_input::replay::REPLAY_REPORT_SCHEMA_VERSION;
 use serde_json::{Value, json};
 
 fn log() -> Value {
@@ -17,6 +19,10 @@ fn log() -> Value {
             json!({
                 "tick": tick, "delta": { "secs": 0, "nanos": 16_000_000 },
                 "digest": vec![tick; 32], "actions": { "held": [], "edges": [] },
+                "sample": {
+                    "events": if tick == 3 { vec![json!({"kind": "checkpoint"})] } else { vec![] },
+                    "quantities": [{"name": "position", "unit": "m", "value": {"scalar": f64::from(tick)}}],
+                },
             })
         })
         .collect();
@@ -35,7 +41,7 @@ fn payload(output: &Output, success: bool) -> Value {
     assert_eq!(output.status.success(), success, "{stdout}\n{stderr}");
     let report: Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("{error}\nstdout: {stdout}\nstderr: {stderr}"));
-    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["schema_version"], REPLAY_REPORT_SCHEMA_VERSION);
     assert_eq!(report["ok"], success);
     report
 }
@@ -82,6 +88,60 @@ fn compare_reports_exact_first_digest_difference() {
         format!("{}ff", "03".repeat(31))
     );
     assert_eq!(report["diagnostics"][0]["code"], "nara.replay.diverged");
+}
+
+#[test]
+fn tolerance_compare_is_read_only_and_reports_quantities_and_causal_order() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let expected = log();
+    write_log(root, "expected.json", &expected);
+    let mut actual = expected.clone();
+    actual["ticks"][2]["digest"][0] = json!(255);
+    actual["ticks"][2]["sample"]["quantities"][0]["value"]["scalar"] = json!(3.125);
+    write_log(root, "actual.json", &actual);
+    let compare = |arguments: &[&str], success| {
+        let output = cli(root)
+            .env("CARGO", root.join("unavailable-cargo"))
+            .args([
+                "replay",
+                "compare",
+                "expected.json",
+                "actual.json",
+                "--json",
+                "--tier",
+                "tolerance",
+            ])
+            .args(arguments)
+            .output()
+            .unwrap();
+        payload(&output, success)
+    };
+    let report = compare(&["--tolerance", "position[m]=0.125"], true);
+    assert_eq!(report["tier"], "cross_isa_tolerance");
+    let report = compare(&["--tolerance", "position=0.1"], false);
+    assert_eq!(
+        report["divergence"]["detail"]["reason"],
+        "tolerance_exceeded"
+    );
+    assert_eq!(report["divergence"]["detail"]["absolute_error"], 0.125);
+    actual["ticks"][2]["sample"]["events"][0]["kind"] = json!("wrong-checkpoint");
+    write_log(root, "actual.json", &actual);
+    let report = compare(&["--default-tolerance", "10"], false);
+    assert_eq!(report["divergence"]["kind"], "causal_event");
+    assert_eq!(
+        report["divergence"]["detail"]["expected"]["kind"],
+        "checkpoint"
+    );
+    assert_eq!(
+        fs::read(root.join("actual.json")).unwrap(),
+        serde_json::to_vec(&actual).unwrap()
+    );
+    assert_eq!(
+        fs::read(root.join("expected.json")).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
 }
 
 #[test]
@@ -234,16 +294,11 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
     )
     .unwrap();
     write_log(root, "expected.json", &log());
-    for (extra, matches, crash) in [
-        (&[][..], true, false),
-        (&["--", "--diverge"][..], false, false),
-        (&["--", "--diverge", "--fail-after-report"][..], false, true),
-    ] {
-        let output = cli(root)
-            .env("CARGO_TARGET_DIR", root.join("cargo-target"))
-            .env("CARGO_BUILD_JOBS", "1")
+    let run = |extra: &[&str]| {
+        cli(root)
             .args([
                 "replay",
+                "run",
                 ".",
                 "--trusted",
                 "--log",
@@ -254,8 +309,54 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
             ])
             .args(extra)
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    for (extra, matches, crash, tolerance) in [
+        (&[][..], true, false, false),
+        (&["--", "--diverge"][..], false, false, false),
+        (
+            &["--", "--diverge", "--fail-after-report"][..],
+            false,
+            true,
+            false,
+        ),
+        (
+            &[
+                "--tier",
+                "tolerance",
+                "--tolerance",
+                "position[m]=1",
+                "--",
+                "--diverge",
+            ][..],
+            true,
+            false,
+            true,
+        ),
+        (
+            &[
+                "--tier",
+                "tolerance",
+                "--default-tolerance",
+                "0.1",
+                "--",
+                "--diverge",
+            ][..],
+            false,
+            false,
+            true,
+        ),
+    ] {
+        let output = run(extra);
         let report = payload(&output, matches);
+        assert_eq!(
+            report["tier"],
+            if tolerance {
+                "cross_isa_tolerance"
+            } else {
+                "bit_exact"
+            }
+        );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             stderr.contains("fixture stdout") && stderr.contains("fixture stderr"),
@@ -274,6 +375,12 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
             assert_eq!(report["verified_ticks"], 2);
             assert_eq!(report["divergence"]["tick"], 3);
             assert_eq!(report["divergence"]["actual_digest"], "04".repeat(32));
+            if tolerance {
+                assert_eq!(
+                    report["divergence"]["detail"]["reason"],
+                    "tolerance_exceeded"
+                );
+            }
         }
         assert_eq!(
             report["diagnostics"]
@@ -287,4 +394,244 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
             crash
         );
     }
+    let invalid = payload(&run(&["--", "--invalid-sample"]), false);
+    assert_eq!(invalid["status"], "invalid_sample");
+    assert_eq!(invalid["verified_ticks"], 2);
+    assert_eq!(invalid["actual_tick_count"], 3);
+    assert_eq!(invalid["divergence"]["tick"], 3);
+    assert_eq!(
+        invalid["divergence"]["detail"]["reason"],
+        "missing simulation state for fixture position"
+    );
+    let mut offset = log();
+    for tick in offset["ticks"].as_array_mut().unwrap() {
+        tick["tick"] = json!(tick["tick"].as_u64().unwrap() + 1);
+    }
+    write_log(root, "expected.json", &offset);
+    let mismatch = payload(&run(&[]), false);
+    assert_eq!(mismatch["status"], "time_mismatch");
+    assert_eq!(mismatch["actual_tick_count"], 1);
+    assert_eq!(mismatch["divergence"]["expected_tick"], 2);
+    assert_eq!(mismatch["divergence"]["actual_tick"], 1);
+    assert_eq!(mismatch["divergence"]["actual_delta_ns"], 16_000_000);
+}
+
+#[test]
+fn trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host() {
+    let target = "wasm32-unknown-unknown";
+    let target_lib = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--print", "target-libdir", "--target", target])
+        .output();
+    let target_ready = target_lib.is_ok_and(|result| {
+        result.status.success()
+            && fs::read_dir(String::from_utf8_lossy(&result.stdout).trim()).is_ok_and(
+                |mut entries| {
+                    entries.any(|entry| {
+                        entry.is_ok_and(|entry| {
+                            let name = entry.file_name();
+                            let name = name.to_string_lossy();
+                            name.starts_with("libcore-") && name.ends_with(".rlib")
+                        })
+                    })
+                },
+            )
+    });
+    let missing_tools: Vec<_> = ["node", "wasm-bindgen"]
+        .into_iter()
+        .filter(|tool| {
+            !Command::new(tool)
+                .arg("--version")
+                .output()
+                .is_ok_and(|result| result.status.success())
+        })
+        .collect();
+    if !target_ready || !missing_tools.is_empty() {
+        let reason = format!(
+            "Wasm replay prerequisites: {target} installed = {target_ready}, unavailable tools = {missing_tools:?}"
+        );
+        assert_ne!(
+            std::env::var_os("NARA_REQUIRE_WASM_REPLAY").as_deref(),
+            Some(OsStr::new("1")),
+            "{reason}"
+        );
+        eprintln!("{reason}");
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let workspace = crates.parent().unwrap();
+    let dependencies = [
+        "nara_app",
+        "nara_core",
+        "nara_input",
+        "nara_physics2d",
+        "nara_physics3d",
+        "nara_scene",
+    ]
+    .map(|name| {
+        let path = serde_json::to_string(&crates.join(name)).unwrap();
+        let features = if name == "nara_input" {
+            ", features = ['replay', 'serde']"
+        } else {
+            ""
+        };
+        format!("{name} = {{ path = {path}{features} }}")
+    });
+    fs::write(root.join("Cargo.toml"), format!(
+        "[package]\nname = 'wasm-replay-fixture'\nversion = '0.1.0'\nedition = '2024'\n\n[workspace]\n\n[profile.dev]\ndebug = 0\n\n[[bin]]\nname = 'wasm-replay-fixture'\npath = 'main.rs'\n\n[dependencies]\nserde_json = {{ version = '1', features = ['float_roundtrip'] }}\n{}\n\n[target.'cfg(target_arch = \"wasm32\")'.dependencies]\nwasm-bindgen = '0.2'\n",
+        dependencies.join("\n"),
+    )).unwrap();
+    fs::write(
+        root.join("main.rs"),
+        include_str!("fixtures/wasm_replay_probe.rs"),
+    )
+    .unwrap();
+    fs::copy(workspace.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
+    let host = build_wasm_fixture(root, &[]);
+    let guest = build_wasm_fixture(root, &["--target", target]);
+    let ticks: Vec<_> = (1..=75).map(|tick| json!({
+        "tick": tick, "delta": {"secs": 0, "nanos": 16_666_667}, "digest": vec![0; 32],
+        "actions": {"held": if tick == 40 { vec![json!([0, "push", "gameplay", {"Button": true}])] } else { vec![] }, "edges": []},
+    })).collect();
+    write_log(root, "template.json", &json!({"ticks": ticks}));
+    let result = Command::new(host)
+        .current_dir(root)
+        .args(["template.json", "expected.json"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let run = |args: &[&str]| {
+        cli(root)
+            .env("CARGO", root.join("unavailable-cargo"))
+            .args([
+                "replay",
+                "run",
+                ".",
+                "--log",
+                "expected.json",
+                "--json",
+                "--wasm",
+            ])
+            .arg(&guest)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let denied = payload(&run(&[]), false);
+    assert_eq!(
+        denied["diagnostics"][0]["code"],
+        "nara.replay.untrusted_project"
+    );
+    let tolerance = payload(
+        &run(&[
+            "--trusted",
+            "--tier",
+            "tolerance",
+            "--default-tolerance",
+            "0.00001",
+        ]),
+        true,
+    );
+    assert_eq!(tolerance["verified_ticks"].as_u64(), Some(75));
+    assert_eq!(tolerance["metadata_mismatches"], json!(["target_triple"]));
+    fs::write(
+        root.join("runner.cjs"),
+        include_str!("../src/bin/nara/wasm_replay.cjs"),
+    )
+    .unwrap();
+    let bindings = Command::new("wasm-bindgen")
+        .current_dir(root)
+        .args([
+            "--target",
+            "nodejs",
+            "--no-typescript",
+            "--out-dir",
+            ".",
+            "--out-name",
+            "guest",
+        ])
+        .arg(&guest)
+        .output()
+        .unwrap();
+    assert!(
+        bindings.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bindings.stderr)
+    );
+    let recorded = Command::new("node")
+        .current_dir(root)
+        .arg("runner.cjs")
+        .arg(root.join("guest.js"))
+        .args(["template.json", "wasm-baseline.json"])
+        .output()
+        .unwrap();
+    assert!(
+        recorded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recorded.stderr)
+    );
+    fs::copy(root.join("wasm-baseline.json"), root.join("expected.json")).unwrap();
+    let exact = payload(&run(&["--trusted", "--tier", "bit-exact"]), true);
+    assert_eq!(exact["verified_ticks"], 75);
+    let mut baseline: Value =
+        serde_json::from_slice(&fs::read(root.join("expected.json")).unwrap()).unwrap();
+    assert_eq!(baseline["ticks"][39]["sample"]["events"][0]["kind"], "push");
+    baseline["ticks"][39]["digest"][0] =
+        json!(u8::try_from(baseline["ticks"][39]["digest"][0].as_u64().unwrap()).unwrap() ^ 1);
+    write_log(root, "expected.json", &baseline);
+    let tolerance = payload(
+        &run(&[
+            "--trusted",
+            "--tier",
+            "tolerance",
+            "--default-tolerance",
+            "0.00001",
+        ]),
+        true,
+    );
+    assert_eq!(tolerance["verified_ticks"], 75);
+    assert_eq!(
+        payload(&run(&["--trusted"]), false)["divergence"]["kind"],
+        "digest"
+    );
+    baseline["ticks"][39]["sample"]["events"][0]["kind"] = json!("different-push");
+    write_log(root, "expected.json", &baseline);
+    let causal = payload(
+        &run(&[
+            "--trusted",
+            "--tier",
+            "tolerance",
+            "--default-tolerance",
+            "1",
+        ]),
+        false,
+    );
+    assert_eq!(causal["divergence"]["kind"], "causal_event");
+    assert_eq!(causal["divergence"]["tick"], 40);
+}
+
+fn build_wasm_fixture(root: &Path, args: &[&str]) -> PathBuf {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(root)
+        .args(["build", "--message-format=json-render-diagnostics"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+        .unwrap()
 }

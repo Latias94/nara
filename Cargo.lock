@@ -2656,6 +2656,7 @@ name = "nara_input"
 version = "0.1.0"
 dependencies = [
  "bevy_ecs",
+ "blake3",
  "block2 0.6.2",
  "dispatch2",
  "gilrs",
@@ -2721,6 +2722,7 @@ dependencies = [
  "nara_app",
  "nara_asset",
  "nara_core",
+ "nara_input",
  "nara_physics",
  "nara_reflect",
  "nara_scene",
@@ -2736,6 +2738,7 @@ dependencies = [
  "nara_app",
  "nara_asset",
  "nara_core",
+ "nara_input",
  "nara_physics",
  "nara_reflect",
  "nara_scene",
@@ -3687,6 +3690,7 @@ dependencies = [
  "foldhash",
  "glamx",
  "hashbrown 0.17.2",
+ "indexmap",
  "log",
  "num-derive 0.5.1",
  "num-traits",
@@ -3713,6 +3717,7 @@ dependencies = [
  "foldhash",
  "glamx",
  "hashbrown 0.17.2",
+ "indexmap",
  "log",
  "num-derive 0.5.1",
  "num-traits",
@@ -4387,6 +4392,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1a7200d82ff1c7b4235efd12f11e2537a402c91cf83a5cb97ce80eef787fde7"
 dependencies = [
  "approx",
+ "libm",
  "num-complex",
  "num-traits",
  "wide",

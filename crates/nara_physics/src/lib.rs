@@ -1,5 +1,9 @@
 //! Fixed-step contracts shared by the 2D and 3D physics plugins.
 
+mod provenance;
+
+pub use provenance::PhysicsProvenance;
+
 use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, PluginError};
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, Res, ResMut, Resource, SystemSet,

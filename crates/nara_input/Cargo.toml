@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 bevy_ecs.workspace = true
+blake3 = { workspace = true, optional = true }
 nara_app.workspace = true
 nara_core.workspace = true
 nara_ecs.workspace = true
@@ -46,4 +47,4 @@ gamepad = [
     "dep:web-sys",
 ]
 serde = ["dep:serde"]
-replay = ["dep:thiserror"]
+replay = ["dep:blake3", "dep:thiserror"]

@@ -11,6 +11,8 @@
 mod authored;
 mod character;
 mod collider;
+#[cfg(test)]
+mod determinism_tests;
 mod dynamics;
 mod joint;
 mod motor;
@@ -60,6 +62,9 @@ pub use simulation::{
 
 /// Stable ID for this plugin in Nara plugin groups.
 pub const PHYSICS_3D_PLUGIN_ID: PluginId = PluginId::new("nara.physics3d");
+pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
+    nara_physics::PhysicsProvenance::rapier("rapier3d", rapier3d::VERSION, "dim3");
+const _: () = assert!(rapier3d::math::SIMD_WIDTH == 4);
 const PHYSICS_3D_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(PHYSICS_3D_PLUGIN_ID, PluginCategory::Runtime);
 
