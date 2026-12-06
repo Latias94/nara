@@ -2,6 +2,7 @@
 
 pub(crate) mod compact;
 pub mod prefab;
+pub mod spatial_snapshot;
 mod wire;
 
 use crate::animation::AnimationTargetBindings;
@@ -9,6 +10,10 @@ pub use crate::components::{
     ColliderSource, SpriteSource, TilemapSource, builtin_component_schemas,
 };
 pub use compact::CompactValueError;
+pub use spatial_snapshot::{
+    AUTHORING_SPATIAL_SNAPSHOT_VERSION, AuthoringSpatialSnapshot, SpatialSnapshotEntity,
+    SpatialUnresolvedPrefab,
+};
 
 use std::{
     borrow::Cow,

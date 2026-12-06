@@ -19,6 +19,16 @@ use crate::{DocumentId, EntityUuid, Quat, Vec3};
 
 /// Wire protocol version for Editor Control IPC.
 pub const EDITOR_IPC_PROTOCOL_VERSION: u32 = 1;
+/// Maximum encoded frame body size, excluding the length prefix.
+pub const MAX_EDITOR_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum UTF-8 byte length of the live snapshot before escaping it into a reply frame.
+pub const MAX_LIVE_SNAPSHOT_BYTES: u32 = 2 * 1024 * 1024;
+/// Maximum operations in a proposal.
+pub const MAX_PROPOSAL_OPS: usize = 4_096;
+/// Maximum total entries across both proposal revision maps.
+pub const MAX_PROPOSAL_ENTITY_REVS: usize = 16_384;
+/// Maximum UTF-8 byte length of a proposal ID.
+pub const MAX_PROPOSAL_ID_BYTES: usize = 128;
 
 /// User-private transport endpoint advertised by an editor host.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -56,17 +66,56 @@ pub struct EditorIpcHandshake {
     pub half_token_hex: String,
 }
 
-/// Supervised Play session fence forwarded through the editor proxy.
+/// The host answers with the second token half and echoes the authenticated endpoint identity.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EditorIpcHandshakeAck {
+    pub protocol_version: u32,
+    pub workspace_hash: String,
+    pub owner_nonce: String,
+    pub boot_epoch: u64,
+    pub half_token_hex: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorIpcErrorCode {
+    ProtocolMismatch,
+    AuthFailed,
+    InvalidFrame,
+    PayloadTooLarge,
+    InvalidRequest,
+    NotFound,
+    Conflict,
+    PlayInactive,
+    FenceMismatch,
+    UnknownOutcome,
+    Internal,
+}
+
+/// Sample phases shared with the supervised Play runtime bridge (`SamplePhase`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaySamplePhaseWire {
+    PreFixed,
+    PostFixed,
+    Paused,
+    PostPresent,
+}
+
+/// Complete supervised Play sample stamp returned by the editor proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlayEpochFence {
     pub session_epoch: u64,
     pub control_gen: u64,
     pub fixed_tick: u64,
+    pub sample_phase: PlaySamplePhaseWire,
 }
 
 /// Summary of deterministic verification checks attached to a proposal before human review.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VerifyBadgesWire {
+    /// The badges apply only while the current scene revision equals this revision.
+    pub verified_scene_rev: Option<String>,
     pub navmesh_reachable: Option<bool>,
     pub floating_count: Option<u32>,
     pub penetration_count: Option<u32>,
@@ -137,6 +186,301 @@ pub struct SubmitProposalWire {
     pub summary: Option<String>,
 }
 
+impl SubmitProposalWire {
+    /// Checks proposal-specific limits after the transport has enforced the frame size.
+    ///
+    /// An empty ID or a non-finite transform is invalid. Exceeding a size cap returns
+    /// [`EditorIpcErrorCode::PayloadTooLarge`]. The two maps share one entry budget.
+    pub fn validate_bounds(&self) -> Result<(), EditorIpcErrorCode> {
+        if self.proposal_id.is_empty() {
+            return Err(EditorIpcErrorCode::InvalidRequest);
+        }
+        if self.proposal_id.len() > MAX_PROPOSAL_ID_BYTES
+            || self.ops.len() > MAX_PROPOSAL_OPS
+            || self
+                .expected_entity_revs
+                .len()
+                .saturating_add(self.spatial_read_revs.len())
+                > MAX_PROPOSAL_ENTITY_REVS
+        {
+            return Err(EditorIpcErrorCode::PayloadTooLarge);
+        }
+        for op in &self.ops {
+            if let ProposalOpWire::SetTransform3d {
+                translation,
+                rotation,
+                scale,
+                ..
+            } = op
+                && !(translation.is_finite() && rotation.is_finite() && scale.is_finite())
+            {
+                return Err(EditorIpcErrorCode::InvalidRequest);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lowercase BLAKE3-256 of the versioned proposal payload.
+    ///
+    /// Validate bounds before comparing digests. `proposal_id` is the lookup key. When the key
+    /// exists, a matching digest preserves its recorded state and any other digest is a
+    /// [`EditorIpcErrorCode::Conflict`]. Maps are ordered by UUID or string and sequences keep
+    /// their supplied order. RON strings are hashed as sent. Both signs of zero hash identically.
+    #[must_use]
+    pub fn canonical_digest(&self) -> String {
+        let mut payload = ProposalPayload(b"nara.editor-ipc.proposal.v1\0".to_vec());
+        payload
+            .0
+            .extend_from_slice(self.document_id.as_uuid().as_bytes());
+        payload.text(&self.base_scene_rev);
+        payload.revisions(&self.expected_entity_revs);
+        payload.revisions(&self.spatial_read_revs);
+        payload.count(self.ops.len());
+        for op in &self.ops {
+            payload.operation(op);
+        }
+        payload.option(self.summary.as_deref(), ProposalPayload::text);
+        payload.option(self.verify_badges.as_ref(), |payload, badges| {
+            payload.option(badges.verified_scene_rev.as_deref(), ProposalPayload::text);
+            payload.option(badges.navmesh_reachable, |payload, value| {
+                payload.0.push(u8::from(value));
+            });
+            payload.option(badges.floating_count, |payload, value| {
+                payload.0.extend_from_slice(&value.to_le_bytes());
+            });
+            payload.option(badges.penetration_count, |payload, value| {
+                payload.0.extend_from_slice(&value.to_le_bytes());
+            });
+            payload.option(badges.draw_call_delta, |payload, value| {
+                payload.0.extend_from_slice(&value.to_le_bytes());
+            });
+        });
+        blake3_hex(&payload.0)
+    }
+}
+
+// Counts and length prefixes are little-endian u64. IDs use canonical UUID bytes and the
+// operation and option tags are u8. This byte layout is independent of the transport serializer.
+struct ProposalPayload(Vec<u8>);
+
+impl ProposalPayload {
+    fn count(&mut self, count: usize) {
+        self.0.extend_from_slice(&(count as u64).to_le_bytes());
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.count(bytes.len());
+        self.0.extend_from_slice(bytes);
+    }
+
+    fn text(&mut self, text: &str) {
+        self.bytes(text.as_bytes());
+    }
+
+    fn entity(&mut self, entity: EntityUuid) {
+        self.0.extend_from_slice(entity.as_uuid().as_bytes());
+    }
+
+    fn option<T>(&mut self, value: Option<T>, write: impl FnOnce(&mut Self, T)) {
+        self.0.push(u8::from(value.is_some()));
+        if let Some(value) = value {
+            write(self, value);
+        }
+    }
+
+    fn revisions(&mut self, revisions: &BTreeMap<EntityUuid, String>) {
+        self.count(revisions.len());
+        for (&entity, rev) in revisions {
+            self.entity(entity);
+            self.text(rev);
+        }
+    }
+
+    fn operation_target(&mut self, tag: u8, entity: EntityUuid) {
+        self.0.push(tag);
+        self.entity(entity);
+    }
+
+    fn operation(&mut self, op: &ProposalOpWire) {
+        match op {
+            ProposalOpWire::SetField {
+                entity,
+                component,
+                field_path,
+                value_ron,
+            } => {
+                self.operation_target(0, *entity);
+                self.text(component);
+                self.text(field_path);
+                self.text(value_ron);
+            }
+            ProposalOpWire::SetTransform3d {
+                entity,
+                translation,
+                rotation,
+                scale,
+            } => {
+                self.operation_target(1, *entity);
+                for value in translation
+                    .to_array()
+                    .into_iter()
+                    .chain(rotation.to_array())
+                    .chain(scale.to_array())
+                {
+                    let bits = if value == 0.0 { 0 } else { value.to_bits() };
+                    self.0.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+            ProposalOpWire::CreateEntity {
+                entity,
+                parent,
+                name,
+                components_ron,
+            } => {
+                self.operation_target(2, *entity);
+                self.option(*parent, Self::entity);
+                self.option(name.as_deref(), Self::text);
+                self.count(components_ron.len());
+                for (component, value) in components_ron {
+                    self.text(component);
+                    self.text(value);
+                }
+            }
+            ProposalOpWire::DeleteEntity { entity } => self.operation_target(3, *entity),
+            ProposalOpWire::PatchBitmask {
+                entity,
+                component,
+                field_path,
+                set_bits,
+                clear_bits,
+            } => {
+                self.operation_target(4, *entity);
+                self.text(component);
+                self.text(field_path);
+                self.bytes(set_bits);
+                self.bytes(clear_bits);
+            }
+            ProposalOpWire::PatchSet {
+                entity,
+                component,
+                field_path,
+                add,
+                remove,
+            } => {
+                self.operation_target(5, *entity);
+                self.text(component);
+                self.text(field_path);
+                for items in [add, remove] {
+                    self.count(items.len());
+                    for item in items {
+                        self.text(item);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The unkeyed 32-byte BLAKE3 mode from https://c2sp.org/BLAKE3. Keeping this one-shot
+// implementation private lets the wire digest work with nara_core's existing dependency set.
+fn blake3_hex(input: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(64);
+    for byte in blake3_subtree(input, 0, ROOT)
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+    {
+        hex.push(char::from(HEX[usize::from(byte >> 4)]));
+        hex.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    hex
+}
+
+const BLAKE3_IV: [u32; 8] = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+];
+const ROOT: u32 = 1 << 3;
+
+fn blake3_subtree(input: &[u8], chunk_index: u64, root_flag: u32) -> [u32; 8] {
+    const CHUNK_BYTES: usize = 1024;
+    const BLOCK_BYTES: usize = 64;
+    const CHUNK_START: u32 = 1;
+    const CHUNK_END: u32 = 1 << 1;
+    const PARENT: u32 = 1 << 2;
+
+    let chunks = input.len().div_ceil(CHUNK_BYTES);
+    if chunks > 1 {
+        // A subtree's left branch is the largest complete power-of-two chunk tree it can hold.
+        let left_chunks = 1 << (chunks - 1).ilog2();
+        let (left, right) = input.split_at(left_chunks * CHUNK_BYTES);
+        let mut block = [0; 16];
+        block[..8].copy_from_slice(&blake3_subtree(left, chunk_index, 0));
+        block[8..].copy_from_slice(&blake3_subtree(right, chunk_index + left_chunks as u64, 0));
+        return blake3_compress(BLAKE3_IV, block, 64, 0, PARENT | root_flag);
+    }
+
+    let mut cv = BLAKE3_IV;
+    let mut start_flag = CHUNK_START;
+    let mut blocks = input.chunks(BLOCK_BYTES).peekable();
+    // The empty input still has one (zero-length) block.
+    loop {
+        let bytes = blocks.next().unwrap_or_default();
+        let mut block = [0; BLOCK_BYTES];
+        block[..bytes.len()].copy_from_slice(bytes);
+        let words =
+            std::array::from_fn(|index| u32::from_le_bytes(block.as_chunks::<4>().0[index]));
+        if blocks.peek().is_none() {
+            return blake3_compress(
+                cv,
+                words,
+                bytes.len() as u32,
+                chunk_index,
+                start_flag | CHUNK_END | root_flag,
+            );
+        }
+        cv = blake3_compress(cv, words, 64, chunk_index, start_flag);
+        start_flag = 0;
+    }
+}
+
+fn blake3_compress(
+    cv: [u32; 8],
+    mut message: [u32; 16],
+    len: u32,
+    counter: u64,
+    flags: u32,
+) -> [u32; 8] {
+    const PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+    const MIX_LANES: [[usize; 4]; 8] = [
+        [0, 4, 8, 12],
+        [1, 5, 9, 13],
+        [2, 6, 10, 14],
+        [3, 7, 11, 15],
+        [0, 5, 10, 15],
+        [1, 6, 11, 12],
+        [2, 7, 8, 13],
+        [3, 4, 9, 14],
+    ];
+    let mut state = [0; 16];
+    state[..8].copy_from_slice(&cv);
+    state[8..12].copy_from_slice(&BLAKE3_IV[..4]);
+    state[12..].copy_from_slice(&[counter as u32, (counter >> 32) as u32, len, flags]);
+    for _ in 0..7 {
+        for ([a, b, c, d], &[x, y]) in MIX_LANES.into_iter().zip(message.as_chunks::<2>().0) {
+            state[a] = state[a].wrapping_add(state[b]).wrapping_add(x);
+            state[d] = (state[d] ^ state[a]).rotate_right(16);
+            state[c] = state[c].wrapping_add(state[d]);
+            state[b] = (state[b] ^ state[c]).rotate_right(12);
+            state[a] = state[a].wrapping_add(state[b]).wrapping_add(y);
+            state[d] = (state[d] ^ state[a]).rotate_right(8);
+            state[c] = state[c].wrapping_add(state[d]);
+            state[b] = (state[b] ^ state[c]).rotate_right(7);
+        }
+        message = PERMUTATION.map(|index| message[index]);
+    }
+    std::array::from_fn(|index| state[index] ^ state[index + 8])
+}
+
 /// Human review decision applied to a queued proposal in the editor.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
@@ -170,6 +514,20 @@ pub enum ProposalStateWire {
     Stale,
 }
 
+/// A control request and its client-supplied correlation ID.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EditorControlEnvelope {
+    pub request_id: u64,
+    pub request: EditorControlRequest,
+}
+
+/// A control reply that echoes the request's correlation ID.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EditorControlReply {
+    pub request_id: u64,
+    pub response: EditorControlResponse,
+}
+
 /// Top-level control request over Editor Control IPC.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -182,8 +540,12 @@ pub enum EditorControlRequest {
     GetProposalStatus {
         proposal_id: String,
     },
+    /// The proxy checks each supplied field against the same sample before returning data.
     ReadLiveSnapshot {
         expected_play_epoch: Option<u64>,
+        expected_control_gen: Option<u64>,
+        expected_fixed_tick: Option<u64>,
+        expected_sample_phase: Option<PlaySamplePhaseWire>,
         max_bytes: u32,
     },
 }
@@ -211,7 +573,7 @@ pub enum EditorControlResponse {
         payload_json: String,
     },
     Error {
-        code: String,
+        code: EditorIpcErrorCode,
         message: String,
     },
 }
@@ -219,44 +581,449 @@ pub enum EditorControlResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn entity(value: u128) -> EntityUuid {
+        EntityUuid::try_from_uuid(uuid::Uuid::from_u128(value)).unwrap()
+    }
+
+    fn proposal() -> SubmitProposalWire {
+        let target = entity(1);
+        let other = entity(2);
+        SubmitProposalWire {
+            proposal_id: "prop-01".to_owned(),
+            document_id: DocumentId::try_from_uuid(uuid::Uuid::from_u128(6)).unwrap(),
+            base_scene_rev: "scene-rev".to_owned(),
+            expected_entity_revs: BTreeMap::from([
+                (target, "a".to_owned()),
+                (other, "b".to_owned()),
+            ]),
+            spatial_read_revs: BTreeMap::from([
+                (target, "a".to_owned()),
+                (entity(3), "c".to_owned()),
+            ]),
+            ops: vec![
+                ProposalOpWire::SetField {
+                    entity: target,
+                    component: "game.Door".to_owned(),
+                    field_path: "open".to_owned(),
+                    value_ron: "true".to_owned(),
+                },
+                ProposalOpWire::SetTransform3d {
+                    entity: target,
+                    translation: Vec3::new(0.0, 2.0, 3.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                },
+                ProposalOpWire::CreateEntity {
+                    entity: other,
+                    parent: Some(target),
+                    name: Some("lamp".to_owned()),
+                    components_ron: BTreeMap::from([
+                        ("game.Light".to_owned(), "(on:true)".to_owned()),
+                        ("game.Tags".to_owned(), "[]".to_owned()),
+                    ]),
+                },
+                ProposalOpWire::DeleteEntity { entity: entity(3) },
+                ProposalOpWire::PatchBitmask {
+                    entity: target,
+                    component: "nara.RenderLayers".to_owned(),
+                    field_path: "bits".to_owned(),
+                    set_bits: vec![2],
+                    clear_bits: vec![0],
+                },
+                ProposalOpWire::PatchSet {
+                    entity: target,
+                    component: "game.Tags".to_owned(),
+                    field_path: "labels".to_owned(),
+                    add: vec!["lit".to_owned()],
+                    remove: vec!["dark".to_owned()],
+                },
+            ],
+            verify_badges: Some(VerifyBadgesWire {
+                verified_scene_rev: Some("scene-rev".to_owned()),
+                navmesh_reachable: Some(true),
+                floating_count: Some(0),
+                penetration_count: Some(0),
+                draw_call_delta: Some(1),
+            }),
+            summary: Some("place lamp".to_owned()),
+        }
+    }
+
+    fn round_trip<T>(value: &T) -> String
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug + PartialEq,
+    {
+        let encoded = serde_json::to_string(value).unwrap();
+        assert_eq!(&serde_json::from_str::<T>(&encoded).unwrap(), value);
+        encoded
+    }
 
     #[test]
-    fn proposal_and_ipc_wire_round_trip() {
-        let entity = EntityUuid::try_from_uuid(uuid::Uuid::from_u128(1)).unwrap();
-        let doc = DocumentId::try_from_uuid(uuid::Uuid::from_u128(2)).unwrap();
-        let request = EditorControlRequest::SubmitProposal {
-            proposal: SubmitProposalWire {
+    fn endpoint_transports_and_both_handshake_frames_round_trip() {
+        for transport in [
+            EditorIpcTransport::NamedPipe {
+                path: "nara-test".to_owned(),
+            },
+            EditorIpcTransport::UnixSocket {
+                path: "nara-test.sock".to_owned(),
+            },
+            EditorIpcTransport::LoopbackTcp { port: 4242 },
+        ] {
+            round_trip(&EditorIpcEndpointRecord {
+                protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
+                workspace_hash: "00".repeat(32),
+                owner_nonce: "owner-a".to_owned(),
+                boot_epoch: 7,
+                transport,
+            });
+        }
+        let handshake = EditorIpcHandshake {
+            protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
+            workspace_hash: "00".repeat(32),
+            owner_nonce: "owner-a".to_owned(),
+            boot_epoch: 7,
+            half_token_hex: "ab".repeat(16),
+        };
+        round_trip(&handshake);
+        round_trip(&EditorIpcHandshakeAck {
+            protocol_version: handshake.protocol_version,
+            workspace_hash: handshake.workspace_hash,
+            owner_nonce: handshake.owner_nonce,
+            boot_epoch: handshake.boot_epoch,
+            half_token_hex: "cd".repeat(16),
+        });
+    }
+
+    #[test]
+    fn requests_and_proposal_operations_round_trip() {
+        for request in [
+            EditorControlRequest::Ping,
+            EditorControlRequest::GetPlayStatus,
+            EditorControlRequest::SubmitProposal {
+                proposal: proposal(),
+            },
+            EditorControlRequest::GetProposalStatus {
                 proposal_id: "prop-01".to_owned(),
-                document_id: doc,
-                base_scene_rev: "abcd".to_owned(),
-                expected_entity_revs: BTreeMap::from([(entity, "1234".to_owned())]),
-                spatial_read_revs: BTreeMap::new(),
-                ops: vec![
-                    ProposalOpWire::SetTransform3d {
-                        entity,
-                        translation: Vec3::new(1.0, 2.0, 3.0),
-                        rotation: Quat::IDENTITY,
-                        scale: Vec3::ONE,
-                    },
-                    ProposalOpWire::PatchBitmask {
-                        entity,
-                        component: "nara.RenderLayers".to_owned(),
-                        field_path: "bits".to_owned(),
-                        set_bits: vec![2],
-                        clear_bits: vec![0],
-                    },
-                ],
-                verify_badges: Some(VerifyBadgesWire {
-                    navmesh_reachable: Some(true),
-                    floating_count: Some(0),
-                    penetration_count: Some(0),
-                    draw_call_delta: Some(1),
-                }),
-                summary: Some("place lamp".to_owned()),
+            },
+        ] {
+            round_trip(&EditorControlEnvelope {
+                request_id: 11,
+                request,
+            });
+        }
+    }
+
+    #[test]
+    fn live_snapshot_read_round_trips_all_fence_checks() {
+        let request = EditorControlEnvelope {
+            request_id: 5,
+            request: EditorControlRequest::ReadLiveSnapshot {
+                expected_play_epoch: Some(7),
+                expected_control_gen: Some(3),
+                expected_fixed_tick: Some(15),
+                expected_sample_phase: Some(PlaySamplePhaseWire::PostFixed),
+                max_bytes: MAX_LIVE_SNAPSHOT_BYTES,
             },
         };
-        let encoded = serde_json::to_string(&request).unwrap();
-        let decoded: EditorControlRequest = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, request);
+        let encoded = round_trip(&request);
+        assert!(encoded.contains(r#""expected_sample_phase":"post_fixed""#));
+        let no_fence = r#"{"type":"read_live_snapshot","max_bytes":200}"#;
+        assert_eq!(
+            serde_json::from_str::<EditorControlRequest>(no_fence).unwrap(),
+            EditorControlRequest::ReadLiveSnapshot {
+                expected_play_epoch: None,
+                expected_control_gen: None,
+                expected_fixed_tick: None,
+                expected_sample_phase: None,
+                max_bytes: 200,
+            },
+        );
+    }
+
+    #[test]
+    fn replies_and_their_typed_variants_round_trip() {
+        let reply = |response| {
+            round_trip(&EditorControlReply {
+                request_id: 5,
+                response,
+            })
+        };
+        reply(EditorControlResponse::Pong {
+            boot_epoch: 9,
+            protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
+        });
+        reply(EditorControlResponse::PlayStatus {
+            active: false,
+            fence: None,
+        });
+        for (sample_phase, tag) in [
+            (PlaySamplePhaseWire::PreFixed, "pre_fixed"),
+            (PlaySamplePhaseWire::PostFixed, "post_fixed"),
+            (PlaySamplePhaseWire::Paused, "paused"),
+            (PlaySamplePhaseWire::PostPresent, "post_present"),
+        ] {
+            assert_eq!(round_trip(&sample_phase), format!("\"{tag}\""));
+            let fence = PlayEpochFence {
+                session_epoch: 7,
+                control_gen: 3,
+                fixed_tick: 15,
+                sample_phase,
+            };
+            reply(EditorControlResponse::PlayStatus {
+                active: true,
+                fence: Some(fence),
+            });
+            reply(EditorControlResponse::LiveSnapshot {
+                fence,
+                payload_json: "{}".to_owned(),
+            });
+        }
+        for (state, tag) in [
+            (ProposalStateWire::Pending, "pending"),
+            (ProposalStateWire::DeferredByLease, "deferred_by_lease"),
+            (ProposalStateWire::AutoMergeable, "auto_mergeable"),
+            (ProposalStateWire::Conflict, "conflict"),
+            (ProposalStateWire::Accepted, "accepted"),
+            (ProposalStateWire::Rejected, "rejected"),
+            (ProposalStateWire::Stale, "stale"),
+        ] {
+            assert_eq!(round_trip(&state), format!("\"{tag}\""));
+            reply(EditorControlResponse::ProposalStatus {
+                proposal_id: "prop-01".to_owned(),
+                state,
+                conflict_entities: vec![entity(1)],
+                message: Some("latest status".to_owned()),
+            });
+        }
+        for (code, tag) in [
+            (EditorIpcErrorCode::ProtocolMismatch, "protocol_mismatch"),
+            (EditorIpcErrorCode::AuthFailed, "auth_failed"),
+            (EditorIpcErrorCode::InvalidFrame, "invalid_frame"),
+            (EditorIpcErrorCode::PayloadTooLarge, "payload_too_large"),
+            (EditorIpcErrorCode::InvalidRequest, "invalid_request"),
+            (EditorIpcErrorCode::NotFound, "not_found"),
+            (EditorIpcErrorCode::Conflict, "conflict"),
+            (EditorIpcErrorCode::PlayInactive, "play_inactive"),
+            (EditorIpcErrorCode::FenceMismatch, "fence_mismatch"),
+            (EditorIpcErrorCode::UnknownOutcome, "unknown_outcome"),
+            (EditorIpcErrorCode::Internal, "internal"),
+        ] {
+            let encoded = reply(EditorControlResponse::Error {
+                code,
+                message: "error".to_owned(),
+            });
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&encoded).unwrap()["response"]["code"],
+                tag
+            );
+        }
+    }
+
+    #[test]
+    fn decisions_round_trip_as_local_review_data() {
+        let proposal_id = "prop-01".to_owned();
+        for decision in [
+            ProposalDecisionWire::AcceptAll {
+                proposal_id: proposal_id.clone(),
+            },
+            ProposalDecisionWire::AcceptSubset {
+                proposal_id: proposal_id.clone(),
+                accepted_entities: vec![entity(1)],
+            },
+            ProposalDecisionWire::PromoteToGizmo {
+                proposal_id: proposal_id.clone(),
+                entity: entity(1),
+            },
+            ProposalDecisionWire::Reject { proposal_id },
+        ] {
+            let encoded = round_trip(&decision);
+            assert!(serde_json::from_str::<EditorControlRequest>(&encoded).is_err());
+        }
+    }
+
+    #[test]
+    fn digest_is_stable_across_round_trip_map_order_and_signed_zero() {
+        let original = proposal();
+        let digest = original.canonical_digest();
+        assert_eq!(
+            digest,
+            "95964bed09cb93ef369462d95b7c7148a43e22489f4f5b1fd2e0dd22c17291fc"
+        );
+        let mut reordered: SubmitProposalWire =
+            serde_json::from_str(&round_trip(&original)).unwrap();
+        reordered.expected_entity_revs = original
+            .expected_entity_revs
+            .iter()
+            .rev()
+            .map(|(&id, rev)| (id, rev.clone()))
+            .collect();
+        reordered.spatial_read_revs = original
+            .spatial_read_revs
+            .iter()
+            .rev()
+            .map(|(&id, rev)| (id, rev.clone()))
+            .collect();
+        let ProposalOpWire::SetTransform3d { translation, .. } = &mut reordered.ops[1] else {
+            panic!("expected a transform in the fixture");
+        };
+        translation.x = -0.0;
+        reordered.proposal_id = "another-key".to_owned();
+        assert_eq!(reordered.canonical_digest(), digest);
+        reordered.ops.swap(0, 1);
+        assert_ne!(reordered.canonical_digest(), digest);
+    }
+
+    #[test]
+    fn digest_covers_proposal_payload_fields() {
+        let original = proposal();
+        let digest = original.canonical_digest();
+        let value = serde_json::to_value(&original).unwrap();
+        let other = entity(8);
+        for (path, replacement) in [
+            ("/document_id", json!(other)),
+            ("/base_scene_rev", json!("new-scene")),
+            (
+                "/expected_entity_revs",
+                json!({ (entity(1).to_string()): "a", (entity(2).to_string()): "new" }),
+            ),
+            (
+                "/spatial_read_revs",
+                json!({ (entity(1).to_string()): "a", (entity(3).to_string()): "new" }),
+            ),
+            ("/ops/0/entity", json!(other)),
+            ("/ops/0/component", json!("game.Window")),
+            ("/ops/0/field_path", json!("locked")),
+            ("/ops/0/value_ron", json!("false")),
+            ("/ops/1/entity", json!(other)),
+            ("/ops/1/translation/0", json!(1.0)),
+            ("/ops/1/rotation/3", json!(0.9)),
+            ("/ops/1/scale/2", json!(2.0)),
+            ("/ops/2/entity", json!(other)),
+            ("/ops/2/parent", json!(null)),
+            ("/ops/2/name", json!(null)),
+            ("/ops/2/components_ron/game.Light", json!("(on:false)")),
+            ("/ops/3/entity", json!(other)),
+            ("/ops/4/entity", json!(other)),
+            ("/ops/4/component", json!("game.Mask")),
+            ("/ops/4/field_path", json!("other_bits")),
+            ("/ops/4/set_bits/0", json!(3)),
+            ("/ops/4/clear_bits/0", json!(1)),
+            ("/ops/5/entity", json!(other)),
+            ("/ops/5/component", json!("game.Flags")),
+            ("/ops/5/field_path", json!("names")),
+            ("/ops/5/add/0", json!("bright")),
+            ("/ops/5/remove/0", json!("dim")),
+            ("/summary", json!(null)),
+            ("/verify_badges", json!(null)),
+            ("/verify_badges/verified_scene_rev", json!("new-scene")),
+            ("/verify_badges/navmesh_reachable", json!(false)),
+            ("/verify_badges/floating_count", json!(1)),
+            ("/verify_badges/penetration_count", json!(1)),
+            ("/verify_badges/draw_call_delta", json!(-1)),
+        ] {
+            let mut changed = value.clone();
+            *changed.pointer_mut(path).unwrap() = replacement;
+            let changed: SubmitProposalWire = serde_json::from_value(changed).unwrap();
+            assert_ne!(changed.canonical_digest(), digest, "{path}");
+        }
+    }
+
+    #[test]
+    fn proposal_size_bounds_use_utf8_bytes_and_one_revision_budget() {
+        use EditorIpcErrorCode::{InvalidRequest, PayloadTooLarge};
+
+        let mut proposal = proposal();
+        proposal.proposal_id.clear();
+        assert_eq!(proposal.validate_bounds(), Err(InvalidRequest));
+        proposal.proposal_id = "é".repeat(MAX_PROPOSAL_ID_BYTES / 2);
+        assert_eq!(proposal.validate_bounds(), Ok(()));
+        proposal.proposal_id.push('a');
+        assert_eq!(proposal.validate_bounds(), Err(PayloadTooLarge));
+        proposal.proposal_id.pop();
+
+        proposal.ops.resize(
+            MAX_PROPOSAL_OPS,
+            ProposalOpWire::DeleteEntity { entity: entity(1) },
+        );
+        assert_eq!(proposal.validate_bounds(), Ok(()));
+        proposal
+            .ops
+            .push(ProposalOpWire::DeleteEntity { entity: entity(1) });
+        assert_eq!(proposal.validate_bounds(), Err(PayloadTooLarge));
+        proposal.ops.pop();
+
+        proposal.expected_entity_revs = (1..=(MAX_PROPOSAL_ENTITY_REVS as u128 - 1))
+            .map(|id| (entity(id), "rev".to_owned()))
+            .collect();
+        proposal.spatial_read_revs = BTreeMap::from([(entity(1), "rev".to_owned())]);
+        assert_eq!(proposal.validate_bounds(), Ok(()));
+        proposal
+            .spatial_read_revs
+            .insert(entity(2), "rev".to_owned());
+        assert_eq!(proposal.validate_bounds(), Err(PayloadTooLarge));
+    }
+
+    #[test]
+    fn all_transform_fields_must_be_finite() {
+        let mut proposal = proposal();
+        for (translation, rotation, scale) in [
+            (Vec3::splat(f32::NAN), Quat::IDENTITY, Vec3::ONE),
+            (
+                Vec3::ZERO,
+                Quat::from_xyzw(0.0, 0.0, f32::INFINITY, 1.0),
+                Vec3::ONE,
+            ),
+            (Vec3::ZERO, Quat::IDENTITY, Vec3::splat(f32::NEG_INFINITY)),
+        ] {
+            proposal.ops[1] = ProposalOpWire::SetTransform3d {
+                entity: entity(1),
+                translation,
+                rotation,
+                scale,
+            };
+            assert_eq!(
+                proposal.validate_bounds(),
+                Err(EditorIpcErrorCode::InvalidRequest)
+            );
+        }
+    }
+
+    #[test]
+    fn blake3_matches_reference_at_block_and_tree_boundaries() {
+        for (len, expected) in [
+            (
+                0,
+                "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            ),
+            (
+                64,
+                "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98",
+            ),
+            (
+                65,
+                "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee",
+            ),
+            (
+                1024,
+                "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+            ),
+            (
+                1025,
+                "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+            ),
+            (
+                2048,
+                "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
+            ),
+            (
+                3073,
+                "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3",
+            ),
+        ] {
+            let input: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+            assert_eq!(blake3_hex(&input), expected, "input length {len}");
+        }
     }
 }
