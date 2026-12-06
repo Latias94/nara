@@ -41,7 +41,12 @@ fn exact_and_tolerance_tiers_observe_distinct_contracts() {
         let mut sample = tick.sample.clone().unwrap();
         sample.quantities[0].value = ReplayQuantityValue::Vec2([tick.tick as f64 + 0.125, 2.0]);
         sample.quantities.reverse();
-        Ok::<_, Infallible>(ReplayObservation::new([1; 32], sample))
+        Ok::<_, Infallible>(HeadlessReplayStep {
+            tick: tick.tick,
+            delta: tick.delta,
+            actions: tick.actions.clone(),
+            observation: ReplayObservation::new([1; 32], sample),
+        })
     })
     .unwrap();
     assert_eq!(
@@ -76,6 +81,113 @@ fn exact_and_tolerance_tiers_observe_distinct_contracts() {
             })
         ));
     }
+}
+
+#[test]
+fn headless_replay_rejects_a_baseline_that_differs_from_the_simulation_clock() {
+    let step = Duration::from_millis(16);
+    for (offset, actual_step) in [(1, step), (0, step * 2)] {
+        let mut baseline = fixture();
+        for entry in &mut baseline.ticks {
+            entry.tick += offset;
+        }
+        let mut app = App::new();
+        let result = run_headless_replay(&baseline, ReplayMetadata::default(), |entry| {
+            app.step_fixed(actual_step)?;
+            let time = app.world().resource::<FixedTime>();
+            Ok::<_, nara_app::AppRunError>(HeadlessReplayStep {
+                tick: time.tick(),
+                delta: time.delta(),
+                actions: RecordedActions::default(),
+                observation: ReplayObservation::new(entry.digest, entry.sample.clone().unwrap()),
+            })
+        });
+        assert!(matches!(
+            result,
+            Err(HeadlessReplayError::Replay(ReplayError::TimeMismatch {
+                expected, tick: 1, expected_delta, delta,
+            })) if expected == 1 + offset && expected_delta == step && delta == actual_step
+        ));
+        assert_eq!(app.world().resource::<FixedTime>().tick(), 1);
+    }
+}
+
+#[test]
+fn execution_verification_compares_keyed_inputs_and_ordered_edges() {
+    let mut baseline = fixture();
+    let fire = ActionId::new("fire").unwrap();
+    let jump = ActionId::new("jump").unwrap();
+    let key = |action: &ActionId, value| {
+        (
+            InputSeatId::PRIMARY,
+            action.clone(),
+            ActionContext::gameplay(),
+            value,
+        )
+    };
+    let edge = |action: &ActionId| ActionEdge {
+        seat: InputSeatId::PRIMARY,
+        action: action.clone(),
+        context: ActionContext::gameplay(),
+        phase: crate::ActionPhase::Started,
+        value: ActionValue::pressed(),
+        binding: None,
+    };
+    baseline.ticks[1].actions = RecordedActions {
+        held: vec![
+            key(&fire, ActionValue::pressed()),
+            key(&jump, ActionValue::pressed()),
+        ],
+        progress: vec![
+            (
+                InputSeatId::PRIMARY,
+                fire.clone(),
+                ActionContext::gameplay(),
+                0.5,
+            ),
+            (
+                InputSeatId::PRIMARY,
+                jump.clone(),
+                ActionContext::gameplay(),
+                1.0,
+            ),
+        ],
+        edges: vec![edge(&fire), edge(&jump)],
+    };
+    let mut reordered = baseline.clone();
+    reordered.ticks[1].actions.held.reverse();
+    reordered.ticks[1].actions.progress.reverse();
+    let compare =
+        |actual: &ReplayLog| baseline.compare_execution(actual, &ReplayVerification::BitExact);
+    assert_eq!(
+        compare(&reordered).status,
+        ReplayVerificationStatus::Matched
+    );
+
+    let mut wrong = reordered.clone();
+    wrong.ticks[1].actions.edges.reverse();
+    let report = compare(&wrong);
+    assert_eq!(report.verified_ticks, 1);
+    let difference = report.divergence.unwrap();
+    assert_eq!(difference.kind, ReplayDivergenceKind::Input);
+    assert_eq!(difference.tick, Some(2));
+
+    let mut wrong = reordered.clone();
+    wrong.ticks[1].actions.held[0].3 = ActionValue::released();
+    assert_eq!(
+        compare(&wrong).divergence.unwrap().kind,
+        ReplayDivergenceKind::Input
+    );
+    let mut wrong = reordered;
+    wrong.ticks[1].actions.progress[0].3 = 0.25;
+    assert_eq!(
+        compare(&wrong).divergence.unwrap().kind,
+        ReplayDivergenceKind::Input
+    );
+    assert_eq!(
+        baseline.compare(&wrong).status,
+        ReplayVerificationStatus::Matched
+    );
 }
 
 #[test]
@@ -136,6 +248,106 @@ fn event_windows_preserve_order_and_report_both_ticks() {
         difference.detail,
         Some(ReplayDivergenceDetail::CausalEvent { tick_window: 1, .. })
     ));
+}
+
+#[test]
+fn sample_failures_take_precedence_over_events_with_time_left_in_the_window() {
+    let baseline = fixture();
+    let mut actual = baseline.clone();
+    actual.ticks[1].sample.as_mut().unwrap().events.clear();
+    actual.ticks[2].sample = None;
+    let mut policy = ReplayTolerancePolicy::default();
+    policy.set_default(0.0).unwrap();
+    policy.set_event_tick_window(1).unwrap();
+    let verification = ReplayVerification::CrossIsaTolerance(policy);
+
+    let report = baseline.compare_with(&actual, &verification);
+    assert_eq!(report.verified_ticks, 2);
+    let difference = report.divergence.unwrap();
+    assert_eq!(difference.kind, ReplayDivergenceKind::MissingSample);
+    assert_eq!(difference.tick, Some(3));
+
+    actual.ticks.truncate(2);
+    let report = ReplayVerificationReport::stopped(
+        &baseline,
+        &actual,
+        &verification,
+        ReplayError::InvalidSample {
+            tick: 3,
+            source: ReplaySampleError::MissingState("position"),
+        },
+    )
+    .unwrap();
+    assert_eq!(report.status, ReplayVerificationStatus::InvalidSample);
+    assert_eq!((report.verified_ticks, report.actual_tick_count), (2, 3));
+    assert_eq!(report.divergence.unwrap().tick, Some(3));
+
+    actual.ticks.push(baseline.ticks[2].clone());
+    let report = ReplayVerificationReport::stopped(
+        &baseline,
+        &actual,
+        &verification,
+        ReplayError::InvalidSample {
+            tick: 4,
+            source: ReplaySampleError::MissingState("position"),
+        },
+    )
+    .unwrap();
+    let difference = report.divergence.unwrap();
+    assert_eq!(difference.kind, ReplayDivergenceKind::CausalEvent);
+    assert_eq!(difference.tick, Some(2));
+}
+
+#[test]
+fn default_tolerance_requires_compared_observations_when_digests_differ() {
+    let mut baseline = fixture();
+    for tick in &mut baseline.ticks {
+        tick.sample = Some(ReplaySample::default());
+    }
+    let mut actual = baseline.clone();
+    actual.ticks[1].digest[0] = 1;
+    let mut policy = ReplayTolerancePolicy::default();
+    policy.set_default(0.1).unwrap();
+    policy.set_event_tick_window(1).unwrap();
+    let verification = ReplayVerification::CrossIsaTolerance(policy.clone());
+    let report = baseline.compare_with(&actual, &verification);
+    assert_eq!(report.status, ReplayVerificationStatus::Diverged);
+    assert_eq!(report.verified_ticks, 1);
+    let difference = report.divergence.unwrap();
+    assert_eq!(
+        difference.kind,
+        ReplayDivergenceKind::InsufficientObservation
+    );
+    assert_eq!(difference.tick, Some(2));
+    assert_eq!(
+        baseline.compare_with(&baseline, &verification).status,
+        ReplayVerificationStatus::Matched
+    );
+
+    policy.set_allow_empty_observations(true);
+    assert_eq!(
+        baseline
+            .compare_with(&actual, &ReplayVerification::CrossIsaTolerance(policy))
+            .status,
+        ReplayVerificationStatus::Matched,
+    );
+
+    actual.ticks[2]
+        .sample
+        .as_mut()
+        .unwrap()
+        .events
+        .push(ReplayCausalEvent::new("land"));
+    baseline.ticks[3]
+        .sample
+        .as_mut()
+        .unwrap()
+        .events
+        .push(ReplayCausalEvent::new("land"));
+    assert_eq!(
+        baseline.compare_with(&actual, &verification).status,
+        ReplayVerificationStatus::Matched
+    );
 }
 
 #[test]
@@ -321,6 +533,8 @@ fn metadata_limits_apply_to_logs_and_both_report_fields() {
     let log = fixture();
     let report = log.compare(&log);
     for (metadata, error) in oversized_metadata() {
+        let ron = ron::to_string(&metadata).unwrap();
+        assert!(ron::from_str::<ReplayMetadata>(&ron).is_err());
         let wire = serde_json::to_value(metadata).unwrap();
         let mut log = serde_json::to_value(&log).unwrap();
         log["metadata"] = wire.clone();
@@ -356,4 +570,6 @@ fn metadata_limits_apply_to_logs_and_both_report_fields() {
         serde_json::from_str::<ReplayMetadata>(&json).unwrap(),
         metadata
     );
+    let ron = ron::to_string(&metadata).unwrap();
+    assert_eq!(ron::from_str::<ReplayMetadata>(&ron).unwrap(), metadata);
 }

@@ -57,6 +57,10 @@ impl ReplayOutcome {
                     Some(ReplayDivergenceKind::MissingSample) => {
                         "Tier 2 requires a structured sample on both logs"
                     }
+                    Some(ReplayDivergenceKind::InsufficientObservation) => {
+                        "Simulation digests differ and no quantities or causal events were compared"
+                    }
+                    Some(ReplayDivergenceKind::Input) => "Resolved input differs",
                     _ => "Simulation digest differs",
                 },
             ),
@@ -468,7 +472,10 @@ fn run_wasm_probe(
     )?;
     let actual =
         read_json::<ReplayLog>(&observed).map_err(|error| invalid_log(&observed, &error))?;
-    Ok((baseline.log.compare_with(&actual, verification), status))
+    Ok((
+        baseline.log.compare_execution(&actual, verification),
+        status,
+    ))
 }
 
 fn abnormal_exit(status: ReplayVerificationStatus, exit: ExitStatus) -> bool {
@@ -679,6 +686,28 @@ fn valid_report(
                     entry.expected_digest.as_deref(),
                 )
         }
+        Kind::InsufficientObservation => {
+            let ReplayVerification::CrossIsaTolerance(policy) = verification else {
+                return false;
+            };
+            !policy.allows_empty_observations()
+                && same_clock
+                && has_actual
+                && report.actual_tick_count == total
+                && !same_digest(
+                    entry.actual_digest.as_deref(),
+                    entry.expected_digest.as_deref(),
+                )
+                && expected.ticks().iter().all(|tick| {
+                    tick.sample.as_ref().is_some_and(|sample| {
+                        sample.quantities.is_empty() && sample.events.is_empty()
+                    })
+                })
+                && expected.compare_with(expected, verification).status
+                    == ReplayVerificationStatus::Matched
+        }
+        // A native report does not carry the resolved input snapshots used for this check.
+        Kind::Input => false,
         Kind::Tick => {
             report.actual_tick_count > verified
                 && entry.actual_tick.is_some()
@@ -898,6 +927,21 @@ mod tests {
     }
 
     #[test]
+    fn native_tolerance_reports_accept_insufficient_observation_evidence() {
+        let expected = journal(Some(ReplaySample::default()), 1);
+        let actual = journal(Some(ReplaySample::default()), 2);
+        let mut policy = ReplayTolerancePolicy::default();
+        policy.set_default(0.1).unwrap();
+        let verification = ReplayVerification::CrossIsaTolerance(policy);
+        let report = expected.compare_with(&actual, &verification);
+        assert_eq!(
+            report.divergence.as_ref().unwrap().kind,
+            ReplayDivergenceKind::InsufficientObservation
+        );
+        assert!(valid_report(&report, &expected, &verification));
+    }
+
+    #[test]
     fn replay_keeps_a_one_shot_cancellation() {
         let fixture = tempfile::tempdir().unwrap();
         let log = fixture.path().join("input.json");
@@ -998,6 +1042,12 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert_eq!(
             read_json::<ReplayLog>(&fifo).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            nara_input::replay::read_replay_json(&fifo)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidInput
         );
     }

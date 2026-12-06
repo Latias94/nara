@@ -3,6 +3,7 @@
 use std::{
     any::{TypeId, type_name},
     collections::{HashMap, HashSet},
+    num::NonZeroU32,
     sync::Arc,
     time::Duration,
 };
@@ -440,27 +441,40 @@ impl App {
     }
 
     pub fn update_with_delta(&mut self, delta: Duration) -> Result<AppFrameOutcome, AppRunError> {
-        self.drive_headless(delta, None)
+        self.drive_headless(delta, None, NonZeroU32::MIN)
     }
 
     /// Runs one fixed tick with intent, state transitions, and frame cleanup.
     /// Any elapsed-time debt is preserved.
     pub fn step_fixed(&mut self, delta: Duration) -> Result<AppFrameOutcome, AppRunError> {
+        self.step_fixed_batch(delta, NonZeroU32::MIN)
+    }
+
+    /// Runs exact fixed steps as one headless frame, preserving elapsed-time debt.
+    /// Intent, state transitions, and cleanup run once. An exit request stops the batch
+    /// after the current tick, and the outcome reports how many ticks ran.
+    pub fn step_fixed_batch(
+        &mut self,
+        delta: Duration,
+        steps: NonZeroU32,
+    ) -> Result<AppFrameOutcome, AppRunError> {
         if delta.is_zero() {
             return Err(FixedTimeError::ZeroStep.into());
         }
-        self.drive_headless(delta, Some(delta))
+        self.drive_headless(delta, Some(delta), steps)
     }
 
     fn drive_headless(
         &mut self,
         delta: Duration,
         step: Option<Duration>,
+        steps: NonZeroU32,
     ) -> Result<AppFrameOutcome, AppRunError> {
         self.start()?;
-        self.run_frame(delta, false, step).map_err(|error| {
-            AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
-        })
+        self.run_frame_with_fixed_steps(delta, false, step, steps)
+            .map_err(|error| {
+                AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
+            })
     }
 
     pub const fn world(&self) -> &World {
@@ -847,17 +861,64 @@ impl App {
         paused: bool,
         exact_step: Option<Duration>,
     ) -> Result<AppFrameOutcome, AppRunError> {
+        self.run_frame_with_fixed_steps(delta, paused, exact_step, NonZeroU32::MIN)
+    }
+
+    fn run_frame_with_fixed_steps(
+        &mut self,
+        delta: Duration,
+        paused: bool,
+        exact_step: Option<Duration>,
+        exact_steps: NonZeroU32,
+    ) -> Result<AppFrameOutcome, AppRunError> {
         self.check_health()
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         let started_at = Instant::now();
-        let mut time = time::FrameTime::plan(&self.world, delta, paused, exact_step)?;
+        let steps = exact_steps.get();
+        let batch_step = exact_step.filter(|_| steps > 1);
+        let mut time = if let Some(step) = batch_step {
+            // Reset the fixed clock for the frame without advancing it before state transitions.
+            let fixed = time::FrameTime::plan(&self.world, Duration::ZERO, true, None)?.fixed;
+            fixed
+                .tick()
+                .checked_add(u64::from(steps))
+                .ok_or(FixedTimeError::TickOverflow {
+                    tick: fixed.tick(),
+                    attempted_steps: steps,
+                })?;
+            let elapsed = step
+                .checked_mul(steps)
+                .ok_or(FixedTimeError::ElapsedOverflow {
+                    elapsed: fixed.elapsed(),
+                    timestep: step,
+                    attempted_steps: steps,
+                })?;
+            let mut frame = time::FrameTime::plan(&self.world, elapsed, paused, Some(elapsed))?;
+            frame.fixed = fixed;
+            frame
+        } else {
+            time::FrameTime::plan(&self.world, delta, paused, exact_step)?
+        };
         time.start(&mut self.world, started_at);
         #[cfg(feature = "profiling")]
         let _profile = profiling::frame_span(&self.world).entered();
         let status = if exact_step.is_some() {
             self.frame_schedule(FrameIntent)?;
             self.transition_states()?;
-            self.frame_schedule(CoreStage::FixedUpdate)?;
+            for _ in 0..steps {
+                if let Some(step) = batch_step {
+                    time.fixed.advance_tick(step);
+                    *time::get_mut::<FixedTime>(&mut self.world)? = time.fixed;
+                }
+                self.frame_schedule(CoreStage::FixedUpdate)?;
+                if batch_step.is_some()
+                    && time::get::<AppExitRequests>(&self.world)?
+                        .requested()
+                        .is_some()
+                {
+                    break;
+                }
+            }
             time.settle(&mut self.world)?
         } else {
             let mut status = RuntimeFrameStatus::default();

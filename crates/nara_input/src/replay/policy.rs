@@ -26,6 +26,7 @@ pub struct ReplayTolerancePolicy {
     default: Option<f64>,
     quantities: BTreeMap<String, QuantityTolerance>,
     event_tick_window: u32,
+    allow_empty_observations: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +52,7 @@ struct PolicyWire {
     #[serde(deserialize_with = "deserialize_quantities")]
     quantities: BTreeMap<String, QuantityTolerance>,
     event_tick_window: u32,
+    allow_empty_observations: bool,
 }
 
 #[cfg(feature = "serde")]
@@ -60,6 +62,7 @@ impl TryFrom<PolicyWire> for ReplayTolerancePolicy {
     fn try_from(wire: PolicyWire) -> Result<Self, Self::Error> {
         let mut policy = Self {
             quantities: wire.quantities,
+            allow_empty_observations: wire.allow_empty_observations,
             ..Self::default()
         };
         if let Some(default) = wire.default {
@@ -163,6 +166,17 @@ impl ReplayTolerancePolicy {
     #[must_use]
     pub const fn event_tick_window(&self) -> u32 {
         self.event_tick_window
+    }
+
+    /// Allows different digests when all paired samples contain zero quantities and events.
+    /// Explicitly required quantities and the presence of samples are still checked.
+    pub fn set_allow_empty_observations(&mut self, allow: bool) {
+        self.allow_empty_observations = allow;
+    }
+
+    #[must_use]
+    pub const fn allows_empty_observations(&self) -> bool {
+        self.allow_empty_observations
     }
 
     pub(super) fn required_quantities(&self) -> impl Iterator<Item = (&str, Option<&str>)> {

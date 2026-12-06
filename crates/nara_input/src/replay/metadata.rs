@@ -87,7 +87,7 @@ impl TextBudget {
 
 #[cfg(feature = "serde")]
 mod wire {
-    use std::fmt;
+    use std::{fmt, marker::PhantomData};
 
     use serde::{
         Deserialize, Deserializer,
@@ -117,12 +117,67 @@ mod wire {
 
     impl<'de> Deserialize<'de> for ReplayMetadata {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            const FIELDS: &[&str] = &[
+                "seed",
+                "scene_fingerprint",
+                "cook_fingerprint",
+                "physics_engine",
+                "physics_version",
+                "physics_features",
+                "physics_math",
+                "physics_solver_lanes",
+                "target_triple",
+                "build_profile",
+                "asset_fingerprints",
+            ];
+
             struct MetadataVisitor;
             impl<'de> Visitor<'de> for MetadataVisitor {
                 type Value = ReplayMetadata;
 
                 fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                     f.write_str("a replay metadata object")
+                }
+
+                fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+                    let mut budget = TextBudget::default();
+                    Ok(ReplayMetadata {
+                        seed: next(&mut seq, PhantomData, "seed")?,
+                        scene_fingerprint: next(
+                            &mut seq,
+                            OptionalText(&mut budget),
+                            "scene_fingerprint",
+                        )?,
+                        cook_fingerprint: next(
+                            &mut seq,
+                            OptionalText(&mut budget),
+                            "cook_fingerprint",
+                        )?,
+                        physics_engine: next(
+                            &mut seq,
+                            OptionalText(&mut budget),
+                            "physics_engine",
+                        )?,
+                        physics_version: next(
+                            &mut seq,
+                            OptionalText(&mut budget),
+                            "physics_version",
+                        )?,
+                        physics_features: next(
+                            &mut seq,
+                            Features(&mut budget),
+                            "physics_features",
+                        )?,
+                        physics_math: next(&mut seq, OptionalText(&mut budget), "physics_math")?,
+                        physics_solver_lanes: next(&mut seq, PhantomData, "physics_solver_lanes")?,
+                        target_triple: next(&mut seq, OptionalText(&mut budget), "target_triple")?,
+                        build_profile: next(&mut seq, OptionalText(&mut budget), "build_profile")?,
+                        asset_fingerprints: next(
+                            &mut seq,
+                            Assets(&mut budget),
+                            "asset_fingerprints",
+                        )?,
+                    })
                 }
 
                 fn visit_map<M: MapAccess<'de>>(
@@ -182,8 +237,17 @@ mod wire {
                 }
             }
 
-            deserializer.deserialize_map(MetadataVisitor)
+            deserializer.deserialize_struct("ReplayMetadata", FIELDS, MetadataVisitor)
         }
+    }
+
+    fn next<'de, S: SeqAccess<'de>, T>(
+        seq: &mut S,
+        seed: impl DeserializeSeed<'de, Value = T>,
+        field: &'static str,
+    ) -> Result<T, S::Error> {
+        seq.next_element_seed(seed)?
+            .ok_or_else(|| de::Error::missing_field(field))
     }
 
     struct Text<'a>(&'a mut TextBudget);

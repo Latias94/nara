@@ -16,7 +16,9 @@ mod verification_tests;
 pub use digest::{CanonicalDigest, CanonicalDigestError};
 #[cfg(all(feature = "serde", any(unix, windows)))]
 pub use files::read_replay_json;
-pub use headless::{HeadlessReplayError, ReplayAppError, run_app_replay, run_headless_replay};
+pub use headless::{
+    HeadlessReplayError, HeadlessReplayStep, ReplayAppError, run_app_replay, run_headless_replay,
+};
 pub use metadata::{ReplayMetadata, ReplayMetadataError};
 pub use policy::{
     ReplayToleranceError, ReplayTolerancePolicy, ReplayVerification, ReplayVerificationTier,
@@ -26,7 +28,11 @@ pub use sample::{
     ReplaySampleError,
 };
 
-use std::{collections::BTreeSet, ops::Deref, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Deref,
+    time::Duration,
+};
 
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
@@ -128,6 +134,12 @@ impl RecordedActions {
         state.load_recorded(self);
     }
 
+    fn matches(&self, actual: &Self) -> bool {
+        self.edges == actual.edges
+            && keyed_values_match(&self.held, &actual.held)
+            && keyed_values_match(&self.progress, &actual.progress)
+    }
+
     fn is_valid(&self) -> bool {
         self.within_limits()
             && self.has_unique_held_keys()
@@ -165,6 +177,25 @@ impl RecordedActions {
     }
 }
 
+fn keyed_values_match<T: PartialEq>(
+    expected: &[(InputSeatId, ActionId, ActionContext, T)],
+    actual: &[(InputSeatId, ActionId, ActionContext, T)],
+) -> bool {
+    if expected == actual {
+        return true;
+    }
+    if expected.len() != actual.len() {
+        return false;
+    }
+    let by_key: BTreeMap<_, _> = actual
+        .iter()
+        .map(|(seat, action, context, value)| ((*seat, action, context), value))
+        .collect();
+    expected
+        .iter()
+        .all(|(seat, action, context, value)| by_key.get(&(*seat, action, context)) == Some(&value))
+}
+
 /// A captured fixed tick with its simulation checksum.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -175,12 +206,27 @@ pub struct RecordedTick {
     #[cfg_attr(feature = "serde", serde(default))]
     pub sample: Option<ReplaySample>,
     actions: RecordedActions,
+    /// True when this tick shared a display frame with the previous tick.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub same_frame_continuation: bool,
 }
 
 impl RecordedTick {
     /// Replaces the given snapshot with the actions captured for this tick.
     pub fn load_input(&self, state: &mut ActionState) {
         self.actions.load_input(state);
+    }
+
+    fn check_clock(&self, tick: u64, delta: Duration) -> Result<(), ReplayError> {
+        if self.tick != tick || self.delta != delta {
+            return Err(ReplayError::TimeMismatch {
+                expected: self.tick,
+                expected_delta: self.delta,
+                tick,
+                delta,
+            });
+        }
+        Ok(())
     }
 
     fn events(&self) -> &[ReplayCausalEvent] {
@@ -241,16 +287,26 @@ impl ReplayLog {
         actions: RecordedActions,
         observation: ReplayObservation,
     ) -> Result<(), ReplayError> {
+        self.push_tick_in_frame(tick, delta, actions, observation, false)
+    }
+
+    fn push_tick_in_frame(
+        &mut self,
+        tick: u64,
+        delta: Duration,
+        actions: RecordedActions,
+        observation: ReplayObservation,
+        same_frame_continuation: bool,
+    ) -> Result<(), ReplayError> {
         if self.ticks.len() == Self::MAX_TICKS || !actions.within_limits() {
             return Err(ReplayError::RecordingLimitExceeded { tick });
         }
+        let previous = self.ticks.last();
         if tick == 0
             || delta.is_zero()
             || !actions.is_valid()
-            || self
-                .ticks
-                .last()
-                .is_some_and(|previous| previous.tick.checked_add(1) != Some(tick))
+            || previous.is_some_and(|previous| previous.tick.checked_add(1) != Some(tick))
+            || same_frame_continuation && previous.is_none_or(|previous| previous.delta != delta)
         {
             return Err(ReplayError::InvalidLog);
         }
@@ -265,6 +321,7 @@ impl ReplayLog {
             digest: observation.digest,
             sample: observation.sample,
             actions,
+            same_frame_continuation,
         });
         Ok(())
     }
@@ -278,15 +335,17 @@ impl ReplayLog {
         if !(1..=Self::MAX_TICKS).contains(&self.ticks.len()) {
             return Err(None);
         }
-        let mut previous: Option<u64> = None;
+        let mut previous: Option<&RecordedTick> = None;
         for tick in &self.ticks {
             if let Some(previous) = previous
-                && previous.checked_add(1) != Some(tick.tick)
+                && previous.tick.checked_add(1) != Some(tick.tick)
             {
-                return Err(Some(previous.saturating_add(1).min(tick.tick)));
+                return Err(Some(previous.tick.saturating_add(1).min(tick.tick)));
             }
             if tick.tick == 0
                 || tick.delta.is_zero()
+                || tick.same_frame_continuation
+                    && previous.is_none_or(|previous| previous.delta != tick.delta)
                 || !tick.actions.is_valid()
                 || tick
                     .sample
@@ -295,7 +354,7 @@ impl ReplayLog {
             {
                 return Err(Some(tick.tick));
             }
-            previous = Some(tick.tick);
+            previous = Some(tick);
         }
         Ok(())
     }
@@ -418,7 +477,7 @@ pub enum ReplayError {
     #[error(transparent)]
     InvalidMetadata(#[from] ReplayMetadataError),
     #[error(
-        "a replay log requires contiguous positive ticks, positive deltas, bounded counts, unique held action keys, and valid samples"
+        "a replay log requires contiguous positive ticks, positive deltas, valid frame groups, bounded counts, unique action keys, and valid samples"
     )]
     InvalidLog,
     #[error("invalid replay observation at tick {tick}: {source}")]
@@ -497,13 +556,7 @@ fn capture(
     let Some(entry) = log.ticks.get(*cursor) else {
         return Err(replay.fail(ReplayError::Exhausted { tick }));
     };
-    if entry.tick != tick || entry.delta != delta {
-        let error = ReplayError::TimeMismatch {
-            expected: entry.tick,
-            expected_delta: entry.delta,
-            tick,
-            delta,
-        };
+    if let Err(error) = entry.check_clock(tick, delta) {
         return Err(replay.fail(error));
     }
     input.0.load_recorded(&entry.actions);
@@ -536,7 +589,8 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
         match &mut replay.mode {
             Mode::Recording { log, .. } => {
                 let actions = world.resource::<FixedInput>().0.recorded(true);
-                log.push_tick(tick, time.delta(), actions, actual)
+                let continuation = time.steps_this_frame() > 1 && !log.ticks.is_empty();
+                log.push_tick_in_frame(tick, time.delta(), actions, actual, continuation)
                     .map_err(|error| replay.fail(error))?;
             }
             Mode::Playing { log, cursor, .. } => {
@@ -549,6 +603,7 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
                     digest: actual.digest,
                     sample: actual.sample,
                     actions: RecordedActions::default(),
+                    same_frame_continuation: entry.same_frame_continuation,
                 };
                 if let Some(difference) = report::bit_exact_difference(entry, &output) {
                     let error = if entry.digest != output.digest {
@@ -789,6 +844,161 @@ mod tests {
         let report = report(&app);
         assert_eq!(report.status, ReplayVerificationStatus::Exhausted);
         assert_eq!(report.divergence.unwrap().tick, Some(5));
+    }
+
+    #[test]
+    fn app_replay_applies_state_transitions_once_per_recorded_frame() {
+        use nara_app::{FrameCleanup, NextState, State};
+
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        enum Phase {
+            Before,
+            After,
+        }
+
+        #[derive(Default, Resource)]
+        struct Cleanups(u32);
+
+        let app = || {
+            let mut app = fixture();
+            app.insert_state(Phase::Before).unwrap();
+            app.init_resource::<Cleanups>().unwrap();
+            app.add_systems(FrameCleanup, |mut cleanups: ResMut<Cleanups>| {
+                cleanups.0 += 1
+            })
+            .unwrap();
+            app.add_systems(
+                CoreStage::FixedUpdate,
+                (|time: Res<FixedTime>,
+                  state: Res<State<Phase>>,
+                  mut next: ResMut<NextState<Phase>>,
+                  mut score: ResMut<Score>| {
+                    if time.tick() == 1 {
+                        next.set(Phase::After);
+                    }
+                    score.0 = u32::from(*state.get() == Phase::After);
+                })
+                .in_set(FixedUpdateSet::Finalize),
+            )
+            .unwrap();
+            app
+        };
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        let mut recorder = app();
+        edit(&mut recorder).start_recording(digest);
+        assert_eq!(
+            recorder
+                .update_with_delta(step * 2)
+                .unwrap()
+                .status
+                .fixed_steps,
+            2
+        );
+        recorder.update_with_delta(step).unwrap();
+        let expected = edit(&mut recorder).finish_recording().unwrap();
+        assert!(
+            expected
+                .ticks()
+                .iter()
+                .map(|tick| tick.digest[0])
+                .eq([0, 0, 1])
+        );
+        assert!(
+            expected
+                .ticks()
+                .iter()
+                .map(|tick| tick.same_frame_continuation)
+                .eq([false, true, false])
+        );
+        #[cfg(feature = "serde")]
+        let expected: ReplayLog =
+            serde_json::from_slice(&serde_json::to_vec(&expected).unwrap()).unwrap();
+
+        let mut player = app();
+        let observed = run_app_replay(
+            &mut player,
+            expected.clone(),
+            ReplayMetadata::default(),
+            digest,
+        )
+        .unwrap();
+        assert_eq!(
+            expected.compare(&observed).status,
+            ReplayVerificationStatus::Matched
+        );
+        assert_eq!(player.world().resource::<Cleanups>().0, 2);
+    }
+
+    #[test]
+    fn app_replay_stops_at_exit_and_returns_only_the_completed_ticks() {
+        use nara_app::AppExitRequests;
+
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        let mut recorder = fixture();
+        edit(&mut recorder).start_recording(digest);
+        recorder.update_with_delta(step * 3).unwrap();
+        recorder.update_with_delta(step).unwrap();
+        let expected = edit(&mut recorder).finish_recording().unwrap();
+
+        let mut playback = fixture();
+        playback
+            .add_systems(
+                CoreStage::FixedUpdate,
+                |time: Res<FixedTime>, mut exit: ResMut<AppExitRequests>| {
+                    if time.tick() == 2 {
+                        exit.request_exit();
+                    }
+                },
+            )
+            .unwrap();
+        let observed = run_app_replay(
+            &mut playback,
+            expected.clone(),
+            ReplayMetadata::default(),
+            digest,
+        )
+        .unwrap();
+        assert_eq!(playback.world().resource::<FixedTime>().tick(), 2);
+        assert_eq!(observed.ticks().len(), 2);
+        let report = expected.compare(&observed);
+        assert_eq!(report.status, ReplayVerificationStatus::LengthMismatch);
+        assert_eq!(report.verified_ticks, 2);
+    }
+
+    #[test]
+    fn digest_only_playback_accepts_a_new_observer_with_causal_events() {
+        fn checkpoint(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
+            let mut observation = digest(world)?;
+            observation.sample = Some(ReplaySample {
+                events: vec![ReplayCausalEvent::new("checkpoint")],
+                quantities: Vec::new(),
+            });
+            Ok(observation)
+        }
+
+        let expected = sample_log();
+        let observed = run_app_replay(
+            &mut fixture(),
+            expected.clone(),
+            ReplayMetadata::default(),
+            checkpoint,
+        )
+        .unwrap();
+        let mut playback = fixture();
+        edit(&mut playback)
+            .start_playback(expected.clone(), checkpoint)
+            .unwrap();
+        playback.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert_eq!(
+            expected.compare(&observed).status,
+            ReplayVerificationStatus::Matched
+        );
+
+        let mut expected = expected;
+        expected.ticks[0].sample = Some(ReplaySample::default());
+        let difference = expected.compare(&observed).divergence.unwrap();
+        assert_eq!(difference.kind, ReplayDivergenceKind::CausalEvent);
+        assert_eq!(difference.tick, Some(1));
     }
 
     #[test]
@@ -1098,6 +1308,7 @@ mod tests {
                 delta: FixedTime::DEFAULT_TIMESTEP,
                 digest: [0; 32],
                 sample: None,
+                same_frame_continuation: false,
                 actions: RecordedActions {
                     progress: Vec::new(),
                     held: vec![
@@ -1151,6 +1362,7 @@ mod tests {
                 delta: FixedTime::DEFAULT_TIMESTEP,
                 digest: [0; 32],
                 sample: None,
+                same_frame_continuation: false,
                 actions: RecordedActions {
                     progress: Vec::new(),
                     held: Vec::new(),

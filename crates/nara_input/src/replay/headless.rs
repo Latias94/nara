@@ -1,9 +1,21 @@
+use std::{num::NonZeroU32, time::Duration};
+
 use nara_app::{App, AppRunError, PluginError};
 
 use super::{
-    FixedInput, FixedInputReplay, Mode, RecordedTick, ReplayError, ReplayLog, ReplayMetadata,
-    ReplayObservation, ReplayVerification, ReplayVerificationReport, SimulationObserver,
+    FixedInput, FixedInputReplay, Mode, RecordedActions, RecordedTick, ReplayError, ReplayLog,
+    ReplayMetadata, ReplayObservation, ReplayVerification, ReplayVerificationReport,
+    SimulationObserver,
 };
+
+/// The actual clock, resolved input, and observation of a completed headless step.
+#[derive(Debug)]
+pub struct HeadlessReplayStep {
+    pub tick: u64,
+    pub delta: Duration,
+    pub actions: RecordedActions,
+    pub observation: ReplayObservation,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum HeadlessReplayError<E> {
@@ -15,6 +27,7 @@ pub enum HeadlessReplayError<E> {
 
 /// Replays from an already initialized simulation using only in-memory inputs. The driver must
 /// apply the recorded actions and delta, execute exactly one fixed step and observe its result.
+/// Return the clock and resolved actions from the simulation for that step.
 /// The returned log can be compared under either verification tier on any supported target.
 ///
 /// A `wasm32-unknown-unknown` replay probe can expose this driver to `nara replay run --wasm`.
@@ -23,16 +36,30 @@ pub enum HeadlessReplayError<E> {
 pub fn run_headless_replay<E>(
     baseline: &ReplayLog,
     metadata: ReplayMetadata,
-    mut step: impl FnMut(&RecordedTick) -> Result<ReplayObservation, E>,
+    mut step: impl FnMut(&RecordedTick) -> Result<HeadlessReplayStep, E>,
 ) -> Result<ReplayLog, HeadlessReplayError<E>> {
     baseline.validate()?;
     let mut observed = ReplayLog::default()
         .with_metadata(metadata)
         .map_err(ReplayError::from)?;
     for entry in baseline.ticks() {
-        let tick = entry.tick;
-        let observation = step(entry).map_err(|error| HeadlessReplayError::Step { tick, error })?;
-        observed.push_tick(tick, entry.delta, entry.actions.clone(), observation)?;
+        let HeadlessReplayStep {
+            tick,
+            delta,
+            actions,
+            observation,
+        } = step(entry).map_err(|error| HeadlessReplayError::Step {
+            tick: entry.tick,
+            error,
+        })?;
+        entry.check_clock(tick, delta)?;
+        observed.push_tick_in_frame(
+            tick,
+            delta,
+            actions,
+            observation,
+            entry.same_frame_continuation,
+        )?;
     }
     Ok(observed)
 }
@@ -78,8 +105,8 @@ impl ReplayAppError {
 
 /// Reproduces an entire log in a fresh app with the [`super::FixedInputReplayPlugin`] installed.
 /// The normal fixed schedule supplies actions and observes the authoritative state once per
-/// tick. This collects the full journal for comparisons that allow causal events to move
-/// between ticks. Input returns to live mode when the run ends.
+/// tick. Recorded frame groups share one state transition and cleanup. An exit request returns
+/// the completed prefix. Input returns to live mode when the run ends.
 pub fn run_app_replay(
     app: &mut App,
     baseline: ReplayLog,
@@ -100,12 +127,17 @@ pub fn run_app_replay(
     if !matches!(replay.mode, Mode::Live) {
         return Err(ReplayAppError::Unavailable);
     }
-    let ticks = baseline.ticks().len();
-    let deltas = baseline
+    let frames = baseline
         .ticks()
-        .iter()
-        .map(|entry| entry.delta)
-        .collect::<Vec<_>>();
+        .chunk_by(|_, next| next.same_frame_continuation)
+        .map(|frame| {
+            let steps = u32::try_from(frame.len())
+                .ok()
+                .and_then(NonZeroU32::new)
+                .ok_or(ReplayError::InvalidLog)?;
+            Ok((frame[0].delta, steps))
+        })
+        .collect::<Result<Vec<_>, ReplayError>>()?;
     replay.mode = Mode::Reproducing {
         log: baseline,
         observe,
@@ -113,9 +145,14 @@ pub fn run_app_replay(
     };
     replay.error = None;
     replay.causal_divergence = None;
-    let steps = deltas
-        .into_iter()
-        .try_for_each(|delta| app.step_fixed(delta).map(|_| ()));
+    let steps = (|| -> Result<bool, AppRunError> {
+        for (delta, steps) in frames {
+            if app.step_fixed_batch(delta, steps)?.exit.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })();
     let world = app.world_mut()?;
     let (error, mode) =
         world.resource_scope(|world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
@@ -137,8 +174,9 @@ pub fn run_app_replay(
             source,
         });
     }
-    steps?;
-    if cursor != ticks {
+    if steps? {
+        log.ticks.truncate(cursor);
+    } else if cursor != log.ticks.len() {
         return Err(ReplayAppError::Unavailable);
     }
     Ok(log)

@@ -1,5 +1,5 @@
 use std::{
-    fs::File,
+    fs::OpenOptions,
     io::{self, Read},
     path::Path,
 };
@@ -14,10 +14,18 @@ pub fn read_replay_json(path: &Path) -> io::Result<Vec<u8>> {
             "expected a regular replay file",
         )
     };
+    #[cfg(windows)]
     if !path.metadata()?.is_file() {
         return Err(regular_file());
     }
-    let file = File::open(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nonblocking_flag()?);
+    }
+    let file = options.open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(regular_file());
@@ -33,4 +41,29 @@ pub fn read_replay_json(path: &Path) -> io::Result<Vec<u8>> {
         return Err(too_large());
     }
     Ok(bytes)
+}
+
+#[cfg(unix)]
+fn nonblocking_flag() -> io::Result<i32> {
+    use std::env::consts::{ARCH, OS};
+
+    // O_NONBLOCK varies by Unix ABI. Unknown targets fail before opening a path.
+    Ok(match (OS, ARCH) {
+        ("linux", "mips" | "mips64" | "mips32r6" | "mips64r6") => 0x80,
+        ("linux", "sparc" | "sparc64") => 0x4000,
+        ("linux" | "android" | "emscripten" | "l4re" | "nuttx", _) => 0x800,
+        ("aix" | "dragonfly" | "freebsd" | "netbsd" | "openbsd", _) => 0x4,
+        ("haiku" | "illumos" | "nto" | "solaris", _) => 0x80,
+        ("cygwin" | "espidf" | "vita" | "vxworks", _) => 0x4000,
+        ("fuchsia", _) => 0x10,
+        ("hurd", _) => 0x8,
+        ("redox", _) => 0x40000,
+        _ if cfg!(target_vendor = "apple") => 0x4,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unknown Unix O_NONBLOCK flag",
+            ));
+        }
+    })
 }
