@@ -51,13 +51,15 @@ mod tests;
 
 pub(super) use blend::BlendValue;
 use playback::Playback;
-use property3d::{TransformField3d, morph_weight_index, prepare_morph_weight};
+pub(super) use property3d::TransformField3d;
+use property3d::{morph_weight_index, prepare_morph_weight};
 pub(crate) use rest::{ReadSchemaProperty, read_schema_field};
 pub(super) use rest::{
     read_component_field, read_registered_rest, read_rest_property, read_transform3d_rest,
 };
+pub(crate) use staging::CommitProperty;
+pub(super) use staging::commit_properties;
 use staging::{CheckedCallback, CommitCallback, PropertyBatch, restore_component};
-pub(super) use staging::{CommitProperty, commit_properties};
 
 const ID: PluginId = PluginId::new("nara.property-animation");
 const DECLARATION: PluginDeclaration =
@@ -493,8 +495,8 @@ fn resident_clip(
 
 /// The result of preparing a typed property write against an immutable world.
 pub enum PreparedPropertyWrite {
-    /// A write that only updates the addressed property and can be reapplied with its old value.
-    /// Register a rest reader or supply a Schema for the property so batching can capture its value.
+    /// A write that updates the addressed property. A rest reader or Schema lets batching capture
+    /// its previous value for rollback. Use [`Self::Reversible`] to provide a custom restore.
     /// The preparer is checked again against the live world immediately before the write.
     Ready(CommitCallback),
     /// A fallible write with an explicit undo for properties that need custom restoration.
@@ -774,7 +776,7 @@ fn prepare_schema_property<T>(
     entity: Entity,
     sample: &PropertySample<'_, T>,
     staged: &mut Option<ComponentValue>,
-) -> Result<PreparedPropertyWrite, PropertyAnimationError> {
+) -> Result<CommitProperty, PropertyAnimationError> {
     let prepare = world
         .get_resource::<SceneRegistry>()
         .and_then(|registry| registry.property_applier(sample.component))
@@ -793,8 +795,7 @@ pub(crate) type PrepareSchemaProperty = fn(
     &ComponentFieldPath,
     &KeyframeValue,
     &mut Option<ComponentValue>,
-)
-    -> Result<PreparedPropertyWrite, PropertyAnimationError>;
+) -> Result<CommitProperty, PropertyAnimationError>;
 
 pub(crate) fn prepare_schema_field<T: Schema>(
     world: &World,
@@ -802,23 +803,37 @@ pub(crate) fn prepare_schema_field<T: Schema>(
     path: &ComponentFieldPath,
     value: &KeyframeValue,
     staged: &mut Option<ComponentValue>,
-) -> Result<PreparedPropertyWrite, PropertyAnimationError> {
+) -> Result<CommitProperty, PropertyAnimationError> {
     let component = world
         .get::<T>(entity)
         .ok_or(PropertyAnimationError::MissingComponent(T::COMPONENT_ID))?;
     let schema = T::type_schema()?;
     let value = schema_value(component, &schema, path, value)?;
+    let first_field = staged.is_none();
     component.prepare_field_write(path, value.clone(), &schema, staged)?;
+    let reinsert = if first_field {
+        let before = T::decode_component((&component.encode_component()?).into())?;
+        Some(Box::new(move |world: &mut World| {
+            if let Ok(mut target) = world.get_entity_mut(entity)
+                && !target.contains::<T>()
+            {
+                target.insert(before);
+            }
+        }) as CommitCallback)
+    } else {
+        None
+    };
     let restore_path = ComponentFieldPath::new(path.segments().first().cloned());
     let before = component.get_field(&restore_path)?;
     let path = path.clone();
-    Ok(PreparedPropertyWrite::reversible(
+    Ok(CommitProperty::schema(
         move |world| write_schema_field::<T>(world, entity, &path, value, &schema),
         move |world| {
             if let Ok(schema) = T::type_schema() {
                 write_schema_field::<T>(world, entity, &restore_path, before, &schema);
             }
         },
+        reinsert,
     ))
 }
 

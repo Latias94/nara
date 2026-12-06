@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, mem::discriminant, time::Duration};
+use std::{collections::BTreeMap, f32::consts::TAU, mem::discriminant, time::Duration};
 
 use bevy_ecs::{entity::Entity, world::World};
 use nara_core::{Color, Quat, Vec2, Vec3, Vec4};
@@ -256,6 +256,7 @@ struct Offset {
     outgoing: CommittedField,
     destination: Value,
     settle: Option<Value>,
+    relative_rotation: Vec3,
 }
 
 impl Offset {
@@ -291,18 +292,30 @@ impl Offset {
         }
     }
 
-    fn correction(&self, elapsed: f64, decay: f64) -> Result<[f64; 4], AnimationGraphError> {
+    fn correction(&mut self, elapsed: f64, decay: f64) -> Result<[f64; 4], AnimationGraphError> {
         let velocity = self.outgoing.velocity.map(|v| v * elapsed);
         let mut outgoing = self.outgoing.value.clone();
         if matches!(outgoing, Value::Quat(_)) {
-            // Extrapolate in rotation space before taking the shortest arc to the new sample.
             apply_difference(&mut outgoing, velocity)?;
         }
         let Some(diff) = difference(&self.destination, &outgoing) else {
             return Ok([0.0; 4]);
         };
         Ok(if matches!(outgoing, Value::Quat(_)) {
-            diff.map(|channel| channel * decay)
+            // Keep the equivalent rotation vector closest to the previous frame across π.
+            let shortest = rotation_vector(diff);
+            if let Some(axis) = shortest
+                .try_normalize()
+                .or_else(|| self.relative_rotation.try_normalize())
+            {
+                let angle = shortest.length();
+                let turns = ((self.relative_rotation.dot(axis) - angle) / TAU).round();
+                self.relative_rotation = axis * (angle + turns * TAU);
+            }
+            self.relative_rotation
+                .extend(0.0)
+                .to_array()
+                .map(|channel| f64::from(channel) * decay)
         } else {
             std::array::from_fn(|i| (diff[i] + velocity[i]) * decay)
         })
@@ -325,7 +338,7 @@ impl DeadBlend {
                 continue;
             }
             let field = fields.field(index);
-            if root_owns(root, field) || !target_available(world, field, &old.value)? {
+            if root_owns(root, field) || !target_available(world, field, &old.value, true)? {
                 continue;
             }
             let rest = field.rest()?;
@@ -363,8 +376,13 @@ impl DeadBlend {
                             velocity: [0.0; 4],
                         })
                     })
-                && difference(&sample.value, &outgoing.value).is_some()
+                && let Some(initial) = difference(&sample.value, &outgoing.value)
             {
+                let relative_rotation = if matches!(sample.value, Value::Quat(_)) {
+                    rotation_vector(initial)
+                } else {
+                    Vec3::ZERO
+                };
                 let destination = std::mem::replace(&mut sample.value, outgoing.value.clone());
                 offsets.insert(
                     index,
@@ -372,6 +390,7 @@ impl DeadBlend {
                         outgoing,
                         destination,
                         settle: settle.remove(&index),
+                        relative_rotation,
                     },
                 );
             }
@@ -404,7 +423,7 @@ impl DeadBlend {
         for (&index, offset) in &mut self.offsets {
             offset.follow_destination(pose, fields, index);
             if !pose.covers(index, fields)
-                && target_available(world, fields.field(index), &offset.destination)?
+                && target_available(world, fields.field(index), &offset.destination, false)?
             {
                 let destination = if finished {
                     offset.settle.as_ref().unwrap_or(&offset.destination)
@@ -424,17 +443,18 @@ impl DeadBlend {
 
         for (&index, sample) in &mut pose.fields {
             let field = fields.field(index);
-            let offset = self.offsets.get(&index);
+            let offset = self.offsets.get_mut(&index);
+            let has_offset = offset.is_some();
             let mut correction = offset
                 .map(|offset| offset.correction(elapsed, decay))
                 .transpose()?
                 .unwrap_or_default();
             if fields.can_fold_axes(field) {
                 match field.vector_path() {
-                    Some(VectorPath::Axis(axis)) if offset.is_none() => {
+                    Some(VectorPath::Axis(axis)) if !has_offset => {
                         if let Some(parent) = fields
                             .find(field, &field.path.segments()[..1])
-                            .and_then(|parent| self.offsets.get(&parent))
+                            .and_then(|parent| self.offsets.get_mut(&parent))
                             .filter(|parent| linear_vector(&parent.destination))
                         {
                             correction[0] = parent.correction(elapsed, decay)?[axis];
@@ -442,7 +462,9 @@ impl DeadBlend {
                     }
                     Some(VectorPath::Whole) if linear_vector(&sample.value) => {
                         for (axis, index) in fields.vector_axes(field).into_iter().enumerate() {
-                            if let Some(offset) = index.and_then(|index| self.offsets.get(&index)) {
+                            if let Some(offset) =
+                                index.and_then(|index| self.offsets.get_mut(&index))
+                            {
                                 correction[axis] = offset.correction(elapsed, decay)?[0];
                             }
                         }
@@ -466,6 +488,10 @@ fn linear_vector(value: &Value) -> bool {
     matches!(value, Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_))
 }
 
+fn rotation_vector([x, y, z, _]: [f64; 4]) -> Vec3 {
+    Vec3::new(x as f32, y as f32, z as f32)
+}
+
 fn root_owns(root: Option<RootMotionContext>, field: &Field) -> bool {
     root.is_some_and(|root| root.extracts_full_pose(field.target, &field.component, &field.path))
 }
@@ -485,6 +511,7 @@ fn target_available(
     world: &World,
     field: &Field,
     value: &Value,
+    require_rest: bool,
 ) -> Result<bool, AnimationGraphError> {
     match read(world, field, value) {
         Ok(_) => Ok(true),
@@ -492,7 +519,9 @@ fn target_available(
         | Err(PropertyAnimationError::Schema(ComponentCodecError::FieldPath(
             ComponentFieldPathError::IndexOutOfBounds { .. },
         ))) => Ok(false),
-        Err(PropertyAnimationError::MissingApplier(_)) => Err(field.missing_rest()),
+        Err(PropertyAnimationError::MissingApplier(_)) if require_rest => Err(field.missing_rest()),
+        // An active offset already has a validated destination for a write-only property.
+        Err(PropertyAnimationError::MissingApplier(_)) => Ok(true),
         Err(error) => Err(error.into()),
     }
 }

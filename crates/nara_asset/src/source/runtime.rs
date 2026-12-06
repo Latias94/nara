@@ -127,6 +127,11 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         false
     }
 
+    /// Whether a missing kind indicates a missing entry in the product index.
+    fn has_product_kind_index(&self) -> bool {
+        self.has_verified_product_kinds()
+    }
+
     /// Reports the exact product's kind. Development sources may import the bundle to resolve it.
     fn product_kind(
         &self,
@@ -419,6 +424,10 @@ impl RuntimeAssetBackend for MemoryBackend {
         self.mode
     }
 
+    fn has_product_kind_index(&self) -> bool {
+        !self.kinds.is_empty()
+    }
+
     fn read_asset(
         &self,
         id: AssetId,
@@ -481,6 +490,10 @@ struct ArchiveBackend(Arc<crate::cooked::NpakArchive>);
 impl RuntimeAssetBackend for ArchiveBackend {
     fn mode(&self) -> RuntimeAssetMode {
         RuntimeAssetMode::Cooked
+    }
+
+    fn has_product_kind_index(&self) -> bool {
+        true
     }
 
     fn read_asset(
@@ -552,6 +565,10 @@ impl RuntimeAssetBackend for ProjectBackend {
         RuntimeAssetMode::Source
     }
 
+    fn has_product_kind_index(&self) -> bool {
+        true
+    }
+
     fn read_asset(
         &self,
         id: AssetId,
@@ -574,14 +591,18 @@ impl RuntimeAssetBackend for ProjectBackend {
         if !reference.is_primary() || database.record_for_stable_id(id.into()).is_none() {
             return Err(AssetLoadError::NotFound { reference });
         }
+        let actual = Self::source_kind(&database, id);
         if let Some(expected) = expected {
-            Self::validate_primary_kind(&database, id, expected, Self::source_kind(&database, id))
+            Self::validate_primary_kind(&database, id, expected, actual)
                 .map_err(read_kind_error)?;
         }
-        let limit = match expected {
-            Some(NpakEntryKind::TileSet) => crate::tilemap::MAX_TILESET_SOURCE_BYTES,
-            Some(NpakEntryKind::AnimationGraph) => crate::MAX_ANIMATION_GRAPH_SOURCE_BYTES,
-            Some(NpakEntryKind::SpriteAnimation | NpakEntryKind::PropertyAnimation) => {
+        let limit = match (expected, actual) {
+            (Some(NpakEntryKind::TileSet), _) => crate::tilemap::MAX_TILESET_SOURCE_BYTES,
+            (Some(NpakEntryKind::AnimationGraph), _)
+            | (None, Some(NpakEntryKind::AnimationGraph)) => {
+                crate::MAX_ANIMATION_GRAPH_SOURCE_BYTES
+            }
+            (Some(NpakEntryKind::SpriteAnimation | NpakEntryKind::PropertyAnimation), _) => {
                 8 * 1024 * 1024
             }
             _ => crate::importer::DEFAULT_SOURCE_LIMIT,

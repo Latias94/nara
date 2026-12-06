@@ -112,11 +112,58 @@ fn moving_reload_destination_with_matching_velocity_never_overshoots() {
 }
 
 #[test]
-fn switching_to_full_root_motion_preserves_controller_translation_during_reload() {
+fn moving_rotation_remains_continuous_crossing_a_half_turn_during_reload() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let old = once(world, 1000, [rotation(None, [(0, Quat::IDENTITY)])]);
+    let before_half_turn = Quat::from_rotation_y(179.0_f32.to_radians());
+    let after_half_turn = Quat::from_rotation_y(181.0_f32.to_radians());
+    let new = once(
+        world,
+        1000,
+        [rotation(
+            None,
+            [
+                (0, before_half_turn),
+                (50, before_half_turn),
+                (60, after_half_turn),
+            ],
+        )],
+    );
+    let handle = graph(world, old, []);
+    let mut graph_player = AnimationGraphPlayer::new(handle);
+    graph_player.set_hot_reload_blend_duration(ms(100));
+    let entity = world.spawn((Transform3d::IDENTITY, graph_player)).id();
+    app.step_fixed(ms(10)).unwrap();
+    reload(&mut app, handle, AnimationGraph::new(new, []).unwrap());
+
+    let mut previous = Quat::IDENTITY;
+    for tick in 0..=10 {
+        app.step_fixed(ms(10)).unwrap();
+        let current = pose(&app, entity).rotation;
+        assert!(current.is_normalized());
+        let delta = (2.0 * previous.dot(current).abs().min(1.0).acos()).to_degrees();
+        assert!(delta < 32.0, "tick {tick} jumped by {delta} degrees");
+        assert!(player(&app, entity).error().is_none());
+        previous = current;
+    }
+    assert_rotation(previous, after_half_turn);
+}
+
+#[test]
+fn switching_from_a_root_axis_track_to_full_root_motion_preserves_controller_translation() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let moving = translation(None, [(0, Vec3::ZERO), (1000, 100.0 * Vec3::X)]);
-    let old = once(world, 1000, [moving.clone()]);
+    let old = once(
+        world,
+        1000,
+        [track::<Transform3d>(
+            None,
+            "translation.x",
+            [(0, Value::F32(0.0)), (1000, Value::F32(100.0))],
+        )],
+    );
     let new = once(world, 1000, [moving]);
     let handle = graph(world, old, []);
     let entity = world
@@ -137,23 +184,20 @@ fn switching_to_full_root_motion_preserves_controller_translation_during_reload(
     }
 }
 
-#[test]
-fn retiring_a_live_write_only_property_rejects_the_candidate_without_a_rest_reader() {
-    #[derive(Component)]
-    struct WriteOnly(f32);
-    const COMPONENT: &str = "test.WriteOnly";
+#[derive(Component)]
+struct WriteOnly(f32);
+const WRITE_ONLY: &str = "test.WriteOnly";
 
-    let mut app = app();
-    let world = app.world_mut().unwrap();
+fn register_write_only(world: &mut World) {
     world.resource_mut::<PropertyAppliers>().register_prepared(
-        COMPONENT,
+        WRITE_ONLY,
         |world, entity, path, value| {
             let Value::F32(value) = *value else {
                 return Err(PropertyAnimationError::WrongValue(path.clone()));
             };
             let before = world
                 .get::<WriteOnly>(entity)
-                .ok_or(PropertyAnimationError::MissingComponent(COMPONENT))?
+                .ok_or(PropertyAnimationError::MissingComponent(WRITE_ONLY))?
                 .0;
             Ok(PreparedPropertyWrite::reversible(
                 move |world| {
@@ -172,16 +216,26 @@ fn retiring_a_live_write_only_property_rejects_the_candidate_without_a_rest_read
         },
         |_, _, _| Ok(true),
     );
-    let old_track = PropertyTrack::new(
+}
+
+fn write_only_track(keys: impl IntoIterator<Item = (u64, f32)>) -> PropertyTrack {
+    PropertyTrack::new(
         None,
-        ComponentTypeId::new(COMPONENT),
+        ComponentTypeId::new(WRITE_ONLY),
         "value".parse().unwrap(),
-        vec![
-            PropertyKeyframe::new(ms(0), Value::F32(0.0), Easing::Linear),
-            PropertyKeyframe::new(ms(1000), Value::F32(100.0), Easing::Linear),
-        ],
+        keys.into_iter()
+            .map(|(time, value)| PropertyKeyframe::new(ms(time), Value::F32(value), Easing::Linear))
+            .collect(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn retiring_a_live_write_only_property_rejects_the_candidate_without_a_rest_reader() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    register_write_only(world);
+    let old_track = write_only_track([(0, 0.0), (1000, 100.0)]);
     let old = once(world, 1000, [old_track]);
     let new = once(world, 1000, []);
     let handle = graph(world, old, []);
@@ -194,8 +248,51 @@ fn retiring_a_live_write_only_property_rejects_the_candidate_without_a_rest_read
     app.step_fixed(ms(10)).unwrap();
     assert_eq!(app.world().get::<WriteOnly>(entity).unwrap().0, 2.0);
     assert!(
-        matches!(player(&app, entity).error(), Some(AnimationGraphError::MissingRestPose { component, .. }) if component.as_str() == COMPONENT)
+        matches!(player(&app, entity).error(), Some(AnimationGraphError::MissingRestPose { component, .. }) if component.as_str() == WRITE_ONLY)
     );
+}
+
+#[test]
+fn an_active_dead_blend_finishes_when_a_state_stops_writing_a_write_only_property() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    register_write_only(world);
+    let old = once(world, 1000, [write_only_track([(0, 10.0)])]);
+    let first = once(world, 1000, [write_only_track([(0, 30.0)])]);
+    let second = once(world, 1000, []);
+    let replacement = AnimationGraph::new(
+        machine(
+            [("first", first), ("second", second)],
+            vec![StateTransition {
+                conditions: vec![AnimCondition::Trigger {
+                    parameter: "leave".into(),
+                }],
+                ..transition(0, 1)
+            }],
+        ),
+        [AnimParameter::new("leave", AnimParam::Trigger)],
+    )
+    .unwrap();
+    let handle = graph(world, old, []);
+    let mut graph_player = AnimationGraphPlayer::new(handle);
+    graph_player.set_hot_reload_blend_duration(ms(100));
+    let entity = world.spawn((WriteOnly(7.0), graph_player)).id();
+    app.step_fixed(ms(10)).unwrap();
+    reload(&mut app, handle, replacement);
+    app.step_fixed(ms(10)).unwrap();
+    assert_state(&app, entity, "first", 10);
+    let value = |app: &App| app.world().get::<WriteOnly>(entity).unwrap().0;
+    assert_eq!(value(&app), 10.0);
+
+    set_parameter(&mut app, entity, "leave", AnimParam::Trigger);
+    app.step_fixed(ms(50)).unwrap();
+    assert_state(&app, entity, "second", 50);
+    assert_eq!(value(&app), 20.0);
+    app.step_fixed(ms(50)).unwrap();
+    assert_state(&app, entity, "second", 100);
+    assert_eq!(value(&app), 30.0);
+    app.step_fixed(ms(10)).unwrap();
+    assert_state(&app, entity, "second", 110);
 }
 
 fn event_machine(states: Vec<AnimationState>, transitions: Vec<StateTransition>) -> AnimationNode {

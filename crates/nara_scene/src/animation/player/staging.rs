@@ -18,9 +18,10 @@ use super::{
 pub(super) type CommitCallback = Box<dyn FnOnce(&mut World)>;
 pub(super) type CheckedCallback = Box<dyn FnOnce(&mut World) -> bool>;
 
-pub(in crate::animation) struct CommitProperty {
+pub(crate) struct CommitProperty {
     write: Option<CommitWrite>,
-    restore: RestoreWrite,
+    restore_field: Option<CommitCallback>,
+    restore_component: Option<RestoreComponent>,
 }
 
 enum CommitWrite {
@@ -29,16 +30,16 @@ enum CommitWrite {
     MorphWeights3d(Entity, HashMap<u32, f32>),
 }
 
-enum RestoreWrite {
-    Callback(CommitCallback),
+enum RestoreComponent {
+    Schema(CommitCallback),
     Transform3d(Entity, Transform3d),
     MorphWeights3d(Entity, MorphWeights3d),
 }
 
-impl RestoreWrite {
+impl RestoreComponent {
     fn restore(self, world: &mut World) {
         match self {
-            Self::Callback(restore) => restore(world),
+            Self::Schema(restore) => restore(world),
             Self::Transform3d(entity, before) => restore_component(world, entity, before),
             Self::MorphWeights3d(entity, before) => restore_component(world, entity, before),
         }
@@ -46,10 +47,31 @@ impl RestoreWrite {
 }
 
 impl CommitProperty {
-    fn new(write: CommitWrite, restore: RestoreWrite) -> Self {
+    fn new(write: CommitWrite, restore_component: RestoreComponent) -> Self {
         Self {
             write: Some(write),
-            restore,
+            restore_field: None,
+            restore_component: Some(restore_component),
+        }
+    }
+
+    fn callback(write: CheckedCallback, restore_field: Option<CommitCallback>) -> Self {
+        Self {
+            write: Some(CommitWrite::Callback(write)),
+            restore_field,
+            restore_component: None,
+        }
+    }
+
+    pub(super) fn schema(
+        write: impl FnOnce(&mut World) -> bool + 'static,
+        restore_field: impl FnOnce(&mut World) + 'static,
+        reinsert: Option<CommitCallback>,
+    ) -> Self {
+        Self {
+            write: Some(CommitWrite::Callback(Box::new(write))),
+            restore_field: Some(Box::new(restore_field)),
+            restore_component: reinsert.map(RestoreComponent::Schema),
         }
     }
 
@@ -97,14 +119,14 @@ pub(in crate::animation) fn commit_properties(
         if !applied || !is_current(world) {
             // Undo applied writes first. Their hooks can touch targets that were never reached.
             let pending = writes.split_off(index + usize::from(applied));
-            let mut native = Vec::new();
+            let mut components = Vec::new();
             for write in writes.into_iter().rev().chain(pending) {
-                match write.restore {
-                    RestoreWrite::Callback(restore) => restore(world),
-                    restore => native.push(restore),
+                if let Some(restore) = write.restore_field {
+                    restore(world);
                 }
+                components.extend(write.restore_component);
             }
-            for restore in native {
+            for restore in components {
                 restore.restore(world);
             }
             return false;
@@ -142,12 +164,18 @@ impl<'a> PropertyBatch<'a> {
     ) -> Result<bool, PropertyAnimationError> {
         let (component, path, value) = (sample.component, sample.path, sample.value.as_ref());
         if let Some(applier) = applier {
-            let mut result = (applier.prepare)(world, entity, path, value)?;
-            if matches!(result, PreparedPropertyWrite::Ready(_)) {
-                result = checked_property(world, entity, sample, applier.prepare)?;
-            }
-            if !matches!(result, PreparedPropertyWrite::Unhandled) {
-                return Ok(self.push_prepared(result));
+            match (applier.prepare)(world, entity, path, value)? {
+                PreparedPropertyWrite::Ready(_) => {
+                    self.push_callback(checked_property(world, entity, sample, applier.prepare)?);
+                    return Ok(true);
+                }
+                PreparedPropertyWrite::Reversible(write, restore) => {
+                    self.push_callback(CommitProperty::callback(write, Some(restore)));
+                    return Ok(true);
+                }
+                PreparedPropertyWrite::Unchanged => return Ok(true),
+                PreparedPropertyWrite::Waiting => return Ok(false),
+                PreparedPropertyWrite::Unhandled => {}
             }
         }
         match component.as_str() {
@@ -158,7 +186,7 @@ impl<'a> PropertyBatch<'a> {
                 let write = field.prepare(transform, path, value)?;
                 self.writes.push(CommitProperty::new(
                     CommitWrite::Transform3d(entity, write),
-                    RestoreWrite::Transform3d(entity, *transform),
+                    RestoreComponent::Transform3d(entity, *transform),
                 ));
             }
             MorphWeights3d::COMPONENT_ID if let Some(index) = morph_weight_index(path) => {
@@ -170,30 +198,17 @@ impl<'a> PropertyBatch<'a> {
             }
             _ => {
                 let staged = self.schema.entry((entity, component)).or_default();
-                let result = prepare_schema_property(world, entity, sample, staged)?;
-                return Ok(self.push_prepared(result));
+                let write = prepare_schema_property(world, entity, sample, staged)?;
+                self.push_callback(write);
             }
         }
         Ok(true)
     }
 
-    fn push_prepared(&mut self, result: PreparedPropertyWrite) -> bool {
-        match result {
-            PreparedPropertyWrite::Reversible(write, restore) => {
-                // Keep the order visible to callbacks that inspect the world during commit.
-                self.morph_slots = HashMap::new();
-                self.writes.push(CommitProperty::new(
-                    CommitWrite::Callback(write),
-                    RestoreWrite::Callback(restore),
-                ));
-            }
-            PreparedPropertyWrite::Ready(_) => {
-                unreachable!("callback requires a pre-commit restore")
-            }
-            PreparedPropertyWrite::Waiting => return false,
-            PreparedPropertyWrite::Unchanged | PreparedPropertyWrite::Unhandled => {}
-        }
-        true
+    fn push_callback(&mut self, write: CommitProperty) {
+        // Keep the order visible to callbacks that inspect the world during commit.
+        self.morph_slots.clear();
+        self.writes.push(write);
     }
 
     fn stage_morph_weight(
@@ -207,7 +222,7 @@ impl<'a> PropertyBatch<'a> {
             let slot = self.writes.len();
             self.writes.push(CommitProperty::new(
                 CommitWrite::MorphWeights3d(entity, HashMap::new()),
-                RestoreWrite::MorphWeights3d(entity, morph.clone()),
+                RestoreComponent::MorphWeights3d(entity, morph.clone()),
             ));
             slot
         });
@@ -228,21 +243,27 @@ fn checked_property<T>(
     entity: Entity,
     sample: &PropertySample<'_, T>,
     prepare: PrepareProperty,
-) -> Result<PreparedPropertyWrite, PropertyAnimationError> {
-    let before = read_rest_property(world, entity, sample.component, sample.path, &sample.value)?;
+) -> Result<CommitProperty, PropertyAnimationError> {
+    let restore =
+        match read_rest_property(world, entity, sample.component, sample.path, &sample.value) {
+            Ok(before) => {
+                let path = sample.path.clone();
+                Some(Box::new(move |world: &mut World| {
+                    apply_callback(world, prepare(world, entity, &path, &before));
+                }) as CommitCallback)
+            }
+            Err(PropertyAnimationError::MissingApplier(_)) => None,
+            Err(error) => return Err(error),
+        };
     let after = sample.value.as_ref().clone();
     let path = sample.path.clone();
-    let restore_path = path.clone();
-    Ok(PreparedPropertyWrite::reversible(
-        move |world| {
+    Ok(CommitProperty::callback(
+        Box::new(move |world| {
             world.get_entity(entity).is_ok()
                 && apply_callback(world, prepare(world, entity, &path, &after))
                 && world.get_entity(entity).is_ok()
-        },
-        move |world| {
-            // The original value is captured before any writes, including other appliers' hooks.
-            apply_callback(world, prepare(world, entity, &restore_path, &before));
-        },
+        }),
+        restore,
     ))
 }
 

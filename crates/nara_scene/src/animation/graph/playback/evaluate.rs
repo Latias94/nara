@@ -954,13 +954,17 @@ impl<'a, 's> Evaluation<'a, 's> {
                     *state = NodeState::Blend2D {
                         cycles: 0.0,
                         face: None,
+                        hull_edge: None,
                     };
                 }
-                let NodeState::Blend2D { face, .. } = state else {
+                let NodeState::Blend2D {
+                    face, hull_edge, ..
+                } = state
+                else {
                     unreachable!()
                 };
                 space
-                    .weights_with_hint(query, face)
+                    .weights_with_hint(query, face, hull_edge)
                     .map(|(index, weight)| (children[index], weight))
             }
             _ => unreachable!("only blend nodes have blend weights"),

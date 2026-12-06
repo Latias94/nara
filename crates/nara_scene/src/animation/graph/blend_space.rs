@@ -92,15 +92,16 @@ impl BlendSpace2d {
 
     #[cfg(all(test, feature = "runtime"))]
     pub(super) fn weights(&self, value: Vec2) -> [(usize, f64); 3] {
-        self.weights_with_hint(value, &mut None)
+        self.weights_with_hint(value, &mut None, &mut None)
     }
 
-    /// Returns positive weights in authored index order and remembers the last interior face.
+    /// Returns positive weights in authored index order and remembers the last face and hull edge.
     #[cfg(feature = "runtime")]
     pub(super) fn weights_with_hint(
         &self,
         value: Vec2,
         face: &mut Option<usize>,
+        hull_edge: &mut Option<usize>,
     ) -> [(usize, f64); 3] {
         debug_assert!(value.is_finite());
         let value = Point::from(value);
@@ -152,9 +153,32 @@ impl BlendSpace2d {
                     weights.sort_unstable_by_key(|&(index, _)| index);
                     Some(weights)
                 };
+                // Each exterior Voronoi region is an outward edge strip or a vertex wedge.
+                let on_hull = |index: usize| {
+                    let &[from, to] = hull_edges.get(index)?;
+                    let a = point(from);
+                    let b = point(to);
+                    let toward_from = projection(b, a, value);
+                    let toward_to = projection(a, b, value);
+                    if toward_from >= 0.0 && toward_to >= 0.0 && area(a, b, value) <= 0.0 {
+                        return Some(edge_weights(
+                            from as usize,
+                            to as usize,
+                            toward_from,
+                            toward_to,
+                        ));
+                    }
+                    let next = hull_edges[(index + 1) % hull_edges.len()][1];
+                    let c = point(next);
+                    if toward_from <= 0.0 && projection(b, c, value) <= 0.0 && area(a, b, c) > 0.0 {
+                        return Some([(to as usize, 1.0), PADDING, PADDING]);
+                    }
+                    None
+                };
                 if let Some(weights) = face
                     .and_then(|index| triangles.get(index))
                     .and_then(in_face)
+                    .or_else(|| hull_edge.and_then(on_hull))
                 {
                     return weights;
                 }
@@ -166,20 +190,12 @@ impl BlendSpace2d {
                         return weights;
                     }
                 }
-
-                // Each exterior Voronoi region is an outward edge strip or a vertex wedge.
-                for (i, &[from, to]) in hull_edges.iter().enumerate() {
-                    let a = point(from);
-                    let b = point(to);
-                    let toward_from = projection(b, a, value);
-                    let toward_to = projection(a, b, value);
-                    if toward_from >= 0.0 && toward_to >= 0.0 && area(a, b, value) <= 0.0 {
-                        return edge_weights(from as usize, to as usize, toward_from, toward_to);
-                    }
-                    let next = hull_edges[(i + 1) % hull_edges.len()][1];
-                    let c = point(next);
-                    if toward_from <= 0.0 && projection(b, c, value) <= 0.0 && area(a, b, c) > 0.0 {
-                        return [(to as usize, 1.0), PADDING, PADDING];
+                for index in 0..hull_edges.len() {
+                    if *hull_edge != Some(index)
+                        && let Some(weights) = on_hull(index)
+                    {
+                        *hull_edge = Some(index);
+                        return weights;
                     }
                 }
                 unreachable!("exterior queries project onto a validated convex boundary")

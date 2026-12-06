@@ -250,6 +250,7 @@ enum NodeState {
     Blend2D {
         cycles: f64,
         face: Option<usize>,
+        hull_edge: Option<usize>,
     },
     Machine(MachineState),
 }
@@ -263,9 +264,14 @@ impl Clone for NodeState {
                 revision: revision.clone(),
             },
             Self::Blend { cycles } => Self::Blend { cycles: *cycles },
-            Self::Blend2D { cycles, face } => Self::Blend2D {
+            Self::Blend2D {
+                cycles,
+                face,
+                hull_edge,
+            } => Self::Blend2D {
                 cycles: *cycles,
                 face: *face,
+                hull_edge: *hull_edge,
             },
             Self::Machine(machine) => Self::Machine(machine.clone()),
         }
@@ -687,11 +693,20 @@ fn prepare_current(
         .ok_or(EvalError::Pending)?
         .asset
         .clone();
-    request_clips(world, entity, &asset)?;
+    let preload = request_clips(world, entity, &asset);
     let player = world
         .get::<AnimationGraphPlayer>(entity)
         .ok_or(EvalError::Pending)?;
-    prepare(world, entity, player, &asset, scratch, delta, false)
+    match prepare(world, entity, player, &asset, scratch, delta, false) {
+        Ok(mut tick) => {
+            if let Err(EvalError::Failed(error)) = preload {
+                tick.reload_error = Some(error);
+            }
+            Ok(tick)
+        }
+        Err(EvalError::Pending) => Err(preload.err().unwrap_or(EvalError::Pending)),
+        Err(error) => Err(error),
+    }
 }
 
 fn prepare(

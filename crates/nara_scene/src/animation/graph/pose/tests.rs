@@ -324,25 +324,13 @@ fn write_only_prepared_property_accepts_full_override_without_restoration() {
     let mut appliers = PropertyAppliers::default();
     appliers.register_prepared(
         COMPONENT,
-        |world, target, path, value| {
+        |_, target, path, value| {
             let Value::F32(x) = *value else {
                 return Err(PropertyAnimationError::WrongValue(path.clone()));
             };
-            let before = world.get::<Transform3d>(target).unwrap().translation.x;
-            Ok(PreparedPropertyWrite::reversible(
-                move |world| {
-                    let Some(mut transform) = world.get_mut::<Transform3d>(target) else {
-                        return false;
-                    };
-                    transform.translation.x = x;
-                    true
-                },
-                move |world| {
-                    if let Some(mut transform) = world.get_mut::<Transform3d>(target) {
-                        transform.translation.x = before;
-                    }
-                },
-            ))
+            Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
+                world.get_mut::<Transform3d>(target).unwrap().translation.x = x;
+            })))
         },
         |_, _, _| Ok(true),
     );

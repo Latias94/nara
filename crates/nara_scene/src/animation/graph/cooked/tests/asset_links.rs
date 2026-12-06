@@ -8,16 +8,16 @@ use std::{
 
 use nara_app::App;
 use nara_asset::{
-    AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoader, AssetServer, AssetStates, Assets,
-    NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
-    add_asset,
+    AssetAppExt, AssetError, AssetLoadContext, AssetLoadError, AssetLoader, AssetServer,
+    AssetStates, Assets, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
+    RuntimeAssetSource, add_asset, load_asset_product_sync,
     source::{MemoryAssetSource, asset_product_path},
 };
 use nara_core::{AssetId, Vec3};
 
 use super::{
-    AnimationGraphError, AssetProductRef, CLIP, ClipNode, LayerMode, Node, PropertyPlaybackMode,
-    Uuid, Weight, Writer, clip_wire,
+    AnimationGraphError, AssetProductRef, CLIP, ClipNode, GraphNode, LayerMode, Machine, Node,
+    PropertyPlaybackMode, State, Uuid, Weight, Writer, clip_wire,
 };
 use crate::{
     animation::{
@@ -44,9 +44,14 @@ fn wait_for(app: &mut App, ready: impl Fn(&App) -> bool) {
 fn project_directory_loads_animgraph_sidecar_through_the_first_pose_and_bounds_source_reads() {
     use crate::animation::graph::{AnimationGraphAssetLoader, MAX_ANIMATION_GRAPH_SOURCE_BYTES};
     use nara_asset::{
-        ANIMATION_GRAPH_IMPORTER, PROPERTY_ANIMATION_IMPORTER, prepare_asset_product,
+        ANIMATION_GRAPH_IMPORTER, PROPERTY_ANIMATION_IMPORTER, SegmentCancellation,
+        prepare_asset_product,
     };
-    use std::fs;
+    use std::{
+        fs,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
 
     let graph_ref = AssetProductRef::primary(AssetId::try_from_uuid(Uuid::from_u128(20)).unwrap());
     let temp = tempfile::tempdir().unwrap();
@@ -130,6 +135,13 @@ fn project_directory_loads_animgraph_sidecar_through_the_first_pose_and_bounds_s
         matches!(prepare_asset_product(&source, graph_ref, &AnimationGraphAssetLoader),
         Err(AssetLoadError::Read { source, .. }) if source.kind() == std::io::ErrorKind::FileTooLarge)
     );
+    let server = app.world().resource::<AssetServer>();
+    let mut prefetch = pin!(server.prefetch_product(graph_ref, SegmentCancellation::default()));
+    assert!(matches!(
+        prefetch.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Err(AssetLoadError::Read { source, .. }))
+            if source.kind() == std::io::ErrorKind::FileTooLarge
+    ));
 }
 
 #[derive(Default)]
@@ -171,11 +183,8 @@ impl RuntimeAssetBackend for ObservedSource {
     }
 }
 
-fn observed_mount(
-    clip: AssetProductRef,
-    other: Option<(AssetProductRef, NpakEntryKind)>,
-) -> (RuntimeAssetSource, Arc<Counts>) {
-    let clip_bytes = PropertyAnimationClip::new(
+fn moving_clip_wire() -> Vec<u8> {
+    PropertyAnimationClip::new(
         ms(1000),
         PropertyPlaybackMode::Once,
         vec![translation(None, [(0, Vec3::X), (1000, 101.0 * Vec3::X)])],
@@ -183,9 +192,17 @@ fn observed_mount(
     )
     .unwrap()
     .encode_cooked()
-    .unwrap();
+    .unwrap()
+}
+
+fn observed_mount(
+    clip: AssetProductRef,
+    other: Option<(AssetProductRef, NpakEntryKind)>,
+) -> (RuntimeAssetSource, Arc<Counts>) {
     let mut files = MemoryAssetSource::default();
-    files.insert(&asset_product_path(clip), clip_bytes).unwrap();
+    files
+        .insert(&asset_product_path(clip), moving_clip_wire())
+        .unwrap();
     let kinds = [(clip, NpakEntryKind::PropertyAnimation)]
         .into_iter()
         .chain(other);
@@ -195,6 +212,44 @@ fn observed_mount(
         RuntimeAssetSource::new(ObservedSource(backend, counts.clone())),
         counts,
     )
+}
+
+#[test]
+fn unindexed_memory_source_loads_a_cooked_graph_and_samples_its_clip() {
+    let graph_ref = AssetProductRef::primary(AssetId::try_from_uuid(Uuid::from_u128(20)).unwrap());
+    let mut files = MemoryAssetSource::default();
+    files
+        .insert(&asset_product_path(graph_ref), clip_wire(CLIP))
+        .unwrap();
+    files
+        .insert(&asset_product_path(CLIP), moving_clip_wire())
+        .unwrap();
+    let mut app = app();
+    app.set_asset_source(RuntimeAssetSource::from_memory(
+        RuntimeAssetMode::Cooked,
+        files,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let graph = load_asset_product_sync::<AnimationGraph>(world, graph_ref).unwrap();
+    let entity = world
+        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .id();
+    app.step_fixed(ms(10)).unwrap();
+    let clip = app
+        .world()
+        .resource::<AssetServer>()
+        .get_product_handle::<PropertyAnimationClip>(CLIP)
+        .unwrap();
+    wait_for(&mut app, |app| {
+        app.world()
+            .resource::<Assets<PropertyAnimationClip>>()
+            .get(clip)
+            .is_some()
+    });
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(pose(&app, entity).translation.x, 2.0);
+    assert!(player(&app, entity).error().is_none());
 }
 
 #[test]
@@ -261,12 +316,7 @@ fn evicted_exact_clip_link_retries_once_and_reuses_its_handle_across_mounts() {
     }
 }
 
-#[test]
-fn resolving_an_invalid_dependency_batch_neither_claims_nor_queues_an_earlier_link() {
-    let mut app = app();
-    let later = AssetProductRef::primary(AssetId::try_from_uuid(Uuid::from_u128(4)).unwrap());
-    let (source, counts) = observed_mount(CLIP, Some((later, NpakEntryKind::Image)));
-    app.set_asset_source(source).unwrap();
+fn two_clip_graph(later: AssetProductRef, root: GraphNode) -> AnimationGraph {
     let mut writer = Writer(b"NAGR\x01\x00\x00\x00".to_vec());
     writer.index(2);
     writer.0.extend(CLIP.to_bytes());
@@ -275,17 +325,28 @@ fn resolving_an_invalid_dependency_batch_neither_claims_nor_queues_an_earlier_li
     writer.index(3);
     writer.node(&Node::Clip(ClipNode::new(0))).unwrap();
     writer.node(&Node::Clip(ClipNode::new(1))).unwrap();
-    writer
-        .node(&Node::Layer {
+    writer.node(&root).unwrap();
+    AnimationGraph::from_cooked(&writer.0).unwrap()
+}
+
+#[test]
+fn resolving_an_invalid_dependency_batch_neither_claims_nor_queues_an_earlier_link() {
+    let mut app = app();
+    let later = AssetProductRef::primary(AssetId::try_from_uuid(Uuid::from_u128(4)).unwrap());
+    let (source, counts) = observed_mount(CLIP, Some((later, NpakEntryKind::Image)));
+    app.set_asset_source(source).unwrap();
+    let graph = two_clip_graph(
+        later,
+        Node::Layer {
             base: 0,
             layer: 1,
             mask: None,
             mode: LayerMode::Override,
             weight: Weight::Constant(0.0),
-        })
-        .unwrap();
+        },
+    );
     let world = app.world_mut().unwrap();
-    let graph = add_asset(world, AnimationGraph::from_cooked(&writer.0).unwrap()).unwrap();
+    let graph = add_asset(world, graph).unwrap();
     let entity = world.spawn(AnimationGraphPlayer::new(graph)).id();
     for _ in 0..3 {
         app.step_fixed(ms(10)).unwrap();
@@ -312,6 +373,73 @@ fn resolving_an_invalid_dependency_batch_neither_claims_nor_queues_an_earlier_li
             .get_product_handle::<PropertyAnimationClip>(CLIP)
             .is_some()
     );
+}
+
+#[test]
+fn an_evicted_inactive_clip_missing_from_the_new_mount_does_not_pause_playback() {
+    let unused = AssetProductRef::primary(AssetId::try_from_uuid(Uuid::from_u128(4)).unwrap());
+    let mount = |clips: &[AssetProductRef]| {
+        let mut files = MemoryAssetSource::default();
+        for &clip in clips {
+            files
+                .insert(&asset_product_path(clip), moving_clip_wire())
+                .unwrap();
+        }
+        RuntimeAssetSource::from_memory_products(
+            RuntimeAssetMode::Cooked,
+            files,
+            clips
+                .iter()
+                .map(|&clip| (clip, NpakEntryKind::PropertyAnimation)),
+        )
+    };
+    let mut app = app();
+    app.set_asset_source(mount(&[CLIP, unused])).unwrap();
+    let world = app.world_mut().unwrap();
+    load_asset_product_sync::<PropertyAnimationClip>(world, CLIP).unwrap();
+    let unused_handle = load_asset_product_sync::<PropertyAnimationClip>(world, unused).unwrap();
+    let graph = two_clip_graph(
+        unused,
+        Node::Machine(Machine {
+            states: [("run", 0), ("idle", 1)]
+                .into_iter()
+                .map(|(name, node)| State {
+                    name: name.into(),
+                    node,
+                    on_enter: vec![],
+                    on_exit: vec![],
+                })
+                .collect(),
+            initial: 0,
+            aliases: vec![],
+            transitions: vec![],
+        }),
+    );
+    let graph = add_asset(world, graph).unwrap();
+    let entity = world
+        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .id();
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(pose(&app, entity).translation.x, 2.0);
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<PropertyAnimationClip>>()
+        .remove(unused_handle)
+        .unwrap();
+    app.set_asset_source(mount(&[CLIP])).unwrap();
+    for tick in 2..=3 {
+        app.step_fixed(ms(10)).unwrap();
+        assert_eq!(pose(&app, entity).translation.x, 1.0 + tick as f32);
+        let player = player(&app, entity);
+        assert_eq!(player.current_state(), Some("run"));
+        assert_eq!(player.state_elapsed(), Some(ms(10 * tick)));
+        assert!(
+            matches!(player.error(), Some(AnimationGraphError::ClipDependency {
+            reference, source: AssetError::UnknownRuntimeProductKind(missing),
+        }) if *reference == unused && *missing == unused)
+        );
+    }
 }
 
 #[test]

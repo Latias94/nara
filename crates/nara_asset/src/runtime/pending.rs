@@ -74,8 +74,8 @@ impl AssetServer {
         self.enqueue_product(reference, false)
     }
 
-    /// Preflights a link using the mounted source's exact product index and its Rust type claim.
-    /// This does not reserve a handle or enqueue a load. The source must report the product kind.
+    /// Preflights a link using any available kind index and its Rust type claim.
+    /// Unindexed sources defer byte validation to the typed loader.
     pub fn validate_linked_product<T: Asset>(
         &self,
         reference: AssetProductRef,
@@ -89,12 +89,14 @@ impl AssetServer {
         if !self.runtime.registry.contains::<T>() {
             return Err(AssetError::MissingLoader(type_name::<T>()));
         }
-        let actual = source
-            .backend()
+        let backend = source.backend();
+        let actual = backend
             .product_kind(reference)
-            .map_err(|error| error.into_kind_request(reference))?
-            .ok_or(AssetError::UnknownRuntimeProductKind(reference))?;
-        if actual != expected {
+            .map_err(|error| error.into_kind_request(reference))?;
+        if actual.is_none() && backend.has_product_kind_index() {
+            return Err(AssetError::UnknownRuntimeProductKind(reference));
+        }
+        if let Some(actual) = actual.filter(|&actual| actual != expected) {
             return Err(AssetError::WrongRuntimeProductKind {
                 reference,
                 expected,

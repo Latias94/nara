@@ -5,7 +5,10 @@ use nara_core::{EntityUuid, Mat3, Quat, Vec3, Vec4};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
 
 use crate::{
-    animation::{KeyframeValue, PropertyPlaybackMode, PropertyTrack, player::sample_time},
+    animation::{
+        KeyframeValue, PropertyPlaybackMode, PropertyTrack,
+        player::{TransformField3d, sample_time},
+    },
     spatial::{ChildOf, Transform3d},
 };
 
@@ -172,7 +175,10 @@ impl RootMotionContext {
         self.mode == RootMotionMode::Full3d
             && target == self.root
             && component.as_str() == Transform3d::COMPONENT_ID
-            && matches!(path.top_level_field(), Some("translation" | "rotation"))
+            && matches!(
+                TransformField3d::parse(path),
+                Some(TransformField3d::Translation(_) | TransformField3d::Rotation(_))
+            )
     }
 
     pub(super) fn sample(

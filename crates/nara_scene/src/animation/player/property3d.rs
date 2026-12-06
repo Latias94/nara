@@ -8,14 +8,14 @@ use nara_reflect::{
 use super::{KeyframeValue, MorphWeights3d, PropertyAnimationError, Transform3d};
 
 #[derive(Clone, Copy)]
-pub(super) enum TransformField3d {
+pub(in crate::animation) enum TransformField3d {
     Translation(Option<usize>),
     Rotation(Option<usize>),
     Scale(Option<usize>),
 }
 
 impl TransformField3d {
-    pub(super) fn parse(path: &ComponentFieldPath) -> Option<Self> {
+    pub(in crate::animation) fn parse(path: &ComponentFieldPath) -> Option<Self> {
         use ComponentFieldPathSegment::Field;
         let [Field(field), rest @ ..] = path.segments() else {
             return None;

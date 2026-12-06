@@ -1238,6 +1238,86 @@ struct InterruptingField {
 #[derive(Resource)]
 struct InterruptCommit(bool);
 
+#[derive(Component, Schema)]
+#[component(immutable, on_discard = remove_animated_fields)]
+#[schema(crate = "nara_reflect", id = "test.ADiscardHook", version = 1)]
+struct DiscardHook {
+    value: f32,
+}
+
+fn remove_animated_fields(mut world: DeferredWorld<'_>, hook: HookContext) {
+    if world.resource::<InterruptCommit>().0 {
+        world
+            .commands()
+            .entity(hook.entity)
+            .remove::<AnimatedFields>();
+    }
+}
+
+#[test]
+fn a_mid_commit_removal_reinserts_the_later_schema_component_with_its_original_fields() {
+    let mut app = app();
+    app.register_scene_component::<DiscardHook>().unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(InterruptCommit(true));
+    let clip = marked_clip(vec![
+        constant_3d(DiscardHook::COMPONENT_ID, "value", KeyframeValue::F32(8.0)),
+        constant_3d(
+            AnimatedFields::COMPONENT_ID,
+            "position.x",
+            KeyframeValue::F32(10.0),
+        ),
+        constant_3d(
+            AnimatedFields::COMPONENT_ID,
+            "position.y",
+            KeyframeValue::F32(20.0),
+        ),
+    ]);
+    let handle = add_asset(world, clip).unwrap();
+    let entity = world
+        .spawn((
+            AnimationPlayer::new(handle),
+            DiscardHook { value: 2.0 },
+            AnimatedFields {
+                position: Vec2::new(3.0, 4.0),
+                u16_value: Some(42),
+                read_only: 7,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let mut markers = world
+        .resource::<Messages<PropertyAnimationEvent>>()
+        .get_cursor_current();
+
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    assert_eq!(world.get::<DiscardHook>(entity).unwrap().value, 2.0);
+    let fields = world.get::<AnimatedFields>(entity).unwrap();
+    assert_eq!(fields.position, Vec2::new(3.0, 4.0));
+    assert_eq!(fields.u16_value, Some(42));
+    assert_eq!(fields.read_only, 7);
+    assert_eq!(
+        world.get::<AnimationPlayer>(entity).unwrap().elapsed(),
+        Duration::ZERO
+    );
+    assert_eq!(markers.read(world.resource()).count(), 0);
+
+    app.world_mut().unwrap().resource_mut::<InterruptCommit>().0 = false;
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    assert_eq!(world.get::<DiscardHook>(entity).unwrap().value, 8.0);
+    assert_eq!(
+        world.get::<AnimatedFields>(entity).unwrap().position,
+        Vec2::new(10.0, 20.0)
+    );
+    assert_eq!(
+        world.get::<AnimationPlayer>(entity).unwrap().elapsed(),
+        STEP
+    );
+    assert_eq!(markers.read(world.resource()).count(), 1);
+}
+
 fn shrink_morph_during_commit(mut world: DeferredWorld<'_>, hook: HookContext) {
     if world.resource::<InterruptCommit>().0
         && let Some(morph) = world
