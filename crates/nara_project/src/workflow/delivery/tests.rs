@@ -1385,7 +1385,17 @@ Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000005",
 #[test]
 fn delivery_validates_auxiliary_prefab_slots_and_attributes_links_to_the_product() {
     use nara_asset::{ImportContext, ImportedBundle, ImportedProduct};
-    use nara_scene::{authoring::SceneEntity, components::SpriteSource, cook::cook_prefab};
+    use nara_core::{EntityUuid, Vec2};
+    use nara_scene::{
+        Name,
+        authoring::{PrefabInstance, SceneEntity, TilemapSource},
+        components::{SpriteAnimatorSource, SpriteSource},
+        cook::cook_prefab,
+    };
+
+    #[derive(nara_ecs::Component, Schema)]
+    #[schema(id = "test.Link", version = 1, transparent)]
+    struct Target(EntityUuid);
 
     const SOURCE: &str = "0193a100-1111-7000-8000-000000000008";
     let directory = tempfile::tempdir().unwrap();
@@ -1466,10 +1476,86 @@ fn delivery_validates_auxiliary_prefab_slots_and_attributes_links_to_the_product
         matches!(cook(), Err(DeliveryError::Asset { id, message, .. }) if id == source_id && message.contains("repeats segment"))
     );
 
-    fs::write(source_file, cooked.bytes).unwrap();
+    fs::write(&source_file, cooked.bytes).unwrap();
     assert!(matches!(cook(), Err(DeliveryError::WrongProductKind {
         owner: actual_owner, reference, expected: NpakEntryKind::Image, actual: NpakEntryKind::Material,
     }) if actual_owner == owner && reference == AssetProductRef::primary(MATERIAL.parse().unwrap())));
+
+    let mut delegated = SceneDocument::new(document.id);
+    let mut mount = SceneEntity::new(document.entities.last().unwrap().id, "Delegated root");
+    mount.prefab = Some(PrefabInstance::new(PREFAB.parse().unwrap()));
+    mount.set(&Target(document.entities[0].id)).unwrap();
+    delegated.entities.push(mount);
+    let catalog =
+        ComponentSchemaCatalog::from_components([Target::type_schema().unwrap()]).unwrap();
+    let mut bogus_binding = cook_prefab(source_id, &delegated, &catalog, |_| {
+        Ok::<_, &str>(document.clone())
+    })
+    .unwrap()
+    .bytes;
+    // Give the root binding a known component with a non-reference root and keep its wire length.
+    let component = Target::COMPONENT_ID.as_bytes();
+    let offset = bogus_binding
+        .windows(component.len())
+        .position(|bytes| bytes == component)
+        .unwrap();
+    let end = offset + component.len();
+    assert_eq!(&bogus_binding[end..end + 7], b"\x06<root>");
+    bogus_binding[offset..end].copy_from_slice(Name::COMPONENT_ID.as_bytes());
+    fs::write(&source_file, bogus_binding).unwrap();
+    assert!(
+        matches!(cook(), Err(DeliveryError::Asset { id, message, .. })
+        if id == source_id && message.contains("NPRF mount binding does not select an entity reference"))
+    );
+
+    let tileset = "0193a100-1111-7000-8000-000000000022";
+    let frames = "0193a100-1111-7000-8000-000000000023";
+    for (name, id, importer, source) in [
+        ("walls.tileset.ron", tileset, "nara.tileset", format!(r#"TileSet(image: "{PNG}", layout: (tile_size: (1.0, 1.0), columns: 1, rows: 1), tiles: [(solid: true)])"#)),
+        ("actor.flipbook.ron", frames, "nara.sprite-animation", r#"(clips: [(name: "idle", mode: once, frames: [(min: (0.0, 0.0), size: (1.0, 1.0), duration_nanos: 100000000)])])"#.into()),
+    ] {
+        fs::write(assets.join(name), source).unwrap();
+        fs::write(assets.join(format!("{name}.meta")), format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#)).unwrap();
+    }
+    let mut tilemap = TilemapSource {
+        tileset: tileset.parse().unwrap(),
+        tile_size: Vec2::ONE,
+        width: 1,
+        height: 1,
+        origin_x: 0,
+        origin_y: 0,
+        layer: 0,
+        cells: vec![2].into(),
+    };
+    let root = document.entities.last_mut().unwrap();
+    root.components
+        .remove(&ComponentTypeId::new(SpriteSource::COMPONENT_ID));
+    root.set(&tilemap).unwrap();
+    root.set(&SpriteAnimatorSource {
+        set: frames.parse().unwrap(),
+        clip: "missing".into(),
+    })
+    .unwrap();
+    let assert_content_error = |document: &SceneDocument, detail: &str| {
+        let cooked = cook_prefab(
+            source_id,
+            document,
+            &ComponentSchemaCatalog::default(),
+            |_| Err("unexpected prefab"),
+        )
+        .unwrap();
+        fs::write(&source_file, cooked.bytes).unwrap();
+        let Err(DeliveryError::Asset { id, message, .. }) = cook() else {
+            panic!("expected content error for {owner}");
+        };
+        assert_eq!(id, source_id);
+        assert!(message.contains(&owner.to_string()), "{message}");
+        assert!(message.contains(detail), "{message}");
+    };
+    assert_content_error(&document, "selects tile 2");
+    tilemap.cells.0[0] = 1;
+    document.entities.last_mut().unwrap().set(&tilemap).unwrap();
+    assert_content_error(&document, r#"unknown clip "missing""#);
 }
 
 #[test]

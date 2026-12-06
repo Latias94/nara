@@ -170,11 +170,15 @@ fn instantiate_prefab_asset(
     validate_parent(world, prefab_id, options.parent)?;
     let manager = world.resource::<SceneManager>();
     for row in prepared.rows() {
-        if manager.uuid_in_use(world, row.id()) {
+        if manager.uuid_in_use(world, row.id(), None) {
             return Err(SceneError::PrefabUuidInUse(row.id()));
         }
     }
 
+    let root_row = prepared.row(root_uuid).expect("prepared prefab root");
+    let expected_transform_2d = root_row.get::<Transform2d>().copied();
+    let expected_transform_3d = root_row.get::<Transform3d>().copied();
+    let expected_components = prepared.expected_components();
     let skipped_components = prepared.skipped_components().to_vec();
     let instance = world
         .resource_mut::<SceneManager>()
@@ -201,7 +205,7 @@ fn instantiate_prefab_asset(
             )
         })
         .collect();
-    let committed = commit_instance(
+    commit_instance(
         world,
         instance,
         prefab_id,
@@ -219,23 +223,41 @@ fn instantiate_prefab_asset(
             );
         },
         |world, entities| {
+            let manager = world.resource::<SceneManager>();
+            if let Some(uuid) = entities
+                .keys()
+                .copied()
+                .find(|&uuid| manager.uuid_in_use(world, uuid, Some(instance)))
+            {
+                return Err(SceneError::PrefabUuidInUse(uuid));
+            }
             let root = entities[&root_uuid];
-            world.get::<PrefabOrigin>(root) == Some(&origin)
+            let intact = world.get::<PrefabOrigin>(root) == Some(&origin)
                 && world.get::<PrefabMember>(root).is_none()
                 && world.get::<PrefabParentUnloadPolicy>(root)
                     == Some(&options.parent_unload_policy)
+                && (options.transform_2d.is_none()
+                    || world.get::<Transform2d>(root) == expected_transform_2d.as_ref())
+                && (options.transform_3d.is_none()
+                    || world.get::<Transform3d>(root) == expected_transform_3d.as_ref())
                 && members.iter().all(|(uuid, member)| {
                     let entity = entities[uuid];
                     world.get::<PrefabMember>(entity) == Some(member)
                         && world.get::<PrefabOrigin>(entity).is_none()
                 })
+                && expected_components.iter().all(|(uuid, ty)| {
+                    world
+                        .get_entity(entities[uuid])
+                        .is_ok_and(|entity| entity.contains_type_id(*ty))
+                });
+            if !intact {
+                return Err(SceneError::ActivationCancelled {
+                    scene_id: prefab_id,
+                });
+            }
+            Ok(())
         },
-    );
-    if !committed {
-        return Err(SceneError::ActivationCancelled {
-            scene_id: prefab_id,
-        });
-    }
+    )?;
     let entities = world
         .resource::<SceneManager>()
         .entities(instance)

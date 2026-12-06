@@ -57,14 +57,14 @@ pub(super) struct Cooker {
 }
 
 struct TilemapReference {
-    scene: AssetId,
+    owner: AssetProductRef,
     entity: EntityUuid,
     tileset: AssetId,
     largest_cell: u16,
 }
 
 struct SpriteAnimationReference {
-    scene: AssetId,
+    owner: AssetProductRef,
     entity: EntityUuid,
     clip: String,
 }
@@ -264,13 +264,14 @@ impl Cooker {
         }
         for map in links.tilemaps {
             let tileset = AssetProductRef::primary(map.tileset);
-            let tiles = *links.tile_counts.get(&tileset).ok_or_else(|| {
-                self.missing_product(tileset, Some(AssetProductRef::primary(map.scene)))
-            })?;
+            let tiles = *links
+                .tile_counts
+                .get(&tileset)
+                .ok_or_else(|| self.missing_product(tileset, Some(map.owner)))?;
             if usize::from(map.largest_cell) > tiles {
-                return Err(self.asset(map.scene)?.error(format!(
-                    "tilemap on {} selects tile {} from tileset '{}' with {tiles} tiles",
-                    map.entity, map.largest_cell, map.tileset
+                return Err(self.asset(map.owner.source_id())?.error(format!(
+                    "tilemap on {} in product {} selects tile {} from tileset '{}' with {tiles} tiles",
+                    map.entity, map.owner, map.largest_cell, map.tileset
                 )));
             }
         }
@@ -289,7 +290,9 @@ impl Cooker {
                     &reference.clip,
                     set.as_ref(),
                 ) {
-                    return Err(self.asset(reference.scene)?.error(error));
+                    return Err(self
+                        .asset(reference.owner.source_id())?
+                        .error(format!("{error} in product {}", reference.owner)));
                 }
             }
         }
@@ -782,10 +785,15 @@ fn record_component_links(
             links.require_primary(owner, audio.clip, NpakEntryKind::Audio);
         }
         if let Some(map) = row.get::<TilemapSource>() {
-            map.validate().map_err(|error| asset.error(error))?;
+            map.validate().map_err(|error| {
+                asset.error(format!(
+                    "invalid tilemap on {} in product {owner}: {error}",
+                    row.id()
+                ))
+            })?;
             links.require_primary(owner, map.tileset, NpakEntryKind::TileSet);
             links.tilemaps.push(TilemapReference {
-                scene: asset.id,
+                owner,
                 entity: row.id(),
                 tileset: map.tileset,
                 largest_cell: map.cells.0.iter().copied().max().unwrap_or(0),
@@ -798,7 +806,7 @@ fn record_component_links(
                 .entry(animation.set)
                 .or_default()
                 .push(SpriteAnimationReference {
-                    scene: asset.id,
+                    owner,
                     entity: row.id(),
                     clip: animation.clip.clone(),
                 });

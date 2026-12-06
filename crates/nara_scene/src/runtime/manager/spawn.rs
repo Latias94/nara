@@ -1,7 +1,4 @@
-use bevy_ecs::{
-    entity::EntityHashSet,
-    prelude::{ChildOf, Entity, Messages, World},
-};
+use bevy_ecs::prelude::{Entity, Messages, World};
 use nara_asset::{
     AssetError, AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource,
     is_runtime_asset_resident, load_asset_sync, load_product_dependency_sync,
@@ -10,8 +7,8 @@ use nara_core::AssetId;
 
 use super::{
     CookedScene, PreparedScene, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
-    SceneInstantiateOptions, SceneManager, SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome,
-    commit_scene,
+    SceneInstantiateOptions, SceneManager, SceneMember, SceneRegistry, SceneSpawnOptions,
+    SceneSpawnOutcome, ancestor_chain, commit_scene,
     preload::{resident_scene, validate_resident_dependencies},
 };
 use crate::spatial::{Transform2d, Transform3d};
@@ -141,18 +138,16 @@ pub(super) fn validate_parent(
     if world.get_entity(parent).is_err() {
         return Err(SceneError::MissingParent { scene_id, parent });
     }
-    let retiring = &world.resource::<SceneManager>().retiring_entities;
-    if !retiring.is_empty() {
-        let mut visited = EntityHashSet::default();
-        let ancestors = std::iter::successors(Some(parent), |&entity| {
-            world.get::<ChildOf>(entity).map(ChildOf::parent)
-        });
-        if ancestors
-            .take_while(|&entity| visited.insert(entity))
-            .any(|entity| retiring.contains(&entity))
-        {
-            return Err(SceneError::RetiringParent { scene_id, parent });
-        }
+    let retiring = &world.resource::<SceneManager>().retiring;
+    if (!retiring.entities.is_empty() || !retiring.instances.is_empty())
+        && ancestor_chain(world, parent).any(|entity| {
+            retiring.entities.contains(&entity)
+                || world
+                    .get::<SceneMember>(entity)
+                    .is_some_and(|member| retiring.instances.contains(&member.0))
+        })
+    {
+        return Err(SceneError::RetiringParent { scene_id, parent });
     }
     Ok(())
 }

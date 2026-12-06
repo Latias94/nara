@@ -254,6 +254,12 @@ struct Instance {
     entities: BTreeMap<EntityUuid, Entity>,
 }
 
+#[derive(Default)]
+struct Retirement {
+    entities: EntityHashSet,
+    instances: BTreeSet<SceneInstanceId>,
+}
+
 /// Loads independent instances and manages one main scene. A switch commits after the new scene's
 /// dependencies and native component codecs have passed validation.
 #[derive(Default, Resource)]
@@ -267,7 +273,7 @@ pub struct SceneManager {
     pending: BTreeMap<SceneInstanceId, PendingScene>,
     preloads: BTreeMap<ScenePreloadId, Preload>,
     unload: BTreeSet<SceneInstanceId>,
-    retiring_entities: EntityHashSet,
+    retiring: Retirement,
     main: Option<SceneInstanceId>,
     switching: Option<SceneInstanceId>,
 }
@@ -363,10 +369,16 @@ impl SceneManager {
         }
     }
 
-    fn uuid_in_use(&self, world: &World, entity: EntityUuid) -> bool {
+    fn uuid_in_use(
+        &self,
+        world: &World,
+        entity: EntityUuid,
+        except: Option<SceneInstanceId>,
+    ) -> bool {
         self.uuid_candidates.get(&entity).is_some_and(|candidates| {
             candidates.iter().any(|(&live, &instance)| {
-                has_live_identity(world, LiveEntityAddress { instance, entity }, live)
+                Some(instance) != except
+                    && has_live_identity(world, LiveEntityAddress { instance, entity }, live)
             })
         })
     }
@@ -580,8 +592,9 @@ fn commit_scene(
         prepared,
         parent,
         |_, _| {},
-        |_, _| true,
+        |_, _| Ok(()),
     )
+    .is_ok()
 }
 
 fn membership(instance: SceneInstanceId, entity: EntityUuid) -> (SceneMember, SceneEntityIdentity) {
@@ -598,15 +611,16 @@ fn commit_instance(
     prepared: PreparedScene<'_>,
     parent: Option<Entity>,
     initialize: impl FnOnce(&mut World, &[Entity]),
-    validate: impl FnOnce(&World, &BTreeMap<EntityUuid, Entity>) -> bool,
-) -> bool {
+    validate: impl FnOnce(&World, &BTreeMap<EntityUuid, Entity>) -> Result<(), SceneError>,
+) -> Result<(), SceneError> {
+    let cancelled = || SceneError::ActivationCancelled { scene_id };
     let mut manager = world.resource_mut::<SceneManager>();
     if !manager.instances.contains_key(&instance) {
-        return false;
+        return Err(cancelled());
     }
     if manager.unload.contains(&instance) {
         unload(world, instance);
-        return false;
+        return Err(cancelled());
     }
     let promotion = (manager.switching == Some(instance)).then_some(manager.main);
     if promotion.is_some() {
@@ -626,10 +640,8 @@ fn commit_instance(
 
     let world_id = world.id();
     let manager = world.resource::<SceneManager>();
-    let Some(entry) = manager.instances.get(&instance) else {
-        return false;
-    };
-    if manager.unload.contains(&instance)
+    let entry = manager.instances.get(&instance).ok_or_else(cancelled)?;
+    let result = if manager.unload.contains(&instance)
         || promotion.is_some_and(|previous| manager.main != previous)
         || spawn::validate_parent(world, scene_id, parent).is_err()
         || !parents.into_iter().all(|(entity, expected_parent)| {
@@ -637,11 +649,14 @@ fn commit_instance(
             let expected_parent = expected_parent.map(|uuid| entry.entities[&uuid]).or(parent);
             has_live_identity(world, LiveEntityAddress { instance, entity }, live)
                 && world.get::<ChildOf>(live).map(ChildOf::parent) == expected_parent
-        })
-        || !validate(world, &entry.entities)
-    {
+        }) {
+        Err(cancelled())
+    } else {
+        validate(world, &entry.entities)
+    };
+    if let Err(error) = result {
         unload(world, instance);
-        return false;
+        return Err(error);
     }
 
     // Publish the incoming instance before any retirement hook can run.
@@ -665,7 +680,7 @@ fn commit_instance(
             unload(world, instance);
         }
     }
-    true
+    Ok(())
 }
 
 fn fail(world: &mut World, instance: SceneInstanceId, scene_id: AssetId, error: &SceneError) {
@@ -690,7 +705,7 @@ fn fail(world: &mut World, instance: SceneInstanceId, scene_id: AssetId, error: 
 
 fn unload(world: &mut World, instance: SceneInstanceId) {
     let mut pending = vec![instance];
-    let mut newly_retiring = Vec::new();
+    let mut newly_retiring = Retirement::default();
     while let Some(instance) = pending.pop() {
         let mut manager = world.resource_mut::<SceneManager>();
         manager.unload.remove(&instance);
@@ -708,16 +723,10 @@ fn unload(world: &mut World, instance: SceneInstanceId) {
             manager.switching = None;
         }
         if entry.state == SceneLoadState::Ready || !entry.entities.is_empty() {
-            // The recorded slots belong to this instance even after their membership changes.
             pending.extend(
-                despawn_members(
-                    world,
-                    instance,
-                    entry.entities.values().copied(),
-                    &mut newly_retiring,
-                )
-                .into_iter()
-                .rev(),
+                despawn_members(world, instance, &entry, &mut newly_retiring)
+                    .into_iter()
+                    .rev(),
             );
         }
         world
@@ -732,27 +741,55 @@ fn unload(world: &mut World, instance: SceneInstanceId) {
         );
     }
     let mut manager = world.resource_mut::<SceneManager>();
-    for entity in newly_retiring {
-        manager.retiring_entities.remove(&entity);
+    for entity in newly_retiring.entities {
+        manager.retiring.entities.remove(&entity);
+    }
+    for instance in newly_retiring.instances {
+        manager.retiring.instances.remove(&instance);
     }
 }
 
 fn despawn_members(
     world: &mut World,
     instance: SceneInstanceId,
-    recorded: impl Iterator<Item = Entity>,
-    newly_retiring: &mut Vec<Entity>,
+    entry: &Instance,
+    newly_retiring: &mut Retirement,
 ) -> BTreeSet<SceneInstanceId> {
-    let entities = world
-        .iter_entities()
-        .filter_map(|entity| {
-            (entity.get::<SceneMember>() == Some(&SceneMember(instance))).then_some(entity.id())
-        })
-        .chain(recorded)
-        .collect::<BTreeSet<_>>();
-    let (despawn, detach) = retirement_order(world, instance, &entities);
+    // A staged rollback owns every allocation. A ready slot can have a new live owner.
+    let transferred = |world: &World, entity| {
+        entry.state == SceneLoadState::Ready
+            && world
+                .get::<SceneMember>(entity)
+                .is_some_and(|&SceneMember(owner)| {
+                    owner != instance
+                        && world.resource::<SceneManager>().state(owner)
+                            == Some(&SceneLoadState::Ready)
+                })
+    };
+    let mut transferred_slots = EntityHashSet::default();
+    let mut owned = BTreeSet::new();
+    for &entity in entry.entities.values() {
+        if transferred(world, entity) {
+            transferred_slots.insert(entity);
+        } else {
+            owned.insert(entity);
+        }
+    }
+    owned.extend(world.iter_entities().filter_map(|entity| {
+        (entity.get::<SceneMember>() == Some(&SceneMember(instance))).then_some(entity.id())
+    }));
+    let (despawn, detach) = retirement_order(world, instance, &owned, &transferred_slots);
+    let dependents: BTreeSet<_> = detach
+        .iter()
+        .filter_map(|&(_, dependent)| dependent)
+        .collect();
     let mut manager = world.resource_mut::<SceneManager>();
-    newly_retiring.extend(
+    newly_retiring.instances.extend(
+        std::iter::once(instance)
+            .chain(dependents.iter().copied())
+            .filter(|&instance| manager.retiring.instances.insert(instance)),
+    );
+    newly_retiring.entities.extend(
         despawn
             .iter()
             .copied()
@@ -761,22 +798,46 @@ fn despawn_members(
                     .iter()
                     .filter_map(|(entity, dependent)| dependent.map(|_| *entity)),
             )
-            .filter(|&entity| manager.retiring_entities.insert(entity)),
+            .filter(|&entity| manager.retiring.entities.insert(entity)),
     );
 
-    let mut dependents = BTreeSet::new();
-    for (entity, dependent) in detach {
-        dependents.extend(dependent);
+    for (entity, _) in detach {
         if let Ok(mut entity) = world.get_entity_mut(entity) {
             entity.remove::<ChildOf>();
         }
     }
+    let under_retiring_owner = |world: &World, entity| {
+        ancestor_chain(world, entity)
+            .skip(1)
+            .take_while(|parent| {
+                owned.contains(parent) || world.get::<SceneMember>(*parent).is_none()
+            })
+            .find(|parent| owned.contains(parent))
+            .is_some_and(|parent| !transferred(world, parent))
+    };
     for entity in despawn {
-        if let Ok(entity) = world.get_entity_mut(entity) {
+        // Earlier hooks can transfer a slot or move an unmarked subtree out of the hierarchy.
+        if transferred(world, entity) {
+            if under_retiring_owner(world, entity)
+                && let Ok(mut entity) = world.get_entity_mut(entity)
+            {
+                entity.remove::<ChildOf>();
+            }
+        } else if (owned.contains(&entity) || under_retiring_owner(world, entity))
+            && let Ok(entity) = world.get_entity_mut(entity)
+        {
             entity.despawn();
         }
     }
     dependents
+}
+
+fn ancestor_chain(world: &World, entity: Entity) -> impl Iterator<Item = Entity> + '_ {
+    let mut visited = EntityHashSet::default();
+    std::iter::successors(Some(entity), |&entity| {
+        world.get::<ChildOf>(entity).map(ChildOf::parent)
+    })
+    .take_while(move |&entity| visited.insert(entity))
 }
 
 type DetachedInstances = Vec<(Entity, Option<SceneInstanceId>)>;
@@ -785,6 +846,7 @@ fn retirement_order(
     world: &World,
     instance: SceneInstanceId,
     entities: &BTreeSet<Entity>,
+    transferred: &EntityHashSet,
 ) -> (Vec<Entity>, DetachedInstances) {
     let mut visited = EntityHashSet::default();
     let mut despawn = Vec::new();
@@ -806,8 +868,9 @@ fn retirement_order(
             && let Some(&SceneMember(child)) = world.get::<SceneMember>(entity)
             && child != instance
         {
-            let dependent = (world.get::<PrefabParentUnloadPolicy>(entity)
-                == Some(&PrefabParentUnloadPolicy::DespawnWithParent))
+            let dependent = (!transferred.contains(&entity)
+                && world.get::<PrefabParentUnloadPolicy>(entity)
+                    == Some(&PrefabParentUnloadPolicy::DespawnWithParent))
             .then_some(child);
             detach.push((entity, dependent));
         } else {

@@ -1470,6 +1470,43 @@ fn unloading_a_scene_keeps_independent_instances_parented_under_it() {
     assert!(world.get::<ChildOf>(other_root).is_none());
 }
 
+#[test]
+fn unloading_a_ready_scene_respects_transferred_membership() {
+    let mut app = app(pack(true));
+    let world = app.world_mut().unwrap();
+    let scene = FIRST.parse().unwrap();
+    let original = switch_scene_sync(world, scene).unwrap();
+    let new_owner = world.resource_mut::<SceneManager>().load_scene(scene);
+    assert_eq!(settle(&mut app, new_owner), SceneLoadState::Ready);
+
+    let world = app.world_mut().unwrap();
+    let own = world.resource::<SceneManager>().entities(original).unwrap();
+    let [parent, transferred] = own
+        .values()
+        .copied()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    world
+        .entity_mut(transferred)
+        .insert((SceneMember(new_owner), ChildOf(parent)));
+    world.resource_mut::<SceneManager>().despawn_scene(original);
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world_mut().unwrap();
+    assert!(world.get_entity(parent).is_err());
+    assert_eq!(
+        world.get::<SceneMember>(transferred),
+        Some(&SceneMember(new_owner))
+    );
+    assert!(world.get::<ChildOf>(transferred).is_none());
+    world
+        .resource_mut::<SceneManager>()
+        .despawn_scene(new_owner);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().get_entity(transferred).is_err());
+}
+
 fn source_scene_with_prefab() -> String {
     format!(
         r#"Scene(version: 1, id: "681a78dc-b6ab-4f3a-8eb6-4742d2ced237",

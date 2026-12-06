@@ -945,15 +945,25 @@ fn a_cancelled_prefab_reclaims_its_slots_even_if_a_hook_removed_membership() {
 }
 
 #[test]
-fn hooks_that_strip_lineage_or_parentage_roll_back_before_prefab_ready() {
+fn hooks_that_change_the_prepared_prefab_roll_back_before_ready() {
     #[derive(Resource, Clone, Copy)]
     enum Strip {
         Origin,
         Member,
         Parent,
+        Transform2d,
+        Transform3d,
+        Component,
     }
 
-    for strip in [Strip::Origin, Strip::Member, Strip::Parent] {
+    for strip in [
+        Strip::Origin,
+        Strip::Member,
+        Strip::Parent,
+        Strip::Transform2d,
+        Strip::Transform3d,
+        Strip::Component,
+    ] {
         let mut app = app(nested_source(cook_nested(&nested_prefabs())));
         let world = app.world_mut().unwrap();
         world.init_resource::<ReadyEvents>();
@@ -979,6 +989,16 @@ fn hooks_that_strip_lineage_or_parentage_roll_back_before_prefab_ready() {
                         Strip::Parent => {
                             world.entity_mut(root).remove::<ChildOf>();
                         }
+                        Strip::Transform2d => {
+                            world.entity_mut(root).remove::<Transform2d>();
+                        }
+                        Strip::Transform3d => {
+                            world.entity_mut(root).insert(Transform3d::IDENTITY);
+                        }
+                        Strip::Component => {
+                            let member = world.get::<Children>(root).unwrap()[0];
+                            world.entity_mut(member).remove::<Links>();
+                        }
                     }
                 });
             });
@@ -992,6 +1012,8 @@ fn hooks_that_strip_lineage_or_parentage_roll_back_before_prefab_ready() {
             .get_cursor_current();
         let options = PrefabInstantiateOptions::default()
             .with_parent(parent)
+            .with_transform_2d(Transform2d::from_xy(3.0, 4.0))
+            .with_transform_3d(Transform3d::from_xyz(5.0, 6.0, 7.0))
             .with_instance_uuid(entity(200));
         assert!(matches!(
             instantiate_prefab_sync(world, asset(PREFAB), options),
@@ -1114,6 +1136,70 @@ fn prefab_uuid_index_includes_staged_instances_and_checks_each_live_candidate() 
 }
 
 #[test]
+fn a_reentrant_additive_scene_can_claim_a_prefab_uuid_before_commit() {
+    #[derive(Default, Resource)]
+    struct ReentrantSpawn(Option<(Entity, SceneInstanceId)>);
+
+    let mut app = app(nested_source(cook_nested(&nested_prefabs())));
+    let world = app.world_mut().unwrap();
+    world.init_resource::<ReadyEvents>();
+    world.init_resource::<ReentrantSpawn>();
+    world.add_observer(|ready: On<PrefabReady>, mut events: ResMut<ReadyEvents>| {
+        events.0.push(*ready.event());
+    });
+    world
+        .register_component_hooks::<PrefabOrigin>()
+        .on_add(|mut world, context| {
+            world.commands().queue(move |world: &mut World| {
+                let source = document(700, vec![row(200, "Additive root", None)]);
+                let scene = SceneAsset::from_cooked(
+                    cook_flattened_scene(&source, &catalog()).unwrap().bytes,
+                )
+                .unwrap();
+                let additive = instantiate_scene_asset_sync(
+                    world,
+                    asset(700),
+                    &scene,
+                    SceneInstantiateOptions::default(),
+                )
+                .unwrap();
+                world.resource_mut::<ReentrantSpawn>().0 =
+                    Some((context.entity, additive.instance));
+            });
+        });
+    world.flush();
+    let count = world.iter_entities().count();
+    let mut events = world
+        .resource::<Messages<SceneEvent>>()
+        .get_cursor_current();
+    let options = PrefabInstantiateOptions::default().with_instance_uuid(entity(200));
+    assert!(matches!(
+        instantiate_prefab_sync(world, asset(PREFAB), options),
+        Err(SceneError::PrefabUuidInUse(id)) if id == entity(200)
+    ));
+    let (staged_root, additive) = world.resource::<ReentrantSpawn>().0.unwrap();
+    assert!(world.get_entity(staged_root).is_err());
+    assert_eq!(world.iter_entities().count(), count + 1);
+    assert!(world.resource::<ReadyEvents>().0.is_empty());
+    let manager = world.resource::<SceneManager>();
+    assert_eq!(
+        manager.ready_instances().collect::<Vec<_>>(),
+        [(additive, asset(700))]
+    );
+    let root = manager.entities(additive).unwrap()[&entity(200)];
+    assert_eq!(world.get::<Name>(root).unwrap().as_str(), "Additive root");
+    assert!(matches!(
+        events.read(world.resource::<Messages<SceneEvent>>()).collect::<Vec<_>>()[..],
+        [SceneEvent::Ready { instance, .. }, SceneEvent::Unloaded { scene_id, .. }]
+            if *instance == additive && *scene_id == asset(PREFAB)
+    ));
+    assert!(matches!(
+        instantiate_prefab_sync(world, asset(PREFAB), options),
+        Err(SceneError::PrefabUuidInUse(id)) if id == entity(200)
+    ));
+}
+
+#[test]
 fn unloading_a_parent_scene_applies_prefab_policies_across_unmarked_ancestors() {
     let mut app = app(nested_source(cook_nested(&nested_prefabs())));
     let world = app.world_mut().unwrap();
@@ -1195,6 +1281,7 @@ fn retirement_hooks_cannot_parent_instances_to_another_retiring_root() {
     struct Retirement {
         first: Entity,
         second: Entity,
+        cascading_member: Entity,
         scene: SceneAsset,
         tested: bool,
     }
@@ -1210,37 +1297,39 @@ fn retirement_hooks_cannot_parent_instances_to_another_retiring_root() {
             return;
         }
         let retirement = world.resource::<Retirement>();
-        let (second, scene) = (retirement.second, retirement.scene.clone());
+        let (second, cascading_member, scene) = (retirement.second, retirement.cascading_member, retirement.scene.clone());
         world.commands().queue(move |world: &mut World| {
             assert!(world.get_entity(second).is_ok());
             let intermediate = world.spawn(ChildOf(second)).id();
+            world.entity_mut(cascading_member).remove::<ChildOf>();
+            assert!(world.get::<ChildOf>(cascading_member).is_none());
             for (parent, policy) in [
                 (second, PrefabParentUnloadPolicy::DespawnWithParent),
                 (intermediate, PrefabParentUnloadPolicy::DetachAndSurvive),
+                (cascading_member, PrefabParentUnloadPolicy::DetachAndSurvive),
             ] {
                 let options = PrefabInstantiateOptions::default().with_parent(parent).with_parent_unload_policy(policy);
                 assert!(matches!(instantiate_prefab_sync(world, asset(PREFAB), options), Err(SceneError::RetiringParent { parent: rejected, .. }) if rejected == parent));
             }
-            assert!(matches!(instantiate_scene_asset_sync(world, asset(700), &scene, SceneInstantiateOptions::default().with_parent(intermediate)), Err(SceneError::RetiringParent { parent, .. }) if parent == intermediate));
+            for parent in [intermediate, cascading_member] {
+                assert!(matches!(instantiate_scene_asset_sync(world, asset(700), &scene, SceneInstantiateOptions::default().with_parent(parent)), Err(SceneError::RetiringParent { parent: rejected, .. }) if rejected == parent));
+            }
             world.resource_mut::<Retirement>().tested = true;
         });
     });
-    let doc = document(700, vec![row(701, "First", None), row(702, "Second", None)]);
-    let scene =
-        SceneAsset::from_cooked(cook_flattened_scene(&doc, &catalog()).unwrap().bytes).unwrap();
-    let instance = switch_scene_asset_sync(world, asset(700), &scene).unwrap();
-    let mut roots = world
-        .resource::<SceneManager>()
-        .entities(instance)
-        .unwrap()
-        .values()
-        .copied()
-        .collect::<Vec<_>>();
-    roots.sort_unstable();
-    let [first, second] = roots.try_into().unwrap();
+    let (scene, instance, [first, second]) = two_root_scene(world);
+    let cascade = instantiate_prefab_sync(
+        world,
+        asset(PREFAB),
+        PrefabInstantiateOptions::default().with_parent(second),
+    )
+    .unwrap();
+    let cascading_member = cascade.entities[&child(cascade.root_uuid, ATTACHMENT)];
+    world.resource_mut::<ReadyEvents>().0.clear();
     world.insert_resource(Retirement {
         first,
         second,
+        cascading_member,
         scene,
         tested: false,
     });
@@ -1259,6 +1348,7 @@ fn retirement_hooks_cannot_parent_instances_to_another_retiring_root() {
     assert!(
         [first, second]
             .into_iter()
+            .chain(cascade.entities.values().copied())
             .all(|entity| world.get_entity(entity).is_err())
     );
     assert_eq!(
@@ -1266,10 +1356,79 @@ fn retirement_hooks_cannot_parent_instances_to_another_retiring_root() {
             .read(world.resource::<Messages<SceneEvent>>())
             .cloned()
             .collect::<Vec<_>>(),
-        [SceneEvent::Unloaded {
-            instance,
-            scene_id: asset(700)
-        }]
+        [
+            SceneEvent::Unloaded {
+                instance,
+                scene_id: asset(700)
+            },
+            SceneEvent::Unloaded {
+                instance: cascade.instance,
+                scene_id: asset(PREFAB)
+            },
+        ]
+    );
+}
+
+fn two_root_scene(world: &mut World) -> (SceneAsset, SceneInstanceId, [Entity; 2]) {
+    let source = document(700, vec![row(701, "First", None), row(702, "Second", None)]);
+    let scene =
+        SceneAsset::from_cooked(cook_flattened_scene(&source, &catalog()).unwrap().bytes).unwrap();
+    let instance = switch_scene_asset_sync(world, asset(700), &scene).unwrap();
+    let entities = world.resource::<SceneManager>().entities(instance).unwrap();
+    let mut roots = [entities[&entity(701)], entities[&entity(702)]];
+    roots.sort_unstable();
+    (scene, instance, roots)
+}
+
+#[test]
+fn retirement_rechecks_ancestry_after_a_hook_moves_an_unmarked_subtree() {
+    #[derive(Resource)]
+    struct Reparent {
+        first: Entity,
+        branch: Entity,
+        survivor: Entity,
+    }
+
+    let mut app = app(cooked_source([]));
+    let world = app.world_mut().unwrap();
+    world
+        .register_component_hooks::<Name>()
+        .on_remove(|mut world, context| {
+            let &Reparent {
+                first,
+                branch,
+                survivor,
+            } = world.resource::<Reparent>();
+            if context.entity == first {
+                world.commands().entity(branch).insert(ChildOf(survivor));
+            }
+        });
+    let (_, instance, [first, second]) = two_root_scene(world);
+    let survivor = world.spawn_empty().id();
+    let branch = world.spawn(ChildOf(second)).id();
+    let leaf = world.spawn(ChildOf(branch)).id();
+    let stationary = world.spawn(ChildOf(second)).id();
+    world.insert_resource(Reparent {
+        first,
+        branch,
+        survivor,
+    });
+    world.resource_mut::<SceneManager>().despawn_scene(instance);
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world();
+    assert_eq!(
+        world.get::<ChildOf>(branch).map(ChildOf::parent),
+        Some(survivor)
+    );
+    assert_eq!(
+        world.get::<ChildOf>(leaf).map(ChildOf::parent),
+        Some(branch)
+    );
+    assert!(
+        [first, second, stationary]
+            .into_iter()
+            .all(|entity| world.get_entity(entity).is_err())
     );
 }
 

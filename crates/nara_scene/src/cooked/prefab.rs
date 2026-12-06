@@ -144,19 +144,24 @@ impl MountBindings {
     }
 }
 
-pub(super) struct PrefabRemap<'a> {
+pub(super) struct PrefabRemap {
     pub(super) ids: BTreeMap<EntityUuid, EntityUuid>,
     pub(super) root: EntityUuid,
-    mount_bindings: &'a MountBindings,
 }
 
-impl PrefabRemap<'_> {
+pub(super) struct PrefabPreparation<'a> {
+    mount_bindings: &'a MountBindings,
+    pub(super) remap: Option<PrefabRemap>,
+}
+
+impl PrefabPreparation<'_> {
     pub(super) fn mount_fields(&self, type_hash: u64, slot: usize) -> Option<&MountFields> {
         self.mount_bindings.fields.get(&type_hash)?.get(&slot)
     }
 
     pub(super) fn remap_animation(
         &self,
+        remap: &PrefabRemap,
         original: &AnimationTargetBindings,
     ) -> AnimationTargetBindings {
         let mut scopes: Vec<_> = original
@@ -165,13 +170,13 @@ impl PrefabRemap<'_> {
             .map(|scope| {
                 scope
                     .iter()
-                    .map(|(&authored, template)| (authored, self.ids[template]))
+                    .map(|(&authored, template)| (authored, remap.ids[template]))
                     .collect()
             })
             .collect();
         let outer_scope = scopes.len() as u32;
         if !self.mount_bindings.animation.is_empty() {
-            scopes.push(BTreeMap::from([(self.root, self.root)]));
+            scopes.push(BTreeMap::from([(remap.root, remap.root)]));
         }
         let players = original
             .players
@@ -181,7 +186,7 @@ impl PrefabRemap<'_> {
                 if self.mount_bindings.animation.contains(template) {
                     order.insert(order.len() - 1, outer_scope);
                 }
-                (self.ids[template], order)
+                (remap.ids[template], order)
             })
             .collect();
         AnimationTargetBindings { scopes, players }
@@ -307,7 +312,14 @@ impl<'a> CookedPrefab<'a> {
         registry: &CookedRegistry,
         unknown: UnknownComponentPolicy,
     ) -> Result<PreparedScene<'_>, CookedSceneError> {
-        self.rows.prepare(registry, unknown, None)
+        self.rows.prepare(
+            registry,
+            unknown,
+            Some(&PrefabPreparation {
+                mount_bindings: &self.mount_bindings,
+                remap: None,
+            }),
+        )
     }
 
     pub fn prepare(
@@ -341,19 +353,21 @@ impl<'a> CookedPrefab<'a> {
             }
             derived[slot] = id;
         }
-        let remap = PrefabRemap {
-            ids: self
-                .rows
-                .entities
-                .iter()
-                .map(|row| row.id)
-                .zip(derived)
-                .collect(),
-            root: instance_uuid,
+        let prefab = PrefabPreparation {
             mount_bindings: &self.mount_bindings,
+            remap: Some(PrefabRemap {
+                ids: self
+                    .rows
+                    .entities
+                    .iter()
+                    .map(|row| row.id)
+                    .zip(derived)
+                    .collect(),
+                root: instance_uuid,
+            }),
         };
         Ok(PreparedPrefab {
-            scene: self.rows.prepare(registry, unknown, Some(&remap))?,
+            scene: self.rows.prepare(registry, unknown, Some(&prefab))?,
             root_uuid: instance_uuid,
         })
     }

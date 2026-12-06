@@ -48,7 +48,7 @@ use crate::animation::AnimationTargetBindings;
 #[cfg(feature = "runtime")]
 use crate::animation::AnimationTargetScope;
 
-use prefab::PrefabRemap;
+use prefab::{PrefabPreparation, PrefabRemap};
 use wire::{Column, EntityRow, Reader};
 
 /// Controls whether missing component codecs prevent a cooked scene from spawning.
@@ -202,11 +202,11 @@ impl<'a> CookedRows<'a> {
         &self,
         registry: &CookedRegistry,
         unknown: UnknownComponentPolicy,
-        remap: Option<&PrefabRemap<'_>>,
+        prefab: Option<&PrefabPreparation<'_>>,
     ) -> Result<PreparedScene<'_>, CookedSceneError> {
         let mut skipped = SkippedColumns::default();
         let mut prepared = PreparedScene {
-            columns: registry.prepare(self, unknown, &mut skipped, remap)?,
+            columns: registry.prepare(self, unknown, &mut skipped, prefab)?,
             skipped,
             entities: Cow::Borrowed(&self.entities),
             by_id: None,
@@ -221,8 +221,12 @@ impl<'a> CookedRows<'a> {
                 "animation binding owner has no animation source",
             ));
         }
-        if let Some(remap) = remap {
+        if let Some(prefab) = prefab
+            && let Some(remap) = &prefab.remap
+        {
             prepared.remap_identities(remap);
+            prepared.animation_targets =
+                Arc::new(prefab.remap_animation(remap, &self.animation_targets));
         }
         Ok(prepared)
     }
@@ -244,7 +248,7 @@ pub struct PreparedScene<'a> {
 }
 
 impl PreparedScene<'_> {
-    fn remap_identities(&mut self, remap: &PrefabRemap<'_>) {
+    fn remap_identities(&mut self, remap: &PrefabRemap) {
         self.by_id = Some(
             self.entities
                 .to_mut()
@@ -256,7 +260,21 @@ impl PreparedScene<'_> {
                 })
                 .collect(),
         );
-        self.animation_targets = Arc::new(remap.remap_animation(&self.animation_targets));
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn expected_components(&self) -> Vec<(EntityUuid, std::any::TypeId)> {
+        let mut expected = Vec::new();
+        for column in &self.columns {
+            column.visit_components(&mut |slot, ty| expected.push((self.entities[slot].id, ty)));
+        }
+        expected.extend(
+            self.animation_targets
+                .players
+                .keys()
+                .map(|&owner| (owner, std::any::TypeId::of::<AnimationTargetScope>())),
+        );
+        expected
     }
 
     #[must_use]
@@ -439,7 +457,7 @@ impl<'a> PreparedSceneRow<'a> {
     }
 
     /// Exact 3D product references and their expected kinds.
-    #[cfg(any(feature = "cook", feature = "runtime"))]
+    #[cfg(any(feature = "authoring", feature = "runtime"))]
     pub fn asset_links_3d(
         &self,
     ) -> impl Iterator<Item = (&'static str, AssetProductRef, nara_asset::NpakEntryKind)> + use<>
